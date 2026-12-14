@@ -1,0 +1,20 @@
+[package]
+name = "nucleo-segredo"
+description = "Tipo comum de segredo em memória (zera ao sair, nunca se imprime, nunca serializa)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_segredo"
+path = "src/lib.rs"
+
+# Só `zeroize`: sem caminho para outro crate do workspace, então qualquer um (motor, servico,
+# navegadores, conectores, fundacao) pode depender deste sem ciclo. Sem `serde` de propósito.
+[dependencies]
+zeroize = "1.9.2"
+
+[lints]
+workspace = true

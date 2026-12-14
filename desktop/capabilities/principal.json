@@ -1,0 +1,13 @@
+{
+  "identifier": "principal",
+  "description": "Capacidades minimas e exclusivas da webview principal do Orquestrador Desktop (D-20, CM-39.3, Sec-W3). Proibida a chave de janela inteira para manter webviews filhas (D-8/D-9) com zero IPC.",
+  "local": true,
+  "webviews": [
+    "principal"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "orquestrador-ponte-fechada"
+  ]
+}

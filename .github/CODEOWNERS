@@ -1,0 +1,17 @@
+# MARCADOR: `@corppane/mantenedores` é o time proposto na organização `corppane`.
+# O time precisa existir e ter acesso de escrita ao repositório; enquanto não
+# existir, o GitHub mostra este arquivo como inválido e não pede revisão a ninguém.
+
+*                                   @corppane/mantenedores
+
+# Mudança aqui muda o que roda com credencial ou o que é distribuído.
+/.github/                           @corppane/mantenedores
+/LICENSE                            @corppane/mantenedores
+/SECURITY.md                        @corppane/mantenedores
+/scripts/conferir-publicacao.mjs    @corppane/mantenedores
+/scripts/conferir-publicacao.excecoes.json @corppane/mantenedores
+/scripts/gate-p10.mjs               @corppane/mantenedores
+/Cargo.lock                         @corppane/mantenedores
+/NOTICE                             @corppane/mantenedores
+/CLA.md                             @corppane/mantenedores
+/TRADEMARKS.md                      @corppane/mantenedores

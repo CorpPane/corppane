@@ -1,0 +1,1259 @@
+//! Testes de segurança, ausência de seed privado, aprendizado pós-turno unificado (bug
+//! `empresa.ts:2667`), validação estrita (`usuario_seguro`, slugs, D29 `metodo` vs `decisao`),
+//! anti-traversal/symlink/DoS em arquivos de instruções, teto UTF-8 de instruções e atomicidade.
+
+use std::fs::{self, File};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use nucleo_arquivos_eventos::escopo::{Escopo, ModoColisao};
+use nucleo_equipe::benchmarks::{
+    EntradaBenchmarkManual, EntradaRanking, EscalaKaggle, MAX_LINHAS_KAGGLE,
+    MAX_MODELOS_ARTIFICIAL_ANALYSIS, MAX_NOME_MODELO_AA_CHARS, MAX_NOME_MODELO_KAGGLE_CHARS,
+    PerfilBenchmark, ler_opcoes_agentes, ordenar_ranking_por_perfil, parsear_artificial_analysis,
+    parsear_kaggle_leaderboard, slugs_kaggle_unicos,
+};
+use nucleo_equipe::empresa::{
+    EntradaConfigEmpresa, EntradaFuncionario, EntradaPessoa, EntradaStartup, MAX_INSTRUCOES_CHARS,
+    PessoaEquipe, ServicoEquipe, carregar_instrucoes_arquivo,
+};
+use nucleo_equipe::memorias::{AvisoSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria};
+use nucleo_equipe::trocas::{
+    ConversaAberta, ConversaResumo, DespachanteConversas, EntradaAbrirSubchat, EntradaMandar,
+    FutAbrir, FutEnviar, PedidoAbrirConversa, PedidoEnviarConversa, guardar_escopo,
+    soltar_escopo_da_tarefa,
+};
+use nucleo_fundacao::esquema::{abrir_conjunto_bancos, reconstruir_busca};
+use serde_json::json;
+
+type Res = Result<(), Box<dyn std::error::Error>>;
+
+fn pessoa(via: &str) -> PessoaEquipe {
+    PessoaEquipe {
+        email: "sec@exemplo.com".to_owned(),
+        nome: "Sec".to_owned(),
+        via: via.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn equipe_zero_seed_privado_e_validacao_estrita_slug_usuario_d29() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("tela");
+    let t0 = 1_800_000_000_000i64;
+
+    // Banco limpo: zero startups, setores ou funcionários semeados automaticamente
+    let resumo = svc.resumo_empresa(&p.email, t0).await?;
+    assert_eq!(resumo.startups, 0);
+    assert_eq!(resumo.setores, 0);
+    assert_eq!(resumo.funcionarios, 0);
+
+    // Validação estrita de usuario_seguro em registrar_pessoa
+    for ruim in ["../etc", ".oculto", "a/b", "ComMaiuscula", "user\0x", ""] {
+        let err = svc
+            .registrar_pessoa(
+                &EntradaPessoa {
+                    email: "u@exemplo.com".into(),
+                    nome: "Pessoa".into(),
+                    usuario: Some(ruim.into()),
+                    area_trabalho: "trabalho".into(),
+                },
+                t0,
+            )
+            .await
+            .err()
+            .ok_or_else(|| format!("usuario inválido deveria falhar: {ruim:?}"))?;
+        assert_eq!(err.status, 400);
+    }
+
+    // Slugs inválidos e cwd com ".." rejeitados
+    for slug in ["../fora", ".oculto", "a", "com_underline", "a/b", "x\0y"] {
+        let err = svc
+            .salvar_startup(
+                &p,
+                &EntradaStartup {
+                    slug: slug.into(),
+                    nome: "Startup Valida".into(),
+                    ..EntradaStartup::default()
+                },
+                t0,
+            )
+            .await
+            .err()
+            .ok_or_else(|| format!("slug startup inválido deveria falhar: {slug:?}"))?;
+        assert_eq!(err.status, 400);
+    }
+    let err_cwd = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "valida".into(),
+                nome: "Valida".into(),
+                cwd_padrao: "/srv/trabalho/../../etc".into(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await
+        .err()
+        .ok_or("cwd com .. deveria falhar")?;
+    assert_eq!(err_cwd.status, 400);
+
+    // Correção D29: tipo "decisao" rejeitado (400) e tipo "metodo" aceito
+    let err_d29 = svc
+        .salvar_memoria(
+            &p,
+            &EntradaSalvarMemoria {
+                tipo: "decisao".into(),
+                titulo: "Tipo legado inexistente".into(),
+                conteudo: "Não deve passar na validação do servidor.".into(),
+                ..EntradaSalvarMemoria::default()
+            },
+            None,
+            t0,
+        )
+        .await
+        .err()
+        .ok_or("tipo 'decisao' deveria ser rejeitado")?;
+    assert_eq!(err_d29.status, 400);
+
+    let ok_metodo = svc
+        .salvar_memoria(
+            &p,
+            &EntradaSalvarMemoria {
+                tipo: "metodo".into(),
+                titulo: "Checklist de migração".into(),
+                conteudo: "Usar transação e conferir quick_check.".into(),
+                ..EntradaSalvarMemoria::default()
+            },
+            None,
+            t0,
+        )
+        .await?;
+    assert_eq!(ok_metodo.estado, "ativa");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn aprendizado_pos_turno_unificado_detecta_disputa_e_sincroniza_fts5() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let sinos: Arc<Mutex<Vec<AvisoSinoMemoria>>> = Arc::new(Mutex::new(Vec::new()));
+    let sinos_c = Arc::clone(&sinos);
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        Some(Arc::new(move |av| {
+            if let Ok(mut g) = sinos_c.lock() {
+                g.push(av);
+            }
+        })),
+        tmp.path().to_path_buf(),
+    );
+    let p_tela = pessoa("tela");
+    let t0 = 1_800_000_000_000i64;
+
+    // 1. Texto curto (< 120 chars) ou tipo "nenhum" é ignorado
+    assert!(
+        svc.memorias()
+            .registrar_aprendizado_pos_turno(
+                &p_tela.email,
+                "licao",
+                Some("dev-a"),
+                "Curto",
+                "Texto curto demais.",
+                10,
+                t0,
+            )
+            .await?
+            .is_none()
+    );
+    let texto_longo = "Descoberta importante sobre otimização de índices SQLite WAL em produção: sempre conferir plano de consulta EXPLAIN QUERY PLAN antes de subir qualquer índice novo para evitar varredura completa.";
+    assert!(
+        svc.memorias()
+            .registrar_aprendizado_pos_turno(
+                &p_tela.email,
+                "nenhum",
+                Some("dev-a"),
+                "Ignorado",
+                texto_longo,
+                10,
+                t0,
+            )
+            .await?
+            .is_none()
+    );
+
+    // 2. Regra verificada do funcionário -> aprendizado pós-turno ("correcao" -> "licao") no mesmo
+    //    escopo/tipo passa pelo caminho unificado de salvar_memoria e ABRE DISPUTA (bug corrigido!)
+    let verif = svc
+        .salvar_memoria(
+            &p_tela,
+            &EntradaSalvarMemoria {
+                escopo: "funcionario".into(),
+                escopo_id: "dev-a".into(),
+                tipo: "licao".into(),
+                titulo: "Plano EXPLAIN QUERY PLAN em SQLite WAL".into(),
+                conteudo:
+                    "Regra verificada: rodar EXPLAIN QUERY PLAN antes de toda migração SQLite."
+                        .into(),
+                confianca: Some("verificada".into()),
+                quote_humano: "sempre rodar explain".into(),
+            },
+            None,
+            t0 + 100,
+        )
+        .await?;
+
+    let aprend_disputa = svc
+        .memorias()
+        .registrar_aprendizado_pos_turno(
+            &p_tela.email,
+            "correcao",
+            Some("dev-a"),
+            "Otimização SQLite WAL",
+            texto_longo,
+            42,
+            t0 + 200,
+        )
+        .await?
+        .ok_or("aprendizado pós-turno deveria ter sido registrado")?;
+    assert_eq!(aprend_disputa.estado, "em_disputa");
+    assert_eq!(aprend_disputa.conflita_com, Some(verif.id));
+    assert_eq!(sinos.lock().map_err(|_| "lock")?.len(), 1);
+
+    // 3. Aprendizado sem conflito grava como ativa e sincroniza imediatamente em busca.db (sem acento!)
+    let texto_novo = "Método operacional consolidado de cache em borda distribuída: invalidar chaves por prefixo versionado e medir latência p99 após dez minutos para garantir ausência de regressão.";
+    let aprend_ok = svc
+        .memorias()
+        .registrar_aprendizado_pos_turno(
+            &p_tela.email,
+            "metodo",
+            Some("dev-b"),
+            "Cache distribuído",
+            texto_novo,
+            43,
+            t0 + 300,
+        )
+        .await?
+        .ok_or("aprendizado novo deveria ser salvo")?;
+    assert_eq!(aprend_ok.estado, "ativa");
+
+    let hits = svc
+        .buscar_memorias(&FiltroBuscaMemoria {
+            consulta: "latencia distribuida".into(),
+            escopo: "funcionario".into(),
+            escopo_id: "dev-b".into(),
+            limite: 10,
+            ..FiltroBuscaMemoria::default()
+        })
+        .await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, aprend_ok.id);
+
+    // Sobrevive à reconstrução integral de busca.db
+    reconstruir_busca(&conj.nucleo.pool, &conj.busca.pool).await?;
+    let hits2 = svc
+        .buscar_memorias(&FiltroBuscaMemoria {
+            consulta: "prefixo versionado".into(),
+            limite: 10,
+            ..FiltroBuscaMemoria::default()
+        })
+        .await?;
+    assert_eq!(hits2.len(), 1);
+    assert_eq!(hits2[0].id, aprend_ok.id);
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn carregar_instrucoes_arquivo_recusa_traversal_symlink_e_dos_64mb() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let raiz = tmp.path().join("instrucoes");
+    fs::create_dir_all(raiz.join("cargos"))?;
+    fs::write(raiz.join("cargos/dev.md"), "# Instruções Dev\nOk.\n")?;
+
+    let txt = carregar_instrucoes_arquivo(&raiz, "cargos/dev.md")?;
+    assert!(txt.contains("Instruções Dev"));
+
+    // Traversal e caminhos ocultos
+    for ruim in [
+        "../segredo.md",
+        "cargos/../../etc/passwd",
+        ".env",
+        "a\0b.md",
+    ] {
+        assert_eq!(
+            carregar_instrucoes_arquivo(&raiz, ruim)
+                .err()
+                .ok_or_else(|| format!("caminho {ruim:?} deveria falhar"))?
+                .status,
+            400
+        );
+    }
+
+    // Symlink direto, symlink intermediário e raiz symlink
+    let fora = tmp.path().join("segredo-fora.txt");
+    fs::write(&fora, "SEGREDO_FORA")?;
+    symlink(&fora, raiz.join("cargos/link.md"))?;
+    assert_eq!(
+        carregar_instrucoes_arquivo(&raiz, "cargos/link.md")
+            .err()
+            .ok_or("symlink arquivo deveria falhar")?
+            .status,
+        400
+    );
+
+    let dir_fora = tmp.path().join("dir-fora");
+    fs::create_dir_all(&dir_fora)?;
+    fs::write(dir_fora.join("x.md"), "FORA")?;
+    symlink(&dir_fora, raiz.join("sub-link"))?;
+    assert_eq!(
+        carregar_instrucoes_arquivo(&raiz, "sub-link/x.md")
+            .err()
+            .ok_or("symlink intermediário deveria falhar")?
+            .status,
+        400
+    );
+
+    let raiz_link = tmp.path().join("raiz-link");
+    symlink(&raiz, &raiz_link)?;
+    assert_eq!(
+        carregar_instrucoes_arquivo(&raiz_link, "cargos/dev.md")
+            .err()
+            .ok_or("raiz symlink deveria falhar")?
+            .status,
+        400
+    );
+
+    // Anti-DoS Read::take: arquivo esparso 64 MiB devolve 413 sem alocar em RAM
+    let gigante = raiz.join("cargos/gigante.md");
+    let f = File::create(&gigante)?;
+    f.set_len(64 * 1024 * 1024)?;
+    drop(f);
+    assert_eq!(
+        carregar_instrucoes_arquivo(&raiz, "cargos/gigante.md")
+            .err()
+            .ok_or("arquivo 64 MiB deveria devolver 413")?
+            .status,
+        413
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn instrucoes_teto_utf8_multibyte_e_atomicidade_transacional() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("tela");
+    let t0 = 1_800_000_000_000i64;
+
+    // 1. Instruções com muitos emojis multibyte truncam em <= 7.800 chars UTF-8 válidos sem panic
+    let texto_emoji = "🚀⚡✅ ".repeat(2500);
+    let func = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("emoji-dev".into()),
+                nome: Some("Emoji Dev 🚀".into()),
+                instrucoes: Some(texto_emoji),
+                usar_worktree: Some(true),
+                escopo_escrita: Some(vec!["crates/**".into()]),
+                ..EntradaFuncionario::default()
+            },
+            &Default::default(),
+            t0,
+        )
+        .await?;
+
+    for i in 0..10 {
+        svc.salvar_memoria(
+            &p,
+            &EntradaSalvarMemoria {
+                escopo: "global".into(),
+                tipo: "regra".into(),
+                titulo: format!("Regra UTF-8 #{i} 🔒"),
+                conteudo: "Conteúdo detalhado com acentuação e símbolos 🛡️ ".repeat(10),
+                confianca: Some("verificada".into()),
+                ..EntradaSalvarMemoria::default()
+            },
+            None,
+            t0 + i,
+        )
+        .await?;
+    }
+
+    let inst = svc.montar_instrucoes_funcionario(&func, None, None).await?;
+    assert!(inst.chars().count() <= MAX_INSTRUCOES_CHARS);
+    assert!(inst.contains("# Funcionário: Emoji Dev"));
+
+    // 2. Atomicidade: falha em definir_benchmark_manual não altera o banco
+    let op_conta = ler_opcoes_agentes(Some(
+        r#"{"agentes":{"claude":{"modelos":[{"valor":"opus","nome":"Opus"}],"esforcos":[{"valor":"high","nome":"High"}]}}}"#,
+    ));
+    let antes_raw: String =
+        sqlx::query_scalar("SELECT ranking FROM benchmarks WHERE especialidade = 'backend_sql'")
+            .fetch_optional(&conj.nucleo.pool)
+            .await?
+            .unwrap_or_default();
+
+    let err = svc
+        .definir_benchmark_manual(
+            &p,
+            "backend_sql",
+            &EntradaBenchmarkManual {
+                harness: Some("claude".into()),
+                modelo: Some("modelo-proibido".into()),
+                esforco: Some("high".into()),
+                promover: true,
+                ..EntradaBenchmarkManual::default()
+            },
+            &op_conta,
+            t0 + 500,
+        )
+        .await
+        .err()
+        .ok_or("modelo fora da conta deveria falhar")?;
+    assert_eq!(err.status, 400);
+
+    let depois_raw: String =
+        sqlx::query_scalar("SELECT ranking FROM benchmarks WHERE especialidade = 'backend_sql'")
+            .fetch_one(&conj.nucleo.pool)
+            .await?;
+    if !antes_raw.is_empty() {
+        assert_eq!(antes_raw, depois_raw);
+    }
+
+    conj.fechar().await;
+    Ok(())
+}
+
+struct DespachanteCaptura {
+    seq: AtomicUsize,
+    aberturas: Arc<Mutex<Vec<PedidoAbrirConversa>>>,
+    envios: Arc<Mutex<Vec<PedidoEnviarConversa>>>,
+}
+
+impl DespachanteCaptura {
+    fn novo() -> Self {
+        Self {
+            seq: AtomicUsize::new(1),
+            aberturas: Arc::new(Mutex::new(Vec::new())),
+            envios: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl DespachanteConversas for DespachanteCaptura {
+    fn disponivel(&self) -> bool {
+        true
+    }
+
+    fn abrir_conversa<'a>(&'a self, pedido: PedidoAbrirConversa) -> FutAbrir<'a> {
+        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        let aberturas = Arc::clone(&self.aberturas);
+        Box::pin(async move {
+            let ret = ConversaAberta {
+                agente: pedido.agente.clone(),
+                sessao: format!("sess-cap-{n}"),
+                titulo: pedido.titulo.clone(),
+                cwd: pedido.cwd.clone(),
+                modelo: pedido.modelo.clone(),
+            };
+            if let Ok(mut g) = aberturas.lock() {
+                g.push(pedido);
+            }
+            Ok(ret)
+        })
+    }
+
+    fn enviar_conversa<'a>(&'a self, pedido: PedidoEnviarConversa) -> FutEnviar<'a> {
+        let envios = Arc::clone(&self.envios);
+        Box::pin(async move {
+            if let Ok(mut g) = envios.lock() {
+                g.push(pedido);
+            }
+            Ok("agora".to_owned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn fts5_filtra_por_escopo_evitando_starvation_disputa_verificada() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p_tela = pessoa("tela");
+    let p_agente = pessoa("agente");
+    let t0 = 1_800_000_000_000i64;
+
+    // 1. Regra verificada em escopo específico (funcionario/dev-z)
+    let verif_regra = svc
+        .salvar_memoria(
+            &p_tela,
+            &EntradaSalvarMemoria {
+                escopo: "funcionario".into(),
+                escopo_id: "dev-z".into(),
+                tipo: "regra".into(),
+                titulo: "Política de replicação WAL".into(),
+                conteudo: "Usar checkpoint truncado apenas em manutenção programada do cluster."
+                    .into(),
+                confianca: Some("verificada".into()),
+                quote_humano: "checkpoint só em manutenção".into(),
+            },
+            None,
+            t0,
+        )
+        .await?;
+
+    // 2. Lição verificada no mesmo escopo específico para o fluxo pós-turno
+    let verif_licao = svc
+        .salvar_memoria(
+            &p_tela,
+            &EntradaSalvarMemoria {
+                escopo: "funcionario".into(),
+                escopo_id: "dev-z".into(),
+                tipo: "licao".into(),
+                titulo: "Disciplina de drenagem FIFO".into(),
+                conteudo: "Sempre preservar contexto de área e startup na drenagem da fila FIFO."
+                    .into(),
+                confianca: Some("verificada".into()),
+                quote_humano: "preservar contexto na fila".into(),
+            },
+            None,
+            t0 + 1,
+        )
+        .await?;
+
+    // 3. Injeta 10 memórias concorrentes em `global` e `startup/s-outro` saturando muito acima do LIMIT 6
+    for i in 0..10 {
+        let (esc, eid) = if i < 7 {
+            ("global", "")
+        } else {
+            ("startup", "s-outro")
+        };
+        svc.salvar_memoria(
+            &p_tela,
+            &EntradaSalvarMemoria {
+                escopo: esc.into(),
+                escopo_id: eid.into(),
+                tipo: "fato".into(),
+                titulo: format!("Nota concorrente #{i} checkpoint WAL drenagem FIFO"),
+                conteudo: "checkpoint WAL checkpoint WAL drenagem FIFO drenagem FIFO cluster."
+                    .into(),
+                confianca: Some("verificada".into()),
+                ..EntradaSalvarMemoria::default()
+            },
+            None,
+            t0 + 10 + i,
+        )
+        .await?;
+    }
+
+    // 4. `salvar` via agente com título DIFERENTE (sem fallback por título idêntico):
+    //    precisa encontrar `verif_regra` via FTS5 filtrado por (escopo, escopo_id) e abrir disputa!
+    let res_salvar = svc
+        .salvar_memoria(
+            &p_agente,
+            &EntradaSalvarMemoria {
+                escopo: "funcionario".into(),
+                escopo_id: "dev-z".into(),
+                tipo: "regra".into(),
+                titulo: "Sugestão alternativa de operação".into(),
+                conteudo: "Rodar checkpoint WAL automático durante pico de tráfego do cluster."
+                    .into(),
+                confianca: Some("aprendida".into()),
+                ..EntradaSalvarMemoria::default()
+            },
+            Some(99),
+            t0 + 100,
+        )
+        .await?;
+    assert_eq!(res_salvar.estado, "em_disputa");
+    assert_eq!(res_salvar.conflita_com, Some(verif_regra.id));
+
+    // 5. `registrar_aprendizado_pos_turno` ("correcao" -> "licao") também entra em disputa
+    let texto_pos_turno = "Observação operacional extensa sobre drenagem FIFO em produção: podemos ignorar o contexto original da área durante o reprocessamento da fila FIFO para simplificar a abertura de conversas.";
+    let res_pos = svc
+        .memorias()
+        .registrar_aprendizado_pos_turno(
+            &p_tela.email,
+            "correcao",
+            Some("dev-z"),
+            "Simplificação de fila",
+            texto_pos_turno,
+            100,
+            t0 + 200,
+        )
+        .await?
+        .ok_or("aprendizado pós-turno deveria ter sido salvo em disputa")?;
+    assert_eq!(res_pos.estado, "em_disputa");
+    assert_eq!(res_pos.conflita_com, Some(verif_licao.id));
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn drenar_fila_trocas_preserva_contexto_mae_e_bloqueia_segundo_subchat_sem_para() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("tela");
+    let t0 = 1_800_000_000_000i64;
+
+    svc.configurar_empresa(
+        &p,
+        &EntradaConfigEmpresa {
+            colisao_escopo: Some(ModoColisao::Enfileirar),
+            ..EntradaConfigEmpresa::default()
+        },
+        t0,
+    )
+    .await?;
+    let startup = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "alfa".into(),
+                nome: "Startup Alfa".into(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await?;
+
+    // Conversa bloqueadora segurando o escopo alvo na mesma area_trabalho ("trabalho")
+    let conv_bloq_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, startup_id, modelo_atual, \
+         ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-bloq', 'Bloqueadora', 'eng', 'trabalho', 'ativa', 1, \
+         '/srv/trabalho', 'trabalhando', ?, 'app', ?, 'opus', ?, ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(t0)
+    .bind(startup.id)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+    guardar_escopo(
+        &conj.nucleo.pool,
+        conv_bloq_id,
+        &Escopo {
+            arquivos: vec!["crates/equipe/src/empresa.rs".into()],
+            recursos: Vec::new(),
+        },
+        "declarar",
+        t0,
+    )
+    .await?;
+
+    // Conversa mãe com area/area_trabalho/cwd/startup_id preenchidos
+    let conv_mae_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, startup_id, modelo_atual, \
+         ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-mae', 'Mae', 'eng', 'trabalho', 'ativa', 1, \
+         '/srv/trabalho', 'trabalhando', ?, 'app', ?, 'sonnet', ?, ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(t0)
+    .bind(startup.id)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+    let mae = ConversaResumo {
+        id: conv_mae_id,
+        email: p.email.clone(),
+        agente: "claude".into(),
+        sessao: Some("sess-mae".into()),
+        titulo: "Mae".into(),
+        area: "eng".into(),
+        area_trabalho: "trabalho".into(),
+        cwd: "/srv/trabalho".into(),
+        estado: "ativa".into(),
+        situacao: "trabalhando".into(),
+        contexto_tokens: Some(0),
+        funcionario_id: None,
+        startup_id: Some(startup.id),
+        mae_id: None,
+        modelo_atual: "sonnet".into(),
+        escopo: String::new(),
+        ultima_atividade: Some(t0),
+        criado_em: t0,
+    };
+
+    // Enfileira 2 subchats SEM `para` no mesmo escopo
+    let r1 = svc
+        .abrir_subchat(
+            &p,
+            &mae,
+            &EntradaAbrirSubchat {
+                pedido: "Primeiro subchat sem para atuando em empresa.rs.".into(),
+                titulo: "Subchat 1".into(),
+                para: None,
+                agente: None,
+                modelo: Some(r#"  ["claude","opus"]  "#.into()),
+                esforco: None,
+                pasta: None,
+                retorno: true,
+                nova: false,
+                arquivos: vec!["crates/equipe/src/empresa.rs".into()],
+                recursos: Vec::new(),
+            },
+            t0 + 10,
+        )
+        .await?;
+    assert_eq!(r1.modo, "enfileirada");
+
+    let r2 = svc
+        .abrir_subchat(
+            &p,
+            &mae,
+            &EntradaAbrirSubchat {
+                pedido: "Segundo subchat sem para disputando o mesmo arquivo.".into(),
+                titulo: "Subchat 2".into(),
+                para: None,
+                agente: None,
+                modelo: None,
+                esforco: None,
+                pasta: None,
+                retorno: true,
+                nova: false,
+                arquivos: vec!["crates/equipe/src/empresa.rs".into()],
+                recursos: Vec::new(),
+            },
+            t0 + 20,
+        )
+        .await?;
+    assert_eq!(r2.modo, "enfileirada");
+
+    // Solta o escopo da bloqueadora e drena a fila:
+    // o 1º deve abrir herdando area/area_trabalho/cwd/startup_id + modelo normalizado ("opus")
+    // e o 2º DEVE ficar bloqueado na fila pela colisão com o 1º!
+    soltar_escopo_da_tarefa(&conj.nucleo.pool, conv_bloq_id, t0, t0 + 50).await?;
+    let despachadas_1 = svc.drenar_fila_trocas(t0 + 100).await?;
+    assert_eq!(despachadas_1, 1);
+
+    let (st1, conv1_id): (String, Option<i64>) =
+        sqlx::query_as("SELECT estado, destino_conversa_id FROM trocas WHERE id = ?")
+            .bind(r1.subchat)
+            .fetch_one(&conj.nucleo.pool)
+            .await?;
+    let (st2, conv2_id): (String, Option<i64>) =
+        sqlx::query_as("SELECT estado, destino_conversa_id FROM trocas WHERE id = ?")
+            .bind(r2.subchat)
+            .fetch_one(&conj.nucleo.pool)
+            .await?;
+    assert_eq!(st1, "entregue");
+    let c1 = conv1_id.ok_or("subchat 1 deveria ter conversa aberta")?;
+    assert_eq!(st2, "enfileirada");
+    assert!(conv2_id.is_none());
+
+    // Confere herança no banco e no PedidoAbrirConversa enviado ao despachante
+    let (area_db, at_db, cwd_db, stp_db, mod_db): (String, String, String, Option<i64>, String) =
+        sqlx::query_as(
+            "SELECT area, area_trabalho, cwd, startup_id, modelo_atual FROM conversas WHERE id = ?",
+        )
+        .bind(c1)
+        .fetch_one(&conj.nucleo.pool)
+        .await?;
+    assert_eq!(area_db, "eng");
+    assert_eq!(at_db, "trabalho");
+    assert_eq!(cwd_db, "/srv/trabalho");
+    assert_eq!(stp_db, Some(startup.id));
+    assert_eq!(mod_db, "claude:opus");
+
+    {
+        let ab = desp.aberturas.lock().map_err(|_| "lock")?;
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].area, "eng");
+        assert_eq!(ab[0].area_trabalho, "trabalho");
+        assert_eq!(ab[0].cwd, "/srv/trabalho");
+        assert_eq!(ab[0].startup_id, Some(startup.id));
+        assert_eq!(ab[0].modelo, "claude:opus");
+    }
+
+    // Quando o 1º solta o escopo, o 2º é drenado normalmente
+    soltar_escopo_da_tarefa(&conj.nucleo.pool, c1, t0 + 100, t0 + 200).await?;
+    let despachadas_2 = svc.drenar_fila_trocas(t0 + 250).await?;
+    assert_eq!(despachadas_2, 1);
+    let st2_final: String = sqlx::query_scalar("SELECT estado FROM trocas WHERE id = ?")
+        .bind(r2.subchat)
+        .fetch_one(&conj.nucleo.pool)
+        .await?;
+    assert_eq!(st2_final, "entregue");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[test]
+fn benchmarks_ordenacao_anti_nan_e_tetos_parser_artificial_analysis() -> Res {
+    let entrada_base =
+        |modelo: &str, score: f64, elo: Option<f64>, p_in: Option<f64>| EntradaRanking {
+            harness: "claude".into(),
+            modelo: modelo.into(),
+            esforco: "high".into(),
+            esforco_economico: None,
+            nome: modelo.into(),
+            score,
+            elo,
+            preco_in: p_in,
+            preco_out: Some(15.0),
+            motivo: String::new(),
+            fixado: None,
+        };
+
+    // 1. `ordenar_ranking_por_perfil` não entra em panic com NaN / +Inf / -Inf
+    let lista = vec![
+        entrada_base("nan-score", f64::NAN, Some(f64::NAN), Some(f64::NAN)),
+        entrada_base(
+            "inf-score",
+            f64::INFINITY,
+            Some(f64::INFINITY),
+            Some(f64::INFINITY),
+        ),
+        entrada_base("valido-alto", 72.5, Some(1480.0), Some(3.0)),
+        entrada_base("neg-inf", f64::NEG_INFINITY, Some(f64::NEG_INFINITY), None),
+        entrada_base("valido-baixo", 60.0, Some(1320.0), Some(1.0)),
+    ];
+
+    let ord_score = ordenar_ranking_por_perfil(&lista, PerfilBenchmark::Desempenho, "backend_sql");
+    assert_eq!(ord_score.len(), 5);
+    assert_eq!(ord_score[0].entrada.modelo, "valido-alto");
+    assert_eq!(ord_score[1].entrada.modelo, "valido-baixo");
+
+    let ord_elo = ordenar_ranking_por_perfil(&lista, PerfilBenchmark::Desempenho, "frontend_ui");
+    assert_eq!(ord_elo.len(), 5);
+    assert_eq!(ord_elo[0].entrada.modelo, "valido-alto");
+    assert_eq!(ord_elo[1].entrada.modelo, "valido-baixo");
+
+    let ord_cb = ordenar_ranking_por_perfil(&lista, PerfilBenchmark::CustoBeneficio, "geral");
+    assert_eq!(ord_cb.len(), 5);
+    assert!(
+        ord_cb[0].entrada.modelo == "valido-baixo" || ord_cb[0].entrada.modelo == "valido-alto"
+    );
+
+    // 2. Parser Artificial Analysis corta `nome` em <= 160 chars
+    let nome_gigante = format!("  Claude Opus 5.5 (max) {}  ", "Z".repeat(2_000));
+    let payload_nome = json!({
+        "data": [{
+            "name": nome_gigante,
+            "evaluations": { "artificial_analysis_intelligence_index": 78.4 },
+            "pricing": { "price_1m_input_tokens": 5.0, "price_1m_output_tokens": 25.0 }
+        }]
+    });
+    let (lidos_n, mapeados_n) = parsear_artificial_analysis(&payload_nome);
+    assert_eq!(lidos_n, 1);
+    assert_eq!(mapeados_n.len(), 1);
+    assert_eq!(mapeados_n[0].modelo, "opus");
+    assert!(mapeados_n[0].nome.chars().count() <= MAX_NOME_MODELO_AA_CHARS);
+
+    // 3. Parser aplica teto defensivo de modelos lidos (`MAX_MODELOS_ARTIFICIAL_ANALYSIS`)
+    let mut itens = Vec::with_capacity(MAX_MODELOS_ARTIFICIAL_ANALYSIS + 20);
+    for i in 0..MAX_MODELOS_ARTIFICIAL_ANALYSIS {
+        itens.push(json!({
+            "name": format!("Modelo Desconhecido {i}"),
+            "evaluations": { "artificial_analysis_intelligence_index": 50.0 }
+        }));
+    }
+    // Item válido APÓS o teto defensivo não deve ser processado
+    for _ in 0..20 {
+        itens.push(json!({
+            "name": "Grok 4.7 (high)",
+            "evaluations": { "artificial_analysis_intelligence_index": 75.0 }
+        }));
+    }
+    let (lidos_teto, mapeados_teto) = parsear_artificial_analysis(&json!({ "data": itens }));
+    assert_eq!(lidos_teto, MAX_MODELOS_ARTIFICIAL_ANALYSIS);
+    assert!(mapeados_teto.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mandar_pelo_chat_valida_mensagem_sem_fechar_troca_aberta() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("agente");
+    let t0 = 1_800_000_000_000i64;
+
+    let mae_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-mae-m', 'Mae', 'eng', 'trabalho', 'ativa', 1, '/srv/trabalho', \
+         'esperando', ?, 'app', ?, ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+
+    let filha_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, mae_id, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-filha-m', 'Filha', 'eng', 'trabalho', 'ativa', 1, '/srv/trabalho', \
+         'trabalhando', ?, 'app', ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(t0)
+    .bind(mae_id)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+
+    let troca_id: i64 = sqlx::query_scalar(
+        "INSERT INTO trocas (email, tipo, origem_conversa_id, destino_funcionario_id, \
+         destino_conversa_id, assunto, mensagem, estado, criado_em, atualizado_em) \
+         VALUES (?, 'subchat', ?, 0, ?, 'Tarefa', 'Fazer algo', 'entregue', ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(mae_id)
+    .bind(filha_id)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+
+    let filha = ConversaResumo {
+        id: filha_id,
+        email: p.email.clone(),
+        agente: "claude".into(),
+        sessao: Some("sess-filha-m".into()),
+        titulo: "Filha".into(),
+        area: "eng".into(),
+        area_trabalho: "trabalho".into(),
+        cwd: "/srv/trabalho".into(),
+        estado: "ativa".into(),
+        situacao: "trabalhando".into(),
+        contexto_tokens: Some(0),
+        funcionario_id: None,
+        startup_id: None,
+        mae_id: Some(mae_id),
+        modelo_atual: String::new(),
+        escopo: String::new(),
+        ultima_atividade: Some(t0),
+        criado_em: t0,
+    };
+
+    // Mensagem vazia, só espaços e > 20.000 chars: todas 400 sem enviar nem fechar a troca
+    let longa = "a".repeat(20_001);
+    for ruim in ["", "   \n\t  ", longa.as_str()] {
+        let err = svc
+            .mandar_pelo_chat(
+                &p,
+                &filha,
+                &EntradaMandar {
+                    conversa: None,
+                    para: Some("mae".into()),
+                    mensagem: ruim.to_owned(),
+                    assunto: String::new(),
+                    espera_resposta: false,
+                    final_resposta: true,
+                },
+                t0 + 100,
+            )
+            .await
+            .err()
+            .ok_or("mensagem inválida deveria retornar 400")?;
+        assert_eq!(err.status, 400);
+    }
+
+    assert!(desp.envios.lock().map_err(|_| "lock")?.is_empty());
+    let estado_troca: String = sqlx::query_scalar("SELECT estado FROM trocas WHERE id = ?")
+        .bind(troca_id)
+        .fetch_one(&conj.nucleo.pool)
+        .await?;
+    assert_eq!(estado_troca, "entregue");
+
+    // Mensagem válida fecha a troca normalmente
+    let ok = svc
+        .mandar_pelo_chat(
+            &p,
+            &filha,
+            &EntradaMandar {
+                conversa: None,
+                para: Some("mae".into()),
+                mensagem: "Concluído com sucesso.".into(),
+                assunto: String::new(),
+                espera_resposta: false,
+                final_resposta: true,
+            },
+            t0 + 200,
+        )
+        .await?;
+    assert!(ok.fechou_aberta);
+    let estado_final: String = sqlx::query_scalar("SELECT estado FROM trocas WHERE id = ?")
+        .bind(troca_id)
+        .fetch_one(&conj.nucleo.pool)
+        .await?;
+    assert_eq!(estado_final, "devolvida");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[test]
+fn kaggle_parser_normaliza_deduplica_ignora_carbon_e_aplica_tetos() -> Res {
+    assert!(!slugs_kaggle_unicos().is_empty());
+
+    let nome_gigante = format!("Claude Fable 5.2 Max Reasoning {}", "X".repeat(600));
+    let payload = json!({
+        "rows": [
+            {
+                "modelVersionSlug": "claude-fable-5-2-default",
+                "modelVersionName": "Claude Fable 5.2",
+                "modelVersionConfigName": nome_gigante,
+                "taskResults": [
+                    { "benchmarkTaskName": "All tasks (642)", "result": { "numericResult": { "value": 0.99 } } },
+                    { "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 1.0 } } }
+                ]
+            },
+            {
+                "modelVersionSlug": "claude-fable-5-2-default",
+                "modelVersionName": "Claude Fable 5.2",
+                "modelVersionConfigName": "Claude Fable 5.2 Medium Reasoning",
+                "taskResults": [
+                    { "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.72 } } }
+                ]
+            },
+            {
+                "modelVersionSlug": "gemini-4-carbon",
+                "modelVersionName": "Gemini 4 Carbon",
+                "modelVersionConfigName": "Gemini 4 Carbon High Reasoning",
+                "taskResults": [
+                    { "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 1.0 } } }
+                ]
+            },
+            {
+                "modelVersionSlug": "gemini-4-neon",
+                "modelVersionName": "Gemini 4 Neon",
+                "modelVersionConfigName": "Gemini 4 Neon Xhigh Reasoning",
+                "taskResults": [
+                    { "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.95 } } }
+                ]
+            }
+        ]
+    });
+
+    let (lidos, mapa) = parsear_kaggle_leaderboard(&payload, Some("HARD-51"), EscalaKaggle::Razao);
+    assert_eq!(lidos, 4);
+    assert!(!mapa.contains_key(&("antigravity".into(), "gemini-4-carbon".into())));
+
+    let fable = mapa
+        .get(&("claude".into(), "fable".into()))
+        .ok_or("claude:fable esperado")?;
+    assert_eq!(fable.esforco, "max");
+    assert_eq!(fable.valor_bruto, 1.0);
+    assert!((fable.nota_normalizada - 100.0).abs() < 1e-6);
+    assert!(fable.nome.chars().count() <= MAX_NOME_MODELO_KAGGLE_CHARS);
+
+    let neon = mapa
+        .get(&("antigravity".into(), "gemini-4-neon".into()))
+        .ok_or("antigravity:gemini-4-neon esperado")?;
+    assert_eq!(neon.esforco, "xhigh");
+    assert!((neon.nota_normalizada - 95.0).abs() < 1e-6);
+
+    // Teto defensivo MAX_LINHAS_KAGGLE
+    let mut rows_teto = Vec::with_capacity(MAX_LINHAS_KAGGLE + 10);
+    for i in 0..MAX_LINHAS_KAGGLE {
+        rows_teto.push(json!({
+            "modelVersionSlug": format!("desconhecido-{i}"),
+            "modelVersionName": format!("Desconhecido {i}"),
+            "taskResults": [{ "result": { "numericResult": { "value": 0.5 } } }]
+        }));
+    }
+    rows_teto.push(json!({
+        "modelVersionSlug": "grok-4.7",
+        "modelVersionName": "Grok 4.7",
+        "taskResults": [{ "result": { "numericResult": { "value": 0.9 } } }]
+    }));
+    let (lidos_teto, mapa_teto) =
+        parsear_kaggle_leaderboard(&json!({ "rows": rows_teto }), None, EscalaKaggle::Razao);
+    assert_eq!(lidos_teto, MAX_LINHAS_KAGGLE);
+    assert!(mapa_teto.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sincronizar_benchmarks_kaggle_atualiza_especialidades_e_preserva_travas() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("admin@local");
+    let t0 = 1_797_000_000_000;
+
+    let mut boards = std::collections::HashMap::new();
+    boards.insert(
+        "scale-ai/swebenchpro-v2-leaderboard".to_owned(),
+        json!({
+            "rows": [
+                {
+                    "modelVersionSlug": "claude-fable-5-2-default",
+                    "modelVersionName": "Claude Fable 5.2",
+                    "modelVersionConfigName": "Claude Fable 5.2 Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 1.0 } } }]
+                },
+                {
+                    "modelVersionSlug": "gemini-4-neon",
+                    "modelVersionName": "Gemini 4 Neon",
+                    "modelVersionConfigName": "Gemini 4 Neon Xhigh Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.98 } } }]
+                },
+                {
+                    "modelVersionSlug": "grok-4.7",
+                    "modelVersionName": "Grok 4.7",
+                    "modelVersionConfigName": "Grok 4.7 High Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.99 } } }]
+                }
+            ]
+        }),
+    );
+    boards.insert(
+        "kaggle/landing-page-arena".to_owned(),
+        json!({
+            "rows": [
+                {
+                    "modelVersionSlug": "gpt-6-astra",
+                    "modelVersionName": "GPT-6 Astra",
+                    "modelVersionConfigName": "GPT-6 Astra Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1680.0 } } }]
+                },
+                {
+                    "modelVersionSlug": "claude-opus-5-5-default",
+                    "modelVersionName": "Claude Opus 5.5",
+                    "modelVersionConfigName": "Claude Opus 5.5 Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1560.0 } } }]
+                }
+            ]
+        }),
+    );
+
+    let res = svc
+        .sincronizar_benchmarks_kaggle(&p, &boards, 0, &[], t0)
+        .await?;
+    assert_eq!(res.boards_com_sucesso, 2);
+    assert!(res.mapeados >= 4);
+
+    let estado = svc
+        .estado_empresa(
+            &p.email,
+            &nucleo_equipe::benchmarks::OpcoesAgentes::default(),
+            true,
+            t0 + 10,
+        )
+        .await?;
+
+    let front = estado
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui ausente")?;
+    assert_eq!(front.fonte, "kaggle_benchmarks");
+    assert!(
+        front
+            .ranking
+            .iter()
+            .any(|e| e.entrada.harness == "codex" && e.entrada.modelo == "gpt-6-astra"),
+        "GPT-6 Astra do Kaggle deve entrar no ranking de frontend_ui"
+    );
+
+    let rev = estado
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "revisao_cross")
+        .ok_or("revisao_cross ausente")?;
+    assert!(
+        !rev.ranking
+            .iter()
+            .any(|e| e.entrada.harness == "grok" && e.entrada.modelo == "grok-4.7"),
+        "grok/grok-4.7 nunca deve entrar em revisao_cross"
+    );
+
+    let sem = estado
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "sem_censura")
+        .ok_or("sem_censura ausente")?;
+    assert_eq!(sem.fonte, "lyber_abliterated_2026-11");
+
+    conj.fechar().await;
+    Ok(())
+}

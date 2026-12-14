@@ -1,0 +1,1552 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:motor:contrato:1",
+  "title": "Contrato motor <-> servidor, versão 1 (revisão 11)",
+  "description": "Formato de fio entre o motor (nó) e o servidor. Fonte de verdade legível por máquina; o texto explicativo está em docs/contrato.md. Toda mensagem é um objeto JSON num quadro de texto WebSocket (wss). Campos desconhecidos DEVEM ser ignorados por quem recebe (evolução compatível); por isso os objetos não usam additionalProperties:false, salvo onde dito.",
+  "x-contrato": { "versao": 1, "revisao": 11 },
+
+  "x-comandos": {
+    "sessao.abrir":         { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_abrir",         "resultado": "#/$defs/res_sessao_abrir" },
+    "sessao.enviar":        { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_enviar",        "resultado": "#/$defs/res_sessao_enviar" },
+    "sessao.parar":         { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_sessao_parar" },
+    "sessao.definir":       { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_definir",       "resultado": "#/$defs/res_sessao_definir" },
+    "sessao.trocar_perfil": { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_trocar_perfil", "resultado": "#/$defs/res_sessao_trocar_perfil" },
+    "sessao.segundo_plano": { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_segundo_plano", "resultado": "#/$defs/res_sessao_segundo_plano" },
+    "sessao.presenca":      { "muda_estado": false, "dados": "#/$defs/cmd_sessao_presenca",      "resultado": "#/$defs/res_sessao_presenca" },
+    "sessao.fechar":        { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_sessao_fechar" },
+    "sessao.anexo_gravar":  { "muda_estado": false, "dados": "#/$defs/cmd_sessao_anexo_gravar",  "resultado": "#/$defs/res_sessao_anexo_gravar" },
+    "sessao.listar":        { "muda_estado": false, "dados": "#/$defs/cmd_sessao_listar",        "resultado": "#/$defs/res_sessao_listar" },
+    "sessao.historico":     { "muda_estado": false, "dados": "#/$defs/cmd_sessao_historico",     "resultado": "#/$defs/res_sessao_historico" },
+    "fila.listar":          { "muda_estado": false, "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_fila" },
+    "fila.editar":          { "muda_estado": true,  "dados": "#/$defs/cmd_fila_editar",          "resultado": "#/$defs/res_fila_item" },
+    "fila.tirar":           { "muda_estado": true,  "dados": "#/$defs/cmd_fila_item",            "resultado": "#/$defs/res_fila_tirar" },
+    "fila.soltar":          { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_fila_soltar" },
+    "permissao.responder":  { "muda_estado": true,  "dados": "#/$defs/cmd_permissao_responder",  "resultado": "#/$defs/res_permissao_responder" },
+    "pergunta.responder":   { "muda_estado": true,  "dados": "#/$defs/cmd_pergunta_responder",   "resultado": "#/$defs/res_pergunta_responder" },
+    "no.estado":            { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/no_estado" },
+    "agente.sondar":        { "muda_estado": false, "dados": "#/$defs/cmd_agente_sondar",        "resultado": "#/$defs/res_agente_sondar" },
+    "perfil.criar":         { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_criar",         "resultado": "#/$defs/res_perfil_criar" },
+    "perfil.gerir":         { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_ref",           "resultado": "#/$defs/res_perfil_gerir" },
+    "perfil.remover":       { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_ref",           "resultado": "#/$defs/res_perfil_remover" },
+    "perfil.login_iniciar": { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_login_iniciar", "resultado": "#/$defs/res_perfil_login_iniciar" },
+    "perfil.login_ver":     { "muda_estado": false, "dados": "#/$defs/cmd_perfil_login_ref",     "resultado": "#/$defs/res_perfil_login_ver" },
+    "perfil.login_entrada": { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_login_entrada", "resultado": "#/$defs/res_perfil_login_entrada" },
+    "perfil.login_conferir":{ "muda_estado": true,  "dados": "#/$defs/cmd_perfil_login_ref",     "resultado": "#/$defs/res_perfil_login_conferir" },
+    "perfil.login_cancelar":{ "muda_estado": true,  "dados": "#/$defs/cmd_perfil_login_ref",     "resultado": "#/$defs/res_perfil_login_cancelar" },
+    "perfil.conferir":      { "muda_estado": false, "dados": "#/$defs/cmd_perfil_conferir",      "resultado": "#/$defs/res_perfil_conferir" },
+    "perfil.importar":      { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_importar",      "resultado": "#/$defs/res_perfil_importar" },
+    "revisor.perguntar":    { "muda_estado": false, "dados": "#/$defs/cmd_revisor_perguntar",    "resultado": "#/$defs/res_revisor_perguntar" }
+  },
+
+  "x-pedidos-do-no": {
+    "credencial.emitir":       { "dados": "#/$defs/ped_credencial_emitir",       "retorno": "#/$defs/ret_credencial_emitir" },
+    "credencial.revogar":      { "dados": "#/$defs/ped_credencial_revogar",      "retorno": "#/$defs/vazio" },
+    "perfil.login_codigo":     { "dados": "#/$defs/ped_perfil_login_codigo",     "retorno": "#/$defs/ret_perfil_login_codigo" },
+    "credencial_agente.obter": { "dados": "#/$defs/ped_credencial_agente_obter", "retorno": "#/$defs/ret_credencial_agente_obter" },
+    "chave.resolver":          { "dados": "#/$defs/ped_chave_resolver",          "retorno": "#/$defs/ret_chave_resolver" },
+    "repasse.abrir":           { "dados": "#/$defs/ped_repasse_abrir",           "retorno": "#/$defs/ret_repasse_abrir" },
+    "repasse.ler":             { "dados": "#/$defs/ped_repasse_ler",             "retorno": "#/$defs/ret_repasse_ler" },
+    "repasse.cancelar":        { "dados": "#/$defs/ped_repasse_cancelar",        "retorno": "#/$defs/vazio" }
+  },
+
+  "x-eventos": {
+    "sessao.aberta":         { "estado": true,  "dados": "#/$defs/ev_sessao_aberta" },
+    "sessao.estado":         { "estado": true,  "dados": "#/$defs/ev_sessao_estado" },
+    "sessao.info":           { "estado": true,  "dados": "#/$defs/ev_sessao_info" },
+    "sessao.perfil_trocado": { "estado": true,  "dados": "#/$defs/ev_sessao_perfil_trocado" },
+    "sessao.segundo_plano":  { "estado": true,  "dados": "#/$defs/ev_sessao_segundo_plano" },
+    "turno.inicio":          { "estado": true,  "dados": "#/$defs/ev_turno_inicio" },
+    "mensagem.pedaco":       { "estado": false, "dados": "#/$defs/ev_mensagem_pedaco" },
+    "ferramenta":            { "estado": false, "dados": "#/$defs/ev_ferramenta" },
+    "plano":                 { "estado": false, "dados": "#/$defs/ev_plano" },
+    "permissao.pedida":      { "estado": true,  "dados": "#/$defs/ev_permissao_pedida" },
+    "permissao.encerrada":   { "estado": true,  "dados": "#/$defs/ev_permissao_encerrada" },
+    "pergunta.pedida":       { "estado": true,  "dados": "#/$defs/ev_pergunta_pedida" },
+    "pergunta.respondida":   { "estado": true,  "dados": "#/$defs/ev_pergunta_respondida" },
+    "uso":                   { "estado": false, "dados": "#/$defs/ev_uso" },
+    "turno.fim":             { "estado": true,  "dados": "#/$defs/ev_turno_fim" },
+    "limite":                { "estado": true,  "dados": "#/$defs/ev_limite" },
+    "conta.estado":          { "estado": true,  "dados": "#/$defs/ev_conta_estado" },
+    "perfil.login":          { "estado": true,  "dados": "#/$defs/ev_perfil_login" },
+    "troca":                 { "estado": true,  "dados": "#/$defs/ev_troca" },
+    "fila.mudou":            { "estado": true,  "dados": "#/$defs/ev_fila_mudou" },
+    "aviso":                 { "estado": true,  "dados": "#/$defs/ev_aviso" },
+    "lacuna":                { "estado": true,  "dados": "#/$defs/ev_lacuna" },
+    "erro":                  { "estado": true,  "dados": "#/$defs/erro" },
+    "no.estado":             { "estado": false, "dados": "#/$defs/no_estado" }
+  },
+
+  "x-codigos-erro": {
+    "contrato.versao_incompativel":          { "pode_repetir": false, "frase": "O servidor e o motor não têm versão do contrato em comum." },
+    "contrato.mensagem_invalida":            { "pode_repetir": false, "frase": "A mensagem não segue o contrato." },
+    "contrato.mensagem_grande_demais":       { "pode_repetir": false, "frase": "A mensagem passa do tamanho máximo." },
+    "contrato.comando_desconhecido":         { "pode_repetir": false, "frase": "Comando desconhecido nesta versão do contrato." },
+    "contrato.campo_invalido":               { "pode_repetir": false, "frase": "Um campo do comando está ausente ou inválido." },
+    "contrato.chave_ausente":                { "pode_repetir": false, "frase": "Comando que muda estado sem chave de idempotência." },
+    "contrato.conflito_idempotencia":        { "pode_repetir": false, "frase": "A mesma chave de idempotência já foi usada com outro conteúdo." },
+    "conexao.identidade_servidor_invalida":  { "pode_repetir": true,  "frase": "O servidor não provou ser o do pareamento." },
+    "conexao.desafio_invalido":              { "pode_repetir": true,  "frase": "O desafio de identidade não é válido." },
+    "conexao.identidade_recusada":           { "pode_repetir": false, "frase": "O servidor não reconhece este nó. É preciso parear de novo." },
+    "conexao.identidade_revogada":           { "pode_repetir": false, "frase": "O servidor revogou este nó. É preciso parear de novo." },
+    "conexao.credencial_vencida":            { "pode_repetir": true,  "frase": "A credencial da conexão venceu." },
+    "no.desparelhado":                       { "pode_repetir": false, "frase": "O nó está desparelhado." },
+    "no.armazenamento_cheio":                { "pode_repetir": true,  "frase": "O disco do nó está cheio." },
+    "no.armazenamento_falhou":               { "pode_repetir": true,  "frase": "O nó não conseguiu gravar no armazenamento local." },
+    "no.eventos_retidos":                    { "pode_repetir": true,  "frase": "Há eventos demais sem confirmação; turno novo espera." },
+    "no.interno":                            { "pode_repetir": true,  "frase": "Erro interno do motor." },
+    "politica.ausente":                      { "pode_repetir": false, "frase": "Não há política local válida; vale o padrão mais fechado." },
+    "politica.pasta_nao_permitida":          { "pode_repetir": false, "frase": "A pasta não está entre as permitidas pela política local." },
+    "politica.agente_nao_permitido":         { "pode_repetir": false, "frase": "O agente não está entre os permitidos pela política local." },
+    "politica.modo_nao_permitido":           { "pode_repetir": false, "frase": "O modo de permissão não é permitido pela política local." },
+    "politica.modo_sem_permissao_nao_liberado": { "pode_repetir": false, "frase": "A política local não libera o modo que não pede permissão." },
+    "politica.teto_sessoes":                 { "pode_repetir": true,  "frase": "Chegou no teto de sessões acordadas (com o agente de pé) ao mesmo tempo." },
+    "politica.teto_memoria":                 { "pode_repetir": true,  "frase": "Chegou no teto de memória." },
+    "politica.limites_nao_impostos":         { "pode_repetir": false, "frase": "O motor não consegue impor os limites de recurso e a política não libera abrir assim." },
+    "politica.permitir_sempre_proibido":     { "pode_repetir": false, "frase": "A política local proíbe a opção permitir sempre." },
+    "politica.perfis_geridos_nao_liberado":  { "pode_repetir": false, "frase": "A política local não libera a gestão de perfis pelo servidor." },
+    "politica.login_conduzido_nao_liberado": { "pode_repetir": false, "frase": "A política local não libera o login conduzido neste nó." },
+    "politica.importar_perfil_nao_liberado": { "pode_repetir": false, "frase": "A política local não libera importar perfil neste nó." },
+    "sessao.nao_encontrada":                 { "pode_repetir": false, "frase": "Sessão não encontrada." },
+    "sessao.fechada":                        { "pode_repetir": false, "frase": "A sessão está fechada." },
+    "sessao.em_turno":                       { "pode_repetir": true,  "frase": "A sessão está em turno; aguarde ou pare o turno antes de trocar de perfil." },
+    "sessao.pasta_inexistente":              { "pode_repetir": false, "frase": "A pasta da sessão não existe." },
+    "sessao.reserva_invalida":               { "pode_repetir": false, "frase": "A lista de reserva não é válida." },
+    "sessao.interrompida_por_reinicio":      { "pode_repetir": true,  "frase": "O motor reiniciou com um turno aberto; o turno ficou interrompido." },
+    "sessao.memoria_estourada":              { "pode_repetir": true,  "frase": "A sessão passou do teto de memória e foi encerrada." },
+    "sessao.chamada_negada_avancou":         { "pode_repetir": false, "frase": "O agente seguiu com uma chamada negada; o turno foi cancelado." },
+    "sessao.cancelamento_sem_resposta":      { "pode_repetir": true,  "frase": "O agente não parou no prazo; os processos da sessão foram encerrados." },
+    "sessao.modo_nao_revertido":             { "pode_repetir": true,  "frase": "O agente trocou de modo sozinho e não aceitou voltar; o turno foi encerrado." },
+    "agente.desconhecido":                   { "pode_repetir": false, "frase": "Agente desconhecido para o motor." },
+    "agente.nao_instalado":                  { "pode_repetir": false, "frase": "O agente não está instalado nesta máquina." },
+    "agente.versao_desconhecida":            { "pode_repetir": false, "frase": "A versão instalada do agente não está na tabela do motor." },
+    "agente.protocolo_incompativel":         { "pode_repetir": false, "frase": "O agente não fala a versão do ACP que o motor usa." },
+    "agente.proibido":                       { "pode_repetir": false, "frase": "Este agente não pode ser usado nesta versão do motor." },
+    "agente.falhou_ao_iniciar":              { "pode_repetir": true,  "frase": "O agente não conseguiu iniciar." },
+    "agente.morreu":                         { "pode_repetir": true,  "frase": "O processo do agente morreu." },
+    "agente.modo_indisponivel":              { "pode_repetir": false, "frase": "O agente não oferece o modo pedido." },
+    "agente.modo_nao_fixado":                { "pode_repetir": true,  "frase": "O agente não confirmou o modo pedido." },
+    "agente.recurso_nao_suportado":          { "pode_repetir": false, "frase": "O agente não oferece o recurso pedido (modelo, esforço, instruções ou tipo de anexo)." },
+    "agente.opcao_indisponivel":             { "pode_repetir": false, "frase": "O agente não oferece o modelo ou o esforço pedido." },
+    "agente.opcao_nao_fixada":               { "pode_repetir": true,  "frase": "O agente não confirmou o modelo ou o esforço pedido." },
+    "perfil.nao_encontrado":                 { "pode_repetir": false, "frase": "Perfil de credencial não encontrado neste nó." },
+    "perfil.ja_existe":                      { "pode_repetir": false, "frase": "Já existe um perfil com este nome neste nó." },
+    "perfil.tipo_nao_aceito":                { "pode_repetir": false, "frase": "O agente não aceita este tipo de credencial." },
+    "perfil.sem_login":                      { "pode_repetir": true,  "frase": "O perfil precisa de login feito pela pessoa no próprio agente." },
+    "perfil.em_uso":                         { "pode_repetir": true,  "frase": "O perfil tem sessões em turno ou sem retomada nativa." },
+    "perfil.em_manutencao":                  { "pode_repetir": true,  "frase": "O perfil está em manutenção (login, importação ou remoção em andamento)." },
+    "perfil.partida_ocupada":                { "pode_repetir": true,  "frase": "Outra sessão já está iniciando neste perfil; tente novamente." },
+    "perfil.permissoes_inseguras":           { "pode_repetir": false, "frase": "A pasta do perfil está com permissões inseguras, dono diferente ou link simbólico." },
+    "perfil.login_em_andamento":             { "pode_repetir": true,  "frase": "Já existe um fluxo de login em andamento neste nó ou perfil." },
+    "perfil.login_nao_encontrado":           { "pode_repetir": false, "frase": "Fluxo de login não encontrado neste nó." },
+    "perfil.importacao_recusada":            { "pode_repetir": false, "frase": "A importação do perfil foi recusada pelas regras de segurança do nó." },
+    "perfil.credencial_indisponivel":        { "pode_repetir": true,  "frase": "Não foi possível obter a credencial do agente junto ao servidor." },
+    "perfil.sonda_frequente":                { "pode_repetir": true,  "frase": "Sonda de confirmação de desbloqueio já executada recentemente para este perfil; aguarde 60 s." },
+    "cli.integridade_violada":               { "pode_repetir": false, "frase": "A CLI do agente falhou na verificação de integridade ou permissões." },
+    "ferramentas.endereco_invalido":         { "pode_repetir": false, "frase": "Endereço de servidor de ferramentas inválido." },
+    "ferramentas.credencial_indisponivel":   { "pode_repetir": true,  "frase": "Não foi possível obter a credencial do servidor de ferramentas." },
+    "fila.item_nao_encontrado":              { "pode_repetir": false, "frase": "Item não está na fila." },
+    "fila.cheia":                            { "pode_repetir": true,  "frase": "A fila da sessão atingiu o teto permitido." },
+    "pergunta.nao_encontrada":               { "pode_repetir": false, "frase": "Pergunta estruturada não encontrada." },
+    "pergunta.invalida":                     { "pode_repetir": false, "frase": "Resposta da pergunta estruturada inválida, vencida ou já respondida." },
+    "sessao.segundo_plano_teto":             { "pode_repetir": false, "frase": "Duração do trabalho em 2º plano excede o teto de 6 horas." },
+    "anexo.grande_demais":                   { "pode_repetir": false, "frase": "Anexo maior que o teto por arquivo." },
+    "anexo.sem_espaco":                      { "pode_repetir": false, "frase": "Sem espaço para o anexo: teto da sessão ou disco cheio." },
+    "anexo.pasta_indisponivel":              { "pode_repetir": false, "frase": "A pasta da sessão não aceita gravação de anexo." },
+    "anexo.nome_invalido":                   { "pode_repetir": false, "frase": "Nome de anexo inválido." },
+    "anexo.fatia_invalida":                  { "pode_repetir": false, "frase": "Fatia fora de ordem, repetida, vazia ou além do tamanho declarado." },
+    "anexo.resumo_nao_confere":              { "pode_repetir": false, "frase": "Tamanho ou sha256 do anexo não confere com o declarado." },
+    "anexo.transferencia_desconhecida":      { "pode_repetir": false, "frase": "Transferência de anexo inexistente, vencida ou substituída." },
+    "repasse.sem_alcance":                   { "pode_repetir": false, "frase": "A sessão não tem concessão viva para usar esta conta por repasse." },
+    "repasse.destino_proibido":              { "pode_repetir": false, "frase": "Destino, método, caminho ou consulta fora da lista permitida do provedor." },
+    "repasse.grande_demais":                 { "pode_repetir": false, "frase": "Corpo do pedido ou resposta acima do teto do repasse." },
+    "repasse.tempo_esgotado":                { "pode_repetir": true,  "frase": "Tempo esgotado na chamada de repasse ao fornecedor." },
+    "repasse.fornecedor_indisponivel":       { "pode_repetir": true,  "frase": "Fornecedor indisponível ou resposta inválida no repasse." },
+    "repasse.limite":                        { "pode_repetir": true,  "frase": "Limite de taxa ou de chamadas simultâneas de repasse atingido." },
+    "conta.teto_pessoa_atingido":            { "pode_repetir": false, "frase": "Teto diário de uso desta pessoa nesta conta atingido." }
+  },
+
+  "x-motivos-sem-efeito": [
+    "nao_encontrado", "sessao_diferente", "turno_diferente", "resumo_diferente",
+    "turno_cancelado", "sessao_reiniciou", "vencida", "ja_respondida",
+    "opcao_invalida", "permitir_sempre_proibido", "modo_aceita_edicoes_nao_permitido", "teto_de_pedidos"
+  ],
+
+  "oneOf": [
+    { "$ref": "#/$defs/msg_ola_no" },
+    { "$ref": "#/$defs/msg_ola_servidor" },
+    { "$ref": "#/$defs/msg_prova" },
+    { "$ref": "#/$defs/msg_aceito" },
+    { "$ref": "#/$defs/msg_recusado" },
+    { "$ref": "#/$defs/msg_incompativel" },
+    { "$ref": "#/$defs/msg_renovar" },
+    { "$ref": "#/$defs/msg_desafio" },
+    { "$ref": "#/$defs/msg_comando" },
+    { "$ref": "#/$defs/msg_recebido" },
+    { "$ref": "#/$defs/msg_resposta" },
+    { "$ref": "#/$defs/msg_evento" },
+    { "$ref": "#/$defs/msg_confirmacao" },
+    { "$ref": "#/$defs/msg_pedido" },
+    { "$ref": "#/$defs/msg_retorno" }
+  ],
+
+  "$defs": {
+    "vazio": { "type": "object" },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+    "hora": { "type": "string", "format": "date-time", "description": "RFC 3339 em UTC, com milissegundos: 2026-11-25T21:00:00.000Z" },
+    "b64url": { "type": "string", "pattern": "^[A-Za-z0-9_-]*$", "description": "base64url sem preenchimento (RFC 4648, seção 5)" },
+    "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "chave_idempotencia": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{16,128}$" },
+    "origem": { "enum": ["pessoa", "aplicativo", "colega", "rotina"] },
+    "classe_modo": { "enum": ["pergunta_sempre", "aceita_edicoes", "planejamento", "automatico", "sem_permissao", "desconhecido"] },
+    "modo": {
+      "type": "object",
+      "required": ["classe", "id"],
+      "properties": {
+        "classe": { "$ref": "#/$defs/classe_modo" },
+        "id": { "type": "string", "description": "Identificador do modo no agente (do-agente)" }
+      }
+    },
+    "pedido_modo": {
+      "description": "Modo pedido pelo servidor: pela classe (o motor acha o id na tabela do agente) ou pelo id do agente.",
+      "type": "object",
+      "properties": {
+        "classe": { "$ref": "#/$defs/classe_modo" },
+        "id": { "type": "string" }
+      },
+      "minProperties": 1
+    },
+    "tipo_opcao": { "enum": ["permitir_uma_vez", "permitir_sempre", "negar_uma_vez", "negar_sempre"] },
+    "estado_sessao": { "enum": ["rodando", "livre", "esperando_permissao", "dormindo", "parada_no_limite", "erro", "fechada"] },
+    "sinais_texto": {
+      "description": "M-73: campos com caracteres de direção de texto, de largura zero ou de controle. O texto NÃO é alterado; isto só sinaliza.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["campo", "tipos"],
+        "properties": {
+          "campo": { "type": "string", "description": "Caminho JSON Pointer (RFC 6901) do campo dentro de `dados`" },
+          "tipos": { "type": "array", "items": { "enum": ["direcao", "largura_zero", "controle"] }, "minItems": 1, "uniqueItems": true }
+        }
+      }
+    },
+    "erro": {
+      "type": "object",
+      "required": ["codigo", "mensagem", "pode_repetir"],
+      "properties": {
+        "codigo": { "type": "string", "description": "Um dos códigos de x-codigos-erro. Código novo só entra em revisão nova do contrato." },
+        "mensagem": { "type": "string", "description": "Frase para a pessoa, em português" },
+        "pode_repetir": { "type": "boolean" },
+        "regra": { "type": "string", "description": "M-13: a regra da política local que barrou (chave do arquivo de política)" },
+        "detalhes": { "type": "object" }
+      }
+    },
+    "anexo": {
+      "oneOf": [
+        { "type": "object", "required": ["tipo", "caminho"], "properties": { "tipo": { "const": "arquivo_na_pasta" }, "caminho": { "type": "string" } } },
+        { "type": "object", "required": ["tipo", "mime", "dados_b64"], "properties": { "tipo": { "const": "imagem" }, "mime": { "type": "string" }, "dados_b64": { "type": "string" }, "nome": { "type": "string" } } },
+        { "type": "object", "required": ["tipo", "texto"], "properties": { "tipo": { "const": "texto" }, "nome": { "type": "string" }, "texto": { "type": "string" } } }
+      ]
+    },
+    "pedido_texto": {
+      "type": "object",
+      "required": ["texto", "origem"],
+      "properties": {
+        "texto": { "type": "string" },
+        "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } },
+        "origem": { "$ref": "#/$defs/origem" }
+      }
+    },
+    "servidor_ferramentas": {
+      "type": "object",
+      "required": ["nome", "url", "ferramentas"],
+      "properties": {
+        "nome": { "$ref": "#/$defs/id" },
+        "url": { "type": "string", "pattern": "^https://", "description": "Ponto MCP (Streamable HTTP). Só https." },
+        "ferramentas": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "M-80: só estas ferramentas entram no escopo da credencial" }
+      }
+    },
+    "item_reserva": {
+      "type": "object",
+      "required": ["perfil"],
+      "properties": { "perfil": { "type": "string" }, "modelo": { "type": "string" } }
+    },
+    "config_imposta": {
+      "description": "M-56: configuração imposta pela máquina que vale para o agente.",
+      "type": "object",
+      "required": ["ativa"],
+      "properties": {
+        "ativa": { "type": ["boolean", "null"], "description": "null = o motor não sabe dizer" },
+        "fontes": { "type": "array", "items": { "type": "object", "required": ["agente", "descricao"], "properties": { "agente": { "type": "string" }, "caminho": { "type": "string" }, "descricao": { "type": "string" } } } }
+      }
+    },
+    "anuncio_agente": {
+      "description": "O que o agente anunciou (initialize e criação da sessão). Conteúdo do agente: cru, não é instrução (M-39).",
+      "type": "object",
+      "required": ["agente", "protocolo", "capacidades"],
+      "properties": {
+        "agente": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" }, "nome": { "type": "string" }, "versao": { "type": "string" } } },
+        "protocolo": { "type": "integer" },
+        "capacidades": { "type": "object", "description": "agentCapabilities do ACP, como vieram" },
+        "metodos_autenticacao": { "type": "array", "items": { "type": "object" } },
+        "modos": { "type": "array", "items": { "type": "object", "required": ["id", "nome", "classe"], "properties": { "id": { "type": "string" }, "nome": { "type": "string" }, "descricao": { "type": "string" }, "classe": { "$ref": "#/$defs/classe_modo" } } } },
+        "opcoes_config": { "type": "array", "items": { "type": "object" }, "description": "configOptions do ACP, como vieram" },
+        "modo_inicial": { "type": ["string", "null"], "description": "Modo em que o agente criou ou reabriu a sessão, antes de o motor fixar o modo pedido (M-18). Revisão 2" },
+        "opcoes": { "type": "array", "description": "Opções de configuração do tipo select do ACP (configOptions), lidas pelo motor. Revisão 2 (EP12-03: grupo_cota opcional em valores de categoria model)", "items": { "type": "object", "required": ["id", "valores"], "properties": { "id": { "type": "string" }, "categoria": { "type": ["string", "null"] }, "atual": { "type": ["string", "null"] }, "valores": { "type": "array", "items": { "type": "object", "required": ["valor", "nome"], "properties": { "valor": { "type": "string" }, "nome": { "type": "string" }, "descricao": { "type": ["string", "null"] }, "grupo_cota": { "type": "string", "description": "EP12-03: grupo de cota resolvido para o modelo" } } } } } } }
+      }
+    },
+    "local": {
+      "type": "object",
+      "required": ["caminho", "fora_da_pasta"],
+      "properties": {
+        "caminho": { "type": "string" },
+        "linha": { "type": "integer", "minimum": 1 },
+        "fora_da_pasta": { "type": "boolean", "description": "Calculado pelo motor pelo caminho real, por componente (M-12)" }
+      }
+    },
+    "mudanca": {
+      "description": "M-35: alteração de arquivo já comparada.",
+      "type": "object",
+      "required": ["caminho", "tipo", "resumida"],
+      "properties": {
+        "caminho": { "type": "string" },
+        "tipo": { "enum": ["texto", "binario"] },
+        "arquivo_novo": { "type": "boolean" },
+        "arquivo_apagado": { "type": "boolean" },
+        "tamanho_antigo": { "type": "integer", "minimum": 0 },
+        "tamanho_novo": { "type": "integer", "minimum": 0 },
+        "linhas_tiradas": { "type": "integer", "minimum": 0 },
+        "linhas_postas": { "type": "integer", "minimum": 0 },
+        "resumida": { "type": "boolean", "description": "true quando passou do teto de tamanho e os trechos vieram cortados" },
+        "trechos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["antigo_inicio", "antigo_linhas", "novo_inicio", "novo_linhas", "linhas"],
+            "properties": {
+              "antigo_inicio": { "type": "integer", "minimum": 0 },
+              "antigo_linhas": { "type": "integer", "minimum": 0 },
+              "novo_inicio": { "type": "integer", "minimum": 0 },
+              "novo_linhas": { "type": "integer", "minimum": 0 },
+              "linhas": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["op", "texto"],
+                  "properties": {
+                    "op": { "enum": ["contexto", "tirada", "posta"] },
+                    "texto": { "type": "string" },
+                    "antiga": { "type": "integer", "minimum": 1, "description": "número da linha no arquivo antigo (ausente em linha posta)" },
+                    "nova": { "type": "integer", "minimum": 1, "description": "número da linha no arquivo novo (ausente em linha tirada)" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "bloco_ferramenta": {
+      "oneOf": [
+        { "type": "object", "required": ["tipo", "texto"], "properties": { "tipo": { "const": "texto" }, "texto": { "type": "string" } } },
+        { "type": "object", "required": ["tipo", "mudanca"], "properties": { "tipo": { "const": "mudanca" }, "mudanca": { "$ref": "#/$defs/mudanca" } } },
+        { "type": "object", "required": ["tipo", "cauda", "total_bytes", "completa"], "properties": {
+            "tipo": { "const": "saida_comando" },
+            "cauda": { "type": "string", "description": "M-36: últimos bytes da saída, em texto" },
+            "total_bytes": { "type": "integer", "minimum": 0 },
+            "completa": { "type": "boolean", "description": "false enquanto o comando roda ou quando a cauda não é tudo; o total vem por sessao.historico com saida_de" } } },
+        { "type": "object", "required": ["tipo", "mime"], "properties": { "tipo": { "const": "imagem" }, "mime": { "type": "string" }, "tamanho": { "type": "integer" } } },
+        { "type": "object", "required": ["tipo"], "properties": { "tipo": { "const": "outro" }, "cru": {} } }
+      ]
+    },
+    "item_fila": {
+      "type": "object",
+      "required": ["item", "posicao", "texto", "origem", "criado_em"],
+      "properties": {
+        "item": { "$ref": "#/$defs/id" },
+        "posicao": { "type": "integer", "minimum": 1 },
+        "texto": { "type": "string" },
+        "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } },
+        "origem": { "$ref": "#/$defs/origem" },
+        "criado_em": { "$ref": "#/$defs/hora" }
+      }
+    },
+    "fila": {
+      "type": "object",
+      "required": ["parada", "itens"],
+      "properties": {
+        "parada": { "type": "boolean", "description": "M-23: fila parada só anda com fila.soltar" },
+        "motivo_espera": { "type": "string", "description": "Por que a fila não anda agora (M-25, M-72): teto_sessoes, teto_memoria, eventos_retidos, disco_cheio, limite, parada" },
+        "itens": { "type": "array", "items": { "$ref": "#/$defs/item_fila" } }
+      }
+    },
+    "quem_respondeu": {
+      "type": "object",
+      "required": ["pessoa"],
+      "properties": { "pessoa": { "type": "string", "description": "identificador da pessoa no servidor" }, "nome": { "type": "string" } }
+    },
+
+    "msg_base": {
+      "type": "object",
+      "required": ["v", "tipo"],
+      "properties": {
+        "v": { "type": "integer", "description": "Versão do contrato desta mensagem. Na abertura (ola) vale 0: o aperto de mão é igual em todas as versões." },
+        "tipo": { "type": "string" }
+      }
+    },
+    "msg_ola_no": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "versoes", "no", "motor", "nonce"],
+      "properties": {
+        "tipo": { "const": "ola_no" },
+        "versoes": { "type": "array", "items": { "type": "integer" }, "minItems": 1, "description": "Versões do contrato que o nó fala" },
+        "no": { "$ref": "#/$defs/id" },
+        "motor": { "type": "string", "description": "versão do motor" },
+        "nonce": { "$ref": "#/$defs/b64url", "description": "32 bytes aleatórios" }
+      }
+    },
+    "msg_ola_servidor": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "versao", "servidor", "desafio", "assinatura"],
+      "properties": {
+        "tipo": { "const": "ola_servidor" },
+        "versao": { "type": ["integer", "null"], "description": "Versão escolhida; null se não há versão em comum" },
+        "versoes": { "type": "array", "items": { "type": "integer" } },
+        "servidor": { "$ref": "#/$defs/id" },
+        "desafio": { "$ref": "#/$defs/b64url", "description": "32 bytes aleatórios" },
+        "assinatura": { "$ref": "#/$defs/b64url", "description": "Ed25519 da chave do servidor sobre a transcrição 'servidor' (contrato.md, seção 3.3)" }
+      }
+    },
+    "msg_prova": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "assinatura"],
+      "properties": {
+        "tipo": { "const": "prova" },
+        "assinatura": { "$ref": "#/$defs/b64url", "description": "Ed25519 da chave do nó sobre a transcrição 'no'" }
+      }
+    },
+    "msg_aceito": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "validade_s", "expira_em", "ultimo_seq", "epoca"],
+      "properties": {
+        "tipo": { "const": "aceito" },
+        "validade_s": { "type": "integer", "minimum": 60, "maximum": 900 },
+        "expira_em": { "$ref": "#/$defs/hora" },
+        "ultimo_seq": { "type": "integer", "minimum": 0, "description": "M-32: último evento que o servidor tem deste nó (0 = nenhum)" },
+        "epoca": { "type": ["string", "null"], "description": "Época de eventos que o servidor conhece deste nó (null = nenhuma)" }
+      }
+    },
+    "msg_recusado": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "erro", "assinatura"],
+      "properties": {
+        "tipo": { "const": "recusado" },
+        "erro": { "$ref": "#/$defs/erro" },
+        "assinatura": { "$ref": "#/$defs/b64url", "description": "Ed25519 do servidor sobre a transcrição 'recusa'. Recusa sem assinatura válida não desparelha o nó (M-68)." }
+      }
+    },
+    "msg_incompativel": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "versoes", "erro"],
+      "properties": {
+        "tipo": { "const": "incompativel" },
+        "versoes": { "type": "array", "items": { "type": "integer" } },
+        "erro": { "$ref": "#/$defs/erro" }
+      }
+    },
+    "msg_renovar": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo"],
+      "properties": { "tipo": { "const": "renovar" } }
+    },
+    "msg_desafio": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "desafio"],
+      "properties": { "tipo": { "const": "desafio" }, "desafio": { "$ref": "#/$defs/b64url" } }
+    },
+    "msg_comando": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "id", "nome", "dados"],
+      "properties": {
+        "tipo": { "const": "comando" },
+        "id": { "$ref": "#/$defs/id", "description": "Identificador da mensagem, para casar com a resposta" },
+        "nome": { "type": "string", "description": "Uma chave de x-comandos" },
+        "chave": { "$ref": "#/$defs/chave_idempotencia", "description": "M-15: obrigatória quando o comando muda estado" },
+        "dados": { "type": "object" }
+      }
+    },
+    "msg_recebido": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "id"],
+      "properties": { "tipo": { "const": "recebido" }, "id": { "$ref": "#/$defs/id" } },
+      "description": "M-17: o comando está gravado em disco. Só para comandos que mudam estado."
+    },
+    "msg_resposta": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "id", "ok"],
+      "properties": {
+        "tipo": { "const": "resposta" },
+        "id": { "$ref": "#/$defs/id" },
+        "ok": { "type": "boolean" },
+        "repetida": { "type": "boolean", "description": "M-15: true quando é o resultado guardado da primeira vez" },
+        "resultado": { "type": "object" },
+        "erro": { "$ref": "#/$defs/erro" }
+      }
+    },
+    "msg_evento": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "seq", "epoca", "nome", "hora", "dados"],
+      "properties": {
+        "tipo": { "const": "evento" },
+        "seq": { "$ref": "#/$defs/seq" },
+        "epoca": { "type": "string", "description": "Muda só se o armazenamento local do nó for recriado" },
+        "nome": { "type": "string", "description": "Uma chave de x-eventos" },
+        "sessao": { "$ref": "#/$defs/id" },
+        "turno": { "$ref": "#/$defs/id" },
+        "hora": { "$ref": "#/$defs/hora" },
+        "sinais_texto": { "$ref": "#/$defs/sinais_texto" },
+        "mascarado": { "type": "boolean", "description": "M-38: true se o motor mascarou algo neste evento" },
+        "dados": { "type": "object" }
+      }
+    },
+    "msg_confirmacao": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "ate_seq"],
+      "properties": { "tipo": { "const": "confirmacao" }, "ate_seq": { "$ref": "#/$defs/seq" } },
+      "description": "M-31: o servidor gravou todos os eventos até ate_seq (confirmação acumulada)."
+    },
+    "msg_pedido": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "id", "nome", "dados"],
+      "properties": {
+        "tipo": { "const": "pedido" },
+        "id": { "$ref": "#/$defs/id" },
+        "nome": { "type": "string", "description": "Uma chave de x-pedidos-do-no" },
+        "dados": { "type": "object" }
+      }
+    },
+    "msg_retorno": {
+      "allOf": [{ "$ref": "#/$defs/msg_base" }],
+      "required": ["tipo", "id", "ok"],
+      "properties": {
+        "tipo": { "const": "retorno" },
+        "id": { "$ref": "#/$defs/id" },
+        "ok": { "type": "boolean" },
+        "resultado": { "type": "object" },
+        "erro": { "$ref": "#/$defs/erro" }
+      }
+    },
+
+    "cmd_sessao_ref": {
+      "type": "object", "required": ["sessao"],
+      "properties": { "sessao": { "$ref": "#/$defs/id" } }
+    },
+    "cmd_sessao_abrir": {
+      "type": "object",
+      "required": ["agente", "perfil", "pasta", "modo"],
+      "properties": {
+        "agente": { "type": "string", "description": "id na tabela de agentes do motor" },
+        "perfil": { "type": "string", "description": "nome do perfil de credencial" },
+        "pasta": { "type": "string", "description": "caminho absoluto" },
+        "modo": { "$ref": "#/$defs/pedido_modo" },
+        "modelo": { "type": "string" },
+        "esforco": { "type": "string" },
+        "instrucoes": { "type": "string", "description": "Instruções a anexar (systemPrompt append do ACP)" },
+        "servidores_ferramentas": { "type": "array", "items": { "$ref": "#/$defs/servidor_ferramentas" } },
+        "primeiro_pedido": { "$ref": "#/$defs/pedido_texto" },
+        "reserva": { "type": "array", "items": { "$ref": "#/$defs/item_reserva" } },
+        "carregar_config_pessoal": { "type": "boolean", "default": false, "description": "M-55, P-7: liga só a fonte de configuração do usuário" },
+        "carregar_config_do_projeto": { "type": "boolean", "default": false, "description": "M-55, P-7: liga as fontes de configuração da pasta do projeto (project e local). Desligada por padrão" }
+      }
+    },
+    "res_sessao_abrir": {
+      "type": "object",
+      "required": ["sessao", "anuncio", "modo", "config_imposta"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "anuncio": { "$ref": "#/$defs/anuncio_agente" },
+        "modo": { "$ref": "#/$defs/modo" },
+        "modelo": { "type": "string" },
+        "esforco": { "type": "string" },
+        "config_imposta": { "$ref": "#/$defs/config_imposta" },
+        "primeiro_pedido": { "$ref": "#/$defs/res_sessao_enviar" }
+      }
+    },
+    "cmd_sessao_enviar": {
+      "type": "object",
+      "required": ["sessao", "texto", "origem"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "texto": { "type": "string" },
+        "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } },
+        "origem": { "$ref": "#/$defs/origem" },
+        "modo": { "$ref": "#/$defs/pedido_modo" }
+      }
+    },
+    "res_sessao_enviar": {
+      "type": "object",
+      "required": ["situacao", "item"],
+      "properties": {
+        "situacao": { "enum": ["entregue_agora", "na_fila"] },
+        "item": { "$ref": "#/$defs/id" },
+        "posicao": { "type": "integer", "minimum": 1, "description": "Só em na_fila" },
+        "turno": { "$ref": "#/$defs/id", "description": "Só em entregue_agora" },
+        "motivo_espera": { "type": "string" }
+      }
+    },
+    "res_sessao_parar": {
+      "type": "object",
+      "required": ["situacao", "itens_na_fila"],
+      "properties": {
+        "situacao": { "enum": ["cancelado", "sem_turno"] },
+        "turno": { "$ref": "#/$defs/id" },
+        "itens_na_fila": { "type": "integer", "minimum": 0, "description": "M-23" }
+      }
+    },
+    "cmd_sessao_definir": {
+      "type": "object",
+      "required": ["sessao"],
+      "minProperties": 2,
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "modo": { "$ref": "#/$defs/pedido_modo" },
+        "modelo": { "type": "string" },
+        "esforco": { "type": "string" }
+      }
+    },
+    "res_sessao_definir": {
+      "type": "object",
+      "required": ["modo"],
+      "properties": { "modo": { "$ref": "#/$defs/modo" }, "modelo": { "type": "string" }, "esforco": { "type": "string" } }
+    },
+    "res_sessao_fechar": {
+      "type": "object", "required": ["situacao"],
+      "properties": { "situacao": { "const": "fechada" } }
+    },
+    "cmd_sessao_anexo_gravar": {
+      "description": "Revisão 8: o servidor grava um arquivo em .orq-anexos/<sessao>/ dentro da pasta da sessão, em passos. Uma transferência por sessão de cada vez; novo início substitui a anterior",
+      "oneOf": [
+        { "type": "object", "required": ["sessao", "passo", "nome", "tamanho", "sha256"], "properties": {
+          "sessao": { "$ref": "#/$defs/id" }, "passo": { "const": "inicio" },
+          "nome": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Um componente só, até 200 bytes: sem barra, sem controle, sem ponto na frente" },
+          "tamanho": { "type": "integer", "minimum": 1, "maximum": 104857600 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } },
+        { "type": "object", "required": ["sessao", "passo", "anexo", "deslocamento", "dados_b64"], "properties": {
+          "sessao": { "$ref": "#/$defs/id" }, "passo": { "const": "fatia" }, "anexo": { "$ref": "#/$defs/id" },
+          "deslocamento": { "type": "integer", "minimum": 0, "description": "Tem que ser igual ao total já recebido" },
+          "dados_b64": { "type": "string", "description": "base64url sem preenchimento; até 4 MiB crus" } } },
+        { "type": "object", "required": ["sessao", "passo", "anexo"], "properties": {
+          "sessao": { "$ref": "#/$defs/id" }, "passo": { "enum": ["fim", "cancelar"] }, "anexo": { "$ref": "#/$defs/id" } } },
+        { "type": "object", "required": ["sessao", "passo", "nomes"], "properties": {
+          "sessao": { "$ref": "#/$defs/id" }, "passo": { "const": "apagar" },
+          "nomes": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "string", "maxLength": 255 }, "description": "Nomes finais devolvidos pelo fim (<8 hex>-<nome>); o que não existe é pulado" } } }
+      ]
+    },
+    "res_sessao_anexo_gravar": {
+      "type": "object",
+      "description": "inicio: anexo e fatia_max. fatia: recebido. fim: caminho (absoluto, dentro da pasta da sessão), nome, tamanho e novo. cancelar: cancelado. apagar: apagados",
+      "properties": {
+        "anexo": { "$ref": "#/$defs/id" },
+        "fatia_max": { "type": "integer", "minimum": 1 },
+        "recebido": { "type": "integer", "minimum": 0 },
+        "caminho": { "type": "string" },
+        "nome": { "type": "string" },
+        "tamanho": { "type": "integer", "minimum": 1 },
+        "novo": { "type": "boolean", "description": "fim: verdadeiro quando esta transferência criou o arquivo; falso quando ele já estava lá com o mesmo conteúdo" },
+        "cancelado": { "type": "boolean" },
+        "apagados": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "cmd_sessao_listar": {
+      "type": "object",
+      "properties": {
+        "estados": { "type": "array", "items": { "$ref": "#/$defs/estado_sessao" } },
+        "agente": { "type": "string" },
+        "pasta": { "type": "string" }
+      }
+    },
+    "res_sessao_listar": {
+      "type": "object", "required": ["sessoes"],
+      "properties": {
+        "sessoes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sessao", "estado", "pasta", "agente", "perfil", "modo", "ultima_atividade"],
+            "properties": {
+              "sessao": { "$ref": "#/$defs/id" },
+              "estado": { "$ref": "#/$defs/estado_sessao" },
+              "interrompida": { "type": "boolean", "description": "M-58" },
+              "pasta": { "type": "string" },
+              "agente": { "type": "string" },
+              "perfil": { "type": "string" },
+              "modo": { "$ref": "#/$defs/modo" },
+              "modelo": { "type": "string" },
+              "contexto": { "type": "object", "properties": { "usado": { "type": "integer" }, "janela": { "type": "integer" } } },
+              "ultima_atividade": { "$ref": "#/$defs/hora" },
+              "hibernada_em": { "$ref": "#/$defs/hora", "description": "Revisão 6: instante em que a sessão hibernou por ociosidade" },
+              "anfitriao_persistente": { "type": "boolean", "description": "Revisão 6: sessão sob processo anfitrião persistente vivo" },
+              "fila": { "type": "object", "properties": { "itens": { "type": "integer" }, "parada": { "type": "boolean" } } }
+            }
+          }
+        }
+      }
+    },
+    "cmd_sessao_historico": {
+      "type": "object", "required": ["sessao"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "desde_seq": { "type": "integer", "minimum": 0, "description": "Devolve eventos com seq maior que este" },
+        "limite": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 1000 },
+        "saida_de": { "type": "string", "description": "M-36: identificador de uma chamada de ferramenta; devolve a saída completa dela" }
+      }
+    },
+    "res_sessao_historico": {
+      "type": "object", "required": ["eventos", "mais"],
+      "properties": {
+        "eventos": { "type": "array", "items": { "$ref": "#/$defs/msg_evento" } },
+        "mais": { "type": "boolean" },
+        "saida": { "type": "object", "properties": { "chamada": { "type": "string" }, "texto": { "type": "string" }, "total_bytes": { "type": "integer" } } }
+      }
+    },
+    "res_fila": { "$ref": "#/$defs/fila" },
+    "cmd_fila_editar": {
+      "type": "object", "required": ["sessao", "item", "texto"],
+      "properties": { "sessao": { "$ref": "#/$defs/id" }, "item": { "$ref": "#/$defs/id" }, "texto": { "type": "string" } }
+    },
+    "cmd_fila_item": {
+      "type": "object", "required": ["sessao", "item"],
+      "properties": { "sessao": { "$ref": "#/$defs/id" }, "item": { "$ref": "#/$defs/id" } }
+    },
+    "res_fila_item": {
+      "type": "object", "required": ["item"],
+      "properties": { "item": { "$ref": "#/$defs/item_fila" } }
+    },
+    "res_fila_tirar": {
+      "type": "object", "required": ["tirado"],
+      "properties": { "tirado": { "$ref": "#/$defs/id" } }
+    },
+    "res_fila_soltar": {
+      "type": "object", "required": ["situacao", "itens"],
+      "properties": { "situacao": { "const": "andando" }, "itens": { "type": "integer", "minimum": 0 } }
+    },
+    "cmd_permissao_responder": {
+      "type": "object",
+      "required": ["sessao", "turno", "pedido", "resumo", "opcao", "quem"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "turno": { "$ref": "#/$defs/id" },
+        "pedido": { "$ref": "#/$defs/id" },
+        "resumo": { "type": "string", "description": "O resumo que veio em permissao.pedida, devolvido sem mudança" },
+        "opcao": { "type": "string", "description": "O identificador da opção, como veio em permissao.pedida" },
+        "quem": { "$ref": "#/$defs/quem_respondeu" }
+      }
+    },
+    "res_permissao_responder": {
+      "type": "object", "required": ["situacao"],
+      "properties": {
+        "situacao": { "enum": ["aceita", "sem_efeito"] },
+        "motivo": { "type": "string", "description": "Só em sem_efeito: um de x-motivos-sem-efeito" }
+      }
+    },
+    "cmd_agente_sondar": {
+      "type": "object", "required": ["agente"],
+      "properties": { "agente": { "type": "string" } }
+    },
+    "res_agente_sondar": {
+      "type": "object",
+      "required": ["agente", "instalado", "versao_conhecida", "tipos_credencial"],
+      "properties": {
+        "agente": { "type": "string" },
+        "instalado": { "type": "boolean" },
+        "versao": { "type": "string" },
+        "versao_conhecida": { "type": "boolean" },
+        "anuncio": { "$ref": "#/$defs/anuncio_agente" },
+        "tipos_credencial": { "type": "array", "items": { "$ref": "#/$defs/tipo_credencial" } },
+        "modos_conhecidos": { "type": "array", "items": { "$ref": "#/$defs/modo" } }
+      }
+    },
+
+    "ped_credencial_emitir": {
+      "type": "object",
+      "required": ["sessao", "servidor_ferramentas", "url", "ferramentas"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "servidor_ferramentas": { "$ref": "#/$defs/id" },
+        "url": { "type": "string" },
+        "ferramentas": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ret_credencial_emitir": {
+      "type": "object",
+      "required": ["credencial", "id", "expira_em"],
+      "properties": {
+        "credencial": { "type": "string", "description": "Opaca. Só vive na memória do motor; vai só no cabeçalho Authorization da ponte (M-50)." },
+        "id": { "$ref": "#/$defs/id", "description": "Identificador da credencial, para revogar (não é segredo)" },
+        "expira_em": { "$ref": "#/$defs/hora" }
+      }
+    },
+    "ped_credencial_revogar": {
+      "type": "object",
+      "required": ["sessao"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "ids": { "type": "array", "items": { "$ref": "#/$defs/id" }, "description": "Ausente = todas as credenciais da sessão" }
+      }
+    },
+
+    "ev_sessao_aberta": {
+      "type": "object",
+      "required": ["agente", "perfil", "pasta", "modo", "anuncio", "config_imposta", "config_pessoal_carregada"],
+      "properties": {
+        "agente": { "type": "string" },
+        "perfil": { "type": "object", "required": ["nome", "tipo"], "properties": { "nome": { "type": "string" }, "tipo": { "$ref": "#/$defs/tipo_credencial" } } },
+        "pasta": { "type": "string" },
+        "modo": { "$ref": "#/$defs/modo" },
+        "modelo": { "type": "string" },
+        "esforco": { "type": "string" },
+        "anuncio": { "$ref": "#/$defs/anuncio_agente" },
+        "config_imposta": { "$ref": "#/$defs/config_imposta" },
+        "config_pessoal_carregada": { "type": "boolean" },
+        "servidores_ferramentas": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ev_sessao_estado": {
+      "type": "object", "required": ["estado"],
+      "properties": {
+        "estado": { "$ref": "#/$defs/estado_sessao" },
+        "motivo": { "type": "string" },
+        "interrompida": { "type": "boolean", "description": "M-58: o motor reiniciou com turno aberto" },
+        "hibernada_em": { "$ref": "#/$defs/hora", "description": "Revisão 6: instante em que a sessão hibernou por ociosidade" }
+      }
+    },
+    "ev_sessao_info": {
+      "type": "object",
+      "properties": {
+        "titulo": { "type": "string" },
+        "comandos": { "type": "array", "items": { "type": "object", "required": ["nome"], "properties": { "nome": { "type": "string" }, "descricao": { "type": "string" } } } },
+        "modo": { "$ref": "#/$defs/modo" },
+        "modelo": { "type": "string" },
+        "esforco": { "type": "string" },
+        "quem_mudou": { "enum": ["servidor", "reserva", "agente", "motor"] },
+        "origem": { "enum": ["permitir_sempre", "pedido_de_troca", "retomada"], "description": "P-22: de onde veio a troca de modo (permitir sempre num pedido de escrita, pedido de troca de modo respondido por pessoa, ou volta ao modo da abertura na retomada)" },
+        "pedido": { "$ref": "#/$defs/id", "description": "P-22: o pedido de permissão cujo permitir sempre ligou o modo" }
+      }
+    },
+    "ev_turno_inicio": {
+      "type": "object", "required": ["turno", "origem", "pedido"],
+      "properties": {
+        "turno": { "$ref": "#/$defs/id" },
+        "origem": { "$ref": "#/$defs/origem" },
+        "pedido": { "$ref": "#/$defs/pedido_texto" },
+        "item": { "$ref": "#/$defs/id", "description": "item da fila que virou este turno" },
+        "espontaneo": { "type": "boolean", "description": "EP12-01: true quando o turno abriu por atividade espontânea do agente" },
+        "motivo_inicio": { "enum": ["atividade_espontanea"], "description": "EP12-01: motivo da abertura espontânea sem alterar a lista fechada origem" }
+      }
+    },
+    "ev_mensagem_pedaco": {
+      "type": "object", "required": ["de", "texto"],
+      "properties": {
+        "de": { "enum": ["agente", "raciocinio", "pedido"] },
+        "texto": { "type": "string" },
+        "mensagem": { "type": "string", "description": "messageId do ACP, quando o agente manda" }
+      }
+    },
+    "ev_ferramenta": {
+      "type": "object", "required": ["chamada", "tipo", "titulo", "estado"],
+      "properties": {
+        "chamada": { "type": "string" },
+        "nome": { "type": "string" },
+        "tipo": { "enum": ["ler", "editar", "apagar", "mover", "buscar", "executar", "pensar", "baixar", "trocar_modo", "outro"] },
+        "titulo": { "type": "string" },
+        "estado": { "enum": ["pendente", "rodando", "concluida", "falhou"] },
+        "locais": { "type": "array", "items": { "$ref": "#/$defs/local" } },
+        "conteudo": { "type": "array", "items": { "$ref": "#/$defs/bloco_ferramenta" } }
+      }
+    },
+    "ev_plano": {
+      "type": "object", "required": ["passos"],
+      "properties": {
+        "passos": { "type": "array", "items": { "type": "object", "required": ["conteudo", "estado", "prioridade"], "properties": {
+          "conteudo": { "type": "string" },
+          "estado": { "enum": ["pendente", "em_andamento", "concluido"] },
+          "prioridade": { "enum": ["alta", "media", "baixa"] } } } }
+      }
+    },
+    "ev_permissao_pedida": {
+      "type": "object",
+      "required": ["pedido", "turno", "tipo_ferramenta", "titulo", "conteudo_cru", "resumo", "caminhos", "fora_da_pasta", "opcoes", "vence_em"],
+      "properties": {
+        "pedido": { "$ref": "#/$defs/id", "description": "Gerado pelo motor; único no nó" },
+        "turno": { "$ref": "#/$defs/id" },
+        "chamada": { "type": "string" },
+        "tipo_ferramenta": { "type": "string" },
+        "titulo": { "type": "string" },
+        "conteudo_cru": { "type": "string", "description": "O texto de params do pedido como veio do agente, só com as máscaras do M-38" },
+        "resumo": { "type": "string", "pattern": "^hmac-sha256:[A-Za-z0-9_-]{43}$", "description": "M-26" },
+        "caminhos": { "type": "array", "items": { "$ref": "#/$defs/local" } },
+        "fora_da_pasta": { "type": "boolean", "description": "true se algum caminho fica fora da pasta da sessão" },
+        "opcoes": { "type": "array", "items": { "type": "object", "required": ["opcao", "nome", "tipo"], "properties": {
+          "opcao": { "type": "string" }, "nome": { "type": "string" }, "tipo": { "$ref": "#/$defs/tipo_opcao" } } } },
+        "vence_em": { "$ref": "#/$defs/hora" }
+      }
+    },
+    "ev_permissao_encerrada": {
+      "type": "object", "required": ["pedido", "motivo"],
+      "properties": {
+        "pedido": { "$ref": "#/$defs/id" },
+        "motivo": { "enum": ["respondida", "vencida", "turno_cancelado", "sessao_reiniciou", "teto_de_pedidos"] },
+        "opcao": { "type": "string" },
+        "tipo_opcao": { "$ref": "#/$defs/tipo_opcao" },
+        "quem": { "oneOf": [ { "$ref": "#/$defs/quem_respondeu" }, { "const": "motor" } ] },
+        "regra": { "type": "string", "description": "Quando a resposta veio de regra da política local (M-28)" }
+      }
+    },
+    "ev_uso": {
+      "type": "object", "required": ["contexto_usado", "janela"],
+      "properties": {
+        "contexto_usado": { "type": "integer", "minimum": 0 },
+        "janela": { "type": "integer", "minimum": 0 },
+        "modelo": { "type": "string", "description": "P-23: o modelo da resposta, quando o agente diz (do-agente). O motor fixa o modelo da sessão, não o das chamadas internas do agente" },
+        "custo": { "type": "object", "required": ["valor", "moeda"], "properties": { "valor": { "type": "string", "description": "decimal em texto, como o agente informou" }, "moeda": { "type": "string" } } }
+      }
+    },
+    "ev_turno_fim": {
+      "type": "object", "required": ["turno", "motivo"],
+      "properties": {
+        "turno": { "$ref": "#/$defs/id" },
+        "motivo": { "enum": ["fim", "cancelado", "limite_de_tokens", "limite_de_passos", "recusa"] },
+        "tokens": { "type": "object", "properties": { "entrada": { "type": "integer" }, "saida": { "type": "integer" }, "total": { "type": "integer" }, "cache_lida": { "type": "integer" }, "cache_gravada": { "type": "integer" } } }
+      }
+    },
+    "ev_limite": {
+      "type": "object", "required": ["perfil", "tipo"],
+      "properties": {
+        "perfil": { "type": "string" },
+        "tipo": { "type": "string", "description": "EP12-03: limitado_5h | limitado_semanal | limitado | limitado_modelo | uso | credito_aparte" },
+        "volta_em": { "$ref": "#/$defs/hora" },
+        "janela": { "type": "string" },
+        "grupo_cota": { "type": "string", "description": "Revisão 7 (EP10-06): grupo de cota do modelo (C6-20.1)" },
+        "uso_pct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Revisão 7 (EP10-06): percentual de uso na janela (0..100)" },
+        "modelo": { "type": "string", "description": "EP12-03: modelo ativo no turno ou no erro (obrigatório em credito_aparte e limitado_modelo)" },
+        "fonte": { "enum": ["erro_turno", "leitura_uso"], "description": "EP12-03: distingue parada reativa de turno de leitura programática de uso" }
+      }
+    },
+    "ev_conta_estado": {
+      "type": "object", "required": ["perfil", "autenticado"],
+      "properties": {
+        "perfil": { "type": "string" },
+        "autenticado": { "type": ["boolean", "null"] },
+        "falta_login": { "type": "boolean", "description": "M-42" },
+        "plano": { "type": "string", "description": "EP10-18: o motor descarta todo valor que contenha '@'" },
+        "rotulo": { "type": "string", "description": "EP10-18: somente rótulo não identificador (os 8 primeiros caracteres de impressao; nunca e-mail)" },
+        "impressao": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Revisão 7 (EP10-18): impressão local HMAC-SHA-256 com a chave de resumo do nó" },
+        "verificacao_pendente": { "type": "boolean", "description": "Revisão 7 (EP10-06): fornecedor exige verificação da conta" },
+        "host_verificacao": { "type": "string", "description": "Revisão 7 (EP10-06): apenas o nome do servidor do endereço de verificação" },
+        "motivo": { "type": "string", "description": "Revisão 7 (EP10-06): motivo aberto informado pelo motor ou agente" }
+      }
+    },
+    "ev_troca": {
+      "type": "object", "required": ["de", "para", "motivo"],
+      "properties": {
+        "de": { "$ref": "#/$defs/item_reserva" },
+        "para": { "$ref": "#/$defs/item_reserva" },
+        "motivo": { "type": "string" }
+      }
+    },
+    "ev_fila_mudou": { "$ref": "#/$defs/fila" },
+    "ev_aviso": {
+      "type": "object", "required": ["tipo", "de", "texto"],
+      "properties": {
+        "tipo": { "enum": ["compactacao", "teto_atingido", "nao_pode_acordar", "modo_revertido", "eventos_retidos", "politica_ausente", "limites_nao_impostos", "config_imposta", "agente", "outro"] },
+        "de": { "enum": ["agente", "motor"] },
+        "texto": { "type": "string" },
+        "posicao": { "type": "integer", "description": "M-25: posição do pedido que espera" },
+        "detalhes": { "type": "object" }
+      }
+    },
+    "ev_lacuna": {
+      "type": "object", "required": ["seq_anterior", "de_hora", "ate_hora", "pedacos", "bytes"],
+      "properties": {
+        "seq_anterior": { "type": "integer", "minimum": 0, "description": "Último evento gravado antes do intervalo perdido" },
+        "de_hora": { "$ref": "#/$defs/hora" },
+        "ate_hora": { "$ref": "#/$defs/hora" },
+        "pedacos": { "type": "integer", "minimum": 0, "description": "Quantos mensagem.pedaco não foram gravados" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "motivo": { "enum": ["disco_cheio"], "description": "Revisão 3: perda por falta de espaço (M-72). Ausente: degrau 2" }
+      }
+    },
+    "no_estado": {
+      "type": "object",
+      "required": ["motor", "contrato", "sessoes_abertas", "sessoes_rodando", "sessoes_acordadas", "memoria_bytes"],
+      "properties": {
+        "motor": { "type": "string" },
+        "contrato": { "type": "array", "items": { "type": "integer" } },
+        "sessoes_abertas": { "type": "integer", "minimum": 0 },
+        "sessoes_rodando": { "type": "integer", "minimum": 0, "description": "Sessões em turno (rodando ou esperando permissão), M-9" },
+        "sessoes_acordadas": { "type": "integer", "minimum": 0, "description": "Sessões com o processo do agente de pé, em turno ou não; é o que teto_sessoes_acordadas limita (P-16)" },
+        "memoria_bytes": { "type": "integer", "minimum": 0 },
+        "politica": {
+          "type": "object",
+          "required": ["valida"],
+          "properties": {
+            "valida": { "type": "boolean" },
+            "motivo": { "type": "string", "description": "Por que não vale (M-69)" },
+            "pastas_permitidas": { "type": "array", "items": { "type": "string" } },
+            "agentes_permitidos": { "type": "array", "items": { "type": "string" } },
+            "modos_permitidos": { "type": "array", "items": { "$ref": "#/$defs/classe_modo" } },
+            "teto_sessoes_acordadas": { "type": "integer" },
+            "teto_memoria_sessao_mb": { "type": "integer" },
+            "teto_memoria_no_mb": { "type": "integer" },
+            "rotinas_permitidas": { "type": "boolean" },
+            "permitir_sempre_proibido": { "type": "boolean" },
+            "privilegio_liberado": { "type": "boolean" },
+            "abrir_sem_limites_impostos": { "type": "boolean" },
+            "regras_permissao": { "type": "integer", "description": "quantas regras automáticas de permissão a política tem (M-28)" },
+            "permitir_perfis_geridos": { "type": "boolean", "description": "Revisão 7 (EP10-07): libera perfil.criar/gerir/remover pelo servidor" },
+            "permitir_login_conduzido": { "type": "boolean", "description": "Revisão 7 (EP10-07): libera o login conduzido pelo servidor (exige também permitir_login_no_agente)" },
+            "permitir_importar_perfil": { "type": "boolean", "description": "Revisão 7 (EP10-07): libera perfil.importar a partir de pastas_importacao" }
+          }
+        },
+        "credenciais": {
+          "type": "object",
+          "required": ["guarda"],
+          "description": "M-66, P-9: onde ficam a chave do nó e as credenciais",
+          "properties": {
+            "guarda": { "enum": ["cofre_do_sistema", "arquivo"] },
+            "secret_service": { "enum": ["presente", "ausente", "nao_verificado"] },
+            "desvio_m66": { "type": "boolean", "description": "true quando o arquivo é usado numa máquina que pode ter Secret Service (desvio temporário, P-9)" }
+          }
+        },
+        "agentes": { "type": "array", "items": { "type": "object", "required": ["agente", "instalado"], "properties": {
+          "agente": { "type": "string" }, "instalado": { "type": "boolean" }, "versao": { "type": "string" }, "versao_conhecida": { "type": "boolean" } } } },
+        "perfis": { "type": "array", "items": { "type": "object", "required": ["nome", "tipo", "estado"], "properties": {
+          "nome": { "type": "string" },
+          "agente": { "type": "string" },
+          "tipo": { "$ref": "#/$defs/tipo_credencial" },
+          "estado": { "enum": ["pronto", "sem_login", "no_limite", "desconhecido"] },
+          "gerido": { "type": "boolean", "description": "Revisão 7 (EP10-01): perfil gerido pelo servidor" },
+          "em_manutencao": { "type": "boolean", "description": "Revisão 7 (EP10-01, C10-08): perfil em manutenção exclusiva" },
+          "sessoes_acordadas": { "type": "integer", "minimum": 0, "description": "Revisão 7 (EP10-01): sessões acordadas usando este perfil" }
+        } } },
+        "sistema": { "type": "object", "required": ["nome", "suportado"], "description": "Entrega 5: sistema da compilação. No esqueleto do Windows, suportado = false e os motivos da recusa", "properties": {
+          "nome": { "enum": ["linux", "windows"] }, "suportado": { "type": "boolean" }, "motivos": { "type": "array", "items": { "type": "string" } } } },
+        "limites": { "type": "object", "required": ["por_sessao", "no"], "properties": {
+          "por_sessao": { "type": "boolean", "description": "M-77: consegue impor M-53" },
+          "no": { "type": "boolean", "description": "M-77: consegue impor M-76" },
+          "motivo": { "type": "string" } } },
+        "config_imposta": { "$ref": "#/$defs/config_imposta" },
+        "eventos": { "type": "object", "properties": {
+          "nao_confirmados": { "type": "integer" }, "bytes_nao_confirmados": { "type": "integer" }, "degrau": { "enum": [0, 1, 2] } } },
+        "anfitriao_persistente": { "type": "boolean", "description": "Revisão 6: indica se o nó sobe agentes sob processo anfitrião persistente" },
+        "rede": { "$ref": "#/$defs/rede_no" },
+        "revisao_contrato": { "type": "integer", "minimum": 1, "description": "Revisão 11: revisão do contrato anunciada pelo nó dentro da versão 1" },
+        "recursos": { "type": "array", "items": { "type": "string" }, "description": "Revisão 8+: recursos opcionais que este nó aceita (ex.: sessao.anexo_gravar, repasse). Ausente = nenhum" },
+        "carga": { "$ref": "#/$defs/carga_no" }
+      }
+    },
+    "prioridade_envio": { "enum": ["normal", "furar_fila", "entrar_ja"] },
+    "tipo_pergunta": { "enum": ["escolha_unica", "escolha_multipla", "texto_livre"] },
+    "cmd_sessao_trocar_perfil": {
+      "type": "object",
+      "required": ["sessao", "perfil"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "perfil": { "type": "string", "minLength": 1 }
+      }
+    },
+    "res_sessao_trocar_perfil": {
+      "type": "object",
+      "required": ["perfil_anterior", "perfil_novo", "tipo_novo", "reiniciou_processo"],
+      "properties": {
+        "perfil_anterior": { "type": "string" },
+        "perfil_novo": { "type": "string" },
+        "tipo_novo": { "type": "string" },
+        "reiniciou_processo": { "type": "boolean" }
+      }
+    },
+    "cmd_sessao_segundo_plano": {
+      "type": "object",
+      "required": ["sessao", "ativo"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "ativo": { "type": "boolean" },
+        "duracao_s": { "type": "integer", "minimum": 1, "maximum": 21600 },
+        "motivo": { "type": "string" },
+        "origem": { "type": "string" }
+      }
+    },
+    "res_sessao_segundo_plano": {
+      "type": "object",
+      "required": ["ativo", "teto_s"],
+      "properties": {
+        "ativo": { "type": "boolean" },
+        "iniciado_em": { "$ref": "#/$defs/hora" },
+        "expira_em": { "$ref": "#/$defs/hora" },
+        "teto_s": { "type": "integer" },
+        "motivo": { "type": "string" },
+        "origem": { "type": "string" }
+      }
+    },
+    "cmd_sessao_presenca": {
+      "type": "object",
+      "required": ["sessao", "observando"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "observando": { "type": "boolean" },
+        "prazo_s": { "type": "integer", "minimum": 1, "maximum": 120 },
+        "acordar": { "type": "boolean" },
+        "hibernar_se_ociosa": { "type": "boolean" }
+      }
+    },
+    "res_sessao_presenca": {
+      "type": "object",
+      "required": ["observando", "estado"],
+      "properties": {
+        "observando": { "type": "boolean" },
+        "prazo_s": { "type": "integer", "minimum": 1, "maximum": 120 },
+        "estado": { "$ref": "#/$defs/estado_sessao" },
+        "acordou": { "type": "boolean" },
+        "hibernou": { "type": "boolean" }
+      }
+    },
+    "cmd_pergunta_responder": {
+      "type": "object",
+      "required": ["sessao", "pergunta", "quem"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "pergunta": { "$ref": "#/$defs/id" },
+        "opcoes": { "type": "array", "items": { "type": "string" } },
+        "texto": { "type": "string" },
+        "quem": { "type": "object", "required": ["pessoa"], "properties": { "pessoa": { "type": "string" } } }
+      }
+    },
+    "res_pergunta_responder": {
+      "type": "object",
+      "required": ["situacao", "pergunta"],
+      "properties": {
+        "situacao": { "enum": ["aceita"] },
+        "pergunta": { "$ref": "#/$defs/id" }
+      }
+    },
+    "ev_sessao_perfil_trocado": {
+      "type": "object",
+      "required": ["perfil_anterior", "perfil_novo", "tipo_novo", "reiniciou_processo"],
+      "properties": {
+        "perfil_anterior": { "type": "string" },
+        "perfil_novo": { "type": "string" },
+        "tipo_novo": { "type": "string" },
+        "reiniciou_processo": { "type": "boolean" }
+      }
+    },
+    "ev_sessao_segundo_plano": {
+      "type": "object",
+      "required": ["ativo", "teto_s"],
+      "properties": {
+        "ativo": { "type": "boolean" },
+        "iniciado_em": { "$ref": "#/$defs/hora" },
+        "expira_em": { "$ref": "#/$defs/hora" },
+        "teto_s": { "type": "integer" },
+        "motivo": { "type": "string" },
+        "origem": { "type": "string" }
+      }
+    },
+    "ev_pergunta_pedida": {
+      "type": "object",
+      "required": ["pergunta", "titulo", "tipo", "vence_em"],
+      "properties": {
+        "pergunta": { "$ref": "#/$defs/id" },
+        "titulo": { "type": "string", "maxLength": 512 },
+        "descricao": { "type": "string", "maxLength": 4096 },
+        "tipo": { "$ref": "#/$defs/tipo_pergunta" },
+        "opcoes": { "type": "array", "maxItems": 64, "items": { "type": "object", "required": ["id", "rotulo"], "properties": { "id": { "type": "string", "maxLength": 128 }, "rotulo": { "type": "string", "maxLength": 256 }, "descricao": { "type": "string", "maxLength": 1024 } } } },
+        "obrigatoria": { "type": "boolean" },
+        "vence_em": { "$ref": "#/$defs/hora" }
+      }
+    },
+    "ev_pergunta_respondida": {
+      "type": "object",
+      "required": ["pergunta", "motivo"],
+      "properties": {
+        "pergunta": { "$ref": "#/$defs/id" },
+        "motivo": { "enum": ["respondida", "vencida", "turno_cancelado", "sessao_fechada", "sessao_reiniciou"] },
+        "opcoes": { "type": "array", "items": { "type": "string" } },
+        "texto": { "type": "string" },
+        "quem": { "type": ["object", "string"] }
+      }
+    },
+    "tipo_credencial": {
+      "description": "Revisão 7 (EP10-01): tipo de perfil de credencial",
+      "enum": ["chave_api", "login_no_agente", "sem_credencial"]
+    },
+    "forma_login": {
+      "description": "Revisão 7 (EP10-02, C10-12.4): forma do fluxo oficial de login conduzido",
+      "enum": ["link_codigo_colado", "codigo_dispositivo", "terminal_da_pessoa"]
+    },
+    "rede_no": {
+      "description": "Revisão 7 (EP11-06, C11-35.1): contadores de rede do nó lidos sem privilégio",
+      "type": "object",
+      "required": ["lido_em", "interfaces"],
+      "properties": {
+        "lido_em": { "$ref": "#/$defs/hora" },
+        "interfaces": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": ["nome", "rx_bytes", "tx_bytes", "rota_padrao"],
+            "properties": {
+              "nome": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "rx_bytes": { "type": "integer", "minimum": 0 },
+              "tx_bytes": { "type": "integer", "minimum": 0 },
+              "rota_padrao": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "carga_no": {
+      "description": "Revisão 9: carga do nó para a distribuição de trabalho; campo não lido fica ausente (nunca zero)",
+      "type": "object",
+      "required": ["lido_em", "fila_local", "tetos", "saturado", "motivo"],
+      "properties": {
+        "lido_em": { "$ref": "#/$defs/hora" },
+        "cpus": { "type": "integer", "minimum": 1 },
+        "carga_1m": { "type": "number", "minimum": 0 },
+        "cpu_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "mem_total_bytes": { "type": "integer", "minimum": 0 },
+        "mem_disponivel_bytes": { "type": "integer", "minimum": 0 },
+        "psi_cpu_some10": { "type": "number", "minimum": 0 },
+        "psi_mem_some10": { "type": "number", "minimum": 0 },
+        "disco_livre_bytes": { "type": "integer", "minimum": 0 },
+        "fila_local": { "type": "integer", "minimum": 0 },
+        "tetos": { "type": "object", "required": ["sessoes_acordadas", "memoria_no_mb"], "properties": {
+          "sessoes_acordadas": { "type": "integer", "minimum": 0 },
+          "memoria_no_mb": { "type": "integer", "minimum": 0 } } },
+        "saturado": { "type": "boolean" },
+        "motivo": { "enum": ["", "teto_sessoes", "teto_memoria", "memoria_host", "disco", "fila"] }
+      }
+    },
+    "cmd_perfil_ref": {
+      "type": "object",
+      "required": ["perfil"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" }
+      }
+    },
+    "cmd_perfil_criar": {
+      "type": "object",
+      "required": ["perfil", "agente", "tipo"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "agente": { "type": "string", "minLength": 1 },
+        "tipo": { "$ref": "#/$defs/tipo_credencial" },
+        "repasse": { "type": "boolean", "description": "Revisão 11: perfil sem credencial que usa ouvinte local e repasse pelo servidor" }
+      }
+    },
+    "res_perfil_criar": {
+      "type": "object",
+      "required": ["perfil", "estado"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "estado": { "enum": ["pronto", "sem_login", "no_limite", "desconhecido"] }
+      }
+    },
+    "res_perfil_gerir": {
+      "type": "object",
+      "required": ["perfil", "gerido"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "gerido": { "const": true }
+      }
+    },
+    "res_perfil_remover": {
+      "type": "object",
+      "required": ["situacao"],
+      "properties": {
+        "situacao": { "enum": ["removido", "inexistente"] },
+        "revogacao_no_fornecedor": { "enum": ["feita", "nao_feita", "falhou"] }
+      }
+    },
+    "cmd_perfil_login_iniciar": {
+      "type": "object",
+      "required": ["perfil", "login", "prazo_s"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "login": { "$ref": "#/$defs/id" },
+        "prazo_s": { "type": "integer", "minimum": 120, "maximum": 900 }
+      }
+    },
+    "res_perfil_login_iniciar": {
+      "type": "object",
+      "required": ["login", "estado", "forma"],
+      "properties": {
+        "login": { "$ref": "#/$defs/id" },
+        "estado": { "enum": ["preparando", "aguardando_pessoa"] },
+        "forma": { "$ref": "#/$defs/forma_login" }
+      }
+    },
+    "cmd_perfil_login_ref": {
+      "type": "object",
+      "required": ["login"],
+      "properties": {
+        "login": { "$ref": "#/$defs/id" }
+      }
+    },
+    "res_perfil_login_ver": {
+      "description": "Revisão 7 (EP10-02): único ponto onde endereço de login e código de dispositivo saem do nó (nunca gravado).",
+      "type": "object",
+      "required": ["estado", "pede_codigo", "expira_em"],
+      "properties": {
+        "estado": { "enum": ["preparando", "aguardando_pessoa", "verificando", "conferindo", "terminou_ok", "terminou_erro"] },
+        "forma": { "$ref": "#/$defs/forma_login" },
+        "endereco": { "type": "string", "maxLength": 2048 },
+        "codigo_dispositivo": { "type": "string", "maxLength": 128 },
+        "pede_codigo": { "type": "boolean" },
+        "expira_em": { "$ref": "#/$defs/hora" }
+      }
+    },
+    "cmd_perfil_login_entrada": {
+      "description": "Revisão 7 (EP10-02): avisa o nó que o código colado está pronto no servidor (sem levar segredo no comando).",
+      "type": "object",
+      "required": ["login", "tentativa"],
+      "properties": {
+        "login": { "$ref": "#/$defs/id" },
+        "tentativa": { "type": "integer", "minimum": 1, "maximum": 3 }
+      }
+    },
+    "res_perfil_login_entrada": {
+      "type": "object",
+      "required": ["situacao"],
+      "properties": {
+        "situacao": { "const": "aceita" }
+      }
+    },
+    "res_perfil_login_conferir": {
+      "type": "object",
+      "required": ["situacao"],
+      "properties": {
+        "situacao": { "const": "conferindo" }
+      }
+    },
+    "res_perfil_login_cancelar": {
+      "type": "object",
+      "required": ["situacao"],
+      "properties": {
+        "situacao": { "enum": ["cancelado", "ja_terminado"] }
+      }
+    },
+    "cmd_perfil_conferir": {
+      "description": "Revisão 7 (EP10-03, EP12-04): leitura sem registro M-17; com perfil confere o perfil, só com agente + prova_isolamento: true roda só a prova em perfil vazio temporário; ler_url_verificacao lê URL volátil em cache; confirmar_desbloqueio executa sonda controlada com --sandbox quando verificacao_exige_sonda_turno = true.",
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "agente": { "type": "string", "minLength": 1 },
+        "prova_isolamento": { "type": "boolean" },
+        "ler_opcoes": { "type": "boolean" },
+        "ler_url_verificacao": { "type": "boolean" },
+        "confirmar_desbloqueio": { "type": "boolean" }
+      }
+    },
+    "res_perfil_conferir": {
+      "description": "Revisão 7 (EP10-03, EP12-04): único lugar onde `rotulo` do agente e `url_verificacao` aparecem; estritamente volátil, nunca gravado nem emitido em evento.",
+      "type": "object",
+      "required": ["autenticado"],
+      "properties": {
+        "autenticado": { "type": ["boolean", "null"] },
+        "falta_login": { "type": "boolean" },
+        "verificacao_pendente": { "type": "boolean" },
+        "host_verificacao": { "type": "string" },
+        "url_verificacao": { "type": "string", "maxLength": 2048 },
+        "isolamento": { "enum": ["ok", "reprovado"] },
+        "plano": { "type": "string" },
+        "rotulo": { "type": "string" },
+        "impressao": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "opcoes": { "type": "array", "items": { "type": "object" } },
+        "versao_agente": { "type": "string" }
+      }
+    },
+    "cmd_revisor_perguntar": {
+      "description": "Plugins §1.13: uma pergunta sem ferramenta nenhuma à CLI do agente do perfil, numa pasta vazia, com o pedido pela entrada padrão. Só leitura (sem registro M-17); o texto nunca é gravado, emitido nem registrado. Agente sem marca [agente.revisor] ou versão fora de versoes_provadas: agente.recurso_nao_suportado com detalhes.motivo = revisor_sem_modo_seguro. Campo desconhecido é recusado com contrato.campo_invalido (exceção à regra de ignorar: nada pode pedir ferramenta, pasta ou sessão). Prazo, teto de saída e erro da CLI: agente.morreu com detalhes.motivo (prazo, saida_grande, erro_da_cli, saiu_com_erro, saida_invalida).",
+      "type": "object",
+      "required": ["perfil", "modelo"],
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["texto"], "not": { "required": ["apenas_conferir"], "properties": { "apenas_conferir": { "const": true } } } },
+        { "required": ["apenas_conferir"], "properties": { "apenas_conferir": { "const": true } }, "not": { "required": ["texto"] } }
+      ],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "modelo": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:\\[\\]][A-Za-z0-9._:\\[\\]-]*$" },
+        "texto": { "type": "string", "minLength": 1, "maxLength": 4194304 },
+        "prazo_s": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "apenas_conferir": { "type": "boolean", "description": "true: faz todas as conferências (perfil, marca, CLI, credencial, versão provada) sem perguntar nada e sem texto; responde { versao, pronto: true }." }
+      }
+    },
+    "res_revisor_perguntar": {
+      "description": "Plugins §1.13: com apenas_conferir, só { versao, pronto: true }; senão texto cru da resposta (conferido pelo núcleo, nunca pelo motor), custo e a versão provada da CLI que respondeu.",
+      "type": "object",
+      "required": ["versao"],
+      "properties": {
+        "pronto": { "const": true },
+        "texto": { "type": "string" },
+        "tokens_entrada": { "type": "integer", "minimum": 0 },
+        "tokens_saida": { "type": "integer", "minimum": 0 },
+        "versao": { "type": "string" }
+      }
+    },
+    "cmd_perfil_importar": {
+      "type": "object",
+      "required": ["perfil", "agente", "origem"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "agente": { "type": "string", "minLength": 1 },
+        "origem": {
+          "type": "object",
+          "required": ["tipo", "caminho"],
+          "properties": {
+            "tipo": { "const": "pasta" },
+            "caminho": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "res_perfil_importar": {
+      "type": "object",
+      "required": ["perfil", "arquivos", "bytes"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "arquivos": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ped_perfil_login_codigo": {
+      "type": "object",
+      "required": ["login", "tentativa"],
+      "properties": {
+        "login": { "$ref": "#/$defs/id" },
+        "tentativa": { "type": "integer", "minimum": 1, "maximum": 3 }
+      }
+    },
+    "ret_perfil_login_codigo": {
+      "type": "object",
+      "required": ["codigo"],
+      "properties": {
+        "codigo": { "type": "string", "minLength": 1, "maxLength": 2048 }
+      }
+    },
+    "ped_credencial_agente_obter": {
+      "type": "object",
+      "required": ["perfil", "finalidade"],
+      "properties": {
+        "perfil": { "$ref": "#/$defs/id" },
+        "sessao": { "$ref": "#/$defs/id" },
+        "finalidade": { "enum": ["sessao", "conferir"] }
+      }
+    },
+    "ret_credencial_agente_obter": {
+      "type": "object",
+      "required": ["segredo", "id"],
+      "properties": {
+        "segredo": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        "id": { "$ref": "#/$defs/id" }
+      }
+    },
+    "ped_chave_resolver": {
+      "description": "F12 (orq-chave): item do cofre com uso processo para o ambiente de um processo do agente da sessão.",
+      "type": "object",
+      "required": ["sessao", "nome", "executavel"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "nome": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,63}$" },
+        "executavel": { "type": "string", "minLength": 1, "maxLength": 80 }
+      }
+    },
+    "ret_chave_resolver": {
+      "type": "object",
+      "required": ["nome", "valor"],
+      "properties": {
+        "nome": { "type": "string" },
+        "valor": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ev_perfil_login": {
+      "description": "Revisão 7 (EP10-02): evento de estado do fluxo de login no nó. Nunca contém endereço completo nem código.",
+      "type": "object",
+      "required": ["login", "perfil", "estado"],
+      "properties": {
+        "login": { "$ref": "#/$defs/id" },
+        "perfil": { "$ref": "#/$defs/id" },
+        "estado": { "enum": ["aguardando_pessoa", "verificando", "conferindo", "terminou_ok", "terminou_erro"] },
+        "forma": { "$ref": "#/$defs/forma_login" },
+        "pede_codigo": { "type": "boolean" },
+        "host": { "type": "string" },
+        "tentativas": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "motivo": { "type": "string" }
+      }
+    },
+    "id_repasse": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,32}$"
+    },
+    "par_cabecalho": {
+      "type": "array",
+      "prefixItems": [{ "type": "string" }, { "type": "string" }],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "ped_repasse_abrir": {
+      "description": "Revisão 11 (F8): abre uma chamada HTTP de repasse pelo canal do nó (chave fica só no servidor).",
+      "type": "object",
+      "required": ["sessao", "perfil", "id_repasse", "metodo", "caminho", "cabecalhos"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "perfil": { "$ref": "#/$defs/id" },
+        "id_repasse": { "$ref": "#/$defs/id_repasse" },
+        "metodo": { "enum": ["GET", "POST"] },
+        "caminho": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "consulta": { "type": "string", "maxLength": 2048 },
+        "cabecalhos": { "type": "array", "items": { "$ref": "#/$defs/par_cabecalho" }, "maxItems": 32 },
+        "corpo_b64": { "type": "string" }
+      }
+    },
+    "ret_repasse_abrir": {
+      "type": "object",
+      "required": ["status", "cabecalhos", "fluxo", "fim"],
+      "properties": {
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "cabecalhos": { "type": "array", "items": { "$ref": "#/$defs/par_cabecalho" } },
+        "fluxo": { "type": "boolean" },
+        "corpo_b64": { "type": "string" },
+        "fim": { "type": "boolean" }
+      }
+    },
+    "ped_repasse_ler": {
+      "description": "Revisão 11 (F8): long-poll de até 25 s para ler partes seguintes (até 256 KiB cada) de um repasse aberto.",
+      "type": "object",
+      "required": ["id_repasse", "seq"],
+      "properties": {
+        "id_repasse": { "$ref": "#/$defs/id_repasse" },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ret_repasse_ler": {
+      "type": "object",
+      "required": ["partes", "seq", "fim"],
+      "properties": {
+        "partes": { "type": "array", "items": { "type": "string" } },
+        "seq": { "type": "integer", "minimum": 0 },
+        "fim": { "type": "boolean" },
+        "erro": { "$ref": "#/$defs/erro" }
+      }
+    },
+    "ped_repasse_cancelar": {
+      "description": "Revisão 11 (F8): cancela uma chamada de repasse em andamento quando o agente fecha a conexão ou a sessão encerra.",
+      "type": "object",
+      "required": ["id_repasse"],
+      "properties": {
+        "id_repasse": { "$ref": "#/$defs/id_repasse" }
+      }
+    }
+  }
+}

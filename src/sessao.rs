@@ -1,0 +1,9033 @@
+//! Sessões (seção 5 da especificação): cada sessão é um ator que tem o
+//! processo do agente, a fila e os pedidos de permissão.
+//!
+//! Requisitos: M-12, M-14, M-18..M-29, M-33, M-35..M-39, M-43, M-44, M-49,
+//! M-52, M-55..M-58, M-74, M-75, M-77..M-79.
+//!
+//! Regras de ordem: o fim do turno é gravado antes de o próximo pedido ir
+//! ao agente (M-21); todo estado novo é gravado junto com os eventos que o
+//! contam, numa transação só.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use motor_acp::cliente::{
+    self as acp, Atualizacao, Conexao, Conteudo, Entrada as EntradaAcp, IdRpc,
+};
+use motor_acp::{MotivoFim, TipoOpcao};
+use motor_provedor_interno::classificador::{self, ClassificacaoTurno, EntradaClassificacao};
+use motor_provedor_interno::log_sessao::{self, EstadoTetoLog, GerenciadorLogSessao};
+use motor_provedor_interno::transporte::{self as transp_int, ConexaoInterna, EntradaInterna};
+use motor_provedor_interno::turno::{
+    AcaoParada, EfeitoEvento, EfeitoFimRpc, EstadoPersistidoTurno, EventoTemporizador,
+    MaquinaTurnoReal,
+};
+use motor_provedor_interno::uso;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::agentes::{ClasseModo, Entrada as EntradaTabela, TransporteAgente as TransporteTabela};
+
+/// Contrato interno comum de provedor de sessão (`C12-02.3`, `ADR-003`).
+///
+/// Mantém o restante do motor desacoplado de detalhes de transporte específico:
+/// o despacho entre `acp_v1` (`crates/motor-acp/`) e `adaptador_interno`
+/// (`crates/motor-provedor-interno/`) é feito exclusivamente por dado da tabela.
+pub trait CondutorAgente: Send {
+    fn transporte(&self) -> TransporteTabela;
+    fn tem_atividade_em_curso(&self) -> bool;
+    fn em_turno_real(&self) -> bool;
+    fn ferramentas_abertas_qtd(&self) -> usize;
+    fn ferramentas_em_segundo_plano_qtd(&self) -> usize;
+}
+use crate::anfitriao;
+use crate::armazenamento::{
+    EventoNovo, RegistroComando, Res, RespostaGuardada, Transacao, agora_ms, hora_agora, hora_de,
+};
+use crate::caminhos;
+use crate::contrato::{self, CodigoErro, Erro};
+use crate::mudanca;
+use crate::nucleo::{self, CredFerramentas, Motor, Resultado, texto};
+use crate::padroes;
+use crate::processo::{self, AmbienteAgente};
+use crate::resumo;
+use crate::segredos::tipo_nome;
+
+/// Retrato de uma sessão para entrada em manutenção exclusiva de perfil (C10-08.2).
+pub struct InfoManutencaoSessao {
+    pub perfil: String,
+    pub fechada: bool,
+    pub em_turno: bool,
+    pub acordada: bool,
+    pub suporta_retomada: bool,
+}
+
+/// Motivo pelo qual uma sessão não pode ser hibernada durante manutenção de perfil.
+pub enum ErroManutencaoSessao {
+    EmTurno,
+    SemRetomada,
+}
+
+/// Mensagens para o ator da sessão.
+pub enum Msg {
+    Enviar {
+        dados: Value,
+        chave: Option<String>,
+        r: oneshot::Sender<Resultado>,
+    },
+    Parar {
+        r: oneshot::Sender<Resultado>,
+    },
+    Definir {
+        dados: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    TrocarPerfil {
+        dados: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    SegundoPlano {
+        dados: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    Presenca {
+        dados: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    Fechar {
+        r: oneshot::Sender<Resultado>,
+    },
+    FilaEditar {
+        dados: Value,
+        chave: Option<String>,
+        r: oneshot::Sender<Resultado>,
+    },
+    FilaTirar {
+        dados: Value,
+        chave: Option<String>,
+        r: oneshot::Sender<Resultado>,
+    },
+    FilaSoltar {
+        r: oneshot::Sender<Resultado>,
+    },
+    Responder {
+        pedido: String,
+        opcao: String,
+        quem: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    ResponderPergunta {
+        dados: Value,
+        r: oneshot::Sender<Resultado>,
+    },
+    /// Abriu vaga: tente acordar (M-25).
+    Acordar,
+    /// Algo mudou fora (degrau do M-72, conexão): tente andar a fila.
+    Andar,
+    /// M-72: o armazenamento ficou sem espaço. Cancela o turno.
+    DiscoCheio,
+    /// M-72: o armazenamento voltou a gravar. Grava o que ficou retido.
+    DiscoVoltou,
+    /// C10-08.2: consulta estado da sessão para entrada em manutenção exclusiva do perfil.
+    InspecionarManutencao {
+        r: oneshot::Sender<InfoManutencaoSessao>,
+    },
+    /// C10-08.2: hiberna sessão ociosa elegível pelo caminho do ADR-002 antes de manutenção.
+    HibernarParaManutencao {
+        r: oneshot::Sender<Result<bool, ErroManutencaoSessao>>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Modo {
+    pub classe: ClasseModo,
+    pub id: String,
+}
+
+impl Serialize for ClasseModo {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.nome())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServidorFerramentas {
+    pub nome: String,
+    pub url: String,
+    pub ferramentas: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemFila {
+    pub item: String,
+    pub texto: String,
+    #[serde(default)]
+    pub anexos: Value,
+    pub origem: String,
+    pub criado_em: String,
+    #[serde(default)]
+    pub modo: Option<Value>,
+    /// CONV-16, 17: prioridade do item na fila (`normal`, `furar_fila`, `entrar_ja`).
+    #[serde(default)]
+    pub prioridade: contrato::PrioridadeEnvio,
+}
+
+/// Prompt já confirmado em `redb` para eventual envio único caso o motor
+/// caia entre gravar `turno.inicio` e o anfitrião receber `session/prompt` (ADR-001).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptConfirmado {
+    pub turno: String,
+    pub blocos: Vec<acp::BlocoPedido>,
+    pub meta: Value,
+}
+
+/// O que fica gravado de uma sessão.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DadosSessao {
+    pub sessao: String,
+    pub agente: String,
+    pub perfil: String,
+    pub tipo_perfil: String,
+    pub pasta: String,
+    pub modo: Modo,
+    pub modelo: Option<String>,
+    pub esforco: Option<String>,
+    pub estado: String,
+    #[serde(default)]
+    pub interrompida: bool,
+    pub sessao_acp: Option<String>,
+    pub fila: Vec<ItemFila>,
+    pub fila_parada: bool,
+    pub motivo_espera: Option<String>,
+    pub turno: Option<String>,
+    pub servidores_ferramentas: Vec<ServidorFerramentas>,
+    pub carregar_config_pessoal: bool,
+    pub carregar_config_do_projeto: bool,
+    pub instrucoes: Option<String>,
+    pub ultima_atividade: String,
+    pub contexto: Option<Value>,
+    pub pid: Option<i32>,
+    /// P-22: modo que valia antes de um "permitir sempre" ligar o modo que
+    /// aceita edições. Na retomada ou na recarga a sessão volta a ele.
+    #[serde(default)]
+    pub modo_antes_do_sempre: Option<Modo>,
+    /// CONV-16, 17: contador de itens prioritários servidos consecutivamente (anti-starvation).
+    #[serde(default)]
+    pub furos_consecutivos: u32,
+    /// CONV-88: lease de trabalho em 2º plano externo (comando `sessao.segundo_plano`, até 6 h).
+    #[serde(default)]
+    pub segundo_plano: Option<contrato::EstadoSegundoPlano>,
+    /// EP12-07 / C12-08.2: lease de 2º plano interno (comandos promovidos após `prazo_comando_turno_s`),
+    /// mantido separado do slot externo para não revogar lease explícito do servidor.
+    #[serde(default)]
+    pub segundo_plano_interno: Option<contrato::EstadoSegundoPlano>,
+    /// EP12-06(b) / C12-04.1: estado mínimo da máquina de turno real persistido no `redb`.
+    #[serde(default)]
+    pub turno_real: EstadoPersistidoTurno,
+    /// C12-11.1: marca persistida garantindo que `aviso` `mensagem_enfileirada_sem_injecao`
+    /// saia exatamente uma vez por vida da sessão.
+    #[serde(default)]
+    pub aviso_fila_emitido: bool,
+    /// ADR-001: namespace aleatório do anfitrião persistente vivo desta sessão.
+    #[serde(default)]
+    pub host_ns: Option<String>,
+    /// ADR-001: PID do processo destacado `motor anfitriao` desta sessão.
+    #[serde(default)]
+    pub pid_anfitriao: Option<i32>,
+    /// ADR-001: último `ev_id` do diário do anfitrião já gravado no `redb`.
+    #[serde(default)]
+    pub ultimo_ev_host: u64,
+    /// ADR-001: prompt já confirmado do turno em curso (só para envio único na reconexão).
+    #[serde(default)]
+    pub turno_prompt: Option<PromptConfirmado>,
+    /// M-74: o turno em curso foi cancelado e o agente ainda não parou. A adoção
+    /// (ADR-001) repete o cancelamento e o prazo; vale até o próximo turno.
+    #[serde(default)]
+    pub turno_cancelado: bool,
+    /// ADR-002: carimbo de quando a sessão hibernou por ociosidade (limpo ao acordar).
+    #[serde(default)]
+    pub hibernada_em: Option<String>,
+}
+
+pub fn fila_para_contrato(s: &Value) -> Value {
+    let itens: Vec<Value> = s["fila"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let mut v = json!({"item": x["item"], "posicao": i + 1, "texto": x["texto"], "origem": x["origem"], "criado_em": x["criado_em"]});
+                    if x["anexos"].as_array().is_some_and(|a| !a.is_empty()) {
+                        v["anexos"] = x["anexos"].clone();
+                    }
+                    if let Some(pr) = x.get("prioridade").and_then(Value::as_str)
+                        && pr != "normal"
+                    {
+                        v["prioridade"] = json!(pr);
+                    }
+                    v
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut f = json!({"parada": s["fila_parada"], "itens": itens});
+    if !s["motivo_espera"].is_null() {
+        f["motivo_espera"] = s["motivo_espera"].clone();
+    }
+    f
+}
+
+enum TransporteAgente {
+    Direto {
+        con: Conexao,
+        rx: mpsc::UnboundedReceiver<EntradaAcp>,
+        filho: tokio::process::Child,
+    },
+    DiretoInterno {
+        con: ConexaoInterna,
+        rx: mpsc::UnboundedReceiver<EntradaInterna>,
+        filho: tokio::process::Child,
+    },
+    Anfitriao {
+        cliente: anfitriao::ClienteAnfitriao,
+        rx: mpsc::UnboundedReceiver<anfitriao::MensagemAnfitriao>,
+        pid_anfitriao: i32,
+        host_ns: String,
+    },
+}
+
+#[derive(Clone)]
+enum ControleModo {
+    Direto(Conexao),
+    DiretoInterno(ConexaoInterna),
+    Anfitriao(anfitriao::ClienteAnfitriao),
+}
+
+fn erro_interno_para_rpc(e: transp_int::ErroRpcInterno) -> acp::ErroRpc {
+    acp::ErroRpc {
+        codigo: e.codigo,
+        mensagem: e.mensagem,
+    }
+}
+
+fn blocos_para_interno(blocos: &[acp::BlocoPedido]) -> Vec<transp_int::BlocoPedidoInterno> {
+    blocos
+        .iter()
+        .map(|b| match b {
+            acp::BlocoPedido::Texto(t) => transp_int::BlocoPedidoInterno::Texto(t.clone()),
+            acp::BlocoPedido::Imagem { mime, dados_b64 } => {
+                transp_int::BlocoPedidoInterno::Imagem {
+                    mime: mime.clone(),
+                    dados_b64: dados_b64.clone(),
+                }
+            }
+            acp::BlocoPedido::Arquivo { caminho } => transp_int::BlocoPedidoInterno::Arquivo {
+                caminho: caminho.clone(),
+            },
+        })
+        .collect()
+}
+
+fn mcp_para_interno(mcp: &[acp::ServidorMcp]) -> Vec<transp_int::ServidorMcpInterno> {
+    mcp.iter()
+        .map(|s| transp_int::ServidorMcpInterno {
+            nome: s.nome.clone(),
+            comando: s.comando.clone(),
+            args: s.args.clone(),
+        })
+        .collect()
+}
+
+fn anuncio_interno_para_acp(a: transp_int::AnuncioInterno) -> acp::Anuncio {
+    acp::Anuncio {
+        protocolo: a.protocolo,
+        agente: a.agente,
+        capacidades: a.capacidades,
+        metodos_autenticacao: a.metodos_autenticacao,
+        carrega_sessao: a.carrega_sessao,
+        retoma_sessao: a.retoma_sessao,
+        instrucoes: a.instrucoes,
+        resultado: a.resultado,
+    }
+}
+
+fn sessao_interna_para_acp(s: transp_int::SessaoInterna) -> acp::SessaoAgente {
+    acp::SessaoAgente {
+        id: s.id,
+        modos: s
+            .modos
+            .into_iter()
+            .map(|m| acp::Modo {
+                id: m.id,
+                nome: m.nome,
+                descricao: m.descricao,
+            })
+            .collect(),
+        modo_atual: s.modo_atual,
+        opcoes_config: s.opcoes_config,
+        modo_por_opcao: s.modo_por_opcao,
+    }
+}
+
+fn ferramenta_interna_para_acp(f: transp_int::FerramentaInterna) -> acp::Ferramenta {
+    acp::Ferramenta {
+        chamada: f.chamada,
+        nova: f.nova,
+        titulo: f.titulo,
+        tipo: f.tipo,
+        estado: f.estado,
+        locais: f
+            .locais
+            .into_iter()
+            .map(|l| acp::Local {
+                caminho: l.caminho,
+                linha: l.linha,
+            })
+            .collect(),
+        conteudo: f.conteudo.map(|lista| {
+            lista
+                .into_iter()
+                .map(|c| match c {
+                    transp_int::ConteudoInterno::Texto(t) => Conteudo::Texto(t),
+                    transp_int::ConteudoInterno::Diff {
+                        caminho,
+                        antigo,
+                        novo,
+                    } => Conteudo::Diff {
+                        caminho,
+                        antigo,
+                        novo,
+                    },
+                    transp_int::ConteudoInterno::Terminal(t) => Conteudo::Terminal(t),
+                    transp_int::ConteudoInterno::Imagem { mime, tamanho } => {
+                        Conteudo::Imagem { mime, tamanho }
+                    }
+                    transp_int::ConteudoInterno::Outro(v) => Conteudo::Outro(v),
+                })
+                .collect()
+        }),
+    }
+}
+
+fn atualizacao_interna_para_acp(u: transp_int::AtualizacaoInterna) -> Atualizacao {
+    match u {
+        transp_int::AtualizacaoInterna::Pedaco {
+            de,
+            texto,
+            mensagem,
+        } => Atualizacao::Pedaco {
+            de,
+            texto,
+            mensagem,
+        },
+        transp_int::AtualizacaoInterna::Ferramenta(f) => {
+            Atualizacao::Ferramenta(ferramenta_interna_para_acp(f))
+        }
+        transp_int::AtualizacaoInterna::Plano(ps) => Atualizacao::Plano(
+            ps.into_iter()
+                .map(|p| acp::PassoPlano {
+                    conteudo: p.conteudo,
+                    prioridade: p.prioridade,
+                    estado: p.estado,
+                })
+                .collect(),
+        ),
+        transp_int::AtualizacaoInterna::ModoAtual(m) => Atualizacao::ModoAtual(m),
+        transp_int::AtualizacaoInterna::Comandos(c) => Atualizacao::Comandos(c),
+        transp_int::AtualizacaoInterna::Info { titulo } => Atualizacao::Info { titulo },
+        transp_int::AtualizacaoInterna::Uso {
+            usado,
+            janela,
+            custo,
+            meta,
+        } => Atualizacao::Uso {
+            usado,
+            janela,
+            custo,
+            meta,
+        },
+        transp_int::AtualizacaoInterna::OpcoesConfig(v) => Atualizacao::OpcoesConfig(v),
+        transp_int::AtualizacaoInterna::Outra(s) => Atualizacao::Outra(s),
+    }
+}
+
+fn permissao_interna_para_acp(p: transp_int::PedidoPermissaoInterno) -> acp::PedidoPermissao {
+    acp::PedidoPermissao {
+        sessao_acp: p.sessao_id,
+        params_crus: p.params_crus,
+        ferramenta: ferramenta_interna_para_acp(p.ferramenta),
+        opcoes: p
+            .opcoes
+            .into_iter()
+            .map(|o| acp::Opcao {
+                id: o.id,
+                nome: o.nome,
+                tipo: o.tipo.map(|t| match t {
+                    transp_int::TipoOpcaoInterna::PermitirUmaVez => TipoOpcao::PermitirUmaVez,
+                    transp_int::TipoOpcaoInterna::PermitirSempre => TipoOpcao::PermitirSempre,
+                    transp_int::TipoOpcaoInterna::NegarUmaVez => TipoOpcao::NegarUmaVez,
+                    transp_int::TipoOpcaoInterna::NegarSempre => TipoOpcao::NegarSempre,
+                }),
+            })
+            .collect(),
+    }
+}
+
+impl ControleModo {
+    async fn definir_modo(&self, sessao_acp: &str, modo: &str) -> Result<(), acp::ErroRpc> {
+        match self {
+            Self::Direto(c) => c.definir_modo(sessao_acp, modo).await,
+            Self::DiretoInterno(c) => c
+                .definir_modo(sessao_acp, modo)
+                .await
+                .map_err(erro_interno_para_rpc),
+            Self::Anfitriao(c) => c.definir_modo(sessao_acp, modo).await,
+        }
+    }
+
+    /// Modo por opção de configuração (M-78 do Lote 2): a volta é
+    /// `session/set_config_option` nela, pelo mesmo transporte.
+    async fn definir_opcao(
+        &self,
+        sessao_acp: &str,
+        opcao: &str,
+        valor: &str,
+    ) -> Result<Value, acp::ErroRpc> {
+        match self {
+            Self::Direto(c) => c.definir_opcao(sessao_acp, opcao, valor).await,
+            Self::DiretoInterno(c) => c
+                .definir_opcao(sessao_acp, opcao, valor)
+                .await
+                .map_err(erro_interno_para_rpc),
+            Self::Anfitriao(c) => c.definir_opcao(sessao_acp, opcao, valor).await,
+        }
+    }
+}
+
+struct AgenteVivo {
+    transporte: TransporteAgente,
+    pid: i32,
+    anuncio: acp::Anuncio,
+    entrada: EntradaTabela,
+    modos: Vec<acp::Modo>,
+    /// Opções de configuração de sessão do ACP, como o agente anunciou por
+    /// último (modelo, esforço...).
+    opcoes: Value,
+    /// Modo em que o agente criou ou reabriu a sessão, antes de o motor
+    /// fixar o da sessão (M-18; diagnóstico em `sessao.aberta`).
+    modo_inicial: Option<String>,
+    /// O modo vem de uma opção de configuração (categoria `mode`): o id dela.
+    modo_por_opcao: Option<String>,
+    /// Log privado `<dados>/logs-sessao/<sessao>/acp.log` quando `flag_log_sessao`
+    /// está habilitada e a CLI suporta `O_APPEND` (`C12-05.2`).
+    log_sessao: Option<GerenciadorLogSessao>,
+    /// Ouvinte HTTP/1.1 local (`127.0.0.1:0`) quando o perfil é de repasse (`F8`, §2.9).
+    /// Desliga ao encerrar ou dormir o agente.
+    _repasse: Option<crate::repasse::OuvinteRepasse>,
+}
+
+impl AgenteVivo {
+    fn host_info(&self) -> (Option<String>, Option<i32>) {
+        match &self.transporte {
+            TransporteAgente::Direto { .. } | TransporteAgente::DiretoInterno { .. } => {
+                (None, None)
+            }
+            TransporteAgente::Anfitriao {
+                pid_anfitriao,
+                host_ns,
+                ..
+            } => (Some(host_ns.clone()), Some(*pid_anfitriao)),
+        }
+    }
+
+    fn cliente_anfitriao(&self) -> Option<anfitriao::ClienteAnfitriao> {
+        match &self.transporte {
+            TransporteAgente::Anfitriao { cliente, .. } => Some(cliente.clone()),
+            TransporteAgente::Direto { .. } | TransporteAgente::DiretoInterno { .. } => None,
+        }
+    }
+
+    fn controle_modo(&self) -> ControleModo {
+        match &self.transporte {
+            TransporteAgente::Direto { con, .. } => ControleModo::Direto(con.clone()),
+            TransporteAgente::DiretoInterno { con, .. } => ControleModo::DiretoInterno(con.clone()),
+            TransporteAgente::Anfitriao { cliente, .. } => ControleModo::Anfitriao(cliente.clone()),
+        }
+    }
+
+    async fn definir_modo(&self, sessao_acp: &str, modo: &str) -> Result<(), acp::ErroRpc> {
+        match &self.transporte {
+            TransporteAgente::Direto { con, .. } => con.definir_modo(sessao_acp, modo).await,
+            TransporteAgente::DiretoInterno { con, .. } => con
+                .definir_modo(sessao_acp, modo)
+                .await
+                .map_err(erro_interno_para_rpc),
+            TransporteAgente::Anfitriao { cliente, .. } => {
+                cliente.definir_modo(sessao_acp, modo).await
+            }
+        }
+    }
+
+    async fn definir_opcao(
+        &self,
+        sessao_acp: &str,
+        opcao: &str,
+        valor: &str,
+    ) -> Result<Value, acp::ErroRpc> {
+        match &self.transporte {
+            TransporteAgente::Direto { con, .. } => {
+                con.definir_opcao(sessao_acp, opcao, valor).await
+            }
+            TransporteAgente::DiretoInterno { con, .. } => con
+                .definir_opcao(sessao_acp, opcao, valor)
+                .await
+                .map_err(erro_interno_para_rpc),
+            TransporteAgente::Anfitriao { cliente, .. } => {
+                cliente.definir_opcao(sessao_acp, opcao, valor).await
+            }
+        }
+    }
+
+    fn cancelar(&self, sessao_acp: &str) {
+        match &self.transporte {
+            TransporteAgente::Direto { con, .. } => con.cancelar(sessao_acp),
+            TransporteAgente::DiretoInterno { con, .. } => con.cancelar(sessao_acp),
+            TransporteAgente::Anfitriao { cliente, .. } => cliente.cancelar(sessao_acp),
+        }
+    }
+
+    fn responder_permissao(&self, id: &IdPermissao, opcao: &str, metadados: Option<Value>) {
+        match (&self.transporte, id) {
+            (TransporteAgente::Direto { con, .. }, IdPermissao::Direto(rpc)) => {
+                con.responder_permissao(rpc, opcao);
+            }
+            (TransporteAgente::DiretoInterno { con, .. }, IdPermissao::DiretoInterno(rpc)) => {
+                con.responder_permissao(rpc, opcao);
+            }
+            (TransporteAgente::Anfitriao { cliente, .. }, IdPermissao::Anfitriao(iid)) => {
+                let rx = cliente.responder_permissao(
+                    iid,
+                    json!({"outcome": {"outcome": "selected", "optionId": opcao}}),
+                    metadados,
+                );
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn permissao_cancelada(&self, id: &IdPermissao, metadados: Option<Value>) {
+        match (&self.transporte, id) {
+            (TransporteAgente::Direto { con, .. }, IdPermissao::Direto(rpc)) => {
+                con.permissao_cancelada(rpc);
+            }
+            (TransporteAgente::DiretoInterno { con, .. }, IdPermissao::DiretoInterno(rpc)) => {
+                con.permissao_cancelada(rpc);
+            }
+            (TransporteAgente::Anfitriao { cliente, .. }, IdPermissao::Anfitriao(iid)) => {
+                let rx = cliente.responder_permissao(
+                    iid,
+                    json!({"outcome": {"outcome": "cancelled"}}),
+                    metadados,
+                );
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn enviar_injetado(
+        &self,
+        turno_id: &str,
+        sessao_acp: &str,
+        blocos: &[acp::BlocoPedido],
+        meta: &Value,
+    ) {
+        match &self.transporte {
+            TransporteAgente::Direto { con, .. } => {
+                let rx = con.pedido(sessao_acp, blocos, meta);
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+            TransporteAgente::DiretoInterno { con, .. } => {
+                let b = blocos_para_interno(blocos);
+                let rx = con.pedido(sessao_acp, &b, meta);
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+            TransporteAgente::Anfitriao { cliente, .. } => {
+                let rx = cliente.enviar_prompt(turno_id, sessao_acp, blocos, meta, true);
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+        }
+    }
+
+    async fn encerrar_definitivo(self, pastas: &caminhos::Pastas, sessao: &str) {
+        self.encerrar_processos(pastas, sessao).await;
+        processo::limpar_pastas_da_sessao(&pastas.pastas_da_sessao(sessao));
+    }
+
+    async fn encerrar_processos(self, pastas: &caminhos::Pastas, sessao: &str) {
+        match self.transporte {
+            TransporteAgente::Direto { mut filho, .. }
+            | TransporteAgente::DiretoInterno { mut filho, .. } => {
+                processo::matar_arvore(self.pid);
+                let _ = tokio::time::timeout(Duration::from_secs(2), filho.wait()).await;
+            }
+            TransporteAgente::Anfitriao {
+                cliente,
+                pid_anfitriao,
+                ..
+            } => {
+                let _ = cliente.encerrar().await;
+                if processo::e_da_sessao(self.pid, sessao) {
+                    processo::matar_arvore(self.pid);
+                }
+                if anfitriao::e_anfitriao_da_sessao(pid_anfitriao, sessao) {
+                    processo::matar_arvore(pid_anfitriao);
+                }
+                anfitriao::remover_artefatos(pastas, sessao);
+            }
+        }
+    }
+}
+
+fn identidade_dono(d: &DadosSessao) -> anfitriao::IdentidadeDono {
+    anfitriao::IdentidadeDono {
+        sessao: d.sessao.clone(),
+        agente: d.agente.clone(),
+        pasta: d.pasta.clone(),
+        perfil: d.perfil.clone(),
+    }
+}
+
+fn tipo_ferramenta_estatico(s: &str) -> &'static str {
+    match s {
+        "ler" => "ler",
+        "editar" => "editar",
+        "executar" => "executar",
+        "buscar" => "buscar",
+        "buscar_na_web" => "buscar_na_web",
+        "trocar_modo" => "trocar_modo",
+        "pensar" => "pensar",
+        "mover" => "mover",
+        "apagar" => "apagar",
+        _ => "outro",
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ErroTurnoRpc {
+    codigo: i64,
+    mensagem: String,
+    dados: Option<Value>,
+}
+
+impl From<acp::ErroRpc> for ErroTurnoRpc {
+    fn from(e: acp::ErroRpc) -> Self {
+        Self {
+            codigo: e.codigo,
+            mensagem: e.mensagem,
+            dados: None,
+        }
+    }
+}
+
+impl From<transp_int::ErroRpcInterno> for ErroTurnoRpc {
+    fn from(e: transp_int::ErroRpcInterno) -> Self {
+        Self {
+            codigo: e.codigo,
+            mensagem: e.mensagem,
+            dados: e.dados,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClassificacaoErroRpcAcp {
+    FaltaLogin,
+    LimitePlano {
+        tipo: &'static str,
+        motivo_parada: &'static str,
+    },
+}
+
+/// Classificação fechada de erro JSON-RPC em agentes `acp_v1` (ex.: OpenCode V2
+/// com piloto Google AI Ultra: reauth de 7 dias `invalid_grant`, `invalid_dpop_proof`
+/// e esgotamento da franquia mensal devolvido em HTTP 402).
+fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp> {
+    if e.codigo == acp::ErroRpc::CONEXAO_ENCERRADA {
+        return None;
+    }
+    if e.codigo == acp::ErroRpc::LOGIN_EXIGIDO {
+        return Some(ClassificacaoErroRpcAcp::FaltaLogin);
+    }
+    let msg_low = e.mensagem.to_ascii_lowercase();
+    let dados_txt = e
+        .dados
+        .as_ref()
+        .map(|v| v.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    let texto = if dados_txt.is_empty() {
+        msg_low
+    } else {
+        format!("{msg_low} {dados_txt}")
+    };
+
+    if texto.contains("invalid_grant")
+        || texto.contains("invalid_dpop_proof")
+        || texto.contains("google-ai-plan-reconsent")
+        || texto.contains("auth_required")
+        || texto.contains("authentication required")
+        || texto.contains("sign in again")
+        || texto.contains("re-authenticate")
+        || texto.contains("reconnect")
+        || texto.contains("token expired")
+        || texto.contains("session expired")
+    {
+        return Some(ClassificacaoErroRpcAcp::FaltaLogin);
+    }
+
+    // Limite curto de rajada (1 min, HTTP 429) não esgota o pool mensal do plano.
+    if texto.contains("limiting requests right now") || texto.contains("retrying shortly") {
+        return None;
+    }
+
+    let status_402 = e
+        .dados
+        .as_ref()
+        .and_then(|d| {
+            d.get("status")
+                .or_else(|| d.get("statusCode"))
+                .or_else(|| d.get("status_code"))
+        })
+        .and_then(Value::as_u64)
+        == Some(402)
+        || texto.contains("http 402")
+        || texto.contains("status 402")
+        || texto.contains("status: 402")
+        || texto.contains("402 payment required");
+    if status_402
+        || texto.contains("monthly allowance")
+        || texto.contains("allowance exhausted")
+        || texto.contains("usage limit reached")
+        || texto.contains("quota exceeded")
+        || texto.contains("resource_exhausted")
+    {
+        return Some(ClassificacaoErroRpcAcp::LimitePlano {
+            tipo: "limitado",
+            motivo_parada: "limite_grupo",
+        });
+    }
+
+    None
+}
+
+struct TurnoVivo {
+    id: String,
+    resposta: Option<oneshot::Receiver<Result<Value, ErroTurnoRpc>>>,
+    pedidos: u32,
+    aviso_teto: bool,
+    cancelado: bool,
+    parar: Vec<oneshot::Sender<Resultado>>,
+}
+
+enum IdPermissao {
+    Direto(IdRpc),
+    DiretoInterno(transp_int::IdRpcInterno),
+    Anfitriao(String),
+}
+
+/// Um ACK esperando durabilidade: o que o evento `ev_id` (e os anteriores)
+/// gravou está em alguma geração de `(desde, ate]` do armazenamento.
+#[derive(Clone, Copy)]
+struct AckPendente {
+    desde: u64,
+    ate: u64,
+    ev_id: u64,
+}
+
+struct PermViva {
+    id_rpc: IdPermissao,
+    chamada: String,
+    opcoes: Vec<acp::Opcao>,
+    vence: Instant,
+    tipo: &'static str,
+}
+
+/// CONV-50: pergunta estruturada de formulário pendente (distinta de permissão).
+struct PerguntaViva {
+    definicao: contrato::PerguntaFormulario,
+    turno: Option<String>,
+    vence: Instant,
+}
+
+/// Identificador de regra de auditoria para auto-aprovação estrita da memória do Claude.
+pub const REGRA_MEMORIA_CLAUDE: &str = "memoria_claude_auto_aprovada";
+
+/// Teto do nome da pasta de projeto do Claude (o da referência): acima disso o Claude Code
+/// encurta o nome de um jeito que o motor não reproduz, e a cerca fica fechada.
+const TETO_SLUG_MEMORIA_CLAUDE: usize = 200;
+
+/// Nome da pasta de projeto (`projects/<slug>`) em que o Claude Code guarda a memória da
+/// conversa que roda em `pasta_conversa`: a raiz do git dessa pasta (ou a própria pasta, fora de
+/// git) com tudo que não é letra ou número ASCII virando hífen.
+///
+/// Reproduz a regra de nomeação de projetos do Claude Code,
+/// inclusive no que fica de fora: pasta relativa, worktree (`.git` que não é diretório) e nome
+/// com mais de [`TETO_SLUG_MEMORIA_CLAUDE`] caracteres devolvem `None`, e sem slug não há
+/// auto-aprovação (o pedido vai pra pessoa).
+pub fn slug_memoria_claude_da_pasta(pasta_conversa: &Path) -> Option<String> {
+    use std::path::Component;
+
+    if !pasta_conversa.is_absolute()
+        || pasta_conversa
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut raiz = pasta_conversa;
+    let mut d = pasta_conversa;
+    loop {
+        // Como o `existsSync` + `statSync` da referência: segue atalho; o que não dá pra ler
+        // conta como ausente e a subida continua.
+        if let Ok(meta) = std::fs::metadata(d.join(".git")) {
+            if !meta.is_dir() {
+                return None;
+            }
+            raiz = d;
+            break;
+        }
+        match d.parent() {
+            Some(pai) => d = pai,
+            None => break,
+        }
+    }
+    // A referência troca por unidade UTF-16 (`String.replace` do JavaScript): um caractere fora
+    // do plano básico vira dois hífens, e o teto conta essas unidades.
+    let slug: String = raiz
+        .to_str()?
+        .encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    (!slug.is_empty() && slug.len() <= TETO_SLUG_MEMORIA_CLAUDE).then_some(slug)
+}
+
+/// O arquivo tem mais de um nome (hard link)? Onde não dá pra saber, conta como tem (cerca
+/// fechada).
+fn tem_mais_de_um_nome(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// P1: valida estritamente se `caminho_pedido` é um arquivo `.md` dentro de
+/// `<CLAUDE_CONFIG_DIR>/projects/<slug>/memory/`, após resolução canônica,
+/// recusando qualquer path traversal (`..`), componente `.`, caminho relativo,
+/// extensão diferente de `.md`, pasta irmã ou symlink (em qualquer pai desde
+/// `pasta_config_claude` até o próprio arquivo).
+///
+/// Revisão (#6): o `<slug>` tem que ser o do projeto da PRÓPRIA conversa
+/// ([`slug_memoria_claude_da_pasta`] de `pasta_conversa`). Sem isso, uma sessão no projeto A com
+/// instrução injetada gravaria `projects/<slug-de-B>/memory/MEMORY.md` sem ninguém aprovar, e a
+/// memória envenenada entraria nas conversas do projeto B. Arquivo que já existe com mais de um
+/// nome (hard link) também é recusado: a escrita cairia em outro arquivo, fora da cerca.
+pub fn validar_caminho_memoria_claude(
+    pasta_config_claude: &Path,
+    pasta_conversa: &Path,
+    caminho_pedido: &str,
+) -> Result<PathBuf, &'static str> {
+    use std::path::Component;
+
+    if caminho_pedido.is_empty()
+        || caminho_pedido.contains('\0')
+        || caminho_pedido.contains('\\')
+        || caminho_pedido.contains("//")
+        || caminho_pedido.ends_with('/')
+    {
+        return Err("caminho_malformado");
+    }
+
+    let path_pedido = Path::new(caminho_pedido);
+    if !path_pedido.is_absolute() {
+        return Err("caminho_nao_absoluto");
+    }
+
+    // Rejeita sintaticamente qualquer `.`, `..` ou prefixo antes de tocar o disco.
+    for comp in path_pedido.components() {
+        match comp {
+            Component::RootDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err("path_traversal_ou_componente_invalido");
+            }
+        }
+    }
+
+    // `<CLAUDE_CONFIG_DIR>` precisa existir como diretório real e não ser symlink.
+    let meta_cfg =
+        std::fs::symlink_metadata(pasta_config_claude).map_err(|_| "pasta_config_indisponivel")?;
+    if meta_cfg.file_type().is_symlink() {
+        return Err("symlink_na_pasta_config");
+    }
+    if !meta_cfg.is_dir() {
+        return Err("pasta_config_nao_e_diretorio");
+    }
+    let config_canon =
+        std::fs::canonicalize(pasta_config_claude).map_err(|_| "falha_canonicalize_config")?;
+
+    let rel = path_pedido
+        .strip_prefix(&config_canon)
+        .or_else(|_| path_pedido.strip_prefix(pasta_config_claude))
+        .map_err(|_| "fora_da_pasta_config")?;
+
+    let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => segs.push(s),
+            _ => return Err("componente_relativo_invalido"),
+        }
+    }
+
+    // Estrutura estrita: projects / <slug> / memory / [subpastas...] / <nome>.md
+    if segs.len() < 4 {
+        return Err("estrutura_fora_de_memory");
+    }
+    if segs[0] != "projects" {
+        return Err("fora_de_projects");
+    }
+    let Some(slug) = segs[1].to_str() else {
+        return Err("slug_invalido");
+    };
+    if slug.is_empty() || slug == "." || slug == ".." || slug.contains(['/', '\\', '\0']) {
+        return Err("slug_invalido");
+    }
+    if segs[2] != "memory" {
+        return Err("fora_de_memory");
+    }
+    // Só a memória do projeto desta conversa; a de qualquer outro projeto pede a pessoa.
+    let Some(slug_da_conversa) = slug_memoria_claude_da_pasta(pasta_conversa) else {
+        return Err("conversa_sem_projeto_de_memoria");
+    };
+    if slug != slug_da_conversa {
+        return Err("memoria_de_outro_projeto");
+    }
+    let Some(nome_arq) = segs.last().and_then(|s| s.to_str()) else {
+        return Err("nome_arquivo_invalido");
+    };
+    let Some(stem) = nome_arq.strip_suffix(".md") else {
+        return Err("extensao_nao_md");
+    };
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err("nome_arquivo_invalido");
+    }
+
+    // Inspeciona passo a passo cada componente sob `config_canon` sem seguir symlinks.
+    let mut atual = config_canon.clone();
+    let mut ultimo_existente = config_canon.clone();
+    let mut encontrou_ausente = false;
+    let total = segs.len();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        atual.push(seg);
+        let e_arquivo_final = idx + 1 == total;
+        match std::fs::symlink_metadata(&atual) {
+            Ok(meta) => {
+                if encontrou_ausente {
+                    return Err("estado_filesystem_inconsistente");
+                }
+                if meta.file_type().is_symlink() {
+                    return Err("symlink_proibido");
+                }
+                if e_arquivo_final {
+                    if !meta.is_file() {
+                        return Err("alvo_nao_e_arquivo");
+                    }
+                    if tem_mais_de_um_nome(&meta) {
+                        return Err("hard_link_proibido");
+                    }
+                } else if !meta.is_dir() {
+                    return Err("pai_nao_e_diretorio");
+                }
+                ultimo_existente = atual.clone();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                encontrou_ausente = true;
+            }
+            Err(_) => {
+                return Err("erro_inspecao_caminho");
+            }
+        }
+    }
+
+    // Confirmação canônica estrita: o prefixo existente mais profundo não pode desviar
+    // de `config_canon` (e, se `memory/` já existe, deve estar estritamente dentro dele).
+    let canon_existente =
+        std::fs::canonicalize(&ultimo_existente).map_err(|_| "falha_canonicalize_alvo")?;
+    if canon_existente != ultimo_existente || !canon_existente.starts_with(&config_canon) {
+        return Err("divergencia_canonica");
+    }
+    let pasta_memory = config_canon.join("projects").join(slug).join("memory");
+    if let Ok(meta_mem) = std::fs::symlink_metadata(&pasta_memory) {
+        if meta_mem.file_type().is_symlink() || !meta_mem.is_dir() {
+            return Err("symlink_proibido");
+        }
+        let memory_canon =
+            std::fs::canonicalize(&pasta_memory).map_err(|_| "falha_canonicalize_memory")?;
+        if memory_canon != pasta_memory
+            || (ultimo_existente.starts_with(&pasta_memory)
+                && !canon_existente.starts_with(&memory_canon))
+        {
+            return Err("escapou_de_memory");
+        }
+    }
+
+    Ok(atual)
+}
+
+fn coletar_caminhos_do_pedido_memoria(f: &acp::Ferramenta, params_crus: &str) -> Vec<String> {
+    let mut caminhos: Vec<String> = Vec::new();
+    let mut adicionar = |s: &str| {
+        if !caminhos.iter().any(|x| x == s) {
+            caminhos.push(s.to_owned());
+        }
+    };
+    for l in &f.locais {
+        adicionar(&l.caminho);
+    }
+    for c in f.conteudo.iter().flatten() {
+        if let Conteudo::Diff { caminho, .. } = c {
+            adicionar(caminho);
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(params_crus) {
+        let mut fontes = Vec::new();
+        fontes.push(&v);
+        if let Some(tc) = v.get("toolCall") {
+            fontes.push(tc);
+            if let Some(ri) = tc.get("rawInput") {
+                fontes.push(ri);
+            }
+            if let Some(inp) = tc.get("input") {
+                fontes.push(inp);
+            }
+        }
+        for obj in fontes {
+            for chave in [
+                "file_path",
+                "path",
+                "filePath",
+                "target_file",
+                "destination",
+            ] {
+                if let Some(s) = obj.get(chave).and_then(Value::as_str) {
+                    adicionar(s);
+                }
+            }
+            if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+                for ed in edits {
+                    for chave in ["file_path", "path", "filePath"] {
+                        if let Some(s) = ed.get(chave).and_then(Value::as_str) {
+                            adicionar(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    caminhos
+}
+
+/// P1: decide se um pedido de permissão pode ser auto-aprovado com `PermitirUmaVez`
+/// por ser escrita/edição exclusiva em `.md` sob `<CLAUDE_CONFIG_DIR>/projects/<slug>/memory/`,
+/// com `<slug>` do projeto da própria conversa (`pasta_conversa`).
+/// Qualquer dúvida, agente diferente de Claude, operação diferente de `editar`, caminho
+/// ausente/inválido/symlink/hard link/traversal, memória de outro projeto ou ausência de opção
+/// `PermitirUmaVez` retorna `None` (cai na aprovação humana normal).
+#[allow(clippy::too_many_arguments)]
+pub fn avaliar_auto_aprovacao_memoria_claude(
+    agente: &str,
+    pasta_config_variavel: Option<&str>,
+    pasta_config_claude: &Path,
+    pasta_conversa: &Path,
+    tipo_ferramenta: &str,
+    ferramenta: &acp::Ferramenta,
+    params_crus: &str,
+    opcoes: &[acp::Opcao],
+) -> Option<(String, Vec<PathBuf>)> {
+    if agente != "claude"
+        || pasta_config_variavel != Some("CLAUDE_CONFIG_DIR")
+        || tipo_ferramenta != "editar"
+    {
+        return None;
+    }
+    let permitir = opcoes
+        .iter()
+        .find(|o| o.tipo == Some(TipoOpcao::PermitirUmaVez))?;
+    let caminhos = coletar_caminhos_do_pedido_memoria(ferramenta, params_crus);
+    if caminhos.is_empty() {
+        return None;
+    }
+    let mut validados = Vec::with_capacity(caminhos.len());
+    for c in &caminhos {
+        match validar_caminho_memoria_claude(pasta_config_claude, pasta_conversa, c) {
+            Ok(canon) => validados.push(canon),
+            Err(_) => return None,
+        }
+    }
+    Some((permitir.id.clone(), validados))
+}
+
+/// P-22: se "permitir sempre" num pedido de escrita pode valer como troca
+/// para o modo que aceita edições. `Ok` traz o identificador desse modo no
+/// agente; `Err` traz o motivo de "sem efeito" para quem escolher a opção.
+pub fn sempre_em_escrita(
+    pol: &crate::politica::Politica,
+    entrada: &EntradaTabela,
+) -> Result<String, &'static str> {
+    if pol.regras.permitir_sempre_proibido || entrada.sessao.permitir_sempre_persiste {
+        return Err("permitir_sempre_proibido");
+    }
+    if !pol.modo_permitido(ClasseModo::AceitaEdicoes) {
+        return Err("modo_aceita_edicoes_nao_permitido");
+    }
+    entrada
+        .modo_da_classe(ClasseModo::AceitaEdicoes)
+        .map(str::to_owned)
+        .ok_or("modo_aceita_edicoes_nao_permitido")
+}
+
+struct Sessao {
+    m: Arc<Motor>,
+    d: DadosSessao,
+    rx: mpsc::UnboundedReceiver<Msg>,
+    /// Agente vivo (e processo), se acordado.
+    ag: Option<AgenteVivo>,
+    /// Máquina de fim de turno real (ativa somente para `transporte = adaptador_interno`).
+    maquina: Option<MaquinaTurnoReal>,
+    /// C12-05.2: teto duro de 16 MiB atingido durante turno ativo; encerra o processo ao fechar/cancelar o turno.
+    encerrar_por_log_16mib: bool,
+    /// Evita stat em `acp.log` a cada pedaço de texto em rajadas de alta taxa (`C12-22`).
+    ultimo_check_log: Option<Instant>,
+    /// C12-13.3: modelo efetivo capturado no início do turno em execução (mudança mid-turn só vale no próximo).
+    modelo_efetivo_turno: Option<String>,
+    /// C12-13.5: acumulador limitado (4 KiB) do texto do agente no turno atual para classificação canônica.
+    texto_turno_buf: String,
+    /// C12-13.5 / TC12-08: ferramentas concluídas no turno atual (impede falso positivo sem erro RPC).
+    ferramentas_concluidas_turno: u32,
+    /// Evita emissão duplicada de `limite` / `conta.estado` no mesmo turno.
+    bloqueio_classificado_turno: bool,
+    /// C12-14.2: próximo instante da leitura periódica `/usage` (somente quando habilitada na tabela).
+    proxima_leitura_uso: Option<Instant>,
+    /// `sessao.parar` em `Ocioso` com comandos promovidos em 2º plano (`C12-06.5`).
+    parar_segundo_plano: Vec<oneshot::Sender<Resultado>>,
+    turno: Option<TurnoVivo>,
+    perms: HashMap<String, PermViva>,
+    perguntas: HashMap<String, PerguntaViva>,
+    segundo_plano_ate: Option<Instant>,
+    /// CONV-88: início do 2º plano no relógio monotônico. O teto de 6 h conta
+    /// daqui: relógio de parede que volta não estica o trabalho.
+    segundo_plano_inicio: Option<Instant>,
+    negadas: HashSet<String>,
+    ferramentas: HashMap<String, (&'static str, String)>,
+    saidas: HashMap<String, String>,
+    troca_autorizada: bool,
+    /// P-22: "permitir sempre" respondido por pessoa num pedido de escrita:
+    /// (pedido, modo de destino). Vale só para o próximo anúncio de modo.
+    troca_por_sempre: Option<(String, String)>,
+    modo_incerto: bool,
+    matar_em: Option<(Instant, CodigoErro)>,
+    atividade: Instant,
+    aviso_retido: bool,
+    aviso_vaga: bool,
+    /// M-72, disco cheio: eventos de estado que não puderam ser gravados,
+    /// na ordem, gravados antes de qualquer outro evento da sessão quando o
+    /// disco voltar. Eventos de estado nunca são descartados.
+    retidos_disco: Vec<EventoNovo>,
+    /// Pedaços de texto perdidos com o disco cheio, que viram um `lacuna`.
+    perdidos_disco: Option<Value>,
+    /// Já reagiu ao disco cheio (turno cancelado) neste episódio.
+    reagiu_disco: bool,
+    /// ADR-002: lease curto de presença de visualização (`sessao.presenca`).
+    observada_ate: Option<Instant>,
+    /// ADR-001: fila de ACK aguardando durabilidade no `redb` antes de ir ao
+    /// anfitrião.
+    acks_pendentes: VecDeque<AckPendente>,
+    /// Observador da geração durável do `redb`.
+    duravel_rx: watch::Receiver<u64>,
+    /// Gravações desta sessão que deram certo: diz se o tratamento de um evento
+    /// do anfitrião já gravou o estado (a geração do `redb` é de todas as sessões).
+    gravacoes: u64,
+    /// `(anterior, atual)` do `ultimo_ev_host` durante o tratamento de um evento
+    /// do anfitrião (ver `segurar_ev_host`).
+    ev_host: Option<(u64, u64)>,
+    /// ADR-001: uma gravação desta sessão falhou (ou o lote dela pode ter se
+    /// perdido numa reabertura do armazenamento) e o estado inteiro ainda não
+    /// foi regravado com sucesso. Enquanto isso, nenhum ACK sai para o
+    /// anfitrião: ele é cumulativo, e confirmar um evento seguinte confirmaria
+    /// também o que falhou. Quem solta é a próxima gravação que der certo
+    /// (`gravar_com`), que leva junto o que ficou retido.
+    acks_presos: bool,
+    /// Solto depois de preso (a geração de antes da regravação): o ACK do
+    /// último evento já tratado entra na fila na próxima drenagem, fora do meio
+    /// do tratamento de um evento.
+    acks_refazer: Option<u64>,
+    /// Próxima tentativa de regravar o estado preso (espera que dobra até
+    /// `REGRAVAR_MAX`). Com o disco cheio, quem volta a gravar é `vigiar_disco`.
+    regravar_em: Option<Instant>,
+    regravar_espera: Duration,
+    /// ADR-001: sessão adotada com servidores MCP precisa religar pontes quando
+    /// o motor reconectar ao servidor.
+    mcp_pendente_religar: bool,
+}
+
+fn erro_ag(c: CodigoErro, frase: impl Into<String>) -> Erro {
+    Erro::novo(c, frase)
+}
+
+fn campo(c: &str) -> Erro {
+    let mut e = Erro::novo(
+        contrato::CAMPO_INVALIDO,
+        format!("Campo ausente ou inválido: {c}."),
+    );
+    e.detalhes = Some(json!({"campo": c}));
+    e
+}
+
+const ORIGENS: [&str; 4] = ["pessoa", "aplicativo", "colega", "rotina"];
+
+/// Volta da marca de cota que acompanha a conta sem licença (`ClassificacaoTurno::SemLicenca`).
+/// O perfil fica em `erro`/`sem_licenca` no serviço até um turno ou uma conferência da conta dar
+/// certo (`conta.estado` com `autenticado: true`); esta janela só segura o grupo do modelo.
+const SEM_LICENCA_VOLTA_S: u64 = 6 * 3_600;
+
+/// Regra P-10: o texto não pode imitar a marca de origem.
+pub fn neutralizar(t: &str) -> String {
+    t.replace("[origem:", "(origem:")
+        .replace("[Origem:", "(Origem:")
+        .replace("[ORIGEM:", "(ORIGEM:")
+}
+
+fn meta_da_sessao(
+    e: &EntradaTabela,
+    pol_sem_permissao: bool,
+    pessoal: bool,
+    projeto: bool,
+) -> Value {
+    // Sem caminho de opções na tabela, o agente não recebe `_meta` nenhum.
+    if e.sessao.opcoes_meta.is_empty() {
+        return Value::Null;
+    }
+    let mut opcoes = serde_json::Map::new();
+    if let Some(c) = &e.sessao.campo_fontes_config {
+        let mut fontes: Vec<String> = Vec::new();
+        if pessoal {
+            fontes.extend(e.sessao.fontes_config_pessoal.iter().cloned());
+        }
+        if projeto {
+            fontes.extend(e.sessao.fontes_config_do_projeto.iter().cloned());
+        }
+        opcoes.insert(c.clone(), json!(fontes));
+    }
+    if !pol_sem_permissao {
+        for (k, v) in &e.sessao.opcoes_sem_modo_sem_permissao {
+            opcoes.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+    }
+    for p in &e.sessao.opcoes_proibidas {
+        opcoes.remove(p);
+    }
+    let mut v = Value::Object(opcoes);
+    for parte in e.sessao.opcoes_meta.split('.').rev() {
+        v = json!({ parte: v });
+    }
+    v
+}
+
+async fn ler_stderr(sessao: String, m: Arc<Motor>, err: tokio::process::ChildStderr) {
+    use tokio::io::AsyncBufReadExt;
+    let mut l = tokio::io::BufReader::new(err).lines();
+    while let Ok(Some(linha)) = l.next_line().await {
+        let t = m.mascara.texto(&linha).unwrap_or(linha);
+        eprintln!("motor: [agente {sessao}] {t}");
+    }
+}
+
+/// Sobe o agente, faz o `initialize` e cria ou reabre a sessão no agente.
+/// O terceiro elemento da tupla é o último `ev_id` descartado durante a
+/// reprodução do histórico (`M-37`) em modo anfitrião persistente (`0` no modo direto).
+async fn subir_agente(
+    m: &Arc<Motor>,
+    d: &DadosSessao,
+    nova: bool,
+) -> Result<(AgenteVivo, acp::SessaoAgente, u64), Erro> {
+    let qualquer = m.tabela.entrada_para_instalada(&d.agente).ok_or_else(|| {
+        erro_ag(
+            contrato::AGENTE_DESCONHECIDO,
+            "Agente fora da tabela de agentes.",
+        )
+    })?;
+    let exe = processo::achar_executavel(&qualquer.executavel).ok_or_else(|| {
+        erro_ag(
+            contrato::AGENTE_NAO_INSTALADO,
+            "O agente não está instalado nesta máquina.",
+        )
+    })?;
+    // C12-03.2: guarda de integridade pré-spawn (`O_NOFOLLOW`, somente leitura, SHA-256).
+    if let Err(e) = motor_provedor_interno::integridade::verificar_antes_de_subir(
+        &m.pastas.dados,
+        &qualquer.id,
+        &exe,
+        qualquer.sha256_binario.as_deref(),
+    ) {
+        return Err(erro_ag(
+            contrato::CLI_INTEGRIDADE_VIOLADA,
+            format!("Integridade do executável recusada antes de subir: {e}."),
+        ));
+    }
+    // M-43 / C10-28: só perfil de chave de API entrega chave (arquivo local ou
+    // `pedido` `credencial_agente.obter` para perfis geridos). Com login no
+    // próprio agente, o motor não lê nada do perfil além do tipo e o agente não
+    // recebe variável de credencial nenhuma (M-41).
+    let perfil_meta = m.segredos.perfil(&d.perfil);
+    let tipo = perfil_meta.as_ref().map(|p| p.tipo);
+    let login_no_agente = tipo == Some(crate::agentes::TipoCredencial::LoginNoAgente);
+    let chave = if let Some(ref pm) = perfil_meta
+        && pm.tipo == crate::agentes::TipoCredencial::ChaveApi
+    {
+        m.obter_chave_api_perfil(
+            &d.perfil,
+            pm,
+            Some(&d.sessao),
+            contrato::FinalidadeCredencialAgente::Sessao,
+        )
+        .await?
+    } else {
+        None
+    };
+    if let Some(c) = &chave {
+        m.mascara.registrar(c.segredo.expor());
+    }
+    let pol = m.politica();
+    if login_no_agente && !pol.regras.permitir_login_no_agente {
+        let mut e = erro_ag(
+            contrato::PERFIL_TIPO_NAO_ACEITO,
+            "Perfil de login no próprio agente: a política local não libera (permitir_login_no_agente).",
+        );
+        e.detalhes = Some(json!({"regra": "permitir_login_no_agente"}));
+        return Err(e);
+    }
+    // ADR-001: falha fechada se ainda houver anfitrião vivo (ou descritor
+    // ilegível) para esta sessão, nos dois modos: nunca sobe um segundo agente
+    // para a mesma sessão, nunca sobrescreve o soquete e nunca recria as pastas
+    // da sessão (M-47) que o agente vivo daquele anfitrião ainda usa.
+    if anfitriao::tem_anfitriao_vivo(&m.pastas, &d.sessao) {
+        return Err(erro_ag(
+            contrato::AGENTE_FALHOU_AO_INICIAR,
+            "Já existe um anfitrião vivo (ou descritor ilegível) para esta sessão; não é seguro subir outro agente.",
+        ));
+    }
+    // C10-07.3: confere a raiz do perfil antes de cada subida (sem abrir `config/`).
+    if let Err(e) = m.segredos.conferir_permissoes_raiz_perfil(&d.perfil) {
+        m.emitir(vec![EventoNovo::novo(
+            "erro",
+            Some(&d.sessao),
+            None,
+            json!({
+                "codigo": e.codigo,
+                "mensagem": e.mensagem,
+                "pode_repetir": e.pode_repetir,
+                "perfil": d.perfil,
+                "detalhes": e.detalhes,
+            }),
+        )]);
+        return Err(e);
+    }
+    // C10-08.2: partida serializada por perfil (subida até initialize + session/new|resume|load)
+    // e bloqueio imediato se o perfil estiver em manutenção exclusiva.
+    let _guarda_partida = m.adquirir_partida_perfil(&d.perfil, &d.agente).await?;
+    let pasta_perfil = m.segredos.pasta_config_do_perfil(&d.perfil);
+    processo::preparar_pastas_do_perfil(qualquer, &pasta_perfil).map_err(|e| {
+        erro_ag(
+            contrato::AGENTE_FALHOU_AO_INICIAR,
+            format!("A pasta do perfil não ficou pronta: {e}."),
+        )
+    })?;
+    let pasta_sessao = m.pastas.pastas_da_sessao(&d.sessao);
+    if !qualquer.credenciais.pastas_novas.is_empty() {
+        caminhos::criar_pasta_privada(&m.pastas.execucao)
+            .and_then(|_| processo::garantir_pasta_privada(&m.pastas.execucao.join("a")))
+            .and_then(|_| processo::preparar_pastas_da_sessao(qualquer, &pasta_sessao))
+            .map_err(|e| {
+                erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    format!("A pasta da sessão não ficou pronta: {e}."),
+                )
+            })?;
+    }
+    let mut amb = AmbienteAgente::montar_com_variante(
+        qualquer,
+        chave.as_ref().map(|c| &c.segredo),
+        chave.as_ref().and_then(|c| c.variante.as_deref()),
+        &pasta_perfil,
+        Some(&pasta_sessao),
+        &d.sessao,
+    );
+    // F12: o agente acha o `orq-chave` sem depender de HOME/XDG (a pasta da casa pode ser outra).
+    amb.vars.insert(
+        crate::orq_chave::VAR_MOTOR.into(),
+        m.exe_motor.as_os_str().to_owned(),
+    );
+    amb.vars.insert(
+        crate::orq_chave::VAR_SOQUETE.into(),
+        crate::orq_chave::caminho_soquete(&m.pastas, &d.sessao).into_os_string(),
+    );
+    let repasse = if perfil_meta.as_ref().is_some_and(|p| p.repasse) {
+        let Some(cfg_rep) = &qualquer.repasse else {
+            return Err(erro_ag(
+                contrato::PERFIL_TIPO_NAO_ACEITO,
+                "Este agente não suporta perfil de repasse na tabela.",
+            ));
+        };
+        let ouvinte = crate::repasse::OuvinteRepasse::iniciar(
+            m.clone(),
+            d.sessao.clone(),
+            d.perfil.clone(),
+            cfg_rep.cabecalhos_permitidos.clone(),
+        )
+        .await?;
+        amb.aplicar_repasse(qualquer, ouvinte.url_base());
+        Some(ouvinte)
+    } else {
+        None
+    };
+    let mut args_cli = qualquer.argumentos.clone();
+    let flags_pasta =
+        processo::argumentos_de_pasta_perfil(qualquer, &pasta_perfil).map_err(|e| {
+            erro_ag(
+                contrato::PERFIL_PERMISSOES_INSEGURAS,
+                format!("Subpasta do perfil inválida: {e}."),
+            )
+        })?;
+    args_cli.extend(flags_pasta);
+    // C12-05.2: log privado sob `<dados>/logs-sessao/<sessao>/acp.log` somente quando
+    // a tabela configura `flag_log_sessao` E confirma `log_suporta_o_append = true`.
+    let log_sessao = if let Some(ref flag_log) = qualquer.sessao.flag_log_sessao
+        && qualquer.sessao.log_suporta_o_append
+    {
+        let g = GerenciadorLogSessao::preparar(&m.pastas.dados, &d.sessao, true).map_err(|e| {
+            erro_ag(
+                contrato::AGENTE_FALHOU_AO_INICIAR,
+                format!("Não foi possível preparar o log privado da sessão: {e}."),
+            )
+        })?;
+        args_cli.push(flag_log.clone());
+        args_cli.push(g.caminho().to_string_lossy().into_owned());
+        Some(g)
+    } else {
+        None
+    };
+    let mcp: Vec<acp::ServidorMcp> = d
+        .servidores_ferramentas
+        .iter()
+        .map(|s| acp::ServidorMcp {
+            nome: s.nome.clone(),
+            comando: m.exe_motor.display().to_string(),
+            args: vec![
+                "ponte-mcp".into(),
+                "--sessao".into(),
+                d.sessao.clone(),
+                "--servidor".into(),
+                s.nome.clone(),
+            ],
+        })
+        .collect();
+
+    if m.cfg.anfitriao_persistente {
+        let boot = anfitriao::preparar_bootstrap(
+            &d.sessao,
+            identidade_dono(d),
+            &exe,
+            &args_cli,
+            &amb,
+            pol.regras.privilegio_liberado,
+        );
+        let (cliente, mut rx, _snap, desc) = anfitriao::subir(
+            &m.exe_motor,
+            &m.pastas,
+            boot,
+            m.cfg.teto_diario_anfitriao_bytes,
+            m.cfg.prazo_orfao_anfitriao,
+        )
+        .await
+        .map_err(|e| {
+            processo::limpar_pastas_da_sessao(&pasta_sessao);
+            erro_ag(
+                contrato::AGENTE_FALHOU_AO_INICIAR,
+                format!("O anfitrião do agente não subiu: {e}."),
+            )
+        })?;
+        // Encerra o anfitrião e o agente, apaga os artefatos e as pastas da sessão.
+        let falha_host = |e: Erro| {
+            anfitriao::encerrar_por_descritor(&m.pastas, &desc);
+            e
+        };
+        let mut anuncio = match tokio::time::timeout(
+            Duration::from_secs(30),
+            cliente.inicializar("motor", crate::VERSAO_MOTOR),
+        )
+        .await
+        {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
+                return Err(falha_host(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    format!("initialize falhou: {e}"),
+                )));
+            }
+            Err(_) => {
+                return Err(falha_host(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente não respondeu ao initialize.",
+                )));
+            }
+        };
+        if !qualquer.usa_adaptador_interno()
+            && anuncio.protocolo != u64::from(motor_acp::VERSAO_ACP)
+        {
+            return Err(falha_host(erro_ag(
+                contrato::AGENTE_PROTOCOLO,
+                "O agente não fala ACP versão 1.",
+            )));
+        }
+        let versao = qualquer.versao_de(&anuncio);
+        let Some(entrada_tab) = m.tabela.entrada(&d.agente, &versao).cloned() else {
+            let mut e = erro_ag(
+                contrato::AGENTE_VERSAO_DESCONHECIDA,
+                format!("A versão {versao} do agente não está na tabela de agentes."),
+            );
+            e.detalhes = Some(json!({"versao": versao}));
+            return Err(falha_host(e));
+        };
+        // Entrada que a tabela ainda não valida para sessão (falta medição).
+        if let Some(motivo) = &entrada_tab.desligada {
+            let mut e = erro_ag(
+                contrato::AGENTE_VERSAO_DESCONHECIDA,
+                format!("A entrada da tabela para este agente está desligada: {motivo}"),
+            );
+            e.detalhes = Some(json!({"versao": versao, "desligada": motivo}));
+            return Err(falha_host(e));
+        }
+        // Agente sem `agentInfo` (a versão veio de outro lugar, pela tabela): o
+        // anúncio leva o nome da tabela e a versão lida, para o contrato.
+        if anuncio.agente.get("version").and_then(Value::as_str) != Some(versao.as_str()) {
+            let nome = anuncio
+                .agente
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| json!(entrada_tab.nome));
+            anuncio.agente = json!({"name": nome, "version": versao});
+        }
+        let meta = meta_da_sessao(
+            &entrada_tab,
+            pol.modo_permitido(ClasseModo::SemPermissao),
+            d.carregar_config_pessoal,
+            d.carregar_config_do_projeto,
+        );
+        let r = if nova {
+            if d.instrucoes.is_some() && !anuncio.instrucoes {
+                let mut e = erro_ag(
+                    contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+                    "O agente não aceita instruções anexadas.",
+                );
+                e.detalhes = Some(json!({"recurso": "instrucoes"}));
+                return Err(falha_host(e));
+            }
+            cliente
+                .nova_sessao(&d.pasta, &mcp, &meta, d.instrucoes.as_deref())
+                .await
+        } else {
+            let id = d.sessao_acp.clone().unwrap_or_default();
+            cliente
+                .reabrir_sessao(&anuncio, &id, &d.pasta, &mcp, &meta)
+                .await
+        };
+        let mut sa = r.map_err(|e| {
+            if e.exige_login() {
+                m.emitir(vec![EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({"perfil": d.perfil, "autenticado": false, "falta_login": true}),
+                )]);
+                return falha_host(erro_ag(
+                    contrato::PERFIL_SEM_LOGIN,
+                    "O agente diz que falta login neste perfil. Entre pelo fluxo do próprio agente: motor perfil login <perfil>.",
+                ));
+            }
+            falha_host(erro_ag(
+                contrato::AGENTE_FALHOU_AO_INICIAR,
+                format!("O agente não abriu a sessão: {e}"),
+            ))
+        })?;
+        let ultimo_ev = if !nova {
+            descartar_reproducao_anfitriao(&d.sessao, &cliente, &mut rx).map_err(falha_host)?
+        } else {
+            0
+        };
+        // Agente que não anuncia modo nenhum pelo ACP: vale o modo em que a
+        // tabela diz que ele roda, e só ele (a sessão não troca de modo).
+        if sa.modos.is_empty()
+            && let Some(fixo) = &entrada_tab.sessao.modo_fixo
+        {
+            sa.modos = vec![acp::Modo {
+                id: fixo.clone(),
+                nome: fixo.clone(),
+                descricao: None,
+            }];
+            sa.modo_atual = Some(fixo.clone());
+        }
+        let ag = AgenteVivo {
+            transporte: TransporteAgente::Anfitriao {
+                cliente,
+                rx,
+                pid_anfitriao: desc.pid_anfitriao,
+                host_ns: desc.host_ns,
+            },
+            pid: desc.pid_agente,
+            anuncio,
+            entrada: entrada_tab,
+            modos: sa.modos.clone(),
+            opcoes: sa.opcoes_config.clone(),
+            modo_inicial: sa.modo_atual.clone(),
+            modo_por_opcao: sa.modo_por_opcao.clone(),
+            log_sessao,
+            _repasse: repasse,
+        };
+        return Ok((ag, sa, ultimo_ev));
+    }
+
+    let mut filho = processo::subir(
+        &exe,
+        &args_cli,
+        Path::new(&d.pasta),
+        amb,
+        pol.regras.privilegio_liberado,
+    )
+    .map_err(|e| {
+        processo::limpar_pastas_da_sessao(&pasta_sessao);
+        erro_ag(
+            contrato::AGENTE_FALHOU_AO_INICIAR,
+            format!("O agente não subiu: {e}."),
+        )
+    })?;
+    let pid = filho.id().unwrap_or(0) as i32;
+    // SEG-06: aplica hierarquia explícita de `oom_score_adj` (agente=+200, filhos=+600)
+    // com degradação graciosa se o kernel/contêiner recusar.
+    if pid > 0 {
+        let _ = processo::aplicar_oom_hierarquia(pid, &d.sessao);
+    }
+    let (Some(entrada), Some(saida)) = (filho.stdin.take(), filho.stdout.take()) else {
+        processo::matar_arvore(pid);
+        processo::limpar_pastas_da_sessao(&pasta_sessao);
+        return Err(erro_ag(
+            contrato::AGENTE_FALHOU_AO_INICIAR,
+            "Sem entrada ou saída padrão do agente.",
+        ));
+    };
+    if let Some(err) = filho.stderr.take() {
+        tokio::spawn(ler_stderr(d.sessao.clone(), m.clone(), err));
+    }
+    let falha = |pid: i32, e: Erro| {
+        processo::matar_arvore(pid);
+        processo::limpar_pastas_da_sessao(&pasta_sessao);
+        e
+    };
+    if qualquer.usa_adaptador_interno() {
+        let (con, mut rx) = ConexaoInterna::nova(entrada, saida);
+        let mut anuncio_int = match tokio::time::timeout(
+            Duration::from_secs(30),
+            con.inicializar("motor", crate::VERSAO_MOTOR),
+        )
+        .await
+        {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
+                return Err(falha(
+                    pid,
+                    erro_ag(
+                        contrato::AGENTE_FALHOU_AO_INICIAR,
+                        format!("initialize falhou: {e}"),
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(falha(
+                    pid,
+                    erro_ag(
+                        contrato::AGENTE_FALHOU_AO_INICIAR,
+                        "O agente não respondeu ao initialize.",
+                    ),
+                ));
+            }
+        };
+        let mut anuncio = anuncio_interno_para_acp(anuncio_int.clone());
+        let versao = qualquer.versao_de(&anuncio);
+        let Some(entrada_tab) = m.tabela.entrada(&d.agente, &versao).cloned() else {
+            let mut e = erro_ag(
+                contrato::AGENTE_VERSAO_DESCONHECIDA,
+                format!("A versão {versao} do agente não está na tabela de agentes."),
+            );
+            e.detalhes = Some(json!({"versao": versao}));
+            return Err(falha(pid, e));
+        };
+        if let Some(motivo) = &entrada_tab.desligada {
+            let mut e = erro_ag(
+                contrato::AGENTE_VERSAO_DESCONHECIDA,
+                format!("A entrada da tabela para este agente está desligada: {motivo}"),
+            );
+            e.detalhes = Some(json!({"versao": versao, "desligada": motivo}));
+            return Err(falha(pid, e));
+        }
+        if anuncio.agente.get("version").and_then(Value::as_str) != Some(versao.as_str()) {
+            let nome = anuncio
+                .agente
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| json!(entrada_tab.nome));
+            anuncio.agente = json!({"name": nome, "version": versao});
+            anuncio_int.agente = anuncio.agente.clone();
+        }
+        let meta = meta_da_sessao(
+            &entrada_tab,
+            pol.modo_permitido(ClasseModo::SemPermissao),
+            d.carregar_config_pessoal,
+            d.carregar_config_do_projeto,
+        );
+        let mcp_int = mcp_para_interno(&mcp);
+        let r = if nova {
+            if d.instrucoes.is_some() && !anuncio.instrucoes {
+                let mut e = erro_ag(
+                    contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+                    "O agente não aceita instruções anexadas.",
+                );
+                e.detalhes = Some(json!({"recurso": "instrucoes"}));
+                return Err(falha(pid, e));
+            }
+            con.nova_sessao(&d.pasta, &mcp_int, &meta, d.instrucoes.as_deref())
+                .await
+        } else {
+            let id = d.sessao_acp.clone().unwrap_or_default();
+            con.reabrir_sessao(&anuncio_int, &id, &d.pasta, &mcp_int, &meta)
+                .await
+        };
+        let mut sa = r.map(sessao_interna_para_acp).map_err(|e| {
+            if e.exige_login() {
+                m.emitir(vec![EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({"perfil": d.perfil, "autenticado": false, "falta_login": true}),
+                )]);
+                return falha(
+                    pid,
+                    erro_ag(
+                        contrato::PERFIL_SEM_LOGIN,
+                        "O agente diz que falta login neste perfil. Entre pelo fluxo do próprio agente: motor perfil login <perfil>.",
+                    ),
+                );
+            }
+            falha(
+                pid,
+                erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    format!("O agente não abriu a sessão: {e}"),
+                ),
+            )
+        })?;
+        if !nova {
+            descartar_reproducao_interno(&d.sessao, &con, &mut rx).map_err(|e| falha(pid, e))?;
+        }
+        if sa.modos.is_empty()
+            && let Some(fixo) = &entrada_tab.sessao.modo_fixo
+        {
+            sa.modos = vec![acp::Modo {
+                id: fixo.clone(),
+                nome: fixo.clone(),
+                descricao: None,
+            }];
+            sa.modo_atual = Some(fixo.clone());
+        }
+        let ag = AgenteVivo {
+            transporte: TransporteAgente::DiretoInterno { con, rx, filho },
+            pid,
+            anuncio,
+            entrada: entrada_tab,
+            modos: sa.modos.clone(),
+            opcoes: sa.opcoes_config.clone(),
+            modo_inicial: sa.modo_atual.clone(),
+            modo_por_opcao: sa.modo_por_opcao.clone(),
+            log_sessao,
+            _repasse: repasse,
+        };
+        return Ok((ag, sa, 0));
+    }
+    let (con, rx) = Conexao::nova(entrada, saida);
+    let mut anuncio = match tokio::time::timeout(
+        Duration::from_secs(30),
+        con.inicializar("motor", crate::VERSAO_MOTOR),
+    )
+    .await
+    {
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => {
+            return Err(falha(
+                pid,
+                erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    format!("initialize falhou: {e}"),
+                ),
+            ));
+        }
+        Err(_) => {
+            return Err(falha(
+                pid,
+                erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente não respondeu ao initialize.",
+                ),
+            ));
+        }
+    };
+    if anuncio.protocolo != u64::from(motor_acp::VERSAO_ACP) {
+        return Err(falha(
+            pid,
+            erro_ag(
+                contrato::AGENTE_PROTOCOLO,
+                "O agente não fala ACP versão 1.",
+            ),
+        ));
+    }
+    let versao = qualquer.versao_de(&anuncio);
+    let Some(entrada_tab) = m.tabela.entrada(&d.agente, &versao).cloned() else {
+        let mut e = erro_ag(
+            contrato::AGENTE_VERSAO_DESCONHECIDA,
+            format!("A versão {versao} do agente não está na tabela de agentes."),
+        );
+        e.detalhes = Some(json!({"versao": versao}));
+        return Err(falha(pid, e));
+    };
+    // Entrada que a tabela ainda não valida para sessão (falta medição).
+    if let Some(motivo) = &entrada_tab.desligada {
+        let mut e = erro_ag(
+            contrato::AGENTE_VERSAO_DESCONHECIDA,
+            format!("A entrada da tabela para este agente está desligada: {motivo}"),
+        );
+        e.detalhes = Some(json!({"versao": versao, "desligada": motivo}));
+        return Err(falha(pid, e));
+    }
+    // Agente sem `agentInfo` (a versão veio de outro lugar, pela tabela): o
+    // anúncio leva o nome da tabela e a versão lida, para o contrato.
+    if anuncio.agente.get("version").and_then(Value::as_str) != Some(versao.as_str()) {
+        let nome = anuncio
+            .agente
+            .get("name")
+            .cloned()
+            .unwrap_or_else(|| json!(entrada_tab.nome));
+        anuncio.agente = json!({"name": nome, "version": versao});
+    }
+    let meta = meta_da_sessao(
+        &entrada_tab,
+        pol.modo_permitido(ClasseModo::SemPermissao),
+        d.carregar_config_pessoal,
+        d.carregar_config_do_projeto,
+    );
+    let r = if nova {
+        if d.instrucoes.is_some() && !anuncio.instrucoes {
+            let mut e = erro_ag(
+                contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+                "O agente não aceita instruções anexadas.",
+            );
+            e.detalhes = Some(json!({"recurso": "instrucoes"}));
+            return Err(falha(pid, e));
+        }
+        con.nova_sessao(&d.pasta, &mcp, &meta, d.instrucoes.as_deref())
+            .await
+    } else {
+        let id = d.sessao_acp.clone().unwrap_or_default();
+        con.reabrir_sessao(&anuncio, &id, &d.pasta, &mcp, &meta)
+            .await
+    };
+    let mut sa = r.map_err(|e| {
+        if e.exige_login() {
+            // M-42: falta login, e quem diz é o agente (`auth_required` do
+            // ACP). O motor não olha a pasta do perfil para saber.
+            m.emitir(vec![EventoNovo::novo("conta.estado", None, None, json!({"perfil": d.perfil, "autenticado": false, "falta_login": true}))]);
+            return falha(pid, erro_ag(contrato::PERFIL_SEM_LOGIN, "O agente diz que falta login neste perfil. Entre pelo fluxo do próprio agente: motor perfil login <perfil>."));
+        }
+        falha(pid, erro_ag(contrato::AGENTE_FALHOU_AO_INICIAR, format!("O agente não abriu a sessão: {e}")))
+    })?;
+    let mut rx = rx;
+    if !nova {
+        descartar_reproducao(&d.sessao, &con, &mut rx).map_err(|e| falha(pid, e))?;
+    }
+    // Agente que não anuncia modo nenhum pelo ACP: vale o modo em que a
+    // tabela diz que ele roda, e só ele (a sessão não troca de modo).
+    if sa.modos.is_empty()
+        && let Some(fixo) = &entrada_tab.sessao.modo_fixo
+    {
+        sa.modos = vec![acp::Modo {
+            id: fixo.clone(),
+            nome: fixo.clone(),
+            descricao: None,
+        }];
+        sa.modo_atual = Some(fixo.clone());
+    }
+    let ag = AgenteVivo {
+        transporte: TransporteAgente::Direto { con, rx, filho },
+        pid,
+        anuncio,
+        entrada: entrada_tab,
+        modos: sa.modos.clone(),
+        opcoes: sa.opcoes_config.clone(),
+        modo_inicial: sa.modo_atual.clone(),
+        modo_por_opcao: sa.modo_por_opcao.clone(),
+        log_sessao,
+        _repasse: repasse,
+    };
+    Ok((ag, sa, 0))
+}
+
+/// M-37 no modo anfitrião persistente: descarta atualizações de reprodução do
+/// histórico enviadas durante `session/load` ou `session/resume` e confirma o
+/// último `ev_id` descartado para não reproduzir em eventual reinício.
+fn descartar_reproducao_anfitriao(
+    sessao: &str,
+    cliente: &anfitriao::ClienteAnfitriao,
+    rx: &mut mpsc::UnboundedReceiver<anfitriao::MensagemAnfitriao>,
+) -> Result<u64, Erro> {
+    let mut n = 0usize;
+    let mut ultimo = 0u64;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            anfitriao::MensagemAnfitriao::Desconectou => {
+                return Err(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O anfitrião fechou a conexão ao reabrir a sessão.",
+                ));
+            }
+            anfitriao::MensagemAnfitriao::Evento(reg) => {
+                ultimo = ultimo.max(reg.ev_id);
+                match reg.evento {
+                    anfitriao::EventoAnfitriao::AgenteFechou { .. } => {
+                        return Err(erro_ag(
+                            contrato::AGENTE_FALHOU_AO_INICIAR,
+                            "O agente fechou a conexão ao reabrir a sessão.",
+                        ));
+                    }
+                    anfitriao::EventoAnfitriao::Permissao { interacao_id, .. } => {
+                        let r = cliente.responder_permissao(
+                            &interacao_id,
+                            json!({"outcome": {"outcome": "cancelled"}}),
+                            None,
+                        );
+                        tokio::spawn(async move {
+                            let _ = r.await;
+                        });
+                    }
+                    _ => n += 1,
+                }
+            }
+            anfitriao::MensagemAnfitriao::ReplayFim { .. }
+            | anfitriao::MensagemAnfitriao::Stderr(_) => {}
+        }
+    }
+    if ultimo > 0 {
+        cliente.ack(ultimo);
+    }
+    if n > 0 {
+        eprintln!(
+            "motor: [sessão {sessao}] {n} atualizações da reprodução do histórico descartadas (M-37)"
+        );
+    }
+    Ok(ultimo)
+}
+
+/// M-37: ao reabrir a sessão (`session/load` ou `session/resume`), o agente
+/// pode reproduzir o histórico como atualizações (o adaptador do Claude
+/// repassa até uma marca de interrupção como fala do usuário). O motor já
+/// tem o histórico gravado: nada da reprodução vira evento. Tudo o que o
+/// agente mandou antes da resposta já está no canal (a leitura é em ordem).
+fn descartar_reproducao(
+    sessao: &str,
+    con: &Conexao,
+    rx: &mut mpsc::UnboundedReceiver<EntradaAcp>,
+) -> Result<(), Erro> {
+    let mut n = 0usize;
+    while let Ok(e) = rx.try_recv() {
+        match e {
+            EntradaAcp::Fechou => {
+                return Err(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente fechou a conexão ao reabrir a sessão.",
+                ));
+            }
+            EntradaAcp::Permissao { id, .. } => con.permissao_cancelada(&id),
+            _ => n += 1,
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "motor: [sessão {sessao}] {n} atualizações da reprodução do histórico descartadas (M-37)"
+        );
+    }
+    Ok(())
+}
+
+/// M-37 / C12-09.3: descarte completo de replay antes de entrar na máquina de turno real.
+fn descartar_reproducao_interno(
+    sessao: &str,
+    con: &ConexaoInterna,
+    rx: &mut mpsc::UnboundedReceiver<EntradaInterna>,
+) -> Result<(), Erro> {
+    let mut n = 0usize;
+    while let Ok(e) = rx.try_recv() {
+        match e {
+            EntradaInterna::Fechou => {
+                return Err(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente fechou a conexão ao reabrir a sessão.",
+                ));
+            }
+            EntradaInterna::Permissao { id, .. } => con.permissao_cancelada(&id),
+            _ => n += 1,
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "motor: [sessão {sessao}] {n} atualizações da reprodução do histórico descartadas (M-37)"
+        );
+    }
+    Ok(())
+}
+
+/// Categoria de opção de configuração do ACP para cada recurso do contrato.
+fn categoria_do_recurso(recurso: &str) -> &'static str {
+    match recurso {
+        "modelo" => "model",
+        _ => "thought_level",
+    }
+}
+
+/// Fixa o modelo ou o esforço pela opção de configuração da sessão no ACP
+/// (`session/set_config_option`). Como no M-19, valor que o agente não
+/// oferece é recusado, e o motor não escolhe outro.
+async fn fixar_opcao(
+    ag: &mut AgenteVivo,
+    sessao_acp: &str,
+    recurso: &str,
+    valor: &str,
+) -> Result<(), Erro> {
+    let Some(o) = acp::opcao_da_categoria(&ag.opcoes, categoria_do_recurso(recurso)) else {
+        let mut e = erro_ag(
+            contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+            format!("O agente não oferece a escolha de {recurso}."),
+        );
+        e.detalhes = Some(json!({"recurso": recurso}));
+        return Err(e);
+    };
+    if !o.valores.iter().any(|(v, _, _)| v == valor) {
+        let mut e = erro_ag(
+            contrato::AGENTE_OPCAO_INDISPONIVEL,
+            format!("O agente não oferece esse valor de {recurso}."),
+        );
+        e.detalhes = Some(
+            json!({"recurso": recurso, "valor": valor, "oferecidos": o.valores.iter().map(|x| x.0.clone()).collect::<Vec<_>>()}),
+        );
+        return Err(e);
+    }
+    if o.atual.as_deref() == Some(valor) {
+        return Ok(());
+    }
+    let nao_fixou = || {
+        let mut e = erro_ag(
+            contrato::AGENTE_OPCAO_NAO_FIXADA,
+            format!("O agente não confirmou o {recurso} pedido."),
+        );
+        e.detalhes = Some(json!({"recurso": recurso, "valor": valor}));
+        e
+    };
+    let novas = match tokio::time::timeout(
+        Duration::from_secs(15),
+        ag.definir_opcao(sessao_acp, &o.id, valor),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        _ => return Err(nao_fixou()),
+    };
+    if !novas.is_null() {
+        ag.opcoes = novas;
+    }
+    match acp::opcoes_config(&ag.opcoes)
+        .into_iter()
+        .find(|x| x.id == o.id)
+    {
+        Some(x) if x.atual.as_deref() == Some(valor) => Ok(()),
+        _ => Err(nao_fixou()),
+    }
+}
+
+/// Fixa modelo e esforço pedidos e confere que o modo continua o da sessão
+/// (M-78: a troca de modelo não pode mudar o modo).
+async fn fixar_modelo_e_esforco(
+    ag: &mut AgenteVivo,
+    sessao_acp: &str,
+    modelo: Option<&str>,
+    esforco: Option<&str>,
+    modo: &str,
+) -> Result<(), Erro> {
+    if let Some(m) = modelo {
+        fixar_opcao(ag, sessao_acp, "modelo", m).await?;
+    }
+    if let Some(e) = esforco {
+        fixar_opcao(ag, sessao_acp, "esforco", e).await?;
+    }
+    if (modelo.is_some() || esforco.is_some())
+        && let Some(o) = acp::opcao_da_categoria(&ag.opcoes, "mode")
+        && o.atual.as_deref().is_some_and(|a| a != modo)
+    {
+        let por_opcao = ag.modo_por_opcao.clone();
+        if !pedir_modo(ag, sessao_acp, por_opcao.as_deref(), modo).await {
+            return Err(erro_ag(
+                contrato::AGENTE_MODO_NAO_FIXADO,
+                "O agente mudou de modo com a troca de modelo e não voltou ao da sessão.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Busca eventual metadado nativo de grupo de cota de um valor de opção de modelo no JSON cru.
+fn grupo_nativo_em_opcoes(opcoes_cruas: &Value, opcao_id: &str, valor: &str) -> Option<String> {
+    fn procurar_lista(arr: &[Value], valor: &str) -> Option<String> {
+        for item in arr {
+            if item.get("value").and_then(Value::as_str) == Some(valor) {
+                for chave in ["quotaGroup", "quota_group", "grupo_cota", "group"] {
+                    if let Some(g) = item.get(chave).and_then(Value::as_str)
+                        && !g.trim().is_empty()
+                    {
+                        return Some(g.trim().to_owned());
+                    }
+                }
+                if let Some(meta) = item.get("_meta") {
+                    for chave in ["quotaGroup", "quota_group", "grupo_cota", "group"] {
+                        if let Some(g) = meta.get(chave).and_then(Value::as_str)
+                            && !g.trim().is_empty()
+                        {
+                            return Some(g.trim().to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(sub) = item.get("options").and_then(Value::as_array)
+                && let Some(g) = procurar_lista(sub, valor)
+            {
+                return Some(g);
+            }
+        }
+        None
+    }
+    let lista = opcoes_cruas.as_array()?;
+    let op = lista
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some(opcao_id))?;
+    let itens = op.get("options").and_then(Value::as_array)?;
+    procurar_lista(itens, valor)
+}
+
+/// Constrói `anuncio.opcoes` já enriquecendo valores de categoria `model` com `grupo_cota`
+/// quando `[agente.grupos_cota]` está configurado (`C12-12.3`, `EP12-03`).
+/// Retorna `(opcoes_json, modelos_desconhecidos)`.
+pub(crate) fn opcoes_para_contrato_de(
+    entrada: &EntradaTabela,
+    opcoes_cruas: &Value,
+) -> (Value, Vec<String>) {
+    let mut desconhecidos = Vec::new();
+    let usar_grupos = entrada.grupos_cota.configurado();
+    let arr = acp::opcoes_config(opcoes_cruas)
+        .into_iter()
+        .map(|o| {
+            let eh_modelo = o.categoria.as_deref() == Some("model");
+            let valores: Vec<Value> = o
+                .valores
+                .iter()
+                .map(|(v, n, d)| {
+                    let mut item = json!({"valor": v, "nome": n, "descricao": d});
+                    if eh_modelo && usar_grupos {
+                        let meta_g = grupo_nativo_em_opcoes(opcoes_cruas, &o.id, v);
+                        let res = entrada.grupos_cota.resolver(v, meta_g.as_deref());
+                        item["grupo_cota"] = json!(res.grupo);
+                        if res.desconhecido && !desconhecidos.iter().any(|x| x == v) {
+                            desconhecidos.push(v.clone());
+                        }
+                    }
+                    item
+                })
+                .collect();
+            json!({
+                "id": o.id,
+                "categoria": o.categoria,
+                "atual": o.atual,
+                "valores": valores,
+            })
+        })
+        .collect();
+    (Value::Array(arr), desconhecidos)
+}
+
+/// Valores atuais das opções de modelo e esforço, para o contrato.
+fn opcoes_para_contrato(ag: &AgenteVivo) -> (Value, Vec<String>) {
+    opcoes_para_contrato_de(&ag.entrada, &ag.opcoes)
+}
+
+/// M-18, M-19, M-78: fixa o modo pedido antes de qualquer pedido.
+async fn fixar_modo(
+    ag: &mut AgenteVivo,
+    sa: &acp::SessaoAgente,
+    classe: ClasseModo,
+    id_pedido: Option<&str>,
+) -> Result<Modo, Erro> {
+    let id = match id_pedido {
+        Some(i) => i.to_owned(),
+        None => ag
+            .entrada
+            .modo_da_classe(classe)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                erro_ag(
+                    contrato::AGENTE_MODO_INDISPONIVEL,
+                    "A tabela de agentes não tem um modo dessa classe para este agente.",
+                )
+            })?,
+    };
+    if ag.entrada.classe_do_modo(&id) != classe {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_INDISPONIVEL,
+            "O modo pedido não é da classe pedida.",
+        ));
+    }
+    if !sa.modos.iter().any(|m| m.id == id) {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_INDISPONIVEL,
+            "O agente não oferece o modo pedido.",
+        ));
+    }
+    if sa.modo_atual.as_deref() != Some(id.as_str())
+        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &id).await
+    {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_NAO_FIXADO,
+            "O agente não confirmou o modo pedido.",
+        ));
+    }
+    Ok(Modo { classe, id })
+}
+
+/// Pede ao agente o modo `modo`: `session/set_mode`, ou, quando o modo é
+/// uma opção de configuração, `session/set_config_option` nela, conferindo
+/// que a opção ficou com esse valor. `true`: confirmado.
+async fn pedir_modo(
+    ag: &mut AgenteVivo,
+    sessao_acp: &str,
+    por_opcao: Option<&str>,
+    modo: &str,
+) -> bool {
+    let Some(opcao) = por_opcao else {
+        return matches!(
+            tokio::time::timeout(Duration::from_secs(15), ag.definir_modo(sessao_acp, modo)).await,
+            Ok(Ok(()))
+        );
+    };
+    let novas = match tokio::time::timeout(
+        Duration::from_secs(15),
+        ag.definir_opcao(sessao_acp, opcao, modo),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        _ => return false,
+    };
+    if !novas.is_null() {
+        ag.opcoes = novas;
+    }
+    acp::opcoes_config(&ag.opcoes)
+        .into_iter()
+        .any(|o| o.id == opcao && o.atual.as_deref() == Some(modo))
+}
+
+fn anuncio_para_contrato(d: &DadosSessao, ag: &AgenteVivo) -> (Value, Vec<String>) {
+    let a = &ag.anuncio;
+    let (opcoes, desconhecidos) = opcoes_para_contrato(ag);
+    (
+        json!({
+            "agente": {"id": d.agente, "nome": a.agente["name"], "versao": a.agente["version"]},
+            "protocolo": a.protocolo,
+            "capacidades": a.capacidades,
+            "metodos_autenticacao": a.metodos_autenticacao,
+            "modos": ag.modos.iter().map(|x| json!({"id": x.id, "nome": x.nome, "descricao": x.descricao, "classe": ag.entrada.classe_do_modo(&x.id).nome()})).collect::<Vec<_>>(),
+            "modo_inicial": ag.modo_inicial,
+            "opcoes": opcoes,
+        }),
+        desconhecidos,
+    )
+}
+
+/// C12-14.2 / M12-06: dispara leitura programática `/usage --output-format json` em fundo
+/// quando habilitada na tabela e respeitando a taxa máxima de `1/30 s` por perfil.
+/// Nunca limpa `verificacao_pendente` (`C12-17.3`).
+pub(crate) fn disparar_leitura_uso(m: Arc<Motor>, entrada: EntradaTabela, perfil: String) {
+    if !entrada.capacidades.uso_programatico_habilitado {
+        return;
+    }
+    let Some(cmd_uso) = entrada.sessao.comando_uso.clone() else {
+        return;
+    };
+    if !m
+        .controlador_uso
+        .tentar_reservar(&perfil, std::time::Instant::now())
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let Some(exe) = processo::achar_executavel(&cmd_uso.executavel) else {
+            return;
+        };
+        if motor_provedor_interno::integridade::verificar_antes_de_subir(
+            &m.pastas.dados,
+            &entrada.id,
+            &exe,
+            entrada.sha256_binario.as_deref(),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let pasta_cfg = m.segredos.pasta_config_do_perfil(&perfil);
+        if processo::preparar_pastas_do_perfil(&entrada, &pasta_cfg).is_err() {
+            return;
+        }
+        let marca = format!("uso-{}", uuid::Uuid::new_v4());
+        let pasta_tmp = m.pastas.execucao.join(&marca);
+        if caminhos::criar_pasta_privada(&pasta_tmp).is_err() {
+            return;
+        }
+        let mut args = cmd_uso.argumentos.clone();
+        if let Ok(extra) = processo::argumentos_de_pasta_perfil(&entrada, &pasta_cfg) {
+            args.extend(extra);
+        }
+        let amb = AmbienteAgente::montar(&entrada, None, &pasta_cfg, None, &marca);
+        let saida = match processo::subir(
+            &exe,
+            &args,
+            &pasta_tmp,
+            amb,
+            m.politica().regras.privilegio_liberado,
+        ) {
+            Ok(mut filho) => {
+                let pid = filho.id().unwrap_or(0) as i32;
+                let mut stdout_opt = filho.stdout.take();
+                let res = tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut out) = stdout_opt {
+                        use tokio::io::AsyncReadExt as _;
+                        let _ = out.take(1024 * 1024).read_to_end(&mut buf).await;
+                    }
+                    let st = filho.wait().await;
+                    (st, buf)
+                })
+                .await;
+                match res {
+                    Ok((Ok(st), buf)) if st.success() => Some(buf),
+                    _ => {
+                        if pid > 0 {
+                            processo::matar_arvore(pid);
+                        }
+                        let _ = filho.wait().await;
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        };
+        processo::limpar_pastas_da_sessao(&pasta_tmp);
+        let Some(bytes) = saida else {
+            return;
+        };
+        let texto = String::from_utf8_lossy(&bytes);
+        let Ok(leituras) = uso::parsear_uso_json(&texto, &entrada.grupos_cota) else {
+            return;
+        };
+        if leituras.is_empty() {
+            return;
+        }
+        let mut evs = Vec::with_capacity(leituras.len());
+        for l in leituras {
+            let mut d = json!({
+                "perfil": perfil,
+                "tipo": "uso",
+                "grupo_cota": l.grupo_cota,
+                "janela": l.janela,
+                "uso_pct": l.uso_pct,
+                "fonte": "leitura_uso",
+            });
+            if let Some(ve) = l.volta_em {
+                d["volta_em"] = json!(ve);
+            }
+            evs.push(EventoNovo::novo("limite", None, None, d));
+        }
+        m.emitir(evs);
+    });
+}
+
+/// Pede ao servidor a credencial de cada servidor de ferramentas e liga a
+/// ponte local (contrato, seção 7).
+async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Erro> {
+    for s in &d.servidores_ferramentas {
+        if m.credenciais
+            .lock()
+            .expect("cred")
+            .contains_key(&(d.sessao.clone(), s.nome.clone()))
+        {
+            continue;
+        }
+        let r = m
+            .pedir_ao_servidor(
+                "credencial.emitir",
+                json!({"sessao": d.sessao, "servidor_ferramentas": s.nome, "url": s.url, "ferramentas": s.ferramentas}),
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|_| erro_ag(contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL, "O servidor não emitiu a credencial do servidor de ferramentas."))?;
+        let (Some(valor), Some(id)) = (r["credencial"].as_str(), r["id"].as_str()) else {
+            return Err(erro_ag(
+                contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL,
+                "Credencial de servidor de ferramentas mal formada.",
+            ));
+        };
+        m.mascara.registrar(valor);
+        let expira_ms = r["expira_em"]
+            .as_str()
+            .and_then(|t| {
+                time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64)
+            .unwrap_or(agora_ms() + 600_000);
+        m.credenciais.lock().expect("cred").insert(
+            (d.sessao.clone(), s.nome.clone()),
+            CredFerramentas {
+                valor: valor.to_owned(),
+                id: id.to_owned(),
+                url: s.url.clone(),
+                ferramentas: s.ferramentas.clone(),
+                expira_ms,
+            },
+        );
+        crate::ponte::iniciar(m.clone(), &d.sessao, &s.nome).map_err(|e| {
+            erro_ag(
+                contrato::INTERNO,
+                format!("Não deu para ligar a ponte local: {e}"),
+            )
+        })?;
+    }
+    // F12: `orq-chave` da sessão. Sem ele a sessão segue; só o comando falha.
+    if let Err(e) = crate::orq_chave::iniciar(m.clone(), &d.sessao) {
+        eprintln!("motor: orq-chave indisponível na sessão {}: {e}", d.sessao);
+    }
+    Ok(())
+}
+
+/// M-52: revoga as credenciais da sessão e as apaga da memória.
+fn revogar_credenciais(m: &Arc<Motor>, sessao: &str) {
+    let tinha = {
+        let mut c = m.credenciais.lock().expect("cred");
+        let antes = c.len();
+        c.retain(|(s, _), _| s != sessao);
+        antes != c.len()
+    };
+    if tinha {
+        let m2 = m.clone();
+        let s = sessao.to_owned();
+        tokio::spawn(async move {
+            let _ = m2
+                .pedir_ao_servidor(
+                    "credencial.revogar",
+                    json!({"sessao": s}),
+                    Duration::from_secs(10),
+                )
+                .await;
+        });
+    }
+}
+
+/// `sessao.abrir` (contrato, seção 4.3).
+pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resultado {
+    let agente = texto(&dados, "agente")?.to_owned();
+    let perfil = texto(&dados, "perfil")?.to_owned();
+    let pasta = texto(&dados, "pasta")?.to_owned();
+    let pol = m.politica();
+    // M-11, M-69: sem política válida nada abre.
+    pol.exigir_valida()?;
+    if !m.tabela.conhece(&agente) {
+        return Err(erro_ag(
+            contrato::AGENTE_DESCONHECIDO,
+            "Agente fora da tabela de agentes.",
+        ));
+    }
+    pol.conferir_agente(&agente)?;
+    let real = pol.conferir_pasta(Path::new(&pasta))?;
+    let (classe, id_modo) = nucleo::classe_pedida(
+        &m.tabela,
+        &agente,
+        dados.get("modo").unwrap_or(&Value::Null),
+    )?;
+    // M-14: o modo é conferido antes de o agente subir.
+    pol.conferir_modo(classe)?;
+    // M-77.
+    if !processo::abrir_permitido(m.isolamento.as_ref(), pol.regras.abrir_sem_limites_impostos) {
+        let mut e = Erro::da_politica(
+            contrato::POLITICA_LIMITES_NAO_IMPOSTOS,
+            "O motor não consegue impor limites de recurso nesta máquina e a política não libera abrir sessão assim.",
+            "abrir_sem_limites_impostos",
+        );
+        e.detalhes = Some(json!({"motivo": m.isolamento.motivo()}));
+        return Err(e);
+    }
+    if !m.ha_vaga("") {
+        return Err(Erro::da_politica(
+            contrato::POLITICA_TETO_SESSOES,
+            "Teto de sessões acordadas (com o agente de pé) ao mesmo tempo.",
+            "teto_sessoes_acordadas",
+        ));
+    }
+    let p = m.segredos.perfil(&perfil).ok_or_else(|| {
+        erro_ag(
+            contrato::PERFIL_NAO_ENCONTRADO,
+            "Perfil de credencial não encontrado nesta máquina.",
+        )
+    })?;
+    let qualquer = m
+        .tabela
+        .agentes
+        .iter()
+        .find(|e| e.id == agente)
+        .expect("conhecido");
+    if p.agente != agente || !qualquer.aceita_perfil(p.tipo, p.repasse) {
+        return Err(erro_ag(
+            contrato::PERFIL_TIPO_NAO_ACEITO,
+            "Este perfil não serve para este agente.",
+        ));
+    }
+    // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa
+    // `primeiro_pedido.origem == "rotina"` antes de subir qualquer processo.
+    if !qualquer.suporta_rotinas()
+        && dados
+            .get("primeiro_pedido")
+            .and_then(|pp| pp.get("origem"))
+            .and_then(Value::as_str)
+            == Some("rotina")
+    {
+        let mut e = erro_ag(
+            contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+            "Este agente não aceita pedidos de rotina.",
+        );
+        e.detalhes = Some(json!({"recurso": "rotinas", "agente": agente}));
+        return Err(e);
+    }
+    // Nona entrega (P-26 (a)): o tipo login no próprio agente só vale com a
+    // política local liberando. A recusa vem antes de subir qualquer coisa.
+    if p.tipo == crate::agentes::TipoCredencial::LoginNoAgente
+        && !pol.regras.permitir_login_no_agente
+    {
+        let mut e = erro_ag(
+            contrato::PERFIL_TIPO_NAO_ACEITO,
+            "Perfil de login no próprio agente: a política local não libera (permitir_login_no_agente).",
+        );
+        e.detalhes = Some(json!({"regra": "permitir_login_no_agente"}));
+        return Err(e);
+    }
+    // M-19 / C12-20.2: se nenhuma entrada da tabela para este agente oferece o modo pedido,
+    // falha fechado com `agente.modo_indisponivel` antes de subir qualquer processo.
+    let modo_na_tabela =
+        m.tabela
+            .agentes
+            .iter()
+            .filter(|e| e.id == agente)
+            .any(|e| match &id_modo {
+                Some(id) => e.classe_do_modo(id) == classe,
+                None => e.modo_da_classe(classe).is_some(),
+            });
+    if !modo_na_tabela {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_INDISPONIVEL,
+            "A tabela de agentes não tem um modo dessa classe para este agente.",
+        ));
+    }
+    if m.perfil_em_manutencao(&perfil) {
+        return Err(Erro::novo(
+            contrato::PERFIL_EM_MANUTENCAO,
+            "O perfil está em manutenção (login, importação ou remoção em andamento).",
+        ));
+    }
+    if let Err(e) = m.segredos.conferir_permissoes_raiz_perfil(&perfil) {
+        m.emitir(vec![EventoNovo::novo(
+            "erro",
+            None,
+            None,
+            json!({
+                "codigo": e.codigo,
+                "mensagem": e.mensagem,
+                "pode_repetir": e.pode_repetir,
+                "perfil": perfil,
+                "detalhes": e.detalhes,
+            }),
+        )]);
+        return Err(e);
+    }
+    if p.tipo == crate::agentes::TipoCredencial::ChaveApi
+        && !p.gerido
+        && m.segredos.chave_do_perfil(&perfil).is_none()
+    {
+        m.emitir(vec![EventoNovo::novo(
+            "conta.estado",
+            None,
+            None,
+            json!({"perfil": perfil, "autenticado": false, "falta_login": true}),
+        )]);
+        return Err(erro_ag(
+            contrato::PERFIL_SEM_LOGIN,
+            "O perfil não tem chave de API.",
+        ));
+    }
+    // M-47: a lista de reserva não tem mais de um perfil de login de
+    // assinatura do mesmo fornecedor (contando o perfil da sessão).
+    if let Some(l) = dados.get("reserva").filter(|v| !v.is_null()) {
+        let l = l.as_array().ok_or_else(|| campo("/reserva"))?;
+        let mut logins: Vec<(String, String)> = Vec::new();
+        let mut anotar = |nome: &str, pp: &crate::segredos::Perfil| {
+            if pp.tipo == crate::agentes::TipoCredencial::LoginNoAgente {
+                let forn = m
+                    .tabela
+                    .agentes
+                    .iter()
+                    .find(|e| e.id == pp.agente)
+                    .map(|e| e.fornecedor.clone())
+                    .unwrap_or_default();
+                if !logins.iter().any(|(n, _)| n == nome) {
+                    logins.push((nome.to_owned(), forn));
+                }
+            }
+        };
+        anotar(&perfil, &p);
+        for (i, it) in l.iter().enumerate() {
+            let nome = it["perfil"]
+                .as_str()
+                .ok_or_else(|| campo(&format!("/reserva/{i}/perfil")))?;
+            let pp = m.segredos.perfil(nome).ok_or_else(|| {
+                erro_ag(
+                    contrato::PERFIL_NAO_ENCONTRADO,
+                    "Perfil da lista de reserva não encontrado nesta máquina.",
+                )
+            })?;
+            anotar(nome, &pp);
+        }
+        let repetido = logins
+            .iter()
+            .enumerate()
+            .find(|(i, (_, f))| logins[..*i].iter().any(|(_, g)| g == f));
+        if let Some((_, (_, forn))) = repetido {
+            let mut e = erro_ag(
+                contrato::SESSAO_RESERVA_INVALIDA,
+                "A lista de reserva tem mais de um perfil de login de assinatura do mesmo fornecedor (M-47).",
+            );
+            e.detalhes = Some(json!({"fornecedor": forn}));
+            return Err(e);
+        }
+    }
+    let mut servidores = Vec::new();
+    if let Some(l) = dados.get("servidores_ferramentas") {
+        let l = l
+            .as_array()
+            .ok_or_else(|| campo("/servidores_ferramentas"))?;
+        for (i, s) in l.iter().enumerate() {
+            let nome = s["nome"]
+                .as_str()
+                .filter(|n| nucleo::id_valido(n))
+                .ok_or_else(|| campo(&format!("/servidores_ferramentas/{i}/nome")))?;
+            let url = s["url"]
+                .as_str()
+                .ok_or_else(|| campo(&format!("/servidores_ferramentas/{i}/url")))?;
+            if crate::tls::separar_endereco(url).is_none() || !url.starts_with("https://") {
+                return Err(erro_ag(
+                    contrato::FERRAMENTAS_ENDERECO_INVALIDO,
+                    "Servidor de ferramentas só por https.",
+                ));
+            }
+            let f: Vec<String> = s["ferramentas"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if f.is_empty() {
+                return Err(campo(&format!("/servidores_ferramentas/{i}/ferramentas")));
+            }
+            servidores.push(ServidorFerramentas {
+                nome: nome.into(),
+                url: url.into(),
+                ferramentas: f,
+            });
+        }
+    }
+    let mut pedidos_opcao: [Option<String>; 2] = [None, None];
+    for (i, c) in ["modelo", "esforco"].into_iter().enumerate() {
+        match dados.get(c) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if !s.is_empty() => pedidos_opcao[i] = Some(s.clone()),
+            Some(_) => return Err(campo(&format!("/{c}"))),
+        }
+    }
+    let [modelo, esforco] = pedidos_opcao;
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut d = DadosSessao {
+        sessao: id.clone(),
+        agente: agente.clone(),
+        perfil: perfil.clone(),
+        tipo_perfil: tipo_nome(p.tipo).into(),
+        pasta: real.display().to_string(),
+        modo: Modo {
+            classe,
+            id: id_modo
+                .clone()
+                .or_else(|| qualquer.modo_da_classe(classe).map(str::to_owned))
+                .unwrap_or_default(),
+        },
+        modelo: modelo.clone(),
+        esforco: esforco.clone(),
+        estado: "livre".into(),
+        interrompida: false,
+        sessao_acp: None,
+        fila: Vec::new(),
+        fila_parada: false,
+        motivo_espera: None,
+        turno: None,
+        servidores_ferramentas: servidores,
+        carregar_config_pessoal: dados["carregar_config_pessoal"].as_bool().unwrap_or(false),
+        carregar_config_do_projeto: dados["carregar_config_do_projeto"]
+            .as_bool()
+            .unwrap_or(false),
+        instrucoes: dados["instrucoes"].as_str().map(str::to_owned),
+        ultima_atividade: hora_agora(),
+        contexto: None,
+        pid: None,
+        modo_antes_do_sempre: None,
+        furos_consecutivos: 0,
+        segundo_plano: None,
+        segundo_plano_interno: None,
+        turno_real: EstadoPersistidoTurno::default(),
+        aviso_fila_emitido: false,
+        host_ns: None,
+        pid_anfitriao: None,
+        ultimo_ev_host: 0,
+        turno_prompt: None,
+        turno_cancelado: false,
+        hibernada_em: None,
+    };
+    credenciais_e_pontes(&m, &d).await.inspect_err(|_| {
+        revogar_credenciais(&m, &id);
+        crate::ponte::parar(&m, &id);
+    })?;
+    let falhou = |m: &Arc<Motor>, e: Erro| {
+        revogar_credenciais(m, &id);
+        crate::ponte::parar(m, &id);
+        processo::limpar_pastas_da_sessao(&m.pastas.pastas_da_sessao(&id));
+        e
+    };
+    let (mut ag, sa, ultimo_ev) = subir_agente(&m, &d, true)
+        .await
+        .map_err(|e| falhou(&m, e))?;
+    let modo = match fixar_modo(&mut ag, &sa, classe, id_modo.as_deref()).await {
+        Ok(x) => x,
+        Err(e) => {
+            ag.encerrar_definitivo(&m.pastas, &id).await;
+            return Err(falhou(&m, e));
+        }
+    };
+    // Modelo e esforço pelas opções de configuração do ACP, antes do
+    // primeiro pedido, conferindo que o modo não mudou (M-78).
+    if let Err(e) = fixar_modelo_e_esforco(
+        &mut ag,
+        &sa.id,
+        modelo.as_deref(),
+        esforco.as_deref(),
+        &modo.id,
+    )
+    .await
+    {
+        ag.encerrar_definitivo(&m.pastas, &id).await;
+        return Err(falhou(&m, e));
+    }
+    d.modo = modo;
+    d.sessao_acp = Some(sa.id.clone());
+    d.pid = Some(ag.pid);
+    let (hns, hpid) = ag.host_info();
+    d.host_ns = hns;
+    d.pid_anfitriao = hpid;
+    d.ultimo_ev_host = ultimo_ev;
+    let (anuncio, modelos_desconhecidos) = anuncio_para_contrato(&d, &ag);
+    let config_imposta = m.config_imposta(Some(&agente));
+    let mut dados_aberta = json!({
+        "agente": agente, "perfil": {"nome": perfil, "tipo": d.tipo_perfil}, "pasta": d.pasta,
+        "modo": d.modo, "anuncio": anuncio, "config_imposta": config_imposta,
+        "config_pessoal_carregada": d.carregar_config_pessoal,
+        "servidores_ferramentas": d.servidores_ferramentas.iter().map(|s| s.nome.clone()).collect::<Vec<_>>(),
+    });
+    if let Some(x) = &d.modelo {
+        dados_aberta["modelo"] = json!(x);
+    }
+    if let Some(x) = &d.esforco {
+        dados_aberta["esforco"] = json!(x);
+    }
+    let mut evs = vec![
+        EventoNovo::novo("sessao.aberta", Some(&id), None, dados_aberta),
+        EventoNovo::novo("sessao.estado", Some(&id), None, json!({"estado": "livre"})),
+    ];
+    for mod_desc in modelos_desconhecidos {
+        evs.push(m.aviso(
+            Some(&id),
+            "agente",
+            &format!(
+                "Modelo '{mod_desc}' fora das regras de grupo_cota da tabela; isolado em '{}'.",
+                ag.entrada.grupos_cota.padrao_desconhecido
+            ),
+            json!({"detalhes": {"motivo": "modelo_sem_grupo_cota", "modelo": mod_desc}}),
+        ));
+    }
+    if !m.isolamento.por_sessao() {
+        evs.push(m.aviso(
+            Some(&id),
+            "limites_nao_impostos",
+            "Sessão aberta sem limites de recurso impostos (liberado pela política).",
+            json!({"detalhes": {"motivo": m.isolamento.motivo()}}),
+        ));
+    }
+    if config_imposta["ativa"] == true {
+        evs.push(m.aviso(
+            Some(&id),
+            "config_imposta",
+            "Há configuração imposta pela máquina valendo para o agente.",
+            json!({"detalhes": config_imposta}),
+        ));
+    }
+    let dv = serde_json::to_value(&d).expect("serializa");
+    if let Err(e) = m.arm.escrever(|t| {
+        t.sessao(&id, &dv)?;
+        for ev in evs {
+            t.evento(ev)?;
+        }
+        Ok(())
+    }) {
+        ag.encerrar_definitivo(&m.pastas, &id).await;
+        return Err(falhou(&m, e.para_contrato()));
+    }
+    m.marcar_viva_perfil(&id, Some(&d.perfil));
+    let mut res =
+        json!({"sessao": id, "anuncio": anuncio, "modo": d.modo, "config_imposta": config_imposta});
+    if let Some(x) = &d.modelo {
+        res["modelo"] = json!(x);
+    }
+    if let Some(x) = &d.esforco {
+        res["esforco"] = json!(x);
+    }
+    let tx = iniciar_ator(m.clone(), d, Some(ag));
+    if let Some(pp) = dados.get("primeiro_pedido").filter(|v| !v.is_null()) {
+        let mut pd = pp.clone();
+        pd["sessao"] = json!(id);
+        let (rtx, rrx) = oneshot::channel();
+        let _ = tx.send(Msg::Enviar {
+            dados: pd,
+            chave: None,
+            r: rtx,
+        });
+        res["primeiro_pedido"] = match rrx.await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => json!({"erro": e}),
+            Err(_) => Value::Null,
+        };
+    }
+    Ok(res)
+}
+
+/// `agente.sondar`: só o `initialize`, sem sessão nem conta.
+pub async fn sondar(m: Arc<Motor>, dados: &Value) -> Resultado {
+    let agente = texto(dados, "agente")?;
+    let Some(e) = m.tabela.entrada_para_instalada(agente) else {
+        return Err(erro_ag(
+            contrato::AGENTE_DESCONHECIDO,
+            "Agente fora da tabela de agentes.",
+        ));
+    };
+    let tipos: Vec<&str> = e.credenciais.tipos.iter().map(|t| tipo_nome(*t)).collect();
+    let modos: Vec<Value> = e
+        .modos
+        .iter()
+        .map(|(id, c)| json!({"id": id, "classe": c.nome()}))
+        .collect();
+    let Some(exe) = processo::achar_executavel(&e.executavel) else {
+        return Ok(
+            json!({"agente": agente, "instalado": false, "versao_conhecida": false, "tipos_credencial": tipos, "modos_conhecidos": modos}),
+        );
+    };
+    // C12-03.2: guarda de integridade pré-spawn também na sondagem.
+    if let Err(err) = motor_provedor_interno::integridade::verificar_antes_de_subir(
+        &m.pastas.dados,
+        &e.id,
+        &exe,
+        e.sha256_binario.as_deref(),
+    ) {
+        return Err(erro_ag(
+            contrato::CLI_INTEGRIDADE_VIOLADA,
+            format!("Integridade do executável recusada antes da sondagem: {err}."),
+        ));
+    }
+    let mut amb = AmbienteAgente::montar(e, None, Path::new("/nonexistent"), None, "sondagem");
+    if let Some(v) = &e.credenciais.pasta_config_variavel {
+        amb.vars.remove(&std::ffi::OsString::from(v));
+    }
+    // Na sondagem não há perfil: as pastas extras (HOME inclusive) ficam
+    // como no ambiente do motor.
+    for v in e.credenciais.pastas_extras.keys() {
+        let k = std::ffi::OsString::from(v);
+        match std::env::var_os(v) {
+            Some(x) => {
+                amb.vars.insert(k, x);
+            }
+            None => {
+                amb.vars.remove(&k);
+            }
+        }
+    }
+    let mut f = processo::subir(&exe, &e.argumentos, Path::new("/"), amb, false)
+        .map_err(|x| erro_ag(contrato::AGENTE_FALHOU_AO_INICIAR, x.to_string()))?;
+    let pid = f.id().unwrap_or(0) as i32;
+    let (Some(i), Some(o)) = (f.stdin.take(), f.stdout.take()) else {
+        processo::matar_arvore(pid);
+        return Err(erro_ag(contrato::AGENTE_FALHOU_AO_INICIAR, "sem stdio"));
+    };
+    let a = if e.usa_adaptador_interno() {
+        let (con, _rx) = ConexaoInterna::nova(i, o);
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            con.inicializar("motor", crate::VERSAO_MOTOR),
+        )
+        .await;
+        processo::matar_arvore(pid);
+        let _ = f.wait().await;
+        match r {
+            Ok(Ok(a)) => anuncio_interno_para_acp(a),
+            _ => {
+                return Err(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente não respondeu ao initialize.",
+                ));
+            }
+        }
+    } else {
+        let (con, _rx) = Conexao::nova(i, o);
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            con.inicializar("motor", crate::VERSAO_MOTOR),
+        )
+        .await;
+        processo::matar_arvore(pid);
+        let _ = f.wait().await;
+        match r {
+            Ok(Ok(a)) => a,
+            _ => {
+                return Err(erro_ag(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "O agente não respondeu ao initialize.",
+                ));
+            }
+        }
+    };
+    let versao = e.versao_de(&a);
+    Ok(json!({
+        "agente": agente, "instalado": true, "versao": versao,
+        "versao_conhecida": m.tabela.entrada(agente, &versao).is_some(),
+        "desligada": m.tabela.entrada(agente, &versao).and_then(|x| x.desligada.clone()),
+        "anuncio": {"agente": {"id": agente, "nome": a.agente.get("name").cloned().unwrap_or_else(|| json!(e.nome)), "versao": versao}, "protocolo": a.protocolo,
+            "capacidades": a.capacidades, "metodos_autenticacao": a.metodos_autenticacao},
+        "tipos_credencial": tipos, "modos_conhecidos": modos,
+    }))
+}
+
+/// CONV-88: o 2º plano gravado volta como prazo monotônico. O que falta
+/// nunca passa do teto de 6 h, nem do início gravado mais 6 h: um
+/// `expira_ms` adulterado ou um relógio adiantado não estica o trabalho.
+/// O início monotônico é refeito pelo tempo já decorrido no relógio de parede
+/// (entre 0 e o teto). Encurtado o prazo, o `expira_ms` gravado acompanha;
+/// sem nada a correr, o 2º plano fica desligado (`teto_atingido`).
+///
+/// Devolve `(até quando, início)` no relógio monotônico, ou `None`.
+pub fn retomar_segundo_plano(
+    sp: &mut contrato::EstadoSegundoPlano,
+    agora_ms: u64,
+    agora: Instant,
+) -> Option<(Instant, Instant)> {
+    if !sp.ativo {
+        return None;
+    }
+    let teto_ms = contrato::TETO_SEGUNDO_PLANO_SEGS * 1000;
+    let mut restante = sp.expira_ms.saturating_sub(agora_ms).min(teto_ms);
+    if sp.iniciado_ms > 0 {
+        restante = restante.min(
+            sp.iniciado_ms
+                .saturating_add(teto_ms)
+                .saturating_sub(agora_ms),
+        );
+    }
+    if restante == 0 {
+        sp.ativo = false;
+        sp.expira_em = None;
+        sp.expira_ms = 0;
+        sp.motivo = Some("teto_atingido".into());
+        return None;
+    }
+    let novo_fim_ms = agora_ms.saturating_add(restante);
+    if novo_fim_ms < sp.expira_ms {
+        sp.expira_ms = novo_fim_ms;
+        let t =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(novo_fim_ms) * 1_000_000)
+                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        sp.expira_em = Some(hora_de(t));
+    }
+    let inicio = if sp.iniciado_ms > 0 {
+        inicio_pelo_relogio(sp.iniciado_ms, agora_ms, agora)
+    } else {
+        agora
+    };
+    Some((agora + Duration::from_millis(restante), inicio))
+}
+
+/// CONV-88: início monotônico refeito pelo tempo já decorrido no relógio de
+/// parede desde `iniciado_ms`, entre 0 e o teto de 6 h.
+fn inicio_pelo_relogio(iniciado_ms: u64, agora_ms: u64, agora: Instant) -> Instant {
+    let decorrido = agora_ms
+        .saturating_sub(iniciado_ms)
+        .min(contrato::TETO_SEGUNDO_PLANO_SEGS * 1000);
+    agora
+        .checked_sub(Duration::from_millis(decorrido))
+        .unwrap_or(agora)
+}
+
+/// CONV-88: um pedido de `duracao` em 2º plano cabe no teto de 6 h? Confere
+/// pelo relógio de parede, desde `iniciado_ms` (o que fica gravado), e pelo
+/// monotônico, desde `inicio` (o que vale quando o relógio de parede volta).
+/// O mais apertado dos dois decide.
+pub fn cabe_no_teto_segundo_plano(
+    iniciado_ms: u64,
+    agora_ms: u64,
+    inicio: Instant,
+    agora: Instant,
+    duracao: Duration,
+) -> Result<(), &'static str> {
+    const ATINGIDO: &str = "A sessão já atingiu o teto duro de 6 horas em 2º plano.";
+    let limite_ms = iniciado_ms.saturating_add(contrato::TETO_SEGUNDO_PLANO_SEGS * 1000);
+    let Some(limite_mono) = inicio.checked_add(padroes::TETO_SEGUNDO_PLANO) else {
+        return Err(ATINGIDO);
+    };
+    if agora_ms >= limite_ms || agora >= limite_mono {
+        return Err(ATINGIDO);
+    }
+    let duracao_ms = u64::try_from(duracao.as_millis()).unwrap_or(u64::MAX);
+    if agora_ms.saturating_add(duracao_ms) > limite_ms
+        || agora
+            .checked_add(duracao)
+            .is_none_or(|fim| fim > limite_mono)
+    {
+        return Err(
+            "Extensão ultrapassaria o teto duro de 6 horas desde o início do trabalho em 2º plano.",
+        );
+    }
+    Ok(())
+}
+
+struct EstadoInicialAtor {
+    turno: Option<TurnoVivo>,
+    negadas: HashSet<String>,
+    matar_em: Option<(Instant, CodigoErro)>,
+    perms: HashMap<String, PermViva>,
+    perguntas: HashMap<String, PerguntaViva>,
+    mcp_pendente_religar: bool,
+    maquina: Option<MaquinaTurnoReal>,
+}
+
+fn iniciar_ator(
+    m: Arc<Motor>,
+    d: DadosSessao,
+    ag: Option<AgenteVivo>,
+) -> mpsc::UnboundedSender<Msg> {
+    let maquina = ag
+        .as_ref()
+        .is_some_and(|a| a.entrada.usa_adaptador_interno())
+        .then(|| MaquinaTurnoReal::nova(m.cfg.turno_real));
+    iniciar_ator_com(
+        m,
+        d,
+        ag,
+        EstadoInicialAtor {
+            turno: None,
+            negadas: HashSet::new(),
+            matar_em: None,
+            perms: HashMap::new(),
+            perguntas: HashMap::new(),
+            mcp_pendente_religar: false,
+            maquina,
+        },
+    )
+}
+
+fn iniciar_ator_com(
+    m: Arc<Motor>,
+    d: DadosSessao,
+    ag: Option<AgenteVivo>,
+    inicial: EstadoInicialAtor,
+) -> mpsc::UnboundedSender<Msg> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    m.registrar_sessao(&d.sessao, tx.clone());
+    let mut d = d;
+    let (segundo_plano_ate, segundo_plano_inicio) = match d.segundo_plano.as_mut() {
+        Some(sp) => match retomar_segundo_plano(sp, agora_ms(), Instant::now()) {
+            Some((ate, inicio)) => {
+                m.marcar_segundo_plano(&d.sessao, true);
+                (Some(ate), Some(inicio))
+            }
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    if d.segundo_plano_interno.as_ref().is_some_and(|s| s.ativo) {
+        m.marcar_segundo_plano(&d.sessao, true);
+    }
+    let maquina = inicial.maquina.or_else(|| {
+        ag.as_ref()
+            .is_some_and(|a| a.entrada.usa_adaptador_interno())
+            .then(|| MaquinaTurnoReal::nova(m.cfg.turno_real))
+    });
+    let proxima_leitura_uso = ag
+        .as_ref()
+        .is_some_and(|a| {
+            a.entrada.capacidades.uso_programatico_habilitado
+                && a.entrada.sessao.comando_uso.is_some()
+        })
+        .then(|| Instant::now() + uso::INTERVALO_LEITURA_USO);
+    let modelo_efetivo_turno = inicial.turno.as_ref().and_then(|_| d.modelo.clone());
+    let duravel_rx = m.arm.observar_duravel();
+    let s = Sessao {
+        m,
+        d,
+        rx,
+        ag,
+        maquina,
+        encerrar_por_log_16mib: false,
+        ultimo_check_log: None,
+        modelo_efetivo_turno,
+        texto_turno_buf: String::new(),
+        ferramentas_concluidas_turno: 0,
+        bloqueio_classificado_turno: false,
+        proxima_leitura_uso,
+        parar_segundo_plano: Vec::new(),
+        turno: inicial.turno,
+        perms: inicial.perms,
+        perguntas: inicial.perguntas,
+        segundo_plano_ate,
+        segundo_plano_inicio,
+        negadas: inicial.negadas,
+        ferramentas: HashMap::new(),
+        saidas: HashMap::new(),
+        troca_autorizada: false,
+        troca_por_sempre: None,
+        modo_incerto: false,
+        matar_em: inicial.matar_em,
+        atividade: Instant::now(),
+        aviso_retido: false,
+        aviso_vaga: false,
+        retidos_disco: Vec::new(),
+        perdidos_disco: None,
+        reagiu_disco: false,
+        observada_ate: None,
+        acks_pendentes: VecDeque::new(),
+        duravel_rx,
+        gravacoes: 0,
+        ev_host: None,
+        acks_presos: false,
+        acks_refazer: None,
+        regravar_em: None,
+        regravar_espera: padroes::INTERVALO_DISCO_CHEIO,
+        mcp_pendente_religar: inicial.mcp_pendente_religar,
+    };
+    tokio::spawn(s.rodar());
+    tx
+}
+
+/// Falha fechada (ADR-001): o anfitrião vivo que este motor não adota fica com
+/// tudo o que tem (processo, descritor, soquete, diário e pastas da sessão), e
+/// a sessão volta em `erro`, com a fila parada e sem agente. O turno e as
+/// permissões em aberto ficam gravados como estavam.
+fn deixar_em_erro_com_anfitriao_vivo(
+    m: &Arc<Motor>,
+    mut d: DadosSessao,
+    mut evs: Vec<EventoNovo>,
+    mensagem: &str,
+) {
+    d.estado = "erro".into();
+    d.fila_parada = true;
+    evs.push(EventoNovo::novo(
+        "erro",
+        Some(&d.sessao),
+        d.turno.as_deref(),
+        json!({"codigo": contrato::AGENTE_FALHOU_AO_INICIAR.codigo, "mensagem": mensagem, "pode_repetir": false}),
+    ));
+    evs.push(EventoNovo::novo(
+        "sessao.estado",
+        Some(&d.sessao),
+        None,
+        json!({"estado": "erro"}),
+    ));
+    if let Ok(dv) = serde_json::to_value(&d) {
+        let _ = m.arm.escrever(|t| {
+            t.sessao(&d.sessao, &dv)?;
+            for ev in evs {
+                t.evento(ev)?;
+            }
+            Ok(())
+        });
+    }
+    let tx = iniciar_ator(m.clone(), d, None);
+    let _ = tx.send(Msg::Andar);
+}
+
+/// Depois de reiniciar o motor (ADR-001, M-22, M-57, M-58):
+/// - em modo anfitrião persistente, adota cada anfitrião vivo sem repetir
+///   `initialize`/`session/*`, preservando turnos e permissões pendentes;
+/// - se o anfitrião morreu (ou em modo direto), aplica o caminho `M-58`
+///   (`sessao.interrompida_por_reinicio` e fila parada);
+/// - ao final, reconcilia anfitriões órfãos de sessões comprovadamente encerradas.
+pub async fn restaurar(m: &Arc<Motor>) {
+    let sessoes = m.arm.sessoes().unwrap_or_default();
+    let pedidos = m.arm.pedidos().unwrap_or_default();
+    let perguntas = m.arm.perguntas().unwrap_or_default();
+    let mut sessoes_abertas: HashSet<String> = HashSet::new();
+
+    for v in sessoes {
+        let Ok(mut d) = serde_json::from_value::<DadosSessao>(v) else {
+            continue;
+        };
+        if d.estado == "fechada" {
+            continue;
+        }
+        sessoes_abertas.insert(d.sessao.clone());
+
+        let mut evs = Vec::new();
+        if let Some(sp) = d.segundo_plano.as_mut()
+            && sp.ativo
+            && (sp.expira_ms <= agora_ms()
+                || (sp.iniciado_ms > 0
+                    && sp
+                        .iniciado_ms
+                        .saturating_add(contrato::TETO_SEGUNDO_PLANO_SEGS * 1000)
+                        <= agora_ms()))
+        {
+            sp.ativo = false;
+            sp.expira_em = None;
+            sp.expira_ms = 0;
+            sp.motivo = Some("teto_atingido".into());
+            evs.push(EventoNovo::novo(
+                "sessao.segundo_plano",
+                Some(&d.sessao),
+                None,
+                json!({"ativo": false, "teto_s": contrato::TETO_SEGUNDO_PLANO_SEGS, "motivo": "teto_atingido"}),
+            ));
+        }
+
+        // ADR-001: tenta adotar o anfitrião persistente vivo da sessão.
+        // F8: em perfil de repasse, o ouvinte local 127.0.0.1:<p>/r/<segredo> morre com o
+        // processo anterior do motor, então o anfitrião antigo é encerrado para subir um ouvinte novo.
+        let eh_repasse = m.segredos.perfil(&d.perfil).is_some_and(|p| p.repasse);
+        if m.cfg.anfitriao_persistente && d.host_ns.is_some() {
+            let dono = identidade_dono(&d);
+            match anfitriao::adotar(&m.pastas, &dono, d.host_ns.as_deref(), d.ultimo_ev_host).await
+            {
+                anfitriao::ResultadoAdocao::Adotado {
+                    cliente,
+                    rx,
+                    snapshot,
+                    descritor,
+                } => {
+                    if eh_repasse
+                        || (!snapshot.agente_vivo && snapshot.ultimo_ev_id <= d.ultimo_ev_host)
+                    {
+                        let _ = cliente.encerrar().await;
+                        anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+                    } else {
+                        match construir_adotado(
+                            m, &mut d, &pedidos, &perguntas, cliente, rx, *snapshot, *descritor,
+                            &mut evs,
+                        )
+                        .await
+                        {
+                            ResultadoConstrucaoAdotado::Adotado(
+                                ag,
+                                inicial,
+                                pend_upd,
+                                perg_upd,
+                            ) => {
+                                if (!evs.is_empty() || !pend_upd.is_empty() || !perg_upd.is_empty())
+                                    && let Ok(dv) = serde_json::to_value(&d)
+                                {
+                                    let _ = m.arm.escrever(|t| {
+                                        t.sessao(&d.sessao, &dv)?;
+                                        for p in &pend_upd {
+                                            t.pedido(p["pedido"].as_str().unwrap_or_default(), p)?;
+                                        }
+                                        for q in &perg_upd {
+                                            t.pergunta(
+                                                q["pergunta"].as_str().unwrap_or_default(),
+                                                q,
+                                            )?;
+                                        }
+                                        for ev in evs {
+                                            t.evento(ev)?;
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                                m.marcar_viva_perfil(&d.sessao, Some(&d.perfil));
+                                let tx = iniciar_ator_com(m.clone(), d, Some(*ag), *inicial);
+                                let _ = tx.send(Msg::Andar);
+                                continue;
+                            }
+                            ResultadoConstrucaoAdotado::Incompativel => {
+                                // Snapshot incompatível com a tabela de agentes: falha fechada sem matar processo rival.
+                                d.estado = "erro".into();
+                                d.fila_parada = true;
+                                evs.push(EventoNovo::novo(
+                                    "erro",
+                                    Some(&d.sessao),
+                                    d.turno.as_deref(),
+                                    json!({"codigo": contrato::AGENTE_FALHOU_AO_INICIAR.codigo, "mensagem": "Anfitrião vivo incompatível com este motor; sessão marcada em erro sem encerrar o processo.", "pode_repetir": false}),
+                                ));
+                                evs.push(EventoNovo::novo(
+                                    "sessao.estado",
+                                    Some(&d.sessao),
+                                    None,
+                                    json!({"estado": "erro"}),
+                                ));
+                                if let Ok(dv) = serde_json::to_value(&d) {
+                                    let _ = m.arm.escrever(|t| {
+                                        t.sessao(&d.sessao, &dv)?;
+                                        for ev in evs {
+                                            t.evento(ev)?;
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                                let tx = iniciar_ator(m.clone(), d, None);
+                                let _ = tx.send(Msg::Andar);
+                                continue;
+                            }
+                            ResultadoConstrucaoAdotado::EncerradoPorDescompasso(motivo) => {
+                                // Anfitrião já cancelado e encerrado: avisa e cai no caminho limpo pós-reinício (dormindo ou M-58).
+                                evs.push(m.aviso(
+                                    Some(&d.sessao),
+                                    "outro",
+                                    &motivo,
+                                    json!({"detalhes": {"motivo": "anfitriao_descompassado"}}),
+                                ));
+                            }
+                        }
+                    }
+                }
+                anfitriao::ResultadoAdocao::IncompativelVivo(motivo) => {
+                    // Falha fechada: não encerra o processo nem sobe concorrente (ADR-001).
+                    deixar_em_erro_com_anfitriao_vivo(
+                        m,
+                        d,
+                        evs,
+                        &format!("Anfitrião persistente vivo não pôde ser adotado: {motivo}."),
+                    );
+                    continue;
+                }
+                anfitriao::ResultadoAdocao::Ausente | anfitriao::ResultadoAdocao::Morto => {
+                    // Cai no caminho M-58 abaixo.
+                }
+            }
+        } else if let Ok(Some(desc)) = anfitriao::ler_descritor(&m.pastas, &d.sessao)
+            && desc.versao == anfitriao::VERSAO_ANFITRIAO
+        {
+            anfitriao::encerrar_por_descritor(&m.pastas, &desc);
+        }
+
+        // Falha fechada (ADR-001): um anfitrião ainda vivo que este motor não
+        // adota — versão incompatível, descritor ilegível, ou o modo anfitrião
+        // desligado na configuração — fica como está. O caminho M-58 apagaria o
+        // descritor, o soquete e o diário dele (e as pastas da sessão que o
+        // agente dele usa) por baixo do processo. A sessão fica em erro, e
+        // nenhum agente novo sobe por cima (`tem_anfitriao_vivo` em `subir_agente`).
+        if anfitriao::tem_anfitriao_vivo(&m.pastas, &d.sessao) {
+            deixar_em_erro_com_anfitriao_vivo(
+                m,
+                d,
+                evs,
+                "Há um anfitrião persistente ainda vivo que este motor não adota (versão incompatível, descritor ilegível ou modo anfitrião desligado): a sessão fica em erro sem encerrar o processo dele.",
+            );
+            continue;
+        }
+
+        // Caminho M-58 (modo direto ou anfitrião morto).
+        let mut pend = Vec::new();
+        let mut perg_pend = Vec::new();
+        for p in pedidos
+            .iter()
+            .filter(|p| p["sessao"] == d.sessao.as_str() && p["estado"] == "pendente")
+        {
+            let mut p2 = p.clone();
+            p2["estado"] = json!("sessao_reiniciou");
+            evs.push(EventoNovo::novo(
+                "permissao.encerrada",
+                Some(&d.sessao),
+                p["turno"].as_str(),
+                json!({"pedido": p["pedido"], "motivo": "sessao_reiniciou"}),
+            ));
+            pend.push(p2);
+        }
+        for q in perguntas
+            .iter()
+            .filter(|q| q["sessao"] == d.sessao.as_str() && q["estado"] == "pendente")
+        {
+            let mut q2 = q.clone();
+            q2["estado"] = json!("sessao_reiniciou");
+            evs.push(EventoNovo::novo(
+                "pergunta.respondida",
+                Some(&d.sessao),
+                q["turno"].as_str(),
+                json!({"pergunta": q["pergunta"], "motivo": "sessao_reiniciou", "quem": "motor"}),
+            ));
+            perg_pend.push(q2);
+        }
+        if let Some(t) = d.turno.take() {
+            d.estado = "erro".into();
+            d.interrompida = true;
+            d.fila_parada = true;
+            evs.push(EventoNovo::novo(
+                "erro",
+                Some(&d.sessao),
+                Some(&t),
+                json!({"codigo": contrato::SESSAO_INTERROMPIDA.codigo, "mensagem": "O motor reiniciou com um turno aberto. Retome com fila.soltar ou sessao.enviar.", "pode_repetir": true}),
+            ));
+            evs.push(EventoNovo::novo(
+                "sessao.estado",
+                Some(&d.sessao),
+                None,
+                json!({"estado": "erro", "interrompida": true}),
+            ));
+        } else if d.estado != "erro" && d.estado != "dormindo" && d.estado != "parada_no_limite" {
+            d.estado = "dormindo".into();
+            evs.push(EventoNovo::novo(
+                "sessao.estado",
+                Some(&d.sessao),
+                None,
+                json!({"estado": "dormindo", "motivo": "reinicio_do_motor"}),
+            ));
+        }
+        // M-53: o agente do motor anterior pode ter sobrado (ele roda numa
+        // sessão Unix própria); a árvore dele é encerrada.
+        if let Some(pid) = d.pid.filter(|p| processo::e_da_sessao(*p, &d.sessao)) {
+            processo::matar_arvore(pid);
+        }
+        if let Some(pid_h) = d
+            .pid_anfitriao
+            .filter(|p| anfitriao::e_anfitriao_da_sessao(*p, &d.sessao))
+        {
+            processo::matar_arvore(pid_h);
+        }
+        anfitriao::remover_artefatos(&m.pastas, &d.sessao);
+        processo::limpar_pastas_da_sessao(&m.pastas.pastas_da_sessao(&d.sessao));
+        d.pid = None;
+        d.host_ns = None;
+        d.pid_anfitriao = None;
+        d.ultimo_ev_host = 0;
+        d.turno_prompt = None;
+        if !d.servidores_ferramentas.is_empty() {
+            m.revogar_na_conexao
+                .lock()
+                .expect("revogar")
+                .push(d.sessao.clone());
+        }
+        let dv = serde_json::to_value(&d).expect("serializa");
+        let _ = m.arm.escrever(|t| {
+            t.sessao(&d.sessao, &dv)?;
+            for p in &pend {
+                t.pedido(p["pedido"].as_str().unwrap_or_default(), p)?;
+            }
+            for q in &perg_pend {
+                t.pergunta(q["pergunta"].as_str().unwrap_or_default(), q)?;
+            }
+            for ev in evs {
+                t.evento(ev)?;
+            }
+            Ok(())
+        });
+        let tx = iniciar_ator(m.clone(), d, None);
+        let _ = tx.send(Msg::Andar);
+    }
+
+    // Reconciliação conservadora de anfitriões órfãos de sessões comprovadamente encerradas.
+    anfitriao::reconciliar_orfaos(&m.pastas, &sessoes_abertas).await;
+    // C12-05.2: remove pastas residuais em `<dados>/logs-sessao/` de sessões fechadas.
+    log_sessao::limpar_logs_orfaos(&m.pastas.dados, &sessoes_abertas);
+}
+
+enum ResultadoConstrucaoAdotado {
+    Adotado(
+        Box<AgenteVivo>,
+        Box<EstadoInicialAtor>,
+        Vec<Value>,
+        Vec<Value>,
+    ),
+    Incompativel,
+    EncerradoPorDescompasso(String),
+}
+
+/// M-74: as chamadas já negadas no turno, pelos pedidos gravados: por pessoa,
+/// vencidas ou pelo teto de pedidos. A memória do motor caiu com ele, e uma
+/// chamada negada antes da religada que avance depois dela continua a cancelar o
+/// turno.
+fn negadas_do_turno(pedidos: &[Value], sessao: &str, turno: &str) -> HashSet<String> {
+    pedidos
+        .iter()
+        .filter(|p| p["sessao"] == sessao && p["turno"] == turno)
+        .filter(|p| {
+            p["negada"] == true
+                || matches!(
+                    p["estado"].as_str(),
+                    Some("vencida") | Some("teto_de_pedidos")
+                )
+        })
+        .filter_map(|p| p["chamada"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn construir_adotado(
+    m: &Arc<Motor>,
+    d: &mut DadosSessao,
+    pedidos: &[Value],
+    perguntas: &[Value],
+    cliente: anfitriao::ClienteAnfitriao,
+    rx: mpsc::UnboundedReceiver<anfitriao::MensagemAnfitriao>,
+    snapshot: anfitriao::SnapshotAnfitriao,
+    descritor: anfitriao::DescritorAnfitriao,
+    evs: &mut Vec<EventoNovo>,
+) -> ResultadoConstrucaoAdotado {
+    let Some(anuncio_val) = snapshot.anuncio.as_ref() else {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    };
+    let Some(sessao_res) = snapshot.sessao_resultado.as_ref() else {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    };
+    // EP12-02 (viii): consulta a tabela antes de exigir protocolo ACP v1,
+    // liberando `transporte = adaptador_interno`.
+    let Some(qualquer) = m.tabela.entrada_para_instalada(&d.agente) else {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    };
+    let mut anuncio = acp::anuncio_do_resultado(anuncio_val);
+    if !qualquer.usa_adaptador_interno() && anuncio.protocolo != u64::from(motor_acp::VERSAO_ACP) {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    }
+    let versao = qualquer.versao_de(&anuncio);
+    let Some(entrada_tab) = m.tabela.entrada(&d.agente, &versao).cloned() else {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    };
+    if entrada_tab.desligada.is_some() {
+        return ResultadoConstrucaoAdotado::Incompativel;
+    }
+    if anuncio.agente.get("version").and_then(Value::as_str) != Some(versao.as_str()) {
+        let nome = anuncio
+            .agente
+            .get("name")
+            .cloned()
+            .unwrap_or_else(|| json!(entrada_tab.nome));
+        anuncio.agente = json!({"name": nome, "version": versao});
+    }
+    let sid = snapshot
+        .sessao_acp
+        .clone()
+        .or_else(|| d.sessao_acp.clone())
+        .unwrap_or_default();
+    let mut sa = acp::sessao_do_resultado(sid.clone(), sessao_res);
+    let mut opcoes = if !snapshot.opcoes_config.is_null() {
+        snapshot.opcoes_config.clone()
+    } else {
+        sa.opcoes_config.clone()
+    };
+    // Agente que não anuncia modo nenhum pelo ACP: o da tabela (como na subida).
+    if sa.modos.is_empty()
+        && let Some(fixo) = &entrada_tab.sessao.modo_fixo
+    {
+        sa.modos = vec![acp::Modo {
+            id: fixo.clone(),
+            nome: fixo.clone(),
+            descricao: None,
+        }];
+        sa.modo_atual = Some(fixo.clone());
+    }
+
+    // 1. Confere coerência de turno entre o anfitrião e o `redb` ANTES de mutar
+    // estado ou emitir eventos: se o anfitrião segura um turno que o `redb` não
+    // conhece (ou outro `turno_id`), cancela e encerra o anfitrião para cair no
+    // caminho limpo pós-reinício (nunca deixa a sessão travada em `-32002`).
+    if let Some(ref th) = snapshot.turno_ativo
+        && d.turno.as_deref() != Some(th.turno_id.as_str())
+    {
+        if !sid.is_empty() && !th.concluido {
+            cliente.cancelar(&sid);
+        }
+        let _ = cliente.encerrar().await;
+        anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+        return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+            "Anfitrião tinha um turno não confirmado ou divergente do armazenamento e foi encerrado na retomada.".into(),
+        );
+    }
+
+    // 2. Reconcilia o modo vivo do anfitrião com `d.modo.id` gravado no `redb`
+    // (ex.: queda entre `session/set_mode` e o commit durável do `redb`).
+    let mut modo_reconciliado = None;
+    // Modo por opção de configuração: o modo vivo é o valor dessa opção (o
+    // anfitrião atualiza o cache a cada `session/set_config_option`).
+    let modo_vivo = match sa.modo_por_opcao.as_deref() {
+        Some(id) => acp::opcoes_config(&opcoes)
+            .into_iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.atual),
+        None => snapshot.modo_atual.clone(),
+    };
+    if snapshot.agente_vivo
+        && !sid.is_empty()
+        && modo_vivo.as_deref().is_some_and(|mh| mh != d.modo.id)
+    {
+        let voltou = match sa.modo_por_opcao.as_deref() {
+            None => matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    cliente.definir_modo(&sid, &d.modo.id),
+                )
+                .await,
+                Ok(Ok(()))
+            ),
+            Some(id) => match tokio::time::timeout(
+                Duration::from_secs(5),
+                cliente.definir_opcao(&sid, id, &d.modo.id),
+            )
+            .await
+            {
+                Ok(Ok(novas)) => {
+                    if !novas.is_null() {
+                        opcoes = novas;
+                    }
+                    acp::opcoes_config(&opcoes)
+                        .into_iter()
+                        .any(|o| o.id == id && o.atual.as_deref() == Some(d.modo.id.as_str()))
+                }
+                _ => false,
+            },
+        };
+        if voltou {
+            modo_reconciliado = Some(d.modo.id.clone());
+        } else {
+            if snapshot.turno_ativo.as_ref().is_some_and(|t| !t.concluido) {
+                cliente.cancelar(&sid);
+            }
+            let _ = cliente.encerrar().await;
+            anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+            return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+                "Anfitrião em modo divergente do armazenamento recusou reconciliação na retomada e foi encerrado.".into(),
+            );
+        }
+    }
+
+    // 3. Coerência entre `redb` e o anfitrião vivo (`ADR-001` + `C12-04.1` / `EP12-06(b)`).
+    let usa_interno = entrada_tab.usa_adaptador_interno();
+    if usa_interno && snapshot.agente_vivo {
+        // Caso 2 (`C12-04.1`): queda exata entre gravar `prompt_rpc_concluido = true`
+        // no `redb` e enviar `TrabalhoAtivo`/`ack(PromptFim)` ao anfitrião.
+        if let Some(ref tid) = d.turno
+            && snapshot
+                .turno_ativo
+                .as_ref()
+                .is_some_and(|th| th.turno_id == *tid && th.resultado_ev_id.is_some())
+            && snapshot.trabalho_ativo.is_none()
+        {
+            cliente.trabalho_ativo(true, Some(tid));
+        }
+
+        // Caso 3 (`C12-04.1`): `d.turno == None` com comando promovido em 2º plano.
+        if d.turno.is_none() && snapshot.turno_ativo.is_none() {
+            let tem_sp_redb = !d.turno_real.ferramentas_em_segundo_plano.is_empty();
+            let ta_sp_ok = matches!(
+                snapshot.trabalho_ativo,
+                Some(anfitriao::TrabalhoAtivoResumo { turno_id: None })
+            );
+            if tem_sp_redb && !ta_sp_ok {
+                let _ = cliente.encerrar().await;
+                anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+                return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+                    "Anfitrião sem marca de trabalho ativo em 2º plano foi encerrado na retomada."
+                        .into(),
+                );
+            }
+            if !tem_sp_redb && snapshot.trabalho_ativo.is_some() {
+                let _ = cliente.encerrar().await;
+                anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+                return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+                    "Anfitrião tinha trabalho ativo divergente do armazenamento e foi encerrado na retomada."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    if let Some(ref tid) = d.turno
+        && snapshot.turno_ativo.is_none()
+        && snapshot.agente_vivo
+    {
+        // Caso 1 (`C12-04.1`): pós-`ack(PromptFim)` em `AguardandoPassos`/`JanelaSossego`
+        // ou turno espontâneo — o anfitrião carrega `trabalho_ativo == Some(tid)`.
+        let caso1_interno = usa_interno
+            && (d.turno_real.prompt_rpc_concluido || d.turno_real.turno_espontaneo)
+            && snapshot
+                .trabalho_ativo
+                .as_ref()
+                .and_then(|ta| ta.turno_id.as_deref())
+                == Some(tid.as_str());
+        if !caso1_interno {
+            let host_tem_novos = snapshot.ultimo_ev_id > d.ultimo_ev_host;
+            let pode_reenviar = !host_tem_novos
+                && !d.turno_cancelado
+                && d.turno_prompt.as_ref().is_some_and(|pc| pc.turno == *tid);
+            if pode_reenviar && let Some(ref pc) = d.turno_prompt {
+                let rx_envio = cliente.enviar_prompt(&pc.turno, &sid, &pc.blocos, &pc.meta, false);
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(5), rx_envio).await,
+                    Ok(Ok(Ok(_)))
+                ) {
+                    let _ = cliente.encerrar().await;
+                    anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+                    return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+                        "Falha ao reenviar prompt confirmado ao anfitrião na retomada; anfitrião encerrado.".into(),
+                    );
+                }
+            } else {
+                let _ = cliente.encerrar().await;
+                anfitriao::encerrar_por_descritor(&m.pastas, &descritor);
+                return ResultadoConstrucaoAdotado::EncerradoPorDescompasso(
+                    "Anfitrião vivo sem o turno gravado no armazenamento foi encerrado na retomada."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    d.pid = Some(descritor.pid_agente);
+    d.pid_anfitriao = Some(descritor.pid_anfitriao);
+    d.host_ns = Some(descritor.host_ns.clone());
+    if !sid.is_empty() {
+        d.sessao_acp = Some(sid.clone());
+    }
+
+    // Restaura permissões pendentes sem duplicar `permissao.pedida`.
+    let mut perms = HashMap::new();
+    let mut pend_upd = Vec::new();
+    let agora_m = agora_ms();
+    let agora_i = Instant::now();
+    for p in pedidos
+        .iter()
+        .filter(|p| p["sessao"] == d.sessao.as_str() && p["estado"] == "pendente")
+    {
+        let pid = p["pedido"].as_str().unwrap_or_default().to_owned();
+        let iid = p["interacao_id"].as_str();
+        let inter = iid.and_then(|id| {
+            snapshot
+                .interacoes_pendentes
+                .iter()
+                .find(|i| i.interacao_id == id)
+        });
+        match inter {
+            Some(i) if !i.respondida => {
+                let permitidas: HashSet<&str> = p["opcoes"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|o| o["opcao"].as_str()).collect())
+                    .unwrap_or_default();
+                let opcoes_p: Vec<acp::Opcao> = match acp::traduzir_linha_agente(&i.linha_acp) {
+                    acp::LinhaAcpTraduzida::Permissao { pedido, .. } => pedido
+                        .opcoes
+                        .into_iter()
+                        .filter(|o| permitidas.contains(o.id.as_str()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let falta_ms = p["vence_ms"].as_u64().unwrap_or(0).saturating_sub(agora_m);
+                perms.insert(
+                    pid,
+                    PermViva {
+                        id_rpc: IdPermissao::Anfitriao(i.interacao_id.clone()),
+                        chamada: p["chamada"].as_str().unwrap_or_default().to_owned(),
+                        opcoes: opcoes_p,
+                        vence: agora_i + Duration::from_millis(falta_ms),
+                        tipo: tipo_ferramenta_estatico(
+                            p["tipo_ferramenta"].as_str().unwrap_or("outro"),
+                        ),
+                    },
+                );
+            }
+            Some(_) => {
+                // Já foi respondida no anfitrião: o evento `InteracaoRespondida`
+                // virá no replay em ordem causal para encerrá-la no `redb`.
+            }
+            None => {
+                let mut p2 = p.clone();
+                p2["estado"] = json!("sessao_reiniciou");
+                evs.push(EventoNovo::novo(
+                    "permissao.encerrada",
+                    Some(&d.sessao),
+                    p["turno"].as_str(),
+                    json!({"pedido": p["pedido"], "motivo": "sessao_reiniciou"}),
+                ));
+                pend_upd.push(p2);
+            }
+        }
+    }
+
+    // Restaura perguntas estruturadas pendentes que ainda não venceram.
+    let mut perguntas_vivas = HashMap::new();
+    let mut perg_upd = Vec::new();
+    for q in perguntas
+        .iter()
+        .filter(|q| q["sessao"] == d.sessao.as_str() && q["estado"] == "pendente")
+    {
+        let qid = q["pergunta"].as_str().unwrap_or_default().to_owned();
+        let vence_ms = q["vence_ms"].as_u64().unwrap_or(0);
+        if vence_ms <= agora_m {
+            let mut q2 = q.clone();
+            q2["estado"] = json!("vencida");
+            evs.push(EventoNovo::novo(
+                "pergunta.respondida",
+                Some(&d.sessao),
+                q["turno"].as_str(),
+                json!({"pergunta": qid, "motivo": "vencida", "quem": "motor"}),
+            ));
+            perg_upd.push(q2);
+        } else if let Ok(def) =
+            serde_json::from_value::<contrato::PerguntaFormulario>(q["definicao"].clone())
+        {
+            perguntas_vivas.insert(
+                qid,
+                PerguntaViva {
+                    definicao: def,
+                    turno: q["turno"].as_str().map(str::to_owned),
+                    vence: agora_i + Duration::from_millis(vence_ms.saturating_sub(agora_m)),
+                },
+            );
+        }
+    }
+
+    let turno = d.turno.as_ref().map(|tid| {
+        let pedidos_no_turno = pedidos
+            .iter()
+            .filter(|p| p["sessao"] == d.sessao.as_str() && p["turno"] == tid.as_str())
+            .count() as u32;
+        TurnoVivo {
+            id: tid.clone(),
+            resposta: None,
+            pedidos: pedidos_no_turno,
+            aviso_teto: pedidos_no_turno > m.cfg.teto_pedidos_por_turno,
+            cancelado: d.turno_cancelado,
+            parar: Vec::new(),
+        }
+    });
+    // M-74: cancelado antes da queda do motor e ainda sem parar: repete o
+    // cancelamento e o prazo dele (o agente pode estar ignorando).
+    let matar_em = (d.turno_cancelado && turno.is_some()).then(|| {
+        if snapshot.agente_vivo && !sid.is_empty() {
+            cliente.cancelar(&sid);
+        }
+        (
+            agora_i + m.cfg.prazo_parada_apos_cancelar,
+            contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA,
+        )
+    });
+
+    let log_sessao = if entrada_tab.sessao.flag_log_sessao.is_some()
+        && entrada_tab.sessao.log_suporta_o_append
+    {
+        GerenciadorLogSessao::preparar(&m.pastas.dados, &d.sessao, true).ok()
+    } else {
+        None
+    };
+    let maquina = if entrada_tab.usa_adaptador_interno() {
+        let mut mq = MaquinaTurnoReal::nova(m.cfg.turno_real);
+        mq.restaurar_persistido(
+            &d.turno_real,
+            agora_i.into_std(),
+            time::OffsetDateTime::now_utc(),
+        );
+        Some(mq)
+    } else {
+        None
+    };
+
+    let ag = AgenteVivo {
+        transporte: TransporteAgente::Anfitriao {
+            cliente,
+            rx,
+            pid_anfitriao: descritor.pid_anfitriao,
+            host_ns: descritor.host_ns,
+        },
+        pid: descritor.pid_agente,
+        anuncio,
+        entrada: entrada_tab,
+        modos: sa.modos,
+        opcoes,
+        modo_inicial: modo_reconciliado.or(modo_vivo).or(sa.modo_atual),
+        modo_por_opcao: sa.modo_por_opcao,
+        log_sessao,
+        _repasse: None,
+    };
+
+    let negadas = d
+        .turno
+        .as_deref()
+        .map(|t| negadas_do_turno(pedidos, &d.sessao, t))
+        .unwrap_or_default();
+    let inicial = EstadoInicialAtor {
+        turno,
+        negadas,
+        matar_em,
+        perms,
+        perguntas: perguntas_vivas,
+        mcp_pendente_religar: !d.servidores_ferramentas.is_empty(),
+        maquina,
+    };
+    ResultadoConstrucaoAdotado::Adotado(Box::new(ag), Box::new(inicial), pend_upd, perg_upd)
+}
+
+enum Ev {
+    Msg(Option<Msg>),
+    Duravel,
+    Agente(Option<EntradaAcp>),
+    AgenteInterno(Option<EntradaInterna>),
+    Anfitriao(Option<anfitriao::MensagemAnfitriao>),
+    FimTurno(Result<Result<Value, ErroTurnoRpc>, oneshot::error::RecvError>),
+    Prazo,
+}
+
+impl CondutorAgente for Sessao {
+    fn transporte(&self) -> TransporteTabela {
+        if self.maquina.is_some()
+            || self
+                .ag
+                .as_ref()
+                .is_some_and(|a| a.entrada.usa_adaptador_interno())
+        {
+            TransporteTabela::AdaptadorInterno
+        } else {
+            TransporteTabela::AcpV1
+        }
+    }
+
+    fn tem_atividade_em_curso(&self) -> bool {
+        self.turno.is_some()
+            || self.d.turno.is_some()
+            || !self.perms.is_empty()
+            || !self.perguntas.is_empty()
+            || self.segundo_plano_ativo()
+            || self
+                .maquina
+                .as_ref()
+                .is_some_and(MaquinaTurnoReal::tem_atividade_em_curso)
+    }
+
+    fn em_turno_real(&self) -> bool {
+        self.turno.is_some()
+            || self
+                .maquina
+                .as_ref()
+                .is_some_and(MaquinaTurnoReal::em_turno_real)
+    }
+
+    fn ferramentas_abertas_qtd(&self) -> usize {
+        self.maquina
+            .as_ref()
+            .map_or(0, MaquinaTurnoReal::ferramentas_abertas_qtd)
+    }
+
+    fn ferramentas_em_segundo_plano_qtd(&self) -> usize {
+        self.maquina
+            .as_ref()
+            .map_or(0, MaquinaTurnoReal::ferramentas_em_segundo_plano_qtd)
+    }
+}
+
+impl Sessao {
+    fn sincronizar_estado_maquina(&mut self) {
+        if let Some(ref mq) = self.maquina {
+            self.d.turno_real = mq.exportar_persistido();
+        }
+    }
+
+    fn sinalizar_trabalho_ativo(&self) {
+        let Some(ref mq) = self.maquina else {
+            return;
+        };
+        let Some(cli) = self.ag.as_ref().and_then(AgenteVivo::cliente_anfitriao) else {
+            return;
+        };
+        if mq.em_turno_real() {
+            cli.trabalho_ativo(true, self.d.turno.as_deref());
+        } else if mq.ferramentas_em_segundo_plano_qtd() > 0 {
+            cli.trabalho_ativo(true, None);
+        } else {
+            cli.trabalho_ativo(false, None);
+        }
+    }
+
+    /// C12-11.2: antes de despachar o próximo item da fila, drena eventual
+    /// atividade espontânea já presente no canal do agente para que o turno
+    /// espontâneo tenha precedência e preserve o item no topo da fila.
+    async fn drenar_espontaneo_antes_da_fila(&mut self) {
+        if self.maquina.is_none() || self.turno.is_some() || self.d.fila.is_empty() {
+            return;
+        }
+        for _ in 0..32 {
+            let proximo_int = self.ag.as_mut().and_then(|a| match &mut a.transporte {
+                TransporteAgente::DiretoInterno { rx, .. } => rx.try_recv().ok(),
+                _ => None,
+            });
+            if let Some(e) = proximo_int {
+                self.tratar_entrada_interna(e).await;
+                if self.turno.is_some() {
+                    return;
+                }
+                continue;
+            }
+            let proximo_host = self.ag.as_mut().and_then(|a| match &mut a.transporte {
+                TransporteAgente::Anfitriao { rx, .. } => rx.try_recv().ok(),
+                _ => None,
+            });
+            if let Some(h) = proximo_host {
+                self.tratar_anfitriao(h).await;
+                if self.turno.is_some() {
+                    return;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    async fn rodar(mut self) {
+        self.tentar_andar().await;
+        loop {
+            self.drenar_acks();
+            let prazo = self.proximo_prazo();
+            let ev = {
+                let rx = &mut self.rx;
+                let tem_acks = !self.acks_pendentes.is_empty();
+                let duravel_rx = &mut self.duravel_rx;
+                let (ag_dir, ag_int, ag_host) = match self.ag.as_mut() {
+                    Some(a) => match &mut a.transporte {
+                        TransporteAgente::Direto { rx, .. } => (Some(rx), None, None),
+                        TransporteAgente::DiretoInterno { rx, .. } => (None, Some(rx), None),
+                        TransporteAgente::Anfitriao { rx, .. } => (None, None, Some(rx)),
+                    },
+                    None => (None, None, None),
+                };
+                let tr = self.turno.as_mut().and_then(|t| t.resposta.as_mut());
+                tokio::select! {
+                    biased;
+                    m = rx.recv() => Ev::Msg(m),
+                    _ = async {
+                        if tem_acks {
+                            let _ = duravel_rx.changed().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => Ev::Duravel,
+                    e = async { match ag_dir { Some(r) => r.recv().await, None => std::future::pending().await } } => Ev::Agente(e),
+                    ei = async { match ag_int { Some(r) => r.recv().await, None => std::future::pending().await } } => Ev::AgenteInterno(ei),
+                    h = async { match ag_host { Some(r) => r.recv().await, None => std::future::pending().await } } => Ev::Anfitriao(h),
+                    r = async { match tr { Some(r) => r.await, None => std::future::pending().await } } => Ev::FimTurno(r),
+                    _ = async { match prazo { Some(p) => tokio::time::sleep_until(p).await, None => std::future::pending().await } } => Ev::Prazo,
+                }
+            };
+            match ev {
+                Ev::Msg(None) => break,
+                Ev::Msg(Some(msg)) => {
+                    if self.tratar_msg(msg).await {
+                        break;
+                    }
+                }
+                Ev::Duravel => {
+                    self.drenar_acks();
+                }
+                Ev::Agente(None) | Ev::AgenteInterno(None) | Ev::Anfitriao(None)
+                    if self.m.saindo() =>
+                {
+                    break;
+                }
+                Ev::Agente(None) | Ev::AgenteInterno(None) => self.agente_caiu(None).await,
+                Ev::Agente(Some(e)) => self.tratar_entrada(e).await,
+                Ev::AgenteInterno(Some(e)) => self.tratar_entrada_interna(e).await,
+                Ev::Anfitriao(None) => self.agente_caiu(None).await,
+                Ev::Anfitriao(Some(h)) => self.tratar_anfitriao(h).await,
+                Ev::FimTurno(r) => {
+                    // Tudo o que o agente mandou antes da resposta já está no
+                    // canal (a leitura é em ordem): processa antes do fim (M-33).
+                    loop {
+                        let e_acp = self.ag.as_mut().and_then(|a| match &mut a.transporte {
+                            TransporteAgente::Direto { rx, .. } => rx.try_recv().ok(),
+                            _ => None,
+                        });
+                        if let Some(e) = e_acp {
+                            self.tratar_entrada(e).await;
+                            continue;
+                        }
+                        let e_int = self.ag.as_mut().and_then(|a| match &mut a.transporte {
+                            TransporteAgente::DiretoInterno { rx, .. } => rx.try_recv().ok(),
+                            _ => None,
+                        });
+                        if let Some(e) = e_int {
+                            self.tratar_entrada_interna(e).await;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(t) = self.turno.as_mut() {
+                        t.resposta = None;
+                    }
+                    let r = r.unwrap_or_else(|_| {
+                        Err(ErroTurnoRpc {
+                            codigo: acp::ErroRpc::CONEXAO_ENCERRADA,
+                            mensagem: "conexão encerrada".into(),
+                            dados: None,
+                        })
+                    });
+                    self.fim_do_turno(r).await;
+                }
+                Ev::Prazo => self.prazos().await,
+            }
+            self.drenar_acks();
+            self.drenar_espontaneo_antes_da_fila().await;
+            self.tentar_andar().await;
+        }
+    }
+
+    /// Sessão com anfitrião vivo: só aí existe ACK a enviar.
+    fn em_anfitriao(&self) -> bool {
+        self.ag
+            .as_ref()
+            .is_some_and(|a| matches!(a.transporte, TransporteAgente::Anfitriao { .. }))
+    }
+
+    /// ADR-001: nenhum ACK sai até o estado da sessão ser regravado com
+    /// sucesso (`gravar_com`). Arma também a nova tentativa, com espera que
+    /// dobra: com o disco cheio, quem volta a gravar é `vigiar_disco`.
+    fn prender_acks(&mut self) {
+        if !self.em_anfitriao() {
+            return;
+        }
+        self.acks_presos = true;
+        let espera = self.regravar_espera;
+        self.regravar_em = Some(Instant::now() + espera);
+        self.regravar_espera = (espera * 2).min(padroes::REGRAVAR_MAX);
+    }
+
+    /// Fila de ACK zerada: o anfitrião desta sessão saiu ou é outro.
+    fn zerar_acks(&mut self) {
+        self.acks_pendentes.clear();
+        self.ev_host = None;
+        self.acks_presos = false;
+        self.acks_refazer = None;
+        self.regravar_em = None;
+        self.regravar_espera = padroes::INTERVALO_DISCO_CHEIO;
+    }
+
+    /// ADR-001: o `ultimo_ev_host` vai na mesma gravação do efeito do evento, e o
+    /// anfitrião não repete o que o `redb` diz que foi tratado. Quem grava mais
+    /// de uma vez no tratamento de um evento segura o número anterior até a
+    /// gravação que importa (`soltar_ev_host`): se o motor cair no meio, o evento
+    /// volta na adoção em vez de se perder. Fora do tratamento, não faz nada.
+    fn segurar_ev_host(&mut self) {
+        if let Some((anterior, _)) = self.ev_host {
+            self.d.ultimo_ev_host = anterior;
+        }
+    }
+
+    fn soltar_ev_host(&mut self) {
+        if let Some((_, atual)) = self.ev_host {
+            self.d.ultimo_ev_host = atual;
+        }
+    }
+
+    /// `desde`: a geração do armazenamento antes das gravações do evento.
+    fn enfileirar_ack(&mut self, desde: u64, ev_id: u64) {
+        let ate = self.m.arm.geracao_atual();
+        if let Some(ultimo) = self.acks_pendentes.back_mut()
+            && ultimo.ate == ate
+        {
+            ultimo.desde = ultimo.desde.min(desde);
+            ultimo.ev_id = ultimo.ev_id.max(ev_id);
+        } else {
+            self.acks_pendentes
+                .push_back(AckPendente { desde, ate, ev_id });
+        }
+        self.drenar_acks();
+    }
+
+    fn drenar_acks(&mut self) {
+        if !self.acks_presos
+            && let Some(desde) = self.acks_refazer.take()
+        {
+            // O estado inteiro foi regravado depois de preso: vale o ACK do último
+            // evento já tratado, na geração da regravação.
+            self.acks_pendentes.clear();
+            if self.em_anfitriao() {
+                self.enfileirar_ack(desde, self.d.ultimo_ev_host);
+                return;
+            }
+        }
+        if self.acks_presos || self.acks_pendentes.is_empty() {
+            return;
+        }
+        let duravel = *self.duravel_rx.borrow();
+        let mut ate: Option<u64> = None;
+        while let Some(&a) = self.acks_pendentes.front() {
+            if a.ate > duravel {
+                break;
+            }
+            if self.m.arm.geracao_perdida_em(a.desde, a.ate) {
+                // O lote em que o evento foi gravado pode ter se perdido na
+                // reabertura do armazenamento (disco cheio): espera a regravação.
+                self.prender_acks();
+                break;
+            }
+            self.acks_pendentes.pop_front();
+            ate = Some(ate.map_or(a.ev_id, |x| x.max(a.ev_id)));
+        }
+        if let Some(ev_id) = ate
+            && let Some(cli) = self.ag.as_ref().and_then(AgenteVivo::cliente_anfitriao)
+        {
+            cli.ack(ev_id);
+        }
+    }
+
+    fn segundo_plano_externo_ativo(&self) -> bool {
+        self.d.segundo_plano.as_ref().is_some_and(|sp| sp.ativo)
+            && self
+                .segundo_plano_ate
+                .is_some_and(|ate| ate > Instant::now())
+    }
+
+    fn segundo_plano_interno_ativo(&self) -> bool {
+        self.d
+            .segundo_plano_interno
+            .as_ref()
+            .is_some_and(|sp| sp.ativo)
+            || self
+                .maquina
+                .as_ref()
+                .is_some_and(MaquinaTurnoReal::tem_segundo_plano_interno)
+    }
+
+    fn segundo_plano_ativo(&self) -> bool {
+        self.segundo_plano_externo_ativo() || self.segundo_plano_interno_ativo()
+    }
+
+    fn prazo_hibernacao(&self) -> Duration {
+        self.m
+            .cfg
+            .hibernar_sem_observador_apos
+            .unwrap_or(self.m.cfg.dormir_apos)
+    }
+
+    /// ADR-002 + C12-04.2: todos os invariantes não temporais que precisam valer
+    /// para hibernar a sessão com segurança (sem perder turno, aprovação ou contexto).
+    fn elegivel_para_hibernar(&self) -> bool {
+        let Some(ag) = self.ag.as_ref() else {
+            return false;
+        };
+        ag.entrada
+            .retomada_nativa_habilitada(ag.anuncio.retoma_sessao, ag.anuncio.carrega_sessao)
+            && self.d.estado == "livre"
+            && !self.tem_atividade_em_curso()
+            && !self.d.interrompida
+            && self.acks_pendentes.is_empty()
+            && !self.acks_presos
+            && (self.d.fila.is_empty() || self.d.fila_parada)
+            && self.retidos_disco.is_empty()
+            && self.perdidos_disco.is_none()
+            && self.matar_em.is_none()
+            && !self.modo_incerto
+    }
+
+    fn pode_hibernar_agora(&self, agora: Instant) -> bool {
+        self.elegivel_para_hibernar() && self.observada_ate.is_none_or(|t| t <= agora)
+    }
+
+    fn proximo_prazo(&self) -> Option<Instant> {
+        let mut p: Option<Instant> = self.perms.values().map(|x| x.vence).min();
+        if let Some(qp) = self.perguntas.values().map(|x| x.vence).min() {
+            p = Some(p.map_or(qp, |x| x.min(qp)));
+        }
+        if let Some((t, _)) = self.matar_em {
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
+        if let Some(ate) = self.segundo_plano_ate {
+            p = Some(p.map_or(ate, |x| x.min(ate)));
+        }
+        if let Some(t) = self.regravar_em {
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
+        if let Some(mq) = &self.maquina
+            && let Some(t_std) = mq.proximo_prazo()
+        {
+            let t = Instant::from_std(t_std);
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
+        if let Some(t) = self.proxima_leitura_uso {
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
+        // ADR-002 + CONV-88: agenda hibernação apenas se todos os guardas estiverem satisfeitos.
+        if self.elegivel_para_hibernar() {
+            let ociosa_em = self.atividade + self.prazo_hibernacao();
+            let t = match self.observada_ate {
+                Some(obs) => ociosa_em.max(obs),
+                None => ociosa_em,
+            };
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
+        p
+    }
+
+    // ---- gravação ----
+
+    fn gravar_com(
+        &mut self,
+        evs: Vec<EventoNovo>,
+        extra: impl FnOnce(&mut Transacao<'_>) -> Res<()>,
+    ) -> Result<(), Erro> {
+        self.d.ultima_atividade = hora_agora();
+        let dv = serde_json::to_value(&self.d).expect("serializa");
+        let id = self.d.sessao.clone();
+        // M-72, M-33: o que ficou retido com o disco cheio vai antes, em
+        // ordem; os pedaços perdidos viram um `lacuna` no lugar deles.
+        let mut todos = Vec::with_capacity(evs.len() + self.retidos_disco.len() + 1);
+        if let Some(l) = &self.perdidos_disco {
+            todos.push(EventoNovo::novo("lacuna", Some(&id), None, l.clone()));
+        }
+        todos.extend(self.retidos_disco.iter().cloned());
+        let novos = evs.clone();
+        todos.extend(evs);
+        let ger_antes = self.m.arm.geracao_atual();
+        let r = self.m.arm.escrever(|t| {
+            t.sessao(&id, &dv)?;
+            for ev in todos {
+                t.evento(ev)?;
+            }
+            extra(t)
+        });
+        match r {
+            Ok(()) => {
+                self.retidos_disco.clear();
+                self.perdidos_disco = None;
+                self.reagiu_disco = false;
+                self.gravacoes = self.gravacoes.wrapping_add(1);
+                // Tudo o que estava em memória (inclusive o retido) acabou de
+                // ser gravado: os ACKs presos voltam na próxima drenagem.
+                if std::mem::take(&mut self.acks_presos) {
+                    self.acks_refazer = Some(ger_antes);
+                }
+                self.regravar_em = None;
+                self.regravar_espera = padroes::INTERVALO_DISCO_CHEIO;
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("motor: falha ao gravar a sessão {id}: {e}");
+                // ADR-001: o ACK do evento em tratamento (e os seguintes) não
+                // podem sair antes de isto ficar gravado.
+                self.prender_acks();
+                if e.cheio {
+                    self.reter_com_disco_cheio(novos);
+                    self.reagir_disco_cheio();
+                }
+                Err(e.para_contrato())
+            }
+        }
+    }
+
+    /// M-72: guarda os eventos de estado que não couberam e conta os
+    /// pedaços de texto perdidos (que viram `lacuna`).
+    fn reter_com_disco_cheio(&mut self, evs: Vec<EventoNovo>) {
+        for ev in evs {
+            if ev.nome != "mensagem.pedaco" {
+                self.retidos_disco.push(ev);
+                continue;
+            }
+            let bytes = ev.dados["texto"].as_str().map_or(0, str::len) as u64;
+            let agora = hora_agora();
+            let l = self.perdidos_disco.get_or_insert_with(|| {
+                json!({"seq_anterior": self.m.arm.ultimo_seq(), "de_hora": agora, "ate_hora": agora, "pedacos": 0, "bytes": 0, "motivo": "disco_cheio"})
+            });
+            l["ate_hora"] = json!(agora);
+            l["pedacos"] = json!(l["pedacos"].as_u64().unwrap_or(0) + 1);
+            l["bytes"] = json!(l["bytes"].as_u64().unwrap_or(0) + bytes);
+        }
+    }
+
+    /// M-72: disco cheio. Cancela o turno com segurança (`session/cancel`,
+    /// permissões pendentes respondidas `cancelled`, escada do M-74 armada)
+    /// e não começa turno novo até o disco voltar (`motivo_espera`).
+    fn reagir_disco_cheio(&mut self) {
+        if self.reagiu_disco {
+            return;
+        }
+        self.reagiu_disco = true;
+        if self.turno.as_ref().is_some_and(|t| !t.cancelado) {
+            eprintln!(
+                "motor: [sessão {}] disco cheio: turno cancelado (M-72)",
+                self.d.sessao
+            );
+            self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+        }
+    }
+
+    fn gravar(&mut self, evs: Vec<EventoNovo>) -> Result<(), Erro> {
+        self.gravar_com(evs, |_| Ok(()))
+    }
+
+    /// Como `gravar_com`, para comando que desfaz em memória o que mudou se
+    /// a gravação falhar: os eventos dele não ficam retidos para depois do
+    /// disco cheio (M-72), senão sairiam contando uma mudança desfeita. O
+    /// que já estava retido antes continua na fila.
+    fn gravar_ou_desfazer(
+        &mut self,
+        evs: Vec<EventoNovo>,
+        extra: impl FnOnce(&mut Transacao<'_>) -> Res<()>,
+    ) -> Result<(), Erro> {
+        let retidos_antes = self.retidos_disco.len();
+        let r = self.gravar_com(evs, extra);
+        if r.is_err() {
+            self.retidos_disco.truncate(retidos_antes);
+        }
+        r
+    }
+
+    fn ev(&self, nome: &'static str, dados: Value) -> EventoNovo {
+        let turno = self.turno.as_ref().map(|t| t.id.clone());
+        EventoNovo::novo(nome, Some(&self.d.sessao), turno.as_deref(), dados)
+    }
+
+    fn ev_estado(&self, estado: &str) -> EventoNovo {
+        let mut d = json!({"estado": estado});
+        if self.d.interrompida {
+            d["interrompida"] = json!(true);
+        }
+        EventoNovo::novo("sessao.estado", Some(&self.d.sessao), None, d)
+    }
+
+    fn ev_fila(&self) -> EventoNovo {
+        let v = serde_json::to_value(&self.d).expect("serializa");
+        EventoNovo::novo(
+            "fila.mudou",
+            Some(&self.d.sessao),
+            None,
+            fila_para_contrato(&v),
+        )
+    }
+
+    fn ev_erro(&self, c: CodigoErro, frase: &str) -> EventoNovo {
+        self.ev(
+            "erro",
+            json!({"codigo": c.codigo, "mensagem": frase, "pode_repetir": c.pode_repetir}),
+        )
+    }
+
+    /// Guarda o resultado do comando junto com o efeito (M-15, M-17).
+    fn reg_resultado(
+        chave: Option<&str>,
+        nome: &str,
+        conteudo: Option<String>,
+        r: &Value,
+    ) -> Option<(String, RegistroComando)> {
+        let chave = chave?;
+        let conteudo = conteudo?;
+        Some((
+            chave.to_owned(),
+            RegistroComando {
+                nome: nome.into(),
+                conteudo,
+                hora_ms: agora_ms(),
+                resposta: Some(RespostaGuardada {
+                    ok: true,
+                    resultado: Some(r.clone()),
+                    erro: None,
+                }),
+            },
+        ))
+    }
+
+    fn mudar_estado(&mut self, novo: &str) -> Option<EventoNovo> {
+        if self.d.estado == novo {
+            return None;
+        }
+        self.d.estado = novo.into();
+        Some(self.ev_estado(novo))
+    }
+
+    // ---- mensagens do núcleo ----
+
+    async fn tratar_msg(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Enviar { dados, chave, r } => {
+                let res = self.enviar(dados, chave).await;
+                let _ = r.send(res);
+            }
+            Msg::Parar { r } => self.parar(r),
+            Msg::Definir { dados, r } => {
+                let res = self.definir(&dados).await;
+                let _ = r.send(res);
+            }
+            Msg::TrocarPerfil { dados, r } => {
+                let res = self.trocar_perfil(&dados).await;
+                let _ = r.send(res);
+            }
+            Msg::SegundoPlano { dados, r } => {
+                let res = self.definir_segundo_plano(&dados);
+                let _ = r.send(res);
+            }
+            Msg::Presenca { dados, r } => {
+                let res = self.tratar_presenca(&dados).await;
+                let _ = r.send(res);
+            }
+            Msg::Fechar { r } => {
+                let res = self.fechar().await;
+                let _ = r.send(res);
+                return true;
+            }
+            Msg::FilaEditar { dados, chave, r } => {
+                let res = self.fila_editar(&dados, chave);
+                let _ = r.send(res);
+            }
+            Msg::FilaTirar { dados, chave, r } => {
+                let res = self.fila_tirar(&dados, chave);
+                let _ = r.send(res);
+            }
+            Msg::FilaSoltar { r } => {
+                self.d.fila_parada = false;
+                self.d.motivo_espera = None;
+                self.aviso_retido = false;
+                self.aviso_vaga = false;
+                let mut evs = Vec::new();
+                // EP12-07 / C12-13.4 (3): `fila.soltar` retira `parada_no_limite` -> `livre` (ou `dormindo` se sem agente vivo).
+                if self.d.estado == "parada_no_limite" {
+                    let destino = if self.ag.is_some() {
+                        "livre"
+                    } else {
+                        "dormindo"
+                    };
+                    self.d.estado = destino.into();
+                    evs.push(EventoNovo::novo(
+                        "sessao.estado",
+                        Some(&self.d.sessao),
+                        None,
+                        json!({"estado": destino, "motivo": "retomada_apos_limite"}),
+                    ));
+                }
+                let n = self.d.fila.len();
+                evs.push(self.ev_fila());
+                let res = self
+                    .gravar(evs)
+                    .map(|_| json!({"situacao": "andando", "itens": n}));
+                let _ = r.send(res);
+            }
+            Msg::Responder {
+                pedido,
+                opcao,
+                quem,
+                r,
+            } => {
+                let res = self.responder(&pedido, &opcao, quem);
+                let _ = r.send(res);
+            }
+            Msg::ResponderPergunta { dados, r } => {
+                let res = self.responder_pergunta(&dados);
+                let _ = r.send(res);
+            }
+            Msg::Acordar => {
+                self.aviso_vaga = false;
+            }
+            Msg::Andar => {
+                self.religar_mcp_se_pendente().await;
+            }
+            Msg::DiscoCheio => {
+                self.reagir_disco_cheio();
+                // Gravações desta sessão podem ter ido no lote que se perde na
+                // reabertura: prende até regravar (`gravar_com` solta).
+                self.prender_acks();
+            }
+            Msg::DiscoVoltou => {
+                if self.acks_presos
+                    || !self.retidos_disco.is_empty()
+                    || self.perdidos_disco.is_some()
+                {
+                    let _ = self.gravar(Vec::new());
+                }
+            }
+            Msg::InspecionarManutencao { r } => {
+                let _ = r.send(self.info_manutencao());
+            }
+            Msg::HibernarParaManutencao { r } => {
+                let res = self.hibernar_para_manutencao().await;
+                let _ = r.send(res);
+            }
+        }
+        false
+    }
+
+    async fn religar_mcp_se_pendente(&mut self) {
+        if self.mcp_pendente_religar
+            && self.ag.is_some()
+            && self.m.conectado()
+            && credenciais_e_pontes(&self.m, &self.d).await.is_ok()
+        {
+            self.mcp_pendente_religar = false;
+        }
+    }
+
+    /// Por que a fila não pode andar agora (motivo de espera), ou `None`.
+    fn motivo_espera(&self) -> Option<&'static str> {
+        if self.d.fila_parada {
+            return Some("parada");
+        }
+        if self.d.estado == "parada_no_limite" {
+            return Some("limite");
+        }
+        if self.m.desparelhado.load(Ordering::SeqCst) {
+            return Some("parada");
+        }
+        if self.m.arm.esta_cheio() || (self.acks_presos && self.em_anfitriao()) {
+            // Com ACKs presos, o anfitrião recusaria o próximo pedido: o fim do
+            // turno anterior ainda não foi confirmado a ele.
+            return Some("disco_cheio");
+        }
+        if self.m.arm.retencao().degrau >= 1 {
+            return Some("eventos_retidos");
+        }
+        if self.ag.is_none() && !self.m.ha_vaga(&self.d.sessao) {
+            return Some("teto_sessoes");
+        }
+        None
+    }
+
+    fn montar_blocos_item(item: &ItemFila) -> Vec<acp::BlocoPedido> {
+        let mut blocos = Vec::new();
+        if item.origem != "pessoa" {
+            blocos.push(acp::BlocoPedido::Texto(format!(
+                "[origem: {}. Não é palavra de uma pessoa.]",
+                item.origem
+            )));
+        }
+        blocos.push(acp::BlocoPedido::Texto(neutralizar(&item.texto)));
+        // Revisão 8: antes dos arquivos enviados pela pessoa, o aviso de que são dados e o
+        // caminho de cada um por escrito (nem todo agente lê `resource_link`).
+        if let Some(aviso) = crate::anexos::aviso_ao_agente(&item.anexos) {
+            blocos.push(acp::BlocoPedido::Texto(neutralizar(&aviso)));
+        }
+        for a in item.anexos.as_array().into_iter().flatten() {
+            match a["tipo"].as_str() {
+                Some("arquivo_na_pasta") => blocos.push(acp::BlocoPedido::Arquivo {
+                    caminho: a["caminho"].as_str().unwrap_or_default().into(),
+                }),
+                Some("texto") => blocos.push(acp::BlocoPedido::Texto(neutralizar(
+                    a["texto"].as_str().unwrap_or_default(),
+                ))),
+                Some("imagem") => blocos.push(acp::BlocoPedido::Imagem {
+                    mime: a["mime"].as_str().unwrap_or_default().into(),
+                    dados_b64: a["dados_b64"].as_str().unwrap_or_default().into(),
+                }),
+                _ => {}
+            }
+        }
+        blocos
+    }
+
+    async fn enviar(&mut self, dados: Value, chave: Option<String>) -> Resultado {
+        if self.d.estado == "fechada" {
+            return Err(Erro::novo(
+                contrato::SESSAO_FECHADA,
+                "A sessão está fechada.",
+            ));
+        }
+        let txt = dados
+            .get("texto")
+            .and_then(Value::as_str)
+            .ok_or_else(|| campo("/texto"))?;
+        let origem = dados
+            .get("origem")
+            .and_then(Value::as_str)
+            .filter(|o| ORIGENS.contains(o))
+            .ok_or_else(|| campo("/origem"))?;
+        // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa
+        // `origem == "rotina"` também em `sessao.enviar`.
+        if origem == "rotina" {
+            let suporta = self
+                .ag
+                .as_ref()
+                .map(|a| a.entrada.suporta_rotinas())
+                .or_else(|| {
+                    self.m
+                        .tabela
+                        .agentes
+                        .iter()
+                        .find(|e| e.id == self.d.agente)
+                        .map(|e| e.suporta_rotinas())
+                })
+                .unwrap_or(true);
+            if !suporta {
+                let mut e = erro_ag(
+                    contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+                    "Este agente não aceita pedidos de rotina.",
+                );
+                e.detalhes = Some(json!({"recurso": "rotinas", "agente": self.d.agente}));
+                return Err(e);
+            }
+        }
+        let prioridade = match dados.get("prioridade") {
+            None | Some(Value::Null) => contrato::PrioridadeEnvio::Normal,
+            Some(Value::String(s)) => {
+                contrato::PrioridadeEnvio::de_str(s).ok_or_else(|| campo("/prioridade"))?
+            }
+            Some(_) => return Err(campo("/prioridade")),
+        };
+        let anexos = dados.get("anexos").cloned().unwrap_or(json!([]));
+        let Some(lista) = anexos.as_array() else {
+            return Err(campo("/anexos"));
+        };
+        for (i, a) in lista.iter().enumerate() {
+            match a["tipo"].as_str() {
+                Some("arquivo_na_pasta") => {
+                    let c = a["caminho"]
+                        .as_str()
+                        .ok_or_else(|| campo(&format!("/anexos/{i}/caminho")))?;
+                    if !self.dentro_da_pasta(c) {
+                        return Err(Erro::da_politica(
+                            contrato::POLITICA_PASTA,
+                            "Anexo fora da pasta da sessão.",
+                            "pastas_permitidas",
+                        ));
+                    }
+                }
+                Some("texto") | Some("imagem") => {}
+                _ => return Err(campo(&format!("/anexos/{i}/tipo"))),
+            }
+        }
+        let modo = dados.get("modo").filter(|v| !v.is_null()).cloned();
+        if let Some(md) = &modo {
+            let (classe, _) = nucleo::classe_pedida(&self.m.tabela, &self.d.agente, md)?;
+            self.m.politica().conferir_modo(classe)?;
+        }
+        let texto_mascarado = self.m.mascara.texto(txt).unwrap_or_else(|| txt.to_owned());
+        let mut item = ItemFila {
+            item: uuid::Uuid::new_v4().to_string(),
+            texto: texto_mascarado,
+            anexos,
+            origem: origem.into(),
+            criado_em: hora_agora(),
+            modo,
+            prioridade,
+        };
+        let conteudo = chave.as_ref().and_then(|_| {
+            self.m
+                .arm
+                .comando(chave.as_deref().unwrap_or_default())
+                .ok()
+                .flatten()
+                .map(|r| r.conteudo)
+        });
+        // EP12-07 / C12-13.4 (4): em `parada_no_limite`, apenas `sessao.enviar` de
+        // `origem == "pessoa"` com `fila_parada == false` retira a sessão de
+        // `parada_no_limite` -> `livre` antes de avaliar `pode_agora`. Mensagens de
+        // `aplicativo`, `colega` ou `rotina` permanecem na fila sem furar espera.
+        if self.d.estado == "parada_no_limite" && origem == "pessoa" && !self.d.fila_parada {
+            let destino = if self.ag.is_some() {
+                "livre"
+            } else {
+                "dormindo"
+            };
+            self.d.estado = destino.into();
+            self.d.motivo_espera = None;
+            let ev_est = EventoNovo::novo(
+                "sessao.estado",
+                Some(&self.d.sessao),
+                None,
+                json!({"estado": destino, "motivo": "novo_pedido_pessoa"}),
+            );
+            self.gravar(vec![ev_est])?;
+        }
+        let pode_agora = !self.em_turno_real()
+            && self.d.fila.is_empty()
+            && self.ag.is_some()
+            && self.motivo_espera().is_none()
+            && self.perms.is_empty();
+        if pode_agora {
+            let turno = self
+                .iniciar_turno(item.clone(), false, chave.as_deref(), conteudo)
+                .await?;
+            return Ok(
+                json!({"situacao": "entregue_agora", "item": item.item, "turno": turno, "prioridade": prioridade.nome()}),
+            );
+        }
+
+        // CONV-16 / C12-10: `entrar_ja` injeta no turno ativo sem cancelar somente
+        // quando o agente declara suporte; caso contrário, fallback limpo para `furar_fila`.
+        let mut fallback_entrar_ja = false;
+        let prioridade_pedida = prioridade.nome();
+        if prioridade == contrato::PrioridadeEnvio::EntrarJa {
+            let turno_ativo = self
+                .turno
+                .as_ref()
+                .filter(|t| !t.cancelado)
+                .map(|t| t.id.clone());
+            let suporta_mid_turn = self.ag.as_ref().is_some_and(|ag| {
+                if ag.entrada.usa_adaptador_interno() {
+                    ag.entrada.capacidades.injecao_no_turno
+                } else {
+                    ag.entrada.capacidades.injecao_no_turno
+                        || ag
+                            .entrada
+                            .fatos_medidos
+                            .get("aceita_pedido_com_turno_rodando")
+                            .and_then(toml::Value::as_bool)
+                            == Some(true)
+                }
+            });
+            if let Some(turno_id) = turno_ativo
+                && self.ag.is_some()
+                && suporta_mid_turn
+                && self.perms.is_empty()
+                && item.modo.is_none()
+            {
+                let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+                let blocos = Self::montar_blocos_item(&item);
+                let mut meta = acp::meta_do_pedido(&item.origem);
+                if let Some(o) = meta.as_object_mut() {
+                    o.insert("prioridade".into(), json!("entrar_ja"));
+                }
+                let r = json!({"situacao": "injetado_no_turno", "item": item.item, "turno": turno_id, "prioridade": "entrar_ja"});
+                let ev = self.ev(
+                    "sessao.info",
+                    json!({"entrar_ja": {"item": item.item, "turno": turno_id, "origem": item.origem}}),
+                );
+                let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
+                self.gravar_com(vec![ev], |t| match &reg {
+                    Some((k, rg)) => t.comando(k, rg),
+                    None => Ok(()),
+                })?;
+                if let Some(ag) = &self.ag {
+                    ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta);
+                }
+                self.atividade = Instant::now();
+                return Ok(r);
+            }
+            fallback_entrar_ja = true;
+            item.prioridade = contrato::PrioridadeEnvio::FurarFila;
+        }
+
+        if self.d.fila.len() >= padroes::TETO_FILA_SESSAO {
+            return Err(Erro::novo(
+                contrato::FILA_CHEIA,
+                format!(
+                    "A fila da sessão atingiu o teto de {} itens.",
+                    padroes::TETO_FILA_SESSAO
+                ),
+            ));
+        }
+
+        // CONV-17: `furar_fila` entra à frente dos pendentes `normal` (FIFO entre prioritários).
+        let pos_idx = if item.prioridade.eh_prioritaria() {
+            self.d
+                .fila
+                .iter()
+                .position(|x| !x.prioridade.eh_prioritaria())
+                .unwrap_or(self.d.fila.len())
+        } else {
+            self.d.fila.len()
+        };
+        self.d.fila.insert(pos_idx, item.clone());
+
+        let motivo = self.motivo_espera();
+        let mut r = json!({
+            "situacao": "na_fila",
+            "item": item.item,
+            "posicao": pos_idx + 1,
+            "prioridade": item.prioridade.nome(),
+        });
+        if fallback_entrar_ja {
+            r["fallback_de"] = json!("entrar_ja");
+        }
+        if let Some(mo) = motivo {
+            r["motivo_espera"] = json!(mo);
+        }
+        let mut evs = vec![self.ev_fila()];
+        // C12-11.1 / TC12-15: na 1ª vez na vida da sessão em que um envio vai à fila
+        // por haver turno real aberto num provedor sem injeção no turno, emite aviso único.
+        let emitir_aviso_fila = self.maquina.is_some()
+            && self.em_turno_real()
+            && !self.d.aviso_fila_emitido
+            && self
+                .ag
+                .as_ref()
+                .is_none_or(|a| !a.entrada.capacidades.injecao_no_turno);
+        if emitir_aviso_fila {
+            self.d.aviso_fila_emitido = true;
+            evs.push(self.m.aviso(
+                Some(&self.d.sessao),
+                "agente",
+                "Mensagem colocada na fila: este agente conclui o turno em andamento antes de receber a próxima mensagem.",
+                json!({"detalhes": {"motivo": "mensagem_enfileirada_sem_injecao", "prioridade_pedida": prioridade_pedida}}),
+            ));
+        }
+        let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
+        if let Err(e) = self.gravar_com(evs, |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        }) {
+            // Não gravou: o pedido não entrou na fila (M-17, M-22).
+            self.d.fila.remove(pos_idx);
+            if emitir_aviso_fila {
+                self.d.aviso_fila_emitido = false;
+            }
+            return Err(e);
+        }
+        Ok(r)
+    }
+
+    fn dentro_da_pasta(&self, c: &str) -> bool {
+        let p = if c.starts_with('/') {
+            PathBuf::from(c)
+        } else {
+            Path::new(&self.d.pasta).join(c)
+        };
+        caminhos::caminho_real_aproximado(&p)
+            .is_some_and(|r| caminhos::dentro_de(Path::new(&self.d.pasta), &r))
+    }
+
+    /// Começa um turno com o item (M-20, M-21). Grava antes de mandar.
+    async fn iniciar_turno(
+        &mut self,
+        item: ItemFila,
+        da_fila: bool,
+        chave: Option<&str>,
+        conteudo: Option<String>,
+    ) -> Result<String, Erro> {
+        if self.ag.is_none() {
+            return Err(Erro::novo(contrato::INTERNO, "agente não está de pé"));
+        }
+        // ADR-001 + M-21: no modo anfitrião, confirma no anfitrião todos os
+        // eventos já gravados (inclusive `turno.fim` anterior) antes de disparar
+        // o próximo `session/prompt`.
+        if !self.acks_pendentes.is_empty() {
+            let _ = self.m.arm.esperar_duravel().await;
+            self.drenar_acks();
+        }
+        let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+        let turno = uuid::Uuid::new_v4().to_string();
+        let blocos = Self::montar_blocos_item(&item);
+        let meta = acp::meta_do_pedido(&item.origem);
+        self.d.turno = Some(turno.clone());
+        self.d.turno_prompt = Some(PromptConfirmado {
+            turno: turno.clone(),
+            blocos: blocos.clone(),
+            meta: meta.clone(),
+        });
+        self.d.turno_cancelado = false;
+        self.d.motivo_espera = None;
+        self.d.interrompida = false;
+        self.aviso_retido = false;
+        if let Some(ref mut mq) = self.maquina {
+            mq.iniciar_turno_pedido();
+            self.sincronizar_estado_maquina();
+        }
+        if let Some(log) = self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
+            let _ = log.marcar_inicio_turno();
+        }
+        self.ultimo_check_log = None;
+        self.modelo_efetivo_turno = self.d.modelo.clone().or_else(|| {
+            self.ag
+                .as_ref()
+                .and_then(|a| acp::opcao_da_categoria(&a.opcoes, "model"))
+                .and_then(|o| o.atual)
+        });
+        self.texto_turno_buf.clear();
+        self.ferramentas_concluidas_turno = 0;
+        self.bloqueio_classificado_turno = false;
+        self.turno = Some(TurnoVivo {
+            id: turno.clone(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let mut evs = vec![self.ev(
+            "turno.inicio",
+            json!({"turno": turno, "origem": item.origem, "pedido": {"texto": item.texto, "anexos": item.anexos, "origem": item.origem}, "item": item.item}),
+        )];
+        if let Some(e) = self.mudar_estado("rodando") {
+            evs.push(e);
+        }
+        if da_fila {
+            evs.push(self.ev_fila());
+        }
+        let r = json!({"situacao": "entregue_agora", "item": item.item, "turno": turno});
+        let reg = Self::reg_resultado(chave, "sessao.enviar", conteudo, &r);
+        if let Err(e) = self.gravar_com(evs, |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        }) {
+            self.turno = None;
+            self.d.turno = None;
+            self.d.turno_prompt = None;
+            if let Some(ref mut mq) = self.maquina {
+                let _ = mq.ao_agente_morrer();
+                self.sincronizar_estado_maquina();
+            }
+            return Err(e);
+        }
+        // Só agora, gravado o começo, o pedido vai ao agente (ou ao anfitrião).
+        match self.ag.as_ref().map(|a| &a.transporte) {
+            Some(TransporteAgente::Direto { con, .. }) => {
+                let rx_acp = con.pedido(&sessao_acp, &blocos, &meta);
+                let (tx_conv, rx_conv) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = match rx_acp.await {
+                        Ok(Ok(v)) => Ok(v),
+                        Ok(Err(e)) => Err(ErroTurnoRpc::from(e)),
+                        Err(_) => Err(ErroTurnoRpc {
+                            codigo: acp::ErroRpc::CONEXAO_ENCERRADA,
+                            mensagem: "conexão encerrada".into(),
+                            dados: None,
+                        }),
+                    };
+                    let _ = tx_conv.send(res);
+                });
+                if let Some(t) = self.turno.as_mut() {
+                    t.resposta = Some(rx_conv);
+                }
+            }
+            Some(TransporteAgente::DiretoInterno { con, .. }) => {
+                let b = blocos_para_interno(&blocos);
+                let rx_int = con.pedido(&sessao_acp, &b, &meta);
+                let (tx_conv, rx_conv) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = match rx_int.await {
+                        Ok(Ok(v)) => Ok(v),
+                        Ok(Err(e)) => Err(ErroTurnoRpc::from(e)),
+                        Err(_) => Err(ErroTurnoRpc {
+                            codigo: acp::ErroRpc::CONEXAO_ENCERRADA,
+                            mensagem: "conexão encerrada".into(),
+                            dados: None,
+                        }),
+                    };
+                    let _ = tx_conv.send(res);
+                });
+                if let Some(t) = self.turno.as_mut() {
+                    t.resposta = Some(rx_conv);
+                }
+            }
+            Some(TransporteAgente::Anfitriao { cliente, .. }) => {
+                let rx_inicio = cliente.enviar_prompt(&turno, &sessao_acp, &blocos, &meta, false);
+                let motivo_falha =
+                    match tokio::time::timeout(Duration::from_secs(5), rx_inicio).await {
+                        Ok(Ok(Ok(_))) => None,
+                        Ok(Ok(Err(e))) => Some(format!(
+                            "O anfitrião recusou iniciar o turno (código {}): {}.",
+                            e.codigo, e.mensagem
+                        )),
+                        Ok(Err(_)) => {
+                            Some("A conexão com o anfitrião fechou ao iniciar o turno.".to_owned())
+                        }
+                        Err(_) => Some(
+                            "Tempo esgotado aguardando o anfitrião iniciar o turno.".to_owned(),
+                        ),
+                    };
+                if let Some(motivo) = motivo_falha {
+                    // Saída do motor no meio do envio: o começo do turno e o pedido
+                    // já estão gravados, e a adoção confere com o anfitrião se ele
+                    // chegou (ou repete só o pedido confirmado, ADR-001). Devolver erro
+                    // recolocaria o item na fila, e ele rodaria duas vezes.
+                    if self.m.saindo() {
+                        return Ok(turno);
+                    }
+                    self.agente_caiu(Some((contrato::AGENTE_MORREU, &motivo)))
+                        .await;
+                    return Err(Erro::novo(contrato::AGENTE_MORREU, motivo));
+                }
+            }
+            None => {}
+        }
+        self.atividade = Instant::now();
+        Ok(turno)
+    }
+
+    async fn tentar_andar(&mut self) {
+        self.religar_mcp_se_pendente().await;
+        loop {
+            if self.em_turno_real() || self.d.fila.is_empty() || self.d.estado == "fechada" {
+                return;
+            }
+            if let Some(motivo) = self.motivo_espera() {
+                if self.d.motivo_espera.as_deref() != Some(motivo) {
+                    self.d.motivo_espera = Some(motivo.into());
+                    let mut evs = vec![self.ev_fila()];
+                    if motivo == "eventos_retidos" && !self.aviso_retido {
+                        self.aviso_retido = true;
+                        evs.push(self.m.aviso(
+                            Some(&self.d.sessao),
+                            "eventos_retidos",
+                            "Eventos não confirmados demais: turno novo espera (M-72).",
+                            json!({"posicao": 1}),
+                        ));
+                    }
+                    if motivo == "teto_sessoes" && !self.aviso_vaga {
+                        self.aviso_vaga = true;
+                        self.m.esperar_vaga(&self.d.sessao);
+                        evs.push(self.m.aviso(
+                            Some(&self.d.sessao),
+                            "nao_pode_acordar",
+                            "A sessão não pode acordar agora: teto de sessões acordadas.",
+                            json!({"posicao": 1, "detalhes": {"motivo": "teto_sessoes"}}),
+                        ));
+                    }
+                    let _ = self.gravar(evs);
+                } else if motivo == "teto_sessoes" {
+                    self.m.esperar_vaga(&self.d.sessao);
+                }
+                if motivo == "eventos_retidos" {
+                    // Reavalia quando o servidor confirmar.
+                    let tx = self.m.sessao_tx(&self.d.sessao);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Msg::Andar);
+                        }
+                    });
+                }
+                return;
+            }
+            if self.ag.is_none() && !self.acordar().await {
+                return;
+            }
+            if !self.perms.is_empty() {
+                return;
+            }
+            // CONV-17 anti-starvation: após `MAX_FUROS_CONSECUTIVOS` prioritários
+            // seguidos, promove o item `normal` mais antigo na fila.
+            let idx = if self.d.fila[0].prioridade.eh_prioritaria()
+                && self.d.furos_consecutivos >= padroes::MAX_FUROS_CONSECUTIVOS
+            {
+                self.d
+                    .fila
+                    .iter()
+                    .position(|x| !x.prioridade.eh_prioritaria())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let item = self.d.fila.remove(idx);
+            let furos_antes = self.d.furos_consecutivos;
+            if item.prioridade.eh_prioritaria() {
+                self.d.furos_consecutivos = self.d.furos_consecutivos.saturating_add(1);
+            } else {
+                self.d.furos_consecutivos = 0;
+            }
+            if let Some(md) = item.modo.clone()
+                && let Err(e) = self.trocar_modo_pedido(&md, "servidor").await
+            {
+                self.d.furos_consecutivos = furos_antes;
+                self.d.fila.insert(idx, item);
+                if self.m.saindo() {
+                    // A conexão caiu com o motor: a fila segue na volta.
+                    return;
+                }
+                self.d.fila_parada = true;
+                let evs = vec![
+                    self.ev("erro", json!({"codigo": e.codigo, "mensagem": e.mensagem, "pode_repetir": e.pode_repetir})),
+                    self.ev_fila(),
+                ];
+                let _ = self.gravar(evs);
+                return;
+            }
+            if self
+                .iniciar_turno(item.clone(), true, None, None)
+                .await
+                .is_err()
+            {
+                self.d.furos_consecutivos = furos_antes;
+                self.d.fila.insert(idx, item);
+                let _ = self.gravar(vec![self.ev_fila()]);
+                return;
+            }
+        }
+    }
+
+    /// Acorda a sessão (M-24): sobe o agente e retoma a sessão no modo dela
+    /// (M-78), conferindo de novo a pasta e a política (M-12).
+    async fn acordar(&mut self) -> bool {
+        // P-22: na retomada ou na recarga, a sessão volta ao modo de antes do
+        // "permitir sempre", não ao que ele ligou.
+        let mut evs_modo = Vec::new();
+        if let Some(antes) = self.d.modo_antes_do_sempre.take() {
+            self.d.modo = antes;
+            evs_modo.push(self.ev(
+                "sessao.info",
+                json!({"modo": self.d.modo, "quem_mudou": "motor", "origem": "retomada"}),
+            ));
+        }
+        let pol = self.m.politica();
+        let conferir = (|| -> Result<(), Erro> {
+            pol.exigir_valida()?;
+            pol.conferir_agente(&self.d.agente)?;
+            pol.conferir_pasta(Path::new(&self.d.pasta))?;
+            pol.conferir_modo(self.d.modo.classe)?;
+            if !processo::abrir_permitido(
+                self.m.isolamento.as_ref(),
+                pol.regras.abrir_sem_limites_impostos,
+            ) {
+                return Err(Erro::da_politica(
+                    contrato::POLITICA_LIMITES_NAO_IMPOSTOS,
+                    "Limites de recurso não impostos.",
+                    "abrir_sem_limites_impostos",
+                ));
+            }
+            Ok(())
+        })();
+        let r = match conferir {
+            Err(e) => Err(e),
+            Ok(()) => match credenciais_e_pontes(&self.m, &self.d).await {
+                Err(e) => Err(e),
+                Ok(()) => match subir_agente(&self.m, &self.d, false).await {
+                    Err(e) => Err(e),
+                    Ok((mut ag, sa, ultimo_ev)) => {
+                        let r = match fixar_modo(
+                            &mut ag,
+                            &sa,
+                            self.d.modo.classe,
+                            Some(&self.d.modo.id),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                fixar_modelo_e_esforco(
+                                    &mut ag,
+                                    &sa.id,
+                                    self.d.modelo.as_deref(),
+                                    self.d.esforco.as_deref(),
+                                    &self.d.modo.id,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match r {
+                            Ok(()) => Ok((ag, ultimo_ev)),
+                            Err(e) => {
+                                ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
+                                Err(e)
+                            }
+                        }
+                    }
+                },
+            },
+        };
+        match r {
+            Ok((ag, ultimo_ev)) => {
+                self.d.pid = Some(ag.pid);
+                let (hns, hpid) = ag.host_info();
+                self.d.host_ns = hns;
+                self.d.pid_anfitriao = hpid;
+                self.d.ultimo_ev_host = ultimo_ev;
+                self.d.hibernada_em = None;
+                self.zerar_acks();
+                if ag.entrada.usa_adaptador_interno() {
+                    self.maquina = Some(MaquinaTurnoReal::nova(self.m.cfg.turno_real));
+                    self.sincronizar_estado_maquina();
+                }
+                self.proxima_leitura_uso = (ag.entrada.capacidades.uso_programatico_habilitado
+                    && ag.entrada.sessao.comando_uso.is_some())
+                .then(|| Instant::now() + uso::INTERVALO_LEITURA_USO);
+                self.ag = Some(ag);
+                self.m
+                    .marcar_viva_perfil(&self.d.sessao, Some(&self.d.perfil));
+                self.d.interrompida = false;
+                self.atividade = Instant::now();
+                let mut evs = evs_modo;
+                evs.extend(self.mudar_estado("livre"));
+                let _ = self.gravar(evs);
+                true
+            }
+            // O motor está saindo: a retomada cai com ele, e a fila segue na volta.
+            Err(_) if self.m.saindo() => false,
+            Err(e) => {
+                self.d.fila_parada = true;
+                let mut evs = evs_modo;
+                evs.push(self.ev(
+                    "erro",
+                    json!({"codigo": e.codigo, "mensagem": e.mensagem, "pode_repetir": e.pode_repetir, "regra": e.regra, "detalhes": e.detalhes}),
+                ));
+                // C10-08.2 / C10-28.4: manutenção, partida ocupada ou credencial indisponível
+                // mantêm a sessão adormecida (`dormindo`) para retomar depois, sem ir a `erro`.
+                let manter_dormindo = e.codigo == contrato::PERFIL_EM_MANUTENCAO.codigo
+                    || e.codigo == contrato::PERFIL_PARTIDA_OCUPADA.codigo
+                    || e.codigo == contrato::PERFIL_CREDENCIAL_INDISPONIVEL.codigo;
+                if !manter_dormindo {
+                    evs.extend(self.mudar_estado("erro"));
+                }
+                evs.push(self.ev_fila());
+                let _ = self.gravar(evs);
+                false
+            }
+        }
+    }
+
+    async fn trocar_modo_pedido(&mut self, md: &Value, quem: &str) -> Result<Modo, Erro> {
+        let (classe, id) = nucleo::classe_pedida(&self.m.tabela, &self.d.agente, md)?;
+        self.m.politica().conferir_modo(classe)?;
+        let novo = if let Some(ag) = self.ag.as_mut() {
+            let sa = acp::SessaoAgente {
+                id: self.d.sessao_acp.clone().unwrap_or_default(),
+                modos: ag.modos.clone(),
+                modo_atual: Some(self.d.modo.id.clone()),
+                opcoes_config: Value::Null,
+                modo_por_opcao: ag.modo_por_opcao.clone(),
+            };
+            fixar_modo(ag, &sa, classe, id.as_deref()).await?
+        } else {
+            // Dormindo: vale na próxima retomada (M-78).
+            let e = self
+                .m
+                .tabela
+                .agentes
+                .iter()
+                .find(|e| e.id == self.d.agente)
+                .expect("conhecido");
+            let id = id
+                .or_else(|| e.modo_da_classe(classe).map(str::to_owned))
+                .ok_or_else(|| erro_ag(contrato::AGENTE_MODO_INDISPONIVEL, "Modo indisponível."))?;
+            Modo { classe, id }
+        };
+        self.d.modo = novo.clone();
+        // P-22: modo escolhido de novo pela pessoa substitui o de antes do
+        // "permitir sempre".
+        self.d.modo_antes_do_sempre = None;
+        let ev = self.ev("sessao.info", json!({"modo": novo, "quem_mudou": quem}));
+        self.gravar(vec![ev])?;
+        Ok(novo)
+    }
+
+    async fn definir(&mut self, d: &Value) -> Resultado {
+        let mut pedidos: Vec<(&'static str, String)> = Vec::new();
+        for c in ["modelo", "esforco"] {
+            match d.get(c) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if !s.is_empty() => pedidos.push((c, s.clone())),
+                Some(_) => return Err(campo(&format!("/{c}"))),
+            }
+        }
+        let md = d.get("modo").filter(|v| !v.is_null());
+        if md.is_none() && pedidos.is_empty() {
+            return Err(campo("/modo"));
+        }
+        if let Some(md) = md {
+            self.trocar_modo_pedido(md, "servidor").await?;
+        }
+        if !pedidos.is_empty() {
+            let sid = self.d.sessao_acp.clone().unwrap_or_default();
+            let modo = self.d.modo.id.clone();
+            if let Some(ag) = self.ag.as_mut() {
+                let modelo = pedidos
+                    .iter()
+                    .find(|p| p.0 == "modelo")
+                    .map(|p| p.1.as_str());
+                let esforco = pedidos
+                    .iter()
+                    .find(|p| p.0 == "esforco")
+                    .map(|p| p.1.as_str());
+                fixar_modelo_e_esforco(ag, &sid, modelo, esforco, &modo).await?;
+            }
+            // Dormindo: vale na próxima retomada, conferido lá (M-78).
+            let modelo_anterior = self.d.modelo.clone();
+            let mut info = json!({"quem_mudou": "servidor"});
+            for (c, v) in &pedidos {
+                info[*c] = json!(v);
+                if *c == "modelo" {
+                    self.d.modelo = Some(v.clone());
+                } else {
+                    self.d.esforco = Some(v.clone());
+                }
+            }
+            let mut evs = vec![self.ev("sessao.info", info)];
+            // EP12-07 / C12-13.4 (2): mudar `modelo` (efetivamente diferente) retira
+            // a sessão de `parada_no_limite` -> `livre`; mudar só `esforco` ou repetir
+            // o mesmo modelo mantém `parada_no_limite`.
+            let modelo_mudou = pedidos
+                .iter()
+                .any(|(c, v)| *c == "modelo" && modelo_anterior.as_deref() != Some(v.as_str()));
+            if modelo_mudou && self.d.estado == "parada_no_limite" {
+                let destino = if self.ag.is_some() {
+                    "livre"
+                } else {
+                    "dormindo"
+                };
+                self.d.estado = destino.into();
+                self.d.motivo_espera = None;
+                evs.push(EventoNovo::novo(
+                    "sessao.estado",
+                    Some(&self.d.sessao),
+                    None,
+                    json!({"estado": destino, "motivo": "modelo_trocado"}),
+                ));
+            }
+            self.gravar(evs)?;
+        }
+        let mut r = json!({"modo": self.d.modo});
+        if let Some(x) = &self.d.modelo {
+            r["modelo"] = json!(x);
+        }
+        if let Some(x) = &self.d.esforco {
+            r["esforco"] = json!(x);
+        }
+        Ok(r)
+    }
+
+    /// CONV-30: troca o perfil de credencial numa sessão aberta sem perder o
+    /// histórico (`redb`), validando existência/escopo e reiniciando apenas o
+    /// processo filho do agente com o novo perfil (sem vazar credencial antiga).
+    ///
+    /// Tudo o que pode recusar a troca é conferido antes de derrubar o agente
+    /// que está funcionando: a política (válida, agente, pasta, modo, limites),
+    /// o perfil e as credenciais das pontes. Se o agente novo não subir depois
+    /// disso, a sessão fica no perfil anterior, sem processo, em `dormindo`, e
+    /// isso é gravado e avisado (`sessao.estado`): memória, `redb` e servidor
+    /// contam a mesma coisa, e o próximo pedido acorda no perfil anterior.
+    async fn trocar_perfil(&mut self, d: &Value) -> Resultado {
+        if self.d.estado == "fechada" {
+            return Err(Erro::novo(
+                contrato::SESSAO_FECHADA,
+                "A sessão está fechada.",
+            ));
+        }
+        if self.em_turno_real()
+            || self.d.estado == "rodando"
+            || self.d.estado == "esperando_permissao"
+        {
+            let mut e = Erro::novo(
+                contrato::SESSAO_EM_TURNO,
+                "Não é possível trocar de perfil com um turno em andamento; aguarde ou pare o turno.",
+            );
+            e.detalhes = Some(json!({ "estado": self.d.estado }));
+            return Err(e);
+        }
+        let pol = self.m.politica();
+        pol.exigir_valida()?;
+        let novo_nome = texto(d, "perfil")?;
+        if self.m.perfil_em_manutencao(novo_nome) {
+            return Err(Erro::novo(
+                contrato::PERFIL_EM_MANUTENCAO,
+                "O perfil escolhido está em manutenção (login, importação ou remoção em andamento).",
+            ));
+        }
+        let Some(p) = self.m.segredos.perfil(novo_nome) else {
+            return Err(Erro::novo(
+                contrato::PERFIL_NAO_ENCONTRADO,
+                "Perfil de credencial não encontrado neste nó.",
+            ));
+        };
+        if let Err(e) = self.m.segredos.conferir_permissoes_raiz_perfil(novo_nome) {
+            self.m.emitir(vec![EventoNovo::novo(
+                "erro",
+                Some(&self.d.sessao),
+                None,
+                json!({
+                    "codigo": e.codigo,
+                    "mensagem": e.mensagem,
+                    "pode_repetir": e.pode_repetir,
+                    "perfil": novo_nome,
+                    "detalhes": e.detalhes,
+                }),
+            )]);
+            return Err(e);
+        }
+        if p.agente != self.d.agente {
+            return Err(Erro::novo(
+                contrato::PERFIL_TIPO_NAO_ACEITO,
+                "O perfil escolhido pertence a outro agente e não pode ser usado nesta sessão.",
+            ));
+        }
+        let Some(ent_tab) = self.m.tabela.entrada_para_instalada(&self.d.agente) else {
+            return Err(erro_ag(
+                contrato::AGENTE_DESCONHECIDO,
+                "Agente fora da tabela de agentes.",
+            ));
+        };
+        if !ent_tab.aceita_perfil(p.tipo, p.repasse) {
+            return Err(Erro::novo(
+                contrato::PERFIL_TIPO_NAO_ACEITO,
+                "Este agente não aceita o tipo de credencial do perfil.",
+            ));
+        }
+        if p.tipo == crate::agentes::TipoCredencial::LoginNoAgente
+            && !pol.regras.permitir_login_no_agente
+        {
+            return Err(Erro::da_politica(
+                contrato::PERFIL_TIPO_NAO_ACEITO,
+                "Perfil de login no próprio agente bloqueado pela política local.",
+                "permitir_login_no_agente",
+            ));
+        }
+        if p.tipo == crate::agentes::TipoCredencial::ChaveApi
+            && !p.gerido
+            && self.m.segredos.chave_do_perfil(novo_nome).is_none()
+        {
+            return Err(Erro::novo(
+                contrato::PERFIL_SEM_LOGIN,
+                "Perfil de chave de API sem chave gravada.",
+            ));
+        }
+
+        let estava_vivo = self.ag.is_some();
+        if estava_vivo {
+            // As mesmas conferências da retomada (M-12, M-77), antes de derrubar.
+            pol.conferir_agente(&self.d.agente)?;
+            pol.conferir_pasta(Path::new(&self.d.pasta))?;
+            pol.conferir_modo(self.d.modo.classe)?;
+            if !processo::abrir_permitido(
+                self.m.isolamento.as_ref(),
+                pol.regras.abrir_sem_limites_impostos,
+            ) {
+                return Err(Erro::da_politica(
+                    contrato::POLITICA_LIMITES_NAO_IMPOSTOS,
+                    "Limites de recurso não impostos.",
+                    "abrir_sem_limites_impostos",
+                ));
+            }
+            credenciais_e_pontes(&self.m, &self.d).await?;
+        }
+
+        let perfil_anterior = self.d.perfil.clone();
+        let tipo_anterior = self.d.tipo_perfil.clone();
+        let tipo_novo = tipo_nome(p.tipo).to_owned();
+
+        self.d.perfil = novo_nome.to_owned();
+        self.d.tipo_perfil = tipo_novo.clone();
+
+        if estava_vivo {
+            self.derrubar_agente().await;
+            match self.subir_no_modo_da_sessao().await {
+                Ok((ag, ultimo_ev)) => {
+                    self.d.pid = Some(ag.pid);
+                    let (hns, hpid) = ag.host_info();
+                    self.d.host_ns = hns;
+                    self.d.pid_anfitriao = hpid;
+                    self.d.ultimo_ev_host = ultimo_ev;
+                    self.d.hibernada_em = None;
+                    self.zerar_acks();
+                    if ag.entrada.usa_adaptador_interno() {
+                        self.maquina = Some(MaquinaTurnoReal::nova(self.m.cfg.turno_real));
+                        self.sincronizar_estado_maquina();
+                    }
+                    self.proxima_leitura_uso = (ag.entrada.capacidades.uso_programatico_habilitado
+                        && ag.entrada.sessao.comando_uso.is_some())
+                    .then(|| Instant::now() + uso::INTERVALO_LEITURA_USO);
+                    self.ag = Some(ag);
+                    self.m
+                        .marcar_viva_perfil(&self.d.sessao, Some(&self.d.perfil));
+                    self.atividade = Instant::now();
+                }
+                Err(mut e) => {
+                    // O agente anterior já caiu: volta o perfil anterior, sem
+                    // processo, e o estado novo vai para o disco e o servidor.
+                    self.d.perfil = perfil_anterior.clone();
+                    self.d.tipo_perfil = tipo_anterior;
+                    self.d.pid = None;
+                    self.d.host_ns = None;
+                    self.d.pid_anfitriao = None;
+                    self.d.ultimo_ev_host = 0;
+                    self.zerar_acks();
+                    self.atividade = Instant::now();
+                    self.d.estado = "dormindo".into();
+                    let ev = EventoNovo::novo(
+                        "sessao.estado",
+                        Some(&self.d.sessao),
+                        None,
+                        json!({"estado": "dormindo", "motivo": "troca_de_perfil_falhou"}),
+                    );
+                    if let Err(g) = self.gravar(vec![ev]) {
+                        eprintln!(
+                            "motor: [sessão {}] troca de perfil falhou e o estado não foi gravado: {}",
+                            self.d.sessao, g.mensagem
+                        );
+                    }
+                    let mut det = match e.detalhes.take() {
+                        Some(Value::Object(o)) => o,
+                        _ => serde_json::Map::new(),
+                    };
+                    det.insert("perfil_mantido".into(), json!(perfil_anterior));
+                    det.insert("estado".into(), json!("dormindo"));
+                    e.detalhes = Some(Value::Object(det));
+                    return Err(e);
+                }
+            }
+        }
+
+        let res = json!({
+            "perfil_anterior": perfil_anterior,
+            "perfil_novo": self.d.perfil,
+            "tipo_novo": tipo_novo,
+            "reiniciou_processo": estava_vivo,
+        });
+        let mut evs = vec![self.ev("sessao.perfil_trocado", res.clone())];
+        // EP12-07 / C12-13.4 (1): troca bem-sucedida com agente vivo retira
+        // `parada_no_limite` -> `livre` (se estava dormindo, mantém `dormindo`).
+        if self.d.estado == "parada_no_limite" {
+            let destino = if estava_vivo { "livre" } else { "dormindo" };
+            self.d.estado = destino.into();
+            self.d.motivo_espera = None;
+            evs.push(EventoNovo::novo(
+                "sessao.estado",
+                Some(&self.d.sessao),
+                None,
+                json!({"estado": destino, "motivo": "perfil_trocado"}),
+            ));
+        }
+        self.gravar(evs)?;
+        Ok(res)
+    }
+
+    /// Sobe o agente reabrindo a sessão dele (sem perder o histórico) e põe de
+    /// novo o modo, o modelo e o esforço da sessão. Falhou no meio: a árvore
+    /// do processo que chegou a subir é encerrada.
+    async fn subir_no_modo_da_sessao(&self) -> Result<(AgenteVivo, u64), Erro> {
+        let (mut ag, sa, ultimo_ev) = subir_agente(&self.m, &self.d, false).await?;
+        let r = match fixar_modo(&mut ag, &sa, self.d.modo.classe, Some(&self.d.modo.id)).await {
+            Ok(_) => {
+                fixar_modelo_e_esforco(
+                    &mut ag,
+                    &sa.id,
+                    self.d.modelo.as_deref(),
+                    self.d.esforco.as_deref(),
+                    &self.d.modo.id,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => Ok((ag, ultimo_ev)),
+            Err(e) => {
+                ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// ADR-002: trata `sessao.presenca` (lease leve de visualização sem poluir a
+    /// tabela de idempotência do `redb`).
+    async fn tratar_presenca(&mut self, d: &Value) -> Resultado {
+        if self.d.estado == "fechada" {
+            return Err(Erro::novo(
+                contrato::SESSAO_FECHADA,
+                "A sessão está fechada.",
+            ));
+        }
+        let observando = d
+            .get("observando")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| campo("/observando"))?;
+        let agora = Instant::now();
+        if observando {
+            let prazo = match d.get("prazo_s") {
+                None | Some(Value::Null) => self.m.cfg.prazo_presenca,
+                Some(Value::Number(n)) => {
+                    let s = n.as_u64().ok_or_else(|| campo("/prazo_s"))?;
+                    if s == 0 {
+                        return Err(campo("/prazo_s"));
+                    }
+                    Duration::from_secs(s).min(padroes::TETO_PRAZO_PRESENCA)
+                }
+                Some(_) => return Err(campo("/prazo_s")),
+            };
+            self.observada_ate = Some(agora + prazo);
+            let mut acordou = false;
+            if d.get("acordar").and_then(Value::as_bool) == Some(true)
+                && self.d.estado == "dormindo"
+                && self.ag.is_none()
+                && self.m.ha_vaga(&self.d.sessao)
+            {
+                acordou = self.acordar().await;
+            }
+            Ok(json!({
+                "observando": true,
+                "prazo_s": prazo.as_secs(),
+                "estado": self.d.estado,
+                "acordou": acordou,
+            }))
+        } else {
+            self.observada_ate = None;
+            let pedir_hibernar = d.get("hibernar_se_ociosa").and_then(Value::as_bool) == Some(true);
+            let ja_venceu = agora >= self.atividade + self.prazo_hibernacao();
+            let hibernou = if (pedir_hibernar || ja_venceu) && self.pode_hibernar_agora(agora) {
+                self.hibernar().await
+            } else {
+                false
+            };
+            Ok(json!({
+                "observando": false,
+                "estado": self.d.estado,
+                "hibernou": hibernou,
+            }))
+        }
+    }
+
+    /// ADR-002: hiberna a sessão com segurança (desliga anfitrião e agente, grava
+    /// `hibernada_em` e emite `sessao.estado` com `motivo: "ociosidade"`).
+    async fn hibernar(&mut self) -> bool {
+        if !self.pode_hibernar_agora(Instant::now()) {
+            return false;
+        }
+        self.derrubar_agente().await;
+        let agora_str = hora_agora();
+        self.d.hibernada_em = Some(agora_str.clone());
+        self.d.estado = "dormindo".into();
+        self.observada_ate = None;
+        let ev = EventoNovo::novo(
+            "sessao.estado",
+            Some(&self.d.sessao),
+            None,
+            json!({"estado": "dormindo", "motivo": "ociosidade", "hibernada_em": agora_str}),
+        );
+        let _ = self.gravar(vec![ev]);
+        true
+    }
+
+    fn em_turno_para_manutencao(&self) -> bool {
+        self.tem_atividade_em_curso()
+            || self.d.estado == "rodando"
+            || self.d.estado == "esperando_permissao"
+    }
+
+    /// C10-08.2: resumo do estado da sessão para entrada em manutenção exclusiva.
+    fn info_manutencao(&self) -> InfoManutencaoSessao {
+        InfoManutencaoSessao {
+            perfil: self.d.perfil.clone(),
+            fechada: self.d.estado == "fechada",
+            em_turno: self.em_turno_para_manutencao(),
+            acordada: self.ag.is_some(),
+            suporta_retomada: self.ag.as_ref().is_some_and(|ag| {
+                ag.entrada
+                    .retomada_nativa_habilitada(ag.anuncio.retoma_sessao, ag.anuncio.carrega_sessao)
+            }),
+        }
+    }
+
+    /// C10-08.2: hiberna sessão ociosa elegível pelo caminho do ADR-002 antes de
+    /// entrar em manutenção exclusiva do perfil (ignora lease de presença visual).
+    async fn hibernar_para_manutencao(&mut self) -> Result<bool, ErroManutencaoSessao> {
+        if self.d.estado == "fechada" || self.ag.is_none() {
+            return Ok(false);
+        }
+        if self.em_turno_para_manutencao() {
+            return Err(ErroManutencaoSessao::EmTurno);
+        }
+        let suporta_retomada = self.ag.as_ref().is_some_and(|ag| {
+            ag.entrada
+                .retomada_nativa_habilitada(ag.anuncio.retoma_sessao, ag.anuncio.carrega_sessao)
+        });
+        if !suporta_retomada {
+            return Err(ErroManutencaoSessao::SemRetomada);
+        }
+        self.derrubar_agente().await;
+        let agora_str = hora_agora();
+        self.d.hibernada_em = Some(agora_str.clone());
+        self.d.estado = "dormindo".into();
+        self.observada_ate = None;
+        let ev = EventoNovo::novo(
+            "sessao.estado",
+            Some(&self.d.sessao),
+            None,
+            json!({"estado": "dormindo", "motivo": "manutencao", "hibernada_em": agora_str}),
+        );
+        let _ = self.gravar(vec![ev]);
+        Ok(true)
+    }
+
+    /// CONV-88: liga/estende/desliga lease de trabalho em 2º plano (teto duro 6 h).
+    ///
+    /// O teto conta do início no relógio monotônico (`segundo_plano_inicio`),
+    /// além do relógio de parede que fica gravado: relógio de parede que volta
+    /// não estica o trabalho acima de 6 h reais. Se a gravação falhar, nada
+    /// muda (memória, marca do nó e o que está gravado ficam como antes).
+    fn definir_segundo_plano(&mut self, d: &Value) -> Resultado {
+        if self.d.estado == "fechada" {
+            return Err(Erro::novo(
+                contrato::SESSAO_FECHADA,
+                "A sessão está fechada.",
+            ));
+        }
+        let ativo = d
+            .get("ativo")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| campo("/ativo"))?;
+        let motivo = d.get("motivo").and_then(Value::as_str).map(str::to_owned);
+        let origem = d.get("origem").and_then(Value::as_str).map(str::to_owned);
+        let antes = (
+            self.d.segundo_plano.clone(),
+            self.segundo_plano_ate,
+            self.segundo_plano_inicio,
+        );
+
+        let estado = if ativo {
+            let duracao_s = match d.get("duracao_s") {
+                None | Some(Value::Null) => contrato::TETO_SEGUNDO_PLANO_SEGS,
+                Some(Value::Number(n)) => n.as_u64().ok_or_else(|| campo("/duracao_s"))?,
+                Some(_) => return Err(campo("/duracao_s")),
+            };
+            if duracao_s == 0 || duracao_s > contrato::TETO_SEGUNDO_PLANO_SEGS {
+                return Err(Erro::novo(
+                    contrato::SEGUNDO_PLANO_TETO,
+                    format!(
+                        "Duração em 2º plano deve ficar entre 1 e {} segundos (6 horas).",
+                        contrato::TETO_SEGUNDO_PLANO_SEGS
+                    ),
+                ));
+            }
+            let duracao = Duration::from_secs(duracao_s);
+            let agora = agora_ms();
+            let agora_i = Instant::now();
+            let (iniciado_ms, iniciado_em, inicio_mono) = match self
+                .d
+                .segundo_plano
+                .as_ref()
+                .filter(|s| s.ativo && s.iniciado_ms > 0)
+            {
+                Some(anterior) => (
+                    anterior.iniciado_ms,
+                    anterior.iniciado_em.clone().unwrap_or_else(hora_agora),
+                    self.segundo_plano_inicio.unwrap_or_else(|| {
+                        inicio_pelo_relogio(anterior.iniciado_ms, agora, agora_i)
+                    }),
+                ),
+                None => (agora, hora_agora(), agora_i),
+            };
+            cabe_no_teto_segundo_plano(iniciado_ms, agora, inicio_mono, agora_i, duracao)
+                .map_err(|frase| Erro::novo(contrato::SEGUNDO_PLANO_TETO, frase))?;
+            let pedido_expira_ms = agora.saturating_add(duracao_s.saturating_mul(1000));
+            let expira_em = hora_de(time::OffsetDateTime::now_utc() + duracao);
+            self.segundo_plano_ate = Some(agora_i + duracao);
+            self.segundo_plano_inicio = Some(inicio_mono);
+            contrato::EstadoSegundoPlano {
+                ativo: true,
+                iniciado_em: Some(iniciado_em),
+                expira_em: Some(expira_em),
+                iniciado_ms,
+                expira_ms: pedido_expira_ms,
+                teto_s: contrato::TETO_SEGUNDO_PLANO_SEGS,
+                motivo,
+                origem,
+            }
+        } else {
+            self.segundo_plano_ate = None;
+            self.segundo_plano_inicio = None;
+            contrato::EstadoSegundoPlano {
+                ativo: false,
+                iniciado_em: self
+                    .d
+                    .segundo_plano
+                    .as_ref()
+                    .and_then(|s| s.iniciado_em.clone()),
+                expira_em: None,
+                iniciado_ms: 0,
+                expira_ms: 0,
+                teto_s: contrato::TETO_SEGUNDO_PLANO_SEGS,
+                motivo: motivo.or_else(|| Some("desligado".into())),
+                origem,
+            }
+        };
+        self.d.segundo_plano = Some(estado.clone());
+        self.m
+            .marcar_segundo_plano(&self.d.sessao, ativo || self.segundo_plano_interno_ativo());
+        self.atividade = Instant::now();
+        let v = serde_json::to_value(&estado).unwrap_or_else(
+            |_| json!({"ativo": ativo, "teto_s": contrato::TETO_SEGUNDO_PLANO_SEGS}),
+        );
+        let ev = self.ev("sessao.segundo_plano", v.clone());
+        if let Err(e) = self.gravar_ou_desfazer(vec![ev], |_| Ok(())) {
+            let (sp, ate, inicio) = antes;
+            self.d.segundo_plano = sp;
+            self.segundo_plano_ate = ate;
+            self.segundo_plano_inicio = inicio;
+            self.m.marcar_segundo_plano(
+                &self.d.sessao,
+                ate.is_some() || self.segundo_plano_interno_ativo(),
+            );
+            return Err(e);
+        }
+        Ok(v)
+    }
+
+    fn parar(&mut self, r: oneshot::Sender<Resultado>) {
+        self.d.fila_parada = true;
+        let n = self.d.fila.len();
+        let mut evs = vec![self.ev_fila()];
+        // CONV-88 + EP12-07 / C12-08.3: parada explícita do usuário prevalece sobre
+        // ambos os leases de 2º plano (externo e interno).
+        let tinha_ext = self.segundo_plano_externo_ativo()
+            || self.d.segundo_plano.as_ref().is_some_and(|s| s.ativo);
+        let tinha_int = self.segundo_plano_interno_ativo();
+        if tinha_ext || tinha_int {
+            self.segundo_plano_ate = None;
+            self.segundo_plano_inicio = None;
+            self.m.marcar_segundo_plano(&self.d.sessao, false);
+            if let Some(sp) = self.d.segundo_plano.as_mut() {
+                sp.ativo = false;
+                sp.expira_em = None;
+                sp.expira_ms = 0;
+                sp.motivo = Some("parada_usuario".into());
+            }
+            if let Some(sp) = self.d.segundo_plano_interno.as_mut() {
+                sp.ativo = false;
+                sp.expira_em = None;
+                sp.expira_ms = 0;
+                sp.motivo = Some("parada_usuario".into());
+            }
+            let mut ev_sp = json!({
+                "ativo": false,
+                "teto_s": contrato::TETO_SEGUNDO_PLANO_SEGS,
+                "motivo": "parada_usuario",
+            });
+            if tinha_int && !tinha_ext {
+                ev_sp["origem"] = json!("motor");
+            }
+            evs.push(self.ev("sessao.segundo_plano", ev_sp));
+        }
+        if let Err(e) = self.gravar(evs) {
+            let _ = r.send(Err(e));
+            return;
+        }
+        let perg_cancel: Vec<String> = self.perguntas.keys().cloned().collect();
+        self.encerrar_perguntas(perg_cancel, "turno_cancelado");
+
+        if let Some(ref mut mq) = self.maquina {
+            let agora = std::time::Instant::now();
+            match mq.ao_sessao_parar(agora) {
+                AcaoParada::SemTurno => {
+                    if let Some(t) = self.turno.as_mut() {
+                        t.parar.push(r);
+                        if !t.cancelado {
+                            self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+                        }
+                    } else {
+                        let _ = r.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+                    }
+                }
+                AcaoParada::CancelarImediatoSemM74 { tokens } => {
+                    // C12-06.5: em JanelaSossego, envia session/cancel preventivo SEM M-74,
+                    // preserva o processo filho vivo e fecha o turno imediatamente.
+                    if let Some(ag) = &self.ag {
+                        ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                    }
+                    let lista: Vec<(String, &str)> = self
+                        .perms
+                        .drain()
+                        .map(|(k, _)| (k, "turno_cancelado"))
+                        .collect();
+                    self.encerrar_pedidos(lista, None);
+                    if let Some(t) = self.turno.as_mut() {
+                        t.cancelado = true;
+                        t.parar.push(r);
+                    } else {
+                        let _ = r.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+                    }
+                    self.concluir_turno_real_interno("cancelado", None, tokens, false);
+                }
+                AcaoParada::CancelarRpcAtivo | AcaoParada::CancelarAguardandoPassos { .. } => {
+                    if let Some(t) = self.turno.as_mut() {
+                        t.cancelado = true;
+                        t.parar.push(r);
+                    } else {
+                        let _ = r.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+                        return;
+                    }
+                    if let Some(ag) = &self.ag {
+                        ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                    }
+                    let mut evs_p = Vec::new();
+                    for (pid, p) in self.perms.drain() {
+                        if let Some(ag) = &self.ag {
+                            ag.permissao_cancelada(
+                                &p.id_rpc,
+                                Some(json!({"pedido": pid, "motivo": "turno_cancelado", "quem": "motor"})),
+                            );
+                        }
+                        evs_p.push((pid, "turno_cancelado"));
+                    }
+                    self.encerrar_pedidos(evs_p, None);
+                    self.sincronizar_estado_maquina();
+                    if self.em_anfitriao() && !self.d.turno_cancelado {
+                        self.d.turno_cancelado = true;
+                        let _ = self.gravar(Vec::new());
+                    }
+                }
+                AcaoParada::CancelarSegundoPlanoEmOcioso => {
+                    // C12-06.5 + C12-08.3: em Ocioso com comando promovido ativo,
+                    // envia session/cancel e aguarda encerramento sob M-74 (sem turno.fim).
+                    if let Some(ag) = &self.ag {
+                        ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                    }
+                    self.parar_segundo_plano.push(r);
+                    self.sincronizar_estado_maquina();
+                    let _ = self.gravar(Vec::new());
+                }
+            }
+            return;
+        }
+
+        match self.turno.as_mut() {
+            None => {
+                let _ = r.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+            }
+            Some(t) => {
+                t.parar.push(r);
+                if !t.cancelado {
+                    self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+                }
+            }
+        }
+    }
+
+    /// Cancela o turno (`session/cancel`) e arma o prazo do M-74: se o
+    /// agente não parar, o grupo de processos é encerrado.
+    fn cancelar_turno(&mut self, codigo_se_matar: CodigoErro) {
+        let Some(t) = self.turno.as_mut() else { return };
+        t.cancelado = true;
+        if let Some(ag) = &self.ag {
+            ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+        }
+        let mut evs = Vec::new();
+        for (pid, p) in self.perms.drain() {
+            if let Some(ag) = &self.ag {
+                ag.permissao_cancelada(
+                    &p.id_rpc,
+                    Some(json!({"pedido": pid, "motivo": "turno_cancelado", "quem": "motor"})),
+                );
+            }
+            evs.push((pid, "turno_cancelado"));
+        }
+        self.encerrar_pedidos(evs, None);
+        if self.matar_em.is_none() {
+            self.matar_em = Some((
+                Instant::now() + self.m.cfg.prazo_parada_apos_cancelar,
+                codigo_se_matar,
+            ));
+        }
+        // Se o motor cair antes do prazo, a adoção retoma o cancelamento (M-74).
+        if self.em_anfitriao() && !self.d.turno_cancelado {
+            self.d.turno_cancelado = true;
+            let _ = self.gravar(Vec::new());
+        }
+    }
+
+    /// Grava o encerramento de pedidos de permissão (sem resposta de pessoa).
+    fn encerrar_pedidos(&mut self, lista: Vec<(String, &str)>, opcao: Option<(&str, &str)>) {
+        if lista.is_empty() {
+            return;
+        }
+        let qtd_enc = lista.len();
+        let turno = self.turno.as_ref().map(|t| t.id.clone());
+        let mut evs = Vec::new();
+        let mut regs = Vec::new();
+        for (pid, motivo) in lista {
+            let mut d = json!({"pedido": pid, "motivo": motivo, "quem": "motor"});
+            if let Some((o, t)) = opcao {
+                d["opcao"] = json!(o);
+                d["tipo_opcao"] = json!(t);
+            }
+            evs.push(EventoNovo::novo(
+                "permissao.encerrada",
+                Some(&self.d.sessao),
+                turno.as_deref(),
+                d,
+            ));
+            if let Ok(Some(mut p)) = self.m.arm.pedido(&pid) {
+                p["estado"] = json!(motivo);
+                regs.push((pid, p));
+            }
+        }
+        if self.perms.is_empty() && self.d.estado == "esperando_permissao" && self.turno.is_some() {
+            evs.extend(self.mudar_estado("rodando"));
+        }
+        if let Some(ref mut mq) = self.maquina {
+            for _ in 0..qtd_enc {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            }
+            self.sincronizar_estado_maquina();
+        }
+        let _ = self.gravar_com(evs, |t| {
+            for (pid, p) in &regs {
+                t.pedido(pid, p)?;
+            }
+            Ok(())
+        });
+    }
+
+    async fn fechar(&mut self) -> Resultado {
+        if let Some(t) = self.turno.as_mut() {
+            t.cancelado = true;
+        }
+        let lista: Vec<(String, &str)> = self
+            .perms
+            .drain()
+            .map(|(k, _)| (k, "turno_cancelado"))
+            .collect();
+        self.encerrar_pedidos(lista, None);
+        let perg_ids: Vec<String> = self.perguntas.keys().cloned().collect();
+        self.encerrar_perguntas(perg_ids, "sessao_fechada");
+        self.segundo_plano_ate = None;
+        self.segundo_plano_inicio = None;
+        self.m.marcar_segundo_plano(&self.d.sessao, false);
+        if let Some(sp) = self.d.segundo_plano.as_mut() {
+            sp.ativo = false;
+            sp.expira_em = None;
+            sp.expira_ms = 0;
+        }
+        if let Some(sp) = self.d.segundo_plano_interno.as_mut() {
+            sp.ativo = false;
+            sp.expira_em = None;
+            sp.expira_ms = 0;
+        }
+        if let Some(ref mut mq) = self.maquina {
+            let _ = mq.ao_agente_morrer();
+            self.sincronizar_estado_maquina();
+        }
+        for p in self.parar_segundo_plano.drain(..) {
+            let _ = p.send(Ok(
+                json!({"situacao": "sem_turno", "itens_na_fila": self.d.fila.len()}),
+            ));
+        }
+        self.derrubar_agente().await;
+        log_sessao::limpar_log_sessao(&self.m.pastas.dados, &self.d.sessao);
+        // Revisão 8: os anexos que a pessoa enviou somem com a sessão.
+        crate::anexos::limpar_sessao(Path::new(&self.d.pasta), &self.d.sessao);
+        let mut evs = Vec::new();
+        if let Some(t) = self.turno.take() {
+            evs.push(EventoNovo::novo(
+                "turno.fim",
+                Some(&self.d.sessao),
+                Some(&t.id),
+                json!({"turno": t.id, "motivo": "cancelado"}),
+            ));
+            for p in t.parar {
+                let _ = p.send(Ok(json!({"situacao": "cancelado", "turno": t.id, "itens_na_fila": self.d.fila.len()})));
+            }
+        }
+        self.d.turno = None;
+        self.d.turno_prompt = None;
+        self.d.hibernada_em = None;
+        self.observada_ate = None;
+        evs.extend(self.mudar_estado("fechada"));
+        self.gravar(evs)?;
+        revogar_credenciais(&self.m, &self.d.sessao);
+        crate::ponte::parar(&self.m, &self.d.sessao);
+        Ok(json!({"situacao": "fechada"}))
+    }
+
+    /// Encerra o processo do agente (e o anfitrião, se ativo), toda a árvore
+    /// dele, os artefatos do anfitrião e as pastas efêmeras da sessão (M-47).
+    async fn derrubar_agente(&mut self) {
+        if let Some(ag) = self.ag.take() {
+            ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
+            self.m.marcar_viva(&self.d.sessao, false);
+        } else {
+            anfitriao::limpar_pastas_sem_anfitriao(&self.m.pastas, &self.d.sessao);
+        }
+        self.d.pid = None;
+        self.d.host_ns = None;
+        self.d.pid_anfitriao = None;
+        self.d.ultimo_ev_host = 0;
+        self.zerar_acks();
+        self.matar_em = None;
+        self.proxima_leitura_uso = None;
+    }
+
+    fn fila_editar(&mut self, d: &Value, chave: Option<String>) -> Resultado {
+        let item = texto(d, "item")?;
+        let novo = texto(d, "texto")?;
+        let Some(i) = self.d.fila.iter().position(|x| x.item == item) else {
+            return Err(Erro::novo(
+                contrato::FILA_ITEM_NAO_ENCONTRADO,
+                "Item não está na fila.",
+            ));
+        };
+        self.d.fila[i].texto = self
+            .m
+            .mascara
+            .texto(novo)
+            .unwrap_or_else(|| novo.to_owned());
+        let v = serde_json::to_value(&self.d).expect("serializa");
+        let it = fila_para_contrato(&v)["itens"][i].clone();
+        let r = json!({"item": it});
+        let conteudo = chave
+            .as_deref()
+            .and_then(|k| self.m.arm.comando(k).ok().flatten())
+            .map(|x| x.conteudo);
+        let reg = Self::reg_resultado(chave.as_deref(), "fila.editar", conteudo, &r);
+        let ev = self.ev_fila();
+        self.gravar_com(vec![ev], |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        })?;
+        Ok(r)
+    }
+
+    fn fila_tirar(&mut self, d: &Value, chave: Option<String>) -> Resultado {
+        let item = texto(d, "item")?;
+        let Some(i) = self.d.fila.iter().position(|x| x.item == item) else {
+            return Err(Erro::novo(
+                contrato::FILA_ITEM_NAO_ENCONTRADO,
+                "Item não está na fila.",
+            ));
+        };
+        self.d.fila.remove(i);
+        let r = json!({"tirado": item});
+        let conteudo = chave
+            .as_deref()
+            .and_then(|k| self.m.arm.comando(k).ok().flatten())
+            .map(|x| x.conteudo);
+        let reg = Self::reg_resultado(chave.as_deref(), "fila.tirar", conteudo, &r);
+        let ev = self.ev_fila();
+        self.gravar_com(vec![ev], |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        })?;
+        Ok(r)
+    }
+
+    fn responder(&mut self, pedido: &str, opcao: &str, quem: Value) -> Resultado {
+        let Some(p) = self.perms.remove(pedido) else {
+            let motivo = match self
+                .m
+                .arm
+                .pedido(pedido)
+                .ok()
+                .flatten()
+                .and_then(|p| p["estado"].as_str().map(str::to_owned))
+                .as_deref()
+            {
+                Some("vencida") => "vencida",
+                Some("turno_cancelado") => "turno_cancelado",
+                Some("teto_de_pedidos") => "teto_de_pedidos",
+                Some("respondida") => "ja_respondida",
+                _ => "sessao_reiniciou",
+            };
+            return Ok(json!({"situacao": "sem_efeito", "motivo": motivo}));
+        };
+        let Some(ag) = self.ag.as_ref() else {
+            return Ok(json!({"situacao": "sem_efeito", "motivo": "sessao_reiniciou"}));
+        };
+        let tipo = p.opcoes.iter().find(|o| o.id == opcao).and_then(|o| o.tipo);
+        // P-22: "permitir sempre" que persiste fora da sessão é sempre retido;
+        // num pedido de escrita (sem persistência entre sessões), vale como
+        // troca de modo autorizada por pessoa, conferida com a política de agora.
+        let mut destino_sempre = None;
+        if tipo == Some(TipoOpcao::PermitirSempre) {
+            if self.m.politica().regras.permitir_sempre_proibido
+                || ag.entrada.sessao.permitir_sempre_persiste
+            {
+                self.perms.insert(pedido.to_owned(), p);
+                return Ok(json!({"situacao": "sem_efeito", "motivo": "permitir_sempre_proibido"}));
+            }
+            if p.tipo == "editar" {
+                match sempre_em_escrita(&self.m.politica(), &ag.entrada) {
+                    Ok(d) => destino_sempre = Some(d),
+                    Err(motivo) => {
+                        self.perms.insert(pedido.to_owned(), p);
+                        return Ok(json!({"situacao": "sem_efeito", "motivo": motivo}));
+                    }
+                }
+            }
+        }
+        let tipo_nome = tipo.map(TipoOpcao::no_contrato);
+        ag.responder_permissao(
+            &p.id_rpc,
+            opcao,
+            Some(json!({"pedido": pedido, "motivo": "respondida", "opcao": opcao, "tipo_opcao": tipo_nome, "quem": quem})),
+        );
+        match tipo {
+            Some(TipoOpcao::NegarUmaVez) | Some(TipoOpcao::NegarSempre) => {
+                self.negadas.insert(p.chamada.clone());
+            }
+            Some(TipoOpcao::PermitirUmaVez) | Some(TipoOpcao::PermitirSempre)
+                if p.tipo == "trocar_modo" =>
+            {
+                self.troca_autorizada = true;
+            }
+            _ => {}
+        }
+        if let Some(d) = destino_sempre {
+            self.troca_por_sempre = Some((pedido.to_owned(), d));
+        }
+        let mut evs = vec![self.ev(
+            "permissao.encerrada",
+            json!({"pedido": pedido, "motivo": "respondida", "opcao": opcao, "tipo_opcao": tipo_nome, "quem": quem}),
+        )];
+        if self.perms.is_empty() {
+            evs.extend(self.mudar_estado("rodando"));
+        }
+        let negada = matches!(
+            tipo,
+            Some(TipoOpcao::NegarUmaVez) | Some(TipoOpcao::NegarSempre)
+        );
+        let reg = self.m.arm.pedido(pedido).ok().flatten().map(|mut v| {
+            v["estado"] = json!("respondida");
+            if negada {
+                v["negada"] = json!(true);
+            }
+            v
+        });
+        self.atividade = Instant::now();
+        if let Some(ref mut mq) = self.maquina {
+            mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            self.sincronizar_estado_maquina();
+        }
+        self.gravar_com(evs, |t| match &reg {
+            Some(v) => t.pedido(pedido, v),
+            None => Ok(()),
+        })?;
+        Ok(json!({"situacao": "aceita"}))
+    }
+
+    /// CONV-50: encerra perguntas estruturadas sem resposta de pessoa (timeout,
+    /// cancelamento ou fechamento da sessão).
+    fn encerrar_perguntas(&mut self, ids: Vec<String>, motivo: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut evs = Vec::new();
+        let mut regs = Vec::new();
+        for id in ids {
+            let Some(q) = self.perguntas.remove(&id) else {
+                continue;
+            };
+            evs.push(EventoNovo::novo(
+                "pergunta.respondida",
+                Some(&self.d.sessao),
+                q.turno.as_deref(),
+                json!({"pergunta": id, "motivo": motivo, "quem": "motor"}),
+            ));
+            if let Ok(Some(mut reg)) = self.m.arm.pergunta(&id) {
+                reg["estado"] = json!(motivo);
+                regs.push((id, reg));
+            }
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(true, std::time::Instant::now());
+            }
+        }
+        if !evs.is_empty() {
+            let _ = self.gravar_com(evs, |t| {
+                for (id, reg) in &regs {
+                    t.pergunta(id, reg)?;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// CONV-50: registra uma pergunta estruturada de formulário vinda do agente
+    /// com ID único anti-replay, validação estrita e timeout.
+    fn registrar_pergunta_formulario(&mut self, bruto: &Value) {
+        let mut def_val = bruto.clone();
+        if let Some(obj) = def_val.as_object_mut() {
+            if !obj.contains_key("pergunta") {
+                obj.insert("pergunta".into(), json!(uuid::Uuid::new_v4().to_string()));
+            }
+            if let Some(tp) = obj.get("tipo_pergunta").cloned() {
+                obj.insert("tipo".into(), tp);
+            }
+        }
+        let def = match serde_json::from_value::<contrato::PerguntaFormulario>(def_val) {
+            Ok(def) => def,
+            Err(e) => {
+                self.descartar_pergunta(&format!("definição fora do formato: {e}"));
+                return;
+            }
+        };
+        if let Err(motivo) = def.validar_definicao() {
+            self.descartar_pergunta(&motivo);
+            if self.maquina.is_some() {
+                let ev = self.m.aviso(
+                    Some(&self.d.sessao),
+                    "teto_atingido",
+                    &format!("Pergunta estruturada descartada: {motivo}."),
+                    json!({"detalhes": {"pergunta": def.pergunta, "motivo": motivo}}),
+                );
+                let _ = self.gravar(vec![ev]);
+            }
+            return;
+        }
+        // ID único anti-replay: nunca sobrescreve pergunta já registrada/respondida.
+        if self.perguntas.contains_key(&def.pergunta)
+            || self.m.arm.pergunta(&def.pergunta).ok().flatten().is_some()
+        {
+            self.descartar_pergunta("identificador já usado nesta sessão (anti-replay)");
+            return;
+        }
+        // Teto de perguntas pendentes ao mesmo tempo por sessão: a que passa
+        // dele não entra, e o servidor fica sabendo por um `aviso`.
+        if self.perguntas.len() >= padroes::TETO_PERGUNTAS_PENDENTES {
+            self.descartar_pergunta("teto de perguntas pendentes da sessão");
+            let ev = self.m.aviso(
+                Some(&self.d.sessao),
+                "teto_atingido",
+                "Pergunta estruturada recusada: a sessão já tem o máximo de perguntas pendentes.",
+                json!({"detalhes": {"pergunta": def.pergunta, "teto": padroes::TETO_PERGUNTAS_PENDENTES}}),
+            );
+            let _ = self.gravar(vec![ev]);
+            return;
+        }
+        let prazo_ms = bruto
+            .get("prazo_ms")
+            .and_then(Value::as_u64)
+            .filter(|ms| *ms >= 50 && *ms <= padroes::PRAZO_PERGUNTA.as_millis() as u64)
+            .unwrap_or(padroes::PRAZO_PERGUNTA.as_millis() as u64);
+        let prazo = Duration::from_millis(prazo_ms);
+        let vence_em = hora_de(time::OffsetDateTime::now_utc() + prazo);
+        let turno = self.turno.as_ref().map(|t| t.id.clone());
+        let id = def.pergunta.clone();
+        let reg = json!({
+            "pergunta": id,
+            "sessao": self.d.sessao,
+            "turno": turno,
+            "estado": "pendente",
+            "vence_ms": agora_ms().saturating_add(prazo_ms),
+            "definicao": def,
+        });
+        let mut ev_dados = serde_json::to_value(&def).unwrap_or_else(|_| json!({"pergunta": id}));
+        if let Some(obj) = ev_dados.as_object_mut() {
+            obj.insert("vence_em".into(), json!(vence_em));
+        }
+        self.perguntas.insert(
+            id.clone(),
+            PerguntaViva {
+                definicao: def,
+                turno: turno.clone(),
+                vence: Instant::now() + prazo,
+            },
+        );
+        if let Some(ref mut mq) = self.maquina {
+            let _ = mq.ao_interacao_aberta(true, std::time::Instant::now());
+            self.sincronizar_estado_maquina();
+        }
+        let ev = EventoNovo::novo(
+            "pergunta.pedida",
+            Some(&self.d.sessao),
+            turno.as_deref(),
+            ev_dados,
+        );
+        let _ = self.gravar_com(vec![ev], |t| t.pergunta(&id, &reg));
+    }
+
+    /// CONV-50: pergunta do agente que não entra (formato, validação,
+    /// anti-replay ou teto). O motivo vai para o registro do motor, mascarado.
+    fn descartar_pergunta(&self, motivo: &str) {
+        let m = self
+            .m
+            .mascara
+            .texto(motivo)
+            .unwrap_or_else(|| motivo.to_owned());
+        eprintln!(
+            "motor: [sessão {}] pergunta estruturada descartada: {m}",
+            self.d.sessao
+        );
+    }
+
+    /// CONV-50: trata `pergunta.responder` com validação estrita de opções/texto e anti-replay.
+    ///
+    /// `opcoes` só aceita lista de textos e `texto` só aceita texto (ou nada):
+    /// tipo errado é recusado, não ignorado. O texto livre é validado como
+    /// veio e gravado mascarado. Se a gravação falhar, a pergunta continua
+    /// pendente e pode ser respondida de novo.
+    fn responder_pergunta(&mut self, d: &Value) -> Resultado {
+        if self.d.estado == "fechada" {
+            return Err(Erro::novo(
+                contrato::SESSAO_FECHADA,
+                "A sessão está fechada.",
+            ));
+        }
+        let id = texto(d, "pergunta")?;
+        let quem = d
+            .get("quem")
+            .filter(|q| q["pessoa"].is_string())
+            .ok_or_else(|| campo("/quem"))?
+            .clone();
+        let opcoes: Vec<String> = match d.get("opcoes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => {
+                if a.len() > contrato::TETO_OPCOES_PERGUNTA {
+                    return Err(Erro::novo(
+                        contrato::PERGUNTA_INVALIDA,
+                        format!(
+                            "Resposta inválida: mais de {} opções.",
+                            contrato::TETO_OPCOES_PERGUNTA
+                        ),
+                    ));
+                }
+                let mut v = Vec::with_capacity(a.len());
+                for x in a {
+                    let Some(t) = x.as_str() else {
+                        return Err(campo("/opcoes"));
+                    };
+                    v.push(t.to_owned());
+                }
+                v
+            }
+            Some(_) => return Err(campo("/opcoes")),
+        };
+        let texto_resp = match d.get("texto") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(t.clone()),
+            Some(_) => return Err(campo("/texto")),
+        };
+        let Some(mut reg) = self.m.arm.pergunta(id).map_err(|e| e.para_contrato())? else {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_NAO_ENCONTRADA,
+                "Pergunta estruturada não encontrada.",
+            ));
+        };
+        if reg["sessao"] != self.d.sessao.as_str() {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_NAO_ENCONTRADA,
+                "Pergunta pertence a outra sessão.",
+            ));
+        }
+        if reg["estado"] != "pendente" {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_INVALIDA,
+                format!(
+                    "Pergunta já encerrada ({}).",
+                    reg["estado"].as_str().unwrap_or("encerrada")
+                ),
+            ));
+        }
+        if reg["vence_ms"].as_u64().is_some_and(|v| v <= agora_ms()) {
+            self.encerrar_perguntas(vec![id.to_owned()], "vencida");
+            return Err(Erro::novo(
+                contrato::PERGUNTA_INVALIDA,
+                "Pergunta estruturada vencida.",
+            ));
+        }
+        let Some(q) = self.perguntas.get(id) else {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_INVALIDA,
+                "Pergunta não está mais ativa.",
+            ));
+        };
+        let resp = contrato::RespostaPergunta {
+            opcoes,
+            texto: texto_resp,
+        };
+        if let Err(motivo) = resp.validar(&q.definicao) {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_INVALIDA,
+                format!("Resposta inválida: {motivo}."),
+            ));
+        }
+        // O que fica gravado e sai no evento passa pela máscara (M-73, M-43).
+        let gravada = contrato::RespostaPergunta {
+            opcoes: resp.opcoes,
+            texto: resp.texto.map(|t| self.m.mascara.texto(&t).unwrap_or(t)),
+        };
+        let Some(viva) = self.perguntas.remove(id) else {
+            return Err(Erro::novo(
+                contrato::PERGUNTA_INVALIDA,
+                "Pergunta não está mais ativa.",
+            ));
+        };
+        if let Some(ref mut mq) = self.maquina {
+            mq.ao_interacao_encerrada(true, std::time::Instant::now());
+            self.sincronizar_estado_maquina();
+        }
+        let turno = viva.turno.clone();
+        reg["estado"] = json!("respondida");
+        reg["resposta"] = serde_json::to_value(&gravada).unwrap_or(Value::Null);
+        reg["quem"] = quem.clone();
+
+        let mut ev_dados = json!({
+            "pergunta": id,
+            "motivo": "respondida",
+            "quem": quem,
+        });
+        if !gravada.opcoes.is_empty() {
+            ev_dados["opcoes"] = json!(gravada.opcoes);
+        }
+        if let Some(txt) = &gravada.texto {
+            ev_dados["texto"] = json!(txt);
+        }
+        let ev = EventoNovo::novo(
+            "pergunta.respondida",
+            Some(&self.d.sessao),
+            turno.as_deref(),
+            ev_dados,
+        );
+        self.atividade = Instant::now();
+        if let Err(e) = self.gravar_ou_desfazer(vec![ev], |t| t.pergunta(id, &reg)) {
+            // Nada foi gravado: a pergunta segue pendente, com o mesmo prazo.
+            self.perguntas.insert(id.to_owned(), viva);
+            return Err(e);
+        }
+        Ok(json!({"situacao": "aceita", "pergunta": id}))
+    }
+
+    // ---- entradas do agente ----
+
+    async fn tratar_entrada(&mut self, e: EntradaAcp) {
+        self.atividade = Instant::now();
+        match e {
+            EntradaAcp::Fechou => self.agente_caiu(None).await,
+            EntradaAcp::Permissao { id, pedido } => {
+                self.nova_permissao(IdPermissao::Direto(id), pedido).await
+            }
+            EntradaAcp::Atualizacao { atualizacao, .. } => self.atualizacao(atualizacao).await,
+            EntradaAcp::LinhaInvalida(m) => eprintln!(
+                "motor: [sessão {}] linha inválida do agente: {m}",
+                self.d.sessao
+            ),
+            EntradaAcp::PedidoNaoAtendido { metodo } => eprintln!(
+                "motor: [sessão {}] pedido não atendido: {metodo}",
+                self.d.sessao
+            ),
+        }
+    }
+
+    async fn tratar_entrada_interna(&mut self, e: EntradaInterna) {
+        self.atividade = Instant::now();
+        match e {
+            EntradaInterna::Fechou => self.agente_caiu(None).await,
+            EntradaInterna::Permissao { id, pedido } => {
+                self.nova_permissao(
+                    IdPermissao::DiretoInterno(id),
+                    permissao_interna_para_acp(pedido),
+                )
+                .await
+            }
+            EntradaInterna::Atualizacao { atualizacao, .. } => {
+                self.atualizacao(atualizacao_interna_para_acp(atualizacao))
+                    .await
+            }
+            EntradaInterna::LinhaInvalida(m) => eprintln!(
+                "motor: [sessão {}] linha inválida do agente (interno): {m}",
+                self.d.sessao
+            ),
+            EntradaInterna::PedidoNaoAtendido { metodo } => eprintln!(
+                "motor: [sessão {}] pedido não atendido (interno): {metodo}",
+                self.d.sessao
+            ),
+        }
+    }
+
+    /// C12-09.1 / EP12-01: abre atomicamente um turno espontâneo antes de gravar o
+    /// evento causador (`origem = "aplicativo"`, `espontaneo = true`, `motivo_inicio = "atividade_espontanea"`).
+    fn abrir_turno_espontaneo(&mut self) {
+        let tid = uuid::Uuid::new_v4().to_string();
+        self.d.turno = Some(tid.clone());
+        self.d.turno_prompt = None;
+        self.d.turno_cancelado = false;
+        self.d.motivo_espera = None;
+        self.d.interrompida = false;
+        self.d.estado = "rodando".into();
+        if let Some(log) = self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
+            let _ = log.marcar_inicio_turno();
+        }
+        self.ultimo_check_log = None;
+        self.modelo_efetivo_turno = self.d.modelo.clone().or_else(|| {
+            self.ag
+                .as_ref()
+                .and_then(|a| acp::opcao_da_categoria(&a.opcoes, "model"))
+                .and_then(|o| o.atual)
+        });
+        self.texto_turno_buf.clear();
+        self.ferramentas_concluidas_turno = 0;
+        self.bloqueio_classificado_turno = false;
+        self.sincronizar_estado_maquina();
+        self.turno = Some(TurnoVivo {
+            id: tid.clone(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let evs = vec![
+            EventoNovo::novo(
+                "sessao.estado",
+                Some(&self.d.sessao),
+                None,
+                json!({"estado": "rodando", "motivo": "atividade_espontanea"}),
+            ),
+            EventoNovo::novo(
+                "turno.inicio",
+                Some(&self.d.sessao),
+                Some(&tid),
+                json!({
+                    "turno": tid,
+                    "origem": "aplicativo",
+                    "pedido": {"texto": "", "anexos": [], "origem": "aplicativo"},
+                    "espontaneo": true,
+                    "motivo_inicio": "atividade_espontanea",
+                }),
+            ),
+        ];
+        let _ = self.gravar(evs);
+        self.sinalizar_trabalho_ativo();
+    }
+
+    /// Trata os efeitos da máquina de fim de turno real (`C12-06`..`C12-09`).
+    /// Retorna `true` se o evento causador deve ser descartado (replay ou teto anti-laço).
+    async fn tratar_efeito_maquina(&mut self, ef: EfeitoEvento) -> bool {
+        match ef {
+            EfeitoEvento::Nenhum | EfeitoEvento::AtualizacaoSegundoPlanoTerminal { .. } => {
+                self.sincronizar_estado_maquina();
+                false
+            }
+            EfeitoEvento::IgnorarReplay => true,
+            EfeitoEvento::AbrirTurnoEspontaneo => {
+                self.abrir_turno_espontaneo();
+                false
+            }
+            EfeitoEvento::TetoEspontaneosAtingido { teto } => {
+                // C12-09.4 / TC12-09: pausa a fila, envia aviso `teto_atingido` e cancela.
+                self.d.fila_parada = true;
+                if let Some(ag) = &self.ag {
+                    ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                }
+                let evs = vec![
+                    self.m.aviso(
+                        Some(&self.d.sessao),
+                        "teto_atingido",
+                        "Teto de turnos espontâneos consecutivos atingido; fila pausada e trabalho cancelado.",
+                        json!({"detalhes": {"motivo": "turnos_espontaneos", "teto": teto}}),
+                    ),
+                    self.ev_fila(),
+                ];
+                self.sincronizar_estado_maquina();
+                let _ = self.gravar(evs);
+                if self.matar_em.is_none() {
+                    self.matar_em = Some((
+                        Instant::now() + self.m.cfg.prazo_parada_apos_cancelar,
+                        contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA,
+                    ));
+                }
+                true
+            }
+            EfeitoEvento::FecharPorBloqueio {
+                motivo_fim,
+                motivo_parada,
+                tokens,
+            } => {
+                self.concluir_turno_real_interno(motivo_fim, Some(&motivo_parada), tokens, false);
+                false
+            }
+            EfeitoEvento::ParadaConcluida {
+                emitir_turno_fim,
+                tokens,
+            } => {
+                if emitir_turno_fim {
+                    self.concluir_turno_real_interno("cancelado", None, tokens, false);
+                } else {
+                    self.sincronizar_estado_maquina();
+                    self.sinalizar_trabalho_ativo();
+                    let _ = self.gravar(Vec::new());
+                    let n = self.d.fila.len();
+                    for p in self.parar_segundo_plano.drain(..) {
+                        let _ = p.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// C12-13..C12-17: classifica bloqueio de cota, modelo único, crédito à parte,
+    /// verificação pendente ou falta de login e emite o evento canônico correspondente
+    /// (`limite` com `fonte = "erro_turno"` ou `conta.estado`), respeitando a separação
+    /// estrita com o `servico` e a validação `C10-14` da URL volátil de verificação.
+    /// Retorna `Some((motivo_parada_limite, motivo_fim))` se o turno deve entrar em `parada_no_limite`.
+    fn classificar_e_emitir_bloqueio_no_turno(
+        &mut self,
+        tid: &str,
+        erro_rpc: Option<&ErroTurnoRpc>,
+    ) -> Option<(&'static str, &'static str)> {
+        if self.maquina.is_none() || self.bloqueio_classificado_turno {
+            return None;
+        }
+        let entrada = self.ag.as_ref()?.entrada.clone();
+        let em_replay = self.maquina.as_ref().is_some_and(|mq| mq.em_replay());
+        let fatia_log = self
+            .ag
+            .as_ref()
+            .and_then(|a| a.log_sessao.as_ref())
+            .and_then(|l| l.ler_fatia_turno().ok())
+            .unwrap_or_default();
+        let classif = classificador::classificar(&EntradaClassificacao {
+            em_replay,
+            erro_rpc_codigo: erro_rpc.map(|e| e.codigo),
+            erro_rpc_mensagem: erro_rpc.map(|e| e.mensagem.as_str()),
+            erro_rpc_dados: erro_rpc.and_then(|e| e.dados.as_ref()),
+            texto_turno: &self.texto_turno_buf,
+            fatia_log_turno: &fatia_log,
+            ferramentas_concluidas_turno: self.ferramentas_concluidas_turno,
+        });
+        let perfil = self.d.perfil.clone();
+        match classif {
+            ClassificacaoTurno::Nenhuma => None,
+            ClassificacaoTurno::LimiteGrupo {
+                tipo,
+                janela,
+                volta_em,
+                modelo_do_erro,
+                grupo_nativo,
+            } => {
+                let modelo_ef = modelo_do_erro
+                    .or_else(|| self.modelo_efetivo_turno.clone())
+                    .or_else(|| self.d.modelo.clone());
+                let res_g = entrada.grupos_cota.resolver(
+                    modelo_ef.as_deref().unwrap_or_default(),
+                    grupo_nativo.as_deref(),
+                );
+                let mut evs = Vec::new();
+                if res_g.desconhecido
+                    && let Some(ref m_id) = modelo_ef
+                {
+                    evs.push(self.m.aviso(
+                        Some(&self.d.sessao),
+                        "agente",
+                        &format!(
+                            "Modelo '{m_id}' sem grupo_cota conhecido na tabela; isolado em '{}'.",
+                            res_g.grupo
+                        ),
+                        json!({"detalhes": {"motivo": "modelo_sem_grupo_cota", "modelo": m_id}}),
+                    ));
+                }
+                let mut d_lim = json!({
+                    "perfil": perfil,
+                    "tipo": tipo,
+                    "grupo_cota": res_g.grupo,
+                    "uso_pct": 100.0,
+                    "fonte": "erro_turno",
+                });
+                if let Some(j) = janela {
+                    d_lim["janela"] = json!(j);
+                }
+                if let Some(ve) = volta_em {
+                    d_lim["volta_em"] = json!(ve);
+                }
+                if let Some(m_id) = modelo_ef {
+                    d_lim["modelo"] = json!(m_id);
+                }
+                evs.push(EventoNovo::novo(
+                    "limite",
+                    Some(&self.d.sessao),
+                    Some(tid),
+                    d_lim,
+                ));
+                let _ = self.gravar(evs);
+                self.bloqueio_classificado_turno = true;
+                Some(("limite_grupo", "recusa"))
+            }
+            ClassificacaoTurno::LimiteModelo {
+                modelo,
+                volta_em,
+                grupo_nativo,
+            } => {
+                let modelo_ef = modelo
+                    .or_else(|| self.modelo_efetivo_turno.clone())
+                    .or_else(|| self.d.modelo.clone())
+                    .unwrap_or_else(|| "desconhecido".into());
+                let res_g = entrada
+                    .grupos_cota
+                    .resolver(&modelo_ef, grupo_nativo.as_deref());
+                let mut d_lim = json!({
+                    "perfil": perfil,
+                    "tipo": "limitado_modelo",
+                    "grupo_cota": res_g.grupo,
+                    "modelo": modelo_ef,
+                    "fonte": "erro_turno",
+                });
+                if let Some(ve) = volta_em {
+                    d_lim["volta_em"] = json!(ve);
+                }
+                let ev = EventoNovo::novo("limite", Some(&self.d.sessao), Some(tid), d_lim);
+                let _ = self.gravar(vec![ev]);
+                self.bloqueio_classificado_turno = true;
+                Some(("limitado_modelo", "recusa"))
+            }
+            ClassificacaoTurno::CreditoAparte {
+                modelo,
+                grupo_nativo,
+            } => {
+                let modelo_ef = modelo
+                    .or_else(|| self.modelo_efetivo_turno.clone())
+                    .or_else(|| self.d.modelo.clone())
+                    .unwrap_or_else(|| "desconhecido".into());
+                let res_g = entrada
+                    .grupos_cota
+                    .resolver(&modelo_ef, grupo_nativo.as_deref());
+                let d_lim = json!({
+                    "perfil": perfil,
+                    "tipo": "credito_aparte",
+                    "grupo_cota": res_g.grupo,
+                    "modelo": modelo_ef,
+                    "fonte": "erro_turno",
+                });
+                let ev_lim = EventoNovo::novo("limite", Some(&self.d.sessao), Some(tid), d_lim);
+                let ev_av = self.m.aviso(
+                    Some(&self.d.sessao),
+                    "agente",
+                    "Este modelo exige créditos extras à parte; troque o modelo para continuar sem consumo de créditos pagos.",
+                    json!({"detalhes": {
+                        "motivo": "credito_aparte",
+                        "modelo": modelo_ef,
+                        "grupo_cota": res_g.grupo,
+                    }}),
+                );
+                let _ = self.gravar(vec![ev_lim, ev_av]);
+                self.bloqueio_classificado_turno = true;
+                Some(("credito_aparte", "recusa"))
+            }
+            ClassificacaoTurno::VerificacaoPendente { url_candidata } => {
+                let mut evs = Vec::new();
+                let mut host_verif: Option<String> = None;
+                let mut url_validada: Option<String> = None;
+                if let Some(cand) = url_candidata {
+                    match crate::url_login::validar_url_login(
+                        &cand,
+                        &entrada.credenciais.login_dominios,
+                        &entrada.credenciais.login_retornos,
+                    ) {
+                        Ok(val) => {
+                            host_verif = Some(val.host);
+                            url_validada = Some(val.url);
+                        }
+                        Err(err_u) => {
+                            let mut det = json!({
+                                "motivo": "endereco_verificacao_recusado",
+                                "causa": err_u.motivo,
+                            });
+                            if let Some(h) = err_u.host {
+                                det["host"] = json!(h);
+                            }
+                            evs.push(self.m.aviso(
+                                Some(&self.d.sessao),
+                                "agente",
+                                "Endereço de verificação informado pelo agente foi recusado pela validação de segurança.",
+                                json!({"detalhes": det}),
+                            ));
+                        }
+                    }
+                }
+                self.m.cache_verificacao.registrar_pendente(
+                    &perfil,
+                    host_verif.clone(),
+                    url_validada,
+                    std::time::Instant::now(),
+                );
+                let mut d_conta = json!({
+                    "perfil": perfil,
+                    "autenticado": false,
+                    "falta_login": false,
+                    "verificacao_pendente": true,
+                    "motivo": "validation_required",
+                });
+                if let Some(h) = host_verif {
+                    d_conta["host_verificacao"] = json!(h);
+                }
+                evs.push(EventoNovo::novo("conta.estado", None, None, d_conta));
+                let _ = self.gravar(evs);
+                self.bloqueio_classificado_turno = true;
+                Some(("verificacao_pendente", "recusa"))
+            }
+            ClassificacaoTurno::FaltaLogin => {
+                let ev = EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({
+                        "perfil": perfil,
+                        "autenticado": false,
+                        "falta_login": true,
+                    }),
+                );
+                let _ = self.gravar(vec![ev]);
+                self.bloqueio_classificado_turno = true;
+                Some(("falta_login", "recusa"))
+            }
+            // Orquestrador (13/12/2026): conta sem licença do produto (provedor do).
+            // Marca a conta inteira (`conta.estado` com `sem_licenca`: o serviço põe o perfil em
+            // `erro`/`sem_licenca` e a conta fica indisponível) e manda um `limite` pro grupo do
+            // modelo, que é o que troca a conversa pra outra conta (`aplicar_failover_ou_espera`).
+            ClassificacaoTurno::SemLicenca => {
+                let modelo_ef = self
+                    .modelo_efetivo_turno
+                    .clone()
+                    .or_else(|| self.d.modelo.clone());
+                let res_g = entrada
+                    .grupos_cota
+                    .resolver(modelo_ef.as_deref().unwrap_or_default(), None);
+                let volta_em = (time::OffsetDateTime::now_utc()
+                    + Duration::from_secs(SEM_LICENCA_VOLTA_S))
+                .unix_timestamp();
+                let ev_conta = EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({
+                        "perfil": perfil,
+                        "sem_licenca": true,
+                        "motivo": "sem_licenca",
+                    }),
+                );
+                let mut d_lim = json!({
+                    "perfil": perfil,
+                    "tipo": "limitado",
+                    "grupo_cota": res_g.grupo,
+                    "uso_pct": 100.0,
+                    "volta_em": volta_em,
+                    "fonte": "erro_turno",
+                });
+                if let Some(m_id) = modelo_ef {
+                    d_lim["modelo"] = json!(m_id);
+                }
+                let ev_lim = EventoNovo::novo("limite", Some(&self.d.sessao), Some(tid), d_lim);
+                let _ = self.gravar(vec![ev_conta, ev_lim]);
+                self.bloqueio_classificado_turno = true;
+                Some(("sem_licenca", "recusa"))
+            }
+        }
+    }
+
+    /// Conclui o turno real (usado pelo caminho `adaptador_interno`), gravando
+    /// `turno.fim`, `sessao.estado` (`livre` ou `parada_no_limite`), atualizando
+    /// `TrabalhoAtivo` e truncando o log privado em `Ocioso` (`C12-05.2`, `C12-06.4`).
+    fn concluir_turno_real_interno(
+        &mut self,
+        motivo_fim: &str,
+        motivo_parada_limite: Option<&str>,
+        tokens: Value,
+        avisar_erro_mensagem: bool,
+    ) {
+        let mut motivo_fim_eff = motivo_fim;
+        let mut motivo_parada_eff = motivo_parada_limite.map(str::to_owned);
+        if motivo_parada_eff.is_none()
+            && motivo_fim_eff == "fim"
+            && let Some(tid) = self.turno.as_ref().map(|t| t.id.clone())
+            && let Some((mp, mf)) = self.classificar_e_emitir_bloqueio_no_turno(&tid, None)
+        {
+            motivo_parada_eff = Some(mp.to_owned());
+            motivo_fim_eff = mf;
+        }
+        let Some(t) = self.turno.take() else {
+            self.sincronizar_estado_maquina();
+            self.sinalizar_trabalho_ativo();
+            return;
+        };
+        let _ = avisar_erro_mensagem;
+        let lista: Vec<(String, &str)> = self
+            .perms
+            .drain()
+            .map(|(k, _)| (k, "turno_cancelado"))
+            .collect();
+        self.turno = Some(TurnoVivo {
+            parar: Vec::new(),
+            ..t
+        });
+        self.segurar_ev_host();
+        self.encerrar_pedidos(lista, None);
+        let Some(t2) = self.turno.take() else {
+            return;
+        };
+        self.matar_em = None;
+        let mut d_fim = json!({"turno": t2.id, "motivo": motivo_fim_eff});
+        if !tokens.is_null() {
+            d_fim["tokens"] = tokens;
+        }
+        let mut evs = vec![EventoNovo::novo(
+            "turno.fim",
+            Some(&self.d.sessao),
+            Some(&t2.id),
+            d_fim,
+        )];
+        self.d.turno = None;
+        self.d.turno_prompt = None;
+        self.d.turno_cancelado = false;
+        self.negadas.clear();
+        self.troca_autorizada = false;
+        self.troca_por_sempre = None;
+        if let Some(ref mot_lim) = motivo_parada_eff {
+            self.d.estado = "parada_no_limite".into();
+            evs.push(EventoNovo::novo(
+                "sessao.estado",
+                Some(&self.d.sessao),
+                None,
+                json!({"estado": "parada_no_limite", "motivo": mot_lim}),
+            ));
+        } else {
+            evs.extend(self.mudar_estado("livre"));
+            // C12-17.3: turno real concluído com `motivo: "fim"` sem `VALIDATION_REQUIRED`
+            // desbloqueia o perfil em `verificacao_pendente` e limpa a URL volátil.
+            if motivo_fim_eff == "fim" && self.m.cache_verificacao.esta_pendente(&self.d.perfil) {
+                self.m.cache_verificacao.desbloquear(&self.d.perfil);
+                evs.push(EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({
+                        "perfil": self.d.perfil,
+                        "autenticado": true,
+                        "verificacao_pendente": false,
+                    }),
+                ));
+            }
+        }
+        self.sincronizar_estado_maquina();
+        self.soltar_ev_host();
+        let _ = self.gravar(evs);
+        self.sinalizar_trabalho_ativo();
+        // C12-05.2: trunca `acp.log` exclusivamente em `Ocioso` quando `O_APPEND` confirmado.
+        if let Some(log) = self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
+            let _ = log.truncar_em_ocioso();
+        }
+        self.modelo_efetivo_turno = None;
+        self.texto_turno_buf.clear();
+        self.ferramentas_concluidas_turno = 0;
+        self.bloqueio_classificado_turno = false;
+        // C12-14.2: leitura pós-turno `/usage` quando habilitada na tabela (respeita taxa 1/30 s).
+        if motivo_fim_eff == "fim"
+            && motivo_parada_eff.is_none()
+            && let Some(ag) = self.ag.as_ref()
+            && ag.entrada.capacidades.uso_programatico_habilitado
+            && ag.entrada.sessao.comando_uso.is_some()
+        {
+            self.proxima_leitura_uso = Some(Instant::now() + uso::INTERVALO_LEITURA_USO);
+            disparar_leitura_uso(self.m.clone(), ag.entrada.clone(), self.d.perfil.clone());
+        }
+        let n = self.d.fila.len();
+        for p in t.parar {
+            let _ = p.send(Ok(
+                json!({"situacao": "cancelado", "turno": t2.id, "itens_na_fila": n}),
+            ));
+        }
+        self.atividade = Instant::now();
+    }
+
+    /// C12-05.2: verifica teto físico (`4 MiB` normal / `16 MiB` duro) durante turno ativo.
+    fn verificar_teto_log_turno(&mut self) {
+        if self
+            .ag
+            .as_ref()
+            .and_then(|a| a.log_sessao.as_ref())
+            .is_none()
+        {
+            return;
+        }
+        let agora = Instant::now();
+        if self
+            .ultimo_check_log
+            .is_some_and(|t| agora.saturating_duration_since(t) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.ultimo_check_log = Some(agora);
+        let estado = match self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
+            Some(log) => log.verificar_teto_durante_turno(),
+            None => EstadoTetoLog::Normal,
+        };
+        match estado {
+            EstadoTetoLog::Normal => {}
+            EstadoTetoLog::Ultrapassou4MiB => {
+                let ev = self.m.aviso(
+                    Some(&self.d.sessao),
+                    "teto_atingido",
+                    "O log privado desta sessão passou de 4 MiB durante o turno; será truncado ao encerrar o turno.",
+                    json!({"detalhes": {"motivo": "log_sessao_teto"}}),
+                );
+                let _ = self.gravar(vec![ev]);
+            }
+            EstadoTetoLog::Ultrapassou16MiB => {
+                self.encerrar_por_log_16mib = true;
+            }
+        }
+    }
+
+    async fn prazos_maquina(&mut self, agora_tokio: Instant) {
+        let evs_tempo = match self.maquina.as_mut() {
+            Some(mq) => mq.avancar_tempo(agora_tokio.into_std(), &hora_agora()),
+            None => return,
+        };
+        if evs_tempo.is_empty() {
+            return;
+        }
+        for ev_t in evs_tempo {
+            match ev_t {
+                EventoTemporizador::PromoverSegundoPlano {
+                    chamada,
+                    decorrido_s,
+                    primeira_promocao,
+                } => {
+                    let mut evs = Vec::new();
+                    if primeira_promocao || !self.segundo_plano_interno_ativo() {
+                        let agora_m = agora_ms();
+                        let ini_em = hora_agora();
+                        let teto_s = contrato::TETO_SEGUNDO_PLANO_SEGS;
+                        let exp_em =
+                            hora_de(time::OffsetDateTime::now_utc() + Duration::from_secs(teto_s));
+                        self.d.segundo_plano_interno = Some(contrato::EstadoSegundoPlano {
+                            ativo: true,
+                            iniciado_em: Some(ini_em.clone()),
+                            expira_em: Some(exp_em.clone()),
+                            iniciado_ms: agora_m,
+                            expira_ms: agora_m.saturating_add(teto_s.saturating_mul(1000)),
+                            teto_s,
+                            motivo: Some("comando_longo_em_fundo".into()),
+                            origem: Some("motor".into()),
+                        });
+                        self.m.marcar_segundo_plano(&self.d.sessao, true);
+                        evs.push(self.ev(
+                            "sessao.segundo_plano",
+                            json!({
+                                "ativo": true,
+                                "iniciado_em": ini_em,
+                                "expira_em": exp_em,
+                                "teto_s": teto_s,
+                                "motivo": "comando_longo_em_fundo",
+                                "origem": "motor",
+                            }),
+                        ));
+                    }
+                    evs.push(self.m.aviso(
+                        Some(&self.d.sessao),
+                        "agente",
+                        "Comando em segundo plano excedeu o prazo do turno e foi promovido para trabalho em 2º plano.",
+                        json!({"detalhes": {
+                            "motivo": "comando_promovido_segundo_plano",
+                            "evento": "comando_promovido_segundo_plano",
+                            "chamada": chamada,
+                            "decorrido_s": decorrido_s,
+                        }}),
+                    ));
+                    self.sincronizar_estado_maquina();
+                    let _ = self.gravar(evs);
+                    self.sinalizar_trabalho_ativo();
+                }
+                EventoTemporizador::FecharTurnoFim { tokens } => {
+                    self.concluir_turno_real_interno("fim", None, tokens, false);
+                    if self.encerrar_por_log_16mib {
+                        self.encerrar_por_log_16mib = false;
+                        self.agente_caiu(Some((
+                            contrato::AGENTE_MORREU,
+                            "Log privado da sessão excedeu o teto duro de 16 MiB; processo encerrado após o turno.",
+                        )))
+                        .await;
+                        return;
+                    }
+                    if self.modo_incerto {
+                        self.modo_incerto = false;
+                        self.agente_caiu(Some((
+                            contrato::SESSAO_MODO_NAO_REVERTIDO,
+                            "O agente terminou o turno fora do modo da sessão: os processos foram encerrados.",
+                        )))
+                        .await;
+                        return;
+                    }
+                }
+                EventoTemporizador::FecharPorBloqueio {
+                    motivo_fim,
+                    motivo_parada,
+                    tokens,
+                } => {
+                    self.concluir_turno_real_interno(
+                        motivo_fim,
+                        Some(&motivo_parada),
+                        tokens,
+                        false,
+                    );
+                }
+                EventoTemporizador::ParadaConcluida {
+                    emitir_turno_fim,
+                    tokens,
+                } => {
+                    if emitir_turno_fim {
+                        self.concluir_turno_real_interno("cancelado", None, tokens, false);
+                    } else {
+                        self.sincronizar_estado_maquina();
+                        self.sinalizar_trabalho_ativo();
+                        let _ = self.gravar(Vec::new());
+                        let n = self.d.fila.len();
+                        for p in self.parar_segundo_plano.drain(..) {
+                            let _ =
+                                p.send(Ok(json!({"situacao": "sem_turno", "itens_na_fila": n})));
+                        }
+                    }
+                }
+                EventoTemporizador::ParadaSemRespostaM74 { emitir_turno_fim } => {
+                    let _ = emitir_turno_fim;
+                    self.agente_caiu(Some((
+                        contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA,
+                        "O agente não parou depois do cancelamento: os processos da sessão foram encerrados.",
+                    )))
+                    .await;
+                    return;
+                }
+                EventoTemporizador::EncerrarSegundoPlanoInterno { motivo } => {
+                    if let Some(sp) = self.d.segundo_plano_interno.as_mut() {
+                        sp.ativo = false;
+                        sp.expira_em = None;
+                        sp.expira_ms = 0;
+                        sp.motivo = Some(motivo.into());
+                    }
+                    let ext_ativo = self.segundo_plano_externo_ativo();
+                    self.m.marcar_segundo_plano(&self.d.sessao, ext_ativo);
+                    self.sincronizar_estado_maquina();
+                    let mut evs = Vec::new();
+                    // C12-08.3 / EP12-07: só emite `ativo: false` se `segundo_plano_externo`
+                    // NÃO estiver ativo, preservando intacto o lease explícito do servidor.
+                    if !ext_ativo {
+                        evs.push(self.ev(
+                            "sessao.segundo_plano",
+                            json!({
+                                "ativo": false,
+                                "teto_s": contrato::TETO_SEGUNDO_PLANO_SEGS,
+                                "motivo": motivo,
+                                "origem": "motor",
+                            }),
+                        ));
+                    }
+                    let _ = self.gravar(evs);
+                    self.sinalizar_trabalho_ativo();
+                }
+            }
+        }
+    }
+
+    /// ADR-001: trata mensagens vindas do anfitrião persistente (`motor anfitriao`)
+    /// com deduplicação por `ev_id` e ACK pós-durabilidade no `redb`.
+    async fn tratar_anfitriao(&mut self, msg: anfitriao::MensagemAnfitriao) {
+        match msg {
+            anfitriao::MensagemAnfitriao::Stderr(linha) => {
+                let t = self.m.mascara.texto(&linha).unwrap_or(linha);
+                eprintln!("motor: [agente {}] {t}", self.d.sessao);
+            }
+            anfitriao::MensagemAnfitriao::ReplayFim { .. } => {
+                self.drenar_acks();
+            }
+            anfitriao::MensagemAnfitriao::Desconectou => {
+                self.agente_caiu(None).await;
+            }
+            anfitriao::MensagemAnfitriao::Evento(reg) => {
+                if let Some(ns) = &self.d.host_ns
+                    && !reg.host_ns.is_empty()
+                    && reg.host_ns != *ns
+                {
+                    return;
+                }
+                if reg.ev_id <= self.d.ultimo_ev_host {
+                    if !self.acks_presos
+                        && let Some(cli) = self.ag.as_ref().and_then(AgenteVivo::cliente_anfitriao)
+                    {
+                        cli.ack(reg.ev_id);
+                    }
+                    return;
+                }
+                let anterior = std::mem::replace(&mut self.d.ultimo_ev_host, reg.ev_id);
+                self.ev_host = Some((anterior, reg.ev_id));
+                self.atividade = Instant::now();
+                let ger_antes = self.m.arm.geracao_atual();
+                let gravadas = self.gravacoes;
+
+                match reg.evento {
+                    anfitriao::EventoAnfitriao::Atualizacao { linha_acp } => {
+                        if let acp::LinhaAcpTraduzida::Atualizacao { atualizacao, .. } =
+                            acp::traduzir_linha_agente(&linha_acp)
+                        {
+                            self.atualizacao(atualizacao).await;
+                        }
+                    }
+                    anfitriao::EventoAnfitriao::Permissao {
+                        interacao_id,
+                        linha_acp,
+                    } => {
+                        let ja_existe = self.m.arm.pedidos().unwrap_or_default().iter().any(|p| {
+                            p["sessao"] == self.d.sessao.as_str()
+                                && p["interacao_id"].as_str() == Some(interacao_id.as_str())
+                        });
+                        if !ja_existe
+                            && let acp::LinhaAcpTraduzida::Permissao { pedido, .. } =
+                                acp::traduzir_linha_agente(&linha_acp)
+                        {
+                            self.nova_permissao(IdPermissao::Anfitriao(interacao_id), pedido)
+                                .await;
+                        }
+                    }
+                    anfitriao::EventoAnfitriao::InteracaoRespondida {
+                        interacao_id,
+                        metadados,
+                        ..
+                    } => {
+                        let pendente =
+                            self.m
+                                .arm
+                                .pedidos()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .find(|p| {
+                                    p["sessao"] == self.d.sessao.as_str()
+                                        && p["estado"] == "pendente"
+                                        && p["interacao_id"].as_str() == Some(interacao_id.as_str())
+                                });
+                        if let Some(mut p) = pendente {
+                            let pedido_id = p["pedido"].as_str().unwrap_or_default().to_owned();
+                            self.perms.remove(&pedido_id);
+                            if let Some(ref mut mq) = self.maquina {
+                                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+                            }
+                            let meta = metadados.unwrap_or(Value::Null);
+                            let motivo = meta["motivo"].as_str().unwrap_or("respondida");
+                            p["estado"] = json!(motivo);
+                            if matches!(
+                                meta["tipo_opcao"].as_str(),
+                                Some("negar_uma_vez") | Some("negar_sempre")
+                            ) {
+                                p["negada"] = json!(true);
+                            }
+                            if (p["negada"] == true || motivo == "vencida")
+                                && let Some(c) = p["chamada"].as_str()
+                            {
+                                self.negadas.insert(c.to_owned());
+                            }
+                            let mut d = json!({
+                                "pedido": pedido_id,
+                                "motivo": motivo,
+                                "quem": meta.get("quem").cloned().unwrap_or_else(|| json!("motor")),
+                            });
+                            if let Some(o) = meta.get("opcao").filter(|v| !v.is_null()) {
+                                d["opcao"] = o.clone();
+                            }
+                            if let Some(tp) = meta.get("tipo_opcao").filter(|v| !v.is_null()) {
+                                d["tipo_opcao"] = tp.clone();
+                            }
+                            let mut evs = vec![EventoNovo::novo(
+                                "permissao.encerrada",
+                                Some(&self.d.sessao),
+                                p["turno"].as_str(),
+                                d,
+                            )];
+                            if self.perms.is_empty()
+                                && self.d.estado == "esperando_permissao"
+                                && self.turno.is_some()
+                            {
+                                evs.extend(self.mudar_estado("rodando"));
+                            }
+                            let _ = self.gravar_com(evs, |t| t.pedido(&pedido_id, &p));
+                        }
+                    }
+                    anfitriao::EventoAnfitriao::PromptFim {
+                        turno_id,
+                        ok,
+                        resultado,
+                        erro_codigo,
+                        erro_mensagem,
+                    } => {
+                        if self.turno.as_ref().is_some_and(|t| t.id == turno_id) {
+                            let r = if ok {
+                                Ok(resultado.unwrap_or(Value::Null))
+                            } else {
+                                Err(ErroTurnoRpc {
+                                    codigo: erro_codigo.unwrap_or(-32603),
+                                    mensagem: erro_mensagem.unwrap_or_default(),
+                                    dados: None,
+                                })
+                            };
+                            self.fim_do_turno(r).await;
+                        }
+                    }
+                    anfitriao::EventoAnfitriao::AgenteFechou { .. } => {
+                        self.ev_host = None;
+                        self.agente_caiu(None).await;
+                        return;
+                    }
+                    anfitriao::EventoAnfitriao::ErroDiario { mensagem } => {
+                        // O aviso e o cancelamento gravam em separado.
+                        self.segurar_ev_host();
+                        let ev = self.ev_erro(
+                            contrato::ARMAZENAMENTO_CHEIO,
+                            &format!("Diário do anfitrião da sessão atingiu o limite: {mensagem}"),
+                        );
+                        let _ = self.gravar(vec![ev]);
+                        if self.turno.as_ref().is_some_and(|t| !t.cancelado) {
+                            self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+                        }
+                    }
+                    anfitriao::EventoAnfitriao::PedidoNaoAtendido { metodo } => {
+                        eprintln!(
+                            "motor: [sessão {}] pedido não atendido: {metodo}",
+                            self.d.sessao
+                        );
+                    }
+                    anfitriao::EventoAnfitriao::LinhaInvalida { motivo } => {
+                        eprintln!(
+                            "motor: [sessão {}] linha inválida do agente: {motivo}",
+                            self.d.sessao
+                        );
+                    }
+                }
+
+                self.ev_host = None;
+                // Garante que `ultimo_ev_host` fique gravado no `redb` antes de
+                // confirmar o ACK: o tratamento não gravou nada, ou segurou o número.
+                if self.ag.is_some() {
+                    if self.gravacoes == gravadas || self.d.ultimo_ev_host != reg.ev_id {
+                        self.d.ultimo_ev_host = reg.ev_id;
+                        let _ = self.gravar(Vec::new());
+                    }
+                    self.enfileirar_ack(ger_antes, reg.ev_id);
+                }
+            }
+        }
+    }
+
+    fn caminhos_do_pedido(&self, f: &acp::Ferramenta) -> Vec<Value> {
+        let mut v: Vec<(String, Option<u64>)> = f
+            .locais
+            .iter()
+            .map(|l| (l.caminho.clone(), l.linha))
+            .collect();
+        for c in f.conteudo.iter().flatten() {
+            if let Conteudo::Diff { caminho, .. } = c
+                && !v.iter().any(|(x, _)| x == caminho)
+            {
+                v.push((caminho.clone(), None));
+            }
+        }
+        v.into_iter()
+            .map(|(c, l)| {
+                let mut x = json!({"caminho": c, "fora_da_pasta": !self.dentro_da_pasta(&c)});
+                if let Some(l) = l {
+                    x["linha"] = json!(l);
+                }
+                x
+            })
+            .collect()
+    }
+
+    async fn nova_permissao(&mut self, id: IdPermissao, p: acp::PedidoPermissao) {
+        if self.ag.is_none() {
+            return;
+        }
+        if let Some(ef) = self
+            .maquina
+            .as_mut()
+            .map(|mq| mq.ao_interacao_aberta(false, std::time::Instant::now()))
+            && self.tratar_efeito_maquina(ef).await
+        {
+            if let Some(ag) = self.ag.as_ref() {
+                ag.permissao_cancelada(&id, None);
+            }
+            return;
+        }
+        let Some(ag) = self.ag.as_ref() else { return };
+        let cancelado = self.turno.as_ref().is_none_or(|t| t.cancelado);
+        if cancelado {
+            ag.permissao_cancelada(&id, None);
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            }
+            return;
+        }
+        let pol = self.m.politica();
+        let pedido = uuid::Uuid::new_v4().to_string();
+        let resumo = resumo::resumo(&self.m.chave_resumo, p.params_crus.as_bytes());
+        let chamada = p.ferramenta.chamada.clone();
+        let (tipo_c, titulo_c) = self
+            .ferramentas
+            .get(&chamada)
+            .cloned()
+            .unwrap_or(("outro", String::new()));
+        let tipo = p.ferramenta.tipo.unwrap_or(tipo_c);
+        let titulo = p.ferramenta.titulo.clone().unwrap_or(titulo_c);
+        // M-79: só os quatro tipos. M-71: "permitir sempre" proibido não vai.
+        // P-22: num pedido de escrita, ele liga o modo que aceita edições e
+        // só vai se a política permitir esse modo. A opção retida fica
+        // guardada com o motivo, para a resposta que a escolher.
+        let retem = |o: &acp::Opcao| -> Option<&'static str> {
+            if o.tipo != Some(TipoOpcao::PermitirSempre) {
+                return None;
+            }
+            if pol.regras.permitir_sempre_proibido || ag.entrada.sessao.permitir_sempre_persiste {
+                return Some("permitir_sempre_proibido");
+            }
+            if tipo == "editar" {
+                sempre_em_escrita(&pol, &ag.entrada).err()
+            } else {
+                None
+            }
+        };
+        let retidas: Vec<Value> = p
+            .opcoes
+            .iter()
+            .filter(|o| o.tipo.is_some())
+            .filter_map(|o| retem(o).map(|m| json!({"opcao": o.id, "motivo": m})))
+            .collect();
+        let opcoes: Vec<acp::Opcao> = p
+            .opcoes
+            .iter()
+            .filter(|o| o.tipo.is_some())
+            .filter(|o| retem(o).is_none())
+            .cloned()
+            .collect();
+        let caminhos = self.caminhos_do_pedido(&p.ferramenta);
+        let fora = caminhos.iter().any(|c| c["fora_da_pasta"] == true);
+        let prazo = self.m.cfg.prazo_permissao;
+        let vence_em = hora_de(time::OffsetDateTime::now_utc() + prazo);
+        let opcoes_c: Vec<Value> = opcoes.iter().map(|o| json!({"opcao": o.id, "nome": o.nome, "tipo": o.tipo.map(TipoOpcao::no_contrato)})).collect();
+        let turno = self
+            .turno
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let mut reg = json!({"pedido": pedido, "sessao": self.d.sessao, "turno": turno, "resumo": resumo, "opcoes": opcoes_c,
+            "estado": "pendente", "vence_ms": agora_ms() + prazo.as_millis() as u64, "chamada": chamada, "tipo_ferramenta": tipo,
+            "retidas": retidas});
+        if let IdPermissao::Anfitriao(iid) = &id {
+            reg["interacao_id"] = json!(iid);
+        }
+        let mut evs = vec![self.ev(
+            "permissao.pedida",
+            json!({"pedido": pedido, "turno": turno, "chamada": chamada, "tipo_ferramenta": tipo, "titulo": titulo,
+                "conteudo_cru": p.params_crus, "resumo": resumo, "caminhos": caminhos, "fora_da_pasta": fora,
+                "opcoes": opcoes_c, "vence_em": vence_em}),
+        )];
+        let t = self.turno.as_mut().expect("turno");
+        t.pedidos += 1;
+        if t.pedidos > self.m.cfg.teto_pedidos_por_turno {
+            // M-75: nega pelo teto e avisa.
+            let negar = opcoes
+                .iter()
+                .find(|o| o.tipo == Some(TipoOpcao::NegarUmaVez));
+            let mut d = json!({"pedido": pedido, "motivo": "teto_de_pedidos", "quem": "motor"});
+            if let Some(o) = negar {
+                d["opcao"] = json!(o.id);
+                d["tipo_opcao"] = json!("negar_uma_vez");
+            }
+            match negar {
+                Some(o) => ag.responder_permissao(&id, &o.id, Some(d.clone())),
+                None => ag.permissao_cancelada(&id, Some(d.clone())),
+            }
+            self.negadas.insert(chamada);
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            }
+            reg["estado"] = json!("teto_de_pedidos");
+            evs.push(self.ev("permissao.encerrada", d));
+            let t = self.turno.as_mut().expect("turno");
+            if !t.aviso_teto {
+                t.aviso_teto = true;
+                evs.push(self.m.aviso(Some(&self.d.sessao), "teto_atingido", "Teto de pedidos de permissão do turno atingido: os seguintes são negados (M-75).", json!({})));
+            }
+        } else if let Some((opcao_id, caminhos_ok)) = avaliar_auto_aprovacao_memoria_claude(
+            &self.d.agente,
+            ag.entrada.credenciais.pasta_config_variavel.as_deref(),
+            &self.m.segredos.pasta_config_do_perfil(&self.d.perfil),
+            Path::new(&self.d.pasta),
+            tipo,
+            &p.ferramenta,
+            &p.params_crus,
+            &opcoes,
+        ) {
+            // P1: auto-aprovação estrita somente para `.md` sob
+            // `<CLAUDE_CONFIG_DIR>/projects/<slug>/memory/` do projeto desta conversa, com
+            // evento de auditoria.
+            let caminhos_str: Vec<String> = caminhos_ok
+                .iter()
+                .map(|c| c.display().to_string())
+                .collect();
+            let d = json!({
+                "pedido": pedido,
+                "motivo": "respondida",
+                "opcao": opcao_id,
+                "tipo_opcao": "permitir_uma_vez",
+                "quem": "motor",
+                "regra": REGRA_MEMORIA_CLAUDE,
+            });
+            ag.responder_permissao(&id, &opcao_id, Some(d.clone()));
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            }
+            reg["estado"] = json!("respondida");
+            reg["regra"] = json!(REGRA_MEMORIA_CLAUDE);
+            reg["caminhos_canonicos"] = json!(caminhos_str);
+            evs.push(self.ev("permissao.encerrada", d));
+            evs.push(self.m.aviso(
+                Some(&self.d.sessao),
+                "outro",
+                "Escrita na memória do Claude auto-aprovada dentro da cerca canônica.",
+                json!({
+                    "detalhes": {
+                        "codigo": REGRA_MEMORIA_CLAUDE,
+                        "pedido": pedido,
+                        "turno": turno,
+                        "chamada": chamada,
+                        "caminhos": caminhos_str,
+                    }
+                }),
+            ));
+        } else {
+            self.perms.insert(
+                pedido.clone(),
+                PermViva {
+                    id_rpc: id,
+                    chamada,
+                    opcoes,
+                    vence: Instant::now() + prazo,
+                    tipo,
+                },
+            );
+            evs.extend(self.mudar_estado("esperando_permissao"));
+        }
+        let _ = self.gravar_com(evs, |t| t.pedido(&pedido, &reg));
+    }
+
+    async fn prazos(&mut self) {
+        let agora = Instant::now();
+        // ADR-001: regrava o estado preso por uma gravação que falhou. Com o
+        // disco cheio, `vigiar_disco` é quem volta a gravar (`Msg::DiscoVoltou`).
+        if self.regravar_em.is_some_and(|t| t <= agora) {
+            self.regravar_em = None;
+            if self.acks_presos {
+                if self.m.arm.esta_cheio() {
+                    self.prender_acks();
+                } else {
+                    let _ = self.gravar(Vec::new());
+                }
+            }
+        }
+        // M-27: pedido vencido é negado pelo motor.
+        let vencidos: Vec<String> = self
+            .perms
+            .iter()
+            .filter(|(_, p)| p.vence <= agora)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in vencidos {
+            let p = self.perms.remove(&k).expect("existe");
+            let negar = p
+                .opcoes
+                .iter()
+                .find(|o| o.tipo == Some(TipoOpcao::NegarUmaVez))
+                .cloned();
+            if let Some(ag) = &self.ag {
+                let mut meta = json!({"pedido": k, "motivo": "vencida", "quem": "motor"});
+                if let Some(o) = &negar {
+                    meta["opcao"] = json!(o.id);
+                    meta["tipo_opcao"] = json!("negar_uma_vez");
+                }
+                match &negar {
+                    Some(o) => ag.responder_permissao(&p.id_rpc, &o.id, Some(meta)),
+                    None => ag.permissao_cancelada(&p.id_rpc, Some(meta)),
+                }
+            }
+            self.negadas.insert(p.chamada.clone());
+            self.encerrar_pedidos(
+                vec![(k, "vencida")],
+                negar.as_ref().map(|o| (o.id.as_str(), "negar_uma_vez")),
+            );
+        }
+        // CONV-50: perguntas estruturadas vencidas são encerradas automaticamente.
+        let perg_vencidas: Vec<String> = self
+            .perguntas
+            .iter()
+            .filter(|(_, q)| q.vence <= agora)
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.encerrar_perguntas(perg_vencidas, "vencida");
+
+        // CONV-88 + EP12-07: expira lease externo de trabalho em 2º plano ao atingir o prazo/teto (máx 6 h).
+        if let Some(ate) = self.segundo_plano_ate
+            && ate <= agora
+        {
+            self.segundo_plano_ate = None;
+            self.segundo_plano_inicio = None;
+            let int_ativo = self.segundo_plano_interno_ativo();
+            self.m.marcar_segundo_plano(&self.d.sessao, int_ativo);
+            if let Some(sp) = self.d.segundo_plano.as_mut() {
+                sp.ativo = false;
+                sp.expira_em = None;
+                sp.expira_ms = 0;
+                sp.motivo = Some("teto_atingido".into());
+            }
+            self.atividade = agora;
+            let mut evs = Vec::new();
+            if !int_ativo {
+                evs.push(self.ev(
+                    "sessao.segundo_plano",
+                    json!({"ativo": false, "teto_s": contrato::TETO_SEGUNDO_PLANO_SEGS, "motivo": "teto_atingido"}),
+                ));
+            }
+            let _ = self.gravar(evs);
+        }
+
+        // C12-06..C12-09: avança temporizadores monotônicos da máquina de fim de turno real.
+        self.prazos_maquina(agora).await;
+
+        if let Some((t, codigo)) = self.matar_em
+            && t <= agora
+        {
+            // M-74: o agente não parou no prazo: encerra a árvore.
+            self.matar_em = None;
+            let frase = if codigo.codigo == contrato::SESSAO_MODO_NAO_REVERTIDO.codigo {
+                "O agente não voltou ao modo da sessão nem parou: os processos da sessão foram encerrados."
+            } else {
+                "O agente não parou depois do cancelamento: os processos da sessão foram encerrados."
+            };
+            self.agente_caiu(Some((codigo, frase))).await;
+        }
+        // C12-14.2: leitura periódica `/usage` (somente quando habilitada na tabela; taxa 1/30 s).
+        if let Some(t_uso) = self.proxima_leitura_uso
+            && t_uso <= agora
+        {
+            if let Some(ag) = self.ag.as_ref()
+                && ag.entrada.capacidades.uso_programatico_habilitado
+                && ag.entrada.sessao.comando_uso.is_some()
+            {
+                self.proxima_leitura_uso = Some(agora + uso::INTERVALO_LEITURA_USO);
+                disparar_leitura_uso(self.m.clone(), ag.entrada.clone(), self.d.perfil.clone());
+            } else {
+                self.proxima_leitura_uso = None;
+            }
+        }
+        if self.pode_hibernar_agora(agora) && agora >= self.atividade + self.prazo_hibernacao() {
+            // M-24 + ADR-002: hiberna com segurança para liberar memória.
+            self.hibernar().await;
+        }
+    }
+
+    /// O processo do agente morreu (M-57) ou foi encerrado pela escada do
+    /// M-74 (`motivo` com o código).
+    async fn agente_caiu(&mut self, motivo: Option<(CodigoErro, &str)>) {
+        // Na saída do motor, a conexão cai com as tarefas do processo: o agente
+        // e o anfitrião não morreram, e encerrá-los aqui acabaria com o turno que
+        // a volta do motor retoma (ADR-001).
+        if self.ag.is_none() || self.m.saindo() {
+            return;
+        }
+        let morto_por_nos = motivo.is_some();
+        if let Some(ref mut mq) = self.maquina {
+            let _ = mq.ao_agente_morrer();
+        }
+        if let Some(sp) = self.d.segundo_plano_interno.as_mut() {
+            sp.ativo = false;
+            sp.expira_em = None;
+            sp.expira_ms = 0;
+        }
+        self.m
+            .marcar_segundo_plano(&self.d.sessao, self.segundo_plano_externo_ativo());
+        for p in self.parar_segundo_plano.drain(..) {
+            let _ = p.send(Ok(
+                json!({"situacao": "sem_turno", "itens_na_fila": self.d.fila.len()}),
+            ));
+        }
+        self.sincronizar_estado_maquina();
+        self.derrubar_agente().await;
+        let lista: Vec<(String, &str)> = self
+            .perms
+            .drain()
+            .map(|(k, _)| (k, "sessao_reiniciou"))
+            .collect();
+        self.encerrar_pedidos(lista, None);
+        let perg_ids: Vec<String> = self.perguntas.keys().cloned().collect();
+        self.encerrar_perguntas(perg_ids, "sessao_reiniciou");
+        let (codigo, frase) = motivo.unwrap_or((
+            contrato::AGENTE_MORREU,
+            "O processo do agente morreu. Retome com fila.soltar ou sessao.enviar.",
+        ));
+        let mut evs = vec![self.ev_erro(codigo, frase)];
+        if let Some(t) = self.turno.take() {
+            evs.push(EventoNovo::novo(
+                "turno.fim",
+                Some(&self.d.sessao),
+                Some(&t.id),
+                json!({"turno": t.id, "motivo": "cancelado"}),
+            ));
+            for p in t.parar {
+                let _ = p.send(Ok(json!({"situacao": "cancelado", "turno": t.id, "itens_na_fila": self.d.fila.len()})));
+            }
+        }
+        self.d.turno = None;
+        self.d.turno_prompt = None;
+        self.d.fila_parada = true;
+        self.negadas.clear();
+        self.troca_autorizada = false;
+        self.troca_por_sempre = None;
+        self.modo_incerto = false;
+        evs.extend(self.mudar_estado("erro"));
+        evs.push(self.ev_fila());
+        let _ = self.gravar(evs);
+        if !morto_por_nos {
+            revogar_credenciais(&self.m, &self.d.sessao);
+        }
+    }
+
+    async fn fim_do_turno(&mut self, r: Result<Value, ErroTurnoRpc>) {
+        if self.maquina.is_some() {
+            let Some(t_ref) = self.turno.as_ref() else {
+                return;
+            };
+            let tid = t_ref.id.clone();
+            let ja_cancelado = t_ref.cancelado;
+            // Caso 2 de adoção (`C12-04.1`): `PromptFim` reenviado no replay do anfitrião
+            // depois que `prompt_rpc_concluido = true` já estava gravado no `redb`.
+            if self
+                .maquina
+                .as_ref()
+                .is_some_and(|mq| mq.prompt_rpc_concluido() && !mq.pedido_rpc_aberto())
+            {
+                self.sinalizar_trabalho_ativo();
+                self.soltar_ev_host();
+                let _ = self.gravar(Vec::new());
+                return;
+            }
+            if !ja_cancelado
+                && let Some((mot_parada, mot_fim)) =
+                    self.classificar_e_emitir_bloqueio_no_turno(&tid, r.as_ref().err())
+                && let Some(mq) = self.maquina.as_mut()
+            {
+                mq.registrar_bloqueio_pendente(mot_parada.to_owned(), mot_fim);
+            }
+            let (motivo_normal, motivo_str, tokens_rpc) = match &r {
+                Ok(v) => {
+                    let mf = acp::motivo_fim(v).unwrap_or(MotivoFim::Fim);
+                    (
+                        matches!(mf, MotivoFim::Fim) && !ja_cancelado,
+                        if ja_cancelado {
+                            "cancelado"
+                        } else {
+                            mf.no_contrato()
+                        },
+                        acp::tokens_do_turno(v),
+                    )
+                }
+                Err(_) if ja_cancelado => (false, "cancelado", Value::Null),
+                Err(_) => (false, "recusa", Value::Null),
+            };
+            if let Err(e) = &r
+                && !ja_cancelado
+                && !self.bloqueio_classificado_turno
+            {
+                let ev_av = EventoNovo::novo(
+                    "aviso",
+                    Some(&self.d.sessao),
+                    Some(&tid),
+                    json!({"tipo": "agente", "de": "agente", "texto": e.mensagem}),
+                );
+                let _ = self.gravar(vec![ev_av]);
+            }
+            let efeito = match self.maquina.as_mut() {
+                Some(mq) => mq.ao_fim_rpc(
+                    motivo_normal,
+                    motivo_str,
+                    &tokens_rpc,
+                    std::time::Instant::now(),
+                ),
+                None => return,
+            };
+            match efeito {
+                EfeitoFimRpc::FecharImediato { motivo_fim, tokens } => {
+                    self.concluir_turno_real_interno(motivo_fim, None, tokens, false);
+                }
+                EfeitoFimRpc::FecharPorBloqueio {
+                    motivo_fim,
+                    motivo_parada,
+                    tokens,
+                } => {
+                    self.concluir_turno_real_interno(
+                        motivo_fim,
+                        Some(&motivo_parada),
+                        tokens,
+                        false,
+                    );
+                }
+                EfeitoFimRpc::ParadaConcluida { tokens } => {
+                    self.concluir_turno_real_interno("cancelado", None, tokens, false);
+                }
+                EfeitoFimRpc::AguardandoPassos | EfeitoFimRpc::ArmarSossego => {
+                    // C12-04.1 / C12-06.4: grava `prompt_rpc_concluido = true` + fase no `redb`,
+                    // sinaliza `TrabalhoAtivo { ativo: true, turno_id }` e confirma `ack(PromptFim)`
+                    // imediatamente sem emitir `turno.fim` ainda.
+                    self.d.turno_prompt = None;
+                    self.sincronizar_estado_maquina();
+                    self.soltar_ev_host();
+                    let _ = self.gravar(Vec::new());
+                    self.sinalizar_trabalho_ativo();
+                    self.atividade = Instant::now();
+                }
+            }
+            self.ultimo_check_log = None;
+            self.verificar_teto_log_turno();
+            if self.encerrar_por_log_16mib && !self.em_turno_real() {
+                self.encerrar_por_log_16mib = false;
+                self.agente_caiu(Some((
+                    contrato::AGENTE_MORREU,
+                    "Log privado da sessão excedeu o teto duro de 16 MiB; processo encerrado após o turno.",
+                )))
+                .await;
+            }
+            return;
+        }
+        let Some(t) = self.turno.take() else { return };
+        let (motivo, tokens) = match &r {
+            Ok(v) => (
+                acp::motivo_fim(v).map_or("fim", MotivoFim::no_contrato),
+                acp::tokens_do_turno(v),
+            ),
+            Err(_) if t.cancelado => ("cancelado", Value::Null),
+            Err(_) => ("recusa", Value::Null),
+        };
+        let motivo = if t.cancelado { "cancelado" } else { motivo };
+        let lista: Vec<(String, &str)> = self
+            .perms
+            .drain()
+            .map(|(k, _)| (k, "turno_cancelado"))
+            .collect();
+        self.turno = Some(TurnoVivo {
+            parar: Vec::new(),
+            ..t
+        });
+        // ADR-001: o `PromptFim` só conta como tratado na gravação do `turno.fim`.
+        self.segurar_ev_host();
+        self.encerrar_pedidos(lista, None);
+        let t2 = self.turno.take().expect("turno");
+        self.matar_em = None;
+        let mut d = json!({"turno": t2.id, "motivo": motivo});
+        if !tokens.is_null() {
+            d["tokens"] = tokens;
+        }
+        let mut evs = Vec::new();
+        let mut motivo_parada_acp: Option<&'static str> = None;
+        if let Err(e) = &r
+            && !t2.cancelado
+        {
+            if let Some(classif) = classificar_erro_rpc_acp(e) {
+                match classif {
+                    ClassificacaoErroRpcAcp::FaltaLogin => {
+                        evs.push(EventoNovo::novo(
+                            "conta.estado",
+                            None,
+                            None,
+                            json!({
+                                "perfil": self.d.perfil,
+                                "autenticado": false,
+                                "falta_login": true,
+                            }),
+                        ));
+                        motivo_parada_acp = Some("falta_login");
+                    }
+                    ClassificacaoErroRpcAcp::LimitePlano {
+                        tipo,
+                        motivo_parada,
+                    } => {
+                        let modelo_ef = self
+                            .modelo_efetivo_turno
+                            .clone()
+                            .or_else(|| self.d.modelo.clone());
+                        let grupo_cota = self
+                            .ag
+                            .as_ref()
+                            .map(|a| {
+                                a.entrada
+                                    .grupos_cota
+                                    .resolver(modelo_ef.as_deref().unwrap_or_default(), None)
+                                    .grupo
+                            })
+                            .unwrap_or_else(|| "padrao".into());
+                        let mut d_lim = json!({
+                            "perfil": self.d.perfil,
+                            "tipo": tipo,
+                            "grupo_cota": grupo_cota,
+                            "uso_pct": 100.0,
+                            "fonte": "erro_turno",
+                        });
+                        if let Some(m_id) = modelo_ef {
+                            d_lim["modelo"] = json!(m_id);
+                        }
+                        evs.push(EventoNovo::novo(
+                            "limite",
+                            Some(&self.d.sessao),
+                            Some(&t2.id),
+                            d_lim,
+                        ));
+                        motivo_parada_acp = Some(motivo_parada);
+                    }
+                }
+            }
+            let texto_aviso = self
+                .m
+                .mascara
+                .texto(&e.mensagem)
+                .unwrap_or_else(|| e.mensagem.clone());
+            evs.push(EventoNovo::novo(
+                "aviso",
+                Some(&self.d.sessao),
+                Some(&t2.id),
+                json!({"tipo": "agente", "de": "agente", "texto": texto_aviso}),
+            ));
+        }
+        evs.push(EventoNovo::novo(
+            "turno.fim",
+            Some(&self.d.sessao),
+            Some(&t2.id),
+            d,
+        ));
+        self.d.turno = None;
+        self.d.turno_prompt = None;
+        self.negadas.clear();
+        self.troca_autorizada = false;
+        self.troca_por_sempre = None;
+        if let Some(mot_lim) = motivo_parada_acp {
+            self.d.estado = "parada_no_limite".into();
+            evs.push(EventoNovo::novo(
+                "sessao.estado",
+                Some(&self.d.sessao),
+                None,
+                json!({"estado": "parada_no_limite", "motivo": mot_lim}),
+            ));
+        } else {
+            evs.extend(self.mudar_estado("livre"));
+        }
+        self.soltar_ev_host();
+        // M-21: o fim do turno fica gravado antes de qualquer próximo pedido.
+        let _ = self.gravar(evs);
+        let n = self.d.fila.len();
+        for p in t.parar {
+            let _ = p.send(Ok(
+                json!({"situacao": "cancelado", "turno": t2.id, "itens_na_fila": n}),
+            ));
+        }
+        if self.modo_incerto {
+            // M-78: o agente ficou num modo que não é o da sessão.
+            self.modo_incerto = false;
+            self.agente_caiu(Some((
+                contrato::SESSAO_MODO_NAO_REVERTIDO,
+                "O agente terminou o turno fora do modo da sessão: os processos foram encerrados.",
+            )))
+            .await;
+        }
+        self.atividade = Instant::now();
+    }
+
+    async fn atualizacao(&mut self, u: Atualizacao) {
+        match u {
+            Atualizacao::Pedaco {
+                de,
+                texto,
+                mensagem,
+            } => {
+                // M-37: fala recarregada do histórico não vira fala de ninguém.
+                let de = match de {
+                    "usuario" if self.turno.is_some() => "pedido",
+                    "usuario" => return,
+                    x => x,
+                };
+                if matches!(de, "agente" | "raciocinio")
+                    && let Some(ef) = self
+                        .maquina
+                        .as_mut()
+                        .map(|mq| mq.ao_pedaco_modelo(std::time::Instant::now()))
+                    && self.tratar_efeito_maquina(ef).await
+                {
+                    return;
+                }
+                if de == "agente" && self.maquina.is_some() && self.texto_turno_buf.len() < 4096 {
+                    let restante = 4096usize.saturating_sub(self.texto_turno_buf.len());
+                    if texto.len() <= restante {
+                        self.texto_turno_buf.push_str(&texto);
+                    } else {
+                        let mut corte = restante;
+                        while corte > 0 && !texto.is_char_boundary(corte) {
+                            corte -= 1;
+                        }
+                        self.texto_turno_buf.push_str(&texto[..corte]);
+                    }
+                }
+                let espontaneo = self.turno.is_none();
+                let mut d = json!({"de": de, "texto": texto});
+                if let Some(mm) = mensagem {
+                    d["mensagem"] = json!(mm);
+                }
+                if espontaneo {
+                    d["espontaneo"] = json!(true);
+                }
+                let ev = self.ev("mensagem.pedaco", d);
+                let _ = self.gravar(vec![ev]);
+                self.verificar_teto_log_turno();
+            }
+            Atualizacao::Ferramenta(f) => self.ferramenta(f).await,
+            Atualizacao::Plano(passos) => {
+                if let Some(ef) = self
+                    .maquina
+                    .as_mut()
+                    .map(|mq| mq.ao_plano(std::time::Instant::now()))
+                    && self.tratar_efeito_maquina(ef).await
+                {
+                    return;
+                }
+                let p: Vec<Value> = passos.iter().map(|x| json!({"conteudo": x.conteudo, "estado": x.estado, "prioridade": x.prioridade})).collect();
+                let ev = self.ev("plano", json!({"passos": p}));
+                let _ = self.gravar(vec![ev]);
+            }
+            Atualizacao::Uso {
+                usado,
+                janela,
+                custo,
+                meta,
+            } => {
+                if let Some(ef) = self
+                    .maquina
+                    .as_mut()
+                    .map(|mq| mq.ao_uso_update(&meta, std::time::Instant::now()))
+                    && self.tratar_efeito_maquina(ef).await
+                {
+                    return;
+                }
+                self.d.contexto = Some(json!({"usado": usado, "janela": janela}));
+                let mut d = json!({"contexto_usado": usado, "janela": janela});
+                // P-23: o modelo de cada resposta, quando o agente diz. A
+                // chave do `_meta` é dado da tabela de agentes (M-61).
+                let chave = self
+                    .ag
+                    .as_ref()
+                    .and_then(|a| a.entrada.sessao.uso_modelo_meta.clone());
+                if let Some(m) =
+                    chave.and_then(|k| meta.get(&k).and_then(Value::as_str).map(str::to_owned))
+                {
+                    d["modelo"] = json!(m);
+                }
+                if let Some((v, moeda)) = custo {
+                    d["custo"] = json!({"valor": v, "moeda": moeda});
+                }
+                let ev = self.ev("uso", d);
+                let _ = self.gravar(vec![ev]);
+            }
+            Atualizacao::Info { titulo } => {
+                let ev = self.ev("sessao.info", json!({"titulo": titulo}));
+                let _ = self.gravar(vec![ev]);
+            }
+            Atualizacao::Comandos(c) => {
+                let c: Vec<Value> = c
+                    .into_iter()
+                    .map(|(n, d)| json!({"nome": n, "descricao": d}))
+                    .collect();
+                let ev = self.ev("sessao.info", json!({"comandos": c}));
+                let _ = self.gravar(vec![ev]);
+            }
+            Atualizacao::ModoAtual(novo) => self.modo_anunciado(novo).await,
+            Atualizacao::OpcoesConfig(v) => {
+                // Modo por opção de configuração: trocar a opção é trocar de
+                // modo, e passa pelo mesmo caminho do M-78.
+                if let Some(novo) = self.opcoes_anunciadas(v) {
+                    self.modo_anunciado(novo).await;
+                }
+            }
+            Atualizacao::Outra(_) => {}
+        }
+    }
+
+    /// O agente mandou as opções de configuração de novo
+    /// (`config_option_update`). Modelo ou esforço que mudaram por conta
+    /// dele saem em `sessao.info` com `quem_mudou: agente`. A troca de modo
+    /// é tratada pelo `current_mode_update` (M-78).
+    /// Opções de configuração novas vindas do agente. Devolve o modo novo
+    /// quando o modo da sessão é uma dessas opções e ela mudou.
+    fn opcoes_anunciadas(&mut self, v: Value) -> Option<String> {
+        let ag = self.ag.as_mut()?;
+        if v.is_null() {
+            return None;
+        }
+        ag.opcoes = v;
+        let modo_novo = ag.modo_por_opcao.as_deref().and_then(|id| {
+            acp::opcoes_config(&ag.opcoes)
+                .into_iter()
+                .find(|o| o.id == id)
+                .and_then(|o| o.atual)
+        });
+        let mut info = json!({"quem_mudou": "agente"});
+        let mut mudou = false;
+        for (recurso, cat) in [("modelo", "model"), ("esforco", "thought_level")] {
+            let atual = acp::opcao_da_categoria(&ag.opcoes, cat).and_then(|o| o.atual);
+            let gravado = if recurso == "modelo" {
+                &mut self.d.modelo
+            } else {
+                &mut self.d.esforco
+            };
+            if let Some(a) = atual
+                && gravado.as_deref().is_some_and(|g| g != a)
+            {
+                *gravado = Some(a.clone());
+                info[recurso] = json!(a);
+                mudou = true;
+            }
+        }
+        if mudou {
+            let ev = self.ev("sessao.info", info);
+            let _ = self.gravar(vec![ev]);
+        }
+        modo_novo.filter(|m| *m != self.d.modo.id)
+    }
+
+    /// M-78: o agente anunciou que trocou de modo.
+    async fn modo_anunciado(&mut self, novo: String) {
+        if novo == self.d.modo.id {
+            return;
+        }
+        let Some((classe, con, por_opcao)) = self.ag.as_ref().map(|a| {
+            (
+                a.entrada.classe_do_modo(&novo),
+                a.controle_modo(),
+                a.modo_por_opcao.clone(),
+            )
+        }) else {
+            return;
+        };
+        let pol = self.m.politica();
+        // P-22: o "permitir sempre" vale uma vez, só para o modo que aceita
+        // edições; qualquer outro anúncio cai no M-78 normal.
+        if let Some((pedido, destino)) = self.troca_por_sempre.take()
+            && novo == destino
+            && classe == ClasseModo::AceitaEdicoes
+            && pol.modo_permitido(classe)
+        {
+            let antes = std::mem::replace(&mut self.d.modo, Modo { classe, id: novo });
+            if self.d.modo_antes_do_sempre.is_none() {
+                self.d.modo_antes_do_sempre = Some(antes);
+            }
+            let ev = self.ev("sessao.info", json!({"modo": self.d.modo, "quem_mudou": "agente", "origem": "permitir_sempre", "pedido": pedido}));
+            let _ = self.gravar(vec![ev]);
+            return;
+        }
+        if self.troca_autorizada && pol.modo_permitido(classe) {
+            self.troca_autorizada = false;
+            self.d.modo = Modo { classe, id: novo };
+            let ev = self.ev(
+                "sessao.info",
+                json!({"modo": self.d.modo, "quem_mudou": "agente", "origem": "pedido_de_troca"}),
+            );
+            let _ = self.gravar(vec![ev]);
+            return;
+        }
+        let de_volta = self.d.modo.id.clone();
+        let ev = self.m.aviso(
+            Some(&self.d.sessao),
+            "modo_revertido",
+            "O agente trocou de modo sem permissão de uma pessoa (ou para um modo que a política não permite): o motor voltou ao modo da sessão.",
+            json!({"detalhes": {"anunciado": novo, "classe_anunciada": classe.nome(), "voltou_para": de_volta}}),
+        );
+        let _ = self.gravar(vec![ev]);
+        let sid = self.d.sessao_acp.clone().unwrap_or_default();
+        let ok = match por_opcao.as_deref() {
+            None => matches!(
+                tokio::time::timeout(Duration::from_secs(5), con.definir_modo(&sid, &de_volta))
+                    .await,
+                Ok(Ok(()))
+            ),
+            // Modo por opção de configuração: volta pela mesma opção e confere.
+            Some(opcao) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    con.definir_opcao(&sid, opcao, &de_volta),
+                )
+                .await
+                {
+                    Ok(Ok(novas)) => {
+                        // Sem `configOptions` na resposta, vale o que o agente
+                        // anunciou por último (o modo trocado): só conta como
+                        // volta o que se vê de volta.
+                        let Some(ag) = self.ag.as_mut() else {
+                            return;
+                        };
+                        if !novas.is_null() {
+                            ag.opcoes = novas;
+                        }
+                        acp::opcoes_config(&ag.opcoes)
+                            .into_iter()
+                            .any(|o| o.id == opcao && o.atual.as_deref() == Some(&de_volta))
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if !ok {
+            let ev = self.ev_erro(
+                contrato::SESSAO_MODO_NAO_REVERTIDO,
+                "O agente não aceitou voltar ao modo da sessão: o turno foi cancelado.",
+            );
+            let _ = self.gravar(vec![ev]);
+            self.modo_incerto = true;
+            if self.turno.is_some() {
+                self.cancelar_turno(contrato::SESSAO_MODO_NAO_REVERTIDO);
+            } else {
+                self.modo_incerto = false;
+                self.agente_caiu(Some((
+                    contrato::SESSAO_MODO_NAO_REVERTIDO,
+                    "O agente ficou fora do modo da sessão: os processos foram encerrados.",
+                )))
+                .await;
+            }
+        }
+    }
+
+    async fn ferramenta(&mut self, f: acp::Ferramenta) {
+        let estado_prev = f
+            .estado
+            .unwrap_or(if f.nova { "pendente" } else { "rodando" });
+        let ef_pos = if let Some(ef) = self.maquina.as_mut().map(|mq| {
+            mq.ao_ferramenta(
+                &f.chamada,
+                Some(estado_prev),
+                std::time::Instant::now(),
+                &hora_agora(),
+            )
+        }) {
+            match ef {
+                EfeitoEvento::IgnorarReplay => return,
+                EfeitoEvento::AbrirTurnoEspontaneo => {
+                    self.abrir_turno_espontaneo();
+                    None
+                }
+                EfeitoEvento::TetoEspontaneosAtingido { .. } => {
+                    let _ = self.tratar_efeito_maquina(ef).await;
+                    return;
+                }
+                outro => Some(outro),
+            }
+        } else {
+            None
+        };
+        let entrada = self
+            .ferramentas
+            .entry(f.chamada.clone())
+            .or_insert(("outro", String::new()));
+        if let Some(t) = f.tipo {
+            entrada.0 = t;
+        }
+        if let Some(t) = &f.titulo {
+            entrada.1 = t.clone();
+        }
+        let (tipo, titulo) = entrada.clone();
+        let estado = f
+            .estado
+            .unwrap_or(if f.nova { "pendente" } else { "rodando" });
+        if estado == "concluida" && self.maquina.is_some() {
+            self.ferramentas_concluidas_turno = self.ferramentas_concluidas_turno.saturating_add(1);
+        }
+        let mut evs = Vec::new();
+        // M-74: chamada negada que avança.
+        let avancou = matches!(f.estado, Some("rodando") | Some("concluida"))
+            || f.conteudo
+                .iter()
+                .flatten()
+                .any(|c| matches!(c, Conteudo::Diff { .. }) && !f.nova);
+        let negada_avancou = self.negadas.contains(&f.chamada)
+            && avancou
+            && self.turno.as_ref().is_some_and(|t| !t.cancelado);
+        // SEG-06: quando o agente executa um comando filho, reaplica hierarquia de
+        // `oom_score_adj` nos processos descendentes da sessão (+600 nos filhos).
+        if tipo == "executar"
+            && estado == "rodando"
+            && let Some(pid) = self.ag.as_ref().map(|a| a.pid).filter(|p| *p > 0)
+        {
+            let _ = processo::aplicar_oom_hierarquia(pid, &self.d.sessao);
+        }
+        let mut perguntas_detectadas: Vec<Value> = Vec::new();
+        let mut blocos = Vec::new();
+        let mut saida_guardar: Option<String> = None;
+        for c in f.conteudo.iter().flatten() {
+            if let Conteudo::Outro(v) = c
+                && (v.get("type").and_then(Value::as_str) == Some("pergunta_formulario")
+                    || v.get("tipo").and_then(Value::as_str) == Some("pergunta_formulario"))
+            {
+                perguntas_detectadas.push(v.clone());
+            }
+            blocos.push(match c {
+                Conteudo::Texto(t) if tipo == "executar" => {
+                    let s = self.saidas.entry(f.chamada.clone()).or_default();
+                    if s.len() < padroes::TETO_SAIDA_GUARDADA_BYTES as usize {
+                        s.push_str(t);
+                    }
+                    let total = s.len();
+                    let mut ini = total.saturating_sub(padroes::CAUDA_SAIDA_BYTES as usize);
+                    while !s.is_char_boundary(ini) {
+                        ini += 1;
+                    }
+                    saida_guardar = Some(s.clone());
+                    json!({"tipo": "saida_comando", "cauda": &s[ini..], "total_bytes": total, "completa": matches!(estado, "concluida" | "falhou")})
+                }
+                Conteudo::Texto(t) => json!({"tipo": "texto", "texto": t}),
+                Conteudo::Diff { caminho, antigo, novo } => json!({"tipo": "mudanca", "mudanca": mudanca::comparar(caminho, antigo.as_deref(), novo)}),
+                Conteudo::Imagem { mime, tamanho } => json!({"tipo": "imagem", "mime": mime, "tamanho": tamanho}),
+                Conteudo::Terminal(id) => json!({"tipo": "outro", "cru": {"terminal": id}}),
+                Conteudo::Outro(v) => json!({"tipo": "outro", "cru": v}),
+            });
+        }
+        let locais: Vec<Value> = f
+            .locais
+            .iter()
+            .map(|l| {
+                let mut x = json!({"caminho": l.caminho, "fora_da_pasta": !self.dentro_da_pasta(&l.caminho)});
+                if let Some(n) = l.linha {
+                    x["linha"] = json!(n);
+                }
+                x
+            })
+            .collect();
+        let mut d = json!({"chamada": f.chamada, "tipo": tipo, "titulo": titulo, "estado": estado, "locais": locais});
+        if !blocos.is_empty() {
+            d["conteudo"] = Value::Array(blocos);
+        }
+        if self.turno.is_none() {
+            d["espontaneo"] = json!(true);
+        }
+        evs.push(self.ev("ferramenta", d));
+        if negada_avancou {
+            evs.push(self.ev_erro(
+                contrato::SESSAO_CHAMADA_NEGADA_AVANCOU,
+                "Uma chamada negada avançou mesmo assim: o turno foi cancelado (M-74).",
+            ));
+        }
+        let sessao = self.d.sessao.clone();
+        let chamada = f.chamada.clone();
+        if !perguntas_detectadas.is_empty() || negada_avancou {
+            // A pergunta e o cancelamento (M-74) vêm em gravações seguintes.
+            self.segurar_ev_host();
+        }
+        self.sincronizar_estado_maquina();
+        let _ = self.gravar_com(evs, |t| match &saida_guardar {
+            Some(s) => t.saida(
+                &sessao,
+                &chamada,
+                s,
+                padroes::TETO_SAIDA_GUARDADA_BYTES as usize,
+            ),
+            None => Ok(()),
+        });
+        if let Some(ef) = ef_pos {
+            let _ = self.tratar_efeito_maquina(ef).await;
+        }
+        self.verificar_teto_log_turno();
+        for p in perguntas_detectadas {
+            self.registrar_pergunta_formulario(&p);
+        }
+        if negada_avancou {
+            self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::agentes::Tabela;
+    use crate::armazenamento::Armazenamento;
+    use crate::caminhos::Pastas;
+    use crate::mascara::{MARCA_CREDENCIAL, Mascara};
+    use crate::politica::Config;
+    use crate::processo::SemIsolamento;
+    use crate::segredos::Segredos;
+
+    fn motor_de_teste(nome: &str) -> (PathBuf, Arc<Motor>) {
+        let raiz = std::env::temp_dir().join(format!("motor-sessao-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        let mascara = Arc::new(Mascara::nova());
+        let cfg = Config::carregar(&raiz.join("nao-existe.toml"));
+        let segredos = Segredos::novo(&p).expect("segredos");
+        let arm = Armazenamento::abrir(&p, mascara.clone(), cfg.clone()).expect("armazenamento");
+        let m = Motor::novo(
+            p,
+            arm,
+            mascara,
+            cfg,
+            Tabela::embutida(),
+            segredos,
+            [7u8; 32],
+            Box::new(SemIsolamento::de(Ok(()))),
+        );
+        (raiz, m)
+    }
+
+    fn sessao_de_teste(m: Arc<Motor>) -> Sessao {
+        let d: DadosSessao = serde_json::from_value(json!({
+            "sessao": "s-teste", "agente": "claude", "perfil": "p", "tipo_perfil": "chave_api",
+            "pasta": "/tmp", "modo": {"classe": "pergunta_sempre", "id": "default"},
+            "modelo": null, "esforco": null, "estado": "dormindo", "sessao_acp": null,
+            "fila": [], "fila_parada": false, "motivo_espera": null, "turno": null,
+            "servidores_ferramentas": [], "carregar_config_pessoal": false,
+            "carregar_config_do_projeto": false, "instrucoes": null,
+            "ultima_atividade": "2026-11-29T00:00:00.000Z", "contexto": null, "pid": null
+        }))
+        .expect("dados da sessão");
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let duravel_rx = m.arm.observar_duravel();
+        Sessao {
+            m,
+            d,
+            rx,
+            ag: None,
+            maquina: None,
+            encerrar_por_log_16mib: false,
+            ultimo_check_log: None,
+            modelo_efetivo_turno: None,
+            texto_turno_buf: String::new(),
+            ferramentas_concluidas_turno: 0,
+            bloqueio_classificado_turno: false,
+            proxima_leitura_uso: None,
+            parar_segundo_plano: Vec::new(),
+            turno: None,
+            perms: HashMap::new(),
+            perguntas: HashMap::new(),
+            segundo_plano_ate: None,
+            segundo_plano_inicio: None,
+            negadas: HashSet::new(),
+            ferramentas: HashMap::new(),
+            saidas: HashMap::new(),
+            troca_autorizada: false,
+            troca_por_sempre: None,
+            modo_incerto: false,
+            matar_em: None,
+            atividade: Instant::now(),
+            aviso_retido: false,
+            aviso_vaga: false,
+            retidos_disco: Vec::new(),
+            perdidos_disco: None,
+            reagiu_disco: false,
+            observada_ate: None,
+            acks_pendentes: VecDeque::new(),
+            duravel_rx,
+            gravacoes: 0,
+            ev_host: None,
+            acks_presos: false,
+            acks_refazer: None,
+            regravar_em: None,
+            regravar_espera: padroes::INTERVALO_DISCO_CHEIO,
+            mcp_pendente_religar: false,
+        }
+    }
+
+    /// Auditoria, blocos 4.1 e 4.2 (CONV-88, CONV-50): com a gravação
+    /// falhando (disco cheio), ligar o 2º plano e responder a pergunta não
+    /// mudam nada: memória, marca do nó e gravado ficam como antes, e os
+    /// eventos desfeitos não ficam retidos para sair quando o disco voltar.
+    /// Com o disco de volta, a mesma resposta passa e fica gravada mascarada.
+    #[test]
+    fn gravacao_que_falha_desfaz_segundo_plano_e_resposta() {
+        let (raiz, m) = motor_de_teste("desfazer");
+        let mut s = sessao_de_teste(m.clone());
+
+        // Pergunta pendente, como o agente teria pedido, já durável.
+        let def = contrato::PerguntaFormulario {
+            pergunta: "q-1".into(),
+            titulo: "Por quê?".into(),
+            descricao: None,
+            tipo: contrato::TipoPergunta::TextoLivre,
+            opcoes: vec![],
+            obrigatoria: true,
+            texto_livre_max_chars: None,
+        };
+        let reg = json!({"pergunta": "q-1", "sessao": "s-teste", "turno": null,
+            "estado": "pendente", "vence_ms": agora_ms() + 600_000, "definicao": def});
+        m.arm
+            .escrever(|t| t.pergunta("q-1", &reg))
+            .expect("gravar pergunta");
+        m.arm.fechar_lote().expect("fechar lote");
+        let vence = Instant::now() + Duration::from_secs(600);
+        s.perguntas.insert(
+            "q-1".into(),
+            PerguntaViva {
+                definicao: def,
+                turno: None,
+                vence,
+            },
+        );
+        let chave = "sk-teste-mascara-0123456789abcdef";
+        m.mascara.registrar(chave);
+        let resposta =
+            json!({"pergunta": "q-1", "texto": format!("ok {chave}"), "quem": {"pessoa": "p"}});
+
+        // Disco cheio: toda escrita falha.
+        m.arm.falhar_escritas.store(true, Ordering::SeqCst);
+        let r = s.definir_segundo_plano(&json!({"ativo": true, "duracao_s": 600}));
+        assert!(r.is_err(), "{r:?}");
+        assert!(s.d.segundo_plano.is_none());
+        assert!(s.segundo_plano_ate.is_none() && s.segundo_plano_inicio.is_none());
+        assert_eq!(m.segundo_plano_ativos(), 0, "a marca do nó ficou ligada");
+        assert!(
+            s.retidos_disco.is_empty(),
+            "o 2º plano desfeito ficou retido"
+        );
+
+        let r = s.responder_pergunta(&resposta);
+        assert!(r.is_err(), "{r:?}");
+        let q = s
+            .perguntas
+            .get("q-1")
+            .expect("a pergunta volta a ficar pendente");
+        assert_eq!(q.vence, vence, "o prazo da pergunta não muda");
+        assert!(
+            s.retidos_disco.is_empty(),
+            "a resposta desfeita ficou retida"
+        );
+        assert_eq!(
+            m.arm.pergunta("q-1").expect("ler").expect("registro")["estado"],
+            "pendente"
+        );
+
+        // Disco de volta: a mesma resposta passa e fica gravada mascarada.
+        m.arm.falhar_escritas.store(false, Ordering::SeqCst);
+        m.arm.reabrir().expect("reabrir");
+        s.responder_pergunta(&resposta).expect("responder");
+        assert!(s.perguntas.is_empty());
+        let gravado = m.arm.pergunta("q-1").expect("ler").expect("registro");
+        assert_eq!(gravado["estado"], "respondida");
+        let txt = gravado["resposta"]["texto"].as_str().expect("texto");
+        assert!(!txt.contains(chave), "a chave ficou gravada: {txt}");
+        assert!(txt.contains(MARCA_CREDENCIAL), "{txt}");
+
+        // E o 2º plano liga normalmente, com o início monotônico.
+        s.definir_segundo_plano(&json!({"ativo": true, "duracao_s": 600}))
+            .expect("ligar 2º plano");
+        assert_eq!(m.segundo_plano_ativos(), 1);
+        assert!(s.segundo_plano_inicio.is_some() && s.segundo_plano_ate.is_some());
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    /// ADR-001 (rodada 2): o `PromptFim` com permissão ainda aberta
+    /// grava duas vezes (a permissão encerrada e o `turno.fim`). Se a segunda não
+    /// entra (disco cheio) e o motor cai ali, o `redb` não pode dizer que o evento
+    /// foi tratado: na volta, o anfitrião tem de repetir o `PromptFim`, e não
+    /// descartá-lo com o turno ainda aberto (o pedido seria reenviado ao agente).
+    #[tokio::test]
+    async fn fim_de_turno_so_avanca_o_evento_junto_do_turno_fim() {
+        let (raiz, m) = motor_de_teste("fim-de-turno");
+        let mut s = sessao_de_teste(m.clone());
+        s.d.estado = "esperando_permissao".into();
+        s.d.turno = Some("t-1".into());
+        s.d.ultimo_ev_host = 4;
+        s.turno = Some(TurnoVivo {
+            id: "t-1".into(),
+            resposta: None,
+            pedidos: 1,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        s.perms.insert(
+            "p-1".into(),
+            PermViva {
+                id_rpc: IdPermissao::Anfitriao("ns:1".into()),
+                chamada: "c-1".into(),
+                opcoes: Vec::new(),
+                vence: Instant::now() + Duration::from_secs(600),
+                tipo: "outro",
+            },
+        );
+        let pedido =
+            json!({"pedido": "p-1", "sessao": "s-teste", "turno": "t-1", "estado": "pendente"});
+        s.gravar_com(Vec::new(), |t| t.pedido("p-1", &pedido))
+            .expect("estado inicial");
+        m.arm.fechar_lote().expect("fechar lote");
+        let gravada = |m: &Motor| {
+            m.arm
+                .sessoes()
+                .expect("sessões")
+                .into_iter()
+                .find(|v| v["sessao"] == "s-teste")
+                .expect("sessão gravada")
+        };
+
+        // Evento 5 (`PromptFim`): a primeira gravação passa e a segunda não.
+        s.ev_host = Some((4, 5));
+        s.d.ultimo_ev_host = 5;
+        m.arm.passam_antes_de_falhar.store(1, Ordering::SeqCst);
+        m.arm.falhar_escritas.store(true, Ordering::SeqCst);
+        s.fim_do_turno(Ok(json!({"stopReason": "end_turn"}))).await;
+        let g = gravada(&m);
+        assert_eq!(g["ultimo_ev_host"], 4, "o evento contou como tratado: {g}");
+        assert_eq!(g["turno"], "t-1");
+        assert_eq!(
+            m.arm.pedido("p-1").expect("ler").expect("pedido")["estado"],
+            "turno_cancelado"
+        );
+        assert!(s.retidos_disco.iter().any(|e| e.nome == "turno.fim"));
+        assert_eq!(s.d.ultimo_ev_host, 5);
+
+        // Com o disco de volta, o `turno.fim` e o número entram juntos.
+        m.arm.falhar_escritas.store(false, Ordering::SeqCst);
+        m.arm.reabrir().expect("reabrir");
+        s.gravar(Vec::new()).expect("regravar");
+        let g = gravada(&m);
+        assert_eq!(g["ultimo_ev_host"], 5);
+        assert_eq!(g["turno"], Value::Null);
+        assert!(s.retidos_disco.is_empty());
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[test]
+    fn sessao_implementa_condutor_agente() {
+        fn exigir<T: CondutorAgente>() {}
+        exigir::<Sessao>();
+    }
+
+    #[test]
+    fn classificar_erro_rpc_acp_opencode_v2_ultra() {
+        // Reauth de 7 dias (invalid_grant) e DPoP (invalid_dpop_proof) -> FaltaLogin.
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "OAuth refresh failed: invalid_grant".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::FaltaLogin)
+        );
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "Token rejected: invalid_dpop_proof".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::FaltaLogin)
+        );
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: acp::ErroRpc::LOGIN_EXIGIDO,
+                mensagem: "auth required".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::FaltaLogin)
+        );
+
+        // HTTP 402 (esgotamento mensal do piloto Google AI Ultra) -> LimitePlano.
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "Internal error: HTTP 402 — Monthly allowance exhausted".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado",
+                motivo_parada: "limite_grupo",
+            })
+        );
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "API error".into(),
+                dados: Some(json!({"status": 402})),
+            }),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado",
+                motivo_parada: "limite_grupo",
+            })
+        );
+
+        // Limite curto de rajada (1 min, HTTP 429) NÃO marca esgotamento do pool mensal.
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "Google is limiting requests right now. Retrying shortly.".into(),
+                dados: None,
+            }),
+            None
+        );
+
+        // Conexão encerrada nunca classifica como falta_login nem limite.
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: acp::ErroRpc::CONEXAO_ENCERRADA,
+                mensagem: "o agente fechou a conexão".into(),
+                dados: None,
+            }),
+            None
+        );
+    }
+}

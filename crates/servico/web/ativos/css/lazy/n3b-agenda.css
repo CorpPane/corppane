@@ -1,0 +1,65 @@
+/* Agenda N3-B (W-48..W-51): prioridade, Kanban 5 colunas, agendado com hora tabular, frases e log. */
+
+.n3b-precisa { align-items: center; }
+.n3b-agenda-barra .n3b-seg { flex: none; }
+
+.n3b-tarefa .orq-card-cab { flex-wrap: wrap; }
+.n3b-prio { flex: none; padding: 1px 7px; border: 1px solid var(--linha); border-radius: 999px; font-size: 13px; font-weight: 650; color: var(--apagado); font-variant-numeric: tabular-nums; }
+.n3b-prio.p1 { background: var(--erro-suave); border-color: var(--erro-linha); color: var(--erro-texto); }
+.n3b-prio.p2 { background: var(--vez-suave); border-color: var(--vez-linha); color: var(--texto); }
+.n3b-tarefa.prio-1 { border-left: 3px solid var(--erro); }
+.n3b-tarefa.prio-2 { border-left: 3px solid var(--vez-led); }
+.n3b-tarefa-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.n3b-tarefa-extra > p { flex: 1 1 100%; margin: 0; }
+.n3b-id { font-size: 13px; color: var(--apagado); }
+.n3b-motivo { padding: 6px 10px; border-radius: var(--raio-1); font-size: var(--t-apoio); overflow-wrap: anywhere; }
+.n3b-motivo.vez { background: var(--vez-suave); }
+.n3b-motivo.erro { background: var(--erro-suave); }
+.n3b-maq { display: inline-flex; align-items: center; gap: 4px; }
+.n3b-tarefa-acoes { flex-wrap: wrap; align-items: center; }
+
+.n3b-kanban { display: grid; grid-template-columns: repeat(5, minmax(186px, 1fr)); gap: 10px; overflow-x: auto; padding-bottom: 6px; scroll-snap-type: x mandatory; }
+.n3b-kan-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--linha); border-radius: var(--raio-3); background: var(--campo); scroll-snap-align: start; }
+.n3b-kan-cab { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.n3b-kan-cab h3 { margin: 0; font-size: var(--t-apoio); }
+.n3b-kan-lista { display: flex; flex-direction: column; gap: 8px; }
+.n3b-kan-lista .orq-card { padding: 10px 12px; }
+.n3b-kan-vazio { margin: 0; text-align: center; padding: 10px 0; }
+
+.n3b-mudancas ul { margin: 0; }
+.n3b-defs { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; }
+.n3b-def { display: contents; }
+.n3b-def dt { color: var(--apagado); font-size: var(--t-apoio); }
+.n3b-def dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.n3b-hist ul { margin-top: 8px; }
+dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100vw - 24px)); }
+.n3b-form-erro { margin: 0; min-height: 1em; color: var(--erro-texto); font-size: var(--t-apoio); }
+
+.n3b-agendado { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 14px; }
+.n3b-agendado > :not(.n3b-ag-hora) { grid-column: 2; }
+.n3b-ag-hora { grid-row: 1 / span 6; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 2px; }
+.n3b-ag-dia { font-size: 13px; color: var(--apagado); text-transform: uppercase; letter-spacing: .02em; }
+.n3b-ag-h { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.n3b-disparos summary, .orq-concluidas summary { min-height: var(--alt); display: flex; align-items: center; cursor: pointer; }
+
+.n3b-frase { margin: 0; font-size: var(--t-apoio); color: var(--texto); }
+.n3b-saida { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--t-apoio); }
+.n3b-fronteira { align-items: center; }
+.n3b-log { max-height: 55vh; }
+
+@container coluna (max-width: 720px) {
+  .n3b-kanban { grid-template-columns: repeat(5, minmax(78%, 1fr)); }
+  .n3b-agendado { grid-template-columns: 1fr; }
+  .n3b-agendado > :not(.n3b-ag-hora) { grid-column: 1; }
+  .n3b-ag-hora { grid-row: auto; flex-direction: row; gap: 8px; align-items: baseline; }
+  .n3b-defs { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .n3b-kanban { grid-template-columns: repeat(5, minmax(78%, 1fr)); }
+  .n3b-agendado { grid-template-columns: 1fr; }
+  .n3b-agendado > :not(.n3b-ag-hora) { grid-column: 1; }
+  .n3b-ag-hora { grid-row: auto; flex-direction: row; gap: 8px; align-items: baseline; }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .n3b-disparos summary, .orq-concluidas summary { min-height: 44px; }
+}

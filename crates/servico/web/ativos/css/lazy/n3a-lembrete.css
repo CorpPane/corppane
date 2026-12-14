@@ -1,0 +1,270 @@
+/* P0/P1 · Lembretes de conversa ("Lembrar…"), grupo Com lembrete, botão ⋯ mobile e selos Esperando ok.
+   Tokens OKLCH da paleta, zero estilo inline, alvos >= 40 px em 360-430 px (claro e escuro). */
+
+/* ---------- Linha do painel lateral com botão ⋯ fora do botão principal ---------- */
+.n3a-lat-li {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+
+.n3a-lat-li > .lat-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.n3a-lat-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.n3a-lemb-grupo-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--marca-texto);
+}
+
+.n3a-lemb-grupo-ico .icone-svg {
+  width: 14px;
+  height: 14px;
+}
+
+.n3a-selo-ok {
+  flex: none;
+  font-weight: 650;
+}
+
+.n3a-selo-lemb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+
+.n3a-selo-lemb .icone-svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+/* ---------- Botão ⋯ de ações da conversa (dupla via mobile WCAG 2.5.1) ---------- */
+.n3a-conv-mais {
+  flex: none;
+  align-self: center;
+  min-width: 40px;
+  min-height: 40px;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  color: var(--texto-2);
+}
+
+.n3a-conv-mais:hover,
+.n3a-conv-mais:focus-visible {
+  color: var(--texto);
+}
+
+.cs-env.n3a-com-mais,
+.pedido-env.n3a-com-mais {
+  position: relative;
+}
+
+.cs-env.n3a-com-mais > .n3a-card-linha,
+.pedido-env.n3a-com-mais > .n3a-card-linha {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cs-env.n3a-com-mais > .n3a-card-linha > .cartao-sessao,
+.pedido-env.n3a-com-mais > .n3a-card-linha > .cartao-sessao {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ---------- Seção "Esperando teu ok" em Por ti › Tudo ---------- */
+.n3a-ok-sec > h2 {
+  margin: 0;
+  font-family: var(--f-titulo);
+  font-size: var(--t-h2);
+  color: var(--texto);
+}
+
+.n3a-ok-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-color: var(--vez-linha);
+  border-left-width: 3px;
+  background: var(--vez-suave);
+  min-width: 0;
+}
+
+.n3a-ok-card[data-tom="erro"] {
+  border-color: var(--erro-linha);
+  background: var(--erro-suave);
+}
+
+.n3a-ok-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.n3a-ok-tit {
+  font-weight: 650;
+  color: var(--texto);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.n3a-ok-det {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+}
+
+.n3a-ok-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.n3a-ok-acoes .botao {
+  min-height: 40px;
+}
+
+/* ---------- Diálogo / Sheet "Lembrar…" ---------- */
+.n3a-lemb-dlg {
+  width: min(460px, calc(100vw - 24px));
+}
+
+.n3a-lemb-corpo {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.n3a-lemb-conv {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+}
+
+.n3a-lemb-atual {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--marca-linha);
+  border-radius: var(--raio-1);
+  background: var(--marca-suave);
+  min-width: 0;
+}
+
+.n3a-lemb-atual-topo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  color: var(--marca-texto);
+}
+
+.n3a-lemb-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.n3a-lemb-preset {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-1);
+  background: var(--painel);
+  color: var(--texto);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.n3a-lemb-preset:hover {
+  background: var(--realce);
+}
+
+.n3a-lemb-preset[aria-checked="true"] {
+  background: var(--marca-suave);
+  border-color: var(--foco);
+  color: var(--marca-texto);
+}
+
+.n3a-lemb-preset[data-preset="personalizado"] {
+  grid-column: 1 / -1;
+}
+
+.n3a-lemb-preset-tit {
+  font-weight: 650;
+  font-size: var(--t-corpo);
+}
+
+.n3a-lemb-preset-sub {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.n3a-lemb-custom {
+  display: grid;
+  gap: 6px;
+}
+
+.n3a-lemb-fuso {
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+}
+
+.n3a-lemb-dlg .dialogo-rodape .botao {
+  min-height: 40px;
+}
+
+@media (max-width: 430px) {
+  .n3a-lemb-dlg {
+    width: calc(100vw - 16px);
+    max-width: none;
+  }
+
+  .n3a-lemb-presets {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .n3a-lemb-corpo .campo {
+    font-size: 16px;
+  }
+
+  .n3a-ok-card {
+    padding: 10px 12px;
+  }
+
+  .n3a-ok-acoes .botao {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-lemb-preset {
+    transition: none;
+  }
+}

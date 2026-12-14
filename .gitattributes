@@ -1,0 +1,26 @@
+# Fim de linha: scripts de shell e unidades do systemd sempre em LF.
+*.sh        text eol=lf
+*.service   text eol=lf
+
+# Binários.
+*.woff2     binary
+*.png       binary
+*.ico       binary
+
+# Gerados: fora do diff e das estatísticas de linguagem.
+docs/api-v1.schema.json    linguist-generated=true -diff
+THIRD-PARTY-NOTICES.md     linguist-generated=true
+Cargo.lock                 linguist-generated=true -diff
+mobile/package-lock.json   linguist-generated=true -diff
+portal-testes/so-servidor.json linguist-generated=true
+
+# Dado de teste gravado: não entra na estatística de linguagem.
+oraculos/**                linguist-vendored=true
+known-diffs-porte.jsonl    linguist-vendored=true
+
+# O que não entra no arquivo de código-fonte de um release (git archive).
+.github/                   export-ignore
+docs/publicacao/           export-ignore
+ROTAS-FALTANDO-*.md        export-ignore
+known-diffs-porte.jsonl    export-ignore
+oraculos/                  export-ignore

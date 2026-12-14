@@ -1,0 +1,768 @@
+{
+  "versao_catalogo": "2026.12.10",
+  "categorias": [
+    {
+      "id": "briefing-gestao",
+      "esfera": "empresa",
+      "nome": "Briefing & Gestão",
+      "ordem": 1
+    },
+    {
+      "id": "caixa-atendimento",
+      "esfera": "empresa",
+      "nome": "Caixa, E-mail & Atendimento",
+      "ordem": 2
+    },
+    {
+      "id": "financeiro-custos",
+      "esfera": "empresa",
+      "nome": "Financeiro, Custos & Assinaturas",
+      "ordem": 3
+    },
+    {
+      "id": "vendas-clientes",
+      "esfera": "empresa",
+      "nome": "Vendas, Clientes & Comercial",
+      "ordem": 4
+    },
+    {
+      "id": "marketing-radar",
+      "esfera": "empresa",
+      "nome": "Marketing, Conteúdo & Concorrentes",
+      "ordem": 5
+    },
+    {
+      "id": "operacao-processos",
+      "esfera": "empresa",
+      "nome": "Operação, Projetos & Compras Corporativas",
+      "ordem": 6
+    },
+    {
+      "id": "rotina-produtividade",
+      "esfera": "pessoal",
+      "nome": "Rotina & Produtividade",
+      "ordem": 7
+    },
+    {
+      "id": "financas-pessoais",
+      "esfera": "pessoal",
+      "nome": "Finanças Pessoais",
+      "ordem": 8
+    },
+    {
+      "id": "compras-pesquisa",
+      "esfera": "pessoal",
+      "nome": "Compras & Comparativos",
+      "ordem": 9
+    },
+    {
+      "id": "viagens-habitos",
+      "esfera": "pessoal",
+      "nome": "Viagens, Eventos, Saúde & Estudos",
+      "ordem": 10
+    }
+  ],
+  "ideias": [
+    {
+      "slug": "plano-do-dia-caixa-e-agenda",
+      "esfera": "empresa",
+      "categoria": "briefing-gestao",
+      "tipo": "rotina",
+      "icone": "calendario",
+      "titulo": "Transformo sua caixa de entrada e agenda em um plano claro para o dia.",
+      "descricao": "Todas as manhãs eu leio seus e-mails, compromissos e tarefas, organizo as prioridades do dia e sinalizo o que precisa da sua resposta.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Leitura dos e-mails das últimas 24 horas, dos compromissos de hoje na agenda e das pendências abertas para separar urgência de ruído."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Roteiro do dia com as 3 prioridades principais e rascunhos curtos de resposta para os e-mails críticos — nada é enviado sem o seu ok."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Entrega automática todo dia útil às 07:30 para você abrir o trabalho já sabendo o que resolver primeiro."
+        }
+      ],
+      "como_funciona": "Um resumo matinal em 4 blocos — compromissos com preparo, top 3 do dia, respostas prontas para aprovar e o que pode esperar — entregue pronto antes do seu primeiro horário.",
+      "frequencia_sugerida": {
+        "rotulo": "Dias úteis às 07:30",
+        "cron": "30 7 * * 1-5",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [
+        "email",
+        "calendario"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Leia os e-mails não lidos das últimas 24 horas, os compromissos de hoje na agenda e as tarefas abertas de maior prioridade. Entregue um plano direto para o dia em 4 blocos: (1) Compromissos com horário e o que preparar antes de cada um; (2) Top 3 prioridades do dia; (3) E-mails e mensagens que exigem resposta humana hoje, com 1 linha de contexto e sugestão curta de resposta; (4) O que pode ficar para depois. Se algum conector (e-mail ou calendário) não estiver ativo, trabalhe com o que estiver disponível e avise em 1 linha o que conectar para completar o briefing. Nunca envie respostas, aceite convites ou apague mensagens sem aprovação explícita."
+    },
+    {
+      "slug": "trabalho-noturno-relatorio-cafe",
+      "esfera": "empresa",
+      "categoria": "briefing-gestao",
+      "tipo": "agendamento",
+      "icone": "lua",
+      "titulo": "Me passa o trabalho antes de dormir. Eu toco à noite e entrego no café da manhã.",
+      "descricao": "A pesquisa, a revisão ou aquilo que você continua adiando. Eu avanço durante a noite e, se surgir alguma dúvida crítica, paro e espero sua decisão.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Levantamento de fontes, leitura de arquivos e comparação de opções enquanto você descansa."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Execução de tudo o que é seguro fazer de forma autônoma (rascunhos, tabelas, revisões), parando para pedir aprovação se houver decisão ou custo."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Agendamento noturno no horário que você escolher para transformar a última mensagem do dia em entrega pronta de manhã."
+        }
+      ],
+      "como_funciona": "Você deixa a demanda antes de encerrar o expediente e recebe no café da manhã um relatório curto no topo, os arquivos/rascunhos prontos e as decisões pontuais que aguardam seu ok.",
+      "frequencia_sugerida": {
+        "rotulo": "Toda noite às 23:00",
+        "cron": "0 23 * * *",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [],
+      "variaveis": [
+        "tarefa_da_noite"
+      ],
+      "corpo_prompt": "Execute o trabalho noturno combinado: {{tarefa_da_noite}}. Se o campo estiver vazio, peça em 1 frase o que devo adiantar hoje antes de você dormir e qual o resultado esperado para amanhã cedo. Avance tudo o que for seguro fazer de forma autônoma (pesquisa, leitura, rascunho, comparação, organização de dados e revisão). Se esbarrar em decisão de negócio, gasto, envio externo, publicação ou alteração em produção, pare nesse ponto, registre a pergunta objetiva com opções e entregue o restante pronto em um relatório enxuto no topo para leitura rápida pela manhã: resumo em 3 linhas, o que foi concluído, arquivos/rascunhos gerados e o que aguarda seu ok."
+    },
+    {
+      "slug": "briefing-antes-da-reuniao",
+      "esfera": "empresa",
+      "categoria": "briefing-gestao",
+      "tipo": "agendamento",
+      "icone": "relogio",
+      "titulo": "Antes de cada reunião importante, te entrego um resumo com quem vem e o que cobrar.",
+      "descricao": "Reúno o histórico de conversas, e-mails, pendências abertas e contexto dos participantes para você entrar preparado em 2 minutos.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Cruzamento da agenda com e-mails, notas, memórias e arquivos ligados aos participantes da reunião."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Ficha objetiva com o histórico da relação, pendências de cada lado, pontos sensíveis e 3 perguntas ou cobranças prontas."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Disparo automático no início dos dias úteis para todas as reuniões externas ou estratégicas do dia."
+        }
+      ],
+      "como_funciona": "Uma ficha de leitura de 2 minutos antes de cada reunião relevante com contexto real, promessas abertas e pauta sugerida — sem você precisar caçar e-mails antigos.",
+      "frequencia_sugerida": {
+        "rotulo": "Dias úteis às 08:30",
+        "cron": "30 8 * * 1-5",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [
+        "calendario",
+        "email"
+      ],
+      "variaveis": [
+        "reuniao_ou_participante"
+      ],
+      "corpo_prompt": "Prepare um briefing pré-reunião para: {{reuniao_ou_participante}} (se vazio, verifique as reuniões importantes de hoje na agenda com clientes, parceiros ou liderança). Para cada reunião relevante, consulte histórico de e-mails, notas, memórias e arquivos relacionados e entregue: (1) Quem participa e qual o contexto da relação; (2) Últimas decisões e pendências em aberto de cada lado; (3) Pontos sensíveis ou riscos; (4) 3 perguntas ou cobranças objetivas para levar à conversa. Se faltar acesso à agenda ou e-mail, peça o nome dos participantes e o objetivo da call. Não envie pauta nem mensagens externas sem aprovação."
+    },
+    {
+      "slug": "ata-e-proximos-passos-reuniao",
+      "esfera": "empresa",
+      "categoria": "briefing-gestao",
+      "tipo": "pedido",
+      "icone": "microfone",
+      "titulo": "Transformo suas notas ou gravação de reunião em ata enxuta com donos e prazos.",
+      "descricao": "Cole a transcrição ou rascunho da conversa. Eu separo decisões, tarefas por responsável, riscos abertos e já preparo o resumo para o time.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Extração de decisões fechadas, combinados, prazos citados e pendências que ficaram sem dono nas suas notas ou transcrição."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Tabela de plano de ação por responsável e mensagem pronta para confirmar os próximos passos com os participantes após sua revisão."
+        }
+      ],
+      "como_funciona": "Você cola a transcrição ou anotações soltas e recebe a ata estruturada, a tabela de responsáveis com prazos e um resumo pronto para encaminhar ao time.",
+      "frequencia_sugerida": null,
+      "requisitos": [],
+      "variaveis": [
+        "transcricao_ou_notas"
+      ],
+      "corpo_prompt": "Analise o material da reunião: {{transcricao_ou_notas}}. Se ainda não tiver sido colado, peça a transcrição, o arquivo ou as anotações brutas. Organize a saída em 4 blocos claros e sem enrolação: (1) Decisões fechadas; (2) Plano de ação em tabela (tarefa, responsável, prazo — marque como 'a definir' quando não foi citado, sem inventar); (3) Dúvidas e bloqueios que ficaram sem dono; (4) Mensagem pronta de 5 a 8 linhas para enviar aos participantes confirmando os combinados. Não dispare e-mails nem crie tarefas externas antes da revisão e aprovação da pessoa."
+    },
+    {
+      "slug": "fechamento-semanal-da-empresa",
+      "esfera": "empresa",
+      "categoria": "briefing-gestao",
+      "tipo": "rotina",
+      "icone": "grafico",
+      "titulo": "Toda sexta, fecho um boletim de 1 página com o que andou e o que travou na semana.",
+      "descricao": "Cruzo entregas concluídas, pendências paradas e prioridades da semana seguinte em um resumo direto para você e sua liderança.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Varredura das entregas da semana, tarefas travadas, conversas relevantes e arquivos atualizados nos últimos 7 dias."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Boletim executivo de 1 página destacando o que fechou, qual decisão destrava cada gargalo e os 3 focos da próxima segunda."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Compilação automática toda sexta às 17:00 para encerrar a semana com clareza e histórico contínuo."
+        }
+      ],
+      "como_funciona": "Um boletim semanal enxuto e baseado apenas em registros reais da semana, pronto para você revisar e compartilhar com sócios ou liderança se quiser.",
+      "frequencia_sugerida": {
+        "rotulo": "Toda sexta às 17:00",
+        "cron": "0 17 * * 5",
+        "intervalo_minutos": 10080
+      },
+      "requisitos": [
+        "tarefas",
+        "arquivos"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Monte o fechamento executivo da semana usando o histórico de tarefas, conversas recentes, entregas e arquivos atualizados nos últimos 7 dias. Estruture em até 1 página escaneável: (1) Principais entregas concluídas; (2) O que atrasou ou ficou bloqueado e qual decisão destrava; (3) Números ou marcos relevantes observados (somente dados reais encontrados); (4) Top 3 focos sugeridos para a próxima segunda-feira. Se algum quadro de tarefas não estiver conectado, use os registros locais disponíveis e sinalize o que ficou de fora. Não envie o boletim para terceiros nem publique sem aprovação."
+    },
+    {
+      "slug": "triagem-caixa-e-rascunhos",
+      "esfera": "empresa",
+      "categoria": "caixa-atendimento",
+      "tipo": "rotina",
+      "icone": "caixa-entrada",
+      "titulo": "Separo o urgente do ruído no seu e-mail e já deixo os rascunhos prontos.",
+      "descricao": "Leio as mensagens novas, filtro cobranças, clientes quentes e pendências reais e escrevo sugestões de resposta no seu tom. Nada sai sem o seu ok.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Triagem dos e-mails novos em 4 filas: urgente hoje, resposta simples, informativo e ruído dispensável."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Rascunhos prontos no seu tom para cada e-mail que pede resposta, aguardando sua revisão antes de qualquer envio."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Duas rodadas por dia útil (09:00 e 14:00) para manter a caixa limpa sem você morar no e-mail."
+        }
+      ],
+      "como_funciona": "Uma lista curta só do que importa na sua caixa de entrada acompanhada dos rascunhos prontos — você revisa e aprova o envio em minutos, sem nada sair sozinho.",
+      "frequencia_sugerida": {
+        "rotulo": "Dias úteis às 09:00 e 14:00",
+        "cron": "0 9,14 * * 1-5",
+        "intervalo_minutos": 300
+      },
+      "requisitos": [
+        "email"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Revise os e-mails novos na caixa de entrada corporativa. Classifique cada mensagem em: (1) Ação urgente hoje (clientes, cobranças, prazos, parceiros); (2) Precisa de resposta simples; (3) Informativo / arquivar; (4) Ruído ou newsletter dispensável. Para os itens dos grupos 1 e 2, escreva rascunhos objetivos e no tom da empresa, preservando fatos reais e valores em R$. Nunca envie e-mail, marque spam irreversível, exclua mensagens ou responda fora do rascunho sem aprovação explícita. Se o conector de e-mail não estiver configurado, informe qual caixa conectar ou permita colar os e-mails aqui."
+    },
+    {
+      "slug": "radar-chamados-e-reclamacoes",
+      "esfera": "empresa",
+      "categoria": "caixa-atendimento",
+      "tipo": "rotina",
+      "icone": "escudo",
+      "titulo": "Acompanho o suporte todo dia e te aviso antes de uma reclamação virar crise.",
+      "descricao": "Varro tickets e mensagens de atendimento, agrupo problemas repetidos, clientes sem retorno e casos sensíveis para agir rápido.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Leitura dos chamados das últimas 24 horas para detectar clientes irritados, filas paradas e bugs repetidos."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Sugestões de resposta para os casos sensíveis e alerta dos padrões que merecem correção no produto ou na cobrança."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Varredura diária às 10:00 para nenhum chamado crítico esfriar sem retorno."
+        }
+      ],
+      "como_funciona": "Um painel diário priorizado por gravidade, mostrando quem precisa de retorno imediato, quais erros estão se repetindo e o texto pronto para responder após seu ok.",
+      "frequencia_sugerida": {
+        "rotulo": "Todo dia às 10:00",
+        "cron": "0 10 * * *",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [
+        "mensagens"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Inspecione os chamados e conversas de atendimento das últimas 24 horas nos canais conectados (WhatsApp, caixa de suporte, e-mail ou CRM). Entregue um painel curto com: (1) Casos críticos ou clientes irritados que precisam de atenção imediata; (2) Conversas paradas sem resposta acima do prazo; (3) Problemas ou dúvidas que se repetiram (sinal de bug, cobrança errada ou explicação confusa); (4) Sugestão de resposta pronta para os casos mais sensíveis. Nunca envie mensagens aos clientes, emita estornos ou altere contas sem aprovação humana explícita."
+    },
+    {
+      "slug": "respostas-rapidas-clientes-recorrentes",
+      "esfera": "empresa",
+      "categoria": "caixa-atendimento",
+      "tipo": "pedido",
+      "icone": "doc",
+      "titulo": "Mapeio as dúvidas que mais chegam no suporte e monto respostas prontas pro time.",
+      "descricao": "Analiso conversas reais de atendimento, listo as perguntas mais repetidas e escrevo respostas curtas, humanas e sem erro para padronizar o suporte.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Agrupamento das 10 a 15 perguntas que mais se repetem nos canais reais de suporte do seu produto."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Guia pronto com versão curta (WhatsApp/DM) e completa (e-mail/ajuda), sinalizando políticas ou valores em R$ que pedem confirmação."
+        }
+      ],
+      "como_funciona": "Um manual enxuto de respostas prontas em português natural, organizado por tema e pronto para revisar e colocar na mão do suporte ou da central de ajuda.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "mensagens"
+      ],
+      "variaveis": [
+        "canal_ou_produto"
+      ],
+      "corpo_prompt": "Analise o histórico recente de atendimento de: {{canal_ou_produto}} (se não houver canal conectado, peça para colar 15 a 30 perguntas reais de clientes). Identifique as 10 a 15 dúvidas mais frequentes, agrupe por tema e crie um guia de respostas rápidas em PT-BR natural, com versão curta (WhatsApp/DM) e versão completa (e-mail/central de ajuda). Use R$ com R maiúsculo ao citar valores e aponte se alguma política, preço ou prazo precisa ser confirmado antes de publicar. Não altere nenhuma central de ajuda nem dispare mensagens sem aprovação."
+    },
+    {
+      "slug": "auditoria-assinaturas-saas-empresa",
+      "esfera": "empresa",
+      "categoria": "financeiro-custos",
+      "tipo": "rotina",
+      "icone": "cifrao",
+      "titulo": "Encontro ferramentas e assinaturas que a empresa paga sem usar e preparo o corte.",
+      "descricao": "Cruzo faturas e recibos no e-mail, listo cobranças recorrentes em R$ e dólar, destaco duplicadas e preparo o cancelamento para sua aprovação.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Varredura de recibos e faturas para listar cada SaaS, valor em R$ ou dólar, data de renovação e sinais de duplicidade ou ociosidade."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Passo a passo ou e-mail de cancelamento/downgrade pronto para cada ferramenta escolhida — nada é cancelado sem sua aprovação."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Auditoria mensal todo dia 1º às 09:00 com alerta antecipado para renovações anuais nos próximos 15 dias."
+        }
+      ],
+      "como_funciona": "Uma tabela consolidada das assinaturas da empresa com economia estimada em R$, seguida dos roteiros de cancelamento prontos para você aprovar um por um.",
+      "frequencia_sugerida": {
+        "rotulo": "Todo dia 1º às 09:00",
+        "cron": "0 9 1 * *",
+        "intervalo_minutos": 43200
+      },
+      "requisitos": [
+        "email",
+        "financeiro"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Faça uma varredura nos recibos, faturas e avisos de cobrança recorrente da empresa (e-mail e/ou extratos fornecidos). Monte uma tabela consolidada com: fornecedor, periodicidade (mensal/anual), valor original e estimado em R$, data da próxima renovação, sinal de duplicidade ou baixo uso e impacto de cancelar. Destaque primeiro o que renova nos próximos 15 dias e o que pode ser cortado ou reduzido de plano. Prepare o passo a passo ou e-mail de cancelamento para cada item suspeito, mas NUNCA cancele assinatura, altere plano nem envie pedido externo sem aprovação explícita."
+    },
+    {
+      "slug": "conferencia-cobrancas-e-reembolsos",
+      "esfera": "empresa",
+      "categoria": "financeiro-custos",
+      "tipo": "pedido",
+      "icone": "lupa",
+      "titulo": "Confiro sua fatura corporativa linha por linha para caçar cobrança duplicada.",
+      "descricao": "Envie o extrato ou fatura do cartão da empresa. Eu aponto lançamentos estranhos, cobranças em dobro, taxas inesperadas e o que vale contestar.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Auditoria de cada lançamento em busca de duplicidades, reajustes súbitos, IOF/spread alto e compras sem nota correspondente."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Lista priorizada de divergências em R$ com rascunho pronto de contestação ou pedido de estorno para você aprovar."
+        }
+      ],
+      "como_funciona": "Você envia o PDF ou CSV da fatura e recebe a lista exata de lançamentos suspeitos em R$, acompanhada dos textos prontos para contestar com o fornecedor ou cartão.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "financeiro"
+      ],
+      "variaveis": [
+        "periodo_ou_arquivo"
+      ],
+      "corpo_prompt": "Faça uma auditoria linha por linha da fatura ou extrato informado em: {{periodo_ou_arquivo}} (peça o PDF, CSV ou planilha se não tiver sido enviado). Verifique: (1) Cobranças duplicadas ou muito próximas do mesmo fornecedor; (2) Aumentos súbitos em assinaturas recorrentes; (3) IOF, spread cambial e tarifas que chamem atenção em R$; (4) Lançamentos sem dono ou sem nota fiscal correspondente. Para cada divergência real, prepare o rascunho de contestação ou pedido de reembolso, mas só envie ou abra disputa após aprovação humana."
+    },
+    {
+      "slug": "dossie-rapido-de-prospect",
+      "esfera": "empresa",
+      "categoria": "vendas-clientes",
+      "tipo": "pedido",
+      "icone": "lupa",
+      "titulo": "Pesquiso seu lead antes da ligação e te entrego um dossiê pronto para vender.",
+      "descricao": "Me dê o nome da empresa ou site. Eu levanto modelo de negócio, dores prováveis, novidades recentes, decisores e 3 ganchos diretos de abordagem.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Levantamento público no site, canais oficiais, notícias e vagas do prospect para mapear momento e gargalos."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Dossiê de 2 minutos com perfil da conta, decisores públicos, 3 ângulos de abertura e 3 perguntas de diagnóstico."
+        }
+      ],
+      "como_funciona": "Você informa a empresa e recebe uma ficha objetiva para abrir a ligação ou enviar abordagem sob medida — sem falar genérico nem gastar meia hora pesquisando abas.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "navegador"
+      ],
+      "variaveis": [
+        "empresa_ou_lead"
+      ],
+      "corpo_prompt": "Pesquise informações públicas e atualizadas sobre o prospect: {{empresa_ou_lead}} (peça nome, site ou perfil se estiver vazio). Consulte site oficial, canais públicos, notícias e vagas/sinais recentes de crescimento ou dor. Entregue um dossiê de leitura em 2 minutos contendo: (1) O que a empresa vende e para quem; (2) Sinais recentes e possíveis gargalos ligados ao que oferecemos; (3) Decisores identificados publicamente; (4) 3 ângulos concretos de abertura para e-mail, WhatsApp ou reunião; (5) 3 perguntas de diagnóstico. Não invente dados privados nem envie mensagem ao prospect sem aprovação."
+    },
+    {
+      "slug": "follow-up-propostas-paradas",
+      "esfera": "empresa",
+      "categoria": "vendas-clientes",
+      "tipo": "rotina",
+      "icone": "alvo",
+      "titulo": "Aviso quais propostas esfriaram e escrevo o follow-up certo para cada cliente.",
+      "descricao": "Verifico negócios parados há mais dias que o combinado e preparo mensagens personalizadas pelo histórico de cada negociação, prontas para aprovação.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Identificação de propostas abertas sem resposta acima do prazo no CRM ou e-mail, ordenadas por valor em R$."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Rascunho específico de retomada para cada negociação com base na última conversa — nada é disparado sem aprovação."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Rodada automática às segundas e quartas às 09:30 para recuperar vendas que iriam esfriar."
+        }
+      ],
+      "como_funciona": "Uma lista curta das propostas paradas com valor em R$, provável objeção e o follow-up sob medida pronto para você revisar e enviar.",
+      "frequencia_sugerida": {
+        "rotulo": "Segundas e quartas às 09:30",
+        "cron": "30 9 * * 1,3",
+        "intervalo_minutos": 4320
+      },
+      "requisitos": [
+        "crm",
+        "email"
+      ],
+      "variaveis": [
+        "dias_parado"
+      ],
+      "corpo_prompt": "Liste propostas e oportunidades comerciais abertas sem resposta há mais de {{dias_parado}} dias (padrão: 4 dias corridos se não informado), consultando CRM, e-mail ou planilha comercial disponível. Para cada oportunidade, informe cliente, valor estimado em R$, última interação e provável objeção. Escreva um rascunho de follow-up curto e específico (nunca genérico do tipo 'só passando para saber') adaptado ao contexto de cada negociação. Nunca envie mensagens nem altere estágios do CRM sem aprovação explícita."
+    },
+    {
+      "slug": "roteiro-onboarding-novo-cliente",
+      "esfera": "empresa",
+      "categoria": "vendas-clientes",
+      "tipo": "pedido",
+      "icone": "equipe",
+      "titulo": "Preparo o pacote de boas-vindas e o checklist de entrada de cada novo cliente.",
+      "descricao": "A partir do plano fechado, eu gero a mensagem de boas-vindas, o passo a passo dos primeiros 7 dias e a lista do que o time precisa configurar.",
+      "incluido": [
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Kit completo de entrada: mensagem de boas-vindas, checklist interno dos primeiros 7 dias e pauta da reunião de kickoff."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Sugestão de lembrete de acompanhamento em 14 dias (ativado só se você confirmar) para checar se o cliente pegou tração."
+        }
+      ],
+      "como_funciona": "Você informa quem fechou e qual plano contratou, e recebe tudo pronto para alinhar o time interno e dar boas-vindas ao cliente após sua revisão.",
+      "frequencia_sugerida": null,
+      "requisitos": [],
+      "variaveis": [
+        "nome_cliente_e_plano"
+      ],
+      "corpo_prompt": "Monte o kit completo de onboarding para: {{nome_cliente_e_plano}} (se vazio, pergunte nome do cliente, produto/plano contratado e objetivo principal). Gere: (1) Mensagem calorosa e direta de boas-vindas para enviar ao cliente, com o que ele precisa nos passar para começar; (2) Checklist interno do time com responsáveis sugeridos e prazos para os primeiros 7 dias; (3) Pauta de 20 minutos para a reunião de kickoff; (4) Lembrete sugerido de checagem após 14 dias. Não envie a mensagem ao cliente nem crie contas externas sem aprovação."
+    },
+    {
+      "slug": "monitor-concorrentes-semanal",
+      "esfera": "empresa",
+      "categoria": "marketing-radar",
+      "tipo": "rotina",
+      "icone": "lupa",
+      "titulo": "Vigio seus concorrentes toda semana e te aviso quando mudam preço, oferta ou produto.",
+      "descricao": "Acompanho os sites e canais dos seus concorrentes e te mando um resumo objetivo só do que mudou de verdade — sem notícia genérica.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Verificação pública das páginas principais, preços, novidades e ofertas dos concorrentes que você escolher."
+        },
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Comparação com a leitura anterior para filtrar só mudanças reais (preço em R$/dólar, recurso novo ou campanha) e sugerir resposta."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Ronda semanal toda segunda às 09:00 — se nada relevante mudou, aviso em 2 linhas sem inventar pauta."
+        }
+      ],
+      "como_funciona": "Um radar semanal enxuto com links das mudanças reais de concorrentes e 1 sugestão prática de resposta nossa para cada movimento relevante.",
+      "frequencia_sugerida": {
+        "rotulo": "Toda segunda às 09:00",
+        "cron": "0 9 * * 1",
+        "intervalo_minutos": 10080
+      },
+      "requisitos": [
+        "navegador"
+      ],
+      "variaveis": [
+        "concorrentes"
+      ],
+      "corpo_prompt": "Monitore publicamente os concorrentes informados em: {{concorrentes}} (se vazio, verifique na memória/contexto da empresa quais concorrentes acompanhar ou pergunte 2 a 5 nomes/sites). Verifique páginas principais, página de preços, changelog/novidades e ofertas públicas, comparando com a última leitura salva. Relate somente mudanças reais: alteração de preço em R$ ou dólar, novo recurso, nova promessa ou campanha agressiva, acompanhadas do link e de 1 sugestão prática de resposta nossa. Se nada relevante mudou, diga isso em 2 linhas sem inventar pauta. Não publique nada nem interaja em páginas de terceiros."
+    },
+    {
+      "slug": "reaproveitar-conteudo-em-canais",
+      "esfera": "empresa",
+      "categoria": "marketing-radar",
+      "tipo": "pedido",
+      "icone": "raio",
+      "titulo": "Transformo um texto, vídeo ou reunião sua em posts prontos para vários canais.",
+      "descricao": "Me mande um artigo, transcrição ou anúncio. Eu desdobro em pautas e textos adaptados para cada canal, sem cópia robótica. Nada sai sem seu ok.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Extração das ideias mais fortes, números reais e ganchos do seu material original mantendo o tom da marca."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Entrega de roteiro curto vertical, post denso para LinkedIn/blog, tópicos para comunidade e 3 variações de chamada — prontos para aprovação."
+        }
+      ],
+      "como_funciona": "De um único material seu saem peças adaptadas para cada formato, com fatos fiéis e valores em R$, prontas para você aprovar antes de qualquer publicação.",
+      "frequencia_sugerida": null,
+      "requisitos": [],
+      "variaveis": [
+        "material_base"
+      ],
+      "corpo_prompt": "Reaproveite o conteúdo base enviado em: {{material_base}} (peça o texto, link ou transcrição se estiver vazio). Respeite o tom de voz da marca e os fatos exatos do original, usando R$ com R maiúsculo sempre que citar valores. Desdobre em: (1) 1 roteiro curto de vídeo vertical (30–45 s) com gancho forte nos primeiros 3 segundos; (2) 1 post denso para LinkedIn ou blog com ângulo prático; (3) 1 sequência curta de 3 a 5 tópicos diretos para comunidade/WhatsApp; (4) 3 variações de título/chamada. Nunca publique nem agende postagens sem aprovação explícita."
+    },
+    {
+      "slug": "documentar-processo-sop-equipe",
+      "esfera": "empresa",
+      "categoria": "operacao-processos",
+      "tipo": "pedido",
+      "icone": "doc",
+      "titulo": "Transformo o jeito que você faz uma tarefa em manual passo a passo pro time.",
+      "descricao": "Me explique a tarefa por texto, áudio transcrito ou rascunho. Eu organizo em procedimento limpo, checklist verificável e erros comuns para delegar.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Quebra da sua explicação solta em pré-requisitos, sequência lógica, pontos de falha e critério de tarefa concluída."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Manual operacional enxuto com checklist final, pronto para salvar no Drive ou na Wiki da empresa após o seu ok."
+        }
+      ],
+      "como_funciona": "Você conta como executa o processo sem se preocupar com formato e recebe um manual replicável que qualquer pessoa do time consegue seguir sem depender da sua memória.",
+      "frequencia_sugerida": null,
+      "requisitos": [],
+      "variaveis": [
+        "processo_ou_gravacao"
+      ],
+      "corpo_prompt": "Transforme o material bruto em um procedimento operacional padrão (SOP) pronto para outra pessoa executar sem depender da sua memória: {{processo_ou_gravacao}}. Se ainda não foi enviado, peça uma explicação solta de como a tarefa funciona hoje. Estruture em: (1) Objetivo e quando rodar; (2) Pré-requisitos e acessos necessários; (3) Passo a passo numerado com critério claro de 'feito' em cada etapa; (4) Erros comuns e como corrigir; (5) Checklist final de conferência. Pergunte se deseja salvar o manual no Drive ou na Wiki da empresa antes de gravar."
+    },
+    {
+      "slug": "cotacao-e-comparativo-fornecedores",
+      "esfera": "empresa",
+      "categoria": "operacao-processos",
+      "tipo": "pedido",
+      "icone": "sacola",
+      "titulo": "Comparo fornecedores e orçamentos lado a lado para a empresa comprar melhor.",
+      "descricao": "Me diga o que precisa contratar ou comprar e o teto em R$. Eu monto a tabela com preço, prazo, garantia, pegadinhas de contrato e recomendação.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Levantamento de 3 a 5 fornecedores ou ferramentas reais com custo total em R$, prazo, suporte e condições de contrato."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Tabela comparativa com recomendação por perfil (menor custo vs. menor risco) e e-mail pronto para negociar desconto após sua aprovação."
+        }
+      ],
+      "como_funciona": "Uma tabela clara com custos totais em R$, riscos escondidos e recomendação direta, seguida de um rascunho pronto para pedir proposta formal — sem fechar nada sozinho.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "navegador"
+      ],
+      "variaveis": [
+        "item_ou_servico_e_orcamento"
+      ],
+      "corpo_prompt": "Pesquise ou compare opções de fornecedores/ferramentas para a compra corporativa descrita em: {{item_ou_servico_e_orcamento}} (peça especificações, quantidade e orçamento alvo em R$ se faltar). Monte uma tabela comparativa com 3 a 5 alternativas reais cobrindo: preço total em R$ (incluindo taxas/implantação), prazo, suporte/garantia, prós, contras e pontos de atenção em contrato ou fidelidade. Feche com uma recomendação clara por perfil (menor custo vs. menor risco) e rascunho de e-mail para pedir desconto ou proposta formal. Nunca feche compra, preencha dados bancários nem envie pedido de cotação sem aprovação explícita."
+    },
+    {
+      "slug": "migrar-contexto-outra-ia",
+      "esfera": "pessoal",
+      "categoria": "rotina-produtividade",
+      "tipo": "pedido",
+      "icone": "raio",
+      "titulo": "Copie o que sua outra IA já sabe sobre você. Eu continuo de onde ela parou.",
+      "descricao": "Te entrego o texto pronto para colar no ChatGPT, Claude ou Gemini e trazer seu perfil, projetos e preferências para cá sem recomeçar do zero.",
+      "incluido": [
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Prompt pronto para você copiar na outra IA e extrair perfil, projetos, estilo de escrita e regras sem incluir senhas ou dados bancários."
+        },
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Organização do texto que você colar de volta em temas limpos, destacando o que parece desatualizado antes de salvar na memória."
+        }
+      ],
+      "como_funciona": "Você copia o pedido pronto na outra IA, cola o retorno aqui e aprova o resumo organizado — a partir daí eu já trabalho no seu contexto e no seu jeito.",
+      "frequencia_sugerida": null,
+      "requisitos": [],
+      "variaveis": [
+        "texto_outra_ia"
+      ],
+      "corpo_prompt": "Verifique se a pessoa já colou o contexto trazido de outra IA em: {{texto_outra_ia}}. Se estiver vazio, entregue um bloco curto e copiável para ela colar na outra IA pedindo um resumo estruturado de: quem ela é, projetos atuais, estilo de comunicação, preferências, regras importantes, ferramentas que usa e o que evitar — sem incluir senhas ou dados bancários. Assim que ela colar o retorno aqui, organize em um resumo limpo dividido por temas, destaque qualquer ponto desatualizado para confirmar e peça o ok antes de gravar nas memórias duradouras."
+    },
+    {
+      "slug": "encontrar-cancelar-assinaturas-pessoais",
+      "esfera": "pessoal",
+      "categoria": "financas-pessoais",
+      "tipo": "rotina",
+      "icone": "cifrao",
+      "titulo": "Encontro assinaturas esquecidas que estão comendo seu dinheiro e preparo o corte.",
+      "descricao": "Conecte seu e-mail ou envie sua fatura. Eu listo streamings, apps e clubes em R$, marco renovações próximas e preparo o cancelamento pro seu ok.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Varredura de recibos no e-mail ou faturas para listar streamings, apps e clubes recorrentes com custo mensal e anual em R$."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Caminho direto ou texto de cancelamento pronto para cada assinatura que você decidir cortar — nada é cancelado sem seu ok."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Checagem mensal todo dia 5 às 09:00 para pegar reajustes e cobranças que voltaram sem você notar."
+        }
+      ],
+      "como_funciona": "Uma lista clara das suas assinaturas com o quanto você economiza no ano em R$ e o cancelamento preparado para você aprovar item por item antes da próxima cobrança.",
+      "frequencia_sugerida": {
+        "rotulo": "Todo dia 5 às 09:00",
+        "cron": "0 9 5 * *",
+        "intervalo_minutos": 43200
+      },
+      "requisitos": [
+        "email"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Varra e-mails de recibos, confirmações de assinatura e faturas pessoais disponíveis para mapear todas as cobranças recorrentes (streamings, apps de celular, clubes de assinatura, armazenamento em nuvem, serviços anuais). Liste cada assinatura com nome, valor mensal e anualizado em R$, data provável da próxima cobrança e se houve reajuste recente. Destaque as mais prováveis de estarem ociosas e mostre o total que dá para economizar no ano em R$. Para cada item que a pessoa escolher cortar, prepare o caminho ou texto de cancelamento — NUNCA cancele nenhuma assinatura sem aprovação explícita item por item."
+    },
+    {
+      "slug": "comparar-produtos-antes-de-comprar",
+      "esfera": "pessoal",
+      "categoria": "compras-pesquisa",
+      "tipo": "pedido",
+      "icone": "sacola",
+      "titulo": "Pesquiso e comparo até 5 opções de um produto para você comprar sem arrependimento.",
+      "descricao": "Me diga o que quer comprar, como vai usar e o teto em R$. Eu filtro avaliações sérias, aponto defeitos conhecidos e indico o melhor custo-benefício.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Seleção de 3 a 5 modelos reais no Brasil filtrando reviews consistentes, defeitos crônicos e custo de peças ou manutenção."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Tabela comparativa com faixa de preço em R$ e veredito direto: melhor escolha geral, melhor custo-benefício e o que evitar."
+        }
+      ],
+      "como_funciona": "Uma lista curta com os modelos que realmente valem a pena no seu orçamento em R$, sem enrolação patrocinada — a decisão e a compra ficam sempre com você.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "navegador"
+      ],
+      "variaveis": [
+        "produto_e_orcamento"
+      ],
+      "corpo_prompt": "Faça uma pesquisa independente de compra para: {{produto_e_orcamento}} (se faltar uso principal ou teto em R$, faça no máximo 2 perguntas curtas antes). Selecione de 3 a 5 modelos reais disponíveis no Brasil, filtrando reviews consistentes e reclamações recorrentes de longo prazo. Entregue uma tabela limpa com faixa de preço em R$, pontos fortes, defeitos conhecidos, custo de manutenção/peças e 1 veredito claro ('melhor escolha geral', 'melhor custo-benefício' e 'evitar se...'). Nunca finalize compra ou preencha checkout sem ordem explícita."
+    },
+    {
+      "slug": "roteiro-completo-de-viagem",
+      "esfera": "pessoal",
+      "categoria": "viagens-habitos",
+      "tipo": "pedido",
+      "icone": "mala",
+      "titulo": "Monto o roteiro da sua viagem dia a dia com custos, deslocamentos e reservas.",
+      "descricao": "Me diga destino, datas, estilo e orçamento em R$. Eu planejo bairros, passeios sem correria, estimativa de gastos e o que reservar antes.",
+      "incluido": [
+        {
+          "tipo": "pesquisa",
+          "titulo": "Pesquisar",
+          "descricao": "Seleção de melhores bairros, passeios agrupados por região, deslocamentos reais e exigências de documentos ou reservas."
+        },
+        {
+          "tipo": "tarefa",
+          "titulo": "Tarefa",
+          "descricao": "Roteiro dia a dia sem correria com estimativa de gastos em R$ e checklist do que precisa reservar antes — sem comprar nada sem seu ok."
+        }
+      ],
+      "como_funciona": "Você informa destino, datas e orçamento em R$ e recebe um plano completo dia a dia com custos estimados e prioridades de reserva para fechar com tranquilidade.",
+      "frequencia_sugerida": null,
+      "requisitos": [
+        "navegador"
+      ],
+      "variaveis": [
+        "destino_datas_orcamento"
+      ],
+      "corpo_prompt": "Planeje o roteiro prático de viagem com base em: {{destino_datas_orcamento}} (se faltar destino, quantidade de dias, com quem vai ou orçamento em R$, faça no máximo 3 perguntas rápidas). Entregue: (1) Melhores regiões para se hospedar conforme o perfil; (2) Roteiro realista dia a dia agrupado por proximidade geográfica para evitar trânsito inútil; (3) Estimativa de gastos em R$ (hospedagem, alimentação, passeios e transporte local); (4) Lista do que exige reserva antecipada e documentos/vacinas necessários. Nunca compre passagens, reserve hotéis ou informe dados pessoais em sites sem aprovação explícita."
+    }
+  ]
+}

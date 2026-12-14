@@ -1,0 +1,58 @@
+name: Defeito
+description: Algo não funciona como a documentação diz.
+labels: [defeito]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Falha de segurança **não** entra aqui: siga o `SECURITY.md`.
+        Não cole chave, token, senha nem dado de cliente. Troque por valor inventado.
+  - type: dropdown
+    id: componente
+    attributes:
+      label: Componente
+      options:
+        - Motor
+        - Servidor
+        - Portal web
+        - Extensão de navegador
+        - Desktop
+        - Celular
+        - Documentação
+        - Não sei
+    validations:
+      required: true
+  - type: textarea
+    id: aconteceu
+    attributes:
+      label: O que aconteceu
+      description: O que você fez, o que esperava e o que veio.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduzir
+    attributes:
+      label: Como reproduzir
+      placeholder: |
+        1. …
+        2. …
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit ou versão
+      placeholder: saída de `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: input
+    id: ambiente
+    attributes:
+      label: Sistema
+      placeholder: "ex.: Ubuntu 24.04, x86_64"
+  - type: textarea
+    id: registro
+    attributes:
+      label: Trecho do registro
+      description: Só o trecho que importa, sem segredo.
+      render: text

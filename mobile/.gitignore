@@ -1,0 +1,18 @@
+# Artefatos gerados localmente e segredos de build (nunca versionar)
+www/
+node_modules/
+android/app/build/
+android/.gradle/
+android/local.properties
+ios/App/build/
+ios/DerivedData/
+*.apk
+*.aab
+*.ipa
+*.jks
+*.keystore
+*.p12
+*.p8
+*.mobileprovision
+.env
+.env.*

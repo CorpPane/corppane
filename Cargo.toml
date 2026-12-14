@@ -1,0 +1,138 @@
+[workspace]
+members = [
+  ".",
+  "crates/motor-acp",
+  "crates/motor-provedor-interno",
+  "crates/motor-contrato",
+  "crates/servico",
+  "crates/agente-falso",
+  "crates/falha-disco",
+  "crates/fundacao",
+  "crates/arquivos-eventos",
+  "crates/wiki",
+  "crates/equipe",
+  "crates/conectores",
+  "crates/codemode",
+  "crates/agenda",
+  "crates/subir",
+  "crates/navegadores",
+  "crates/segredo",
+  "crates/mcp",
+  "crates/regras",
+  "crates/nucleo-redesenho",
+  "crates/clientes-nativos",
+  "crates/modelos-area",
+  "crates/servidores",
+  "crates/colab",
+  "crates/shell-rapido",
+  "crates/ajudante",
+  "crates/ajudante-fio",
+  "crates/nuvem-arquivos",
+]
+default-members = [
+  ".",
+  "crates/motor-acp",
+  "crates/motor-provedor-interno",
+  "crates/motor-contrato",
+  "crates/servico",
+  "crates/agente-falso",
+  "crates/falha-disco",
+  "crates/fundacao",
+  "crates/arquivos-eventos",
+  "crates/wiki",
+  "crates/equipe",
+  "crates/conectores",
+  "crates/codemode",
+  "crates/agenda",
+  "crates/subir",
+  "crates/navegadores",
+  "crates/segredo",
+  "crates/mcp",
+  "crates/regras",
+  "crates/nucleo-redesenho",
+  "crates/clientes-nativos",
+  "crates/modelos-area",
+  "crates/servidores",
+  "crates/colab",
+  "crates/shell-rapido",
+  "crates/ajudante",
+  "crates/ajudante-fio",
+  "crates/nuvem-arquivos",
+]
+resolver = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+
+# Argon2id (C-10, C-11) otimizado também nos testes: a verificação em modo
+# de depuração levaria segundos por tentativa.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license-file = "LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[package]
+name = "motor"
+description = "Motor de agentes (nome provisório)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "motor"
+path = "src/main.rs"
+
+[lib]
+name = "motor"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+hmac = "0.13.0"
+libc = "0.2.191"
+motor-acp = { path = "crates/motor-acp" }
+motor-contrato = { path = "crates/motor-contrato" }
+motor-provedor-interno = { path = "crates/motor-provedor-interno" }
+redb = "5.0.0"
+regex = "1.13.2"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+similar = "3.2.1"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "process", "net", "signal", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v4"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+libc = "0.2.191"

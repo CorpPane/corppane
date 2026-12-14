@@ -1,0 +1,80 @@
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/app.ts"]},"modo":"","out":{"motivos":[],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"001.sql","arquivos":null},"modo":"","out":{"motivos":[],"arquivos":null}}
+{"op":"risco_da_entrega","entrada":{"migracao":"001.sql","arquivos":null},"modo":"migracao","out":{"motivos":["migration de banco"],"arquivos":null}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/auth/login.ts"]},"modo":"migracao","out":{"motivos":[],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/auth/login.ts"]},"modo":"risco","out":{"motivos":["toca login ou sessão (src/auth/login.ts)"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/stripe/checkout.ts"]},"modo":"risco","out":{"motivos":["toca cobrança (src/stripe/checkout.ts)"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/webhooks/stripe.ts"]},"modo":"risco","out":{"motivos":["toca cobrança (src/webhooks/stripe.ts)","toca webhook (src/webhooks/stripe.ts)"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/middleware/rbac.ts"]},"modo":"risco","out":{"motivos":["toca permissão (src/middleware/rbac.ts)"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["migracoes/045-nova.sql"]},"modo":"risco","out":{"motivos":["migration no diff, sem declarar (migracoes/045-nova.sql)"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"045-nova.sql","arquivos":["migracoes/045-nova.sql"]},"modo":"risco","out":{"motivos":["migration de banco"],"arquivos":1}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["tests/auth/login.test.ts","docs/stripe.md","README.md","package-lock.json"]},"modo":"risco","out":{"motivos":[],"arquivos":4}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/f0.ts","src/f1.ts","src/f2.ts","src/f3.ts","src/f4.ts","src/f5.ts","src/f6.ts","src/f7.ts","src/f8.ts","src/f9.ts","src/f10.ts","src/f11.ts","src/f12.ts","src/f13.ts","src/f14.ts"]},"modo":"risco","out":{"motivos":[],"arquivos":15}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":["src/f0.ts","src/f1.ts","src/f2.ts","src/f3.ts","src/f4.ts","src/f5.ts","src/f6.ts","src/f7.ts","src/f8.ts","src/f9.ts","src/f10.ts","src/f11.ts","src/f12.ts","src/f13.ts","src/f14.ts","src/f15.ts"]},"modo":"risco","out":{"motivos":["diff grande (16 arquivos)"],"arquivos":16}}
+{"op":"risco_da_entrega","entrada":{"migracao":"","arquivos":null},"modo":"risco","out":{"motivos":[],"arquivos":null}}
+{"op":"risco_da_entrega","entrada":{"migracao":"  ","arquivos":["src/identidade/cookie.ts","drizzle/009-idx.sql"]},"modo":"risco","out":{"motivos":["migration no diff, sem declarar (drizzle/009-idx.sql)","toca login ou sessão (src/identidade/cookie.ts)"],"arquivos":2}}
+{"op":"ler_achados","parecer":"aprovado","achados":[{"arquivo":"src/a.ts","linha":10,"gravidade":"baixo","afirmacao":"Nota menor"}],"out":{"achados":[{"arquivo":"src/a.ts","linha":10,"gravidade":"baixo","afirmacao":"Nota menor","cenario":""}],"falta":[]},"linhas":["- [baixo] src/a.ts:10: Nota menor"]}
+{"op":"ler_achados","parecer":"ajustes","achados":[{"arquivo":"src/a.ts","linha":12,"gravidade":"alto","afirmacao":"Falta check"}],"out":{"achados":[{"arquivo":"src/a.ts","linha":12,"gravidade":"alto","afirmacao":"Falta check","cenario":""}],"falta":["src/a.ts:12"]},"linhas":["- [alto] src/a.ts:12: Falta check"]}
+{"op":"ler_achados","parecer":"bloqueado","achados":[{"arquivo":"src/z.ts","linha":5,"gravidade":"baixo","afirmacao":"Leve","cenario":"Entrada X"},{"arquivo":"src/a.ts","linha":42,"gravidade":"critico","afirmacao":"SQLi","cenario":"Passar quote em id"},"Texto legado solto"],"out":{"achados":[{"arquivo":"src/a.ts","linha":42,"gravidade":"critico","afirmacao":"SQLi","cenario":"Passar quote em id"},{"arquivo":"src/z.ts","linha":5,"gravidade":"baixo","afirmacao":"Leve","cenario":"Entrada X"},{"texto":"Texto legado solto"}],"falta":[]},"linhas":["- [crítico] src/a.ts:42: SQLi Cenário de falha: Passar quote em id","- [baixo] src/z.ts:5: Leve Cenário de falha: Entrada X","- Texto legado solto"]}
+{"op":"ler_achados","parecer":"ajustes","achados":[{"arquivo":"src/b.ts","gravidade":"medio","afirmacao":"Race","cenario":"Dois cliques"},{"arquivo":"src/c.ts","linha":9,"gravidade":"critico","afirmacao":"Sem cenário"}],"out":{"achados":[{"arquivo":"src/c.ts","linha":9,"gravidade":"critico","afirmacao":"Sem cenário","cenario":""},{"arquivo":"src/b.ts","linha":null,"gravidade":"medio","afirmacao":"Race","cenario":"Dois cliques"}],"falta":["src/c.ts:9"]},"linhas":["- [crítico] src/c.ts:9: Sem cenário","- [médio] src/b.ts: Race Cenário de falha: Dois cliques"]}
+{"op":"ler_achados","parecer":"aprovado","achados":["Observação antiga"],"out":{"achados":[{"texto":"Observação antiga"}],"falta":[]},"linhas":["- Observação antiga"]}
+{"op":"ler_achados","parecer":"bloqueado","achados":[],"out":{"achados":[],"falta":[]},"linhas":[]}
+{"op":"eh_inicio_subida","inicio":"subir esta entrega de bot (subida #12):\n- entrega #5","lote":null,"out":true}
+{"op":"eh_inicio_subida","inicio":"subir esta entrega de bot (subida #12):\n- entrega #5","lote":12,"out":true}
+{"op":"eh_inicio_subida","inicio":"subir esta entrega de bot (subida #12):\n- entrega #5","lote":13,"out":false}
+{"op":"eh_inicio_subida","inicio":"subir juntas estas entregas de painel (subida #99):\n- entrega #1","lote":99,"out":true}
+{"op":"eh_inicio_subida","inicio":"subir juntas estas entregas de painel (subida #99):\n- entrega #1","lote":null,"out":true}
+{"op":"eh_inicio_subida","inicio":"subir a entrega #5: bot, branch feat/x","lote":null,"out":false}
+{"op":"eh_inicio_subida","inicio":"conversa comum sobre subida #12","lote":12,"out":false}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":1000,"inativaMs":1000,"limite":true,"envioPerdido":false,"temConvExec":true,"situacao":"trabalhando","watchdogEsgotada":false},"out":{"motivo":"limite","gravidade":"critica"}}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":1000,"inativaMs":1000,"limite":false,"envioPerdido":true,"temConvExec":true,"situacao":"trabalhando","watchdogEsgotada":false},"out":{"motivo":"envio_perdido","gravidade":"critica"}}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":1000,"inativaMs":1000,"limite":false,"envioPerdido":false,"temConvExec":true,"situacao":"trabalhando","watchdogEsgotada":true},"out":{"motivo":"watchdog_esgotada","gravidade":"critica"}}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":360000,"inativaMs":360000,"limite":false,"envioPerdido":false,"temConvExec":true,"situacao":"parada","watchdogEsgotada":false},"out":{"motivo":"parou_sem_fechar","gravidade":"critica"}}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":240000,"inativaMs":360000,"limite":false,"envioPerdido":false,"temConvExec":true,"situacao":"parada","watchdogEsgotada":false},"out":null}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":7200000,"inativaMs":2700000,"limite":false,"envioPerdido":false,"temConvExec":true,"situacao":"trabalhando","watchdogEsgotada":false},"out":{"motivo":"demora","gravidade":"alta"}}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":7200000,"inativaMs":2640000,"limite":false,"envioPerdido":false,"temConvExec":true,"situacao":"trabalhando","watchdogEsgotada":false},"out":null}
+{"op":"motivo_subindo_parada","entrada":{"idadeMs":600000,"inativaMs":600000,"limite":false,"envioPerdido":false,"temConvExec":false,"situacao":"","watchdogEsgotada":false},"out":null}
+{"op":"revisao_parada","entrada":{"estado":"aprovado","idadeMs":999999999,"limite":true},"out":null}
+{"op":"revisao_parada","entrada":{"estado":"avaliando","idadeMs":240000,"limite":false},"out":null}
+{"op":"revisao_parada","entrada":{"estado":"avaliando","idadeMs":300000,"limite":false},"out":{"gravidade":"alta"}}
+{"op":"revisao_parada","entrada":{"estado":"em_revisao","idadeMs":1440000,"limite":false},"out":null}
+{"op":"revisao_parada","entrada":{"estado":"em_revisao","idadeMs":1500000,"limite":false},"out":{"gravidade":"alta"}}
+{"op":"revisao_parada","entrada":{"estado":"em_revisao","idadeMs":1000,"limite":true},"out":{"gravidade":"critica"}}
+{"op":"revisao_parada","entrada":{"estado":"bloqueado","idadeMs":600000,"limite":false},"out":{"gravidade":"critica"}}
+{"op":"referencia_entrega_texto","texto":"Aguardando a entrega #443 entrar na main","out":443}
+{"op":"referencia_entrega_texto","texto":"Dependência #91 pendente","out":91}
+{"op":"referencia_entrega_texto","texto":"falhou esperando #77","out":77}
+{"op":"referencia_entrega_texto","texto":"erro #5 muito curto sem palavra-chave","out":null}
+{"op":"referencia_entrega_texto","texto":"PR #1234 conflitou","out":1234}
+{"op":"referencia_entrega_texto","texto":"sem referência nenhuma","out":null}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":1,"qtdAntes":1,"qtdDona":0,"qtdRelease":1,"temOcupado":false,"maisAntigaMs":999999},"out":false}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":2,"qtdAntes":1,"qtdDona":0,"qtdRelease":2,"temOcupado":true,"maisAntigaMs":0},"out":true}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":2,"qtdAntes":0,"qtdDona":2,"qtdRelease":0,"temOcupado":true,"maisAntigaMs":0},"out":true}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":2,"qtdAntes":0,"qtdDona":0,"qtdRelease":2,"temOcupado":true,"maisAntigaMs":600000},"out":false}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":2,"qtdAntes":0,"qtdDona":0,"qtdRelease":2,"temOcupado":false,"maisAntigaMs":240000},"out":false}
+{"op":"eh_oportunidade_lote","entrada":{"qtdProntas":2,"qtdAntes":0,"qtdDona":0,"qtdRelease":2,"temOcupado":false,"maisAntigaMs":300000},"out":true}
+{"op":"decidir_gate","entrada":{"atuais":[],"agoraMs":1800000000000,"forcar":false},"out":{"dispara":false,"motivo":"saudavel","novas":[],"estadoNovo":null}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"subindo:1:limite","critica":true}],"agoraMs":1800000000000,"forcar":false},"out":{"dispara":true,"motivo":"novo","novas":[{"chave":"subindo:1:limite","critica":true}],"estadoNovo":{"chaves":["subindo:1:limite"],"em":1800000000000,"ausentes":{}}}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"aprovada:2","critica":false}],"prev":{"chaves":[],"em":1799999400000,"ausentes":{}},"agoraMs":1800000000000,"forcar":false},"out":{"dispara":false,"motivo":"aguardando-intervalo","novas":[{"chave":"aprovada:2","critica":false}],"estadoNovo":null}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"aprovada:2","critica":false}],"prev":{"chaves":[],"em":1799998200000,"ausentes":{}},"agoraMs":1800000000000,"forcar":false},"out":{"dispara":true,"motivo":"novo","novas":[{"chave":"aprovada:2","critica":false}],"estadoNovo":{"chaves":["aprovada:2"],"em":1800000000000,"ausentes":{}}}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"subindo:1:limite","critica":true}],"prev":{"chaves":["subindo:1:limite"],"em":1799996400000,"ausentes":{}},"agoraMs":1800000000000,"forcar":false},"out":{"dispara":false,"motivo":"nada-novo","novas":[],"estadoNovo":null}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"subindo:1:limite","critica":true}],"prev":{"chaves":["subindo:1:limite"],"em":1799978400000,"ausentes":{}},"agoraMs":1800000000000,"forcar":false},"out":{"dispara":true,"motivo":"lembrete-critico","novas":[],"estadoNovo":{"chaves":["subindo:1:limite"],"em":1800000000000,"ausentes":{}}}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"juntar:bot","critica":false}],"prev":{"chaves":[],"em":1799996400000,"ausentes":{"juntar:bot":1799996400000}},"agoraMs":1800000000000,"forcar":false},"out":{"dispara":false,"motivo":"nada-novo","novas":[],"estadoNovo":{"chaves":["juntar:bot"],"em":1799996400000,"ausentes":{}}}}
+{"op":"decidir_gate","entrada":{"atuais":[{"chave":"aprovada:2","critica":false}],"prev":{"chaves":["aprovada:2"],"em":1799999999000,"ausentes":{}},"agoraMs":1800000000000,"forcar":true},"out":{"dispara":true,"motivo":"manual","novas":[],"estadoNovo":{"chaves":["aprovada:2"],"em":1800000000000,"ausentes":{}}}}
+{"op":"classificar_merge_tree","entrada":{"status":0,"stdout":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","stderr":"","timeout":false},"out":{"tipo":"limpo"}}
+{"op":"classificar_merge_tree","entrada":{"status":1,"stdout":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsrc/a.ts\nsrc/b.ts\nsrc/a.ts\n\nCONFLICT (content)","stderr":"","timeout":false},"out":{"tipo":"conflito","arquivos":["src/a.ts","src/b.ts"]}}
+{"op":"classificar_merge_tree","entrada":{"status":1,"stdout":"fatal: not a valid object","stderr":"","timeout":false},"out":{"tipo":"indeterminado","motivo":"fatal: not a valid object"}}
+{"op":"classificar_merge_tree","entrada":{"status":null,"stdout":"","stderr":"","timeout":true},"out":{"tipo":"indeterminado","motivo":"o git não respondeu no prazo"}}
+{"op":"classificar_merge_tree","entrada":{"status":128,"stdout":"","stderr":"bad object deadbeef","timeout":false},"out":{"tipo":"indeterminado","motivo":"bad object deadbeef"}}
+{"op":"extrair_prefixo_migracao","arquivo":"migracoes/045-nova.sql","out":"045"}
+{"op":"extrair_prefixo_migracao","arquivo":"db/migrations/0012_idx.sql","out":"0012"}
+{"op":"extrair_prefixo_migracao","arquivo":"drizzle/003_init.sql","out":"003"}
+{"op":"extrair_prefixo_migracao","arquivo":"src/app.ts","out":null}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar","entregas":[10]},"out":"Voltar #10 pra fila"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar","entregas":[10,11]},"out":"Voltar #10, #11 pra fila"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar","entregas":[1,2,3,4]},"out":"Voltar 4 entregas pra fila"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar_e_subir_lote","entregas":[10],"subindoIds":[10]},"out":"Voltar #10 e subir de novo"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar_e_subir_lote","entregas":[10,11,12],"subindoIds":[10]},"out":"Voltar #10 e subir lote (3)"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"voltar_e_subir_lote","entregas":[20,21],"subindoIds":[]},"out":"Subir lote (2)"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"retirar","entregas":[7]},"out":"Retirar #7"}
+{"op":"rotulo_canonico_acao","entrada":{"acao":"no_ar","entregas":[7,8]},"out":"Marcar #7, #8 no ar"}

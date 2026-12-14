@@ -1,0 +1,21 @@
+/* Símbolos dos agentes (Leo): glifo 16–20 px em currentColor ao lado do nome do agente.
+   Módulo sob demanda: ligado por js/lazy/simbolos-agentes.js. Sem cor própria: herda a do texto,
+   então vale em toda paleta, clara e escura. */
+.sim-ag { flex: none; width: 16px; height: 16px; min-width: 16px; max-width: 20px; vertical-align: -3px; overflow: visible; }
+.sim-ag-par { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.sim-ag-par > :last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* Decoração das telas do pacote inicial: o símbolo é irmão anterior do texto. */
+.sim-ag[data-sim-de] { margin-inline-end: 6px; }
+.cs-meta > .sim-ag[data-sim-de] { margin-inline-end: -6px; align-self: center; }
+.perm-sessao > .sim-ag[data-sim-de] { margin-inline-end: -4px; }
+.conv-sub > .sim-ag[data-sim-de] { margin-inline-end: -4px; color: var(--texto-2); }
+.ma-chip > .sim-ag[data-sim-de] { width: 16px; height: 16px; margin-inline-end: -2px; }
+
+@container conversa (max-width: 620px) {
+  .conv-sub > .sim-ag[data-sim-de] { display: none; }
+}
+
+@media (forced-colors: active) {
+  .sim-ag { color: CanvasText; }
+}

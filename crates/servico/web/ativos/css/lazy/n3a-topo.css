@@ -1,0 +1,210 @@
+/* P0/P1 · Topo compacto numa linha no desktop (@container conversa >= 621px)
+   + Selo de acesso total herdado (alto contraste --vez / --erro-suave).
+   Tokens OKLCH nativos, zero estilo inline, textos >= 13px, alvos mobile >= 40px. */
+
+/* ---------- Selo de acesso total herdado (#7) ---------- */
+.n3a-acesso-selo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--vez-linha);
+  border-left: 3px solid var(--vez);
+  background: var(--erro-suave);
+  color: var(--erro-texto);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.25;
+  text-align: left;
+  flex-shrink: 1;
+}
+
+button.n3a-acesso-selo {
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+button.n3a-acesso-selo:hover,
+button.n3a-acesso-selo:focus-visible {
+  background: var(--vez-suave);
+  border-color: var(--vez);
+}
+
+.n3a-acesso-ico {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.n3a-acesso-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.n3a-acesso-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--vez-linha);
+  background: var(--erro-suave);
+  color: var(--erro-texto);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.n3a-acesso-mini .n3a-acesso-ico {
+  width: 13px;
+  height: 13px;
+}
+
+/* ---------- Topo compacto numa linha (desktop >= 621px) ---------- */
+.n3a-topo-bar {
+  display: none;
+}
+
+.n3a-topo-acesso-mob {
+  display: none;
+}
+
+@container conversa (min-width: 621px) {
+  .n3a-topo-bar:not([hidden]) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 12px 6px;
+    border-top: 1px solid var(--linha);
+    background: var(--painel);
+    min-width: 0;
+    font-size: 13px;
+  }
+
+  .n3a-topo-esq {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .n3a-topo-dir {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+
+  .n3a-topo-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 280px;
+    min-height: 28px;
+    padding: 3px 8px;
+    border: 1px solid var(--linha);
+    border-radius: var(--raio-1);
+    background: var(--campo);
+    color: var(--texto-2);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  button.n3a-topo-chip {
+    cursor: pointer;
+    color: var(--texto);
+    transition: background-color 140ms ease-out, border-color 140ms ease-out;
+  }
+
+  button.n3a-topo-chip:hover,
+  button.n3a-topo-chip:focus-visible {
+    background: var(--realce);
+    border-color: var(--foco);
+  }
+
+  .n3a-topo-chip .icone-svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+  }
+
+  .n3a-topo-chip-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .n3a-topo-esp {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--vez-suave);
+    border: 1px solid var(--vez-linha);
+    color: var(--vez-texto);
+    font-weight: 650;
+    font-size: 13px;
+    flex: none;
+  }
+
+  /* Oculta o .conv-mae-slot duplicado quando o topo compacto está ativo no desktop */
+  .painel-conversa:has(.n3a-topo-bar:not([hidden])) .conv-mae-slot {
+    display: none;
+  }
+
+  .n3a-topo-acesso-mob {
+    display: none;
+  }
+}
+
+@container conversa (max-width: 620px) {
+  .n3a-topo-bar {
+    display: none;
+  }
+
+  .n3a-topo-acesso-mob:not([hidden]) {
+    display: flex;
+    align-items: center;
+    padding: 4px 8px 6px;
+    border-top: 1px solid var(--linha);
+    background: var(--painel);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .n3a-topo-acesso-mob .n3a-acesso-selo {
+    max-width: 100%;
+    min-height: 40px;
+    padding: 6px 12px;
+  }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  button.n3a-acesso-selo {
+    min-height: 40px;
+    padding: 6px 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.n3a-acesso-selo,
+  button.n3a-topo-chip {
+    transition: none;
+  }
+}

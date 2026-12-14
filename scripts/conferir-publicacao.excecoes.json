@@ -1,0 +1,433 @@
+{
+  "_": "Excecoes da conferencia de publicacao (scripts/conferir-publicacao.mjs). Uma por (regra, arquivo), sempre com motivo. Excecao que nao casa com mais nada reprova: tire da lista.",
+  "enderecos_publicos": [
+    "corppane@nerdofertas.com"
+  ],
+  "usuarios_ficticios": [
+    "ana",
+    "bia",
+    "deploy",
+    "pessoa",
+    "alguem",
+    "u",
+    "dev",
+    "usuario",
+    "outro",
+    "maria_dev",
+    "x",
+    "user",
+    "runner"
+  ],
+  "excecoes": [
+    {
+      "regra": "caminho_hospedeira",
+      "arquivo": "scripts/gate-p10.mjs",
+      "motivo": "O gate de higiene define (e testa) os padroes que proibe"
+    },
+    {
+      "regra": "caminho_hospedeira",
+      "arquivo": "scripts/gate-p10.test.mjs",
+      "motivo": "O gate de higiene define (e testa) os padroes que proibe"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/agenda/tests/c6_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/conectores/tests/c5_cofres_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/nucleo-redesenho/tests/atualizacao_p11.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/servico/tests/n2d_c1_agentes_contas.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/servico/tests/n2d_c2_limites_failover.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "portal-testes/n4t-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "src/mascara.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "tests/adaptador_interno_b2.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "tests/login.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/agenda/tests/c6_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/arquivos-eventos/tests/c5_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/clientes-nativos/src/push_fcm.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/conectores/tests/c5_cofres_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/nucleo-redesenho/tests/atualizacao_p11.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/servidores/tests/dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/servidores/tests/ssh/t_exec.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/servidores/tests/ssh/t_tarefas.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "portal-testes/n3a-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "portal-testes/n4t-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "src/mascara.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "crates/agenda/tests/c6_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "crates/nucleo-redesenho/tests/atualizacao_p11.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "portal-testes/n3a-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "portal-testes/n4t-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/agenda/tests/c6_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/arquivos-eventos/tests/c5_arquivos_terminal.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/arquivos-eventos/tests/c5_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/arquivos-eventos/tests/c5_ecc_pacote_habilidades.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/clientes-nativos/tests/transportes_e_webauthn.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/conectores/src/c5_cofres/descoberta.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/conectores/tests/c5_cofres_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/conectores/tests/seguranca_e_integracao.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/equipe/tests/c3_auth_backup.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/equipe/tests/c3_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/fundacao/tests/unidade_e_seguranca.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/navegadores/tests/c7_dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/navegadores/tests/seguranca_e_integracao.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/nucleo-redesenho/tests/atualizacao_p11.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servico/src/c7_conectores.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servico/tests/i2i_versoes.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servidores/tests/dominio.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servidores/tests/ssh/t_exec.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servidores/tests/ssh/t_redator_borda.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/subir/tests/c4_ponte_ciclo.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/wiki/tests/seguranca_e_integracao.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "desktop-testes/ponte-e-isolamento.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "extensao-testes/protocolo-e-acoes.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "mobile-testes/url-guarda.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "oraculos/mcp_cliente.cases.jsonl",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/n3a-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/n4t-unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/unidade.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "scripts/chrome-online-gate.test.mjs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "src/login.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "src/mascara.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "src/tls.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "src/url_login.rs",
+      "motivo": "Exemplo ficticio em comentario ou teste embutido do codigo; conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "tests/limites_verificacao_b3.rs",
+      "motivo": "Fixture de teste com valor ficticio (redator, detector ou cofre); conferido na auditoria de 07/12/2026"
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/arquivos-eventos/tests/c5_cofre_itens.rs",
+      "motivo": "Valor falso de teste: o cofre recusa URL com credencial."
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/colab/tests/colab_integracao.rs",
+      "motivo": "Valor falso de teste: só o cabeçalho BEGIN RSA PRIVATE KEY, para a política de código recusar chave inline."
+    },
+    {
+      "regra": "caminho_home",
+      "arquivo": "crates/fundacao/tests/migracao_distribuicao.rs",
+      "motivo": "Pasta fictícia de uma letra em dado de teste do CHECK da migração de distribuição."
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/mcp/tests/ideias_catalogo.rs",
+      "motivo": "Valor falso de teste: confere que a ferramenta mascara a chave."
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/mcp/tests/shell_rapido_catalogo.rs",
+      "motivo": "Valor falso de teste: confere que a saída mascara a chave."
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/nuvem-arquivos/src/google_drive.rs",
+      "motivo": "Marcador de formato: o código compara a linha com o cabeçalho PEM para ler a chave da conta de serviço; não há chave."
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "crates/servico/tests/amostras/access_jwt.rs",
+      "motivo": "JWT de teste assinados com chave descartável já apagada; emissor equipe-teste, e-mail exemplo.invalid."
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "crates/servico/tests/c6_executor_e_importar.rs",
+      "motivo": "Valor falso de teste (JWT com assinatura abcdefghijklmnop): confere a máscara da saída do comando."
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "crates/servico/tests/chaves_importar.rs",
+      "motivo": "Valor falso de teste: PEM com corpo FALSO, para a importação recusar chave privada."
+    },
+    {
+      "regra": "segredo_anthropic",
+      "arquivo": "crates/servico/tests/i2f_ideias.rs",
+      "motivo": "Valor falso de teste: confere que o conector não vaza a chave."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servico/web/ativos/js/lazy/n3a-mascara-segredo.js",
+      "motivo": "Comentário que descreve o padrão de URL com usuário e senha que a máscara detecta."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "extensao-testes/citar-navegador.test.mjs",
+      "motivo": "Valor falso de teste: URL com usuário e senha que a extensão tem de limpar."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "extensao-testes/muse.test.mjs",
+      "motivo": "Valor falso de teste: URL com usuário e senha que a extensão tem de limpar."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/colab.test.mjs",
+      "motivo": "Valor falso de teste: URL de autorização com user:pass que a tela recusa."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/corppane-p1-p2-ui.test.mjs",
+      "motivo": "Valor falso de teste: URL com credencial que a tela mascara."
+    },
+    {
+      "regra": "segredo_openai",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_aws",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_slack",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_jwt",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_chave_privada",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "portal-testes/segredos-chat.test.mjs",
+      "motivo": "Valor falso de teste: detector de segredo colado no chat."
+    },
+    {
+      "regra": "segredo_openai",
+      "arquivo": "src/mascara.rs",
+      "motivo": "Valor falso de teste: teste da máscara."
+    }
+  ]
+}

@@ -1,0 +1,183 @@
+/* Sincronização em nuvem (R2, Google Drive, GitHub) — CSS preguiçoso.
+ * Só variáveis do sistema (claro, escuro e paletas), sem largura fixa que estoure 360–430 px,
+ * e alvos de toque >= 36 px em botões interativos. */
+
+.nuvem-selo {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  line-height: 1.25;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--marca-linha);
+  background: var(--marca-suave);
+  color: var(--texto);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nuvem-selo-so {
+  border-color: var(--vez-linha);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
+}
+
+.nuvem-selo-virtual {
+  border-style: dashed;
+  border-color: var(--marca-linha);
+  background: transparent;
+  color: var(--texto-2);
+}
+
+.arvore-item.arvore-somente-nuvem .arvore-nome {
+  color: var(--texto-2);
+}
+
+.arvore-item.arvore-pasta-virtual .arvore-nome {
+  font-style: italic;
+}
+
+.nuvem-faixa-vis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 0.9rem;
+  padding: 0.65rem 0.9rem;
+  margin: 0.5rem 0.75rem;
+  border-radius: var(--raio-2);
+  border: 1px solid var(--vez-linha);
+  background: var(--vez-suave);
+  color: var(--texto);
+  font-size: var(--t-apoio);
+}
+
+.nuvem-faixa-txt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  flex: 1 1 14rem;
+}
+
+.nuvem-faixa-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.nuvem-faixa-acoes button {
+  min-height: 36px;
+}
+
+.nuvem-painel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.nuvem-painel button,
+.nuvem-painel .botao.pequeno,
+.nuvem-painel .sub-aba,
+.nuvem-faixa-vis button,
+.nuvem-faixa-vis .botao.pequeno {
+  height: auto;
+  min-height: 36px;
+}
+
+.nuvem-painel .sub-aba[aria-selected="true"] .n4t-cont {
+  color: var(--vez-sobre);
+}
+
+.nuvem-filtros {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.nuvem-filtros button {
+  min-height: 36px;
+}
+
+.nuvem-acoes-cel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.nuvem-acoes-cel button {
+  min-height: 36px;
+}
+
+.nuvem-caminho {
+  font-family: var(--f-mono);
+  font-size: 0.82rem;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.nuvem-cofre-linha {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.nuvem-cofre-linha .campo {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.nuvem-campos-prov {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.75rem;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--painel);
+}
+
+.nuvem-ajuda {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+}
+
+.nuvem-chk-linha {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+.nuvem-chk-linha input[type='checkbox'] {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-top: 0.1rem;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .nuvem-faixa-vis {
+    margin: 0.45rem 0.5rem;
+    padding: 0.6rem 0.7rem;
+  }
+  .nuvem-faixa-acoes {
+    width: 100%;
+  }
+  .nuvem-painel .botao.pequeno,
+  .nuvem-painel .sub-aba,
+  .nuvem-faixa-acoes button,
+  .nuvem-faixa-acoes .botao.pequeno,
+  .nuvem-acoes-cel button,
+  .nuvem-filtros button {
+    min-height: 40px;
+  }
+}

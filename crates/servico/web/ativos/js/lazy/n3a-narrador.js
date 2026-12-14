@@ -1,0 +1,522 @@
+// P2 leve · Narrador Fase 1 só no navegador (Web Speech API, zero chamada de TTS ao servidor).
+// Carregado sob demanda via n3a-conversa.js (0 B na Faixa 1).
+// CSP C-8 / Trusted Types: só h(), createElementNS e textContent; zero estilo inline.
+// W-95 / PS-C2: parada limpa em estado-limpo, area-trocada, sessao-saindo e fechamento da conversa.
+
+import { h, botao } from '../dom.js';
+import { avisar } from '../dialogos.js';
+import { ouvir } from '../estado.js';
+import { inserirAntes } from './n3a-compositor.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+export const VELOCIDADES = [0.75, 1, 1.25, 1.5, 2];
+export const MAX_CHARS_FRASE = 220;
+
+export function formatarVelocidade(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '1×';
+  return n === 1 ? '1×' : `${String(n).replace('.', ',')}×`;
+}
+
+export function proximaVelocidade(atual = 1) {
+  const idx = VELOCIDADES.indexOf(Number(atual));
+  return VELOCIDADES[(idx + 1) % VELOCIDADES.length];
+}
+
+export function garantirCssNarrador() {
+  if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-narrador')) return;
+  if (!/^https?:/.test(import.meta.url)) return;
+  const link = h('link', {
+    id: 'css-lazy-n3a-narrador',
+    rel: 'stylesheet',
+    href: new URL('../../css/lazy/n3a-narrador.css', import.meta.url).href,
+  });
+  if (document.head) document.head.append(link);
+}
+
+/** Cria SVG próprio no lazy sem mexer em dom.js (Faixa 1 intacta). */
+function criarSvg(caminhos) {
+  if (typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
+    return h('span.n3a-narrar-ico', { 'aria-hidden': 'true' });
+  }
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'n3a-narrar-ico');
+  for (const d of caminhos) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+const iconeAltoFalante = () => criarSvg([
+  'M11 5L6 9H2v6h4l5 4V5z',
+  'M15.5 8.5a5 5 0 0 1 0 7',
+  'M18.5 5.5a9 9 0 0 1 0 13',
+]);
+const iconePausar = () => criarSvg(['M8 5v14', 'M16 5v14']);
+const iconeTocar = () => criarSvg(['M7 5l12 7-12 7V5z']);
+const iconePular = () => criarSvg(['M5 5l9 7-9 7V5z', 'M19 5v14']);
+const iconeParar = () => criarSvg(['M6 6h12v12H6z']);
+
+/** Verifica suporte à Web Speech API no ambiente atual. */
+export function narradorSuportado(g = globalThis) {
+  return Boolean(g && g.speechSynthesis && typeof g.SpeechSynthesisUtterance === 'function');
+}
+
+/**
+ * Escolhe a melhor voz `pt-BR`, dando preferência estrita a `voice.localService === true`
+ * (evita dependência de rede e falhas silenciosas em nuvem).
+ */
+export function escolherVozPtBr(vozes) {
+  const lista = Array.isArray(vozes) ? vozes.filter((v) => v && typeof v.lang === 'string') : [];
+  const ehPtBr = (v) => /^pt[-_]br$/i.test(v.lang.trim());
+  const ehPt = (v) => /^pt([-_]|$)/i.test(v.lang.trim());
+  return lista.find((v) => ehPtBr(v) && v.localService === true)
+    || lista.find((v) => ehPt(v) && v.localService === true)
+    || lista.find((v) => ehPtBr(v))
+    || lista.find((v) => ehPt(v))
+    || null;
+}
+
+function coletarTextoSemCodigo(no) {
+  if (!no) return '';
+  if (no.nodeType === 3) return no.textContent || '';
+  const tag = String(no.tagName || '').toUpperCase();
+  if (tag === 'PRE' || tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE') return '';
+  if (no.classList && (no.classList.contains('codigo-bloco') || no.classList.contains('m73-bt'))) return '';
+  const filhos = no.childNodes || no.children || [];
+  const partes = [];
+  for (const f of filhos) {
+    const t = coletarTextoSemCodigo(f);
+    if (t) partes.push(t);
+  }
+  const bloco = /^(P|DIV|LI|H[1-6]|BLOCKQUOTE|TR|DT|DD|BR)$/.test(tag);
+  return bloco ? `\n${partes.join(' ')}\n` : partes.join('');
+}
+
+/**
+ * Extrai texto falável de `.prosa`, removendo `.codigo-bloco`, `pre` e botões internos.
+ */
+export function extrairTextoFalavel(prosaEl) {
+  if (!prosaEl) return '';
+  if (typeof prosaEl === 'string') return prosaEl.replace(/\s+/g, ' ').trim();
+  const bruto = coletarTextoSemCodigo(prosaEl);
+  return bruto
+    .replace(/\r/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n+ */g, '\n')
+    .trim();
+}
+
+/**
+ * Fatia texto em frases curtas (<= `maxChars`, padrão 220) para evitar a trava de ~15 s
+ * da Web Speech API do Chrome em utterances longas.
+ */
+export function fatiarFrases(texto, maxChars = MAX_CHARS_FRASE) {
+  const lim = Math.max(40, Number(maxChars) || MAX_CHARS_FRASE);
+  const limpo = String(texto || '').trim();
+  if (!limpo) return [];
+  const paragrafos = limpo.split(/\n+/).map((p) => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const saida = [];
+
+  const quebrarLonga = (trecho) => {
+    let resto = trecho.trim();
+    while (resto.length > lim) {
+      let corte = -1;
+      for (const sep of ['; ', ': ', ', ', ' — ', ' - ', ' ']) {
+        const i = resto.lastIndexOf(sep, lim);
+        if (i >= Math.floor(lim * 0.4)) {
+          corte = i + sep.length;
+          break;
+        }
+      }
+      if (corte <= 0) {
+        const esp = resto.lastIndexOf(' ', lim);
+        corte = esp > 0 ? esp + 1 : lim;
+      }
+      const pedaco = resto.slice(0, corte).trim();
+      if (pedaco) saida.push(pedaco);
+      resto = resto.slice(corte).trim();
+    }
+    if (resto) saida.push(resto);
+  };
+
+  for (const par of paragrafos) {
+    const frases = par.split(/(?<=[.!?…])\s+/u).map((f) => f.trim()).filter(Boolean);
+    for (const f of frases) {
+      if (f.length <= lim) saida.push(f);
+      else quebrarLonga(f);
+    }
+  }
+  return saida;
+}
+
+// ---------------------------------------------------------------------------
+// Controlador global único (uma conversa falando por vez; parada limpa W-95/PS-C2)
+// ---------------------------------------------------------------------------
+
+let velocidadeAtual = 1;
+let ativo = null; // { ctrl, itens: [{ texto, turnoEl, bt }], idx, pausado, geracao, g }
+let ouvintesGlobais = false;
+
+function garantirOuvintesGlobais() {
+  if (ouvintesGlobais) return;
+  ouvintesGlobais = true;
+  ouvir('estado-limpo', () => pararNarrador());
+  ouvir('area-trocada', () => pararNarrador());
+  ouvir('sessao-saindo', () => pararNarrador());
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => pararNarrador());
+  }
+}
+
+export function estadoNarrador() {
+  if (!ativo) return { ativo: false, pausado: false, idx: 0, total: 0, velocidade: velocidadeAtual };
+  return {
+    ativo: true,
+    pausado: ativo.pausado,
+    idx: ativo.idx,
+    total: ativo.itens.length,
+    velocidade: velocidadeAtual,
+    sessao: ativo.ctrl.c.sessao,
+  };
+}
+
+function limparEstadoBotoes(ctrl) {
+  if (!ctrl || !ctrl.c || !ctrl.c.lt) return;
+  for (const bt of ctrl.c.lt.querySelectorAll('button[data-acao="narrar-turno"]')) {
+    bt.setAttribute('aria-pressed', 'false');
+    bt.setAttribute('aria-label', 'Ouvir esta resposta');
+    bt.setAttribute('title', 'Ouvir esta resposta');
+  }
+}
+
+function pintarBarra(ctrl) {
+  if (!ctrl) return;
+  const ehDono = ativo && ativo.ctrl === ctrl;
+  ctrl.bar.hidden = !ehDono;
+  limparEstadoBotoes(ctrl);
+  if (!ehDono) return;
+
+  const it = ativo.itens[ativo.idx];
+  if (it && it.bt && it.bt.isConnected) {
+    it.bt.setAttribute('aria-pressed', 'true');
+    it.bt.setAttribute('aria-label', 'Parar leitura desta resposta');
+    it.bt.setAttribute('title', 'Parar leitura desta resposta');
+  }
+
+  const pos = `${Math.min(ativo.idx + 1, ativo.itens.length)}/${ativo.itens.length}`;
+  ctrl.status.textContent = ativo.pausado ? `Pausado · ${pos}` : `Lendo · ${pos}`;
+
+  ctrl.btPausar.setAttribute('aria-pressed', ativo.pausado ? 'true' : 'false');
+  ctrl.btPausar.replaceChildren(
+    ativo.pausado ? iconeTocar() : iconePausar(),
+    h('span', ativo.pausado ? 'Retomar' : 'Pausar'),
+  );
+  ctrl.btPausar.setAttribute('aria-label', ativo.pausado ? 'Retomar leitura' : 'Pausar leitura');
+
+  const velTxt = formatarVelocidade(velocidadeAtual);
+  ctrl.btVel.textContent = velTxt;
+  ctrl.btVel.setAttribute('aria-label', `Velocidade ${velTxt}. Trocar velocidade`);
+  ctrl.btVel.setAttribute('title', `Velocidade ${velTxt} (clique para alternar)`);
+
+  ctrl.btPular.disabled = ativo.idx + 1 >= ativo.itens.length;
+}
+
+function falarIndiceAtual(g) {
+  if (!ativo) return;
+  const atual = ativo;
+  const synth = g.speechSynthesis;
+  const Utterance = g.SpeechSynthesisUtterance;
+  if (!synth || typeof Utterance !== 'function') {
+    pararNarrador();
+    return;
+  }
+  const it = atual.itens[atual.idx];
+  if (!it) {
+    pararNarrador();
+    return;
+  }
+
+  const ger = ++atual.geracao;
+  const utt = new Utterance(it.texto);
+  utt.lang = 'pt-BR';
+  utt.rate = velocidadeAtual;
+  if (typeof synth.getVoices === 'function') {
+    const voz = escolherVozPtBr(synth.getVoices());
+    if (voz) utt.voice = voz;
+  }
+  utt.onend = () => {
+    if (!ativo || ativo !== atual || ativo.geracao !== ger || ativo.pausado) return;
+    if (ativo.idx + 1 < ativo.itens.length) {
+      ativo.idx += 1;
+      pintarBarra(ativo.ctrl);
+      falarIndiceAtual(g);
+    } else {
+      pararNarrador();
+    }
+  };
+  utt.onerror = (ev) => {
+    if (!ativo || ativo !== atual || ativo.geracao !== ger) return;
+    const err = ev && ev.error;
+    if (err === 'canceled' || err === 'interrupted') return;
+    if (ativo.idx + 1 < ativo.itens.length) {
+      ativo.idx += 1;
+      pintarBarra(ativo.ctrl);
+      falarIndiceAtual(g);
+    } else {
+      pararNarrador();
+    }
+  };
+
+  // Chamada síncrona no gesto do usuário (destravamento iOS/Android)
+  synth.speak(utt);
+}
+
+/** Para a leitura ativa de forma limpa e cancela a fila do navegador. */
+export function pararNarrador() {
+  const prev = ativo;
+  ativo = null;
+  const g = (prev && prev.g) || globalThis;
+  if (g && g.speechSynthesis && typeof g.speechSynthesis.cancel === 'function') {
+    try { g.speechSynthesis.cancel(); } catch { /* ignora */ }
+  }
+  if (prev) {
+    prev.geracao += 1;
+    pintarBarra(prev.ctrl);
+  }
+  return Boolean(prev);
+}
+
+/**
+ * Inicia leitura síncrona (dentro do handler de clique para destravar áudio em iOS/Android).
+ * `itens`: `[{ texto, turnoEl, bt }]`.
+ */
+export function iniciarLeitura(ctrl, itens, g = globalThis) {
+  if (!narradorSuportado(g)) {
+    avisar('Leitura por voz não disponível neste navegador.', true);
+    return false;
+  }
+  const validos = (Array.isArray(itens) ? itens : []).filter((x) => x && x.texto);
+  if (!validos.length) {
+    avisar('Não há texto falável nesta resposta.');
+    return false;
+  }
+
+  const prev = ativo;
+  ativo = null;
+  if (g.speechSynthesis && typeof g.speechSynthesis.cancel === 'function') {
+    try { g.speechSynthesis.cancel(); } catch { /* ignora */ }
+  }
+  if (prev && prev.ctrl !== ctrl) pintarBarra(prev.ctrl);
+
+  ativo = { ctrl, itens: validos, idx: 0, pausado: false, geracao: 0, g };
+  pintarBarra(ctrl);
+  falarIndiceAtual(g);
+  return true;
+}
+
+function alternarPausa(ctrl) {
+  if (!ativo || ativo.ctrl !== ctrl) return;
+  const synth = ativo.g.speechSynthesis;
+  if (!ativo.pausado) {
+    ativo.pausado = true;
+    if (synth && typeof synth.pause === 'function') {
+      try { synth.pause(); } catch { /* ignora */ }
+    }
+    pintarBarra(ctrl);
+  } else {
+    ativo.pausado = false;
+    pintarBarra(ctrl);
+    if (synth && synth.paused && typeof synth.resume === 'function') {
+      try { synth.resume(); return; } catch { /* cai no restart do pedaço atual */ }
+    }
+    if (synth && typeof synth.cancel === 'function') {
+      try { synth.cancel(); } catch { /* ignora */ }
+    }
+    falarIndiceAtual(ativo.g);
+  }
+}
+
+function ciclarVelocidade(ctrl) {
+  velocidadeAtual = proximaVelocidade(velocidadeAtual);
+  if (!ativo || ativo.ctrl !== ctrl) return;
+  pintarBarra(ctrl);
+  if (!ativo.pausado) {
+    const synth = ativo.g.speechSynthesis;
+    if (synth && typeof synth.cancel === 'function') {
+      try { synth.cancel(); } catch { /* ignora */ }
+    }
+    falarIndiceAtual(ativo.g);
+  }
+}
+
+function pularFrase(ctrl) {
+  if (!ativo || ativo.ctrl !== ctrl) return;
+  if (ativo.idx + 1 >= ativo.itens.length) {
+    pararNarrador();
+    return;
+  }
+  ativo.idx += 1;
+  ativo.pausado = false;
+  const synth = ativo.g.speechSynthesis;
+  if (synth && typeof synth.cancel === 'function') {
+    try { synth.cancel(); } catch { /* ignora */ }
+  }
+  pintarBarra(ctrl);
+  falarIndiceAtual(ativo.g);
+}
+
+// ---------------------------------------------------------------------------
+// Integração com Conversa (rodapé de cada .turno-agente + item "Ler tudo" no ⋯)
+// ---------------------------------------------------------------------------
+
+export function enriquecerTurnosNarrador(c, g = globalThis) {
+  if (!c || !c.lt || !c.n3aNarrador) return 0;
+  let adicionados = 0;
+  for (const turno of c.lt.querySelectorAll('.turno-agente')) {
+    const corpo = turno.querySelector('.turno-corpo');
+    const prosa = turno.querySelector('.prosa');
+    if (!corpo || !prosa) continue;
+    if (corpo.querySelector('.n3a-turno-rodape')) continue;
+
+    const bt = h('button.botao.fantasma.icone.n3a-narrar-turno', {
+      type: 'button',
+      'data-acao': 'narrar-turno',
+      'aria-pressed': 'false',
+      'aria-label': 'Ouvir esta resposta',
+      title: 'Ouvir esta resposta',
+    }, iconeAltoFalante());
+
+    bt.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // Se já está lendo este mesmo turno, o segundo clique para
+      if (ativo && ativo.ctrl === c.n3aNarrador && ativo.itens[ativo.idx] && ativo.itens[ativo.idx].bt === bt) {
+        pararNarrador();
+        return;
+      }
+      const texto = extrairTextoFalavel(prosa);
+      const frases = fatiarFrases(texto);
+      const itens = frases.map((f) => ({ texto: f, turnoEl: turno, bt }));
+      iniciarLeitura(c.n3aNarrador, itens, g);
+    });
+
+    corpo.append(h('div.n3a-turno-rodape', bt));
+    adicionados += 1;
+  }
+  return adicionados;
+}
+
+export function lerTodaConversa(c, g = globalThis) {
+  if (!c || !c.lt || !c.n3aNarrador) return false;
+  enriquecerTurnosNarrador(c, g);
+  const itens = [];
+  for (const turno of c.lt.querySelectorAll('.turno-agente')) {
+    const prosa = turno.querySelector('.prosa');
+    const bt = turno.querySelector('button[data-acao="narrar-turno"]');
+    if (!prosa) continue;
+    const texto = extrairTextoFalavel(prosa);
+    for (const f of fatiarFrases(texto)) {
+      itens.push({ texto: f, turnoEl: turno, bt });
+    }
+  }
+  if (!itens.length) {
+    avisar('Nenhuma resposta com texto para ler nesta conversa.');
+    return false;
+  }
+  return iniciarLeitura(c.n3aNarrador, itens, g);
+}
+
+/** Liga o narrador a uma instância de `Conversa` (idempotente). */
+export function ligarNarrador(c, g = globalThis) {
+  if (!c || c.n3aNarrador) return false;
+  garantirCssNarrador();
+  garantirOuvintesGlobais();
+
+  const status = h('span.n3a-narrador-status', { 'aria-live': 'polite' }, 'Lendo');
+  const btPausar = h('button.botao.pequeno.n3a-narrador-bt', {
+    type: 'button',
+    'data-acao': 'narrar-pausar',
+    'aria-pressed': 'false',
+    'aria-label': 'Pausar leitura',
+  }, iconePausar(), h('span', 'Pausar'));
+  const btVel = h('button.botao.pequeno.n3a-narrador-bt', {
+    type: 'button',
+    'data-acao': 'narrar-velocidade',
+    'aria-label': `Velocidade ${formatarVelocidade(velocidadeAtual)}. Trocar velocidade`,
+    title: 'Alterar velocidade da leitura',
+  }, formatarVelocidade(velocidadeAtual));
+  const btPular = h('button.botao.pequeno.n3a-narrador-bt', {
+    type: 'button',
+    'data-acao': 'narrar-pular',
+    'aria-label': 'Pular frase',
+  }, iconePular(), h('span', 'Pular'));
+  const btParar = h('button.botao.pequeno.perigo.n3a-narrador-bt', {
+    type: 'button',
+    'data-acao': 'narrar-parar',
+    'aria-label': 'Parar leitura',
+  }, iconeParar(), h('span', 'Parar'));
+
+  const bar = h('div.n3a-narrador-bar', {
+    hidden: true,
+    role: 'region',
+    'aria-label': 'Narrador da conversa',
+    'data-n3a-narrador': '1',
+  },
+    h('div.n3a-narrador-info', iconeAltoFalante(), status),
+    h('div.n3a-narrador-controles', btPausar, btVel, btPular, btParar),
+  );
+
+  const ctrl = { c, bar, status, btPausar, btVel, btPular, btParar, obs: null };
+  c.n3aNarrador = ctrl;
+
+  btPausar.addEventListener('click', () => alternarPausa(ctrl));
+  btVel.addEventListener('click', () => ciclarVelocidade(ctrl));
+  btPular.addEventListener('click', () => pularFrase(ctrl));
+  btParar.addEventListener('click', () => pararNarrador());
+
+  if (c.rodape) {
+    inserirAntes(c.rodape, bar, c.rodape.firstChild);
+  } else if (c.raiz) {
+    c.raiz.append(bar);
+  }
+
+  // Item "Ler tudo (esta conversa)" no menu ⋯ da conversa
+  if (c.menu) {
+    const btMenuLer = botao('Ler tudo (esta conversa)', {
+      classe: 'fantasma',
+      role: 'menuitem',
+      'data-acao': 'narrar-tudo',
+    }, () => {
+      if (typeof c.fecharMenu === 'function') c.fecharMenu();
+      lerTodaConversa(c, g);
+    });
+    inserirAntes(c.menu, btMenuLer, c.btMenuParar);
+    ctrl.btMenuLer = btMenuLer;
+  }
+
+  enriquecerTurnosNarrador(c, g);
+
+  if (c.lt && typeof MutationObserver === 'function') {
+    ctrl.obs = new MutationObserver(() => enriquecerTurnosNarrador(c, g));
+    ctrl.obs.observe(c.lt, { childList: true });
+  }
+
+  if (Array.isArray(c.desligar)) {
+    c.desligar.push(() => {
+      if (ctrl.obs) { ctrl.obs.disconnect(); ctrl.obs = null; }
+      if (ativo && ativo.ctrl === ctrl) pararNarrador();
+    });
+  }
+
+  return true;
+}

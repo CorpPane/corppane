@@ -1,0 +1,425 @@
+// Menu lateral (.rail), seletor de Áreas, bloco dedicado de Orquestração,
+// bloco de Apps (até 6 fixados 20×20 + Mais apps), gaveta mobile e barra inferior fixa (56 px).
+// 100% compatível com CSP C-8 / Trusted Types (PS-C3, PS-C4) e revelação M-73.
+
+import { h, botao, limpar, icone } from './dom.js';
+import {
+  estado, ouvir, emitir, normalizarCorArea, validarLista, ESTADOS_RAIL,
+  contarPendenciasOutrasAreas, contarPendentes, contarAtencaoCaixa, contarSubirEsperando,
+  souAdmin, ehSoApps, lerPref, salvarPref,
+} from './estado.js';
+import { revelarEm } from './revelar.js';
+import { txt } from './util.js';
+
+const $ = (id) => document.getElementById(id);
+
+const TONS_APP = ['t0', 't1', 't2', 't3', 't4', 't5'];
+
+function tomDoNome(nome) {
+  let acc = 0;
+  const s = String(nome || '');
+  for (let i = 0; i < s.length; i++) acc = (acc * 31 + s.charCodeAt(i)) >>> 0;
+  return TONS_APP[acc % TONS_APP.length];
+}
+
+function textoComM73(classe, valor) {
+  const sp = h(`span${classe ? '.' + classe : ''}`);
+  revelarEm(sp, txt(valor));
+  return sp;
+}
+
+export class Sidebar {
+  constructor(opcoes = {}) {
+    this.aoNavegar = opcoes.aoNavegar || (() => {});
+    this.aoTrocarArea = opcoes.aoTrocarArea || (() => {});
+    this.aoNovaArea = opcoes.aoNovaArea || (() => {});
+    this.aoGerenciarAreas = opcoes.aoGerenciarAreas || (() => {});
+    this.aoAbrirApp = opcoes.aoAbrirApp || (() => {});
+    this.aoLancarApps = opcoes.aoLancarApps || (() => {});
+    this.aoAlternarPainelLat = opcoes.aoAlternarPainelLat || (() => {});
+    this.aoNovoPedido = opcoes.aoNovoPedido || (() => {});
+    this.aoBusca = opcoes.aoBusca || (() => {});
+    this.aoTema = opcoes.aoTema || (() => {});
+    this.aoAbrirAbasMobile = opcoes.aoAbrirAbasMobile || (() => {});
+    this.aoNovaAba = opcoes.aoNovaAba || (() => {});
+
+    this.casca = $('casca');
+    this.rail = $('rail');
+    this.veu = $('rail-veu');
+    this.btRecolher = $('bt-rail-recolher');
+    this.btArea = $('bt-area');
+    this.menuArea = $('menu-area');
+    this.areaCor = $('area-cor');
+    this.areaNome = $('area-nome');
+    this.areaSinal = $('area-sinal');
+    this.appsLista = $('rail-apps-lista');
+    this.btMaisApps = $('bt-rail-mais-apps');
+
+    // Mobile topo + barra inferior
+    this.btMobMenu = $('bt-mob-menu');
+    this.mobSinal = $('mob-menu-sinal');
+    this.mobAreaCor = $('mob-area-cor');
+    this.mobAreaNome = $('mob-area-nome');
+    this.btMobAbas = $('bt-mob-abas');
+    this.mobAbasCont = $('mob-abas-cont');
+    this.btMobNova = $('bt-mob-nova');
+
+    this.gavetaAberta = false;
+    this.estadoRail = validarLista(lerPref('nucleo.rail'), ESTADOS_RAIL, 'aberta');
+    this.preparar();
+  }
+
+  preparar() {
+    this.aplicarEstadoRail(this.estadoRail, false);
+
+    if (this.btRecolher) {
+      this.btRecolher.addEventListener('click', () => this.alternarRail());
+    }
+    if (this.btArea) {
+      this.btArea.addEventListener('click', () => this.alternarMenuArea());
+    }
+    if (this.btMobMenu) {
+      this.btMobMenu.addEventListener('click', () => this.alternarGaveta());
+    }
+    if (this.veu) {
+      this.veu.addEventListener('click', () => this.fecharGaveta(true));
+    }
+    if (this.btMobAbas) {
+      this.btMobAbas.addEventListener('click', () => this.aoAbrirAbasMobile());
+    }
+    if (this.btMobNova) {
+      this.btMobNova.addEventListener('click', () => this.aoNovaAba());
+    }
+    if ($('bt-lanc-apps')) {
+      $('bt-lanc-apps').addEventListener('click', () => this.aoLancarApps());
+    }
+    if (this.btMaisApps) {
+      this.btMaisApps.addEventListener('click', () => {
+        this.fecharGaveta();
+        this.aoNavegar('apps');
+      });
+    }
+    if ($('bt-tema-rapido')) {
+      $('bt-tema-rapido').addEventListener('click', () => this.aoTema());
+    }
+    if ($('bt-sino')) {
+      $('bt-sino').addEventListener('click', () => {
+        this.fecharGaveta();
+        this.aoNavegar('porti', 'avisos');
+      });
+    }
+
+    // Barra inferior fixa mobile (56px): Caixa | Por ti | Conversas | Mesa
+    const mobMapa = [
+      ['mob-nav-caixa', () => this.aoNavegar('caixa')],
+      ['mob-nav-porti', () => this.aoNavegar('porti')],
+      ['mob-nav-conversas', () => this.aoNavegar('conversas')],
+      ['mob-nav-mesa', () => this.aoAlternarPainelLat('arquivos')],
+    ];
+    for (const [id, fn] of mobMapa) {
+      const el = $(id);
+      if (el) el.addEventListener('click', () => { this.fecharGaveta(); fn(); });
+    }
+
+    document.addEventListener('pointerdown', (e) => {
+      if (this.menuArea && !this.menuArea.hidden && !e.target.closest('#area-wrap')) {
+        this.fecharMenuArea();
+      }
+    });
+
+    ouvir('areas-lista', () => this.renderArea());
+    ouvir('area-trocada', () => this.renderArea());
+    ouvir('orq-estado', () => this.atualizarBadges());
+    ouvir('contador', () => this.atualizarBadges());
+    ouvir('sessoes-lista', () => this.atualizarBadges());
+    ouvir('apps-lista', () => this.renderApps());
+    // W-95: sair / 401 tira da barra o nome da área, o menu de áreas, os apps fixados e os selos.
+    ouvir('estado-limpo', () => this.zerar());
+  }
+
+  zerar() {
+    this.fecharMenuArea();
+    this.fecharGaveta();
+    if (this.menuArea) this.menuArea.replaceChildren();
+    for (const el of [this.areaNome, this.mobAreaNome, this.appsLista]) if (el) el.replaceChildren();
+    if (this.areaSinal) {
+      this.areaSinal.hidden = true;
+      this.areaSinal.textContent = '0';
+    }
+    if (this.btArea) this.btArea.setAttribute('aria-label', 'Trocar área');
+    if (this.btMaisApps) this.btMaisApps.hidden = true;
+    this.atualizarBadges();
+    this.marcarAtiva('', 'fechado');
+  }
+
+  aplicarEstadoRail(valor, salvar = true) {
+    const v = validarLista(valor, ESTADOS_RAIL, 'aberta');
+    this.estadoRail = v;
+    if (this.casca) this.casca.setAttribute('data-rail', v);
+    if (this.btRecolher) {
+      const aberta = v === 'aberta';
+      this.btRecolher.setAttribute('aria-expanded', aberta ? 'true' : 'false');
+      this.btRecolher.setAttribute('aria-label', aberta ? 'Recolher menu lateral (Ctrl B)' : 'Expandir menu lateral (Ctrl B)');
+      this.btRecolher.setAttribute('title', aberta ? 'Recolher menu lateral (Ctrl+B)' : 'Expandir menu lateral (Ctrl+B)');
+    }
+    if (salvar) salvarPref('nucleo.rail', v);
+  }
+
+  alternarRail() {
+    this.aplicarEstadoRail(this.estadoRail === 'aberta' ? 'recolhida' : 'aberta', true);
+  }
+
+  aplicarModoCasca() {
+    if (!this.casca) return;
+    const modo = ehSoApps() ? 'so_apps' : 'completo';
+    this.casca.setAttribute('data-modo-casca', modo);
+  }
+
+  alternarGaveta(forcar) {
+    const abrir = typeof forcar === 'boolean' ? forcar : !this.gavetaAberta;
+    this.gavetaAberta = abrir;
+    if (this.rail) this.rail.classList.toggle('gaveta-aberta', abrir);
+    if (this.veu) this.veu.hidden = !abrir;
+    if (this.btMobMenu) this.btMobMenu.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+    if (abrir && this.rail) {
+      const primeiro = this.rail.querySelector('button:not([hidden]), a:not([hidden])');
+      if (primeiro) primeiro.focus();
+    }
+  }
+
+  fecharGaveta(focar = false) {
+    if (!this.gavetaAberta) return;
+    this.gavetaAberta = false;
+    if (this.rail) this.rail.classList.remove('gaveta-aberta');
+    if (this.veu) this.veu.hidden = true;
+    if (this.btMobMenu) {
+      this.btMobMenu.setAttribute('aria-expanded', 'false');
+      if (focar) this.btMobMenu.focus();
+    }
+  }
+
+  fecharMenuArea(focar = false) {
+    if (!this.menuArea || this.menuArea.hidden) return;
+    this.menuArea.hidden = true;
+    if (this.btArea) {
+      this.btArea.setAttribute('aria-expanded', 'false');
+      if (focar) this.btArea.focus();
+    }
+  }
+
+  alternarMenuArea() {
+    if (!this.menuArea) return;
+    const abrir = this.menuArea.hidden;
+    if (abrir) {
+      this.renderMenuArea();
+      this.menuArea.hidden = false;
+      if (this.btArea) this.btArea.setAttribute('aria-expanded', 'true');
+      const primeiro = this.menuArea.querySelector('button');
+      if (primeiro) primeiro.focus();
+    } else {
+      this.fecharMenuArea();
+    }
+  }
+
+  renderArea() {
+    const semArea = estado.areas.length === 0;
+    const atual = semArea
+      ? { id: '', nome: 'Sem área', cor: 'neutro', pendencias: 0 }
+      : (estado.areas.find((a) => a.id === estado.areaAtiva) || estado.areas[0]);
+    const cor = normalizarCorArea(atual.cor);
+    const outras = contarPendenciasOutrasAreas();
+
+    if (this.areaCor) this.areaCor.setAttribute('data-cor-area', cor);
+    if (this.areaNome) {
+      this.areaNome.replaceChildren();
+      revelarEm(this.areaNome, atual.nome || atual.id);
+    }
+    if (this.areaSinal) {
+      this.areaSinal.hidden = outras === 0;
+      this.areaSinal.textContent = String(outras);
+      this.areaSinal.setAttribute('title', `${outras} pendência(s) em outras áreas`);
+    }
+    if (this.btArea) {
+      this.btArea.setAttribute('aria-label', `Área ativa: ${atual.nome}${outras ? `, ${outras} pendências em outras áreas` : ''}. Trocar área`);
+    }
+    if (this.mobAreaCor) this.mobAreaCor.setAttribute('data-cor-area', cor);
+    if (this.mobAreaNome) {
+      this.mobAreaNome.replaceChildren();
+      revelarEm(this.mobAreaNome, atual.nome || atual.id);
+    }
+    if (this.mobSinal) {
+      this.mobSinal.hidden = outras === 0 && contarPendentes() === 0;
+    }
+    if (this.menuArea && !this.menuArea.hidden) this.renderMenuArea();
+  }
+
+  renderMenuArea() {
+    if (!this.menuArea) return;
+    const ativas = estado.areas.filter((a) => !a.arquivada);
+    const itens = ativas.map((a) => {
+      const ehAtual = a.id === estado.areaAtiva;
+      const cor = normalizarCorArea(a.cor);
+      const b = h('button.botao.fantasma.area-op', {
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-checked': ehAtual ? 'true' : 'false',
+        'data-area-id': a.id,
+        classe: ehAtual ? 'ativa' : '',
+      },
+        h('span.area-cor', { 'data-cor-area': cor, 'aria-hidden': 'true' }),
+        textoComM73('area-op-nome', a.nome || a.id),
+        a.pendencias > 0 ? h('span.contador-vez', { 'aria-label': `${a.pendencias} esperando` }, String(a.pendencias)) : null,
+      );
+      b.addEventListener('click', () => {
+        this.fecharMenuArea();
+        this.fecharGaveta();
+        if (!ehAtual) this.aoTrocarArea(a.id);
+      });
+      return b;
+    });
+
+    const podeGerir = souAdmin() && estado.eu && estado.eu.tipo_ator === 'pessoa';
+    const acoes = podeGerir
+      ? h('div.area-menu-acoes',
+        botao('Nova área', { classe: 'fantasma pequeno', icone: 'novo', 'data-acao': 'nova-area' }, () => {
+          this.fecharMenuArea();
+          this.fecharGaveta();
+          this.aoNovaArea();
+        }),
+        botao('Gerenciar áreas', { classe: 'fantasma pequeno', 'data-acao': 'gerenciar-areas' }, () => {
+          this.fecharMenuArea();
+          this.fecharGaveta();
+          this.aoGerenciarAreas();
+        }),
+      )
+      : null;
+
+    limpar(this.menuArea,
+      h('div.area-menu-cab', h('strong', 'Áreas de trabalho')),
+      h('div.area-menu-lista', itens),
+      acoes,
+    );
+  }
+
+  renderApps() {
+    if (!this.appsLista) return;
+    const todos = Array.isArray(estado.apps) ? estado.apps : [];
+    const fixIds = Array.isArray(estado.appsFixados) && estado.appsFixados.length
+      ? estado.appsFixados
+      : todos.filter((a) => a && a.origem !== 'comunidade').slice(0, 6).map((a) => a.slug || a.id);
+    const fixados = fixIds
+      .map((id) => todos.find((a) => a && (a.slug === id || a.id === id)))
+      .filter(Boolean)
+      .slice(0, 6);
+
+    const itens = fixados.map((app) => {
+      const slug = txt(app.slug || app.id);
+      const nome = txt(app.nome, slug);
+      const inicial = nome.slice(0, 1).toUpperCase() || 'A';
+      const externo = app.modo_abertura !== 'aba_isolada';
+      const b = h('button.rail-item.rail-app-item', {
+        type: 'button',
+        'data-app-slug': slug,
+        title: nome,
+      },
+        h(`span.appic.appic-p.${tomDoNome(nome)}`, { 'aria-hidden': 'true' }, inicial),
+        textoComM73('rail-txt', nome),
+        externo ? h('span.rail-ext', { 'aria-hidden': 'true' }, '↗') : null,
+      );
+      b.addEventListener('click', () => {
+        this.fecharGaveta();
+        this.aoAbrirApp(app);
+      });
+      return b;
+    });
+
+    limpar(this.appsLista, itens);
+    if (this.btMaisApps) {
+      const sobra = Math.max(0, todos.length - fixados.length);
+      this.btMaisApps.hidden = sobra === 0;
+      this.btMaisApps.textContent = `Mais apps (${sobra})`;
+    }
+  }
+
+  marcarAtiva(vista, painelLatModo = 'fechado') {
+    if (!this.rail) return;
+    for (const bt of this.rail.querySelectorAll('.rail-item[data-vista]')) {
+      const v = bt.getAttribute('data-vista');
+      const ativa = v === vista || (v === 'arquivos' && painelLatModo === 'arquivos');
+      bt.classList.toggle('ativa', ativa);
+      bt.setAttribute('aria-current', v === vista ? 'page' : 'false');
+    }
+    const mob = [
+      ['mob-nav-caixa', vista === 'caixa'],
+      ['mob-nav-porti', vista === 'porti'],
+      ['mob-nav-conversas', vista === 'conversas'],
+      ['mob-nav-mesa', vista === 'arquivos' || painelLatModo === 'arquivos'],
+    ];
+    for (const [id, ativa] of mob) {
+      const el = $(id);
+      if (!el) continue;
+      el.classList.toggle('ativa', ativa);
+      el.setAttribute('aria-current', ativa ? 'page' : 'false');
+    }
+  }
+
+  atualizarContadorAbas(n) {
+    if (this.mobAbasCont) this.mobAbasCont.textContent = String(Math.max(0, Number(n) || 0));
+  }
+
+  atualizarBadges() {
+    const nPorti = contarPendentes();
+    const nCaixa = contarAtencaoCaixa();
+    const nSubir = contarSubirEsperando();
+    const nAvisos = Array.isArray(estado.orqAvisos) ? estado.orqAvisos.filter((x) => x && !x.lido).length : 0;
+
+    const cPorti = $('contador-porti');
+    if (cPorti) {
+      cPorti.hidden = nPorti === 0;
+      cPorti.textContent = String(nPorti);
+    }
+    const abaPorti = $('aba-porti');
+    if (abaPorti) {
+      abaPorti.setAttribute('aria-label', nPorti ? `Por ti, ${nPorti} ${nPorti === 1 ? 'pendência' : 'pendências'}` : 'Por ti');
+    }
+    const mPorti = $('mob-cont-porti');
+    if (mPorti) {
+      mPorti.hidden = nPorti === 0;
+      mPorti.textContent = String(nPorti);
+    }
+    const cCaixa = $('contador-caixa');
+    if (cCaixa) {
+      cCaixa.hidden = nCaixa === 0;
+      cCaixa.textContent = String(nCaixa);
+    }
+    const cSubir = $('contador-subir');
+    if (cSubir) {
+      cSubir.hidden = nSubir === 0;
+      cSubir.textContent = String(nSubir);
+    }
+    const cSino = $('contador-sino');
+    if (cSino) {
+      cSino.hidden = nAvisos === 0;
+      cSino.textContent = String(nAvisos);
+    }
+    if (this.mobSinal) {
+      this.mobSinal.hidden = nPorti === 0 && contarPendenciasOutrasAreas() === 0;
+    }
+
+    // Gancho opcional PWA / App Mobile
+    if (typeof window !== 'undefined' && window.orquestradorNativo && typeof window.orquestradorNativo.notificarBadge === 'function') {
+      try {
+        window.orquestradorNativo.notificarBadge(nPorti);
+      } catch {
+        // ignora erro da ponte nativa
+      }
+    } else if (typeof navigator !== 'undefined' && typeof navigator.setAppBadge === 'function') {
+      try {
+        if (nPorti > 0) navigator.setAppBadge(nPorti).catch(() => {});
+        else if (typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => {});
+      } catch {
+        // ignora
+      }
+    }
+  }
+}

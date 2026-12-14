@@ -1,0 +1,3 @@
+{"fn":"resolver_raiz","ambiente":"/dados/execucao","fallback":"/app/padrao","esperado":"/dados/execucao"}
+{"fn":"resolver_raiz","ambiente":"","fallback":"/app/padrao","esperado":"/app/padrao"}
+{"fn":"resolver_raiz","ambiente":null,"fallback":"/app/padrao","esperado":"/app/padrao"}

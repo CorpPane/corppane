@@ -1,0 +1,89 @@
+/* Arquivos N3-B: Drive (migalhas, cota, tabela, versões), Wiki (leitor, grafo SVG, revisão) e Mídia. */
+.n3b-migalhas ol { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.n3b-migalhas li { display: inline-flex; align-items: center; min-width: 0; }
+.n3b-migalhas li + li::before { content: "›"; padding: 0 4px; color: var(--apagado); }
+.n3b-migalhas [aria-current] { font-weight: 640; overflow-wrap: anywhere; }
+.n3b-cota { display: flex; flex-direction: column; gap: 4px; min-width: 180px; flex: 0 1 260px; }
+.n3b-drive-cab { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.n3b-drive-cab .n3b-migalhas { flex: 1 1 260px; min-width: 0; }
+.n3b-drive-tab td:first-child { min-width: 0; overflow-wrap: anywhere; }
+.n3b-drive-tab .n3b-tarefa-tit { display: inline-flex; align-items: center; gap: 6px; }
+.n3b-lixeira-n { margin-left: 4px; }
+.n3b-enviar { display: inline-flex; }
+
+.n3b-arq-grade { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; max-height: min(72vh, 760px); min-width: 0; }
+.n3b-previa, .n3b-wiki-leitor { min-width: 0; overflow: auto; }
+.n3b-versoes, .n3b-wiki-lado { display: flex; flex-direction: column; gap: 10px; min-width: 0; overflow: auto; padding-left: 14px; border-left: 1px solid var(--linha); }
+.n3b-versoes h3, .n3b-wiki-lado h3 { margin: 0; font-size: var(--t-apoio); }
+.n3b-versoes-lista { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.n3b-versoes-lista li { display: flex; flex-direction: column; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--linha); }
+.n3b-wiki-lado ul { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
+.n3b-prev-img, .n3b-prev-midia { max-width: 100%; height: auto; border-radius: var(--raio-1); }
+dialog.n3b-dlg-arquivo .dlg { width: min(1040px, calc(100vw - 24px)); }
+dialog.n3b-dlg-midia .dlg { width: min(1100px, calc(100vw - 16px)); }
+.n3b-url { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+
+.n3b-wiki-texto { display: flex; flex-direction: column; gap: 8px; line-height: 1.6; }
+.n3b-wiki-texto h3 { margin: 10px 0 0; }
+.n3b-wiki-texto p, .n3b-wiki-texto ul { margin: 0; overflow-wrap: anywhere; }
+.n3b-wiki-texto :not(pre) > code { background: var(--campo); border: 1px solid var(--linha); border-radius: 5px; padding: 0 4px; }
+.n3b-prev-md { padding: 4px 2px; }
+.n3b-previa .cod-pre.n3b-pre { border: 0; border-radius: 0; background: transparent; max-height: none; overflow: visible; }
+.n3b-previa .cod-bloco-corpo:not([data-quebra="1"]) .cod-pre.n3b-pre { white-space: pre; }
+.n3b-wiki-link { display: inline; padding: 0; border: 0; background: none; color: var(--marca-texto); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.n3b-wiki-link.quebrado { color: var(--erro-texto); text-decoration-style: dashed; cursor: help; }
+.n3b-wiki-partes { margin-bottom: 4px; }
+
+.n3b-grafo-wrap { display: flex; flex-direction: column; gap: 10px; }
+.n3b-grafo-legenda { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: var(--t-apoio); }
+.n3b-grafo-legenda > span { display: inline-flex; align-items: center; gap: 6px; }
+.n3b-g-chip { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.n3b-grafo-palco { border: 1px solid var(--linha); border-radius: var(--raio-3); background: var(--painel); overflow: hidden; }
+.n3b-grafo { display: block; width: 100%; height: auto; }
+.n3b-g-aresta { stroke: var(--linha-botao); stroke-width: 1; }
+.n3b-g-no { cursor: pointer; }
+.n3b-g-no circle { stroke: var(--painel); stroke-width: 2; }
+.n3b-g-no text { fill: var(--apagado); font-size: 10px; }
+.n3b-g-no:hover circle, .n3b-g-no.foco circle { stroke: var(--foco); stroke-width: 3; }
+.t-0 circle, .n3b-g-chip.t-0 { fill: var(--marca); background: var(--marca); }
+.t-1 circle, .n3b-g-chip.t-1 { fill: var(--ok); background: var(--ok); }
+.t-2 circle, .n3b-g-chip.t-2 { fill: var(--vez-led); background: var(--vez-led); }
+.t-3 circle, .n3b-g-chip.t-3 { fill: var(--erro); background: var(--erro); }
+.t-4 circle, .n3b-g-chip.t-4 { fill: var(--texto); background: var(--texto); }
+.t-5 circle, .n3b-g-chip.t-5 { fill: var(--apagado); background: var(--apagado); }
+.n3b-grafo-lista { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0; list-style: none; }
+.n3b-diff .mais { color: var(--ok-texto, var(--ok)); background: var(--ok-suave); display: block; }
+.n3b-diff .menos { color: var(--erro-texto); background: var(--erro-suave); display: block; }
+
+.mid-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+.mid-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mid-cartao { display: flex; flex-direction: column; gap: 6px; padding: 0 0 10px; border: 1px solid var(--linha); border-radius: var(--raio-3); background: var(--painel); color: var(--texto); font: inherit; text-align: left; cursor: pointer; overflow: hidden; }
+.mid-cartao:hover { border-color: var(--linha-botao); }
+.mid-cartao:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.mid-mini { display: grid; place-items: center; aspect-ratio: 4 / 3; background: var(--campo); color: var(--apagado); }
+.mid-mini img { width: 100%; height: 100%; object-fit: cover; }
+.mid-mini .icone-svg { width: 32px; height: 32px; }
+.mid-nome, .mid-meta { padding: 0 10px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mid-nome { font-weight: 600; }
+.mid-palco { display: grid; place-items: center; min-height: 240px; max-height: 70vh; overflow: auto; background: var(--campo); border-radius: var(--raio-2); }
+.mid-palco img { max-width: 100%; height: auto; transform-origin: center; }
+.mid-palco video { max-width: 100%; max-height: 66vh; }
+.mid-palco[data-zoom="50"] img { width: 50%; } .mid-palco[data-zoom="75"] img { width: 75%; }
+.mid-palco[data-zoom="125"] img { width: 125%; max-width: none; } .mid-palco[data-zoom="150"] img { width: 150%; max-width: none; }
+.mid-palco[data-zoom="175"] img { width: 175%; max-width: none; } .mid-palco[data-zoom="200"] img { width: 200%; max-width: none; }
+.mid-palco[data-zoom="225"] img { width: 225%; max-width: none; } .mid-palco[data-zoom="250"] img { width: 250%; max-width: none; }
+
+@container coluna (max-width: 720px) {
+  .n3b-arq-grade { grid-template-columns: 1fr; max-height: none; }
+  .n3b-versoes, .n3b-wiki-lado { padding-left: 0; border-left: 0; border-top: 1px solid var(--linha); padding-top: 10px; }
+  .n3b-col-autor, .n3b-col-quando { display: none; }
+}
+@media (max-width: 720px) {
+  .n3b-arq-grade { grid-template-columns: 1fr; max-height: none; }
+  .n3b-versoes, .n3b-wiki-lado { padding-left: 0; border-left: 0; border-top: 1px solid var(--linha); padding-top: 10px; }
+  .n3b-col-autor, .n3b-col-quando { display: none; }
+  .mid-grade { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .n3b-wiki-link { min-height: 40px; display: inline-flex; align-items: center; }
+}

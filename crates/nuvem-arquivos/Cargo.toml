@@ -1,0 +1,41 @@
+[package]
+name = "nucleo-nuvem-arquivos"
+description = "Sincronização e armazenamento em nuvem (Cloudflare R2, Google Drive e GitHub) com vínculos persistentes, proxy Range e hidratação verificada"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_nuvem_arquivos"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.3"
+hex = "0.4.3"
+hmac = "0.13.0"
+icu_normalizer = "2.4.0"
+nucleo-fundacao = { path = "../fundacao" }
+percent-encoding = "2.3.2"
+ring = "0.17.14"
+rustix = { version = "1.1.6", features = ["fs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "process"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

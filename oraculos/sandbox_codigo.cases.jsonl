@@ -1,0 +1,26 @@
+{"op":"preparar_e_avaliar","id":"expr_numero","codigo":"1 + 2 * 3","ok":true,"modo":"expressao","valor":7}
+{"op":"preparar_e_avaliar","id":"expr_objeto","codigo":"({ a: 1, b: \"ok\" })","ok":true,"modo":"expressao","valor":{"a":1,"b":"ok"}}
+{"op":"preparar_e_avaliar","id":"arrow_sync","codigo":"() => 42","ok":true,"modo":"expressao","valor":42}
+{"op":"preparar_e_avaliar","id":"arrow_async","codigo":"async () => ({ ok: true, soma: 10 + 5 })","ok":true,"modo":"expressao","valor":{"ok":true,"soma":15}}
+{"op":"preparar_e_avaliar","id":"arrow_async_ts_tipos","codigo":"async (): Promise<{ total: number; itens: string[] }> => { const n: number = 3; const xs: string[] = [\"a\", \"b\", \"c\"]; return { total: n, itens: xs }; }","ok":true,"modo":"expressao","valor":{"total":3,"itens":["a","b","c"]}}
+{"op":"preparar_e_avaliar","id":"cerca_ts","codigo":"```ts\nasync () => {\n  const x: number = 9;\n  return x * x;\n}\n```","ok":true,"modo":"expressao","valor":81}
+{"op":"preparar_e_avaliar","id":"cerca_typescript_espacos","codigo":"  ```typescript  \nconst a: string = \"ola\";\nreturn a.toUpperCase();\n```  ","ok":true,"modo":"corpo","valor":"OLA"}
+{"op":"preparar_e_avaliar","id":"cerca_js","codigo":"```js\nreturn [1, 2, 3].reduce((s, n) => s + n, 0);\n```","ok":true,"modo":"corpo","valor":6}
+{"op":"preparar_e_avaliar","id":"cerca_javascript","codigo":"```javascript\nasync () => \"ok\"\n```","ok":true,"modo":"expressao","valor":"ok"}
+{"op":"preparar_e_avaliar","id":"cerca_sem_lang","codigo":"```\nreturn { x: true };\n```","ok":true,"modo":"corpo","valor":{"x":true}}
+{"op":"preparar_e_avaliar","id":"corpo_multi_instrucao","codigo":"const a = 2;\nconst b = 5;\nreturn a + b;","ok":true,"modo":"corpo","valor":7}
+{"op":"preparar_e_avaliar","id":"corpo_sem_return_undefined_vira_null","codigo":"const x = 10;\nconst y = x + 1;","ok":true,"modo":"corpo","valor":null}
+{"op":"preparar_e_avaliar","id":"interface_e_type_alias","codigo":"interface Item { id: number; nome: string; }\ntype Res = { nomes: string[] };\nconst lista: Item[] = [{ id: 1, nome: \"a\" }, { id: 2, nome: \"b\" }];\nconst out: Res = { nomes: lista.map((i: Item) => i.nome) };\nreturn out;","ok":true,"modo":"corpo","valor":{"nomes":["a","b"]}}
+{"op":"preparar_e_avaliar","id":"genericos_e_as","codigo":"function id<T>(v: T): T { return v; }\nconst n = id<number>(123) as number;\nreturn n + 1;","ok":true,"modo":"corpo","valor":124}
+{"op":"preparar_e_avaliar","id":"satisfies_e_optional","codigo":"type Obj = { a?: number; b: string };\nconst o = { b: \"x\" } satisfies Obj;\nreturn (o.a ?? 7) + o.b.length;","ok":true,"modo":"corpo","valor":8}
+{"op":"preparar_e_avaliar","id":"promise_resolve_expr","codigo":"Promise.resolve([10, 20])","ok":true,"modo":"expressao","valor":[10,20]}
+{"op":"preparar_e_avaliar","id":"async_iife_com_await","codigo":"const p = await Promise.resolve(19);\nreturn p + 1;","ok":true,"modo":"corpo","valor":20}
+{"op":"preparar_e_avaliar","id":"utf8_acentos_emoji","codigo":"const msg: string = \"ação café 🚀\";\nreturn { msg, tam: msg.length };","ok":true,"modo":"corpo","valor":{"msg":"ação café 🚀","tam":12}}
+{"op":"preparar_e_avaliar","id":"destructuring_tipado","codigo":"const { a, b }: { a: number; b: string } = { a: 4, b: \"ok\" };\nreturn `${b}:${a}`;","ok":true,"modo":"corpo","valor":"ok:4"}
+{"op":"preparar_e_avaliar","id":"record_e_readonly","codigo":"const m: Readonly<Record<string, number>> = { x: 1, y: 2 };\nreturn Object.values(m).reduce((acc: number, v: number) => acc + v, 0);","ok":true,"modo":"corpo","valor":3}
+{"op":"preparar_e_avaliar","id":"erro_vazio","codigo":"","ok":false,"status":400}
+{"op":"preparar_e_avaliar","id":"erro_espacos","codigo":"   \n\t  ","ok":false,"status":400}
+{"op":"preparar_e_avaliar","id":"erro_cerca_vazia","codigo":"```ts\n\n```","ok":false,"status":400}
+{"op":"preparar_e_avaliar","id":"erro_tamanho_excedido","codigo":{"repetir":"x","vezes":24001},"ok":false,"status":413}
+{"op":"preparar_e_avaliar","id":"erro_sintaxe_ts","codigo":"const x: number = ;","ok":false,"status":400}
+{"op":"preparar_e_avaliar","id":"erro_sintaxe_chave_aberta","codigo":"async () => { const a = 1;","ok":false,"status":400}

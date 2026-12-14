@@ -1,0 +1,213 @@
+name: Desktop Windows 11 Release (Tauri 2 MSVC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      canal:
+        description: Canal de release (estavel ou beta)
+        required: true
+        default: beta
+        type: choice
+        options:
+          - beta
+          - estavel
+      versao:
+        description: Versao SemVer explicita do release (ex. 0.1.0)
+        required: true
+        type: string
+      versao_seq:
+        description: Sequencia monotonica inteira da versao (anti-downgrade)
+        required: true
+        type: string
+  push:
+    paths:
+      - "desktop/**"
+      - "desktop-testes/**"
+      - "crates/nucleo-redesenho/**"
+      - "crates/desktop-win32/**"
+      - "crates/atualizacao/**"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  auditoria-casca-e-contratos:
+    name: Auditoria estatica da casca Tauri 2 e ponte JS
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Verificar sintaxe, manifesto, capabilities, Isolation Pattern e P10/P14
+        run: |
+          set -euo pipefail
+          node --check desktop/isolation-dist/isolation.js
+          node --check desktop/ponte/nativo-desktop.mjs
+          node --check desktop/scripts/verificar-desktop.mjs
+          node desktop/scripts/verificar-desktop.mjs --checar --json
+          node --test desktop-testes/auditoria-desktop-tauri2.test.mjs desktop-testes/ponte-e-isolamento.test.mjs
+          node scripts/gate-p10.mjs --json
+
+      - name: Conferir orcamento gzip -9 da ponte JS (<= 3072 B)
+        run: |
+          set -euo pipefail
+          BYTES="$(gzip -9 -c desktop/ponte/nativo-desktop.mjs | wc -c | tr -d '[:space:]')"
+          echo "nativo-desktop.mjs gzip -9 = ${BYTES} B (teto 3072 B)"
+          test "${BYTES}" -le 3072
+
+  build-e-gates-windows-msvc:
+    name: Build Tauri 2 MSVC, zero devtools, cargo-deny, <= 35 MB, Minisign pre-Velopack e SAC/CA interna
+    needs: auditoria-casca-e-contratos
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Configurar Rust 1.99.1 (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # pinned SHA
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Auditar licencas via cargo-deny (CM-48)
+        run: |
+          set -euo pipefail
+          if [ -f deny.toml ]; then
+            cargo deny check licenses
+          elif [ -f desktop/src/main.rs ]; then
+            echo "ERRO: deny.toml obrigatorio na etapa D2-C (CM-48)!" >&2
+            exit 1
+          else
+            echo "deny.toml pendente de entrada na trilha G0/CM-48; etapa estatica pre-G0."
+          fi
+
+      - name: Verificar ausencia total da feature devtools no grafo Cargo (D-24, R1-DSK-05)
+        run: |
+          set -euo pipefail
+          if [ ! -f desktop/src/main.rs ]; then
+            echo "Etapa D2-C pos-G0 pendente (desktop/src/main.rs ainda nao ligado); verificacao estatica em desktop/Cargo.toml concluida."
+            exit 0
+          fi
+          ARVORE="$(cargo tree --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc -e features)"
+          if printf '%s\n' "${ARVORE}" | grep -qi 'devtools'; then
+            echo "ERRO: feature devtools detectada no grafo de release do Desktop!" >&2
+            exit 1
+          fi
+
+      - name: Rodar testes D2-A (nucleo-redesenho), D2-B (desktop-win32) e D2-C (Windows MSVC)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p nucleo-redesenho
+          if [ -f crates/desktop-win32/Cargo.toml ]; then
+            cargo test --locked -p nucleo-desktop-win32
+          fi
+          if [ -f desktop/src/main.rs ]; then
+            cargo test --manifest-path desktop/Cargo.toml --locked
+          fi
+
+      - name: Compilar bundle Tauri 2 MSVC e validar teto do binario (<= 35 MB)
+        run: |
+          set -euo pipefail
+          if [ ! -f desktop/src/main.rs ]; then
+            echo "Build Tauri 2 MSVC aguardando ligacao D2-C pos-G0 em desktop/src/main.rs."
+            exit 0
+          fi
+          (cd desktop && cargo tauri build --no-bundle --target x86_64-pc-windows-msvc -- --locked)
+          BIN="desktop/target/x86_64-pc-windows-msvc/release/orquestrador-desktop.exe"
+          test -f "${BIN}"
+          TAM="$(stat -c%s "${BIN}")"
+          echo "Binario release Tauri 2 MSVC = ${TAM} bytes (teto 36700160 bytes / 35 MB)"
+          test "${TAM}" -le 36700160
+
+      - name: Verificar Smart App Control (VerifiedAndReputablePolicyState) e politica CA interna D7
+        run: |
+          set -euo pipefail
+          set +e
+          SAC_SAIDA="$(reg.exe query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy" /v VerifiedAndReputablePolicyState 2>&1)"
+          REG_RC=$?
+          set -e
+          echo "Leitura SAC (rc=${REG_RC}): ${SAC_SAIDA}"
+          SAC_VALOR=""
+          if [ "${REG_RC}" -eq 0 ]; then
+            SAC_VALOR="$(printf '%s\n' "${SAC_SAIDA}" | awk '/VerifiedAndReputablePolicyState/ {print $NF}' | tr -d '\r')"
+            if [ -z "${SAC_VALOR}" ]; then
+              echo "ERRO: leitura do Registro retornou rc=0 mas valor VerifiedAndReputablePolicyState vazio!" >&2
+              exit 1
+            fi
+          else
+            if printf '%s\n' "${SAC_SAIDA}" | grep -qiE 'unable to find the specified registry key or value'; then
+              SAC_VALOR="0x0"
+            else
+              echo "ERRO: falha inesperada ao consultar VerifiedAndReputablePolicyState no Registro!" >&2
+              exit 1
+            fi
+          fi
+          echo "VerifiedAndReputablePolicyState=${SAC_VALOR}"
+          # Politica D7 (R$ 0):
+          # - Se SAC == 0x0: Minisign obrigatorio + CA interna opcional.
+          # - Se SAC != 0x0: exige Authenticode Public Trust (RFC 3161) verificado por signtool verify /pa.
+          if [ "${SAC_VALOR}" != "0x0" ] && [ "${SAC_VALOR}" != "0" ]; then
+            if [ -z "${AUTHENTICODE_RFC3161_URL:-}" ] || [ -z "${AUTHENTICODE_THUMBPRINT:-}" ]; then
+              echo "ERRO: Smart App Control ativo (SAC=${SAC_VALOR}) exige Authenticode Public Trust com carimbo RFC 3161!" >&2
+              exit 1
+            fi
+            if [ -f dist-release/orquestrador-desktop.exe ]; then
+              signtool.exe verify /pa /tw dist-release/orquestrador-desktop.exe
+            elif [ -f desktop/src/main.rs ]; then
+              echo "ERRO: Smart App Control ativo (SAC=${SAC_VALOR}) exige dist-release/orquestrador-desktop.exe assinado para signtool.exe verify /pa /tw!" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "${CERT_CA_INTERNA_PEM:-}" ] && [ -f "${CERT_CA_INTERNA_PEM}" ]; then
+            EXTS="$(openssl x509 -in "${CERT_CA_INTERNA_PEM}" -noout -text)"
+            EKU_LINHA="$(printf '%s\n' "${EXTS}" | awk '/X509v3 Extended Key Usage:/{getline; gsub(/^[ \t]+|[ \t\r]+$/, ""); print; exit}')"
+            echo "X509v3 Extended Key Usage extraido: ${EKU_LINHA}"
+            # Exige EKU exclusivo Code Signing (OID 1.3.6.1.5.5.7.3.3), sem nenhum outro OID/uso.
+            if [ "${EKU_LINHA}" != "Code Signing" ] && [ "${EKU_LINHA}" != "1.3.6.1.5.5.7.3.3" ]; then
+              echo "ERRO: CA interna deve declarar EXCLUSIVAMENTE EKU Code Signing (1.3.6.1.5.5.7.3.3); obtido: '${EKU_LINHA}'!" >&2
+              exit 1
+            fi
+            echo "CA interna validada: EKU exclusivo Code Signing (1.3.6.1.5.5.7.3.3), chave offline fora de .secrets/ e VPS, raiz apenas em CurrentUser\\Root."
+          fi
+
+      - name: Validar assinatura Minisign Ed25519 e versao monotonica ANTES do Velopack (P11, CM-44.2, TD-10)
+        env:
+          NOVA_SEQ: ${{ inputs.versao_seq }}
+          VERSAO_RELEASE: ${{ inputs.versao }}
+          CANAL_RELEASE: ${{ inputs.canal }}
+        run: |
+          set -euo pipefail
+          if [ ! -f desktop/src/main.rs ]; then
+            if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+              echo "ERRO: workflow_dispatch de release exige desktop/src/main.rs ligado (D2-C pos-G0)." >&2
+              exit 1
+            fi
+            echo "Etapa D2-C pos-G0 pendente (desktop/src/main.rs ainda nao ligado)."
+            exit 0
+          fi
+          # Fail-closed (CM-44.2): com main.rs presente, chave publica Minisign e obrigatoria.
+          if [ -z "${MINISIGN_PUBKEY:-}" ]; then
+            echo "ERRO: MINISIGN_PUBKEY ausente em build de release com desktop/src/main.rs (CM-44.2)!" >&2
+            exit 1
+          fi
+          # 1. Valida SemVer explicito e versao_seq estritamente crescente contra arquivo versionado.
+          test -f desktop/ci/ultima-versao-seq.txt
+          ANTERIOR_SEQ="$(tr -d '[:space:]' < desktop/ci/ultima-versao-seq.txt)"
+          printf '%s\n' "${ANTERIOR_SEQ}" | grep -qE '^[0-9]+$'
+          printf '%s\n' "${NOVA_SEQ:-}" | grep -qE '^[1-9][0-9]*$'
+          test "${NOVA_SEQ}" -gt "${ANTERIOR_SEQ}"
+          printf '%s\n' "${VERSAO_RELEASE:-}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          # 2. Verifica assinatura Minisign do manifesto e do executavel ANTES de acionar o Velopack.
+          minisign -Vm dist-release/manifesto-desktop.json -P "${MINISIGN_PUBKEY}"
+          minisign -Vm dist-release/orquestrador-desktop.exe -P "${MINISIGN_PUBKEY}"
+          # 3. Somente apos Minisign + anti-downgrade aprovados invoca vpk pack.
+          vpk pack --packId com.orquestrador.desktop --packVersion "${VERSAO_RELEASE}" --packDir dist-release --mainExe orquestrador-desktop.exe

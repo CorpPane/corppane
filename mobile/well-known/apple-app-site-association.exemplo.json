@@ -1,0 +1,21 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "TEAMID1234.com.orquestrador.mobile"
+        ],
+        "components": [
+          { "/": "/conversas/nova", "comment": "Sec-W6 / W-129: rascunho vindo de app hospedado" },
+          { "/": "/orq/por-ti", "comment": "Pendências humanas e aprovações" },
+          { "/": "/orq/caixa", "comment": "Caixa de entrada" },
+          { "/": "/orq/conversas/*", "comment": "Conversa específica" },
+          { "/": "/orq/equipe", "comment": "Equipe" },
+          { "/": "/orq/agenda", "comment": "Agenda e rotinas" },
+          { "/": "/orq/subir", "comment": "Entregas esperando aprovação" },
+          { "/": "/mesa", "comment": "Mesa, Arquivos VPS, Apps e Drive" }
+        ]
+      }
+    ]
+  }
+}

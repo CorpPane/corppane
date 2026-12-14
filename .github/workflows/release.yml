@@ -1,0 +1,183 @@
+# RASCUNHO DESLIGADO de release do CorpPane.
+#
+# ESCRITO E NUNCA EXECUTADO. Só dispara à mão (workflow_dispatch) e, mesmo
+# assim, o primeiro job recusa enquanto a variável de repositório
+# RELEASE_LIGADO não for exatamente "sim". Ligar é decisão de quem é dono do
+# repositório (docs/publicacao/PRIVADO.md, passo 8).
+#
+# O que este rascunho faz quando ligado: compila os executáveis de servidor
+# para Linux, tenta macOS e Windows, gera SHA-256 de cada arquivo e guarda
+# tudo como artefato da execução. NÃO cria tag, NÃO cria release, NÃO publica
+# pacote e NÃO assina: os passos de publicação e assinatura estão descritos
+# em comentário no fim, com os segredos que cada um pediria.
+#
+# Segredos que a versão completa precisaria (NENHUM foi criado; nomes propostos):
+#   Assinatura de código Windows (desktop e executáveis):
+#     WINDOWS_CODESIGN_CERT_PFX_B64, WINDOWS_CODESIGN_CERT_PASSWORD
+#     (ou credencial de serviço de assinatura em nuvem, que evita guardar o certificado)
+#   Assinatura e notarização macOS:
+#     APPLE_CERT_P12_B64, APPLE_CERT_PASSWORD, APPLE_TEAM_ID,
+#     APPLE_NOTARY_KEY_P8, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
+#   Atualização do desktop (assinatura do pacote de atualização do Tauri):
+#     TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#   Celular: os de mobile/ci/*.yml (keystore Android, conta de serviço da loja,
+#     certificado e chave da loja da Apple).
+#   Não precisa de segredo: atestação de procedência (usa o OIDC do próprio
+#     executor, com `id-token: write` e `attestations: write` só no job que atesta).
+
+name: Release (rascunho desligado)
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: Versão SemVer do release (ex. 0.1.0). Tem de bater com a do Cargo.toml.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  trava:
+    name: Trava (release desligado por padrão)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Recusa se não foi ligado de propósito
+        env:
+          RELEASE_LIGADO: ${{ vars.RELEASE_LIGADO }}
+          VERSAO: ${{ inputs.versao }}
+        run: |
+          if [ "$RELEASE_LIGADO" != "sim" ]; then
+            echo "::error::Release desligado. Para ligar, defina a variável de repositório RELEASE_LIGADO=sim."
+            exit 1
+          fi
+          if ! printf '%s' "$VERSAO" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Versão fora do formato SemVer."
+            exit 1
+          fi
+          no_cargo="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [ "$no_cargo" != "$VERSAO" ]; then
+            echo "::error::Versão pedida difere da versão do Cargo.toml."
+            exit 1
+          fi
+          if grep -q 'titular: a definir' LICENSE; then
+            echo "::error::LICENSE ainda é o texto provisório, sem titular. Não se distribui binário assim."
+            exit 1
+          fi
+
+  executaveis:
+    name: Executáveis · ${{ matrix.alvo }}
+    needs: trava
+    runs-on: ${{ matrix.executor }}
+    timeout-minutes: 90
+    # macOS e Windows ainda não são suportados pelo motor (docs/windows.md):
+    # a falha deles não derruba o Linux.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - alvo: x86_64-unknown-linux-gnu
+            executor: ubuntu-24.04
+            experimental: false
+          - alvo: aarch64-apple-darwin
+            executor: macos-15
+            experimental: true
+          - alvo: x86_64-pc-windows-msvc
+            executor: windows-2025
+            experimental: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain fixada
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --target "${{ matrix.alvo }}" --no-self-update
+      - name: Compilar em modo de lançamento
+        run: cargo build --release --locked --target "${{ matrix.alvo }}"
+      - name: Juntar executáveis, licença e avisos
+        env:
+          ALVO: ${{ matrix.alvo }}
+          VERSAO: ${{ inputs.versao }}
+        run: |
+          saida="corppane-${VERSAO}-${ALVO}"
+          mkdir -p "pacote/$saida"
+          for exe in motor servico nucleo-ajudante nucleo-navegador; do
+            for sufixo in "" ".exe"; do
+              origem="target/${ALVO}/release/${exe}${sufixo}"
+              if [ -f "$origem" ]; then cp "$origem" "pacote/$saida/"; fi
+            done
+          done
+          cp LICENSE NOTICE THIRD-PARTY-NOTICES.md README.md CHANGELOG.md "pacote/$saida/"
+          # PENDÊNCIA: os textos completos das licenças das dependências ainda
+          # não são gerados (THIRD-PARTY-NOTICES.md só lista). Sem eles o
+          # pacote não atende MIT/BSD/ISC/Apache-2.0.
+          tar -C pacote -czf "$saida.tar.gz" "$saida"
+          if command -v sha256sum >/dev/null; then sha256sum "$saida.tar.gz" > "$saida.tar.gz.sha256"; else shasum -a 256 "$saida.tar.gz" > "$saida.tar.gz.sha256"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-${{ inputs.versao }}-${{ matrix.alvo }}
+          path: |
+            corppane-*.tar.gz
+            corppane-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  somas:
+    name: Arquivo único de somas
+    needs: executaveis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artefatos
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd artefatos
+          sha256sum corppane-*.tar.gz | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-${{ inputs.versao }}-SHA256SUMS
+          path: artefatos/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+# ---------------------------------------------------------------------------
+# O que falta para virar release de verdade (não escrito de propósito):
+#
+# 1. Atestação de procedência dos .tar.gz: job próprio com
+#      permissions: { contents: read, id-token: write, attestations: write }
+#    usando actions/attest-build-provenance fixada por SHA
+#    (v4.2.2 = 4d101475d8b20a2381f78447822ac1eab6504dd8).
+# 2. Assinatura: Windows (signtool ou serviço em nuvem), macOS (codesign +
+#    notarização). Segredos listados no topo. Cada um em `environment:` com
+#    aprovação manual, nunca em job que rode código de pull request.
+# 3. Desktop: desktop/ci/windows-release.yml já descreve o fluxo; trazer para
+#    cá quando desktop/ compilar (hoje não tem Cargo.lock nem src/main.rs).
+# 4. Celular: mobile/ci/*.yml, depois de fixar as ações por SHA (hoje por tag).
+# 5. Publicação: job final com `permissions: contents: write` que cria o
+#    release como RASCUNHO a partir de uma tag assinada já existente, anexa
+#    os arquivos e o SHA256SUMS. Tag e release não se criam automaticamente.
+# ---------------------------------------------------------------------------

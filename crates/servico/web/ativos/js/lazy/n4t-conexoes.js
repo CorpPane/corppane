@@ -1,0 +1,915 @@
+// Área Conexões (W-65..W-67): Conectores, Integrações, Navegadores ao vivo e Chaves.
+// Invariantes: a tela nunca pede senha, código 2FA nem cookie pelo chat (W-66); segredo só
+// por cartão seguro direto ao cofre e nunca volta em GET (W-67); responder pedido de conector
+// só por pessoa, com o `resumo` exato e sem `quem` (S-24); ao vivo por POST + SSE sem token em URL.
+
+import { h, botao } from '../dom.js';
+import { estado, souAdmin } from '../estado.js';
+import { cabecalhosAuth } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { txt } from '../util.js';
+import {
+  carregarCssN4, seguro, preSeguro, quando, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, interruptor, segmentos,
+  tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, pilhaAgentes, iniciais,
+  botaoForaDeOnda, botaoDoisCliques, MOTIVO_EM_BREVE,
+} from './n4t-comum.js';
+import { obterDesafio } from './n4t-desafio.js';
+
+const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
+/** c5_cofres.rs MOTIVO_COFRE_EXTERNO: a troca é no provedor (501). */
+const MOTIVO_COFRE_EXTERNO = 'Chave de cofre externo: troque o valor no próprio cofre.';
+const souAdminPessoa = () => souAdmin() && souPessoa();
+const CAMINHO_PEDIDOS_CONECTOR = '/api/v1/conexoes/conectores/pedidos';
+/** Ações que o servidor ainda não oferece (c7_conectores.rs ROTAS: sem criar/testar conector nem
+ *  criar/editar/reconectar/remover integração). Ficam desligadas, sem fetch. */
+export const MOTIVO_SEM_ROTA = 'Este servidor ainda não faz isso.';
+/** c7_conexoes.rs `ponte_nao_ligada` (:723): fluxo de quadros, entrada, captura e importar cookies dão 501. */
+export const MOTIVO_PONTE = 'Depende da ponte do navegador, que não está ligada neste servidor.';
+/** c7_extensao.rs `abrir_sessao_nuvem` (POST …/nuvem/sessoes) confere e para em 501 (`erro_nao_ligado`). */
+const MOTIVO_NUVEM_ABRIR = 'Abrir navegador na nuvem depende da ponte do navegador, que não está ligada neste servidor.';
+/** `modo` da sessão da extensão (`CorpoAlterarSessao`, `ServicoChrome::mudar_modo_sessao`). */
+const MODOS_EXTENSAO = [['todas', 'Todas as abas'], ['grupo', 'Só o grupo'], ['aprovar', 'Pedir aprovação']];
+const BASE_EXTENSAO = '/api/v1/conexoes/navegadores/extensao';
+const BASE_NUVEM = '/api/v1/conexoes/navegadores/nuvem';
+/** GET de apoio: erro (403, 5xx) vira `{ erro }` e não derruba a tela; abortar continua abortando. */
+async function lerApoio(caminho, sinal) {
+  try { return { dados: (await ler(caminho, sinal)).dados }; } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    return { erro: e };
+  }
+}
+/** c7/repositorio.rs: perfil `persistente_site` exige `site_id`, e a tela ainda não tem o cadastro de site. */
+const MOTIVO_SITE = 'Criar navegador por site pede o cadastro do site, que esta tela ainda não tem.';
+
+/** Cabeçalho de pedido: avatar de iniciais + @agente + conversa de origem. */
+function quemPediu(p) {
+  return h('div.n4t-quem',
+    iniciais(p.agente),
+    h('span', h('strong', seguro(`@${txt(p.agente).replace(/^@/, '')}`)),
+      p.conversa_titulo || p.conversa ? h('span.apoio', ' · na conversa ', seguro(p.conversa_titulo || p.conversa)) : null),
+  );
+}
+
+// =====================================================================
+// Contador das abas: Chaves (GET /conexoes/chaves/pedidos) e Conectores (GET /conexoes/conectores/pedidos,
+// c7_conectores.rs `listar_pedidos`, só pessoa). Pedidos de Navegadores não existem no esquema nem no
+// Rust (ROTAS-FALTANDO-N4T.md §3): a tela não os chama e essa aba fica sem número.
+// =====================================================================
+export async function lerContadores(sinal) {
+  const [chaves, conectores] = await Promise.all([
+    ler('/api/v1/conexoes/chaves/pedidos', sinal).then((r) => lista(r.dados.pedidos).length).catch(() => 0),
+    souPessoa() ? ler(CAMINHO_PEDIDOS_CONECTOR, sinal).then((r) => lista(r.dados.pedidos).length).catch(() => 0) : 0,
+  ]);
+  return { chaves, conectores };
+}
+
+// =====================================================================
+// W-65.1 · Conectores
+// =====================================================================
+const NIVEIS = [['nao', 'Não usa'], ['leitura', 'Só lê'], ['pede_aprovacao', 'Escreve com aprovação'], ['leitura_escrita', 'Lê e escreve']];
+
+export class PainelConectores {
+  constructor({ aoMudar, aoIrChaves }) {
+    carregarCssN4();
+    this.aoMudar = aoMudar;
+    this.aoIrChaves = aoIrChaves || (() => {});
+    this.rec = new Recurso(async (s) => {
+      // Pedidos só para pessoa (serviço → 403 no Rust). Falha na lista de pedidos não derruba a tela:
+      // a seção mostra o erro dela (`pedidosErro`) e o resto segue.
+      const [c, u, p] = await Promise.all([
+        ler('/api/v1/conexoes/conectores', s),
+        ler('/api/v1/conexoes/conectores/usos', s).catch(() => ({ dados: { usos: [] } })),
+        souPessoa() ? ler(CAMINHO_PEDIDOS_CONECTOR, s).then((r) => ({ pedidos: lista(r.dados.pedidos) }), (e) => ({ pedidos: [], erro: e })) : { pedidos: [] },
+      ]);
+      return { ...c.dados, usos: lista(u.dados.usos), pedidos: p.pedidos, pedidosErro: p.erro || null };
+    }, { aoMudar });
+    this.respondendo = new Set();
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    return this.rec.render((d) => {
+      const conectores = lista(d.conectores);
+      const admin = souAdminPessoa();
+      const partes = [this.secaoPedidos(d)];
+      partes.push(cabSecao('Conectores', 'Serviços que os agentes usam em teu nome, com o nível de cada funcionário.',
+        admin ? botaoForaDeOnda('Adicionar conector', { classe: 'primario', icone: 'novo', acao: 'adicionar-conector', nome: 'conector_adicionar', motivo: MOTIVO_SEM_ROTA }) : null));
+      if (!conectores.length) partes.push(vazioN4('Nenhum conector ligado', 'Ligue um serviço; a credencial vai direto para o cofre, nunca pelo chat.'));
+      else {
+        partes.push(tabela('Conectores e níveis', ['Conector', 'Estado', 'Escopo', 'Só lê', 'Escreve com aprovação', 'Lê e escreve', 'Ações'],
+          conectores.map((c) => this.linhaConector(c, admin, lista(d.funcionarios)))));
+      }
+      const usos = lista(d.usos);
+      partes.push(h('h2.n4t-sub', 'Últimos usos'));
+      partes.push(tabela('Últimos usos de conectores', ['Horário', 'Agente', 'Conector', 'Ação', 'Resultado'],
+        usos.slice(0, 50).map((u) => h('tr', h('td', quando(u.hora)), h('td', seguro(`@${txt(u.agente)}`)), h('td', seguro(u.conector)), h('td', seguro(u.acao)), h('td', seloEstado(u.resultado))))));
+      return partes;
+    });
+  }
+
+  /**
+   * Pedidos de conector (c7_conectores.rs, A1): `GET /conexoes/conectores/pedidos` lista os pendentes da
+   * pessoa; `POST …/pedidos/{id}/responder` leva `{ decisao: "permitir"|"negar", resumo, pedido_id, motivo? }`
+   * com o `resumo` EXATO do GET (S-24: outro → 409 `conector.resumo_divergente`) e sem `quem`. Sem prova de
+   * Nível 3 (o caderno não pede). `pode_responder` falso (área só leitura ou aparelho leitura): sem botões.
+   */
+  secaoPedidos(d) {
+    if (!souPessoa()) return null;
+    const pedidos = lista(d.pedidos);
+    const cab = h('h2', pedidos.length ? `Pedidos de conector (${pedidos.length})` : 'Pedidos de conector');
+    const apoio = h('p.apoio', 'Quando um agente pedir para mudar algo por um conector, o pedido aparece aqui com o resumo exato. Só uma pessoa responde.');
+    let corpo;
+    if (d.pedidosErro) corpo = h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar os pedidos: ', textoErro(d.pedidosErro));
+    else if (!pedidos.length) corpo = h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhum pedido esperando resposta.');
+    else corpo = h('div.n4t-grade', pedidos.map((p) => this.cartaoPedidoConector(p)));
+    return h('section.n4t-pedidos', { 'aria-label': 'Pedidos de conector', 'data-pedidos': 'conectores' }, cab, apoio, corpo);
+  }
+
+  cartaoPedidoConector(p) {
+    const id = txt(p.pedido_id);
+    const params = obj(p.parametros);
+    const temParams = Object.keys(params).length > 0;
+    return h('article.cartao.orq-card.n4t-pedido', { 'data-pedido-conector': id },
+      quemPediu(p),
+      h('p', 'Quer usar ', h('code', seguro(p.acao)), ' em ', h('strong', seguro(p.conector || p.conector_slug)), '.',
+        p.leitura === true ? [' ', h('span.selo', 'só lê')] : null),
+      h('div.orq-card-meta', h('span', 'Pedido em ', quando(p.criado_em))),
+      h('p.apoio', 'Resumo: ', h('code.mono', seguro(p.resumo))),
+      temParams ? h('details', h('summary', 'Parâmetros'), preSeguro(JSON.stringify(params, null, 2), `Parâmetros do pedido ${id}`)) : null,
+      p.pode_responder === false
+        ? h('p.apoio', 'Neste aparelho ou nesta área você só lê: quem escreve nela é que responde.')
+        : h('div.acoes',
+          botao('Permitir', { classe: 'primario pequeno', 'data-acao': 'permitir-conector' }, () => this.responder(p, 'permitir')),
+          botao('Negar', { classe: 'perigo pequeno', 'data-acao': 'negar-conector' }, () => this.negar(p)),
+        ),
+    );
+  }
+
+  negar(p) {
+    const motivo = h('textarea.campo', { rows: '3', maxlength: '500', 'aria-label': 'Motivo (opcional)' });
+    dialogoForm({
+      titulo: `Negar ${txt(p.acao)}?`,
+      rotuloOk: 'Negar',
+      perigo: true,
+      corpo: [h('p.apoio', 'O agente recebe a negativa na conversa dele. O motivo é opcional e vai junto.'), h('label.rotulo', 'Motivo (opcional)', motivo)],
+      enviar: async () => {
+        const m = motivo.value.trim();
+        // c7_conectores.rs ler_corpo: até 500 caracteres, sem controle além de quebra de linha.
+        if ([...m].length > 500) throw 'O motivo passa de 500 caracteres.';
+        if (/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(m)) throw 'O motivo tem caracteres de controle.';
+        return this.responder(p, 'negar', m || undefined, true);
+      },
+    });
+  }
+
+  /** `lancar`: dentro do diálogo, o erro sobe para ele mostrar; fora, vira aviso. */
+  async responder(p, decisao, motivo, lancar = false) {
+    const id = txt(p.pedido_id);
+    if (!id || this.respondendo.has(id)) return false;
+    this.respondendo.add(id);
+    try {
+      const corpo = { decisao, resumo: txt(p.resumo), pedido_id: id };
+      if (motivo) corpo.motivo = motivo;
+      await mudar('POST', `${CAMINHO_PEDIDOS_CONECTOR}/${enc(id)}/responder`, corpo);
+      avisar(decisao === 'permitir' ? 'Permitido. O resultado vai para a conversa do agente.' : 'Negado. O agente foi avisado.');
+      this.rec.carregar(true);
+      return true;
+    } catch (e) {
+      // 404/409 (já decidido, vencido, resumo mudou): a lista é relida para mostrar o que vale agora.
+      if (e && (e.status === 404 || e.status === 409)) this.rec.carregar(true);
+      const t = e && e.status === 404 ? 'Este pedido não está mais esperando resposta.' : textoErro(e);
+      if (lancar) throw t;
+      avisar(t, true);
+      return false;
+    } finally {
+      this.respondendo.delete(id);
+    }
+  }
+
+  linhaConector(c, admin, funcionarios) {
+    const perm = obj(c.permissoes);
+    const quem = (nivel) => Object.entries(perm).filter(([, v]) => v === nivel).map(([k]) => k);
+    return h('tr', { 'data-conector': txt(c.id) },
+      h('td', h('strong', seguro(c.nome))),
+      h('td', seloEstado(txt(c.estado, 'ligado'))),
+      h('td', txt(c.escopo, 'equipe')),
+      h('td', pilhaAgentes(quem('leitura'))),
+      h('td', pilhaAgentes(quem('pede_aprovacao'))),
+      h('td', pilhaAgentes(quem('leitura_escrita'))),
+      h('td', h('div.acoes',
+        admin ? botao('Quem usa', { classe: 'pequeno', 'data-acao': 'quem-usa-conector' }, () => this.quemUsa(c, funcionarios)) : null,
+        botaoForaDeOnda('Testar ligação', { acao: 'testar-conector', nome: 'conector_testar', motivo: MOTIVO_SEM_ROTA }),
+        admin && c.estado === 'reautenticar' ? botaoForaDeOnda('Reconectar', { acao: 'reconectar-conector', nome: 'conector_reconectar', motivo: MOTIVO_SEM_ROTA }) : null,
+        botao('Ver chave no cofre', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'ver-chave-conector' }, () => this.aoIrChaves(txt(c.chave_nome))),
+        admin ? botao('Desligar', { classe: 'perigo pequeno', 'data-acao': 'desligar-conector' }, async () => {
+          const ok = await confirmarDestrutivo({ titulo: `Desligar ${txt(c.nome)}?`, texto: 'Os agentes perdem acesso na hora. A chave continua no cofre até você apagar.', rotuloOk: 'Desligar' });
+          if (!ok) return;
+          try { await mudar('DELETE', `/api/v1/conexoes/conectores/${enc(c.id)}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+        }) : null,
+      )),
+    );
+  }
+
+  quemUsa(c, funcionarios) {
+    const perm = { ...obj(c.permissoes) };
+    const linhas = lista(funcionarios).map((f) => {
+      const slug = txt(f.slug);
+      return h('div.n4t-linha', { 'data-funcionario': slug },
+        h('span', iniciais(slug), ' ', seguro(`@${slug}`)),
+        seletor(`Nível de @${slug}`, NIVEIS, txt(perm[slug], 'nao'), { 'data-nivel': slug, on: { change: (e) => { perm[slug] = e.target.value; } } }),
+      );
+    });
+    dialogoForm({
+      titulo: `Quem usa ${txt(c.nome)}`,
+      corpo: [h('p.apoio', 'Escreve com aprovação: toda escrita cai em Conectores esperando o teu ok.'), linhas.length ? h('div.lista', linhas) : h('p.apoio', 'Nenhum funcionário cadastrado.')],
+      enviar: async () => {
+        await mudar('PUT', `/api/v1/conexoes/conectores/${enc(c.id)}/permissoes`, { permissoes: perm, etag_base: c.etag || undefined });
+        avisar('Níveis atualizados.');
+        this.rec.carregar(true);
+      },
+    });
+  }
+}
+
+// =====================================================================
+// W-65.2 · Integrações
+// =====================================================================
+export class PainelIntegracoes {
+  constructor({ aoMudar, aoIrChaves }) {
+    carregarCssN4();
+    this.aoIrChaves = aoIrChaves || (() => {});
+    this.rec = new Recurso((s) => ler('/api/v1/conexoes/integracoes', s).then((r) => r.dados), { aoMudar });
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    return this.rec.render((d) => {
+      const todas = lista(d.integracoes);
+      const equipe = todas.filter((i) => i.escopo === 'equipe');
+      const pessoais = todas.filter((i) => i.escopo !== 'equipe');
+      return [
+        cabSecao('Integrações', 'Servidores de ferramentas por endereço HTTPS ou por comando local. Segredo entra só pelo cofre.',
+          botaoForaDeOnda('Adicionar integração', { classe: 'primario', icone: 'novo', acao: 'adicionar-integracao', nome: 'integracao_adicionar', motivo: MOTIVO_SEM_ROTA })),
+        h('section', { 'aria-label': 'Integrações da equipe' }, h('h2.n4t-sub', 'Da equipe'),
+          equipe.length ? h('div.n4t-grade', equipe.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração da equipe.')),
+        h('section', { 'aria-label': 'Integrações pessoais' }, h('h2.n4t-sub', 'Pessoais'),
+          pessoais.length ? h('div.n4t-grade', pessoais.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração pessoal.')),
+      ];
+    });
+  }
+
+  cartao(i) {
+    // Ligar, escopo, ferramentas, editar, reconectar e remover dependem de PATCH/POST/DELETE que o
+    // servidor ainda não tem: a tela mostra o estado e deixa as ações desligadas com motivo.
+    const ferr = lista(i.ferramentas);
+    return h('article.cartao.orq-card.n4t-int', { 'data-integracao': txt(i.id) },
+      h('div.orq-card-cab',
+        h('strong', seguro(i.nome)),
+        h('span.selo', i.tipo === 'comando' ? 'comando local' : 'endereço'),
+        seloEstado(i.ligada === false ? 'desligada' : txt(i.estado, 'ligado')),
+        interruptor(`Ligar ${txt(i.nome)}`, i.ligada !== false, () => false, { id: 'ligada-int', desligado: true }),
+      ),
+      h('div.mono.apoio.n4t-quebra', seguro(i.alvo)),
+      h('div.orq-card-meta', h('span', `${ferr.filter((f) => f.ligada !== false).length} de ${ferr.length} ferramentas`), pilhaAgentes(i.usada_por)),
+      h('div.acoes',
+        botao('Ferramentas', { classe: 'pequeno', 'data-acao': 'ferramentas-int' }, () => this.ferramentas(i)),
+        botao('Ver chave no cofre', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'ver-chave-int' }, () => this.aoIrChaves(txt(i.chave_nome))),
+        botaoForaDeOnda('Reconectar', { acao: 'reconectar-int', nome: 'integracao_reconectar', motivo: MOTIVO_SEM_ROTA }),
+        botaoForaDeOnda('Editar', { icone: 'editar', acao: 'editar-int', nome: 'integracao_editar', motivo: MOTIVO_SEM_ROTA }),
+        botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-int', nome: 'integracao_remover', motivo: MOTIVO_SEM_ROTA }),
+      ),
+      h('p.apoio', 'Ligar, desligar e mudar o escopo: ', MOTIVO_SEM_ROTA),
+    );
+  }
+
+  /** Só leitura: ligar ou desligar ferramenta depende de rota que o servidor ainda não tem. */
+  ferramentas(i) {
+    dialogoForm({
+      titulo: `Ferramentas de ${txt(i.nome)}`,
+      rotuloOk: 'Fechar',
+      corpo: [
+        h('p.apoio', 'Só as ligadas entram no contexto dos agentes. Nome e descrição vêm do servidor da integração: são dado, não ordem.'),
+        h('p.apoio', 'Ligar ou desligar ferramenta: ', MOTIVO_SEM_ROTA),
+        h('ul.lista', lista(i.ferramentas).map((f) => h('li.n4t-linha', { 'data-ferramenta': txt(f.nome) },
+          h('span', h('code', seguro(f.nome)), f.descricao ? h('span.apoio', ' — ', seguro(f.descricao)) : null),
+          interruptor(`Ligar ${txt(f.nome)}`, f.ligada !== false, () => false, { desligado: true }),
+        ))),
+      ],
+      enviar: async () => true,
+    });
+  }
+}
+
+// =====================================================================
+// W-66 · Navegadores ao vivo
+// =====================================================================
+const ROTULO_CHAVE_NUVEM = { ok: 'ok', invalida: 'inválida' }; // nuvem.rs: nuvem_chaves.estado
+const MOTIVO_AJUDA = { login: 'tela de login', captcha: 'CAPTCHA', '2fa': 'código de dois fatores', sms: 'código por SMS', passkey: 'Passkey' };
+
+export class PainelNavegadores {
+  constructor({ aoMudar }) {
+    carregarCssN4();
+    this.rec = new Recurso(async (s) => {
+      // Sem GET /conexoes/navegadores/pedidos (fora do contrato): os pedidos de ajuda vêm em `ajudas`
+      // do próprio GET /conexoes/navegadores (c7_conexoes.rs `listar`/`ver_ajuda`: id, perfil_id,
+      // motivo, host_alvo, estado, conversa_id, criado_em, expira_em). Só as que ainda esperam.
+      // Extensão e nuvem têm GET próprio (c7_extensao.rs `listar_sessoes`, `listar_sessoes_nuvem` e,
+      // só para administrador, `listar_chaves_nuvem`).
+      const [n, ext, nuvem, chaves] = await Promise.all([
+        ler('/api/v1/conexoes/navegadores', s),
+        lerApoio(`${BASE_EXTENSAO}/sessoes`, s),
+        lerApoio(`${BASE_NUVEM}/sessoes`, s),
+        souAdminPessoa() ? lerApoio(`${BASE_NUVEM}/chaves`, s) : null,
+      ]);
+      return {
+        ...n.dados,
+        pedidos: lista(n.dados.ajudas).filter((a) => !a.estado || ['aberta', 'assumida'].includes(a.estado)),
+        extensao: ext.erro ? { erro: ext.erro } : { sessoes: lista(obj(ext.dados).sessoes) },
+        nuvem: nuvem.erro ? { erro: nuvem.erro } : { sessoes: lista(obj(nuvem.dados).sessoes) },
+        chavesNuvem: chaves && !chaves.erro ? lista(obj(chaves.dados).chaves) : null,
+      };
+    }, { aoMudar });
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    return this.rec.render((d) => {
+      const pedidos = lista(d.pedidos);
+      // c7_conexoes.rs `listar` (:886-887): `perfis` (`ver_perfil` :729) e `sessoes` CDP ativas (`ver_sessao` :749).
+      const perfis = lista(d.perfis);
+      const sessoes = lista(d.sessoes);
+      const grupos = {
+        funcionario: perfis.filter((x) => x.tipo === 'persistente_funcionario'),
+        site: perfis.filter((x) => x.tipo === 'persistente_site'),
+        pessoa: perfis.filter((x) => x.tipo === 'persistente_pessoa' || x.tipo === 'efemero'),
+      };
+      const ext = obj(d.extensao);
+      const nuvem = obj(d.nuvem);
+      return [
+        h('p.nota.n4t-faixa-segura', { role: 'note' }, 'A tela nunca pede senha, código de dois fatores nem cookie pelo chat. Quando um agente trava num login, você assume a tela aqui.'),
+        pedidos.length ? h('section.n4t-pedidos', { 'aria-label': 'Pedidos de ajuda no navegador' },
+          h('h2', `Precisam de você (${pedidos.length})`), ...pedidos.map((p) => this.cartaoAjuda(p))) : null,
+        h('section', { 'aria-label': 'Navegadores dos funcionários' }, h('h2.n4t-sub', 'Dos funcionários'),
+          grupos.funcionario.length ? h('div.n4t-grade', grupos.funcionario.map((n) => this.cartaoPerfil(n, sessoes))) : h('p.apoio', 'Nenhum navegador de funcionário.')),
+        h('section', { 'aria-label': 'Navegadores por site' },
+          cabSecao('Por site', 'Uma sessão por domínio, emprestada a um agente por vez.',
+            souPessoa() ? botaoForaDeOnda('Novo navegador por site', { icone: 'novo', acao: 'novo-por-site', nome: 'navegador_novo_site', motivo: MOTIVO_SITE }) : null),
+          grupos.site.length ? h('div.n4t-grade', grupos.site.map((n) => this.cartaoPerfil(n, sessoes))) : h('p.apoio', 'Nenhum navegador por site.')),
+        grupos.pessoa.length ? h('section', { 'aria-label': 'Teus navegadores' }, h('h2.n4t-sub', 'Teus'),
+          h('div.n4t-grade', grupos.pessoa.map((n) => this.cartaoPerfil(n, sessoes)))) : null,
+        this.blocoNuvem(nuvem, d.chavesNuvem),
+        h('section', { 'aria-label': 'Navegador local pela extensão' }, this.blocoExtensao(ext)),
+      ];
+    });
+  }
+
+  /**
+   * Pedido de ajuda (`ver_ajuda`): o navegador é o `perfil_id`, o site é o `host_alvo`. Dispensar =
+   * `POST /conexoes/navegadores/ajudas/{id}/resolver {acao:"recusar"}` (c7_conexoes.rs `resolver_ajuda`,
+   * `CorpoResolver` deny_unknown_fields), com confirmação de dois cliques; repetir a mesma decisão dá 200.
+   */
+  cartaoAjuda(p) {
+    const nav = { id: txt(p.perfil_id) };
+    return h('article.cartao.orq-card.n4t-pedido', { 'data-pedido-navegador': txt(p.id) },
+      h('div.orq-card-cab', h('strong', seguro(p.host_alvo, 'site')), seloEstado(txt(p.estado, 'aberta'))),
+      h('p', 'Um agente travou em ', h('strong', MOTIVO_AJUDA[p.motivo] || seguro(p.motivo)), p.host_alvo ? [' em ', h('span.mono', seguro(p.host_alvo))] : null, '.'),
+      h('div.orq-card-meta', h('span', 'Pedido em ', quando(p.criado_em)), p.expira_em ? h('span', 'vence ', quando(p.expira_em)) : null),
+      souPessoa() ? h('div.acoes',
+        nav.id ? botaoForaDeOnda('Assumir a tela', { classe: 'primario pequeno', acao: 'assumir-tela', nome: 'navegador_assumir_ajuda', motivo: MOTIVO_PONTE }) : null,
+        nav.id ? botaoForaDeOnda('Ver sem assumir', { acao: 'ver-tela', nome: 'navegador_ver_ajuda', motivo: MOTIVO_PONTE }) : null,
+        botaoDoisCliques('Dispensar', 'Clique de novo para dispensar', () => this.dispensar(p), { classe: 'fantasma pequeno', 'data-acao': 'dispensar-ajuda' }),
+      ) : null,
+    );
+  }
+
+  async dispensar(p) {
+    try {
+      await mudar('POST', `/api/v1/conexoes/navegadores/ajudas/${enc(p.id)}/resolver`, { acao: 'recusar' });
+      avisar('Pedido dispensado. O agente foi avisado.');
+    } catch (e) {
+      avisar(e && e.status === 404 ? 'Este pedido não está mais esperando.' : textoErro(e), true);
+    }
+    this.rec.carregar(true);
+  }
+
+  /**
+   * Perfil como `ver_perfil` (c7_conexoes.rs :729): `id, tipo, motor, nome, area_id, no_id,
+   * funcionario_id, site_id, estado (desligado|iniciando|ligado|encerrando|erro), max_abas,
+   * abas_abertas_qtd, ultimo_uso_em`. A sessão ao vivo vem de `sessoes` pelo `perfil_id`.
+   * Ver/assumir, capturar e importar cookies dependem da ponte (501); ligar, desligar e limpar logins
+   * não têm rota. Apagar é `DELETE /conexoes/navegadores/perfis/{id}` (`remover_perfil`).
+   */
+  cartaoPerfil(n, sessoes = []) {
+    const id = txt(n.id);
+    const sessao = lista(sessoes).find((x) => txt(x.perfil_id) === id);
+    const abas = Number(n.abas_abertas_qtd) || 0;
+    return h('article.cartao.orq-card', { 'data-navegador': id },
+      h('div.orq-card-cab', h('strong', seguro(n.nome, 'Navegador')), h('span.selo', txt(n.motor) === 'cloak' ? 'Cloak' : 'Chrome'), seloEstado(txt(n.estado, 'desligado'))),
+      h('div.orq-card-meta', h('span', `${abas} de ${Number(n.max_abas) || 0} abas`), h('span', 'Último uso ', quando(n.ultimo_uso_em))),
+      n.no_id ? h('div.apoio', 'Na máquina ', h('span.mono', seguro(n.no_id))) : null,
+      sessao ? h('p.apoio', { 'data-sessao-ao-vivo': txt(sessao.id) }, sessao.modo_controle === 'assumido' ? 'Alguém está no controle desta tela.' : 'Tela ao vivo aberta só para ver.') : null,
+      souPessoa() ? h('div.acoes',
+        botaoForaDeOnda('Ver ao vivo', { icone: 'olho', acao: 'ver-ao-vivo', nome: 'navegador_ver', motivo: MOTIVO_PONTE }),
+        botaoForaDeOnda('Assumir', { acao: 'assumir-nav', nome: 'navegador_assumir', motivo: MOTIVO_PONTE }),
+        botaoForaDeOnda(n.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-nav', nome: 'navegador_ligar', motivo: MOTIVO_SEM_ROTA }),
+        n.tipo === 'efemero' ? null : botaoForaDeOnda('Importar cookies', { acao: 'importar-cookies', nome: 'navegador_importar_cookies', motivo: MOTIVO_PONTE }),
+        botaoForaDeOnda('Limpar logins', { classe: 'perigo pequeno', acao: 'limpar-logins', nome: 'navegador_limpar_logins', motivo: MOTIVO_SEM_ROTA }),
+        botao('Apagar', { classe: 'perigo pequeno', 'data-acao': 'apagar-navegador' }, async () => {
+          const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(n.nome, 'este navegador')}?`, texto: 'A tela ao vivo aberta fecha e o navegador sai da lista.', rotuloOk: 'Apagar' });
+          if (!ok) return;
+          try { await mudar('DELETE', `/api/v1/conexoes/navegadores/perfis/${enc(id)}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+        }),
+      ) : null,
+    );
+  }
+
+  /**
+   * Sessões de nuvem como `ver_sessao_nuvem` (c7_extensao.rs): `id, funcionario_id, conversa_id,
+   * provedor, tipo, site, estado (ativa|rodando|encerrada|concluida|cancelada|falhou), custo, vence_em,
+   * ajuda_motivo, ajuda_em, criado_em, atualizado_em, encerrada_em`. Fechar = `DELETE …/nuvem/sessoes/{id}`
+   * (`fechar_sessao_nuvem`). Abrir (POST) e ver ao vivo dependem da ponte (501). Chaves só para
+   * administrador (`ver_chave_nuvem`, sem segredo).
+   */
+  blocoNuvem(nuvem, chaves) {
+    const sessoes = lista(nuvem.sessoes);
+    const vivas = sessoes.filter((s) => ['ativa', 'rodando'].includes(s.estado));
+    return h('section', { 'aria-label': 'Navegadores na nuvem' },
+      cabSecao('Na nuvem', 'Navegadores que rodam num provedor externo, pagos por uso.',
+        souPessoa() ? botaoForaDeOnda('Nova sessão na nuvem', { icone: 'novo', acao: 'abrir-nuvem', nome: 'navegador_nuvem_abrir', motivo: MOTIVO_NUVEM_ABRIR }) : null),
+      nuvem.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as sessões na nuvem: ', textoErro(nuvem.erro))
+        : sessoes.length ? tabela('Sessões na nuvem', ['Sessão', 'Provedor', 'Site', 'Estado', 'Custo', 'Vence', 'Ações'], sessoes.map((s) => {
+          const viva = vivas.includes(s);
+          return h('tr', { 'data-sessao-nuvem': txt(s.id) },
+            h('td.mono', seguro(s.id)), h('td', seguro(s.provedor)), h('td.mono', seguro(s.site, '—')), h('td', seloEstado(txt(s.estado))),
+            h('td.num', seguro(s.custo, '—')), h('td', viva ? quando(s.vence_em) : '—'),
+            h('td', viva && souPessoa() ? h('div.acoes',
+              botaoForaDeOnda('Ver ao vivo', { acao: 'ver-nuvem', nome: 'navegador_ver_nuvem', motivo: MOTIVO_PONTE }),
+              botaoDoisCliques('Fechar', 'Clique de novo para fechar', () => this.fecharNuvem(s), { classe: 'perigo pequeno', 'data-acao': 'fechar-nuvem' })) : null));
+        }))
+          : h('p.apoio', 'Nenhuma sessão na nuvem.'),
+      chaves ? h('p.apoio', { 'data-chaves-nuvem': String(chaves.length) }, 'Chaves de provedor: ',
+        chaves.length ? chaves.map((c) => `${txt(c.provedor)}${c.apelido ? ` (${txt(c.apelido)})` : ''}: ${ROTULO_CHAVE_NUVEM[c.estado] || txt(c.estado)}`).join(' · ') : 'nenhuma') : null,
+    );
+  }
+
+  async fecharNuvem(s) {
+    try {
+      await mudar('DELETE', `${BASE_NUVEM}/sessoes/${enc(s.id)}`, {});
+      avisar('Sessão na nuvem fechada.');
+    } catch (e) { avisar(textoErro(e), true); }
+    this.rec.carregar(true);
+  }
+
+  /**
+   * Sessões da extensão como `ver_sessao` (c7_extensao.rs): `id, slug, nome, versao, navegador, modo,
+   * estado (ativo|pausado|revogado), abas_total, aba_ativa_titulo, aba_ativa_url, ajuda_motivo,
+   * ajuda_conversa_id, ajuda_em, total_acoes, total_erros, ultimo_visto_em, criado_em, atualizado_em,
+   * allowlist_transfer, perguntar_dominio_novo`. Revogadas não aparecem.
+   */
+  blocoExtensao(ext) {
+    const sessoes = lista(ext.sessoes).filter((s) => s.estado !== 'revogado');
+    return [
+      cabSecao('Navegador local (extensão)', 'Cookies e senhas ficam no teu navegador. A extensão só executa o que os agentes pedem aqui.',
+        souPessoa() ? botao('Parear extensão', { classe: 'pequeno', icone: 'novo', 'data-acao': 'parear-extensao' }, () => this.parear()) : null),
+      ext.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as extensões: ', textoErro(ext.erro))
+        : sessoes.length ? h('div.n4t-grade', sessoes.map((s) => this.cartaoExtensao(s)))
+          : h('p.apoio', 'Nenhuma extensão pareada. Cookies e senhas do teu navegador ficam sempre na tua máquina.'),
+    ];
+  }
+
+  cartaoExtensao(s) {
+    const id = txt(s.id);
+    const pausada = s.estado === 'pausado';
+    return h('article.cartao.orq-card', { 'data-sessao-extensao': id },
+      h('div.orq-card-cab', h('strong', seguro(s.nome, 'Chrome')), h('span.selo', seguro(s.navegador, 'Chrome')), seloEstado(txt(s.estado, 'ativo'))),
+      h('div.orq-card-meta', h('span', `${Number(s.abas_total) || 0} abas`), s.versao ? h('span', `versão ${txt(s.versao)}`) : null, h('span', 'Visto ', quando(s.ultimo_visto_em))),
+      s.aba_ativa_titulo || s.aba_ativa_url ? h('p.apoio', 'Aba ativa: ', seguro(s.aba_ativa_titulo, 'sem título'), s.aba_ativa_url ? [' ', h('span.mono', seguro(s.aba_ativa_url))] : null) : null,
+      s.ajuda_motivo ? h('p.nota', { role: 'note' }, 'Um agente pediu ajuda nesta extensão: ', h('strong', MOTIVO_AJUDA[s.ajuda_motivo] || seguro(s.ajuda_motivo)), '.') : null,
+      souPessoa() ? [
+        h('div.n4t-linha', h('span', 'O que os agentes comandam'),
+          segmentos('O que os agentes comandam', MODOS_EXTENSAO, txt(s.modo, 'todas'), (v) => this.alterarExtensao(s, { modo: v }), `modo-extensao-${id}`)),
+        h('div.n4t-linha', h('span', 'Perguntar antes de abrir domínio novo (cai em Por ti)'),
+          interruptor('Perguntar antes de abrir domínio novo', s.perguntar_dominio_novo !== false, (v) => this.alterarExtensao(s, { perguntar_dominio_novo: v }), { id: `perguntar-dominio-${id}` })),
+        h('div.acoes',
+          botao(pausada ? 'Retomar' : 'Pausar', { classe: 'pequeno', 'data-acao': pausada ? 'retomar-extensao' : 'pausar-extensao' }, async () => {
+            if (await this.alterarExtensao(s, { estado: pausada ? 'ativo' : 'pausado' })) this.rec.carregar(true);
+          }),
+          botao('Revogar', { classe: 'perigo pequeno', 'data-acao': 'revogar-extensao' }, async () => {
+            const ok = await confirmarDestrutivo({ titulo: `Revogar ${txt(s.nome, 'esta extensão')}?`, texto: 'A extensão para na hora e precisa ser pareada de novo. Isso não se desfaz.', rotuloOk: 'Revogar' });
+            if (!ok) return;
+            try { await mudar('POST', `${BASE_EXTENSAO}/sessoes/${enc(id)}/revogar`, {}); avisar('Extensão revogada.'); } catch (e) { avisar(textoErro(e), true); }
+            this.rec.carregar(true);
+          })),
+      ] : null,
+    );
+  }
+
+  /** `PATCH …/extensao/sessoes/{id}` (`CorpoAlterarSessao`, deny_unknown_fields): um campo por vez. */
+  async alterarExtensao(s, corpo) {
+    try { await mudar('PATCH', `${BASE_EXTENSAO}/sessoes/${enc(s.id)}`, corpo); return true; } catch (e) {
+      avisar(textoErro(e), true);
+      if (e && (e.status === 404 || e.status === 409)) this.rec.carregar(true);
+      return false;
+    }
+  }
+
+  /** `POST …/extensao/pareamentos` (`CorpoPareamento`): o código `CHR-XXXX-XXXX` só volta nesta resposta. */
+  async parear() {
+    let dados;
+    try { ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {})); } catch (e) { avisar(textoErro(e), true); return; }
+    const codigo = txt(obj(dados).codigo);
+    if (!codigo) { avisar('O servidor não devolveu o código.', true); return; }
+    dialogoForm({
+      titulo: 'Parear a extensão do Chrome',
+      rotuloOk: 'Pronto',
+      corpo: [
+        h('p', 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
+        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '' }, codigo),
+        h('p.apoio', 'Vale até ', quando(dados.expira_em), '.'),
+        botao('Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(codigo)),
+      ],
+      enviar: async () => { this.rec.carregar(true); return true; },
+    });
+  }
+
+}
+
+/**
+ * Corpo de `POST /conexoes/navegadores/{id}/sessoes` (c7_conexoes.rs `CorpoSessao` :1146,
+ * deny_unknown_fields): `modo_controle` é o `ModoControle` do C7 (navegadores/src/c7/politica_cdp.rs
+ * :1101, snake_case) e só aceita "observar" ou "assumido"; "assumir" ou `modo` dão 400.
+ */
+export function corpoSessaoAoVivo(modo) {
+  return { modo_controle: modo === 'assumir' ? 'assumido' : 'observar' };
+}
+
+/**
+ * Tela ao vivo: POST .../sessoes abre (201) ou anexa à sessão viva (200), com `{ok, sessao: ver_sessao}`;
+ * o id da sessão é `sessao.id`. SSE por fetch (cabeçalho, nunca token na URL) traz quadros num
+ * <canvas>; assumir é `POST .../assumir`; entrada `{eventos:[…]}` só no modo assumido; devolver ao
+ * agente é `{encerrar:true}`. Hoje fluxo, entrada e captura dão 501 (ponte): os botões que abrem
+ * esta tela ficam desligados com MOTIVO_PONTE até a ponte existir.
+ */
+export async function abrirAoVivo(nav, modo) {
+  let sessao;
+  let assumido = false;
+  try {
+    const { dados } = await mudar('POST', `/api/v1/conexoes/navegadores/${enc(nav.id)}/sessoes`, corpoSessaoAoVivo(modo));
+    const s = obj(dados.sessao);
+    sessao = txt(s.id);
+    assumido = s.modo_controle === 'assumido';
+  } catch (e) { avisar(textoErro(e), true); return; }
+  if (!sessao) { avisar('O servidor não abriu a sessão.', true); return; }
+  const base = `/api/v1/conexoes/navegadores/${enc(nav.id)}/sessoes/${enc(sessao)}`;
+  const tela = h('canvas.n4t-ao-vivo', { width: '1280', height: '800', tabindex: assumido ? '0' : '-1', 'aria-label': `Tela ao vivo de ${txt(nav.nome, 'navegador')}` });
+  const situacao = h('p.apoio', { role: 'status' }, 'Conectando…');
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const enviarEntrada = (evento) => { if (assumido) mudar('POST', `${base}/entrada`, { eventos: [evento] }).catch(() => {}); };
+  const pos = (e) => {
+    const r = tela.getBoundingClientRect();
+    return { x: Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * tela.width), y: Math.round(((e.clientY - r.top) / Math.max(1, r.height)) * tela.height) };
+  };
+  // EventoEntradaCdp (politica_cdp.rs :1325, `categoria` + snake_case).
+  tela.addEventListener('mousedown', (e) => enviarEntrada({ categoria: 'mouse', tipo: 'down', ...pos(e), botao: 'left', cliques: 1 }));
+  tela.addEventListener('mouseup', (e) => enviarEntrada({ categoria: 'mouse', tipo: 'up', ...pos(e), botao: 'left', cliques: 1 }));
+  tela.addEventListener('keydown', (e) => {
+    if (!assumido) return;
+    e.preventDefault();
+    enviarEntrada({ categoria: 'tecla', tipo: 'down', key: e.key });
+  });
+  const btAssumir = botao(assumido ? 'Você está no controle' : 'Assumir', { classe: 'pequeno', 'data-acao': 'assumir-ao-vivo', disabled: assumido ? true : undefined }, async () => {
+    try { await mudar('POST', `${base}/assumir`, {}); assumido = true; btAssumir.disabled = true; btAssumir.textContent = 'Você está no controle'; tela.tabIndex = 0; } catch (e) { avisar(textoErro(e), true); }
+  });
+  const dlg = dialogoForm({
+    titulo: `Ao vivo: ${txt(nav.nome, 'navegador')}`,
+    rotuloOk: 'Devolver ao agente',
+    classe: 'n4t-dlg-largo',
+    corpo: [situacao, tela, h('div.acoes', btAssumir, botao('Capturar imagem', { classe: 'pequeno', icone: 'imagem' }, () => mudar('POST', `${base}/captura`, {}).then(() => avisar('Imagem enviada para Mídia.'), (e) => avisar(textoErro(e), true))))],
+    enviar: async () => {
+      await mudar('POST', `${base}/devolver`, { encerrar: true }).catch(() => {});
+      return true;
+    },
+  });
+  dlg.addEventListener('close', () => { if (ctl) ctl.abort(); });
+  lerFluxo(`${base}/fluxo`, ctl, (ev, dados) => {
+    if (ev === 'quadro' && typeof dados.jpeg_b64 === 'string') {
+      const img = new Image();
+      img.onload = () => {
+        if (dados.largura && dados.altura && (tela.width !== dados.largura || tela.height !== dados.altura)) { tela.width = dados.largura; tela.height = dados.altura; }
+        const c = tela.getContext('2d');
+        if (c) c.drawImage(img, 0, 0, tela.width, tela.height);
+      };
+      img.src = `data:image/jpeg;base64,${dados.jpeg_b64}`;
+      situacao.textContent = assumido ? 'No controle: clique e digite na tela.' : 'Assistindo sem mexer.';
+    } else if (ev === 'estado') {
+      situacao.textContent = `Estado: ${txt(dados.estado)}`;
+      if (dados.estado === 'encerrada') dlg.close();
+    }
+  }).catch(() => { situacao.textContent = 'A transmissão caiu. Feche e abra de novo.'; });
+}
+
+/** Leitor de SSE por fetch (cabeçalhos de autenticação; nada na URL). */
+export async function lerFluxo(caminho, ctl, aoEvento) {
+  const r = await fetch(caminho, { headers: cabecalhosAuth({ Accept: 'text/event-stream' }), credentials: 'same-origin', cache: 'no-store', signal: ctl ? ctl.signal : undefined });
+  if (!r.ok || !r.body) throw new Error('fluxo');
+  const leitor = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await leitor.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const bloco = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      let ev = 'message';
+      let dados = '';
+      for (const linha of bloco.split('\n')) {
+        if (linha.startsWith('event:')) ev = linha.slice(6).trim();
+        else if (linha.startsWith('data:')) dados += linha.slice(5).trim();
+      }
+      if (!dados) continue;
+      try { aoEvento(ev, JSON.parse(dados)); } catch { /* evento malformado: ignora */ }
+    }
+  }
+}
+
+// =====================================================================
+// W-67 · Chaves
+// =====================================================================
+
+/**
+ * Nível certo para mexer em segredo: cofre pessoal pede o titular; o resto, Nível 3. O corpo do
+ * desafio é `{acao_codigo, alvo}` (CorpoCriarDesafio), com o alvo que a rota do c5_cofres monta.
+ */
+export function desafioCofre(cofre, acao_codigo, alvo, obter = obterDesafio) {
+  return obter(cofre === 'pessoal' ? 'titular_reauth' : 'admin_nivel3', { acao_codigo, alvo });
+}
+
+const PROVEDOR = { local_hkdf: 'Local', proton_pass: 'Proton Pass', onepassword: '1Password' };
+const ESCOPO_COFRE = { pessoal: 'só você', time: 'o time', restrito: 'quem tem acesso' };
+
+/** Cofres para onde a chave pode ir (c5_cofres.rs mover_chave): outro cofre local; quem não é
+ *  administrador só move chave pessoal para outro cofre pessoal (senão 403 acesso.requer_nivel3_admin);
+ *  chave de app só vai para cofre do time (chave.cofre_incompativel). */
+export function destinosMover(c, cofres, admin) {
+  return lista(cofres).filter((v) => txt(v.id) && txt(v.id) !== txt(c.cofre_id) && txt(v.provedor, 'local_hkdf') === 'local_hkdf'
+    && (admin || (txt(c.escopo) === 'pessoal' && v.escopo === 'pessoal'))
+    && (txt(c.escopo) !== 'app' || v.escopo === 'time'));
+}
+
+export class PainelChaves {
+  /** `obter`: cerimônia do desafio (padrão `obterDesafio`; o teste injeta a do mundo simulado). */
+  constructor({ aoMudar, obter }) {
+    carregarCssN4();
+    this.obter = obter || obterDesafio;
+    this.destaque = '';
+    this.rec = new Recurso(async (s) => {
+      const [c, p, v] = await Promise.all([
+        ler('/api/v1/conexoes/chaves', s),
+        ler('/api/v1/conexoes/chaves/pedidos', s).catch(() => ({ dados: { pedidos: [] } })),
+        ler('/api/v1/conexoes/cofres', s).catch(() => ({ dados: { cofres: [] } })),
+      ]);
+      return { chaves: lista(c.dados.chaves), pedidos: lista(p.dados.pedidos), cofres: lista(v.dados.cofres) };
+    }, { aoMudar });
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    return [
+      h('p.nota.n4t-faixa-segura', { role: 'note' }, 'Segredo nunca passa pelo chat nem fica em arquivo de trabalho: entra só por este cartão, direto para o cofre. A tela mostra só o nome e os últimos 4 caracteres.'),
+      this.rec.render((d) => [
+        d.pedidos.length ? h('section.n4t-pedidos', { 'aria-label': 'Pedidos de chave' }, h('h2', `Pedidos de chave (${d.pedidos.length})`), ...d.pedidos.map((p) => this.cartaoPedido(p, d.cofres))) : null,
+        h('h2.n4t-sub', 'No cofre'),
+        d.chaves.length ? h('div.n4t-grade', d.chaves.map((c) => this.cartaoChave(c, d.cofres))) : vazioN4('Cofre vazio', 'Quando um agente pedir uma chave, o pedido aparece aqui para você guardar.'),
+        h('h2.n4t-sub', 'Cofres conectados'),
+        // CofreMetadados (c5/repositorio.rs): `provedor`, `escopo`, `ultimo_teste_em`; a contagem vem da lista de chaves.
+        tabela('Cofres conectados', ['Cofre', 'Tipo', 'Chaves', 'Último teste', 'Ações'], d.cofres.map((v) => h('tr', { 'data-cofre': txt(v.id) },
+          h('td', seguro(v.nome)), h('td', PROVEDOR[txt(v.provedor)] || txt(v.provedor, '—')),
+          h('td.num', String(d.chaves.filter((c) => txt(c.cofre_id) === txt(v.id)).length)), h('td', quando(v.ultimo_teste_em)),
+          h('td', botaoForaDeOnda('Sincronizar', { acao: 'sincronizar-cofre', nome: 'cofre_sincronizar', motivo: MOTIVO_EM_BREVE }))))),
+        souAdminPessoa() ? h('div.acoes', botao('Criar cofre', { classe: 'pequeno', icone: 'novo', 'data-acao': 'conectar-cofre' }, () => this.conectarCofre())) : null,
+      ]),
+    ];
+  }
+
+  /**
+   * Pedido de chave (c5_cofres.rs guardar_pedido): o cofre de destino é um da lista real
+   * (/conexoes/cofres, pelo id opaco), o corpo leva `cofre_id`, e o tipo de desafio vem do pedido:
+   * sem app, reautenticação do titular; com app, Nível 3. Alvo `{ pedido_id, cofre_id }`.
+   */
+  cartaoPedido(p, cofres = []) {
+    const opcoes = lista(cofres).filter((v) => txt(v.id)).map((v) => [txt(v.id), txt(v.nome, txt(v.id))]);
+    const sugerido = opcoes.find(([id]) => id === txt(p.cofre_sugerido_id || p.cofre_sugerido));
+    let cofre = sugerido ? sugerido[0] : (opcoes[0] ? opcoes[0][0] : '');
+    const tipoDesafio = p.app_slug ? 'admin_nivel3' : 'titular_reauth';
+    const seg = campoSegredo(`Valor de ${txt(p.nome)}`);
+    return h('article.cartao.orq-card.n4t-pedido', { 'data-pedido-chave': txt(p.id) },
+      quemPediu(p),
+      h('p', 'Precisa da chave ', h('code', seguro(p.nome)), p.pra ? [' para ', seguro(p.pra)] : null, '.'),
+      lista(p.quem_le).length ? h('div.orq-card-meta', 'Quem vai poder ler: ', pilhaAgentes(p.quem_le)) : null,
+      souPessoa() ? h('div.form-grade',
+        seg.el,
+        opcoes.length
+          ? h('label.rotulo', 'Guardar no cofre', segmentos('Cofre de destino', opcoes, cofre, (v) => { cofre = v; }, 'cofre-destino'))
+          : h('p.apoio', 'Nenhum cofre disponível. Conecte um cofre antes de guardar.'),
+        h('div.acoes',
+          botao('Guardar no cofre', { classe: 'primario pequeno', icone: 'cadeado', 'data-acao': 'guardar-chave' }, async () => {
+            if (!cofre) { avisar('Escolha um cofre.', true); return; }
+            const desafio = await obterDesafio(tipoDesafio, { acao_codigo: 'conexoes.chaves.pedidos.guardar', alvo: { pedido_id: txt(p.id), cofre_id: cofre } });
+            if (!desafio) return;
+            const valor = seg.lerEZerar();
+            if (!valor) { avisar('Informe o valor.', true); return; }
+            try {
+              await mudar('POST', `/api/v1/conexoes/chaves/pedidos/${enc(p.id)}/guardar`, { valor, cofre_id: cofre, desafio_id: desafio });
+              avisar(`${txt(p.nome)} guardada. O agente recebe só a confirmação do nome.`);
+              this.rec.carregar(true);
+            } catch (e) { avisar(textoErro(e), true); }
+          }),
+          botao('Agora não', { classe: 'fantasma pequeno', 'data-acao': 'dispensar-chave' }, async () => {
+            try { await mudar('POST', `/api/v1/conexoes/chaves/pedidos/${enc(p.id)}/dispensar`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+          }),
+        ),
+      ) : null,
+    );
+  }
+
+  /**
+   * Cartão de chave pela projeção do servidor (ChaveMetadados, c5/repositorio.rs): `cofre_id`
+   * (o nome vem da lista de cofres), `expira_em` e `rotacionado_em` em segundos. A lista de agentes
+   * que usam a chave ainda não vem do servidor: sem ela, o cartão não mostra "Onde é usada".
+   */
+  cartaoChave(c, cofres = []) {
+    const nome = txt(c.nome);
+    const temAgentes = Array.isArray(c.agentes);
+    const agentes = lista(c.agentes);
+    const cofre = lista(cofres).find((v) => txt(v.id) === txt(c.cofre_id));
+    const expira = Number(c.expira_em);
+    const venceLogo = c.expira_em != null && Number.isFinite(expira) && expira * 1000 - Date.now() < 14 * 86400000;
+    const textoApagar = temAgentes
+      ? `${agentes.length} agente(s) dependem dela e vão parar de conseguir usá-la.`
+      : 'Quem usa esta chave para de conseguir usá-la na hora.';
+    return h('article.cartao.orq-card.n4t-chave', { 'data-chave': nome, 'data-destaque': this.destaque === nome ? '1' : undefined },
+      h('div.orq-card-cab', h('strong.mono', seguro(nome)), h('span.mono.apoio', txt(c.sufixo_mascarado, '••••')),
+        h('span.selo', { 'data-cofre-chave': txt(c.cofre_id) }, cofre ? seguro(cofre.nome) : 'Cofre não listado')),
+      venceLogo ? h('p.alerta', { 'data-vence': '1' }, expira * 1000 < Date.now() ? 'Venceu em ' : 'Vence em ', quando(expira), '.') : null,
+      h('div.orq-card-meta', temAgentes ? pilhaAgentes(agentes) : null, h('span', 'Trocada em ', quando(c.rotacionado_em))),
+      souPessoa() ? h('div.acoes',
+        this.botaoTrocar(c),
+        temAgentes ? botao('Onde é usada', { classe: 'pequeno', 'data-acao': 'onde-chave' }, () => this.onde(c)) : null,
+        this.botaoMover(c, cofres),
+        botao('Copiar nome', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-nome-chave' }, () => copiarTexto(nome, avisar)),
+        botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-chave' }, async () => {
+          const ok = await confirmarDestrutivo({ titulo: `Apagar ${nome}?`, texto: textoApagar, rotuloOk: 'Apagar chave', digitar: nome });
+          if (!ok) return;
+          // api-v1.schema.json: `DELETE /conexoes/chaves/{id}` só com `desafio_id`. c5_cofres.rs
+          // remover_chave: prova pelo escopo da chave (pessoal → titular, senão Nível 3), alvo `{ chave_id }`.
+          const id = txt(c.id);
+          if (!id) { avisar('Esta chave veio sem id; recarregue a lista.', true); return; }
+          const desafio = await desafioCofre(txt(c.escopo), 'conexoes.chaves.remover', { chave_id: id }, this.obter);
+          if (!desafio) return;
+          try { await mudar('DELETE', `/api/v1/conexoes/chaves/${enc(id)}`, { desafio_id: desafio }); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+        }),
+      ) : null,
+    );
+  }
+
+  /** Sem destino possível (só um cofre, ou membro sem outro cofre pessoal), o botão nem aparece. */
+  botaoMover(c, cofres) {
+    if (txt(c.escopo) !== 'pessoal' && !souAdminPessoa()) return null;
+    if (c.tipo_valor === 'referencia_externa') return botaoForaDeOnda('Mover de cofre', { acao: 'mover-chave', nome: 'chave_mover_externa', motivo: MOTIVO_COFRE_EXTERNO });
+    const destinos = destinosMover(c, cofres, souAdminPessoa());
+    if (!destinos.length) return null;
+    return botao('Mover de cofre', { classe: 'pequeno', 'data-acao': 'mover-chave' }, () => this.mover(c, destinos));
+  }
+
+  /**
+   * Mover (c5_cofres.rs `atualizar_chave` → `mover_chave`): `PUT /conexoes/chaves/{id}` com
+   * `{ cofre_id, etag_base, ampliar_acesso, desafio_id }`. Prova: titular se a chave e o destino são
+   * pessoais, senão Nível 3 de administrador; ação `conexoes.chaves.mover`, alvo
+   * `{ chave_id, cofre_origem_id, cofre_destino_id, ampliar_acesso }`. Se no destino a chave fica
+   * legível por quem não a lia, o servidor devolve 409 `chave.mover_amplia_acesso` até a caixa ser marcada.
+   */
+  mover(c, destinos) {
+    const id = txt(c.id);
+    const nome = txt(c.nome);
+    if (!id || !txt(c.etag)) { avisar('Esta chave veio incompleta; recarregue a lista.', true); return; }
+    const opcoes = destinos.map((v) => [txt(v.id), `${txt(v.nome, txt(v.id))} (${ESCOPO_COFRE[txt(v.escopo)] || txt(v.escopo)})`]);
+    const sel = seletor('Cofre de destino', opcoes, opcoes[0][0], { 'data-campo': 'cofre-destino' });
+    const ampliar = h('input', { type: 'checkbox', 'aria-label': 'Aceito que mais gente passe a ler esta chave', 'data-campo': 'ampliar-acesso' });
+    dialogoForm({
+      titulo: `Mover ${nome}`,
+      rotuloOk: 'Mover',
+      corpo: [
+        h('p.apoio', 'O valor sai do cofre atual e vai cifrado para o outro, sem passar pela tela.'),
+        h('label.rotulo', 'Cofre de destino', sel),
+        h('label.n4t-check', ampliar, ' Aceito que mais gente passe a ler esta chave no cofre novo'),
+      ],
+      enviar: async () => {
+        const destino = destinos.find((v) => txt(v.id) === sel.value);
+        if (!destino) throw 'Escolha o cofre de destino.';
+        const ampliarAcesso = !!ampliar.checked;
+        const alvo = { chave_id: id, cofre_origem_id: txt(c.cofre_id), cofre_destino_id: txt(destino.id), ampliar_acesso: ampliarAcesso };
+        const tipo = txt(c.escopo) === 'pessoal' && destino.escopo === 'pessoal' ? 'titular_reauth' : 'admin_nivel3';
+        const desafio = await this.obter(tipo, { acao_codigo: 'conexoes.chaves.mover', alvo });
+        if (!desafio) return false;
+        try {
+          await mudar('PUT', `/api/v1/conexoes/chaves/${enc(id)}`, { cofre_id: txt(destino.id), etag_base: txt(c.etag), ampliar_acesso: ampliarAcesso, desafio_id: desafio });
+        } catch (e) {
+          const cod = e && e.codigo;
+          if (cod === 'chave.mover_amplia_acesso') throw 'No cofre escolhido, mais gente passa a ler esta chave. Marque a caixa para confirmar.';
+          if (cod === 'chave.cofre_incompativel') throw 'Esse cofre não aceita esta chave.';
+          if (e && e.status === 409) this.rec.carregar(true);
+          throw e;
+        }
+        avisar(`${nome} foi para ${txt(destino.nome, 'o outro cofre')}.`);
+        this.rec.carregar(true);
+      },
+    });
+  }
+
+  /**
+   * Trocar o valor (c5_cofres.rs `atualizar_chave` → `trocar_valor_chave`): `PUT /conexoes/chaves/{id}`
+   * com `{ valor, etag_base, desafio_id }`. Prova pelo escopo (pessoal → titular, senão Nível 3 de
+   * administrador), ação `conexoes.chaves.trocar`, alvo `{ chave_id }` (nunca o valor). Chave do time,
+   * restrita ou de app só administrador troca (403 `acesso.requer_nivel3_admin`): o botão nem aparece.
+   * Chave de cofre externo (`tipo_valor: referencia_externa`) dá 501: fica desligado com o motivo.
+   */
+  botaoTrocar(c) {
+    if (txt(c.escopo) !== 'pessoal' && !souAdminPessoa()) return null;
+    if (c.tipo_valor === 'referencia_externa') return botaoForaDeOnda('Trocar', { acao: 'trocar-chave', nome: 'chave_trocar_externa', motivo: MOTIVO_COFRE_EXTERNO });
+    return botao('Trocar', { classe: 'pequeno', 'data-acao': 'trocar-chave' }, () => this.trocar(c));
+  }
+
+  trocar(c) {
+    const id = txt(c.id);
+    const nome = txt(c.nome);
+    if (!id || !txt(c.etag)) { avisar('Esta chave veio incompleta; recarregue a lista.', true); return; }
+    const seg = campoSegredo(`Valor novo de ${nome}`);
+    dialogoForm({
+      titulo: `Trocar ${nome}`,
+      rotuloOk: 'Trocar valor',
+      corpo: [h('p.apoio', 'O valor novo vai direto para o cofre e substitui o atual. Quem usa a chave passa a ler o novo; o valor nunca volta para a tela.'), seg.el],
+      enviar: async () => {
+        if (!seg.input.value) throw 'Informe o valor novo.';
+        const desafio = await desafioCofre(txt(c.escopo), 'conexoes.chaves.trocar', { chave_id: id }, this.obter);
+        if (!desafio) return false;
+        const valor = seg.lerEZerar();
+        try {
+          await mudar('PUT', `/api/v1/conexoes/chaves/${enc(id)}`, { valor, etag_base: txt(c.etag), desafio_id: desafio });
+        } catch (e) {
+          // 409 do CAS (etag) ou de quem depende da chave: a lista é relida para a próxima tentativa.
+          if (e && e.status === 409) this.rec.carregar(true);
+          throw e;
+        }
+        avisar(`${nome} trocada. A tela mostra só o fim do valor novo.`);
+        this.rec.carregar(true);
+      },
+    });
+  }
+
+  onde(c) {
+    const linhas = lista(c.agentes).map((a) => h('li.n4t-linha', { 'data-agente-chave': txt(a) },
+      h('span', iniciais(a), ' ', seguro(`@${txt(a)}`)),
+      botaoForaDeOnda('Revogar', { classe: 'perigo pequeno', acao: 'revogar-agente-chave', nome: 'chave_revogar_agente', motivo: MOTIVO_EM_BREVE })));
+    dialogoForm({ titulo: `Onde ${txt(c.nome)} é usada`, rotuloOk: 'Fechar', corpo: [linhas.length ? h('ul.lista', linhas) : h('p.apoio', 'Nenhum agente usa esta chave.')], enviar: async () => true });
+  }
+
+  /**
+   * `POST /conexoes/cofres` (c5_cofres.rs `CorpoCriarCofre`, deny_unknown_fields):
+   * `{ nome, provedor, escopo, lista_acesso, desafio_id }`. Só `local_hkdf` grava; Proton Pass e
+   * 1Password dão 501 no Rust, então ficam fora de onda. Escopo pessoal pede o titular, o resto
+   * Nível 3; alvo `{ nome (aparado), provedor, escopo, lista_acesso }`. `restrito` exige escolher
+   * quem acessa, que a tela ainda não tem: só pessoal e time.
+   */
+  conectarCofre() {
+    const nome = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '64', 'aria-label': 'Nome do cofre' });
+    let escopo = 'time';
+    dialogoForm({
+      titulo: 'Criar cofre',
+      corpo: [h('label.rotulo', 'Nome', nome),
+        h('label.rotulo', 'Quem usa', segmentos('Escopo do cofre', [['time', 'Time'], ['pessoal', 'Só eu']], escopo, (v) => { escopo = v; }, 'escopo-cofre')),
+        h('p.apoio', 'Cofre local cifrado nesta máquina.'),
+        h('div.acoes', botaoForaDeOnda('Proton Pass', { nome: 'cofre_proton_pass', motivo: MOTIVO_EM_BREVE }), botaoForaDeOnda('1Password', { nome: 'cofre_onepassword', motivo: MOTIVO_EM_BREVE }))],
+      enviar: async () => {
+        const n = nome.value.trim();
+        if (!n) throw 'Informe o nome.';
+        const corpo = { nome: n, provedor: 'local_hkdf', escopo, lista_acesso: [] };
+        const desafio = await desafioCofre(escopo, 'conexoes.cofres.criar', corpo);
+        if (!desafio) return false;
+        await mudar('POST', '/api/v1/conexoes/cofres', { ...corpo, desafio_id: desafio });
+        this.rec.carregar(true);
+      },
+    });
+  }
+}
+

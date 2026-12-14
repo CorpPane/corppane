@@ -1,0 +1,29 @@
+[package]
+name = "nucleo-mcp"
+description = "Servidor/despachante MCP JSON-RPC 2.0 das 26 ferramentas do agente, prompt, pedido e roteador semântico JEV (Onda 8)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+nucleo-agenda = { path = "../agenda" }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+nucleo-fundacao = { path = "../fundacao" }
+nucleo-navegadores = { path = "../navegadores" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+tokio = { version = "1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+zeroize = { version = "1.8.1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

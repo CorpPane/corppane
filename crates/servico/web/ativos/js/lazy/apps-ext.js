@@ -1,0 +1,88 @@
+// Vista Apps (W-60.3, W-62..W-64): exatamente 3 sub-vistas, Apps (/apps/internos),
+// Publicados (/apps/publicados) e Habilidades (/apps/habilidades), sem loja externa.
+// Abertura de app em aba isolada segue EM-T6/PS-C5 via callback aoAbrirApp do gerenciador de abas.
+
+import { h, limpar } from '../dom.js';
+import { estado, ouvir, vistaVisivel } from '../estado.js';
+import { PainelAppsInternos, PainelPublicados, PainelHabilidades } from './n4t-apps.js';
+
+export const SUBVISTAS_APPS = [
+  ['apps', 'Apps'],
+  ['publicados', 'Publicados'],
+  ['habilidades', 'Habilidades'],
+];
+
+/** Caminho canônico de cada sub-vista (W-62..W-64). */
+export const ROTA_SUBVISTA_APPS = { apps: '/apps/internos', publicados: '/apps/publicados', habilidades: '/apps/habilidades' };
+
+export class VistaApps {
+  constructor(raiz, { aoAbrirApp, aoNovoPedido, aoAbrirPasta, aoRecarregarApps } = {}) {
+    this.raiz = raiz;
+    this.subvista = 'apps';
+    this.corpo = h('div.lista.n4t-corpo');
+    this.abas = new Map();
+    const redesenhar = () => { if (vistaVisivel(this.raiz)) this.render(); };
+    this.internos = new PainelAppsInternos({ aoAbrirApp, aoNovoPedido, aoMudar: () => { if (aoRecarregarApps) aoRecarregarApps(); else redesenhar(); } });
+    this.publicados = new PainelPublicados({ aoMudar: redesenhar, aoAbrirPasta });
+    this.habilidades = new PainelHabilidades({ aoMudar: redesenhar, aoNovoPedido });
+
+    const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Apps' },
+      SUBVISTAS_APPS.map(([id, rot]) => {
+        const b = h('button.sub-aba', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': id === this.subvista ? 'true' : 'false',
+          'data-subvista': id,
+        }, rot);
+        b.addEventListener('click', () => this.definirSubvista(id, true));
+        this.abas.set(id, b);
+        return b;
+      }),
+    );
+
+    limpar(raiz,
+      h('div.vista-cab', h('h1', 'Apps')),
+      barra,
+      this.corpo,
+    );
+
+    ouvir('apps-lista', () => { if (this.subvista === 'apps') redesenhar(); });
+    // PS-C2: a troca de área zera o que veio do servidor; só busca de novo se estiver na tela.
+    ouvir('area-trocada', () => {
+      this.publicados.zerar();
+      this.habilidades.zerar();
+      redesenhar();
+    });
+    // W-95: sair / 401 apaga o que estava desenhado.
+    ouvir('estado-limpo', () => {
+      this.publicados.zerar();
+      this.habilidades.zerar();
+      limpar(this.corpo);
+    });
+    ouvir('n4t-evento', (ev) => {
+      if (ev && typeof ev.nome === 'string' && ev.nome.startsWith('app.') && aoRecarregarApps) aoRecarregarApps();
+    });
+  }
+
+  definirSubvista(id, porClique = false) {
+    if (id === 'internos') id = 'apps';
+    if (!SUBVISTAS_APPS.some((x) => x[0] === id)) id = 'apps';
+    this.subvista = id;
+    estado.subvista.apps = id;
+    for (const [k, bt] of this.abas) bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    if (typeof history !== 'undefined' && typeof location !== 'undefined' && estado.vista === 'apps' && !estado.sessaoAberta) {
+      const alvo = ROTA_SUBVISTA_APPS[id];
+      if (location.pathname !== alvo) {
+        if (porClique) history.pushState(null, '', alvo);
+        else history.replaceState(null, '', alvo);
+      }
+    }
+    this.render();
+  }
+
+  render() {
+    if (!vistaVisivel(this.raiz)) return;
+    const painel = this.subvista === 'publicados' ? this.publicados : this.subvista === 'habilidades' ? this.habilidades : this.internos;
+    limpar(this.corpo, painel.render());
+  }
+}

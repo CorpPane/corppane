@@ -1,0 +1,41 @@
+# Unidade de serviço de usuário do systemd para o motor (regra P-11).
+#
+# Instalar: scripts/instalar-servico.sh (copia para ~/.config/systemd/user/).
+# Conferir a delegação: scripts/conferir-delegacao.sh.
+#
+# Nenhum segredo vai nesta unidade: a chave de API de cada perfil fica no
+# armazenamento de credenciais do motor (arquivo 0600, M-43, M-66) e só é
+# entregue ao processo do agente da sessão. Não use Environment= nem
+# EnvironmentFile= para chaves.
+
+[Unit]
+Description=Motor de agentes (nó deste usuário)
+Documentation=file://%h/.local/share/doc/motor/instalar.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+# %h é a pasta do usuário. O executável é o da compilação de lançamento
+# copiado para ~/.local/bin (docs/instalar.md).
+ExecStart=%h/.local/bin/motor executar
+Restart=on-failure
+RestartSec=5
+# M-53, M-76, M-77: subárvore do cgroup v2 delegada ao motor, para um grupo
+# com teto por sessão. O próprio motor fica no subgrupo "motor", porque no
+# cgroup v2 um grupo com processos não distribui controladores aos filhos.
+Delegate=yes
+DelegateSubgroup=motor
+# Ao reiniciar ou atualizar o serviço, o systemd encerra apenas o daemon `motor`.
+# Os processos `motor anfitriao` e seus agentes sobrevivem à religada e são
+# adotados na volta do serviço (ADR-001). Sessões em modo direto continuam sendo
+# encerradas pelo próprio motor no SIGTERM (M-53).
+KillMode=process
+TimeoutStopSec=20
+# O motor nunca roda como administrador e não precisa de privilégio. O
+# no_new_privs de cada sessão é posto pelo próprio motor (M-70); ele não vai
+# aqui para não impedir a liberação explícita que a política permite.
+UMask=0077
+
+[Install]
+WantedBy=default.target

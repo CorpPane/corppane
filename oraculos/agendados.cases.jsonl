@@ -1,0 +1,39 @@
+{"op":"rotulo_repete","min":0,"out":""}
+{"op":"rotulo_repete","min":60,"out":"toda hora"}
+{"op":"rotulo_repete","min":90,"out":"a cada 90 min"}
+{"op":"rotulo_repete","min":120,"out":"a cada 2 h"}
+{"op":"rotulo_repete","min":360,"out":"a cada 6 h"}
+{"op":"rotulo_repete","min":1440,"out":"todo dia"}
+{"op":"rotulo_repete","min":2880,"out":"a cada 2 dias"}
+{"op":"rotulo_repete","min":4320,"out":"a cada 3 dias"}
+{"op":"rotulo_repete","min":10080,"out":"toda semana"}
+{"op":"rotulo_repete","min":20160,"out":"a cada 14 dias"}
+{"op":"rotulo_repete","min":43200,"out":"a cada 30 dias"}
+{"op":"dias_validos","d":"","out":false}
+{"op":"dias_validos","d":"0","out":true}
+{"op":"dias_validos","d":"12345","out":true}
+{"op":"dias_validos","d":"06","out":true}
+{"op":"dias_validos","d":"135","out":true}
+{"op":"dias_validos","d":"0123456","out":true}
+{"op":"dias_validos","d":"11","out":false}
+{"op":"dias_validos","d":"7","out":false}
+{"op":"dias_validos","d":"12a","out":false}
+{"op":"dias_validos","d":"01234567","out":false}
+{"op":"rotulo_dias","d":"","out":""}
+{"op":"rotulo_dias","d":"12345","out":"seg a sex"}
+{"op":"rotulo_dias","d":"06","out":"sáb e dom"}
+{"op":"rotulo_dias","d":"135","out":"seg, qua, sex"}
+{"op":"rotulo_dias","d":"0","out":"dom"}
+{"op":"rotulo_dias","d":"246","out":"ter, qui, sáb"}
+{"op":"data_hora","ms":1795089600000,"out":"qui 19/11 09:00"}
+{"op":"data_hora","ms":1795314600000,"out":"sáb 21/11 23:30"}
+{"op":"data_hora","ms":1767225600000,"out":"qua 31/12 21:00"}
+{"op":"data_hora","ms":1772334300000,"out":"dom 01/03 00:05"}
+{"op":"data_hora","ms":1795880700000,"out":"sáb 28/11 12:45"}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":60,"t":1795175990000,"dias":"","out":1795176000000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":60,"t":1795176000000,"dias":"","out":1795179600000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":60,"t":1795176010000,"dias":"","out":1795179600000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":1440,"t":1795435201000,"dias":"","out":1795521600000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":1440,"t":1795176000000,"dias":"12345","out":1795435200000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":1440,"t":1795176000000,"dias":"06","out":1795262400000}
+{"op":"proxima_vez","quando":1795176000000,"repetirMin":10080,"t":1795176001000,"dias":"","out":1795780800000}

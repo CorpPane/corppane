@@ -1,0 +1,15 @@
+[package]
+name = "motor-acp"
+description = "Camada do protocolo ACP do motor (M-60)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[dependencies]
+agent-client-protocol = "=5.6.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "io-util", "macros", "time"] }

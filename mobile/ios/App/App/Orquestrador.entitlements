@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Sec-W6 / CM-43.1: Universal Links verificados (incluindo /conversas/nova) -->
+    <key>com.apple.developer.associated-domains</key>
+    <array>
+        <string>applinks:nucleo.exemplo</string>
+    </array>
+    <!-- W-125 / W-129: App Group protegido para Notification Service Extension e Share Extension -->
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.com.orquestrador.mobile</string>
+    </array>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$(AppIdentifierPrefix)com.orquestrador.mobile</string>
+    </array>
+</dict>
+</plist>

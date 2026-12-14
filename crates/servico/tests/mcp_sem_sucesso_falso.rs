@@ -1,0 +1,290 @@
+//! O MCP `orq_*` nunca responde sucesso sem efeito.
+//!
+//! Até aqui o despacho genérico respondia `{"ok":true,"ferramenta":…}` para toda ferramenta sem
+//! ramo (`usar`, `mandar`, `abrir`, `entregar`…): o agente achava que tinha agido. Este teste
+//! percorre **todas** as ferramentas que o `tools/list` anuncia, com `{}` e com cada valor do
+//! `enum` de `acao` do esquema dela, e exige:
+//!
+//! 1. sucesso só em (ferramenta, ação) declarada em `LIGADAS`, onde há domínio de verdade;
+//! 2. nenhuma resposta com a forma do sucesso falso (só `ok`/`ferramenta`/`conversa_id`/`acao`);
+//! 3. as ferramentas e ações sem domínio, chamadas com argumentos válidos, devolvem erro com
+//!    `ferramenta.nao_implementada` e o nome da ferramenta.
+//!
+//! Ferramenta nova anunciada sem domínio cai no item 3 sem mexer aqui; ferramenta ligada que
+//! passa a responder sucesso precisa entrar em `LIGADAS` (de propósito: é a lista do que tem
+//! efeito).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use nucleo_mcp::mcp::{CODIGO_NAO_IMPLEMENTADA, ContextoChamadaMcp};
+use serde_json::{Map, Value, json};
+use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio};
+
+const EMAIL: &str = "ana@exemplo.invalid";
+
+/// (ferramenta canônica, ação) que podem responder sucesso. `"*"` = qualquer ação (serviço
+/// dedicado com validação própria, ou ferramenta sem `acao`); `""` = chamada sem `acao`.
+const LIGADAS: &[(&str, &str)] = &[
+    ("atualizar", "*"),
+    ("equipe", "*"),
+    ("conversas", "*"),
+    ("conectores", "*"),
+    ("usar", "*"),
+    ("codigo", "*"),
+    //  C3/C7: conversa entre agentes, memória por ação e wiki por ação vão ao domínio.
+    ("mandar", "*"),
+    ("abrir", "*"),
+    ("falar", "*"),
+    ("perguntar", "*"),
+    ("ler", "*"),
+    ("parar", "*"),
+    ("memoria", ""),
+    ("memoria", "buscar"),
+    ("memoria", "abrir"),
+    ("memoria", "salvar"),
+    ("drive", ""),
+    ("drive", "listar"),
+    ("wiki", ""),
+    ("wiki", "projetos"),
+    ("wiki", "ler"),
+    ("wiki", "buscar"),
+    ("wiki", "escrever"),
+    ("wiki", "grafo"),
+    ("wiki", "lint"),
+    ("agendar", "*"),
+    ("rotinas", ""),
+    ("rotinas", "listar"),
+    ("fiscal_subidas", ""),
+    ("fiscal_subidas", "diagnosticar"),
+    ("chrome", "*"),
+    ("nuvem", "*"),
+    ("desktop", "estado"),
+    ("desktop", "sessoes"),
+    ("desktop", "tarefa"),
+    ("desktop", "cancelar"),
+    ("desktop", "ler_sessao"),
+    ("servidores_listar", "*"),
+    ("servidor_sondar", "*"),
+    ("servidor_executar", "*"),
+    ("servidor_tarefa", "*"),
+    ("servidor_arquivos", "*"),
+    ("servidor_tunel", "*"),
+    ("ideias", "*"),
+];
+
+fn ligada(ferramenta: &str, acao: &str) -> bool {
+    LIGADAS
+        .iter()
+        .any(|&(f, a)| f == ferramenta && (a == "*" || a == acao))
+}
+
+struct Ambiente {
+    _dir: tempfile::TempDir,
+    nucleo: Arc<NucleoDominio>,
+    ctx: ContextoChamadaMcp,
+}
+
+async fn subir() -> Ambiente {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ConfigNucleoDominio::padrao(dir.path().join("n2"));
+    let nucleo = NucleoDominio::abrir(cfg).await.expect("abrir domínio");
+    let agora = servico::nucleo::agora_ms();
+    let conversa: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv MCP', 'trabalho', 'aberta', 'trabalhando', ?2, ?2) RETURNING id",
+    )
+    .bind(EMAIL)
+    .bind(agora)
+    .fetch_one(nucleo.pool_nucleo())
+    .await
+    .expect("conversa");
+    let ctx = ContextoChamadaMcp {
+        email: EMAIL.to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        conversa_id: conversa,
+        funcionario_id: 0,
+    };
+    Ambiente {
+        _dir: dir,
+        nucleo,
+        ctx,
+    }
+}
+
+/// `(é erro, texto)` de um `tools/call`.
+async fn chamar(amb: &Ambiente, nome: &str, args: &Value) -> (bool, String) {
+    let pedido = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": nome, "arguments": args }
+    });
+    let r = amb.nucleo.mcp.atender(&amb.ctx, pedido).await;
+    let corpo = r.corpo.unwrap_or(Value::Null);
+    if let Some(erro) = corpo.get("error") {
+        return (true, erro.to_string());
+    }
+    let res = &corpo["result"];
+    let texto = res["content"][0]["text"].as_str().unwrap_or("").to_owned();
+    (res["isError"] == json!(true), texto)
+}
+
+/// A forma do sucesso falso de antes: objeto com `ok: true` e nada além de eco.
+fn tem_forma_de_sucesso_falso(texto: &str) -> bool {
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(texto) else {
+        return false;
+    };
+    o.get("ok") == Some(&Value::Bool(true))
+        && o.keys()
+            .all(|k| matches!(k.as_str(), "ok" | "ferramenta" | "conversa_id" | "acao"))
+}
+
+async fn ferramentas_anunciadas(amb: &Ambiente) -> Vec<(String, Vec<String>)> {
+    let pedido = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let r = amb.nucleo.mcp.atender(&amb.ctx, pedido).await;
+    let corpo = r.corpo.expect("corpo do tools/list");
+    let lista = corpo["result"]["tools"].as_array().expect("tools").clone();
+    lista
+        .iter()
+        .map(|t| {
+            let nome = t["name"].as_str().expect("name").to_owned();
+            let acoes = t["inputSchema"]["properties"]["acao"]["enum"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (nome, acoes)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nenhuma_ferramenta_anunciada_responde_sucesso_sem_efeito() {
+    let amb = subir().await;
+    let anunciadas = ferramentas_anunciadas(&amb).await;
+    assert!(
+        anunciadas.len() >= 26,
+        "tools/list encolheu: {}",
+        anunciadas.len()
+    );
+    let mut falhas = Vec::new();
+    for (nome, acoes) in &anunciadas {
+        let canonico = nome.strip_prefix("orq_").unwrap_or(nome);
+        let mut tentativas: Vec<(String, Value)> = vec![(String::new(), json!({}))];
+        for a in acoes {
+            tentativas.push((a.clone(), json!({ "acao": a })));
+        }
+        for (acao, args) in tentativas {
+            let (erro, texto) = chamar(&amb, nome, &args).await;
+            if tem_forma_de_sucesso_falso(&texto) {
+                falhas.push(format!("{nome} {args}: forma de sucesso falso: {texto}"));
+            }
+            if !erro && !ligada(canonico, &acao) {
+                falhas.push(format!(
+                    "{nome} {args}: respondeu sucesso sem estar em LIGADAS: {texto}"
+                ));
+            }
+        }
+    }
+    assert!(falhas.is_empty(), "{}", falhas.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
+    let amb = subir().await;
+    // Argumentos que passam na validação do MCP e chegam ao despacho.
+    let casos: Vec<(&str, Value)> = vec![
+        (
+            "entregar",
+            json!({ "produto": "nucleo", "repo": "r", "branch": "b", "sha": "abcdef1",
+                    "muda": "m", "alvo": "a", "sobe": "dona" }),
+        ),
+        ("subida", json!({ "entrega": 1, "situacao": "no_ar" })),
+        (
+            "revisar",
+            json!({ "entrega": 1, "parecer": "aprovado", "resumo": "ok" }),
+        ),
+        ("escopo", json!({ "soltar": true })),
+        ("computador", json!({ "acao": "estado" })),
+        ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
+        ("wiki", json!({ "acao": "ingerir" })),
+        ("rotinas", json!({ "acao": "propor", "slug": "x" })),
+        ("fiscal_subidas", json!({ "acao": "cobrar" })),
+        ("desktop", json!({ "acao": "rodar", "comando": "true" })),
+    ];
+    let mut falhas = Vec::new();
+    for (ferramenta, args) in casos {
+        let nome = format!("orq_{ferramenta}");
+        let (erro, texto) = chamar(&amb, &nome, &args).await;
+        if !erro || !texto.contains(CODIGO_NAO_IMPLEMENTADA) || !texto.contains(ferramenta) {
+            falhas.push(format!("{nome} {args}: erro={erro} {texto}"));
+        }
+    }
+    assert!(falhas.is_empty(), "{}", falhas.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conectores_e_usar_chegam_ao_dominio() {
+    let amb = subir().await;
+    // `usar` sem conector nem pedido: a recusa é a do domínio, não `nao_implementada`.
+    let (erro, texto) = chamar(&amb, "orq_usar", &json!({})).await;
+    assert!(erro, "usar vazio deveria recusar: {texto}");
+    assert!(!texto.contains(CODIGO_NAO_IMPLEMENTADA), "{texto}");
+    assert!(
+        texto.contains("ferramenta"),
+        "recusa do domínio esperada: {texto}"
+    );
+    // `conectores` com um conector que não existe: o domínio responde (texto ou recusa), e
+    // nunca com a lista crua de antes (`[]`).
+    // Sem argumentos: o índice curto, nunca a lista crua de antes.
+    let (erro, texto) = chamar(&amb, "orq_conectores", &json!({})).await;
+    assert!(!erro, "{texto}");
+    assert!(texto.contains("Nenhum conector"), "{texto}");
+    let mut args = Map::new();
+    args.insert("conector".to_owned(), json!("nao-existe"));
+    let (_, texto) = chamar(&amb, "orq_conectores", &Value::Object(args)).await;
+    assert!(!texto.contains(CODIGO_NAO_IMPLEMENTADA), "{texto}");
+    assert_ne!(
+        texto.trim(),
+        "[]",
+        "conectores ignorou o argumento `conector`"
+    );
+}
+
+/// F3: `orq.*` dentro do script vai às mesmas ferramentas do MCP (antes: `501` sempre).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codigo_chama_as_ferramentas_do_nucleo() {
+    let amb = subir().await;
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_codigo",
+        &json!({ "codigo": r#"
+            const e = await orq.equipe();
+            return (e && typeof e === "object") ? "EQUIPE-OK" : "EQUIPE-" + typeof e;
+        "# }),
+    )
+    .await;
+    assert!(!erro, "{texto}");
+    assert!(texto.contains("EQUIPE-OK"), "{texto}");
+
+    // Sem domínio no MCP: o script recebe a mesma recusa explícita, nunca sucesso.
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_codigo",
+        &json!({ "codigo": r#"
+            try { await orq.entregar({ produto: "p", repo: "r", branch: "b", sha: "abcdef1", muda: "m", alvo: "a", sobe: "dona" }); return "FEZ"; }
+            catch (e) { return "RECUSOU " + String(e && e.message); }
+        "# }),
+    )
+    .await;
+    assert!(!erro, "{texto}");
+    assert!(
+        texto.contains("RECUSOU") && texto.contains(CODIGO_NAO_IMPLEMENTADA),
+        "{texto}"
+    );
+}

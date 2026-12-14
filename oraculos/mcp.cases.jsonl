@@ -1,0 +1,95 @@
+{"op":"prompt_modelo_ok","entrada":"opus","out":true}
+{"op":"prompt_modelo_ok","entrada":"claude-sonnet-4-5","out":true}
+{"op":"prompt_modelo_ok","entrada":"lyber:deepseek-v4.1-flash-1017","out":true}
+{"op":"prompt_modelo_ok","entrada":"a/b[1]_c:2","out":true}
+{"op":"prompt_modelo_ok","entrada":"","out":false}
+{"op":"prompt_modelo_ok","entrada":"-invalido","out":false}
+{"op":"prompt_modelo_ok","entrada":"com espaco","out":false}
+{"op":"prompt_modelo_ok","entrada":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","out":false}
+{"op":"prompt_marcas","entrada":"oi [orquestrador #42] segue","out":[42]}
+{"op":"prompt_marcas","entrada":"dois [orquestrador #1] e [orquestrador #999999999] e [orquestrador #1234567890]","out":[1,999999999]}
+{"op":"prompt_marcas","entrada":"sem marca nenhuma","out":[]}
+{"op":"prompt_montar_pedido","entrada":{"texto":"arruma o vigia","candidatas":[{"id":3,"titulo":"Vigia","area":"painel/vigia","resumo":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","ultimas":["a","b","c","d"],"contextoMil":40,"orquestrada":true,"situacao":"trabalhando","paradaMin":5,"ultimaResposta":"ok"},{"id":4,"titulo":"Solta","area":"","resumo":"","inicio":"primeira msg da conversa","orquestrada":false,"nascendo":true}],"anexos":[{"nome":"vendas.xlsx","tamanho":2048}],"funcionarios":[{"slug":"dev-a","nome":"Dev A","cargo":"Backend","especialidade":"backend_sql","startup":"painel","conversaId":3}],"agora":1795867200000},"out":"Agora: 2026-11-28T12:00:00.000Z\n\n<areas>[\"painel/vigia\"]</areas>\n\n<candidatas>\n[{\"id\":3,\"titulo\":\"Vigia\",\"area\":\"painel/vigia\",\"resumo\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\",\"situacao\":\"trabalhando\",\"parada_ha_min\":5,\"contexto_mil_tokens\":40,\"ultimas_mensagens\":[\"c\",\"d\"],\"ultima_resposta\":\"ok\"},{\"id\":4,\"titulo\":\"Solta\",\"primeira_mensagem\":\"primeira msg da conversa\",\"orquestrada\":false,\"nascendo\":true}]\n</candidatas>\n\n<funcionarios>\n[{\"slug\":\"dev-a\",\"nome\":\"Dev A\",\"cargo\":\"Backend\",\"especialidade\":\"backend_sql\",\"startup\":\"painel\",\"conversa\":3}]\n</funcionarios>\n\n<pedido>\narruma o vigia\n</pedido>\n\n<anexos>[{\"nome\":\"vendas.xlsx\",\"bytes\":2048}]</anexos>"}
+{"op":"prompt_montar_pedido","entrada":{"texto":"sem nada","candidatas":[],"anexos":[],"funcionarios":[],"agora":1795867200000},"out":"Agora: 2026-11-28T12:00:00.000Z\n\n<areas>[]</areas>\n\n<candidatas>\n[]\n</candidatas>\n\n<pedido>\nsem nada\n</pedido>"}
+{"op":"prompt_ler_decisao","entrada":"{\"structured_output\":{\"destino\":\"existente\",\"conversa\":3,\"area\":\"Painel/Vigia\",\"titulo\":\"t\",\"motivo\":\"m\",\"funcionarioSlug\":\"@Dev-A\",\"especialidade\":\"BACKEND_SQL\"}}","ok":true,"out":{"destino":"existente","conversa":3,"area":"painel/vigia","titulo":"t","motivo":"m","funcionarioSlug":"dev-a","especialidade":"backend_sql"}}
+{"op":"prompt_ler_decisao","entrada":"{\"result\":\"ok: {\\\"destino\\\":\\\"nova\\\",\\\"conversa\\\":null,\\\"area\\\":\\\"Painel/Web\\\",\\\"titulo\\\":\\\"Novo\\\",\\\"motivo\\\":\\\"outro assunto\\\"}\"}","ok":true,"out":{"destino":"nova","conversa":null,"area":"painel/web","titulo":"Novo","motivo":"outro assunto"}}
+{"op":"prompt_ler_decisao","entrada":"{\"is_error\":true,\"result\":\"Limite atingido\"}","ok":false,"erro":"Limite atingido"}
+{"op":"prompt_ler_decisao","entrada":"não é json","ok":false,"erro":"o Claude não devolveu JSON"}
+{"op":"prompt_ler_decisao","entrada":"{\"structured_output\":{\"destino\":\"invalido\"}}","ok":false,"erro":"resposta do roteador fora do formato"}
+{"op":"pedido_sem_marca","entrada":"Abrir [a conversa](/portal/x) com **negrito** e `codigo`","out":"Abrir a conversa com negrito e codigo"}
+{"op":"pedido_sem_marca","entrada":"  Espaços   extras  ","out":"Espaços extras"}
+{"op":"pedido_rotulo_de","entrada":"## O que preciso de ti","out":{"rotulo":"O que preciso de ti","resto":""}}
+{"op":"pedido_rotulo_de","entrada":"**Contigo:** aprovar agora","out":{"rotulo":"Contigo:","resto":"aprovar agora"}}
+{"op":"pedido_rotulo_de","entrada":"**Esperando o Leo:**","out":{"rotulo":"Esperando o Leo:","resto":""}}
+{"op":"pedido_rotulo_de","entrada":"Ficam pendentes contigo:","out":{"rotulo":"Ficam pendentes contigo:","resto":""}}
+{"op":"pedido_rotulo_de","entrada":"- item de lista:","out":null}
+{"op":"pedido_rotulo_de","entrada":"Texto normal sem dois pontos","out":null}
+{"op":"pedido_extrair","entrada":"Fiz as quatro coisas.\n\n## O que preciso de ti\n\n- \"Subir\" da correção das **Métricas**, se quiser ela no ar.\n- Quais itens do brainstorm eu toco.\n\nArquivos em `operacao/x/`:\n- `A.md`","out":"\"Subir\" da correção das Métricas, se quiser ela no ar. · Quais itens do brainstorm eu toco."}
+{"op":"pedido_extrair","entrada":"Terminei o ajuste.\n\nQuer que eu **suba** agora?","out":"Quer que eu suba agora?"}
+{"op":"pedido_extrair","entrada":"Terminei o ajuste e publiquei.","out":null}
+{"op":"pedido_extrair","entrada":"Feito, nada no ar.\n\n## Contigo\n\n1. **A letra do cartão**, se não for a A.\n2. **\"subir\"** leva só o site.\n\n```\n- linha proposta\n```\n\nO estado está em `ESTADO.md`.","out":"A letra do cartão, se não for a A. · \"subir\" leva só o site."}
+{"op":"pedido_extrair","entrada":"## Decisões tomadas\n- usei A\n\nPronto.","out":null}
+{"op":"pedido_extrair","entrada":"Feito.\n\n**Esperando o Leo:**\n- painel-app: só dá pra remedir em 13/11.\n- piloto: sem acesso à kvm8.\n\nRelatório em `x.md`.","out":"painel-app: só dá pra remedir em 13/11. · piloto: sem acesso à kvm8."}
+{"op":"pedido_extrair","entrada":"**O que precisa do teu \"subir\":**\n- branch A\n- branch B\n\n**Os itens que tu decidiste hoje:**\n- x","out":"branch A · branch B"}
+{"op":"pedido_extrair","entrada":"Resumo.\n\n**O que preciso de ti:** abri dois cartões de chave. Cola nos cartões:\n- a do AnyAPI (`ANYAPI_API_KEY`);\n- a do treg.\n\nMe avisa aqui quando guardar.","out":"abri dois cartões de chave. Cola nos cartões: · a do AnyAPI (ANYAPI_API_KEY); · a do treg."}
+{"op":"pedido_extrair","entrada":"Tudo rodando.\n\nFicam pendentes contigo:\n- **Moderação**, desligada até chegar o arquivo.\n- Liberar o IP no Supabase.","out":"Moderação, desligada até chegar o arquivo. · Liberar o IP no Supabase."}
+{"op":"pedido_extrair","entrada":"Troquei o MCP.\n\nAinda depende de você: tirar o app do ar. Se quiser, me diz \"pode tirar\".","out":"Ainda depende de você: tirar o app do ar. Se quiser, me diz \"pode tirar\"."}
+{"op":"pedido_extrair","entrada":"Pronto.\n\nVocê pode liberar o deploy nas permissões, e eu continuo daqui. Ou roda:\n\n```sh\nnpm run deploy\n```\n\nPara voltar à versão de antes:\n\n```sh\nnpx wrangler versions deploy x\n```","out":"Você pode liberar o deploy nas permissões, e eu continuo daqui. Ou roda:"}
+{"op":"pedido_extrair","entrada":"## O que falta\n1. Tipar a API.\n2. Partir o arquivo.\n\nEstado em `ESTADO.md`.","out":null}
+{"op":"pedido_extrair","entrada":"Publicado.\n\n## Contigo\n\nNada.","out":null}
+{"op":"pedido_extrair","entrada":"Corrigi e publiquei. Se voltar a acontecer, investigo a sincronização.","out":null}
+{"op":"pedido_extrair","entrada":"**Falta de ti:** nada.\n\n## O que preciso de você\nAbrir a [conversa das prefeituras](/portal/?chat=claude%3Aabc) e colar a chave.","out":"Abrir a conversa das prefeituras e colar a chave."}
+{"op":"pedido_extrair","entrada":"Das outras duas tarefas de 21/11, a do clone errado do encurtador já foi feita por outra conversa. A do `fbc_primeiro` ainda espera tua resposta: anulo esse campo aos 400 dias, junto com a limpeza que já roda? Recomendo que sim.\n\nSe a frase estiver boa, manda \"subir\" de novo que eu publico a política do site.","out":"Das outras duas tarefas de 21/11, a do clone errado do encurtador já foi feita por outra conversa. A do fbc_primeiro ainda espera tua resposta: anulo esse campo aos 400 dias, junto com a limpeza que já roda? Recomendo que sim."}
+{"op":"pedido_extrair","entrada":"Ou seja, a ficha respeita o `robots.txt`, e a Dafiti o fechou pra essas páginas. Contornar isso seria ignorar a regra do site, e não faço sem tua decisão. As saídas são:\n1. Deixar a Dafiti de fora.\n2. Buscar de outra fonte.\n\nRecomendo a 1 agora e a 2 como tarefa. Se concordar, tiro a Dafiti da lista e paro o proxy, com a volta anotada.","out":"Recomendo a 1 agora e a 2 como tarefa. Se concordar, tiro a Dafiti da lista e paro o proxy, com a volta anotada."}
+{"op":"pedido_extrair","entrada":"Pra ligar o aviso, abre o cartão e cola no cartão de chave o trecho depois de `/gatilho/` e me diz quando guardar. Aí eu ponho o secret no Worker.\n\nSe preferir não passar pela tela, me diz \"gera tu\" e eu crio o webhook direto no banco.","out":"Pra ligar o aviso, abre o cartão e cola no cartão de chave o trecho depois de /gatilho/ e me diz quando guardar. Aí eu ponho o secret no Worker."}
+{"op":"pedido_extrair","entrada":"Não tem nada pra subir: já está no ar desde 16/11.\n\nSe o \"subir\" era pra outra entrega do Nota, me diz qual.","out":null}
+{"op":"pedido_extrair","entrada":"Não subi nada. Se é outra coisa que queres subir, me diz qual branch ou entrega.","out":null}
+{"op":"pedido_extrair","entrada":"O E-mail já está publicado.\n\nSe você quis dizer outro app, me diga o nome.","out":null}
+{"op":"pedido_extrair","entrada":"Não há branch para subir.\n\nSe você quis dizer outro branch, me diz o nome que eu subo.","out":null}
+{"op":"pedido_extrair","entrada":"Nenhum erro novo desde o reinício.\n\nSe alguma ainda mostrar o erro daqui a uns 10 minutos, me avise qual é que eu olho.","out":null}
+{"op":"pedido_extrair","entrada":"O aviso final não saiu.\n\nSe quiser que eles saibam que o lote fechou, mande daí ou me diga quando ela voltar.","out":null}
+{"op":"pedido_extrair","entrada":"Conferido.\n\nCaso precise de outro ajuste, me avisa.","out":null}
+{"op":"pedido_extrair","entrada":"A rota atende `?formato=mp3` e `https://site.com/p?x=1` com sucesso.","out":null}
+{"op":"pedido_extrair","entrada":"Sobre a tua pergunta \"Posso apagar o clone?\": já apaguei e encerrei.","out":null}
+{"op":"pedido_extrair","entrada":"Prévias entregues.\n\nNada foi agendado nem publicado ainda. Se quiser ajustar alguma frase ou autorizar o agendamento no Piloto (ou versão para outra conta, como @conta_social ou TikTok), só avisar quais páginas e se pode agendar no próximo horário livre.","out":"Se quiser ajustar alguma frase ou autorizar o agendamento no Piloto (ou versão para outra conta, como @conta_social ou TikTok), só avisar quais páginas e se pode agendar no próximo horário livre."}
+{"op":"pedido_cortesia","entrada":"Se o \"subir\" era pra outra entrega do Nota, me diz qual.","out":true}
+{"op":"pedido_cortesia","entrada":"Se alguma ainda mostrar o erro daqui a uns 10 minutos, me avise qual é que eu olho.","out":true}
+{"op":"pedido_cortesia","entrada":"A letra do cartão","out":false}
+{"op":"pedido_cortesia","entrada":"Ainda depende de você: tirar o app do ar. Se quiser, me diz \"pode tirar\".","out":false}
+{"op":"pedido_cortesia","entrada":"Quer que eu investigue?","out":false}
+{"op":"pedido_cortesia","entrada":"Nada foi agendado nem publicado ainda. Se quiser ajustar alguma frase ou autorizar o agendamento no Piloto, só avisar quais páginas e se pode agendar no próximo horário livre.","out":false}
+{"op":"pedido_espera_colega","entrada":"Aguardando revisão cross-model do @revisor sobre a branch feat/x","slugs":["revisor","designer","backend"],"out":true}
+{"op":"pedido_espera_colega","entrada":"Esperando retorno do @designer sobre os cards","slugs":["revisor","designer","backend"],"out":true}
+{"op":"pedido_espera_colega","entrada":"Aguardando subchat terminar os testes","slugs":["revisor","designer","backend"],"out":true}
+{"op":"pedido_espera_colega","entrada":"Aguardando aprovação do Reel do @conta_social no grupo","slugs":["revisor","designer","backend"],"out":false}
+{"op":"pedido_espera_colega","entrada":"Dizer se sobe a correção","slugs":["revisor","designer","backend"],"out":false}
+{"op":"pedido_pendencia_aprovacao","entrada":"Reel editado em 3 versões prontas. Nada agendado nem publicado; aguardando apenas se o Leo quiser ajustar algo ou autorizar o agendamento no Piloto.","slugs":["revisor","designer","backend"],"out":"Nada agendado nem publicado; aguardando apenas se o Leo quiser ajustar algo ou autorizar o agendamento no Piloto."}
+{"op":"pedido_pendencia_aprovacao","entrada":"Nada subido ao R2 — aguarda ordem de subir do Leo.","slugs":["revisor","designer","backend"],"out":"Nada subido ao R2 — aguarda ordem de subir do Leo."}
+{"op":"pedido_pendencia_aprovacao","entrada":"Nada foi agendado nem publicado ainda. Aguardo seu ok.","slugs":["revisor","designer","backend"],"out":"Nada foi agendado nem publicado ainda. Aguardo seu ok."}
+{"op":"pedido_pendencia_aprovacao","entrada":"Os 3 posts estão prontos. Se quiser que eu agende nas 3 contas, me avisa.","slugs":["revisor","designer","backend"],"out":"Se quiser que eu agende nas 3 contas, me avisa."}
+{"op":"pedido_pendencia_aprovacao","entrada":"Basta dizer \"pode agendar\" para eu enviar ao Piloto.","slugs":["revisor","designer","backend"],"out":"Basta dizer \"pode agendar\" para eu enviar ao Piloto."}
+{"op":"pedido_pendencia_aprovacao","entrada":"Quer que eu agende agora?","slugs":["revisor","designer","backend"],"out":"Quer que eu agende agora?"}
+{"op":"pedido_pendencia_aprovacao","entrada":"Posts agendados nas 3 contas no Piloto. Salvei a regra e repassei para @backend; aguardando retorno dele.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Se o \"subir\" era pra outra entrega do Nota, me diz qual.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Não há branch para subir. Se você quis dizer outro branch, me diz o nome que eu subo.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Se quiser publicar de novo, é uma linha no banco.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Se quiser, faço em branch e te mostro antes de subir.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Entrega #403 segue pronta aguardando liberação na aba Subir.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"A rodada das 18:30Z avançou para a etapa publicar; aguardando o término (~3 min) para liberar o lock.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Tudo agendado no Piloto com recibos conferidos.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"GIF animada gerada pronta para conferir.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"pedido_pendencia_aprovacao","entrada":"Aguardando @backend revisar o branch antes de subir.","slugs":["revisor","designer","backend"],"out":null}
+{"op":"jev_eh_erro_teto","entrada":"jev: teto do dia de US$ 0.1 atingido","out":true}
+{"op":"jev_eh_erro_teto","entrada":"Erro de TETO DO DIA excedido","out":true}
+{"op":"jev_eh_erro_teto","entrada":"timeout na rede","out":false}
+{"op":"jev_eh_erro_teto","entrada":"","out":false}
+{"op":"jev_precisa_acordar","entrada":"ok","out":false}
+{"op":"jev_precisa_acordar","entrada":"ok, anotado!","out":false}
+{"op":"jev_precisa_acordar","entrada":"Beleza, valeu!","out":false}
+{"op":"jev_precisa_acordar","entrada":"perfeito, obrigado","out":false}
+{"op":"jev_precisa_acordar","entrada":"ab","out":false}
+{"op":"jev_precisa_acordar","entrada":"Encontrei o bug na linha 42 e corrigi o índice.","out":true}
+{"op":"jev_precisa_acordar","entrada":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","out":true}
+{"op":"r06_colega_do_motivo","entrada":"JEV (dividido: @dev-a 48%, @dev-b 42%): vai pro @dev-a em conversa nova; @dev-b é o outro candidato e pode receber parte direto.","out":"dev-b"}
+{"op":"r06_colega_do_motivo","entrada":"JEV (95%): continua em conversa #3","out":null}
+{"op":"r06_colega_do_motivo","entrada":"","out":null}

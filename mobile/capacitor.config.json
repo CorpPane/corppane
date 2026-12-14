@@ -1,0 +1,42 @@
+{
+  "appId": "com.orquestrador.mobile",
+  "appName": "CorpPane",
+  "webDir": "www",
+  "server": {
+    "hostname": "localhost",
+    "androidScheme": "https",
+    "iosScheme": "capacitor",
+    "cleartext": false,
+    "allowNavigation": []
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": false
+    },
+    "CapacitorCookies": {
+      "enabled": false
+    },
+    "SystemBars": {
+      "insetsHandling": "css",
+      "style": "DEFAULT",
+      "hidden": false
+    },
+    "SplashScreen": {
+      "backgroundColor": "#efece7",
+      "launchAutoHide": true
+    }
+  },
+  "android": {
+    "webContentsDebuggingEnabled": false,
+    "allowMixedContent": false,
+    "backgroundColor": "#efece7",
+    "loggingBehavior": "none",
+    "minWebViewVersion": 120
+  },
+  "ios": {
+    "contentInset": "never",
+    "allowsLinkPreview": false,
+    "backgroundColor": "#efece7",
+    "loggingBehavior": "none"
+  }
+}

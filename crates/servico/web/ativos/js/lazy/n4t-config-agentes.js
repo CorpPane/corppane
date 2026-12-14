@@ -1,0 +1,838 @@
+// Configurações › Agentes e consumo (W-69.1; CADERNO-10 v1.4 C10-29/C10-30, EP10-15; C6-22).
+// - Toda pessoa com acesso completo gere as PRÓPRIAS contas; conta do time é do administrador (Nível 3
+//   + aceite do aviso de risco). `so_apps` e serviço não chegam aqui (403 e menu escondido).
+// - Assinatura é a forma padrão; chave de API pede confirmação de cobrança e nunca vira padrão.
+// - Pausar é Nível 1 e renomear/padrão/prioridade é Nível 2 (sem reautenticar); criar, importar e
+//   adotar conta não pedem Passkey (: a sessão basta, as travas ficam no servidor);
+//   trocar chave, reautenticar e remover pedem o titular (titular_reauth) ou Nível 3 no time.
+// - Endereço, código e comando do login só aparecem para quem conduz; o link abre em aba nova
+//   com noopener noreferrer. Nada de token, chave ou e-mail inteiro passa pela tela.
+
+import { h, botao, limpar } from '../dom.js';
+import { estado, souAdmin, ehSoApps } from '../estado.js';
+import { avisar } from '../dialogos.js';
+import { txt } from '../util.js';
+import {
+  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, interruptor, segmentos,
+  tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
+} from './n4t-comum.js';
+import { obterDesafio } from './n4t-desafio.js';
+import { comSimbolo } from './simbolos-agentes.js';
+
+const ROTA = '/api/v1/config/agentes';
+const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
+const REGRAS = [['so_propria', 'Só a própria'], ['sempre_time', 'Sempre a do time'], ['propria_senao_time', 'A própria; senão a do time']];
+const ESTRATEGIAS_FILA = [
+  ['renova_primeiro', 'Renova primeiro', 'Foca na conta cuja cota renova antes (semanal → 5 h → maior uso) para usar 100% antes de vencer.'],
+  ['menor_uso', 'Menor uso', 'Escolhe a conta menos gasta (menor uso entre 5 h e semanal).'],
+  ['equilibrado', 'Equilibrado', 'Escolhe a conta mais atrás do ritmo do ciclo (uso abaixo do tempo decorrido).'],
+  ['ordem_fila', 'Ordem da fila', 'Segue estritamente a ordem manual das contas listadas acima.'],
+];
+const ROT_GRUPO = {
+  padrao: 'cota única',
+  gemini: 'Gemini',
+  claude_gpt: 'Claude/GPT',
+  google_ai_plan: 'Google AI Ultra (piloto)',
+  google_api: 'Gemini API',
+  opencode: 'OpenCode',
+};
+const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode' };
+const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
+
+function rotuloTipoConta(c) {
+  if (c.tipo === 'sem_conta') return 'grátis';
+  if (c.tipo === 'chave_api') {
+    const v = ROT_VARIANTE[String(c.variante || '').toLowerCase()];
+    return v ? `chave de API · ${v}` : 'chave de API';
+  }
+  return c.provedor === 'opencode' ? 'Google AI Ultra (piloto)' : 'assinatura';
+}
+
+export const podeVerAgentes = () => !!estado.eu && !ehSoApps() && estado.eu.tipo_ator === 'pessoa';
+const souAdminPessoa = () => podeVerAgentes() && souAdmin();
+
+/** URL de login só se for https e o host bater com o `host_endereco` que o servidor validou (C10-14). */
+export function urlLoginSegura(endereco, host) {
+  try {
+    const u = new URL(String(endereco));
+    if (u.protocol !== 'https:' || u.username || u.password) return null;
+    if (host && u.hostname !== String(host)) return null;
+    return u.href;
+  } catch { return null; }
+}
+
+export class PainelAgentes {
+  constructor({ aoMudar }) {
+    carregarCssN4();
+    this.aoMudar = aoMudar;
+    this.porConsumo = 'funcionario';
+    this.logins = new Map(); // login_id → { login, ctl }
+    this.rec = new Recurso(async (s) => {
+      const q = souAdminPessoa() ? '?escopo=instalacao' : '';
+      const [c, l, r] = await Promise.all([
+        ler(`${ROTA}/contas${q}`, s),
+        ler(`/api/v1/agentes/limites${q}`, s).catch(() => ({ dados: { contas: [] } })),
+        souAdminPessoa() ? ler(`${ROTA}/regras`, s).catch(() => ({ dados: { regras: [] } })) : Promise.resolve({ dados: { regras: [] } }),
+      ]);
+      return { ...c.dados, limites: lista(l.dados.contas), regras: lista(r.dados.regras) };
+    }, { aoMudar });
+    this.consumo = new Recurso((s) => ler(`${ROTA}/consumo?agrupar=${this.porConsumo === 'modelo' ? 'modelo' : 'funcionario'}`, s).then((x) => x.dados), { aoMudar });
+  }
+
+  zerar() {
+    this.rec.zerar();
+    this.consumo.zerar();
+    for (const x of this.logins.values()) if (x.timer) clearInterval(x.timer);
+    this.logins.clear();
+  }
+
+  recarregar() { this.rec.carregar(true); }
+
+  render() {
+    if (!podeVerAgentes()) return blocoErroN4({ status: 403 }, null);
+    this.rec.carregar();
+    return this.rec.render((d) => {
+      const contas = lista(d.contas);
+      const agentes = lista(d.agentes);
+      const limites = new Map(lista(d.limites).map((c) => [txt(c.conta_id), c]));
+      const admin = souAdminPessoa();
+      const pessoais = contas.filter((c) => c.escopo_conta !== 'time');
+      const time = contas.filter((c) => c.escopo_conta === 'time');
+      return [
+        cabSecao('Contas de agentes', 'Cada agente usa uma conta tua ou do time. Assinatura é o jeito padrão: o login é conduzido na máquina, sem senha nem token no navegador.',
+          botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
+        ...[...this.logins.values()].map((x) => this.painelLogin(x)),
+        this.blocoPedidosTime(d),
+        this.blocoAgentes(agentes),
+        h('section', { 'aria-label': 'Minhas contas' }, h('h2.n4t-sub', 'Minhas contas'),
+          pessoais.length ? h('div.n4t-grade', pessoais.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
+        h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
+          time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
+        this.blocoLocais(d),
+        this.blocoProvedoresSemProva(d),
+        this.blocoProvedoresDesligados(d),
+        this.blocoResiduos(d),
+        admin ? this.blocoRegras(d) : null,
+        this.blocoFila(d, contas),
+        this.blocoConsumo(),
+      ];
+    });
+  }
+
+  blocoAgentes(agentes) {
+    if (!agentes.length) return null;
+    return tabela('Agentes', ['Agente', 'Estado', 'Formas aceitas', 'Contas pessoais', 'Regra'], agentes.map((a) => h('tr', { 'data-agente': txt(a.provedor) },
+      h('td', comSimbolo(txt(a.provedor), h('strong', txt(a.provedor)))),
+      h('td', a.ligado === false ? [seloEstado('desligado'), ' ', seguro(a.motivo_desligado)] : seloEstado(txt(a.estado_agente, 'ligado'))),
+      h('td', lista(a.tipos_aceitos).map((t) => (t === 'chave_api' ? 'chave de API' : t === 'sem_conta' ? 'grátis' : 'assinatura')).join(', ')),
+      h('td.num', `${num(a.pessoais_qtd)} de ${num(a.teto_pessoais)}`),
+      h('td', txt((REGRAS.find((r) => r[0] === a.regra) || [])[1], '—')))));
+  }
+
+  // ---------- Cartão de conta ----------
+  cartaoConta(c, lim, d) {
+    const id = txt(c.conta_id);
+    const pode = obj(c.pode);
+    const ehTime = c.escopo_conta === 'time';
+    const grupos = lista(obj(lim).grupos);
+    const restritos = lista(obj(lim).modelos_restritos);
+    const est = ESTADOS_CONTA.includes(c.estado_conta) ? c.estado_conta : txt(c.estado_conta, 'ativa');
+    const perfis = lista(c.perfis);
+    return h('article.cartao.orq-card.n4t-conta', { 'data-conta': id, 'data-estado-conta': est },
+      h('div.orq-card-cab',
+        h('strong', seguro(c.apelido, id)),
+        comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
+        h('span.selo', rotuloTipoConta(c)),
+        c.padrao ? h('span.selo.marca', 'padrão') : null,
+        seloEstado(c.pausada ? 'pausada' : est),
+      ),
+      c.provedor === 'opencode' && c.tipo === 'login_assinatura'
+        ? h('p.apoio', 'Piloto Google AI Ultra (até 09/01/2027): reautentica a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso).')
+        : null,
+      c.motivo_estado ? h('p.apoio', 'Motivo: ', seguro(c.motivo_estado)) : null,
+      h('dl.n4t-meta',
+        c.identificacao_mascarada ? h('div', h('dt', 'Conta'), h('dd.mono', seguro(c.identificacao_mascarada))) : null,
+        c.plano_rotulo ? h('div', h('dt', 'Plano'), h('dd', seguro(c.plano_rotulo))) : null,
+        obj(c.chave).sufixo_mascarado ? h('div', h('dt', 'Chave'), h('dd.mono', txt(c.chave.sufixo_mascarado), ' · trocada em ', quando(c.chave.rotacionada_em))) : null,
+        perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span.mono', seguro(p.no_id)), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
+        ehTime && c.quem_usa ? h('div', h('dt', 'Quem usa'), h('dd', c.quem_usa === 'todos' ? 'todos' : lista(c.acessos).map((x) => txt(x)).join(', ') || 'ninguém')) : null,
+      ),
+      grupos.length ? h('div.n4t-grupos', grupos.map((g) => this.faixaGrupo(g))) : null,
+      restritos.length ? h('p.apoio', 'Modelos restritos: ', restritos.map((m) => `${txt(m.modelo)} (${txt(m.motivo).replace(/_/g, ' ')})`).join(', ')) : null,
+      h('div.acoes',
+        est === 'verificacao_pendente' && pode.manter !== false ? botao('Já verifiquei', { classe: 'primario pequeno', 'data-acao': 'verificacao-concluida' }, () => this.acaoSimples(id, 'verificacao-concluida', 'Conferindo a conta.')) : null,
+        (est === 'login_vencido' || est === 'indisponivel') && pode.reautenticar ? botao('Reautenticar', { classe: 'primario pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d)) : null,
+        pode.pausar ? botao(c.pausada ? 'Ativar' : 'Pausar', { classe: 'pequeno', 'data-acao': c.pausada ? 'ativar-conta' : 'pausar-conta' }, () => this.patch(c, { pausada: !c.pausada })) : null,
+        pode.tornar_padrao && c.tipo !== 'chave_api' ? botao(c.padrao ? 'Deixar de ser padrão' : 'Tornar padrão', { classe: 'pequeno', 'data-acao': 'tornar-padrao' }, () => this.patch(c, { padrao: !c.padrao })) : null,
+        pode.renomear ? botao('Renomear', { classe: 'pequeno', icone: 'editar', 'data-acao': 'renomear-conta' }, () => this.renomear(c)) : null,
+        botao('Conferir agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'conferir-conta' }, () => this.acaoSimples(id, 'conferir', 'Conferindo.')),
+        c.tipo === 'chave_api' && pode.manter ? botao('Trocar chave', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'trocar-chave-conta' }, () => this.trocarChave(c, d)) : null,
+        ehTime && souAdminPessoa() ? botao('Quem usa', { classe: 'pequeno', 'data-acao': 'acessos-conta' }, () => this.acessos(c)) : null,
+        pode.manter && c.tipo !== 'chave_api' ? botao('Materializar no computador', { classe: 'pequeno', 'data-acao': 'materializar' }, () => this.fluxoNo(c, 'materializar', d)) : null,
+        pode.manter ? botao('Ajustes', { classe: 'pequeno', 'data-acao': 'ajustes-conta' }, () => this.ajustes(c)) : null,
+        pode.remover ? botao('Remover', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'remover-conta' }, () => this.remover(c)) : null,
+      ),
+    );
+  }
+
+  faixaGrupo(g) {
+    const nome = ROT_GRUPO[g.grupo_cota] || txt(g.grupo_cota, 'cota');
+    const volta = (t) => (t ? `volta ${quando(t)}` : '');
+    const ehPoolMensal = g.grupo_cota === 'google_ai_plan';
+    return h('div.n4t-grupo', { 'data-grupo': txt(g.grupo_cota), 'data-estado-grupo': txt(g.estado_grupo) },
+      h('div.n4t-grupo-tit', h('strong', nome), g.estado_grupo && g.estado_grupo !== 'livre' ? h('span.selo.vez', txt(g.estado_grupo).replace(/_/g, ' ')) : null),
+      ...(ehPoolMensal
+        ? [barraUso('Franquia mensal', g.uso_semanal_pct ?? g.uso_5h_pct, 100, volta(g.volta_semanal_em || g.volta_5h_em))]
+        : [
+          barraUso('Janela de 5 h', g.uso_5h_pct, 100, volta(g.volta_5h_em)),
+          barraUso('Semanal', g.uso_semanal_pct, 100, volta(g.volta_semanal_em)),
+        ]),
+    );
+  }
+
+  // ---------- Mutações ----------
+  /** Nível 1/2 (sem reautenticação) em conta pessoal; conta do time pede Nível 3 (pausar: Nível 1). */
+  async patch(c, campos) {
+    // agentes_rotas.rs PATCH: Nível 3 só em conta do time quando muda apelido, prioridade ou teto;
+    // alvo `agente_conta.editar` = `{conta_id}` + só os campos que vieram (apelido aparado).
+    const n3 = ['apelido', 'prioridade', 'sessoes_acordadas_max'];
+    const alvo = { conta_id: txt(c.conta_id) };
+    for (const k of ['apelido', 'pausada', 'prioridade', 'sessoes_acordadas_max']) if (k in campos) alvo[k] = k === 'apelido' ? String(campos[k]).trim() : campos[k];
+    const tipo = c.escopo_conta === 'time' && n3.some((k) => k in campos) ? 'admin_nivel3' : null;
+    try {
+      const r = await provaAg(tipo, 'agente_conta.editar', alvo, (desafio) => mudar('PATCH', `${ROTA}/contas/${enc(c.conta_id)}`, { ...campos, etag_base: txt(c.etag), desafio_id: desafio }));
+      if (r) this.recarregar();
+    } catch (e) {
+      avisar(textoErroAg(e), true);
+      if (e && e.status === 409) this.recarregar();
+    }
+  }
+
+  renomear(c) {
+    const inp = h('input.campo', { type: 'text', value: txt(c.apelido), maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido da conta' });
+    dialogoForm({
+      titulo: 'Renomear conta',
+      corpo: [h('label.rotulo', 'Apelido', inp)],
+      enviar: async () => {
+        const v = inp.value.trim();
+        if (!v) throw 'Informe o apelido.';
+        await this.patch(c, { apelido: v });
+      },
+    });
+  }
+
+  ajustes(c) {
+    const prio = h('input.campo.num', { type: 'number', min: '0', max: '1000', value: String(Number(c.prioridade) || 100), 'aria-label': 'Prioridade' });
+    const max = h('input.campo.num', { type: 'number', min: '0', max: '64', value: c.sessoes_acordadas_max === null || c.sessoes_acordadas_max === undefined ? '' : String(c.sessoes_acordadas_max), 'aria-label': 'Máximo de conversas acordadas (vazio = sem teto)' });
+    dialogoForm({
+      titulo: `Ajustes de ${txt(c.apelido)}`,
+      corpo: [h('label.rotulo', 'Prioridade (maior entra antes)', prio), h('label.rotulo', 'Conversas acordadas ao mesmo tempo', max)],
+      enviar: async () => this.patch(c, { prioridade: Number(prio.value) || 0, sessoes_acordadas_max: max.value === '' ? null : Number(max.value) }),
+    });
+  }
+
+  async acaoSimples(id, acao, msg) {
+    try {
+      await mudar('POST', `${ROTA}/contas/${enc(id)}/${acao}`, {});
+      avisar(msg);
+      this.recarregar();
+    } catch (e) { avisar(textoErroAg(e), true); }
+  }
+
+  /** Prova pela conta: Nível 3 no time, titular na pessoal. */
+  tipoConta(escopo) {
+    return escopo === 'time' ? 'admin_nivel3' : 'titular_reauth';
+  }
+
+  async fluxoNo(c, finalidade, d) {
+    const nos = nosDaPessoa(c, d);
+    const no = await escolherNo(nos, finalidade === 'materializar' ? 'Materializar em qual máquina?' : 'Reautenticar em qual máquina?');
+    if (!no) return;
+    // Reautenticar e materializar: administrador em conta do time prova Nível 3; o resto, titular.
+    const tipo = c.escopo_conta === 'time' && souAdminPessoa() ? 'admin_nivel3' : 'titular_reauth';
+    try {
+      const r = await provaAg(tipo, `agente_conta.${finalidade}`, { conta_id: txt(c.conta_id), no_id: no },
+        (desafio) => mudar('POST', `${ROTA}/contas/${enc(c.conta_id)}/${finalidade}`, { no_id: no, desafio_id: desafio }));
+      if (r) this.abrirLogin(obj(r.dados.login));
+    } catch (e) { avisar(textoErroAg(e), true); }
+  }
+
+  trocarChave(c) {
+    const seg = campoSegredo('Chave nova');
+    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
+    dialogoForm({
+      titulo: `Trocar a chave de ${txt(c.apelido)}`,
+      rotuloOk: 'Guardar no cofre',
+      corpo: [seg.el, avisoCobranca(ciente)],
+      enviar: async () => {
+        if (!ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
+        const valor = seg.lerEZerar();
+        if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
+        const ver = this.versaoAviso('cobranca');
+        const r = await emDialogo(provaAg(this.tipoConta(c.escopo_conta), 'agente_conta.chave', { conta_id: txt(c.conta_id), cobranca_aviso_versao: ver },
+          (desafio) => mudar('PUT', `${ROTA}/contas/${enc(c.conta_id)}/chave`, { chave: { valor }, cobranca: { ciente: true, aviso_versao: ver }, desafio_id: desafio, etag_base: txt(c.etag) })));
+        if (!r) return false;
+        avisar('Chave trocada.');
+        this.recarregar();
+      },
+    });
+  }
+
+  versaoAviso(qual) {
+    return txt(obj(obj(this.rec.dados).avisos_vigentes)[qual]);
+  }
+
+  acessos(c) {
+    let quem = txt(c.quem_usa, 'lista');
+    const pessoas = h('textarea.campo.mono', { rows: '3', 'aria-label': 'Pessoas (uma por linha)' }, lista(c.acessos).map((x) => txt(x)).join('\n'));
+    dialogoForm({
+      titulo: `Quem usa ${txt(c.apelido)}`,
+      corpo: [segmentos('Quem usa', [['lista', 'Só a lista'], ['todos', 'Todos']], quem, (v) => { quem = v; }, 'quem-usa-conta'), h('label.rotulo', 'Lista', pessoas)],
+      enviar: async () => {
+        const acessos = quem === 'lista' ? [...new Set(pessoas.value.split('\n').map((x) => x.trim()).filter(Boolean))] : [];
+        const r = await emDialogo(provaAg('admin_nivel3', 'agente_conta.acessos', { conta_id: txt(c.conta_id), quem_usa: quem, acessos },
+          (desafio) => mudar('PUT', `${ROTA}/contas/${enc(c.conta_id)}/acessos`, { quem_usa: quem, acessos, desafio_id: desafio, etag_base: txt(c.etag) })));
+        if (!r) return false;
+        this.recarregar();
+      },
+    });
+  }
+
+  async remover(c) {
+    const ok = await confirmarDestrutivo({
+      titulo: `Remover ${txt(c.apelido)}?`,
+      texto: 'Turnos em andamento terminam antes; depois os perfis saem das máquinas. Nada disso apaga a conta no fornecedor.',
+      rotuloOk: 'Remover conta',
+    });
+    if (!ok) return;
+    try {
+      const r = await provaAg(this.tipoConta(c.escopo_conta), 'agente_conta.remover', { conta_id: txt(c.conta_id) },
+        (desafio) => mudar('DELETE', `${ROTA}/contas/${enc(c.conta_id)}`, { desafio_id: desafio, etag_base: txt(c.etag) }));
+      if (!r) return;
+      const { dados } = r;
+      avisar(dados.fase === 'removida' ? 'Conta removida.' : `Remoção em andamento (${txt(dados.fase).replace(/_/g, ' ')}).`);
+      this.recarregar();
+    } catch (e) { avisar(textoErroAg(e), true); }
+  }
+
+  // ---------- Adicionar conta ----------
+  adicionar(agentes, d) {
+    const admin = souAdminPessoa();
+    const ligados = agentes.filter((a) => a.ligado !== false);
+    if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
+    let provedor = txt(ligados[0].provedor);
+    let tipo = 'login_assinatura';
+    let escopo = 'pessoal';
+    const nos = nosDaPessoa(null, d);
+    const selProv = seletor('Agente', ligados.map((a) => [txt(a.provedor), txt(a.provedor)]), provedor);
+    const selNo = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
+    const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
+    const selVariante = seletor('Provedor da chave', [
+      ['gemini', 'Gemini API (GEMINI_API_KEY · Paid Terms / créditos Ultra)'],
+      ['opencode', 'OpenCode (OPENCODE_API_KEY)'],
+    ], 'gemini');
+    const blocoVariante = h('label.rotulo', { hidden: true, 'data-bloco': 'variante' }, 'Provedor da chave', selVariante);
+    const seg = campoSegredo('Chave de API');
+    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
+    const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
+    const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, avisoCobranca(ciente));
+    const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
+      cientePiloto,
+      ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
+    const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
+    const atualizarVisibilidade = () => {
+      blocoChave.hidden = tipo !== 'chave_api';
+      blocoVariante.hidden = !(tipo === 'chave_api' && provedor === 'opencode');
+      blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
+    };
+    selProv.addEventListener('change', () => { provedor = selProv.value; atualizarVisibilidade(); });
+    atualizarVisibilidade();
+    dialogoForm({
+      titulo: 'Adicionar conta',
+      rotuloOk: 'Conectar',
+      corpo: [
+        h('label.rotulo', 'Agente', selProv),
+        h('label.rotulo', 'Forma', segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta')),
+        admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
+        h('label.rotulo', 'Apelido', apelido),
+        h('label.rotulo', 'Máquina onde o login acontece', selNo),
+        blocoPiloto, blocoChave, blocoRisco,
+      ],
+      enviar: async () => {
+        if (!apelido.value.trim()) throw 'Informe um apelido.';
+        if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
+        if (tipo === 'chave_api' && !ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
+        if (tipo === 'login_assinatura' && provedor === 'opencode' && !cientePiloto.checked) throw 'Confirme ciência das regras do piloto Google AI Ultra.';
+        if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
+        const corpo = { provedor, tipo, escopo_conta: escopo, apelido: apelido.value.trim(), no_id: selNo.value };
+        if (escopo === 'time') {
+          corpo.quem_usa = 'lista';
+          corpo.acessos = [];
+          corpo.risco = { aceito: true, aviso_versao: this.versaoAviso('risco_time') };
+        }
+        if (tipo === 'chave_api') {
+          const valor = seg.lerEZerar();
+          if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
+          if (provedor === 'opencode') corpo.variante = selVariante.value;
+          // Sem cofre escolhido, `cofre_id` fica fora (o esquema pede string; o Rust lê ausente e null igual).
+          corpo.chave = { valor };
+          corpo.cobranca = { ciente: true, aviso_versao: this.versaoAviso('cobranca') };
+        }
+        const r = await emDialogo(mudar('POST', `${ROTA}/contas`, corpo));
+        if (!r) return false;
+        const { dados, status } = r;
+        if (status === 202 && dados.login) this.abrirLogin(obj(dados.login));
+        else avisar('Conta conectada.');
+        this.recarregar();
+      },
+    });
+  }
+
+  // ---------- Painel do fluxo de login (C10-12..C10-15) ----------
+  abrirLogin(login) {
+    const id = txt(login.login_id);
+    if (!/^lg_[A-Za-z0-9]{1,64}$/.test(id)) return;
+    if (!this.logins.has(id)) {
+      const reg = { login, timer: null };
+      this.logins.set(id, reg);
+      reg.timer = setInterval(() => this.atualizarLogin(id), 3000);
+    }
+    this.atualizarLogin(id);
+  }
+
+  async atualizarLogin(id) {
+    const reg = this.logins.get(id);
+    if (!reg) return;
+    try {
+      const { dados } = await ler(`${ROTA}/contas/logins/${enc(id)}`);
+      reg.login = obj(dados.login);
+    } catch (e) {
+      if (e && (e.status === 403 || e.status === 404)) { clearInterval(reg.timer); this.logins.delete(id); }
+    }
+    if (reg.login && ESTADOS_LOGIN_FIM.includes(reg.login.estado) && reg.timer) {
+      clearInterval(reg.timer);
+      reg.timer = null;
+      if (reg.login.estado === 'concluido') this.recarregar();
+    }
+    this.aoMudar();
+  }
+
+  painelLogin(reg) {
+    const l = obj(reg.login);
+    const id = txt(l.login_id);
+    const fim = ESTADOS_LOGIN_FIM.includes(l.estado);
+    const url = l.conduz ? urlLoginSegura(l.endereco, l.host_endereco) : null;
+    const codigo = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '2048', 'aria-label': 'Código de retorno' });
+    const fechar = () => { if (reg.timer) clearInterval(reg.timer); this.logins.delete(id); this.aoMudar(); };
+    return h('section.cartao.n4t-login', { 'aria-label': 'Login em andamento', 'data-login': id, 'data-estado-login': txt(l.estado) },
+      h('div.orq-card-cab', comSimbolo(txt(l.provedor), h('strong', `Login de ${txt(l.provedor)}`)), h('span.mono.apoio', seguro(l.no_id)), seloEstado(txt(l.estado))),
+      !fim && l.expira_em ? h('p.apoio', 'Vence em ', contagem(l.expira_em), '.') : null,
+      l.estado === 'aguardando_administrador' ? h('p.apoio', 'Esperando um administrador assumir este pedido.') : null,
+      url ? h('p', h('a.botao.primario.pequeno', { href: url, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', 'data-acao': 'abrir-login' }, `Abrir ${txt(l.host_endereco)}`)) : null,
+      l.conduz && l.endereco && !url ? h('p.alerta', 'O endereço de login não passou na conferência e não será aberto.') : null,
+      l.conduz && l.codigo_dispositivo ? h('p', 'Código do aparelho: ', h('code.n4t-codigo', seguro(l.codigo_dispositivo)), ' ', botao('Copiar', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.codigo_dispositivo, avisar))) : null,
+      l.conduz && l.pede_codigo && l.estado === 'aguardando_pessoa' ? h('div.form-grade',
+        h('label.rotulo', l.provedor === 'opencode'
+          ? `Cole a URL de retorno (http://127.0.0.1:...) que o navegador abriu (tentativa ${num((Number(l.tentativas_codigo) || 0) + 1)} de ${num(l.tentativas_max || 3)})`
+          : `Cole o código que o site mostrou (tentativa ${num((Number(l.tentativas_codigo) || 0) + 1)} de ${num(l.tentativas_max || 3)})`, codigo),
+        h('div.acoes', botao(l.provedor === 'opencode' ? 'Enviar retorno' : 'Enviar código', { classe: 'primario pequeno', 'data-acao': 'enviar-codigo' }, async () => {
+          const v = codigo.value.trim();
+          codigo.value = '';
+          if (!v || /[\r\n]/.test(v)) { avisar('Cole o código numa linha só.', true); return; }
+          try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/codigo`, { codigo: v }); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+        }))) : null,
+      l.conduz && l.comando_terminal ? h('div.form-grade',
+        h('p', 'Rode no terminal da máquina:'), h('code.n4t-codigo', seguro(l.comando_terminal)),
+        h('div.acoes',
+          botao('Copiar comando', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.comando_terminal, avisar)),
+          l.estado === 'aguardando_pessoa' ? botao('Já entrei', { classe: 'primario pequeno', 'data-acao': 'ja-entrei' }, async () => {
+            try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/conferir`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+          }) : null)) : null,
+      l.motivo_fim ? h('p.apoio', 'Motivo: ', seguro(l.motivo_fim)) : null,
+      h('div.acoes',
+        !fim ? botao('Cancelar', { classe: 'pequeno', 'data-acao': 'cancelar-login' }, async () => {
+          try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/cancelar`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+        }) : null,
+        fim && l.estado !== 'concluido' ? botao('Tentar de novo', { classe: 'pequeno', 'data-acao': 'tentar-login' }, () => {
+          fechar();
+          const c = lista(obj(this.rec.dados).contas).find((x) => txt(x.conta_id) === txt(l.conta_id));
+          if (c) this.fluxoNo(c, 'reautenticar', this.rec.dados);
+        }) : null,
+        fim ? botao('Fechar', { classe: 'fantasma pequeno' }, fechar) : null,
+      ),
+    );
+  }
+
+  blocoPedidosTime(d) {
+    const pedidos = lista(d.logins_aguardando_administrador);
+    if (!souAdminPessoa() || !pedidos.length) return null;
+    return h('section.n4t-pedidos', { 'aria-label': 'Pedidos de conta do time' },
+      h('h2', `Contas do time esperando condução (${pedidos.length})`),
+      ...pedidos.map((p) => h('article.cartao.orq-card', { 'data-pedido-login': txt(p.login_id) },
+        h('p', seguro(`${txt(p.pessoa, 'alguém')} pediu ${txt(p.finalidade).replace(/_/g, ' ')} de ${txt(p.provedor)} em `), h('span.mono', seguro(p.no_id))),
+        h('div.acoes', botao('Assumir', { classe: 'primario pequeno', 'data-acao': 'assumir-login' }, async () => {
+          try {
+            const r = await provaAg('admin_nivel3', 'agente_login.assumir', { login_id: txt(p.login_id) },
+              (desafio) => mudar('POST', `${ROTA}/contas/logins/${enc(p.login_id)}/assumir`, { desafio_id: desafio }));
+            if (!r) return;
+            const { dados } = r;
+            this.abrirLogin(obj(dados.login || { login_id: p.login_id }));
+            this.recarregar();
+          } catch (e) { avisar(textoErroAg(e), true); }
+        })))));
+  }
+
+  blocoLocais(d) {
+    const locais = lista(d.perfis_locais_nao_registrados);
+    const admin = souAdminPessoa();
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Perfis locais' },
+      h('h2', 'Perfis que já estão nas máquinas'),
+      locais.length
+        ? h('ul.lista', locais.map((p) => h('li.n4t-linha', { 'data-perfil-local': `${txt(p.no_id)}:${txt(p.perfil)}` },
+          h('span', comSimbolo(txt(p.agente), h('strong', txt(p.agente))), ' · ', h('span.mono', seguro(p.perfil)), ' em ', h('span.mono', seguro(p.no_id))),
+          botao('Adotar perfil local', { classe: 'pequeno', 'data-acao': 'adotar-perfil' }, () => this.adotar(p)))))
+        : h('p.apoio', 'Nenhum perfil solto nas tuas máquinas.'),
+      admin ? h('div.acoes', botao('Importar de pasta', { classe: 'pequeno', 'data-acao': 'importar-pasta' }, () => this.importar(d))) : null,
+    );
+  }
+
+  adotar(p) {
+    const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido', value: txt(p.perfil) });
+    let escopo = 'pessoal';
+    const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
+    const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
+    dialogoForm({
+      titulo: 'Adotar perfil local',
+      rotuloOk: 'Adotar',
+      corpo: [
+        h('p.apoio', 'O perfil fica onde está, sem cópia. Só a máquina dona dele adota.'),
+        h('label.rotulo', 'Apelido', apelido),
+        souAdminPessoa() ? segmentos('Escopo', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-adotar') : null,
+        blocoRisco,
+      ],
+      enviar: async () => {
+        if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
+        const riscoVer = escopo === 'time' ? this.versaoAviso('risco_time') : '';
+        const corpo = { escopo_conta: escopo, apelido: apelido.value.trim() || txt(p.perfil), no_id: txt(p.no_id), perfil: txt(p.perfil) };
+        if (escopo === 'time') corpo.risco = { aceito: true, aviso_versao: riscoVer };
+        // : sem Passkey (a sessão basta); a prova só volta se o servidor pedir.
+        const r = await emDialogo(provaAg(null, 'agente_conta.adotar', { provedor: txt(p.agente || p.provedor), escopo_conta: escopo, no_id: txt(p.no_id), perfil: txt(p.perfil), risco_aviso_versao: riscoVer },
+          (desafio) => mudar('POST', `${ROTA}/contas/adotar`, { ...corpo, desafio_id: desafio })));
+        if (!r) return false;
+        avisar('Perfil adotado.');
+        this.recarregar();
+      },
+    });
+  }
+
+  importar(d) {
+    const ag = lista(d.agentes).filter((a) => a.ligado !== false);
+    const prov = seletor('Agente', ag.map((a) => [txt(a.provedor), txt(a.provedor)]), txt((ag[0] || {}).provedor));
+    const nos = nosDaPessoa(null, d);
+    const no = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
+    const caminho = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Caminho absoluto da pasta na máquina' });
+    const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
+    dialogoForm({
+      titulo: 'Importar de pasta',
+      rotuloOk: 'Importar',
+      corpo: [
+        h('p.apoio', 'Só administrador, com aparelho de administrador e a política da máquina liberando. O caminho vai à máquina e não fica gravado no servidor.'),
+        h('label.rotulo', 'Agente', prov), h('label.rotulo', 'Máquina', no), h('label.rotulo', 'Pasta', caminho), h('label.rotulo', 'Apelido', apelido),
+      ],
+      enviar: async () => {
+        if (!/^(\/|[A-Za-z]:\\)/.test(caminho.value.trim())) throw 'Use um caminho absoluto.';
+        // : sem Passkey (a sessão basta); a prova só volta se o servidor pedir.
+        const r = await emDialogo(provaAg(null, 'agente_conta.importar', { provedor: prov.value, escopo_conta: 'pessoal', no_id: no.value, caminho: caminho.value.trim(), risco_aviso_versao: '' },
+          (desafio) => mudar('POST', `${ROTA}/contas/importar`, { provedor: prov.value, escopo_conta: 'pessoal', apelido: apelido.value.trim() || 'importada', no_id: no.value, caminho: caminho.value.trim(), desafio_id: desafio })));
+        if (!r) return false;
+        avisar('Importada.');
+        this.recarregar();
+      },
+    });
+  }
+
+  /** "Rodar prova de isolamento" de um provedor num nó; sem Passkey (Leo). */
+  botaoProvar(p) {
+    return botao('Rodar prova de isolamento', { classe: 'pequeno', 'data-acao': 'provar-provedor' }, async () => {
+      try {
+        await mudar('POST', `${ROTA}/provedores/${enc(p.provedor)}/provar`, { no_id: txt(p.no_id) });
+        avisar('Prova rodando.');
+        this.recarregar();
+      } catch (e) { avisar(textoErroAg(e), true); }
+    });
+  }
+
+  /** Provedor que pede prova e nunca foi provado nesta máquina: sem ela, a conta por assinatura não entra. */
+  blocoProvedoresSemProva(d) {
+    const l = lista(d.provedores_sem_prova_no_no);
+    if (!l.length) return null;
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Agentes sem prova de isolamento' },
+      h('h2', 'Agentes que pedem prova numa máquina'),
+      h('p.apoio', 'Conta por assinatura só entra depois que a prova de isolamento passar nesta máquina.'),
+      tabela('Agentes sem prova', ['Agente', 'Máquina', 'Ações'], l.map((p) => h('tr', { 'data-provedor-sem-prova': `${txt(p.provedor)}:${txt(p.no_id)}` },
+        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)),
+        h('td', h('div.acoes', this.botaoProvar(p)))))));
+  }
+
+  blocoProvedoresDesligados(d) {
+    const l = lista(d.provedores_desligados_no_no);
+    if (!l.length) return null;
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Provedores desligados' },
+      h('h2', 'Agentes desligados numa máquina'),
+      h('p.apoio', 'A prova de isolamento reprovou. Rode a prova de novo; liberar é do administrador, só depois de uma prova aprovada.'),
+      tabela('Provedores desligados', ['Agente', 'Máquina', 'Motivo', 'Desde', 'Ações'], l.map((p) => h('tr', { 'data-provedor-desligado': `${txt(p.provedor)}:${txt(p.no_id)}` },
+        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)), h('td', txt(p.motivo).replace(/_/g, ' ')), h('td', quando(p.desligado_em)),
+        h('td', h('div.acoes',
+          this.botaoProvar(p),
+          souAdminPessoa() && p.prova_ok_em ? botao('Liberar provedor', { classe: 'primario pequeno', 'data-acao': 'liberar-provedor' }, async () => {
+            try {
+              const r = await provaAg('admin_nivel3', 'agente_conta.provedor_liberar', { provedor: txt(p.provedor), no_id: txt(p.no_id) },
+                (desafio) => mudar('POST', `${ROTA}/provedores/${enc(p.provedor)}/liberar`, { no_id: txt(p.no_id), desafio_id: desafio }));
+              if (r) this.recarregar();
+            } catch (e) {
+              avisar(textoErroAg(e), true);
+              if (e && e.codigo === 'provedor.liberacao_invalida') this.recarregar();
+            }
+          }) : null))))));
+  }
+
+  blocoResiduos(d) {
+    const l = lista(d.residuos);
+    if (!l.length) return null;
+    const contas = new Map(lista(d.contas).map((c) => [txt(c.conta_id), c]));
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Resíduos de credencial' },
+      h('h2', 'Resíduos de credencial'),
+      h('p.apoio', 'Perfis que não saíram de uma máquina. Confira na máquina e declare resolvido.'),
+      tabela('Resíduos', ['Conta', 'Máquina', 'Motivo', 'Desde', ''], l.map((r) => h('tr', { 'data-residuo': `${txt(r.conta_id)}:${txt(r.no_id)}` },
+        h('td', seguro(txt(obj(contas.get(txt(r.conta_id))).apelido, r.conta_id))), h('td.mono', seguro(r.no_id)), h('td', txt(r.motivo_local).replace(/_/g, ' ')), h('td', quando(r.desde)),
+        h('td', botao('Declarar resolvido', { classe: 'pequeno', 'data-acao': 'resolver-residuo' }, async () => {
+          const c = obj(contas.get(txt(r.conta_id)));
+          try {
+            const ok = await provaAg(this.tipoConta(c.escopo_conta), 'agente_conta.residuo_resolver', { conta_id: txt(r.conta_id), no_id: txt(r.no_id) },
+              (desafio) => mudar('POST', `${ROTA}/contas/${enc(r.conta_id)}/residuos`, { no_id: txt(r.no_id), desafio_id: desafio }));
+            if (ok) this.recarregar();
+          } catch (e) { avisar(textoErroAg(e), true); }
+        }))))));
+  }
+
+  blocoRegras(d) {
+    const regras = lista(d.regras);
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Regras por pessoa e agente' },
+      cabSecao('Regra por pessoa e agente', 'Qual conta cada pessoa usa em cada agente.',
+        botao('Nova regra', { classe: 'pequeno', icone: 'novo', 'data-acao': 'nova-regra' }, () => this.novaRegra(d))),
+      tabela('Regras', ['Pessoa', 'Agente', 'Regra'], regras.map((r) => h('tr', { 'data-regra-conta': `${txt(r.pessoa)}:${txt(r.provedor)}` },
+        h('td', seguro(r.pessoa)), h('td', comSimbolo(txt(r.provedor), txt(r.provedor))), h('td', txt((REGRAS.find((x) => x[0] === r.regra) || [])[1], txt(r.regra)))))));
+  }
+
+  novaRegra(d) {
+    const pessoa = h('input.campo', { type: 'text', autocomplete: 'off', 'aria-label': 'Pessoa' });
+    const prov = seletor('Agente', lista(d.agentes).map((a) => [txt(a.provedor), txt(a.provedor)]), txt(obj(lista(d.agentes)[0]).provedor));
+    let regra = 'so_propria';
+    dialogoForm({
+      titulo: 'Regra por pessoa e agente',
+      corpo: [h('label.rotulo', 'Pessoa', pessoa), h('label.rotulo', 'Agente', prov), segmentos('Regra', REGRAS, regra, (v) => { regra = v; }, 'regra-conta')],
+      enviar: async () => {
+        if (!pessoa.value.trim()) throw 'Informe a pessoa.';
+        const regras = [{ pessoa: pessoa.value.trim(), provedor: prov.value, regra }];
+        const r = await emDialogo(provaAg('admin_nivel3', 'agente_conta.regras', { regras }, (desafio) => mudar('PUT', `${ROTA}/regras`, { regras, desafio_id: desafio })));
+        if (!r) return false;
+        this.recarregar();
+      },
+    });
+  }
+
+  // ---------- Contingência (C10-24, C6-21) ----------
+  blocoFila(d, contas) {
+    const fila = obj(d.fila);
+    const porId = new Map(contas.map((c) => [txt(c.conta_id), c]));
+    const itens = lista(fila.itens).map((i) => ({ conta_id: txt(i.conta_id), entra: !!i.entra })).filter((i) => porId.has(i.conta_id));
+    for (const c of contas) if (!itens.some((i) => i.conta_id === txt(c.conta_id))) itens.push({ conta_id: txt(c.conta_id), entra: false });
+    const estAtual = ESTRATEGIAS_FILA.some(([k]) => k === txt(fila.estrategia)) ? txt(fila.estrategia) : 'renova_primeiro';
+    const conf = { troca_automatica: !!fila.troca_automatica, retornar_a_primaria: !!fila.retornar_a_primaria, esperar_no_limite: !!fila.esperar_no_limite, estrategia: estAtual };
+    const descEstrategia = (v) => (ESTRATEGIAS_FILA.find(([k]) => k === v) || ESTRATEGIAS_FILA[0])[2];
+    const apoioEstrategia = h('p.apoio', { 'data-fila-estrategia-desc': '' }, descEstrategia(conf.estrategia));
+    const cobrancas = new Set();
+    let avisoTroca = false;
+    const listaEl = h('ol.n4t-fila', { 'aria-label': 'Ordem de contingência' });
+    const desenharLista = () => limpar(listaEl, ...itens.map((it, i) => {
+      const c = porId.get(it.conta_id);
+      const marca = h('input', { type: 'checkbox', checked: it.entra ? true : undefined, 'aria-label': `Entra na contingência: ${txt(c.apelido)}`, 'data-entra': it.conta_id });
+      marca.addEventListener('change', async () => {
+        if (marca.checked && c.tipo === 'chave_api' && !cobrancas.has(it.conta_id)) {
+          const ok = await confirmarDestrutivo({ titulo: 'Usar chave de API na contingência?', texto: 'Chave de API cobra por uso. Quando as assinaturas baterem no limite, o gasto passa a ser na tua conta do fornecedor.', rotuloOk: 'Estou ciente da cobrança' });
+          if (!ok) { marca.checked = false; return; }
+          cobrancas.add(it.conta_id);
+        }
+        it.entra = marca.checked;
+      });
+      return h('li.n4t-fila-item', { 'data-fila': it.conta_id },
+        h('span.num', `${i + 1}.`), h('label.n4t-check', marca, ' ', seguro(c.apelido), ' ', h('span.apoio', `${txt(c.provedor)} · ${rotuloTipoConta(c)}`)),
+        h('span.acoes',
+          botao('Subir', { classe: 'pequeno', rotuloAria: `Subir ${txt(c.apelido)}`, disabled: i === 0 ? true : undefined, 'data-acao': 'fila-subir' }, () => { [itens[i - 1], itens[i]] = [itens[i], itens[i - 1]]; desenharLista(); }),
+          botao('Descer', { classe: 'pequeno', rotuloAria: `Descer ${txt(c.apelido)}`, disabled: i === itens.length - 1 ? true : undefined, 'data-acao': 'fila-descer' }, () => { [itens[i + 1], itens[i]] = [itens[i], itens[i + 1]]; desenharLista(); })),
+      );
+    }));
+    desenharLista();
+    const sw = (rotulo, chave, aoLigar) => h('div.n4t-linha', h('span', rotulo), interruptor(rotulo, conf[chave], async (v) => {
+      if (v && aoLigar && !(await aoLigar())) return false;
+      conf[chave] = v;
+      return true;
+    }, { id: chave }));
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Ordem de contingência no limite' },
+      h('h2', 'Ordem de contingência no limite'),
+      h('p.apoio', 'Quando a conta bate no limite, a conversa pode seguir na próxima conta marcada desta lista.'),
+      listaEl,
+      sw('Trocar automaticamente no limite', 'troca_automatica', async () => {
+        const ok = await confirmarDestrutivo({ titulo: 'Ligar a troca automática?', texto: 'As regras dos fornecedores podem restringir o uso de várias contas para passar do limite. A troca só acontece entre mensagens, nunca no meio de um turno.', rotuloOk: 'Li e quero ligar' });
+        avisoTroca = ok;
+        return ok;
+      }),
+      sw('Retornar à conta primária quando a cota voltar', 'retornar_a_primaria'),
+      sw('Esperar no limite em vez de trocar', 'esperar_no_limite'),
+      h('div.n4t-linha',
+        h('span', 'Estratégia de escolha'),
+        segmentos('Estratégia de escolha da fila', ESTRATEGIAS_FILA.map(([v, rot]) => [v, rot]), conf.estrategia, (v) => {
+          conf.estrategia = v;
+          apoioEstrategia.textContent = descEstrategia(v);
+        }, 'fila-estrategia')),
+      apoioEstrategia,
+      h('div.acoes', botao('Salvar ordem', { classe: 'primario pequeno', 'data-acao': 'salvar-fila' }, async () => {
+        try {
+          await mudar('PUT', `${ROTA}/fila`, {
+            ...conf,
+            aviso_troca_versao: conf.troca_automatica && (avisoTroca || fila.troca_automatica) ? this.versaoAviso('troca_automatica') : undefined,
+            itens: itens.map((i) => ({ conta_id: i.conta_id, entra: i.entra, cobranca_confirmada: i.entra && porId.get(i.conta_id).tipo === 'chave_api' ? true : undefined })),
+            etag_base: txt(fila.etag),
+          });
+          avisar('Ordem salva.');
+          this.recarregar();
+        } catch (e) { avisar(textoErroAg(e), true); }
+      })),
+    );
+  }
+
+  // ---------- Consumo ----------
+  // Ponto de montagem do Consumo do N3-B (aviso): `lazy/n3b-consumo.js` exporta
+  // `montarConsumo(raiz, { aba })` e desenha tokens, conversas que mais gastaram e o time aqui.
+  // Abre na aba Tokens: os limites 5 h/semanal já estão nos cartões de conta acima. Se o módulo
+  // faltar ou falhar, fica a tabela própria abaixo. Import protegido, uma vez só.
+  blocoConsumo() {
+    if (consumoN3b === undefined) {
+      consumoN3b = import('./n3b-consumo.js')
+        .then((m) => (m && typeof m.montarConsumo === 'function' ? m.montarConsumo : null))
+        .catch(() => null);
+    }
+    if (!this.montarN3b && !this.esperandoN3b) {
+      this.esperandoN3b = true;
+      consumoN3b.then((fn) => { if (fn) { this.montarN3b = fn; this.aoMudar(); } });
+    }
+    if (this.montarN3b) {
+      if (!this.raizN3b) {
+        this.raizN3b = h('div.n4t-consumo-n3b');
+        try { this.montarN3b(this.raizN3b, { aba: 'tokens' }); } catch { this.montarN3b = null; this.raizN3b = null; }
+      }
+      if (this.raizN3b) return h('section.cartao.cfg-bloco', { 'aria-label': 'Consumo', 'data-consumo': 'n3b' }, h('h2', 'Consumo'), this.raizN3b);
+    }
+    this.consumo.carregar();
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Consumo' },
+      h('div.n4t-cab', h('h2', 'Consumo'), segmentos('Agrupar consumo', [['funcionario', 'Por funcionário'], ['modelo', 'Por modelo']], this.porConsumo, (v) => { this.porConsumo = v; this.consumo.carregar(true); }, 'agrupar-consumo')),
+      this.consumo.render((c) => {
+        const linhas = lista(c.linhas);
+        const tot = obj(c.total);
+        if (!linhas.length) return h('p.apoio', { 'data-estado': 'vazio' }, 'Sem consumo no período.');
+        return [
+          h('p.apoio', `De ${txt(c.de)} a ${txt(c.ate)} · ${num(tot.turnos)} turnos em ${num(tot.sessoes)} conversas.`),
+          tabela('Consumo no período', [this.porConsumo === 'modelo' ? 'Modelo' : 'Funcionário', 'Conversas', 'Turnos', 'Entrada', 'Saída', 'Cache', 'Participação'], linhas.map((l) => h('tr',
+            h('td', seguro(l.chave)), h('td.num', num(l.sessoes)), h('td.num', num(l.turnos)), h('td.num', num(l.tokens_entrada)), h('td.num', num(l.tokens_saida)),
+            h('td.num', num((Number(l.tokens_cache_lida) || 0) + (Number(l.tokens_cache_gravada) || 0))),
+            h('td', h('progress.n4t-progresso', { value: String(Math.max(0, Math.min(100, Number(l.participacao_pct) || 0))), max: '100', 'aria-label': `${Number(l.participacao_pct) || 0}%` }), ' ', h('span.num', `${(Number(l.participacao_pct) || 0).toFixed(1).replace('.', ',')}%`))))),
+        ];
+      }));
+  }
+}
+
+/**
+ * Z14 (main b9ea013): as 15 rotas de contas de agente provam com `i2_comum::exigir_nivel3` /
+ * `exigir_titular`. O desafio se cria no C3 com `{acao_codigo, alvo}`, o `desafio_id` vai no corpo
+ * da rota e o alvo tem exatamente os campos que a rota monta (ROTAS-FALTANDO-N4T.md §1).
+ */
+function desafioAg(tipo, codigo, alvo) {
+  return obterDesafio(tipo, { acao_codigo: codigo, alvo });
+}
+
+const TIPOS_PROVA = new Set(['admin_nivel3', 'titular_reauth']);
+const MSG_PROVA_AG = {
+  'auth.nivel3_obrigatorio': 'Esta ação pede a confirmação forte (Passkey).',
+  'auth.reauth_titular_obrigatoria': 'Esta ação pede que você confirme que é você.',
+  'auth.desafio_expirado': 'A confirmação venceu. Faça a ação de novo.',
+  'auth.desafio_acao_divergente': 'A confirmação não corresponde a esta ação. Feche e faça de novo pela tela.',
+  'auth.dominio_desafio_invalido': 'A confirmação foi feita em outra instalação do núcleo. Faça de novo por esta tela.',
+  'servidor.indisponivel': 'O núcleo está indisponível agora. Tente de novo em instantes.',
+  'provedor.liberacao_invalida': 'A liberação não vale mais: rode a prova de isolamento de novo antes de liberar.',
+};
+
+/** Mensagem clara para os erros da prova das contas de agente; o resto segue o `textoErro` comum. */
+export function textoErroAg(e) {
+  const m = e && (MSG_PROVA_AG[e.codigo] || (e.status === 503 ? MSG_PROVA_AG['servidor.indisponivel'] : ''));
+  return m ? `${m} (${e.codigo})` : textoErro(e);
+}
+
+/**
+ * Pede a prova (`tipo` null = a tela acha que a rota não pede), chama `enviar(desafio_id)` e repete
+ * UMA vez, como em servidores: 403 `auth.nivel3_obrigatorio` / `auth.reauth_titular_obrigatoria`
+ * (prova do tipo de `detalhes.tipo`, se a `detalhes.acao` for a mesma) ou `auth.desafio_expirado`
+ * (desafio novo). Divergente, domínio, 503 e o resto sobem sem repetir. `undefined` = cancelou.
+ */
+export async function provaAg(tipo, acao, alvo, enviar, pedir = desafioAg) {
+  let t = tipo;
+  for (let tentativa = 0; ; tentativa++) {
+    let desafio;
+    if (t) {
+      desafio = await pedir(t, acao, alvo);
+      if (!desafio) return undefined;
+    }
+    try {
+      return await enviar(desafio);
+    } catch (e) {
+      const cod = e && e.codigo;
+      const det = obj(e && e.detalhes);
+      const pede = cod === 'auth.nivel3_obrigatorio' || cod === 'auth.reauth_titular_obrigatoria';
+      const repete = tentativa === 0 && (pede ? (!det.acao || det.acao === acao) : (cod === 'auth.desafio_expirado' && !!t));
+      if (!repete) throw e;
+      if (pede) t = TIPOS_PROVA.has(det.tipo) ? det.tipo : (cod === 'auth.nivel3_obrigatorio' ? 'admin_nivel3' : 'titular_reauth');
+    }
+  }
+}
+
+/** Em diálogo: o erro vira o texto claro que o `dialogoForm` mostra. */
+const emDialogo = (p) => p.catch((e) => { throw textoErroAg(e); });
+
+/** Promise do `montarConsumo` do N3-B (null se o módulo não existe ou não exporta). */
+let consumoN3b;
+
+function avisoCobranca(ciente) {
+  return h('label.n4t-check.n4t-cobranca', ciente, ' Chave de API cobra por uso, direto na tua conta do fornecedor. Ela nunca vira conta padrão nem vale para todos.');
+}
+
+/** Nós onde a pessoa pode conduzir login: os dela na lista de máquinas, mais os já citados nos perfis. */
+function nosDaPessoa(c, d) {
+  const s = new Set();
+  for (const n of lista(estado.nos)) if (n && n.no && (n.dono === (estado.eu && estado.eu.pessoa) || !n.dono || souAdmin())) s.add(txt(n.no));
+  for (const p of lista(c && c.perfis)) s.add(txt(p.no_id));
+  for (const p of lista(obj(d).perfis_locais_nao_registrados)) s.add(txt(p.no_id));
+  return [...s].filter(Boolean);
+}
+
+function escolherNo(nos, titulo) {
+  return new Promise((ok) => {
+    if (nos.length === 1) { ok(nos[0]); return; }
+    if (!nos.length) { avisar('Nenhuma máquina tua conectada.', true); ok(null); return; }
+    const sel = seletor('Máquina', nos.map((n) => [n, n]), nos[0]);
+    let escolhido = null;
+    const dlg = dialogoForm({ titulo, rotuloOk: 'Continuar', corpo: [h('label.rotulo', 'Máquina', sel)], enviar: async () => { escolhido = sel.value; } });
+    dlg.addEventListener('close', () => ok(escolhido));
+  });
+}
+
+export { vazioN4 };

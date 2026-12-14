@@ -1,0 +1,22 @@
+[package]
+name = "motor-provedor-interno"
+description = "Adaptador interno isolado para provedores conduzidos pelo motor (N2d)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2.191"
+motor-contrato = { path = "../motor-contrato" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+zeroize = "1.9.2"

@@ -1,0 +1,24 @@
+[package]
+name = "nucleo-modelos-area"
+description = "Modelos de pastas de área (\"casa\": marca, produtos, operação): plano, aplicar sem sobrescrever nem seguir atalho, e conferir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_modelos_area"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.219", features = ["derive"] }
+# `preserve_order`: a ordem das chaves do catálogo é a do arquivo (o leitor Node também preserva).
+serde_json = { version = "1.0.140", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

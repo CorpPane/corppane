@@ -1,0 +1,108 @@
+# Referência systemd do ajudante privilegiado (CADERNO-3 C3-28..C3-33), fatia C0: transporte e
+# leitura. Arquivo de referência no repositório: instalar no host só com aprovação explícita,
+# depois da prova em VM ou contêiner (scripts/ajudante-prova-conteiner.sh).
+#
+# Nomes do caderno: unidade `orquestrador-ajudante.service` (C3-28.1), soquete
+# `/run/orquestrador-ajudante/ajudante.sock` em pasta 0710 root:<grupo do servico> (C3-28.2),
+# configuração `/etc/orquestrador/ajudante.toml` root:root 0600 (C3-28.3). O grupo do servico é o
+# mesmo das outras unidades daqui (`nucleo-servico`).
+#
+# Exemplo de /etc/orquestrador/ajudante.toml (o binário recusa subir se não for do root, se tiver
+# qualquer bit de grupo/outros, se a pasta for gravável por grupo/outros ou se uid_servico for 0):
+#   uid_servico_autorizado = <uid do servico>
+#   gid_servico = <gid de nucleo-servico>
+#   soquete = "/run/orquestrador-ajudante/ajudante.sock"
+#
+# E no servico.toml:
+#   [cadernos.c3_admin.ajudante]
+#   soquete = "/run/orquestrador-ajudante/ajudante.sock"
+#   uid_ajudante = 0
+#
+# ---------------------------------------------------------------------------------------------
+# Capacidades: a C0 só lê. `nft list` pede CAP_NET_ADMIN; /proc/net, /proc/self/mountinfo,
+# /etc/passwd e /etc/group são legíveis sem capacidade; o soquete ganha o grupo pelo `Group=`
+# (sem CAP_CHOWN). Por isso o conjunto abaixo é só CAP_NET_ADMIN.
+#
+# Cada operação de escrita (C1 em diante) entra num arquivo próprio em
+# `orquestrador-ajudante.service.d/<operacao>.conf`, revisado junto com ela, com a capacidade, o
+# caminho gravável e as chamadas de sistema que ela pede. Previsão (a confirmar na revisão de cada
+# uma):
+#   rede_aplicar / rede_confirmar (C1)   CAP_NET_ADMIN (já aqui); nada gravável fora do staging
+#   usuario_* / area_* (C3 ops 1-4)      CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID
+#                                        CAP_SETGID CAP_KILL; ReadWritePaths=/etc /home <raiz das
+#                                        áreas>; tira @privileged do filtro abaixo
+#   app_unidade_gerir / proxy_warp_gerir systemctl pelo barramento: AF_UNIX já basta; sem cap
+#   isolamento_conferir aplicar_hidepid  CAP_SYS_ADMIN e @mount: o mais perigoso; revisão própria
+#   pacote_instalar / atualizacao        apt/dpkg não convivem com NoNewPrivileges nem com
+#                                        ProtectSystem=strict: provável unidade separada,
+#                                        disparada pelo ajudante, e não este processo
+# ---------------------------------------------------------------------------------------------
+
+[Unit]
+Description=Orquestrador ajudante privilegiado (lista fechada; C0 so leitura)
+After=local-fs.target
+ConditionPathExists=/etc/orquestrador/ajudante.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/orquestrador/nucleo-ajudante --config /etc/orquestrador/ajudante.toml
+# Root (sem User=) por ser o processo privilegiado; o grupo é o do servico para o soquete nascer
+# com ele. O binário cria o soquete 0600 e passa para 0660; confere dono e grupo antes de aceitar.
+Group=nucleo-servico
+UMask=0077
+RuntimeDirectory=orquestrador-ajudante
+RuntimeDirectoryMode=0710
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+# C3-30.3: servico e ajudante (-500).
+OOMScoreAdjust=-500
+
+# Privilégio mínimo.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+# Sem SecureBits=noroot: com ele o `nft` filho perderia a CAP_NET_ADMIN no execve.
+
+# Sistema de arquivos.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# NÃO usar ProtectProc= nem ProcSubset=: o systemd montaria um /proc próprio e o
+# `isolamento_conferir` leria o hidepid dele em vez do da máquina; e ProcSubset=pid esconde
+# /proc/net, de onde sai `rede_ler` conexoes/exposicao.
+
+# Rede: só UDS e netlink (nft). Nenhum IP de entrada nem de saída. Sem PrivateNetwork: o nft e o
+# /proc/net precisam da rede da máquina.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+
+# Núcleo e chamadas de sistema.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @reboot @swap @raw-io @clock @cpu-emulation @debug @obsolete
+SystemCallErrorNumber=EPERM
+# O filtro acima ainda não foi exercitado com o `nft` filho: a prova em contêiner/VM confere.
+KeyringMode=private
+
+# Recursos.
+MemoryMax=128M
+TasksMax=32
+LimitNOFILE=256
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

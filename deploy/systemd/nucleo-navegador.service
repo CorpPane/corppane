@@ -1,0 +1,44 @@
+# Referência systemd para o daemon de navegador interno via --remote-debugging-pipe (PS-N1, PS-N2).
+# Arquivo de referência no repositório — instalar no host somente após aprovação explícita.
+#
+# Atenção (PS-N1): não aplicar restrição de namespaces de usuário nesta unit, pois o sandbox
+# nativo do Chromium exige user namespaces (nunca usar --no-sandbox como contorno).
+
+[Unit]
+Description=Nucleo Navegador — Daemon CDP Pipe e UDS Tipado 0660
+After=network-online.target nucleo-navegador-proxy.service
+Requires=nucleo-navegador-proxy.service
+
+[Service]
+Type=simple
+User=nucleo-navegador
+Group=nucleo-servico
+RuntimeDirectory=nucleo-navegador
+RuntimeDirectoryMode=0750
+StateDirectory=nucleo-navegador
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/nucleo-navegador daemon --socket /run/nucleo-navegador/daemon.sock --perfis-dir /var/lib/nucleo-navegador --proxy 127.0.1.7:3128 --max-perfis 2 --max-abas 8
+Restart=on-failure
+RestartSec=2s
+# Encerramento integral pelo cgroup (nunca pkill).
+KillMode=control-group
+
+# Camada 2 de isolamento de rede (PS-N2): o Chrome e o daemon só alcançam o proxy 127.0.1.7.
+IPAddressDeny=any
+IPAddressAllow=127.0.1.7/32
+
+# Tetos normativos de recursos (PS-N1 / PS-N5)
+MemoryMax=1500M
+CPUQuota=150%
+TasksMax=128
+
+# Isolamento de sistema de arquivos e privilégios (PS-N1)
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/nucleo-navegador /run/nucleo-navegador
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

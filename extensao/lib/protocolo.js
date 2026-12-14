@@ -1,0 +1,410 @@
+// Cliente HTTP do protocolo da Extensão Chrome MV3 v0.3 (CADERNO-7 §5 / C7-21..C7-25).
+// - Compatível 1:1 com crates/navegadores/src/chrome.rs e rotas /api/v1/conexoes/navegadores/extensao/*.
+// - Token `orqchrome:...` trafega EXCLUSIVAMENTE no cabeçalho `Authorization: Bearer ...` (jamais na query).
+// - Trata 401 extensao.token_revogado, 409 extensao.sessao_revogada e { substituido: true }.
+
+import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
+
+export const VERSAO_EXTENSAO = '0.4.3';
+export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
+export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
+export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
+export const MAX_CONTEXTO_ABA_CHARS = 18_800;
+
+// Falhas da Caixa que a pessoa tem de ver: o servidor sem a ponte com a conversa responde
+// 501 `servidor.nao_ligado`, ou aceita com `conversa_id` 0 (hospedeiro nulo). Nada disso é "enviado".
+export const MSG_CAIXA_NAO_LIGADA =
+  'O envio para a Caixa ainda não está ligado neste servidor. Nada foi enviado a nenhuma conversa.';
+export const MSG_CAIXA_SEM_DESTINO =
+  'O servidor não tinha conversa de destino para este pedido. Nada chegou a nenhuma conversa.';
+
+export const MSG_RASCUNHO_INVALIDO =
+  'O servidor criou o rascunho, mas devolveu um endereço que a extensão não abre. Nada foi enviado.';
+
+/**
+ * Endereço do rascunho que o servidor devolve: só `https://<portal>/conversas/nova#rascunho=chrome-<48 hex>`.
+ * Qualquer outra forma vira `null` e a extensão não abre aba nenhuma.
+ */
+export function validarUrlRascunho(url) {
+  let u;
+  try {
+    u = new URL(String(url || ''));
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.search) return null;
+  if (u.pathname !== '/conversas/nova' || !/^#rascunho=chrome-[0-9a-f]{48}$/.test(u.hash)) return null;
+  return u.href;
+}
+
+export const ROTAS_EXTENSAO = Object.freeze({
+  parear: '/api/v1/conexoes/navegadores/extensao/parear',
+  poll: '/api/v1/conexoes/navegadores/extensao/poll',
+  responder: (id) => `/api/v1/conexoes/navegadores/extensao/comandos/${encodeURIComponent(String(id))}/responder`,
+  caixa: '/api/v1/conexoes/navegadores/extensao/caixa',
+  equipe: '/api/v1/conexoes/navegadores/extensao/equipe',
+});
+
+export function normalizarCodigoPareamento(cru) {
+  if (typeof cru !== 'string') return null;
+  const limpo = cru.trim().toUpperCase();
+  if (limpo.length < 8 || limpo.length > 24) return null;
+  if (!(limpo.startsWith('CHR-') || limpo.startsWith('ORQ-'))) return null;
+  if (!/^[A-Z0-9-]+$/.test(limpo)) return null;
+  return limpo;
+}
+
+export function validarTokenExtensao(token) {
+  if (typeof token !== 'string') return false;
+  const t = token.trim();
+  return t.startsWith(PREFIXO_TOKEN_CHROME) && t.length >= PREFIXO_TOKEN_CHROME.length + 16;
+}
+
+export function extrairErroResposta(status, corpo) {
+  if (corpo && typeof corpo === 'object') {
+    if (corpo.erro && typeof corpo.erro === 'object') {
+      return {
+        status,
+        codigo: typeof corpo.erro.codigo === 'string' ? corpo.erro.codigo : '',
+        mensagem: typeof corpo.erro.mensagem === 'string' ? corpo.erro.mensagem : `Erro HTTP ${status}.`,
+        pode_repetir: Boolean(corpo.erro.pode_repetir),
+      };
+    }
+    if (typeof corpo.erro === 'string') {
+      return {
+        status,
+        codigo: typeof corpo.codigo === 'string' ? corpo.codigo : '',
+        mensagem: corpo.erro,
+        pode_repetir: status >= 500 || status === 429,
+      };
+    }
+    if (typeof corpo.mensagem === 'string') {
+      return {
+        status,
+        codigo: typeof corpo.codigo === 'string' ? corpo.codigo : '',
+        mensagem: corpo.mensagem,
+        pode_repetir: status >= 500 || status === 429,
+      };
+    }
+  }
+  return {
+    status,
+    codigo: '',
+    mensagem: `Falha na comunicação com o servidor (HTTP ${status}).`,
+    pode_repetir: status >= 500 || status === 429,
+  };
+}
+
+/**
+ * Identifica revogação definitiva que exige limpeza imediata de token e sessão local:
+ * - código explícito `extensao.token_revogado` ou `409 extensao.sessao_revogada`;
+ * - HTTP 401 em chamada já autenticada com `Bearer orqchrome:...`.
+ * Observações:
+ * - HTTP 401 em `/parear` (sem token) significa código inválido/expirado, NÃO revogação.
+ * - HTTP 409 em `/responder` por replay/comando expirado NÃO revoga a sessão.
+ */
+export function ehErroRevogacaoSessao(erro, { autenticado = true } = {}) {
+  if (!erro) return false;
+  if (erro.codigo === 'extensao.token_revogado') return true;
+  if (erro.status === 409 && erro.codigo === 'extensao.sessao_revogada') return true;
+  if (autenticado && erro.status === 401) return true;
+  return false;
+}
+
+/** Estima tamanho em bytes de uma imagem base64 (com ou sem prefixo data URL) antes de enviar. */
+export function estimarBytesImagemBase64(b64Cru) {
+  if (typeof b64Cru !== 'string') return 0;
+  let payload = b64Cru.trim();
+  if (payload.startsWith('data:')) {
+    const idx = payload.indexOf(',');
+    if (idx < 0) return Infinity;
+    payload = payload.slice(idx + 1);
+  }
+  const limpa = payload.replace(/\s+/g, '');
+  if (!limpa) return 0;
+  const padding = limpa.endsWith('==') ? 2 : limpa.endsWith('=') ? 1 : 0;
+  return Math.floor((limpa.length * 3) / 4) - padding;
+}
+
+async function lerJsonSeguro(resp) {
+  const texto = await resp.text();
+  if (!texto) return null;
+  try {
+    return JSON.parse(texto);
+  } catch {
+    return { mensagem: texto.slice(0, 240) };
+  }
+}
+
+function montarUrl(urlBase, rota) {
+  const v = validarUrlBase(urlBase);
+  if (!v.ok) {
+    const e = new Error(v.erro);
+    e.codigo = 'extensao.url_invalida';
+    throw e;
+  }
+  return `${v.url}${rota}`;
+}
+
+function cabecalhosAuth(token) {
+  if (!validarTokenExtensao(token)) {
+    const e = new Error('Token da extensão ausente ou inválido.');
+    e.status = 401;
+    e.codigo = 'extensao.token_invalido';
+    throw e;
+  }
+  return {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    Authorization: `Bearer ${token.trim()}`,
+  };
+}
+
+/** Cria o cliente HTTP da extensão com `fetchImpl` injetável para testes. */
+export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
+  async function requisitar({ urlBase, rota, metodo = 'POST', token = null, corpo = null, signal = undefined }) {
+    const url = montarUrl(urlBase, rota);
+    const headers = token
+      ? cabecalhosAuth(token)
+      : { 'Content-Type': 'application/json', Accept: 'application/json' };
+
+    const init = {
+      method: metodo,
+      headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      signal,
+    };
+    if (corpo !== null && metodo !== 'GET') {
+      init.body = JSON.stringify(corpo);
+    }
+
+    const resp = await fetchImpl(url, init);
+    const dados = await lerJsonSeguro(resp);
+    if (!resp.ok) {
+      const info = extrairErroResposta(resp.status, dados);
+      const retryAfter = resp.headers?.get?.('retry-after');
+      if (retryAfter) info.retry_after = Number.parseInt(retryAfter, 10) || null;
+      return { ok: false, revogado: ehErroRevogacaoSessao(info, { autenticado: Boolean(token) }), erro: info };
+    }
+    return { ok: true, status: resp.status, dados };
+  }
+
+  return {
+    async parear({ urlBase, codigo, nome = '', versao = VERSAO_EXTENSAO, navegador = 'Chrome' }) {
+      const codNorm = normalizarCodigoPareamento(codigo);
+      if (!codNorm) {
+        return {
+          ok: false,
+          revogado: false,
+          erro: { status: 400, codigo: 'extensao.codigo_invalido', mensagem: 'Código de pareamento inválido (use CHR-XXXX-XXXX).' },
+        };
+      }
+      const res = await requisitar({
+        urlBase,
+        rota: ROTAS_EXTENSAO.parear,
+        metodo: 'POST',
+        corpo: {
+          codigo: codNorm,
+          nome: String(nome || '').trim().slice(0, 80),
+          versao: String(versao || VERSAO_EXTENSAO).slice(0, 32),
+          navegador: String(navegador || 'Chrome').slice(0, 64),
+        },
+      });
+      if (!res.ok) return res;
+
+      const payload = res.dados?.dados && typeof res.dados.dados === 'object' ? res.dados.dados : res.dados;
+      const token = payload?.token;
+      const sessao = payload?.sessao;
+      if (!validarTokenExtensao(token) || !sessao || typeof sessao !== 'object') {
+        return {
+          ok: false,
+          revogado: false,
+          erro: { status: 502, codigo: 'extensao.resposta_invalida', mensagem: 'Resposta de pareamento sem token válido.' },
+        };
+      }
+      return {
+        ok: true,
+        token: token.trim(),
+        sessao,
+        reutilizou: Boolean(payload.reutilizou),
+      };
+    },
+
+    async poll({ urlBase, token, pulso = {}, signal = undefined }) {
+      const esperaBruta = Number(pulso.espera_ms ?? 25_000);
+      const esperaMs = Number.isFinite(esperaBruta) ? Math.min(60_000, Math.max(50, Math.round(esperaBruta))) : 25_000;
+      const corpo = {
+        versao: String(pulso.versao || VERSAO_EXTENSAO).slice(0, 32),
+        navegador: String(pulso.navegador || 'Chrome').slice(0, 64),
+        abas_total: Math.max(0, Number.parseInt(String(pulso.abas_total ?? 0), 10) || 0),
+        aba_ativa_titulo: String(pulso.aba_ativa_titulo || '').slice(0, 240),
+        aba_ativa_url: sanitizarUrlParaTelemetria(pulso.aba_ativa_url || ''),
+        espera_ms: esperaMs,
+      };
+      const res = await requisitar({
+        urlBase,
+        rota: ROTAS_EXTENSAO.poll,
+        metodo: 'POST',
+        token,
+        corpo,
+        signal,
+      });
+      if (!res.ok) return res;
+
+      const payload = res.dados?.dados && typeof res.dados.dados === 'object' ? res.dados.dados : res.dados;
+      return {
+        ok: true,
+        comandos: Array.isArray(payload?.comandos) ? payload.comandos : [],
+        substituido: Boolean(payload?.substituido),
+        versao_disponivel: payload?.versao_disponivel ?? payload?.versaoDisponivel ?? null,
+        atualizar: Boolean(payload?.atualizar),
+      };
+    },
+
+    async responderComando({ urlBase, token, comandoId, ok, dados = {}, erro = null, imagemBase64 = null }) {
+      if (imagemBase64) {
+        const bytesEst = estimarBytesImagemBase64(imagemBase64);
+        if (bytesEst > MAX_PRINT_BYTES) {
+          return {
+            ok: false,
+            revogado: false,
+            erro: { status: 413, codigo: 'extensao.print_muito_grande', mensagem: 'Imagem excede o limite de 4 MiB.' },
+          };
+        }
+      }
+      const corpo = {
+        ok: Boolean(ok),
+        dados: dados ?? {},
+        erro: erro ? String(erro).slice(0, 500) : null,
+      };
+      if (imagemBase64) {
+        corpo.imagem_base64 = imagemBase64;
+      }
+      return requisitar({
+        urlBase,
+        rota: ROTAS_EXTENSAO.responder(comandoId),
+        metodo: 'POST',
+        token,
+        corpo,
+      });
+    },
+
+    async enviarCaixa({
+      urlBase,
+      token,
+      pedido,
+      titulo = '',
+      url = '',
+      selecao = null,
+      textoPagina = null,
+      imagemBase64 = null,
+      funcionarioSlug = null,
+    }) {
+      const pedidoLimpo = String(pedido || '').trim();
+      if (!pedidoLimpo || pedidoLimpo.length > MAX_PEDIDO_CAIXA_CHARS) {
+        return {
+          ok: false,
+          revogado: false,
+          erro: {
+            status: 400,
+            codigo: 'extensao.pedido_invalido',
+            mensagem: 'Escreva o pedido com 1 a 8000 caracteres.',
+          },
+        };
+      }
+      if (imagemBase64 && estimarBytesImagemBase64(imagemBase64) > MAX_PRINT_BYTES) {
+        return {
+          ok: false,
+          revogado: false,
+          erro: { status: 413, codigo: 'extensao.print_muito_grande', mensagem: 'Print excede o limite de 4 MiB.' },
+        };
+      }
+      const corpo = {
+        pedido: pedidoLimpo,
+        titulo: String(titulo || '').slice(0, 240),
+        url: String(url || '').slice(0, 2048),
+        selecao: selecao ? String(selecao).slice(0, MAX_CONTEXTO_ABA_CHARS) : null,
+        texto_pagina: textoPagina ? String(textoPagina).slice(0, MAX_CONTEXTO_ABA_CHARS) : null,
+        imagem_base64: imagemBase64 || null,
+        funcionario_slug: funcionarioSlug ? String(funcionarioSlug).trim() : null,
+      };
+      const res = await requisitar({
+        urlBase,
+        rota: ROTAS_EXTENSAO.caixa,
+        metodo: 'POST',
+        token,
+        corpo,
+      });
+      if (!res.ok) {
+        if (res.erro?.status === 501 || res.erro?.codigo === 'servidor.nao_ligado') {
+          return {
+            ...res,
+            erro: { ...res.erro, codigo: 'extensao.caixa_nao_ligada', mensagem: MSG_CAIXA_NAO_LIGADA },
+          };
+        }
+        return res;
+      }
+      const payload = res.dados?.dados && typeof res.dados.dados === 'object' ? res.dados.dados : res.dados;
+      // Destino rascunho: a pessoa abre no portal, revisa e envia com clique (nada foi enviado ainda).
+      const rascunhoBruto = payload?.rascunho_url ?? payload?.rascunhoUrl ?? null;
+      if (rascunhoBruto != null) {
+        const rascunhoUrl = validarUrlRascunho(rascunhoBruto);
+        if (!rascunhoUrl) {
+          return {
+            ok: false,
+            revogado: false,
+            erro: { status: res.status, codigo: 'extensao.rascunho_invalido', mensagem: MSG_RASCUNHO_INVALIDO, pode_repetir: false },
+          };
+        }
+        return { ok: true, destino: 'rascunho', rascunho_url: rascunhoUrl, conversa_id: 0 };
+      }
+      const conversaId = Number(payload?.conversa_id ?? payload?.conversaId ?? 0);
+      if (!Number.isInteger(conversaId) || conversaId <= 0) {
+        return {
+          ok: false,
+          revogado: false,
+          erro: { status: res.status, codigo: 'extensao.caixa_sem_destino', mensagem: MSG_CAIXA_SEM_DESTINO, pode_repetir: false },
+        };
+      }
+      return {
+        ok: true,
+        destino: 'conversa',
+        conversa_id: conversaId,
+        print_caminho: payload?.print_caminho ?? payload?.printCaminho ?? null,
+      };
+    },
+
+    async listarEquipe({ urlBase, token }) {
+      const res = await requisitar({
+        urlBase,
+        rota: ROTAS_EXTENSAO.equipe,
+        metodo: 'GET',
+        token,
+      });
+      if (!res.ok) return res;
+      const bruto = res.dados;
+      const lista = Array.isArray(bruto)
+        ? bruto
+        : Array.isArray(bruto?.funcionarios)
+          ? bruto.funcionarios
+          : Array.isArray(bruto?.equipe)
+            ? bruto.equipe
+            : Array.isArray(bruto?.dados)
+              ? bruto.dados
+              : [];
+      return {
+        ok: true,
+        funcionarios: lista
+          .filter((f) => f && typeof f === 'object' && typeof f.slug === 'string')
+          .slice(0, 200)
+          .map((f) => ({
+            id: f.id ?? 0,
+            slug: String(f.slug),
+            nome: String(f.nome || f.slug),
+            papel: String(f.papel || ''),
+          })),
+      };
+    },
+  };
+}

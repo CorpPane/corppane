@@ -1,0 +1,15 @@
+{"fn":"montar_consulta_fts_memoria","q":"deploy worker producao","saida":"\"deploy\"* OR \"worker\"* OR \"producao\"*"}
+{"fn":"montar_consulta_fts_memoria","q":"a e i o u","saida":""}
+{"fn":"montar_consulta_fts_memoria","q":"regra: SQLite (WAL) + \"VACUUM INTO\"!","saida":"\"regra\"* OR \"SQLite\"* OR \"WAL\"* OR \"VACUUM\"* OR \"INTO\"*"}
+{"fn":"montar_consulta_fts_memoria","q":"um dois tres quatro cinco seis sete oito nove dez","saida":"\"um\"* OR \"dois\"* OR \"tres\"* OR \"quatro\"* OR \"cinco\"* OR \"seis\"* OR \"sete\"* OR \"oito\"*"}
+{"fn":"montar_consulta_fts_memoria","q":"   ","saida":""}
+{"fn":"extrair_entrega_citada","texto":"Por favor revise a entrega #457 do branch feat/x","saida":457}
+{"fn":"extrair_entrega_citada","texto":"ENTREGA # 99123 pronta para revisão","saida":99123}
+{"fn":"extrair_entrega_citada","texto":"sem numero aqui entrega #","saida":null}
+{"fn":"extrair_entrega_citada","texto":"preentrega #42 não vale","saida":null}
+{"fn":"extrair_entrega_citada","texto":"entrega #42abc não vale","saida":null}
+{"fn":"extrair_entrega_citada","texto":"entrega #1234567890 passou de 9 digitos","saida":null}
+{"fn":"eh_erro_limite_filhas","msg":"Já existem 6 conversas abertas por agente trabalhando agora.","saida":true}
+{"fn":"eh_erro_limite_filhas","msg":"Chegou no máximo ao mesmo tempo (4): espere antes de abrir outra.","saida":true}
+{"fn":"eh_erro_limite_filhas","msg":"maximo ao mesmo tempo atingido antes de abrir outra conversa","saida":true}
+{"fn":"eh_erro_limite_filhas","msg":"Outro erro qualquer de rede","saida":false}

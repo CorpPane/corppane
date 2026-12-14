@@ -1,0 +1,614 @@
+// Suíte completa da ação dedicada `muse` (Extensão CorpPane Chrome v0.4.2):
+// - Funções puras: validação de origem muse.ai, classificação de risco, decisão de aprovação e parser RSC de cota.
+// - Controlador da extensão: abrir, estado, cota, listar/abrir/nova conversa, enviar, ler_mensagens, esperar,
+//   aprovar (pagamento bloqueado, perguntar padrão, somente_leitura, escrita, anti-TOCTOU), recusar, parar,
+//   restrições de domínio bloqueado e modo grupo.
+// - DOM real no Chromium (Playwright): React Fiber UUID, captura RSC de cota, MutationObserver em esperar,
+//   composer contenteditable e clique único seguro em aprovação sem abrir "Sempre permitir".
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { chromium } from 'playwright';
+
+import {
+  classificarCartaoAprovacaoMuse,
+  decidirAprovacaoMuse,
+  ehUrlMuse,
+  extrairCotaDeTextoMuse,
+  fnMuseAbrirConversa,
+  fnMuseClicarAprovacao,
+  fnMuseEnviarMensagem,
+  fnMuseEsperarEvento,
+  fnMuseExpandirPendentePainel,
+  fnMuseInspecionarCartaoAprovacao,
+  fnMuseInstalarPonteMain,
+  fnMuseLerEstado,
+  fnMuseLerMensagens,
+  fnMuseListarConversas,
+  fnMuseNovaConversa,
+  fnMusePararGeracao,
+  OPERACOES_MUSE,
+} from '../extensao/lib/muse.js';
+import { criarControladorExtensao } from '../extensao/background.js';
+
+test('funções puras muse.js: origem estrita, classificação de cartões, política e cota RSC', () => {
+  // Origem estrita https://muse.ai/*
+  assert.equal(ehUrlMuse('https://muse.ai/'), true);
+  assert.equal(ehUrlMuse('https://muse.ai/chat/123'), true);
+  assert.equal(ehUrlMuse('http://muse.ai/'), false);
+  assert.equal(ehUrlMuse('https://evil-muse.ai/'), false);
+  assert.equal(ehUrlMuse('https://muse.ai.exemplo.com/'), false);
+  assert.equal(ehUrlMuse('https://user:pass@muse.ai/'), false);
+  assert.equal(ehUrlMuse('chrome://extensions'), false);
+
+  // Classificação de risco
+  assert.equal(classificarCartaoAprovacaoMuse('Confirmar pagamento via PIX de R$ 120'), 'bloqueado_pagamento');
+  assert.equal(classificarCartaoAprovacaoMuse('Complete checkout and buy subscription'), 'bloqueado_pagamento');
+  assert.equal(classificarCartaoAprovacaoMuse('Delete account permanently'), 'bloqueado_pagamento');
+  assert.equal(classificarCartaoAprovacaoMuse('Enviar e-mail para o cliente'), 'escrita');
+  assert.equal(classificarCartaoAprovacaoMuse('Delete draft file'), 'escrita');
+  assert.equal(classificarCartaoAprovacaoMuse(''), 'escrita'); // fail-closed em cartão sem texto
+  assert.equal(classificarCartaoAprovacaoMuse('Inspect calendar schedule for tomorrow'), 'leitura');
+  assert.equal(classificarCartaoAprovacaoMuse('Consultar resumo da reunião de sexta'), 'leitura');
+
+  // Decisão por política
+  assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'somente_leitura').permitido, false);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'perguntar').permitido, false);
+  assert.equal(decidirAprovacaoMuse('leitura', 'perguntar').requerHumano, true);
+  assert.equal(decidirAprovacaoMuse('leitura', 'somente_leitura').requerHumano, false);
+  assert.equal(decidirAprovacaoMuse('escrita', 'somente_leitura').requerHumano, true);
+  // Política opt-in "tudo_exceto_pagamento": libera leitura e escrita, mas pagamento continua bloqueado duro
+  assert.equal(decidirAprovacaoMuse('escrita', 'tudo_exceto_pagamento').permitido, true);
+  assert.equal(decidirAprovacaoMuse('escrita', 'tudo_exceto_pagamento').requerHumano, false);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'tudo_exceto_pagamento').permitido, false);
+
+  // Parser de cota (JSON e Next.js RSC)
+  const rsc = [
+    '0:{"ok":true}',
+    '1:{"subscription":{"tier":{"name":"Muse Pro"},"usage":{"percentUsed":63.47,"resetsAt":1797500000},"topupBalance":12,"statusSubtitle":"Renova domingo"}}',
+  ].join('\n');
+  const cota = extrairCotaDeTextoMuse(rsc);
+  assert.ok(cota);
+  assert.equal(cota.percent_used, 63.5);
+  assert.equal(cota.plan, 'Muse Pro');
+  assert.equal(cota.reset_at, 1797500000000);
+  assert.equal(cota.topup_balance, 12);
+  assert.equal(cota.unlimited, false);
+
+  const ilimitada = extrairCotaDeTextoMuse(
+    JSON.stringify({ subscription: { subscriptionType: 'PRO', usage: { state: 'UNLIMITED' } } }),
+  );
+  assert.equal(ilimitada.unlimited, true);
+  assert.equal(ilimitada.percent_used, 0);
+  assert.equal(extrairCotaDeTextoMuse('texto comum sem cota'), null);
+  assert.equal(OPERACOES_MUSE.length, 13);
+});
+
+function criarChromeMockMuse(abasIniciais, handlersScript) {
+  const abas = new Map(abasIniciais.map((a) => [a.id, { ...a }]));
+  const grupos = new Map();
+  let proxTabId = 200;
+  let proxGrupoId = 70;
+  const chamadasDebugger = [];
+
+  const storageLocal = {};
+  const storageSession = {};
+
+  return {
+    _abas: abas,
+    _grupos: grupos,
+    _chamadasDebugger: chamadasDebugger,
+    runtime: {
+      id: 'ext-muse-teste',
+      getURL: (p) => `chrome-extension://ext-muse-teste/${p}`,
+      sendMessage: async () => ({}),
+    },
+    storage: {
+      local: {
+        get: async (ks) => {
+          const out = {};
+          for (const k of Array.isArray(ks) ? ks : Object.keys(storageLocal)) out[k] = storageLocal[k];
+          return out;
+        },
+        set: async (o) => Object.assign(storageLocal, o),
+      },
+      session: {
+        get: async (ks) => {
+          const out = {};
+          for (const k of Array.isArray(ks) ? ks : Object.keys(storageSession)) out[k] = storageSession[k];
+          return out;
+        },
+        set: async (o) => Object.assign(storageSession, o),
+      },
+    },
+    tabs: {
+      query: async (q = {}) => {
+        const todas = [...abas.values()];
+        if (q.active) return todas.filter((t) => t.active);
+        return todas;
+      },
+      get: async (id) => {
+        const t = abas.get(id);
+        if (!t) throw new Error('Aba inexistente');
+        return { ...t };
+      },
+      create: async ({ url, active = false }) => {
+        const id = proxTabId++;
+        const tab = { id, url, title: 'Meta Muse AI', active, groupId: -1, windowId: 1 };
+        abas.set(id, tab);
+        return { ...tab };
+      },
+      update: async (id, patch) => {
+        const t = abas.get(id);
+        Object.assign(t, patch);
+        return { ...t };
+      },
+      group: async ({ tabIds, groupId }) => {
+        const gid = groupId ?? proxGrupoId++;
+        if (!grupos.has(gid)) grupos.set(gid, { id: gid, title: '', color: '' });
+        for (const id of tabIds) {
+          const t = abas.get(id);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+      sendMessage: async () => ({}),
+    },
+    tabGroups: {
+      get: async (gid) => {
+        const g = grupos.get(gid);
+        if (!g) throw new Error('Grupo inexistente');
+        return { ...g };
+      },
+      update: async (gid, patch) => {
+        const g = grupos.get(gid);
+        Object.assign(g, patch);
+        return { ...g };
+      },
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (target, method, params) => {
+        chamadasDebugger.push({ target, method, params });
+        return {};
+      },
+    },
+    scripting: {
+      executeScript: async ({ target, func, args = [], world }) => {
+        const nome = func?.name || '';
+        const fn = handlersScript[nome];
+        if (!fn) return [{ result: { ok: true } }];
+        const res = await fn({ tabId: target.tabId, args, world });
+        return [{ result: res }];
+      },
+    },
+  };
+}
+
+test('controlador + executor muse: segurança, políticas de aprovação, pagamento bloqueado e anti-TOCTOU', async () => {
+  let cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Consultar agenda de amanhã',
+    texto: 'Consultar agenda de amanhã no calendário',
+    botao_primario: 'Permitir',
+    desabilitado: false,
+  };
+  let cliquesExecutados = [];
+
+  const chromeApi = criarChromeMockMuse(
+    [
+      { id: 10, url: 'https://exemplo.com/painel', title: 'Outro site', active: true, groupId: -1 },
+      { id: 20, url: 'https://muse.ai/c/abc', title: 'Meta Muse', active: false, groupId: -1 },
+    ],
+    {
+      fnMuseInstalarPonteMain: ({ args }) => ({
+        instalada: true,
+        carimbados: 2,
+        cota: { percent_used: args[0] ? 52.0 : 51.0, unlimited: false, plan: 'Muse Pro' },
+      }),
+      fnMuseLerEstado: () => ({
+        url: 'https://muse.ai/c/abc',
+        titulo_pagina: 'Meta Muse',
+        conversa_ativa: { id: '11111111-1111-4111-8111-111111111111', titulo: 'Pesquisa Q4' },
+        composer_disponivel: true,
+        gerando: false,
+        nao_lidas: 1,
+        total_conversas_visiveis: 2,
+        aprovacoes_pendentes: [cartaoAtual],
+        cota: { percent_used: 51.0, unlimited: false, plan: 'Muse Pro' },
+      }),
+      fnMuseInspecionarCartaoAprovacao: () => ({ ...cartaoAtual }),
+      fnMuseClicarAprovacao: ({ args }) => {
+        const [idx, acaoCartao, textoEsperado] = args;
+        if (textoEsperado !== cartaoAtual.texto) {
+          return { ok: false, erro: 'O cartão de aprovação mudou antes da confirmação (abortado por segurança).' };
+        }
+        cliquesExecutados.push({ idx, acaoCartao });
+        return { ok: true, acao_cartao: acaoCartao === 'aprovar' ? 'aprovado' : 'recusado', rotulo: 'Permitir' };
+      },
+      fnMuseEnviarMensagem: ({ args }) => ({ ok: true, enviado: true, metodo: 'botao', chars: args[0].length }),
+    },
+  );
+
+  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  await ctrl.atualizarConfig({ perguntar_dominio_novo: false });
+
+  // 1) Aba de outro host é recusada fail-closed
+  const rOutroHost = await ctrl.executor.executarComando({
+    id: 1,
+    acao: 'muse',
+    parametros: { operacao: 'estado', tabId: 10 },
+  });
+  assert.equal(rOutroHost.ok, false);
+  assert.match(rOutroHost.erro, /https:\/\/muse\.ai/i);
+
+  // 2) Estado localiza automaticamente a aba muse.ai e classifica o cartão
+  const rEstado = await ctrl.executor.executarComando({
+    id: 2,
+    acao: 'muse',
+    parametros: { operacao: 'estado' },
+  });
+  assert.equal(rEstado.ok, true);
+  assert.equal(rEstado.dados.tab_id, 20);
+  assert.equal(rEstado.dados.politica_aprovacao, 'perguntar');
+  assert.equal(rEstado.dados.aprovacoes_pendentes[0].classificacao, 'leitura');
+  assert.equal(rEstado.dados.aprovacoes_pendentes[0].decisao.requerHumano, true);
+
+  // 3) Na política padrão ("perguntar"), até cartão de leitura pede aprovação no Side Panel
+  const promAprov = ctrl.executor.executarComando({
+    id: 3,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  const estComAprov = await ctrl.obterEstadoCompleto();
+  assert.equal(estComAprov.runtime.aprovacoes_pendentes.length, 1);
+  assert.equal(estComAprov.runtime.aprovacoes_pendentes[0].tipo, 'muse_aprovacao');
+  await ctrl.resolverAprovacao(estComAprov.runtime.aprovacoes_pendentes[0].id, 'desta_vez');
+  const rAprovHum = await promAprov;
+  assert.equal(rAprovHum.ok, true);
+  assert.equal(rAprovHum.dados.aprovado_por, 'humano');
+  assert.equal(cliquesExecutados.length, 1);
+
+  // 4) Na política "somente_leitura", leitura passa direto; escrita continua pedindo aprovação humana
+  await ctrl.atualizarConfig({ muse_aprovacao: 'somente_leitura' });
+  const rLeituraAuto = await ctrl.executor.executarComando({
+    id: 4,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rLeituraAuto.ok, true);
+  assert.equal(rLeituraAuto.dados.aprovado_por, 'politica_somente_leitura');
+
+  cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Enviar mensagem no Slack',
+    texto: 'Enviar mensagem para o canal geral',
+    botao_primario: 'Enviar',
+    desabilitado: false,
+  };
+  const promEscrita = ctrl.executor.executarComando({
+    id: 5,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  const estEscrita = await ctrl.obterEstadoCompleto();
+  assert.equal(estEscrita.runtime.aprovacoes_pendentes.length, 1);
+  // Simula TOCTOU: o cartão muda na Muse enquanto a pessoa clica em Aprovar!
+  cartaoAtual = { ...cartaoAtual, texto: 'Texto alterado maliciosamente no meio tempo' };
+  await ctrl.resolverAprovacao(estEscrita.runtime.aprovacoes_pendentes[0].id, 'desta_vez');
+  const rToctou = await promEscrita;
+  assert.equal(rToctou.ok, false);
+  assert.match(rToctou.erro, /mudou antes da confirmação/i);
+
+  // 5) Cartão de pagamento/PIX é bloqueado incondicionalmente (nem abre cartão no Side Panel)
+  cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Pagar fatura via PIX',
+    texto: 'Confirmar pagamento via PIX de R$ 490,00',
+    botao_primario: 'Pagar',
+    desabilitado: false,
+  };
+  const rPag = await ctrl.executor.executarComando({
+    id: 6,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rPag.ok, false);
+  assert.match(rPag.erro, /bloqueado/i);
+
+  // 5b) Política opt-in "tudo_exceto_pagamento": libera envio de DM (mesmo com "compra" no preview),
+  // mas bloqueia pagamento real no cabeçalho/ação
+  await ctrl.atualizarConfig({ muse_aprovacao: 'tudo_exceto_pagamento' });
+  cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Permitir que Muse enviar esta mensagem no Instagram?',
+    texto: 'Permitir que Muse enviar esta mensagem no Instagram? To: @raquel indicando qual clique gerou a compra Enviar',
+    texto_acao: 'Pedido de aprovação para Mensagens do Instagram Permitir que Muse enviar esta mensagem no Instagram? Enviar',
+    botao_primario: 'Enviar',
+    desabilitado: false,
+  };
+  const rEnvioOptIn = await ctrl.executor.executarComando({
+    id: 61,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rEnvioOptIn.ok, true);
+  assert.equal(rEnvioOptIn.dados.classificacao, 'escrita');
+  assert.equal(rEnvioOptIn.dados.aprovado_por, 'politica_tudo_exceto_pagamento');
+
+  // Pagamento real segue bloqueado mesmo em "tudo_exceto_pagamento"
+  cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Pagar fatura via PIX',
+    texto: 'Confirmar pagamento via PIX de R$ 490,00',
+    texto_acao: 'Confirmar pagamento via PIX de R$ 490,00 Pagar',
+    botao_primario: 'Pagar',
+    desabilitado: false,
+  };
+  const rPagOptIn = await ctrl.executor.executarComando({
+    id: 62,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rPagOptIn.ok, false);
+  assert.match(rPagOptIn.erro, /bloqueado/i);
+
+  // 6) Domínio bloqueado impede qualquer operação muse
+  await ctrl.atualizarConfig({ dominios_bloqueados: ['muse.ai'] });
+  const rBloq = await ctrl.executor.executarComando({
+    id: 7,
+    acao: 'muse',
+    parametros: { operacao: 'estado' },
+  });
+  assert.equal(rBloq.ok, false);
+  assert.match(rBloq.erro, /bloqueado/i);
+});
+
+test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota, composer, MutationObserver e aprovação segura)', async (t) => {
+  const htmlMuseSimulado = `<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>Meta Muse Simulado</title></head>
+<body>
+  <aside>
+    <section>
+      <button data-testid="hatch-chat-compose" id="btn-nova">Nova</button>
+      <div data-testid="hatch-thread-row" id="row-1" aria-current="page" class="bg-fill-secondary-elevated">
+        <span title="Pesquisa de Mercado">Pesquisa de Mercado</span>
+        <span class="text-caption-1">2m</span>
+      </div>
+      <div data-testid="hatch-thread-row" id="row-2">
+        <span title="Campanha Q4">Campanha Q4</span>
+        <span data-testid="hatch-side-chat-unread-indicator"></span>
+        <span class="text-caption-1">10m</span>
+      </div>
+    </section>
+  </aside>
+  <main>
+    <article data-message-author-role="user">Resuma os concorrentes</article>
+    <article data-message-author-role="assistant">Resumo pronto com 3 concorrentes.</article>
+    <div id="zona-aprovacao"></div>
+    <button id="btn-stop" aria-label="Stop" hidden>Parar</button>
+    <form id="form-chat">
+      <div id="composer" contenteditable="true" role="textbox"></div>
+      <button type="submit" id="btn-send" aria-label="Send">Enviar</button>
+    </form>
+  </main>
+  <script>
+    window.__eventosTeste = [];
+    document.getElementById('row-1')['__reactFiber$mock'] = { key: '11111111-1111-4111-8111-111111111111' };
+    document.getElementById('row-2')['__reactFiber$mock'] = { memoizedProps: { threadId: '22222222-2222-4222-8222-222222222222' } };
+    document.getElementById('btn-nova').addEventListener('click', () => window.__eventosTeste.push('nova'));
+    document.getElementById('row-2').addEventListener('click', () => window.__eventosTeste.push('abriu-row-2'));
+    document.getElementById('form-chat').addEventListener('submit', (e) => {
+      e.preventDefault();
+      window.__eventosTeste.push('enviou:' + document.getElementById('composer').textContent);
+    });
+    document.getElementById('btn-stop').addEventListener('click', () => {
+      document.getElementById('btn-stop').hidden = true;
+      window.__eventosTeste.push('parou');
+    });
+  </script>
+</body>
+</html>`;
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(htmlMuseSimulado);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const port = server.address().port;
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+
+  async function rodarInjetada(fn, args = []) {
+    await page.addScriptTag({ content: `window.__corppaneFnTeste = ${fn.toString()};` });
+    return page.evaluate((a) => window.__corppaneFnTeste(...a), args);
+  }
+
+  // 1) Ponte MAIN carimba UUIDs via React Fiber e recebe cota passiva via evento compatível
+  const ponte = await rodarInjetada(fnMuseInstalarPonteMain, [false]);
+  assert.equal(ponte.instalada, true);
+  assert.equal(ponte.carimbados, 2);
+
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('muse-groups:quota-data', {
+        detail: { percentUsed: 37.5, unlimited: false, plan: 'Muse Pro', resetAt: 1798000000000 },
+      }),
+    );
+  });
+
+  // 2) Estado e lista de conversas
+  const estado = await rodarInjetada(fnMuseLerEstado, []);
+  assert.equal(estado.conversa_ativa.id, '11111111-1111-4111-8111-111111111111');
+  assert.equal(estado.nao_lidas, 1);
+  assert.equal(estado.cota.percent_used, 37.5);
+  assert.equal(estado.composer_disponivel, true);
+
+  const lista = await rodarInjetada(fnMuseListarConversas, []);
+  assert.equal(lista.total, 2);
+  assert.equal(lista.conversas[1].id, '22222222-2222-4222-8222-222222222222');
+  assert.equal(lista.conversas[1].nao_lida, true);
+
+  // 3) Abrir conversa por UUID, nova conversa, enviar em contenteditable e ler mensagens
+  const abriuReal = await rodarInjetada(fnMuseAbrirConversa, ['22222222-2222-4222-8222-222222222222', '']);
+  assert.equal(abriuReal.ok, true);
+  assert.equal(abriuReal.titulo, 'Campanha Q4');
+
+  const nova = await rodarInjetada(fnMuseNovaConversa, []);
+  assert.equal(nova.ok, true);
+
+  const envio = await rodarInjetada(fnMuseEnviarMensagem, ['Analise a tabela de preços']);
+  assert.equal(envio.ok, true);
+  assert.equal(envio.metodo, 'botao');
+
+  const msgs = await rodarInjetada(fnMuseLerMensagens, [10, 2000, 10000]);
+  assert.equal(msgs.total, 2);
+  assert.equal(msgs.mensagens[1].autor, 'assistant');
+
+  // 4) MutationObserver em fnMuseEsperarEvento dispara imediatamente ao concluir geração
+  await page.evaluate(() => {
+    const stop = document.getElementById('btn-stop');
+    stop.hidden = false;
+    setTimeout(() => {
+      stop.hidden = true;
+    }, 180);
+  });
+  const espera = await rodarInjetada(fnMuseEsperarEvento, [4000, false]);
+  assert.equal(espera.evento, 'concluido');
+  assert.equal(espera.gerando, false);
+  assert.ok(espera.decorrido_ms < 2000);
+
+  // 5) Cartão de aprovação: inspeciona, bloqueia TOCTOU, clica só no botão primário (jamais abre menu Sempre permitir)
+  await page.evaluate(() => {
+    const zona = document.getElementById('zona-aprovacao');
+    const card = document.createElement('div');
+    card.setAttribute('data-testid', 'hatch-inline-approval-card');
+    const h = document.createElement('h3');
+    h.textContent = 'Ler calendário';
+    const btnOk = document.createElement('button');
+    btnOk.setAttribute('data-hatch-approval-primary-action', 'true');
+    btnOk.textContent = 'Permitir';
+    btnOk.addEventListener('click', () => window.__eventosTeste.push('aprovou-unico'));
+    const btnMenu = document.createElement('button');
+    btnMenu.setAttribute('aria-haspopup', 'menu');
+    btnMenu.textContent = 'Opções';
+    btnMenu.addEventListener('click', () => window.__eventosTeste.push('abriu-menu-proibido'));
+    const btnDeny = document.createElement('button');
+    btnDeny.textContent = 'Recusar';
+    btnDeny.addEventListener('click', () => window.__eventosTeste.push('recusou'));
+    card.append(h, btnOk, btnMenu, btnDeny);
+    zona.append(card);
+  });
+
+  const insp = await rodarInjetada(fnMuseInspecionarCartaoAprovacao, [0]);
+  assert.equal(insp.encontrado, true);
+  assert.equal(insp.titulo, 'Ler calendário');
+
+  const toctou = await rodarInjetada(fnMuseClicarAprovacao, [0, 'aprovar', 'Outro texto diferente']);
+  assert.equal(toctou.ok, false);
+
+  const aprov = await rodarInjetada(fnMuseClicarAprovacao, [0, 'aprovar', insp.texto]);
+  assert.equal(aprov.ok, true);
+  assert.equal(aprov.acao_cartao, 'aprovado');
+
+  // Parar geração
+  await page.evaluate(() => {
+    document.getElementById('btn-stop').hidden = false;
+  });
+  const parou = await rodarInjetada(fnMusePararGeracao, []);
+  assert.equal(parou.parado, true);
+
+  const eventos = await page.evaluate(() => window.__eventosTeste);
+  assert.ok(eventos.includes('abriu-row-2'));
+  assert.ok(eventos.includes('nova'));
+  assert.ok(eventos.includes('enviou:Analise a tabela de preços'));
+  assert.ok(eventos.includes('aprovou-unico'));
+  assert.ok(eventos.includes('parou'));
+  assert.equal(eventos.includes('abriu-menu-proibido'), false);
+
+  // 6) Fila "Análise pendente": texto_acao ignora "compra" no preview da DM, lista e expande recolhidos sem tocar no histórico
+  await page.evaluate(() => {
+    const zona = document.getElementById('zona-aprovacao');
+    zona.textContent = '';
+
+    const secPend = document.createElement('section');
+    secPend.setAttribute('aria-label', 'Análise pendente');
+    secPend.setAttribute('data-pel-impression', 'status_pending_approvals_impression');
+
+    const wrapCol = document.createElement('div');
+    wrapCol.setAttribute('data-pel-impression', 'status_collapsed_approval_impression');
+    const btnExp = document.createElement('button');
+    btnExp.type = 'button';
+    btnExp.setAttribute('aria-expanded', 'false');
+    btnExp.setAttribute('data-pel-click', 'status_approval_expand_click');
+    const spTit = document.createElement('span');
+    spTit.setAttribute('title', 'Permitir que Muse enviar esta mensagem no Instagram?');
+    spTit.textContent = 'Permitir que Muse enviar esta mensagem no Instagram?';
+    btnExp.appendChild(spTit);
+    btnExp.addEventListener('click', () => {
+      window.__eventosTeste.push('expandiu-pendente-0');
+      btnExp.setAttribute('aria-expanded', 'true');
+    });
+    wrapCol.appendChild(btnExp);
+
+    const cardDm = document.createElement('div');
+    cardDm.setAttribute('data-testid', 'hatch-inline-approval-card');
+    cardDm.setAttribute('aria-label', 'Pedido de aprovação para Mensagens do Instagram');
+    const hdr = document.createElement('div');
+    hdr.setAttribute('data-testid', 'approval-panel-header');
+    hdr.textContent = 'Permitir que Muse enviar esta mensagem no Instagram?';
+    const prev = document.createElement('div');
+    prev.setAttribute('data-testid', 'hatch-approval-request-preview');
+    prev.textContent = 'Texto da DM explicando qual clique gerou a compra no anúncio.';
+    const btnSend = document.createElement('button');
+    btnSend.setAttribute('data-hatch-approval-primary-action', 'true');
+    btnSend.textContent = 'Enviar';
+    cardDm.append(hdr, prev, btnSend);
+    secPend.append(wrapCol, cardDm);
+
+    const secHist = document.createElement('section');
+    secHist.setAttribute('aria-label', 'Histórico de aprovações');
+    secHist.setAttribute('data-pel-impression', 'status_actioned_approvals_impression');
+    const btnHist = document.createElement('button');
+    btnHist.type = 'button';
+    btnHist.setAttribute('aria-expanded', 'false');
+    btnHist.setAttribute('data-pel-click', 'status_approval_expand_click');
+    btnHist.textContent = 'Histórico já enviado';
+    btnHist.addEventListener('click', () => window.__eventosTeste.push('clicou-historico-proibido'));
+    secHist.appendChild(btnHist);
+
+    zona.append(secPend, secHist);
+  });
+
+  const estFila = await rodarInjetada(fnMuseLerEstado, []);
+  assert.equal(estFila.pendentes_recolhidos.length, 1);
+  assert.equal(estFila.aprovacoes_pendentes.length, 1);
+  assert.equal(classificarCartaoAprovacaoMuse(estFila.aprovacoes_pendentes[0].texto_acao), 'escrita');
+
+  const expRes = await rodarInjetada(fnMuseExpandirPendentePainel, [0]);
+  assert.equal(expRes.ok, true);
+  assert.equal(expRes.expandido, true);
+
+  const evFinais = await page.evaluate(() => window.__eventosTeste);
+  assert.ok(evFinais.includes('expandiu-pendente-0'));
+  assert.equal(evFinais.includes('clicou-historico-proibido'), false);
+});

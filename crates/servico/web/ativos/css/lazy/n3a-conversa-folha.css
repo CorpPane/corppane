@@ -1,0 +1,366 @@
+/* P1 · Folha/modal de conversa filha + cartões ricos de delegados (lazy).
+   Tokens nativos da paleta (claro/escuro OKLCH), sem estilos inline, sem backdrop-blur,
+   sem transition: all. Mobile < 1280px = sheet full-screen 100dvh, z-index > 60, safe-area. */
+
+/* ---------- Folha/modal de conversa filha ---------- */
+.n3a-folha-veu {
+  position: fixed;
+  inset: 0;
+  z-index: 72;
+  background: var(--veu);
+}
+
+.n3a-folha {
+  position: fixed;
+  z-index: 74;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(940px, calc(100vw - 64px));
+  height: min(88dvh, 880px);
+  display: flex;
+  flex-direction: column;
+  background: var(--superficie);
+  color: var(--texto);
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .28);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.n3a-folha[hidden],
+.n3a-folha-veu[hidden] {
+  display: none;
+}
+
+.n3a-folha-cab {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--linha);
+  background: var(--campo);
+  min-width: 0;
+  flex: none;
+}
+
+.n3a-folha-origem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--superficie);
+  color: var(--texto);
+  font: inherit;
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 160ms ease-out, border-color 160ms ease-out;
+}
+
+.n3a-folha-origem:hover {
+  background: var(--realce);
+  border-color: var(--foco);
+}
+
+.n3a-folha-origem-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.n3a-folha-acoes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.n3a-folha-acesso {
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.n3a-folha-acesso[hidden] {
+  display: none;
+}
+
+.n3a-folha-acoes .botao {
+  min-height: 40px;
+}
+
+.n3a-folha-proxima[data-tem-proxima="true"] {
+  background: var(--vez-suave);
+  border-color: var(--vez-linha);
+  color: var(--vez-texto);
+  font-weight: 650;
+}
+
+.n3a-folha-corpo {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.n3a-folha-corpo > .painel-conversa {
+  position: static;
+  inset: auto;
+  z-index: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  box-shadow: none;
+}
+
+.n3a-folha-corpo [data-acao="fechar"],
+.n3a-folha-corpo [data-acao="voltar"],
+.n3a-folha-corpo [data-acao="foco"],
+.n3a-folha-corpo .conv-mae-slot {
+  display: none;
+}
+
+/* Mobile (< 1280px): sheet full-screen 100dvh, z-index > 60, safe-area-inset-bottom */
+@media (max-width: 1279px) {
+  .n3a-folha-veu {
+    display: none;
+  }
+
+  .n3a-folha {
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transform: none;
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .n3a-folha-cab {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .n3a-folha-origem {
+    flex: 1 1 160px;
+  }
+
+  .n3a-folha-acesso {
+    flex: 1 1 100%;
+  }
+
+  .n3a-folha-acoes {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .n3a-folha-proxima {
+    flex: 1 1 auto;
+  }
+}
+
+/* ---------- Cartões ricos de delegados (P1 progresso estruturado) ---------- */
+.n3a-eq-grade {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.ma-equipe-padrao:has(.n3a-eq-grade) {
+  max-height: 220px;
+}
+
+.ma-equipe-rolagem:has(.n3a-eq-grade) {
+  max-height: 300px;
+}
+
+@media (max-width: 720px) {
+  .ma-equipe-padrao:has(.n3a-eq-grade) {
+    max-height: 180px;
+  }
+
+  .ma-equipe-rolagem:has(.n3a-eq-grade) {
+    max-height: 220px;
+  }
+}
+
+.n3a-eq-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  min-width: 0;
+  min-height: 44px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--texto);
+  background: var(--campo);
+  border: 1px solid var(--linha);
+  border-left-width: 3px;
+  border-radius: var(--raio-1);
+  cursor: pointer;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+}
+
+button.n3a-eq-card:hover {
+  background: var(--realce);
+  border-color: var(--foco);
+}
+
+.n3a-eq-card.n3a-eq-fixo {
+  cursor: default;
+}
+
+.n3a-eq-card[data-ma-estado="trabalhando"] {
+  border-left-color: var(--ok);
+}
+
+.n3a-eq-card[data-ma-estado="esperando"],
+.n3a-eq-card[data-ma-estado="enfileirado"] {
+  border-left-color: var(--vez);
+}
+
+.n3a-eq-card[data-ma-estado="travada"],
+.n3a-eq-card[data-ma-estado="erro"] {
+  border-left-color: var(--erro);
+}
+
+.n3a-eq-card[data-ma-estado="travada"] {
+  background: var(--erro-suave);
+  border-color: var(--erro-linha);
+}
+
+.n3a-eq-card[data-ma-estado="superada"] {
+  opacity: .74;
+}
+
+.n3a-eq-topo {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.n3a-eq-nome {
+  font-weight: 650;
+  font-size: var(--t-apoio);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.n3a-eq-selo {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  background: var(--superficie);
+  color: var(--texto-2);
+  white-space: nowrap;
+}
+
+.n3a-eq-selo.ma-est-trabalhando,
+.n3a-eq-selo.ma-est-concluido {
+  color: var(--ok-texto);
+  border-color: var(--ok-linha);
+  background: var(--ok-suave);
+}
+
+.n3a-eq-selo.ma-est-esperando,
+.n3a-eq-selo.ma-est-enfileirado,
+.n3a-eq-selo.ma-est-parou {
+  color: var(--vez-texto);
+  border-color: var(--vez-linha);
+  background: var(--vez-suave);
+}
+
+.n3a-eq-selo.ma-est-travada,
+.n3a-eq-selo.ma-est-erro {
+  color: var(--erro-texto);
+  border-color: var(--erro-linha);
+  background: var(--erro-suave);
+}
+
+.n3a-eq-cobr {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vez-texto);
+  font-variant-numeric: tabular-nums;
+}
+
+.n3a-eq-prog {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto);
+}
+
+.n3a-eq-prog progress {
+  width: 56px;
+  height: 6px;
+  flex: none;
+  accent-color: var(--marca);
+}
+
+.n3a-eq-prog-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.n3a-eq-agora {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.n3a-eq-card[data-ma-estado="travada"] .n3a-eq-agora,
+.n3a-eq-card[data-ma-estado="travada"] .n3a-eq-prog {
+  color: var(--texto);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-folha-origem,
+  .n3a-eq-card {
+    transition: none;
+  }
+}

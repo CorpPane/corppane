@@ -1,0 +1,522 @@
+// Vista Equipe (W-43..W-47): 6 sub-vistas — Funcionários, Organograma, Setores e projetos,
+// Modelos e reservas, Trocas e Memória. Leitura por GET /api/orq/equipe (EstadoEmpresa) e
+// /api/orq/memorias; a escrita da empresa (ficha, setor, projeto, preferências) mora nos
+// módulos n3b-equipe-* e segue o contrato do caderno (/api/v1/equipe/*, só admin, etag/409).
+// Zero element.style / HTML cru; avatares 16×16 em <canvas> + .ag-ativo (W-38).
+
+import { h, botao, limpar } from '../dom.js';
+import { estado, ouvir, sinalAreaAtual, logado, aindaValido, vistaVisivel, podeEscrever } from '../estado.js';
+import { api, ehIndisponivel, mensagemAmigavel } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { revelarEm } from '../revelar.js';
+import { esqueleto, estadoVazio } from '../vistas.js';
+import { txt, tempoRelativo } from '../util.js';
+import { comSimbolo } from './simbolos-agentes.js';
+import {
+  garantirCss, ler, listaDe, num, T, subAbas, segmentado, avatarDe, linkConversa, vazioN3b,
+  blocoErroN3b, pode, trocarUrl, seletor, avisarOcultos, paletaDoAvatar,
+} from './n3b-base.js';
+
+export const SUBVISTAS_EQUIPE = [
+  ['funcionarios', 'Funcionários'],
+  ['organograma', 'Organograma'],
+  ['setores', 'Setores e projetos'],
+  ['modelos', 'Modelos e reservas'],
+  ['trocas', 'Trocas'],
+  ['memoria', 'Memória'],
+];
+const IDS = SUBVISTAS_EQUIPE.map((x) => x[0]);
+
+// ---------- Formas (tolerantes a camelCase do Rust e snake_case do caderno) ----------
+
+/** Estado ao vivo do funcionário: rodando (trabalhando), esperando_permissao (por ti) ou livre. */
+export function estadoDoFuncionario(f, sessoes = estado.sessoes) {
+  const slug = txt(ler(f, 'slug', 'identificador'));
+  const direto = txt(ler(f, 'estado_sessao', 'sessao_estado', 'estado_ao_vivo'));
+  let est = direto;
+  let conversa = ler(f, 'conversa_atual', 'sessao_atual');
+  if (sessoes && typeof sessoes.values === 'function' && slug) {
+    for (const s of sessoes.values()) {
+      const dono = txt(s.funcionario || s.funcionario_slug || (s.equipe && s.equipe.mae && s.equipe.mae.slug));
+      if (dono.replace(/^@/, '') !== slug) continue;
+      if (s.estado === 'esperando_permissao' || (s.estado === 'rodando' && est !== 'esperando_permissao')) {
+        est = s.estado;
+        conversa = conversa || s.sessao;
+      }
+    }
+  }
+  if (est === 'trabalhando') est = 'rodando';
+  if (est === 'por_ti' || est === 'esperando') est = 'esperando_permissao';
+  return { estado: ['rodando', 'esperando_permissao'].includes(est) ? est : 'livre', conversa: conversa ? txt(conversa) : '' };
+}
+
+export function normalizarFuncionario(f) {
+  const ap = ler(f, 'aparencia') || null;
+  const ef = ler(f, 'modelo_efetivo') || {};
+  return {
+    bruto: f,
+    id: ler(f, 'id'),
+    slug: txt(ler(f, 'slug', 'identificador')).replace(/^@/, ''),
+    nome: txt(ler(f, 'nome'), txt(ler(f, 'slug'))),
+    cargo: txt(ler(f, 'cargo', 'descricao')),
+    setorId: ler(f, 'setor_id'),
+    projetoId: ler(f, 'startup_id', 'projeto_id'),
+    papel: txt(ler(f, 'papel')),
+    especialidade: txt(ler(f, 'especialidade')),
+    motor: txt(ler(ef, 'harness') || ler(f, 'harness')),
+    modelo: txt(ler(ef, 'modelo') || ler(f, 'modelo')),
+    esforco: txt(ler(f, 'esforco')),
+    conversas: num(ler(f, 'conversas_total', 'conversas_abertas')),
+    instrucoes: txt(ler(f, 'instrucoes')),
+    aparencia: ap ? { paleta: ap.cor || ap.paleta, olhos: ap.olhos, acessorio: ap.acessorio } : null,
+    ativo: ler(f, 'ativo') !== false,
+    versao: ler(f, 'etag', 'versao', 'atualizado_em'),
+  };
+}
+
+export function normalizarEquipe(d) {
+  const r = d && typeof d === 'object' ? d : {};
+  return {
+    bruto: r,
+    funcionarios: listaDe(r, 'funcionarios').map(normalizarFuncionario).filter((f) => f.slug),
+    setores: listaDe(r, 'setores').map((s) => ({ bruto: s, id: ler(s, 'id'), slug: txt(ler(s, 'slug')), nome: txt(ler(s, 'nome'), txt(ler(s, 'slug'))), descricao: txt(ler(s, 'descricao')), projetoId: ler(s, 'startup_id', 'projeto_id') })),
+    projetos: listaDe(r, 'startups', 'projetos').map((p) => ({ bruto: p, id: ler(p, 'id'), slug: txt(ler(p, 'slug')), nome: txt(ler(p, 'nome'), txt(ler(p, 'slug'))), descricao: txt(ler(p, 'descricao')), pasta: txt(ler(p, 'cwd_padrao', 'pasta')), repos: listaDe(p, 'repos').map(txt), regras: txt(ler(p, 'regras', 'regra_geral')) })),
+    benchmarks: listaDe(r, 'benchmarks', 'modelos'),
+    memorias: listaDe(r, 'memorias'),
+    disputas: listaDe(r, 'disputas'),
+    trocas: listaDe(r, 'trocas'),
+    config: ler(r, 'config') || {},
+    propostas: num(ler(r, 'propostas_pendentes')),
+    trocasEsperandoVaga: num(ler(r, 'trocas_esperando_vaga', 'trocas_na_fila_maquina')),
+  };
+}
+
+/** Reserva: agentes instalados nas máquinas (ultimo_estado.agentes) e os das conversas abertas. */
+export function funcionariosDeReserva(nos = estado.nos, sessoes = estado.sessoes) {
+  const mapa = new Map();
+  const por = (k, cargo, setor) => {
+    if (!mapa.has(k)) mapa.set(k, normalizarFuncionario({ slug: k, nome: k, cargo, setor_reserva: setor, reserva: true }));
+    return mapa.get(k);
+  };
+  for (const n of Array.isArray(nos) ? nos : []) {
+    const ags = n && n.ultimo_estado && Array.isArray(n.ultimo_estado.agentes) ? n.ultimo_estado.agentes : [];
+    for (const a of ags) if (a && a.agente) por(txt(a.agente), a.versao ? `agente ${txt(a.versao)}` : 'agente local', 'Máquinas');
+  }
+  if (sessoes && typeof sessoes.values === 'function') {
+    for (const s of sessoes.values()) {
+      if (!s || !s.agente) continue;
+      const f = por(txt(s.agente), 'em conversa', 'Conversas');
+      if (s.estado === 'rodando') f.bruto.estado_ao_vivo = 'rodando';
+    }
+  }
+  return [...mapa.values()].sort((a, b) => a.nome.localeCompare(b.nome));
+}
+
+// Leo: símbolo do motor (harness) ao lado do texto; reserva sem ficha é o próprio agente.
+const motorComSimbolo = (f, el) => {
+  const ag = f.motor || (f.bruto && f.bruto.reserva ? f.slug : '');
+  return ag ? comSimbolo(ag, el) : el;
+};
+
+const SITUACOES = [['todos', 'Todos'], ['trabalhando', 'Trabalhando'], ['porti', 'Por ti'], ['livres', 'Livres']];
+
+export function filtrarFuncionarios(lista, { busca = '', setor = '', projeto = '', situacao = 'todos' } = {}, nomes = {}) {
+  const q = busca.trim().toLowerCase();
+  return lista.filter((f) => {
+    const st = estadoDoFuncionario(f.bruto).estado;
+    if (situacao === 'trabalhando' && st !== 'rodando') return false;
+    if (situacao === 'porti' && st !== 'esperando_permissao') return false;
+    if (situacao === 'livres' && st !== 'livre') return false;
+    if (setor && String(f.setorId) !== setor) return false;
+    if (projeto && String(f.projetoId) !== projeto) return false;
+    if (!q) return true;
+    const alvo = [f.nome, f.slug, `@${f.slug}`, f.cargo, nomes.setor && nomes.setor(f.setorId), nomes.projeto && nomes.projeto(f.projetoId)].join(' ').toLowerCase();
+    return alvo.includes(q);
+  });
+}
+
+export class VistaEquipe {
+  constructor(raiz) {
+    garantirCss('base');
+    garantirCss('equipe');
+    this.raiz = raiz;
+    this.subvista = IDS.includes(estado.subvista.equipe) ? estado.subvista.equipe : 'funcionarios';
+    this.equipe = null;
+    this.equipeSituacao = 'inicial';
+    this.equipeErro = null;
+    this.memorias = [];
+    this.memoriasSituacao = 'inicial';
+    this.memoriasErro = null;
+    this.filtroMem = ''; // preenchido pela busca da Memória em n3b-equipe-mais.js (renderMemoria)
+    this.filtros = { busca: '', setor: '', projeto: '', situacao: 'todos' };
+    this.agrupar = 'setor';
+    this.mais = null; // módulo n3b-equipe-mais.js (Modelos, Trocas, Memória)
+    this.corpo = h('div.n3b-corpo');
+    this.abas = subAbas('Sub-vistas de Equipe', SUBVISTAS_EQUIPE, this.subvista, (id) => this.definirSubvista(id));
+
+    limpar(raiz,
+      h('div.n3b-vista.equipe-n3b',
+        h('div.vista-cab',
+          h('h1', 'Equipe'),
+          botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => this.carregarTudo(true)),
+        ),
+        this.abas.el,
+        this.corpo,
+      ),
+    );
+
+    ouvir('area-trocada', () => {
+      this.equipe = null;
+      this.equipeSituacao = 'inicial';
+      this.memorias = [];
+      this.memoriasSituacao = 'inicial';
+      if (vistaVisivel(this.raiz)) this.render();
+      else limpar(this.corpo);
+    });
+    ouvir('estado-limpo', () => {
+      this.equipe = null;
+      this.equipeSituacao = 'inicial';
+      this.memorias = [];
+      this.memoriasSituacao = 'inicial';
+      this.filtroMem = '';
+      limpar(this.corpo);
+    });
+    // L-01: escondida, a vista não redesenha; volta a redesenhar quando a lista de máquinas,
+    // conversas, áreas ou o estado do orquestrador mudam (a reserva das máquinas depende disso).
+    const seVisivel = () => { if (vistaVisivel(this.raiz)) this.agendarRender(); };
+    for (const ev of ['nos-lista', 'sessoes-lista', 'areas-lista', 'orq-estado']) ouvir(ev, seVisivel);
+    // Estado ao vivo das sessões (LED .ag-ativo) sem refazer pedido.
+    ouvir('sessao', () => { if (vistaVisivel(this.raiz) && ['funcionarios', 'organograma'].includes(this.subvista)) this.agendarRender(); });
+  }
+
+  agendarRender() {
+    if (this.tmr) return;
+    this.tmr = setTimeout(() => { this.tmr = null; this.render(); }, 250);
+  }
+
+  definirSubvista(id) {
+    if (!IDS.includes(id)) id = 'funcionarios';
+    this.subvista = id;
+    estado.subvista.equipe = id;
+    this.abas.marcar(id);
+    trocarUrl('equipe', `/equipe/${id}`);
+    this.render();
+  }
+
+  async carregarTudo(forcar = false, silencioso = false) {
+    await Promise.all([this.carregarEquipe(forcar, silencioso), this.subvista === 'memoria' ? this.carregarMemorias(forcar) : null]);
+  }
+
+  async carregarEquipe(forcar = false, silencioso = false) {
+    if (!logado()) return;
+    if (!forcar && ['carregando', 'ok', 'indisponivel'].includes(this.equipeSituacao)) return;
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    if (!silencioso || !this.equipe) this.equipeSituacao = 'carregando';
+    this.render();
+    try {
+      const { dados } = await api.orqEquipe(sinalAreaAtual());
+      if (!aindaValido(ger, area)) return;
+      this.equipe = normalizarEquipe(dados);
+      this.equipeSituacao = 'ok';
+      this.equipeErro = null;
+      this.atualizarContadores();
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (!aindaValido(ger, area)) return;
+      this.equipeErro = e;
+      this.equipeSituacao = ehIndisponivel(e) ? 'indisponivel' : 'erro';
+    }
+    this.render();
+  }
+
+  async carregarMemorias(forcar = false) {
+    if (!logado()) return;
+    if (!forcar && ['carregando', 'ok'].includes(this.memoriasSituacao)) return;
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    // Só a última busca vale: resposta de uma consulta antiga não sobrescreve a nova.
+    const seq = (this.seqMem = (this.seqMem || 0) + 1);
+    this.memoriasSituacao = 'carregando';
+    this.render();
+    try {
+      // M-4: o backend lê ?consulta= (nunca ?q=); disputas vêm junto pra a seção do topo.
+      const { dados } = await api.orqMemorias(this.filtroMem, sinalAreaAtual());
+      if (!aindaValido(ger, area) || this.seqMem !== seq) return;
+      this.memorias = listaDe(dados, 'memorias');
+      this.memoriasSituacao = 'ok';
+      this.memoriasErro = null;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (!aindaValido(ger, area) || this.seqMem !== seq) return;
+      this.memoriasErro = e;
+      this.memoriasSituacao = ehIndisponivel(e) ? 'indisponivel' : 'erro';
+    }
+    this.render();
+  }
+
+  atualizarContadores() {
+    const eq = this.equipe;
+    if (!eq) return;
+    const ativas = eq.trocas.filter((t) => ['trabalhando', 'na_fila', 'fila', 'pendente'].includes(txt(ler(t, 'estado')))).length;
+    this.abas.contar('trocas', ativas);
+    this.abas.contar('memoria', eq.disputas.length);
+    this.abas.contar('modelos', eq.propostas);
+  }
+
+  // ---------- Render ----------
+
+  render() {
+    if (!vistaVisivel(this.raiz)) return;
+    this.abas.marcar(this.subvista);
+    if (!logado()) { limpar(this.corpo); return; }
+    if (this.equipeSituacao === 'inicial') { this.carregarEquipe(); return; }
+    if (this.subvista === 'memoria' && this.memoriasSituacao === 'inicial') { this.carregarMemorias(); return; }
+    const sv = this.subvista;
+    if (['modelos', 'trocas', 'memoria'].includes(sv)) {
+      this.renderMais(sv);
+      return;
+    }
+    limpar(this.corpo, this.estadoOuConteudo(() => {
+      if (sv === 'organograma') return this.renderOrganograma();
+      if (sv === 'setores') return this.renderSetores();
+      return this.renderFuncionarios();
+    }));
+  }
+
+  estadoOuConteudo(montar) {
+    if (this.equipeSituacao === 'carregando' && !this.equipe) return h('div.func-grade', { 'aria-busy': 'true' }, esqueleto(6, true));
+    if (this.equipeSituacao === 'indisponivel') return h('div.nota', 'Equipe aguardando integração neste servidor.');
+    if (this.equipeSituacao === 'erro' && !this.equipe) return blocoErroN3b(this.equipeErro, () => this.carregarEquipe(true), 'ver a equipe');
+    return montar();
+  }
+
+  renderMais(sv) {
+    if (this.mais) {
+      limpar(this.corpo, this.mais.renderSub(this, sv));
+      return;
+    }
+    // Memória lida aqui mesmo enquanto o módulo chega (o teste C-F6 lê o texto sem esperar import).
+    limpar(this.corpo, sv === 'memoria' ? this.renderMemoriaSimples() : esqueleto(3));
+    import('./n3b-equipe-mais.js').then((m) => {
+      this.mais = m;
+      if (this.subvista === sv && vistaVisivel(this.raiz)) limpar(this.corpo, m.renderSub(this, sv));
+    }).catch((e) => avisar(mensagemAmigavel(e), true));
+  }
+
+  renderMemoriaSimples() {
+    if (this.memoriasSituacao === 'carregando') return esqueleto(3);
+    if (this.memoriasSituacao === 'erro') return blocoErroN3b(this.memoriasErro, () => this.carregarMemorias(true));
+    if (!this.memorias.length) return estadoVazio('mem-vazio', 'Nenhuma memória', 'O que a equipe aprende e o que tu verificas aparece aqui.');
+    return h('div.n3b-lista', this.memorias.map((m) => h('article.cartao.n3b-cartao', h('strong', T(ler(m, 'titulo'), 'Memória')), h('p.n3b-trecho', T(ler(m, 'conteudo'))))));
+  }
+
+  nomeSetor(id) {
+    const s = this.equipe && this.equipe.setores.find((x) => String(x.id) === String(id));
+    return s ? s.nome : '';
+  }
+
+  nomeProjeto(id) {
+    const p = this.equipe && this.equipe.projetos.find((x) => String(x.id) === String(id));
+    return p ? p.nome : '';
+  }
+
+  async abrirFicha(f, opcoes = {}) {
+    if (f && f.bruto && f.bruto.reserva) { avisar('Agente visto nas máquinas e conversas, ainda sem cadastro. Use "Novo funcionário" para cadastrar.'); return; }
+    try {
+      const m = await import('./n3b-equipe-ficha.js');
+      m.abrirFicha(this, f, opcoes);
+    } catch (e) {
+      avisar(mensagemAmigavel(e), true);
+    }
+  }
+
+  async abrirNovo(opcoes = {}) {
+    try {
+      const m = await import('./n3b-equipe-ficha.js');
+      m.abrirFicha(this, null, opcoes);
+    } catch (e) {
+      avisar(mensagemAmigavel(e), true);
+    }
+  }
+
+  // ---------- Funcionários (W-43) ----------
+
+  renderFuncionarios() {
+    const eq = this.equipe || normalizarEquipe({});
+    const nomes = { setor: (id) => this.nomeSetor(id), projeto: (id) => this.nomeProjeto(id) };
+    const reserva = !eq.funcionarios.length;
+    const todos = this.funcionarios();
+    const contar = (sit) => filtrarFuncionarios(todos, { ...this.filtros, situacao: sit }, nomes).length;
+    const vis = filtrarFuncionarios(todos, this.filtros, nomes);
+    const trab = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'rodando').length;
+    const porTi = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'esperando_permissao').length;
+
+    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Buscar por nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
+    busca.addEventListener('input', () => { this.filtros.busca = busca.value; this.refazerGrade(); });
+    const selSetor = seletor([['', 'Todos os setores'], ...eq.setores.map((s) => [String(s.id), s.nome])], this.filtros.setor, { 'aria-label': 'Filtrar por setor' });
+    selSetor.addEventListener('change', () => { this.filtros.setor = selSetor.value; this.render(); });
+    const selProj = seletor([['', 'Todos os projetos'], ...eq.projetos.map((p) => [String(p.id), p.nome])], this.filtros.projeto, { 'aria-label': 'Filtrar por projeto' });
+    selProj.addEventListener('change', () => { this.filtros.projeto = selProj.value; this.render(); });
+    const seg = segmentado('Situação', SITUACOES.map(([id, rot]) => [id, rot, contar(id)]), this.filtros.situacao, (id) => { this.filtros.situacao = id; this.render(); });
+
+    const podeCriar = pode('equipe_editar');
+    const barra = h('div.n3b-barra.func-barra', busca, selSetor, selProj, h('div.func-seg', seg),
+      podeCriar ? botao('Modelos prontos', { classe: 'pequeno', 'data-acao': 'modelos-prontos' }, () => this.abrirNovo({ modelos: true })) : null,
+      podeCriar ? botao('Novo funcionário', { classe: 'primario pequeno', icone: 'novo', 'data-acao': 'novo-funcionario' }, () => this.abrirNovo()) : null,
+    );
+    const resumo = h('p.n3b-resumo', { 'aria-live': 'polite' }, reserva && todos.length
+      ? `Nenhum funcionário cadastrado: ${todos.length} agente${todos.length === 1 ? '' : 's'} visto${todos.length === 1 ? '' : 's'} nas máquinas e conversas · ${trab} trabalhando`
+      : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`);
+    this.gradeEl = h('div.func-grade', { role: 'list' });
+    this.preencherGrade(vis);
+    const cont = h('div.n3b-sec', barra, resumo, this.gradeEl);
+    return avisarOcultos(cont, 'nos nomes ou cargos');
+  }
+
+  /** Cadastrados; se /api/orq/equipe vier vazio, a reserva com os agentes das máquinas e conversas. */
+  funcionarios() {
+    const eq = this.equipe || normalizarEquipe({});
+    return eq.funcionarios.length ? eq.funcionarios : funcionariosDeReserva();
+  }
+
+  refazerGrade() {
+    if (!this.gradeEl || !this.equipe) return;
+    const nomes = { setor: (id) => this.nomeSetor(id), projeto: (id) => this.nomeProjeto(id) };
+    this.preencherGrade(filtrarFuncionarios(this.funcionarios(), this.filtros, nomes));
+  }
+
+  preencherGrade(vis) {
+    const filtrado = !!(this.filtros.busca || this.filtros.setor || this.filtros.projeto || this.filtros.situacao !== 'todos');
+    if (!vis.length) {
+      limpar(this.gradeEl, vazioN3b(
+        filtrado ? 'Ninguém com esse filtro' : 'Nenhum funcionário ainda',
+        filtrado ? 'Mude a busca, o setor, o projeto ou a situação.' : 'Funcionários são agentes com cargo, setor e regras próprias. Comece por um modelo pronto.',
+        pode('equipe_editar') && !filtrado ? botao('Novo funcionário', { classe: 'primario pequeno' }, () => this.abrirNovo()) : null,
+        filtrado,
+        () => { this.filtros = { busca: '', setor: '', projeto: '', situacao: 'todos' }; this.render(); },
+      ));
+      return;
+    }
+    limpar(this.gradeEl, vis.map((f) => this.cartaoFuncionario(f)));
+  }
+
+  cartaoFuncionario(f) {
+    const vivo = estadoDoFuncionario(f.bruto);
+    const pal = (f.aparencia && f.aparencia.paleta) || null;
+    const av = avatarDe(f.slug, vivo.estado, 'm', f.aparencia, `${f.nome} (@${f.slug})`);
+    const ceu = h(`div.func-ceu.${pal ? `pal-${pal}` : paletaDoAvatar(av)}`, { 'aria-hidden': 'true' });
+    const nome = h('button.func-nome', { type: 'button', 'data-acao': 'abrir-ficha', 'data-func': f.slug }, T(f.nome));
+    nome.addEventListener('click', () => this.abrirFicha(f));
+    const onde = [this.nomeSetor(f.setorId), this.nomeProjeto(f.projetoId)].filter(Boolean).join(' · ');
+    const card = h('article.cartao.func', { role: 'listitem', 'data-func': f.slug, 'data-estado': vivo.estado },
+      ceu,
+      h('div.func-corpo',
+        h('span.func-av', av),
+        nome,
+        h('span.func-id.mono', `@${f.slug}`),
+        onde ? h('span.func-onde', T(onde)) : null,
+        h('p.func-cargo', T(f.cargo, 'Sem descrição de cargo.')),
+        vivo.estado !== 'livre' ? h('div.func-agora',
+          h('span.selo', { classe: vivo.estado === 'rodando' ? 'ok' : 'vez' }, vivo.estado === 'rodando' ? 'trabalhando' : 'esperando por ti'),
+          vivo.conversa ? linkConversa(vivo.conversa, `abrir conversa #${vivo.conversa}`) : null,
+        ) : null,
+        h('div.func-pe',
+          motorComSimbolo(f, h('span.corta', [f.motor, f.modelo].filter(Boolean).join(' · ') || 'modelo do roteador')),
+          h('span.num', `${f.conversas} conversa${f.conversas === 1 ? '' : 's'}`),
+        ),
+      ),
+    );
+    card.addEventListener('click', (e) => {
+      if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button')) return;
+      this.abrirFicha(f);
+    });
+    return card;
+  }
+
+  // ---------- Organograma (W-44) ----------
+
+  renderOrganograma() {
+    const eq = this.equipe || normalizarEquipe({});
+    const eu = estado.eu || {};
+    const iniciais = txt(eu.nome || eu.pessoa, '?').split(/\s+/).map((p) => p[0] || '').join('').slice(0, 2).toUpperCase();
+    const grupos = this.agrupar === 'projeto' ? eq.projetos.map((p) => ({ id: p.id, nome: p.nome })) : eq.setores.map((s) => ({ id: s.id, nome: s.nome }));
+    const chave = this.agrupar === 'projeto' ? 'projetoId' : 'setorId';
+    const coord = eq.funcionarios.find((f) => /coorden|chefe|centraliz/i.test(`${f.papel} ${f.especialidade} ${f.slug}`));
+    const membros = eq.funcionarios.filter((f) => f !== coord);
+    const ramos = grupos.map((g) => ({ ...g, gente: membros.filter((f) => String(f[chave]) === String(g.id)) }));
+    const soltos = membros.filter((f) => !grupos.some((g) => String(g.id) === String(f[chave])));
+    if (soltos.length) ramos.push({ id: '', nome: this.agrupar === 'projeto' ? 'Sem projeto' : 'Sem setor', gente: soltos });
+    const usados = ramos.filter((r) => r.gente.length);
+
+    const seg = segmentado('Agrupar por', [['setor', 'Por setor'], ['projeto', 'Por projeto']], this.agrupar, (v) => { this.agrupar = v; this.render(); });
+    const membro = (f) => {
+      const vivo = estadoDoFuncionario(f.bruto);
+      const b = h('button.org-membro', { type: 'button', 'data-func': f.slug },
+        avatarDe(f.slug, vivo.estado, 'p', f.aparencia),
+        h('span.org-membro-txt', h('strong', T(f.nome)), h('span.apoio.mono', `@${f.slug}`), f.cargo ? h('span.apoio.org-papel', T(f.cargo)) : null));
+      b.addEventListener('click', () => this.abrirFicha(f));
+      return b;
+    };
+    if (!eq.funcionarios.length) return vazioN3b('Organograma vazio', 'Quando houver funcionários, eles aparecem aqui agrupados por setor ou projeto.');
+    return h('div.n3b-sec',
+      h('div.n3b-barra', seg, h('p.n3b-resumo', `${eq.funcionarios.length} funcionários em ${usados.length} grupo${usados.length === 1 ? '' : 's'}`)),
+      h('div.org', { role: 'tree', 'aria-label': 'Organograma da equipe' },
+        h('div.org-no.org-raiz', { role: 'treeitem', 'aria-level': '1' },
+          h('span.org-pessoa', { 'aria-hidden': 'true' }, iniciais),
+          h('span.org-membro-txt', h('strong', T(eu.nome || eu.pessoa, 'Tu')), h('span.apoio', 'Aprova, promove entregas e responde dúvidas'))),
+        h('div.org-fio', { 'aria-hidden': 'true' }),
+        coord ? h('div.org-no', { role: 'treeitem', 'aria-level': '2' }, membro(coord)) : null,
+        coord ? h('div.org-fio', { 'aria-hidden': 'true' }) : null,
+        h('div.org-ramos', { role: 'group' }, usados.map((r) => h('section.org-ramo', { 'data-grupo': txt(r.id), 'aria-label': r.nome },
+          h('div.org-ramo-cab', h('strong', T(r.nome)), h('span.selo', String(r.gente.length))),
+          h('div.org-gente', r.gente.map(membro)),
+        ))),
+      ),
+    );
+  }
+
+  // ---------- Setores e projetos (W-45) ----------
+
+  renderSetores() {
+    const eq = this.equipe || normalizarEquipe({});
+    const admin = pode('equipe_editar');
+    const pilha = (lista) => h('span.set-pilha', lista.slice(0, 6).map((f) => avatarDe(f.slug, estadoDoFuncionario(f.bruto).estado, 'pp', f.aparencia)), lista.length > 6 ? h('span.apoio', `+${lista.length - 6}`) : null);
+    const editar = async (tipo, item) => {
+      try {
+        const m = await import('./n3b-equipe-ficha.js');
+        m.abrirGrupo(this, tipo, item);
+      } catch (e) {
+        avisar(mensagemAmigavel(e), true);
+      }
+    };
+    const projetos = h('section.n3b-sec', { 'aria-label': 'Projetos' },
+      h('div.n3b-sec-cab', h('h2', 'Projetos'), admin ? botao('Novo projeto', { classe: 'pequeno', icone: 'novo', 'data-acao': 'novo-projeto' }, () => editar('projeto', null)) : null),
+      eq.projetos.length ? h('div.n3b-grade', eq.projetos.map((p) => {
+        const gente = eq.funcionarios.filter((f) => String(f.projetoId) === String(p.id));
+        return h('article.cartao.n3b-cartao.set-card', { 'data-projeto': txt(p.slug || p.id) },
+          h('div.n3b-cartao-cab', h('strong', T(p.nome)), admin ? botao('Editar', { classe: 'fantasma pequeno' }, () => editar('projeto', p)) : null),
+          p.descricao ? h('p.n3b-trecho', T(p.descricao)) : null,
+          p.pasta ? h('p.apoio.mono', T(p.pasta)) : null,
+          p.repos.length ? h('ul.set-repos', p.repos.map((r) => h('li.mono', T(r)))) : null,
+          p.regras ? h('aside.set-regra', h('strong', 'Regra geral do projeto'), h('p', T(p.regras)), h('span.apoio', 'Entra no contexto de todo funcionário vinculado.')) : null,
+          h('div.func-pe', pilha(gente), h('span.num', `${gente.length} integrante${gente.length === 1 ? '' : 's'}`)),
+        );
+      })) : vazioN3b('Nenhum projeto', 'Projetos agrupam código e regras que valem pra todo funcionário vinculado.'),
+    );
+    const setores = h('section.n3b-sec', { 'aria-label': 'Setores' },
+      h('div.n3b-sec-cab', h('h2', 'Setores'), admin ? botao('Novo setor', { classe: 'pequeno', icone: 'novo', 'data-acao': 'novo-setor' }, () => editar('setor', null)) : null),
+      eq.setores.length ? h('div.n3b-grade', eq.setores.map((s) => {
+        const gente = eq.funcionarios.filter((f) => String(f.setorId) === String(s.id));
+        return h('article.cartao.n3b-cartao.set-card', { 'data-setor': txt(s.slug || s.id) },
+          h('div.n3b-cartao-cab', h('strong', T(s.nome)), admin ? botao('Editar', { classe: 'fantasma pequeno' }, () => editar('setor', s)) : null),
+          h('p.n3b-trecho', T(s.descricao, 'Sem descrição.')),
+          h('div.func-pe', pilha(gente), h('span.num', `${gente.length} integrante${gente.length === 1 ? '' : 's'}`)),
+        );
+      })) : vazioN3b('Nenhum setor', 'Setores são especialidades (frontend, revisão, conteúdo) que agrupam funcionários.'),
+    );
+    return avisarOcultos(h('div.n3b-corpo', projetos, setores), 'nos nomes ou regras');
+  }
+}
+
+export { revelarEm, tempoRelativo, podeEscrever };

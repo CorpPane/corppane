@@ -1,0 +1,68 @@
+# Casca fina Tauri 2 + WebView2 do App Desktop (CADERNO-TELA-N5 v1.3.4 / FATIAS D2-C).
+#
+# Manifesto intencionalmente ISOLADO fora de `[workspace].members` do `Cargo.toml` raiz:
+# - ZERO build Rust na VPS Linux nesta fatia estatica (Frente 20 / D2-C casca).
+# - Ferramentas de depuracao do WebView proibidas em release (D-24, CM-44, R1-DSK-05).
+# - Ligacao aos crates de dominio (`nucleo-redesenho` [modulo `desktop_core`, D2-A],
+#   `nucleo-desktop-win32` [D2-B], `nucleo-atualizacao` [D1-A], `servico`, `motor`)
+#   entra na etapa D2-C pos-G0 em Windows 11 (`onde: pc`).
+
+[package]
+name = "orquestrador-desktop"
+description = "Casca fina Tauri 2 + WebView2 do Orquestrador Desktop (core Rust 24/7 + janela sob demanda)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license-file = "../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[features]
+default = []
+
+[dependencies]
+# Casca Tauri 2 sem protocolo de ativos irrestrito e sem inspecao em release (D-20, D-24).
+# `isolation` ativa o Isolation Pattern (desktop/isolation-dist/).
+# `unstable` habilita Window::add_child para webviews filhas isoladas (D-8, D-9).
+# `compression` otimiza o empacotamento dos ativos locais dentro do teto <= 35 MB.
+# `common-controls-v6` ativa controles nativos modernos Win32 no Windows 11.
+tauri = { version = "2.5", default-features = false, features = ["isolation", "tray-icon", "wry", "unstable", "compression", "common-controls-v6"] }
+tray-icon = "0.21"
+muda = "0.17"
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+velopack = "0.0.1298"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2"
+
+# Ligacao D2-C pos-G0 no Windows 11 (`onde: pc`, apos D1-A + D2-A + D2-B pousarem na main):
+# nucleo-redesenho = { path = "../crates/nucleo-redesenho" }
+# nucleo-desktop-win32 = { path = "../crates/desktop-win32" }
+# nucleo-atualizacao = { path = "../crates/atualizacao" }
+# servico = { path = "../crates/servico" }
+# motor = { path = ".." }
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = ["isolation"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
+
+# Mantem este manifesto isolado do workspace raiz ate a integracao D2-C pos-G0 em Windows 11.
+[workspace]

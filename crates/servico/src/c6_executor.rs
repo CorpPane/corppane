@@ -1,0 +1,3905 @@
+//! Executor A6 do Caderno 6 (`C6-07`..`C6-11`, `C6-15`, `C6-16`):
+//!
+//! - Laço de agendamento sobre `agenda_itens` com `dono_motor = 'novo'` e cerca anti-duplicidade
+//!   `A6` (`adquirir_disparo_a6` + heartbeat periódico com `fencing_token` + `concluir_execucao_a6`);
+//! - Execução isolada de `script` (`argv` tipado sem shell implícito, ou `shell` opt-in com
+//!   `/bin/bash --noprofile --norc -o pipefail -c`), de `gate_cmd` antes de `rotina_agente` e de
+//!   `app_timer` (`argv` estrito, sem shell implícito, sob ambiente isolado do app);
+//! - Ambiente por lista branca (`env_clear()`):
+//!   - para `script`/`gate_cmd`: `ORQ_RUNTIME=nucleo`, `NUCLEO_DADOS_DIR`, `NUCLEO_TOKEN_ARQUIVO`,
+//!     `NUCLEO_AREA`, `NUCLEO_ITEM_ID`, `NUCLEO_EXECUCAO_ID`, `NUCLEO_FENCING_TOKEN`,
+//!     `env_nao_secreto` validado e segredos de `chaves_refs` resolvidos via `C5`;
+//!   - para `app_timer`: `ORQ_RUNTIME=nucleo`, `NUCLEO_APP_SLUG`, `NUCLEO_APP_DADOS_DIR`,
+//!     `NUCLEO_APP_CODIGO_DIR`, `NUCLEO_APP_PORTA`/`NUCLEO_APP_SOCKET`, `NUCLEO_AREA`,
+//!     `NUCLEO_ITEM_ID`, `NUCLEO_EXECUCAO_ID`, `NUCLEO_FENCING_TOKEN`, `env_publico` selado em
+//!     `env_nao_secreto` pelo `aprov_selo_hmac` e chaves declaradas do cofre HKDF `app:<slug>`
+//!     (nunca vaza `NUCLEO_DADOS_DIR`, `NUCLEO_TOKEN_ARQUIVO`, `NUCLEO_URL`,
+//!     `NUCLEO_APP_SEGREDO_HMAC` nem `$HOME` do host), com todos os segredos registrados no
+//!     `RedatorSegredos` antes do `spawn`;
+//! - Confinamento de `cwd_rel` via `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`);
+//! - Encerramento limpo de process group (`process_group(0)`, `SIGTERM` → graça → `SIGKILL` +
+//!   `wait`) sem processos órfãos nem zumbis, com captura limitada a `256 KiB` redigida em
+//!   `eventos.db.agenda_execucoes_log`.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo
+)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nucleo_agenda::agendados::PessoaAgenda;
+use nucleo_agenda::c6::avisos::{
+    DecisaoAvisoRotina, GravidadeAviso, MotivoDecisaoAviso, OrigemTaxaAviso, PoliticaAviso,
+    decidir_aviso_rotina, unificar_sinal_aviso_turno,
+};
+use nucleo_agenda::c6::execucao::{
+    CODIGO_SAIDA_TIMEOUT, ChaveDisparo, DecisaoGateCmd, DecisaoMisfire, DesfechoGate,
+    EntradaMisfire, EstadoExecucaoC6, ModoExecScript, OrigemDisparoC6, PoliticaConcorrencia,
+    avaliar_gate_cmd, avaliar_misfire, validar_chave_env_nao_secreto, validar_cwd_rel,
+    validar_env_nao_secreto, validar_especificacao_script,
+};
+use nucleo_agenda::c6::fontes_e_bastidores::{
+    FonteAgenda, MAX_ARQUIVO_MD_BYTES, QuandoAgenda, parsear_rotina_md,
+};
+use nucleo_agenda::c6::redacao::{
+    BufferSaidaLimitado, RedatorSegredos, SaidaCapturadaRedigida, truncar_utf8_bytes,
+};
+use nucleo_agenda::c6::repositorio::{
+    DesfechoExecucaoA6, DisparoAdquiridoA6, ItemAgendaRegistro, NovoAvisoC6, RequisicaoDisparoA6,
+    ResultadoDisparoA6, ResultadoEmissaoAvisoC6, ScriptVerificadoC6, calcular_proximo_disparo_cron,
+};
+use nucleo_arquivos_eventos::c5::PapelConta;
+use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
+use nucleo_fundacao::cron::{FusoCron, intervalo_estimado_min};
+use nucleo_regras::regras::EntradaCriarItem;
+use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
+use nucleo_subir::c4::manifesto_e_acesso::ChaveDeclaradaApp;
+use nucleo_subir::c4::repositorio::AppHospedadoLinha;
+#[cfg(unix)]
+use rustix::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat, openat2};
+#[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use zeroize::Zeroizing;
+
+use crate::Srv;
+use crate::api::ErroApi;
+use crate::i2_comum::{agora_ms, erro_c6};
+use crate::nucleo::NucleoDominio;
+
+/// Identificador estável de detentor do `servico` em `agenda_leases.detentor_id`.
+pub const DETENTOR_SERVICO: &str = "servico";
+
+/// `PATH` limpo entregue aos scripts/gates executados sob `env_clear()` (`C6-09.4`).
+const PATH_LIMPO: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Janela padrão de graça entre `SIGTERM` e `SIGKILL` no encerramento do process group (`C6-10.2`).
+const GRACA_TERMINO_PADRAO: Duration = Duration::from_secs(5);
+
+/// Teto bruto de leitura do `stdout` separado para `gate_cmd` (posteriormente sanitizado e
+/// truncado em `<= 16 KiB` UTF-8 por `avaliar_gate_cmd`).
+const TETO_STDOUT_GATE_BRUTO_BYTES: usize = 32 * 1024;
+
+/// Teto de bytes do resumo salvo em `agenda_execucoes_hist.resumo_redigido`.
+const TETO_RESUMO_HIST_BYTES: usize = 4 * 1024;
+
+/// Máximo de slots vencidos coletados por item numa avaliação de misfire.
+const MAX_SLOTS_VENCIDOS: usize = 64;
+
+/// Variáveis que `env_nao_secreto` ou `chaves_refs` nunca podem sobrescrever além da lista do C6.
+const ENV_RUNTIME_PROTEGIDAS: &[&str] = &["ORQ_RUNTIME"];
+
+/// Prefixo obrigatório das variáveis de contexto de evento (`C6-26.1`). Fica dentro de `NUCLEO_`,
+/// que `validar_chave_env_nao_secreto` recusa em `env_nao_secreto` e em `chaves_refs`: nenhum
+/// script aprovado consegue forjar ou herdar essas variáveis fora de um disparo por evento.
+pub(crate) const PREFIXO_ENV_CONTEXTO_A6: &str = "NUCLEO_DUVIDA_";
+
+#[cfg(unix)]
+const RESOLVE_CONFINADO: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+/// Motivo de cancelamento cooperativo de uma execução em andamento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotivoCancelamento {
+    Desligamento,
+    CancelarAnterior,
+    FencingObsoleto,
+}
+
+/// Opções operacionais do executor A6.
+#[derive(Debug, Clone)]
+pub struct OpcoesExecutorA6 {
+    pub detentor_id: String,
+    /// Diretório que contém `nucleo.db` e `eventos.db` (`<pasta_dados>/bancos`), exposto em
+    /// `NUCLEO_DADOS_DIR`.
+    pub dados_bancos_dir: PathBuf,
+    /// Diretório raiz de dados privados dos apps hospedados (`<dados_apps_dir>/<slug>`),
+    /// exposto em `NUCLEO_APP_DADOS_DIR` para `FonteAgenda::AppTimer`.
+    pub dados_apps_dir: PathBuf,
+    /// Caminho opcional do arquivo de token de leitura exposto em `NUCLEO_TOKEN_ARQUIVO`.
+    pub token_arquivo: Option<PathBuf>,
+    /// URL base opcional da API local do núcleo (`NUCLEO_URL`).
+    pub url_base: Option<String>,
+    /// Intervalo do laço de agendamento em segundos.
+    pub intervalo_s: u64,
+    /// TTL do lease A6 em segundos (`C6-07.2`).
+    pub lease_ttl_s: i64,
+    /// Máximo de execuções simultâneas neste processo.
+    pub max_concorrentes: usize,
+    /// Teto padrão de tempo de `gate_cmd` em minutos (`C6-11.1`, padrão `5`).
+    pub gate_teto_padrao_min: u16,
+    /// Sobrescrita de timeout (exclusivo para testes determinísticos de estouro de teto).
+    pub teto_override: Option<Duration>,
+    /// Sobrescrita da graça `SIGTERM -> SIGKILL` (exclusivo para testes).
+    pub graca_termino_override: Option<Duration>,
+}
+
+impl OpcoesExecutorA6 {
+    /// Monta as opções canônicas a partir da configuração viva do `Srv`.
+    pub fn de_srv(srv: &Srv) -> Self {
+        let c6 = &srv.cfg.cadernos.c6_agenda;
+        let esquema = if srv.cfg.tls_consumo.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let end = srv.cfg.endereco_api;
+        let host = if end.ip().is_unspecified() {
+            if end.is_ipv6() {
+                "[::1]".to_owned()
+            } else {
+                "127.0.0.1".to_owned()
+            }
+        } else if end.is_ipv6() {
+            format!("[{}]", end.ip())
+        } else {
+            end.ip().to_string()
+        };
+        let url_base = Some(format!("{esquema}://{host}:{}", end.port()));
+        Self {
+            detentor_id: DETENTOR_SERVICO.to_owned(),
+            dados_bancos_dir: srv.cfg.pasta_dados.join("bancos"),
+            dados_apps_dir: crate::c4_apps::pasta_dados_apps(srv),
+            token_arquivo: c6.token_arquivo.clone(),
+            url_base,
+            intervalo_s: c6.intervalo_s,
+            lease_ttl_s: c6.lease_ttl_s,
+            max_concorrentes: c6.max_concorrentes,
+            gate_teto_padrao_min: c6.gate_teto_padrao_min,
+            teto_override: None,
+            graca_termino_override: None,
+        }
+    }
+
+    fn graca_termino(&self) -> Duration {
+        self.graca_termino_override.unwrap_or(GRACA_TERMINO_PADRAO)
+    }
+
+    fn intervalo_heartbeat(&self) -> Duration {
+        let s = (self.lease_ttl_s / 3).max(5);
+        Duration::from_secs(u64::try_from(s).unwrap_or(5))
+    }
+}
+
+struct ExecucaoEmVoo {
+    execucao_id: String,
+    chave_disparo: String,
+    cancelar_tx: watch::Sender<Option<MotivoCancelamento>>,
+    concluida_tx: watch::Sender<bool>,
+}
+
+struct GuardDesregistroA6 {
+    estado: Arc<EstadoExecutorA6>,
+    item_id: String,
+    execucao_id: String,
+}
+
+impl Drop for GuardDesregistroA6 {
+    fn drop(&mut self) {
+        self.estado.desregistrar(&self.item_id, &self.execucao_id);
+    }
+}
+
+/// Estado compartilhado das execuções A6 em voo neste processo (`CancelarAnterior`, teto de
+/// concorrência e desligamento limpo).
+pub struct EstadoExecutorA6 {
+    em_voo: Mutex<HashMap<String, ExecucaoEmVoo>>,
+    vagas: Arc<Semaphore>,
+}
+
+impl EstadoExecutorA6 {
+    pub fn novo(max_concorrentes: usize) -> Self {
+        Self {
+            em_voo: Mutex::new(HashMap::new()),
+            vagas: Arc::new(Semaphore::new(max_concorrentes.clamp(1, 64))),
+        }
+    }
+
+    fn registrar(
+        &self,
+        item_id: &str,
+        execucao_id: &str,
+        chave_disparo: &str,
+    ) -> (
+        watch::Sender<Option<MotivoCancelamento>>,
+        watch::Receiver<Option<MotivoCancelamento>>,
+    ) {
+        let (tx, rx) = watch::channel(None);
+        let (concluida_tx, _) = watch::channel(false);
+        let mut mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.insert(
+            item_id.to_owned(),
+            ExecucaoEmVoo {
+                execucao_id: execucao_id.to_owned(),
+                chave_disparo: chave_disparo.to_owned(),
+                cancelar_tx: tx.clone(),
+                concluida_tx,
+            },
+        );
+        (tx, rx)
+    }
+
+    fn desregistrar(&self, item_id: &str, execucao_id: &str) {
+        let mut mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+        if mapa
+            .get(item_id)
+            .is_some_and(|e| e.execucao_id == execucao_id)
+            && let Some(antigo) = mapa.remove(item_id)
+        {
+            let _ = antigo.concluida_tx.send(true);
+        }
+    }
+
+    fn esta_em_voo_com_outra_chave(&self, item_id: &str, chave_disparo: &str) -> bool {
+        self.em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(item_id)
+            .is_some_and(|e| e.chave_disparo != chave_disparo)
+    }
+
+    /// Solicita o cancelamento de uma execução em voo de `item_id` e aguarda sua conclusão até
+    /// `prazo` sem risco de lost-wakeup (`watch::Receiver<bool>`). Devolve `true` se não há mais
+    /// execução ativa para esse item.
+    pub async fn cancelar_e_aguardar(
+        &self,
+        item_id: &str,
+        motivo: MotivoCancelamento,
+        prazo: Duration,
+    ) -> bool {
+        let espera = {
+            let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.get(item_id).map(|e| {
+                let _ = e.cancelar_tx.send(Some(motivo));
+                e.concluida_tx.subscribe()
+            })
+        };
+        let Some(mut rx) = espera else {
+            return true;
+        };
+        let _ = tokio::time::timeout(prazo, rx.wait_for(|&fim| fim)).await;
+        let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+        !mapa.contains_key(item_id)
+    }
+
+    /// Sinaliza cancelamento para todas as execuções em voo e aguarda drenagem até `prazo`.
+    pub async fn encerrar_todas(&self, prazo: Duration) {
+        let esperas: Vec<watch::Receiver<bool>> = {
+            let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.values()
+                .map(|e| {
+                    let _ = e.cancelar_tx.send(Some(MotivoCancelamento::Desligamento));
+                    e.concluida_tx.subscribe()
+                })
+                .collect()
+        };
+        if esperas.is_empty() {
+            return;
+        }
+        let fim = Instant::now() + prazo;
+        for mut rx in esperas {
+            let restante = fim.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(restante, rx.wait_for(|&concluida| concluida)).await;
+        }
+    }
+
+    pub fn em_voo_qtd(&self) -> usize {
+        self.em_voo.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Vaga do teto global de execuções simultâneas, sem esperar (`C6-26.1`): quem dispara por
+    /// evento pega a vaga antes de adquirir o lease, para nunca segurar lease parado na fila.
+    pub(crate) fn tentar_vaga(&self) -> Option<OwnedSemaphorePermit> {
+        self.vagas.clone().try_acquire_owned().ok()
+    }
+}
+
+/// Retorno do despacho de uma `rotina_agente`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultadoDespachoAgente {
+    pub referencia: String,
+}
+
+pub type FutDespachoAgente<'a> =
+    Pin<Box<dyn Future<Output = Result<ResultadoDespachoAgente, String>> + Send + 'a>>;
+
+/// Porta de despacho de `rotina_agente` após aprovação (ou ausência) de `gate_cmd`.
+/// Permite injeção determinística em testes sem precisar de modelo externo rodando.
+pub trait DespachanteAgenteA6: Send + Sync {
+    fn despachar<'a>(
+        &'a self,
+        nucleo: &'a NucleoDominio,
+        item: &'a ItemAgendaRegistro,
+        disparo: &'a DisparoAdquiridoA6,
+        payload_gate_sanitizado: Option<&'a str>,
+    ) -> FutDespachoAgente<'a>;
+}
+
+/// Implementação real de despacho de `rotina_agente` sobre `NucleoDominio::regras_vivas()`.
+pub struct DespachanteAgenteNucleo;
+
+impl DespachanteAgenteA6 for DespachanteAgenteNucleo {
+    fn despachar<'a>(
+        &'a self,
+        nucleo: &'a NucleoDominio,
+        item: &'a ItemAgendaRegistro,
+        _disparo: &'a DisparoAdquiridoA6,
+        payload_gate_sanitizado: Option<&'a str>,
+    ) -> FutDespachoAgente<'a> {
+        Box::pin(async move {
+            let idt = nucleo
+                .areas_srv
+                .resolver_identidade_sync(&item.pessoa)
+                .map_err(|e| {
+                    format!(
+                        "identidade indisponível para '{}': {}",
+                        item.pessoa, e.mensagem
+                    )
+                })?;
+
+            let mut usuario = idt.usuario.clone();
+            if usuario.is_empty() {
+                let usuario_so: Option<Option<String>> =
+                    sqlx::query_scalar("SELECT usuario_so FROM auth_contas WHERE pessoa = ?1")
+                        .bind(&item.pessoa)
+                        .fetch_optional(nucleo.pool_nucleo())
+                        .await
+                        .map_err(|e| format!("ler usuario_so: {e}"))?;
+                if let Some(Some(u)) = usuario_so
+                    && !u.trim().is_empty()
+                {
+                    usuario = u.trim().to_owned();
+                } else {
+                    usuario = item.pessoa.clone();
+                }
+            }
+
+            let nome_pessoa: String =
+                sqlx::query_scalar("SELECT nome FROM auth_contas WHERE pessoa = ?1")
+                    .bind(&item.pessoa)
+                    .fetch_optional(nucleo.pool_nucleo())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|s: &String| !s.trim().is_empty())
+                    .unwrap_or_else(|| item.pessoa.clone());
+
+            let pessoa_agenda = PessoaAgenda {
+                email: idt.email,
+                nome: nome_pessoa,
+                via: "servidor".to_owned(),
+                usuario,
+                eh_ponte: false,
+            };
+
+            let (mut texto_base, funcionario_id, modelo_tarefa, esforco_tarefa) =
+                carregar_pedido_rotina_agente(nucleo, item).await?;
+
+            if let Some(payload) = payload_gate_sanitizado
+                && !payload.trim().is_empty()
+            {
+                if !texto_base.is_empty() {
+                    texto_base.push_str("\n\n");
+                }
+                texto_base.push_str(payload);
+            }
+
+            if texto_base.trim().is_empty() {
+                texto_base = item.nome.clone();
+            }
+
+            let tem_modelo_explicito = modelo_tarefa.is_some() || esforco_tarefa.is_some();
+            let ent = EntradaCriarItem {
+                texto: texto_base,
+                modelo_tarefa,
+                esforco_tarefa,
+                conversa: None,
+                funcionario_id,
+                startup_id: None,
+                forcar_modelo: tem_modelo_explicito,
+                area: item.area_id.clone(),
+                origem: Some("rotina".to_owned()),
+                // C6-06.5: despacho automático jamais eleva para `autoridade = "pessoa"`.
+                autoridade: Some("app".to_owned()),
+                ..EntradaCriarItem::default()
+            };
+
+            let regras = nucleo
+                .regras_vivas()
+                .await
+                .map_err(|e| format!("abrir regras: {}", e.mensagem))?;
+            let criado = regras
+                .criar_item(&pessoa_agenda, &ent, nucleo.roteador_vivo(), agora_ms())
+                .await
+                .map_err(|e| format!("despachar rotina '{}': {}", item.slug, e.mensagem))?;
+            nucleo.cutucar_caixa();
+
+            Ok(ResultadoDespachoAgente {
+                referencia: format!("item:{}", criado.id),
+            })
+        })
+    }
+}
+
+async fn carregar_pedido_rotina_agente(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+) -> Result<(String, Option<i64>, Option<String>, Option<String>), String> {
+    if let Some(rid) = item.rotina_so_id {
+        let linha: Option<(String, Option<i64>, String, String)> = sqlx::query_as(
+            "SELECT prompt, funcionario_id, modelo, esforco FROM rotinas_so WHERE id = ?1",
+        )
+        .bind(rid)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| format!("ler rotinas_so #{rid}: {e}"))?;
+        if let Some((prompt, func_id, modelo, esforco)) = linha {
+            let prompt_efetivo = if prompt.trim().is_empty() {
+                if !item.descricao.trim().is_empty() {
+                    item.descricao.clone()
+                } else {
+                    item.nome.clone()
+                }
+            } else {
+                prompt
+            };
+            return Ok((
+                prompt_efetivo,
+                func_id,
+                (!modelo.trim().is_empty()).then_some(modelo),
+                (!esforco.trim().is_empty()).then_some(esforco),
+            ));
+        }
+    }
+
+    if let Some(ref rel) = item.arquivo_md_rel {
+        let raiz = resolver_raiz_area(nucleo, item.area_id.as_deref()).await?;
+        let bytes = ler_arquivo_confinado(&raiz, rel, MAX_ARQUIVO_MD_BYTES)?;
+        let rot = parsear_rotina_md(&bytes)
+            .map_err(|e| format!("parsear rotina .md '{rel}': {}", e.mensagem))?;
+        return Ok((rot.corpo, None, rot.modelo, rot.esforco));
+    }
+
+    let texto = if !item.descricao.trim().is_empty() {
+        item.descricao.clone()
+    } else {
+        item.nome.clone()
+    };
+    Ok((texto, None, None, None))
+}
+
+/// Resumo determinístico de um passo do agendador A6 (útil para telemetria e testes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumoPassoA6 {
+    pub elegiveis: usize,
+    pub disparados: usize,
+    pub pulados: usize,
+    pub enfileirados: usize,
+    pub bloqueados_sem_aprovacao: usize,
+    pub misfires_registrados: usize,
+    pub erros: usize,
+}
+
+/// Inicia o laço de fundo do executor A6 (somente quando `agendador_ligado = true`).
+pub fn iniciar_agendador(
+    srv: Arc<Srv>,
+    mut parar: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(nucleo) = srv.nucleo().cloned() else {
+            return;
+        };
+        let opcoes = OpcoesExecutorA6::de_srv(&srv);
+        let passo = Duration::from_secs(opcoes.intervalo_s.max(1));
+        let despachante: Arc<dyn DespachanteAgenteA6> = Arc::new(DespachanteAgenteNucleo);
+
+        let agora_s = agora_ms() / 1000;
+        if let Err(e) = nucleo
+            .c6
+            .reconciliar_leases_na_partida(&opcoes.detentor_id, agora_s)
+            .await
+        {
+            crate::util::registrar(&format!(
+                "c6_executor: reconciliação inicial de leases falhou ({})",
+                e.codigo
+            ));
+        }
+
+        crate::util::registrar(&format!(
+            "c6_executor: agendador A6 ligado (intervalo={}s, ttl={}s, max_concorrentes={})",
+            opcoes.intervalo_s, opcoes.lease_ttl_s, opcoes.max_concorrentes
+        ));
+
+        loop {
+            if *parar.borrow() {
+                break;
+            }
+            let agora_s = agora_ms() / 1000;
+            let _ = executar_passo_a6(
+                Some(Arc::clone(&srv)),
+                Arc::clone(&nucleo),
+                Arc::clone(&srv.executor_a6),
+                &opcoes,
+                Arc::clone(&despachante),
+                agora_s,
+                false,
+            )
+            .await;
+
+            tokio::select! {
+                _ = tokio::time::sleep(passo) => {}
+                _ = parar.changed() => {
+                    if *parar.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let prazo_saida = opcoes.graca_termino() + Duration::from_secs(2);
+        srv.executor_a6.encerrar_todas(prazo_saida).await;
+        crate::util::registrar("c6_executor: agendador A6 encerrado");
+    })
+}
+
+/// Executa uma volta completa do agendador A6 em `agora_s`.
+///
+/// Quando `modo_sincrono == true` (usado nos testes de integração), aguarda todas as execuções
+/// adquiridas antes de retornar; quando `false` (produção), lança cada execução em tarefa
+/// assíncrona sob o semáforo `max_concorrentes`.
+#[allow(clippy::too_many_arguments)]
+pub async fn executar_passo_a6(
+    srv: Option<Arc<Srv>>,
+    nucleo: Arc<NucleoDominio>,
+    estado: Arc<EstadoExecutorA6>,
+    opcoes: &OpcoesExecutorA6,
+    despachante: Arc<dyn DespachanteAgenteA6>,
+    agora_s: i64,
+    modo_sincrono: bool,
+) -> ResumoPassoA6 {
+    let mut resumo = ResumoPassoA6::default();
+    let redator_base = RedatorSegredos::novo();
+
+    // 1. Drena disparos enfileirados (`enfileirar_um`) cujo lease ficou livre.
+    if let Ok(enfileirados) = nucleo.c6.listar_enfileirados_prontos(agora_s, 32).await {
+        for (item, chave_bruta) in enfileirados {
+            if !item_suportado_pelo_executor(&item) {
+                continue;
+            }
+            if app_esta_publicando(&nucleo, &item).await {
+                resumo.pulados += 1;
+                continue;
+            }
+            // Adquire a vaga `max_concorrentes` ANTES de tomar o lease no SQLite para nunca
+            // segurar lease sem heartbeat aguardando semáforo (`#4`).
+            let Ok(vaga) = estado.vagas.clone().try_acquire_owned() else {
+                break;
+            };
+            let origem_enfileirada = if chave_bruta.starts_with("manual:") {
+                OrigemDisparoC6::Manual
+            } else if item.tipo == FonteAgenda::AppTimer {
+                OrigemDisparoC6::AppTimer
+            } else {
+                OrigemDisparoC6::Cron
+            };
+            let Ok(chave_disparo) =
+                serde_json::from_value::<ChaveDisparo>(Value::String(chave_bruta))
+            else {
+                continue;
+            };
+            let req = RequisicaoDisparoA6 {
+                item_id: &item.id,
+                detentor_id: &opcoes.detentor_id,
+                chave_disparo: &chave_disparo,
+                origem_disparo: origem_enfileirada,
+                juntados: 1,
+                sessao_id: None,
+                agora_s,
+                lease_ttl_s: opcoes.lease_ttl_s,
+                limpar_enfileirado: true,
+                chave_aprovacao: Some(&nucleo.chave_aprovacao),
+            };
+            match nucleo.c6.adquirir_disparo_a6(&req, &redator_base).await {
+                Ok(ResultadoDisparoA6::Adquirido(disparo)) => {
+                    resumo.disparados += 1;
+                    despachar_execucao_adquirida(
+                        srv.clone(),
+                        Arc::clone(&nucleo),
+                        Arc::clone(&estado),
+                        opcoes.clone(),
+                        Arc::clone(&despachante),
+                        item,
+                        disparo,
+                        &chave_disparo,
+                        vaga,
+                        origem_enfileirada != OrigemDisparoC6::Manual,
+                        modo_sincrono,
+                    )
+                    .await;
+                }
+                Ok(ResultadoDisparoA6::BloqueadoSemAprovacao { .. }) => {
+                    resumo.bloqueados_sem_aprovacao += 1;
+                    if let Some(ref s) = srv {
+                        crate::i2_manutencao::cutucar_dreno(s);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    resumo.erros += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Avalia itens elegíveis com `proxima_em <= agora_s` e `dono_motor = 'novo'`.
+    let elegiveis = match nucleo.c6.listar_itens_elegiveis(agora_s, 100).await {
+        Ok(lista) => lista,
+        Err(e) => {
+            crate::util::registrar(&format!(
+                "c6_executor: listar_itens_elegiveis falhou ({})",
+                e.codigo
+            ));
+            resumo.erros += 1;
+            return resumo;
+        }
+    };
+
+    for item in elegiveis {
+        if !item_suportado_pelo_executor(&item) {
+            continue;
+        }
+        if app_esta_publicando(&nucleo, &item).await {
+            resumo.pulados += 1;
+            continue;
+        }
+        resumo.elegiveis += 1;
+
+        let Some(prox_vencido) = item.proxima_em else {
+            continue;
+        };
+        let slots = coletar_slots_vencidos(&item, prox_vencido, agora_s);
+        let proxima_futura = proxima_execucao_futura(&item, agora_s);
+
+        let decisao = match avaliar_misfire(&EntradaMisfire {
+            politica: item.politica_misfire,
+            agora_s,
+            slots_vencidos_s: &slots,
+            tolerancia_misfire_s: Some(item.tolerancia_misfire_s),
+            max_atraso_s: None,
+        }) {
+            Ok(d) => d,
+            Err(_) => {
+                resumo.erros += 1;
+                continue;
+            }
+        };
+
+        let slot_recente = slots.last().copied().unwrap_or(prox_vencido);
+        match decisao {
+            DecisaoMisfire::AindaNaoVencido => {}
+            DecisaoMisfire::PuladaAtraso { juntados, .. } => {
+                let chave = chave_disparo_do_slot(&item, slot_recente);
+                if let Ok(chave_ok) = chave {
+                    let _ = nucleo
+                        .c6
+                        .registrar_misfire_pulada(
+                            &item.id,
+                            &chave_ok,
+                            juntados,
+                            proxima_futura,
+                            agora_s,
+                        )
+                        .await;
+                    let _ = nucleo
+                        .c6
+                        .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                        .await;
+                    resumo.misfires_registrados += 1;
+                }
+            }
+            DecisaoMisfire::FalharEAvisar {
+                juntados, atraso_s, ..
+            } => {
+                let chave = chave_disparo_do_slot(&item, slot_recente);
+                if let Ok(chave_ok) = chave {
+                    let motivo = format!(
+                        "Atraso de {atraso_s} s na janela agendada ({juntados} disparo(s) perdido(s))."
+                    );
+                    let _ = nucleo
+                        .c6
+                        .registrar_misfire_falha(
+                            &item.id,
+                            &chave_ok,
+                            juntados,
+                            &motivo,
+                            proxima_futura,
+                            agora_s,
+                            &redator_base,
+                        )
+                        .await;
+                    let _ = emitir_aviso_execucao(
+                        &nucleo,
+                        &item,
+                        GravidadeAviso::Atencao,
+                        format!("agenda.misfire:{}", item.id),
+                        format!("Rotina '{}' perdeu janela agendada", item.nome),
+                        motivo,
+                        agora_s,
+                        &redator_base,
+                    )
+                    .await;
+                    if let Some(ref s) = srv {
+                        crate::i2_manutencao::cutucar_dreno(s);
+                    }
+                    resumo.misfires_registrados += 1;
+                }
+            }
+            DecisaoMisfire::DispararNormal {
+                chave_disparo,
+                origem_disparo,
+                juntados,
+                ..
+            }
+            | DecisaoMisfire::ExecutarCoalescido {
+                chave_disparo,
+                origem_disparo,
+                juntados,
+                ..
+            } => {
+                // Adquire vaga do semáforo `max_concorrentes` ANTES de adquirir o lease no SQLite.
+                // Para `cancelar_anterior` já em voo com OUTRA chave elegível, cancela a execução
+                // anterior primeiro para recuperar a vaga dela mesmo quando `max_concorrentes == 1`.
+                let Some(vaga) =
+                    adquirir_vaga_ou_cancelar(&nucleo, &estado, &item, &chave_disparo, opcoes)
+                        .await
+                else {
+                    continue;
+                };
+
+                let origem_efetiva = if item.tipo == FonteAgenda::AppTimer
+                    && origem_disparo == OrigemDisparoC6::Cron
+                {
+                    OrigemDisparoC6::AppTimer
+                } else {
+                    origem_disparo
+                };
+                let adquirido = adquirir_com_concorrencia(
+                    &nucleo,
+                    &estado,
+                    opcoes,
+                    &item,
+                    &chave_disparo,
+                    origem_efetiva,
+                    juntados,
+                    agora_s,
+                    &redator_base,
+                )
+                .await;
+
+                match adquirido {
+                    Ok(ResultadoDisparoA6::Adquirido(disparo)) => {
+                        resumo.disparados += 1;
+                        despachar_execucao_adquirida(
+                            srv.clone(),
+                            Arc::clone(&nucleo),
+                            Arc::clone(&estado),
+                            opcoes.clone(),
+                            Arc::clone(&despachante),
+                            item,
+                            disparo,
+                            &chave_disparo,
+                            vaga,
+                            true,
+                            modo_sincrono,
+                        )
+                        .await;
+                    }
+                    Ok(ResultadoDisparoA6::JaDisparadoNoSlot)
+                    | Ok(ResultadoDisparoA6::PuladoJaRodando) => {
+                        drop(vaga);
+                        let _ = nucleo
+                            .c6
+                            .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                            .await;
+                        resumo.pulados += 1;
+                    }
+                    Ok(ResultadoDisparoA6::EnfileiradoUm { .. }) => {
+                        drop(vaga);
+                        let _ = nucleo
+                            .c6
+                            .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                            .await;
+                        resumo.enfileirados += 1;
+                    }
+                    Ok(ResultadoDisparoA6::CancelarAnteriorRequerido { .. }) => {
+                        drop(vaga);
+                        resumo.pulados += 1;
+                    }
+                    Ok(ResultadoDisparoA6::BloqueadoSemAprovacao { .. }) => {
+                        drop(vaga);
+                        resumo.bloqueados_sem_aprovacao += 1;
+                        if let Some(ref s) = srv {
+                            crate::i2_manutencao::cutucar_dreno(s);
+                        }
+                    }
+                    Err(_) => {
+                        drop(vaga);
+                        resumo.erros += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    resumo
+}
+
+/// Disparo manual via HTTP (`POST /api/v1/agenda/{scripts,rotinas}/{id}/rodar`) sob cerca A6.
+pub async fn disparar_manual_a6(
+    srv: Arc<Srv>,
+    nucleo: Arc<NucleoDominio>,
+    item: ItemAgendaRegistro,
+    idempotency_key: &str,
+) -> Result<Value, ErroApi> {
+    if item.no_id.is_some() {
+        return Err(ErroApi::novo(
+            501,
+            "agenda.execucao_no_nao_suportada",
+            "Este item é destinado a um nó remoto (no_id) e não pode ser executado localmente na VPS.",
+            false,
+        ));
+    }
+    if !item_suportado_pelo_executor(&item) {
+        return Err(ErroApi::invalido(
+            "Este tipo de item não suporta disparo manual pelo executor A6.",
+        ));
+    }
+    let chave_disparo =
+        ChaveDisparo::manual(idempotency_key).map_err(|e| ErroApi::invalido(&e.mensagem))?;
+    let opcoes = OpcoesExecutorA6::de_srv(&srv);
+    let agora_s = agora_ms() / 1000;
+    let redator = RedatorSegredos::novo();
+
+    let Some(vaga) =
+        adquirir_vaga_ou_cancelar(&nucleo, &srv.executor_a6, &item, &chave_disparo, &opcoes).await
+    else {
+        return Err(ErroApi::novo(
+            429,
+            "agenda.max_concorrentes_atingido",
+            "Limite de execuções simultâneas do executor atingido; tente novamente em instantes.",
+            true,
+        ));
+    };
+
+    let res = adquirir_com_concorrencia(
+        &nucleo,
+        &srv.executor_a6,
+        &opcoes,
+        &item,
+        &chave_disparo,
+        OrigemDisparoC6::Manual,
+        1,
+        agora_s,
+        &redator,
+    )
+    .await
+    .map_err(erro_c6)?;
+
+    match res {
+        ResultadoDisparoA6::Adquirido(disparo) => {
+            let exec_id = disparo.execucao_id.clone();
+            let fencing = disparo.fencing_token;
+            let despachante: Arc<dyn DespachanteAgenteA6> = Arc::new(DespachanteAgenteNucleo);
+            despachar_execucao_adquirida(
+                Some(Arc::clone(&srv)),
+                Arc::clone(&nucleo),
+                Arc::clone(&srv.executor_a6),
+                opcoes,
+                despachante,
+                item,
+                disparo,
+                &chave_disparo,
+                vaga,
+                false,
+                false,
+            )
+            .await;
+            crate::i2_manutencao::cutucar_dreno(&srv);
+            Ok(json!({
+                "ok": true,
+                "execucao_id": exec_id,
+                "fencing_token": fencing,
+            }))
+        }
+        ResultadoDisparoA6::EnfileiradoUm {
+            disparo_enfileirado_chave,
+            substituiu_anterior,
+        } => {
+            drop(vaga);
+            crate::i2_manutencao::cutucar_dreno(&srv);
+            Ok(json!({
+                "ok": true,
+                "enfileirado": true,
+                "chave_disparo": disparo_enfileirado_chave,
+                "substituiu_anterior": substituiu_anterior,
+            }))
+        }
+        ResultadoDisparoA6::JaDisparadoNoSlot => Err(ErroApi::novo(
+            409,
+            "agenda.ja_disparado",
+            "Este disparo manual já foi registrado para a chave informada.",
+            false,
+        )),
+        ResultadoDisparoA6::PuladoJaRodando
+        | ResultadoDisparoA6::CancelarAnteriorRequerido { .. } => Err(ErroApi::novo(
+            409,
+            "agenda.item_em_execucao",
+            "O item já possui uma execução em andamento.",
+            true,
+        )),
+        ResultadoDisparoA6::BloqueadoSemAprovacao {
+            execucao_id,
+            codigo_saida,
+            motivo,
+        } => {
+            crate::i2_manutencao::cutucar_dreno(&srv);
+            Err(
+                ErroApi::novo(409, "script.sem_aprovacao", &motivo, false).com_detalhes(json!({
+                    "execucao_id": execucao_id,
+                    "codigo_saida": codigo_saida,
+                })),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn adquirir_com_concorrencia(
+    nucleo: &NucleoDominio,
+    estado: &EstadoExecutorA6,
+    opcoes: &OpcoesExecutorA6,
+    item: &ItemAgendaRegistro,
+    chave_disparo: &ChaveDisparo,
+    origem_disparo: OrigemDisparoC6,
+    juntados: u32,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) -> Result<ResultadoDisparoA6, nucleo_agenda::c6::repositorio::ErroRepositorioC6> {
+    let req = RequisicaoDisparoA6 {
+        item_id: &item.id,
+        detentor_id: &opcoes.detentor_id,
+        chave_disparo,
+        origem_disparo,
+        juntados,
+        sessao_id: None,
+        agora_s,
+        lease_ttl_s: opcoes.lease_ttl_s,
+        limpar_enfileirado: false,
+        chave_aprovacao: Some(&nucleo.chave_aprovacao),
+    };
+    let prim = nucleo.c6.adquirir_disparo_a6(&req, redator).await?;
+    if !matches!(prim, ResultadoDisparoA6::CancelarAnteriorRequerido { .. }) {
+        return Ok(prim);
+    }
+
+    let prazo = opcoes.graca_termino() + Duration::from_secs(2);
+    if !estado
+        .cancelar_e_aguardar(&item.id, MotivoCancelamento::CancelarAnterior, prazo)
+        .await
+    {
+        return Ok(prim);
+    }
+
+    let agora_pos = (agora_ms() / 1000).max(agora_s);
+    let req_pos = RequisicaoDisparoA6 {
+        agora_s: agora_pos,
+        ..req
+    };
+    nucleo.c6.adquirir_disparo_a6(&req_pos, redator).await
+}
+
+async fn adquirir_vaga_ou_cancelar(
+    nucleo: &NucleoDominio,
+    estado: &EstadoExecutorA6,
+    item: &ItemAgendaRegistro,
+    chave_disparo: &ChaveDisparo,
+    opcoes: &OpcoesExecutorA6,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(vaga) = estado.vagas.clone().try_acquire_owned() {
+        return Some(vaga);
+    }
+    // Sob saturação, só cancela a execução em voo do próprio item se:
+    // (1) política for `cancelar_anterior`;
+    // (2) a execução em voo tiver OUTRA `chave_disparo` (nunca auto-cancela o mesmo slot);
+    // (3) consulta somente leitura confirmar elegibilidade no banco (`dono_motor = 'novo'`,
+    //     `ligada = 1`, slot ausente em `agenda_execucoes_hist` e selo N3 válido).
+    if item.concorrencia == PoliticaConcorrencia::CancelarAnterior
+        && estado.esta_em_voo_com_outra_chave(&item.id, chave_disparo.as_str())
+        && nucleo
+            .c6
+            .disparo_elegivel_para_cancelar_anterior(
+                &item.id,
+                chave_disparo,
+                &nucleo.chave_aprovacao,
+            )
+            .await
+            .unwrap_or(false)
+    {
+        let prazo = opcoes.graca_termino() + Duration::from_secs(2);
+        if estado
+            .cancelar_e_aguardar(&item.id, MotivoCancelamento::CancelarAnterior, prazo)
+            .await
+        {
+            return estado.vagas.clone().try_acquire_owned().ok();
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn despachar_execucao_adquirida(
+    srv: Option<Arc<Srv>>,
+    nucleo: Arc<NucleoDominio>,
+    estado: Arc<EstadoExecutorA6>,
+    opcoes: OpcoesExecutorA6,
+    despachante: Arc<dyn DespachanteAgenteA6>,
+    item: ItemAgendaRegistro,
+    disparo: DisparoAdquiridoA6,
+    chave_disparo: &ChaveDisparo,
+    vaga: OwnedSemaphorePermit,
+    atualizar_proxima: bool,
+    modo_sincrono: bool,
+) {
+    // Registra em `em_voo` SINCRONAMENTE antes do `tokio::spawn` para que qualquer chamada
+    // imediata de `cancelar_e_aguardar` ou `encerrar_todas` já enxergue a execução em voo.
+    let (cancelar_tx, cancelar_rx) =
+        estado.registrar(&item.id, &disparo.execucao_id, chave_disparo.as_str());
+    let guard_desregistro = GuardDesregistroA6 {
+        estado: Arc::clone(&estado),
+        item_id: item.id.clone(),
+        execucao_id: disparo.execucao_id.clone(),
+    };
+
+    if modo_sincrono {
+        executar_disparo_adquirido(
+            srv,
+            nucleo,
+            opcoes,
+            despachante,
+            item,
+            disparo,
+            guard_desregistro,
+            vaga,
+            cancelar_tx,
+            cancelar_rx,
+            atualizar_proxima,
+        )
+        .await;
+    } else {
+        tokio::spawn(async move {
+            executar_disparo_adquirido(
+                srv,
+                nucleo,
+                opcoes,
+                despachante,
+                item,
+                disparo,
+                guard_desregistro,
+                vaga,
+                cancelar_tx,
+                cancelar_rx,
+                atualizar_proxima,
+            )
+            .await;
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_disparo_adquirido(
+    srv: Option<Arc<Srv>>,
+    nucleo: Arc<NucleoDominio>,
+    opcoes: OpcoesExecutorA6,
+    despachante: Arc<dyn DespachanteAgenteA6>,
+    item: ItemAgendaRegistro,
+    disparo: DisparoAdquiridoA6,
+    guard_desregistro: GuardDesregistroA6,
+    vaga_exec: OwnedSemaphorePermit,
+    cancelar_tx: watch::Sender<Option<MotivoCancelamento>>,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+    atualizar_proxima: bool,
+) {
+    // Ordem de Drop garantida pelos parâmetros: `vaga_exec` é dropado ANTES de `guard_desregistro`,
+    // logo a vaga do semáforo é devolvida e o lease já foi liberado em `concluir_execucao_a6`
+    // ANTES de sinalizar `desregistrar` (`#5`).
+    let inicio = Instant::now();
+
+    // Heartbeat de lease (a cada ~lease_ttl_s/3, mínimo 5 s). Se o fencing ficar obsoleto,
+    // dispara cancelamento cooperativo para encerrar o subprocesso imediatamente.
+    let hb_handle = iniciar_heartbeat_a6(&nucleo, &opcoes, &item.id, &disparo, cancelar_tx.clone());
+
+    let mut redator = RedatorSegredos::novo();
+    let resultado = match item.tipo {
+        FonteAgenda::Script => {
+            executar_item_script(&nucleo, &item, &disparo, &opcoes, &mut redator, cancelar_rx).await
+        }
+        FonteAgenda::AppTimer => {
+            executar_item_app_timer(&nucleo, &item, &disparo, &opcoes, &mut redator, cancelar_rx)
+                .await
+        }
+        FonteAgenda::RotinaAgente => {
+            executar_item_rotina_agente(
+                &nucleo,
+                &item,
+                &disparo,
+                &opcoes,
+                &*despachante,
+                &mut redator,
+                cancelar_rx,
+            )
+            .await
+        }
+        _ => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: None,
+            resumo_bruto: format!(
+                "Tipo '{}' não suportado neste executor.",
+                item.tipo.as_str()
+            ),
+            saida_capturada: None,
+            fencing_perdido: false,
+        },
+    };
+
+    hb_handle.abort();
+
+    if resultado.fencing_perdido {
+        drop(vaga_exec);
+        drop(guard_desregistro);
+        return;
+    }
+
+    let fim_s = agora_ms() / 1000;
+    let duracao_ms = i64::try_from(inicio.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+    if let Some(ref saida) = resultado.saida_capturada {
+        let _ = nucleo
+            .c6
+            .gravar_log_execucao_capturado(
+                &disparo.execucao_id,
+                &item.id,
+                &item.pessoa,
+                disparo.fencing_token,
+                saida,
+                fim_s,
+            )
+            .await;
+    }
+
+    let eh_falha = matches!(
+        resultado.estado,
+        EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
+    );
+    let deve_avisar = eh_falha
+        || (resultado.estado == EstadoExecucaoC6::Ok
+            && item.politica_aviso == PoliticaAviso::Sempre);
+
+    let periodicidade_min = estimar_periodicidade_min(&item, fim_s);
+    // Para execuções periódicas, recalcula `proxima_em` a partir de `fim_s` (somado ao `MAX`
+    // em `concluir_execucao_a6`) para nunca retroceder para um slot pulado; em disparo manual
+    // passa `None` preservando o `proxima_em` atual do banco (`#7`).
+    let proxima_em_normal = if atualizar_proxima {
+        proxima_execucao_futura(&item, fim_s)
+    } else {
+        None
+    };
+    let desfecho = DesfechoExecucaoA6 {
+        item_id: &item.id,
+        execucao_id: &disparo.execucao_id,
+        fencing_token: disparo.fencing_token,
+        estado: resultado.estado,
+        codigo_saida: resultado.codigo_saida,
+        resumo_bruto: &resultado.resumo_bruto,
+        aviso_emitido: deve_avisar,
+        fim_em: fim_s,
+        duracao_ms,
+        proxima_em_normal,
+        periodicidade_min,
+        eh_oneshot_transitorio: false,
+        // R2: rotina (de agente ou script) desliga na 5ª falha seguida; o resto segue só com
+        // alarme.
+        disjuntor_max_falhas: eh_rotina_com_freio(item.tipo).then_some(FREIO_ROTINA_MAX_FALHAS),
+    };
+
+    match nucleo.c6.concluir_execucao_a6(&desfecho, &redator).await {
+        Ok(concl) => {
+            if eh_rotina_com_freio(item.tipo) {
+                if concl.disjuntor_aberto {
+                    avisar_rotina_desligada(
+                        &nucleo,
+                        &item,
+                        &disparo.execucao_id,
+                        "falhas",
+                        format!(
+                            "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Veja a última execução \
+                             e religue quando estiver certo."
+                        ),
+                        fim_s,
+                        &redator,
+                    )
+                    .await;
+                } else if item.tipo == FonteAgenda::RotinaAgente && concl.desligou_pelo_teto {
+                    avisar_rotina_desligada(
+                        &nucleo,
+                        &item,
+                        &disparo.execucao_id,
+                        "teto",
+                        format!(
+                            "{FREIO_ROTINA_TETO_24H} execuções do agente em 24 h. Religue a \
+                             rotina quando quiser que ela volte a rodar."
+                        ),
+                        fim_s,
+                        &redator,
+                    )
+                    .await;
+                }
+            }
+            // A falha que abriu o disjuntor já sai como "foi desligada" (um aviso só).
+            if deve_avisar && !concl.disjuntor_aberto {
+                let (gravidade, chave_dedupe, titulo) = if eh_falha {
+                    let grav = if concl.atingiu_alarme_falhas {
+                        GravidadeAviso::Critico
+                    } else {
+                        GravidadeAviso::Atencao
+                    };
+                    let verbo = if resultado.estado == EstadoExecucaoC6::Timeout {
+                        "estourou o teto de tempo"
+                    } else {
+                        "falhou"
+                    };
+                    (
+                        grav,
+                        format!("agenda.falha:{}:{}", item.id, resultado.estado.as_str()),
+                        format!("{} '{}' {verbo}", rotulo_tipo(item.tipo), item.nome),
+                    )
+                } else {
+                    (
+                        GravidadeAviso::Info,
+                        format!("agenda.ok:{}", disparo.execucao_id),
+                        format!("{} '{}' concluída", rotulo_tipo(item.tipo), item.nome),
+                    )
+                };
+                let detalhe = if resultado.resumo_bruto.trim().is_empty() {
+                    format!(
+                        "Estado: {}, código: {:?}, duração: {} ms.",
+                        resultado.estado.as_str(),
+                        resultado.codigo_saida,
+                        duracao_ms
+                    )
+                } else {
+                    resultado.resumo_bruto.clone()
+                };
+                let _ = emitir_aviso_execucao(
+                    &nucleo,
+                    &item,
+                    gravidade,
+                    chave_dedupe,
+                    titulo,
+                    detalhe,
+                    fim_s,
+                    &redator,
+                )
+                .await;
+            }
+            if let Some(ref s) = srv {
+                crate::i2_manutencao::cutucar_dreno(s);
+            }
+        }
+        Err(e) if e.codigo == "agenda.fencing_obsoleto" => {
+            crate::util::registrar(&format!(
+                "c6_executor: conclusão descartada por fencing obsoleto (item={}, exec={})",
+                item.id, disparo.execucao_id
+            ));
+        }
+        Err(e) => {
+            crate::util::registrar(&format!(
+                "c6_executor: falha ao concluir execução {} ({})",
+                disparo.execucao_id, e.codigo
+            ));
+        }
+    }
+    drop(vaga_exec);
+    drop(guard_desregistro);
+}
+
+struct ResultadoExecucaoInterna {
+    estado: EstadoExecucaoC6,
+    codigo_saida: Option<i32>,
+    resumo_bruto: String,
+    saida_capturada: Option<SaidaCapturadaRedigida>,
+    fencing_perdido: bool,
+}
+
+async fn executar_item_script(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    opcoes: &OpcoesExecutorA6,
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> ResultadoExecucaoInterna {
+    executar_item_script_com_contexto(nucleo, item, disparo, opcoes, &[], redator, cancelar_rx)
+        .await
+        .0
+}
+
+/// Corpo de [`executar_item_script`] com as variáveis de contexto do evento (`C6-26.1`).
+/// O segundo valor diz se o processo chegou a ser lançado: `false` é a certeza de que nada rodou
+/// (selo recusado, preparação recusada ou cancelamento antes do `spawn`).
+async fn executar_item_script_com_contexto(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    opcoes: &OpcoesExecutorA6,
+    env_contexto: &[(String, String)],
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> (ResultadoExecucaoInterna, bool) {
+    // Revalidação pré-spawn do selo HMAC em tempo constante (`C6-09.3`).
+    let verif = match nucleo
+        .c6
+        .verificar_script_para_execucao(&item.id, &nucleo.chave_aprovacao)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                ResultadoExecucaoInterna {
+                    estado: EstadoExecucaoC6::SemAprovacao,
+                    codigo_saida: Some(e.codigo_saida),
+                    resumo_bruto: e.mensagem,
+                    saida_capturada: None,
+                    fencing_perdido: false,
+                },
+                false,
+            );
+        }
+    };
+
+    let teto = opcoes
+        .teto_override
+        .unwrap_or_else(|| Duration::from_secs(u64::from(item.teto_min.max(1)) * 60));
+
+    let exec = executar_script_isolado(
+        nucleo,
+        item,
+        disparo,
+        &verif,
+        opcoes,
+        teto,
+        false,
+        env_contexto,
+        redator,
+        cancelar_rx,
+    )
+    .await;
+
+    let lancado = exec.lancado;
+    let resultado = match exec.desfecho {
+        DesfechoProcesso::Saiu(0) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Ok,
+            codigo_saida: Some(0),
+            resumo_bruto: resumir_saida(&exec.saida),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Saiu(cod) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: Some(cod),
+            resumo_bruto: resumir_saida_ou(&exec.saida, &format!("Script saiu com código {cod}.")),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Timeout => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Timeout,
+            codigo_saida: Some(CODIGO_SAIDA_TIMEOUT),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                &format!(
+                    "Script excedeu o teto de {} min e teve o grupo de processos encerrado.",
+                    item.teto_min
+                ),
+            ),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Sinal(sig) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: sig.map(|s| 128 + s),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                &format!("Script encerrado por sinal ({sig:?})."),
+            ),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Cancelado(MotivoCancelamento::FencingObsoleto) => {
+            ResultadoExecucaoInterna {
+                estado: EstadoExecucaoC6::Cancelada,
+                codigo_saida: None,
+                resumo_bruto: String::new(),
+                saida_capturada: None,
+                fencing_perdido: true,
+            }
+        }
+        DesfechoProcesso::Cancelado(_) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Cancelada,
+            codigo_saida: None,
+            resumo_bruto: "Execução cancelada.".to_owned(),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::ErroPreparacao(msg) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: None,
+            resumo_bruto: msg,
+            saida_capturada: None,
+            fencing_perdido: false,
+        },
+    };
+    (resultado, lancado)
+}
+
+async fn executar_item_app_timer(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    opcoes: &OpcoesExecutorA6,
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> ResultadoExecucaoInterna {
+    // 1. Revalidação pré-spawn do selo HMAC em tempo constante (`C4-18.3`, `C6-09.3`).
+    let verif = match nucleo
+        .c6
+        .verificar_script_para_execucao(&item.id, &nucleo.chave_aprovacao)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return ResultadoExecucaoInterna {
+                estado: EstadoExecucaoC6::SemAprovacao,
+                codigo_saida: Some(e.codigo_saida),
+                resumo_bruto: e.mensagem,
+                saida_capturada: None,
+                fencing_perdido: false,
+            };
+        }
+    };
+
+    // 2. `app_timer` aceita estritamente `argv` (nunca `shell` implícito, mesmo com selo).
+    if verif.entrada.modo_exec != ModoExecScript::Argv {
+        return ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::SemAprovacao,
+            codigo_saida: Some(nucleo_agenda::c6::execucao::CODIGO_SAIDA_SEM_APROVACAO),
+            resumo_bruto:
+                "app_timer exige modo_exec='argv'; execução em modo shell recusada (fail-closed 126)."
+                    .to_owned(),
+            saida_capturada: None,
+            fencing_perdido: false,
+        };
+    }
+
+    let teto_min_clamped = item.teto_min.clamp(1, 60);
+    let teto = opcoes
+        .teto_override
+        .unwrap_or_else(|| Duration::from_secs(u64::from(teto_min_clamped) * 60));
+
+    let exec = executar_app_timer_isolado(
+        nucleo,
+        item,
+        disparo,
+        &verif,
+        opcoes,
+        teto,
+        redator,
+        cancelar_rx,
+    )
+    .await;
+
+    match exec.desfecho {
+        DesfechoProcesso::Saiu(0) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Ok,
+            codigo_saida: Some(0),
+            resumo_bruto: resumir_saida(&exec.saida),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Saiu(cod) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: Some(cod),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                &format!("Timer de app saiu com código {cod}."),
+            ),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Timeout => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Timeout,
+            codigo_saida: Some(CODIGO_SAIDA_TIMEOUT),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                &format!(
+                    "Timer de app excedeu o teto de {teto_min_clamped} min e teve o grupo de processos encerrado."
+                ),
+            ),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Sinal(sig) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: sig.map(|s| 128 + s),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                &format!("Timer de app encerrado por sinal ({sig:?})."),
+            ),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Cancelado(MotivoCancelamento::FencingObsoleto) => {
+            ResultadoExecucaoInterna {
+                estado: EstadoExecucaoC6::Cancelada,
+                codigo_saida: None,
+                resumo_bruto: String::new(),
+                saida_capturada: None,
+                fencing_perdido: true,
+            }
+        }
+        DesfechoProcesso::Cancelado(_) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Cancelada,
+            codigo_saida: None,
+            resumo_bruto: "Execução do timer de app cancelada.".to_owned(),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::ErroPreparacao(msg) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: None,
+            resumo_bruto: msg,
+            saida_capturada: None,
+            fencing_perdido: false,
+        },
+    }
+}
+
+async fn executar_item_rotina_agente(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    opcoes: &OpcoesExecutorA6,
+    despachante: &dyn DespachanteAgenteA6,
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> ResultadoExecucaoInterna {
+    // R2: a anterior ainda roda → pula sem rodar o `checar` nem contar como falha.
+    let inicio_s = match inicio_da_execucao(nucleo, &disparo.execucao_id).await {
+        Ok(t) => t,
+        Err(e) => return resultado_freio_sem_leitura(&e),
+    };
+    match estado_anterior_da_rotina(nucleo, &item.id, &disparo.execucao_id, inicio_s).await {
+        Ok(EstadoAnteriorRotina::AindaRoda) => {
+            return resultado_cancelado(
+                CODIGO_SAIDA_PULADA_ANTERIOR,
+                "Pulada: a execução anterior ainda roda.".to_owned(),
+            );
+        }
+        Ok(EstadoAnteriorRotina::DesligouDisjuntor) => {
+            return resultado_cancelado(
+                CODIGO_SAIDA_ITEM_ERRO,
+                "Cancelada: rotina desligada pelo disjuntor após falha na entrega anterior."
+                    .to_owned(),
+            );
+        }
+        Ok(EstadoAnteriorRotina::Livre) => {}
+        Err(e) => return resultado_freio_sem_leitura(&e),
+    }
+
+    let tem_gate = match nucleo.c6.obter_script(&item.id).await {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            return ResultadoExecucaoInterna {
+                estado: EstadoExecucaoC6::Falhou,
+                codigo_saida: None,
+                resumo_bruto: format!("Falha ao consultar gate_cmd: {}", e.mensagem),
+                saida_capturada: None,
+                fencing_perdido: false,
+            };
+        }
+    };
+
+    let mut payload_para_agente: Option<String> = None;
+    let mut saida_log: Option<SaidaCapturadaRedigida> = None;
+
+    if tem_gate {
+        let verif = match nucleo
+            .c6
+            .verificar_script_para_execucao(&item.id, &nucleo.chave_aprovacao)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return ResultadoExecucaoInterna {
+                    estado: EstadoExecucaoC6::SemAprovacao,
+                    codigo_saida: Some(e.codigo_saida),
+                    resumo_bruto: e.mensagem,
+                    saida_capturada: None,
+                    fencing_perdido: false,
+                };
+            }
+        };
+
+        let gate_min = item.teto_min.min(opcoes.gate_teto_padrao_min).max(1);
+        let teto = opcoes
+            .teto_override
+            .unwrap_or_else(|| Duration::from_secs(u64::from(gate_min) * 60));
+
+        let exec = executar_script_isolado(
+            nucleo,
+            item,
+            disparo,
+            &verif,
+            opcoes,
+            teto,
+            true,
+            &[],
+            redator,
+            cancelar_rx,
+        )
+        .await;
+
+        let desfecho_gate = match exec.desfecho {
+            DesfechoProcesso::Saiu(c) => DesfechoGate::Saiu(c),
+            DesfechoProcesso::Timeout => DesfechoGate::Timeout,
+            DesfechoProcesso::Sinal(s) => DesfechoGate::Sinal(s),
+            DesfechoProcesso::Cancelado(MotivoCancelamento::FencingObsoleto) => {
+                return ResultadoExecucaoInterna {
+                    estado: EstadoExecucaoC6::Cancelada,
+                    codigo_saida: None,
+                    resumo_bruto: String::new(),
+                    saida_capturada: None,
+                    fencing_perdido: true,
+                };
+            }
+            DesfechoProcesso::Cancelado(_) => {
+                return ResultadoExecucaoInterna {
+                    estado: EstadoExecucaoC6::Cancelada,
+                    codigo_saida: None,
+                    resumo_bruto: "Gate cancelado antes do despacho do agente.".to_owned(),
+                    saida_capturada: Some(exec.saida),
+                    fencing_perdido: false,
+                };
+            }
+            DesfechoProcesso::ErroPreparacao(msg) => {
+                return ResultadoExecucaoInterna {
+                    estado: EstadoExecucaoC6::Falhou,
+                    codigo_saida: None,
+                    resumo_bruto: msg,
+                    saida_capturada: None,
+                    fencing_perdido: false,
+                };
+            }
+        };
+
+        let stdout_gate = String::from_utf8_lossy(&exec.stdout_gate_bruto).into_owned();
+        let decisao = avaliar_gate_cmd(desfecho_gate, verif.codigo_vazia, &stdout_gate, redator);
+        saida_log = Some(exec.saida);
+
+        match decisao {
+            DecisaoGateCmd::Vazia {
+                codigo_saida,
+                estado,
+                ..
+            } => {
+                let resumo = saida_log
+                    .as_ref()
+                    .map(|s| resumir_saida_ou(s, "Gate indicou fila vazia."))
+                    .unwrap_or_else(|| "Gate indicou fila vazia.".to_owned());
+                return ResultadoExecucaoInterna {
+                    estado,
+                    codigo_saida: Some(codigo_saida),
+                    resumo_bruto: resumo,
+                    saida_capturada: saida_log,
+                    fencing_perdido: false,
+                };
+            }
+            DecisaoGateCmd::Falhou {
+                codigo_saida,
+                estado,
+                ..
+            } => {
+                let padrao = if estado == EstadoExecucaoC6::Timeout {
+                    format!("gate_cmd excedeu o teto de {gate_min} min.")
+                } else {
+                    format!("gate_cmd falhou (código {codigo_saida:?}).")
+                };
+                let resumo = saida_log
+                    .as_ref()
+                    .map(|s| resumir_saida_ou(s, &padrao))
+                    .unwrap_or(padrao);
+                return ResultadoExecucaoInterna {
+                    estado,
+                    codigo_saida,
+                    resumo_bruto: resumo,
+                    saida_capturada: saida_log,
+                    fencing_perdido: false,
+                };
+            }
+            DecisaoGateCmd::Prosseguir {
+                payload_sanitizado, ..
+            } => {
+                if !payload_sanitizado.is_empty() {
+                    payload_para_agente = Some(payload_sanitizado);
+                }
+            }
+        }
+    }
+
+    // R2: teto de execuções do agente em 24 h. Conta depois do `checar`, então o que sai
+    // sem novidade nunca chega aqui; a desligada em si é feita na conclusão.
+    match execucoes_do_agente_24h(nucleo, &item.id, inicio_s).await {
+        Ok(n) if n >= FREIO_ROTINA_TETO_24H => {
+            return ResultadoExecucaoInterna {
+                saida_capturada: saida_log,
+                ..resultado_cancelado(
+                    CODIGO_SAIDA_FREIO_TETO,
+                    format!(
+                        "Freio: {FREIO_ROTINA_TETO_24H} execuções do agente em 24 h; \
+                         rotina desligada até religar."
+                    ),
+                )
+            };
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return ResultadoExecucaoInterna {
+                saida_capturada: saida_log,
+                ..resultado_freio_sem_leitura(&e)
+            };
+        }
+    }
+
+    match despachante
+        .despachar(nucleo, item, disparo, payload_para_agente.as_deref())
+        .await
+    {
+        Ok(res) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Ok,
+            codigo_saida: Some(0),
+            resumo_bruto: resumo_despacho_rotina(&res.referencia),
+            saida_capturada: saida_log,
+            fencing_perdido: false,
+        },
+        Err(err) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Falhou,
+            codigo_saida: None,
+            resumo_bruto: err,
+            saida_capturada: saida_log,
+            fencing_perdido: false,
+        },
+    }
+}
+
+enum DesfechoProcesso {
+    Saiu(i32),
+    Timeout,
+    Sinal(Option<i32>),
+    Cancelado(MotivoCancelamento),
+    ErroPreparacao(String),
+}
+
+struct ResultadoProcessoIsolado {
+    desfecho: DesfechoProcesso,
+    saida: SaidaCapturadaRedigida,
+    stdout_gate_bruto: Vec<u8>,
+    /// `true` só quando o `spawn` aconteceu: separa "nunca rodou" (preparação recusada ou
+    /// cancelamento antes do `spawn`) de "rodou e terminou de algum jeito" (`C6-26.1`).
+    lancado: bool,
+}
+
+impl ResultadoProcessoIsolado {
+    fn erro_preparacao(msg: String) -> Self {
+        Self {
+            desfecho: DesfechoProcesso::ErroPreparacao(msg),
+            saida: SaidaCapturadaRedigida {
+                texto_redigido: String::new(),
+                bytes_totais: 0,
+                bytes_omitidos: 0,
+                truncado: false,
+                segredos_redigidos_qtd: 0,
+                sinais_texto: Vec::new(),
+            },
+            stdout_gate_bruto: Vec::new(),
+            lancado: false,
+        }
+    }
+
+    fn cancelado(motivo: MotivoCancelamento) -> Self {
+        Self {
+            desfecho: DesfechoProcesso::Cancelado(motivo),
+            saida: SaidaCapturadaRedigida {
+                texto_redigido: String::new(),
+                bytes_totais: 0,
+                bytes_omitidos: 0,
+                truncado: false,
+                segredos_redigidos_qtd: 0,
+                sinais_texto: Vec::new(),
+            },
+            stdout_gate_bruto: Vec::new(),
+            lancado: false,
+        }
+    }
+}
+
+/// Evita consumir slot ou registrar `Falhou` espúrio para `app_timer` durante janela transitória
+/// de republicação (`apps_hospedados.estado = 'publicando'`).
+async fn app_esta_publicando(nucleo: &NucleoDominio, item: &ItemAgendaRegistro) -> bool {
+    if item.tipo != FonteAgenda::AppTimer {
+        return false;
+    }
+    let Some(ref slug) = item.app_slug else {
+        return false;
+    };
+    matches!(
+        nucleo.c4.obter_app(slug).await,
+        Ok(Some(ref app)) if app.estado == "publicando"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_script_isolado(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    verif: &ScriptVerificadoC6,
+    opcoes: &OpcoesExecutorA6,
+    teto: Duration,
+    capturar_stdout_gate: bool,
+    env_contexto: &[(String, String)],
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> ResultadoProcessoIsolado {
+    let spec = &verif.entrada;
+    if let Err(e) = validar_especificacao_script(
+        spec.modo_exec,
+        &spec.executavel,
+        &spec.args,
+        &spec.comando_shell,
+        &spec.cwd_rel,
+    ) {
+        return ResultadoProcessoIsolado::erro_preparacao(e.mensagem);
+    }
+    if let Err(e) = validar_env_nao_secreto(&spec.env_nao_secreto) {
+        return ResultadoProcessoIsolado::erro_preparacao(e.mensagem);
+    }
+    for k in spec.env_nao_secreto.keys() {
+        if ENV_RUNTIME_PROTEGIDAS.contains(&k.as_str()) {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Sobrescrita da variável protegida '{k}' é proibida."
+            ));
+        }
+    }
+
+    // 1. Confinamento estrito do diretório de trabalho (`C6-09.5`, `openat2`).
+    let raiz_area = match resolver_raiz_area(nucleo, item.area_id.as_deref()).await {
+        Ok(r) => r,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+    let cwd_aberto = match abrir_cwd_confinado(&raiz_area, &spec.cwd_rel) {
+        Ok(c) => c,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+
+    // 2. Resolução de segredos em `chaves_refs` via cofre C5 + registro no redator ANTES do spawn.
+    let segredos_env = match resolver_chaves_script(nucleo, item, &spec.chaves_refs, redator).await
+    {
+        Ok(s) => s,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+
+    // Registra o conteúdo de `NUCLEO_TOKEN_ARQUIVO` no redator antes do spawn (`#12`) para que
+    // qualquer eco acidental do token no stdout/stderr saia redigido no log persistido.
+    if let Some(ref token_arq) = opcoes.token_arquivo
+        && let Ok(bytes_tok) = std::fs::read(token_arq)
+        && let Ok(texto_tok) = String::from_utf8(bytes_tok)
+    {
+        let limpo = Zeroizing::new(texto_tok.trim().to_owned());
+        if limpo.len() >= 8 {
+            redator.registrar("NUCLEO_TOKEN_ARQUIVO", limpo.as_str());
+        }
+    }
+
+    // 3. Montagem do comando com `env_clear()` e lista branca (`C6-09.1/.2/.4` + Fase B).
+    let mut cmd = match spec.modo_exec {
+        ModoExecScript::Argv => {
+            let mut c = Command::new(&spec.executavel);
+            c.args(&spec.args);
+            c
+        }
+        ModoExecScript::Shell => {
+            let mut c = Command::new("/bin/bash");
+            c.arg("--noprofile")
+                .arg("--norc")
+                .arg("-o")
+                .arg("pipefail")
+                .arg("-c")
+                .arg(&spec.comando_shell);
+            if !spec.args.is_empty() {
+                c.arg("--");
+                c.args(&spec.args);
+            }
+            c
+        }
+    };
+
+    cmd.current_dir(&cwd_aberto.caminho_spawn);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    cmd.env_clear();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/tmp".to_owned());
+    let usuario = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LOGNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "nobody".to_owned());
+
+    cmd.env("HOME", &home);
+    cmd.env("USER", &usuario);
+    cmd.env("LOGNAME", &usuario);
+    cmd.env("TZ", &item.fuso);
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("LC_ALL", "C.UTF-8");
+    cmd.env("PATH", PATH_LIMPO);
+
+    // Variáveis não-secretas validadas (nunca sobrescrevem protegidas nem `NUCLEO_*`/`ORQ_RUNTIME`).
+    for (k, v) in &spec.env_nao_secreto {
+        cmd.env(k, v);
+    }
+
+    // Segredos resolvidos pelo cofre C5 (já registrados no `redator`).
+    for (k, v) in &segredos_env {
+        cmd.env(k, v.as_str());
+    }
+
+    // Contexto do evento que disparou (`C6-26.1`): só nomes do prefixo reservado, que
+    // `env_nao_secreto` e `chaves_refs` não alcançam; entra depois deles e antes do contrato
+    // C6-09.4, que segue por último.
+    for (k, v) in env_contexto {
+        if !k.starts_with(PREFIXO_ENV_CONTEXTO_A6) || v.contains('\0') {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Variável de contexto '{k}' fora do prefixo reservado ou com byte NUL."
+            ));
+        }
+        cmd.env(k, v);
+    }
+
+    // Contrato normativo C6-09.4 + Fase B (sempre aplicados por último para jamais serem sobrescritos).
+    let area_efetiva = item.area_id.as_deref().unwrap_or(&nucleo.area_casa);
+    cmd.env("ORQ_RUNTIME", "nucleo");
+    cmd.env("NUCLEO_DADOS_DIR", &opcoes.dados_bancos_dir);
+    if let Some(ref token_arq) = opcoes.token_arquivo {
+        cmd.env("NUCLEO_TOKEN_ARQUIVO", token_arq);
+    }
+    if let Some(ref url) = opcoes.url_base {
+        cmd.env("NUCLEO_URL", url);
+    }
+    cmd.env("NUCLEO_AREA", area_efetiva);
+    cmd.env("NUCLEO_ITEM_ID", &item.id);
+    cmd.env("NUCLEO_EXECUCAO_ID", &disparo.execucao_id);
+    cmd.env("NUCLEO_FENCING_TOKEN", disparo.fencing_token.to_string());
+
+    executar_comando_confinado_e_capturar(
+        cmd,
+        cwd_aberto,
+        segredos_env,
+        opcoes,
+        teto,
+        capturar_stdout_gate,
+        redator,
+        cancelar_rx,
+        "script",
+    )
+    .await
+}
+
+/// Executa um `FonteAgenda::AppTimer` sob ambiente estritamente isolado do app (`C4-17`, `C4-18`):
+/// - confere que o app existe e está `no_ar` (recusa fail-closed se `parado`/`erro`/`arquivado`);
+/// - confina `NUCLEO_APP_CODIGO_DIR`, `cwd` e `NUCLEO_APP_DADOS_DIR` via `openat2` (`RESOLVE_CONFINADO`);
+/// - resolve `chaves_refs` exclusivamente contra `app.chaves_declaradas_json` ∩ `chaves_cofre`
+///   (`escopo = 'app'`, `dono_ou_app_id = app.slug`) decifrando apenas no escopo HKDF `app:<slug>`
+///   e registrando cada valor em `redator` antes do `spawn`;
+/// - injeta `env_publico` da publicação ativa e variáveis protegidas do app sem nunca expor
+///   `NUCLEO_DADOS_DIR`, `NUCLEO_TOKEN_ARQUIVO`, `NUCLEO_URL`, `NUCLEO_APP_SEGREDO_HMAC` nem
+///   `$HOME`/variáveis do processo pai.
+#[allow(clippy::too_many_arguments)]
+async fn executar_app_timer_isolado(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    verif: &ScriptVerificadoC6,
+    opcoes: &OpcoesExecutorA6,
+    teto: Duration,
+    redator: &mut RedatorSegredos,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> ResultadoProcessoIsolado {
+    let Some(app_slug) = item
+        .app_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ResultadoProcessoIsolado::erro_preparacao(
+            "Item app_timer sem app_slug associado.".to_owned(),
+        );
+    };
+
+    let spec = &verif.entrada;
+    if let Err(e) = validar_especificacao_script(
+        ModoExecScript::Argv,
+        &spec.executavel,
+        &spec.args,
+        &spec.comando_shell,
+        &spec.cwd_rel,
+    ) {
+        return ResultadoProcessoIsolado::erro_preparacao(e.mensagem);
+    }
+    if let Err(e) = validar_env_nao_secreto(&spec.env_nao_secreto) {
+        return ResultadoProcessoIsolado::erro_preparacao(e.mensagem);
+    }
+    for k in spec.env_nao_secreto.keys() {
+        if ENV_RUNTIME_PROTEGIDAS.contains(&k.as_str()) {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Sobrescrita da variável protegida '{k}' é proibida."
+            ));
+        }
+    }
+
+    // 1. Carrega estado vivo do app e exige `estado == 'no_ar'` (fail-closed se parado/arquivado).
+    let app = match nucleo.c4.obter_app(app_slug).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "App '{app_slug}' não encontrado em apps_hospedados."
+            ));
+        }
+        Err(e) => {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Falha ao consultar app '{app_slug}': {}",
+                e.codigo
+            ));
+        }
+    };
+    if app.estado == "publicando" {
+        return ResultadoProcessoIsolado::cancelado(MotivoCancelamento::Desligamento);
+    }
+    if app.estado != "no_ar" {
+        return ResultadoProcessoIsolado::erro_preparacao(format!(
+            "App '{}' não está em estado 'no_ar' (estado atual: '{}'); execução recusada.",
+            app.slug, app.estado
+        ));
+    }
+
+    // 2. Confinamento estrito de `area_id`, `NUCLEO_APP_CODIGO_DIR` e `cwd` vinculados ao selo HMAC.
+    if item.area_id.is_none() || app.area_id != item.area_id {
+        return ResultadoProcessoIsolado::erro_preparacao(format!(
+            "area_id do app '{}' diverge do item selado em agenda_itens (fail-closed).",
+            app.slug
+        ));
+    }
+    let pasta_rel = app.pasta_rel.trim().trim_matches('/');
+    if pasta_rel.is_empty()
+        || pasta_rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return ResultadoProcessoIsolado::erro_preparacao(format!(
+            "pasta_rel inválida para app '{}'.",
+            app.slug
+        ));
+    }
+    if spec.cwd_rel.is_empty() || spec.cwd_rel != pasta_rel {
+        return ResultadoProcessoIsolado::erro_preparacao(format!(
+            "cwd_rel selado do app_timer diverge de apps_hospedados.pasta_rel para '{}' (fail-closed).",
+            app.slug
+        ));
+    }
+    let area_alvo = item.area_id.as_deref();
+    let raiz_area = match resolver_raiz_area(nucleo, area_alvo).await {
+        Ok(r) => r,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+    let cwd_aberto = match abrir_cwd_confinado(&raiz_area, &spec.cwd_rel) {
+        Ok(c) => c,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+    let codigo_dir_real = match std::fs::canonicalize(&cwd_aberto.caminho_spawn) {
+        Ok(p) => p,
+        Err(e) => {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "NUCLEO_APP_CODIGO_DIR indisponível: {e}"
+            ));
+        }
+    };
+
+    // 3. Confinamento estrito de `NUCLEO_APP_DADOS_DIR` (`<dados_apps_dir>/<app_slug>`, anti-symlink,
+    // sem colidir com `raizes_proibidas_extras` de áreas de usuário).
+    let dados_aberto = match abrir_dir_dados_app_confinado(&opcoes.dados_apps_dir, &app.slug) {
+        Ok(d) => d,
+        Err(msg) => {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Diretório privado de dados do app '{}' indisponível: {msg}",
+                app.slug
+            ));
+        }
+    };
+    let dados_dir_real = match std::fs::canonicalize(&dados_aberto.caminho_spawn) {
+        Ok(p) => p,
+        Err(e) => {
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "NUCLEO_APP_DADOS_DIR indisponível: {e}"
+            ));
+        }
+    };
+    drop(dados_aberto);
+
+    // 4. Resolve chaves declaradas exclusivamente do cofre HKDF `app:<slug>` e registra no redator.
+    let segredos_env = match resolver_chaves_app(nucleo, &app, &spec.chaves_refs, redator).await {
+        Ok(s) => s,
+        Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
+    };
+
+    // 5. Monta processo estritamente `argv` sob `env_clear()` isolado do app.
+    // `spec.env_nao_secreto` carrega o `env_publico` selado no `aprov_selo_hmac` (nunca lê
+    // `apps_publicacoes.manifesto_json` não selado em runtime).
+    let mut cmd = Command::new(&spec.executavel);
+    cmd.args(&spec.args);
+    cmd.current_dir(&cwd_aberto.caminho_spawn);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    cmd.env_clear();
+    cmd.env("HOME", &dados_dir_real);
+    cmd.env("TZ", &item.fuso);
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("LC_ALL", "C.UTF-8");
+    cmd.env("PATH", PATH_LIMPO);
+
+    for (k, v) in &spec.env_nao_secreto {
+        cmd.env(k, v);
+    }
+    for (k, v) in &segredos_env {
+        cmd.env(k, v.as_str());
+    }
+
+    // Variáveis protegidas do contrato de app aplicadas por último (jamais sobrescritas).
+    let area_efetiva = area_alvo.unwrap_or(&nucleo.area_casa);
+    cmd.env("ORQ_RUNTIME", "nucleo");
+    cmd.env("NUCLEO_APP_SLUG", &app.slug);
+    cmd.env("NUCLEO_APP_DADOS_DIR", &dados_dir_real);
+    cmd.env("NUCLEO_APP_CODIGO_DIR", &codigo_dir_real);
+    if app.transporte_tipo == "tcp_loopback"
+        && let Some(porta) = app.porta_local
+    {
+        cmd.env("NUCLEO_APP_PORTA", porta.to_string());
+    }
+    if app.transporte_tipo == "uds"
+        && let Some(ref sock) = app.socket_nome
+        && !sock.trim().is_empty()
+    {
+        cmd.env("NUCLEO_APP_SOCKET", sock);
+    }
+    cmd.env("NUCLEO_AREA", area_efetiva);
+    cmd.env("NUCLEO_ITEM_ID", &item.id);
+    cmd.env("NUCLEO_EXECUCAO_ID", &disparo.execucao_id);
+    cmd.env("NUCLEO_FENCING_TOKEN", disparo.fencing_token.to_string());
+
+    executar_comando_confinado_e_capturar(
+        cmd,
+        cwd_aberto,
+        segredos_env,
+        opcoes,
+        teto,
+        false,
+        redator,
+        cancelar_rx,
+        "timer de app",
+    )
+    .await
+}
+
+/// Resolve `chaves_refs` exclusivamente dentro das chaves declaradas do app no cofre HKDF
+/// `app:<slug>` (`C4-17.1`, `C4-17.2`):
+/// - recusa qualquer nome não declarado em `app.chaves_declaradas_json`;
+/// - nunca lê escopos `time`, `pessoal`, `restrito` nem de outro app;
+/// - decifra exclusivamente com `escopo_cofre_app(&app.slug)` (transplante falha fechado);
+/// - registra cada segredo aberto em `redator` antes do `spawn`.
+async fn resolver_chaves_app(
+    nucleo: &NucleoDominio,
+    app: &AppHospedadoLinha,
+    chaves_refs: &[String],
+    redator: &mut RedatorSegredos,
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let declaradas: Vec<ChaveDeclaradaApp> = serde_json::from_str(&app.chaves_declaradas_json)
+        .map_err(|_| format!("chaves_declaradas_json ilegível para app '{}'.", app.slug))?;
+    let mapa_declaradas: HashMap<&str, bool> = declaradas
+        .iter()
+        .map(|d| (d.nome.as_str(), d.obrigatoria))
+        .collect();
+
+    if chaves_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let escopo_app = escopo_cofre_app(&app.slug).map_err(|e| e.mensagem)?;
+    let agora_s = agora_ms() / 1000;
+    let mut saida = Vec::with_capacity(chaves_refs.len());
+
+    for nome in chaves_refs {
+        if ENV_RUNTIME_PROTEGIDAS.contains(&nome.as_str())
+            || validar_chave_env_nao_secreto(nome).is_err()
+        {
+            return Err(format!(
+                "Nome de chave '{nome}' inválido ou protegido para injeção em app_timer."
+            ));
+        }
+        let Some(&obrigatoria) = mapa_declaradas.get(nome.as_str()) else {
+            return Err(format!(
+                "Chave '{nome}' não declarada no manifesto do app '{}' (fail-closed).",
+                app.slug
+            ));
+        };
+
+        let valor_enc: Option<String> = sqlx::query_scalar(
+            "SELECT valor_enc FROM chaves_cofre \
+              WHERE escopo = 'app' \
+                AND dono_ou_app_id = ?1 \
+                AND nome = ?2 \
+                AND tipo_valor = 'secreto_local' \
+                AND (expira_em IS NULL OR expira_em > ?3) \
+              LIMIT 1",
+        )
+        .bind(&app.slug)
+        .bind(nome)
+        .bind(agora_s)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| format!("ler chave '{nome}' do app '{}': {e}", app.slug))?;
+
+        let Some(enc) = valor_enc else {
+            if obrigatoria {
+                return Err(format!(
+                    "Chave obrigatória '{nome}' do app '{}' ausente ou expirada no cofre.",
+                    app.slug
+                ));
+            }
+            continue;
+        };
+
+        let aberto = nucleo
+            .cofre
+            .abrir_no_escopo(&escopo_app, &enc)
+            .ok_or_else(|| {
+                format!(
+                    "Falha ao decifrar chave '{nome}' no escopo HKDF isolado do app '{}'.",
+                    app.slug
+                )
+            })?;
+        let val = Zeroizing::new(aberto);
+        redator.registrar(nome, val.as_str());
+        saida.push((nome.clone(), val));
+    }
+
+    Ok(saida)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_comando_confinado_e_capturar(
+    mut cmd: Command,
+    cwd_aberto: CwdConfinadoAberto,
+    segredos_env: Vec<(String, Zeroizing<String>)>,
+    opcoes: &OpcoesExecutorA6,
+    teto: Duration,
+    capturar_stdout_gate: bool,
+    redator: &RedatorSegredos,
+    mut cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+    rotulo_erro: &str,
+) -> ResultadoProcessoIsolado {
+    // Evita janela TOCTOU de cancelamento já sinalizado antes do `spawn`.
+    if let Some(motivo) = *cancelar_rx.borrow() {
+        drop(cmd);
+        drop(cwd_aberto);
+        drop(segredos_env);
+        return ResultadoProcessoIsolado::cancelado(motivo);
+    }
+    let mut filho = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(cmd);
+            drop(cwd_aberto);
+            drop(segredos_env);
+            return ResultadoProcessoIsolado::erro_preparacao(format!(
+                "Falha ao iniciar processo do {rotulo_erro}: {e}"
+            ));
+        }
+    };
+    // Libera imediatamente `cmd` (cópias `OsString` das variáveis de ambiente), `cwd_aberto` e
+    // `segredos_env` sem retê-los em RAM durante toda a espera do processo filho.
+    drop(cmd);
+    drop(cwd_aberto);
+    drop(segredos_env);
+
+    #[cfg(unix)]
+    let pgid: Option<Pid> = filho
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+
+    let buffer = Arc::new(Mutex::new(BufferSaidaLimitado::novo()));
+    let stdout_gate = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let tarefa_out = filho.stdout.take().map(|mut reader| {
+        let buf = Arc::clone(&buffer);
+        let gate_buf = Arc::clone(&stdout_gate);
+        tokio::spawn(async move {
+            let mut bloco = [0u8; 8192];
+            loop {
+                match reader.read(&mut bloco).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let fatia = &bloco[..n];
+                        buf.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .escrever(fatia);
+                        if capturar_stdout_gate {
+                            let mut g = gate_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            let espaco = TETO_STDOUT_GATE_BRUTO_BYTES.saturating_sub(g.len());
+                            if espaco > 0 {
+                                g.extend_from_slice(&fatia[..n.min(espaco)]);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let tarefa_err = filho.stderr.take().map(|mut reader| {
+        let buf = Arc::clone(&buffer);
+        tokio::spawn(async move {
+            let mut bloco = [0u8; 8192];
+            loop {
+                match reader.read(&mut bloco).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .escrever(&bloco[..n]);
+                    }
+                }
+            }
+        })
+    });
+
+    let sono_teto = tokio::time::sleep(teto);
+    tokio::pin!(sono_teto);
+
+    let desfecho = tokio::select! {
+        res = filho.wait() => {
+            match res {
+                Ok(status) => {
+                    if let Some(cod) = status.code() {
+                        DesfechoProcesso::Saiu(cod)
+                    } else {
+                        #[cfg(unix)]
+                        let sig = {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal()
+                        };
+                        #[cfg(not(unix))]
+                        let sig = None;
+                        DesfechoProcesso::Sinal(sig)
+                    }
+                }
+                Err(e) => DesfechoProcesso::ErroPreparacao(format!("waitpid falhou: {e}")),
+            }
+        }
+        _ = &mut sono_teto => {
+            encerrar_grupo_limpo(&mut filho, #[cfg(unix)] pgid, opcoes.graca_termino()).await;
+            DesfechoProcesso::Timeout
+        }
+        _ = esperar_cancelamento(&mut cancelar_rx) => {
+            let motivo = cancelar_rx.borrow().unwrap_or(MotivoCancelamento::Desligamento);
+            encerrar_grupo_limpo(&mut filho, #[cfg(unix)] pgid, opcoes.graca_termino()).await;
+            DesfechoProcesso::Cancelado(motivo)
+        }
+    };
+
+    // Garante drenagem dos pipes sem travar caso algum neto órfão tenha herdado FD.
+    drenar_leitores_ou_matar_grupo(
+        tarefa_out,
+        tarefa_err,
+        #[cfg(unix)]
+        pgid,
+    )
+    .await;
+
+    let saida_red = buffer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finalizar_redigido(redator);
+    let gate_bruto = std::mem::take(&mut *stdout_gate.lock().unwrap_or_else(|e| e.into_inner()));
+
+    ResultadoProcessoIsolado {
+        desfecho,
+        saida: saida_red,
+        stdout_gate_bruto: gate_bruto,
+        lancado: true,
+    }
+}
+
+async fn esperar_cancelamento(rx: &mut watch::Receiver<Option<MotivoCancelamento>>) {
+    if rx.borrow().is_some() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if rx.borrow().is_some() {
+            return;
+        }
+    }
+}
+
+async fn encerrar_grupo_limpo(
+    filho: &mut tokio::process::Child,
+    #[cfg(unix)] pgid: Option<Pid>,
+    graca: Duration,
+) {
+    #[cfg(unix)]
+    if let Some(p) = pgid {
+        let _ = kill_process_group(p, Signal::TERM);
+    }
+
+    let saiu_no_prazo = tokio::time::timeout(graca, filho.wait()).await.is_ok();
+
+    #[cfg(unix)]
+    if let Some(p) = pgid {
+        // Se o líder não saiu na graça OU se algum filho/neto do grupo ainda está vivo,
+        // garante `SIGKILL` em todo o process group (`C6-10.2`: zero órfãos/sobreviventes).
+        if !saiu_no_prazo || test_kill_process_group(p).is_ok() {
+            let _ = kill_process_group(p, Signal::KILL);
+        }
+    }
+
+    if !saiu_no_prazo {
+        let _ = filho.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), filho.wait()).await;
+    }
+}
+
+async fn drenar_leitores_ou_matar_grupo(
+    tarefa_out: Option<tokio::task::JoinHandle<()>>,
+    tarefa_err: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(unix)] pgid: Option<Pid>,
+) {
+    let prazo = Duration::from_secs(2);
+    for tarefa_opt in [tarefa_out, tarefa_err] {
+        let Some(mut t) = tarefa_opt else {
+            continue;
+        };
+        if tokio::time::timeout(prazo, &mut t).await.is_err() {
+            #[cfg(unix)]
+            if let Some(p) = pgid {
+                let _ = kill_process_group(p, Signal::KILL);
+            }
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+async fn resolver_chaves_script(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    chaves_refs: &[String],
+    redator: &mut RedatorSegredos,
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    if chaves_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conta: Option<(String, String)> =
+        sqlx::query_as("SELECT papel, escopo_acesso FROM auth_contas WHERE pessoa = ?1")
+            .bind(&item.pessoa)
+            .fetch_optional(nucleo.pool_nucleo())
+            .await
+            .map_err(|e| format!("ler auth_contas: {e}"))?;
+
+    let Some((papel_s, escopo_s)) = conta else {
+        return Err(format!(
+            "Conta '{}' inexistente em auth_contas para resolver chaves_refs.",
+            item.pessoa
+        ));
+    };
+    let papel = match papel_s.as_str() {
+        "administrador" => PapelConta::Administrador,
+        "membro" => PapelConta::Membro,
+        _ => PapelConta::Usuario,
+    };
+    let escopo = if escopo_s == "so_apps" {
+        EscopoAcessoConta::SoApps
+    } else {
+        EscopoAcessoConta::Completo
+    };
+
+    let agora_s = agora_ms() / 1000;
+    let mut saida = Vec::with_capacity(chaves_refs.len());
+    for nome in chaves_refs {
+        if ENV_RUNTIME_PROTEGIDAS.contains(&nome.as_str())
+            || validar_chave_env_nao_secreto(nome).is_err()
+        {
+            return Err(format!(
+                "Nome de chave '{nome}' inválido ou protegido para injeção em ambiente."
+            ));
+        }
+        let resolvida = nucleo
+            .c5
+            .resolver_chave_por_nome(&item.pessoa, papel, escopo, &nucleo.cofre, nome, agora_s)
+            .await
+            .map_err(|e| format!("Falha ao resolver chave '{nome}': {}", e.codigo))?;
+        let val = Zeroizing::new(resolvida.valor_aberto);
+        redator.registrar(nome, val.as_str());
+        saida.push((nome.clone(), val));
+    }
+    Ok(saida)
+}
+
+async fn resolver_raiz_area(
+    nucleo: &NucleoDominio,
+    area_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let alvo = area_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&nucleo.area_casa);
+    let defs = nucleo
+        .areas_srv
+        .areas_definicoes()
+        .await
+        .map_err(|e| format!("ler áreas ativas: {}", e.mensagem))?;
+    if let Some(a) = defs.into_iter().find(|a| a.id == alvo)
+        && !a.caminho.trim().is_empty()
+    {
+        return Ok(PathBuf::from(a.caminho));
+    }
+    let arquivada: Option<i64> = sqlx::query_scalar("SELECT arquivada FROM areas WHERE id = ?1")
+        .bind(alvo)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| format!("ler área '{alvo}': {e}"))?;
+    if arquivada == Some(1) {
+        return Err(format!("Área '{alvo}' está arquivada."));
+    }
+    if let Some(a) = nucleo.areas.iter().find(|a| a.id == alvo)
+        && !a.caminho.trim().is_empty()
+    {
+        return Ok(PathBuf::from(&a.caminho));
+    }
+    Err(format!(
+        "Área '{alvo}' indisponível ou sem raiz configurada."
+    ))
+}
+
+struct CwdConfinadoAberto {
+    #[cfg(unix)]
+    _fd: OwnedFd,
+    caminho_spawn: PathBuf,
+}
+
+/// Abre `cwd_rel` confinado à raiz da área via `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`)
+/// e mantém o `OwnedFd` aberto até depois do `spawn` usando `/proc/self/fd/<fd>` (elimina janela
+/// TOCTOU entre validação e `chdir` sem usar `unsafe`).
+fn abrir_cwd_confinado(raiz_area: &Path, cwd_rel: &str) -> Result<CwdConfinadoAberto, String> {
+    validar_cwd_rel(cwd_rel).map_err(|e| e.mensagem)?;
+    let raiz_real = std::fs::canonicalize(raiz_area)
+        .map_err(|e| format!("raiz da área '{}' indisponível: {e}", raiz_area.display()))?;
+    if crate::config::caminho_raiz_proibido(&raiz_real) {
+        return Err("Raiz da área recusada pela política de segurança (PS-A1).".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        let raiz_fd = openat(
+            CWD,
+            &raiz_real,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("abrir raiz da área: {e}"))?;
+        let alvo_fd = if cwd_rel.is_empty() {
+            raiz_fd
+        } else {
+            openat2(
+                &raiz_fd,
+                cwd_rel,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+                RESOLVE_CONFINADO,
+            )
+            .map_err(|e| match e {
+                Errno::LOOP => {
+                    format!("cwd_rel '{cwd_rel}' bloqueado: link simbólico não seguido.")
+                }
+                Errno::XDEV => {
+                    format!("cwd_rel '{cwd_rel}' bloqueado: fora dos limites da área.")
+                }
+                Errno::NOENT | Errno::NOTDIR => {
+                    format!("cwd_rel '{cwd_rel}' não encontrado na área.")
+                }
+                _ => format!("openat2 cwd_rel '{cwd_rel}': {e}"),
+            })?
+        };
+        let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", alvo_fd.as_raw_fd()));
+        let caminho_spawn = if proc_fd.exists() {
+            proc_fd
+        } else if cwd_rel.is_empty() {
+            raiz_real
+        } else {
+            let alvo = std::fs::canonicalize(raiz_real.join(cwd_rel))
+                .map_err(|e| format!("cwd_rel '{cwd_rel}' indisponível: {e}"))?;
+            if !alvo.starts_with(&raiz_real) {
+                return Err(format!("cwd_rel '{cwd_rel}' fora dos limites da área."));
+            }
+            alvo
+        };
+        Ok(CwdConfinadoAberto {
+            _fd: alvo_fd,
+            caminho_spawn,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let caminho_spawn = if cwd_rel.is_empty() {
+            raiz_real
+        } else {
+            let alvo = std::fs::canonicalize(raiz_real.join(cwd_rel))
+                .map_err(|e| format!("cwd_rel '{cwd_rel}' indisponível: {e}"))?;
+            if !alvo.starts_with(&raiz_real) {
+                return Err(format!("cwd_rel '{cwd_rel}' fora dos limites da área."));
+            }
+            alvo
+        };
+        Ok(CwdConfinadoAberto { caminho_spawn })
+    }
+}
+
+/// Abre `<raiz_dados_apps>/<slug>` confinado via `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`)
+/// usando a política dedicada `validar_raiz_dados_apps` (sem colidir com `raizes_proibidas_extras`
+/// das áreas de usuário no host real).
+fn abrir_dir_dados_app_confinado(
+    raiz_dados_apps: &Path,
+    slug: &str,
+) -> Result<CwdConfinadoAberto, String> {
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains('\0')
+    {
+        return Err(format!(
+            "Slug de app inválido para pasta de dados: '{slug}'."
+        ));
+    }
+    crate::c4_apps::validar_raiz_dados_apps(raiz_dados_apps)?;
+    let raiz_real = std::fs::canonicalize(raiz_dados_apps).map_err(|e| {
+        format!(
+            "raiz de dados dos apps '{}' indisponível: {e}",
+            raiz_dados_apps.display()
+        )
+    })?;
+    crate::c4_apps::validar_raiz_dados_apps(&raiz_real)?;
+    #[cfg(unix)]
+    {
+        let raiz_fd = openat(
+            CWD,
+            &raiz_real,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("abrir raiz de dados dos apps: {e}"))?;
+        let alvo_fd = openat2(
+            &raiz_fd,
+            slug,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            RESOLVE_CONFINADO,
+        )
+        .map_err(|e| match e {
+            Errno::LOOP => {
+                format!("Pasta de dados de '{slug}' bloqueada: link simbólico não seguido.")
+            }
+            Errno::XDEV => {
+                format!("Pasta de dados de '{slug}' bloqueada: fora da raiz de dados de apps.")
+            }
+            Errno::NOENT | Errno::NOTDIR => {
+                format!("Pasta de dados de '{slug}' não encontrada.")
+            }
+            _ => format!("openat2 pasta de dados '{slug}': {e}"),
+        })?;
+        let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", alvo_fd.as_raw_fd()));
+        let caminho_spawn = if proc_fd.exists() {
+            proc_fd
+        } else {
+            let alvo = std::fs::canonicalize(raiz_real.join(slug))
+                .map_err(|e| format!("pasta de dados de '{slug}' indisponível: {e}"))?;
+            if !alvo.starts_with(&raiz_real) {
+                return Err(format!(
+                    "Pasta de dados de '{slug}' fora dos limites da raiz de dados."
+                ));
+            }
+            alvo
+        };
+        Ok(CwdConfinadoAberto {
+            _fd: alvo_fd,
+            caminho_spawn,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let alvo = std::fs::canonicalize(raiz_real.join(slug))
+            .map_err(|e| format!("pasta de dados de '{slug}' indisponível: {e}"))?;
+        if !alvo.starts_with(&raiz_real) {
+            return Err(format!(
+                "Pasta de dados de '{slug}' fora dos limites da raiz de dados."
+            ));
+        }
+        Ok(CwdConfinadoAberto {
+            caminho_spawn: alvo,
+        })
+    }
+}
+
+/// Resolve `cwd_rel` confinado à raiz da área via `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
+/// recusando qualquer travessia ou escape por link simbólico (`C6-09.5`).
+pub fn resolver_cwd_confinado(raiz_area: &Path, cwd_rel: &str) -> Result<PathBuf, String> {
+    let aberto = abrir_cwd_confinado(raiz_area, cwd_rel)?;
+    let alvo = std::fs::canonicalize(&aberto.caminho_spawn)
+        .map_err(|e| format!("cwd_rel '{cwd_rel}' indisponível: {e}"))?;
+    drop(aberto);
+    Ok(alvo)
+}
+
+fn ler_arquivo_confinado(raiz_area: &Path, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    validar_cwd_rel(rel).map_err(|e| e.mensagem)?;
+    let raiz_real =
+        std::fs::canonicalize(raiz_area).map_err(|e| format!("raiz da área indisponível: {e}"))?;
+    if crate::config::caminho_raiz_proibido(&raiz_real) {
+        return Err("Raiz da área recusada pela política de segurança.".to_owned());
+    }
+    #[cfg(unix)]
+    let arq = {
+        let raiz_fd = openat(
+            CWD,
+            &raiz_real,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("abrir raiz da área: {e}"))?;
+        let fd = openat2(
+            &raiz_fd,
+            rel,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            RESOLVE_CONFINADO,
+        )
+        .map_err(|e| format!("openat2 '{rel}': {e}"))?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let arq =
+        std::fs::File::open(raiz_real.join(rel)).map_err(|e| format!("abrir '{rel}': {e}"))?;
+
+    let meta = arq
+        .metadata()
+        .map_err(|e| format!("inspecionar '{rel}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("'{rel}' não é arquivo regular."));
+    }
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let limite = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    arq.take(limite)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("ler '{rel}': {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("Arquivo '{rel}' excede {max_bytes} bytes."));
+    }
+    Ok(buf)
+}
+
+fn item_suportado_pelo_executor(item: &ItemAgendaRegistro) -> bool {
+    item.no_id.is_none()
+        && matches!(
+            item.tipo,
+            FonteAgenda::Script | FonteAgenda::RotinaAgente | FonteAgenda::AppTimer
+        )
+}
+
+fn coletar_slots_vencidos(item: &ItemAgendaRegistro, prox_inicial: i64, agora_s: i64) -> Vec<i64> {
+    let mut slots = vec![prox_inicial];
+    if matches!(
+        QuandoAgenda::parse_frontmatter(&item.cron_expr),
+        Ok(QuandoAgenda::Cron { .. } | QuandoAgenda::IntervaloMin { .. })
+    ) {
+        while slots.len() < MAX_SLOTS_VENCIDOS {
+            let Some(&ult) = slots.last() else {
+                break;
+            };
+            match calcular_proximo_disparo_cron(&item.cron_expr, &item.fuso, ult) {
+                Some(prox) if prox > ult && prox <= agora_s => slots.push(prox),
+                _ => break,
+            }
+        }
+    }
+    slots
+}
+
+fn proxima_execucao_futura(item: &ItemAgendaRegistro, agora_s: i64) -> Option<i64> {
+    match QuandoAgenda::parse_frontmatter(&item.cron_expr) {
+        Ok(QuandoAgenda::Cron { .. } | QuandoAgenda::IntervaloMin { .. }) => {
+            calcular_proximo_disparo_cron(&item.cron_expr, &item.fuso, agora_s)
+        }
+        _ => None,
+    }
+}
+
+fn chave_disparo_do_slot(
+    item: &ItemAgendaRegistro,
+    slot_s: i64,
+) -> Result<ChaveDisparo, nucleo_agenda::c6::execucao::ErroExecucaoC6> {
+    if item.tipo == FonteAgenda::Agendado
+        && matches!(
+            QuandoAgenda::parse_frontmatter(&item.cron_expr),
+            Ok(QuandoAgenda::Pontual { .. })
+        )
+    {
+        ChaveDisparo::oneshot(&item.id, slot_s)
+    } else {
+        ChaveDisparo::cron_de_epoch_s(slot_s)
+    }
+}
+
+fn estimar_periodicidade_min(item: &ItemAgendaRegistro, agora_s: i64) -> Option<u32> {
+    match QuandoAgenda::parse_frontmatter(&item.cron_expr).ok()? {
+        QuandoAgenda::IntervaloMin { minutos } => Some(minutos),
+        QuandoAgenda::Cron { expressao } => {
+            let fuso = FusoCron::parse(&item.fuso).unwrap_or(FusoCron::Utc);
+            let mins = intervalo_estimado_min(&expressao, fuso, agora_s.saturating_mul(1000));
+            u32::try_from(mins.max(1)).ok()
+        }
+        _ => None,
+    }
+}
+
+fn resumir_saida(saida: &SaidaCapturadaRedigida) -> String {
+    let trimmed = saida.texto_redigido.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (res, _) = truncar_utf8_bytes(trimmed, TETO_RESUMO_HIST_BYTES);
+    res.to_owned()
+}
+
+fn resumir_saida_ou(saida: &SaidaCapturadaRedigida, padrao: &str) -> String {
+    let r = resumir_saida(saida);
+    if r.is_empty() { padrao.to_owned() } else { r }
+}
+
+fn rotulo_tipo(tipo: FonteAgenda) -> &'static str {
+    match tipo {
+        FonteAgenda::Script => "Script",
+        FonteAgenda::RotinaAgente => "Rotina",
+        FonteAgenda::Agendado => "Agendado",
+        FonteAgenda::AppTimer => "Timer de app",
+        FonteAgenda::GatilhoWebhook => "Gatilho",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emitir_aviso_execucao(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    gravidade: GravidadeAviso,
+    chave_dedupe: String,
+    titulo: String,
+    detalhe: String,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) -> Result<(), nucleo_agenda::c6::repositorio::ErroRepositorioC6> {
+    let (origem_tipo, rota) = match item.tipo {
+        FonteAgenda::Script => ("script", format!("/agenda/scripts/{}", item.id)),
+        FonteAgenda::AppTimer => match item.app_slug.as_deref() {
+            Some(slug) if !slug.is_empty() => ("app", format!("/apps/{slug}")),
+            _ => ("rotina", format!("/agenda/rotinas/{}", item.id)),
+        },
+        _ => ("rotina", format!("/agenda/rotinas/{}", item.id)),
+    };
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: item.area_id.clone(),
+        origem_tipo: origem_tipo.to_owned(),
+        origem_id: item.id.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade,
+        chave_dedupe: chave_dedupe.chars().take(128).collect(),
+        titulo: titulo.chars().take(140).collect(),
+        detalhe: detalhe.chars().take(300).collect(),
+        rota_destino: Some(rota),
+        silencioso: false,
+        origem_taxa: Some(OrigemTaxaAviso::RotinaOuScript),
+        agora_s,
+    };
+    let _ = nucleo.c6.emitir_aviso(&req, redator).await?;
+    Ok(())
+}
+
+// =============================================================================
+// R3 · `[avisar]` no fim do turno da conversa de rotina de agente (`C6-15.3`)
+// =============================================================================
+
+/// Resumo que a execução de `rotina_agente` grava ao despachar (`item:<id da fila>`). É por ele
+/// que o fim do turno volta da conversa para a execução e o item da agenda, sem coluna nova.
+fn resumo_despacho_rotina(referencia: &str) -> String {
+    format!("Rotina despachada ({referencia}).")
+}
+
+// =============================================================================
+// R2 · Freio da rotina de agente
+// =============================================================================
+//
+// Freio da rotina: pula a execução se a anterior ainda roda; desliga a rotina (aviso
+// `atencao` no sino) depois de 5 falhas seguidas ou de 100 execuções do agente em 24 h. O que
+// roda só o `checar` (`gate_cmd`) e sai sem novidade termina `vazia` e não conta: só a execução
+// que despachou o agente (`ok` com `resumo_despacho_rotina`) entra no teto.
+
+/// Tipos que o freio de falhas desliga: rotina de agente e script (rotina sem agente).
+fn eh_rotina_com_freio(tipo: FonteAgenda) -> bool {
+    matches!(tipo, FonteAgenda::RotinaAgente | FonteAgenda::Script)
+}
+
+/// Falhas seguidas que desligam a rotina, de agente ou script (disjuntor de
+/// `concluir_execucao_a6`).
+pub const FREIO_ROTINA_MAX_FALHAS: u32 = 5;
+/// Execuções do agente numa janela de 24 h que desligam a rotina.
+pub const FREIO_ROTINA_TETO_24H: i64 = 100;
+const JANELA_TETO_ROTINA_S: i64 = 24 * 3600;
+pub use nucleo_agenda::c6::execucao::{
+    CODIGO_SAIDA_FREIO_TETO, CODIGO_SAIDA_ITEM_ERRO, CODIGO_SAIDA_PULADA_ANTERIOR,
+    CODIGO_SAIDA_RELIGADA,
+};
+
+/// Início (s) da execução em curso: as janelas do freio contam a partir dele, no mesmo
+/// relógio que grava `inicio_em`.
+async fn inicio_da_execucao(nucleo: &NucleoDominio, execucao_id: &str) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT inicio_em FROM agenda_execucoes_hist WHERE id = ?1")
+        .bind(execucao_id)
+        .fetch_one(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| format!("ler início da execução: {e}"))
+}
+
+enum EstadoAnteriorRotina {
+    Livre,
+    AindaRoda,
+    DesligouDisjuntor,
+}
+
+/// Confere a execução anterior da rotina:
+/// - se o item da fila ainda não foi entregue, ou a conversa ainda trabalha nele, devolve
+///   `AindaRoda` (pula o disparo sem contar falha);
+/// - se o item terminou em `erro` e a execução ainda estava `ok` (ex.: queda entre `falhar_entrega`
+///   e o registro na agenda, ou falha fora do laço da Caixa), reconcilia a falha no disjuntor
+///   agora — devolvendo `DesligouDisjuntor` se acabou de desligar a rotina;
+/// - execuções de mais de 48 h atrás não seguram.
+async fn estado_anterior_da_rotina(
+    nucleo: &NucleoDominio,
+    item_id: &str,
+    execucao_atual: &str,
+    inicio_s: i64,
+) -> Result<EstadoAnteriorRotina, String> {
+    let pool = nucleo.pool_nucleo();
+    let resumo: Option<String> = sqlx::query_scalar(
+        "SELECT resumo_redigido FROM agenda_execucoes_hist \
+          WHERE item_id = ?1 AND estado = 'ok' AND codigo_saida = 0 AND inicio_em >= ?2 AND id <> ?3 \
+          ORDER BY inicio_em DESC, rowid DESC LIMIT 1",
+    )
+    .bind(item_id)
+    .bind(inicio_s.saturating_sub(JANELA_FIM_TURNO_ROTINA_S))
+    .bind(execucao_atual)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("ler execução anterior: {e}"))?;
+    let Some(item_fila) = resumo.as_deref().and_then(item_fila_do_resumo) else {
+        return Ok(EstadoAnteriorRotina::Livre);
+    };
+    let linha: Option<(String, String, i64, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT i.estado, COALESCE(i.erro, ''), COALESCE(c.rodando, 0), COALESCE(c.situacao, ''), \
+                COALESCE(i.entregue_em, 0), COALESCE(c.ultima_atividade, 0), \
+                EXISTS (SELECT 1 FROM retomadas r WHERE r.item_id = i.id \
+                          AND r.estado = 'retomada') FROM itens i \
+           LEFT JOIN conversas c ON c.id = i.conversa_id \
+          WHERE i.id = ?1",
+    )
+    .bind(item_fila)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("ler item da fila anterior: {e}"))?;
+    match linha {
+        Some((
+            estado,
+            erro_item,
+            rodando,
+            situacao,
+            entregue_em,
+            ultima_atividade,
+            em_retomada,
+        )) => {
+            if estado == "erro" {
+                let desligou =
+                    registrar_falha_item_rotina(nucleo, item_fila, &erro_item, inicio_s).await?;
+                return Ok(if desligou {
+                    EstadoAnteriorRotina::DesligouDisjuntor
+                } else {
+                    EstadoAnteriorRotina::Livre
+                });
+            }
+            let ainda = matches!(estado.as_str(), "pendente" | "decidido" | "entregando")
+                || (estado == "entregue"
+                    && (rodando > 0
+                        // Parou num limite e a retomada automática ainda vai reabrir o turno.
+                        || em_retomada != 0
+                        || turno_da_entrega_ainda_abrindo(
+                            &situacao,
+                            entregue_em,
+                            ultima_atividade,
+                            agora_ms(),
+                        )));
+            Ok(if ainda {
+                EstadoAnteriorRotina::AindaRoda
+            } else {
+                EstadoAnteriorRotina::Livre
+            })
+        }
+        None => Ok(EstadoAnteriorRotina::Livre),
+    }
+}
+
+/// R2: quando um item da Caixa despachado por `rotina_agente` termina em `erro` antes de
+/// abrir turno (ex.: sem conta disponível ou prazo de 15 min vencido), converte a execução da
+/// agenda de `ok` para `falhou`, arquiva a conversa `nascendo` sem sessão criada para o item e
+/// contabiliza no disjuntor (5 seguidas desliga a rotina com aviso `atencao` no sino).
+/// Devolve `Ok(true)` quando esta falha acabou de desligar a rotina.
+pub async fn registrar_falha_item_rotina(
+    nucleo: &NucleoDominio,
+    item_fila_id: i64,
+    motivo: &str,
+    agora_s: i64,
+) -> Result<bool, String> {
+    let pool = nucleo.pool_nucleo();
+    let resumo_esperado = resumo_despacho_rotina(&format!("item:{item_fila_id}"));
+    let exec: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, item_id FROM agenda_execucoes_hist \
+          WHERE estado = 'ok' AND codigo_saida = 0 AND inicio_em >= ?1 AND resumo_redigido = ?2 \
+          ORDER BY inicio_em DESC, rowid DESC LIMIT 1",
+    )
+    .bind(agora_s.saturating_sub(JANELA_FIM_TURNO_ROTINA_S))
+    .bind(&resumo_esperado)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("ler execução da rotina para item {item_fila_id}: {e}"))?;
+    let Some((execucao_id, item_id)) = exec else {
+        return Ok(false);
+    };
+    let item = match nucleo.c6.obter_item(&item_id).await {
+        Ok(Some(i)) if i.tipo == FonteAgenda::RotinaAgente => i,
+        Ok(_) => return Ok(false),
+        Err(e) => return Err(format!("ler item da agenda: {}", e.codigo)),
+    };
+
+    // Arquiva a conversa natimorta (`nascendo`, sem sessão) originada por este item de rotina
+    // para não acumular conversas presas em `nascendo` a cada falha de entrega.
+    let _ = sqlx::query(
+        "UPDATE conversas \
+            SET estado = 'arquivada', atualizado_em = ?1 \
+          WHERE id = (SELECT conversa_id FROM itens WHERE id = ?2) \
+            AND estado = 'nascendo' \
+            AND COALESCE(sessao, '') = '' \
+            AND item_origem = ?2",
+    )
+    .bind(agora_s.saturating_mul(1000))
+    .bind(item_fila_id)
+    .execute(pool)
+    .await;
+
+    let motivo_limpo = motivo.trim();
+    let motivo_ef = if motivo_limpo.is_empty() {
+        "entrega do item falhou"
+    } else {
+        motivo_limpo
+    };
+    let resumo_falha = format!("Entrega do item falhou (item:{item_fila_id}): {motivo_ef}");
+    let redator = RedatorSegredos::novo();
+    let j = nucleo
+        .c6
+        .falhar_execucao_despachada_a6(
+            &item.id,
+            &execucao_id,
+            &resumo_falha,
+            FREIO_ROTINA_MAX_FALHAS,
+            agora_s,
+            &redator,
+        )
+        .await
+        .map_err(|e| format!("falhar execução despachada da rotina: {}", e.mensagem))?;
+    if j.desligou {
+        let detalhe_curto: String = motivo_ef.chars().take(180).collect();
+        avisar_rotina_desligada(
+            nucleo,
+            &item,
+            &execucao_id,
+            "falhas",
+            format!(
+                "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas na entrega da rotina ({detalhe_curto}). \
+                 Confira as contas/configuração e religue quando estiver certo."
+            ),
+            agora_s,
+            &redator,
+        )
+        .await;
+    }
+    Ok(j.desligou)
+}
+
+/// Quanto tempo, depois da entrega, a conversa `trabalhando` sem `rodando` ainda conta como
+/// "o turno da entrega vai abrir" (o nó leva um instante para mandar `turno.inicio`).
+const ESPERA_ABERTURA_TURNO_MS: i64 = 10 * 60 * 1000;
+
+/// Entregue, mas o turno ainda não abriu: a entrega marca a conversa `trabalhando` e o turno
+/// não mexeu nela depois (`ultima_atividade` não passou da entrega), por no máximo
+/// [`ESPERA_ABERTURA_TURNO_MS`]. Depois do turno, `situacao` pode seguir `trabalhando` (a
+/// conclusão de rotina não a troca) com `ultima_atividade` no fim do turno: aí não roda mais.
+fn turno_da_entrega_ainda_abrindo(
+    situacao: &str,
+    entregue_em_ms: i64,
+    ultima_atividade_ms: i64,
+    agora_ms: i64,
+) -> bool {
+    situacao == "trabalhando"
+        && entregue_em_ms > 0
+        && ultima_atividade_ms <= entregue_em_ms
+        && agora_ms.saturating_sub(entregue_em_ms) <= ESPERA_ABERTURA_TURNO_MS
+}
+
+/// Id do item da fila no resumo gravado por `resumo_despacho_rotina("item:<id>")`.
+fn item_fila_do_resumo(resumo: &str) -> Option<i64> {
+    resumo
+        .strip_prefix("Rotina despachada (item:")?
+        .strip_suffix(").")?
+        .parse()
+        .ok()
+}
+
+/// Execuções do agente (despachos `ok`) nas últimas 24 h, contadas depois do último marco
+/// (barrada pelo teto ou religada pela tela; por `rowid`, que não empata no mesmo segundo).
+/// Para em `FREIO_ROTINA_TETO_24H`, que é o que importa.
+async fn execucoes_do_agente_24h(
+    nucleo: &NucleoDominio,
+    item_id: &str,
+    inicio_s: i64,
+) -> Result<i64, String> {
+    let pool = nucleo.pool_nucleo();
+    let desde = inicio_s.saturating_sub(JANELA_TETO_ROTINA_S);
+    let marco: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(rowid) FROM agenda_execucoes_hist \
+          WHERE item_id = ?1 AND estado = 'cancelada' AND codigo_saida IN (?2, ?3) \
+            AND inicio_em >= ?4",
+    )
+    .bind(item_id)
+    .bind(CODIGO_SAIDA_FREIO_TETO)
+    .bind(CODIGO_SAIDA_RELIGADA)
+    .bind(desde)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("ler marco do teto: {e}"))?;
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM agenda_execucoes_hist \
+          WHERE item_id = ?1 AND estado = 'ok' AND inicio_em >= ?2 AND rowid > ?3 LIMIT ?4)",
+    )
+    .bind(item_id)
+    .bind(desde)
+    .bind(marco.unwrap_or(0))
+    .bind(FREIO_ROTINA_TETO_24H)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("contar execuções do agente: {e}"))
+}
+
+fn resultado_cancelado(codigo: i32, resumo: String) -> ResultadoExecucaoInterna {
+    ResultadoExecucaoInterna {
+        estado: EstadoExecucaoC6::Cancelada,
+        codigo_saida: Some(codigo),
+        resumo_bruto: resumo,
+        saida_capturada: None,
+        fencing_perdido: false,
+    }
+}
+
+/// O freio não conseguiu conferir (banco ocupado, por exemplo): não despacha às cegas.
+fn resultado_freio_sem_leitura(e: &str) -> ResultadoExecucaoInterna {
+    ResultadoExecucaoInterna {
+        estado: EstadoExecucaoC6::Falhou,
+        codigo_saida: None,
+        resumo_bruto: format!("Freio da rotina não conferiu a execução ({e})."),
+        saida_capturada: None,
+        fencing_perdido: false,
+    }
+}
+
+/// Chama o dono no sino (`atencao`, "Precisa de ti") pela rotina que o freio desligou; o
+/// desligamento em si já entrou na transação de `concluir_execucao_a6`.
+async fn avisar_rotina_desligada(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    execucao_id: &str,
+    motivo: &str,
+    detalhe: String,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) {
+    let (origem_tipo, rota, titulo) = if item.tipo == FonteAgenda::Script {
+        (
+            "script",
+            format!("/agenda/scripts/{}", item.id),
+            format!("Script '{}' foi desligado", item.nome),
+        )
+    } else {
+        (
+            "rotina",
+            format!("/agenda/rotinas/{}", item.id),
+            format!("Rotina '{}' foi desligada", item.nome),
+        )
+    };
+    // Aviso do próprio núcleo, um por desligamento: fica fora do limite de taxa da rotina
+    // (`10/h`, rajada `3`), que as falhas anteriores podem ter gastado.
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: item.area_id.clone(),
+        origem_tipo: origem_tipo.to_owned(),
+        origem_id: item.id.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: format!("agenda.freio:{}:{motivo}:{execucao_id}", item.id)
+            .chars()
+            .take(128)
+            .collect(),
+        titulo: titulo.chars().take(140).collect(),
+        detalhe: detalhe.chars().take(300).collect(),
+        rota_destino: Some(rota),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s,
+    };
+    if let Err(e) = nucleo.c6.emitir_aviso(&req, redator).await {
+        crate::util::registrar(&format!(
+            "c6_executor: aviso do freio da rotina {} não saiu ({})",
+            item.id, e.mensagem
+        ));
+    }
+}
+
+/// Até quanto tempo depois do despacho o fim de turno ainda procura a execução da rotina
+/// (o item da fila pode esperar vaga de conta, `AGT-20`).
+const JANELA_FIM_TURNO_ROTINA_S: i64 = 48 * 3600;
+/// O turno começa logo depois da entrega; o evento de início pode chegar antes da gravação
+/// de `entregue_em`.
+const FOLGA_ENTREGA_INICIO_MS: i64 = 60_000;
+
+/// Marcas do turno que fechou, lidas da conversa antes de soltá-lo (ms).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnoQueFechou {
+    /// `conversas.rodando_desde`: início do turno.
+    pub inicio_ms: Option<i64>,
+    /// `conversas.pessoa_em`: última vez que a pessoa abriu um turno.
+    pub pessoa_em_ms: Option<i64>,
+}
+
+/// O que o fim de turno fez com o `[avisar]` da conversa de rotina.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvisoFimTurnoRotina {
+    /// O turno não foi disparado por uma execução de rotina de agente (a pessoa falou, outro
+    /// item chegou, ou a execução já saiu da janela).
+    NaoEhRotina,
+    /// Rotina sem `[avisar]`/`sinalizar_aviso`, ou política que silencia (`so_erro`).
+    Silencio,
+    /// Aviso "Precisa de ti" gravado (ou deduplicado) no sino.
+    Emitido { aviso_id: String },
+    /// O teto de avisos da origem (`C6-17.2`) segurou; o pipeline já grava a supressão.
+    Limitado,
+}
+
+/// A execução de rotina de agente cujo trabalho é o turno que fechou, se for.
+///
+/// O turno é da rotina só se é trabalho da entrega do item dela: o último item entregue à
+/// conversa antes do início do turno é o da rotina e chegou depois da última fala da pessoa
+/// (a execução, pelo resumo, ainda na janela de 48 h). A retomada depois de um limite e a volta
+/// de um sub chat que a própria conversa abriu não trazem item novo e seguem sendo da execução.
+/// Conversa reaproveitada (`conversa: mesma`) em que a pessoa escreveu, turno puxado por outro
+/// item, ou por gatilho de fora que chegou depois da entrega (colega, lembrete, resposta de
+/// dúvida), não é.
+async fn execucao_do_turno_rotina(
+    nucleo: &NucleoDominio,
+    email: &str,
+    conversa_id: i64,
+    turno: TurnoQueFechou,
+    agora_s: i64,
+) -> Result<Option<(String, ItemAgendaRegistro)>, String> {
+    let pool = nucleo.pool_nucleo();
+    let Some(inicio) = turno.inicio_ms else {
+        return Ok(None);
+    };
+    let ultimo: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, origem, entregue_em FROM itens \
+          WHERE email = ?1 AND conversa_id = ?2 AND entregue_em IS NOT NULL AND entregue_em <= ?3 \
+          ORDER BY entregue_em DESC, id DESC LIMIT 1",
+    )
+    .bind(email)
+    .bind(conversa_id)
+    .bind(inicio.saturating_add(FOLGA_ENTREGA_INICIO_MS))
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("ler item da fila: {e}"))?;
+    let Some((item_fila, origem, entregue_em)) = ultimo else {
+        return Ok(None);
+    };
+    let pessoa_depois = turno.pessoa_em_ms.is_some_and(|p| p >= entregue_em);
+    if origem != "rotina" || pessoa_depois {
+        return Ok(None);
+    }
+    // Gatilho de fora chegou à conversa depois da entrega da rotina e antes deste turno abrir
+    // (colega, lembrete, resposta de dúvida; fontes de `regras::conclusao`): o turno é dele, não
+    // da rotina. A volta de sub chat que esta conversa abriu é continuação do trabalho dela.
+    // Só o que chegou antes do turno abrir: gatilho gravado durante o turno é de um turno
+    // seguinte, não deste.
+    let ate = inicio;
+    let outro_gatilho: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM trocas WHERE email = ?1 AND destino_conversa_id = ?2 \
+                          AND criado_em > ?3 AND criado_em <= ?4) \
+             OR EXISTS (SELECT 1 FROM agendados WHERE email = ?1 AND conversa_id = ?2 \
+                          AND ultimo_em > ?3 AND ultimo_em <= ?4) \
+             OR EXISTS (SELECT 1 FROM duvidas WHERE email = ?1 AND conversa_id = ?2 \
+                          AND estado = 'entregue' AND entregue_em > ?3 AND entregue_em <= ?4)",
+    )
+    .bind(email)
+    .bind(conversa_id)
+    .bind(entregue_em)
+    .bind(ate)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("ler outros gatilhos do turno: {e}"))?;
+    if outro_gatilho != 0 {
+        return Ok(None);
+    }
+    let resumo = resumo_despacho_rotina(&format!("item:{item_fila}"));
+    let exec: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, item_id FROM agenda_execucoes_hist \
+          WHERE estado = 'ok' AND inicio_em >= ?1 AND resumo_redigido = ?2 \
+          ORDER BY inicio_em DESC, rowid DESC LIMIT 1",
+    )
+    .bind(agora_s.saturating_sub(JANELA_FIM_TURNO_ROTINA_S))
+    .bind(&resumo)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("ler execução da rotina: {e}"))?;
+    let Some((execucao_id, item_id)) = exec else {
+        return Ok(None);
+    };
+    match nucleo.c6.obter_item(&item_id).await {
+        Ok(Some(i)) if i.tipo == FonteAgenda::RotinaAgente => Ok(Some((execucao_id, i))),
+        Ok(_) => Ok(None),
+        Err(e) => Err(format!("ler item da agenda: {}", e.codigo)),
+    }
+}
+
+/// R2: o `turno.fim` com erro do agente conta como falha da rotina; a interrupção
+/// que não é culpa dela, não:
+/// - `fim`: deu certo (zera as falhas);
+/// - `cancelado`: alguém parou o turno (a pessoa, o servidor);
+/// - `limite_de_tokens`, `limite_de_passos`: a retomada automática continua o turno;
+/// - motivo com `limite` ou `conta` no nome: limite da conta do agente (a troca de conta segue).
+///
+/// Reinício do servidor e queda do processo não mandam `turno.fim` (a retomada solta o
+/// `rodando`), então nunca chegam aqui. `recusa` e motivo desconhecido contam.
+pub fn turno_conta_como_falha(motivo: &str) -> bool {
+    match motivo {
+        "fim" | "cancelado" | "limite_de_tokens" | "limite_de_passos" => false,
+        outro => !(outro.contains("limite") || outro.contains("conta")),
+    }
+}
+
+/// R2: julga a execução de rotina de agente pelo fim do turno dela: `fim` zera as falhas
+/// seguidas; erro do agente ([`turno_conta_como_falha`]) soma uma, e a 5ª seguida desliga a
+/// rotina com aviso no sino. Turno que não é de rotina, ou interrupção que não conta: nada.
+pub async fn julgar_turno_rotina(
+    nucleo: &NucleoDominio,
+    email: &str,
+    conversa_id: i64,
+    turno: TurnoQueFechou,
+    motivo: &str,
+    agora_s: i64,
+) -> Result<(), String> {
+    let falhou = if motivo == "fim" {
+        false
+    } else if turno_conta_como_falha(motivo) {
+        true
+    } else {
+        return Ok(());
+    };
+    let Some((execucao_id, item)) =
+        execucao_do_turno_rotina(nucleo, email, conversa_id, turno, agora_s).await?
+    else {
+        return Ok(());
+    };
+    let j = nucleo
+        .c6
+        .julgar_turno_da_execucao_a6(
+            &item.id,
+            &execucao_id,
+            falhou,
+            FREIO_ROTINA_MAX_FALHAS,
+            agora_s,
+        )
+        .await
+        .map_err(|e| format!("julgar turno da rotina: {}", e.mensagem))?;
+    if j.desligou {
+        avisar_rotina_desligada(
+            nucleo,
+            &item,
+            &execucao_id,
+            "falhas",
+            format!(
+                "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas (o turno do agente terminou com \
+                 '{}'). Veja a conversa e religue quando estiver certo.",
+                motivo.chars().take(40).collect::<String>()
+            ),
+            agora_s,
+            &RedatorSegredos::novo(),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// `C6-15.3`: no fechamento do turno de uma conversa aberta por `rotina_agente`, a linha
+/// `[avisar] <pergunta>` (fora de bloco de código, nas últimas linhas) vira aviso `atencao` no
+/// sino, com `rota_destino = /conversas/<sessao>`, segundo a `politica_aviso` do item. O aviso de
+/// conclusão do `sempre` sem `[avisar]` continua saindo no despacho; aqui só sai o chamado ao
+/// dono. `[avisar]` nunca autoriza ação (`S-8`/`S-24`): é só texto no sino.
+pub async fn avisar_fim_de_turno_rotina(
+    nucleo: &NucleoDominio,
+    email: &str,
+    conversa_id: i64,
+    sessao: &str,
+    texto_final: &str,
+    turno: TurnoQueFechou,
+    agora_s: i64,
+) -> Result<AvisoFimTurnoRotina, String> {
+    let Some((execucao_id, item)) =
+        execucao_do_turno_rotina(nucleo, email, conversa_id, turno, agora_s).await?
+    else {
+        return Ok(AvisoFimTurnoRotina::NaoEhRotina);
+    };
+
+    let sinal = unificar_sinal_aviso_turno(texto_final, None);
+    let decisao = decidir_aviso_rotina(
+        item.politica_aviso,
+        false,
+        sinal.as_ref(),
+        None,
+        Some(sessao),
+    );
+    let DecisaoAvisoRotina::Emitir {
+        motivo,
+        gravidade,
+        mensagem,
+        rota_destino,
+    } = decisao
+    else {
+        return Ok(AvisoFimTurnoRotina::Silencio);
+    };
+    if !matches!(
+        motivo,
+        MotivoDecisaoAviso::MarcadorOuFerramenta | MotivoDecisaoAviso::PoliticaSempreComMarcador
+    ) {
+        return Ok(AvisoFimTurnoRotina::Silencio);
+    }
+    // Chamado ao dono fica em "Precisa de ti": nunca abaixo de `atencao`.
+    let gravidade = if gravidade == GravidadeAviso::Critico {
+        GravidadeAviso::Critico
+    } else {
+        GravidadeAviso::Atencao
+    };
+    let rota = rota_destino.unwrap_or_else(|| format!("/agenda/rotinas/{}", item.id));
+    // Uma pergunta por texto e execução: o mesmo `[avisar]` repetido soma `ocorrencias`,
+    // outra pergunta na mesma conversa é outro aviso.
+    let marca = crate::util::sha256_hex(mensagem.as_bytes());
+    let chave_dedupe = format!("agenda.avisar:{execucao_id}:{}", &marca[..16]);
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: item.area_id.clone(),
+        origem_tipo: "rotina".to_owned(),
+        origem_id: item.id.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade,
+        chave_dedupe: chave_dedupe.chars().take(128).collect(),
+        titulo: format!("Rotina '{}' precisa de ti", item.nome)
+            .chars()
+            .take(140)
+            .collect(),
+        detalhe: mensagem.chars().take(300).collect(),
+        rota_destino: Some(rota),
+        silencioso: false,
+        origem_taxa: Some(OrigemTaxaAviso::RotinaOuScript),
+        agora_s,
+    };
+    let redator = RedatorSegredos::novo();
+    match nucleo.c6.emitir_aviso(&req, &redator).await {
+        Ok(ResultadoEmissaoAvisoC6::Aceito { aviso, .. }) => Ok(AvisoFimTurnoRotina::Emitido {
+            aviso_id: aviso.id.clone(),
+        }),
+        Ok(ResultadoEmissaoAvisoC6::Limitado { .. }) => Ok(AvisoFimTurnoRotina::Limitado),
+        Err(e) => Err(format!("emitir aviso da rotina: {}", e.codigo)),
+    }
+}
+
+// =============================================================================
+// C6-26.1 · Script disparado por evento, com contexto, sob a mesma cerca A6
+// =============================================================================
+
+/// Heartbeat do lease A6 (`C6-07.2`): renova a cada `opcoes.intervalo_heartbeat()` e, se o
+/// `fencing_token` ficar obsoleto, pede o cancelamento cooperativo do subprocesso.
+fn iniciar_heartbeat_a6(
+    nucleo: &Arc<NucleoDominio>,
+    opcoes: &OpcoesExecutorA6,
+    item_id: &str,
+    disparo: &DisparoAdquiridoA6,
+    cancelar_tx: watch::Sender<Option<MotivoCancelamento>>,
+) -> tokio::task::JoinHandle<()> {
+    let nucleo_hb = Arc::clone(nucleo);
+    let item_id_hb = item_id.to_owned();
+    let detentor_hb = opcoes.detentor_id.clone();
+    let exec_id_hb = disparo.execucao_id.clone();
+    let fencing_hb = disparo.fencing_token;
+    let ttl_hb = opcoes.lease_ttl_s;
+    let passo_hb = opcoes.intervalo_heartbeat();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(passo_hb).await;
+            let agora_s = agora_ms() / 1000;
+            if let Err(e) = nucleo_hb
+                .c6
+                .renovar_heartbeat_lease(
+                    &item_id_hb,
+                    &detentor_hb,
+                    &exec_id_hb,
+                    fencing_hb,
+                    agora_s,
+                    ttl_hb,
+                )
+                .await
+                && e.codigo == "agenda.fencing_obsoleto"
+            {
+                let _ = cancelar_tx.send(Some(MotivoCancelamento::FencingObsoleto));
+                break;
+            }
+        }
+    })
+}
+
+/// Aborta a tarefa ao sair de escopo: o heartbeat nunca sobrevive à execução que ele protege.
+struct AbortarAoSoltar(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortarAoSoltar {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Como terminou um script disparado por evento ([`executar_script_de_evento_a6`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DesfechoScriptEventoA6 {
+    /// Estado da execução: o que foi (ou seria) gravado em `agenda_execucoes_hist`.
+    pub estado: EstadoExecucaoC6,
+    pub codigo_saida: Option<i32>,
+    /// Resumo redigido da saída (`<= 4 KiB`); vazio quando o script não escreveu nada.
+    pub resumo: String,
+    /// `true` só se o processo chegou a ser lançado; `false` é a certeza de que nada rodou.
+    pub processo_lancado: bool,
+    /// `true` se a conclusão entrou no histórico sob o `fencing_token` vigente.
+    pub conclusao_gravada: bool,
+}
+
+/// Executa o script aprovado de `item` para um disparo **já adquirido** por
+/// `adquirir_disparo_a6` (`C6-26.1`), sob a mesma cerca das execuções do laço A6: registro em
+/// `em_voo` (desligamento limpo), heartbeat do lease com `fencing_token`, revalidação do selo
+/// Nível 3 antes do `spawn`, ambiente isolado de `executar_script_isolado` mais `env_contexto`,
+/// teto de `item.teto_min`, log redigido e `concluir_execucao_a6`.
+///
+/// Diferenças para o laço: quem chama espera o desfecho (precisa dele para o recibo),
+/// `proxima_em` não muda e nenhum aviso de execução sai daqui (quem chama avisa do seu jeito).
+/// A execução roda em tarefa própria: se quem chamou for derrubado no meio, o script termina e
+/// a conclusão entra no histórico do mesmo jeito.
+pub(crate) async fn executar_script_de_evento_a6(
+    nucleo: Arc<NucleoDominio>,
+    estado: Arc<EstadoExecutorA6>,
+    opcoes: OpcoesExecutorA6,
+    item: ItemAgendaRegistro,
+    disparo: DisparoAdquiridoA6,
+    env_contexto: Vec<(String, String)>,
+    vaga: OwnedSemaphorePermit,
+) -> DesfechoScriptEventoA6 {
+    // Registro síncrono em `em_voo` antes do `spawn`, como em `despachar_execucao_adquirida`.
+    let (cancelar_tx, cancelar_rx) =
+        estado.registrar(&item.id, &disparo.execucao_id, &disparo.chave_disparo);
+    let guard_desregistro = GuardDesregistroA6 {
+        estado: Arc::clone(&estado),
+        item_id: item.id.clone(),
+        execucao_id: disparo.execucao_id.clone(),
+    };
+    let tarefa = tokio::spawn(async move {
+        let desfecho = executar_script_de_evento_adquirido(
+            &nucleo,
+            &opcoes,
+            &item,
+            &disparo,
+            &env_contexto,
+            cancelar_tx,
+            cancelar_rx,
+        )
+        .await;
+        // Mesma ordem do laço: a vaga volta antes de sinalizar o desregistro.
+        drop(vaga);
+        drop(guard_desregistro);
+        desfecho
+    });
+    match tarefa.await {
+        Ok(desfecho) => desfecho,
+        // Tarefa derrubada sem desfecho: assume o pior (o processo pode ter rodado).
+        Err(_) => DesfechoScriptEventoA6 {
+            estado: EstadoExecucaoC6::Interrompida,
+            codigo_saida: None,
+            resumo: "A execução terminou sem devolver o desfecho.".to_owned(),
+            processo_lancado: true,
+            conclusao_gravada: false,
+        },
+    }
+}
+
+async fn executar_script_de_evento_adquirido(
+    nucleo: &Arc<NucleoDominio>,
+    opcoes: &OpcoesExecutorA6,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    env_contexto: &[(String, String)],
+    cancelar_tx: watch::Sender<Option<MotivoCancelamento>>,
+    cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+) -> DesfechoScriptEventoA6 {
+    let inicio = Instant::now();
+    let heartbeat = AbortarAoSoltar(iniciar_heartbeat_a6(
+        nucleo,
+        opcoes,
+        &item.id,
+        disparo,
+        cancelar_tx,
+    ));
+
+    let mut redator = RedatorSegredos::novo();
+    let (resultado, processo_lancado) = executar_item_script_com_contexto(
+        nucleo,
+        item,
+        disparo,
+        opcoes,
+        env_contexto,
+        &mut redator,
+        cancelar_rx,
+    )
+    .await;
+    drop(heartbeat);
+
+    let resumo = redator.redigir(&resultado.resumo_bruto).texto;
+    if resultado.fencing_perdido {
+        // Outro detentor assumiu o lease: nada é gravado com o `fencing_token` antigo.
+        return DesfechoScriptEventoA6 {
+            estado: resultado.estado,
+            codigo_saida: resultado.codigo_saida,
+            resumo,
+            processo_lancado,
+            conclusao_gravada: false,
+        };
+    }
+
+    let fim_s = agora_ms() / 1000;
+    let duracao_ms = i64::try_from(inicio.elapsed().as_millis()).unwrap_or(i64::MAX);
+    if let Some(ref saida) = resultado.saida_capturada {
+        let _ = nucleo
+            .c6
+            .gravar_log_execucao_capturado(
+                &disparo.execucao_id,
+                &item.id,
+                &item.pessoa,
+                disparo.fencing_token,
+                saida,
+                fim_s,
+            )
+            .await;
+    }
+    let desfecho = DesfechoExecucaoA6 {
+        item_id: &item.id,
+        execucao_id: &disparo.execucao_id,
+        fencing_token: disparo.fencing_token,
+        estado: resultado.estado,
+        codigo_saida: resultado.codigo_saida,
+        resumo_bruto: &resultado.resumo_bruto,
+        aviso_emitido: false,
+        fim_em: fim_s,
+        duracao_ms,
+        proxima_em_normal: None,
+        periodicidade_min: None,
+        eh_oneshot_transitorio: false,
+        // R2: o script disparado por evento também desliga na 5ª falha seguida.
+        disjuntor_max_falhas: eh_rotina_com_freio(item.tipo).then_some(FREIO_ROTINA_MAX_FALHAS),
+    };
+    let conclusao_gravada = match nucleo.c6.concluir_execucao_a6(&desfecho, &redator).await {
+        Ok(concl) => {
+            if concl.disjuntor_aberto {
+                avisar_rotina_desligada(
+                    nucleo,
+                    item,
+                    &disparo.execucao_id,
+                    "falhas",
+                    format!(
+                        "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Veja a última execução \
+                         e religue quando estiver certo."
+                    ),
+                    fim_s,
+                    &redator,
+                )
+                .await;
+            }
+            true
+        }
+        Err(e) => {
+            crate::util::registrar(&format!(
+                "c6_executor: conclusão da execução por evento {} não gravada ({})",
+                disparo.execucao_id, e.codigo
+            ));
+            false
+        }
+    };
+    DesfechoScriptEventoA6 {
+        estado: resultado.estado,
+        codigo_saida: resultado.codigo_saida,
+        resumo,
+        processo_lancado,
+        conclusao_gravada,
+    }
+}
+
+/// Fecha, **sem lançar nada**, um disparo já adquirido por `adquirir_disparo_a6` (`C6-26.1`):
+/// grava `falhou` com o `codigo_saida` e o `resumo` dados e devolve o lease do item. É a saída de
+/// quem adquire o disparo e, na última conferência antes do lançamento, descobre que não pode
+/// mais executar. Devolve `false` se a conclusão não entrou no histórico (a linha fica `rodando`
+/// até o lease vencer).
+pub(crate) async fn concluir_disparo_sem_lancar_a6(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    disparo: &DisparoAdquiridoA6,
+    codigo_saida: i32,
+    resumo: &str,
+) -> bool {
+    let redator = RedatorSegredos::novo();
+    let desfecho = DesfechoExecucaoA6 {
+        item_id: &item.id,
+        execucao_id: &disparo.execucao_id,
+        fencing_token: disparo.fencing_token,
+        estado: EstadoExecucaoC6::Falhou,
+        codigo_saida: Some(codigo_saida),
+        resumo_bruto: resumo,
+        aviso_emitido: false,
+        fim_em: agora_ms() / 1000,
+        duracao_ms: 0,
+        proxima_em_normal: None,
+        periodicidade_min: None,
+        eh_oneshot_transitorio: false,
+        disjuntor_max_falhas: None,
+    };
+    match nucleo.c6.concluir_execucao_a6(&desfecho, &redator).await {
+        Ok(_) => true,
+        Err(e) => {
+            crate::util::registrar(&format!(
+                "c6_executor: disparo {} fechado sem lançar não entrou no histórico ({})",
+                disparo.execucao_id, e.codigo
+            ));
+            false
+        }
+    }
+}

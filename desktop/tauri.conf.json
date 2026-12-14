@@ -1,0 +1,59 @@
+{
+  "productName": "CorpPane",
+  "version": "0.1.0",
+  "identifier": "com.orquestrador.desktop",
+  "build": {
+    "frontendDist": "../crates/servico/web"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "principal",
+        "title": "CorpPane",
+        "url": "index.html",
+        "visible": false,
+        "width": 1280,
+        "height": 840,
+        "minWidth": 1024,
+        "minHeight": 600,
+        "center": true,
+        "resizable": true,
+        "decorations": true,
+        "devtools": false,
+        "dragDropEnabled": true,
+        "useHttpsScheme": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: orq-midia: http://orq-midia.localhost; media-src 'self' orq-midia: http://orq-midia.localhost; connect-src 'self' ipc: http://ipc.localhost; frame-src 'self' orq-midia: http://orq-midia.localhost; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types nucleo",
+      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: orq-midia: http://orq-midia.localhost; media-src 'self' orq-midia: http://orq-midia.localhost; connect-src 'self' ipc: http://ipc.localhost; frame-src 'self' orq-midia: http://orq-midia.localhost; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types nucleo",
+      "dangerousDisableAssetCspModification": false,
+      "freezePrototype": true,
+      "assetProtocol": {
+        "enable": false,
+        "scope": []
+      },
+      "pattern": {
+        "use": "isolation",
+        "options": {
+          "dir": "isolation-dist"
+        }
+      },
+      "capabilities": [
+        "principal"
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      }
+    }
+  }
+}

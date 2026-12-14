@@ -1,0 +1,1966 @@
+// Implementação modular das 25 ações fechadas (ACOES_CHROME) da Extensão Chrome MV3 v0.4.2.
+// Compatível com crates/navegadores/src/chrome.rs e CADERNO-7 §5 (C7-20..C7-23).
+// - Construção 100% segura de DOM e execução na aba sem sinks inseguros nem mutação de estilo inline.
+// - Agrupamento automático em chrome.tabGroups roxo ("CorpPane", color: "purple").
+// - 3 modos: todas, grupo e aprovar.
+// - Abertura em 2º plano (ativa: false) com Emulation.setFocusEmulationEnabled.
+// - Ocultamento automático do overlay durante print/capturar (try/finally).
+// - Cookies por padrão apenas metadados (sem value/storage) + filtro cross-domain.
+// - transferir_arquivo estritamente limitado à allowlist_transfer (nasce vazia []).
+// - Ação dedicada `muse`: opera estritamente https://muse.ai/* com ponte MAIN sob demanda,
+//   watcher por MutationObserver e trava dupla em cartões de aprovação.
+
+import {
+  dominioRaiz,
+  filtrarCookiesPorDominios,
+  filtrarStoragePorDominios,
+  hostCasaComDominios,
+  normalizarDominio,
+  validarUrlNavegacao,
+  validarUrlTransferencia,
+} from './dominios.js';
+import { estimarBytesImagemBase64, MAX_PRINT_BYTES, VERSAO_EXTENSAO } from './protocolo.js';
+import { PRODUTO } from './produto.js';
+import {
+  HOST_MUSE,
+  LIMITES_MUSE,
+  OPERACOES_MUSE_ESCRITA,
+  URL_MUSE_INICIAL,
+  classificarCartaoAprovacaoMuse,
+  decidirAprovacaoMuse,
+  ehUrlMuse,
+  fnMuseAbrirConversa,
+  fnMuseClicarAprovacao,
+  fnMuseEnviarMensagem,
+  fnMuseEsperarEvento,
+  fnMuseExpandirPendentePainel,
+  fnMuseInspecionarCartaoAprovacao,
+  fnMuseInstalarPonteMain,
+  fnMuseLerEstado,
+  fnMuseLerMensagens,
+  fnMuseListarConversas,
+  fnMuseNovaConversa,
+  fnMusePararGeracao,
+  normalizarOperacaoMuse,
+  normalizarPoliticaAprovacaoMuse,
+} from './muse.js';
+
+export const ACOES_CHROME = Object.freeze([
+  'estado',
+  'ajuda',
+  'listar_abas',
+  'abrir',
+  'navegar',
+  'ativar_aba',
+  'fechar_aba',
+  'ler',
+  'capturar',
+  'print',
+  'clicar',
+  'digitar',
+  'preencher',
+  'selecionar',
+  'tecla',
+  'rolar',
+  'esperar',
+  'avaliar',
+  'cookies',
+  'rede',
+  'console',
+  'transferir_arquivo',
+  'baixar',
+  'limpar_destaques',
+  'muse',
+]);
+
+export const ACOES_MUTAVEIS = new Set([
+  'abrir',
+  'navegar',
+  'ativar_aba',
+  'fechar_aba',
+  'clicar',
+  'digitar',
+  'preencher',
+  'selecionar',
+  'tecla',
+  'rolar',
+  'avaliar',
+  'transferir_arquivo',
+  'baixar',
+]);
+
+// Ações de escrita/sensíveis que exigem aprovação explícita em mensageiros pessoais protegidos
+// mesmo fora do modo "aprovar" (`avaliar` é bloqueado diretamente nesses domínios).
+export const ACOES_ESCRITA_MENSAGEIRO = new Set([
+  'clicar',
+  'digitar',
+  'preencher',
+  'selecionar',
+  'tecla',
+  'transferir_arquivo',
+  'baixar',
+]);
+
+export const TITULO_GRUPO_ABAS = PRODUTO;
+export const COR_GRUPO_ABAS = 'purple';
+export const MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
+export const TIMEOUT_TRANSFER_MS = 95_000;
+
+function extrairTabIdParam(params) {
+  const cru = params?.tabId ?? params?.tab_id;
+  if (cru === undefined || cru === null || cru === '') return null;
+  const n = Number(cru);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function extrairHost(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function sanitizarNomeArquivoDownload(cru) {
+  if (typeof cru !== 'string' || !cru.trim()) return undefined;
+  const base = cru
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .slice(0, 120);
+  return base || undefined;
+}
+
+function aguardarMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function arrayBufferParaBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const bloco = 0x8000;
+  for (let i = 0; i < bytes.length; i += bloco) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + bloco));
+  }
+  return btoa(bin);
+}
+
+// ---------- Funções estáticas injetadas via chrome.scripting.executeScript ----------
+// Regras C7-29.4: somente createElement, textContent e classes/atributos CSS.
+
+function fnLerPagina(maxChars) {
+  const limite = Math.min(64_000, Math.max(500, Number(maxChars) || 18_000));
+  const selecao = String(window.getSelection?.()?.toString?.() || '').trim().slice(0, 4_000);
+  const textoBruto = String(document.body?.innerText || document.documentElement?.innerText || '').trim();
+  const truncado = textoBruto.length > limite;
+  const texto = truncado ? textoBruto.slice(0, limite) : textoBruto;
+  const links = Array.from(document.querySelectorAll('a[href]'))
+    .slice(0, 40)
+    .map((a) => ({
+      texto: String(a.textContent || '').trim().slice(0, 120),
+      href: String(a.href || '').slice(0, 512),
+    }))
+    .filter((l) => l.href.startsWith('http://') || l.href.startsWith('https://'));
+  return {
+    titulo: String(document.title || '').slice(0, 240),
+    url: String(location.href || '').slice(0, 2048),
+    selecao,
+    texto,
+    truncado,
+    links,
+  };
+}
+
+function fnDestacarEClicar(seletor, textoAlvo, x, y) {
+  const idCss = '__orq_destaque_css';
+  if (!document.getElementById(idCss)) {
+    const st = document.createElement('style');
+    st.id = idCss;
+    st.textContent = '[data-orq-destaque="1"]{outline:2px solid #7c3aed !important;outline-offset:2px !important;}';
+    (document.head || document.documentElement).append(st);
+  }
+  let el = null;
+  if (seletor) {
+    el = document.querySelector(seletor);
+  } else if (textoAlvo) {
+    const alvoLower = String(textoAlvo).trim().toLowerCase();
+    const candidatos = document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"], label, summary');
+    for (const c of candidatos) {
+      const txt = String(c.textContent || c.getAttribute('aria-label') || c.value || '').trim().toLowerCase();
+      if (txt && (txt === alvoLower || txt.includes(alvoLower))) {
+        el = c;
+        break;
+      }
+    }
+  } else if (typeof x === 'number' && typeof y === 'number') {
+    el = document.elementFromPoint(x, y);
+  }
+  if (!el) return { ok: false, erro: 'Elemento não encontrado na página.' };
+  el.setAttribute('data-orq-destaque', '1');
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  }
+  if (typeof el.focus === 'function') el.focus();
+  if (typeof el.click === 'function') el.click();
+  else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  const r = el.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+  return {
+    ok: true,
+    tag: String(el.tagName || '').toLowerCase(),
+    texto: String(el.textContent || el.getAttribute?.('aria-label') || '').trim().slice(0, 120),
+    caixa: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
+  };
+}
+
+function fnDigitarOuPreencher(itens, limparAntes, enviarEnter) {
+  const idCss = '__orq_destaque_css';
+  if (!document.getElementById(idCss)) {
+    const st = document.createElement('style');
+    st.id = idCss;
+    st.textContent = '[data-orq-destaque="1"]{outline:2px solid #7c3aed !important;outline-offset:2px !important;}';
+    (document.head || document.documentElement).append(st);
+  }
+  const definirValorNativo = (el, val) => {
+    const proto = el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : el instanceof HTMLInputElement
+        ? HTMLInputElement.prototype
+        : null;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc && typeof desc.set === 'function') {
+      desc.set.call(el, val);
+    } else if ('value' in el) {
+      el.value = val;
+    } else if (el.isContentEditable) {
+      el.textContent = val;
+    }
+  };
+
+  const preenchidos = [];
+  for (const item of itens) {
+    const el = item.seletor ? document.querySelector(item.seletor) : document.activeElement;
+    if (!el || el === document.body) {
+      return { ok: false, erro: `Campo não encontrado: ${item.seletor || '(foco atual)'}` };
+    }
+    el.setAttribute('data-orq-destaque', '1');
+    if (typeof el.focus === 'function') el.focus();
+    const anterior = 'value' in el ? String(el.value ?? '') : String(el.textContent ?? '');
+    const novoValor = limparAntes ? String(item.valor ?? '') : `${anterior}${String(item.valor ?? '')}`;
+    definirValorNativo(el, novoValor);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (enviarEnter) {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+      if (el.form && typeof el.form.requestSubmit === 'function') {
+        el.form.requestSubmit();
+      }
+    }
+    preenchidos.push({ seletor: item.seletor || 'ativo', tamanho: novoValor.length });
+  }
+  return { ok: true, preenchidos };
+}
+
+function fnSelecionar(seletor, valor, rotulo) {
+  const el = document.querySelector(seletor);
+  if (!el || el.tagName !== 'SELECT') {
+    return { ok: false, erro: `Seletor não aponta para <select>: ${seletor}` };
+  }
+  const opcoes = Array.from(el.options || []);
+  let escolhida = null;
+  if (valor !== undefined && valor !== null) {
+    escolhida = opcoes.find((o) => o.value === String(valor));
+  }
+  if (!escolhida && rotulo) {
+    const rLow = String(rotulo).trim().toLowerCase();
+    escolhida = opcoes.find((o) => String(o.textContent || '').trim().toLowerCase() === rLow || String(o.textContent || '').trim().toLowerCase().includes(rLow));
+  }
+  if (!escolhida) return { ok: false, erro: 'Opção não encontrada no <select>.' };
+  el.setAttribute('data-orq-destaque', '1');
+  el.value = escolhida.value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true, valor: escolhida.value, rotulo: String(escolhida.textContent || '').trim() };
+}
+
+function fnEnviarTecla(tecla, modificadores) {
+  const alvo = document.activeElement || document.body || document.documentElement;
+  const opts = {
+    key: String(tecla || 'Enter'),
+    code: String(tecla || 'Enter'),
+    ctrlKey: Boolean(modificadores?.ctrl),
+    altKey: Boolean(modificadores?.alt),
+    shiftKey: Boolean(modificadores?.shift),
+    metaKey: Boolean(modificadores?.meta),
+    bubbles: true,
+    cancelable: true,
+  };
+  alvo.dispatchEvent(new KeyboardEvent('keydown', opts));
+  alvo.dispatchEvent(new KeyboardEvent('keyup', opts));
+  return { ok: true, tecla: opts.key };
+}
+
+function fnRolar(dx, dy, para, seletor) {
+  if (seletor) {
+    const el = document.querySelector(seletor);
+    if (!el) return { ok: false, erro: `Elemento para rolagem não encontrado: ${seletor}` };
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  } else if (para === 'topo') {
+    window.scrollTo(0, 0);
+  } else if (para === 'fim') {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+  } else {
+    window.scrollBy(Number(dx) || 0, Number(dy) || 400);
+  }
+  return { ok: true, scroll_x: Math.round(window.scrollX), scroll_y: Math.round(window.scrollY) };
+}
+
+function fnVerificarCondicaoEspera(seletor, texto, ausente) {
+  let presente = false;
+  if (seletor) {
+    presente = Boolean(document.querySelector(seletor));
+  } else if (texto) {
+    const corpo = String(document.body?.innerText || '').toLowerCase();
+    presente = corpo.includes(String(texto).toLowerCase());
+  }
+  return ausente ? !presente : presente;
+}
+
+function fnLimparDestaques() {
+  const marcados = document.querySelectorAll('[data-orq-destaque]');
+  for (const el of marcados) el.removeAttribute('data-orq-destaque');
+  const st = document.getElementById('__orq_destaque_css');
+  if (st) st.remove();
+  return { removidos: marcados.length };
+}
+
+function fnExtrairLocalStorage() {
+  try {
+    const mapa = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k !== null) {
+        const v = localStorage.getItem(k);
+        if (typeof v === 'string') mapa[k] = v;
+      }
+    }
+    return { origin: location.origin, localStorage: mapa };
+  } catch {
+    return null;
+  }
+}
+
+function fnAplicarArquivoEmInput(seletor, nomeArquivo, mime, b64) {
+  const input = seletor ? document.querySelector(seletor) : document.querySelector('input[type="file"]');
+  if (!input || input.tagName !== 'INPUT' || input.type !== 'file') {
+    return { ok: false, erro: 'Campo <input type="file"> não encontrado na aba.' };
+  }
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  const arquivo = new File([arr], nomeArquivo, { type: mime || 'application/octet-stream' });
+  const dt = new DataTransfer();
+  dt.items.add(arquivo);
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true, nome: arquivo.name, bytes: arquivo.size, mime: arquivo.type };
+}
+
+/**
+ * Cria o executor completo das 24 ações sobre `chromeApi` (real ou mock em testes).
+ */
+export function criarExecutorAcoes({
+  chromeApi,
+  armazenamento,
+  fetchImpl = globalThis.fetch,
+  solicitarAprovacao = null,
+  notificarOverlay = null,
+  ocultarOverlayParaCaptura = null,
+  buffersDebugger = null,
+}) {
+  const debuggerAnexado = new Set();
+  const buffers = buffersDebugger || {
+    rede: new Map(), // tabId -> Array
+    console: new Map(), // tabId -> Array
+  };
+
+  function garantirBuffer(mapa, tabId) {
+    if (!mapa.has(tabId)) mapa.set(tabId, []);
+    return mapa.get(tabId);
+  }
+
+  async function garantirGrupoRoxo(tabId) {
+    if (!chromeApi?.tabs?.group || !chromeApi?.tabGroups?.update) return null;
+    const estado = await armazenamento.lerEstadoSessao();
+    let grupoId = estado.grupo_id;
+
+    if (typeof grupoId === 'number' && chromeApi.tabGroups.get) {
+      try {
+        const g = await chromeApi.tabGroups.get(grupoId);
+        if (!g || g.id !== grupoId) grupoId = null;
+      } catch {
+        grupoId = null;
+      }
+    }
+
+    const opcoes = grupoId !== null ? { tabIds: [tabId], groupId: grupoId } : { tabIds: [tabId] };
+    const novoGrupoId = await chromeApi.tabs.group(opcoes);
+    await chromeApi.tabGroups.update(novoGrupoId, {
+      title: TITULO_GRUPO_ABAS,
+      color: COR_GRUPO_ABAS,
+    });
+    if (novoGrupoId !== estado.grupo_id) {
+      await armazenamento.salvarEstadoSessao({ grupo_id: novoGrupoId });
+    }
+    return novoGrupoId;
+  }
+
+  async function listarAbasVisiveis(cfg) {
+    const todas = (await chromeApi.tabs.query({})) || [];
+    const estado = await armazenamento.lerEstadoSessao();
+    const grupoId = estado.grupo_id;
+
+    return todas.filter((t) => {
+      const host = extrairHost(t.url || '');
+      if (host && cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+        return false;
+      }
+      if (cfg.modo === 'grupo') {
+        return typeof grupoId === 'number' && t.groupId === grupoId;
+      }
+      return true;
+    });
+  }
+
+  async function obterDominiosDoGrupoRoxo(cfg) {
+    const estado = await armazenamento.lerEstadoSessao();
+    const grupoId = estado.grupo_id;
+    if (typeof grupoId !== 'number') return [];
+    const todas = (await chromeApi.tabs.query({})) || [];
+    const doms = new Set();
+    for (const t of todas) {
+      if (t.groupId !== grupoId || !t.url) continue;
+      const host = normalizarDominio(t.url);
+      if (!host) continue;
+      if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+        continue;
+      }
+      doms.add(host);
+      if (host.startsWith('www.')) {
+        const semWww = normalizarDominio(host.slice(4));
+        if (semWww && !(cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(semWww, cfg.dominios_bloqueados))) {
+          doms.add(semWww);
+        }
+      }
+    }
+    return [...doms];
+  }
+
+  /**
+   * Retorna exclusivamente os hosts exatos das abas no grupo roxo (sem strip de `www.`),
+   * usado por `baixar` para cumprir C7-20.3 sem liberar subdomínios irmãos.
+   */
+  async function obterHostsExatosDoGrupoRoxo(cfg) {
+    const estado = await armazenamento.lerEstadoSessao();
+    const grupoId = estado.grupo_id;
+    if (typeof grupoId !== 'number') return new Set();
+    const todas = (await chromeApi.tabs.query({})) || [];
+    const hosts = new Set();
+    for (const t of todas) {
+      if (t.groupId !== grupoId || !t.url) continue;
+      const host = normalizarDominio(t.url);
+      if (!host) continue;
+      if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+        continue;
+      }
+      hosts.add(host);
+    }
+    return hosts;
+  }
+
+  async function resolverAbaAlvo(params, cfg, exigirExistente = true) {
+    const tabIdParam = extrairTabIdParam(params);
+    const estado = await armazenamento.lerEstadoSessao();
+    const grupoId = estado.grupo_id;
+
+    let aba = null;
+    if (tabIdParam !== null) {
+      try {
+        aba = await chromeApi.tabs.get(tabIdParam);
+      } catch {
+        aba = null;
+      }
+    } else {
+      const ativas = (await chromeApi.tabs.query({ active: true, currentWindow: true })) || [];
+      aba = ativas[0] || null;
+      if (cfg.modo === 'grupo' && (!aba || aba.groupId !== grupoId)) {
+        const abasGrupo = await listarAbasVisiveis(cfg);
+        aba = abasGrupo.find((t) => t.active) || abasGrupo[0] || null;
+      }
+    }
+
+    if (!aba) {
+      if (exigirExistente) throw new Error('Nenhuma aba disponível para executar esta ação.');
+      return null;
+    }
+
+    const host = extrairHost(aba.url || '');
+    if (host && cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+      throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${host}`);
+    }
+    if (cfg.modo === 'grupo' && (typeof grupoId !== 'number' || aba.groupId !== grupoId)) {
+      throw new Error(`Modo grupo ativo: a aba selecionada não pertence ao grupo roxo ${PRODUTO}.`);
+    }
+    return aba;
+  }
+
+  async function anexarDebugger(tabId, cfg) {
+    if (!cfg.usar_debugger || !chromeApi?.debugger?.attach) return false;
+    if (debuggerAnexado.has(tabId)) return true;
+    try {
+      await chromeApi.debugger.attach({ tabId }, '1.3');
+      debuggerAnexado.add(tabId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function desanexarDebugger(tabId) {
+    if (!debuggerAnexado.has(tabId) || !chromeApi?.debugger?.detach) return;
+    try {
+      await chromeApi.debugger.detach({ tabId });
+    } catch {
+      // ignora se já desconectado
+    } finally {
+      debuggerAnexado.delete(tabId);
+    }
+  }
+
+  async function desanexarTodosDebuggers() {
+    for (const tabId of [...debuggerAnexado]) {
+      await desanexarDebugger(tabId);
+    }
+  }
+
+  async function aplicarFocoEmuladoSegundoPlano(tabId, cfg) {
+    const ok = await anexarDebugger(tabId, cfg);
+    if (!ok || !chromeApi?.debugger?.sendCommand) return false;
+    try {
+      await chromeApi.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function verificarDominioNovoSeNecessario(
+    dominio,
+    acao,
+    contexto,
+    cfg,
+    prazoRestanteMs = null,
+    decorridoMs = 0,
+  ) {
+    if (!cfg.perguntar_dominio_novo || !dominio) return false;
+    if (hostCasaComDominios(dominio, cfg.dominios_autorizados)) return false;
+    if (!solicitarAprovacao) return false;
+
+    const decisao = await solicitarAprovacao({
+      tipo: 'dominio_novo',
+      acao,
+      dominio,
+      contexto,
+      prazo_restante_ms: prazoRestanteMs,
+      decorrido_ms: decorridoMs,
+    });
+    if (decisao?.expirado) {
+      throw new Error(`Aprovação expirada por tempo limite para o domínio "${dominio}".`);
+    }
+    if (decisao?.cancelado) {
+      throw new Error('Aprovação cancelada ao pausar ou parar a extensão.');
+    }
+    if (!decisao || decisao.decisao === 'negar') {
+      throw new Error(`Acesso ao domínio novo "${dominio}" negado pela pessoa.`);
+    }
+    if (decisao.decisao === 'sempre') {
+      await armazenamento.salvarConfig({
+        dominios_autorizados: [...cfg.dominios_autorizados, dominio],
+      });
+    }
+    return true;
+  }
+
+  function hostEmMensageiroProtegido(host, cfg) {
+    const h = normalizarDominio(host || '');
+    if (!h) return '';
+    const lista = Array.isArray(cfg?.mensageiros_protegidos) ? cfg.mensageiros_protegidos : [];
+    if (lista.length === 0) return '';
+    return hostCasaComDominios(h, lista) ? h : '';
+  }
+
+  // Para cookies: domínio pai (ex.: whatsapp.com) também abrange cookies enviados a web.whatsapp.com.
+  function dominioAbrangeMensageiroProtegido(dom, cfg) {
+    const d = normalizarDominio(dom || '');
+    if (!d) return '';
+    const lista = Array.isArray(cfg?.mensageiros_protegidos) ? cfg.mensageiros_protegidos : [];
+    for (const item of lista) {
+      const m = normalizarDominio(item || '');
+      if (!m) continue;
+      if (d === m || d.endsWith('.' + m) || m.endsWith('.' + d)) return m;
+    }
+    return '';
+  }
+
+  async function verificarAprovacaoMensageiroProtegido(
+    acao,
+    host,
+    params,
+    contexto,
+    cfg,
+    prazoRestanteMs = null,
+    decorridoMs = 0,
+  ) {
+    const mensageiro = hostEmMensageiroProtegido(host, cfg);
+    if (!mensageiro || !solicitarAprovacao) return false;
+
+    const decisao = await solicitarAprovacao({
+      tipo: 'mensageiro_protegido',
+      acao,
+      dominio: mensageiro,
+      contexto,
+      resumo: String(params?.url || params?.seletor || params?.selector || params?.texto || params?.text || params?.tecla || acao).slice(0, 140),
+      prazo_restante_ms: prazoRestanteMs,
+      decorrido_ms: decorridoMs,
+    });
+    if (decisao?.expirado) {
+      throw new Error(`Aprovação expirada por tempo limite para "${acao}" em mensageiro pessoal protegido (${mensageiro}).`);
+    }
+    if (decisao?.cancelado) {
+      throw new Error('Aprovação cancelada ao pausar ou parar a extensão.');
+    }
+    if (!decisao || decisao.decisao === 'negar') {
+      throw new Error(`Ação "${acao}" em mensageiro pessoal protegido (${mensageiro}) negada pela pessoa.`);
+    }
+    return true;
+  }
+
+  async function verificarAprovacaoModoAprovar(
+    acao,
+    params,
+    contexto,
+    cfg,
+    prazoRestanteMs = null,
+    decorridoMs = 0,
+  ) {
+    if (cfg.modo !== 'aprovar') return false;
+    const mutavel = ACOES_MUTAVEIS.has(acao) || (acao === 'cookies' && params?.apenasMetadados === false);
+    if (!mutavel || !solicitarAprovacao) return false;
+
+    const decisao = await solicitarAprovacao({
+      tipo: 'acao_mutavel',
+      acao,
+      contexto,
+      resumo: String(params?.url || params?.seletor || params?.tecla || acao).slice(0, 140),
+      prazo_restante_ms: prazoRestanteMs,
+      decorrido_ms: decorridoMs,
+    });
+    if (decisao?.expirado) {
+      throw new Error(`Aprovação expirada por tempo limite para a ação "${acao}".`);
+    }
+    if (decisao?.cancelado) {
+      throw new Error('Aprovação cancelada ao pausar ou parar a extensão.');
+    }
+    if (!decisao || decisao.decisao === 'negar') {
+      throw new Error(`Ação "${acao}" negada no modo de aprovação humana.`);
+    }
+    return true;
+  }
+
+  /**
+   * Baixa o arquivo em `transferir_arquivo` sem seguir redirecionamentos (`redirect: 'error'`).
+   * Comportamento fail-closed uniforme em Chromium real (onde `redirect: 'manual'` devolve
+   * `opaqueredirect` para qualquer 3xx) e em Node: o agente deve informar sempre a URL final
+   * já autorizada em `allowlist_transfer`.
+   */
+  async function buscarArquivoTransferenciaSeguro(urlInicial, allowlistTransfer, signal) {
+    let resp;
+    try {
+      resp = await fetchImpl(urlInicial, {
+        method: 'GET',
+        credentials: 'omit',
+        redirect: 'error',
+        signal,
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw new Error('Tempo esgotado ao baixar arquivo em transferir_arquivo.');
+      }
+      throw new Error(
+        'Redirecionamento bloqueado ou falha de rede em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
+      );
+    }
+
+    if (resp.type === 'opaqueredirect' || resp.redirected || (resp.status >= 300 && resp.status < 400)) {
+      throw new Error(
+        'Redirecionamento bloqueado em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
+      );
+    }
+
+    let urlFinal = urlInicial;
+    if (resp.url) {
+      const vFinal = validarUrlTransferencia(resp.url, allowlistTransfer);
+      if (!vFinal.ok) {
+        throw new Error(`Destino final bloqueado em transferir_arquivo: ${vFinal.erro}`);
+      }
+      urlFinal = vFinal.url;
+    }
+
+    return { resp, urlFinal };
+  }
+
+  async function capturarImagemAba(aba, params, cfg) {
+    const tabId = aba.id;
+    const paginaInteira = Boolean(params?.pagina_inteira || params?.fullPage);
+
+    const tentarCaptura = async () => {
+      // 1. Preferência: CDP Page.captureScreenshot (funciona inclusive em aba 2º plano ativa: false)
+      if (cfg.usar_debugger && chromeApi?.debugger?.sendCommand && (await anexarDebugger(tabId, cfg))) {
+        const opcoesPng = { format: 'png', captureBeyondViewport: paginaInteira };
+        const resPng = await chromeApi.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', opcoesPng);
+        if (resPng?.data) {
+          const dataUrlPng = `data:image/png;base64,${resPng.data}`;
+          const bytesPng = estimarBytesImagemBase64(dataUrlPng);
+          if (bytesPng <= MAX_PRINT_BYTES) {
+            return { imagemBase64: dataUrlPng, formato: 'png', bytes: bytesPng };
+          }
+        }
+        // Recua para JPEG com qualidade progressiva para respeitar estritamente <= 4 MiB
+        for (const quality of [80, 62, 45]) {
+          const resJpg = await chromeApi.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
+            format: 'jpeg',
+            quality,
+            captureBeyondViewport: paginaInteira,
+          });
+          if (resJpg?.data) {
+            const dataUrlJpg = `data:image/jpeg;base64,${resJpg.data}`;
+            const bytesJpg = estimarBytesImagemBase64(dataUrlJpg);
+            if (bytesJpg <= MAX_PRINT_BYTES) {
+              return { imagemBase64: dataUrlJpg, formato: 'jpeg', bytes: bytesJpg };
+            }
+          }
+        }
+        throw new Error('Print da aba excedeu o limite máximo de 4 MiB.');
+      }
+
+      // 2. Fallback: chrome.tabs.captureVisibleTab
+      if (chromeApi?.tabs?.captureVisibleTab) {
+        const dataUrlPng = await chromeApi.tabs.captureVisibleTab(aba.windowId, { format: 'png' });
+        const bytesPng = estimarBytesImagemBase64(dataUrlPng);
+        if (bytesPng <= MAX_PRINT_BYTES) {
+          return { imagemBase64: dataUrlPng, formato: 'png', bytes: bytesPng };
+        }
+        const dataUrlJpg = await chromeApi.tabs.captureVisibleTab(aba.windowId, { format: 'jpeg', quality: 75 });
+        const bytesJpg = estimarBytesImagemBase64(dataUrlJpg);
+        if (bytesJpg <= MAX_PRINT_BYTES) {
+          return { imagemBase64: dataUrlJpg, formato: 'jpeg', bytes: bytesJpg };
+        }
+        throw new Error('Print da aba excedeu o limite máximo de 4 MiB.');
+      }
+
+      throw new Error('API de captura de tela indisponível neste navegador.');
+    };
+
+    if (ocultarOverlayParaCaptura) {
+      await ocultarOverlayParaCaptura(tabId, true);
+    }
+    try {
+      return await tentarCaptura();
+    } finally {
+      if (ocultarOverlayParaCaptura) {
+        await ocultarOverlayParaCaptura(tabId, false);
+      }
+    }
+  }
+
+  async function executarNaPagina(tabId, func, args = []) {
+    if (!chromeApi?.scripting?.executeScript) {
+      throw new Error('chrome.scripting indisponível.');
+    }
+    const res = await chromeApi.scripting.executeScript({
+      target: { tabId },
+      func,
+      args,
+    });
+    return res?.[0]?.result;
+  }
+
+  async function executarNaPaginaMain(tabId, func, args = []) {
+    if (!chromeApi?.scripting?.executeScript) {
+      throw new Error('chrome.scripting indisponível.');
+    }
+    const res = await chromeApi.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func,
+      args,
+    });
+    return res?.[0]?.result;
+  }
+
+  async function resolverAbaMuse(params, cfg, exigirExistente = true) {
+    if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(HOST_MUSE, cfg.dominios_bloqueados)) {
+      throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${HOST_MUSE}`);
+    }
+    const tabIdParam = extrairTabIdParam(params);
+    const estado = await armazenamento.lerEstadoSessao();
+    const grupoId = estado.grupo_id;
+
+    let aba = null;
+    if (tabIdParam !== null) {
+      try {
+        aba = await chromeApi.tabs.get(tabIdParam);
+      } catch {
+        aba = null;
+      }
+      if (aba && !ehUrlMuse(aba.url || '')) {
+        throw new Error('A ação muse só opera abas em https://muse.ai/*.');
+      }
+      if (aba && cfg.modo === 'grupo' && (typeof grupoId !== 'number' || aba.groupId !== grupoId)) {
+        throw new Error(`Modo grupo ativo: a aba Muse não pertence ao grupo roxo ${PRODUTO}.`);
+      }
+    } else {
+      const visiveis = await listarAbasVisiveis(cfg);
+      const abasMuse = visiveis.filter((t) => ehUrlMuse(t.url || ''));
+      aba = abasMuse.find((t) => t.active) || abasMuse[0] || null;
+    }
+
+    if (!aba) {
+      if (exigirExistente) {
+        throw new Error('Nenhuma aba https://muse.ai aberta. Use operacao: "abrir" para iniciar a Meta Muse AI.');
+      }
+      return null;
+    }
+    return aba;
+  }
+
+  async function garantirPonteMuseMain(tabId, forcarCota = false) {
+    try {
+      return await executarNaPaginaMain(tabId, fnMuseInstalarPonteMain, [Boolean(forcarCota)]);
+    } catch {
+      return null;
+    }
+  }
+
+  async function verificarAprovacaoCartaoMuse(cartao, classificacao, contexto, cfg, prazoRestanteMs, decorridoMs) {
+    if (!solicitarAprovacao) {
+      throw new Error('Canal de aprovação humana indisponível no Side Panel para confirmar ação na Meta Muse AI.');
+    }
+    const resumoCurto = `${cartao.titulo}${cartao.botao_primario ? ` (${cartao.botao_primario})` : ''}`.slice(0, 140);
+    const contextoCartao = [
+      `Risco: ${classificacao}`,
+      cartao.texto ? cartao.texto.slice(0, 220) : '',
+      contexto ? `Pedido: ${contexto}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 420);
+
+    const decisao = await solicitarAprovacao({
+      tipo: 'muse_aprovacao',
+      acao: 'muse:aprovar',
+      dominio: HOST_MUSE,
+      resumo: resumoCurto,
+      contexto: contextoCartao,
+      prazo_restante_ms: prazoRestanteMs,
+      decorrido_ms: decorridoMs,
+    });
+    if (decisao?.expirado) {
+      throw new Error('Aprovação expirada por tempo limite para o cartão da Meta Muse AI.');
+    }
+    if (decisao?.cancelado) {
+      throw new Error('Aprovação cancelada ao pausar ou parar a extensão.');
+    }
+    if (!decisao || decisao.decisao === 'negar') {
+      throw new Error('Aprovação do cartão na Meta Muse AI negada pela pessoa.');
+    }
+    return true;
+  }
+
+  /** Despacha um comando da lista fechada de 25 ações (`ACOES_CHROME`). */
+  async function executarComando(cmd) {
+    const acao = String(cmd?.acao || '').trim();
+    const params = cmd?.parametros && typeof cmd.parametros === 'object' ? cmd.parametros : {};
+    const contexto = String(cmd?.contexto || '').trim();
+
+    if (!ACOES_CHROME.includes(acao)) {
+      return { ok: false, dados: {}, erro: `Ação de Chrome não reconhecida: "${acao}".` };
+    }
+
+    const cfg = await armazenamento.lerConfig();
+    if (cfg.pausada && acao !== 'estado') {
+      return { ok: false, dados: {}, erro: 'Extensão pausada pela pessoa.' };
+    }
+
+    // Consome apenas o prazo restante confiável de topo do servidor (nunca `params.prazo_ms` do agente).
+    const prazoRestanteBruto =
+      typeof cmd?.prazo_restante_ms === 'number'
+        ? cmd.prazo_restante_ms
+        : typeof cmd?.prazoRestanteMs === 'number'
+          ? cmd.prazoRestanteMs
+          : null;
+    const prazoRestanteInicial =
+      prazoRestanteBruto !== null && Number.isFinite(prazoRestanteBruto) ? prazoRestanteBruto : null;
+    const inicioExecucaoMs = Date.now();
+    let houveAprovacao = false;
+    const obterDecorridoMs = () => (houveAprovacao ? Math.max(0, Date.now() - inicioExecucaoMs) : 0);
+    const obterPrazoRestante = () => {
+      if (prazoRestanteInicial === null) return null;
+      if (!houveAprovacao) return prazoRestanteInicial;
+      return Math.max(0, prazoRestanteInicial - obterDecorridoMs());
+    };
+
+    try {
+      // `avaliar` e ações de escrita em mensageiro protegido checam primeiro a regra de mensageiro
+      // (para bloquear `avaliar` antes de qualquer aprovação e destacar o cartão vermelho mesmo em `modo: aprovar`).
+      const deferirModoAprovar =
+        acao === 'avaliar' ||
+        acao === 'muse' ||
+        (cfg.modo === 'aprovar' &&
+          Array.isArray(cfg.mensageiros_protegidos) &&
+          cfg.mensageiros_protegidos.length > 0 &&
+          (ACOES_ESCRITA_MENSAGEIRO.has(acao) || (acao === 'cookies' && params?.apenasMetadados === false)));
+      if (
+        !deferirModoAprovar &&
+        (await verificarAprovacaoModoAprovar(acao, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+      ) {
+        houveAprovacao = true;
+      }
+
+      switch (acao) {
+        case 'estado': {
+          const estado = await armazenamento.lerEstadoSessao();
+          const abas = await listarAbasVisiveis(cfg);
+          const ativa = abas.find((a) => a.active) || abas[0] || null;
+          return {
+            ok: true,
+            dados: {
+              versao: VERSAO_EXTENSAO,
+              modo: cfg.modo,
+              pausada: cfg.pausada,
+              conectada: estado.estado_conexao === 'conectado',
+              grupo_id: estado.grupo_id,
+              abas_total: abas.length,
+              aba_ativa: ativa ? { id: ativa.id, titulo: ativa.title || '', url: ativa.url || '' } : null,
+              allowlist_transfer: [...cfg.allowlist_transfer],
+              mensageiros_protegidos: [...(cfg.mensageiros_protegidos || [])],
+              muse_aprovacao: normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
+              perguntar_dominio_novo: cfg.perguntar_dominio_novo,
+            },
+          };
+        }
+
+        case 'ajuda': {
+          const motivo = String(params.motivo || 'Preciso da sua ajuda nesta aba.').trim().slice(0, 500);
+          const aba = await resolverAbaAlvo(params, cfg, false);
+          const tabId = aba?.id ?? extrairTabIdParam(params);
+          await armazenamento.salvarEstadoSessao({
+            ajuda: { motivo, tab_id: tabId, em: Date.now() },
+          });
+          if (tabId && notificarOverlay) {
+            await notificarOverlay(tabId, {
+              estado: 'ajuda',
+              acao: 'ajuda',
+              contexto: motivo,
+            });
+          }
+          return {
+            ok: true,
+            dados: { ajuda: true, tab_id: tabId, motivo },
+          };
+        }
+
+        case 'listar_abas': {
+          const estado = await armazenamento.lerEstadoSessao();
+          const abas = await listarAbasVisiveis(cfg);
+          return {
+            ok: true,
+            dados: {
+              grupo_id: estado.grupo_id,
+              abas: abas.map((t) => ({
+                id: t.id,
+                titulo: String(t.title || '').slice(0, 240),
+                url: String(t.url || '').slice(0, 2048),
+                ativa: Boolean(t.active),
+                no_grupo: typeof estado.grupo_id === 'number' && t.groupId === estado.grupo_id,
+                janela_id: t.windowId ?? null,
+              })),
+            },
+          };
+        }
+
+        case 'abrir': {
+          const urlCru = String(params.url || '').trim();
+          let urlFinal = 'about:blank';
+          if (urlCru) {
+            const v = validarUrlNavegacao(urlCru, cfg.allowlist_transfer);
+            if (!v.ok) throw new Error(v.erro);
+            if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
+              throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
+            }
+            if (
+              await verificarDominioNovoSeNecessario(
+                v.dominioRaiz,
+                'abrir',
+                contexto,
+                cfg,
+                obterPrazoRestante(),
+                obterDecorridoMs(),
+              )
+            ) {
+              houveAprovacao = true;
+            }
+            urlFinal = v.url;
+          }
+          // Padrão seguro C7-20.3: abertura em 2º plano sem roubar foco (`ativa: false`).
+          const ativa = params.ativa === true;
+          const criada = await chromeApi.tabs.create({ url: urlFinal, active: ativa });
+          const grupoId = await garantirGrupoRoxo(criada.id);
+          let focoEmulado = false;
+          if (!ativa) {
+            focoEmulado = await aplicarFocoEmuladoSegundoPlano(criada.id, cfg);
+          }
+          if (notificarOverlay) {
+            await notificarOverlay(criada.id, { estado: 'executando', acao: 'abrir', contexto });
+          }
+          return {
+            ok: true,
+            dados: {
+              tab_id: criada.id,
+              titulo: String(criada.title || ''),
+              url: String(criada.url || urlFinal),
+              ativa,
+              grupo_id: grupoId,
+              foco_emulado: focoEmulado,
+            },
+          };
+        }
+
+        case 'navegar': {
+          const v = validarUrlNavegacao(params.url, cfg.allowlist_transfer);
+          if (!v.ok) throw new Error(v.erro);
+          if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
+            throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
+          }
+          if (
+            await verificarDominioNovoSeNecessario(
+              v.dominioRaiz,
+              'navegar',
+              contexto,
+              cfg,
+              obterPrazoRestante(),
+              obterDecorridoMs(),
+            )
+          ) {
+            houveAprovacao = true;
+          }
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const grupoId = await garantirGrupoRoxo(aba.id);
+          const atualizada = await chromeApi.tabs.update(aba.id, { url: v.url });
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, { estado: 'executando', acao: 'navegar', contexto });
+          }
+          return {
+            ok: true,
+            dados: {
+              tab_id: aba.id,
+              titulo: String(atualizada?.title || aba.title || ''),
+              url: String(atualizada?.url || v.url),
+              grupo_id: grupoId,
+            },
+          };
+        }
+
+        case 'ativar_aba': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          await chromeApi.tabs.update(aba.id, { active: true });
+          if (params.focar_janela === true && aba.windowId !== undefined && chromeApi.windows?.update) {
+            await chromeApi.windows.update(aba.windowId, { focused: true });
+          }
+          return {
+            ok: true,
+            dados: { tab_id: aba.id, titulo: String(aba.title || ''), url: String(aba.url || '') },
+          };
+        }
+
+        case 'fechar_aba': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          await desanexarDebugger(aba.id);
+          buffers.rede.delete(aba.id);
+          buffers.console.delete(aba.id);
+          await chromeApi.tabs.remove(aba.id);
+          return { ok: true, dados: { fechada: true, tab_id: aba.id } };
+        }
+
+        case 'ler': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          await garantirGrupoRoxo(aba.id);
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, { estado: 'executando', acao: 'ler', contexto });
+          }
+          const maxChars = params.max_chars ?? params.maxChars ?? 18_000;
+          const dados = await executarNaPagina(aba.id, fnLerPagina, [maxChars]);
+          return { ok: true, dados: { tab_id: aba.id, ...(dados || {}) } };
+        }
+
+        case 'capturar':
+        case 'print': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          await garantirGrupoRoxo(aba.id);
+          const cap = await capturarImagemAba(aba, params, cfg);
+          return {
+            ok: true,
+            dados: {
+              tab_id: aba.id,
+              acao,
+              formato: cap.formato,
+              bytes: cap.bytes,
+              url: String(aba.url || ''),
+              titulo: String(aba.title || ''),
+            },
+            imagemBase64: cap.imagemBase64,
+          };
+        }
+
+        case 'clicar': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('clicar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('clicar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, { estado: 'executando', acao: 'clicar', contexto });
+          }
+          const res = await executarNaPagina(aba.id, fnDestacarEClicar, [
+            params.seletor ?? params.selector ?? '',
+            params.texto ?? params.text ?? '',
+            typeof params.x === 'number' ? params.x : null,
+            typeof params.y === 'number' ? params.y : null,
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível clicar no alvo.');
+          return { ok: true, dados: { tab_id: aba.id, clicado: true, ...res } };
+        }
+
+        case 'digitar': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('digitar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('digitar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, { estado: 'executando', acao: 'digitar', contexto });
+          }
+          const texto = String(params.texto ?? params.text ?? '');
+          const seletor = params.seletor ?? params.selector ?? '';
+          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [
+            [{ seletor, valor: texto }],
+            Boolean(params.limpar),
+            Boolean(params.enviar),
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível digitar no campo.');
+          return { ok: true, dados: { tab_id: aba.id, digitado: true, tamanho: texto.length } };
+        }
+
+        case 'preencher': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('preencher', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('preencher', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, { estado: 'executando', acao: 'preencher', contexto });
+          }
+          const campos = Array.isArray(params.campos)
+            ? params.campos.map((c) => ({
+                seletor: c.seletor ?? c.selector ?? '',
+                valor: c.valor ?? c.value ?? '',
+              }))
+            : [{ seletor: params.seletor ?? params.selector ?? '', valor: params.valor ?? params.value ?? '' }];
+          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [campos, true, Boolean(params.enviar)]);
+          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível preencher os campos.');
+          return { ok: true, dados: { tab_id: aba.id, preenchidos: res.preenchidos } };
+        }
+
+        case 'selecionar': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('selecionar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('selecionar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          const seletor = String(params.seletor ?? params.selector ?? '');
+          if (!seletor) throw new Error('Informe o seletor do campo <select>.');
+          const res = await executarNaPagina(aba.id, fnSelecionar, [
+            seletor,
+            params.valor ?? params.value ?? null,
+            params.rotulo ?? params.texto ?? null,
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Falha ao selecionar opção.');
+          return { ok: true, dados: { tab_id: aba.id, selecionado: true, valor: res.valor, rotulo: res.rotulo } };
+        }
+
+        case 'tecla': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('tecla', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('tecla', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          const tecla = String(params.tecla ?? params.key ?? 'Enter');
+          const res = await executarNaPagina(aba.id, fnEnviarTecla, [tecla, params.modificadores || {}]);
+          return { ok: true, dados: { tab_id: aba.id, tecla: res?.tecla || tecla } };
+        }
+
+        case 'rolar': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          await garantirGrupoRoxo(aba.id);
+          const res = await executarNaPagina(aba.id, fnRolar, [
+            params.dx ?? 0,
+            params.dy ?? 400,
+            params.para ?? null,
+            params.seletor ?? params.selector ?? null,
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Falha ao rolar a página.');
+          return { ok: true, dados: { tab_id: aba.id, scroll_x: res.scroll_x, scroll_y: res.scroll_y } };
+        }
+
+        case 'esperar': {
+          const inicio = Date.now();
+          const seletor = params.seletor ?? params.selector ?? '';
+          const texto = params.texto ?? params.text ?? '';
+          const ausente = Boolean(params.ausente);
+          const ms = Math.min(25_000, Math.max(0, Number(params.ms ?? params.timeout_ms ?? 1_000) || 1_000));
+
+          if (!seletor && !texto) {
+            await aguardarMs(ms);
+            return { ok: true, dados: { esperado_ms: Date.now() - inicio } };
+          }
+
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const limite = inicio + ms;
+          while (Date.now() <= limite) {
+            const okCond = await executarNaPagina(aba.id, fnVerificarCondicaoEspera, [seletor, texto, ausente]);
+            if (okCond) {
+              return { ok: true, dados: { tab_id: aba.id, encontrado: true, duracao_ms: Date.now() - inicio } };
+            }
+            await aguardarMs(150);
+          }
+          throw new Error('Tempo esgotado aguardando condição na página.');
+        }
+
+        case 'avaliar': {
+          // Execução estritamente via CDP Runtime.evaluate na aba alvo (sem execução dinâmica local).
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const hostMens = hostEmMensageiroProtegido(extrairHost(aba.url || ''), cfg);
+          if (hostMens) {
+            throw new Error(
+              `Executar JavaScript (avaliar) é bloqueado em mensageiros pessoais protegidos (${hostMens}). Use leitura (ler/print) ou peça ação humana (ajuda).`,
+            );
+          }
+          if (await verificarAprovacaoModoAprovar('avaliar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs())) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          const expressao = String(params.expressao ?? params.codigo ?? '').trim();
+          if (!expressao) throw new Error('Informe a expressão para avaliar na página.');
+          const anexado = await anexarDebugger(aba.id, cfg);
+          if (!anexado || !chromeApi?.debugger?.sendCommand) {
+            throw new Error('Ação avaliar requer depurador da aba habilitado.');
+          }
+          const resp = await chromeApi.debugger.sendCommand({ tabId: aba.id }, 'Runtime.evaluate', {
+            expression: expressao,
+            returnByValue: true,
+            awaitPromise: true,
+          });
+          if (resp?.exceptionDetails) {
+            const msg = resp.exceptionDetails.exception?.description || resp.exceptionDetails.text || 'Erro na avaliação.';
+            throw new Error(String(msg).slice(0, 400));
+          }
+          return {
+            ok: true,
+            dados: {
+              tab_id: aba.id,
+              tipo: resp?.result?.type || 'undefined',
+              resultado: resp?.result?.value ?? null,
+            },
+          };
+        }
+
+        case 'cookies': {
+          // C7-23: apenasMetadados é TRUE por padrão; nunca vaza value/storage sem pedido explícito interno.
+          const apenasMetadados = params.apenasMetadados !== false && params.apenas_metadados !== false;
+          const incluirStorage = !apenasMetadados && Boolean(params.incluirStorage || params.incluir_storage);
+          let dominios = Array.isArray(params.dominios) ? params.dominios.map(normalizarDominio).filter(Boolean) : [];
+          if (dominios.length === 0 && typeof params.dominio === 'string') {
+            const d = normalizarDominio(params.dominio);
+            if (d) dominios = [d];
+          }
+          if (dominios.length === 0 && typeof params.url === 'string') {
+            const raiz = dominioRaiz(params.url);
+            if (raiz) dominios = [raiz];
+          }
+          if (dominios.length === 0) {
+            const aba = await resolverAbaAlvo(params, cfg, false);
+            if (aba?.url) {
+              const hostAba = normalizarDominio(aba.url);
+              const alvo = cfg.modo === 'grupo' ? hostAba : dominioRaiz(aba.url);
+              if (alvo) dominios = [alvo];
+            }
+          }
+          if (dominios.length === 0) {
+            throw new Error('Informe um domínio válido para ler cookies.');
+          }
+
+          // C7-20.3: respeita dominios_bloqueados mesmo quando dominios é passado explicitamente.
+          if (cfg.dominios_bloqueados.length > 0) {
+            for (const d of dominios) {
+              if (hostCasaComDominios(d, cfg.dominios_bloqueados)) {
+                throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${d}`);
+              }
+            }
+          }
+
+          if (!apenasMetadados && !houveAprovacao) {
+            const mensCookie = dominios.map((d) => dominioAbrangeMensageiroProtegido(d, cfg)).find(Boolean);
+            if (
+              mensCookie &&
+              (await verificarAprovacaoMensageiroProtegido('cookies', mensCookie, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+            ) {
+              houveAprovacao = true;
+            }
+          }
+          if (
+            !apenasMetadados &&
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('cookies', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+
+          // C7-20.3: no modo grupo, cookies ficam estritamente restritos aos domínios das abas do grupo roxo.
+          const estadoAtual = await armazenamento.lerEstadoSessao();
+          if (cfg.modo === 'grupo') {
+            const domsGrupo = await obterDominiosDoGrupoRoxo(cfg);
+            if (domsGrupo.length === 0) {
+              throw new Error(`Modo grupo ativo: nenhuma aba web no grupo roxo ${PRODUTO} para ler cookies.`);
+            }
+            for (const d of dominios) {
+              if (!hostCasaComDominios(d, domsGrupo)) {
+                throw new Error(`Modo grupo ativo: domínio "${d}" fora das abas do grupo roxo ${PRODUTO}.`);
+              }
+            }
+          }
+
+          if (!chromeApi?.cookies?.getAll) {
+            throw new Error('API chrome.cookies indisponível.');
+          }
+          const brutos = (await chromeApi.cookies.getAll({})) || [];
+          const cookies = filtrarCookiesPorDominios(brutos, dominios, apenasMetadados).filter(
+            (c) => !(cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(c.domain, cfg.dominios_bloqueados)),
+          );
+          const dados = {
+            apenasMetadados,
+            dominios,
+            total: cookies.length,
+            cookies,
+          };
+
+          if (incluirStorage) {
+            const abas = (await chromeApi.tabs.query({})) || [];
+            const origensBrutas = [];
+            for (const t of abas) {
+              if (!t.id || !t.url) continue;
+              if (cfg.modo === 'grupo' && (typeof estadoAtual.grupo_id !== 'number' || t.groupId !== estadoAtual.grupo_id)) {
+                continue;
+              }
+              const h = extrairHost(t.url);
+              if (!h || !hostCasaComDominios(h, dominios)) continue;
+              if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(h, cfg.dominios_bloqueados)) continue;
+              try {
+                const ls = await executarNaPagina(t.id, fnExtrairLocalStorage, []);
+                if (ls) origensBrutas.push(ls);
+              } catch {
+                // ignora aba sem acesso de script
+              }
+            }
+            dados.storage = filtrarStoragePorDominios(origensBrutas, dominios);
+          }
+
+          return { ok: true, dados };
+        }
+
+        case 'rede': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const sub = String(params.acao_rede || params.modo || 'ler').toLowerCase();
+          if (sub === 'limpar') {
+            buffers.rede.set(aba.id, []);
+            return { ok: true, dados: { tab_id: aba.id, limpo: true, requisicoes: [] } };
+          }
+          if (await anexarDebugger(aba.id, cfg)) {
+            await chromeApi.debugger.sendCommand({ tabId: aba.id }, 'Network.enable', {});
+          }
+          const lista = garantirBuffer(buffers.rede, aba.id);
+          return { ok: true, dados: { tab_id: aba.id, total: lista.length, requisicoes: lista.slice(-100) } };
+        }
+
+        case 'console': {
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const sub = String(params.acao_console || params.modo || 'ler').toLowerCase();
+          if (sub === 'limpar') {
+            buffers.console.set(aba.id, []);
+            return { ok: true, dados: { tab_id: aba.id, limpo: true, entradas: [] } };
+          }
+          if (await anexarDebugger(aba.id, cfg)) {
+            await chromeApi.debugger.sendCommand({ tabId: aba.id }, 'Runtime.enable', {});
+            await chromeApi.debugger.sendCommand({ tabId: aba.id }, 'Log.enable', {}).catch(() => {});
+          }
+          const lista = garantirBuffer(buffers.console, aba.id);
+          return { ok: true, dados: { tab_id: aba.id, total: lista.length, entradas: lista.slice(-100) } };
+        }
+
+        case 'transferir_arquivo': {
+          // C7-20.2 / C7-22.1: allowlist_transfer nasce vazia []; recusa qualquer redirect (a URL deve ser a final).
+          const v = validarUrlTransferencia(params.url, cfg.allowlist_transfer);
+          if (!v.ok) throw new Error(v.erro);
+          const aba = await resolverAbaAlvo(params, cfg, true);
+          const hostMensXfer = hostEmMensageiroProtegido(extrairHost(aba.url || ''), cfg)
+            || hostEmMensageiroProtegido(extrairHost(v.url), cfg);
+          if (
+            !houveAprovacao &&
+            hostMensXfer &&
+            (await verificarAprovacaoMensageiroProtegido('transferir_arquivo', hostMensXfer, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('transferir_arquivo', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          await garantirGrupoRoxo(aba.id);
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), TIMEOUT_TRANSFER_MS);
+          let resp;
+          let urlFinal;
+          try {
+            const busca = await buscarArquivoTransferenciaSeguro(v.url, cfg.allowlist_transfer, ctrl.signal);
+            resp = busca.resp;
+            urlFinal = busca.urlFinal;
+          } finally {
+            clearTimeout(timer);
+          }
+          if (!resp.ok) {
+            throw new Error(`Falha ao baixar arquivo para transferência (HTTP ${resp.status}).`);
+          }
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength === 0 || buf.byteLength > MAX_TRANSFER_BYTES) {
+            throw new Error('Arquivo vazio ou acima do teto de transferência (25 MiB).');
+          }
+          const mime = String(params.mime || resp.headers?.get?.('content-type') || 'application/octet-stream').split(';')[0].trim();
+          const nomePadrao = new URL(urlFinal).pathname.split('/').pop() || 'arquivo.bin';
+          const nomeArquivo = sanitizarNomeArquivoDownload(params.nome_arquivo || params.nome || nomePadrao) || 'arquivo.bin';
+          const b64 = arrayBufferParaBase64(buf);
+          const res = await executarNaPagina(aba.id, fnAplicarArquivoEmInput, [
+            params.seletor ?? params.selector ?? '',
+            nomeArquivo,
+            mime,
+            b64,
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível anexar o arquivo na página.');
+          return { ok: true, dados: { tab_id: aba.id, transferido: true, ...res } };
+        }
+
+        case 'baixar': {
+          const v = validarUrlNavegacao(params.url, cfg.allowlist_transfer);
+          if (!v.ok) throw new Error(v.erro);
+          if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
+            throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${v.host}`);
+          }
+          if (cfg.modo === 'grupo') {
+            const hostsGrupo = await obterHostsExatosDoGrupoRoxo(cfg);
+            const hostDownload = normalizarDominio(v.host);
+            if (hostsGrupo.size === 0 || !hostDownload || !hostsGrupo.has(hostDownload)) {
+              throw new Error(`Modo grupo ativo: download de "${v.host}" fora do host exato das abas do grupo roxo ${PRODUTO}.`);
+            }
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoMensageiroProtegido('baixar', v.host, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            !houveAprovacao &&
+            (await verificarAprovacaoModoAprovar('baixar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+          ) {
+            houveAprovacao = true;
+          }
+          if (
+            await verificarDominioNovoSeNecessario(
+              v.dominioRaiz,
+              'baixar',
+              contexto,
+              cfg,
+              obterPrazoRestante(),
+              obterDecorridoMs(),
+            )
+          ) {
+            houveAprovacao = true;
+          }
+          if (!chromeApi?.downloads?.download) {
+            throw new Error('API chrome.downloads indisponível.');
+          }
+          const filename = sanitizarNomeArquivoDownload(params.arquivo || params.filename);
+          const opcoes = { url: v.url, saveAs: false };
+          if (filename) opcoes.filename = filename;
+          const downloadId = await chromeApi.downloads.download(opcoes);
+          return { ok: true, dados: { download_id: downloadId, url: v.url, arquivo: filename || null } };
+        }
+
+        case 'limpar_destaques': {
+          const tabIdParam = extrairTabIdParam(params);
+          const alvos = tabIdParam !== null ? [{ id: tabIdParam }] : await listarAbasVisiveis(cfg);
+          let totalRemovidos = 0;
+          const abasLimpas = [];
+          for (const t of alvos) {
+            if (!t.id) continue;
+            try {
+              const r = await executarNaPagina(t.id, fnLimparDestaques, []);
+              totalRemovidos += r?.removidos || 0;
+              abasLimpas.push(t.id);
+            } catch {
+              // ignora abas restritas (chrome://)
+            }
+          }
+          return { ok: true, dados: { limpo: true, removidos: totalRemovidos, abas: abasLimpas } };
+        }
+
+        case 'muse': {
+          const operacao = normalizarOperacaoMuse(params.operacao);
+          if (!operacao) {
+            throw new Error(
+              'Informe operacao válida para muse (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, recusar, parar, cota).',
+            );
+          }
+
+          const politicaMuse = normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao);
+
+          if (operacao === 'abrir') {
+            const existente = await resolverAbaMuse(params, cfg, false);
+            if (existente) {
+              if (params.ativa === true && chromeApi?.tabs?.update) {
+                await chromeApi.tabs.update(existente.id, { active: true });
+              }
+              await garantirPonteMuseMain(existente.id, false);
+              return {
+                ok: true,
+                dados: {
+                  tab_id: existente.id,
+                  url: existente.url || URL_MUSE_INICIAL,
+                  titulo: existente.title || '',
+                  reutilizada: true,
+                  politica_aprovacao: politicaMuse,
+                },
+              };
+            }
+
+            if (
+              cfg.modo === 'aprovar' &&
+              (await verificarAprovacaoModoAprovar('abrir', { url: URL_MUSE_INICIAL }, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+            ) {
+              houveAprovacao = true;
+            }
+            if (
+              await verificarDominioNovoSeNecessario(
+                HOST_MUSE,
+                'abrir',
+                contexto || 'Abrir Meta Muse AI (https://muse.ai/)',
+                cfg,
+                obterPrazoRestante(),
+                obterDecorridoMs(),
+              )
+            ) {
+              houveAprovacao = true;
+            }
+            const ativa = Boolean(params.ativa);
+            const novaAba = await chromeApi.tabs.create({ url: URL_MUSE_INICIAL, active: ativa });
+            const grupoId = await garantirGrupoRoxo(novaAba.id);
+            const focoEmulado = !ativa ? await aplicarFocoEmuladoSegundoPlano(novaAba.id, cfg) : false;
+            if (notificarOverlay) {
+              await notificarOverlay(novaAba.id, {
+                estado: 'executando',
+                acao: 'muse:abrir',
+                contexto: contexto || 'Abrindo Meta Muse AI',
+              });
+            }
+            return {
+              ok: true,
+              dados: {
+                tab_id: novaAba.id,
+                url: URL_MUSE_INICIAL,
+                ativa,
+                grupo_id: grupoId,
+                foco_emulado: focoEmulado,
+                reutilizada: false,
+                politica_aprovacao: politicaMuse,
+              },
+            };
+          }
+
+          const aba = await resolverAbaMuse(params, cfg, true);
+
+          if (OPERACOES_MUSE_ESCRITA.has(operacao) && operacao !== 'aprovar') {
+            if (
+              hostEmMensageiroProtegido(HOST_MUSE, cfg) &&
+              (await verificarAprovacaoMensageiroProtegido(
+                `muse:${operacao}`,
+                HOST_MUSE,
+                params,
+                contexto,
+                cfg,
+                obterPrazoRestante(),
+                obterDecorridoMs(),
+              ))
+            ) {
+              houveAprovacao = true;
+            }
+            if (
+              !houveAprovacao &&
+              cfg.modo === 'aprovar' &&
+              (await verificarAprovacaoModoAprovar(
+                'clicar',
+                { seletor: `muse:${operacao}`, texto: params.texto || params.titulo || '' },
+                contexto,
+                cfg,
+                obterPrazoRestante(),
+                obterDecorridoMs(),
+              ))
+            ) {
+              houveAprovacao = true;
+            }
+          }
+
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, {
+              estado: 'executando',
+              acao: `muse:${operacao}`,
+              contexto: contexto || `Meta Muse AI (${operacao})`,
+            });
+          }
+
+          if (operacao === 'estado') {
+            const ponte = await garantirPonteMuseMain(aba.id, Boolean(params.atualizar_cota));
+            const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
+            const aprovacoes = Array.isArray(est?.aprovacoes_pendentes)
+              ? est.aprovacoes_pendentes.map((c) => {
+                  const classificacao = classificarCartaoAprovacaoMuse(c.texto_acao || c.texto);
+                  return {
+                    ...c,
+                    classificacao,
+                    decisao: decidirAprovacaoMuse(classificacao, politicaMuse),
+                  };
+                })
+              : [];
+            const pendentesRecolhidos = Array.isArray(est?.pendentes_recolhidos)
+              ? est.pendentes_recolhidos.map((p) => {
+                  const classificacao = classificarCartaoAprovacaoMuse(p.texto_acao || p.titulo);
+                  return {
+                    ...p,
+                    classificacao,
+                    decisao: decidirAprovacaoMuse(classificacao, politicaMuse),
+                  };
+                })
+              : [];
+            return {
+              ok: true,
+              dados: {
+                tab_id: aba.id,
+                ...(est || {}),
+                cota: est?.cota || ponte?.cota || null,
+                aprovacoes_pendentes: aprovacoes,
+                pendentes_recolhidos: pendentesRecolhidos,
+                politica_aprovacao: politicaMuse,
+              },
+            };
+          }
+
+          if (operacao === 'cota') {
+            const ponte = await garantirPonteMuseMain(aba.id, true);
+            const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
+            return {
+              ok: true,
+              dados: {
+                tab_id: aba.id,
+                cota: ponte?.cota || est?.cota || null,
+                politica_aprovacao: politicaMuse,
+              },
+            };
+          }
+
+          if (operacao === 'listar_conversas') {
+            await garantirPonteMuseMain(aba.id, false);
+            const lista = await executarNaPagina(aba.id, fnMuseListarConversas, []);
+            return { ok: true, dados: { tab_id: aba.id, ...(lista || { total: 0, conversas: [] }) } };
+          }
+
+          if (operacao === 'abrir_conversa') {
+            await garantirPonteMuseMain(aba.id, false);
+            const res = await executarNaPagina(aba.id, fnMuseAbrirConversa, [
+              params.conversa_id ?? params.conversaId ?? '',
+              params.titulo ?? '',
+            ]);
+            if (!res?.ok) throw new Error(res?.erro || 'Não foi possível abrir a conversa na Meta Muse AI.');
+            return { ok: true, dados: { tab_id: aba.id, ...res } };
+          }
+
+          if (operacao === 'nova_conversa') {
+            const res = await executarNaPagina(aba.id, fnMuseNovaConversa, []);
+            if (!res?.ok) throw new Error(res?.erro || 'Não foi possível iniciar nova conversa na Meta Muse AI.');
+            return { ok: true, dados: { tab_id: aba.id, ...res } };
+          }
+
+          if (operacao === 'enviar') {
+            const textoEnvio = String(params.texto ?? '');
+            if (!textoEnvio.trim()) throw new Error('Informe texto para enviar à Meta Muse AI.');
+            if (textoEnvio.length > LIMITES_MUSE.maxTextoEnvio) {
+              throw new Error(`Texto excede o limite de ${LIMITES_MUSE.maxTextoEnvio} caracteres para a Meta Muse AI.`);
+            }
+            const res = await executarNaPagina(aba.id, fnMuseEnviarMensagem, [textoEnvio]);
+            if (!res?.ok) throw new Error(res?.erro || 'Não foi possível enviar mensagem na Meta Muse AI.');
+            return { ok: true, dados: { tab_id: aba.id, ...res } };
+          }
+
+          if (operacao === 'ler_mensagens') {
+            await garantirPonteMuseMain(aba.id, false);
+            const limite = Math.min(
+              LIMITES_MUSE.maxMensagens,
+              Math.max(1, Number(params.limite) || LIMITES_MUSE.padraoMensagens),
+            );
+            const res = await executarNaPagina(aba.id, fnMuseLerMensagens, [
+              limite,
+              LIMITES_MUSE.maxCharsMensagem,
+              LIMITES_MUSE.maxCharsTotalMensagens,
+            ]);
+            return { ok: true, dados: { tab_id: aba.id, ...(res || { total: 0, mensagens: [] }) } };
+          }
+
+          if (operacao === 'esperar') {
+            const timeoutMs = Math.min(
+              LIMITES_MUSE.maxEsperaMs,
+              Math.max(LIMITES_MUSE.minEsperaMs, Number(params.timeout_ms ?? params.timeoutMs) || LIMITES_MUSE.padraoEsperaMs),
+            );
+            if (!aba.active) {
+              await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
+            }
+            const res = await executarNaPagina(aba.id, fnMuseEsperarEvento, [
+              timeoutMs,
+              Boolean(params.observar_nao_lida ?? params.observarNaoLida),
+            ]);
+            return { ok: true, dados: { tab_id: aba.id, ...(res || { evento: 'ocioso' }) } };
+          }
+
+          if (operacao === 'expandir_pendente') {
+            const indice = Number.isInteger(params.indice) && params.indice >= 0 ? params.indice : 0;
+            const res = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [indice]);
+            if (!res?.ok) throw new Error(res?.erro || 'Nenhuma pendência recolhida na fila Análise pendente.');
+            return { ok: true, dados: { tab_id: aba.id, ...res } };
+          }
+
+          if (operacao === 'aprovar') {
+            const indice = Number.isInteger(params.indice) && params.indice >= 0 ? params.indice : 0;
+            let cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [indice]);
+            let expandidoAutomaticamente = false;
+            if (!cartao?.encontrado && params.expandir_pendente === true) {
+              const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [indice]);
+              if (exp?.ok) {
+                expandidoAutomaticamente = true;
+                await new Promise((r) => setTimeout(r, 260));
+                cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [0]);
+              }
+            }
+            if (!cartao?.encontrado) {
+              throw new Error('Nenhum cartão de aprovação pendente na Meta Muse AI.');
+            }
+            if (cartao.desabilitado) {
+              throw new Error('O botão de aprovação da Meta Muse AI está desabilitado no momento.');
+            }
+            const classificacao = classificarCartaoAprovacaoMuse(cartao.texto_acao || cartao.texto);
+            const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
+            if (!decisao.permitido) {
+              throw new Error(decisao.motivo);
+            }
+            const exigeHumano =
+              decisao.requerHumano || cfg.modo === 'aprovar' || Boolean(hostEmMensageiroProtegido(HOST_MUSE, cfg));
+            if (exigeHumano) {
+              await verificarAprovacaoCartaoMuse(
+                cartao,
+                classificacao,
+                contexto,
+                cfg,
+                obterPrazoRestante(),
+                obterDecorridoMs(),
+              );
+              houveAprovacao = true;
+            }
+            const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
+              cartao.indice,
+              'aprovar',
+              cartao.texto,
+            ]);
+            if (!res?.ok) throw new Error(res?.erro || 'Falha ao aprovar cartão na Meta Muse AI.');
+            const aprovadoPor = exigeHumano
+              ? 'humano'
+              : politicaMuse === 'tudo_exceto_pagamento'
+                ? 'politica_tudo_exceto_pagamento'
+                : 'politica_somente_leitura';
+            return {
+              ok: true,
+              dados: {
+                tab_id: aba.id,
+                classificacao,
+                aprovado_por: aprovadoPor,
+                expandido_pendente: expandidoAutomaticamente,
+                titulo_cartao: cartao.titulo,
+                ...res,
+              },
+            };
+          }
+
+          if (operacao === 'recusar') {
+            const indice = Number.isInteger(params.indice) && params.indice >= 0 ? params.indice : 0;
+            const cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [indice]);
+            if (!cartao?.encontrado) {
+              throw new Error('Nenhum cartão de aprovação pendente para recusar na Meta Muse AI.');
+            }
+            const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
+              cartao.indice,
+              'recusar',
+              cartao.texto,
+            ]);
+            if (!res?.ok) throw new Error(res?.erro || 'Falha ao recusar cartão na Meta Muse AI.');
+            return { ok: true, dados: { tab_id: aba.id, titulo_cartao: cartao.titulo, ...res } };
+          }
+
+          if (operacao === 'parar') {
+            const res = await executarNaPagina(aba.id, fnMusePararGeracao, []);
+            return { ok: true, dados: { tab_id: aba.id, ...(res || { ok: true, parado: false }) } };
+          }
+
+          throw new Error(`Operação muse não suportada: ${operacao}`);
+        }
+
+        default:
+          return { ok: false, dados: {}, erro: `Ação não implementada: ${acao}` };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        dados: {},
+        erro: String(err?.message || err || 'Erro ao executar comando no Chrome.').slice(0, 500),
+      };
+    }
+  }
+
+  function registrarEventoDebugger(source, method, params) {
+    const tabId = source?.tabId;
+    if (!tabId) return;
+    if (method === 'Network.responseReceived') {
+      const lista = garantirBuffer(buffers.rede, tabId);
+      const r = params?.response || {};
+      lista.push({
+        url: String(r.url || '').split('#')[0].slice(0, 512),
+        status: Number(r.status || 0),
+        mime: String(r.mimeType || ''),
+        tipo: String(params?.type || ''),
+        em: Date.now(),
+      });
+      if (lista.length > 100) lista.splice(0, lista.length - 100);
+    } else if (method === 'Runtime.consoleAPICalled') {
+      const lista = garantirBuffer(buffers.console, tabId);
+      const texto = (params?.args || [])
+        .map((a) => String(a?.value ?? a?.description ?? a?.type ?? ''))
+        .join(' ')
+        .slice(0, 500);
+      lista.push({ nivel: String(params?.type || 'log'), texto, em: Date.now() });
+      if (lista.length > 100) lista.splice(0, lista.length - 100);
+    } else if (method === 'Log.entryAdded') {
+      const lista = garantirBuffer(buffers.console, tabId);
+      const ent = params?.entry || {};
+      lista.push({
+        nivel: String(ent.level || 'info'),
+        texto: String(ent.text || '').slice(0, 500),
+        em: Date.now(),
+      });
+      if (lista.length > 100) lista.splice(0, lista.length - 100);
+    }
+  }
+
+  function aoDesanexarDebugger(source) {
+    if (source?.tabId) debuggerAnexado.delete(source.tabId);
+  }
+
+  return {
+    executarComando,
+    capturarImagemAba,
+    garantirGrupoRoxo,
+    desanexarTodosDebuggers,
+    registrarEventoDebugger,
+    aoDesanexarDebugger,
+  };
+}

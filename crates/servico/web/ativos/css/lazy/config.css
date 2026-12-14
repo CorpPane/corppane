@@ -1,0 +1,259 @@
+/* Configurações › Aparência: paleta Grade, matiz, cantos e texto (bloco gerado no fim) e a tela
+   que escolhe. Ligado pelo tema.js antes da pintura quando há escolha guardada e pelo lazy/config.js. */
+/* Leo: controle de formulário sem.campo (busca e filtros das vistas lazy) segue os tokens da paleta,
+   com especificidade zero para qualquer regra própria da tela vencer. Este arquivo carrega em toda página. */
+:where(input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file],[type=hidden],[type=image]),select,textarea):where(:not(.campo)) {
+  min-height: var(--alt); padding: 6px 10px; border: 1px solid var(--linha-campo); border-radius: var(--raio-1);
+  background: var(--campo); color: var(--texto); font: inherit; font-size: var(--t-corpo);
+}
+:where(input,select,textarea):where(:not(.campo)):focus { outline: none; border-color: var(--foco); box-shadow: 0 0 0 3px var(--marca-suave); }
+:where(input,textarea)::placeholder { color: var(--apagado); opacity: 1; }
+.amostra-matiz { flex: none; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.12); }
+.paleta-grupo { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+.paleta-opcao {
+  display: flex; align-items: center; gap: 10px; min-height: var(--alt); padding: 10px 12px; text-align: left;
+  font: inherit; color: var(--texto); background: var(--painel); border: 1px solid var(--linha-botao); border-radius: var(--raio-2); cursor: pointer;
+}
+.paleta-opcao:hover { background: var(--realce); }
+.paleta-opcao[aria-pressed="true"] { background: var(--marca-suave); border-color: var(--foco); }
+.paleta-opcao .amostra-matiz { width: 28px; height: 28px; }
+/* Amostra das paletas com arquivo próprio: o css/lazy/paleta-<id>.css põe os tokens na própria amostra. */
+.amostra-matiz[data-amostra-paleta] { background: var(--marca); box-shadow: inset 0 0 0 6px var(--fundo), 0 0 0 1px var(--linha-campo); }
+.paleta-txt { display: grid; gap: 2px; min-width: 0; }
+.paleta-txt .apoio { font-size: var(--t-apoio); color: var(--apagado); }
+.matiz-grupo { display: flex; flex-wrap: wrap; gap: 6px; }
+.matiz-atalho {
+  display: inline-flex; align-items: center; gap: 6px; min-height: var(--alt-p); padding: 4px 10px 4px 6px;
+  font: inherit; font-size: var(--t-apoio); color: var(--texto-2); background: var(--painel);
+  border: 1px solid var(--linha-botao); border-radius: 999px; cursor: pointer;
+}
+.matiz-atalho:hover { background: var(--realce); color: var(--texto); }
+.matiz-atalho[aria-pressed="true"] { background: var(--marca-suave); border-color: var(--foco); color: var(--marca-texto); font-weight: 600; }
+.matiz-linha { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.matiz-linha label { font-size: var(--t-apoio); color: var(--texto-2); }
+.matiz-regua { flex: 1 1 200px; min-width: 0; min-height: var(--alt-p); accent-color: var(--marca); }
+.matiz-valor { min-width: 4ch; font-size: var(--t-apoio); color: var(--apagado); }
+.aparencia-previa { display: grid; gap: 10px; padding: 12px; background: var(--fundo); border: 1px solid var(--linha); border-radius: var(--raio-2); }
+.previa-selos { display: flex; flex-wrap: wrap; gap: 6px; }
+.previa-fala { justify-self: end; max-width: 100%; margin: 0; padding: 8px 12px; background: var(--marca-suave); color: var(--texto); border-radius: var(--raio-2); }
+.previa-link { color: var(--marca-texto); font-weight: 600; }
+
+/* ---------- Configurações (W-40), fora do app.css (C-33): este arquivo já vem em toda carga pelo tema.js ---------- */
+.cfg { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
+.cfg-nav { display: grid; gap: 2px; }
+.cfg-aba {
+  width: 100%; text-align: left; padding: 8px 12px; min-height: var(--alt);
+  border: 1px solid transparent; border-radius: var(--raio-1);
+  background: transparent; color: var(--texto-2); font-weight: 600;
+  transition: background-color var(--dur) var(--desliza), color var(--dur) var(--desliza);
+}
+.cfg-aba:hover { background: var(--realce); color: var(--texto); }
+.cfg-aba[aria-selected="true"] { background: var(--marca-suave); border-color: var(--foco); color: var(--marca-texto); }
+.cfg-corpo { display: grid; gap: 14px; min-width: 0; }
+.tema-grupo { display: flex; flex-wrap: wrap; gap: 8px; }
+/* ---------- Texto do chat no #menu-pessoa (4 níveis, 0 B Faixa 1) ---------- */
+.menu-texto-chat-wrap { display: grid; gap: 4px; padding: 2px 0; }
+.menu-texto-chat-rot { padding: 0 6px; font-size: var(--t-apoio); color: var(--texto-2); font-weight: 600; }
+.menu-texto-chat { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: var(--raio-1); background: var(--campo); }
+.menu-texto-chat button { min-height: 40px; min-width: 40px; padding: 0 4px; justify-content: center; font-weight: 600; }
+.menu-texto-chat button[aria-pressed="true"] { background: var(--painel); border-color: var(--linha-botao); color: var(--texto); font-weight: 700; }
+/* Contenção em 19 px no celular (360 px): código e tabelas rolam dentro sem estourar largura */
+.balao, .prosa { overflow-wrap: break-word; }
+.prosa table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.codigo-bloco { max-width: 100%; overflow: hidden; }
+.codigo-bloco pre { max-width: 100%; overflow-x: auto; }
+/* ---------- Aparência padrão da empresa ---------- */
+.aparencia-empresa-faixa { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid var(--marca-linha); border-radius: var(--raio-1); background: var(--marca-suave); color: var(--texto); }
+.aparencia-empresa-faixa .botao { min-height: 40px; }
+@container coluna (max-width: 720px) {
+  .cfg { grid-template-columns: minmax(0, 1fr); }
+  .cfg-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+  .cfg-aba { width: auto; padding: 0 11px; border-radius: 999px; border-color: var(--linha-botao); background: var(--painel); font-size: var(--t-apoio); }
+}
+
+/* >>> Aparência · gerado por scripts/gerar-aparencia.mjs, não editar à mão */
+:root:not([data-paleta]),
+:root[data-paleta="grade"] {
+  --matiz: 268;
+  --marca-le: calc(0.535 + 0.04 * cos(var(--matiz) * 1deg));
+  --fundo: oklch(0.972 0.004 var(--matiz));
+  --painel: oklch(1 0 var(--matiz));
+  --campo: oklch(0.955 0.006 var(--matiz));
+  --realce: oklch(0.935 0.008 var(--matiz));
+  --linha: oklch(0.9 0.008 var(--matiz));
+  --linha-botao: oklch(0.84 0.012 var(--matiz));
+  --linha-campo: oklch(0.6 0.018 var(--matiz));
+  --texto: oklch(0.21 0.025 var(--matiz));
+  --texto-2: oklch(0.38 0.022 var(--matiz));
+  --apagado: oklch(0.5 0.018 var(--matiz));
+  --marca: oklch(0.47 0.2 var(--matiz));
+  --marca-forte: oklch(0.41 0.19 var(--matiz));
+  --marca-sobre: oklch(1 0 var(--matiz));
+  --marca-texto: oklch(0.45 0.19 var(--matiz));
+  --marca-suave: oklch(0.95 0.028 var(--matiz));
+  --marca-linha: oklch(0.8 0.08 var(--matiz));
+  --vez: oklch(0.82 0.15 72);
+  --vez-sobre: oklch(0.25 0.05 72);
+  --vez-led: oklch(0.6 0.15 60);
+  --vez-texto: oklch(0.48 0.11 62);
+  --vez-suave: oklch(0.955 0.045 85);
+  --vez-linha: oklch(0.8 0.11 72);
+  --ok: oklch(0.6 0.16 152);
+  --ok-texto: oklch(0.44 0.12 152);
+  --ok-suave: oklch(0.955 0.04 152);
+  --ok-linha: oklch(0.85 0.07 152);
+  --erro: oklch(0.58 0.2 27);
+  --erro-texto: oklch(0.48 0.18 27);
+  --erro-suave: oklch(0.955 0.03 27);
+  --erro-linha: oklch(0.85 0.06 27);
+  --dif-mais: oklch(0.95 0.05 152);
+  --dif-mais-forte: oklch(0.88 0.1 152);
+  --dif-menos: oklch(0.95 0.035 27);
+  --dif-menos-forte: oklch(0.88 0.08 27);
+  --foco: oklch(0.47 0.2 var(--matiz));
+}
+:root:not([data-paleta])[data-tema="escuro"],
+:root[data-paleta="grade"][data-tema="escuro"] {
+  --fundo: oklch(0.145 0.01 var(--matiz));
+  --painel: oklch(0.205 0.014 var(--matiz));
+  --campo: oklch(0.175 0.012 var(--matiz));
+  --realce: oklch(0.26 0.016 var(--matiz));
+  --linha: oklch(0.3 0.016 var(--matiz));
+  --linha-botao: oklch(0.36 0.018 var(--matiz));
+  --linha-campo: oklch(0.55 0.02 var(--matiz));
+  --texto: oklch(0.95 0.006 var(--matiz));
+  --texto-2: oklch(0.84 0.012 var(--matiz));
+  --apagado: oklch(0.7 0.016 var(--matiz));
+  --marca: oklch(var(--marca-le) 0.19 var(--matiz));
+  --marca-forte: oklch(calc(var(--marca-le) - 0.05) 0.19 var(--matiz));
+  --marca-sobre: oklch(1 0 var(--matiz));
+  --marca-texto: oklch(0.78 0.12 var(--matiz));
+  --marca-suave: oklch(0.27 0.06 var(--matiz));
+  --marca-linha: oklch(0.42 0.11 var(--matiz));
+  --vez: oklch(0.82 0.15 72);
+  --vez-sobre: oklch(0.25 0.05 72);
+  --vez-led: oklch(0.82 0.15 72);
+  --vez-texto: oklch(0.84 0.13 80);
+  --vez-suave: oklch(0.28 0.05 72);
+  --vez-linha: oklch(0.46 0.09 72);
+  --ok: oklch(0.72 0.17 152);
+  --ok-texto: oklch(0.82 0.14 152);
+  --ok-suave: oklch(0.27 0.05 152);
+  --ok-linha: oklch(0.42 0.08 152);
+  --erro: oklch(0.66 0.2 27);
+  --erro-texto: oklch(0.79 0.12 27);
+  --erro-suave: oklch(0.28 0.06 27);
+  --erro-linha: oklch(0.42 0.09 27);
+  --dif-mais: oklch(0.26 0.055 152);
+  --dif-mais-forte: oklch(0.36 0.09 152);
+  --dif-menos: oklch(0.26 0.06 27);
+  --dif-menos-forte: oklch(0.36 0.1 27);
+  --foco: oklch(0.78 0.12 var(--matiz));
+}
+:root[data-matiz="0"]{--matiz:0}
+:root[data-matiz="5"]{--matiz:5}
+:root[data-matiz="10"]{--matiz:10}
+:root[data-matiz="15"]{--matiz:15}
+:root[data-matiz="20"]{--matiz:20}
+:root[data-matiz="25"]{--matiz:25}
+:root[data-matiz="30"]{--matiz:30}
+:root[data-matiz="35"]{--matiz:35}
+:root[data-matiz="40"]{--matiz:40}
+:root[data-matiz="45"]{--matiz:45}
+:root[data-matiz="50"]{--matiz:50}
+:root[data-matiz="55"]{--matiz:55}
+:root[data-matiz="60"]{--matiz:60}
+:root[data-matiz="65"]{--matiz:65}
+:root[data-matiz="70"]{--matiz:70}
+:root[data-matiz="75"]{--matiz:75}
+:root[data-matiz="80"]{--matiz:80}
+:root[data-matiz="85"]{--matiz:85}
+:root[data-matiz="90"]{--matiz:90}
+:root[data-matiz="95"]{--matiz:95}
+:root[data-matiz="100"]{--matiz:100}
+:root[data-matiz="105"]{--matiz:105}
+:root[data-matiz="110"]{--matiz:110}
+:root[data-matiz="115"]{--matiz:115}
+:root[data-matiz="120"]{--matiz:120}
+:root[data-matiz="125"]{--matiz:125}
+:root[data-matiz="130"]{--matiz:130}
+:root[data-matiz="135"]{--matiz:135}
+:root[data-matiz="140"]{--matiz:140}
+:root[data-matiz="145"]{--matiz:145}
+:root[data-matiz="150"]{--matiz:150}
+:root[data-matiz="155"]{--matiz:155}
+:root[data-matiz="160"]{--matiz:160}
+:root[data-matiz="165"]{--matiz:165}
+:root[data-matiz="170"]{--matiz:170}
+:root[data-matiz="175"]{--matiz:175}
+:root[data-matiz="180"]{--matiz:180}
+:root[data-matiz="185"]{--matiz:185}
+:root[data-matiz="190"]{--matiz:190}
+:root[data-matiz="195"]{--matiz:195}
+:root[data-matiz="200"]{--matiz:200}
+:root[data-matiz="205"]{--matiz:205}
+:root[data-matiz="210"]{--matiz:210}
+:root[data-matiz="215"]{--matiz:215}
+:root[data-matiz="220"]{--matiz:220}
+:root[data-matiz="225"]{--matiz:225}
+:root[data-matiz="230"]{--matiz:230}
+:root[data-matiz="235"]{--matiz:235}
+:root[data-matiz="240"]{--matiz:240}
+:root[data-matiz="245"]{--matiz:245}
+:root[data-matiz="250"]{--matiz:250}
+:root[data-matiz="255"]{--matiz:255}
+:root[data-matiz="260"]{--matiz:260}
+:root[data-matiz="265"]{--matiz:265}
+:root[data-matiz="268"]{--matiz:268}
+:root[data-matiz="270"]{--matiz:270}
+:root[data-matiz="275"]{--matiz:275}
+:root[data-matiz="280"]{--matiz:280}
+:root[data-matiz="285"]{--matiz:285}
+:root[data-matiz="290"]{--matiz:290}
+:root[data-matiz="295"]{--matiz:295}
+:root[data-matiz="300"]{--matiz:300}
+:root[data-matiz="305"]{--matiz:305}
+:root[data-matiz="310"]{--matiz:310}
+:root[data-matiz="315"]{--matiz:315}
+:root[data-matiz="320"]{--matiz:320}
+:root[data-matiz="325"]{--matiz:325}
+:root[data-matiz="330"]{--matiz:330}
+:root[data-matiz="335"]{--matiz:335}
+:root[data-matiz="340"]{--matiz:340}
+:root[data-matiz="345"]{--matiz:345}
+:root[data-matiz="350"]{--matiz:350}
+:root[data-matiz="355"]{--matiz:355}
+:root[data-cantos="retos"] { --raio-1: 4px; --raio-2: 8px; --raio-3: 12px; }
+:root[data-texto="grande"] { --t-h1: 28px; --t-h2: 18px; --t-corpo: 15px; --t-apoio: 14px; }
+:root[data-texto-chat="pp"] { --t-chat: 13px; }
+:root[data-texto-chat="p"] { --t-chat: 14px; }
+:root[data-texto-chat="m"] { --t-chat: 16px; }
+:root[data-texto-chat="g"] { --t-chat: 18px; }
+:root[data-texto-chat] :is(.balao, .prosa, .raciocinio-texto, .codigo-bloco pre) { font-size: var(--t-chat); }
+@media (max-width: 720px) {
+  :root[data-texto="grande"] { --t-h1: 25px; --t-corpo: 16px; --t-apoio: 15px; }
+  :root[data-texto-chat="pp"] { --t-chat: 14px; }
+  :root[data-texto-chat="p"] { --t-chat: 15px; }
+  :root[data-texto-chat="m"] { --t-chat: 17px; }
+  :root[data-texto-chat="g"] { --t-chat: 19px; }
+}
+.amostra-matiz[data-amostra="268"] { background: oklch(0.47 0.2 268); }
+.amostra-matiz[data-amostra="245"] { background: oklch(0.47 0.2 245); }
+.amostra-matiz[data-amostra="230"] { background: oklch(0.47 0.2 230); }
+.amostra-matiz[data-amostra="200"] { background: oklch(0.47 0.2 200); }
+.amostra-matiz[data-amostra="165"] { background: oklch(0.47 0.2 165); }
+.amostra-matiz[data-amostra="285"] { background: oklch(0.47 0.2 285); }
+.amostra-matiz[data-amostra="315"] { background: oklch(0.47 0.2 315); }
+.amostra-matiz[data-amostra="350"] { background: oklch(0.47 0.2 350); }
+.amostra-matiz[data-amostra="30"] { background: oklch(0.47 0.2 30); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="268"] { background: oklch(0.534 0.19 268); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="245"] { background: oklch(0.518 0.19 245); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="230"] { background: oklch(0.509 0.19 230); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="200"] { background: oklch(0.497 0.19 200); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="165"] { background: oklch(0.496 0.19 165); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="285"] { background: oklch(0.545 0.19 285); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="315"] { background: oklch(0.563 0.19 315); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="350"] { background: oklch(0.574 0.19 350); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="30"] { background: oklch(0.57 0.19 30); }
+.amostra-matiz[data-amostra="oldschool"] { background: #f6d419; box-shadow: inset 0 0 0 6px #23211d; }
+/* <<< Aparência */

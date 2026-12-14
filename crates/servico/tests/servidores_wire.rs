@@ -1,0 +1,1078 @@
+//! CADERNO-13 · S2-WIRE: fiação dos Servidores SSH no serviço (`C13-16`, `C13-18`, `C13-19`,
+//! `C13-32`), sem servidor SSH de verdade.
+//!
+//! - migrações `055`/`008` idênticas às constantes do domínio (`nucleo-servidores`);
+//! - as 27 rotas no contrato (`api_v1::ROTAS`) e no esquema (`docs/api-v1.schema.json`);
+//! - catálogo MCP das 6 ferramentas igual ao da fachada de agentes;
+//! - TC13-09 (parte HTTP sem SSH): `servico` → `403`, `usuario` em rota admin → `403`, id
+//!   alheio/inexistente → `404`, cadastro sem Nível 3 → `403`, sem `X-Nucleo-Acao` → `403`;
+//! - S-24: pedido `sp24_*` desconhecido → `404`, credencial de serviço → `403`, opção inválida
+//!   → `400`; pedido que não é `sp24_*` segue para o fluxo de permissões de antes;
+//! - TC13-22 (forma): `GET /servidores/painel` devolve `{ capacidades, nos, servidores_ssh, totais }`.
+//!
+//! Os TC13 que dependem de SSH real (12, 17, 21, 23, 24 com sessão aberta) ficam na bateria de
+//! integração do fim do núcleo; o N1 (root + 2º UID) está marcado `#[ignore]`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use nucleo_regras::regras::AreaDefinicao;
+use serde_json::{Value, json};
+use servico::config::{Config, Limites, Papel, TipoAtor, Token};
+use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio, sha256_hex};
+use servico::retencao::Retencao;
+use servico::seguranca::Par;
+use servico::{Srv, montar_app};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const ORIGEM_OK: &str = "https://tela.exemplo";
+const TOKEN_ANA: &str = "tok-humano-ana-servidores-0123456789";
+const TOKEN_BOB: &str = "tok-humano-bob-servidores-0123456789";
+const TOKEN_SVC: &str = "tok-servico-bot-servidores-012345678";
+
+// ------------------------------------------------------------ puros
+
+fn sem_comentarios(sql: &str) -> Vec<&str> {
+    sql.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("--"))
+        .collect()
+}
+
+#[test]
+fn migracoes_055_e_008_iguais_as_constantes_do_dominio() {
+    use nucleo_servidores::dominio::migracoes_sql::{SQL_MIGRACAO_008, SQL_MIGRACAO_055};
+    let oficial_055 =
+        include_str!("../../fundacao/migracoes/nucleo/055-servidores-remotos-ssh.sql");
+    let oficial_008 =
+        include_str!("../../fundacao/migracoes/eventos/008-servidores-remotos-telemetria.sql");
+    assert_eq!(
+        sem_comentarios(oficial_055),
+        sem_comentarios(SQL_MIGRACAO_055),
+        "055 diverge da constante do domínio"
+    );
+    assert_eq!(
+        sem_comentarios(oficial_008),
+        sem_comentarios(SQL_MIGRACAO_008),
+        "008 diverge da constante do domínio"
+    );
+}
+
+#[test]
+fn rotas_de_servidores_no_contrato_e_no_esquema() {
+    use servico::servidores_rotas::ROTAS_SERVIDORES;
+    assert_eq!(ROTAS_SERVIDORES.len(), 27, "C13-32 lista 27 rotas");
+    for r in ROTAS_SERVIDORES {
+        assert!(
+            servico::api_v1::ROTAS.contains(r),
+            "{r:?} fora de api_v1::ROTAS"
+        );
+    }
+    let t = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api-v1.schema.json"),
+    )
+    .unwrap();
+    let esquema: Value = serde_json::from_str(&t).unwrap();
+    for (metodo, caminho) in ROTAS_SERVIDORES {
+        let op = &esquema["paths"][*caminho][metodo.to_ascii_lowercase()];
+        assert!(op.is_object(), "{metodo} {caminho} fora do esquema");
+        assert!(
+            op["responses"].is_object(),
+            "{metodo} {caminho} sem responses"
+        );
+    }
+    // Sem duplicata entre as rotas novas e as de antes.
+    let mut vistos = std::collections::HashSet::new();
+    for r in servico::api_v1::ROTAS {
+        assert!(vistos.insert(*r), "rota duplicada {r:?}");
+    }
+}
+
+#[test]
+fn catalogo_mcp_de_servidores_bate_com_a_fachada_de_agentes() {
+    assert_eq!(
+        nucleo_mcp::mcp::FERRAMENTAS_SERVIDORES,
+        servico::servidores_rotas::FERRAMENTAS_AGENTE
+    );
+    let nomes: Vec<String> = nucleo_mcp::mcp::catalogo_ferramentas_servidores("orq_")
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    let esperados: Vec<String> = servico::servidores_rotas::FERRAMENTAS_AGENTE
+        .iter()
+        .map(|n| format!("orq_{n}"))
+        .collect();
+    assert_eq!(nomes, esperados);
+}
+
+#[test]
+fn pedido_s24_reconhecido_so_pelo_prefixo() {
+    use servico::servidores_rotas::eh_pedido_s24;
+    assert!(eh_pedido_s24("sp24_0123456789abcdef01234567"));
+    assert!(!eh_pedido_s24("p-x"));
+    assert!(!eh_pedido_s24("SP24_abc"));
+    assert!(!eh_pedido_s24("perm_sp24_abc"));
+}
+
+// ------------------------------------------------------------ HTTP cru
+
+struct Resp {
+    status: u16,
+    corpo: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.corpo).unwrap_or(Value::Null)
+    }
+    fn codigo(&self) -> String {
+        self.json()["erro"]["codigo"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+fn desfazer_chunked(mut r: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = r.windows(2).position(|w| w == b"\r\n") {
+        let n = usize::from_str_radix(String::from_utf8_lossy(&r[..i]).trim(), 16).unwrap_or(0);
+        r = &r[i + 2..];
+        if n == 0 || r.len() < n {
+            break;
+        }
+        out.extend_from_slice(&r[..n]);
+        r = &r[n..];
+        r = r.strip_prefix(b"\r\n").unwrap_or(r);
+    }
+    out
+}
+
+async fn req(porta: u16, metodo: &str, caminho: &str, cab: &[(&str, &str)], corpo: &str) -> Resp {
+    let mut txt = format!(
+        "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        corpo.len()
+    );
+    if !corpo.is_empty() {
+        txt.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in cab {
+        txt.push_str(&format!("{k}: {v}\r\n"));
+    }
+    txt.push_str("\r\n");
+    txt.push_str(corpo);
+    let mut s = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+    s.write_all(txt.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(30), s.read_to_end(&mut buf))
+        .await
+        .expect("resposta em 30 s")
+        .unwrap();
+    let i = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let cabeca = String::from_utf8_lossy(&buf[..i]).into_owned();
+    let resto = buf.get(i + 4..).unwrap_or_default();
+    let mut linhas = cabeca.lines();
+    let status = linhas
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    let mut cabs: HashMap<String, String> = HashMap::new();
+    for l in linhas {
+        if let Some((k, v)) = l.split_once(':') {
+            cabs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let corpo = if cabs.get("transfer-encoding").map(String::as_str) == Some("chunked") {
+        desfazer_chunked(resto)
+    } else {
+        resto.to_vec()
+    };
+    Resp { status, corpo }
+}
+
+struct Ambiente {
+    _dir: tempfile::TempDir,
+    srv: Arc<Srv>,
+    porta: u16,
+    parar: watch::Sender<bool>,
+}
+
+impl Drop for Ambiente {
+    fn drop(&mut self) {
+        let _ = self.parar.send(true);
+    }
+}
+
+fn token(resumo_de: &str, pessoa: &str, papel: Papel, tipo: TipoAtor) -> Token {
+    Token {
+        resumo: format!("sha256:{}", sha256_hex(resumo_de)),
+        pessoa: pessoa.to_owned(),
+        nome: pessoa.to_owned(),
+        papel,
+        tipo_ator: tipo,
+        escopos: Vec::new(),
+    }
+}
+
+async fn subir() -> Ambiente {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pasta_srv = dir.path().join("srv");
+    let pasta_n2 = dir.path().join("n2");
+    std::fs::create_dir_all(&pasta_srv).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pasta_srv, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(pasta_n2.join("areas").join("trabalho")).unwrap();
+    let cfg_srv = Config {
+        cadernos: Default::default(),
+        pasta_dados: pasta_srv.clone(),
+        endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        nome_publico: "localhost".to_owned(),
+        endereco_publico: None,
+        certificado: pasta_srv.join("dummy.crt"),
+        chave_tls: pasta_srv.join("dummy.key"),
+        endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        validade_conexao_s: 600,
+        validade_codigo_s: 600,
+        prazo_comando_s: 30,
+        prazo_abrir_s: 60,
+        token: vec![
+            token(
+                TOKEN_ANA,
+                "ana@exemplo.com",
+                Papel::Administrador,
+                TipoAtor::Pessoa,
+            ),
+            token(
+                TOKEN_BOB,
+                "bob@exemplo.com",
+                Papel::Usuario,
+                TipoAtor::Pessoa,
+            ),
+            token(
+                TOKEN_SVC,
+                "ana@exemplo.com",
+                Papel::Administrador,
+                TipoAtor::Servico,
+            ),
+        ],
+        origens_permitidas: vec![ORIGEM_OK.to_owned()],
+        limites: Limites::default(),
+        proxy_confiavel: None,
+        tls_consumo: None,
+        servidor_ferramentas: Vec::new(),
+        introspeccao_resumo: None,
+        validade_credencial_s: 600,
+        retencao: Retencao::default(),
+        pasta_ativos: None,
+        raiz_areas: None,
+        raizes_proibidas_extras: Vec::new(),
+        area_padrao: None,
+        area: Vec::new(),
+        navegador: Default::default(),
+        terminal: Default::default(),
+        apps: Default::default(),
+        origens_apps_permitidas: Vec::new(),
+        instalacao: Default::default(),
+        distribuicao: Default::default(),
+        permitir_token_pessoa_teste: true,
+    };
+    let srv = Srv::novo(cfg_srv).expect("criar Srv");
+    let mut cfg_n2 = ConfigNucleoDominio::padrao(pasta_n2.clone());
+    cfg_n2.areas = vec![AreaDefinicao {
+        id: "trabalho".to_owned(),
+        nome: "Trabalho".to_owned(),
+        caminho: pasta_n2
+            .join("areas")
+            .join("trabalho")
+            .to_string_lossy()
+            .into_owned(),
+        membros: Vec::new(),
+    }];
+    let nucleo: Arc<NucleoDominio> =
+        NucleoDominio::abrir_com_bancos(cfg_n2, srv.banco.conjunto().clone(), &[], &[])
+            .await
+            .expect("abrir NucleoDominio");
+    let app = montar_app(Arc::clone(&srv), Some(nucleo));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let porta = listener.local_addr().unwrap().port();
+    let ouvinte = servico::ouvinte::Ouvinte::claro(listener).expect("ouvinte claro");
+    let (parar_tx, mut parar_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(ouvinte, app.into_make_service_with_connect_info::<Par>())
+            .with_graceful_shutdown(async move {
+                let _ = parar_rx.changed().await;
+            })
+            .await;
+    });
+    Ambiente {
+        _dir: dir,
+        srv,
+        porta,
+        parar: parar_tx,
+    }
+}
+
+fn bearer(t: &str) -> String {
+    format!("Bearer {t}")
+}
+
+/// `Idempotency-Key` nova por pedido (obrigatória nas rotas com prova de Nível 3 ou efeito externo).
+fn chave_nova() -> String {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    format!(
+        "teste-{}",
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+const ID_INEXISTENTE: &str = "srv_0123456789abcdef01234567";
+
+// ------------------------------------------------------------ TC13-09 (HTTP, sem SSH)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tc13_09_matriz_de_papeis_sem_ssh() {
+    let amb = subir().await;
+    // A prova de Nível 3 da casa confere a conta de administradora ativa no domínio.
+    semear_conta_ana(&amb.srv).await;
+    let p = amb.porta;
+    let ana = bearer(TOKEN_ANA);
+    let bob = bearer(TOKEN_BOB);
+    let svc = bearer(TOKEN_SVC);
+    // Corpo válido para `CorpoCriar` (`deny_unknown_fields`); `producao` exige Nível 3
+    // (`C13-24.1`), então só a prova separa o 403 do 2xx.
+    let cadastro = json!({
+        "slug": "web-1",
+        "nome": "Web 1",
+        "host": "203.0.113.10",
+        "porta": 22,
+        "transporte": "direto",
+        "usuario_remoto": "deploy",
+        "ambiente": "producao",
+        "origem_chave": "gerada_cofre",
+        "cofre_destino_id": "time"
+    })
+    .to_string();
+
+    // Leitura: admin e usuário listam (vazio).
+    for t in [&ana, &bob] {
+        let r = req(p, "GET", "/api/v1/servidores", &[("Authorization", t)], "").await;
+        assert_eq!(r.status, 200, "{t}: {:?}", r.json());
+    }
+    // R1 `A11`: credencial de serviço não lê por HTTP (só pelas ferramentas).
+    let r = req(
+        p,
+        "GET",
+        "/api/v1/servidores",
+        &[("Authorization", &svc)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "acesso.proibido");
+
+    // Mutação sem X-Nucleo-Acao → 403 (antes de qualquer outra regra).
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[("Authorization", &ana), ("Origin", ORIGEM_OK)],
+        &cadastro,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.codigo(), "acesso.cabecalho_acao_obrigatorio");
+
+    // Credencial de serviço não opera por HTTP.
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &svc),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &cadastro,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "acesso.proibido");
+
+    // Usuário em rota admin → 403.
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &bob),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &cadastro,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "acesso.proibido");
+
+    // R4: cadastro sem Idempotency-Key → 400 antes da prova.
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+        ],
+        &cadastro,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    assert_eq!(r.codigo(), "contrato.campo_invalido");
+
+    // Admin sem prova de Nível 3 → 403.
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &cadastro,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "auth.nivel3_obrigatorio");
+
+    // Desafio inexistente (e longo o bastante) → 403 do consumo do desafio.
+    let mut desafio_falso: Value = serde_json::from_str(&cadastro).unwrap();
+    desafio_falso["desafio_nivel3_id"] = json!("dsf_0123456789abcdef0123456789abcdef");
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &desafio_falso.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "auth.desafio_expirado");
+
+    // Campo desconhecido no cadastro → 400 (o `usuario` antigo não passa calado).
+    let mut errado: Value = serde_json::from_str(&cadastro).unwrap();
+    errado["usuario"] = json!("deploy");
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &errado.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{:?}", r.json());
+
+    // Nada foi cadastrado.
+    let r = req(
+        p,
+        "GET",
+        "/api/v1/servidores",
+        &[("Authorization", &ana)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json()["servidores"].as_array().map(Vec::len),
+        Some(0),
+        "{:?}",
+        r.json()
+    );
+
+    // Desafio no corpo e no cabeçalho divergentes → 400.
+    let mut com_desafio: Value = serde_json::from_str(&cadastro).unwrap();
+    com_desafio["desafio_nivel3_id"] = json!("dsf_a");
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+            ("X-Nucleo-Desafio-N3", "dsf_b"),
+        ],
+        &com_desafio.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    assert_eq!(r.codigo(), "servidor.desafio_divergente");
+
+    // Id inexistente (ou alheio) → 404, sem oráculo, para leitura e mutação.
+    let detalhe = format!("/api/v1/servidores/{ID_INEXISTENTE}");
+    for t in [&ana, &bob] {
+        let r = req(p, "GET", &detalhe, &[("Authorization", t)], "").await;
+        assert_eq!(r.status, 404, "{:?}", r.json());
+    }
+    let sondar = format!("/api/v1/servidores/{ID_INEXISTENTE}/sondar");
+    let r = req(
+        p,
+        "POST",
+        &sondar,
+        &[
+            ("Authorization", &bob),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 404, "{:?}", r.json());
+
+    // DELETE de id inexistente → 404 (o alvo é buscado antes da prova; sem oráculo porque só
+    // admin chega aqui e admin vê todos).
+    let r = req(
+        p,
+        "DELETE",
+        &detalhe,
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 404, "{:?}", r.json());
+    assert_eq!(r.codigo(), "servidor.nao_encontrado");
+
+    // Importar config local sem Nível 3 → 403 (o 501 do modo base vem depois da prova).
+    let r = req(
+        p,
+        "POST",
+        "/api/v1/servidores/importar-config-local",
+        &[
+            ("Authorization", &ana),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "auth.nivel3_obrigatorio");
+}
+
+// ------------------------------------------------------------ TC13-22 (forma do painel)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tc13_22_painel_tem_a_forma_do_contrato() {
+    let amb = subir().await;
+    for t in [bearer(TOKEN_ANA), bearer(TOKEN_BOB)] {
+        let r = req(
+            amb.porta,
+            "GET",
+            "/api/v1/servidores/painel",
+            &[("Authorization", &t)],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{:?}", r.json());
+        let v = r.json();
+        for campo in ["capacidades", "nos", "servidores_ssh", "totais"] {
+            assert!(!v[campo].is_null(), "painel sem {campo}: {v}");
+        }
+        assert_eq!(v["servidores_ssh"].as_array().map(Vec::len), Some(0));
+    }
+}
+
+// ------------------------------------------------------------ S-24 (`C13-27`)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_responder_interceptado_sem_quebrar_o_fluxo_antigo() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let ana = bearer(TOKEN_ANA);
+    let pedir = |tok: String, pedido: &'static str, corpo: Value| async move {
+        req(
+            p,
+            "POST",
+            &format!("/api/v1/permissoes/{pedido}/responder"),
+            &[
+                ("Authorization", tok.as_str()),
+                ("Origin", ORIGEM_OK),
+                ("X-Nucleo-Acao", "1"),
+                ("Idempotency-Key", chave_nova().as_str()),
+            ],
+            &corpo.to_string(),
+        )
+        .await
+    };
+
+    // Pedido sp24 desconhecido → 404 do módulo de servidores.
+    let r = pedir(
+        ana.clone(),
+        "sp24_0123456789abcdef01234567",
+        json!({ "opcao": "negar", "resumo": "x" }),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{:?}", r.json());
+    assert_eq!(r.codigo(), "permissao.nao_encontrada");
+
+    // Opção inválida → 400.
+    let r = pedir(
+        ana.clone(),
+        "sp24_0123456789abcdef01234567",
+        json!({ "opcao": "talvez", "resumo": "x" }),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{:?}", r.json());
+
+    // Credencial de serviço nunca responde S-24 (rotina não se aprova, `C13-31.3`).
+    let r = pedir(
+        bearer(TOKEN_SVC),
+        "sp24_0123456789abcdef01234567",
+        json!({ "opcao": "permitir", "resumo": "x", "origem_entrada": "app", "visto_ate_evento_id": "g1:1" }),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+
+    // Pedido que não é sp24 continua no fluxo de permissões de antes (nunca cai no módulo de
+    // servidores, que responderia `permissao.nao_encontrada` com `404`).
+    let r = pedir(ana, "p-x", json!({ "opcao": "negar" })).await;
+    assert_ne!(r.status, 405);
+    assert_ne!(r.status, 0);
+}
+
+// ------------------------------------------------------------ N1 (`C13-20`, staging do túnel)
+
+/// N1: o soquete entregue ao 2º UID não pode ser trocado por symlink no meio da entrega.
+/// Exige root (para `chown` ao uid `65534`) e fica para a bateria de integração.
+#[tokio::test]
+#[ignore = "exige root e o uid 65534"]
+async fn n1_soquete_de_tunel_entregue_ao_segundo_uid_sem_corrida() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    const UID: u32 = 65534;
+    let dir = tempfile::tempdir().unwrap();
+    let destino = dir.path().join("orq-tuneis");
+    std::fs::create_dir_all(&destino).unwrap();
+    std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::chown(&destino, Some(UID), Some(UID)).unwrap();
+    let fd = nucleo_servidores::tuneis::abrir_diretorio_privado(&destino, UID).unwrap();
+    let nome = "tnl_0123456789abcdef01234567.sock";
+    let l = nucleo_servidores::tuneis::criar_soquete_entregue(&fd, nome, UID);
+    assert!(l.is_ok(), "{:?}", l.err());
+    let meta = std::fs::symlink_metadata(destino.join(nome)).unwrap();
+    assert!(meta.file_type().is_socket(), "entregue não é soquete");
+    assert_eq!(meta.uid(), UID, "soquete não ficou com o 2º UID");
+    // Nenhum resto de staging na pasta.
+    let restos: Vec<_> = std::fs::read_dir(&destino)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != nome)
+        .collect();
+    assert!(restos.is_empty(), "staging sobrou: {restos:?}");
+}
+
+// ------------------------------------------------------------ S-24 de ponta a ponta (R1 `A8`)
+
+const RESUMO_64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+async fn semear_conta_ana(srv: &Srv) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, \
+           origem_auth, senha_hash, criado_em, atualizado_em) VALUES \
+         ('ana@exemplo.com', 'ana@exemplo.com', 'Ana', 'administrador', 'completo', 'ativa', \
+           'local', '$argon2id$v=19$m=65536,t=3,p=1$salt$h1', 1700000000, 1700000000)",
+    )
+    .execute(srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+}
+
+/// Semeia conta da Ana, chave no Cofre, um servidor `desenvolvimento` ativo e dois pedidos
+/// `S-24` da Ana: um pendente e um já vencido. O resumo é o próprio `RESUMO_64` (64 hex, o
+/// formato que o CHECK de `055` e o repositório exigem, R1 `A1`).
+async fn semear_s24(srv: &Srv) -> (String, String) {
+    use nucleo_servidores::dominio::modelo::{
+        Ambiente as AmbSrv, CadastroServidorInput, ModoTransporte, NivelAcao, OperacaoS24,
+        OrigemChave, VisibilidadePessoas,
+    };
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+    let pool = srv.banco.pool_nucleo();
+    semear_conta_ana(srv).await;
+    sqlx::query(
+        "INSERT INTO cofres_externos (id, nome, provedor, escopo, dono_pessoa, prioridade, \
+           credencial_enc, estado, cofres_visiveis_json, criado_por, criado_em, atualizado_em, etag) \
+         VALUES ('cofre_ssh_t', 'Cofre SSH', 'local_hkdf', 'restrito', NULL, 100, NULL, 'ativo', \
+           '[]', 'ana@exemplo.com', 1700000000, 1700000000, 'etag_cofre_t') \
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chaves_cofre (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, \
+           valor_enc, sufixo_mascarado, servico, finalidade, expira_em, criado_por, criado_em, \
+           rotacionado_em, etag) \
+         VALUES ('ck_t1', 'chave-web', 'restrito', 'cofre_ssh_t', 'cofre_ssh_t', 'secreto_local', \
+           'enc_v1_fixture', '****0001', 'ssh', 'chave_servidor_ssh', NULL, 'ana@exemplo.com', \
+           1700000000, 1700000000, 'etag_ck_t1')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let repo = RepositorioServidoresSsh::novo(pool.clone(), srv.banco.pool_eventos().clone());
+    let pub_teste = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyDataForTest000000000000000000";
+    let fp = "SHA256:1234567890123456789012345678901234567890123";
+    repo.criar_servidor(
+        &CadastroServidorInput {
+            id: "srv_0123456789abcdef0123456a".to_owned(),
+            slug: "web-1".to_owned(),
+            nome: "Web 1".to_owned(),
+            descricao: String::new(),
+            ambiente: AmbSrv::Desenvolvimento,
+            transporte: ModoTransporte::Direto,
+            host: "93.184.216.34".to_owned(),
+            porta: 22,
+            usuario_remoto: "deploy".to_owned(),
+            usuario_restrito_ro: true,
+            bastion_id: None,
+            no_ponte_id: None,
+            hostname_access: None,
+            permitir_destino_privado: false,
+            permitir_loopback: false,
+            origem_chave: OrigemChave::GeradaCofre,
+            chave_cofre_id: "ck_t1".to_owned(),
+            chave_publica_openssh: pub_teste.to_owned(),
+            pasta_padrao: "/srv/app".to_owned(),
+            pastas_permitidas: vec!["/srv/app".to_owned()],
+            tuneis_destinos_permitidos: Vec::new(),
+            tags: Vec::new(),
+            visibilidade_pessoas: VisibilidadePessoas::Autorizados,
+            intervalo_sonda_s: 0,
+            impressao_digital_sha256: None,
+            host_key_algoritmo: None,
+        },
+        "ana@exemplo.com",
+        1_700_000_001,
+        false,
+    )
+    .await
+    .unwrap();
+    repo.confirmar_chave(
+        "srv_0123456789abcdef0123456a",
+        fp,
+        fp,
+        "ssh-ed25519",
+        pub_teste,
+        "ana@exemplo.com",
+        false,
+        false,
+        1_700_000_002,
+    )
+    .await
+    .unwrap();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let pedido = |id: &str| NovoPedidoS24Input {
+        pedido_id: id.to_owned(),
+        servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+        dono_sessao: "ana@exemplo.com".to_owned(),
+        sessao_id: "conversa:7".to_owned(),
+        turno_id: String::new(),
+        funcionario_id: None,
+        rotina_id: String::new(),
+        operacao: OperacaoS24::Executar,
+        carga_canonica_json: "{\"comando\":\"systemctl restart app\"}".to_owned(),
+        conteudo_cru: "systemctl restart app".to_owned(),
+        caminhos: Vec::new(),
+        conteudo_sha256: String::new(),
+        snapshot_local_rel: String::new(),
+        tamanho_payload_sftp_bytes: None,
+        motivos: vec!["contaminado_a4".to_owned()],
+        nivel_acao: NivelAcao::Nivel2,
+        contaminado_a4: true,
+        resumo_hmac: RESUMO_64.to_owned(),
+        sinais_texto_json: "[]".to_owned(),
+        mascarado: false,
+        ttl_s: 600,
+    };
+    let pendente = repo
+        .criar_pedido_s24(&pedido("sp24_0123456789abcdef0000001"), agora)
+        .await
+        .unwrap();
+    let vencido = repo
+        .criar_pedido_s24(&pedido("sp24_0123456789abcdef0000002"), agora - 700)
+        .await
+        .unwrap();
+    (pendente.pedido_id, vencido.pedido_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_ponta_a_ponta_provas_cas_hmac_e_vencido() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let (pendente, vencido) = semear_s24(&amb.srv).await;
+    let responder = |pedido: String, corpo: Value| async move {
+        req(
+            p,
+            "POST",
+            &format!("/api/v1/permissoes/{pedido}/responder"),
+            &[
+                ("Authorization", bearer(TOKEN_ANA).as_str()),
+                ("Origin", ORIGEM_OK),
+                ("X-Nucleo-Acao", "1"),
+                ("Idempotency-Key", chave_nova().as_str()),
+            ],
+            &corpo.to_string(),
+        )
+        .await
+    };
+
+    // Bob não é o dono → 404 sem oráculo.
+    let r = req(
+        p,
+        "POST",
+        &format!("/api/v1/permissoes/{pendente}/responder"),
+        &[
+            ("Authorization", bearer(TOKEN_BOB).as_str()),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &json!({"opcao": "negar", "resumo": RESUMO_64}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{:?}", r.json());
+
+    // Aprovar sem a prova humana (sem `visto_ate`, fora do app, cursor sem versão) → 403.
+    for corpo in [
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "origem_entrada": "app"}),
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "visto_ate_evento_id": "g1:0"}),
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "origem_entrada": "app", "visto_ate_evento_id": "42"}),
+    ] {
+        let r = responder(pendente.clone(), corpo.clone()).await;
+        assert_eq!(r.status, 403, "{corpo} → {:?}", r.json());
+        assert_eq!(r.codigo(), "permissao.prova_humana_invalida");
+    }
+    // R1 `A3`: `visto_ate` é conferido pelo valor. Adiante do último evento → 409; anterior ao
+    // cartão do pedido (piso desconhecido nesta instância = 1, `g1:0`) → 403.
+    let r = responder(
+        pendente.clone(),
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "origem_entrada": "app", "visto_ate_evento_id": "g1:999999999"}),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{:?}", r.json());
+    assert_eq!(r.codigo(), "contrato.cursor_invalido");
+    let r = responder(
+        pendente.clone(),
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "origem_entrada": "app", "visto_ate_evento_id": "g1:0"}),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{:?}", r.json());
+    assert_eq!(r.codigo(), "permissao.prova_humana_invalida");
+
+    // HMAC errado → sem efeito, pedido segue pendente.
+    let r = responder(
+        pendente.clone(),
+        json!({"opcao": "negar", "resumo": "f".repeat(64)}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.json()["situacao"], "sem_efeito");
+    assert_eq!(r.json()["motivo"], "resumo_diferente");
+
+    // Resumo certo → negada uma vez; a segunda resposta (negar ou permitir) não tem efeito e
+    // não volta a pedir prova (o pedido já foi decidido).
+    // R4: a mesma Idempotency-Key repetida devolve a resposta guardada ("negada"), não
+    // "ja_respondida"; a mesma chave com outro corpo é 409.
+    let k = chave_nova();
+    let negar = json!({"opcao": "negar", "resumo": RESUMO_64}).to_string();
+    for _ in 0..2 {
+        let r = req(
+            p,
+            "POST",
+            &format!("/api/v1/permissoes/{pendente}/responder"),
+            &[
+                ("Authorization", bearer(TOKEN_ANA).as_str()),
+                ("Origin", ORIGEM_OK),
+                ("X-Nucleo-Acao", "1"),
+                ("Idempotency-Key", k.as_str()),
+            ],
+            &negar,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{:?}", r.json());
+        assert_eq!(r.json()["situacao"], "negada");
+    }
+    let r = req(
+        p,
+        "POST",
+        &format!("/api/v1/permissoes/{pendente}/responder"),
+        &[
+            ("Authorization", bearer(TOKEN_ANA).as_str()),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", k.as_str()),
+        ],
+        &json!({"opcao": "permitir", "resumo": RESUMO_64}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{:?}", r.json());
+    // Sem chave → 400.
+    let r = req(
+        p,
+        "POST",
+        &format!("/api/v1/permissoes/{pendente}/responder"),
+        &[
+            ("Authorization", bearer(TOKEN_ANA).as_str()),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+        ],
+        &negar,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    for corpo in [
+        json!({"opcao": "negar", "resumo": RESUMO_64}),
+        json!({"opcao": "permitir", "resumo": RESUMO_64}),
+    ] {
+        let r = responder(pendente.clone(), corpo.clone()).await;
+        assert_eq!(r.status, 200, "{corpo} → {:?}", r.json());
+        assert_eq!(r.json()["situacao"], "sem_efeito");
+        assert_eq!(r.json()["motivo"], "ja_respondida");
+    }
+
+    // Vencido → sem efeito, mesmo sem prova.
+    let r = responder(vencido, json!({"opcao": "permitir", "resumo": RESUMO_64})).await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.json()["situacao"], "sem_efeito");
+    assert_eq!(r.json()["motivo"], "vencida");
+
+    // A1: o banco aceita só 64 hex no resumo.
+    let ruim =
+        sqlx::query("UPDATE servidores_ssh_pedidos_s24 SET resumo_hmac = ?1 WHERE pedido_id = ?2")
+            .bind(format!("hmac-sha256:{RESUMO_64}"))
+            .bind(&pendente)
+            .execute(amb.srv.banco.pool_nucleo())
+            .await;
+    assert!(ruim.is_err(), "resumo de 76 chars passou pelo CHECK");
+}
+
+/// Acompanhamento: fechar terminal ou túnel duas vezes, sem `Idempotency-Key`,
+/// responde igual e audita só a transição (registro órfão `ativo` → `encerrado`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fechar_repetido_sem_chave_audita_so_a_transicao() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let srv_id = "srv_0123456789abcdef0123456a";
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_terminais (terminal_id, servidor_id, dono_pessoa, cols, rows, \
+           estado, criado_em, ultima_atividade_em) \
+         VALUES ('trm_orfao0001', ?1, 'ana@exemplo.com', 80, 24, 'ativo', ?2, ?2)",
+    )
+    .bind(srv_id)
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_tuneis (tunel_id, servidor_id, dono_pessoa, tipo_bind, \
+           bind_local, porta_local, host_remoto, porta_remota, estado, ttl_s, criado_em, expira_em) \
+         VALUES ('tnl_orfao0001', ?1, 'ana@exemplo.com', 'tcp_loopback', '127.0.0.1', 45001, \
+           '127.0.0.1', 5432, 'ativo', 600, ?2, ?2 + 600)",
+    )
+    .bind(srv_id)
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+    let cab = [
+        ("Authorization", bearer(TOKEN_ANA)),
+        ("Origin", ORIGEM_OK.to_owned()),
+        ("X-Nucleo-Acao", "1".to_owned()),
+    ];
+    let cab: Vec<(&str, &str)> = cab.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let contar = |op: &'static str| {
+        let ev = amb.srv.banco.pool_eventos().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM servidores_ssh_auditoria WHERE operacao = ?1",
+            )
+            .bind(op)
+            .fetch_one(&ev)
+            .await
+            .unwrap()
+        }
+    };
+    let rota_t = format!("/api/v1/servidores/{srv_id}/terminais/trm_orfao0001/fechar");
+    for _ in 0..2 {
+        let r = req(p, "POST", &rota_t, &cab, "{}").await;
+        assert_eq!(r.status, 200, "{}", r.codigo());
+        assert_eq!(r.json()["encerrado"], true);
+    }
+    assert_eq!(
+        contar("terminal_fechar").await,
+        1,
+        "repetição auditou de novo"
+    );
+    let rota_n = format!("/api/v1/servidores/{srv_id}/tuneis/tnl_orfao0001");
+    // : a 1ª fecha o órfão (`fechado`), a 2ª encontra a linha já final (`ja_encerrado`).
+    for esperado in ["fechado", "ja_encerrado"] {
+        let r = req(p, "DELETE", &rota_n, &cab, "").await;
+        assert_eq!(r.status, 200, "{}", r.codigo());
+        let j = r.json();
+        assert_eq!(j["estado"], "encerrado");
+        assert_eq!(j["resultado"], esperado);
+        assert_eq!(j["encerrado"], true);
+    }
+    assert_eq!(contar("tunel_fechar").await, 1, "repetição auditou de novo");
+    // : a linha leva o resultado real (órfão encerrado pelo repositório = fechado).
+    let (res, det): (String, String) = sqlx::query_as(
+        "SELECT resultado, detalhe_sanitizado FROM servidores_ssh_auditoria \
+          WHERE operacao = 'tunel_fechar'",
+    )
+    .fetch_one(amb.srv.banco.pool_eventos())
+    .await
+    .unwrap();
+    assert_eq!((res.as_str(), det.as_str()), ("ok", "fechado"));
+}

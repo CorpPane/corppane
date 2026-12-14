@@ -1,0 +1,31 @@
+[package]
+name = "nucleo-regras"
+description = "Motor de regras do Orquestrador: conclusão/conferir (R17), criação/entrega/dúvidas/lotes/fila (R01..R25), projeção de estado e 17 ramos de fluxo (S02..S12) — Onda 9"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_regras"
+path = "src/lib.rs"
+
+[dependencies]
+nucleo-agenda = { path = "../agenda" }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+nucleo-equipe = { path = "../equipe" }
+nucleo-fundacao = { path = "../fundacao" }
+nucleo-mcp = { path = "../mcp" }
+nucleo-subir = { path = "../subir" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

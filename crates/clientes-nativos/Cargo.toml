@@ -1,0 +1,52 @@
+[package]
+name = "nucleo-clientes-nativos"
+description = "Domínio e transportes reais R$ 0 de Clientes Nativos (Desktop + Mobile — CADERNO-9: pareamento, DPoP, Nível 3, delta/A4, uploads, APNs HTTP/2, FCM HTTP v1, Web Push VAPID/RFC8291 e WebAuthn Passkey)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_clientes_nativos"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+bytes = "1.11.1"
+ciborium = "0.2.2"
+ed25519-dalek = "3.0.0"
+getrandom = "0.3.4"
+hkdf = "0.12.4"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+nucleo-fundacao = { path = "../fundacao" }
+nucleo-subir = { path = "../subir" }
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pem", "pkcs8"] }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["logging", "ring", "std"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "http2", "server"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
+tempfile = "3.27.0"

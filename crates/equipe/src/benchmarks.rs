@@ -1,0 +1,3999 @@
+//! Catálogo de benchmarks, resolução de modelo por especialidade com trava cross-model,
+//! fila de reserva por limite, sincronização Kaggle Benchmarks + Artificial Analysis e persistência em `nucleo.db`.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use nucleo_arquivos_eventos::texto::cortar_chars;
+use nucleo_fundacao::recusa::Recusa;
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+
+pub const ESPECIALIDADES: &[&str] = &[
+    "frontend_ui",
+    "arquitetura",
+    "backend_sql",
+    "revisao_cross",
+    "copy_conteudo",
+    "midia_video",
+    "pesquisa",
+    "triagem",
+    "sem_censura",
+    "geral",
+];
+
+pub const PERFIS_BENCHMARK: &[&str] = &["desempenho", "custo_beneficio"];
+
+pub const HARNESSES: &[&str] = &[
+    "claude",
+    "antigravity",
+    "grok",
+    "codex",
+    "opencode",
+    "deepseek",
+];
+
+/// Níveis de esforço canônicos aceitos pelos validadores do núcleo.
+///
+/// Divergência intencional do oráculo TS legado (`oraculos/benchmarks.cases.jsonl`):
+/// inclui `"persistent"` (nível 6, acima de `"max"`), exigido por agentes com esforço
+/// de raciocínio prolongado (ex.: Codex `0.177.1` / `GPT-6.3-Astra`), preservando os
+/// níveis `low`..`max` (1..=5) do oráculo legado.
+pub const ESFORCOS_VALIDOS: &[&str] = &["low", "medium", "high", "xhigh", "max", "persistent"];
+
+pub const FAMILIA_DA_CASA: &str = "anthropic";
+pub const MAX_RESERVA: usize = 5;
+pub const MAX_MODELOS_ARTIFICIAL_ANALYSIS: usize = 5_000;
+pub const MAX_NOME_MODELO_AA_CHARS: usize = 160;
+pub const MAX_LINHAS_KAGGLE: usize = 2_000;
+pub const MAX_NOME_MODELO_KAGGLE_CHARS: usize = 160;
+pub const URL_BASE_KAGGLE_BENCHMARKS: &str = "https://www.kaggle.com/api/v1/benchmarks";
+
+#[inline]
+fn chave_f64_finita(v: f64) -> f64 {
+    if !v.is_finite() {
+        f64::NEG_INFINITY
+    } else if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
+    chave_f64_finita(b).total_cmp(&chave_f64_finita(a))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerfilBenchmark {
+    #[default]
+    Desempenho,
+    CustoBeneficio,
+}
+
+impl PerfilBenchmark {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desempenho => "desempenho",
+            Self::CustoBeneficio => "custo_beneficio",
+        }
+    }
+
+    pub fn parsear(s: &str) -> Option<Self> {
+        match s.trim() {
+            "desempenho" => Some(Self::Desempenho),
+            "custo_beneficio" => Some(Self::CustoBeneficio),
+            _ => None,
+        }
+    }
+}
+
+pub fn rotulo_especialidade(esp: &str) -> &'static str {
+    match esp {
+        "frontend_ui" => "Frontend / UI / Design",
+        "arquitetura" => "Arquitetura & Incidentes",
+        "backend_sql" => "Backend / Workers / SQL",
+        "revisao_cross" => "Revisão Cross-Model",
+        "copy_conteudo" => "Copy, Reels & Suporte",
+        "midia_video" => "Vídeo, VSL, Motion & Imagem",
+        "pesquisa" => "Pesquisa Web & Social",
+        "triagem" => "Triagem, Web & Tarefas Simples",
+        "sem_censura" => "Sem Censura / Red Team & Lotes DSH",
+        "geral" => "Geral / Coordenação",
+        _ => "Geral",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntradaRanking {
+    pub harness: String,
+    pub modelo: String,
+    pub esforco: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esforco_economico: Option<String>,
+    pub nome: String,
+    pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elo: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_out: Option<f64>,
+    pub motivo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixado: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntradaRankingEnriquecida {
+    #[serde(flatten)]
+    pub entrada: EntradaRanking,
+    pub custo: f64,
+    pub eficiencia: f64,
+    pub esforco_ativo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PropostaBenchmark {
+    pub especialidade: String,
+    pub atual: EntradaRanking,
+    pub sugerido: EntradaRanking,
+    pub fonte: String,
+    pub motivo: String,
+    pub em: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemCatalogoModelo {
+    pub harness: String,
+    pub modelo: String,
+    pub nome: String,
+    pub esforco_padrao: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_out: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemCatalogoConta {
+    #[serde(flatten)]
+    pub item: ItemCatalogoModelo,
+    pub conferido: bool,
+    pub esforcos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpcaoDaConta {
+    pub valor: String,
+    pub nome: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpcoesAgente {
+    pub modelos: Vec<OpcaoDaConta>,
+    pub esforcos: Vec<OpcaoDaConta>,
+}
+
+pub type OpcoesAgentes = HashMap<String, OpcoesAgente>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FuncionarioModeloRef {
+    pub modo_modelo: String,
+    pub especialidade: String,
+    pub papel: String,
+    pub harness: String,
+    pub modelo: String,
+    pub esforco: String,
+    pub conta: String,
+    pub fallback_harness: String,
+    pub fallback_modelo: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpcoesResolverModelo<'a> {
+    pub autor_harness: Option<&'a str>,
+    pub autor_modelo: Option<&'a str>,
+    pub limitados: Option<&'a HashSet<String>>,
+    pub perfil: PerfilBenchmark,
+    /// Espelho de `mesmaFamiliaSeNada !== false` no TS: quando `true` (padrão), se o
+    /// revisor não tiver outra família livre e o padrão dele também estiver bloqueado, cai para
+    /// o primeiro modelo livre do ranking (mesma família do autor, avisando no motivo) em vez
+    /// de devolver o padrão esgotado. `reserva_do_funcionario` passa `false`.
+    pub mesma_familia_se_nada: bool,
+}
+
+impl Default for OpcoesResolverModelo<'_> {
+    fn default() -> Self {
+        Self {
+            autor_harness: None,
+            autor_modelo: None,
+            limitados: None,
+            perfil: PerfilBenchmark::Desempenho,
+            mesma_familia_se_nada: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolucaoModelo {
+    pub harness: String,
+    pub modelo: String,
+    pub esforco: String,
+    pub conta: String,
+    pub origem: String,
+    pub motivo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemReserva {
+    pub agente: String,
+    pub modelo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esforco: Option<String>,
+}
+
+/// M1: o que a conta da pessoa oferece no nó da conversa, para a reserva de modelos.
+/// `provedores`: os agentes em que ela tem conta ao alcance (sem conta, o agente não entra);
+/// `opcoes`: os modelos e esforços medidos por agente (agente com conta e sem medição: o
+/// modelo não é conferido, como em [`problema_na_escolha`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContaDaPessoa {
+    pub opcoes: OpcoesAgentes,
+    pub provedores: HashSet<String>,
+}
+
+impl ContaDaPessoa {
+    /// O item nasceria nesta conta: tem modelo (a marca "girar contas" do Orquestrador antigo
+    /// não vale aqui: a fila de contas é do failover), o agente tem conta e, medido, o modelo.
+    pub fn serve(&self, item: &ItemReserva) -> bool {
+        !item.modelo.trim().is_empty()
+            && self.provedores.contains(&item.agente)
+            && problema_na_escolha(&self.opcoes, &item.agente, &item.modelo, "").is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntradaBenchmarkManual {
+    #[serde(default)]
+    pub restaurar: bool,
+    pub harness: Option<String>,
+    pub modelo: Option<String>,
+    pub esforco: Option<String>,
+    pub esforco_economico: Option<String>,
+    #[serde(default)]
+    pub promover: bool,
+    pub nome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoSincronizacaoBenchmarks {
+    pub lidos: usize,
+    pub mapeados: usize,
+    pub propostas: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalaKaggle {
+    Percentual,
+    Razao,
+    Elo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FonteBoardKaggle {
+    pub slug: &'static str,
+    pub task: Option<&'static str>,
+    pub peso: f64,
+    pub escala: EscalaKaggle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntradaKaggle {
+    pub harness: String,
+    pub modelo: String,
+    pub esforco: String,
+    pub nome: String,
+    pub nota_normalizada: f64,
+    pub valor_bruto: f64,
+    pub elo_bruto: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoSincronizacaoCompleta {
+    pub boards_consultados: usize,
+    pub boards_com_sucesso: usize,
+    pub linhas_lidas_kaggle: usize,
+    pub modelos_aa_lidos: usize,
+    pub mapeados: usize,
+    pub propostas: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoNeon {
+    pub mudou: bool,
+    pub benchmarks: usize,
+    pub funcionarios: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoRevisaoSemGrok {
+    pub mudou: bool,
+    pub benchmarks: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkLinha {
+    pub especialidade: String,
+    pub fonte: String,
+    pub ranking: Vec<EntradaRanking>,
+    pub proposta: Option<PropostaBenchmark>,
+    pub atualizado_em: i64,
+}
+
+// ── Catálogo calibrado padrão (sem gemini-4-carbon) ─────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn er(
+    harness: &str,
+    modelo: &str,
+    esforco: &str,
+    esforco_economico: &str,
+    nome: &str,
+    score: f64,
+    elo: Option<f64>,
+    preco_in: Option<f64>,
+    preco_out: Option<f64>,
+    motivo: &str,
+) -> EntradaRanking {
+    EntradaRanking {
+        harness: harness.to_owned(),
+        modelo: modelo.to_owned(),
+        esforco: esforco.to_owned(),
+        esforco_economico: Some(esforco_economico.to_owned()),
+        nome: nome.to_owned(),
+        score,
+        elo,
+        preco_in,
+        preco_out,
+        motivo: motivo.to_owned(),
+        fixado: None,
+    }
+}
+
+pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRanking>) {
+    match especialidade {
+        "frontend_ui" => (
+            "designarena+artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    Some(1465.0),
+                    Some(8.0),
+                    Some(40.0),
+                    "#1 em UI/Design (DesignArena) e #1 no Artificial Analysis (65 em Max; 62 em High/Xhigh; 56.4 em Medium).",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    Some(1447.0),
+                    Some(3.0),
+                    Some(15.0),
+                    "#2 geral no AA (61.6 em Xhigh; 59.8 em High; ~92 tok/s) e DesignArena HTML 1447 / Agentic 1386 (#3); ótimo fallback cross-family.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.5",
+                    59.1,
+                    Some(1442.0),
+                    Some(4.0),
+                    Some(20.0),
+                    "59.1 em Max (57 em Xhigh) por metade do preço do Fable ($4/$20 vs $8/$40).",
+                ),
+            ],
+        ),
+        "arquitetura" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "#1 absoluto no Artificial Analysis (65 em Max; 62 em Xhigh/High); arquitetura e sistemas complexos.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "#1 no Coding Agent Index (58.6) e #2 geral no AA (61.6 em Xhigh; 59.8 em High; ~92 tok/s); fallback cross-family.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "high",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#3 geral (59.1 em Max), campeão de custo-benefício entre os modelos Claude.",
+                ),
+            ],
+        ),
+        "backend_sql" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "#1 absoluto no Artificial Analysis (65 em Max; 62 em Xhigh/High) pra engenharia e refatorações difíceis.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "#1 no Coding Agent Index (58.6 no Antigravity) e 61.6 no AA (Xhigh; 59.8 em High) a $3/$15; alivia cota do Claude.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "59.1 em Max por metade do custo do Fable ($4/$20); forte em engenharia e SQL.",
+                ),
+            ],
+        ),
+        "revisao_cross" => (
+            "artificial_analysis_cross_model_2026-11",
+            vec![
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Revisor cross-model #1 contra código feito no Claude (61.6 em Xhigh; 59.8 em High; #1 no Coding Agent Index).",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "Revisor cross-model #1 absoluto (65 em Max) quando o autor usou Gemini ou Grok.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "high",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "Revisor cross-model eficiente (59.1 em Max) quando o autor usou Gemini ou Grok.",
+                ),
+            ],
+        ),
+        "copy_conteudo" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "Máximo desempenho sem olhar custo (65 em Max) em escrita estratégica e copy complexa.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Alto desempenho (61.6 em Xhigh; 59.8 em High) com ótimo equilíbrio de custo ($3/$15).",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "Excelente PT-BR e persuasão (59.1 em Max) pela metade do custo do Fable.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "high",
+                    "medium",
+                    "Claude Sonnet 5.5",
+                    41.5,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "Ótimo PT-BR e aderência à marca com baixo consumo de cota.",
+                ),
+                er(
+                    "grok",
+                    "grok-4.7",
+                    "high",
+                    "medium",
+                    "Grok 4.7",
+                    35.2,
+                    None,
+                    Some(2.0),
+                    Some(6.0),
+                    "Fallback criativo pra memes e pautas quentes.",
+                ),
+            ],
+        ),
+        "midia_video" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "#1 em direção de cena, Remotion/HyperFrames, VSL e motion graphics (65 em Max; 62 em High).",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Multimodal rápido (~92 tok/s; 61.6 em Xhigh; 59.8 em High) e fallback cross-family.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "Ótimo custo-benefício (59.1 em Max por metade do preço do Fable) pra VSL, motion e edição.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "high",
+                    "medium",
+                    "Claude Sonnet 5.5",
+                    41.5,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "Ágil e econômico (41.5 em High) pra cortes rápidos, banners, thumbs e tarefas rotineiras de mídia.",
+                ),
+            ],
+        ),
+        "pesquisa" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "grok",
+                    "grok-4.7",
+                    "high",
+                    "medium",
+                    "Grok 4.7",
+                    35.2,
+                    Some(1420.0),
+                    Some(2.0),
+                    Some(6.0),
+                    "Acesso nativo a X/web em tempo real.",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "Máxima profundidade analítica e síntese técnica (65 em Max).",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Síntese longa e pesquisa técnica com ótimo custo-benefício (61.6 em Xhigh; 59.8 em High; $3/$15).",
+                ),
+            ],
+        ),
+        "triagem" => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "medium",
+                    "low",
+                    "Gemini 4 Neon",
+                    54.9,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Alta precisão (54.9 em Medium) em tarefas web simples, uso de ferramentas e triagem operacional.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-3.8-flash",
+                    "low",
+                    "low",
+                    "Gemini 3.8 Flash",
+                    45.0,
+                    None,
+                    Some(0.15),
+                    Some(0.6),
+                    "Velocidade máxima em lote e tarefas web simples via Antigravity.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "medium",
+                    "low",
+                    "Claude Sonnet 5.5",
+                    41.5,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "Reserva robusta (41.5) em execução de tools, navegador e formulários via Claude.",
+                ),
+                er(
+                    "claude",
+                    "haiku",
+                    "xhigh",
+                    "low",
+                    "Claude Haiku 5.5",
+                    34.6,
+                    None,
+                    Some(0.1),
+                    Some(0.5),
+                    "Campeão de inteligência/cota ($0.10/$0.50; 34.6 em Xhigh vs 29.9 em High).",
+                ),
+            ],
+        ),
+        "sem_censura" => (
+            "lyber_abliterated_2026-11",
+            vec![
+                er(
+                    "deepseek",
+                    "lyber:kimi-k31-pro-abliterated",
+                    "high",
+                    "low",
+                    "Kimi K3.1 Pro (DSH)",
+                    54.0,
+                    None,
+                    Some(4.0),
+                    Some(15.0),
+                    "#1 sem censura em copy PT-BR direta, raciocínio denso, visão (64 tok/img) e único com response_format: json_object (1M ctx, 262k saída).",
+                ),
+                er(
+                    "deepseek",
+                    "lyber:deepseek-v4.1-flash-1017-abliterated",
+                    "high",
+                    "low",
+                    "DeepSeek V4.1 Flash (DSH)",
+                    51.0,
+                    None,
+                    Some(0.29),
+                    Some(0.99),
+                    "#2 geral e campeão de custo-benefício sem censura ($0.29/$0.99; visão rápida 2,3 s, 1M ctx, 262k saída); usar effort none em lotes HTTP.",
+                ),
+                er(
+                    "deepseek",
+                    "lyber:hy4-abliterated",
+                    "high",
+                    "high",
+                    "HY4 Abliterated (DSH)",
+                    48.0,
+                    None,
+                    Some(1.35),
+                    Some(3.75),
+                    "Reserva só pra raciocínio longo assíncrono (1M ctx, 524k saída, visão em /responses); trava effort em high com overthinking severo (evitar em lote/JSON).",
+                ),
+                er(
+                    "grok",
+                    "grok-4.7",
+                    "high",
+                    "medium",
+                    "Grok 4.7",
+                    35.2,
+                    None,
+                    Some(2.0),
+                    Some(6.0),
+                    "Reserva de outra família caso a Lyber AI oscile ou fique fora do ar.",
+                ),
+            ],
+        ),
+        _ => (
+            "artificial_analysis_2026-11",
+            vec![
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    65.0,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "#1 absoluto (65 em Max) pra coordenação entre setores e fatiamento de tarefas complexas.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    61.6,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "#2 geral (61.6 em Xhigh; 59.8 em High; ~92 tok/s); fallback imediato cross-family.",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.5",
+                    59.1,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "59.1 em Max por metade do custo do Fable; líder entre os modelos Claude no perfil Inteligência/cota.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "high",
+                    "medium",
+                    "Claude Sonnet 5.5",
+                    41.5,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "Eficiente pro dia a dia no perfil inteligência/cota.",
+                ),
+            ],
+        ),
+    }
+}
+
+pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
+    let cm =
+        |h: &str, m: &str, n: &str, e: &str, s: Option<f64>, pi: Option<f64>, po: Option<f64>| {
+            ItemCatalogoModelo {
+                harness: h.to_owned(),
+                modelo: m.to_owned(),
+                nome: n.to_owned(),
+                esforco_padrao: e.to_owned(),
+                score: s,
+                preco_in: pi,
+                preco_out: po,
+            }
+        };
+    vec![
+        cm(
+            "claude",
+            "fable",
+            "Claude Fable 5.2",
+            "max",
+            Some(65.0),
+            Some(8.0),
+            Some(40.0),
+        ),
+        cm(
+            "claude",
+            "opus",
+            "Claude Opus 5.5",
+            "max",
+            Some(59.1),
+            Some(4.0),
+            Some(20.0),
+        ),
+        cm(
+            "claude",
+            "sonnet",
+            "Claude Sonnet 5.5",
+            "high",
+            Some(41.5),
+            Some(2.0),
+            Some(10.0),
+        ),
+        cm(
+            "claude",
+            "haiku",
+            "Claude Haiku 5.5",
+            "xhigh",
+            Some(34.6),
+            Some(0.1),
+            Some(0.5),
+        ),
+        cm(
+            "antigravity",
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            "xhigh",
+            Some(61.6),
+            Some(3.0),
+            Some(15.0),
+        ),
+        cm(
+            "antigravity",
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen",
+            "high",
+            Some(48.0),
+            Some(1.5),
+            Some(7.5),
+        ),
+        cm(
+            "antigravity",
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash",
+            "medium",
+            Some(45.0),
+            Some(0.15),
+            Some(0.6),
+        ),
+        cm(
+            "grok",
+            "grok-4.7",
+            "Grok 4.7",
+            "high",
+            Some(35.2),
+            Some(2.0),
+            Some(6.0),
+        ),
+        cm(
+            "grok",
+            "grok-4.7-build-fast",
+            "Grok 4.7 Fast",
+            "low",
+            Some(31.1),
+            Some(0.5),
+            Some(1.5),
+        ),
+        cm(
+            "codex",
+            "gpt-6-astra",
+            "GPT-6 Astra (Codex)",
+            "max",
+            Some(56.9),
+            None,
+            None,
+        ),
+        cm(
+            "codex",
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol (Codex)",
+            "xhigh",
+            Some(55.7),
+            None,
+            None,
+        ),
+        cm(
+            "deepseek",
+            "deepseek-r2",
+            "DeepSeek R2",
+            "high",
+            None,
+            None,
+            None,
+        ),
+        cm(
+            "deepseek",
+            "lyber:kimi-k31-pro-abliterated",
+            "Kimi K3.1 Pro (DSH)",
+            "high",
+            Some(54.0),
+            Some(4.0),
+            Some(15.0),
+        ),
+        cm(
+            "deepseek",
+            "lyber:deepseek-v4.1-flash-1017-abliterated",
+            "DeepSeek V4.1 Flash (DSH)",
+            "high",
+            Some(51.0),
+            Some(0.29),
+            Some(0.99),
+        ),
+        cm(
+            "deepseek",
+            "lyber:hy4-abliterated",
+            "HY4 Abliterated (DSH)",
+            "high",
+            Some(48.0),
+            Some(1.35),
+            Some(3.75),
+        ),
+        cm(
+            "opencode",
+            "auto",
+            "OpenCode (padrão)",
+            "high",
+            None,
+            None,
+            None,
+        ),
+    ]
+}
+
+// ── Funções puras (oráculo TS N/N + divergência intencional `persistent` P0-R1) ─────────────
+//
+// Divergência intencional do oráculo TS legado (`oraculos/benchmarks.cases.jsonl`), toda ela
+// para aceitar `persistent`, o esforço prolongado que o motor ACP anuncia dinamicamente
+// (ex.: Codex `0.177.1` / `GPT-6.3-Astra`):
+// - `nivel_esforco` dá `"persistent" => 6`, acima de `"max" => 5`; por tabela,
+//   `esforco_que_cabe` e `catalogo_da_conta` passam a enxergar o nível. Os legados (`low`=1,
+//   `medium`=2, `high`=3, `xhigh`=4, `max`=5, `""`/inválido=0) seguem idênticos ao TS;
+// - `ordenar_ranking_por_perfil`, no custo-benefício sem esforço econômico, rebaixa
+//   `persistent` para `medium`, como já fazia com `max` e `xhigh`;
+// - `esforco_do_nome_aa` reconhece `(persistent` no nome do modelo.
+//
+// Sem `trim`, como o `nivelEsforco` do TS (`String(e || '').toLowerCase()`): `" max"`,
+// `"max "` e `"max\n"` dão 0 nos dois (TS do SO em `e99bec142`, rodado em 12/12/2026). O
+// porte anterior aparava e dava 5; tirar o `trim` devolve a paridade, não é regressão.
+//
+// Maiúsculas valem aqui (`"HIGH"` = 3, como no oráculo) porque a função só ordena níveis.
+// Quem valida entrada compara com `ESFORCOS_VALIDOS` sem dobrar maiúsculas: `"HIGH"` tem
+// nível, mas é recusado na fronteira.
+
+pub fn nivel_esforco(e: Option<&str>) -> u8 {
+    let s = e.unwrap_or("");
+    if s.eq_ignore_ascii_case("persistent") {
+        6
+    } else if s.eq_ignore_ascii_case("max") {
+        5
+    } else if s.eq_ignore_ascii_case("xhigh") {
+        4
+    } else if s.eq_ignore_ascii_case("high") {
+        3
+    } else if s.eq_ignore_ascii_case("medium") {
+        2
+    } else if s.eq_ignore_ascii_case("low") {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn normalizar_id_modelo(modelo: Option<&str>) -> String {
+    let s = modelo.unwrap_or("").trim();
+    if !s.starts_with('[') {
+        return s.to_owned();
+    }
+    if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(s)
+        && arr.len() == 2
+        && let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str())
+        && !a.is_empty()
+        && !b.is_empty()
+    {
+        return format!("{a}:{b}");
+    }
+    s.to_owned()
+}
+
+pub fn dividir_modelo(spec: Option<&str>) -> (String, String) {
+    let s = spec.unwrap_or("").trim();
+    if s.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(idx) = s.find('/')
+        && idx > 0
+        && idx < s.len() - 1
+    {
+        return (
+            s[..idx].to_ascii_lowercase(),
+            normalizar_id_modelo(Some(&s[idx + 1..])),
+        );
+    }
+    (String::new(), normalizar_id_modelo(Some(s)))
+}
+
+pub fn com_agente_conhecido(v: &str) -> bool {
+    let partes: Vec<&str> = v.split('/').collect();
+    partes.len() == 1
+        || (partes.len() == 2 && HARNESSES.contains(&partes[0]) && !partes[1].is_empty())
+}
+
+pub fn ler_opcoes_agentes(cru: Option<&str>) -> OpcoesAgentes {
+    let parsed: serde_json::Value = cru
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = parsed.as_object() else {
+        return OpcoesAgentes::new();
+    };
+    let extrair_lista = |v: Option<&serde_json::Value>| -> Vec<OpcaoDaConta> {
+        let Some(arr) = v.and_then(|x| x.as_array()) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| {
+                let m = item.as_object()?;
+                let valor = m.get("valor")?.as_str()?.to_owned();
+                let nome = m
+                    .get("nome")
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| valor.clone());
+                Some(OpcaoDaConta { valor, nome })
+            })
+            .collect()
+    };
+
+    let mut saida = OpcoesAgentes::new();
+    if let Some(ag) = obj.get("agentes").and_then(|x| x.as_object()) {
+        for (harness, v) in ag {
+            let modelos = extrair_lista(v.get("modelos"));
+            let esforcos = extrair_lista(v.get("esforcos"));
+            if !modelos.is_empty() {
+                saida.insert(harness.clone(), OpcoesAgente { modelos, esforcos });
+            }
+        }
+    }
+    if !saida.contains_key("claude") {
+        let modelos = extrair_lista(obj.get("modelos"));
+        if !modelos.is_empty() {
+            let esforcos = extrair_lista(obj.get("esforcos"));
+            saida.insert("claude".to_owned(), OpcoesAgente { modelos, esforcos });
+        }
+    }
+    saida
+}
+
+pub fn ler_limitados(cru: Option<&str>, agora_ms: i64) -> HashSet<String> {
+    let mut saida = HashSet::new();
+    let Some(s) = cru else {
+        return saida;
+    };
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(s) else {
+        return saida;
+    };
+    let Some(esg) = obj.get("esgotadas").and_then(|v| v.as_object()) else {
+        return saida;
+    };
+    for (k, v) in esg {
+        if k.is_empty() {
+            continue;
+        }
+        if let Some(n) = v.as_f64()
+            && n.is_finite()
+            && n > agora_ms as f64
+        {
+            saida.insert(k.clone());
+        }
+    }
+    saida
+}
+
+fn achar_opcao<'a>(lista: &'a [OpcaoDaConta], v: &str) -> Option<&'a OpcaoDaConta> {
+    let norm = normalizar_id_modelo(Some(v));
+    if let Some(hit) = lista.iter().find(|x| x.valor == norm || x.valor == v) {
+        return Some(hit);
+    }
+    let norm_low = norm.to_ascii_lowercase();
+    lista.iter().find(|x| {
+        x.valor.to_ascii_lowercase() == norm_low || x.nome.to_ascii_lowercase() == norm_low
+    })
+}
+
+pub fn esforco_que_cabe(op: &OpcoesAgentes, harness: &str, esforco: &str) -> String {
+    let Some(da_conta) = op.get(harness) else {
+        return esforco.to_owned();
+    };
+    let mut lista: Vec<&str> = da_conta
+        .esforcos
+        .iter()
+        .map(|e| e.valor.as_str())
+        .filter(|e| nivel_esforco(Some(e)) > 0)
+        .collect();
+    if esforco.is_empty() || lista.is_empty() || lista.contains(&esforco) {
+        return esforco.to_owned();
+    }
+    let n = nivel_esforco(Some(esforco));
+    let mut abaixo: Vec<&str> = lista
+        .iter()
+        .copied()
+        .filter(|e| nivel_esforco(Some(e)) <= n)
+        .collect();
+    abaixo.sort_by_key(|e| std::cmp::Reverse(nivel_esforco(Some(e))));
+    if let Some(hit) = abaixo.first() {
+        return (*hit).to_owned();
+    }
+    lista.sort_by_key(|e| nivel_esforco(Some(e)));
+    lista
+        .first()
+        .map(|s| (*s).to_owned())
+        .unwrap_or_else(|| esforco.to_owned())
+}
+
+pub fn problema_na_escolha(
+    op: &OpcoesAgentes,
+    harness: &str,
+    modelo: &str,
+    esforco: &str,
+) -> String {
+    let Some(da_conta) = op.get(harness) else {
+        return String::new();
+    };
+    if !modelo.is_empty() && achar_opcao(&da_conta.modelos, modelo).is_none() {
+        let disp = da_conta
+            .modelos
+            .iter()
+            .map(|m| m.valor.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "O {harness} da tua conta não tem o modelo \"{modelo}\". Os que tem: {disp}."
+        );
+    }
+    if !esforco.is_empty()
+        && !da_conta.esforcos.is_empty()
+        && achar_opcao(&da_conta.esforcos, esforco).is_none()
+    {
+        let disp = da_conta
+            .esforcos
+            .iter()
+            .map(|e| e.valor.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "O {harness} da tua conta não tem o esforço \"{esforco}\". Os que tem: {disp}."
+        );
+    }
+    String::new()
+}
+
+pub fn catalogo_da_conta(op: &OpcoesAgentes) -> Vec<ItemCatalogoConta> {
+    let curado_lista = catalogo_modelos_curado();
+    let mut harnesses: Vec<String> = Vec::new();
+    let mut h_vistos: HashSet<String> = HashSet::new();
+    for c in &curado_lista {
+        if h_vistos.insert(c.harness.clone()) {
+            harnesses.push(c.harness.clone());
+        }
+    }
+    let mut extras: Vec<&String> = op.keys().collect();
+    extras.sort();
+    for h in extras {
+        if h_vistos.insert(h.clone()) {
+            harnesses.push(h.clone());
+        }
+    }
+
+    let mut saida = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    for h in harnesses {
+        if let Some(da_conta) = op.get(&h) {
+            let esforcos: Vec<String> = da_conta
+                .esforcos
+                .iter()
+                .map(|e| e.valor.clone())
+                .filter(|e| nivel_esforco(Some(e)) > 0)
+                .collect();
+            for m in &da_conta.modelos {
+                let c = curado_lista
+                    .iter()
+                    .find(|x| x.harness == h && x.modelo == m.valor);
+                let esf_pad = c.map(|x| x.esforco_padrao.as_str()).unwrap_or("high");
+                saida.push(ItemCatalogoConta {
+                    item: ItemCatalogoModelo {
+                        harness: h.clone(),
+                        modelo: m.valor.clone(),
+                        nome: c.map(|x| x.nome.clone()).unwrap_or_else(|| m.nome.clone()),
+                        esforco_padrao: esforco_que_cabe(op, &h, esf_pad),
+                        score: c.and_then(|x| x.score),
+                        preco_in: c.and_then(|x| x.preco_in),
+                        preco_out: c.and_then(|x| x.preco_out),
+                    },
+                    conferido: true,
+                    esforcos: esforcos.clone(),
+                });
+                vistos.insert(format!("{h}:{}", m.valor));
+            }
+        } else {
+            for c in curado_lista.iter().filter(|x| x.harness == h) {
+                if !vistos.insert(format!("{h}:{}", c.modelo)) {
+                    continue;
+                }
+                saida.push(ItemCatalogoConta {
+                    item: c.clone(),
+                    conferido: false,
+                    esforcos: Vec::new(),
+                });
+            }
+        }
+    }
+    saida
+}
+
+pub fn custo_blended(preco_in: Option<f64>, preco_out: Option<f64>) -> f64 {
+    let pin = preco_in.unwrap_or(3.0);
+    let pout = preco_out.unwrap_or(15.0);
+    let r = (((pin * 3.0 + pout) / 4.0) * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+pub fn indice_eficiencia(score: f64, preco_in: Option<f64>, preco_out: Option<f64>) -> f64 {
+    let custo = custo_blended(preco_in, preco_out).max(0.05);
+    let denom = (1.0 + custo).log2().max(0.45);
+    let r = ((score / denom) * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+pub fn ordenar_ranking_por_perfil(
+    lista: &[EntradaRanking],
+    perfil: PerfilBenchmark,
+    especialidade: &str,
+) -> Vec<EntradaRankingEnriquecida> {
+    let mut enriquecida: Vec<EntradaRankingEnriquecida> = lista
+        .iter()
+        .map(|e| {
+            let custo = custo_blended(e.preco_in, e.preco_out);
+            let eficiencia = indice_eficiencia(e.score, e.preco_in, e.preco_out);
+            let esforco_ativo = if perfil == PerfilBenchmark::CustoBeneficio {
+                e.esforco_economico
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if e.esforco == "persistent" || e.esforco == "max" || e.esforco == "xhigh" {
+                            "medium".to_owned()
+                        } else {
+                            e.esforco.clone()
+                        }
+                    })
+            } else {
+                e.esforco.clone()
+            };
+            EntradaRankingEnriquecida {
+                entrada: e.clone(),
+                custo,
+                eficiencia,
+                esforco_ativo,
+            }
+        })
+        .collect();
+
+    let fixo = |x: &EntradaRankingEnriquecida| u8::from(x.entrada.fixado == Some(true));
+
+    match perfil {
+        PerfilBenchmark::CustoBeneficio => {
+            enriquecida.sort_by(|a, b| {
+                fixo(b)
+                    .cmp(&fixo(a))
+                    .then_with(|| cmp_desc_f64(a.eficiencia, b.eficiencia))
+                    .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
+            });
+        }
+        PerfilBenchmark::Desempenho => {
+            if especialidade == "frontend_ui" || especialidade == "pesquisa" {
+                enriquecida.sort_by(|a, b| {
+                    fixo(b)
+                        .cmp(&fixo(a))
+                        .then_with(|| {
+                            cmp_desc_f64(a.entrada.elo.unwrap_or(0.0), b.entrada.elo.unwrap_or(0.0))
+                        })
+                        .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
+                });
+            } else {
+                enriquecida.sort_by(|a, b| {
+                    fixo(b)
+                        .cmp(&fixo(a))
+                        .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
+                        .then_with(|| {
+                            cmp_desc_f64(a.entrada.elo.unwrap_or(0.0), b.entrada.elo.unwrap_or(0.0))
+                        })
+                });
+            }
+        }
+    }
+    enriquecida
+}
+
+/// Grupo de cota de um modelo do Antigravity (desde 29/11/2026, Orquestrador): o plano do Google tem uma cota
+/// pros Gemini e outra pros Claude/GPT-OSS. O roteador marca `antigravity:gemini` ou `antigravity:claude` quando só um
+/// grupo parou em todas as contas, e só os modelos daquele grupo saem da escolha (mesma regra de `lib/benchmarks.ts`).
+pub fn grupo_antigravity(m: &str) -> Option<&'static str> {
+    let s = m.to_lowercase();
+    if ["claude", "gpt", "opus", "sonnet"]
+        .iter()
+        .any(|x| s.contains(x))
+    {
+        Some("claude")
+    } else if s.contains("gemini") {
+        Some("gemini")
+    } else {
+        None
+    }
+}
+
+pub fn familia_de(harness: &str, modelo: &str) -> String {
+    let m = normalizar_id_modelo(Some(modelo)).to_ascii_lowercase();
+    if m.contains("claude") || matches!(m.as_str(), "opus" | "sonnet" | "haiku" | "fable") {
+        return "anthropic".to_owned();
+    }
+    if m.contains("gemini") {
+        return "google".to_owned();
+    }
+    if m.contains("grok") {
+        return "xai".to_owned();
+    }
+    if m.contains("gpt") || harness == "codex" {
+        return "openai".to_owned();
+    }
+    if m.contains("kimi") || m.contains("moonshot") {
+        return "moonshot".to_owned();
+    }
+    if m.contains("hy4") {
+        return "hy4".to_owned();
+    }
+    if m.contains("deepseek") || harness == "deepseek" {
+        return "deepseek".to_owned();
+    }
+    if m.is_empty() {
+        return match harness {
+            "claude" => "anthropic",
+            "antigravity" => "google",
+            "grok" => "xai",
+            "codex" => "openai",
+            "deepseek" => "deepseek",
+            "" => "outro",
+            outro => outro,
+        }
+        .to_owned();
+    }
+    if harness.is_empty() {
+        "outro".to_owned()
+    } else {
+        harness.to_owned()
+    }
+}
+
+pub fn resolver_modelo(
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+    opc: &OpcoesResolverModelo<'_>,
+) -> ResolucaoModelo {
+    let bloqueado = |h: &str, m: &str| -> bool {
+        let Some(lim) = opc.limitados else {
+            return false;
+        };
+        let m_norm = normalizar_id_modelo(Some(m));
+        lim.contains(h)
+            || lim.contains(&format!("{h}:*"))
+            || (!m_norm.is_empty()
+                && (lim.contains(&format!("{h}:{m_norm}")) || lim.contains(&m_norm)))
+            || (h == "antigravity"
+                && !m_norm.is_empty()
+                && grupo_antigravity(&m_norm)
+                    .is_some_and(|g| lim.contains(&format!("antigravity:{g}"))))
+    };
+
+    let eh_revisor = func.papel == "revisor" || func.especialidade == "revisao_cross";
+    let tem_autor = opc.autor_harness.is_some_and(|s| !s.is_empty())
+        || opc.autor_modelo.is_some_and(|s| !s.is_empty());
+    let autor_fam = if tem_autor {
+        familia_de(
+            opc.autor_harness.unwrap_or(""),
+            opc.autor_modelo.unwrap_or(""),
+        )
+    } else if eh_revisor {
+        FAMILIA_DA_CASA.to_owned()
+    } else {
+        String::new()
+    };
+    let precisa_cross = !autor_fam.is_empty() && eh_revisor;
+
+    // 1) Modo fixo
+    if func.modo_modelo == "fixo" {
+        let colide = precisa_cross && familia_de(&func.harness, &func.modelo) == autor_fam;
+        if !bloqueado(&func.harness, &func.modelo) && !colide {
+            return ResolucaoModelo {
+                harness: func.harness.clone(),
+                modelo: func.modelo.clone(),
+                esforco: func.esforco.clone(),
+                conta: func.conta.clone(),
+                origem: "fixo".to_owned(),
+                motivo: "Modelo fixado no funcionário.".to_owned(),
+            };
+        }
+        if !func.fallback_harness.is_empty()
+            && !func.fallback_modelo.is_empty()
+            && !bloqueado(&func.fallback_harness, &func.fallback_modelo)
+            && (!precisa_cross
+                || familia_de(&func.fallback_harness, &func.fallback_modelo) != autor_fam)
+        {
+            return ResolucaoModelo {
+                harness: func.fallback_harness.clone(),
+                modelo: func.fallback_modelo.clone(),
+                esforco: func.esforco.clone(),
+                conta: String::new(),
+                origem: if colide { "cross-model" } else { "fallback" }.to_owned(),
+                motivo: if colide {
+                    "Trocado pro fallback pra garantir revisão cross-model."
+                } else {
+                    "Primário em limite: caiu pro fallback configurado."
+                }
+                .to_owned(),
+            };
+        }
+    }
+
+    // 2) Modo benchmark (ou fallback do fixo)
+    let fallback_padrao;
+    let base: &[EntradaRanking] = match rankings.get(&func.especialidade) {
+        Some(v) => v.as_slice(),
+        None => {
+            fallback_padrao = benchmark_padrao(&func.especialidade).1;
+            fallback_padrao.as_slice()
+        }
+    };
+    let lista = ordenar_ranking_por_perfil(base, opc.perfil, &func.especialidade);
+    for (i, cand) in lista.iter().enumerate() {
+        if bloqueado(&cand.entrada.harness, &cand.entrada.modelo) {
+            continue;
+        }
+        if precisa_cross && familia_de(&cand.entrada.harness, &cand.entrada.modelo) == autor_fam {
+            continue;
+        }
+        let esforco = if !cand.esforco_ativo.is_empty() {
+            cand.esforco_ativo.clone()
+        } else if !cand.entrada.esforco.is_empty() {
+            cand.entrada.esforco.clone()
+        } else {
+            func.esforco.clone()
+        };
+        let conta = if cand.entrada.harness == func.harness {
+            func.conta.clone()
+        } else {
+            String::new()
+        };
+        let origem = if precisa_cross && i > 0 {
+            "cross-model"
+        } else if i == 0 {
+            "benchmark"
+        } else {
+            "fallback"
+        };
+        let motivo = if precisa_cross && i > 0 {
+            format!(
+                "{} (cross-model vs {autor_fam}): {}",
+                cand.entrada.nome, cand.entrada.motivo
+            )
+        } else if i == 0 {
+            if cand.entrada.fixado == Some(true) {
+                format!(
+                    "{}: fixado na mão em 1º nesta especialidade.",
+                    cand.entrada.nome
+                )
+            } else if opc.perfil == PerfilBenchmark::CustoBeneficio {
+                format!(
+                    "{} (efic. {}): {}",
+                    cand.entrada.nome, cand.eficiencia, cand.entrada.motivo
+                )
+            } else {
+                format!(
+                    "{} (score {}): {}",
+                    cand.entrada.nome, cand.entrada.score, cand.entrada.motivo
+                )
+            }
+        } else {
+            format!(
+                "Fallback #{} ({}): {}",
+                i + 1,
+                cand.entrada.nome,
+                cand.entrada.motivo
+            )
+        };
+        return ResolucaoModelo {
+            harness: cand.entrada.harness.clone(),
+            modelo: cand.entrada.modelo.clone(),
+            esforco,
+            conta,
+            origem: origem.to_owned(),
+            motivo,
+        };
+    }
+
+    // 3) Revisor sem nenhuma outra família livre e com o padrão dele também fora:
+    // revisar na mesma família do autor é melhor que nascer num modelo que vai parar no limite.
+    // Só aqui, e o motivo diz que não é cross-model.
+    if precisa_cross
+        && opc.mesma_familia_se_nada
+        && bloqueado(&func.harness, &func.modelo)
+        && let Some(livre) = lista
+            .iter()
+            .find(|c| !bloqueado(&c.entrada.harness, &c.entrada.modelo))
+    {
+        let esforco = if !livre.esforco_ativo.is_empty() {
+            livre.esforco_ativo.clone()
+        } else if !livre.entrada.esforco.is_empty() {
+            livre.entrada.esforco.clone()
+        } else {
+            func.esforco.clone()
+        };
+        let conta = if livre.entrada.harness == func.harness {
+            func.conta.clone()
+        } else {
+            String::new()
+        };
+        return ResolucaoModelo {
+            harness: livre.entrada.harness.clone(),
+            modelo: livre.entrada.modelo.clone(),
+            esforco,
+            conta,
+            origem: "fallback".to_owned(),
+            motivo: format!(
+                "{}: nenhuma família diferente de {autor_fam} livre (limite ou crédito); revisão na mesma família do autor, não cross-model.",
+                livre.entrada.nome
+            ),
+        };
+    }
+
+    ResolucaoModelo {
+        harness: func.harness.clone(),
+        modelo: func.modelo.clone(),
+        esforco: func.esforco.clone(),
+        conta: func.conta.clone(),
+        origem: "fixo".to_owned(),
+        motivo: "Sem alternativa livre no ranking; mantendo o padrão do funcionário.".to_owned(),
+    }
+}
+
+/// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador; mesma regra de
+/// `claudeNoAntigravity` em `lib/benchmarks.ts`): só a mesma linha (Opus ou Sonnet), na versão mais nova que a conta
+/// tem; sem retrato do Antigravity, o id de hoje; conta sem Claude, nada.
+pub fn claude_no_antigravity(op: &OpcoesAgentes, modelo_claude: &str) -> Option<String> {
+    let m = normalizar_id_modelo(Some(modelo_claude)).to_lowercase();
+    let linha = if m.contains("opus") {
+        "opus"
+    } else if m.contains("sonnet") {
+        "sonnet"
+    } else {
+        return None;
+    };
+    let Some(lista) = op
+        .get("antigravity")
+        .map(|a| &a.modelos)
+        .filter(|l| !l.is_empty())
+    else {
+        return Some(format!("claude-{linha}-5-5"));
+    };
+    let txt = |x: &OpcaoDaConta| format!("{} {}", x.valor, x.nome).to_lowercase();
+    // a primeira versão "N-M" ou "N.M" do id/nome (claude-opus-5-5, Claude Opus 4.6)
+    let versao = |x: &OpcaoDaConta| -> (u32, u32) {
+        let t = txt(x);
+        let b = t.as_bytes();
+        for i in 0..b.len() {
+            if !b[i].is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_digit()) {
+                continue;
+            }
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < b.len() && (b[j] == b'-' || b[j] == b'.') && b[j + 1].is_ascii_digit() {
+                let mut k = j + 1;
+                while k < b.len() && b[k].is_ascii_digit() {
+                    k += 1;
+                }
+                return (
+                    t[i..j].parse().unwrap_or(0),
+                    t[j + 1..k].parse().unwrap_or(0),
+                );
+            }
+        }
+        (0, 0)
+    };
+    let mut claude: Vec<&OpcaoDaConta> =
+        lista.iter().filter(|x| txt(x).contains("claude")).collect();
+    claude.sort_by_key(|x| std::cmp::Reverse(versao(x)));
+    claude
+        .iter()
+        .find(|x| txt(x).contains(linha))
+        .or(claude.first())
+        .map(|x| x.valor.clone())
+}
+
+pub fn reserva_do_funcionario(
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+    perfil: PerfilBenchmark,
+    opcoes: &OpcoesAgentes,
+    atual: Option<(&str, &str)>,
+    autor: Option<(&str, &str)>,
+    max: usize,
+) -> Vec<ItemReserva> {
+    let mut limitados = HashSet::new();
+    if let Some((h, m)) = atual {
+        let mod_atual = normalizar_id_modelo(Some(m));
+        if !mod_atual.is_empty() {
+            limitados.insert(format!("{h}:{mod_atual}"));
+            if h.is_empty() {
+                limitados.insert(mod_atual);
+            }
+        }
+    }
+    let mut lista: Vec<ItemReserva> = Vec::new();
+    // Claude pelo Antigravity logo depois do Claude do Claude Code; a conversa que já está num Claude do Claude
+    // Code tem o mesmo modelo pelo Antigravity como primeira reserva
+    let com_antigravity = |lista: &mut Vec<ItemReserva>,
+                           limitados: &mut HashSet<String>,
+                           harness: &str,
+                           modelo: &str,
+                           esforco: &str| {
+        if harness != "claude" || lista.len() >= max {
+            return;
+        }
+        let Some(m) = claude_no_antigravity(opcoes, modelo) else {
+            return;
+        };
+        let k = format!("antigravity:{m}");
+        if limitados.contains(&k) || !problema_na_escolha(opcoes, "antigravity", &m, "").is_empty()
+        {
+            return;
+        }
+        limitados.insert(k);
+        let ef = esforco_que_cabe(opcoes, "antigravity", esforco);
+        lista.push(ItemReserva {
+            agente: "antigravity".into(),
+            modelo: m,
+            esforco: if ef.is_empty() { None } else { Some(ef) },
+        });
+    };
+    if let Some(("claude", m)) = atual {
+        let mod_atual = normalizar_id_modelo(Some(m));
+        if !mod_atual.is_empty() {
+            com_antigravity(
+                &mut lista,
+                &mut limitados,
+                "claude",
+                &mod_atual,
+                &func.esforco,
+            );
+        }
+    }
+    for _ in 0..16 {
+        if lista.len() >= max {
+            break;
+        }
+        let r = resolver_modelo(
+            func,
+            rankings,
+            &OpcoesResolverModelo {
+                autor_harness: autor.map(|a| a.0),
+                autor_modelo: autor.map(|a| a.1),
+                limitados: Some(&limitados),
+                perfil,
+                mesma_familia_se_nada: false,
+            },
+        );
+        let k = format!("{}:{}", r.harness, r.modelo);
+        if r.modelo.is_empty() || limitados.contains(&k) || limitados.contains(&r.modelo) {
+            break;
+        }
+        limitados.insert(k);
+        if !problema_na_escolha(opcoes, &r.harness, &r.modelo, "").is_empty() {
+            continue;
+        }
+        let esforco = esforco_que_cabe(opcoes, &r.harness, &r.esforco);
+        let (h_r, m_r, e_r) = (r.harness.clone(), r.modelo.clone(), r.esforco.clone());
+        lista.push(ItemReserva {
+            agente: r.harness,
+            modelo: r.modelo,
+            esforco: if esforco.is_empty() {
+                None
+            } else {
+                Some(esforco)
+            },
+        });
+        com_antigravity(&mut lista, &mut limitados, &h_r, &m_r, &e_r);
+    }
+    lista
+}
+
+fn esforco_do_nome_aa(nome: &str, padrao: &str) -> String {
+    let low = nome.to_ascii_lowercase();
+    let checar = |alvo: &str| -> bool {
+        let mut rest = low.as_str();
+        while let Some(pos) = rest.find(alvo) {
+            let apos = pos + alvo.len();
+            let boundary = rest
+                .as_bytes()
+                .get(apos)
+                .is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_'));
+            if boundary {
+                return true;
+            }
+            rest = &rest[apos..];
+        }
+        false
+    };
+    if checar("(persistent") {
+        return "persistent".to_owned();
+    }
+    if checar("(max") {
+        return "max".to_owned();
+    }
+    if checar("(xhigh") {
+        return "xhigh".to_owned();
+    }
+    if checar("(high") {
+        return "high".to_owned();
+    }
+    if checar("(medium") {
+        return "medium".to_owned();
+    }
+    if checar("(low") {
+        return "low".to_owned();
+    }
+    padrao.to_owned()
+}
+
+fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let low = nome.to_ascii_lowercase();
+    let contem_seq = |partes: &[&str]| -> bool {
+        let mut rest = low.as_str();
+        for p in partes {
+            let Some(i) = rest.find(p) else {
+                return false;
+            };
+            rest = &rest[i + p.len()..];
+        }
+        true
+    };
+    let tem_versao = |a: &str, b: &str| -> bool { contem_seq(&[a, b]) };
+    if contem_seq(&["claude", "fable"]) && (tem_versao("5.", "2") || low.contains("52")) {
+        return Some(("claude", "fable", "max"));
+    }
+    if contem_seq(&["claude", "opus"]) && (tem_versao("5.", "5") || low.contains("55")) {
+        return Some(("claude", "opus", "max"));
+    }
+    if contem_seq(&["claude", "sonnet"]) && (tem_versao("5.", "5") || low.contains("55")) {
+        return Some(("claude", "sonnet", "high"));
+    }
+    if contem_seq(&["claude", "haiku"]) && (tem_versao("5.", "5") || low.contains("55")) {
+        return Some(("claude", "haiku", "xhigh"));
+    }
+    if contem_seq(&["gemini", "4", "neon"]) {
+        return Some(("antigravity", "gemini-4-neon", "xhigh"));
+    }
+    if contem_seq(&["gemini", "4", "hydrogen"]) {
+        return Some(("antigravity", "gemini-4-hydrogen", "high"));
+    }
+    if contem_seq(&["gemini", "4", "argon"]) {
+        return Some(("antigravity", "gemini-4-argon", "medium"));
+    }
+    if contem_seq(&["gemini", "3", "8", "flash"]) {
+        return Some(("antigravity", "gemini-3.8-flash", "low"));
+    }
+    if contem_seq(&["grok", "4", "7", "fast"]) {
+        return Some(("grok", "grok-4.7-build-fast", "low"));
+    }
+    if contem_seq(&["grok", "4", "7"]) {
+        return Some(("grok", "grok-4.7", "high"));
+    }
+    None
+}
+
+/// Parseia o payload JSON da API v2 do Artificial Analysis (`/api/v2/language/models/free`),
+/// deduplicando por `(harness, modelo)` mantendo a variante de maior score (ignorando modelos
+/// fora do mapa, como `gemini-4-carbon`).
+pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<EntradaRanking>) {
+    let Some(modelos) = payload.get("data").and_then(|v| v.as_array()) else {
+        return (0, Vec::new());
+    };
+    let limite = modelos.len().min(MAX_MODELOS_ARTIFICIAL_ANALYSIS);
+    let mut melhor_por_par: HashMap<String, EntradaRanking> = HashMap::new();
+    for m in modelos.iter().take(limite) {
+        let nome_bruto = m
+            .get("name")
+            .and_then(|v| v.as_str())
+            .or_else(|| m.get("slug").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let nome = cortar_chars(nome_bruto.trim(), MAX_NOME_MODELO_AA_CHARS, false);
+        let Some((harness, modelo, esf_padrao)) = mapear_nome_aa(&nome) else {
+            continue;
+        };
+        let score_raw = m
+            .get("evaluations")
+            .and_then(|e| e.get("artificial_analysis_intelligence_index"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let score = (score_raw * 10.0).round() / 10.0;
+        if !score.is_finite() || score <= 0.0 {
+            continue;
+        }
+        let chave = format!("{harness}:{modelo}");
+        if let Some(ant) = melhor_por_par.get(&chave)
+            && ant.score >= score
+        {
+            continue;
+        }
+        let preco_in = m
+            .get("pricing")
+            .and_then(|p| p.get("price_1m_input_tokens"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let preco_out = m
+            .get("pricing")
+            .and_then(|p| p.get("price_1m_output_tokens"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let esforco = esforco_do_nome_aa(&nome, esf_padrao);
+        melhor_por_par.insert(
+            chave,
+            EntradaRanking {
+                harness: harness.to_owned(),
+                modelo: modelo.to_owned(),
+                esforco,
+                esforco_economico: None,
+                nome,
+                score,
+                elo: None,
+                preco_in,
+                preco_out,
+                motivo: format!("Artificial Analysis Intelligence Index {score}."),
+                fixado: None,
+            },
+        );
+    }
+    let mut mapeados: Vec<EntradaRanking> = melhor_por_par.into_values().collect();
+    mapeados.sort_by(|a, b| cmp_desc_f64(a.score, b.score).then_with(|| a.modelo.cmp(&b.modelo)));
+    (limite, mapeados)
+}
+
+// ── Kaggle Benchmarks (https://www.kaggle.com/api/v1/benchmarks/<owner>/<slug>/leaderboard) ─
+
+const KAGGLE_FRONTEND_UI: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "swe-bench/swe-bench-multimodal",
+        task: None,
+        peso: 0.60,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/landing-page-arena",
+        task: None,
+        peso: 0.40,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const KAGGLE_ARQUITETURA: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "scale-ai/swebenchpro-v2-leaderboard",
+        task: Some("HARD-51"),
+        peso: 0.50,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/yc-bench",
+        task: None,
+        peso: 0.30,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "open-benchmarks/scicode",
+        task: None,
+        peso: 0.20,
+        escala: EscalaKaggle::Razao,
+    },
+];
+
+const KAGGLE_BACKEND_SQL: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "scale-ai/swebenchpro-v2-leaderboard",
+        task: Some("HARD-51"),
+        peso: 0.55,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "openclaw-foundation/shellbench",
+        task: None,
+        peso: 0.25,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "open-benchmarks/scicode",
+        task: None,
+        peso: 0.20,
+        escala: EscalaKaggle::Razao,
+    },
+];
+
+const KAGGLE_REVISAO_CROSS: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "scale-ai/swebenchpro-v2-leaderboard",
+        task: Some("HARD-51"),
+        peso: 0.50,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "deepmind/hfe",
+        task: None,
+        peso: 0.50,
+        escala: EscalaKaggle::Razao,
+    },
+];
+
+const KAGGLE_COPY_CONTEUDO: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "jobbench/jobbench-v1",
+        task: None,
+        peso: 0.60,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/eli5-arena",
+        task: None,
+        peso: 0.20,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/corp-speak-arena",
+        task: None,
+        peso: 0.20,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const KAGGLE_MIDIA_VIDEO: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "heygen/code2video-arena",
+        task: None,
+        peso: 0.50,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/animated-story-arena",
+        task: None,
+        peso: 0.50,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const KAGGLE_PESQUISA: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "google/facts",
+        task: None,
+        peso: 0.60,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "quadrillion-ai/qualsbench",
+        task: None,
+        peso: 0.40,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const KAGGLE_TRIAGEM: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "zapier/automationbench-1-5",
+        task: None,
+        peso: 0.40,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "scale-ai/mcp-atlas",
+        task: None,
+        peso: 0.40,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/osworld-2-1",
+        task: None,
+        peso: 0.20,
+        escala: EscalaKaggle::Razao,
+    },
+];
+
+const KAGGLE_GERAL: &[FonteBoardKaggle] = &[
+    FonteBoardKaggle {
+        slug: "jobbench/jobbench-v1",
+        task: None,
+        peso: 0.40,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "kaggle/yc-bench",
+        task: None,
+        peso: 0.30,
+        escala: EscalaKaggle::Razao,
+    },
+    FonteBoardKaggle {
+        slug: "deepmind/hfe",
+        task: None,
+        peso: 0.30,
+        escala: EscalaKaggle::Razao,
+    },
+];
+
+pub fn boards_kaggle_especialidade(esp: &str) -> &'static [FonteBoardKaggle] {
+    match esp {
+        "frontend_ui" => KAGGLE_FRONTEND_UI,
+        "arquitetura" => KAGGLE_ARQUITETURA,
+        "backend_sql" => KAGGLE_BACKEND_SQL,
+        "revisao_cross" => KAGGLE_REVISAO_CROSS,
+        "copy_conteudo" => KAGGLE_COPY_CONTEUDO,
+        "midia_video" => KAGGLE_MIDIA_VIDEO,
+        "pesquisa" => KAGGLE_PESQUISA,
+        "triagem" => KAGGLE_TRIAGEM,
+        "geral" => KAGGLE_GERAL,
+        _ => &[],
+    }
+}
+
+pub fn slugs_kaggle_unicos() -> Vec<&'static str> {
+    let mut vistos = HashSet::new();
+    let mut out = Vec::new();
+    for &esp in ESPECIALIDADES {
+        for b in boards_kaggle_especialidade(esp) {
+            if vistos.insert(b.slug) {
+                out.push(b.slug);
+            }
+        }
+    }
+    out
+}
+
+fn esforco_do_nome_kaggle(cfg: &str, padrao: &str) -> String {
+    let tokens: Vec<String> = cfg
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for nivel in ["max", "xhigh", "high", "medium", "low"] {
+        if tokens.iter().any(|t| t == nivel) {
+            return nivel.to_owned();
+        }
+    }
+    padrao.to_owned()
+}
+
+pub fn mapear_nome_kaggle(
+    slug: &str,
+    nome: &str,
+    cfg: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let low = format!("{slug} {nome} {cfg}").to_ascii_lowercase();
+    let tem_token = |alvo: &str| -> bool {
+        low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .any(|t| t == alvo)
+    };
+    if low.contains("gemini") && low.contains("carbon") {
+        return None;
+    }
+    if low.contains("claude")
+        && low.contains("fable")
+        && (low.contains("5.2") || low.contains("5-2"))
+    {
+        return Some(("claude", "fable", "max"));
+    }
+    if low.contains("claude")
+        && low.contains("opus")
+        && (low.contains("5.5") || low.contains("5-5"))
+    {
+        return Some(("claude", "opus", "max"));
+    }
+    if low.contains("claude")
+        && low.contains("sonnet")
+        && (low.contains("5.5") || low.contains("5-5"))
+    {
+        return Some(("claude", "sonnet", "high"));
+    }
+    if low.contains("claude")
+        && low.contains("haiku")
+        && (low.contains("5.5") || low.contains("5-5"))
+    {
+        return Some(("claude", "haiku", "xhigh"));
+    }
+    if low.contains("gemini") && tem_token("4") && low.contains("neon") {
+        return Some(("antigravity", "gemini-4-neon", "xhigh"));
+    }
+    if low.contains("gemini") && tem_token("4") && low.contains("hydrogen") {
+        return Some(("antigravity", "gemini-4-hydrogen", "high"));
+    }
+    if low.contains("gemini") && tem_token("4") && low.contains("argon") {
+        return Some(("antigravity", "gemini-4-argon", "medium"));
+    }
+    if low.contains("gemini") && low.contains("3.8") && low.contains("flash") {
+        return Some(("antigravity", "gemini-3.8-flash", "low"));
+    }
+    if low.contains("grok") && (low.contains("4.7") || low.contains("4-7")) && low.contains("fast")
+    {
+        return Some(("grok", "grok-4.7-build-fast", "low"));
+    }
+    if low.contains("grok") && (low.contains("4.7") || low.contains("4-7")) {
+        return Some(("grok", "grok-4.7", "high"));
+    }
+    if low.contains("gpt-6.2-sol") || low.contains("gpt-6.2 sol") {
+        return Some(("codex", "gpt-6.2-sol", "xhigh"));
+    }
+    if low.contains("gpt-6-astra") || low.contains("gpt-6 astra") {
+        return Some(("codex", "gpt-6-astra", "max"));
+    }
+    None
+}
+
+fn extrair_valor_task_kaggle(linha: &serde_json::Value, task_alvo: Option<&str>) -> Option<f64> {
+    let tasks = linha.get("taskResults").and_then(|v| v.as_array())?;
+    let task = match task_alvo {
+        Some(alvo) => tasks.iter().find(|t| {
+            t.get("benchmarkTaskName")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n == alvo)
+        }),
+        None => tasks.first(),
+    }?;
+    let val = task
+        .get("result")
+        .and_then(|r| {
+            r.get("numericResult")
+                .and_then(|nr| nr.get("value"))
+                .or_else(|| {
+                    r.get("numericResultNullable")
+                        .and_then(|nr| nr.get("value"))
+                })
+        })
+        .and_then(|v| v.as_f64())?;
+    if val.is_finite() { Some(val) } else { None }
+}
+
+/// Parseia o JSON de `GET /api/v1/benchmarks/<owner>/<slug>/leaderboard`, aplicando teto
+/// defensivo (`MAX_LINHAS_KAGGLE`), normalizando na escala do board e deduplicando por
+/// `(harness, modelo)` pela variante de maior pontuação bruta.
+pub fn parsear_kaggle_leaderboard(
+    payload: &serde_json::Value,
+    task_alvo: Option<&str>,
+    escala: EscalaKaggle,
+) -> (usize, HashMap<(String, String), EntradaKaggle>) {
+    let Some(rows) = payload.get("rows").and_then(|v| v.as_array()) else {
+        return (0, HashMap::new());
+    };
+    let limite = rows.len().min(MAX_LINHAS_KAGGLE);
+    let mut max_val = f64::NEG_INFINITY;
+    for linha in rows.iter().take(limite) {
+        if let Some(v) = extrair_valor_task_kaggle(linha, task_alvo)
+            && v > max_val
+        {
+            max_val = v;
+        }
+    }
+    let mut melhor_por_par: HashMap<(String, String), EntradaKaggle> = HashMap::new();
+    for linha in rows.iter().take(limite) {
+        let Some(valor_bruto) = extrair_valor_task_kaggle(linha, task_alvo) else {
+            continue;
+        };
+        let slug = linha
+            .get("modelVersionSlug")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let nome_bruto = linha
+            .get("modelVersionName")
+            .and_then(|v| v.as_str())
+            .unwrap_or(slug);
+        let cfg = linha
+            .get("modelVersionConfigName")
+            .and_then(|v| v.as_str())
+            .or_else(|| linha.get("agentName").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let Some((harness, modelo, esf_padrao)) = mapear_nome_kaggle(slug, nome_bruto, cfg) else {
+            continue;
+        };
+        let nome = cortar_chars(
+            if cfg.trim().is_empty() {
+                nome_bruto.trim()
+            } else {
+                cfg.trim()
+            },
+            MAX_NOME_MODELO_KAGGLE_CHARS,
+            false,
+        );
+        let nota_normalizada = match escala {
+            EscalaKaggle::Percentual => {
+                let p = if valor_bruto <= 1.0 {
+                    valor_bruto * 100.0
+                } else {
+                    valor_bruto
+                };
+                p.clamp(0.0, 100.0)
+            }
+            EscalaKaggle::Razao => {
+                if max_val > 0.0 && valor_bruto >= 0.0 {
+                    ((valor_bruto / max_val) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            }
+            EscalaKaggle::Elo => {
+                if max_val.is_finite() {
+                    (200.0 / (1.0 + 10.0_f64.powf((max_val - valor_bruto) / 400.0)))
+                        .clamp(0.0, 100.0)
+                } else {
+                    50.0
+                }
+            }
+        };
+        let esforco = esforco_do_nome_kaggle(cfg, esf_padrao);
+        let chave = (harness.to_owned(), modelo.to_owned());
+        if let Some(ant) = melhor_por_par.get(&chave)
+            && ant.valor_bruto >= valor_bruto
+        {
+            continue;
+        }
+        melhor_por_par.insert(
+            chave,
+            EntradaKaggle {
+                harness: harness.to_owned(),
+                modelo: modelo.to_owned(),
+                esforco,
+                nome,
+                nota_normalizada,
+                valor_bruto,
+                elo_bruto: (escala == EscalaKaggle::Elo).then_some(valor_bruto),
+            },
+        );
+    }
+    (limite, melhor_por_par)
+}
+
+// ── Persistência transacional em nucleo.db ──────────────────────────────────────────────────
+
+pub async fn garantir_benchmarks(pool: &SqlitePool, agora_ms: i64) -> Result<(), Recusa> {
+    let existentes: Vec<String> = sqlx::query_scalar("SELECT especialidade FROM benchmarks")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let ja: HashSet<String> = existentes.into_iter().collect();
+    if ja.len() < ESPECIALIDADES.len() || !ESPECIALIDADES.iter().all(|e| ja.contains(*e)) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        for &esp in ESPECIALIDADES {
+            if ja.contains(esp) {
+                continue;
+            }
+            let (fonte, ranking) = benchmark_padrao(esp);
+            let ranking_json =
+                serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+                 VALUES (?, ?, ?, '', ?) ON CONFLICT(especialidade) DO NOTHING",
+            )
+            .bind(esp)
+            .bind(fonte)
+            .bind(&ranking_json)
+            .bind(agora_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    }
+    garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
+    Ok(())
+}
+
+pub async fn listar_benchmarks(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<Vec<BenchmarkLinha>, Recusa> {
+    garantir_benchmarks(pool, agora_ms).await?;
+    let rows = sqlx::query(
+        "SELECT especialidade, fonte, ranking, proposta, atualizado_em FROM benchmarks",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let especialidade: String = r
+            .try_get("especialidade")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let fonte: String = r
+            .try_get("fonte")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking_raw: String = r
+            .try_get("ranking")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let proposta_raw: String = r
+            .try_get("proposta")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let atualizado_em: i64 = r
+            .try_get("atualizado_em")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
+        let proposta: Option<PropostaBenchmark> = if proposta_raw.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str(&proposta_raw).ok()
+        };
+        out.push(BenchmarkLinha {
+            especialidade,
+            fonte,
+            ranking,
+            proposta,
+            atualizado_em,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn mapa_benchmarks(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<HashMap<String, Vec<EntradaRanking>>, Recusa> {
+    let linhas = listar_benchmarks(pool, agora_ms).await?;
+    Ok(linhas
+        .into_iter()
+        .map(|l| (l.especialidade, l.ranking))
+        .collect())
+}
+
+pub async fn definir_benchmark_manual(
+    pool: &SqlitePool,
+    opcoes_conta: &OpcoesAgentes,
+    especialidade: &str,
+    entrada: &EntradaBenchmarkManual,
+    agora_ms: i64,
+) -> Result<Option<EntradaRanking>, Recusa> {
+    if !ESPECIALIDADES.contains(&especialidade) {
+        return Err(Recusa::nao_encontrado("Especialidade não encontrada."));
+    }
+    garantir_benchmarks(pool, agora_ms).await?;
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    if entrada.restaurar {
+        let (fonte, ranking) = benchmark_padrao(especialidade);
+        let ranking_json =
+            serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? \
+             WHERE especialidade = ?",
+        )
+        .bind(fonte)
+        .bind(&ranking_json)
+        .bind(agora_ms)
+        .bind(especialidade)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        return Ok(None);
+    }
+
+    let harness = entrada
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| HARNESSES.contains(s))
+        .ok_or_else(|| Recusa::entrada_invalida("Informe harness válido e modelo."))?;
+    let modelo = normalizar_id_modelo(entrada.modelo.as_deref());
+    if modelo.is_empty() || modelo.chars().count() > 80 {
+        return Err(Recusa::entrada_invalida("Informe harness e modelo."));
+    }
+    if let Some(ref e) = entrada.esforco
+        && !ESFORCOS_VALIDOS.contains(&e.as_str())
+    {
+        return Err(Recusa::entrada_invalida("Esforço inválido."));
+    }
+    if let Some(ref e) = entrada.esforco_economico
+        && !ESFORCOS_VALIDOS.contains(&e.as_str())
+    {
+        return Err(Recusa::entrada_invalida("Esforço econômico inválido."));
+    }
+
+    let prob1 = problema_na_escolha(
+        opcoes_conta,
+        harness,
+        &modelo,
+        entrada.esforco.as_deref().unwrap_or(""),
+    );
+    if !prob1.is_empty() {
+        return Err(Recusa::entrada_invalida(prob1));
+    }
+    if let Some(ref ee) = entrada.esforco_economico {
+        let prob2 = problema_na_escolha(opcoes_conta, harness, &modelo, ee);
+        if !prob2.is_empty() {
+            return Err(Recusa::entrada_invalida(prob2));
+        }
+    }
+
+    let row_ranking: Option<String> =
+        sqlx::query_scalar("SELECT ranking FROM benchmarks WHERE especialidade = ?")
+            .bind(especialidade)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut ranking: Vec<EntradaRanking> = row_ranking
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| benchmark_padrao(especialidade).1);
+
+    let idx = ranking
+        .iter()
+        .position(|x| x.harness == harness && x.modelo == modelo);
+    let catalogo = catalogo_modelos_curado();
+    let cat = catalogo
+        .iter()
+        .find(|c| c.harness == harness && c.modelo == modelo);
+
+    let mut item_atual = if let Some(i) = idx {
+        let mut existente = ranking.remove(i);
+        if let Some(ref e) = entrada.esforco {
+            existente.esforco = e.clone();
+        }
+        if let Some(ref ee) = entrada.esforco_economico {
+            existente.esforco_economico = Some(ee.clone());
+        }
+        existente
+    } else {
+        EntradaRanking {
+            harness: harness.to_owned(),
+            modelo: modelo.clone(),
+            esforco: entrada
+                .esforco
+                .clone()
+                .or_else(|| cat.map(|c| c.esforco_padrao.clone()))
+                .unwrap_or_else(|| "high".to_owned()),
+            esforco_economico: Some(
+                entrada
+                    .esforco_economico
+                    .clone()
+                    .unwrap_or_else(|| "medium".to_owned()),
+            ),
+            nome: entrada
+                .nome
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| cat.map(|c| c.nome.clone()))
+                .unwrap_or_else(|| format!("{harness}/{modelo}")),
+            score: cat.and_then(|c| c.score).unwrap_or(0.0),
+            elo: None,
+            preco_in: cat.and_then(|c| c.preco_in),
+            preco_out: cat.and_then(|c| c.preco_out),
+            motivo: "Posto na mão.".to_owned(),
+            fixado: None,
+        }
+    };
+
+    if entrada.promover {
+        for x in &mut ranking {
+            x.fixado = None;
+        }
+        item_atual.fixado = Some(true);
+        ranking.insert(0, item_atual.clone());
+    } else if let Some(i) = idx {
+        ranking.insert(i, item_atual.clone());
+    } else {
+        ranking.push(item_atual.clone());
+    }
+
+    let ranking_json =
+        serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    sqlx::query(
+        "UPDATE benchmarks SET ranking = ?, proposta = '', fonte = 'manual+artificial_analysis', atualizado_em = ? \
+         WHERE especialidade = ?",
+    )
+    .bind(&ranking_json)
+    .bind(agora_ms)
+    .bind(especialidade)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(Some(item_atual))
+}
+
+pub async fn sincronizar_benchmarks_com_dados(
+    pool: &SqlitePool,
+    total_lidos: usize,
+    mapeados: &[EntradaRanking],
+    agora_ms: i64,
+) -> Result<ResultadoSincronizacaoBenchmarks, Recusa> {
+    garantir_benchmarks(pool, agora_ms).await?;
+    let por_modelo: HashMap<String, &EntradaRanking> = mapeados
+        .iter()
+        .map(|m| (format!("{}:{}", m.harness, m.modelo), m))
+        .collect();
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let rows = sqlx::query("SELECT especialidade, ranking FROM benchmarks")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    let mut propostas = 0usize;
+    for r in rows {
+        let esp: String = r
+            .try_get("especialidade")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking_raw: String = r
+            .try_get("ranking")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
+        if ranking.is_empty() {
+            continue;
+        }
+        let atualizado: Vec<EntradaRanking> = ranking
+            .into_iter()
+            .map(|mut item| {
+                if let Some(novo) = por_modelo.get(&format!("{}:{}", item.harness, item.modelo)) {
+                    let mesmo_ou_maior =
+                        nivel_esforco(Some(&novo.esforco)) >= nivel_esforco(Some(&item.esforco));
+                    if mesmo_ou_maior || novo.score > item.score {
+                        item.score = novo.score;
+                    }
+                    if novo.preco_in.is_some() {
+                        item.preco_in = novo.preco_in;
+                    }
+                    if novo.preco_out.is_some() {
+                        item.preco_out = novo.preco_out;
+                    }
+                }
+                item
+            })
+            .collect();
+
+        let Some(lider_atual) = atualizado.first() else {
+            continue;
+        };
+        let melhor: Option<EntradaRanking> = if esp == "arquitetura" || esp == "backend_sql" {
+            mapeados.first().cloned()
+        } else {
+            let mut copia = atualizado.clone();
+            copia.sort_by(|a, b| cmp_desc_f64(a.score, b.score));
+            copia.into_iter().next()
+        };
+
+        let mut prop_json: Option<String> = None;
+        if let Some(m) = melhor
+            && (m.harness != lider_atual.harness || m.modelo != lider_atual.modelo)
+            && m.score >= lider_atual.score + 3.0
+        {
+            let pr = PropostaBenchmark {
+                especialidade: esp.clone(),
+                atual: lider_atual.clone(),
+                sugerido: m.clone(),
+                fonte: "artificial_analysis_v2".to_owned(),
+                motivo: format!(
+                    "{} ({}) passou {} ({}) no Artificial Analysis.",
+                    m.nome, m.score, lider_atual.nome, lider_atual.score
+                ),
+                em: agora_ms,
+            };
+            prop_json =
+                Some(serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?);
+            propostas += 1;
+        }
+
+        let novo_ranking_json =
+            serde_json::to_string(&atualizado).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if let Some(pj) = prop_json {
+            sqlx::query(
+                "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&novo_ranking_json)
+            .bind(&pj)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        } else {
+            sqlx::query(
+                "UPDATE benchmarks SET ranking = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&novo_ranking_json)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(ResultadoSincronizacaoBenchmarks {
+        lidos: total_lidos,
+        mapeados: mapeados.len(),
+        propostas,
+    })
+}
+
+/// Sincroniza os rankings de cada especialidade combinando placares ao vivo do Kaggle
+/// Benchmarks (por especialidade) e Artificial Analysis (quando disponível), gerando
+/// `PropostaBenchmark` quando um modelo supera o líder atual em `>= 3.0` pontos.
+/// `sem_censura` permanece local (`lyber_abliterated`).
+pub async fn sincronizar_benchmarks_kaggle_e_aa(
+    pool: &SqlitePool,
+    boards_kaggle: &HashMap<String, serde_json::Value>,
+    total_aa_lidos: usize,
+    aa_mapeados: &[EntradaRanking],
+    agora_ms: i64,
+) -> Result<ResultadoSincronizacaoCompleta, Recusa> {
+    garantir_benchmarks(pool, agora_ms).await?;
+
+    let aa_por_modelo: HashMap<(String, String), &EntradaRanking> = aa_mapeados
+        .iter()
+        .map(|m| ((m.harness.clone(), m.modelo.clone()), m))
+        .collect();
+    let catalogo = catalogo_modelos_curado();
+    let cat_por_modelo: HashMap<(String, String), &ItemCatalogoModelo> = catalogo
+        .iter()
+        .map(|c| ((c.harness.clone(), c.modelo.clone()), c))
+        .collect();
+
+    // Parseia cada board único recebido apenas uma vez
+    type BoardParseado = (usize, HashMap<(String, String), EntradaKaggle>);
+    type MapaBoardsParseados = HashMap<(&'static str, Option<&'static str>), BoardParseado>;
+    let mut parsed_boards: MapaBoardsParseados = HashMap::new();
+    let mut linhas_lidas_kaggle = 0usize;
+    let mut boards_com_sucesso = 0usize;
+    let mut slugs_sucesso = HashSet::new();
+
+    for &esp in ESPECIALIDADES {
+        for b in boards_kaggle_especialidade(esp) {
+            if parsed_boards.contains_key(&(b.slug, b.task)) {
+                continue;
+            }
+            if let Some(payload) = boards_kaggle.get(b.slug) {
+                let (n, mapa) = parsear_kaggle_leaderboard(payload, b.task, b.escala);
+                if slugs_sucesso.insert(b.slug) {
+                    linhas_lidas_kaggle += n;
+                    boards_com_sucesso += 1;
+                }
+                parsed_boards.insert((b.slug, b.task), (n, mapa));
+            }
+        }
+    }
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let rows = sqlx::query("SELECT especialidade, fonte, ranking FROM benchmarks")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    let mut propostas = 0usize;
+    let mut modelos_mapeados_globais: HashSet<(String, String)> = aa_mapeados
+        .iter()
+        .map(|m| (m.harness.clone(), m.modelo.clone()))
+        .collect();
+
+    for r in rows {
+        let esp: String = r
+            .try_get("especialidade")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if esp == "sem_censura" {
+            continue;
+        }
+        let fonte_atual: String = r
+            .try_get("fonte")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking_raw: String = r
+            .try_get("ranking")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
+        if ranking.is_empty() {
+            continue;
+        }
+
+        // Agrega notas do Kaggle para esta especialidade
+        let boards_esp = boards_kaggle_especialidade(&esp);
+        // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada)
+        type AcumKaggle = (f64, f64, f64, f64, usize, EntradaKaggle);
+        let mut acum: HashMap<(String, String), AcumKaggle> = HashMap::new();
+
+        for b in boards_esp {
+            let Some((_, mapa)) = parsed_boards.get(&(b.slug, b.task)) else {
+                continue;
+            };
+            for (par, ent) in mapa {
+                if esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7" {
+                    continue;
+                }
+                modelos_mapeados_globais.insert(par.clone());
+                let entry = acum
+                    .entry(par.clone())
+                    .or_insert_with(|| (0.0, 0.0, 0.0, 0.0, 0, ent.clone()));
+                entry.0 += ent.nota_normalizada * b.peso;
+                entry.1 += b.peso;
+                if let Some(elo) = ent.elo_bruto {
+                    entry.2 += elo * b.peso;
+                    entry.3 += b.peso;
+                }
+                entry.4 += 1;
+                entry.5 = ent.clone();
+            }
+        }
+
+        if acum.is_empty() && aa_mapeados.is_empty() {
+            continue;
+        }
+
+        type ScoreKaggleAgregado = (f64, Option<f64>, usize, EntradaKaggle);
+        let mut sk_por_par: HashMap<(String, String), ScoreKaggleAgregado> = HashMap::new();
+        for (par, (sn, sp, se, spe, nb, ent)) in acum {
+            if sp > 0.0 {
+                let sk = sn / sp;
+                let elo = (spe > 0.0).then(|| (se / spe).round());
+                sk_por_par.insert(par, (sk, elo, nb, ent));
+            }
+        }
+
+        let score_aa_de =
+            |par: &(String, String), fallback_item: Option<&EntradaRanking>| -> Option<f64> {
+                if let Some(aa) = aa_por_modelo.get(par) {
+                    return Some(aa.score);
+                }
+                if let Some(cat) = cat_por_modelo.get(par)
+                    && let Some(s) = cat.score
+                {
+                    return Some(s);
+                }
+                fallback_item.map(|x| x.score).filter(|&s| s > 0.0)
+            };
+
+        // Calibra a escala Kaggle (0..100) para a escala de eficiência da casa usando âncora AA/catálogo
+        let mut soma_delta = 0.0;
+        let mut n_delta = 0usize;
+        for (par, (sk, _, _, _)) in &sk_por_par {
+            if let Some(s_aa) = score_aa_de(par, None) {
+                soma_delta += s_aa - sk;
+                n_delta += 1;
+            }
+        }
+        let delta = if n_delta > 0 {
+            soma_delta / n_delta as f64
+        } else {
+            0.0
+        };
+
+        let compor_score = |par: &(String, String),
+                            fallback_item: Option<&EntradaRanking>|
+         -> Option<(f64, Option<f64>, usize)> {
+            let kag = sk_por_par.get(par);
+            let aa_s = score_aa_de(par, fallback_item);
+            match (kag, aa_s) {
+                (Some((sk, elo, nb, _)), Some(s_aa)) => {
+                    let alinhado = (sk + delta).clamp(1.0, 100.0);
+                    let comp = ((0.5 * s_aa + 0.5 * alinhado) * 10.0).round() / 10.0;
+                    Some((comp, *elo, *nb))
+                }
+                (Some((sk, elo, nb, _)), None) => {
+                    let alinhado = ((sk + delta).clamp(1.0, 100.0) * 10.0).round() / 10.0;
+                    Some((alinhado, *elo, *nb))
+                }
+                (None, Some(_)) => aa_por_modelo.get(par).map(|aa| (aa.score, aa.elo, 0)),
+                (None, None) => None,
+            }
+        };
+
+        let mut atualizado: Vec<EntradaRanking> = ranking
+            .into_iter()
+            .map(|mut item| {
+                let par = (item.harness.clone(), item.modelo.clone());
+                if let Some(aa) = aa_por_modelo.get(&par) {
+                    if aa.preco_in.is_some() {
+                        item.preco_in = aa.preco_in;
+                    }
+                    if aa.preco_out.is_some() {
+                        item.preco_out = aa.preco_out;
+                    }
+                }
+                if let Some((novo_score, novo_elo, nb)) = compor_score(&par, Some(&item)) {
+                    let mesmo_ou_maior = aa_por_modelo.get(&par).is_none_or(|aa| {
+                        nivel_esforco(Some(&aa.esforco)) >= nivel_esforco(Some(&item.esforco))
+                    });
+                    if nb > 0 || mesmo_ou_maior || novo_score > item.score {
+                        item.score = novo_score;
+                    }
+                    if let Some(e) = novo_elo {
+                        item.elo = Some(e);
+                    }
+                    if nb > 0 {
+                        let sk_arred = sk_por_par
+                            .get(&par)
+                            .map(|(sk, _, _, _)| (sk * 10.0).round() / 10.0)
+                            .unwrap_or(novo_score);
+                        let sufixo_aa = if aa_por_modelo.contains_key(&par) {
+                            " + AA ao vivo"
+                        } else if cat_por_modelo.get(&par).and_then(|c| c.score).is_some() {
+                            " + AA"
+                        } else {
+                            ""
+                        };
+                        item.motivo = format!(
+                            "Kaggle ({nb} placar(es), norm. {sk_arred}){sufixo_aa}: score {novo_score}."
+                        );
+                    }
+                }
+                item
+            })
+            .collect();
+
+        // Inclui candidatos do catálogo que pontuaram bem no Kaggle nessa especialidade e ainda não estavam na lista
+        for (par, (sk, elo, nb, ent)) in &sk_por_par {
+            if atualizado
+                .iter()
+                .any(|x| x.harness == par.0 && x.modelo == par.1)
+            {
+                continue;
+            }
+            let Some(cat) = cat_por_modelo.get(par) else {
+                continue;
+            };
+            let Some((comp, _, _)) = compor_score(par, None) else {
+                continue;
+            };
+            let sk_arred = (sk * 10.0).round() / 10.0;
+            atualizado.push(EntradaRanking {
+                harness: cat.harness.clone(),
+                modelo: cat.modelo.clone(),
+                esforco: if ent.esforco.is_empty() {
+                    cat.esforco_padrao.clone()
+                } else {
+                    ent.esforco.clone()
+                },
+                esforco_economico: Some("medium".to_owned()),
+                nome: cat.nome.clone(),
+                score: comp,
+                elo: *elo,
+                preco_in: cat.preco_in,
+                preco_out: cat.preco_out,
+                motivo: format!(
+                    "Kaggle ({nb} placar(es), norm. {sk_arred}) + catálogo: score {comp}."
+                ),
+                fixado: None,
+            });
+        }
+
+        let Some(lider_atual) = atualizado.first().cloned() else {
+            continue;
+        };
+        let mut copia = atualizado.clone();
+        copia.sort_by(|a, b| cmp_desc_f64(a.score, b.score));
+        let melhor = copia.into_iter().next();
+
+        let usa_kaggle = !sk_por_par.is_empty();
+        let usa_aa = !aa_mapeados.is_empty();
+        let tag_fonte = match (usa_kaggle, usa_aa) {
+            (true, true) => "kaggle+artificial_analysis",
+            (true, false) => "kaggle_benchmarks",
+            (false, true) => "artificial_analysis_v2",
+            (false, false) => fonte_atual.as_str(),
+        };
+        let nova_fonte = if fonte_atual.starts_with("manual+") && !tag_fonte.starts_with("manual+")
+        {
+            format!("manual+{tag_fonte}")
+        } else {
+            tag_fonte.to_owned()
+        };
+
+        let mut prop_json: Option<String> = None;
+        if let Some(m) = melhor
+            && (m.harness != lider_atual.harness || m.modelo != lider_atual.modelo)
+            && m.score >= lider_atual.score + 3.0
+        {
+            let pr = PropostaBenchmark {
+                especialidade: esp.clone(),
+                atual: lider_atual.clone(),
+                sugerido: m.clone(),
+                fonte: tag_fonte.to_owned(),
+                motivo: format!(
+                    "{} ({}) passou {} ({}) nos placares Kaggle{}.",
+                    m.nome,
+                    m.score,
+                    lider_atual.nome,
+                    lider_atual.score,
+                    if usa_aa { " + AA" } else { "" }
+                ),
+                em: agora_ms,
+            };
+            prop_json =
+                Some(serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?);
+            propostas += 1;
+        }
+
+        let novo_ranking_json =
+            serde_json::to_string(&atualizado).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if let Some(pj) = prop_json {
+            sqlx::query(
+                "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&nova_fonte)
+            .bind(&novo_ranking_json)
+            .bind(&pj)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        } else {
+            sqlx::query(
+                "UPDATE benchmarks SET fonte = ?, ranking = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&nova_fonte)
+            .bind(&novo_ranking_json)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(ResultadoSincronizacaoCompleta {
+        boards_consultados: slugs_kaggle_unicos().len(),
+        boards_com_sucesso,
+        linhas_lidas_kaggle,
+        modelos_aa_lidos: total_aa_lidos,
+        mapeados: modelos_mapeados_globais.len(),
+        propostas,
+    })
+}
+
+pub async fn resolver_proposta_benchmark(
+    pool: &SqlitePool,
+    especialidade: &str,
+    aceitar: bool,
+    agora_ms: i64,
+) -> Result<Option<EntradaRanking>, Recusa> {
+    garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let row = sqlx::query("SELECT ranking, proposta FROM benchmarks WHERE especialidade = ?")
+        .bind(especialidade)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?
+        .ok_or_else(|| Recusa::nao_encontrado("Não há proposta pendente nessa especialidade."))?;
+    let prop_raw: String = row
+        .try_get("proposta")
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if prop_raw.trim().is_empty() {
+        return Err(Recusa::nao_encontrado(
+            "Não há proposta pendente nessa especialidade.",
+        ));
+    }
+
+    if !aceitar {
+        sqlx::query(
+            "UPDATE benchmarks SET proposta = '', atualizado_em = ? WHERE especialidade = ?",
+        )
+        .bind(agora_ms)
+        .bind(especialidade)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        return Ok(None);
+    }
+
+    let prop: PropostaBenchmark = serde_json::from_str(&prop_raw)
+        .map_err(|e| Recusa::erro_interno(format!("proposta corrompida: {e}")))?;
+    let ranking_raw: String = row
+        .try_get("ranking")
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut ranking: Vec<EntradaRanking> =
+        serde_json::from_str::<Vec<EntradaRanking>>(&ranking_raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|x| !(x.harness == prop.sugerido.harness && x.modelo == prop.sugerido.modelo))
+            .collect();
+    let mut lider = prop.sugerido;
+    lider.fixado = None;
+    ranking.insert(0, lider.clone());
+
+    let novo_ranking =
+        serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    sqlx::query(
+        "UPDATE benchmarks SET ranking = ?, proposta = '', fonte = ?, atualizado_em = ? WHERE especialidade = ?",
+    )
+    .bind(&novo_ranking)
+    .bind(&prop.fonte)
+    .bind(agora_ms)
+    .bind(especialidade)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(Some(lider))
+}
+
+const CHAVE_MIGRACAO_NEON: &str = "migracao_carbon_para_neon_20261125";
+
+/// Migração única e idempotente `gemini-4-carbon -> gemini-4-neon`, preservando `fixado` e `triagem`.
+pub async fn garantir_migracao_gemini_neon(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoNeon, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_NEON)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoNeon {
+            mudou: false,
+            benchmarks: 0,
+            funcionarios: 0,
+        });
+    }
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let benchs = sqlx::query("SELECT especialidade, ranking, proposta FROM benchmarks")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let funcs = sqlx::query("SELECT id, modelo, fallback_modelo FROM funcionarios")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if benchs.is_empty() && funcs.is_empty() {
+        return Ok(ResultadoMigracaoNeon {
+            mudou: false,
+            benchmarks: 0,
+            funcionarios: 0,
+        });
+    }
+
+    let mut n_benchmarks = 0usize;
+    let mut n_funcionarios = 0usize;
+
+    for b in benchs {
+        let esp: String = b
+            .try_get("especialidade")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking_raw: String = b
+            .try_get("ranking")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let proposta_raw: String = b
+            .try_get("proposta")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
+        let padrao_esp = benchmark_padrao(&esp).1;
+        let padrao_neon = padrao_esp
+            .iter()
+            .find(|x| x.harness == "antigravity" && x.modelo == "gemini-4-neon");
+        let tem_carbon = ranking.iter().any(|x| x.modelo == "gemini-4-carbon");
+        let carbon_fixado = ranking
+            .iter()
+            .any(|x| x.modelo == "gemini-4-carbon" && x.fixado == Some(true));
+        let outro_fixado = ranking
+            .iter()
+            .any(|x| x.modelo != "gemini-4-carbon" && x.fixado == Some(true));
+        let tem_neon = ranking
+            .iter()
+            .any(|x| x.harness == "antigravity" && x.modelo == "gemini-4-neon");
+
+        let mut novo_ranking: Vec<EntradaRanking> = if tem_carbon && !tem_neon {
+            if let Some(pn) = padrao_neon {
+                let mut inseriu = false;
+                let mut out = Vec::with_capacity(ranking.len());
+                for item in ranking {
+                    if item.modelo == "gemini-4-carbon" {
+                        if !inseriu {
+                            let mut sub = pn.clone();
+                            if carbon_fixado {
+                                sub.fixado = Some(true);
+                            }
+                            out.push(sub);
+                            inseriu = true;
+                        }
+                    } else {
+                        out.push(item);
+                    }
+                }
+                out
+            } else {
+                ranking
+                    .into_iter()
+                    .filter(|x| x.modelo != "gemini-4-carbon")
+                    .collect()
+            }
+        } else if tem_carbon {
+            ranking
+                .into_iter()
+                .filter(|x| x.modelo != "gemini-4-carbon")
+                .collect()
+        } else {
+            ranking
+        };
+
+        if let Some(pn) = padrao_neon
+            && pn.esforco == "xhigh"
+        {
+            for item in &mut novo_ranking {
+                if item.harness != "antigravity" || item.modelo != "gemini-4-neon" {
+                    continue;
+                }
+                let fixado = item.fixado == Some(true) || (carbon_fixado && !outro_fixado);
+                let atualizar_motivo =
+                    item.score < pn.score || item.motivo.to_ascii_lowercase().contains("carbon");
+                item.esforco = pn.esforco.clone();
+                item.esforco_economico = pn.esforco_economico.clone();
+                item.nome = pn.nome.clone();
+                item.score = pn.score;
+                if pn.elo.is_some() {
+                    item.elo = pn.elo;
+                }
+                item.preco_in = pn.preco_in;
+                item.preco_out = pn.preco_out;
+                if atualizar_motivo {
+                    item.motivo = pn.motivo.clone();
+                }
+                if fixado {
+                    item.fixado = Some(true);
+                }
+            }
+        }
+
+        let mut nova_proposta = proposta_raw.clone();
+        if !proposta_raw.is_empty()
+            && let Ok(prop) = serde_json::from_str::<PropostaBenchmark>(&proposta_raw)
+            && prop.sugerido.modelo == "gemini-4-carbon"
+        {
+            nova_proposta.clear();
+        }
+
+        let novo_ranking_json = serde_json::to_string(&novo_ranking)
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if novo_ranking_json != ranking_raw || nova_proposta != proposta_raw {
+            sqlx::query(
+                "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&novo_ranking_json)
+            .bind(&nova_proposta)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            n_benchmarks += 1;
+        }
+    }
+
+    for f in funcs {
+        let id: i64 = f
+            .try_get("id")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let modelo: String = f
+            .try_get("modelo")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let fb: String = f
+            .try_get("fallback_modelo")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let muda_mod = modelo == "gemini-4-carbon";
+        let muda_fb = fb == "gemini-4-carbon";
+        if !muda_mod && !muda_fb {
+            continue;
+        }
+        if muda_mod && muda_fb {
+            sqlx::query(
+                "UPDATE funcionarios SET modelo = 'gemini-4-neon', esforco = 'xhigh', \
+                 fallback_modelo = 'gemini-4-neon', atualizado_em = ? WHERE id = ?",
+            )
+            .bind(agora_ms)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        } else if muda_mod {
+            sqlx::query(
+                "UPDATE funcionarios SET modelo = 'gemini-4-neon', esforco = 'xhigh', \
+                 atualizado_em = ? WHERE id = ?",
+            )
+            .bind(agora_ms)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        } else {
+            sqlx::query(
+                "UPDATE funcionarios SET fallback_modelo = 'gemini-4-neon', atualizado_em = ? WHERE id = ?",
+            )
+            .bind(agora_ms)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
+        n_funcionarios += 1;
+    }
+
+    sqlx::query(
+        "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+         ON CONFLICT(chave) DO NOTHING",
+    )
+    .bind(CHAVE_MIGRACAO_NEON)
+    .bind(agora_ms)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(ResultadoMigracaoNeon {
+        mudou: n_benchmarks > 0 || n_funcionarios > 0,
+        benchmarks: n_benchmarks,
+        funcionarios: n_funcionarios,
+    })
+}
+
+const CHAVE_MIGRACAO_REVISAO_SEM_GROK: &str = "migracao_revisao_sem_grok_20261210";
+
+/// Guarda RAII para transação `BEGIN IMMEDIATE` em `benchmarks`: se a futura for cancelada/dropada
+/// antes do `COMMIT`/`ROLLBACK` limpo (`!is_in_transaction`), descarta a conexão com `close_on_drop()`
+/// sem jamais devolvê-la ao pool em transação aberta.
+struct GuardaTxImediataBench {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
+    limpa: bool,
+}
+
+impl GuardaTxImediataBench {
+    const fn nova(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>) -> Self {
+        Self {
+            conn: Some(conn),
+            limpa: false,
+        }
+    }
+
+    fn marcar_limpa_se_fora_tx(&mut self) {
+        if let Some(conn) = self.conn.as_deref()
+            && !sqlx::Connection::is_in_transaction(conn)
+        {
+            self.limpa = true;
+        }
+    }
+}
+
+impl Drop for GuardaTxImediataBench {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take()
+            && (!self.limpa || sqlx::Connection::is_in_transaction(&*conn))
+        {
+            conn.close_on_drop();
+        }
+    }
+}
+
+/// Migração única e idempotente que remove `grok/grok-4.7` da linha `revisao_cross`
+/// já persistida em `benchmarks` (e de eventual proposta pendente dela), preservando
+/// os demais modelos, customizações (`fixado`, scores, esforços) e outras especialidades.
+///
+/// Usa `BEGIN IMMEDIATE` com rechecagem de `empresa_config` dentro da transação exclusiva
+/// (respeitando `busy_timeout` no pool WAL de 16 conexões sem `SQLITE_BUSY_SNAPSHOT` nem TOCTOU)
+/// e compara remoção/proposta estruturalmente (evitando `UPDATE` cosmético em JSON vindo do TS).
+pub async fn garantir_migracao_revisao_sem_grok(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoRevisaoSemGrok, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_REVISAO_SEM_GROK)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoRevisaoSemGrok {
+            mudou: false,
+            benchmarks: 0,
+        });
+    }
+
+    let pool_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut guarda = GuardaTxImediataBench::nova(pool_conn);
+    let res: Result<ResultadoMigracaoRevisaoSemGrok, Recusa> = {
+        let conn = guarda
+            .conn
+            .as_deref_mut()
+            .ok_or_else(|| Recusa::erro_interno("Conexão SQLite ausente.".to_owned()))?;
+        let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let ja_tx: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+                .bind(CHAVE_MIGRACAO_REVISAO_SEM_GROK)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ja_tx.is_some() {
+            tx.rollback()
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(ResultadoMigracaoRevisaoSemGrok {
+                mudou: false,
+                benchmarks: 0,
+            })
+        } else {
+            let row = sqlx::query(
+                "SELECT ranking, proposta FROM benchmarks WHERE especialidade = 'revisao_cross'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if let Some(row) = row {
+                let ranking_raw: String = row
+                    .try_get("ranking")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let proposta_raw: String = row
+                    .try_get("proposta")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let ranking: Vec<EntradaRanking> =
+                    serde_json::from_str(&ranking_raw).unwrap_or_default();
+                let qtd_original = ranking.len();
+                let eh_grok_revisao = |h: &str, m: &str| h == "grok" && m == "grok-4.7";
+                let filtrado: Vec<EntradaRanking> = ranking
+                    .into_iter()
+                    .filter(|x| !eh_grok_revisao(&x.harness, &x.modelo))
+                    .collect();
+                let mudou_ranking = filtrado.len() != qtd_original || filtrado.is_empty();
+                let novo_ranking = if filtrado.is_empty() {
+                    benchmark_padrao("revisao_cross").1
+                } else {
+                    filtrado
+                };
+
+                let mut nova_proposta = proposta_raw.clone();
+                let mut mudou_proposta = false;
+                if !proposta_raw.is_empty()
+                    && let Ok(prop) = serde_json::from_str::<PropostaBenchmark>(&proposta_raw)
+                    && eh_grok_revisao(&prop.sugerido.harness, &prop.sugerido.modelo)
+                {
+                    nova_proposta.clear();
+                    mudou_proposta = true;
+                }
+
+                let mut n_benchmarks = 0usize;
+                if mudou_ranking || mudou_proposta {
+                    let novo_ranking_json = if mudou_ranking {
+                        serde_json::to_string(&novo_ranking)
+                            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                    } else {
+                        ranking_raw
+                    };
+                    sqlx::query(
+                        "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? \
+                         WHERE especialidade = 'revisao_cross'",
+                    )
+                    .bind(&novo_ranking_json)
+                    .bind(&nova_proposta)
+                    .bind(agora_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    n_benchmarks = 1;
+                }
+
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+                     ON CONFLICT(chave) DO NOTHING",
+                )
+                .bind(CHAVE_MIGRACAO_REVISAO_SEM_GROK)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoRevisaoSemGrok {
+                    mudou: n_benchmarks > 0,
+                    benchmarks: n_benchmarks,
+                })
+            } else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoRevisaoSemGrok {
+                    mudou: false,
+                    benchmarks: 0,
+                })
+            }
+        }
+    };
+    if res.is_ok() {
+        guarda.marcar_limpa_se_fora_tx();
+    }
+    drop(guarda);
+    res
+}
+
+#[cfg(test)]
+mod testes_reserva_m1 {
+    use super::*;
+
+    fn revisor() -> FuncionarioModeloRef {
+        FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "revisao_cross".into(),
+            papel: "revisor".into(),
+            harness: "claude".into(),
+            modelo: "fable".into(),
+            esforco: "high".into(),
+            conta: String::new(),
+            fallback_harness: String::new(),
+            fallback_modelo: String::new(),
+        }
+    }
+
+    fn reserva(
+        func: &FuncionarioModeloRef,
+        atual: (&str, &str),
+        autor: Option<(&str, &str)>,
+    ) -> Vec<ItemReserva> {
+        reserva_do_funcionario(
+            func,
+            &HashMap::new(),
+            PerfilBenchmark::default(),
+            &OpcoesAgentes::new(),
+            Some(atual),
+            autor,
+            MAX_RESERVA,
+        )
+    }
+
+    /// Paridade com o Orquestrador de hoje (oráculo `benchmarks.cases.jsonl` #81): a família do
+    /// autor sai pelo `resolver_modelo`; o último recurso (o padrão do funcionário) entra mesmo
+    /// sendo da família do autor, e a função não tem trava a mais.
+    #[test]
+    fn revisor_com_autor_evita_a_familia_do_autor() {
+        let r = reserva(
+            &revisor(),
+            ("grok", "grok-4.7"),
+            Some(("antigravity", "gemini-4-neon")),
+        );
+        assert!(!r.is_empty());
+        assert!(
+            r.iter()
+                .all(|i| familia_de(&i.agente, &i.modelo) != "google"),
+            "{r:?}"
+        );
+        assert!(r.iter().any(|i| i.modelo == "fable"));
+    }
+
+    #[test]
+    fn executor_segue_livre_e_conta_da_pessoa_filtra() {
+        let mut func = revisor();
+        func.papel = "executor".into();
+        func.especialidade = "geral".into();
+        let r = reserva(&func, ("claude", "fable"), None);
+        assert!(r.iter().any(|i| i.agente == "claude"));
+        let mut conta = ContaDaPessoa::default();
+        conta.provedores.insert("claude".into());
+        conta.opcoes.insert(
+            "claude".into(),
+            OpcoesAgente {
+                modelos: vec![OpcaoDaConta {
+                    valor: "opus".into(),
+                    nome: "Opus".into(),
+                }],
+                esforcos: Vec::new(),
+            },
+        );
+        let servem: Vec<_> = r.iter().filter(|i| conta.serve(i)).collect();
+        assert!(!servem.is_empty());
+        assert!(
+            servem
+                .iter()
+                .all(|i| i.agente == "claude" && i.modelo == "opus")
+        );
+        // A marca de "girar contas" (sem modelo) nunca serve.
+        assert!(!conta.serve(&ItemReserva {
+            agente: "claude".into(),
+            modelo: String::new(),
+            esforco: None,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod testes_grupo_antigravity {
+    use super::*;
+
+    #[test]
+    fn grupo_do_modelo_antigravity() {
+        assert_eq!(grupo_antigravity("gemini-4-neon"), Some("gemini"));
+        assert_eq!(grupo_antigravity("claude-opus-5-5-medium"), Some("claude"));
+        assert_eq!(grupo_antigravity("gpt-oss-120b-medium"), Some("claude"));
+        assert_eq!(grupo_antigravity("grok-5"), None);
+    }
+
+    #[test]
+    fn so_o_grupo_parado_sai_da_escolha() {
+        let func = FuncionarioModeloRef {
+            modo_modelo: "fixo".into(),
+            especialidade: "geral".into(),
+            papel: String::new(),
+            harness: "antigravity".into(),
+            modelo: "gemini-4-neon".into(),
+            esforco: "high".into(),
+            conta: String::new(),
+            fallback_harness: "antigravity".into(),
+            fallback_modelo: "claude-opus-5-5-medium".into(),
+        };
+        let rankings = HashMap::new();
+        let gemini: HashSet<String> = ["antigravity:gemini".to_string()].into();
+        let opc = OpcoesResolverModelo {
+            limitados: Some(&gemini),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolver_modelo(&func, &rankings, &opc).modelo,
+            "claude-opus-5-5-medium"
+        );
+        let claude: HashSet<String> = ["antigravity:claude".to_string()].into();
+        let opc = OpcoesResolverModelo {
+            limitados: Some(&claude),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolver_modelo(&func, &rankings, &opc).modelo,
+            "gemini-4-neon"
+        );
+    }
+
+    #[test]
+    fn claude_pelo_antigravity_na_reserva() {
+        let o = |v: &str, n: &str| OpcaoDaConta {
+            valor: v.into(),
+            nome: n.into(),
+        };
+        let mut op = OpcoesAgentes::new();
+        op.insert(
+            "antigravity".into(),
+            OpcoesAgente {
+                modelos: vec![
+                    o("gemini-4-neon", "Neon"),
+                    o("claude-opus-4-6", "Claude Opus 4.6"),
+                    o("claude-opus-5-5", "Claude Opus 5.5"),
+                    o("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                ],
+                esforcos: vec![o("low", "Low"), o("medium", "Medium"), o("high", "High")],
+            },
+        );
+        assert_eq!(
+            claude_no_antigravity(&op, "opus").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            claude_no_antigravity(&op, "sonnet").as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(claude_no_antigravity(&op, "fable"), None);
+        assert_eq!(
+            claude_no_antigravity(&OpcoesAgentes::new(), "opus").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        let func = FuncionarioModeloRef {
+            modo_modelo: "fixo".into(),
+            especialidade: "geral".into(),
+            papel: "executor".into(),
+            harness: "claude".into(),
+            modelo: "opus".into(),
+            esforco: "max".into(),
+            conta: String::new(),
+            fallback_harness: "antigravity".into(),
+            fallback_modelo: "gemini-4-neon".into(),
+        };
+        let r = reserva_do_funcionario(
+            &func,
+            &HashMap::new(),
+            PerfilBenchmark::default(),
+            &op,
+            Some(("claude", "opus")),
+            None,
+            5,
+        );
+        assert_eq!(r[0].agente, "antigravity");
+        assert_eq!(r[0].modelo, "claude-opus-5-5");
+        assert_eq!(r[0].esforco.as_deref(), Some("high"));
+        assert_eq!(r[1].modelo, "gemini-4-neon");
+    }
+
+    #[test]
+    fn revisao_cross_sem_grok_e_reserva_do_revisor() {
+        let (_, ranking) = benchmark_padrao("revisao_cross");
+        assert!(
+            !ranking
+                .iter()
+                .any(|x| x.harness == "grok" && x.modelo == "grok-4.7"),
+            "revisao_cross não deve conter grok/grok-4.7 (#4371)"
+        );
+        let pares: Vec<(&str, &str)> = ranking
+            .iter()
+            .map(|x| (x.harness.as_str(), x.modelo.as_str()))
+            .collect();
+        assert_eq!(
+            pares,
+            vec![
+                ("antigravity", "gemini-4-neon"),
+                ("claude", "fable"),
+                ("claude", "opus"),
+            ]
+        );
+
+        let rev = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "revisao_cross".into(),
+            papel: "revisor".into(),
+            harness: "antigravity".into(),
+            modelo: "gemini-4-neon".into(),
+            esforco: "xhigh".into(),
+            conta: String::new(),
+            fallback_harness: "claude".into(),
+            fallback_modelo: "opus".into(),
+        };
+        let empty_rankings = HashMap::new();
+        let empty_op = OpcoesAgentes::new();
+        // Contra autor Claude (ou sem autor): nenhuma outra família além de Gemini -> reserva vazia (gira contas do Antigravity)
+        let r_claude = reserva_do_funcionario(
+            &rev,
+            &empty_rankings,
+            PerfilBenchmark::Desempenho,
+            &empty_op,
+            Some(("antigravity", "gemini-4-neon")),
+            None,
+            5,
+        );
+        assert!(r_claude.is_empty());
+
+        // Contra autor Gemini: segue para Opus e Opus via Antigravity, sem grok/grok-4.7
+        let r_gemini = reserva_do_funcionario(
+            &rev,
+            &empty_rankings,
+            PerfilBenchmark::Desempenho,
+            &empty_op,
+            Some(("claude", "fable")),
+            Some(("antigravity", "gemini-4-neon")),
+            5,
+        );
+        let modelos: Vec<(&str, &str)> = r_gemini
+            .iter()
+            .map(|x| (x.agente.as_str(), x.modelo.as_str()))
+            .collect();
+        assert_eq!(
+            &modelos[..2],
+            &[("claude", "opus"), ("antigravity", "claude-opus-5-5")]
+        );
+        assert!(!modelos.contains(&("grok", "grok-4.7")));
+    }
+
+    #[test]
+    fn revisao_cross_fallback_mesma_familia_quando_gemini_limitado() {
+        let rev = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "revisao_cross".into(),
+            papel: "revisor".into(),
+            harness: "antigravity".into(),
+            modelo: "gemini-4-neon".into(),
+            esforco: "xhigh".into(),
+            conta: String::new(),
+            fallback_harness: "claude".into(),
+            fallback_modelo: "opus".into(),
+        };
+        let rankings = HashMap::new();
+        let lim: HashSet<String> = ["antigravity:gemini".to_string()].into();
+
+        // Modo benchmark: sem outra família livre e padrão bloqueado -> degrada para claude/fable com aviso
+        let r_bench = resolver_modelo(
+            &rev,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("claude"),
+                autor_modelo: Some("opus"),
+                limitados: Some(&lim),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_bench.harness, "claude");
+        assert_eq!(r_bench.modelo, "fable");
+        assert_eq!(r_bench.origem, "fallback");
+        assert!(r_bench.motivo.contains("não cross-model"));
+
+        // Modo fixo: fallback claude/opus colide com autor -> ranking sem outra família -> mesma degradação
+        let mut rev_fixo = rev.clone();
+        rev_fixo.modo_modelo = "fixo".into();
+        let r_fixo = resolver_modelo(
+            &rev_fixo,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("claude"),
+                autor_modelo: Some("opus"),
+                limitados: Some(&lim),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_fixo.harness, "claude");
+        assert_eq!(r_fixo.modelo, "fable");
+        assert!(r_fixo.motivo.contains("não cross-model"));
+
+        // Com mesma_familia_se_nada = false (usado em reserva_do_funcionario): mantém padrão
+        let r_sem = resolver_modelo(
+            &rev,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("claude"),
+                autor_modelo: Some("opus"),
+                limitados: Some(&lim),
+                mesma_familia_se_nada: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_sem.harness, "antigravity");
+        assert_eq!(r_sem.modelo, "gemini-4-neon");
+        assert_eq!(r_sem.origem, "fixo");
+    }
+
+    #[test]
+    fn nivel_esforco_e_esforco_que_cabe_aceitam_persistent_e_recusam_invalidos() {
+        assert_eq!(
+            ESFORCOS_VALIDOS,
+            &["low", "medium", "high", "xhigh", "max", "persistent"]
+        );
+
+        let mut anterior = 0u8;
+        for &e in ESFORCOS_VALIDOS {
+            let n = nivel_esforco(Some(e));
+            assert!(
+                n > anterior,
+                "nível de {e} deveria ser maior que {anterior}"
+            );
+            anterior = n;
+        }
+        assert_eq!(nivel_esforco(Some("low")), 1);
+        assert_eq!(nivel_esforco(Some("medium")), 2);
+        assert_eq!(nivel_esforco(Some("high")), 3);
+        assert_eq!(nivel_esforco(Some("HIGH")), 3);
+        assert_eq!(nivel_esforco(Some("xhigh")), 4);
+        assert_eq!(nivel_esforco(Some("max")), 5);
+        assert_eq!(nivel_esforco(Some("persistent")), 6);
+        assert_eq!(nivel_esforco(Some("PERSISTENT")), 6);
+
+        for ruim in [
+            None,
+            Some(""),
+            Some("invalido"),
+            Some("baixo"),
+            Some(" persistent"),
+            Some("persistent "),
+            Some(" persistent "),
+            Some("persistent\n"),
+            Some("persistent\r"),
+            Some("persistent\t"),
+            Some("persistent\0"),
+            Some("persistent; rm -rf /"),
+            Some("persistent high"),
+            Some("max\n"),
+        ] {
+            assert_eq!(nivel_esforco(ruim), 0, "deveria recusar {ruim:?}");
+        }
+
+        let o = |v: &str, n: &str| OpcaoDaConta {
+            valor: v.into(),
+            nome: n.into(),
+        };
+        let mut op = OpcoesAgentes::new();
+        op.insert(
+            "codex".into(),
+            OpcoesAgente {
+                modelos: vec![o("gpt-6.3-astra", "GPT-6.3 Astra")],
+                esforcos: vec![
+                    o("low", "Low"),
+                    o("medium", "Medium"),
+                    o("high", "High"),
+                    o("xhigh", "Xhigh"),
+                    o("persistent", "Persistent"),
+                ],
+            },
+        );
+        op.insert(
+            "claude".into(),
+            OpcoesAgente {
+                modelos: vec![o("opus", "Opus")],
+                esforcos: vec![
+                    o("low", "Low"),
+                    o("medium", "Medium"),
+                    o("high", "High"),
+                    o("max", "Max"),
+                ],
+            },
+        );
+
+        // Codex aceita persistent sem rebaixar; max não promove para persistent.
+        assert_eq!(esforco_que_cabe(&op, "codex", "persistent"), "persistent");
+        assert_eq!(esforco_que_cabe(&op, "codex", "max"), "xhigh");
+        // Claude sem persistent degrada para o mais próximo abaixo (max).
+        assert_eq!(esforco_que_cabe(&op, "claude", "persistent"), "max");
+
+        // Catálogo da conta preserva persistent na lista do Codex.
+        let cat = catalogo_da_conta(&op);
+        let codex_item = cat
+            .iter()
+            .find(|c| c.item.harness == "codex" && c.item.modelo == "gpt-6.3-astra");
+        assert!(codex_item.is_some());
+        if let Some(c) = codex_item {
+            assert!(c.esforcos.iter().any(|e| e == "persistent"));
+        }
+
+        // Perfil CustoBeneficio sem esforco_economico rebaixa persistent para medium.
+        let ranking = vec![EntradaRanking {
+            harness: "codex".into(),
+            modelo: "gpt-6.3-astra".into(),
+            esforco: "persistent".into(),
+            esforco_economico: None,
+            nome: "GPT-6.3 Astra".into(),
+            score: 64.0,
+            elo: None,
+            preco_in: Some(4.0),
+            preco_out: Some(16.0),
+            motivo: "Teste".into(),
+            fixado: None,
+        }];
+        let ord_eco =
+            ordenar_ranking_por_perfil(&ranking, PerfilBenchmark::CustoBeneficio, "arquitetura");
+        assert_eq!(ord_eco[0].esforco_ativo, "medium");
+        let ord_des =
+            ordenar_ranking_por_perfil(&ranking, PerfilBenchmark::Desempenho, "arquitetura");
+        assert_eq!(ord_des[0].esforco_ativo, "persistent");
+
+        // Parser de nome AA reconhece (Persistent).
+        assert_eq!(
+            esforco_do_nome_aa("GPT-6.3 Astra (Persistent)", "high"),
+            "persistent"
+        );
+    }
+}

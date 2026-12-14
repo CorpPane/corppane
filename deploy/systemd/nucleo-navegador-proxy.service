@@ -1,0 +1,50 @@
+# Referência systemd para o proxy de saída anti-SSRF R12 (PS-N2, Camada 1).
+# Arquivo de referência no repositório — instalar no host somente após aprovação explícita.
+#
+# Antes de ativar em produção, adicionar drop-ins:
+#   - IPs públicos da própria VPS em IPAddressDeny=;
+#   - o resolvedor DNS do host em IPAddressAllow=, se for local ou privado. ATENÇÃO: a lista
+#     abaixo nega 127.0.0.0/8; com systemd-resolved (nameserver 127.0.0.53) o proxy não
+#     resolve NADA sem esse drop-in. Exemplo pronto, com o passo a passo:
+#     nucleo-navegador-proxy.service.d/10-resolvedor-dns.conf.exemplo
+
+[Unit]
+Description=Nucleo Navegador — Proxy de Saida Anti-SSRF R12 (Camada 1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nucleo-navegador-proxy
+Group=nucleo-navegador-proxy
+ExecStart=/usr/local/bin/nucleo-navegador proxy --escuta 127.0.1.7:3128
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+
+# Endurecimento de processo e sistema de arquivos (PS-N2)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Tetos de recursos
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+
+# Defesa em profundidade na camada de rede do proxy: bloqueia faixas privadas, CGNAT,
+# link-local, metadados, documentação, multicast e IPv6 reservado/embutido (PS-N2).
+IPAddressDeny=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 64:ff9b:1::/48 100::/64 2001:db8::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8
+# Libera exclusivamente o IP de laço dedicado de escuta do proxy (127.0.1.7:3128).
+IPAddressAllow=127.0.1.7/32
+
+[Install]
+WantedBy=multi-user.target

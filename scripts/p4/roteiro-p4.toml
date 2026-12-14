@@ -1,0 +1,17 @@
+# Roteiro do agente falso para a P4 (TESTES.md seção 2, ARQUITETURA-V2 seção 7).
+# O passo é escolhido pelo texto do pedido; os pedaços saem numerados
+# (...), e o medidor confere ordem e perda por esse número.
+
+# Carga: 20 sessões soltando texto por 10 minutos (6.000 pedaços a cada 100 ms).
+[[passo]]
+quando = "p4-carga"
+acoes = [ { tipo = "texto", pedacos = 6000, intervalo_ms = 100 } ]
+
+# Evento até a tela: 1 pedaço a cada 20 ms por 60 s.
+[[passo]]
+quando = "p4-latencia"
+acoes = [ { tipo = "texto", pedacos = 3000, intervalo_ms = 20 } ]
+
+# Qualquer outro pedido (os da fila durante a carga): resposta curta.
+[[passo]]
+acoes = [ { tipo = "texto", pedacos = 1, texto = "ok" } ]

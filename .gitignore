@@ -1,0 +1,66 @@
+# Compilação Rust
+/target
+/desktop/target
+**/*.rs.bk
+
+# Node
+node_modules/
+npm-debug.log*
+.npm/
+
+# Mobile e desktop: artefatos e material de assinatura (ver também mobile/.gitignore)
+/mobile/www/
+/desktop/gen/
+*.apk
+*.aab
+*.ipa
+*.msi
+*.msix
+*.dmg
+*.AppImage
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.p8
+*.mobileprovision
+
+# Segredos e configuração local (nunca versionar)
+.env
+.env.*
+!.env.exemplo
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.secrets/
+segredos/
+
+# Bancos e dados de execução
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.redb
+
+# Saída de teste, prints e medições locais
+/portal-testes/saida/
+/portal-testes/prints/
+playwright-report/
+test-results/
+coverage/
+*.log
+
+# Editores e sistema
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Ferramentas de agente e worktrees locais
+.claude/
+.codex/
+/.worktrees/

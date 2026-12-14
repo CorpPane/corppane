@@ -1,0 +1,88 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace = "com.orquestrador.mobile"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.orquestrador.mobile"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = (System.getenv("ORQ_ANDROID_VERSION_CODE") ?: "1").toInteger()
+        versionName = System.getenv("ORQ_ANDROID_VERSION_NAME") ?: "0.1.0"
+        manifestPlaceholders = [
+            orquestradorHost: System.getenv("ORQ_MOBILE_HOST") ?: "nucleo.exemplo"
+        ]
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        release {
+            def keystorePath = System.getenv("ORQ_ANDROID_KEYSTORE_PATH")
+            def keystorePassword = System.getenv("ORQ_ANDROID_KEYSTORE_PASSWORD")
+            def keyAliasValue = System.getenv("ORQ_ANDROID_KEY_ALIAS")
+            def keyPasswordValue = System.getenv("ORQ_ANDROID_KEY_PASSWORD")
+            if (keystorePath && keystorePassword && keyAliasValue && keyPasswordValue) {
+                storeFile = file(keystorePath)
+                storePassword = keystorePassword
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    buildTypes {
+        debug {
+            debuggable = true
+            buildConfigField "boolean", "WEBVIEW_DEBUG", "true"
+        }
+        release {
+            debuggable = false
+            minifyEnabled = true
+            shrinkResources = true
+            signingConfig = signingConfigs.release
+            buildConfigField "boolean", "WEBVIEW_DEBUG", "false"
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
+}
+
+// CM-44.2: falha o build de lançamento automaticamente se a assinatura estiver ausente.
+gradle.taskGraph.whenReady { graph ->
+    def isRelease = graph.allTasks.any { it.name.toLowerCase().contains("release") }
+    if (isRelease) {
+        def req = [
+            "ORQ_ANDROID_KEYSTORE_PATH",
+            "ORQ_ANDROID_KEYSTORE_PASSWORD",
+            "ORQ_ANDROID_KEY_ALIAS",
+            "ORQ_ANDROID_KEY_PASSWORD"
+        ]
+        def faltando = req.findAll { !(System.getenv(it)?.trim()) }
+        if (!faltando.isEmpty()) {
+            throw new GradleException("CM-44.2: assinatura release obrigatória ausente: " + faltando.join(", "))
+        }
+    }
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "androidx.core:core-ktx:1.15.0"
+    implementation "androidx.activity:activity-ktx:1.10.1"
+    implementation "androidx.webkit:webkit:1.13.0"
+    implementation "androidx.biometric:biometric:1.1.0"
+    implementation "androidx.browser:browser:1.8.0"
+    implementation "androidx.security:security-crypto:1.1.0-alpha06"
+    implementation "com.google.firebase:firebase-messaging:24.1.0"
+    // R5-1: Nivel3ContratoTest (JVM pura, vetor comum com Rust e Swift).
+    testImplementation "junit:junit:4.13.2"
+}

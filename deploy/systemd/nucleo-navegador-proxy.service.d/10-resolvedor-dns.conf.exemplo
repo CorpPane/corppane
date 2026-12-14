@@ -1,0 +1,23 @@
+# Drop-in de EXEMPLO para nucleo-navegador-proxy.service (preparação do N6; revisão da Onda 3, A3).
+#
+# Por quê: a unit nega 127.0.0.0/8 em IPAddressDeny=. Num host com systemd-resolved, o
+# /etc/resolv.conf aponta para o stub 127.0.0.53, e o proxy não resolveria nenhum nome.
+# No systemd, IPAddressAllow= vence IPAddressDeny=, então só se libera o /32 do resolvedor.
+#
+# Como usar (só com aprovação explícita, no host):
+#   1. Descubra o resolvedor que o proxy vai usar:
+#        grep '^nameserver' /etc/resolv.conf
+#      - 127.0.0.53 (stub do systemd-resolved): use este arquivo como está.
+#      - 127.0.0.54 (stub "proxy" do resolved): troque o IP abaixo.
+#      - IP público (ex.: 1.1.1.1): este drop-in não é necessário.
+#      - IP privado ou link-local do provedor (ex.: 10.x, 169.254.169.253): troque o IP
+#        abaixo por ele, sempre /32 (IPv4) ou /128 (IPv6), nunca uma faixa.
+#   2. Instale como drop-in ativo (o sufixo .exemplo impede que valha por engano):
+#        sudo install -D -m 0644 10-resolvedor-dns.conf.exemplo \
+#          /etc/systemd/system/nucleo-navegador-proxy.service.d/10-resolvedor-dns.conf
+#        sudo systemctl daemon-reload && sudo systemctl restart nucleo-navegador-proxy
+#   3. Confira: systemctl show nucleo-navegador-proxy -p IPAddressAllow
+#      (tem que listar 127.0.1.7/32 e o resolvedor, e nada mais).
+
+[Service]
+IPAddressAllow=127.0.0.53/32

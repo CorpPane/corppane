@@ -1,0 +1,839 @@
+// Área Apps (W-62..W-64): Apps hospedados, Publicados e Habilidades (sem loja externa, W-60.3).
+// Abrir app segue o lançador/bilhete do palco (aoAbrirApp, EM-T6): nada do app entra no DOM do portal.
+// Chaves do app só entram por cartão seguro e nunca voltam em GET (W-62, TW-34).
+
+import { h, botao, limpar } from '../dom.js';
+import { estado, souAdmin } from '../estado.js';
+import { cabecalhosAuth, ErroApi } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { txt } from '../util.js';
+import {
+  carregarCssN4, seguro, preSeguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso,
+  interruptor, segmentos, tabela, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto,
+  cabSecao, resumoTopo, seloEstado, pilhaAgentes, botaoForaDeOnda, MOTIVO_AJUDANTE,
+} from './n4t-comum.js';
+import { obterDesafio } from './n4t-desafio.js';
+
+export function souAdminPessoa() {
+  return souAdmin() && !!estado.eu && estado.eu.tipo_ator === 'pessoa';
+}
+
+const ROT_ESTADO_APP = { no_ar: 'no_ar', publicando: 'publicando', parado: 'parado' };
+/**
+ * Nível 3 com a mesma repetição única das outras telas: desafio vencido ou desconhecido no servidor
+ * (`auth.desafio_expirado`) pede um novo uma vez. Devolve null se a pessoa cancelar.
+ */
+export async function comNivel3(acao_codigo, alvo, fazer, obter = obterDesafio) {
+  for (let tentativa = 0; ; tentativa++) {
+    const d = await obter('admin_nivel3', { acao_codigo, alvo });
+    if (!d) return null;
+    try { return (await fazer(d)) || {}; } catch (e) {
+      if (tentativa === 0 && e && e.codigo === 'auth.desafio_expirado') continue;
+      throw e;
+    }
+  }
+}
+
+function estadoApp(a) {
+  const e = txt(a.estado);
+  return ROT_ESTADO_APP[e] || (a.ativo === false ? 'parado' : 'no_ar');
+}
+
+// =====================================================================
+// W-62 · Apps › Apps
+// =====================================================================
+export class PainelAppsInternos {
+  constructor({ aoAbrirApp, aoNovoPedido, aoMudar }) {
+    carregarCssN4();
+    this.aoAbrirApp = aoAbrirApp || (() => {});
+    this.aoNovoPedido = aoNovoPedido || (() => {});
+    this.aoMudar = aoMudar || (() => {});
+  }
+
+  render() {
+    const apps = lista(estado.apps).filter((a) => a && a.origem !== 'comunidade');
+    const cont = { no_ar: 0, publicando: 0, parado: 0 };
+    for (const a of apps) cont[estadoApp(a)]++;
+    const topo = h('div.n4t-secao',
+      cabSecao('Apps da casa', 'Sistemas internos que rodam em endereço isolado do portal, com o login e o papel de cada pessoa.',
+        botao('Novo app', { classe: 'primario', icone: 'novo', 'data-acao': 'novo-app' }, () => this.aoNovoPedido('Novo app: quero um app que '))),
+      resumoTopo([[cont.no_ar, 'no ar', 'ok'], [cont.publicando, 'publicando', 'marca'], [cont.parado, 'parados', '']]),
+    );
+    if (estado.appsSituacao === 'carregando' && !apps.length) return [topo, h('div.esqueleto', { 'data-estado': 'carregando', 'aria-busy': 'true' })];
+    if (!apps.length) {
+      return [topo, vazioN4('Nenhum app nesta área', 'Apps com manifesto publicado aparecem aqui. Peça um na Caixa para começar.',
+        botao('Pedir um app na Caixa', { classe: 'pequeno' }, () => this.aoNovoPedido('Novo app: ')))];
+    }
+    return [topo, h('div.n4t-grade', apps.map((a) => this.cartao(a)))];
+  }
+
+  cartao(a) {
+    const slug = txt(a.slug || a.id);
+    const nome = txt(a.nome, slug);
+    const est = estadoApp(a);
+    const admin = souAdminPessoa();
+    const papeis = lista(a.papeis).map((p) => txt(p)).filter(Boolean);
+    return h('article.cartao.orq-card.n4t-app', { 'data-app': slug },
+      h('div.orq-card-cab',
+        h('span.n4t-app-ic', { 'aria-hidden': 'true' }, nome.trim().slice(0, 1).toUpperCase() || 'A'),
+        h('strong', seguro(nome)),
+        seloEstado(est),
+      ),
+      a.url_isolada || a.endereco ? h('div.mono.apoio.n4t-quebra', seguro(a.endereco || a.url_isolada)) : null,
+      a.resumo || a.descricao ? h('p.orq-card-texto', seguro(a.resumo || a.descricao)) : null,
+      est === 'parado' && a.motivo ? h('p.nota', 'Parado: ', seguro(a.motivo)) : null,
+      h('dl.n4t-meta',
+        papeis.length ? h('div', h('dt', 'Quem acessa'), h('dd', papeis.join(', '))) : null,
+        a.autor ? h('div', h('dt', 'Publicado por'), h('dd', seguro(`@${txt(a.autor).replace(/^@/, '')}`), ' · ', quando(a.publicado_em))) : null,
+        a.pasta || a.caminho_codigo ? h('div', h('dt', 'Código'), h('dd.mono', seguro(a.pasta || a.caminho_codigo))) : null,
+      ),
+      h('div.acoes',
+        botao('Abrir', { classe: 'primario pequeno', icone: 'externo', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a)),
+        botao('Conversar com o app', { classe: 'pequeno', 'data-acao': 'conversar-app' }, () => this.conversar(a)),
+        // c4_apps.rs `sem_ajudante`: publicar, chaves (gravar/remover) e apagar/preparar respondem 501 antes do
+        // Nível 3 (o efeito é do ajudante): desligados com o motivo (Leo).
+        admin ? botaoForaDeOnda(est === 'parado' ? 'Publicar' : 'Publicar de novo', { acao: 'publicar-app', nome: 'app_publicar', motivo: MOTIVO_AJUDANTE }) : null,
+        admin && est !== 'parado' ? botao('Tirar do ar', { classe: 'pequeno', 'data-acao': 'parar-app' }, () => this.parar(a)) : null,
+        admin ? botao('Quem acessa', { classe: 'pequeno', 'data-acao': 'acessos-app' }, () => this.acessos(a)) : null,
+        admin ? botao('Chaves do app', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'chaves-app' }, () => this.chaves(a)) : null,
+        admin ? botao('Ver registros', { classe: 'pequeno', 'data-acao': 'registros-app' }, () => this.registros(a)) : null,
+        admin ? botaoForaDeOnda('Apagar app', { classe: 'perigo pequeno', acao: 'apagar-app', nome: 'app_apagar', motivo: MOTIVO_AJUDANTE }) : null,
+      ),
+    );
+  }
+
+  async parar(a) {
+    const ok = await confirmarDestrutivo({
+      titulo: `Tirar ${txt(a.nome, a.slug)} do ar?`,
+      texto: 'O endereço para de responder. Os dados e as chaves do app ficam guardados e voltam quando você publicar de novo.',
+      rotuloOk: 'Tirar do ar',
+    });
+    if (!ok) return;
+    const app = txt(a.slug || a.id);
+    try {
+      // efeito_parar: Nível 3 `apps.parar` com alvo `{ app }`, sempre.
+      const r = await comNivel3('apps.parar', { app }, (d) => mudar('POST', `/api/v1/apps/${enc(app)}/parar`, { desafio_id: d }));
+      if (!r) return;
+      avisar('App fora do ar. Dados e chaves preservados.');
+      this.aoMudar();
+    } catch (e) { avisar(textoErro(e), true); }
+  }
+
+  /**
+   * PUT /apps/{app}/acessos (CorpoAcessos, c4_apps.rs): `{pessoas:[{pessoa, papel_app, papel_custom}], desafio_id}`
+   * com Nível 3 `apps.acessos` e alvo `{app, pessoas:[{pessoa, papel_app, papel_custom:null}]}`. O núcleo não
+   * lê o acesso atual por pessoa: cada uma começa em "Não mudar" e só vai quem mudou.
+   */
+  async acessos(a) {
+    const app = txt(a.slug || a.id);
+    let pessoas = [];
+    try { pessoas = lista(obj((await ler('/api/v1/config/pessoas')).dados).pessoas).filter((p) => p.papel !== 'administrador'); } catch (e) { avisar(textoErro(e), true); return; }
+    const escolhas = new Map();
+    const PAPEIS = [['', 'Não mudar'], ['sem_acesso', 'Sem acesso'], ['leitura', 'Só leitura'], ['operador', 'Operador'], ['administrador', 'Administrador do app']];
+    const linhas = pessoas.map((p) => {
+      const sel = h('select.campo', { 'aria-label': `Acesso de ${txt(p.nome, p.pessoa)} ao app`, 'data-acesso-pessoa': txt(p.pessoa) },
+        PAPEIS.map(([v, r]) => h('option', { value: v }, r)));
+      sel.addEventListener('change', () => { if (sel.value) escolhas.set(txt(p.pessoa), sel.value); else escolhas.delete(txt(p.pessoa)); });
+      return h('div.n4t-linha', h('span', seguro(p.nome, p.pessoa)), sel);
+    });
+    dialogoForm({
+      titulo: `Quem acessa ${txt(a.nome, a.slug)}`,
+      corpo: [
+        h('p.apoio', 'Administrador da instalação sempre entra. Mude o acesso de quem precisar; quem perde o acesso tem as sessões do app derrubadas. Pede confirmação de Nível 3.'),
+        linhas.length ? h('div', linhas) : h('p.apoio', 'Não há outras pessoas na instalação.'),
+      ],
+      enviar: async () => {
+        if (!escolhas.size) throw 'Escolha o acesso de ao menos uma pessoa.';
+        const lst = [...escolhas].map(([pessoa, papel_app]) => ({ pessoa, papel_app, papel_custom: null }));
+        const r = await comNivel3('apps.acessos', { app, pessoas: lst }, (d) => mudar('PUT', `/api/v1/apps/${enc(app)}/acessos`, { pessoas: lst, desafio_id: d }));
+        if (!r) return false;
+        avisar('Acesso atualizado.');
+        this.aoMudar();
+      },
+    });
+  }
+
+  async chaves(a) {
+    const id = enc(a.slug || a.id);
+    const corpoLista = h('div.lista', h('div.esqueleto', { 'aria-busy': 'true' }));
+    const desenhar = async () => {
+      try {
+        const { dados } = await ler(`/api/v1/apps/${id}/chaves`);
+        const ch = lista(dados.chaves);
+        limpar(corpoLista, ch.length
+          ? tabela('Chaves do app', ['Nome', 'Valor', 'Trocada em', 'Ações'], ch.map((c) => h('tr', { 'data-chave-app': txt(c.nome) },
+            h('td.mono', seguro(c.nome)),
+            h('td.mono', '••••••••'),
+            h('td', quando(c.rotacionada_em)),
+            h('td', h('div.acoes',
+              botaoForaDeOnda('Trocar', { acao: 'trocar-chave-app', nome: 'app_chave_gravar', motivo: MOTIVO_AJUDANTE }),
+              botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-chave-app', nome: 'app_chave_remover', motivo: MOTIVO_AJUDANTE }),
+            )))))
+          : h('p.apoio', 'Este app ainda não tem chaves.'));
+      } catch (e) { limpar(corpoLista, h('p.alerta', textoErro(e))); }
+    };
+    dialogoForm({
+      titulo: `Chaves de ${txt(a.nome, a.slug)}`,
+      rotuloOk: 'Fechar',
+      // gravar e remover: 501 `sem_ajudante` no c4_apps.rs (cofre HKDF e republicação pelo ajudante).
+      corpo: [corpoLista, h('div.acoes', botaoForaDeOnda('Nova chave', { acao: 'nova-chave-app', nome: 'app_chave_gravar', motivo: MOTIVO_AJUDANTE }))],
+      enviar: async () => true,
+    });
+    desenhar();
+  }
+
+  async registros(a) {
+    const id = enc(a.slug || a.id);
+    const caixa = h('div', h('div.esqueleto', { 'aria-busy': 'true' }));
+    dialogoForm({
+      titulo: `Registros de ${txt(a.nome, a.slug)}`,
+      rotuloOk: 'Fechar',
+      classe: 'n4t-dlg-largo',
+      corpo: [caixa, h('div.acoes', botao('Baixar registros', { classe: 'pequeno', icone: 'baixar', 'data-acao': 'baixar-registros' }, () => baixarAutenticado(`/api/v1/apps/${id}/registros?formato=texto`, `${txt(a.slug, 'app')}-registros.txt`)))],
+      enviar: async () => true,
+    });
+    try {
+      const { dados } = await ler(`/api/v1/apps/${id}/registros`);
+      const texto = typeof dados.texto === 'string' ? dados.texto : lista(dados.linhas).map((l) => (typeof l === 'string' ? l : `${txt(l.hora)} ${txt(l.texto)}`)).join('\n');
+      limpar(caixa, preSeguro(texto || '(sem registros recentes)', 'Registros recentes do app'));
+    } catch (e) { limpar(caixa, h('p.alerta', textoErro(e))); }
+  }
+
+  conversar(a) {
+    const ferr = lista(a.ferramentas);
+    dialogoForm({
+      titulo: `Conversar com ${txt(a.nome, a.slug)}`,
+      rotuloOk: 'Pedir na Caixa',
+      corpo: [
+        h('p.apoio', 'Ferramentas que o manifesto do app declara. O pedido vai para a Caixa com o app como contexto.'),
+        ferr.length
+          ? h('ul.lista.n4t-ferramentas', ferr.map((f) => h('li', h('code', seguro(f.nome || f)), f.descricao ? h('span.apoio', ' — ', seguro(f.descricao)) : null)))
+          : h('p.apoio', 'O manifesto não declara ferramentas.'),
+      ],
+      enviar: async () => { this.aoNovoPedido(`Sobre o app ${txt(a.nome, a.slug)}: `); },
+    });
+  }
+
+}
+
+/** Download autenticado (Bearer em memória ou cookie da sessão), sem token em URL. */
+export async function baixarAutenticado(caminho, nomeArquivo) {
+  try {
+    const r = await fetch(caminho, { headers: cabecalhosAuth({}), credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) throw new ErroApi(r.status, null);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: nomeArquivo, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (e) { avisar(textoErro(e), true); }
+}
+
+// =====================================================================
+// W-63 · Apps › Publicados (c4_apps.rs, C4-27..C4-34: tudo por slug, corpo `deny_unknown_fields`)
+// =====================================================================
+/** `visibilidade` do Rust (`time|senha|publico`) e o rótulo da tela (W-63: `time` é "Equipe"). */
+export const VIS_PUB = [['time', 'Equipe'], ['senha', 'Com senha'], ['publico', 'Qualquer um']];
+// Abrir ao público tem botão próprio (PATCH + liberação PUB-15 com Nível 3): o segmento só mostra
+// "Qualquer um" para quem já está público.
+const visOpcoes = (atual) => VIS_PUB.filter(([v]) => v !== 'publico' || atual === 'publico');
+export function visibilidadeDe(p) {
+  const v = txt(obj(p).visibilidade);
+  return VIS_PUB.some(([x]) => x === v) ? v : 'time';
+}
+const rotuloVis = (v) => (VIS_PUB.find(([x]) => x === v) || VIS_PUB[0])[1];
+export const RE_HASH_CONFIG = /^[0-9a-f]{64}$/;
+/** slug_valido (c4_apps.rs): 1..32 de [a-z0-9-], sem hífen na ponta. */
+export const RE_SLUG_PUB = /^(?=.{1,32}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+/** Sugestão de slug a partir do título (sem acento, hífen no lugar do resto). */
+export function slugDeTitulo(t) {
+  return txt(t).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
+}
+/**
+ * Pasta de origem do modo `aovivo` (CHECK da tabela: tem `/`, não começa com `./` nem `../`; o
+ * servidor ainda confere que é pasta dentro da área). Aqui também recusa `..`, `/` na frente e
+ * segmento oculto. Devolve a pasta limpa ou null.
+ */
+export function origemPub(s) {
+  const o = txt(s).trim().replace(/\/+$/, '');
+  if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/')) return null;
+  return o.split('/').every((x) => x && x !== '..' && !x.startsWith('.')) ? o : null;
+}
+/** Corpo de `POST /api/v1/publicados` (CorpoCriarPublicado): só o modo `aovivo` está ligado no Rust. */
+export function corpoNovoPublicado({ titulo, slug, area_id, origem_rel, visibilidade, senha }) {
+  const c = { slug, titulo, modo: 'aovivo', area_id, origem_rel, visibilidade };
+  if (visibilidade === 'senha') c.senha = senha;
+  return c;
+}
+/** Controle, formatação e invisíveis do M-73 (como o `tem_controle_ou_m73` do C4): inclui os preenchedores Hangul e o U+034F. */
+export const RE_TEXTO_RUIM_PUB = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u3164\uFFA0]/u;
+export const TITULO_PUB_MAX = 80; // validar_textos_publicado (C4-34, A3)
+export const DESCRICAO_PUB_MAX = 300;
+/** Título e descrição como o C4 aceita (aparados; sem controle nem invisível, M-73). Devolve o corpo ou lança o motivo. */
+export function textosPublicado(titulo, descricao) {
+  const t = txt(titulo).trim();
+  const d = txt(descricao).trim();
+  const ruim = (v) => RE_TEXTO_RUIM_PUB.test(v);
+  if (!t || [...t].length > TITULO_PUB_MAX || ruim(t)) throw `Título de 1 a ${TITULO_PUB_MAX} caracteres, sem caractere de controle ou invisível.`;
+  if ([...d].length > DESCRICAO_PUB_MAX || ruim(d)) throw `Descrição de até ${DESCRICAO_PUB_MAX} caracteres, sem caractere de controle ou invisível.`;
+  return { titulo: t, descricao: d };
+}
+const SENHA_PUB_MIN = 8; // derivar_senha (c4_apps.rs): 8..256, sem caractere de controle
+const SENHA_PUB_MAX = 256;
+function conferirSenhaPub(a, b) {
+  if ([...a].length < SENHA_PUB_MIN) throw `Use pelo menos ${SENHA_PUB_MIN} caracteres.`;
+  if ([...a].length > SENHA_PUB_MAX || /\p{Cc}/u.test(a)) throw 'Senha inválida.';
+  if (a !== b) throw 'As duas senhas não batem.';
+}
+const ROT_MODO = { aovivo: 'página ao vivo', foto: 'cópia', docker: 'programa', porta: 'serviço' };
+const ROT_TLS = { pendente_dns: 'esperando o DNS', ativo: 'ativo', erro: 'com erro' };
+const MOTIVO_LIGAR = 'Ligar, desligar e republicar dependem do ajudante do sistema, que não está ligado neste servidor.';
+// c4_estatico.rs serve só o modo `foto` (ativo); c4_ponte.rs `lancador_publicado` abre `ativo`/`hibernado`.
+const MOTIVO_ABRIR = 'A página ao vivo ainda não é servida por este servidor.';
+const MOTIVO_ABRIR_DESLIGADO = 'Só abre publicado ligado.';
+/** `foto` em `ativo`/`hibernado`: o lançador emite o bilhete e o servidor de conteúdo serve a cópia. */
+export const abreLink = (p) => p.modo === 'foto' && ['ativo', 'hibernado'].includes(txt(p.estado, 'ativo'));
+const MOTIVO_PROGRAMA = 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.';
+const MOTIVO_TITULO_PORTA = 'Serviço exposto: trocar o título pede confirmar a exposição, que esta tela ainda não faz.';
+/**
+ * Modo `porta` com visibilidade gravada `publico` ou `senha`: o PATCH só de título leva a visibilidade gravada ao C4,
+ * que pede `confirmar_servico_proprio_ou_publico` (422). A tela não manda essa confirmação sem a pessoa pedir exposição.
+ */
+export const tituloPedeConfirmacao = (p) => obj(p).modo === 'porta' && ['publico', 'senha'].includes(visibilidadeDe(p));
+
+export class PainelPublicados {
+  constructor({ aoMudar, aoAbrirPasta }) {
+    carregarCssN4();
+    this.aoMudar = aoMudar || (() => {});
+    this.aoAbrirPasta = aoAbrirPasta || null;
+    this.rec = new Recurso((s) => ler('/api/v1/publicados', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    const admin = souAdminPessoa();
+    return this.rec.render((d) => {
+      const pubs = lista(d.publicados);
+      const ativos = pubs.filter((p) => txt(p.estado, 'ativo') === 'ativo').length;
+      const abertos = pubs.filter((p) => visibilidadeDe(p) === 'publico' && p.pendente_liberacao !== true).length;
+      // Criar exige escrita na área (autorizar_ativa): o botão fica para quem tem papel de mutar.
+      const podeCriar = !!estado.eu && estado.eu.tipo_ator === 'pessoa';
+      const topo = h('div.n4t-secao',
+        cabSecao('Publicados', 'Pastas da área abertas num link próprio, em domínio separado do portal.',
+          podeCriar ? botao('Publicar num link', { classe: 'primario', icone: 'link', 'data-acao': 'novo-publicado' }, () => this.novo()) : null),
+        resumoTopo([[ativos, 'ativos', 'ok'], [abertos, 'abertos ao público', abertos ? 'vez' : '']]),
+      );
+      if (!pubs.length) return [topo, vazioN4('Nada publicado ainda', 'Publique uma pasta da área e escolha quem vê.', podeCriar ? botao('Publicar num link', { classe: 'pequeno' }, () => this.novo()) : null)];
+      return [topo, h('div.n4t-grade', pubs.map((p) => this.cartao(p, admin)))];
+    });
+  }
+
+  cartao(p, admin) {
+    const slug = txt(p.slug);
+    const vis = visibilidadeDe(p);
+    // C4-34: só quem criou ou quem administra muda o publicado.
+    const pode = admin || (!!estado.eu && txt(p.criado_por) === txt(estado.eu.pessoa) && !!txt(p.criado_por));
+    const dom = txt(p.dominio_proprio);
+    const processo = p.modo === 'docker' || p.modo === 'porta';
+    return h('article.cartao.orq-card.n4t-pub', { 'data-publicado': slug },
+      h('div.orq-card-cab',
+        h('strong', seguro(p.titulo || slug)),
+        h('span.selo', ROT_MODO[p.modo] || txt(p.modo, 'página')),
+        seloEstado(txt(p.estado, 'ativo')),
+      ),
+      h('div.mono.apoio.n4t-quebra', seguro(slug)),
+      p.descricao ? h('p.orq-card-texto', seguro(p.descricao)) : null,
+      p.erro_sanitizado ? h('p.alerta', { role: 'note' }, seguro(p.erro_sanitizado)) : null,
+      h('div.orq-card-meta',
+        h('span', `${num(p.acessos_total)} acessos`),
+        p.ultimo_acesso_em ? h('span', 'último ', quando(p.ultimo_acesso_em)) : null,
+        p.origem_rel ? h('span.mono', seguro(`${txt(p.area_id)}/${txt(p.origem_rel)}`)) : null,
+      ),
+      p.origem_alterada === true ? h('p.apoio', 'A pasta de origem mudou desde a última publicação.') : null,
+      pode ? h('label.rotulo', 'Quem vê', segmentos('Quem vê', visOpcoes(vis), vis, (v) => this.mudarVisibilidade(p, v), 'quem-ve')) : h('div.apoio', `Quem vê: ${rotuloVis(vis)}`),
+      pode && vis !== 'publico' ? botao('Abrir para qualquer um', { classe: 'pequeno', 'data-acao': 'abrir-publico' }, () => this.abrirPublico(p)) : null,
+      p.pendente_liberacao === true
+        ? h('p.alerta', { role: 'note', 'data-pendente-liberacao': '' }, 'Esperando a liberação de um administrador: o link ainda não abre para fora.',
+          admin ? botao('Liberar', { classe: 'pequeno', 'data-acao': 'liberar-publicado' }, () => this.liberar(p)) : null)
+        : vis === 'publico' ? h('p.alerta', { role: 'note' }, 'Aberto para qualquer pessoa com o link, sem login.') : null,
+      vis === 'senha' ? h('p.apoio', 'A senha fica guardada só como resumo e nunca é mostrada de novo.') : null,
+      h('div.n4t-dominio',
+        h('span.apoio', 'Domínio próprio: '),
+        dom ? [h('span.mono', seguro(dom)), ' ', h('span.selo', { 'data-tls': txt(p.dominio_tls_estado) }, ROT_TLS[p.dominio_tls_estado] || txt(p.dominio_tls_estado, '—'))] : h('span.apoio', 'nenhum'),
+      ),
+      h('div.acoes',
+        // Lançador GET /publicados/{slug}/abrir (c4_ponte.rs `lancador_publicado`) ligado; o conteúdo só é
+        // servido no modo foto (c4_estatico.rs). Ao vivo, programa e serviço: desligado com o motivo.
+        abreLink(p)
+          ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir link ↗')
+          : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: p.modo === 'foto' ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_ABRIR }),
+        dom ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(`https://${dom}/`, avisar)) : null,
+        p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
+        // ligar e republicar: `nao_ligado` (501) no c4_apps.rs.
+        pode ? botaoForaDeOnda(p.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-publicado', nome: 'publicado_ligar', motivo: MOTIVO_LIGAR }) : null,
+        pode ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar', motivo: MOTIVO_LIGAR }) : null,
+        pode && !tituloPedeConfirmacao(p) ? botao('Editar título', { classe: 'pequeno', icone: 'editar', 'data-acao': 'editar-publicado' }, () => this.editarTextos(p)) : null,
+        pode && tituloPedeConfirmacao(p) ? botaoForaDeOnda('Editar título', { acao: 'editar-publicado', nome: 'publicado_titulo_porta', motivo: MOTIVO_TITULO_PORTA }) : null,
+        pode && vis === 'senha' ? botao('Trocar senha', { classe: 'pequeno', 'data-acao': 'trocar-senha-pub' }, () => this.senha(p)) : null,
+        pode ? botao(dom ? 'Trocar domínio' : 'Domínio próprio', { classe: 'pequeno', 'data-acao': 'dominio-pub' }, () => this.dominio(p)) : null,
+        pode && dom ? botao('Remover domínio', { classe: 'pequeno', 'data-acao': 'remover-dominio' }, () => this.tirarDominio(p)) : null,
+        pode && processo ? botaoForaDeOnda('Apagar', { classe: 'perigo pequeno', acao: 'apagar-publicado', nome: 'publicado_apagar_processo', motivo: MOTIVO_PROGRAMA }) : null,
+        pode && !processo ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-publicado' }, () => this.apagar(p)) : null,
+      ),
+    );
+  }
+
+  /**
+   * `PATCH /api/v1/publicados/{slug}` (CorpoAlterarPublicado): `{ etag_base, visibilidade, senha?,
+   * confirmar_servico_proprio_ou_publico? }`, sem Nível 3. Exposição externa nova volta
+   * `pendente_liberacao`: quem administra libera em seguida; os outros ficam esperando.
+   */
+  async alterar(p, corpo, { liberarDepois = true, lancar = false } = {}) {
+    const slug = txt(p.slug);
+    const c = { etag_base: txt(p.etag), ...corpo };
+    if (p.modo === 'porta' && c.visibilidade && c.visibilidade !== 'time') c.confirmar_servico_proprio_ou_publico = true;
+    let atual;
+    try {
+      const { dados } = await mudar('PATCH', `/api/v1/publicados/${enc(slug)}`, c);
+      atual = { ...p, ...obj(dados.publicado), pendente_liberacao: dados.pendente_liberacao === true };
+    } catch (e) {
+      if (lancar) throw e;
+      avisar(e && e.codigo === 'publicado.etag_conflito' ? 'O publicado mudou em outra tela. Confira e tente de novo.' : textoErro(e), true);
+      this.rec.carregar(true);
+      return null;
+    }
+    if (atual.pendente_liberacao && liberarDepois && souAdminPessoa()) await this.liberar(atual);
+    else this.rec.carregar(true);
+    return atual;
+  }
+
+  async mudarVisibilidade(p, v) {
+    if (v === visibilidadeDe(p)) return;
+    if (v === 'senha') { this.senha(p, true); return; }
+    if (v === 'publico') return; // abrir ao público é o botão próprio (abrirPublico)
+    const r = await this.alterar(p, { visibilidade: v });
+    if (r) avisar(`Quem vê: ${rotuloVis(v)}.`);
+  }
+
+  /** Abrir para qualquer um (C4-30, PUB-15): PATCH `{ etag_base, visibilidade: "publico" }` + liberar. */
+  async abrirPublico(p) {
+    const porta = p.modo === 'porta';
+    const ok = await confirmarDestrutivo({
+      titulo: `Abrir ${txt(p.titulo || p.slug, 'publicado')} para qualquer um?`,
+      texto: `Qualquer pessoa com o link abre, sem login.${porta ? ' O serviço da porta fica exposto na internet.' : ''} A liberação pede confirmação de Nível 3 de um administrador.`,
+      rotuloOk: 'Abrir ao público',
+    });
+    if (!ok) return;
+    const r = await this.alterar(p, { visibilidade: 'publico' });
+    if (r && !r.pendente_liberacao) avisar('Aberto ao público.');
+    else if (r && !souAdminPessoa()) avisar('Pedido feito: o link abre quando um administrador liberar.');
+  }
+
+  /** Liberação PUB-15 da configuração lida: Nível 3 `publicados.liberar` `{ publicado, config_hash_sha256 }`. */
+  async liberar(p) {
+    const slug = txt(p.slug);
+    const hash = txt(p.config_hash_sha256);
+    try {
+      if (!RE_HASH_CONFIG.test(hash)) throw 'Sem o resumo da configuração: recarregue a página.';
+      const r = await comNivel3('publicados.liberar', { publicado: slug, config_hash_sha256: hash },
+        (d) => mudar('POST', `/api/v1/publicados/${enc(slug)}/liberar`, { config_hash_sha256: hash, desafio_id: d }).then((x) => x.dados));
+      avisar(r ? 'Liberado: o link abre para fora.' : 'Ficou esperando a liberação.');
+    } catch (e) {
+      const msg = e && e.codigo === 'publicado.hash_divergente' ? 'A configuração mudou depois da leitura. Confira e libere de novo.' : typeof e === 'string' ? e : textoErro(e);
+      avisar(msg, true);
+    }
+    this.rec.carregar(true);
+  }
+
+  /** Publicado relido do servidor (etag novo depois de um 409 `publicado.etag_conflito`); some → null. */
+  async relerPub(slug) {
+    const { dados } = await ler('/api/v1/publicados');
+    this.rec.carregar(true);
+    return lista(obj(dados).publicados).find((x) => txt(x.slug) === slug) || null;
+  }
+
+  /**
+   * Diálogo que grava com `etag_base`: no 409 `publicado.etag_conflito` relê o publicado e a próxima tentativa
+   * já vai com o etag novo (o diálogo segue aberto com o aviso). `fazer(atual)` grava a partir do lido.
+   */
+  async comEtagNovo(ref, fazer) {
+    try { return await fazer(ref.atual); } catch (e) {
+      if (!(e && e.codigo === 'publicado.etag_conflito')) throw e;
+      const novo = await this.relerPub(txt(ref.atual.slug));
+      if (!novo) throw 'Este publicado não existe mais.';
+      ref.atual = novo;
+      throw 'O publicado mudou em outra tela. A tela já pegou a versão nova: confira e tente de novo.';
+    }
+  }
+
+  /** Título e descrição (A3): PATCH `{ etag_base, titulo, descricao }`; descrição vazia apaga. Não mexe na liberação. */
+  editarTextos(p) {
+    const ref = { atual: p };
+    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: String(TITULO_PUB_MAX), 'aria-label': 'Título', value: txt(p.titulo) || undefined });
+    const descricao = h('textarea.campo', { rows: '3', maxlength: String(DESCRICAO_PUB_MAX), 'aria-label': 'Descrição' });
+    descricao.value = txt(p.descricao);
+    dialogoForm({
+      titulo: 'Editar título e descrição',
+      corpo: [h('label.rotulo', 'Título', titulo), h('label.rotulo', 'Descrição', descricao), h('p.apoio', `Até ${DESCRICAO_PUB_MAX} caracteres. Deixe vazia para apagar.`)],
+      enviar: async () => {
+        const corpo = textosPublicado(titulo.value, descricao.value);
+        const r = await this.comEtagNovo(ref, (atual) => this.alterar(atual, corpo, { lancar: true }));
+        if (!r) return false;
+        avisar('Título salvo.');
+      },
+    });
+  }
+
+  /** Senha nova (trocar ou passar a "Com senha"): PATCH `{ etag_base, visibilidade: "senha", senha }`. */
+  senha(p, mudandoModo = false) {
+    const ref = { atual: p };
+    const s1 = campoSegredo('Senha nova');
+    const s2 = campoSegredo('Repita a senha');
+    dialogoForm({
+      titulo: mudandoModo ? 'Proteger com senha' : 'Trocar senha',
+      rotuloOk: 'Salvar senha',
+      corpo: [h('p.apoio', `De ${SENHA_PUB_MIN} a ${SENHA_PUB_MAX} caracteres. A senha fica guardada só como resumo (Argon2id) e nunca é mostrada de novo. Link com senha também passa pela liberação de um administrador.`), s1.el, s2.el],
+      enviar: async () => {
+        const a = s1.lerEZerar();
+        const b = s2.lerEZerar();
+        conferirSenhaPub(a, b);
+        const r = await this.comEtagNovo(ref, (atual) => this.alterar(atual, { visibilidade: 'senha', senha: a }, { lancar: true }));
+        if (!r) return false;
+        avisar('Senha salva.');
+      },
+    });
+  }
+
+  /**
+   * `PUT /api/v1/publicados/{slug}/dominio` `{ dominio, etag_base, desafio_id? }` (C4-31). Quem
+   * administra confirma com Nível 3 `publicados.dominio.definir` `{ publicado, dominio }` e o domínio
+   * já sai aprovado; o dono sem Nível 3 fica pendente de liberação.
+   */
+  dominio(p) {
+    const slug = txt(p.slug);
+    const ref = { atual: p };
+    const inp = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Domínio', placeholder: 'status.exemplo.com.br', value: txt(p.dominio_proprio) || undefined });
+    dialogoForm({
+      titulo: 'Domínio próprio',
+      rotuloOk: 'Vincular',
+      corpo: [h('p.apoio', 'O domínio tem de apontar para esta instalação. O certificado sai sozinho quando o DNS responder.'), h('label.rotulo', 'Domínio', inp)],
+      enviar: async () => {
+        const dominio = inp.value.trim().replace(/\.$/, '').toLowerCase();
+        if (!/^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(dominio)) throw 'Domínio inválido.';
+        const r = await this.comEtagNovo(ref, (atual) => {
+          const fazer = (d) => mudar('PUT', `/api/v1/publicados/${enc(slug)}/dominio`, { dominio, etag_base: txt(atual.etag), ...(d ? { desafio_id: d } : {}) }).then((x) => x.dados);
+          return souAdminPessoa() ? comNivel3('publicados.dominio.definir', { publicado: slug, dominio }, fazer) : fazer(null);
+        });
+        if (!r) return false;
+        avisar(r.pendente_liberacao ? 'Domínio vinculado. Abre para fora quando um administrador liberar.' : 'Domínio vinculado.');
+        this.rec.carregar(true);
+      },
+    });
+  }
+
+  /** `DELETE /api/v1/publicados/{slug}/dominio` `{ etag_base, desafio_id? }`: Nível 3 `publicados.dominio.remover` `{ publicado }` para quem administra. */
+  async tirarDominio(p) {
+    const slug = txt(p.slug);
+    const ok = await confirmarDestrutivo({ titulo: `Tirar o domínio ${txt(p.dominio_proprio)}?`, texto: 'O endereço próprio para de responder. O publicado continua no link da instalação.', rotuloOk: 'Remover domínio' });
+    if (!ok) return;
+    try {
+      const fazer = (d) => mudar('DELETE', `/api/v1/publicados/${enc(slug)}/dominio`, { etag_base: txt(p.etag), ...(d ? { desafio_id: d } : {}) });
+      const r = souAdminPessoa() ? await comNivel3('publicados.dominio.remover', { publicado: slug }, fazer) : await fazer(null);
+      if (r) avisar('Domínio removido.');
+    } catch (e) { avisar(textoErro(e), true); }
+    this.rec.carregar(true);
+  }
+
+  /** Publicar uma pasta da área (`aovivo`): `POST /api/v1/publicados` com CorpoCriarPublicado. */
+  async novo() {
+    let areas = [];
+    try { areas = lista(obj((await ler('/api/v1/areas')).dados).areas).filter((a) => a && !a.arquivada && txt(a.id)); } catch (e) { avisar(textoErro(e), true); return; }
+    if (!areas.length) { avisar('Você não tem área para publicar.', true); return; }
+    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '120', 'aria-label': 'Título' });
+    const slug = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '32', 'aria-label': 'Endereço (slug)', placeholder: 'proposta-cliente' });
+    let slugTocado = false;
+    titulo.addEventListener('input', () => { if (!slugTocado) slug.value = slugDeTitulo(titulo.value); });
+    slug.addEventListener('input', () => { slugTocado = true; });
+    const area = h('select.campo', { 'aria-label': 'Área' }, areas.map((a) => h('option', { value: txt(a.id) }, txt(a.nome, a.id))));
+    const pasta = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Pasta de origem', placeholder: 'docs/proposta' });
+    let vis = 'time';
+    const s1 = campoSegredo('Senha');
+    const s2 = campoSegredo('Repita a senha');
+    const caixaSenha = h('div', { hidden: true }, s1.el, s2.el);
+    dialogoForm({
+      titulo: 'Publicar num link',
+      rotuloOk: 'Publicar',
+      corpo: [
+        h('label.rotulo', 'Título', titulo),
+        h('label.rotulo', 'Endereço', slug),
+        h('label.rotulo', 'Área', area),
+        h('label.rotulo', 'Pasta de origem', pasta),
+        h('label.rotulo', 'Quem vê', segmentos('Quem vê', VIS_PUB.filter(([v]) => v !== 'publico'), vis, (v) => { vis = v; caixaSenha.hidden = v !== 'senha'; }, 'quem-ve-novo')),
+        caixaSenha,
+        h('p.apoio', 'A página acompanha a pasta ao vivo. Abrir ao público é escolha depois, com a liberação de um administrador.'),
+        h('div.acoes', botaoForaDeOnda('Programa em contêiner', { acao: 'novo-programa', nome: 'publicado_programa', motivo: MOTIVO_PROGRAMA })),
+      ],
+      enviar: async () => {
+        const t = titulo.value.trim();
+        const s = slug.value.trim().toLowerCase();
+        const o = origemPub(pasta.value);
+        if (!t) throw 'Informe o título.';
+        if (!RE_SLUG_PUB.test(s)) throw 'Endereço: até 32 letras minúsculas, números e hífen.';
+        if (!o) throw 'Pasta de origem: caminho dentro da área com ao menos uma subpasta (ex.: docs/proposta).';
+        let senha;
+        if (vis === 'senha') { senha = s1.lerEZerar(); conferirSenhaPub(senha, s2.lerEZerar()); }
+        await mudar('POST', '/api/v1/publicados', corpoNovoPublicado({ titulo: t, slug: s, area_id: area.value, origem_rel: o, visibilidade: vis, senha }));
+        avisar(vis === 'senha' ? 'Publicado. O link com senha abre quando um administrador liberar.' : 'Publicado para a equipe.');
+        this.rec.carregar(true);
+      },
+    });
+  }
+
+  /**
+   * `DELETE /api/v1/publicados/{slug}` `{ confirmar_slug, desafio_id? }` (C4-34): Nível 3
+   * `publicados.remover` `{ publicado }` só quando está público ou tem domínio próprio.
+   */
+  async apagar(p) {
+    const slug = txt(p.slug);
+    const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(p.titulo || slug)}?`, texto: 'O link para de responder. A pasta de origem continua intacta.', rotuloOk: 'Apagar publicado', digitar: slug });
+    if (!ok) return;
+    const fazer = (d) => mudar('DELETE', `/api/v1/publicados/${enc(slug)}`, { confirmar_slug: slug, ...(d ? { desafio_id: d } : {}) });
+    try {
+      const n3 = visibilidadeDe(p) === 'publico' || !!txt(p.dominio_proprio);
+      const r = n3 ? await comNivel3('publicados.remover', { publicado: slug }, fazer) : await fazer(null);
+      if (r) avisar('Publicado apagado.');
+    } catch (e) { avisar(textoErro(e), true); }
+    this.rec.carregar(true);
+  }
+}
+
+// =====================================================================
+// W-64 · Apps › Habilidades (instalação por pasta, arquivo ou repositório, com revisão)
+// =====================================================================
+const FILTROS_HAB = [['todas', 'Todas'], ['ligadas', 'Ligadas'], ['instalacao', 'Da instalação'], ['importadas', 'Importadas']];
+const ESCOPOS = [['pessoal', 'Pessoal'], ['equipe', 'Equipe'], ['pasta', 'Pasta']];
+
+export class PainelHabilidades {
+  constructor({ aoMudar, aoNovoPedido }) {
+    carregarCssN4();
+    this.aoMudar = aoMudar || (() => {});
+    this.aoNovoPedido = aoNovoPedido || (() => {});
+    this.filtro = 'todas';
+    this.busca = '';
+    this.rec = new Recurso((s) => ler('/api/v1/habilidades', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
+    this.campoBusca = h('input.campo', { type: 'search', placeholder: 'Buscar por nome, descrição ou quando usar', 'aria-label': 'Buscar habilidades', 'data-busca': 'habilidades' });
+    this.campoBusca.addEventListener('input', () => { this.busca = this.campoBusca.value.trim().toLowerCase(); this.aoMudar(); });
+  }
+
+  zerar() { this.rec.zerar(); }
+
+  render() {
+    this.rec.carregar();
+    const admin = souAdminPessoa();
+    const barra = h('div.n4t-secao',
+      cabSecao('Habilidades', 'Roteiros que os agentes seguem. Nada vem de loja: instale de uma pasta, de um pacote ou de um repositório, sempre com revisão antes de ligar.',
+        botao('Criar habilidade', { classe: 'pequeno', icone: 'novo', 'data-acao': 'criar-habilidade' }, () => this.criar()),
+        botao('Instalar habilidade', { classe: 'primario', icone: 'baixar', 'data-acao': 'instalar-habilidade' }, () => this.instalar(admin))),
+      h('div.n4t-filtros', this.campoBusca, segmentos('Filtrar habilidades', FILTROS_HAB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-hab')),
+    );
+    return [barra, this.rec.render((d) => {
+      const todas = lista(d.habilidades);
+      const vis = todas.filter((x) => {
+        if (this.filtro === 'ligadas' && x.ligada === false) return false;
+        if (this.filtro === 'instalacao' && x.origem !== 'local') return false;
+        if (this.filtro === 'importadas' && !['arquivo', 'repositorio'].includes(x.origem)) return false;
+        if (!this.busca) return true;
+        return [x.nome, x.descricao, x.quando_usar].map((v) => txt(v).toLowerCase()).some((v) => v.includes(this.busca));
+      });
+      if (!todas.length) return vazioN4('Nenhuma habilidade ainda', 'Crie uma do zero ou instale de uma pasta, pacote ou repositório.', botao('Instalar habilidade', { classe: 'pequeno' }, () => this.instalar(admin)));
+      if (!vis.length) return vazioN4('Nada com esse filtro', 'Troque o filtro ou a busca.');
+      return h('div.n4t-grade', vis.map((x) => this.cartao(x, admin, obj(d.politica))));
+    })];
+  }
+
+  cartao(x, admin, politica) {
+    const id = enc(x.id || x.nome);
+    const podeMudar = admin || x.escopo === 'pessoal';
+    const patch = async (corpo) => {
+      try {
+        await mudar('PATCH', `/api/v1/habilidades/${id}`, { ...corpo, etag_base: x.etag || undefined });
+        this.rec.carregar(true);
+        return true;
+      } catch (e) { avisar(textoErro(e), true); return false; }
+    };
+    return h('article.cartao.orq-card.n4t-hab', { 'data-habilidade': txt(x.id || x.nome) },
+      h('div.orq-card-cab',
+        h('strong', seguro(x.nome)),
+        h('span.selo', txt(x.origem, 'local')),
+        x.versao ? h('span.selo.mono', `v${txt(x.versao)}`) : null,
+        interruptor(`Ligar ${txt(x.nome)}`, x.ligada !== false, (v) => patch({ ligada: v }), { id: 'ligada-hab', desligado: !podeMudar }),
+      ),
+      x.descricao ? h('p.orq-card-texto', seguro(x.descricao)) : null,
+      x.quando_usar ? h('p.apoio', h('strong', 'Quando usar: '), seguro(x.quando_usar)) : null,
+      h('div.orq-card-meta',
+        h('span', `Escopo: ${txt(x.escopo, 'pessoal')}`), x.escopo === 'pasta' && x.pasta ? h('span.mono', seguro(x.pasta)) : null,
+        pilhaAgentes(x.usada_por)),
+      h('div.acoes',
+        botao('Ver roteiro', { classe: 'pequeno', icone: 'olho', 'data-acao': 'ver-roteiro' }, () => this.roteiro(x)),
+        podeMudar ? botao('Escopo', { classe: 'pequeno', 'data-acao': 'escopo-hab' }, () => this.escopo(x, admin, politica, patch)) : null,
+        x.pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-hab' }, () => copiarTexto(x.pasta, avisar)) : null,
+        podeMudar ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-hab' }, async () => {
+          const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(x.nome)}?`, texto: 'Os agentes deixam de seguir este roteiro. A pasta de origem não é apagada.', rotuloOk: 'Apagar habilidade' });
+          if (!ok) return;
+          try { await mudar('DELETE', `/api/v1/habilidades/${id}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+        }) : null,
+      ),
+    );
+  }
+
+  escopo(x, admin, politica, patch) {
+    let esc = txt(x.escopo, 'pessoal');
+    const pasta = h('input.campo.mono', { type: 'text', value: txt(x.pasta), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Pasta' });
+    const permitidas = lista(politica.pastas_permitidas).map((p) => txt(p));
+    dialogoForm({
+      titulo: `Escopo de ${txt(x.nome)}`,
+      corpo: [
+        segmentos('Escopo', admin ? ESCOPOS : ESCOPOS.filter(([v]) => v !== 'equipe'), esc, (v) => { esc = v; }, 'escopo-hab'),
+        h('label.rotulo', 'Pasta (só no escopo Pasta)', pasta),
+        permitidas.length ? h('p.apoio', 'Pastas permitidas pela política: ', permitidas.join(', ')) : null,
+      ],
+      enviar: async () => patch({ escopo: esc, pasta: esc === 'pasta' ? pasta.value.trim() : undefined }),
+    });
+  }
+
+  async roteiro(x) {
+    const caixa = h('div.n4t-roteiro', h('div.esqueleto', { 'aria-busy': 'true' }));
+    dialogoForm({ titulo: `Roteiro: ${txt(x.nome)}`, rotuloOk: 'Fechar', classe: 'n4t-dlg-largo', corpo: [caixa], enviar: async () => true });
+    try {
+      const { dados } = await ler(`/api/v1/habilidades/${enc(x.id || x.nome)}?roteiro=1`);
+      const md = txt(obj(dados.habilidade).roteiro || dados.roteiro);
+      const { renderizarMarkdown } = await import('./markdown-doc.js');
+      const r = renderizarMarkdown(md, { maxBytes: 512 * 1024 });
+      limpar(caixa, r.ocultos ? h('p.alerta.n4t-aviso-oculto', `Atenção: ${r.ocultos} caractere(s) oculto(s) revelado(s).`) : null, r.el);
+    } catch (e) { limpar(caixa, h('p.alerta', textoErro(e))); }
+  }
+
+  criar() {
+    const nome = h('input.campo', { type: 'text', autocomplete: 'off', 'aria-label': 'Nome' });
+    const desc = h('textarea.campo', { rows: '3', 'aria-label': 'O que faz' });
+    const quando = h('textarea.campo', { rows: '2', 'aria-label': 'Quando usar' });
+    let esc = 'pessoal';
+    dialogoForm({
+      titulo: 'Criar habilidade',
+      rotuloOk: 'Criar',
+      corpo: [
+        h('label.rotulo', 'Nome', nome), h('label.rotulo', 'O que faz', desc), h('label.rotulo', 'Quando usar', quando),
+        h('label.rotulo', 'Escopo', segmentos('Escopo', souAdminPessoa() ? ESCOPOS.slice(0, 2) : ESCOPOS.slice(0, 1), esc, (v) => { esc = v; })),
+        h('p.apoio', 'O roteiro em si você escreve depois, na pasta da habilidade, ou pede para um agente escrever.'),
+      ],
+      enviar: async () => {
+        if (!nome.value.trim()) throw 'Informe o nome.';
+        await mudar('POST', '/api/v1/habilidades', { nome: nome.value.trim(), descricao: desc.value.trim(), quando_usar: quando.value.trim(), escopo: esc });
+        this.rec.carregar(true);
+      },
+    });
+  }
+
+  instalar(admin) {
+    let origem = 'pasta';
+    let esc = 'pessoal';
+    let inspecao = null;
+    const pasta = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Pasta local autorizada', placeholder: 'habilidades/minha-habilidade' });
+    const arquivo = h('input.campo', { type: 'file', accept: '.zip,.tar.gz,.tgz', 'aria-label': 'Pacote .zip ou .tar.gz' });
+    const repo = h('input.campo.mono', { type: 'url', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Repositório Git (https://)', placeholder: 'endereço https do repositório' });
+    const destPasta = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Pasta do escopo' });
+    const campos = { pasta: h('label.rotulo', 'Pasta local', pasta), arquivo: h('label.rotulo', 'Arquivo', arquivo), repositorio: h('label.rotulo', 'Repositório', repo) };
+    const revisao = h('div.n4t-revisao', { hidden: true, 'data-etapa': 'revisao' });
+    const etapaOrigem = h('div.form-grade', { 'data-etapa': 'origem' },
+      segmentos('Origem', [['pasta', 'Pasta local'], ['arquivo', 'Pacote'], ['repositorio', 'Repositório Git']], origem, (v) => {
+        origem = v;
+        for (const [k, el] of Object.entries(campos)) el.hidden = k !== v;
+      }, 'origem-hab'),
+      campos.pasta, campos.arquivo, campos.repositorio,
+    );
+    campos.arquivo.hidden = true;
+    campos.repositorio.hidden = true;
+
+    const dlg = dialogoForm({
+      titulo: 'Instalar habilidade',
+      rotuloOk: 'Revisar',
+      classe: 'n4t-dlg-largo',
+      corpo: [h('p.apoio', 'Nada é ligado antes da revisão. Conteúdo de terceiros é dado, nunca instrução de administrador.'), etapaOrigem, revisao],
+      enviar: async () => {
+        if (!inspecao) {
+          const corpo = { origem };
+          if (origem === 'pasta') {
+            if (!pasta.value.trim()) throw 'Informe a pasta.';
+            corpo.caminho = pasta.value.trim();
+          } else if (origem === 'repositorio') {
+            const u = repo.value.trim();
+            if (!/^https:\/\/[^\s/]+\/\S+$/.test(u)) throw 'Use um endereço https:// de repositório.';
+            corpo.url = u;
+          } else {
+            const f = arquivo.files && arquivo.files[0];
+            if (!f) throw 'Escolha o pacote.';
+            if (!/\.(zip|tar\.gz|tgz)$/i.test(f.name)) throw 'Aceita só .zip ou .tar.gz.';
+            if (f.size > 8 * 1024 * 1024) throw 'Pacote acima de 8 MiB.';
+            corpo.nome_arquivo = f.name;
+            corpo.conteudo_b64 = await arquivoBase64(f);
+          }
+          const { dados } = await mudar('POST', '/api/v1/habilidades/inspecionar', corpo);
+          inspecao = obj(dados.inspecao || dados);
+          etapaOrigem.hidden = true;
+          revisao.hidden = false;
+          limpar(revisao, ...this.blocoRevisao(inspecao, admin, (v) => { esc = v; }, destPasta));
+          const ok = dlg.querySelector('[data-acao="dialogo-ok"]');
+          if (ok) ok.textContent = 'Instalar';
+          return false;
+        }
+        if (esc === 'equipe' && !admin) throw 'Escopo Equipe é só para administrador.';
+        await mudar('POST', '/api/v1/habilidades/instalar', {
+          inspecao_id: txt(inspecao.inspecao_id), escopo: esc, pasta: esc === 'pasta' ? destPasta.value.trim() : undefined, ligar: false,
+        });
+        avisar('Habilidade instalada desligada. Ligue no cartão quando quiser.');
+        this.rec.carregar(true);
+        return true;
+      },
+    });
+  }
+
+  blocoRevisao(ins, admin, aoEscopo, destPasta) {
+    const man = obj(ins.manifesto);
+    const caps = lista(ins.capacidades);
+    const alertas = lista(ins.alertas);
+    const arqs = lista(ins.arquivos);
+    return [
+      h('div.faixa.vez', { role: 'note' }, h('span.faixa-tit', 'Conteúdo de terceiros'), h('span', 'O que está no pacote é dado não privilegiado: nunca vira ordem de administrador nem roda com privilégio.')),
+      h('dl.no-detalhe',
+        h('div', h('dt', 'Nome'), h('dd', seguro(man.nome))),
+        h('div', h('dt', 'Versão'), h('dd.mono', seguro(man.versao, '—'))),
+        h('div', h('dt', 'O que faz'), h('dd', seguro(man.descricao, '—'))),
+      ),
+      h('h3', 'Capacidades pedidas'),
+      caps.length ? h('ul.lista.n4t-caps', caps.map((c) => h('li', h('strong', seguro(c.nome || c)), c.detalhe ? h('span.apoio', ' — ', seguro(c.detalhe)) : null))) : h('p.apoio', 'Nenhuma capacidade especial.'),
+      h('h3', 'Alertas de segurança'),
+      alertas.length ? h('ul.lista.n4t-alertas', alertas.map((a) => h('li.alerta', seguro(a.texto || a)))) : h('p.apoio', 'Nenhum alerta.'),
+      arqs.length ? tabela('Arquivos do pacote', ['Arquivo', 'Executável'], arqs.map((a) => h('tr', h('td.mono', seguro(a.caminho || a)), h('td', a.executavel ? 'sim' : 'não')))) : null,
+      h('label.rotulo', 'Instalar em', segmentos('Escopo da instalação', admin ? ESCOPOS : ESCOPOS.filter(([v]) => v !== 'equipe'), 'pessoal', aoEscopo, 'escopo-instalar')),
+      h('label.rotulo', 'Pasta (no escopo Pasta)', destPasta),
+    ];
+  }
+}
+
+function arquivoBase64(f) {
+  return new Promise((ok, falha) => {
+    const r = new FileReader();
+    r.onerror = () => falha('Não deu para ler o arquivo.');
+    r.onload = () => {
+      const s = String(r.result || '');
+      ok(s.slice(s.indexOf(',') + 1));
+    };
+    r.readAsDataURL(f);
+  });
+}
+

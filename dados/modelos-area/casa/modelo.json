@@ -1,0 +1,79 @@
+{
+  "formato": "estrutura-casa/1",
+  "id": "casa",
+  "nome": "Casa: marca, produtos e operação",
+  "descricao": "Organização de pastas pronta pra qualquer negócio: contexto do negócio, marca, um produto por pasta com catálogo, operação e conteúdo.",
+  "variaveis": {
+    "empresa": { "rotulo": "Nome da empresa ou do negócio", "obrigatoria": true, "max": 80 },
+    "dono": { "rotulo": "Seu nome", "padrao": "(preencher)", "max": 80 }
+  },
+  "pastas": [
+    "marca/logos", "marca/avatares", "marca/fontes", "marca/produtos",
+    "operacao/tarefas/prontas", "operacao/tarefas/em-andamento", "operacao/tarefas/bloqueadas", "operacao/tarefas/concluidas",
+    "conteudo/roteiros", "conteudo/videos", "conteudo/carrosseis", "conteudo/thumbs",
+    "templates", ".claude/skills"
+  ],
+  "arquivos": [
+    { "caminho": "AGENTS.md", "de": "base/AGENTS.md" },
+    { "caminho": "CLAUDE.md", "texto": "@AGENTS.md\n" },
+    { "caminho": ".gitignore", "de": "base/gitignore" },
+    { "caminho": "_contexto/empresa.md", "de": "base/_contexto/empresa.md" },
+    { "caminho": "_contexto/preferencias.md", "de": "base/_contexto/preferencias.md" },
+    { "caminho": "_contexto/estrategia.md", "de": "base/_contexto/estrategia.md" },
+    { "caminho": "_contexto/agora.md", "de": "base/_contexto/agora.md" },
+    { "caminho": "_contexto/historico/README.md", "de": "base/_contexto/historico/README.md" },
+    { "caminho": "marca/README.md", "de": "base/marca/README.md" },
+    { "caminho": "marca/design-guide.md", "de": "base/marca/design-guide.md" },
+    { "caminho": "marca/_superado/README.md", "de": "base/marca/_superado/README.md" },
+    { "caminho": "produtos/README.md", "de": "base/produtos/README.md" },
+    { "caminho": "produtos/catalogo.json", "de": "base/produtos/catalogo.json" },
+    { "caminho": "operacao/README.md", "de": "base/operacao/README.md" },
+    { "caminho": "operacao/regras-da-casa.md", "de": "base/operacao/regras-da-casa.md" },
+    { "caminho": "operacao/tarefas/README.md", "de": "base/operacao/tarefas/README.md" },
+    { "caminho": "operacao/memoria/episodios/README.md", "de": "base/operacao/memoria/episodios/README.md" },
+    { "caminho": "conteudo/publicacoes/README.md", "de": "base/conteudo/publicacoes/README.md" },
+    { "caminho": "dados/README.md", "de": "base/dados/README.md" },
+    { "caminho": "scripts/README.md", "de": "base/scripts/README.md" }
+  ],
+  "partes": {
+    "produto": {
+      "nome": "Produto",
+      "descricao": "Um produto: pasta do código com AGENTS.md e CLAUDE.md, doc de negócio, pasta da arte, entrada no catálogo e linha no mapa.",
+      "variaveis": {
+        "slug": { "rotulo": "Slug (pasta) do produto", "obrigatoria": true, "formato": "slug" },
+        "nome": { "rotulo": "Nome do produto", "padrao_de": "slug", "max": 80 },
+        "tipo": { "rotulo": "Tipo no catálogo", "padrao": "product", "opcoes": ["product", "component", "plan"] }
+      },
+      "pastas": ["produtos/{{slug}}", "marca/produtos/{{slug}}"],
+      "arquivos": [
+        { "caminho": "produtos/{{slug}}/AGENTS.md", "de": "partes/produto/AGENTS.md" },
+        { "caminho": "produtos/{{slug}}/CLAUDE.md", "texto": "@AGENTS.md\n" },
+        { "caminho": "produtos/{{slug}}.md", "de": "partes/produto/produto.md" }
+      ],
+      "registros": [
+        { "arquivo": "produtos/catalogo.json", "base": "base/produtos/catalogo.json", "objeto": "itens", "chave": "{{slug}}", "valor": { "kind": "{{tipo}}" } }
+      ],
+      "indices": [
+        { "arquivo": "produtos/README.md", "marcador": "<!-- montar-estrutura: produtos -->", "linha": "| `{{slug}}/` | {{nome}} | {{tipo}} |" }
+      ]
+    },
+    "marca": {
+      "nome": "Marca separada",
+      "descricao": "Uma marca com identidade própria (outra linha de negócio, persona): pasta com índice, design guide, logos, avatares e fontes.",
+      "variaveis": {
+        "slug": { "rotulo": "Slug (pasta) da marca", "obrigatoria": true, "formato": "slug", "reservados": ["logos", "avatares", "fontes", "produtos", "_superado", "design-guide"] },
+        "nome": { "rotulo": "Nome da marca", "padrao_de": "slug", "max": 80 }
+      },
+      "pastas": ["marca/{{slug}}/logos", "marca/{{slug}}/avatares", "marca/{{slug}}/fontes"],
+      "arquivos": [
+        { "caminho": "marca/{{slug}}/README.md", "de": "partes/marca/README.md" },
+        { "caminho": "marca/{{slug}}/design-guide.md", "de": "partes/marca/design-guide.md" }
+      ],
+      "registros": [],
+      "indices": [
+        { "arquivo": "marca/README.md", "marcador": "<!-- montar-estrutura: marcas -->", "linha": "| Identidade de {{nome}} | `{{slug}}/` | Marca separada: regras em `{{slug}}/design-guide.md` |" },
+        { "arquivo": "marca/README.md", "marcador": "<!-- montar-estrutura: pastas -->", "linha": "| `{{slug}}/` | marca separada: {{nome}} | em uso | |" }
+      ]
+    }
+  }
+}

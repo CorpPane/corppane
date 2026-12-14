@@ -1,0 +1,354 @@
+//! Máscara de segredos (M-38) e sinais de texto (M-73).
+//!
+//! Antes de gravar ou mandar qualquer texto, o motor troca por
+//! `[mascarado:<tipo>]` (contrato, seção 10):
+//! 1. os valores exatos das credenciais que ele mesmo entregou a algum
+//!    processo (chave de API, credencial de servidor de ferramentas):
+//!    `credencial`;
+//! 2. o que tem forma de segredo: `forma_de_segredo`.
+//!
+//! Limite conhecido: um segredo partido entre dois pedaços de texto do
+//! agente (`mensagem.pedaco`) não é reconhecido em nenhum dos dois pela
+//! forma; o valor exato também não. Está em `entrega-2.md`.
+
+use std::sync::RwLock;
+
+use regex::{Captures, Regex};
+use serde_json::Value;
+
+pub const MARCA_CREDENCIAL: &str = "[mascarado:credencial]";
+pub const MARCA_FORMA: &str = "[mascarado:forma_de_segredo]";
+
+/// Tamanho mínimo de um valor exato a mascarar (evita mascarar palavras).
+const MINIMO_VALOR: usize = 8;
+
+struct Forma {
+    re: Regex,
+    troca: &'static str,
+    /// Se verdadeiro, só mascara o trecho casado se houver ao menos um dígito ASCII
+    /// nos primeiros 256 bytes após o prefixo (evita falso positivo em `sk-palavras-...`).
+    exige_digito: bool,
+}
+
+pub struct Mascara {
+    valores: RwLock<Vec<String>>,
+    formas: Vec<Forma>,
+}
+
+impl Default for Mascara {
+    fn default() -> Self {
+        Self::nova()
+    }
+}
+
+impl Mascara {
+    pub fn nova() -> Self {
+        let f_opt = |re: &str, troca: &'static str, exige_digito: bool| Forma {
+            re: Regex::new(re).expect("expressão fixa"),
+            troca,
+            exige_digito,
+        };
+        let f = |re: &str, troca: &'static str| f_opt(re, troca, false);
+        let f_dig = |re: &str, troca: &'static str| f_opt(re, troca, true);
+        let formas = vec![
+            // Chave privada em PEM (antes de tudo, pode conter qualquer coisa).
+            f(
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+                MARCA_FORMA,
+            ),
+            // Senha em endereço: esquema://usuario:senha@
+            f(
+                r"(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+):[^@\s/]+@",
+                "${1}:[mascarado:forma_de_segredo]@",
+            ),
+            // Cabeçalho de portador.
+            f(
+                r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=\-]{8,}",
+                "${1} [mascarado:forma_de_segredo]",
+            ),
+            // JWT.
+            f(
+                r"\beyJ[A-Za-z0-9_\-]{5,}\.eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}",
+                MARCA_FORMA,
+            ),
+            // Chaves de API de modelos e serviços com prefixo conhecido.
+            f(r"\bsk-ant-[A-Za-z0-9_\-]{10,}", MARCA_FORMA),
+            f(r"\bsk-or-v1-[A-Za-z0-9]{32,}", MARCA_FORMA),
+            f(r"\bsk-(?:proj-|svcacct-)[A-Za-z0-9_\-]{20,}", MARCA_FORMA),
+            f_dig(r"\bsk-[A-Za-z0-9_\-]{20,}", MARCA_FORMA),
+            // Hospedagem de código, registros de pacote e modelos.
+            f(r"\bgh[pousr]_[A-Za-z0-9]{20,}", MARCA_FORMA),
+            f(r"\bgithub_pat_[A-Za-z0-9_]{20,}", MARCA_FORMA),
+            f(r"\bglpat-[A-Za-z0-9_\-]{20,}", MARCA_FORMA),
+            f(r"\bnpm_[A-Za-z0-9]{36,}", MARCA_FORMA),
+            f(r"\bhf_[A-Za-z0-9]{30,}", MARCA_FORMA),
+            // Nuvem (AWS, Alibaba, Tencent, Google, Cloudflare).
+            f(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", MARCA_FORMA),
+            f(r"\bLTAI[A-Za-z0-9]{12,20}\b", MARCA_FORMA),
+            f(r"\bAKID[A-Za-z0-9]{28,36}\b", MARCA_FORMA),
+            f(r"\bAIza[0-9A-Za-z_\-]{35}", MARCA_FORMA),
+            f(r"\bcfut_[A-Za-z0-9]{30,}", MARCA_FORMA),
+            // Colaboração, pagamentos, e-mail, IA e bots.
+            f(r"\bxox[abprso]-[A-Za-z0-9\-]{10,}", MARCA_FORMA),
+            f(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}", MARCA_FORMA),
+            f(r"\bwhsec_[0-9A-Za-z]{24,}", MARCA_FORMA),
+            f(r"\bgsk_[A-Za-z0-9]{40,}", MARCA_FORMA),
+            f(r"\bxai-[A-Za-z0-9]{40,}", MARCA_FORMA),
+            f(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}", MARCA_FORMA),
+            f(
+                r"(^|[^0-9])[0-9]{8,10}:[A-Za-z0-9_\-]{35,}",
+                "${1}[mascarado:forma_de_segredo]",
+            ),
+        ];
+        Mascara {
+            valores: RwLock::new(Vec::new()),
+            formas,
+        }
+    }
+
+    /// Passa a mascarar o valor exato de uma credencial que o motor entregou.
+    pub fn registrar(&self, valor: &str) {
+        if valor.len() < MINIMO_VALOR {
+            return;
+        }
+        let mut v = self.valores.write().expect("trava da máscara");
+        if !v.iter().any(|x| x == valor) {
+            v.push(valor.to_owned());
+            // Mais longos primeiro: um valor que contém outro é trocado inteiro.
+            v.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        }
+    }
+
+    /// Mascara um texto. Devolve `None` se nada mudou.
+    pub fn texto(&self, s: &str) -> Option<String> {
+        let mut atual: Option<String> = None;
+        {
+            let valores = self.valores.read().expect("trava da máscara");
+            for v in valores.iter() {
+                let base = atual.as_deref().unwrap_or(s);
+                if base.contains(v.as_str()) {
+                    atual = Some(base.replace(v.as_str(), MARCA_CREDENCIAL));
+                }
+            }
+        }
+        for f in &self.formas {
+            let base = atual.as_deref().unwrap_or(s);
+            if !f.re.is_match(base) {
+                continue;
+            }
+            if f.exige_digito {
+                let mut trocou = false;
+                let novo = f.re.replace_all(base, |caps: &Captures| {
+                    let m = caps.get(0).map(|x| x.as_str()).unwrap_or_default();
+                    if m.as_bytes().iter().take(256).any(u8::is_ascii_digit) {
+                        trocou = true;
+                        f.troca.to_owned()
+                    } else {
+                        m.to_owned()
+                    }
+                });
+                if trocou {
+                    atual = Some(novo.into_owned());
+                }
+            } else {
+                atual = Some(f.re.replace_all(base, f.troca).into_owned());
+            }
+        }
+        atual
+    }
+
+    /// Mascara, no lugar, todo texto de um valor JSON (chaves e valores).
+    /// Devolve `true` se algo foi mascarado.
+    pub fn valor(&self, v: &mut Value) -> bool {
+        match v {
+            Value::String(s) => match self.texto(s) {
+                Some(n) => {
+                    *s = n;
+                    true
+                }
+                None => false,
+            },
+            Value::Array(a) => a.iter_mut().fold(false, |m, x| self.valor(x) | m),
+            Value::Object(o) => {
+                let mut mudou = false;
+                let chaves: Vec<String> = o.keys().cloned().collect();
+                for k in chaves {
+                    let mut x = o.remove(&k).expect("chave existe");
+                    mudou |= self.valor(&mut x);
+                    let k2 = match self.texto(&k) {
+                        Some(n) => {
+                            mudou = true;
+                            n
+                        }
+                        None => k,
+                    };
+                    o.insert(k2, x);
+                }
+                mudou
+            }
+            _ => false,
+        }
+    }
+}
+
+/// M-73: tipos de caractere sinalizados num texto.
+pub fn tipos_de_sinal(s: &str) -> Vec<&'static str> {
+    let (mut dir, mut zero, mut ctrl) = (false, false, false);
+    for c in s.chars() {
+        let u = c as u32;
+        match u {
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 => dir = true,
+            0x200B..=0x200D | 0x2060 | 0xFEFF | 0xE0000..=0xE007F => zero = true,
+            0x09 | 0x0A => {}
+            0x00..=0x1F | 0x7F | 0x80..=0x9F => ctrl = true,
+            _ => {}
+        }
+    }
+    let mut t = Vec::new();
+    if dir {
+        t.push("direcao");
+    }
+    if zero {
+        t.push("largura_zero");
+    }
+    if ctrl {
+        t.push("controle");
+    }
+    t
+}
+
+fn escapar_ponteiro(k: &str) -> String {
+    k.replace('~', "~0").replace('/', "~1")
+}
+
+/// M-73: lista `{campo, tipos}` para todo texto de `dados` que tem
+/// caracteres de direção, de largura zero ou de controle. Não altera nada.
+pub fn sinais(dados: &Value) -> Vec<Value> {
+    fn andar(v: &Value, ponteiro: &mut String, saida: &mut Vec<Value>) {
+        match v {
+            Value::String(s) => {
+                let t = tipos_de_sinal(s);
+                if !t.is_empty() {
+                    saida.push(serde_json::json!({ "campo": ponteiro.clone(), "tipos": t }));
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    let n = ponteiro.len();
+                    ponteiro.push_str(&format!("/{i}"));
+                    andar(x, ponteiro, saida);
+                    ponteiro.truncate(n);
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    let n = ponteiro.len();
+                    ponteiro.push('/');
+                    ponteiro.push_str(&escapar_ponteiro(k));
+                    andar(x, ponteiro, saida);
+                    ponteiro.truncate(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut saida = Vec::new();
+    andar(dados, &mut String::new(), &mut saida);
+    saida
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valor_exato_e_formas() {
+        let m = Mascara::nova();
+        m.registrar("valor-muito-secreto-123");
+        assert_eq!(
+            m.texto("a valor-muito-secreto-123 b").unwrap(),
+            "a [mascarado:credencial] b"
+        );
+        assert_eq!(m.texto("nada aqui"), None);
+        assert_eq!(
+            m.texto("chave sk-ant-api03-abcdefghijklmnopqrstuvwxyz")
+                .unwrap(),
+            "chave [mascarado:forma_de_segredo]"
+        );
+        // A forma do token de assinatura também (o motor não aceita esse
+        // tipo de perfil, P-26, mas um token que apareça no texto é mascarado).
+        assert_eq!(
+            m.texto("token sk-ant-oat01-abcdefghijklmnopqrstuvwxyz")
+                .unwrap(),
+            "token [mascarado:forma_de_segredo]"
+        );
+        assert_eq!(
+            m.texto("Authorization: Bearer abcdefgh12345678").unwrap(),
+            "Authorization: Bearer [mascarado:forma_de_segredo]"
+        );
+        assert_eq!(
+            m.texto("git clone https://ana:s3nh4@exemplo.com/r.git")
+                .unwrap(),
+            "git clone https://ana:[mascarado:forma_de_segredo]@exemplo.com/r.git"
+        );
+        let pem = "x -----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY----- y";
+        assert_eq!(m.texto(pem).unwrap(), "x [mascarado:forma_de_segredo] y");
+        // Valor curto não é registrado.
+        m.registrar("abc");
+        assert_eq!(m.texto("abc"), None);
+    }
+
+    #[test]
+    fn novas_formas_e_anti_falso_positivo_sk() {
+        let m = Mascara::nova();
+        // `sk-` sem dígito (identificador comum hifenizado) não é mascarado.
+        assert_eq!(m.texto("chave sk-identificador-sem-nenhum-digito-aqui"), None);
+        // `sk-` com dígito (ex.: DeepSeek / OpenAI) é mascarado.
+        assert_eq!(
+            m.texto("chave sk-0123456789abcdef0123456789abcdef").unwrap(),
+            "chave [mascarado:forma_de_segredo]"
+        );
+        // Formatos novos: npm, hf, Stripe, whsec, ASIA, LTAI, AKID, Telegram, SendGrid.
+        for caso in [
+            format!("npm_{}", "a1B2".repeat(9)),
+            format!("hf_{}", "c3D4".repeat(8)),
+            format!("sk_live_{}", "9zY8".repeat(5)),
+            format!("rk_test_{}", "7xW6".repeat(5)),
+            format!("whsec_{}", "5vU4".repeat(7)),
+            "ASIA0123456789ABCDEF".to_owned(),
+            "LTAI5tAbCdEfGh1234".to_owned(),
+            format!("AKID{}", "1a2B".repeat(8)),
+            format!("123456789:AAH{}", "x".repeat(32)),
+            format!("SG.{}.{}", "a1".repeat(9), "b2".repeat(9)),
+        ] {
+            let saida = m.texto(&format!("antes {caso} depois")).expect(&caso);
+            assert_eq!(saida, "antes [mascarado:forma_de_segredo] depois", "{caso}");
+        }
+    }
+
+    #[test]
+    fn mascara_em_json() {
+        let m = Mascara::nova();
+        m.registrar("credencial-exata-xyz");
+        let mut v =
+            json!({"a": ["ok", "tem credencial-exata-xyz"], "credencial-exata-xyz": 1, "n": 3});
+        assert!(m.valor(&mut v));
+        assert_eq!(
+            v,
+            json!({"a": ["ok", "tem [mascarado:credencial]"], "[mascarado:credencial]": 1, "n": 3})
+        );
+        let mut w = json!({"a": "limpo"});
+        assert!(!m.valor(&mut w));
+    }
+
+    #[test]
+    fn sinais_de_texto() {
+        let v = json!({"caminho": "a\u{202E}b", "x": ["ok", "z\u{200B}"], "c": "linha\nnova\ttab", "d": "sino\u{7}"});
+        let s = sinais(&v);
+        assert!(s.contains(&json!({"campo": "/caminho", "tipos": ["direcao"]})));
+        assert!(s.contains(&json!({"campo": "/x/1", "tipos": ["largura_zero"]})));
+        assert!(s.contains(&json!({"campo": "/d", "tipos": ["controle"]})));
+        assert_eq!(s.len(), 3);
+    }
+}

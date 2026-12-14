@@ -1,0 +1,801 @@
+// Controlador do Side Panel da Extensão Chrome MV3 v0.3 (CADERNO-7 §5 / C7-20..C7-25).
+// - Construção 100% segura via createElement/textContent e classes CSS (C7-29.4).
+// - Paleta claro/escuro própria, avatar 16x16 <canvas> autoral e indicador .ag-ativo de 3 barrinhas.
+// - Suporta bridge de teste (`window.__ORQ_BRIDGE__`) para validação visual automatizada.
+
+import { h, icone, limpar } from './lib/dom.js';
+import { criarCanvasAvatar, repintarCanvasAvatar } from './lib/avatar.js';
+import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from './lib/dominios.js';
+import { normalizarCodigoPareamento } from './lib/protocolo.js';
+import { PRODUTO } from './lib/produto.js';
+
+const DESCRICOES_MODO = {
+  todas: 'Opera qualquer aba aberta fora da sua lista de domínios bloqueados.',
+  grupo: `Isola os agentes exclusivamente nas abas dentro do grupo roxo ${PRODUTO}.`,
+  aprovar: 'Pede sua confirmação aqui antes de executar qualquer ação que altera páginas.',
+};
+
+let estadoAtual = null;
+let equipeCarregada = [];
+let abaSelecionada = 'painel';
+let avatarMarcaCanvas = null;
+let avatarFuncCanvas = null;
+let timerAnimacao = null;
+let quadroAvatar = 0;
+let chaveCitacaoMostrada = '';
+
+function obterPonte() {
+  if (typeof window !== 'undefined' && window.__ORQ_BRIDGE__) {
+    return window.__ORQ_BRIDGE__;
+  }
+  if (typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
+    return {
+      enviar: (msg) => chrome.runtime.sendMessage(msg),
+      assinar: (fn) => chrome.runtime.onMessage.addListener((m) => {
+        if (m?.tipo === 'ORQ_ESTADO_ATUALIZADO') fn();
+      }),
+    };
+  }
+  return {
+    enviar: async (msg) => {
+      if (msg.tipo === 'ORQ_OBTER_ESTADO') {
+        return {
+          ok: true,
+          versao: '0.4.3',
+          cfg: {
+            url_base: '',
+            conectado: false,
+            sessao: null,
+            modo: 'todas',
+            pausada: false,
+            perguntar_dominio_novo: true,
+            allowlist_transfer: [],
+            dominios_bloqueados: [],
+            mensageiros_protegidos: ['web.whatsapp.com', 'web.telegram.org'],
+            muse_aprovacao: 'perguntar',
+            tema: 'claro',
+            usar_debugger: true,
+          },
+          runtime: {
+            estado_conexao: 'desconectado',
+            ultimo_erro: '',
+            versao_disponivel: null,
+            atualizar: false,
+            atividade: null,
+            ajuda: null,
+            aprovacoes_pendentes: [],
+            historico: [],
+          },
+          abaAtiva: null,
+          abasGrupo: 0,
+        };
+      }
+      return { ok: false, erro: { mensagem: 'Runtime da extensão indisponível.' } };
+    },
+    assinar: () => {},
+  };
+}
+
+const ponte = obterPonte();
+
+function temaResolvido(pref) {
+  if (pref === 'escuro' || pref === 'claro') return pref;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)')?.matches) {
+    return 'escuro';
+  }
+  return 'claro';
+}
+
+function aplicarTema(pref) {
+  const efetivo = temaResolvido(pref);
+  document.documentElement.setAttribute('data-tema', efetivo);
+  const btnTema = document.getElementById('btn-tema');
+  if (btnTema) {
+    limpar(btnTema, icone(efetivo === 'escuro' ? 'sol' : 'lua'));
+    btnTema.setAttribute('aria-label', efetivo === 'escuro' ? 'Mudar para tema claro' : 'Mudar para tema escuro');
+  }
+  const ativo = Boolean(estadoAtual?.runtime?.atividade);
+  if (avatarMarcaCanvas) {
+    repintarCanvasAvatar(avatarMarcaCanvas, { escuro: efetivo === 'escuro', ativo, quadro: quadroAvatar });
+  }
+  if (avatarFuncCanvas) {
+    repintarCanvasAvatar(avatarFuncCanvas, { escuro: efetivo === 'escuro', ativo: false, quadro: 0 });
+  }
+}
+
+function mostrarAviso(texto, tipo = 'erro') {
+  const el = document.getElementById('aviso-global');
+  if (!el) return;
+  if (!texto) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'aviso-faixa';
+    return;
+  }
+  el.textContent = texto;
+  el.className = tipo === 'ok' ? 'aviso-faixa ok' : 'aviso-faixa';
+  el.hidden = false;
+}
+
+function selecionarAba(nome) {
+  abaSelecionada = nome;
+  for (const id of ['painel', 'caixa', 'ajustes']) {
+    const btn = document.getElementById(`aba-btn-${id}`);
+    const sec = document.getElementById(`aba-${id}`);
+    const ativa = id === nome;
+    if (btn) btn.setAttribute('aria-selected', ativa ? 'true' : 'false');
+    if (sec) sec.hidden = !ativa;
+  }
+  if (nome === 'caixa' && estadoAtual?.cfg?.conectado && equipeCarregada.length === 0) {
+    carregarEquipe().catch(() => {});
+  }
+}
+
+function atualizarAnimacaoAvatar(ativo) {
+  const reduzido = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const ind = document.getElementById('indicador-ativo');
+  if (ind) {
+    ind.className = ativo ? 'ag-ativo em-curso' : 'ag-ativo';
+    ind.setAttribute('aria-label', ativo ? 'Agente em atividade' : 'Aguardando');
+  }
+  if (!ativo || reduzido) {
+    if (timerAnimacao) {
+      clearInterval(timerAnimacao);
+      timerAnimacao = null;
+    }
+    const escuro = document.documentElement.getAttribute('data-tema') === 'escuro';
+    if (avatarMarcaCanvas) repintarCanvasAvatar(avatarMarcaCanvas, { escuro, ativo, quadro: 0 });
+    return;
+  }
+  if (!timerAnimacao) {
+    timerAnimacao = setInterval(() => {
+      quadroAvatar++;
+      const escuro = document.documentElement.getAttribute('data-tema') === 'escuro';
+      if (avatarMarcaCanvas) repintarCanvasAvatar(avatarMarcaCanvas, { escuro, ativo: true, quadro: quadroAvatar });
+    }, 280);
+  }
+}
+
+function rotuloConexao(cfg, runtime) {
+  if (!cfg?.conectado) {
+    if (runtime?.estado_conexao === 'revogado') return 'Sessão revogada';
+    return 'Desconectado';
+  }
+  if (cfg.pausada || runtime?.estado_conexao === 'pausado') return 'Pausado';
+  if (runtime?.estado_conexao === 'substituido') return 'Substituído em outra janela';
+  if (runtime?.estado_conexao === 'erro') return 'Reconectando';
+  if (runtime?.atividade) return `Executando ${runtime.atividade.acao}`;
+  return 'Conectado';
+}
+
+function renderizarAprovacoes(lista) {
+  const cont = document.getElementById('lista-aprovacoes');
+  if (!cont) return;
+  if (!Array.isArray(lista) || lista.length === 0) {
+    cont.hidden = true;
+    cont.replaceChildren();
+    return;
+  }
+  cont.hidden = false;
+  const nos = lista.map((item) => {
+    const ehDominio = item.tipo === 'dominio_novo';
+    const ehMensageiro = item.tipo === 'mensageiro_protegido';
+    const ehMuse = item.tipo === 'muse_aprovacao';
+    const titulo = ehDominio
+      ? `Novo site solicitado: ${item.dominio}`
+      : ehMensageiro
+        ? `Mensageiro protegido (${item.dominio}): aprovar ${item.acao}?`
+        : ehMuse
+          ? `Meta Muse AI: aprovar "${item.resumo || 'solicitação'}"?`
+          : `Confirmar ação: ${item.acao}`;
+    const botoes = ehDominio
+      ? [
+          h('button.botao.pequeno.destaque', {
+            type: 'button',
+            texto: 'Só desta vez',
+            on: { click: () => responderAprovacao(item.id, 'desta_vez') },
+          }),
+          h('button.botao.pequeno', {
+            type: 'button',
+            texto: 'Permitir sempre',
+            on: { click: () => responderAprovacao(item.id, 'sempre') },
+          }),
+          h('button.botao.pequeno.perigo', {
+            type: 'button',
+            texto: 'Negar',
+            on: { click: () => responderAprovacao(item.id, 'negar') },
+          }),
+        ]
+      : [
+          h('button.botao.pequeno.destaque', {
+            type: 'button',
+            texto: 'Aprovar',
+            on: { click: () => responderAprovacao(item.id, 'desta_vez') },
+          }),
+          h('button.botao.pequeno.perigo', {
+            type: 'button',
+            texto: 'Negar',
+            on: { click: () => responderAprovacao(item.id, 'negar') },
+          }),
+        ];
+    return h(
+      ehMensageiro || ehMuse ? 'div.cartao-aprovacao.mensageiro' : 'div.cartao-aprovacao',
+      { role: 'region', 'aria-label': titulo },
+      h('div.texto-forte', { texto: titulo }),
+      ehMensageiro
+        ? h('div.apoio-mensageiro', { texto: 'Confira destinatário e texto antes de aprovar.' })
+        : ehMuse
+          ? h('div.apoio-mensageiro', { texto: 'Confira a solicitação da Muse AI antes de liberar (uso único).' })
+          : null,
+      item.contexto ? h('div.apoio', { texto: item.contexto }) : null,
+      h('div.aprovacao-acoes', botoes),
+    );
+  });
+  limpar(cont, nos);
+}
+
+function renderizarAjuda(ajuda) {
+  const el = document.getElementById('faixa-ajuda');
+  if (!el) return;
+  if (!ajuda || !ajuda.motivo) {
+    el.hidden = true;
+    el.replaceChildren();
+    return;
+  }
+  el.hidden = false;
+  limpar(
+    el,
+    h('div.texto-forte', { texto: 'Pedido de ajuda na aba' }),
+    h('div.apoio', { texto: ajuda.motivo }),
+    h('button.botao.pequeno.destaque', {
+      type: 'button',
+      texto: 'Pronto, pode seguir',
+      on: {
+        click: async () => {
+          await ponte.enviar({ tipo: 'ORQ_LIMPAR_AJUDA' });
+          await carregarEstado();
+        },
+      },
+    }),
+  );
+}
+
+function renderizarHistorico(historico) {
+  const ul = document.getElementById('lista-historico');
+  if (!ul) return;
+  if (!Array.isArray(historico) || historico.length === 0) {
+    limpar(ul, h('li.apoio', { texto: 'Nenhuma ação executada nesta sessão.' }));
+    return;
+  }
+  const itens = historico.slice(0, 8).map((ev) =>
+    h(
+      `li.item-historico${ev.ok === false ? '.erro' : ''}`,
+      h('span.item-historico-acao', { texto: ev.acao }),
+      h('span.item-historico-resumo', { texto: ev.resumo || (ev.ok === false ? 'Falhou' : 'OK') }),
+    ),
+  );
+  limpar(ul, itens);
+}
+
+function renderizarListaDominios(ulId, dominios, aoRemover) {
+  const ul = document.getElementById(ulId);
+  if (!ul) return;
+  if (!Array.isArray(dominios) || dominios.length === 0) {
+    limpar(ul, h('li.apoio', { texto: 'Lista vazia.' }));
+    return;
+  }
+  const itens = dominios.map((dom) =>
+    h(
+      'li.item-dominio',
+      h('span.item-dominio-texto.mono', { texto: dom }),
+      h(
+        'button.botao.pequeno.icone',
+        {
+          type: 'button',
+          'aria-label': `Remover ${dom}`,
+          on: { click: () => aoRemover(dom) },
+        },
+        icone('lixeira'),
+      ),
+    ),
+  );
+  limpar(ul, itens);
+}
+
+function renderizarEquipe(funcionarios) {
+  const sel = document.getElementById('sel-equipe');
+  if (!sel) return;
+  const atual = sel.value;
+  const opcoes = [h('option', { value: '', texto: 'Automático (roteador)' })];
+  for (const f of funcionarios) {
+    const rotulo = f.papel ? `${f.nome} (${f.papel})` : f.nome;
+    opcoes.push(h('option', { value: f.slug, texto: rotulo }));
+  }
+  limpar(sel, opcoes);
+  if (atual && funcionarios.some((f) => f.slug === atual)) {
+    sel.value = atual;
+  }
+  atualizarAvatarFuncionario();
+}
+
+function atualizarAvatarFuncionario() {
+  const cont = document.getElementById('avatar-funcionario');
+  const sel = document.getElementById('sel-equipe');
+  if (!cont || !sel) return;
+  const escuro = document.documentElement.getAttribute('data-tema') === 'escuro';
+  avatarFuncCanvas = criarCanvasAvatar(sel.value || 'orquestrador', { tamanho: 'p', escuro });
+  limpar(cont, avatarFuncCanvas);
+}
+
+function mostrarAvisoCitacao(texto) {
+  const el = document.getElementById('aviso-citacao');
+  if (!el) return;
+  el.textContent = texto || '';
+  el.hidden = !texto;
+}
+
+/** Botão, estado "selecionando" e prévia editável da citação de trecho da página. */
+function renderizarCitacao(runtime) {
+  const selecionando = Boolean(runtime?.citacao_selecionando);
+  const pend = runtime?.citacao_pendente || null;
+  const btn = document.getElementById('btn-citar');
+  const blocoSel = document.getElementById('citacao-selecionando');
+  const blocoPrev = document.getElementById('citacao-previa');
+  if (btn) {
+    btn.hidden = selecionando;
+    btn.textContent = pend ? 'Citar outro trecho' : 'Citar trecho da página';
+  }
+  if (blocoSel) blocoSel.hidden = !selecionando;
+  mostrarAvisoCitacao(runtime?.aviso_citacao || '');
+  if (!blocoPrev) return;
+  if (!pend) {
+    blocoPrev.hidden = true;
+    chaveCitacaoMostrada = '';
+    return;
+  }
+  blocoPrev.hidden = false;
+  const chave = `${pend.url}\n${pend.seletor}\n${pend.html_bytes}\n${pend.texto.length}`;
+  const tit = document.getElementById('citacao-titulo');
+  if (tit) tit.textContent = pend.titulo || 'Página sem título';
+  const end = document.getElementById('citacao-endereco');
+  if (end) end.textContent = pend.url || '';
+  const sel = document.getElementById('citacao-seletor');
+  if (sel) sel.textContent = `Seletor: ${pend.seletor}`;
+  const pre = document.getElementById('citacao-html');
+  if (pre) pre.textContent = pend.html || '(sem HTML)';
+  const rot = document.getElementById('rotulo-citacao-html');
+  const kb = Math.max(1, Math.round((pend.html_bytes || 0) / 1024));
+  if (rot) rot.textContent = `Incluir HTML do trecho (${kb} KB)`;
+  const chk = document.getElementById('chk-citacao-html');
+  if (chk) chk.disabled = !pend.html;
+  const avisoCorte = document.getElementById('citacao-aviso-corte');
+  if (avisoCorte) {
+    const partes = [];
+    if (pend.texto_cortado) partes.push('o texto');
+    if (pend.html_cortado) partes.push('o HTML');
+    avisoCorte.hidden = partes.length === 0;
+    avisoCorte.textContent = partes.length ? `Trecho grande: ${partes.join(' e ')} foi cortado no limite.` : '';
+  }
+  // Só repõe o texto quando a citação muda, para não apagar o que a pessoa está editando.
+  if (chave !== chaveCitacaoMostrada) {
+    chaveCitacaoMostrada = chave;
+    const inp = document.getElementById('inp-citacao-texto');
+    if (inp) inp.value = pend.texto || '';
+    if (chk) chk.checked = Boolean(pend.html);
+  }
+}
+
+function renderizar(estado) {
+  estadoAtual = estado;
+  const { cfg, runtime, abaAtiva, abasGrupo, versao } = estado;
+
+  aplicarTema(cfg.tema);
+
+  const sub = document.getElementById('status-subtitulo');
+  if (sub) sub.textContent = rotuloConexao(cfg, runtime);
+
+  atualizarAnimacaoAvatar(Boolean(runtime?.atividade));
+
+  const visaoParear = document.getElementById('visao-parear');
+  const visaoConectada = document.getElementById('visao-conectada');
+
+  if (!cfg.conectado) {
+    if (visaoParear) visaoParear.hidden = false;
+    if (visaoConectada) visaoConectada.hidden = true;
+    const inpUrl = document.getElementById('inp-url');
+    if (inpUrl && !inpUrl.value && cfg.url_base) inpUrl.value = cfg.url_base;
+    if (runtime?.ultimo_erro) mostrarAviso(runtime.ultimo_erro, 'erro');
+    else mostrarAviso('');
+    return;
+  }
+
+  if (visaoParear) visaoParear.hidden = true;
+  if (visaoConectada) visaoConectada.hidden = false;
+
+  if (runtime?.estado_conexao === 'substituido' || runtime?.estado_conexao === 'erro') {
+    mostrarAviso(runtime.ultimo_erro || 'Conexão interrompida.', 'erro');
+  } else if (runtime?.aviso_aprovacao) {
+    mostrarAviso(runtime.aviso_aprovacao, 'erro');
+  } else {
+    mostrarAviso('');
+  }
+
+  // Barra de controle
+  const txtGrupo = document.getElementById('texto-grupo');
+  if (txtGrupo) {
+    const n = Number(abasGrupo || 0);
+    txtGrupo.textContent = `Grupo roxo: ${n} ${n === 1 ? 'aba' : 'abas'}`;
+  }
+
+  const btnPausar = document.getElementById('btn-pausar');
+  if (btnPausar) {
+    btnPausar.textContent = cfg.pausada ? 'Retomar' : 'Pausar';
+    btnPausar.className = cfg.pausada ? 'botao pequeno destaque' : 'botao pequeno';
+  }
+
+  // Aviso de nova versão
+  const faixaAtu = document.getElementById('faixa-atualizar');
+  if (faixaAtu) {
+    if (runtime?.atualizar && runtime?.versao_disponivel) {
+      faixaAtu.textContent = `Versão ${runtime.versao_disponivel} disponível no servidor.`;
+      faixaAtu.hidden = false;
+    } else {
+      faixaAtu.hidden = true;
+      faixaAtu.textContent = '';
+    }
+  }
+
+  renderizarAjuda(runtime?.ajuda);
+  renderizarAprovacoes(runtime?.aprovacoes_pendentes);
+
+  // Modo de operação
+  const radios = document.querySelectorAll('input[name="modo-op"]');
+  for (const r of radios) r.checked = r.value === cfg.modo;
+  const descModo = document.getElementById('descricao-modo');
+  if (descModo) descModo.textContent = DESCRICOES_MODO[cfg.modo] || '';
+
+  // Atividade atual
+  const blocoAtiv = document.getElementById('bloco-atividade-atual');
+  if (blocoAtiv) {
+    if (runtime?.atividade) {
+      blocoAtiv.hidden = false;
+      limpar(
+        blocoAtiv,
+        h('span.mono', { texto: runtime.atividade.acao }),
+        h('span.truncar', { texto: runtime.atividade.contexto || 'Em andamento' }),
+      );
+    } else {
+      blocoAtiv.hidden = true;
+      blocoAtiv.replaceChildren();
+    }
+  }
+
+  renderizarHistorico(runtime?.historico);
+
+  const sNome = document.getElementById('sessao-nome');
+  const sDet = document.getElementById('sessao-detalhe');
+  if (sNome) sNome.textContent = cfg.sessao?.nome || 'Chrome conectado';
+  if (sDet) {
+    const slug = cfg.sessao?.slug || 'sessao';
+    const dica = cfg.sessao?.tokenDica || cfg.sessao?.token_dica || '';
+    sDet.textContent = `${slug} · v${versao}${dica ? ` · ${dica}` : ''}`;
+  }
+
+  // Preview da aba na Caixa
+  const cTit = document.getElementById('caixa-aba-titulo');
+  const cHost = document.getElementById('caixa-aba-host');
+  if (cTit) cTit.textContent = abaAtiva?.titulo || 'Aba atual';
+  if (cHost) {
+    try {
+      cHost.textContent = abaAtiva?.url ? new URL(abaAtiva.url).hostname : 'Nenhuma página web ativa';
+    } catch {
+      cHost.textContent = 'Página interna do navegador';
+    }
+  }
+
+  renderizarCitacao(runtime);
+
+  // Ajustes
+  const chkDom = document.getElementById('chk-perguntar-dominio');
+  if (chkDom) chkDom.checked = Boolean(cfg.perguntar_dominio_novo);
+  const chkDbg = document.getElementById('chk-usar-debugger');
+  if (chkDbg) chkDbg.checked = Boolean(cfg.usar_debugger);
+
+  renderizarListaDominios('lista-allowlist', cfg.allowlist_transfer, async (dom) => {
+    const proxima = cfg.allowlist_transfer.filter((d) => d !== dom);
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { allowlist_transfer: proxima } });
+    await carregarEstado();
+  });
+
+  renderizarListaDominios('lista-bloqueados', cfg.dominios_bloqueados, async (dom) => {
+    const proxima = cfg.dominios_bloqueados.filter((d) => d !== dom);
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { dominios_bloqueados: proxima } });
+    await carregarEstado();
+  });
+
+  renderizarListaDominios('lista-mensageiros', cfg.mensageiros_protegidos || [], async (dom) => {
+    const proxima = (cfg.mensageiros_protegidos || []).filter((d) => d !== dom);
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { mensageiros_protegidos: proxima } });
+    await carregarEstado();
+  });
+
+  const selMuse = document.getElementById('sel-muse-aprovacao');
+  if (selMuse) {
+    selMuse.value =
+      cfg.muse_aprovacao === 'somente_leitura' || cfg.muse_aprovacao === 'tudo_exceto_pagamento'
+        ? cfg.muse_aprovacao
+        : 'perguntar';
+  }
+}
+
+async function responderAprovacao(id, decisao) {
+  await ponte.enviar({ tipo: 'ORQ_RESOLVER_APROVACAO', id, decisao });
+  await carregarEstado();
+}
+
+async function carregarEquipe() {
+  const res = await ponte.enviar({ tipo: 'ORQ_LISTAR_EQUIPE' });
+  if (res?.ok && Array.isArray(res.funcionarios)) {
+    equipeCarregada = res.funcionarios;
+    renderizarEquipe(equipeCarregada);
+  }
+}
+
+async function carregarEstado() {
+  const res = await ponte.enviar({ tipo: 'ORQ_OBTER_ESTADO' });
+  if (res?.ok) renderizar(res);
+}
+
+function vincularEventos() {
+  // Avatar principal 16x16 <canvas>
+  const contMarca = document.getElementById('avatar-marca');
+  if (contMarca) {
+    avatarMarcaCanvas = criarCanvasAvatar('orquestrador', {
+      tamanho: 'm',
+      escuro: false,
+      rotulo: PRODUTO,
+    });
+    limpar(contMarca, avatarMarcaCanvas);
+  }
+  atualizarAvatarFuncionario();
+
+  // Alternar tema claro/escuro
+  document.getElementById('btn-tema')?.addEventListener('click', async () => {
+    const atual = document.documentElement.getAttribute('data-tema');
+    const proximo = atual === 'escuro' ? 'claro' : 'escuro';
+    aplicarTema(proximo);
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { tema: proximo } });
+  });
+
+  // Abas
+  document.getElementById('aba-btn-painel')?.addEventListener('click', () => selecionarAba('painel'));
+  document.getElementById('aba-btn-caixa')?.addEventListener('click', () => selecionarAba('caixa'));
+  document.getElementById('aba-btn-ajustes')?.addEventListener('click', () => selecionarAba('ajustes'));
+
+  // Parear
+  document.getElementById('form-parear')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const urlBase = document.getElementById('inp-url')?.value || '';
+    const codigo = document.getElementById('inp-codigo')?.value || '';
+    const nome = document.getElementById('inp-nome')?.value || '';
+
+    const vUrl = validarUrlBase(urlBase);
+    if (!vUrl.ok) {
+      mostrarAviso(vUrl.erro, 'erro');
+      return;
+    }
+    const codNorm = normalizarCodigoPareamento(codigo);
+    if (!codNorm) {
+      mostrarAviso('Informe um código válido no formato CHR-XXXX-XXXX.', 'erro');
+      return;
+    }
+
+    const btn = document.getElementById('btn-parear');
+    if (btn) btn.disabled = true;
+    mostrarAviso('');
+    try {
+      const res = await ponte.enviar({
+        tipo: 'ORQ_PAREAR',
+        urlBase: vUrl.url,
+        codigo: codNorm,
+        nome,
+      });
+      if (!res?.ok) {
+        mostrarAviso(res?.erro?.mensagem || 'Não foi possível parear a extensão.', 'erro');
+        return;
+      }
+      const inpCodigo = document.getElementById('inp-codigo');
+      if (inpCodigo) inpCodigo.value = '';
+      equipeCarregada = [];
+      await carregarEstado();
+      selecionarAba('painel');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Pausar / Retomar / Parar / Desconectar
+  document.getElementById('btn-pausar')?.addEventListener('click', async () => {
+    const tipo = estadoAtual?.cfg?.pausada ? 'ORQ_RETOMAR' : 'ORQ_PAUSAR';
+    await ponte.enviar({ tipo });
+    await carregarEstado();
+  });
+
+  document.getElementById('btn-parar')?.addEventListener('click', async () => {
+    await ponte.enviar({ tipo: 'ORQ_PARAR' });
+    await carregarEstado();
+  });
+
+  document.getElementById('btn-desconectar')?.addEventListener('click', async () => {
+    await ponte.enviar({ tipo: 'ORQ_DESCONECTAR' });
+    equipeCarregada = [];
+    await carregarEstado();
+  });
+
+  // Modo de atuação
+  document.getElementById('seletor-modo')?.addEventListener('change', async (ev) => {
+    const alvo = ev.target;
+    if (alvo?.name !== 'modo-op') return;
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { modo: alvo.value } });
+    await carregarEstado();
+  });
+
+  // Citação de trecho da página
+  document.getElementById('btn-citar')?.addEventListener('click', async () => {
+    mostrarAvisoCitacao('');
+    const res = await ponte.enviar({ tipo: 'ORQ_CITAR_INICIAR' });
+    if (!res?.ok && res?.erro?.mensagem) mostrarAvisoCitacao(res.erro.mensagem);
+    await carregarEstado();
+  });
+  for (const [id, comando] of [
+    ['btn-citar-pai', 'pai'],
+    ['btn-citar-filho', 'filho'],
+    ['btn-citar-confirmar', 'confirmar'],
+    ['btn-citar-cancelar', 'cancelar'],
+  ]) {
+    document.getElementById(id)?.addEventListener('click', async () => {
+      await ponte.enviar({ tipo: 'ORQ_CITAR_COMANDO', comando });
+      await carregarEstado();
+    });
+  }
+  document.getElementById('btn-citacao-remover')?.addEventListener('click', async () => {
+    await ponte.enviar({ tipo: 'ORQ_CITAR_DESCARTAR' });
+    await carregarEstado();
+  });
+
+  // Seletor de funcionário
+  document.getElementById('sel-equipe')?.addEventListener('change', atualizarAvatarFuncionario);
+
+  // Enviar para Caixa
+  document.getElementById('form-caixa')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const inpPedido = document.getElementById('inp-pedido');
+    const pedido = (inpPedido?.value || '').trim();
+    const retorno = document.getElementById('retorno-caixa');
+    if (!pedido) {
+      if (retorno) retorno.textContent = 'Escreva um pedido antes de enviar.';
+      return;
+    }
+    const btn = document.getElementById('btn-enviar-caixa');
+    if (btn) btn.disabled = true;
+    if (retorno) retorno.textContent = 'Enviando para a Caixa...';
+    try {
+      const res = await ponte.enviar({
+        tipo: 'ORQ_ENVIAR_CAIXA',
+        pedido,
+        incluirTexto: Boolean(document.getElementById('chk-texto-aba')?.checked),
+        funcionarioSlug: document.getElementById('sel-equipe')?.value || null,
+        citacao: estadoAtual?.runtime?.citacao_pendente
+          ? {
+              texto: document.getElementById('inp-citacao-texto')?.value ?? '',
+              incluirHtml: Boolean(document.getElementById('chk-citacao-html')?.checked),
+            }
+          : null,
+      });
+      if (!res?.ok) {
+        let txt = res?.erro?.mensagem || 'Falha ao enviar para a Caixa.';
+        if (estadoAtual?.runtime?.citacao_pendente) txt += ' A citação continua aqui.';
+        if (retorno) retorno.textContent = txt;
+        await carregarEstado();
+        return;
+      }
+      if (inpPedido) inpPedido.value = '';
+      if (retorno) {
+        let txt;
+        if (res.destino === 'rascunho') {
+          txt = res.aba_aberta
+            ? 'Rascunho aberto no portal: revise e envie por lá. Nada foi enviado ainda.'
+            : `Rascunho criado: abra ${res.rascunho_url} para revisar e enviar (vale 10 minutos).`;
+        } else {
+          txt = `Enviado para a Caixa (conversa #${res.conversa_id}).`;
+        }
+        if (res.citacao_enviada && res.contexto_aba_ignorado) {
+          txt += ' O texto da aba não foi junto: a aba ativa não é a da citação.';
+        }
+        retorno.textContent = txt;
+      }
+      if (res.citacao_enviada) await carregarEstado();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Ajustes
+  document.getElementById('chk-perguntar-dominio')?.addEventListener('change', async (ev) => {
+    await ponte.enviar({
+      tipo: 'ORQ_SALVAR_CONFIG',
+      parcial: { perguntar_dominio_novo: Boolean(ev.target.checked) },
+    });
+    await carregarEstado();
+  });
+
+  document.getElementById('chk-usar-debugger')?.addEventListener('change', async (ev) => {
+    await ponte.enviar({
+      tipo: 'ORQ_SALVAR_CONFIG',
+      parcial: { usar_debugger: Boolean(ev.target.checked) },
+    });
+    await carregarEstado();
+  });
+
+  document.getElementById('form-allowlist')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const inp = document.getElementById('inp-allowlist');
+    const entrada = normalizarEntradaAllowlist(inp?.value || '');
+    if (!entrada) {
+      mostrarAviso('Informe um domínio válido (ex.: arquivos.exemplo.com) ou 127.0.0.1:porta.', 'erro');
+      return;
+    }
+    mostrarAviso('');
+    const lista = [...(estadoAtual?.cfg?.allowlist_transfer || []), entrada];
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { allowlist_transfer: lista } });
+    if (inp) inp.value = '';
+    await carregarEstado();
+  });
+
+  document.getElementById('form-bloqueados')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const inp = document.getElementById('inp-bloqueado');
+    const dom = normalizarDominio(inp?.value || '');
+    if (!dom) {
+      mostrarAviso('Informe um domínio público válido para bloquear.', 'erro');
+      return;
+    }
+    mostrarAviso('');
+    const lista = [...(estadoAtual?.cfg?.dominios_bloqueados || []), dom];
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { dominios_bloqueados: lista } });
+    if (inp) inp.value = '';
+    await carregarEstado();
+  });
+
+  document.getElementById('form-mensageiros')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const inp = document.getElementById('inp-mensageiro');
+    const dom = normalizarDominio(inp?.value || '');
+    if (!dom) {
+      mostrarAviso('Informe um domínio público válido para proteger.', 'erro');
+      return;
+    }
+    mostrarAviso('');
+    const lista = [...(estadoAtual?.cfg?.mensageiros_protegidos || []), dom];
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { mensageiros_protegidos: lista } });
+    if (inp) inp.value = '';
+    await carregarEstado();
+  });
+
+  document.getElementById('sel-muse-aprovacao')?.addEventListener('change', async (ev) => {
+    const bruto = ev.target?.value;
+    const valor =
+      bruto === 'somente_leitura' || bruto === 'tudo_exceto_pagamento' ? bruto : 'perguntar';
+    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { muse_aprovacao: valor } });
+    await carregarEstado();
+  });
+
+  ponte.assinar(() => {
+    carregarEstado().catch(() => {});
+  });
+}
+
+if (typeof document !== 'undefined') {
+  vincularEventos();
+  carregarEstado().catch(() => {});
+}

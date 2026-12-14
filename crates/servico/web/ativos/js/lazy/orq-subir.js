@@ -1,0 +1,383 @@
+// Vista Subir (Orquestração dedicada): Esperando, Subindo + Fiscal, No ar e Como sobe.
+// Carregada sob demanda (<= 60 KiB gzip). Ações sensíveis exigem confirmação explícita.
+
+import { h, botao, limpar } from '../dom.js';
+import {
+  estado, ouvir, sinalAreaAtual, logado, aindaValido, vistaVisivel, podeEscrever, horaIso, ESTADOS_ENTREGA_ESPERANDO,
+} from '../estado.js';
+import { api, ehIndisponivel, mensagemAmigavel } from '../api.js';
+import { confirmar, avisar } from '../dialogos.js';
+import { revelarEm } from '../revelar.js';
+import { esqueleto, estadoVazio } from '../vistas.js';
+import { txt, tempoRelativo } from '../util.js';
+import * as N3 from './n3b-subir.js';
+
+const SUBVISTAS = [
+  ['esperando', 'Esperando'],
+  ['subindo', 'Subindo'],
+  ['no-ar', 'No ar'],
+  ['como-sobe', 'Como sobe'],
+];
+
+function textoSeguro(valor, fallback = '') {
+  const sp = h('span');
+  revelarEm(sp, txt(valor, fallback));
+  return sp;
+}
+
+/** Estados de `EntregaDados.estado` (regras/fluxo.rs) em cada sub-vista. */
+export const ESTADOS_SUBINDO = ['aprovada', 'subindo'];
+export const ESTADOS_NO_AR = ['no_ar', 'retirada'];
+
+const ROTULO_ESTADO_ENTREGA = {
+  pronta: 'pronta',
+  falhou: 'falhou',
+  aprovada: 'aprovada',
+  subindo: 'subindo',
+  no_ar: 'no ar',
+  retirada: 'retirada',
+};
+
+function seloSituacao(sit) {
+  const s = txt(sit, 'pendente').toLowerCase();
+  const rot = ROTULO_ESTADO_ENTREGA[s] || s;
+  if (s === 'aprovado' || s === 'aprovada' || s === 'no_ar' || s === 'verde' || s === 'ok') return h('span.selo.ok', rot);
+  if (s === 'bloqueado' || s === 'falhou' || s === 'erro' || s === 'reprovado') return h('span.selo.erro', rot);
+  if (s === 'pronta' || s === 'esperando' || s === 'ajustes' || s === 'subindo' || s === 'revisao' || s === 'em_revisao') return h('span.selo.vez', rot);
+  return h('span.selo', rot);
+}
+
+/**
+ * C-F4 / A-04: o Subir lê só o que o `EstadoTela` manda (regras.rs): `entregas[].estado`
+ * e `lote`. Esperando = `pronta`/`falhou` (pedem a pessoa); Subindo = `aprovada`/`subindo`,
+ * agrupadas pelo `lote` que veio na entrega; No ar = `no_ar`/`retirada`, sem ação.
+ */
+export function separarEntregas(entregas) {
+  const lista = (Array.isArray(entregas) ? entregas : []).filter((e) => e && typeof e === 'object');
+  const est = (e) => txt(e.estado).toLowerCase();
+  const esperando = lista.filter((e) => ESTADOS_ENTREGA_ESPERANDO.includes(est(e)));
+  const subindo = lista.filter((e) => ESTADOS_SUBINDO.includes(est(e)));
+  const noAr = lista.filter((e) => ESTADOS_NO_AR.includes(est(e)));
+  const lotes = new Map();
+  for (const e of subindo) {
+    const id = Number.isFinite(Number(e.lote)) && Number(e.lote) > 0 ? Number(e.lote) : null;
+    const chave = id === null ? `sem-lote-${e.id}` : `lote-${id}`;
+    if (!lotes.has(chave)) lotes.set(chave, { id, entregas: [] });
+    lotes.get(chave).entregas.push(e);
+  }
+  return { esperando, subindo, noAr, lotes: [...lotes.values()] };
+}
+
+export class VistaSubir {
+  constructor(raiz) {
+    this.raiz = raiz;
+    this.subvista = 'esperando';
+    this.fiscal = null;
+    this.fiscalSituacao = 'inicial';
+    this.fiscalErro = null;
+    this.corpo = h('div.lista');
+    this.abas = new Map();
+
+    const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Subir' },
+      SUBVISTAS.map(([id, rot]) => {
+        const b = h('button.sub-aba', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': id === this.subvista ? 'true' : 'false',
+          'data-subvista': id,
+        }, rot);
+        b.addEventListener('click', () => this.definirSubvista(id));
+        this.abas.set(id, b);
+        return b;
+      }),
+    );
+
+    limpar(raiz,
+      h('div.vista-cab',
+        h('h1', 'Subir'),
+        botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => this.recarregar()),
+      ),
+      barra,
+      this.corpo,
+    );
+
+    // L-01: escondida, a vista não redesenha nem busca; volta a fazer isso quando entra na tela.
+    ouvir('orq-estado', () => { if (vistaVisivel(this.raiz)) this.render(); });
+    ouvir('areas-lista', () => { if (vistaVisivel(this.raiz)) this.render(); });
+    // PS-C2: troca de área zera o Fiscal e o desenho; só busca de novo se estiver na tela.
+    ouvir('area-trocada', () => {
+      this._zerar();
+      limpar(this.corpo);
+      if (vistaVisivel(this.raiz)) this.render();
+    });
+    // W-95: sair / 401 zera o cache e o que está desenhado, sem buscar nada.
+    ouvir('estado-limpo', () => {
+      this._zerar();
+      limpar(this.corpo);
+    });
+  }
+
+  _zerar() {
+    this.fiscal = null;
+    this.fiscalSituacao = 'inicial';
+    this.fiscalErro = null;
+  }
+
+  definirSubvista(id) {
+    if (id === 'ajustes') id = 'como-sobe';
+    if (!SUBVISTAS.some((x) => x[0] === id)) id = 'esperando';
+    this.subvista = id;
+    estado.subvista.subir = id;
+    if (typeof history !== 'undefined' && typeof location !== 'undefined' && estado.vista === 'subir' && !estado.sessaoAberta) {
+      const alvo = `/subir/${id === 'como-sobe' ? 'ajustes' : id}`;
+      if (location.pathname !== alvo) history.replaceState(null, '', alvo);
+    }
+    for (const [k, bt] of this.abas) bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    if (id === 'subindo' && this.fiscalSituacao === 'inicial') this.carregarFiscal();
+    this.render();
+  }
+
+  async recarregar() {
+    if (!logado()) return;
+    const area = estado.areaAtiva;
+    const ger = estado.geracaoArea;
+    try {
+      const { dados } = await api.orqEstado(area, 'subir', '', sinalAreaAtual());
+      if (!aindaValido(ger, area)) return;
+      estado.orqEstado = dados;
+      estado.orqDisponivel = true;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (ehIndisponivel(e)) estado.orqDisponivel = false;
+    }
+    await this.carregarFiscal();
+    this.render();
+  }
+
+  async carregarFiscal() {
+    if (!logado()) return;
+    const area = estado.areaAtiva;
+    const ger = estado.geracaoArea;
+    this.fiscalSituacao = 'carregando';
+    try {
+      const { dados } = await api.orqFiscal(sinalAreaAtual());
+      if (!aindaValido(ger, area)) return;
+      this.fiscal = dados;
+      this.fiscalSituacao = 'ok';
+      this.fiscalErro = null;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (!aindaValido(ger, area)) return;
+      this.fiscalSituacao = ehIndisponivel(e) ? 'indisponivel' : 'erro';
+      this.fiscalErro = e;
+    }
+    this.render();
+  }
+
+  extrairDados() {
+    const o = estado.orqEstado && typeof estado.orqEstado === 'object' ? estado.orqEstado : {};
+    return separarEntregas(o.entregas);
+  }
+
+  async aprovarEntrega(entrega) {
+    // S-4/S-24 (N4 W-61): só pessoa administradora, ou com a capacidade explícita, aprova subida.
+    if (!podeEscrever() || !N3.podeDecidir('subir_aprovar')) return;
+    const shaInteiro = txt(entrega.sha);
+    const sha = shaInteiro.slice(0, 10);
+    const ok = await confirmar({
+      titulo: sha ? `Confirmar promoção ${sha}?` : 'Aprovar entrega para lote?',
+      texto: `Produto: ${txt(entrega.produto || entrega.repo)} · branch ${txt(entrega.branch)}${sha ? ` · commit ${sha}` : ''}. Este clique põe a entrega no lote; a subida segue o fluxo supervisionado.`,
+      rotuloOk: 'Aprovar',
+    });
+    if (!ok) return;
+    const area = estado.areaAtiva;
+    const ger = estado.geracaoArea;
+    try {
+      // Antes do 2º clique valer, relê a entrega: se o agente redeclarou com outro commit, aborta.
+      // Releitura que falha também aborta: nunca compara com o estado antigo.
+      let novo;
+      try {
+        ({ dados: novo } = await api.orqEstado(area, 'subir', '', sinalAreaAtual()));
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        if (aindaValido(ger, area)) avisar(`Não deu pra conferir o commit agora (${mensagemAmigavel(e)}). Nada foi aprovado; tente de novo.`, true);
+        return;
+      }
+      if (!aindaValido(ger, area)) return;
+      estado.orqEstado = novo;
+      estado.orqDisponivel = true;
+      const atual = N3.entregaPorId(estado.orqEstado, entrega.id);
+      if (!atual || !N3.mesmoCommit(atual.sha, shaInteiro)) {
+        avisar(atual ? `A entrega mudou de commit (agora ${txt(atual.sha).slice(0, 10)}). Confira e aprove de novo.` : 'A entrega não está mais esperando.', true);
+        this.render();
+        return;
+      }
+      // EntradaAprovarLote (subir/release.rs) lê `entregas`; `sha_esperado`/`commit_confirmado`
+      // pedem ao servidor recusar com 409 se o commit mudou (ROTAS-FALTANDO-N3B.md).
+      await api.orqAprovarLote({ entregas: [entrega.id], sha_esperado: { [entrega.id]: shaInteiro }, commit_confirmado: shaInteiro });
+      if (!aindaValido(ger, area)) return;
+      avisar('Entrega aprovada no lote.');
+      await this.recarregar();
+    } catch (e) {
+      if (aindaValido(ger, area)) avisar(mensagemAmigavel(e), true);
+    }
+  }
+
+  async acaoLote(lote, acao) {
+    if (!podeEscrever() || !lote || !lote.id) return;
+    const ehVoltar = acao === 'voltar';
+    const ok = await confirmar({
+      titulo: ehVoltar ? `Voltar lote #${lote.id}?` : `Mandar lote #${lote.id} para subir?`,
+      texto: ehVoltar
+        ? 'O lote sai da fila de subida e volta para revisão.'
+        : 'O lote aprovado será encaminhado para o fluxo de subida supervisionado.',
+      rotuloOk: ehVoltar ? 'Voltar lote' : 'Mandar subir',
+      perigo: ehVoltar,
+    });
+    if (!ok) return;
+    const area = estado.areaAtiva;
+    const ger = estado.geracaoArea;
+    try {
+      if (ehVoltar) await api.orqVoltarLote(lote.id);
+      else await api.orqMandarLote(lote.id);
+      if (!aindaValido(ger, area)) return;
+      avisar(ehVoltar ? 'Lote devolvido.' : 'Lote enviado para subida.');
+      await this.recarregar();
+    } catch (e) {
+      if (aindaValido(ger, area)) avisar(mensagemAmigavel(e), true);
+    }
+  }
+
+  cartaoEntrega(e, permitirAprovar) {
+    const revisao = txt(e.revisao_estado);
+    const quando = tempoRelativo(horaIso(e.fim_em || e.atualizado_em || e.criado_em));
+    return h('article.cartao.orq-card', { 'data-entrega': String(e.id || ''), 'data-estado': txt(e.estado) },
+      h('div.orq-card-cab',
+        h('strong', textoSeguro(e.produto || e.repo, 'Entrega')),
+        seloSituacao(e.estado || 'pronta'),
+        revisao ? seloSituacao(revisao) : null,
+      ),
+      h('div.orq-card-meta',
+        e.branch ? h('span.mono', txt(e.branch)) : null,
+        e.sha ? h('span.mono', txt(e.sha).slice(0, 10)) : null,
+        e.lote ? h('span', `lote #${txt(e.lote)}`) : null,
+        e.sobe ? h('span', `via ${txt(e.sobe)}`) : null,
+        quando ? h('span', quando) : null,
+      ),
+      e.muda ? h('p.orq-card-texto', textoSeguro(e.muda)) : null,
+      e.resultado && txt(e.estado) !== 'pronta' ? h('p.apoio', textoSeguro(e.resultado)) : null,
+      permitirAprovar && podeEscrever() && N3.podeDecidir('subir_aprovar') ? h('div.acoes',
+        botao('Subir', { classe: 'primario pequeno', 'data-acao': 'aprovar-entrega', title: 'Aprovar: o segundo clique confirma o commit' }, () => this.aprovarEntrega(e)),
+      ) : null,
+    );
+  }
+
+  /** Lote como o backend o define: as entregas com o mesmo `lote` (nada além disso). */
+  cartaoLote(l) {
+    const estados = l.entregas.map((e) => txt(e.estado));
+    const todasSubindo = estados.every((x) => x === 'subindo');
+    const alguemAprovada = estados.includes('aprovada');
+    const titulo = l.id ? `Lote #${l.id}` : 'Aprovada, sem lote';
+    const escreve = podeEscrever() && !!l.id;
+    return N3.enriquecerLote(this, l, h('article.cartao.orq-card', { 'data-lote': l.id ? String(l.id) : '' },
+      h('div.orq-card-cab',
+        h('strong', titulo),
+        seloSituacao(todasSubindo ? 'subindo' : 'aprovada'),
+      ),
+      h('ul.orq-mini-lista', l.entregas.map((e) => h('li', { 'data-entrega': String(e.id || '') },
+        textoSeguro(`${txt(e.produto || e.repo, 'Entrega')} · ${txt(e.branch)}`),
+        ' ',
+        seloSituacao(e.estado),
+      ))),
+      escreve ? h('div.acoes',
+        alguemAprovada
+          ? botao('Mandar subir', { classe: 'primario pequeno', 'data-acao': 'mandar-lote' }, () => this.acaoLote(l, 'mandar'))
+          : null,
+        botao('Voltar lote', { classe: 'pequeno', 'data-acao': 'voltar-lote' }, () => this.acaoLote(l, 'voltar')),
+      ) : null,
+    ));
+  }
+
+  blocoFiscal() {
+    if (this.fiscalSituacao === 'carregando') return esqueleto(1);
+    if (this.fiscalSituacao === 'indisponivel') {
+      return h('div.nota', 'Leitura do Fiscal de subida (/api/orq/subidas/fiscal) aguardando integração do servidor nesta área.');
+    }
+    if (!this.fiscal) return null;
+    const f = this.fiscal;
+    const itens = Array.isArray(f.verificacoes) ? f.verificacoes : Array.isArray(f.itens) ? f.itens : [];
+    return h('section.cartao.orq-card', { 'aria-label': 'Fiscal de subida' },
+      h('div.orq-card-cab',
+        h('h2', 'Fiscal de subida'),
+        seloSituacao(f.estado || f.situacao || 'ativo'),
+      ),
+      f.resumo ? h('p.orq-card-texto', textoSeguro(f.resumo)) : h('p.apoio', 'Acompanha lotes em subida, preflight e janela de conferência.'),
+      N3.fiscalMediana(f),
+      itens.length
+        ? h('ul.orq-mini-lista', itens.map((it) => h('li', textoSeguro(it.nome || it.produto || it.titulo), ' ', seloSituacao(it.situacao || it.status))))
+        : null,
+    );
+  }
+
+  render() {
+    if (estado.orqDisponivel === false) {
+      limpar(this.corpo, h('div.em-breve.cartao',
+        h('span.selo.marca', 'Orquestração'),
+        h('h2', 'Subir indisponível neste servidor'),
+        h('p', 'As rotas /api/orq/estado e /api/orq/subidas/* ainda não responderam nesta instância.'),
+      ));
+      return;
+    }
+
+    if (!logado()) {
+      limpar(this.corpo);
+      return;
+    }
+    if (this.subvista === 'subindo' && this.fiscalSituacao === 'inicial') this.carregarFiscal();
+    const { esperando, subindo, lotes, noAr } = this.extrairDados();
+    for (const [id, n] of [['esperando', esperando.length], ['subindo', subindo.length]]) {
+      const b = this.abas.get(id);
+      if (b) limpar(b, SUBVISTAS.find((x) => x[0] === id)[1], n ? h('span.contador', String(n)) : null);
+    }
+    if (this.subvista === 'esperando') {
+      const pol = this.n3b && this.n3b.politica;
+      const partes = [N3.faixaPolitica(pol)];
+      if (!esperando.length) {
+        partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
+      } else {
+        for (const g of N3.agruparPorProjeto(esperando, subindo)) {
+          partes.push(h('section.n3b-proj', { 'data-projeto': g.projeto },
+            N3.cabecalhoProjeto(g),
+            ...g.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: g.emCurso }))));
+        }
+      }
+      partes.push(N3.blocoSemDeclaracao(this));
+      limpar(this.corpo, ...partes);
+      return;
+    }
+
+    if (this.subvista === 'subindo') {
+      const partes = [this.blocoFiscal()];
+      if (!lotes.length) {
+        partes.push(estadoVazio('lotes-vazio', 'Nenhum lote em subida', 'Quando você aprovar entregas em Esperando, o lote aparece aqui com o estado do Fiscal.'));
+      } else {
+        for (const l of lotes) partes.push(this.cartaoLote(l));
+      }
+      limpar(this.corpo, ...partes);
+      return;
+    }
+
+    if (this.subvista === 'no-ar') {
+      if (!noAr.length) {
+        limpar(this.corpo, estadoVazio('noar-vazio', 'Nenhuma subida concluída nesta janela', 'Publicações confirmadas no ar ficam registradas aqui com SHA e produto.'));
+        return;
+      }
+      const ordem = [...noAr].sort((a, b) => Number(b.fim_em || b.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
+      limpar(this.corpo, ...ordem.map((e) => N3.enriquecerNoAr(this, e, this.cartaoEntrega(e, false))));
+      return;
+    }
+
+    // Como sobe (W-61.4): política GET/PUT /api/v1/subir/politica; invariantes só leitura.
+    N3.renderComoSobe(this, this.corpo);
+  }
+}

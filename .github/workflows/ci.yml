@@ -1,0 +1,193 @@
+# Integração contínua do CorpPane.
+#
+# ESCRITO E NUNCA EXECUTADO: este arquivo foi preparado antes de existir
+# repositório remoto. A primeira execução deve ser acompanhada (ver
+# docs/publicacao/PRIVADO.md, passo 6).
+#
+# Regras deste arquivo:
+# - permissão mínima (só leitura do conteúdo), sem segredo nenhum;
+# - nada de `pull_request_target`: código de fork nunca roda com credencial;
+# - ações fixadas por SHA de commit (o comentário diz a versão);
+# - testes Rust: um crate por job, com paralelismo e símbolos de depuração
+#   reduzidos, porque ligar o conjunto inteiro de uma vez estoura a memória
+#   do executor padrão.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_NET_RETRY: "5"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: Formatação (rustfmt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain fixada + rustfmt
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --component rustfmt --no-self-update
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain fixada + clippy
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --component clippy --no-self-update
+      - name: Cache do índice e dos fontes das dependências
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-fontes-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-fontes-${{ runner.os }}-
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  testes-rust:
+    name: Testes · ${{ matrix.pacote }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        pacote:
+          - motor
+          - motor-acp
+          - motor-contrato
+          - motor-provedor-interno
+          - servico
+          - nucleo-fundacao
+          - nucleo-arquivos-eventos
+          - nucleo-wiki
+          - nucleo-equipe
+          - nucleo-conectores
+          - nucleo-codemode
+          - nucleo-agenda
+          - nucleo-subir
+          - nucleo-navegadores
+          - nucleo-mcp
+          - nucleo-regras
+          - nucleo-redesenho
+          - nucleo-clientes-nativos
+          - nucleo-modelos-area
+          - nucleo-servidores
+          - nucleo-ajudante
+          - nucleo-ajudante-fio
+          - agente-falso
+          - falha-disco
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain fixada
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --no-self-update
+      - name: Ferramentas de sistema que os testes usam
+        run: |
+          # openssl gera a autoridade TLS de teste na hora; sqlite3, curl e jq são usados por scripts de prova.
+          for f in openssl sqlite3 curl jq; do command -v "$f" >/dev/null || faltam="$faltam $f"; done
+          if [ -n "${faltam:-}" ]; then sudo apt-get update -qq && sudo apt-get install -y -qq openssl sqlite3 curl jq; fi
+      - name: Cache do índice e dos fontes das dependências
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-fontes-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-fontes-${{ runner.os }}-
+      - name: Memória disponível (para diagnóstico)
+        run: free -m
+      - name: Testes do pacote
+        # O grupo com agente real (tests/real.rs) só roda com MOTOR_TESTE_REAL=1
+        # e chave de fornecedor: fica de fora de propósito.
+        run: cargo test -p "${{ matrix.pacote }}" --locked
+
+  testes-node:
+    name: Testes de tela e de casca (node --test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Portal (unidade, sem navegador)
+        run: node --test portal-testes/*.test.mjs
+      - name: Desktop, celular e extensão
+        run: node --test desktop-testes/*.test.mjs mobile-testes/*.test.mjs extensao-testes/*.test.mjs
+      - name: Testes dos scripts
+        run: node --test scripts/*.test.mjs
+      # Os testes de ponta a ponta com navegador (portal-testes/e2e-*.mjs,
+      # *-playwright.mjs) precisam de Chrome, Playwright e dos executáveis de
+      # lançamento. Não entram aqui enquanto o Playwright não for dependência
+      # declarada do repositório.
+
+  conferencias:
+    name: Higiene, esquema e publicação
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Toolchain fixada (o gate chama `cargo metadata` para conferir licenças)
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --no-self-update
+      - name: Cache do índice e dos fontes das dependências
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-fontes-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-fontes-${{ runner.os }}-
+      - name: Conferência de publicação (segredo, caminho de máquina, dado interno)
+        run: node scripts/conferir-publicacao.mjs
+      - name: Gate de higiene, licenças e proveniência
+        run: node scripts/gate-p10.mjs
+      - name: Esquema da API contra as rotas do código
+        run: node scripts/validar-esquema-api-v1.mjs
+      - name: Habilidades de fábrica
+        run: node scripts/validar-habilidades-fabrica.mjs

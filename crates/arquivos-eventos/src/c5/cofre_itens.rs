@@ -1,0 +1,1009 @@
+//! Item do cofre para uso por agente (M-a, migração 084; `docs/cofre-e-modo-codigo.md` §2.1–§2.5).
+//!
+//! - **Modelo do item**: `tipo` (senha · env · api · oauth), `uso` (intermediado · processo),
+//!   `alvos` (origens `https://host[:porta]` e `conector:<slug>` onde o servidor aceita pôr o valor)
+//!   e `area_id` (nulo = todas as áreas do dono). Quem gere: o dono da chave pessoal; nas chaves do
+//!   time, restritas e de app, administrador.
+//! - **Concessão**: quem pode usar além do dono, por pessoa ou por agente (funcionário), com área e
+//!   prazo opcionais. Imutável; revogação uma vez só, com o motivo conferido no banco.
+//! - **Regra de uso pelo agente** (decisão registrada): o agente de uma conversa da pessoa `P`
+//!   (funcionário `F`, ou nenhum) usa o item `K` se a área confere e (`K` é chave pessoal de `P`, ou
+//!   há concessão viva de `K` para `P`, ou para `F`). Chave do time, restrita ou de app só chega a
+//!   agente por concessão: ver a chave na tela não basta para um agente usá-la.
+//! - **Abertura**: só pelo servidor, conferindo `uso` e `alvo` (intermediado: a origem tem de estar
+//!   em `alvos`; processo: `uso = processo`). Toda abertura, aceita ou negada, vai à auditoria do C5
+//!   sem valor, com `como` (`intermediado:<host>`, `processo:<executável>`, `conector:<slug>`).
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::*;
+
+/// Teto de alvos por item (o CHECK da 084 também barra acima disso).
+pub const MAX_ALVOS_ITEM_COFRE: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoItemCofre {
+    Senha,
+    Env,
+    Api,
+    Oauth,
+}
+
+impl TipoItemCofre {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Senha => "senha",
+            Self::Env => "env",
+            Self::Api => "api",
+            Self::Oauth => "oauth",
+        }
+    }
+
+    pub fn parsear(s: &str) -> Result<Self, ErroC5> {
+        match s.trim() {
+            "senha" => Ok(Self::Senha),
+            "env" => Ok(Self::Env),
+            "api" => Ok(Self::Api),
+            "oauth" => Ok(Self::Oauth),
+            _ => Err(ErroC5::invalido(
+                "chave.tipo_invalido",
+                "Tipo do item: senha, env, api ou oauth.",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsoItemCofre {
+    /// O valor só abre no servidor e vai direto ao destino (padrão).
+    Intermediado,
+    /// O valor vai ao ambiente de um processo do agente (`orq-chave NOME -- comando`). O agente
+    /// consegue ler se quiser: escolha explícita, com aviso na tela.
+    Processo,
+}
+
+impl UsoItemCofre {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intermediado => "intermediado",
+            Self::Processo => "processo",
+        }
+    }
+
+    pub fn parsear(s: &str) -> Result<Self, ErroC5> {
+        match s.trim() {
+            "intermediado" => Ok(Self::Intermediado),
+            "processo" => Ok(Self::Processo),
+            _ => Err(ErroC5::invalido(
+                "chave.uso_invalido",
+                "Uso do item: intermediado ou processo.",
+            )),
+        }
+    }
+}
+
+/// O que o dono define sobre o item, sem o valor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeloItemCofre {
+    pub tipo: TipoItemCofre,
+    pub uso: UsoItemCofre,
+    #[serde(default)]
+    pub alvos: Vec<String>,
+    #[serde(default)]
+    pub area_id: Option<String>,
+}
+
+/// Normaliza um alvo: `https://host[:porta]` (sem caminho, consulta, credencial nem fragmento; host
+/// em minúsculas) ou `conector:<slug>` (`[a-z0-9-]`, até 60).
+pub fn normalizar_alvo_cofre(alvo: &str) -> Result<String, ErroC5> {
+    let a = alvo.trim();
+    let invalido = || {
+        ErroC5::invalido(
+            "chave.alvo_invalido",
+            "Alvo do item: https://host[:porta] ou conector:<slug>.",
+        )
+    };
+    if let Some(slug) = a.strip_prefix("conector:") {
+        let ok = !slug.is_empty()
+            && slug.len() <= 60
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        return if ok {
+            Ok(format!("conector:{slug}"))
+        } else {
+            Err(invalido())
+        };
+    }
+    let resto = a.strip_prefix("https://").ok_or_else(invalido)?;
+    let resto = resto.strip_suffix('/').unwrap_or(resto);
+    if resto.is_empty()
+        || resto.len() > 253 + 6
+        || resto.contains(['/', '?', '#', '@', ' ', '\\'])
+        || contem_controle_ou_m73(resto)
+    {
+        return Err(invalido());
+    }
+    let (host, porta) = match resto.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (resto, None),
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !host.starts_with('.')
+        && !host.ends_with('.');
+    let porta_ok = porta.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    if !host_ok || !porta_ok {
+        return Err(invalido());
+    }
+    let host = host.to_ascii_lowercase();
+    Ok(match porta {
+        Some(p) if p != "443" => format!("https://{host}:{p}"),
+        _ => format!("https://{host}"),
+    })
+}
+
+/// Origem (`https://host[:porta]`) de uma URL, para conferir contra os alvos do item.
+pub fn origem_de_url_cofre(url: &str) -> Option<String> {
+    let resto = url.trim().strip_prefix("https://")?;
+    let fim = resto.find(['/', '?', '#']).unwrap_or(resto.len());
+    let autoridade = resto.get(..fim)?;
+    if autoridade.contains('@') {
+        return None;
+    }
+    normalizar_alvo_cofre(&format!("https://{autoridade}")).ok()
+}
+
+/// A quem a concessão vale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tipo", content = "id", rename_all = "snake_case")]
+pub enum AQuemConcessao {
+    Pessoa(String),
+    Funcionario(i64),
+}
+
+impl AQuemConcessao {
+    fn tipo(&self) -> &'static str {
+        match self {
+            Self::Pessoa(_) => "pessoa",
+            Self::Funcionario(_) => "funcionario",
+        }
+    }
+
+    fn id(&self) -> String {
+        match self {
+            Self::Pessoa(p) => p.trim().to_owned(),
+            Self::Funcionario(f) => f.to_string(),
+        }
+    }
+}
+
+/// Concessão como a tela vê (sem valor, sem desafio).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcessaoCofre {
+    pub concessao_id: String,
+    pub chave_id: String,
+    pub a_quem_tipo: String,
+    pub a_quem_id: String,
+    pub concedida_por: String,
+    pub area_id: Option<String>,
+    pub expira_em: Option<i64>,
+    pub criada_em: i64,
+    pub revogada_em: Option<i64>,
+    pub motivo_revogacao: Option<String>,
+}
+
+/// Pedido de concessão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PedidoConcessaoCofre {
+    pub a_quem: AQuemConcessao,
+    #[serde(default)]
+    pub area_id: Option<String>,
+    #[serde(default)]
+    pub expira_em: Option<i64>,
+}
+
+/// Quem pede para usar o item: a pessoa dona da conversa, o agente (funcionário) e a área.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsuarioItemCofre {
+    pub pessoa: String,
+    pub funcionario_id: Option<i64>,
+    pub area_id: String,
+}
+
+/// O que o agente pode saber do item: nunca o valor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemParaAgente {
+    pub chave_id: String,
+    pub nome: String,
+    pub tipo: TipoItemCofre,
+    pub uso: UsoItemCofre,
+    pub alvos: Vec<String>,
+}
+
+/// Como o valor vai sair do servidor, conferido antes de abrir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaidaItemCofre {
+    /// O servidor põe o valor numa chamada a esta URL (`orq.http`).
+    Intermediado { url: String },
+    /// O servidor põe o valor no cabeçalho de um conector.
+    Conector { slug: String },
+    /// O motor põe o valor no ambiente deste executável (só o nome, sem caminho nem argumentos).
+    Processo { executavel: String },
+}
+
+impl SaidaItemCofre {
+    fn como(&self) -> String {
+        match self {
+            Self::Intermediado { url } => format!(
+                "intermediado:{}",
+                origem_de_url_cofre(url).unwrap_or_else(|| "?".to_owned())
+            ),
+            Self::Conector { slug } => format!("conector:{slug}"),
+            Self::Processo { executavel } => format!("processo:{executavel}"),
+        }
+    }
+}
+
+/// Valor aberto para uma saída conferida. Sem `Debug` com valor.
+pub struct ValorItemCofre {
+    pub item: ItemParaAgente,
+    pub valor: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for ValorItemCofre {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValorItemCofre")
+            .field("item", &self.item)
+            .field("valor", &"[REDACTED]")
+            .finish()
+    }
+}
+
+type LinhaItem = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn alvos_de(json_txt: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(json_txt).unwrap_or_default()
+}
+
+fn validar_area(area: &str) -> Result<String, ErroC5> {
+    validar_identificador_simples(area, "area_id", 64)
+}
+
+impl RepositorioC5 {
+    /// Escopo e dono da chave, para conferir quem gere.
+    async fn escopo_e_dono_chave(&self, chave_id: &str) -> Result<(String, String), ErroC5> {
+        let id = validar_identificador_simples(chave_id, "chave_id", 128)?;
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT escopo, dono_ou_app_id FROM chaves_cofre WHERE id = ?1",
+        )
+        .bind(&id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("escopo_e_dono_chave", e))?
+        .ok_or_else(|| ErroC5::nao_encontrado("chave.nao_encontrada", "Chave não encontrada."))
+    }
+
+    async fn exigir_gestor_chave(
+        &self,
+        pessoa: &str,
+        papel: PapelConta,
+        chave_id: &str,
+    ) -> Result<(), ErroC5> {
+        let (escopo, dono) = self.escopo_e_dono_chave(chave_id).await?;
+        let pode = if escopo == "pessoal" {
+            dono == pessoa.trim()
+        } else {
+            papel.eh_administrador()
+        };
+        if pode {
+            Ok(())
+        } else {
+            Err(ErroC5::proibido(
+                "chave.sem_gestao",
+                "Só o dono da chave pessoal, ou administrador nas chaves do time, mexe neste item.",
+            ))
+        }
+    }
+
+    /// Grava uma linha de auditoria do item; falha de gravação não aborta a operação.
+    async fn auditar_item(&self, entrada: EntradaAuditoriaC5) {
+        let _ = self.registrar_auditoria_c5(&entrada).await;
+    }
+
+    /// Define tipo, uso, alvos e área de um item. `senha` nunca vai a processo (o banco também
+    /// recusa). Trocar o modelo não mexe no valor.
+    pub async fn definir_modelo_item(
+        &self,
+        pessoa: &str,
+        papel: PapelConta,
+        chave_id: &str,
+        modelo: &ModeloItemCofre,
+        agora_s: i64,
+    ) -> Result<(), ErroC5> {
+        self.exigir_gestor_chave(pessoa, papel, chave_id).await?;
+        if modelo.tipo == TipoItemCofre::Senha && modelo.uso == UsoItemCofre::Processo {
+            return Err(ErroC5::invalido(
+                "chave.senha_nao_vai_a_processo",
+                "Senha de site é preenchida pelo servidor no navegador; não vai a processo do agente.",
+            ));
+        }
+        if modelo.alvos.len() > MAX_ALVOS_ITEM_COFRE {
+            return Err(ErroC5::invalido(
+                "chave.alvos_demais",
+                format!("Até {MAX_ALVOS_ITEM_COFRE} alvos por item."),
+            ));
+        }
+        let mut alvos = Vec::with_capacity(modelo.alvos.len());
+        for a in &modelo.alvos {
+            let n = normalizar_alvo_cofre(a)?;
+            if !alvos.contains(&n) {
+                alvos.push(n);
+            }
+        }
+        let area = modelo.area_id.as_deref().map(validar_area).transpose()?;
+        let alvos_json = serde_json::to_string(&alvos)
+            .map_err(|e| ErroC5::interno("chave.alvos_json", e.to_string()))?;
+        sqlx::query(
+            "UPDATE chaves_cofre SET tipo = ?2, uso = ?3, alvos_json = ?4, area_id = ?5 WHERE id = ?1",
+        )
+        .bind(chave_id.trim())
+        .bind(modelo.tipo.as_str())
+        .bind(modelo.uso.as_str())
+        .bind(&alvos_json)
+        .bind(&area)
+        .execute(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("definir_modelo_item", e))?;
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: pessoa.trim().to_owned(),
+            area_id: area.as_deref().unwrap_or("").to_owned(),
+            acao: "modelo_definido".to_owned(),
+            alvo: chave_id.trim().to_owned(),
+            motivo: String::new(),
+            resultado: "ok".to_owned(),
+            detalhes: json!({
+                "tipo": modelo.tipo.as_str(),
+                "uso": modelo.uso.as_str(),
+                "alvos": alvos,
+            }),
+            criado_em: agora_s,
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Concede o uso de um item a uma pessoa ou a um agente. Quem concede é quem gere a chave.
+    pub async fn conceder_item(
+        &self,
+        pessoa: &str,
+        papel: PapelConta,
+        chave_id: &str,
+        pedido: &PedidoConcessaoCofre,
+        agora_s: i64,
+    ) -> Result<ConcessaoCofre, ErroC5> {
+        self.exigir_gestor_chave(pessoa, papel, chave_id).await?;
+        let a_quem_id = match &pedido.a_quem {
+            AQuemConcessao::Pessoa(p) => validar_identificador_simples(p, "pessoa", 128)?,
+            AQuemConcessao::Funcionario(f) if *f > 0 => f.to_string(),
+            AQuemConcessao::Funcionario(_) => {
+                return Err(ErroC5::invalido(
+                    "concessao.funcionario_invalido",
+                    "Agente inexistente.",
+                ));
+            }
+        };
+        if let AQuemConcessao::Pessoa(_) = &pedido.a_quem {
+            let ativa: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM auth_contas WHERE pessoa = ?1 AND estado = 'ativa' \
+                    AND escopo_acesso = 'completo'",
+            )
+            .bind(&a_quem_id)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| mapear_erro_sqlx("conceder_item pessoa", e))?;
+            if ativa.is_none() {
+                return Err(ErroC5::invalido(
+                    "concessao.pessoa_inativa",
+                    "Só pessoa ativa, com acesso completo, recebe item do cofre.",
+                ));
+            }
+        }
+        if pedido.expira_em.is_some_and(|e| e <= agora_s) {
+            return Err(ErroC5::invalido(
+                "concessao.prazo_passado",
+                "O prazo tem de ser no futuro.",
+            ));
+        }
+        let area = pedido.area_id.as_deref().map(validar_area).transpose()?;
+        let concessao_id = format!("ccf_{}", gerar_token_csprng_hex(16)?);
+        sqlx::query(
+            "INSERT INTO cofre_concessoes (concessao_id, chave_id, a_quem_tipo, a_quem_id, \
+                 concedida_por, area_id, expira_em, criada_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&concessao_id)
+        .bind(chave_id.trim())
+        .bind(pedido.a_quem.tipo())
+        .bind(&a_quem_id)
+        .bind(pessoa.trim())
+        .bind(&area)
+        .bind(pedido.expira_em)
+        .bind(agora_s)
+        .execute(&self.pool_nucleo)
+        .await
+        .map_err(|e| {
+            let txt = e.to_string();
+            if txt.contains("UNIQUE") {
+                ErroC5::conflito(
+                    "concessao.ja_existe",
+                    "Já há uma concessão viva deste item para quem foi escolhido.",
+                )
+            } else if txt.contains("concessao.a_si_mesmo") {
+                ErroC5::invalido("concessao.a_si_mesmo", "Ninguém concede a si mesmo.")
+            } else {
+                mapear_erro_sqlx("conceder_item", e)
+            }
+        })?;
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: pessoa.trim().to_owned(),
+            area_id: area.as_deref().unwrap_or("").to_owned(),
+            acao: "concessao_criada".to_owned(),
+            alvo: chave_id.trim().to_owned(),
+            motivo: String::new(),
+            resultado: "ok".to_owned(),
+            detalhes: json!({ "concessao_id": concessao_id, "a_quem_tipo": pedido.a_quem.tipo(),
+                    "a_quem_id": pedido.a_quem.id() }),
+            criado_em: agora_s,
+        })
+        .await;
+        Ok(ConcessaoCofre {
+            concessao_id,
+            chave_id: chave_id.trim().to_owned(),
+            a_quem_tipo: pedido.a_quem.tipo().to_owned(),
+            a_quem_id,
+            concedida_por: pessoa.trim().to_owned(),
+            area_id: area,
+            expira_em: pedido.expira_em,
+            criada_em: agora_s,
+            revogada_em: None,
+            motivo_revogacao: None,
+        })
+    }
+
+    /// Revoga uma concessão. O motivo sai de quem pede: quem concedeu (`dono`), a pessoa que
+    /// recebeu (`quem_recebeu`) ou administrador. O banco confere de novo.
+    pub async fn revogar_concessao_item(
+        &self,
+        pessoa: &str,
+        papel: PapelConta,
+        concessao_id: &str,
+        agora_s: i64,
+    ) -> Result<(), ErroC5> {
+        let id = validar_identificador_simples(concessao_id, "concessao_id", 64)?;
+        let linha: Option<(String, String, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT chave_id, a_quem_tipo, a_quem_id, concedida_por, revogada_em \
+               FROM cofre_concessoes WHERE concessao_id = ?1",
+        )
+        .bind(&id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("revogar_concessao_item", e))?;
+        let Some((chave_id, a_quem_tipo, a_quem_id, concedida_por, revogada_em)) = linha else {
+            return Err(ErroC5::nao_encontrado(
+                "concessao.nao_encontrada",
+                "Concessão não encontrada.",
+            ));
+        };
+        if revogada_em.is_some() {
+            return Err(ErroC5::conflito(
+                "concessao.ja_revogada",
+                "Esta concessão já foi revogada.",
+            ));
+        }
+        let quem = pessoa.trim();
+        let motivo = if quem == concedida_por {
+            "dono"
+        } else if a_quem_tipo == "pessoa" && quem == a_quem_id {
+            "quem_recebeu"
+        } else if papel.eh_administrador() {
+            "administrador"
+        } else {
+            return Err(ErroC5::proibido(
+                "concessao.revogacao_nao_permitida",
+                "Revoga quem concedeu, quem recebeu ou administrador.",
+            ));
+        };
+        sqlx::query(
+            "UPDATE cofre_concessoes SET revogada_em = ?2, revogada_por = ?3, motivo_revogacao = ?4 \
+              WHERE concessao_id = ?1 AND revogada_em IS NULL",
+        )
+        .bind(&id)
+        .bind(agora_s)
+        .bind(quem)
+        .bind(motivo)
+        .execute(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("revogar_concessao_item update", e))?;
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: quem.trim().to_owned(),
+            area_id: String::new(),
+            acao: "concessao_revogada".to_owned(),
+            alvo: chave_id.clone(),
+            motivo: motivo.to_owned(),
+            resultado: "ok".to_owned(),
+            detalhes: json!({ "concessao_id": id }),
+            criado_em: agora_s,
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Concessões de um item (vivas e revogadas), para quem gere a chave.
+    pub async fn listar_concessoes_item(
+        &self,
+        pessoa: &str,
+        papel: PapelConta,
+        chave_id: &str,
+    ) -> Result<Vec<ConcessaoCofre>, ErroC5> {
+        self.exigir_gestor_chave(pessoa, papel, chave_id).await?;
+        type Linha = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            i64,
+            Option<i64>,
+            Option<String>,
+        );
+        let linhas: Vec<Linha> = sqlx::query_as(
+            "SELECT concessao_id, chave_id, a_quem_tipo, a_quem_id, concedida_por, area_id, \
+                    expira_em, criada_em, revogada_em, motivo_revogacao \
+               FROM cofre_concessoes WHERE chave_id = ?1 \
+              ORDER BY (revogada_em IS NOT NULL), criada_em DESC, concessao_id",
+        )
+        .bind(chave_id.trim())
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("listar_concessoes_item", e))?;
+        Ok(linhas
+            .into_iter()
+            .map(|l| ConcessaoCofre {
+                concessao_id: l.0,
+                chave_id: l.1,
+                a_quem_tipo: l.2,
+                a_quem_id: l.3,
+                concedida_por: l.4,
+                area_id: l.5,
+                expira_em: l.6,
+                criada_em: l.7,
+                revogada_em: l.8,
+                motivo_revogacao: l.9,
+            })
+            .collect())
+    }
+
+    /// Item que o agente pode usar, sem valor (regra no topo do módulo). `None` se não há.
+    async fn linha_item_para_agente(
+        &self,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        agora_s: i64,
+    ) -> Result<Option<LinhaItem>, ErroC5> {
+        let pessoa = validar_identificador_simples(&usuario.pessoa, "pessoa", 128)?;
+        let area = validar_area(&usuario.area_id)?;
+        let nome_ok = validar_nome_chave(nome)?;
+        let func = usuario
+            .funcionario_id
+            .filter(|f| *f > 0)
+            .map(|f| f.to_string());
+        sqlx::query_as::<_, LinhaItem>(
+            "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
+                    k.tipo, k.uso, k.alvos_json \
+               FROM chaves_cofre k \
+              WHERE k.nome = ?1 \
+                AND (k.expira_em IS NULL OR k.expira_em > ?4) \
+                AND (k.area_id IS NULL OR k.area_id = ?3) \
+                AND ( (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?2) \
+                   OR EXISTS (SELECT 1 FROM cofre_concessoes c \
+                               WHERE c.chave_id = k.id AND c.revogada_em IS NULL \
+                                 AND (c.expira_em IS NULL OR c.expira_em > ?4) \
+                                 AND (c.area_id IS NULL OR c.area_id = ?3) \
+                                 AND ((c.a_quem_tipo = 'pessoa' AND c.a_quem_id = ?2) \
+                                   OR (c.a_quem_tipo = 'funcionario' AND c.a_quem_id = ?5))) ) \
+              ORDER BY (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?2) DESC, \
+                       CASE k.escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 \
+                                     WHEN 'time' THEN 2 ELSE 3 END, k.id \
+              LIMIT 1",
+        )
+        .bind(&nome_ok)
+        .bind(&pessoa)
+        .bind(&area)
+        .bind(agora_s)
+        .bind(func)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("linha_item_para_agente", e))
+    }
+
+    fn item_da_linha(l: &LinhaItem) -> Result<ItemParaAgente, ErroC5> {
+        Ok(ItemParaAgente {
+            chave_id: l.0.clone(),
+            nome: l.1.clone(),
+            tipo: TipoItemCofre::parsear(&l.6)?,
+            uso: UsoItemCofre::parsear(&l.7)?,
+            alvos: alvos_de(&l.8),
+        })
+    }
+
+    /// O que o agente sabe do item (nome, tipo, uso, alvos), sem abrir o valor.
+    pub async fn item_para_agente(
+        &self,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        agora_s: i64,
+    ) -> Result<ItemParaAgente, ErroC5> {
+        let linha = self.linha_item_para_agente(usuario, nome, agora_s).await?;
+        match linha {
+            Some(l) => Self::item_da_linha(&l),
+            None => Err(ErroC5::nao_encontrado(
+                "chave.nao_encontrada",
+                "Não há item com este nome liberado para este agente nesta área.",
+            )),
+        }
+    }
+
+    /// Abre o valor para uma saída conferida (§2.3): a origem da URL tem de estar nos alvos
+    /// (intermediado), o conector tem de estar nos alvos, ou o item tem de ser `uso = processo`.
+    /// `senha` nunca abre aqui (é do navegador). Aceita ou negada, a tentativa vai à auditoria.
+    pub async fn abrir_item_para_saida(
+        &self,
+        cofre_hkdf: &Cofre,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        saida: &SaidaItemCofre,
+        agora_s: i64,
+    ) -> Result<ValorItemCofre, ErroC5> {
+        let como = saida.como();
+        let negar = |codigo: &str, msg: &str| ErroC5::proibido(codigo.to_owned(), msg.to_owned());
+        let resultado = async {
+            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+                return Err(ErroC5::nao_encontrado(
+                    "chave.nao_encontrada",
+                    "Não há item com este nome liberado para este agente nesta área.",
+                ));
+            };
+            let item = Self::item_da_linha(&l)?;
+            if item.tipo == TipoItemCofre::Senha {
+                return Err(negar(
+                    "chave.senha_so_no_navegador",
+                    "Senha de site só é preenchida pelo servidor no navegador.",
+                ));
+            }
+            match saida {
+                SaidaItemCofre::Intermediado { url } => {
+                    let origem = origem_de_url_cofre(url).ok_or_else(|| {
+                        negar(
+                            "chave.url_invalida",
+                            "A URL tem de ser https://, sem usuário nem senha.",
+                        )
+                    })?;
+                    if !item.alvos.contains(&origem) {
+                        return Err(negar(
+                            "chave.alvo_nao_permitido",
+                            "Este item não pode ser enviado a esta origem (não está nos alvos dele).",
+                        ));
+                    }
+                }
+                SaidaItemCofre::Conector { slug } => {
+                    if !item.alvos.contains(&format!("conector:{slug}")) {
+                        return Err(negar(
+                            "chave.alvo_nao_permitido",
+                            "Este item não está liberado para este conector.",
+                        ));
+                    }
+                }
+                SaidaItemCofre::Processo { executavel } => {
+                    if item.uso != UsoItemCofre::Processo {
+                        return Err(negar(
+                            "chave.uso_nao_processo",
+                            "Este item é só intermediado: não vai a processo do agente. O dono pode mudar para \"processo\", com o aviso de que o agente consegue ler.",
+                        ));
+                    }
+                    let exe_ok = !executavel.is_empty()
+                        && executavel.len() <= 80
+                        && !executavel.contains(['/', '\\', ' '])
+                        && !contem_controle_ou_m73(executavel);
+                    if !exe_ok {
+                        return Err(ErroC5::invalido(
+                            "chave.executavel_invalido",
+                            "Informe só o nome do executável.",
+                        ));
+                    }
+                }
+            }
+            let escopo = EscopoChaveC5::parsear(&l.2)?;
+            if TipoValorChave::parsear(&l.4)? != TipoValorChave::SecretoLocal {
+                return Err(ErroC5::novo(
+                    501,
+                    "chave.referencia_externa",
+                    "Item de cofre externo ainda não abre por aqui.",
+                    false,
+                ));
+            }
+            let Some(aberto) = cofre_hkdf.abrir_no_escopo(&escopo_hkdf_chave(escopo, &l.3), &l.5)
+            else {
+                return Err(ErroC5::interno(
+                    "chave.decifragem_falhou",
+                    "Não foi possível decifrar o segredo no escopo autorizado.",
+                ));
+            };
+            Ok(ValorItemCofre {
+                item,
+                valor: Zeroizing::new(aberto),
+            })
+        }
+        .await;
+        let (res_txt, motivo, alvo) = match &resultado {
+            Ok(v) => ("resolvida", String::new(), v.item.chave_id.clone()),
+            Err(e) => ("negada", e.codigo.clone(), nome.trim().to_owned()),
+        };
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: usuario.pessoa.trim().to_owned(),
+            area_id: usuario.area_id.clone(),
+            acao: "usar_agente".to_owned(),
+            alvo,
+            motivo,
+            resultado: res_txt.to_owned(),
+            detalhes: json!({ "como": como, "funcionario_id": usuario.funcionario_id }),
+            criado_em: agora_s,
+        })
+        .await;
+        resultado
+    }
+
+    /// Abre um item para o cabeçalho de um conector (F8, migração 085): `conector:<slug>` tem de
+    /// estar nos alvos do item; `senha` nunca. Não passa pela regra de agente: o conector é da
+    /// instalação e quem o usa já passou pelo nível do conector. Auditado sem valor.
+    pub async fn abrir_item_para_conector(
+        &self,
+        cofre_hkdf: &Cofre,
+        chave_id: &str,
+        slug: &str,
+        agora_s: i64,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        let id = validar_identificador_simples(chave_id, "chave_id", 128)?;
+        let resultado = self
+            .abrir_item_conector_sem_auditoria(cofre_hkdf, &id, slug, agora_s)
+            .await;
+        let (res_txt, motivo) = match &resultado {
+            Ok(_) => ("resolvida", String::new()),
+            Err(e) => ("negada", e.codigo.clone()),
+        };
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: "_sistema".to_owned(),
+            area_id: String::new(),
+            acao: "usar_conector".to_owned(),
+            alvo: id.clone(),
+            motivo,
+            resultado: res_txt.to_owned(),
+            detalhes: json!({ "como": format!("conector:{slug}") }),
+            criado_em: agora_s,
+        })
+        .await;
+        resultado
+    }
+
+    /// O valor do item para a redação de saída do modo código (só mascara o que o script pode
+    /// ver; o valor nunca sai do servidor): as mesmas regras de [`Self::abrir_item_para_conector`]
+    /// sem auditar `usar_conector`, que é de quando o conector usa a chave de verdade.
+    pub async fn abrir_item_para_redacao(
+        &self,
+        cofre_hkdf: &Cofre,
+        chave_id: &str,
+        slug: &str,
+        agora_s: i64,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        let id = validar_identificador_simples(chave_id, "chave_id", 128)?;
+        self.abrir_item_conector_sem_auditoria(cofre_hkdf, &id, slug, agora_s)
+            .await
+    }
+
+    async fn abrir_item_conector_sem_auditoria(
+        &self,
+        cofre_hkdf: &Cofre,
+        id: &str,
+        slug: &str,
+        agora_s: i64,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        let linha: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT escopo, dono_ou_app_id, tipo_valor, valor_enc, tipo, alvos_json \
+               FROM chaves_cofre WHERE id = ?1 AND (expira_em IS NULL OR expira_em > ?2)",
+        )
+        .bind(id)
+        .bind(agora_s)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("abrir_item_para_conector", e))?;
+        let Some((escopo, dono, tipo_valor, valor_enc, tipo, alvos_json)) = linha else {
+            return Err(ErroC5::nao_encontrado(
+                "chave.nao_encontrada",
+                "A chave ligada ao conector não existe mais ou venceu.",
+            ));
+        };
+        if TipoItemCofre::parsear(&tipo)? == TipoItemCofre::Senha {
+            return Err(ErroC5::proibido(
+                "chave.senha_so_no_navegador",
+                "Senha de site só é preenchida pelo servidor no navegador.",
+            ));
+        }
+        if !alvos_de(&alvos_json).contains(&format!("conector:{slug}")) {
+            return Err(ErroC5::proibido(
+                "chave.alvo_nao_permitido",
+                "Esta chave não está liberada para este conector (falta conector:<slug> nos alvos).",
+            ));
+        }
+        if TipoValorChave::parsear(&tipo_valor)? != TipoValorChave::SecretoLocal {
+            return Err(ErroC5::novo(
+                501,
+                "chave.referencia_externa",
+                "Item de cofre externo ainda não abre por aqui.",
+                false,
+            ));
+        }
+        let escopo = EscopoChaveC5::parsear(&escopo)?;
+        cofre_hkdf
+            .abrir_no_escopo(&escopo_hkdf_chave(escopo, &dono), &valor_enc)
+            .map(Zeroizing::new)
+            .ok_or_else(|| {
+                ErroC5::interno(
+                    "chave.decifragem_falhou",
+                    "Não foi possível decifrar o segredo no escopo autorizado.",
+                )
+            })
+    }
+}
+
+/// Resultado de um lote de re-cifra para a versão ativa da chave-mestra.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumoRecifra {
+    /// Valores re-cifrados neste lote.
+    pub recifrados: u64,
+    /// Valores que não abriram (falta a versão deles na configuração).
+    pub falhas: u64,
+    /// Quantos ainda estão fora da versão ativa depois do lote.
+    pub faltam: u64,
+}
+
+impl ResumoRecifra {
+    pub fn somar(&mut self, outro: ResumoRecifra) {
+        self.recifrados += outro.recifrados;
+        self.falhas += outro.falhas;
+        self.faltam += outro.faltam;
+    }
+}
+
+/// Padrão `LIKE` dos valores já na versão ativa.
+fn padrao_versao_ativa(cofre: &Cofre) -> Option<String> {
+    cofre.versao_ativa().map(|v| format!("v2:{v}:%"))
+}
+
+impl RepositorioC5 {
+    /// Re-cifra até `limite` valores de `chaves_cofre` (só `secreto_local`) e de
+    /// `cofres_externos.credencial_enc` para a versão ativa, no escopo de cada um. A ordem é
+    /// aleatória: um valor que não abre não trava o resto. A troca só vale se o valor não mudou
+    /// no meio (compara o antigo). Valor nunca sai daqui.
+    pub async fn recifrar_lote_c5(
+        &self,
+        cofre: &Cofre,
+        limite: u32,
+    ) -> Result<ResumoRecifra, ErroC5> {
+        let Some(padrao) = padrao_versao_ativa(cofre) else {
+            return Ok(ResumoRecifra::default());
+        };
+        let mut r = ResumoRecifra::default();
+        let chaves: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, escopo, dono_ou_app_id, valor_enc FROM chaves_cofre \
+              WHERE tipo_valor = 'secreto_local' AND valor_enc NOT LIKE ?1 \
+              ORDER BY random() LIMIT ?2",
+        )
+        .bind(&padrao)
+        .bind(i64::from(limite))
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5", e))?;
+        for (id, escopo, dono, velho) in chaves {
+            let Ok(esc) = EscopoChaveC5::parsear(&escopo) else {
+                r.falhas += 1;
+                continue;
+            };
+            match cofre.recifrar_no_escopo(&escopo_hkdf_chave(esc, &dono), &velho) {
+                Ok(Some(novo)) => {
+                    let feito = sqlx::query(
+                        "UPDATE chaves_cofre SET valor_enc = ?1 WHERE id = ?2 AND valor_enc = ?3",
+                    )
+                    .bind(&novo)
+                    .bind(&id)
+                    .bind(&velho)
+                    .execute(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5", e))?;
+                    r.recifrados += feito.rows_affected();
+                }
+                Ok(None) => {}
+                Err(_) => r.falhas += 1,
+            }
+        }
+        let restam =
+            limite.saturating_sub(u32::try_from(r.recifrados + r.falhas).unwrap_or(u32::MAX));
+        let cofres: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, escopo, dono_pessoa, credencial_enc FROM cofres_externos \
+              WHERE credencial_enc IS NOT NULL AND credencial_enc NOT LIKE ?1 \
+              ORDER BY random() LIMIT ?2",
+        )
+        .bind(&padrao)
+        .bind(i64::from(restam))
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5", e))?;
+        for (id, escopo, dono, velho) in cofres {
+            let Ok(esc) = EscopoCofreC5::parsear(&escopo) else {
+                r.falhas += 1;
+                continue;
+            };
+            let escopo_hkdf = escopo_hkdf_cofre(esc, dono.as_deref(), &id);
+            match cofre.recifrar_no_escopo(&escopo_hkdf, &velho) {
+                Ok(Some(novo)) => {
+                    let feito = sqlx::query(
+                        "UPDATE cofres_externos SET credencial_enc = ?1 \
+                          WHERE id = ?2 AND credencial_enc = ?3",
+                    )
+                    .bind(&novo)
+                    .bind(&id)
+                    .bind(&velho)
+                    .execute(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5", e))?;
+                    r.recifrados += feito.rows_affected();
+                }
+                Ok(None) => {}
+                Err(_) => r.falhas += 1,
+            }
+        }
+        let faltam: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM chaves_cofre \
+                      WHERE tipo_valor = 'secreto_local' AND valor_enc NOT LIKE ?1) \
+                  + (SELECT COUNT(*) FROM cofres_externos \
+                      WHERE credencial_enc IS NOT NULL AND credencial_enc NOT LIKE ?1)",
+        )
+        .bind(&padrao)
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5", e))?;
+        r.faltam = u64::try_from(faltam).unwrap_or(0);
+        Ok(r)
+    }
+}

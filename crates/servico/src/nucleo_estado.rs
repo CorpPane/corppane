@@ -1,0 +1,3820 @@
+//! Estado unificado do domínio N2 (`NucleoDominio`): abre e migra o split SQLite
+//! (`nucleo.db` v49, `eventos.db` v3, `busca.db` v1), instancia os serviços dos 11 crates
+//! das Ondas 0–9 + os 5 serviços de `nucleo-redesenho` e os conecta ao `ServidorMcp`
+//! (fail-closed com `ValidadorConversaMcp` real sobre SQLite).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nucleo_agenda::agendados::{
+    AvisoSinoAgenda, ConversaAgenda, EntradaAgendarChat, FutAgenda, HostAgendados,
+    PedidoItemAgenda, PessoaAgenda, ServicoAgendados,
+};
+use nucleo_agenda::c6::avisos::GravidadeAviso;
+use nucleo_agenda::c6::redacao::RedatorSegredos;
+use nucleo_agenda::c6::repositorio::{NovoAvisoC6, RepositorioC6};
+use nucleo_agenda::gatilhos::{FutGatilho, HostGatilhos, ServicoGatilhos};
+use nucleo_agenda::rotina_aprovacao::{OpcoesChaveAprovacao, abrir_chave_de_aprovacao};
+use nucleo_agenda::rotinas_so::{
+    HostRotinasSo, PedidoExecucaoPc, RetornoDespachoPc, ServicoRotinasSo,
+};
+use nucleo_arquivos_eventos::c5::repositorio::RepositorioC5;
+use nucleo_arquivos_eventos::drive::{
+    ChamadorArea, OpcoesDrive, ServicoDrive, chamador_da_conversa,
+};
+use nucleo_arquivos_eventos::eventos::{EventoEmitido, OrigemEvento, ServicoEventos};
+use nucleo_arquivos_eventos::tarefas::{
+    AreaTarefa, EntradaCriarTarefa, GerenciadorTarefas, OndeTarefa, PessoaTarefa,
+};
+use nucleo_codemode::codemode::{EntradaCodigo, ServicoCodeMode};
+use nucleo_conectores::conectores::{
+    ConversaConector, EntradaUsarConector, EntradaVerConectores, EntregadorConversaConector,
+    PessoaConector, ServicoConectores,
+};
+use nucleo_conectores::mcp_cliente::{ClienteMcp, OpcoesClienteMcp};
+use nucleo_equipe::bastao::{PedidoBastao, ResultadoBastao};
+use nucleo_equipe::benchmarks::OpcoesAgentes;
+use nucleo_equipe::c3::repositorio::RepositorioC3;
+use nucleo_equipe::empresa::ServicoEquipe;
+use nucleo_equipe::memorias::{EntradaSalvarMemoria, FiltroBuscaMemoria, ServicoMemorias};
+use nucleo_equipe::trocas::DespachanteConversas;
+use nucleo_fundacao::Recusa;
+use nucleo_fundacao::cofre::Cofre;
+use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
+use nucleo_fundacao::ssrf::{
+    ConectorTransporte, DestinoPinado, EsquemaHttp, FluxoHttp, FutConectar, OpcoesPostHttp,
+    ResolvedorSistema, conectar_tcp_pinado, enviar_post_http_seguro_com,
+};
+use nucleo_mcp::jev_orq::{
+    ARQUIVO_LIVRO_JEV, ClienteJev, ClienteJevHttpSsrf, DisjuntorJev, LivroGastoJev, ProtocoloJev,
+    TETO_JEV_PADRAO_USD,
+};
+use nucleo_mcp::mcp::{
+    AnotacoesFerramenta, CatalogoMcp, ConfigMcp, ContextoChamadaMcp, DefinicaoFerramentaMcp,
+    FutMcp, MensagemSessaoPcLocal, PortaConectoresDiretosMcp, PortaDesktopMcp, PortaFerramentaMcp,
+    ServicosMcp, ServidorMcp, SessaoPcLocalLeitura, ValidadorConversaMcp, recusa_nao_implementada,
+};
+use nucleo_navegadores::c7::ErroC7;
+use nucleo_navegadores::c7::politica_cdp::{
+    ConfigPerfilNavegador, MotorNavegador as MotorCdp, TipoPerfil,
+};
+use nucleo_navegadores::c7::repositorio::RepositorioC7;
+use nucleo_navegadores::chrome::{ConfigChrome, HostChromeRascunho, ServicoChrome};
+use nucleo_navegadores::cliente_unico::SegredoClienteUds;
+use nucleo_navegadores::cookies_util::{CookieSanitizado, StorageOrigemSanitizado};
+use nucleo_navegadores::daemon::ClienteDaemonNavegador;
+use nucleo_navegadores::ditado::{
+    ConfigDitado, ErroMotorDitado, FutDitado, MotorDitado, PedidoMotorDitado, ResultadoMotorDitado,
+    ServicoDitado,
+};
+use nucleo_navegadores::nuvem::{HostNuvemNulo, ServicoNuvem};
+use nucleo_navegadores::nuvem_provedores::{
+    AdaptadorProvedores, ClienteHttpNuvem, ClienteHttpSsrf,
+};
+use nucleo_redesenho::computadores::{
+    AlvoNavegador, ConfigComputadores, FutComp, ModoNavegador, PortaExecutorNavegador,
+    ResultadoExecutor, ServicoComputadores,
+};
+use nucleo_redesenho::desktop::{NoDesktop, PedidoProcessamento, ServicoDesktop};
+use nucleo_redesenho::equipe_conversa::{
+    PortaMotorSubchat, PortaVisibilidadeNo, ServicoEquipeConversa,
+};
+use nucleo_redesenho::retomada::{
+    EnvioRetomadaMotor, FutRetomada, PortaBastaoRetomada, PortaMotorRetomada, ServicoRetomada,
+};
+use nucleo_redesenho::sincronia::{
+    FutSync, PortaExecutorSincronia, ResultadoOpSyncVps, RetratoWorkspace, ServicoSincronia,
+};
+use nucleo_regras::c11::repositorio::RepositorioC11;
+use nucleo_regras::regras::{
+    AreaDefinicao, ConfigRegras, EntradaAtualizarChat, EntradaCriarItem, ServicoRegras,
+};
+use nucleo_subir::c4::ciclo_vida_e_ponte::{ContextoTelaApp, contexto_tela_ativo};
+use nucleo_subir::c4::repositorio::RepositorioC4;
+use nucleo_subir::fiscal_subidas::{HostFiscalSubidas, ServicoFiscalSubidas};
+use nucleo_subir::release::{HostReleaseNulo, ServicoSubida};
+use nucleo_subir::risco::{
+    HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao, ServicoRevisaoRisco,
+};
+use nucleo_wiki::wiki::{PessoaWiki, PonteWiki, ServicoWiki};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const JANELA_RATE_NO_MS: i64 = 60_000;
+const MAX_PEDIDOS_NO_MIN: usize = 1_200;
+const MAX_PEDIDOS_IP_NO_MIN: usize = 300;
+pub const MAX_PEDIDOS_IP_MCP_MIN: usize = 300;
+pub const TTL_PADRAO_TOKEN_MCP_MS: i64 = 12 * 3_600 * 1_000;
+const MAX_CHAVES_RATE_NO: usize = 4_096;
+const MAX_TOKENS_MCP: usize = 4_096;
+
+pub fn agora_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn sha256_hex(texto: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(texto.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn comparar_hex_constante(a: &str, b: &str) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn garantir_dir_privado(dir: &Path) -> Result<(), Recusa> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(Recusa::erro_interno("Pasta de dados não pode ser symlink."));
+        }
+        if !meta.is_dir() {
+            return Err(Recusa::erro_interno(
+                "Caminho da pasta de dados não é diretório.",
+            ));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao criar pasta de dados: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir)
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao criar pasta de dados: {e}")))?;
+        }
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao inspecionar pasta de dados: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Recusa::erro_interno(
+            "Pasta de dados inválida ou symlink detectado.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao aplicar permissão 0700 na pasta: {e}"))
+        })?;
+        let pos = fs::symlink_metadata(dir)
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao confirmar permissão 0700: {e}")))?;
+        if pos.permissions().mode() & 0o077 != 0 {
+            return Err(Recusa::erro_interno(
+                "Permissão insegura persistiu na pasta de dados.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ler_segredo_existente_0600(caminho: &Path) -> Result<Option<Zeroizing<String>>, Recusa> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut arquivo = match opts.open(caminho) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Recusa::erro_interno(format!(
+                "Falha ao abrir arquivo de segredo (anti-symlink): {e}"
+            )));
+        }
+    };
+    let meta = arquivo
+        .metadata()
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao ler metadados do segredo: {e}")))?;
+    if !meta.is_file() {
+        return Err(Recusa::erro_interno(
+            "Arquivo de segredo não é um arquivo regular.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(Recusa::erro_interno(
+                "Arquivo de segredo existente possui permissões inseguras (exige 0600).",
+            ));
+        }
+    }
+    let mut bruto = Zeroizing::new(String::new());
+    arquivo
+        .read_to_string(&mut bruto)
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao ler arquivo de segredo: {e}")))?;
+    let limpo = Zeroizing::new(bruto.trim().to_owned());
+    if limpo.len() < 32 {
+        return Err(Recusa::erro_interno(
+            "Arquivo de segredo existente é inválido ou curto demais.",
+        ));
+    }
+    Ok(Some(limpo))
+}
+
+pub(crate) fn carregar_ou_gerar_segredo_0600(caminho: &Path) -> Result<Zeroizing<String>, Recusa> {
+    if let Some(existente) = ler_segredo_existente_0600(caminho)? {
+        return Ok(existente);
+    }
+    if let Some(pai) = caminho.parent() {
+        garantir_dir_privado(pai)?;
+    }
+
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes)
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao gerar segredo aleatório: {e}")))?;
+    let mut hex = Zeroizing::new(String::with_capacity(64));
+    for b in bytes.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut *hex, "{b:02x}");
+    }
+    let mut linha = Zeroizing::new(String::with_capacity(65));
+    linha.push_str(&hex);
+    linha.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(caminho) {
+        Ok(mut f) => {
+            #[cfg(unix)]
+            {
+                f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("Falha ao aplicar permissão 0600: {e}"))
+                    })?;
+            }
+            f.write_all(linha.as_bytes()).map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao gravar arquivo de segredo: {e}"))
+            })?;
+            f.sync_all().map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao sincronizar arquivo de segredo: {e}"))
+            })?;
+            Ok(hex)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => ler_segredo_existente_0600(caminho)?
+            .ok_or_else(|| {
+                Recusa::erro_interno("Arquivo de segredo desapareceu durante a leitura.")
+            }),
+        Err(e) => Err(Recusa::erro_interno(format!(
+            "Falha ao criar arquivo de segredo 0600: {e}"
+        ))),
+    }
+}
+
+#[derive(Clone)]
+pub struct ConfigNucleoDominio {
+    pub pasta_dados: PathBuf,
+    pub raiz_areas: Option<PathBuf>,
+    pub area_casa: String,
+    pub areas: Vec<AreaDefinicao>,
+    pub pasta_agente: PathBuf,
+    pub chave_cofre: Option<String>,
+    pub chave_aprovacao_rotinas: Option<String>,
+    pub onde_aqui: OndeTarefa,
+    /// Caminho opcional do socket UDS (`0660`) do daemon `nucleo-navegador` (`PS-N1`).
+    pub socket_daemon_navegador: Option<PathBuf>,
+    /// `[navegador] cliente_unico`: o cliente do daemon nasce com segredo de sessão.
+    pub navegador_cliente_unico: bool,
+    pub navegador_teto_abas: usize,
+    pub navegador_teto_perfis: usize,
+    pub navegador_ocioso_min: u32,
+    /// Z10 (M8): pasta fixa da extensão Chrome que `pacote.zip` empacota
+    /// (`[cadernos.c7_extensao] pasta_extensao`); `None` = `pacote.zip` responde `404`.
+    pub extensao_chrome_dir: Option<PathBuf>,
+    /// Skills mantidas pela instalação, fora da sincronia de skills pessoais
+    /// (`[cadernos.c8_instalacao] skills_gerenciadas`); padrão: nenhuma.
+    pub skills_gerenciadas: Vec<String>,
+    /// Z10 (M7): motor de ditado injetado (testes que abrem o domínio direto); `None` = o padrão.
+    pub motor_ditado: Option<Arc<dyn MotorDitado>>,
+    /// Transporte HTTP dos provedores de navegador em nuvem injetado (testes: nada sai para a
+    /// rede); `None` = o padrão, `ClienteHttpSsrf` (guarda R12) com TLS sobre o socket pinado.
+    pub cliente_http_nuvem: Option<Arc<dyn ClienteHttpNuvem>>,
+    /// Fatia R: quem abre e envia conversas para a equipe (trocas, volta dos delegados,
+    /// passagem de bastão). `None` = nenhum ainda no servidor: a equipe recusa com 503 e o
+    /// dreno de retornos do passo não faz nada. Testes injetam um falso.
+    pub despachante_equipe: Option<Arc<dyn DespachanteConversas>>,
+    /// R-WIRE etapa 3: motor de subchat (abrir, mandar, ler, parar) da equipe-conversa.
+    /// `None` = as rotas de subchat recusam com 503, como antes.
+    pub motor_subchat: Option<Arc<dyn PortaMotorSubchat>>,
+    /// R-WIRE etapa 3: quem manda o texto da retomada à sessão. `None` = a retomada só
+    /// registra `retomada.despachada` (o comportamento anterior, para testes sem nó).
+    pub motor_retomada: Option<Arc<dyn PortaMotorRetomada>>,
+    /// Cliente JEV opcional para roteamento da Caixa (`None` = tenta `ORQ_JEV_ENDPOINT`/`ORQ_JEV_TOKEN`).
+    pub cliente_jev: Option<Arc<dyn ClienteJev>>,
+    /// Roteador LLM opcional (fallback quando JEV não decide e `eu.modelo != "jev"`).
+    pub roteador_llm: Option<Arc<dyn crate::nucleo::passo::PortaRoteadorLlm>>,
+    /// Entregador customizado de itens da Caixa (`None` = usa `EntregadorCaixaSrv` sobre o `Srv`).
+    pub entregador_caixa: Option<Arc<dyn crate::nucleo::passo::EntregadorItemCaixa>>,
+    /// Shell rápido DESLIGADO por decisão da pessoa (08/12/2026) até a
+    /// correção e a revisão: `false` = política fechada (sem raiz, sem comando externo, sem
+    /// rede) e as três ferramentas `shell_*` fora do catálogo MCP. `da_config` grava sempre
+    /// `false`: não há chave no `servico.toml`. Só os testes ligam.
+    pub shell_rapido_ligado: bool,
+    /// Shell rápido ligado: comando externo (no executor confinado) só com esta permissão
+    /// explícita. `false` = só os comandos internos, sem processo nenhum.
+    pub shell_rapido_comandos_externos: bool,
+    /// Shell rápido ligado: rede só para o `fetch` interno (atrás da guarda SSRF) e só com
+    /// esta permissão. Comando externo nunca tem rede, com ou sem ela.
+    pub shell_rapido_rede: bool,
+    /// Shell rápido ligado: escrita na área só com esta permissão **e** papel que escreve na
+    /// área da conversa.
+    pub shell_rapido_escrita: bool,
+    /// `tools/list` do MCP: completo (padrão) ou índice do modo código (`[cadernos.mcp]`).
+    pub catalogo_mcp: CatalogoMcp,
+    /// Rotação da chave-mestra (`[cadernos.c5_cofres]`): versão que cifra (1 = a de sempre).
+    pub cofre_versao_ativa: u16,
+    /// Versões que só abrem até a re-cifra terminar.
+    pub cofre_versoes_anteriores: Vec<u16>,
+    /// Lote de re-cifra por volta de manutenção.
+    pub cofre_lote_recifra: u32,
+}
+
+impl fmt::Debug for ConfigNucleoDominio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigNucleoDominio")
+            .field("pasta_dados", &self.pasta_dados)
+            .field("raiz_areas", &self.raiz_areas)
+            .field("area_casa", &self.area_casa)
+            .field("areas", &self.areas)
+            .field("pasta_agente", &self.pasta_agente)
+            .field(
+                "chave_cofre",
+                &self.chave_cofre.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "chave_aprovacao_rotinas",
+                &self.chave_aprovacao_rotinas.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("onde_aqui", &self.onde_aqui)
+            .field("socket_daemon_navegador", &self.socket_daemon_navegador)
+            .field("navegador_cliente_unico", &self.navegador_cliente_unico)
+            .field("navegador_teto_abas", &self.navegador_teto_abas)
+            .field("navegador_teto_perfis", &self.navegador_teto_perfis)
+            .field("navegador_ocioso_min", &self.navegador_ocioso_min)
+            .field("shell_rapido_ligado", &self.shell_rapido_ligado)
+            .field(
+                "shell_rapido_comandos_externos",
+                &self.shell_rapido_comandos_externos,
+            )
+            .field("shell_rapido_rede", &self.shell_rapido_rede)
+            .field("shell_rapido_escrita", &self.shell_rapido_escrita)
+            .field("catalogo_mcp", &self.catalogo_mcp)
+            .field("cofre_versao_ativa", &self.cofre_versao_ativa)
+            .field("cofre_versoes_anteriores", &self.cofre_versoes_anteriores)
+            .field("skills_gerenciadas", &self.skills_gerenciadas)
+            .finish()
+    }
+}
+
+impl ConfigNucleoDominio {
+    pub fn padrao(pasta_dados: PathBuf) -> Self {
+        let area_dir = pasta_dados.join("areas").join("trabalho");
+        Self {
+            pasta_dados: pasta_dados.clone(),
+            raiz_areas: None,
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: area_dir.to_string_lossy().into_owned(),
+                membros: Vec::new(),
+            }],
+            pasta_agente: pasta_dados.join("agente"),
+            chave_cofre: None,
+            chave_aprovacao_rotinas: None,
+            onde_aqui: OndeTarefa::Vps,
+            socket_daemon_navegador: None,
+            navegador_cliente_unico: false,
+            navegador_teto_abas: 8,
+            navegador_teto_perfis: 2,
+            navegador_ocioso_min: 15,
+            extensao_chrome_dir: None,
+            skills_gerenciadas: Vec::new(),
+            motor_ditado: None,
+            cliente_http_nuvem: None,
+            despachante_equipe: None,
+            motor_subchat: None,
+            motor_retomada: None,
+            cliente_jev: None,
+            roteador_llm: None,
+            entregador_caixa: None,
+            shell_rapido_ligado: false,
+            shell_rapido_comandos_externos: false,
+            shell_rapido_rede: false,
+            shell_rapido_escrita: false,
+            catalogo_mcp: CatalogoMcp::Completo,
+            cofre_versao_ativa: 1,
+            cofre_versoes_anteriores: Vec::new(),
+            cofre_lote_recifra: crate::c5_cofres::LOTE_RECIFRA_PADRAO,
+        }
+    }
+
+    pub fn da_config(cfg: &crate::config::Config) -> Self {
+        let pasta_dados = cfg.pasta_dados.join("nucleo-n2");
+        let area_casa = cfg
+            .area_padrao
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.area.iter().find(|a| !a.arquivada).map(|a| a.id.clone()))
+            .unwrap_or_else(|| "trabalho".to_owned());
+        let areas: Vec<AreaDefinicao> = if cfg.area.is_empty() {
+            let raiz = cfg
+                .raiz_areas
+                .clone()
+                .unwrap_or_else(|| pasta_dados.join("areas"));
+            let dir = raiz.join(&area_casa);
+            vec![AreaDefinicao {
+                id: area_casa.clone(),
+                nome: if area_casa == "trabalho" {
+                    "Trabalho".to_owned()
+                } else {
+                    area_casa.clone()
+                },
+                caminho: dir.to_string_lossy().into_owned(),
+                membros: Vec::new(),
+            }]
+        } else {
+            cfg.area
+                .iter()
+                .filter(|a| !a.arquivada)
+                .map(|a| AreaDefinicao {
+                    id: a.id.clone(),
+                    nome: a.nome.clone(),
+                    caminho: a.caminho.to_string_lossy().into_owned(),
+                    membros: a.membros.clone(),
+                })
+                .collect()
+        };
+        Self {
+            pasta_dados: pasta_dados.clone(),
+            raiz_areas: cfg.raiz_areas.clone(),
+            area_casa,
+            areas,
+            pasta_agente: pasta_dados.join("agente"),
+            chave_cofre: None,
+            chave_aprovacao_rotinas: None,
+            onde_aqui: OndeTarefa::Vps,
+            socket_daemon_navegador: cfg.navegador.socket_daemon.clone(),
+            navegador_cliente_unico: cfg.navegador.cliente_unico,
+            navegador_teto_abas: cfg.navegador.teto_abas,
+            navegador_teto_perfis: cfg.navegador.teto_perfis,
+            navegador_ocioso_min: cfg.navegador.ocioso_min,
+            extensao_chrome_dir: cfg.cadernos.c7_extensao.pasta_extensao.clone(),
+            skills_gerenciadas: cfg.cadernos.c8_instalacao.skills_gerenciadas.clone(),
+            motor_ditado: None,
+            cliente_http_nuvem: None,
+            despachante_equipe: None,
+            motor_subchat: None,
+            motor_retomada: None,
+            cliente_jev: None,
+            roteador_llm: if cfg.permitir_token_pessoa_teste {
+                None
+            } else {
+                crate::nucleo::passo::carregar_roteador_llm_ambiente(&pasta_dados)
+            },
+            entregador_caixa: None,
+            shell_rapido_ligado: false,
+            shell_rapido_comandos_externos: false,
+            shell_rapido_rede: false,
+            shell_rapido_escrita: false,
+            catalogo_mcp: cfg.cadernos.mcp.catalogo(),
+            cofre_versao_ativa: cfg.cadernos.c5_cofres.versao_ativa_efetiva(),
+            cofre_versoes_anteriores: cfg.cadernos.c5_cofres.versoes_anteriores.clone(),
+            cofre_lote_recifra: cfg.cadernos.c5_cofres.lote_recifra_efetivo(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistroTokenMcp {
+    pub email: String,
+    pub nome: String,
+    pub usuario: String,
+    pub conversa_id: i64,
+    pub funcionario_id: i64,
+    pub expira_em: Option<i64>,
+}
+
+#[derive(Default)]
+struct RateLimitNo {
+    janelas: HashMap<String, VecDeque<i64>>,
+}
+
+impl RateLimitNo {
+    fn permitir(&mut self, chave: &str, t: i64, max: usize) -> bool {
+        if !self.janelas.contains_key(chave) && self.janelas.len() >= MAX_CHAVES_RATE_NO {
+            self.janelas.retain(|_, q| {
+                q.back()
+                    .is_some_and(|ts| t.saturating_sub(*ts) < JANELA_RATE_NO_MS)
+            });
+            while self.janelas.len() >= MAX_CHAVES_RATE_NO {
+                let mais_antigo = self
+                    .janelas
+                    .iter()
+                    .min_by_key(|(k, q)| (q.back().copied().unwrap_or(0), (*k).clone()))
+                    .map(|(k, _)| k.clone());
+                let Some(k) = mais_antigo else {
+                    break;
+                };
+                self.janelas.remove(&k);
+            }
+        }
+        let fila = self.janelas.entry(chave.to_owned()).or_default();
+        while fila
+            .front()
+            .is_some_and(|ts| t.saturating_sub(*ts) >= JANELA_RATE_NO_MS)
+        {
+            fila.pop_front();
+        }
+        if fila.len() >= max {
+            return false;
+        }
+        fila.push_back(t);
+        true
+    }
+}
+
+/// O que monta um `ServicoRegras` com a tabela viva `areas` (O(1): pools são `Arc`).
+/// Serve às rotas e aos disparos de fundo, que antes usavam as áreas do boot.
+#[derive(Clone)]
+pub struct FonteRegras {
+    areas_srv: Arc<crate::areas::ServicoAreas>,
+    nucleo: SqlitePool,
+    eventos: SqlitePool,
+    area_casa: String,
+    pasta_agente: PathBuf,
+    areas_boot: Vec<AreaDefinicao>,
+}
+
+impl FonteRegras {
+    pub async fn regras_vivas(&self) -> Result<ServicoRegras, Recusa> {
+        let mut defs = self.areas_srv.areas_definicoes().await?;
+        if defs.is_empty() {
+            defs = self.areas_boot.clone();
+        }
+        Ok(ServicoRegras::novo(
+            self.nucleo.clone(),
+            self.eventos.clone(),
+            ConfigRegras {
+                area_casa: self.area_casa.clone(),
+                areas: defs,
+                pasta_agente: self.pasta_agente.clone(),
+                opcoes_conta_json: None,
+            },
+            None,
+        ))
+    }
+
+    /// C-B2 (R A-2c): disparo de fundo (rotina, agendado, gatilho, webhook) cria item em
+    /// nome do dono. Antes de criar, a área em que o domínio vai gravar (a da conversa, a
+    /// pedida, a da pessoa ou a da casa) tem de existir, estar ativa e ter o dono como
+    /// membro com escrita: quem saiu da área ou teve ela arquivada não dispara mais nada lá.
+    pub async fn conferir_disparo(
+        &self,
+        email: &str,
+        conversa_id: Option<i64>,
+        area_pedida: Option<&str>,
+    ) -> Result<String, Recusa> {
+        let area_conv: Option<String> = match conversa_id {
+            Some(cid) => sqlx::query_scalar(
+                // R3-M2: subchat antigo sem área herda a da conversa mãe.
+                "SELECT COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
+                 FROM conversas c LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                 WHERE c.id = ?1 AND c.email = ?2",
+            )
+            .bind(cid)
+            .bind(email)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("ler área da conversa: {e}")))?,
+            None => None,
+        };
+        let area = match (
+            area_conv,
+            area_pedida.map(str::trim).filter(|a| !a.is_empty()),
+        ) {
+            (Some(a), _) => a,
+            (None, Some(a)) => a.to_owned(),
+            (None, None) => sqlx::query_scalar::<_, String>(
+                "SELECT area_trabalho FROM pessoas WHERE email = ?1",
+            )
+            .bind(email)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("ler área da pessoa: {e}")))?
+            .unwrap_or_default(),
+        };
+        let area = if area.trim().is_empty() {
+            self.area_casa.clone()
+        } else {
+            area
+        };
+        self.areas_srv.autorizar_disparo(email, &area).await?;
+        Ok(area)
+    }
+}
+
+/// Conjunto completo de serviços de domínio do Orquestrador N2 ligados à casca `axum`.
+pub struct NucleoDominio {
+    pub pasta_dados: PathBuf,
+    pub pasta_agente: PathBuf,
+    pub area_casa: String,
+    pub areas: Vec<AreaDefinicao>,
+    pub areas_srv: Arc<crate::areas::ServicoAreas>,
+    pub bancos: ConjuntoBancos,
+    pub cofre: Arc<Cofre>,
+    /// Lote de re-cifra por volta de manutenção; 0 = sem versões anteriores, nada a fazer.
+    pub cofre_recifra_lote: u32,
+    pub eventos: Arc<ServicoEventos>,
+    pub drive: Arc<ServicoDrive>,
+    pub tarefas: Arc<GerenciadorTarefas>,
+    pub wiki: Arc<ServicoWiki>,
+    pub memorias: Arc<ServicoMemorias>,
+    pub equipe: Arc<ServicoEquipe>,
+    pub conectores: Arc<ServicoConectores>,
+    pub codemode: Arc<ServicoCodeMode>,
+    pub regras: Arc<ServicoRegras>,
+    pub agendados: Arc<ServicoAgendados>,
+    pub rotinas_so: Arc<ServicoRotinasSo>,
+    pub gatilhos: Arc<ServicoGatilhos>,
+    pub subida: Arc<ServicoSubida>,
+    pub risco: Arc<ServicoRevisaoRisco>,
+    pub fiscal: Arc<ServicoFiscalSubidas>,
+    pub chrome: Arc<ServicoChrome>,
+    pub nuvem: Arc<ServicoNuvem>,
+    /// Sincronização e armazenamento em nuvem (R2, Google Drive, GitHub — migração 092).
+    pub nuvem_arquivos: Arc<nucleo_nuvem_arquivos::repositorio::RepositorioNuvem>,
+    pub ditado: Arc<ServicoDitado>,
+    pub desktop: Arc<ServicoDesktop>,
+    pub computadores: Arc<ServicoComputadores>,
+    /// Cliente UDS tipado do daemon `nucleo-navegador` (`PS-N1`, quando configurado).
+    pub cliente_daemon_navegador: Option<Arc<ClienteDaemonNavegador>>,
+    /// Repositório SQLite canônico do Caderno 4 (`apps_*`, `bilhetes_app`, `apps_rascunhos`).
+    pub c4: Arc<RepositorioC4>,
+    /// I-2·0: repositórios dos cadernos 3, 5, 6, 7 e 11 sobre o esquema oficial (só conferem a
+    /// versão; nunca DDL embutido). As fatias I-2a..I-2o os usam só por aqui.
+    pub c3: Arc<RepositorioC3>,
+    pub c5: Arc<RepositorioC5>,
+    pub c6: Arc<RepositorioC6>,
+    pub c7: Arc<RepositorioC7>,
+    pub c11: Arc<RepositorioC11>,
+    /// Z13a: chave HMAC das aprovações Nível 3 de script/rotina (a mesma do `ServicoGatilhos`).
+    pub chave_aprovacao: nucleo_agenda::rotina_aprovacao::ChaveAprovacao,
+    pub equipe_conversa: Arc<ServicoEquipeConversa>,
+    pub retomada: Arc<ServicoRetomada>,
+    pub sincronia: Arc<ServicoSincronia>,
+    pub mcp: Arc<ServidorMcp>,
+    /// Motor nativo cross-platform do Shell Rápido (F1+F2: built-ins sem spawn, `run_batch`
+    /// paralelo/DAG, pipe órfão 150 ms, `fetch`+`smart_digest` SSRF-safe, `session`, métricas).
+    pub shell_rapido: Arc<nucleo_shell_rapido::ServicoShellRapido>,
+    /// CADERNO-13 · S2-WIRE: vínculo tardio ao `Srv` das ferramentas de servidores SSH (MCP e
+    /// `orq.servidor` do Code Mode), preenchido por `montar_app`.
+    pub vinculo_servidores: crate::servidores_rotas::VinculoSrv,
+    /// Google Colab GPU/TPU: vínculo tardio ao `Srv` de `orq_colab` e `orq.colab.*`.
+    pub vinculo_colab: crate::colab_rotas::VinculoSrv,
+    visibilidade_nos: Arc<VisibilidadeNoReal>,
+    /// Ponte N2 → SSE (`orq.atualizado` por área, PS-C1), ligada por `conectar_avisos`.
+    avisos_tx: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
+    /// : `sessao.situacao` no fluxo (fim do `atualizar` e varredura do passo).
+    pub situacao: Arc<crate::nucleo::situacao::EmissorSituacao>,
+    /// Avisos da Agenda/gatilhos para o SSE, ligados por `conectar_avisos_sse`.
+    avisos_sse: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
+    fonte_regras: FonteRegras,
+    mcp_tokens: Mutex<HashMap<String, RegistroTokenMcp>>,
+    rate_no: Mutex<RateLimitNo>,
+    rate_ip: Mutex<RateLimitNo>,
+    rate_mcp_ip: Mutex<RateLimitNo>,
+    /// Contexto opt-in de telas de apps (`C4-21.4`, TTL 30 min, chave `(pessoa_norm, app_slug)`).
+    apps_telas: Mutex<HashMap<(String, String), ContextoTelaApp>>,
+    /// Roteador e entregador automático da Caixa.
+    pub cliente_jev: Option<Arc<dyn ClienteJev>>,
+    pub disjuntor_jev: Arc<DisjuntorJev>,
+    pub roteador_llm: Option<Arc<dyn crate::nucleo::passo::PortaRoteadorLlm>>,
+    pub entregador_caixa: Option<Arc<dyn crate::nucleo::passo::EntregadorItemCaixa>>,
+    roteador_loop_vivo: Arc<AtomicBool>,
+    roteador_ultimo_passo_em: Arc<AtomicI64>,
+    cutucar_caixa_tx: Arc<tokio::sync::Notify>,
+    backoff_caixa: Mutex<HashMap<i64, BackoffItemCaixa>>,
+    adiamento_pendente: Mutex<HashMap<i64, AdiamentoPendente>>,
+    rodizio_roteador: AtomicU64,
+    orcamento_roteamento_ms: AtomicU64,
+}
+
+/// Espera crescente de um item `pendente` adiado (limite de conta, JEV no teto ou fora): 1, 2 e
+/// 5 min, depois 10 min entre tentativas. O oráculo espera 90 s porque pula a conta anotada no
+/// limite sem chamar o CLI; aqui cada tentativa chama o CLI de novo, então o intervalo cresce.
+pub const ESPERAS_ADIAMENTO_PENDENTE_MS: [i64; 4] = [60_000, 120_000, 300_000, 600_000];
+
+/// Orçamento de tempo do roteamento de pendentes num passo (R2): passado, os pendentes
+/// que faltam ficam para o passo seguinte, e a entrega de decididos, os agendados e as rotinas
+/// do mesmo passo não esperam mais que isso (mais um pedido em curso) por causa do roteador.
+pub const ORCAMENTO_ROTEAMENTO_CAIXA_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy)]
+struct AdiamentoPendente {
+    volta_em: i64,
+    vezes: u8,
+}
+
+#[derive(Debug, Clone)]
+struct BackoffItemCaixa {
+    tentativas: u8,
+    proximo_em: i64,
+    motivo: String,
+}
+
+const ESPERAS_ENTREGA_CAIXA_MS: [i64; 3] = [20_000, 60_000, 300_000];
+pub const MAX_TENTATIVAS_ENTREGA_CAIXA: u8 = 4;
+
+/// Cliente JEV pelas variáveis de ambiente (`ORQ_JEV_ENDPOINT` e `ORQ_JEV_TOKEN` obrigatórias,
+/// `ORQ_JEV_HOSTS` opcional). O protocolo sai do endpoint: `ENDPOINT_OPENROUTER_DECISIONS`, exato,
+/// liga o modo OpenRouter, com `ORQ_JEV_MODELO`/`ORQ_JEV_BUILD` opcionais, teto
+/// `ORQ_JEV_TETO_USD` (ausente = `TETO_JEV_PADRAO_USD`; inválido ou negativo = 0, falha fechado)
+/// e o livro do gasto do dia em `<pasta_dados>/ARQUIVO_LIVRO_JEV`. Outro endpoint segue no
+/// protocolo próprio, como antes.
+fn carregar_cliente_jev_ambiente(pasta_dados: &Path) -> Option<Arc<dyn ClienteJev>> {
+    let endpoint = std::env::var("ORQ_JEV_ENDPOINT").ok()?;
+    let endpoint = endpoint.trim().to_owned();
+    let token = std::env::var("ORQ_JEV_TOKEN").ok()?;
+    let token = token.trim().to_owned();
+    if endpoint.is_empty() || token.is_empty() {
+        return None;
+    }
+    let hosts: Vec<String> = match std::env::var("ORQ_JEV_HOSTS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+        _ => {
+            let sem_esq = endpoint
+                .strip_prefix("https://")
+                .or_else(|| endpoint.strip_prefix("http://"))?;
+            let autoridade = sem_esq.split(['/', '?', '#']).next().unwrap_or_default();
+            let host = autoridade
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if host.is_empty() {
+                return None;
+            }
+            vec![host]
+        }
+    };
+    let mut cli = match ClienteJevHttpSsrf::com_dns_sistema(
+        endpoint,
+        hosts,
+        Zeroizing::new(token),
+        Arc::new(ConectorTlsPinado::sistema()),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::util::registrar(&format!("roteador JEV ignorado (config): {}", e.mensagem));
+            return None;
+        }
+    };
+    if cli.protocolo() == ProtocoloJev::OpenRouter {
+        let ler = |nome: &str| std::env::var(nome).unwrap_or_default();
+        let teto = match std::env::var("ORQ_JEV_TETO_USD") {
+            Err(_) => TETO_JEV_PADRAO_USD,
+            Ok(raw) if raw.trim().is_empty() => TETO_JEV_PADRAO_USD,
+            Ok(raw) => match raw.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => v,
+                _ => {
+                    crate::util::registrar(
+                        "roteador JEV: ORQ_JEV_TETO_USD inválido; teto 0 (JEV parado) até corrigir.",
+                    );
+                    0.0
+                }
+            },
+        };
+        let livro = LivroGastoJev::abrir(pasta_dados.join(ARQUIVO_LIVRO_JEV));
+        return Some(Arc::new(
+            cli.com_modelo(&ler("ORQ_JEV_MODELO"), &ler("ORQ_JEV_BUILD"))
+                .com_teto_dia(teto)
+                .com_livro(Arc::new(livro)),
+        ));
+    }
+    if let Ok(teto_raw) = std::env::var("ORQ_JEV_TETO_USD")
+        && let Ok(teto) = teto_raw.trim().parse::<f64>()
+        && teto.is_finite()
+        && teto > 0.0
+    {
+        cli = cli.com_teto_dia(teto);
+    }
+    Some(Arc::new(cli))
+}
+
+/// A-3b (ponto de ligação da A-3a): depois de semear as áreas, a linha de Drive, Wiki ou
+/// Memórias que ficou sem área (banco que migrou antes de ter área) vai para a área padrão.
+/// Rotina de manutenção sem ator (`ChamadorArea::Sistema` no domínio). Falha não derruba a
+/// abertura: a linha segue sem área, que só admin enxerga, e a próxima abertura tenta de novo.
+async fn adotar_linhas_sem_area(pool: &SqlitePool) {
+    match nucleo_arquivos_eventos::drive::adotar_dados_sem_area(pool).await {
+        Ok(0) => {}
+        Ok(n) => crate::util::registrar(&format!(
+            "áreas: {n} linha(s) de Drive/Wiki/Memórias sem área foram para a área padrão"
+        )),
+        Err(e) => crate::util::registrar(&format!(
+            "áreas: não deu para pôr as linhas sem área na área padrão: {}",
+            e.mensagem
+        )),
+    }
+}
+
+impl NucleoDominio {
+    pub async fn abrir(cfg: ConfigNucleoDominio) -> Result<Arc<Self>, Recusa> {
+        let dom = Self::abrir_interno(cfg, None, None).await?;
+        dom.areas_srv
+            .sincronizar_definicoes(&dom.areas, agora_ms())
+            .await?;
+        adotar_linhas_sem_area(&dom.bancos.nucleo.pool).await;
+        Ok(dom)
+    }
+
+    pub async fn abrir_com_seed(
+        cfg: ConfigNucleoDominio,
+        seeds: &[crate::config::AreaConfig],
+        pessoas_iniciais: &[String],
+    ) -> Result<Arc<Self>, Recusa> {
+        Self::abrir_interno(cfg, None, Some((seeds, pessoas_iniciais))).await
+    }
+
+    /// Abre o domínio N2 compartilhando o `ConjuntoBancos` já aberto pela casca (`CM-2`).
+    pub async fn abrir_com_bancos(
+        cfg: ConfigNucleoDominio,
+        bancos: ConjuntoBancos,
+        seeds: &[crate::config::AreaConfig],
+        pessoas_iniciais: &[String],
+    ) -> Result<Arc<Self>, Recusa> {
+        if seeds.is_empty() && pessoas_iniciais.is_empty() && !cfg.areas.is_empty() {
+            let dom = Self::abrir_interno(cfg, Some(bancos), None).await?;
+            dom.areas_srv
+                .sincronizar_definicoes(&dom.areas, agora_ms())
+                .await?;
+            adotar_linhas_sem_area(&dom.bancos.nucleo.pool).await;
+            return Ok(dom);
+        }
+        Self::abrir_interno(cfg, Some(bancos), Some((seeds, pessoas_iniciais))).await
+    }
+
+    async fn abrir_interno(
+        cfg: ConfigNucleoDominio,
+        bancos_existente: Option<ConjuntoBancos>,
+        seed: Option<(&[crate::config::AreaConfig], &[String])>,
+    ) -> Result<Arc<Self>, Recusa> {
+        garantir_dir_privado(&cfg.pasta_dados)?;
+        let bancos = match bancos_existente {
+            Some(b) => b,
+            None => {
+                // Unifica em `<pasta_dados>/bancos` quando `cfg.pasta_dados` é `<raiz>/nucleo-n2`.
+                let pasta_bancos = if cfg.pasta_dados.file_name().and_then(|s| s.to_str())
+                    == Some("nucleo-n2")
+                    && let Some(pai) = cfg.pasta_dados.parent()
+                {
+                    pai.join("bancos")
+                } else {
+                    cfg.pasta_dados.join("bancos")
+                };
+                garantir_dir_privado(&pasta_bancos)?;
+                abrir_conjunto_bancos(&pasta_bancos).await?
+            }
+        };
+        let pool_nucleo = bancos.nucleo.pool.clone();
+        let pool_eventos = bancos.eventos.pool.clone();
+        let pool_busca = bancos.busca.pool.clone();
+
+        // P11 (089-instalacao-passos.sql): executa no bootstrap pós-migração os passos únicos
+        // pendentes desta versão, registrando em `instalacao_passos_aplicados` de forma idempotente.
+        let rel_passos = crate::api_v1::passos_atualizacao::executar_passos_pendentes(
+            &pool_nucleo,
+            crate::c8_instalacao::VERSAO_BINARIO,
+            crate::api_v1::passos_atualizacao::PASSOS_POS_ATUALIZACAO,
+        )
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("passos pós-atualização: {e}")))?;
+        if !rel_passos.aplicados.is_empty() {
+            crate::util::registrar(&format!(
+                "passos pós-atualização aplicados ({}): {}",
+                crate::c8_instalacao::VERSAO_BINARIO,
+                rel_passos.aplicados.join(", ")
+            ));
+        }
+
+        // Caderno 4 sobre o esquema oficial (I-1, migrações `051` do núcleo e `005` dos eventos):
+        // o DDL embutido (`aplicar_esquema_*_c4`) recusa banco oficial; aqui só se confere a versão.
+        let c4 = Arc::new(
+            RepositorioC4::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status, format!("esquema C4: {}", e.mensagem)))?,
+        );
+        // I-2·0: os outros cadernos ligados na I-2, do mesmo jeito (`conferir_esquema_oficial`).
+        let c3 = Arc::new(
+            RepositorioC3::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status, format!("esquema C3: {}", e.mensagem)))?,
+        );
+        let c5 = Arc::new(
+            RepositorioC5::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status, format!("esquema C5: {}", e.mensagem)))?,
+        );
+        let c6 = Arc::new(
+            RepositorioC6::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status_http, format!("esquema C6: {}", e.mensagem)))?,
+        );
+        let c7 = Arc::new(
+            RepositorioC7::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status, format!("esquema C7: {}", e.mensagem)))?,
+        );
+        let c11 = Arc::new(
+            RepositorioC11::abrir_sobre_esquema_oficial(pool_nucleo.clone(), pool_eventos.clone())
+                .await
+                .map_err(|e| Recusa::nova(e.status, format!("esquema C11: {}", e.mensagem)))?,
+        );
+        let nuvem_arquivos = Arc::new(nucleo_nuvem_arquivos::repositorio::RepositorioNuvem::novo(
+            pool_nucleo.clone(),
+        ));
+        // : remove grok/grok-4.7 de revisao_cross em bancos legados já no boot (idempotente).
+        nucleo_equipe::benchmarks::garantir_migracao_revisao_sem_grok(&pool_nucleo, agora_ms())
+            .await?;
+
+        let areas_srv = Arc::new(crate::areas::ServicoAreas::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            cfg.raiz_areas.clone(),
+            cfg.area_casa.clone(),
+            cfg.pasta_dados.clone(),
+        ));
+        if let Some((seeds, pessoas_iniciais)) = seed {
+            areas_srv
+                .sincronizar_seed(seeds, pessoas_iniciais, agora_ms())
+                .await?;
+        }
+        adotar_linhas_sem_area(&pool_nucleo).await;
+
+        let fonte_regras = FonteRegras {
+            areas_srv: Arc::clone(&areas_srv),
+            nucleo: pool_nucleo.clone(),
+            eventos: pool_eventos.clone(),
+            area_casa: cfg.area_casa.clone(),
+            pasta_agente: cfg.pasta_agente.clone(),
+            areas_boot: cfg.areas.clone(),
+        };
+
+        // Chave-mestra: credencial do systemd primeiro, depois a pasta de dados; versão ativa e
+        // anteriores da configuração; chave curta recusa a subida (antes nascia inativa).
+        let pasta_credenciais =
+            std::env::var_os(nucleo_fundacao::chave_mestra::VAR_CREDENCIAIS_SYSTEMD)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && p.is_dir());
+        let (cofre, origens_cofre) = nucleo_fundacao::chave_mestra::montar_cofre(
+            &nucleo_fundacao::chave_mestra::FonteChaveMestra {
+                versao_ativa: cfg.cofre_versao_ativa,
+                anteriores: &cfg.cofre_versoes_anteriores,
+                pasta_credenciais: pasta_credenciais.as_deref(),
+                pasta_dados: &cfg.pasta_dados,
+                chave_inline: cfg.chave_cofre.as_deref(),
+            },
+            &|p: &Path| ler_segredo_existente_0600(p),
+            &|p: &Path| carregar_ou_gerar_segredo_0600(p),
+        )?;
+        for o in &origens_cofre {
+            crate::util::registrar(&format!(
+                "cofre: chave-mestra v{} de {}{}",
+                o.versao,
+                o.origem,
+                if o.gerada { " (gerada agora)" } else { "" }
+            ));
+        }
+        let cofre = Arc::new(cofre);
+        let cofre_recifra_lote = if cfg.cofre_versoes_anteriores.is_empty() {
+            0
+        } else {
+            cfg.cofre_lote_recifra
+        };
+
+        let chave_aprov = match cfg.chave_aprovacao_rotinas {
+            Some(c) if c.trim().len() >= 16 => Zeroizing::new(c),
+            _ => carregar_ou_gerar_segredo_0600(&cfg.pasta_dados.join("rotinas-aprovacao.key"))?,
+        };
+
+        let avisos_tx: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>> =
+            Arc::new(OnceLock::new());
+        let rotinas_fraca: Arc<OnceLock<Weak<ServicoRotinasSo>>> = Arc::new(OnceLock::new());
+        let gatilhos_fraco: Arc<OnceLock<Weak<ServicoGatilhos>>> = Arc::new(OnceLock::new());
+        let mut eventos_srv = ServicoEventos::novo(pool_nucleo.clone(), pool_eventos.clone());
+        {
+            let rotinas_alvo = Arc::clone(&rotinas_fraca);
+            eventos_srv.ouvir(Arc::new(move |ev: EventoEmitido| {
+                let alvo = Arc::clone(&rotinas_alvo);
+                Box::pin(async move {
+                    let Some(rot) = alvo.get().and_then(Weak::upgrade) else {
+                        return 0;
+                    };
+                    match rot.ao_evento(&ev, agora_ms()).await {
+                        Ok(disparos) => disparos as i64,
+                        Err(_) => 0,
+                    }
+                })
+            }));
+        }
+        {
+            let tx_alvo = Arc::clone(&avisos_tx);
+            let area_padrao_ev = cfg.area_casa.clone();
+            eventos_srv.ouvir(Arc::new(move |ev: EventoEmitido| {
+                let alvo = Arc::clone(&tx_alvo);
+                let padrao = area_padrao_ev.clone();
+                Box::pin(async move {
+                    if let Some(tx) = alvo.get() {
+                        let area = ev
+                            .dados
+                            .get("area")
+                            .or_else(|| ev.dados.get("area_trabalho"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&padrao)
+                            .to_owned();
+                        let pessoa = {
+                            let e = ev.email.trim();
+                            if e.is_empty() {
+                                None
+                            } else {
+                                Some(e.to_owned())
+                            }
+                        };
+                        let _ = tx.send(crate::Aviso {
+                            seq_global: None,
+                            nome: "orq.atualizado".to_owned(),
+                            dados: json!({
+                                "evento_id": ev.id,
+                                "tipo": ev.nome,
+                                "origem": ev.origem,
+                                "area": area,
+                                "conversa_id": ev.conversa_id,
+                                "em": ev.em,
+                            }),
+                            publico: crate::Publico::Area { area, pessoa },
+                        });
+                    }
+                    0
+                })
+            }));
+        }
+        {
+            let gat_alvo = Arc::clone(&gatilhos_fraco);
+            eventos_srv.ouvir(Arc::new(move |ev: EventoEmitido| {
+                let alvo = Arc::clone(&gat_alvo);
+                Box::pin(async move {
+                    let Some(gat) = alvo.get().and_then(Weak::upgrade) else {
+                        return 0;
+                    };
+                    match gat.ao_evento(&ev, agora_ms()).await {
+                        Ok(disparos) => disparos as i64,
+                        Err(_) => 0,
+                    }
+                })
+            }));
+        }
+        let eventos = Arc::new(eventos_srv);
+        let drive = Arc::new(ServicoDrive::novo(
+            &cfg.pasta_dados,
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            Some(Arc::clone(&eventos)),
+            OpcoesDrive::default(),
+        )?);
+        let tarefas = Arc::new(GerenciadorTarefas::novo(
+            &cfg.pasta_dados,
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            cfg.onde_aqui,
+        )?);
+        let wiki = Arc::new(ServicoWiki::novo(
+            &cfg.pasta_dados,
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            pool_busca.clone(),
+            Some(Arc::clone(&eventos)),
+            PonteWiki {
+                pasta_drive_atual: Some(cfg.pasta_dados.join("drive")),
+                buscar_url: None,
+                criar_item_caixa: None,
+                sino: None,
+            },
+        )?);
+        let memorias = Arc::new(ServicoMemorias::novo(
+            pool_nucleo.clone(),
+            pool_busca.clone(),
+            None,
+        ));
+        let raiz_area = cfg
+            .areas
+            .first()
+            .map(|a| PathBuf::from(&a.caminho))
+            .unwrap_or_else(|| cfg.pasta_dados.join("areas").join("trabalho"));
+        let equipe = Arc::new(ServicoEquipe::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            pool_busca.clone(),
+            Some(Arc::clone(&eventos)),
+            cfg.despachante_equipe.clone(),
+            None,
+            raiz_area,
+        ));
+        let cliente_mcp = Arc::new(ClienteMcp::novo(OpcoesClienteMcp::default()));
+        // F3: o resultado do pedido aprovado volta à conversa pelo despachante da equipe, e o
+        // aviso de pedido novo vai ao sino central (antes os dois eram nulos).
+        let entregador_conectores: Option<Arc<dyn EntregadorConversaConector>> =
+            cfg.despachante_equipe.clone().map(|desp| {
+                Arc::new(crate::nucleo::codemode_host::EntregadorConectoresEquipe {
+                    desp,
+                    nucleo: pool_nucleo.clone(),
+                }) as Arc<dyn EntregadorConversaConector>
+            });
+        let sino_conectores = crate::nucleo::codemode_host::sino_conectores(Arc::new(
+            crate::nucleo::situacao::SinoC6 {
+                c6: Arc::clone(&c6),
+                areas: Arc::clone(&areas_srv),
+            },
+        ));
+        let conectores = Arc::new(
+            ServicoConectores::novo(
+                pool_nucleo.clone(),
+                pool_eventos.clone(),
+                Some(Arc::clone(&eventos)),
+                Arc::clone(&cofre),
+                cliente_mcp,
+                Vec::new(),
+                entregador_conectores,
+                Some(sino_conectores),
+            )
+            // `orq.http` (cofre intermediado): DNS fixado e TLS sobre o socket pinado, sem seguir
+            // redirecionamento.
+            .com_transporte_http(
+                Arc::new(ResolvedorSistema),
+                Arc::new(ConectorTlsPinado::sistema()),
+            ),
+        );
+        let vinculo_servidores: crate::servidores_rotas::VinculoSrv =
+            Arc::new(std::sync::OnceLock::new());
+        let vinculo_colab: crate::colab_rotas::VinculoSrv = Arc::new(std::sync::OnceLock::new());
+        // F3: `orq.*` dentro do script vai às mesmas ferramentas do MCP; o `ServidorMcp` nasce
+        // mais abaixo e é ligado aqui depois (vínculo fraco, sem ciclo).
+        let vinculo_mcp: crate::nucleo::codemode_host::VinculoMcp =
+            Arc::new(std::sync::OnceLock::new());
+        let despachante_codemode: Arc<dyn nucleo_codemode::codemode::DespachanteCodeMode> =
+            Arc::new(crate::nucleo::codemode_host::DespachanteCodeModeMcp {
+                mcp: Arc::clone(&vinculo_mcp),
+                areas: Arc::clone(&areas_srv),
+            });
+        let codemode = Arc::new(
+            ServicoCodeMode::novo(
+                Some(Arc::clone(&conectores)),
+                Some(despachante_codemode),
+                Some(pool_eventos.clone()),
+            )
+            .com_servidores(Arc::new(
+                crate::servidores_rotas::DespachanteServidoresCodeMode {
+                    vinculo: Arc::clone(&vinculo_servidores),
+                },
+            ))
+            .com_colab(Arc::new(crate::colab_rotas::DespachanteColabCodeMode {
+                vinculo: Arc::clone(&vinculo_colab),
+            })),
+        );
+
+        let regras_cfg = ConfigRegras {
+            area_casa: cfg.area_casa.clone(),
+            areas: cfg.areas.clone(),
+            pasta_agente: cfg.pasta_agente.clone(),
+            opcoes_conta_json: None,
+        };
+        // : o sino da conclusão vai ao sino central (C6), não mais ao `SinoNulo`.
+        let sino_conclusao: Arc<dyn nucleo_regras::conclusao::PortaSino> =
+            Arc::new(crate::nucleo::situacao::SinoC6 {
+                c6: Arc::clone(&c6),
+                areas: Arc::clone(&areas_srv),
+            });
+        let regras = Arc::new(ServicoRegras::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            regras_cfg,
+            Some(sino_conclusao),
+        ));
+        let situacao = Arc::new(crate::nucleo::situacao::EmissorSituacao::novo(
+            pool_nucleo.clone(),
+            Arc::clone(&avisos_tx),
+        ));
+
+        let desktop = Arc::new(
+            ServicoDesktop::novo(pool_nucleo.clone(), pool_eventos.clone())
+                .com_emissor(Arc::clone(&eventos)),
+        );
+        let cliente_daemon_navegador = match cfg.socket_daemon_navegador.clone() {
+            None => None,
+            Some(sock) if !cfg.navegador_cliente_unico => {
+                Some(Arc::new(ClienteDaemonNavegador::novo(sock)))
+            }
+            // Cliente único: o segredo nasce aqui, só em memória. Sem entropia, o navegador
+            // fica sem cliente (falha fechada) em vez de cair num cliente sem segredo.
+            Some(sock) => match SegredoClienteUds::gerar() {
+                Ok(segredo) => Some(Arc::new(
+                    ClienteDaemonNavegador::novo(sock).com_segredo(segredo),
+                )),
+                Err(e) => {
+                    crate::util::registrar(&format!(
+                        "navegador: sem segredo do cliente único ({}); navegador desligado",
+                        e.codigo
+                    ));
+                    None
+                }
+            },
+        };
+        let executor_navegador: Arc<dyn PortaExecutorNavegador> = match &cliente_daemon_navegador {
+            Some(cli) => Arc::new(ExecutorCdpVps::novo(
+                Arc::clone(cli),
+                cfg.navegador_teto_abas,
+                cfg.navegador_teto_perfis,
+                cfg.navegador_ocioso_min,
+            )),
+            None => Arc::new(ExecutorNavegadorPadrao),
+        };
+        let computadores = Arc::new(ServicoComputadores::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            executor_navegador,
+            ConfigComputadores::default(),
+        ));
+        let visibilidade_nos = Arc::new(VisibilidadeNoReal::default());
+        if let Ok(linhas) =
+            sqlx::query("SELECT id, email, slug FROM desktop_nos WHERE estado != 'revogado'")
+                .fetch_all(&pool_nucleo)
+                .await
+        {
+            for r in linhas {
+                let id: i64 = r.try_get("id").unwrap_or(0);
+                let email: String = r.try_get("email").unwrap_or_default();
+                let slug: String = r.try_get("slug").unwrap_or_default();
+                if id > 0 && !email.trim().is_empty() {
+                    visibilidade_nos.autorizar(&email, &id.to_string());
+                    if !slug.trim().is_empty() {
+                        visibilidade_nos.autorizar(&email, &slug);
+                    }
+                }
+            }
+        }
+        let equipe_conversa = {
+            let base = ServicoEquipeConversa::novo(
+                pool_nucleo.clone(),
+                pool_eventos.clone(),
+                visibilidade_nos.clone(),
+            )
+            .com_emissor(Arc::clone(&eventos));
+            Arc::new(match cfg.motor_subchat.clone() {
+                Some(m) => base.com_motor(m),
+                None => base,
+            })
+        };
+        let retomada = Arc::new(
+            ServicoRetomada::novo(
+                pool_nucleo.clone(),
+                pool_eventos.clone(),
+                Arc::new(MotorRetomadaLog {
+                    eventos: Arc::clone(&eventos),
+                    envio: cfg.motor_retomada.clone(),
+                }),
+            )
+            .com_emissor(Arc::clone(&eventos))
+            // Fatia R: a passagem de bastão da mãe quebrada é da equipe.
+            .com_bastao(Arc::new(BastaoPelaEquipe {
+                equipe: Arc::clone(&equipe),
+            })),
+        );
+        let sincronia = Arc::new(
+            ServicoSincronia::novo(
+                pool_nucleo.clone(),
+                pool_eventos.clone(),
+                Arc::new(ExecutorSincroniaPadrao),
+            )
+            .com_skills_gerenciadas(cfg.skills_gerenciadas.iter().cloned()),
+        );
+
+        let roteador_loop_vivo = Arc::new(AtomicBool::new(false));
+        let roteador_ultimo_passo_em = Arc::new(AtomicI64::new(0));
+        let cutucar_caixa_tx = Arc::new(tokio::sync::Notify::new());
+        let cliente_jev = cfg
+            .cliente_jev
+            .clone()
+            .or_else(|| carregar_cliente_jev_ambiente(&cfg.pasta_dados));
+        let disjuntor_jev = Arc::new(DisjuntorJev::novo());
+
+        let host_agenda = Arc::new(HostAgendaReal {
+            fonte: fonte_regras.clone(),
+            desktop: Arc::clone(&desktop),
+            c6: Arc::clone(&c6),
+            areas: Arc::clone(&areas_srv),
+            roteador_vivo: Arc::clone(&roteador_loop_vivo),
+            cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
+        });
+        let agendados = Arc::new(ServicoAgendados::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            host_agenda.clone(),
+        ));
+        let chave_aprov_gat = abrir_chave_de_aprovacao(
+            &cfg.pasta_dados,
+            &OpcoesChaveAprovacao {
+                chave_env: None,
+                segredo_app: Some(chave_aprov.clone()),
+                sob_systemd: false,
+            },
+        )?
+        .chave;
+        let chave_aprovacao = chave_aprov_gat.clone();
+        let rotinas_so = Arc::new(ServicoRotinasSo::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            Some(Arc::clone(&eventos)),
+            cfg.pasta_dados.clone(),
+            OpcoesChaveAprovacao {
+                chave_env: None,
+                segredo_app: Some(chave_aprov),
+                sob_systemd: false,
+            },
+            host_agenda,
+        ));
+        let _ = rotinas_fraca.set(Arc::downgrade(&rotinas_so));
+
+        let avisos_sse: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>> =
+            Arc::new(OnceLock::new());
+        let host_gatilhos = Arc::new(HostGatilhosReal {
+            fonte: fonte_regras.clone(),
+            tarefas: Arc::clone(&tarefas),
+            avisos_sse: Arc::clone(&avisos_sse),
+            conector_tls: Arc::new(ConectorTlsPinado::sistema()),
+            roteador_vivo: Arc::clone(&roteador_loop_vivo),
+            cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
+        });
+        let gatilhos = Arc::new(ServicoGatilhos::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            Arc::clone(&eventos),
+            Arc::clone(&cofre),
+            chave_aprov_gat,
+            host_gatilhos,
+        ));
+        let _ = gatilhos_fraco.set(Arc::downgrade(&gatilhos));
+
+        let subida = Arc::new(ServicoSubida::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            Arc::new(HostReleaseNulo),
+        ));
+        let risco = Arc::new(ServicoRevisaoRisco::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            cfg.pasta_dados.clone(),
+            Arc::new(HostRiscoReal),
+        ));
+        let fiscal = Arc::new(ServicoFiscalSubidas::novo(
+            Arc::clone(&subida),
+            Arc::new(HostFiscalReal),
+        ));
+
+        let uploads_chrome = cfg.pasta_dados.join("chrome-uploads");
+        let _ = garantir_dir_privado(&uploads_chrome);
+        let chrome = Arc::new(ServicoChrome::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            // Z10 (M8): pasta da extensão da configuração. A Caixa da extensão grava rascunho de
+            // uso único que a pessoa abre no portal; nada abre conversa sozinho.
+            ConfigChrome::novo(uploads_chrome, cfg.extensao_chrome_dir.clone()),
+            Arc::new(HostChromeRascunho::novo(pool_nucleo.clone())),
+        ));
+        // Os provedores de nuvem são todos HTTPS (allowlist R12): o conector precisa de TLS sobre
+        // o socket pinado. `ConectorTcpPinado` só serve `http://` e recusava toda chave com 501.
+        let http_nuvem: Arc<dyn ClienteHttpNuvem> = match cfg.cliente_http_nuvem.clone() {
+            Some(c) => c,
+            None => Arc::new(ClienteHttpSsrf::com_dns_sistema(Arc::new(
+                ConectorTlsPinado::sistema(),
+            ))),
+        };
+        let provedores = Arc::new(AdaptadorProvedores::novo(http_nuvem));
+        let nuvem = Arc::new(ServicoNuvem::novo(
+            pool_nucleo.clone(),
+            pool_eventos.clone(),
+            Arc::clone(&cofre),
+            provedores,
+            Arc::new(HostNuvemNulo),
+        ));
+        // Z10 (M7): motor injetável pela configuração do domínio (testes); senão o padrão.
+        let motor_ditado: Arc<dyn MotorDitado> = match cfg.motor_ditado.clone() {
+            Some(m) => m,
+            None => Arc::new(MotorDitadoPadrao),
+        };
+        let ditado = Arc::new(ServicoDitado::novo(motor_ditado, ConfigDitado::default()));
+
+        let validador_mcp: Arc<dyn ValidadorConversaMcp> = Arc::new(ValidadorConversaSql {
+            nucleo: pool_nucleo.clone(),
+        });
+        let porta_desktop_mcp: Arc<dyn PortaDesktopMcp> = Arc::new(PortaDesktopMcpReal {
+            desktop: Arc::clone(&desktop),
+        });
+        let ferramentas_conversa = Arc::new(crate::nucleo::conversa_agentes::FerramentasConversa {
+            equipe: Arc::clone(&equipe),
+            regras: Arc::clone(&regras),
+            nucleo: pool_nucleo.clone(),
+            motor: cfg.motor_subchat.clone(),
+            situacao: Arc::clone(&situacao),
+        });
+        let porta_real_mcp = Arc::new(PortaFerramentaMcpReal {
+            regras: Arc::clone(&regras),
+            equipe: Arc::clone(&equipe),
+            memorias: Arc::clone(&memorias),
+            drive: Arc::clone(&drive),
+            wiki: Arc::clone(&wiki),
+            conectores: Arc::clone(&conectores),
+            codemode: Arc::clone(&codemode),
+            agendados: Arc::clone(&agendados),
+            rotinas_so: Arc::clone(&rotinas_so),
+            fiscal: Arc::clone(&fiscal),
+            nucleo: pool_nucleo.clone(),
+            situacao: Arc::clone(&situacao),
+            conversa: ferramentas_conversa,
+            vinculo_srv: Arc::clone(&vinculo_servidores),
+        });
+        let porta_generica_mcp: Arc<dyn PortaFerramentaMcp> = porta_real_mcp.clone();
+        // Modo direto (migração 086): o `tools/list` da conversa ganha `c_<slug>_<ferramenta>`.
+        let porta_diretos_mcp: Arc<dyn PortaConectoresDiretosMcp> = porta_real_mcp;
+
+        let pasta_estado_shell = cfg.pasta_dados.join("shell-rapido");
+        // Dúvida: desligado, a política nasce fechada (sem raiz, sem comando externo, sem
+        // rede) e o catálogo MCP abaixo não recebe a porta. Ligado, a política do serviço é só
+        // o modelo, sem raiz: cada chamada usa a raiz da área da conversa que chamou
+        // (`PortaShellRapidoMcp`). Comando externo, rede e escrita abrem só por permissão
+        // explícita, e comando externo só no executor confinado (o próprio `servico`
+        // reexecutado como `shell-rapido-worker`).
+        let shell_rapido_ligado = cfg.shell_rapido_ligado;
+        let mut politica_shell =
+            nucleo_shell_rapido::PoliticaShell::fechada(pasta_estado_shell.clone());
+        if shell_rapido_ligado {
+            politica_shell.permitir_comandos_externos = cfg.shell_rapido_comandos_externos;
+            politica_shell.permitir_rede = cfg.shell_rapido_rede;
+            politica_shell.permitir_escrita = cfg.shell_rapido_escrita;
+            if cfg.shell_rapido_comandos_externos {
+                let lancador = crate::arquivos_pdf::localizar_binario_worker()
+                    .ok()
+                    .map(|exe| nucleo_shell_rapido::Lancador {
+                        exe,
+                        subcomando: Some(nucleo_shell_rapido::SUBCOMANDO_WORKER.to_owned()),
+                    });
+                // Só liga com capacidade provada: a sonda roda o executor confinado de verdade
+                // (Landlock v4 completo e filtro seccomp segurando). Se não provar, o comando
+                // externo fica fechado e o motivo vai para o registro.
+                if let Some(lancador) = lancador {
+                    let pasta_prova = pasta_estado_shell.join("prova");
+                    let prova = match fs::create_dir_all(&pasta_prova) {
+                        Ok(()) => {
+                            nucleo_shell_rapido::provar_capacidade(&lancador, &pasta_prova).await
+                        }
+                        Err(e) => Err(format!("pasta da sonda: {e}")),
+                    };
+                    match prova {
+                        Ok(relato) => {
+                            crate::util::registrar(&format!(
+                                "shell rápido: executor confinado provado ({relato})"
+                            ));
+                            politica_shell.lancador = Some(lancador);
+                        }
+                        Err(e) => crate::util::registrar(&format!(
+                            "shell rápido: comando externo fica fechado: {e}"
+                        )),
+                    }
+                }
+            }
+        }
+        let canonica = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
+        // `nucleo.db` mora em `<pai dos dados>/bancos` quando a pasta de dados é `nucleo-n2`.
+        let pasta_bancos = cfg.pasta_dados.parent().map(|p| p.join("bancos"));
+        let nao_conter: Vec<PathBuf> = [
+            Some(cfg.pasta_dados.clone()),
+            Some(cfg.pasta_agente.clone()),
+            Some(pasta_estado_shell),
+            cfg.pasta_dados.parent().map(Path::to_path_buf),
+        ]
+        .into_iter()
+        .flatten()
+        .map(canonica)
+        .collect();
+        let nao_dentro: Vec<PathBuf> = [
+            Some(cfg.pasta_dados.clone()),
+            Some(cfg.pasta_agente.clone()),
+            pasta_bancos,
+        ]
+        .into_iter()
+        .flatten()
+        .map(canonica)
+        .collect();
+        let excecoes_dentro: Vec<PathBuf> =
+            [Some(cfg.pasta_dados.join("areas")), cfg.raiz_areas.clone()]
+                .into_iter()
+                .flatten()
+                .map(canonica)
+                .filter(|e| !nao_conter.iter().any(|p| p.starts_with(e)))
+                .collect();
+        let pastas_proibidas_shell = crate::shell_rapido_rotas::PastasProibidasShell {
+            nao_conter,
+            nao_dentro,
+            excecoes_dentro,
+        };
+        let shell_rapido = Arc::new(nucleo_shell_rapido::ServicoShellRapido::novo(
+            politica_shell,
+        ));
+
+        let pasta_agente_final = cfg.pasta_agente.clone();
+        let mcp = Arc::new(ServidorMcp::novo(
+            ConfigMcp {
+                prefixo_ferramenta: "orq_".to_owned(),
+                pasta_agente: cfg.pasta_agente,
+                exigir_validador_conversa: true,
+                catalogo: cfg.catalogo_mcp,
+                ..ConfigMcp::default()
+            },
+            ServicosMcp {
+                validador_conversa: Some(validador_mcp),
+                chrome: Some(Arc::clone(&chrome)),
+                nuvem: Some(Arc::clone(&nuvem)),
+                desktop: Some(porta_desktop_mcp),
+                porta_generica: Some(porta_generica_mcp),
+                servidores: Some(Arc::new(crate::servidores_rotas::PortaServidoresMcp {
+                    vinculo: Arc::clone(&vinculo_servidores),
+                })),
+                shell_rapido: if shell_rapido_ligado {
+                    Some(Arc::new(crate::shell_rapido_rotas::PortaShellRapidoMcp {
+                        servico: Arc::clone(&shell_rapido),
+                        nucleo: pool_nucleo.clone(),
+                        areas: Arc::clone(&areas_srv),
+                        area_casa: cfg.area_casa.clone(),
+                        pastas_proibidas: pastas_proibidas_shell,
+                    }))
+                } else {
+                    None
+                },
+                colab: Some(Arc::new(crate::colab_rotas::PortaColabMcp {
+                    vinculo: Arc::clone(&vinculo_colab),
+                })),
+                ideias: Some(Arc::new(crate::c5_ideias_mcp::PortaIdeiasMcp {
+                    c5: Arc::clone(&c5),
+                    nucleo: pool_nucleo.clone(),
+                    areas: Arc::clone(&areas_srv),
+                    area_casa: cfg.area_casa.clone(),
+                    avisos_tx: Arc::clone(&avisos_tx),
+                })),
+                conectores_diretos: Some(porta_diretos_mcp),
+            },
+        ));
+        let _ = vinculo_mcp.set(Arc::downgrade(&mcp));
+
+        Ok(Arc::new(Self {
+            pasta_dados: cfg.pasta_dados,
+            pasta_agente: pasta_agente_final,
+            area_casa: cfg.area_casa,
+            areas: cfg.areas,
+            areas_srv,
+            bancos,
+            cofre,
+            cofre_recifra_lote,
+            eventos,
+            drive,
+            tarefas,
+            wiki,
+            memorias,
+            equipe,
+            conectores,
+            codemode,
+            regras,
+            agendados,
+            rotinas_so,
+            gatilhos,
+            subida,
+            risco,
+            fiscal,
+            chrome,
+            nuvem,
+            nuvem_arquivos,
+            ditado,
+            desktop,
+            computadores,
+            cliente_daemon_navegador,
+            c4,
+            c3,
+            c5,
+            c6,
+            c7,
+            c11,
+            chave_aprovacao,
+            equipe_conversa,
+            retomada,
+            sincronia,
+            mcp,
+            shell_rapido,
+            vinculo_servidores,
+            vinculo_colab,
+            visibilidade_nos,
+            avisos_tx,
+            situacao,
+            avisos_sse,
+            fonte_regras,
+            mcp_tokens: Mutex::new(HashMap::new()),
+            rate_no: Mutex::new(RateLimitNo::default()),
+            rate_ip: Mutex::new(RateLimitNo::default()),
+            rate_mcp_ip: Mutex::new(RateLimitNo::default()),
+            apps_telas: Mutex::new(HashMap::new()),
+            cliente_jev,
+            disjuntor_jev,
+            roteador_llm: cfg.roteador_llm,
+            entregador_caixa: cfg.entregador_caixa,
+            roteador_loop_vivo,
+            roteador_ultimo_passo_em,
+            cutucar_caixa_tx,
+            backoff_caixa: Mutex::new(HashMap::new()),
+            adiamento_pendente: Mutex::new(HashMap::new()),
+            rodizio_roteador: AtomicU64::new(0),
+            orcamento_roteamento_ms: AtomicU64::new(ORCAMENTO_ROTEAMENTO_CAIXA_MS),
+        }))
+    }
+
+    /// Verdadeiro enquanto o loop cooperativo do roteador da Caixa estiver ativo.
+    pub fn roteador_vivo(&self) -> bool {
+        self.roteador_loop_vivo.load(Ordering::Acquire)
+    }
+
+    /// Atualiza o indicador do loop de roteamento (usado pelo guard RAII em `nucleo_passo`).
+    pub fn marcar_loop_roteador(&self, vivo: bool) {
+        self.roteador_loop_vivo.store(vivo, Ordering::Release);
+    }
+
+    /// Registra o instante (ms UTC) do último sinal de vida do loop: no início do passo e a cada
+    /// pedido roteado ou entregue, para um passo longo não parecer loop parado na tela.
+    pub fn registrar_passo_roteador(&self, agora: i64) {
+        self.roteador_ultimo_passo_em
+            .fetch_max(agora, Ordering::AcqRel);
+    }
+
+    /// Acorda o loop de roteamento/entrega da Caixa para processar novos itens sem esperar 15 s.
+    pub fn cutucar_caixa(&self) {
+        self.cutucar_caixa_tx.notify_one();
+    }
+
+    pub fn notificador_caixa(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.cutucar_caixa_tx)
+    }
+
+    /// Retorna `(ligado, motivo)` do roteador da Caixa para `GET /api/orq/estado`.
+    pub fn estado_roteador_info(&self, agora: i64) -> (bool, String) {
+        let ligado = self.roteador_vivo();
+        if !ligado {
+            return (false, "Loop de roteamento do servidor parado.".to_owned());
+        }
+        let ultimo = self.roteador_ultimo_passo_em.load(Ordering::Acquire);
+        if ultimo > 0 && agora.saturating_sub(ultimo) > 120_000 {
+            return (
+                false,
+                "Loop de roteamento sem pulso recente (mais de 2 min).".to_owned(),
+            );
+        }
+        let tem_jev = self.cliente_jev.is_some();
+        let tem_llm = self.roteador_llm.is_some();
+        let teto_jev = tem_jev
+            && self.disjuntor_jev.bloqueado(
+                1,
+                self.cliente_jev.as_deref().and_then(ClienteJev::teto_dia),
+                agora,
+            );
+        let motivo = match (tem_jev, teto_jev, tem_llm) {
+            (true, true, true) => "Ativo (JEV no teto do dia; reserva LLM ativa).".to_owned(),
+            (true, true, false) => "Ativo (JEV no teto do dia; sem reserva LLM).".to_owned(),
+            (true, false, true) => "Ativo (JEV + reserva LLM).".to_owned(),
+            (true, false, false) => "Ativo (JEV; sem reserva LLM configurada).".to_owned(),
+            (false, _, true) => "Ativo (roteador LLM).".to_owned(),
+            (false, _, false) => {
+                "Ativo (sem JEV/LLM configurado; pedidos abrem conversa nova direta).".to_owned()
+            }
+        };
+        (true, motivo)
+    }
+
+    /// Verifica se um item `decidido` em retry passageiro está em espera (`backoff`) ou já
+    /// atingiu o teto de tentativas automáticas (`MAX_TENTATIVAS_ENTREGA_CAIXA`).
+    pub fn item_em_backoff(&self, item_id: i64, agora: i64) -> bool {
+        let mapa = self.backoff_caixa.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.get(&item_id)
+            .is_some_and(|b| b.tentativas >= MAX_TENTATIVAS_ENTREGA_CAIXA || agora < b.proximo_em)
+    }
+
+    /// Registra uma falha passageira na entrega do item com backoff escalonado
+    /// (`20 s -> 60 s -> 5 min`, desistindo na 4ª tentativa).
+    /// Devolve `Some((tentativas, proximo_em, mudou_motivo))` se ainda há retry agendado, ou
+    /// `None` quando o teto de tentativas foi esgotado (chamador deve encerrar com erro).
+    pub fn registrar_falha_entrega_caixa(
+        &self,
+        item_id: i64,
+        agora: i64,
+        motivo: &str,
+    ) -> Option<(u8, i64, bool)> {
+        let mut mapa = self.backoff_caixa.lock().unwrap_or_else(|e| e.into_inner());
+        if mapa.len() >= 1_024 {
+            mapa.retain(|_, b| b.proximo_em > agora.saturating_sub(900_000));
+        }
+        let anterior = mapa.get(&item_id);
+        let tentativas = anterior.map_or(1, |b| b.tentativas.saturating_add(1));
+        let mudou = anterior.is_none_or(|b| b.motivo.as_str() != motivo);
+        if tentativas >= MAX_TENTATIVAS_ENTREGA_CAIXA {
+            mapa.insert(
+                item_id,
+                BackoffItemCaixa {
+                    tentativas,
+                    proximo_em: i64::MAX,
+                    motivo: motivo.to_owned(),
+                },
+            );
+            return None;
+        }
+        let espera_ms = ESPERAS_ENTREGA_CAIXA_MS
+            .get(usize::from(tentativas.saturating_sub(1)))
+            .copied()
+            .unwrap_or(300_000);
+        let proximo_em = agora.saturating_add(espera_ms);
+        mapa.insert(
+            item_id,
+            BackoffItemCaixa {
+                tentativas,
+                proximo_em,
+                motivo: motivo.to_owned(),
+            },
+        );
+        Some((tentativas, proximo_em, mudou))
+    }
+
+    /// Remove espera de retry e adiamento quando o item foi entregue ou reencaminhado manualmente.
+    pub fn limpar_backoff_item(&self, item_id: i64) {
+        let mut mapa = self.backoff_caixa.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.remove(&item_id);
+        drop(mapa);
+        let mut ad = self
+            .adiamento_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ad.remove(&item_id);
+    }
+
+    /// Adia um item `pendente` (limite temporário do roteador) com espera crescente
+    /// ([`ESPERAS_ADIAMENTO_PENDENTE_MS`]) e devolve o instante em que ele volta a ser tentado.
+    pub fn adiar_pendente(&self, item_id: i64, agora: i64) -> i64 {
+        let mut ad = self
+            .adiamento_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ad.len() >= 1_024 {
+            ad.retain(|_, a| a.volta_em > agora.saturating_sub(900_000));
+        }
+        let vezes = ad.get(&item_id).map_or(1, |a| a.vezes.saturating_add(1));
+        let espera_ms = ESPERAS_ADIAMENTO_PENDENTE_MS
+            .get(usize::from(vezes.saturating_sub(1)))
+            .copied()
+            .unwrap_or(600_000);
+        let volta_em = agora.saturating_add(espera_ms);
+        ad.insert(item_id, AdiamentoPendente { volta_em, vezes });
+        volta_em
+    }
+
+    /// Verdadeiro se um item `pendente` ainda está na janela de adiamento (`volta > agora`).
+    pub fn pendente_adiado(&self, item_id: i64, agora: i64) -> bool {
+        let ad = self
+            .adiamento_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ad.get(&item_id).is_some_and(|a| agora < a.volta_em)
+    }
+
+    /// Onde a fila de pessoas com pendentes começa neste passo: avança só quando o orçamento
+    /// cortou o passo anterior, para quem ficou de fora ser atendido primeiro no seguinte.
+    pub fn rodizio_roteador(&self) -> u64 {
+        self.rodizio_roteador.load(Ordering::Acquire)
+    }
+
+    pub fn definir_rodizio_roteador(&self, inicio: u64) {
+        self.rodizio_roteador.store(inicio, Ordering::Release);
+    }
+
+    /// Orçamento de tempo do roteamento de pendentes por passo
+    /// ([`ORCAMENTO_ROTEAMENTO_CAIXA_MS`] por padrão).
+    pub fn orcamento_roteamento_caixa(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.orcamento_roteamento_ms.load(Ordering::Acquire))
+    }
+
+    /// Troca o orçamento do roteamento (testes de carga do passo usam um orçamento curto).
+    pub fn definir_orcamento_roteamento_caixa(&self, orcamento: std::time::Duration) {
+        let ms = u64::try_from(orcamento.as_millis()).unwrap_or(u64::MAX);
+        self.orcamento_roteamento_ms.store(ms, Ordering::Release);
+    }
+
+    /// Registra contexto de tela opt-in de um app para a pessoa titular (`C4-21.4`).
+    pub fn registrar_tela_app(&self, ctx: ContextoTelaApp) {
+        let pessoa_norm = ctx.pessoa.trim().to_ascii_lowercase();
+        let slug = ctx.app_slug.clone();
+        let agora_s = ctx.atualizado_em;
+        let mut mapa = self.apps_telas.lock().unwrap_or_else(|e| e.into_inner());
+        if mapa.len() >= 512 {
+            mapa.retain(|_, v| contexto_tela_ativo(v, agora_s));
+        }
+        mapa.insert((pessoa_norm, slug), ctx);
+    }
+
+    /// Lista telas ativas (`<= 30 min`, fail-closed sob recuo) pertencentes apenas a `pessoa`.
+    pub fn listar_telas_app(&self, pessoa: &str, agora_unix_s: i64) -> Vec<ContextoTelaApp> {
+        let pessoa_norm = pessoa.trim().to_ascii_lowercase();
+        let mut mapa = self.apps_telas.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.retain(|_, v| contexto_tela_ativo(v, agora_unix_s));
+        let mut out: Vec<ContextoTelaApp> = mapa
+            .iter()
+            .filter(|((p, _), _)| p == &pessoa_norm)
+            .map(|(_, v)| v.clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.atualizado_em
+                .cmp(&a.atualizado_em)
+                .then_with(|| a.app_slug.cmp(&b.app_slug))
+        });
+        out
+    }
+
+    pub fn conectar_avisos(&self, tx: tokio::sync::broadcast::Sender<crate::Aviso>) {
+        let _ = self.avisos_tx.set(tx);
+    }
+
+    pub fn emitir_aviso_orq(&self, tipo: &str, area: &str, pessoa: Option<String>, detalhe: Value) {
+        if let Some(tx) = self.avisos_tx.get() {
+            let area_limpa = if area.trim().is_empty() {
+                self.area_casa.clone()
+            } else {
+                area.trim().to_owned()
+            };
+            let _ = tx.send(crate::Aviso {
+                seq_global: None,
+                nome: "orq.atualizado".to_owned(),
+                dados: json!({
+                    "tipo": tipo,
+                    "area": area_limpa,
+                    "detalhe": detalhe,
+                    "em": agora_ms(),
+                }),
+                publico: crate::Publico::Area {
+                    area: area_limpa,
+                    pessoa,
+                },
+            });
+        }
+    }
+
+    /// Instancia um `ServicoRegras` leve usando a tabela viva `areas` do banco (O(1): pools são `Arc`).
+    pub async fn regras_vivas(&self) -> Result<ServicoRegras, Recusa> {
+        self.fonte_regras.regras_vivas().await
+    }
+
+    /// Conecta o canal de avisos SSE do `Srv` ao domínio N2 (filtrado por `Publico::Pessoa`).
+    pub fn conectar_avisos_sse(&self, tx: tokio::sync::broadcast::Sender<crate::Aviso>) {
+        let _ = self.avisos_sse.set(tx);
+    }
+
+    /// Resolve e autoriza uma área de trabalho estritamente contra `self.areas`.
+    /// Nunca aceita caminhos arbitrários ou travessia (`..`), e valida pertencimento quando
+    /// `membros` não está vazio (`400` se inexistente, `403` se sem permissão).
+    pub fn resolver_area_autorizada(
+        &self,
+        email: &str,
+        area_pedida: Option<&str>,
+    ) -> Result<&AreaDefinicao, Recusa> {
+        let alvo = area_pedida
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.area_casa);
+        let Some(area) = self.areas.iter().find(|a| a.id == alvo) else {
+            return Err(Recusa::entrada_invalida(
+                "Área de trabalho desconhecida ou não permitida.",
+            ));
+        };
+        if !area.membros.is_empty() {
+            let e_norm = email.trim().to_ascii_lowercase();
+            let pertence = area
+                .membros
+                .iter()
+                .any(|m| m.trim().to_ascii_lowercase() == e_norm);
+            if !pertence {
+                return Err(Recusa::proibido(
+                    "Sem permissão para esta área de trabalho.",
+                ));
+            }
+        }
+        Ok(area)
+    }
+
+    pub fn autorizar_no(&self, pessoa: &str, no_id: &str) {
+        self.visibilidade_nos.autorizar(pessoa, no_id);
+    }
+
+    pub fn revogar_no_visibilidade(&self, pessoa: &str, no_id: &str) {
+        self.visibilidade_nos.revogar(pessoa, no_id);
+    }
+
+    pub fn pool_nucleo(&self) -> &SqlitePool {
+        &self.bancos.nucleo.pool
+    }
+
+    pub fn pool_eventos(&self) -> &SqlitePool {
+        &self.bancos.eventos.pool
+    }
+
+    /// Aplica rate limit por IP nas chamadas a `/api/orq/mcp`.
+    pub fn permitir_requisicao_mcp(&self, ip: &str, t_agora: i64) -> Result<(), Recusa> {
+        let mut rl = self
+            .rate_mcp_ip
+            .lock()
+            .map_err(|_| Recusa::erro_interno("Trava de rate-limit MCP indisponível."))?;
+        if !rl.permitir(ip, t_agora, MAX_PEDIDOS_IP_MCP_MIN) {
+            return Err(Recusa::nova(
+                429,
+                "Muitos pedidos MCP deste IP no último minuto. Aguarde alguns segundos.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registra token efêmero de conversa para `/api/orq/mcp` (guarda apenas SHA-256).
+    /// Aplica TTL padrão quando `expira_em` é `None` e poda tokens expirados antes do teto.
+    pub fn registrar_token_mcp(
+        &self,
+        token_cru: &str,
+        mut registro: RegistroTokenMcp,
+    ) -> Result<(), Recusa> {
+        let limpo = token_cru.trim();
+        if limpo.len() < 16 {
+            return Err(Recusa::entrada_invalida(
+                "Token MCP deve ter pelo menos 16 caracteres.",
+            ));
+        }
+        let agora = agora_ms();
+        if registro.expira_em.is_none() {
+            registro.expira_em = Some(agora.saturating_add(TTL_PADRAO_TOKEN_MCP_MS));
+        }
+        let hash = sha256_hex(limpo);
+        let mut g = self
+            .mcp_tokens
+            .lock()
+            .map_err(|_| Recusa::erro_interno("Trava de tokens MCP indisponível."))?;
+        g.retain(|_, v| v.expira_em.is_none_or(|exp| exp > agora));
+        if g.len() >= MAX_TOKENS_MCP && !g.contains_key(&hash) {
+            return Err(Recusa::nova(429, "Limite de tokens MCP ativos atingido."));
+        }
+        g.insert(hash, registro);
+        Ok(())
+    }
+
+    /// Funcionário da conversa pelos tokens MCP vivos dela (F12, `orq-chave`): um só, ou
+    /// nenhum quando não há token ou há mais de um (aí vale só a regra da pessoa).
+    pub fn funcionario_da_conversa_mcp(&self, conversa_id: i64) -> Option<i64> {
+        let agora = agora_ms();
+        let g = self.mcp_tokens.lock().ok()?;
+        let mut achados = g
+            .values()
+            .filter(|r| r.conversa_id == conversa_id && r.funcionario_id > 0)
+            .filter(|r| r.expira_em.is_none_or(|exp| exp > agora))
+            .map(|r| r.funcionario_id);
+        let primeiro = achados.next()?;
+        achados.all(|f| f == primeiro).then_some(primeiro)
+    }
+
+    /// Revoga um token MCP ativo (comparação em tempo constante).
+    pub fn revogar_token_mcp(&self, token_cru: &str) -> Result<bool, Recusa> {
+        let limpo = token_cru.trim();
+        if limpo.len() < 16 {
+            return Ok(false);
+        }
+        let hash = sha256_hex(limpo);
+        let mut g = self
+            .mcp_tokens
+            .lock()
+            .map_err(|_| Recusa::erro_interno("Trava de tokens MCP indisponível."))?;
+        let alvo = g.keys().find(|k| comparar_hex_constante(k, &hash)).cloned();
+        Ok(alvo.is_some_and(|k| g.remove(&k).is_some()))
+    }
+
+    /// Autentica token Bearer no `/api/orq/mcp` com comparação em tempo constante e checagem de TTL.
+    pub fn autenticar_token_mcp(&self, token_cru: &str) -> Result<RegistroTokenMcp, Recusa> {
+        let limpo = token_cru.trim();
+        if limpo.len() < 16 {
+            return Err(Recusa::nao_autenticado("Token MCP ausente ou inválido."));
+        }
+        let hash = sha256_hex(limpo);
+        let agora = agora_ms();
+        let mut g = self
+            .mcp_tokens
+            .lock()
+            .map_err(|_| Recusa::erro_interno("Trava de tokens MCP indisponível."))?;
+        let achado = g
+            .iter()
+            .find(|(k, _)| comparar_hex_constante(k, &hash))
+            .map(|(k, v)| (k.clone(), v.clone()));
+        let Some((chave, reg)) = achado else {
+            return Err(Recusa::nao_autenticado("Token MCP não reconhecido."));
+        };
+        if reg.expira_em.is_some_and(|exp| exp <= agora) {
+            g.remove(&chave);
+            return Err(Recusa::nao_autenticado("Token MCP expirado."));
+        }
+        Ok(reg)
+    }
+
+    /// Autentica nó desktop via `x-orq-desktop-token` (SHA-256 + `subtle::ConstantTimeEq`),
+    /// com rate limit por IP e por nó, rejeitando `409` para nó revogado.
+    pub async fn autenticar_token_no(
+        &self,
+        token_cru: &str,
+        ip: &str,
+        t_agora: i64,
+    ) -> Result<NoDesktop, Recusa> {
+        if let Ok(mut rl_ip) = self.rate_ip.lock()
+            && !rl_ip.permitir(ip, t_agora, MAX_PEDIDOS_IP_NO_MIN)
+        {
+            return Err(Recusa::nova(
+                429,
+                "Muitos pedidos deste IP no último minuto. Aguarde alguns segundos.",
+            ));
+        }
+        let token = token_cru.trim();
+        if token.len() < 16 || token.len() > 128 {
+            return Err(Recusa::nao_autenticado(
+                "Token do Orquestrador Desktop ausente ou inválido.",
+            ));
+        }
+        let hash = sha256_hex(token);
+        let row = sqlx::query(
+            "SELECT id, email, slug, nome, so, arquitetura, versao, capacidades, estado, \
+                    total_execucoes, total_erros, ultimo_visto_em, criado_em, atualizado_em, \
+                    auth_sync, pub_pc, auth_consentido_em, sync_config, token_hash, \
+                    token_expira_em, token_anterior_hash, token_anterior_ate \
+             FROM desktop_nos \
+             WHERE token_hash = ?1 OR token_anterior_hash = ?1 \
+             LIMIT 1",
+        )
+        .bind(&hash)
+        .fetch_optional(self.pool_nucleo())
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao consultar nó desktop: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(Recusa::nao_autenticado(
+                "Token do Orquestrador Desktop não reconhecido.",
+            ));
+        };
+
+        let token_hash_db: String = row.try_get("token_hash").unwrap_or_default();
+        let token_ant_db: String = row.try_get("token_anterior_hash").unwrap_or_default();
+        let token_ant_ate: Option<i64> = row.try_get("token_anterior_ate").ok().flatten();
+        let token_expira: Option<i64> = row.try_get("token_expira_em").ok().flatten();
+
+        let bate_atual = comparar_hex_constante(&token_hash_db, &hash);
+        let bate_ant = comparar_hex_constante(&token_ant_db, &hash)
+            && token_ant_ate.is_some_and(|a| a > t_agora);
+        if !bate_atual && !bate_ant {
+            return Err(Recusa::nao_autenticado(
+                "Token do Orquestrador Desktop inválido ou expirado.",
+            ));
+        }
+
+        let estado: String = row.try_get("estado").unwrap_or_default();
+        if estado == "revogado" {
+            return Err(Recusa::nova(
+                409,
+                "Este computador foi revogado no Orquestrador.",
+            ));
+        }
+        if bate_atual && token_expira.is_some_and(|exp| exp <= t_agora) {
+            return Err(Recusa::nao_autenticado(
+                "O token deste computador venceu. Reconecte pela aba Computadores.",
+            ));
+        }
+
+        let no_id: i64 = row
+            .try_get("id")
+            .map_err(|e| Recusa::erro_interno(format!("Erro lendo no.id: {e}")))?;
+        if let Ok(mut rl_no) = self.rate_no.lock()
+            && !rl_no.permitir(&no_id.to_string(), t_agora, MAX_PEDIDOS_NO_MIN)
+        {
+            return Err(Recusa::nova(
+                429,
+                "Muitos pedidos deste computador no último minuto.",
+            ));
+        }
+
+        let auth_sync_i: i64 = row.try_get("auth_sync").unwrap_or(0);
+        Ok(NoDesktop {
+            id: no_id,
+            email: row.try_get("email").unwrap_or_default(),
+            slug: row.try_get("slug").unwrap_or_default(),
+            nome: row.try_get("nome").unwrap_or_default(),
+            so: row.try_get("so").unwrap_or_default(),
+            arquitetura: row.try_get("arquitetura").unwrap_or_default(),
+            versao: row.try_get("versao").unwrap_or_default(),
+            capacidades: row.try_get("capacidades").unwrap_or_default(),
+            estado,
+            total_execucoes: row.try_get("total_execucoes").unwrap_or(0),
+            total_erros: row.try_get("total_erros").unwrap_or(0),
+            ultimo_visto_em: row.try_get("ultimo_visto_em").ok().flatten(),
+            criado_em: row.try_get("criado_em").unwrap_or(0),
+            atualizado_em: row.try_get("atualizado_em").unwrap_or(0),
+            auth_sync: auth_sync_i != 0,
+            pub_pc: row.try_get("pub_pc").unwrap_or_default(),
+            auth_consentido_em: row.try_get("auth_consentido_em").ok().flatten(),
+            sync_config: row.try_get("sync_config").unwrap_or_default(),
+        })
+    }
+}
+
+// ── Adaptadores reais conectando os 12 crates entre si ───────────────────────────────────────
+
+struct ValidadorConversaSql {
+    nucleo: SqlitePool,
+}
+
+impl ValidadorConversaMcp for ValidadorConversaSql {
+    fn validar_posse<'a>(
+        &'a self,
+        email: &'a str,
+        conversa_id: i64,
+    ) -> FutMcp<'a, Result<(), Recusa>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT 1 FROM conversas WHERE id = ?1 AND email = ?2 LIMIT 1")
+                .bind(conversa_id)
+                .bind(email)
+                .fetch_optional(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao validar posse MCP: {e}")))?;
+            if row.is_none() {
+                return Err(Recusa::nao_encontrado(
+                    "Conversa MCP não encontrada ou sem permissão.",
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+struct PortaDesktopMcpReal {
+    desktop: Arc<ServicoDesktop>,
+}
+
+impl PortaDesktopMcp for PortaDesktopMcpReal {
+    fn executar_acao<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+        acao: &'a str,
+        args: Value,
+    ) -> FutMcp<'a, Result<String, Recusa>> {
+        Box::pin(async move {
+            let t = agora_ms();
+            match acao {
+                "estado" => {
+                    let res = self.desktop.resumo(&ctx.email, t).await?;
+                    Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "sessoes" => {
+                    let no = args.get("no").and_then(Value::as_str);
+                    let busca = args.get("busca").and_then(Value::as_str);
+                    let limite = args.get("limite").and_then(Value::as_i64);
+                    let lista = self
+                        .desktop
+                        .listar_sessoes(&ctx.email, no, busca, limite, t)
+                        .await?;
+                    Ok(serde_json::to_string(&lista).unwrap_or_else(|_| "[]".to_owned()))
+                }
+                "cancelar" => {
+                    let tid = args
+                        .get("tarefa")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| Recusa::entrada_invalida("Informe tarefa."))?;
+                    let tar = self
+                        .desktop
+                        .cancelar_tarefa(&ctx.email, "chat", tid, t)
+                        .await?;
+                    Ok(json!({ "ok": true, "id": tar.id, "estado": tar.estado }).to_string())
+                }
+                "tarefa" => {
+                    let tid = args
+                        .get("tarefa")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| Recusa::entrada_invalida("Informe tarefa."))?;
+                    let tar = self.desktop.obter_tarefa(&ctx.email, tid).await?;
+                    Ok(serde_json::to_string(&tar).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                //  C1: ação sem execução ligada neste servidor é erro explícito; nunca um
+                // `ok` falso que faz o agente achar que fez.
+                outra => Err(ferramenta_nao_ligada(&format!("desktop/{outra}"))),
+            }
+        })
+    }
+
+    fn ler_sessao<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+        sessao_id: Option<i64>,
+        sessao_local_id: Option<i64>,
+        no_slug: Option<&'a str>,
+    ) -> FutMcp<'a, Result<SessaoPcLocalLeitura, Recusa>> {
+        Box::pin(async move {
+            let det = self
+                .desktop
+                .obter_sessao(
+                    &ctx.email,
+                    sessao_id,
+                    sessao_local_id,
+                    no_slug,
+                    None,
+                    agora_ms(),
+                )
+                .await?;
+            Ok(SessaoPcLocalLeitura {
+                id: det.sessao.id,
+                sessao_local_id: det.sessao.sessao_local_id,
+                no_slug: det.sessao.no_slug,
+                situacao: det.sessao.situacao,
+                titulo: det.sessao.titulo,
+                funcionario_slug: (!det.sessao.funcionario_slug.is_empty())
+                    .then_some(det.sessao.funcionario_slug),
+                modelo: (!det.sessao.modelo.is_empty()).then_some(det.sessao.modelo),
+                mensagens: det
+                    .mensagens
+                    .into_iter()
+                    .map(|m| MensagemSessaoPcLocal {
+                        msg_local_id: m.msg_local_id,
+                        papel: m.papel,
+                        conteudo: m.conteudo,
+                    })
+                    .collect(),
+            })
+        })
+    }
+}
+
+///  C1: a recusa de ferramenta (ou ação) declarada no catálogo mas sem execução ligada
+/// neste servidor (`501`). Diz que nada foi feito, para o agente não seguir como se tivesse feito.
+fn ferramenta_nao_ligada(nome: &str) -> Recusa {
+    // Uma recusa só para "anunciada e sem execução" (C1 + cofre F1): 501 com o código
+    // `ferramenta.nao_implementada` e o "nada foi feito".
+    recusa_nao_implementada(nome, None)
+}
+
+struct PortaFerramentaMcpReal {
+    regras: Arc<ServicoRegras>,
+    equipe: Arc<ServicoEquipe>,
+    memorias: Arc<ServicoMemorias>,
+    drive: Arc<ServicoDrive>,
+    wiki: Arc<ServicoWiki>,
+    conectores: Arc<ServicoConectores>,
+    codemode: Arc<ServicoCodeMode>,
+    agendados: Arc<ServicoAgendados>,
+    rotinas_so: Arc<ServicoRotinasSo>,
+    fiscal: Arc<ServicoFiscalSubidas>,
+    nucleo: SqlitePool,
+    situacao: Arc<crate::nucleo::situacao::EmissorSituacao>,
+    ///  C3: mandar, abrir, falar, perguntar, ler, parar e conversas.
+    conversa: Arc<crate::nucleo::conversa_agentes::FerramentasConversa>,
+    ///  item 5: a casca (sessões) para conferir a dona da sessão no `orq_wiki escrever`.
+    vinculo_srv: crate::servidores_rotas::VinculoSrv,
+}
+
+impl PortaFerramentaMcp for PortaFerramentaMcpReal {
+    fn chamar<'a>(
+        &'a self,
+        nome_canonico: &'a str,
+        ctx: &'a ContextoChamadaMcp,
+        args: Value,
+    ) -> FutMcp<'a, Result<String, Recusa>> {
+        Box::pin(async move {
+            let pessoa = ctx.pessoa_chat();
+            let email_norm = pessoa.email.as_str();
+            let t = agora_ms();
+            if let Some(r) = self.conversa.chamar(nome_canonico, ctx, &args, t).await {
+                return r;
+            }
+            match nome_canonico {
+                "atualizar" => {
+                    let ent: EntradaAtualizarChat = serde_json::from_value(args)
+                        .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                    let conv = self
+                        .regras
+                        .uma_conversa(email_norm, ctx.conversa_id)
+                        .await?
+                        .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+                    let sessao = conv
+                        .sessao
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp");
+                    let r = self
+                        .regras
+                        .atualizar_pelo_chat(&pessoa, sessao, &ent, t)
+                        .await?;
+                    // : a situação final gravada (a `concluida` que virou `esperando`
+                    // por aprovação pendente sai como `esperando`) vai ao fluxo na hora.
+                    self.situacao.emitir_da_conversa(r.conversa).await;
+                    let mut v = serde_json::to_value(&r).unwrap_or_else(|_| json!({}));
+                    //  P2: sub chat esperando a mãe acorda a mãe agora, com a PERGUNTA.
+                    if r.situacao == "esperando" && !r.convertida_de_concluida {
+                        use nucleo_equipe::empresa::esperas::PerguntaDaFilha;
+                        match self
+                            .equipe
+                            .pergunta_da_filha(email_norm, r.conversa, None, t)
+                            .await
+                        {
+                            Ok(PerguntaDaFilha::NaoEspera) => {}
+                            Ok(PerguntaDaFilha::Pendente { troca, .. }) => {
+                                v["pergunta_a_mae"] = json!({ "troca": troca });
+                            }
+                            Ok(PerguntaDaFilha::NaoSaiu(motivo)) => {
+                                v["pergunta_a_mae"] = json!({ "erro": motivo });
+                            }
+                            Err(e) => {
+                                v["pergunta_a_mae"] = json!({ "erro": e.mensagem });
+                            }
+                        }
+                    }
+                    Ok(v.to_string())
+                }
+                "equipe" => {
+                    let r = self
+                        .equipe
+                        .estado_empresa(email_norm, &OpcoesAgentes::default(), true, t)
+                        .await?;
+                    Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "memoria" => {
+                    // A-3b: o agente segue a área da conversa (nunca `Sistema`).
+                    let ac =
+                        chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?;
+                    let txt =
+                        |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                    //  C7: por ação (antes toda ação buscava, e `salvar` voltava ok falso).
+                    match args.get("acao").and_then(Value::as_str).unwrap_or("buscar") {
+                        "buscar" => {
+                            let filtro = FiltroBuscaMemoria {
+                                consulta: txt("consulta"),
+                                escopo: String::new(),
+                                escopo_id: String::new(),
+                                incluir_disputas: false,
+                                limite: 20,
+                            };
+                            let lista = self.memorias.buscar_na_area(&ac, None, &filtro).await?;
+                            Ok(serde_json::to_string(&lista).unwrap_or_else(|_| "[]".to_owned()))
+                        }
+                        "abrir" => {
+                            let id = args.get("id").and_then(Value::as_i64).ok_or_else(|| {
+                                Recusa::entrada_invalida("Informe id da memória para abrir.")
+                            })?;
+                            let m = self.memorias.abrir_na_area(&ac, id).await?;
+                            Ok(serde_json::to_string(&m).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        "salvar" => {
+                            let ChamadorArea::Conversa { area_id, .. } = &ac else {
+                                return Err(Recusa::proibido(
+                                    "A memória do agente fica na área da conversa.",
+                                ));
+                            };
+                            let padrao = EntradaSalvarMemoria::default();
+                            let ou = |k: &str, d: &str| {
+                                let v = txt(k);
+                                if v.trim().is_empty() { d.to_owned() } else { v }
+                            };
+                            // Sem `confianca`: pelo chat nunca nasce `verificada` (o domínio
+                            // rebaixa para `aprendida`).
+                            let entrada = EntradaSalvarMemoria {
+                                escopo: ou("escopo", &padrao.escopo),
+                                escopo_id: txt("escopo_id"),
+                                tipo: ou("tipo", &padrao.tipo),
+                                titulo: txt("titulo"),
+                                conteudo: txt("conteudo"),
+                                confianca: None,
+                                quote_humano: txt("quote_humano"),
+                            };
+                            let r = self
+                                .memorias
+                                .salvar_na_area(
+                                    &ac,
+                                    area_id,
+                                    email_norm,
+                                    "chat",
+                                    &entrada,
+                                    Some(ctx.conversa_id),
+                                    t,
+                                )
+                                .await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("memoria/{outra}"))),
+                    }
+                }
+                "drive" => {
+                    let acao = args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("listar");
+                    if acao.starts_with("nuvem_") {
+                        let ac =
+                            chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?;
+                        let srv = self
+                            .vinculo_srv
+                            .get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .ok_or_else(|| {
+                                Recusa::indisponivel("Serviço de nuvem ainda não inicializado.")
+                            })?;
+                        let nucleo = srv.nucleo().ok_or_else(|| {
+                            Recusa::indisponivel("Núcleo não ligado neste servidor.")
+                        })?;
+                        let (pessoa_ac, eh_admin, area_id) = match &ac {
+                            ChamadorArea::Conversa {
+                                pessoa,
+                                papel_conta,
+                                area_id,
+                            } => (
+                                pessoa.as_str(),
+                                *papel_conta
+                                    == nucleo_arquivos_eventos::c5::PapelConta::Administrador,
+                                area_id.as_str(),
+                            ),
+                            ChamadorArea::Conta {
+                                pessoa,
+                                papel_conta,
+                            } => (
+                                pessoa.as_str(),
+                                *papel_conta
+                                    == nucleo_arquivos_eventos::c5::PapelConta::Administrador,
+                                nucleo.areas_srv.area_padrao(),
+                            ),
+                            ChamadorArea::Sistema => {
+                                ("sistema", true, nucleo.areas_srv.area_padrao())
+                            }
+                        };
+                        return crate::nuvem_rotas::executar_acao_mcp(
+                            nucleo, &ac, pessoa_ac, eh_admin, area_id, acao, &args, t,
+                        )
+                        .await;
+                    }
+                    match acao {
+                        "listar" => {
+                            let pasta = args.get("pasta").and_then(Value::as_str).unwrap_or("");
+                            let busca = args.get("busca").and_then(Value::as_str).unwrap_or("");
+                            let ac =
+                                chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm)
+                                    .await?;
+                            let r = self.drive.listar_na_area(&ac, pasta, busca, false).await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("drive/{outra}"))),
+                    }
+                }
+                "wiki" => {
+                    let pw = PessoaWiki {
+                        email: email_norm.to_owned(),
+                        via: "chat".to_owned(),
+                    };
+                    let ac =
+                        chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?;
+                    let projeto = args
+                        .get("projeto")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.trim().is_empty());
+                    //  C7 / item 5: por ação. `ler`, `buscar` e `escrever` vão pelo
+                    // domínio na área da conversa, com a cerca e a auditoria
+                    // (`nucleo_wiki_agente.rs`); `ingerir` e `revisar` seguem recusando
+                    // explícito em vez de devolver outra coisa.
+                    let wa = crate::nucleo::wiki_agente::Contexto {
+                        wiki: &self.wiki,
+                        ac: &ac,
+                        pw: &pw,
+                        projeto,
+                        args: &args,
+                        t,
+                    };
+                    match args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .unwrap_or("projetos")
+                    {
+                        "ler" => wa.ler(ctx.conversa_id).await,
+                        "buscar" => wa.buscar(ctx.conversa_id).await,
+                        "escrever" => wa.escrever(&self.equipe, &self.vinculo_srv, ctx).await,
+                        "projetos" => {
+                            let r = self.wiki.listar_projetos_na_area(&ac, &pw, t).await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "[]".to_owned()))
+                        }
+                        "grafo" => {
+                            let consulta = args
+                                .get("consulta")
+                                .and_then(Value::as_str)
+                                .filter(|q| !q.trim().is_empty());
+                            let (projeto, grafo) = self
+                                .wiki
+                                .obter_grafo_na_area(
+                                    &ac, &pw, projeto, false, None, consulta, None, 1, t,
+                                )
+                                .await?;
+                            Ok(json!({ "projeto": projeto, "grafo": grafo }).to_string())
+                        }
+                        "lint" => {
+                            let r = self
+                                .wiki
+                                .rodar_lint_na_area(&ac, &pw, projeto, false, false, t)
+                                .await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("wiki/{outra}"))),
+                    }
+                }
+                "conectores" => {
+                    // Sem argumentos: o índice curto (uma linha por conector, com custo); com
+                    // `conector`, as ferramentas dele (`busca` filtra); com `esquema`, o esquema.
+                    let texto_de = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+                    let entrada = EntradaVerConectores {
+                        conector: texto_de("conector"),
+                        busca: texto_de("busca"),
+                        esquema: texto_de("esquema"),
+                    };
+                    let conv_c = self.conversa_conector(ctx).await?;
+                    if entrada.conector.is_none()
+                        && entrada.busca.is_none()
+                        && entrada.esquema.is_none()
+                    {
+                        return self.conectores.indice_pelo_chat(&conv_c).await;
+                    }
+                    self.conectores.ver_pelo_chat(&conv_c, &entrada).await
+                }
+                "usar" => {
+                    // Nível, aprovação (S-24), teto de uso e cerca do resultado ficam no domínio.
+                    let entrada = EntradaUsarConector {
+                        conector: args
+                            .get("conector")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        ferramenta: args
+                            .get("ferramenta")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        argumentos: args.get("argumentos").and_then(Value::as_object).cloned(),
+                        pedido: args.get("pedido").and_then(Value::as_i64),
+                    };
+                    let conv_c = self.conversa_conector(ctx).await?;
+                    self.conectores
+                        .usar_pelo_chat(&pessoa_conector(ctx), &conv_c, &entrada, t)
+                        .await
+                }
+                "codigo" => {
+                    let codigo = args
+                        .get("codigo")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Recusa::entrada_invalida("Informe codigo."))?
+                        .to_owned();
+                    let pc = pessoa_conector(ctx);
+                    let conv_c = self.conversa_conector(ctx).await?;
+                    // `CADERNO-13` R1 `A2`: o MCP não sabe o que o agente já leu no turno; o
+                    // script nasce contaminado para o Portão 3 de `orq.servidor`.
+                    let r = self
+                        .codemode
+                        .executar_pelo_chat_contaminado(&pc, &conv_c, &EntradaCodigo { codigo }, t)
+                        .await?;
+                    Ok(r)
+                }
+                "agendar" => {
+                    let ent: EntradaAgendarChat = serde_json::from_value(args)
+                        .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                    let conv_dados = self
+                        .regras
+                        .uma_conversa(email_norm, ctx.conversa_id)
+                        .await?
+                        .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+                    if conv_dados.estado == "arquivada" {
+                        return Err(Recusa::conflito(
+                            "Conversa arquivada não aceita agendamentos.",
+                        ));
+                    }
+                    let conv_ag = ConversaAgenda {
+                        id: conv_dados.id,
+                        email: conv_dados.email,
+                        estado: conv_dados.estado,
+                        titulo: conv_dados.titulo,
+                        area: conv_dados.area,
+                        area_trabalho: conv_dados.area_trabalho,
+                        funcionario_id: conv_dados
+                            .funcionario_id
+                            .or_else(|| (ctx.funcionario_id > 0).then_some(ctx.funcionario_id)),
+                        agente: conv_dados.agente,
+                        sessao: conv_dados.sessao,
+                        cwd: conv_dados.cwd,
+                        orquestrada: conv_dados.orquestrada,
+                    };
+                    let r = self
+                        .agendados
+                        .agendar_pelo_chat(&pessoa, &conv_ag, &ent, t)
+                        .await?;
+                    Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "rotinas" => {
+                    let acao = args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("listar");
+                    match acao {
+                        "listar" => {
+                            // A-3b / C-B2: o agente só lista rotinas da área da própria conversa.
+                            let ac =
+                                chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm)
+                                    .await?;
+                            let ChamadorArea::Conversa { area_id, .. } = &ac else {
+                                return Err(Recusa::proibido(
+                                    "A listagem de rotinas pelo agente fica na área da conversa.",
+                                ));
+                            };
+                            let area = area_id.trim();
+                            if area.is_empty() {
+                                return Err(Recusa::proibido(
+                                    "Conversa sem área ativa para listar rotinas.",
+                                ));
+                            }
+                            let lista = self
+                                .rotinas_so
+                                .listar_da_tela(&pessoa, Some(area), t)
+                                .await?;
+                            Ok(serde_json::to_string(&lista).unwrap_or_else(|_| "[]".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("rotinas/{outra}"))),
+                    }
+                }
+                "fiscal_subidas" => {
+                    let acao = args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("diagnosticar");
+                    match acao {
+                        "diagnosticar" => {
+                            let produto = args.get("produto").and_then(Value::as_str);
+                            let diag = self
+                                .fiscal
+                                .diagnosticar_subidas(Some(email_norm), produto, t)
+                                .await?;
+                            Ok(serde_json::to_string(&diag).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("fiscal_subidas/{outra}"))),
+                    }
+                }
+                //  C1: ferramenta sem execução ligada: erro explícito (antes devolvia
+                // `{"ok": true}` sem fazer nada).
+                outra => Err(ferramenta_nao_ligada(outra)),
+            }
+        })
+    }
+}
+
+impl PortaConectoresDiretosMcp for PortaFerramentaMcpReal {
+    fn listar<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+    ) -> FutMcp<'a, Result<Vec<DefinicaoFerramentaMcp>, Recusa>> {
+        Box::pin(async move {
+            let conv_c = self.conversa_conector(ctx).await?;
+            let diretas = self.conectores.ferramentas_diretas(&conv_c).await?;
+            Ok(diretas
+                .into_iter()
+                .map(|f| DefinicaoFerramentaMcp {
+                    name: f.nome,
+                    description: f.descricao,
+                    input_schema: f.esquema,
+                    annotations: AnotacoesFerramenta {
+                        read_only_hint: f.leitura,
+                        destructive_hint: !f.leitura,
+                        idempotent_hint: f.leitura,
+                    },
+                })
+                .collect())
+        })
+    }
+
+    fn chamar<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+        nome: &'a str,
+        args: Value,
+    ) -> FutMcp<'a, Result<String, Recusa>> {
+        Box::pin(async move {
+            let conv_c = self.conversa_conector(ctx).await?;
+            let argumentos = args.as_object().cloned().unwrap_or_default();
+            self.conectores
+                .usar_direta(&pessoa_conector(ctx), &conv_c, nome, argumentos, agora_ms())
+                .await
+        })
+    }
+}
+
+impl PortaFerramentaMcpReal {
+    /// A conversa chamadora como o domínio de conectores a vê: agente, sessão e pasta vêm do
+    /// banco (a entrega do pedido aprovado precisa deles); a posse já foi conferida pelo MCP.
+    async fn conversa_conector(
+        &self,
+        ctx: &ContextoChamadaMcp,
+    ) -> Result<ConversaConector, Recusa> {
+        let email_norm = ctx.email.trim().to_ascii_lowercase();
+        let c = self
+            .regras
+            .uma_conversa(&email_norm, ctx.conversa_id)
+            .await?
+            .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+        Ok(ConversaConector {
+            id: c.id,
+            email: email_norm,
+            funcionario_id: Some(ctx.funcionario_id),
+            agente: c.agente,
+            sessao: c.sessao,
+            cwd: c.cwd,
+        })
+    }
+}
+
+fn pessoa_conector(ctx: &ContextoChamadaMcp) -> PessoaConector {
+    PessoaConector {
+        email: ctx.email.trim().to_ascii_lowercase(),
+        nome: ctx.nome.clone(),
+        via: "chat".to_owned(),
+    }
+}
+
+struct HostAgendaReal {
+    fonte: FonteRegras,
+    desktop: Arc<ServicoDesktop>,
+    /// Sino central (C6) dos avisos da agenda, como o [`crate::nucleo::situacao::SinoC6`] da
+    /// conclusão.
+    c6: Arc<RepositorioC6>,
+    areas: Arc<crate::areas::ServicoAreas>,
+    roteador_vivo: Arc<AtomicBool>,
+    cutucar_caixa: Arc<tokio::sync::Notify>,
+}
+
+/// Grava no sino central (C6) um aviso da agenda: destinatário é a `pessoa_casca` do e-mail do
+/// agendado; dedupe pela `chave` do domínio (`agendado-entregue-<id>`, `agendado-<id>`).
+/// Deduplicado ou limitado por taxa (`Ok`) não é falha; só o erro vai ao log.
+async fn gravar_sino_agenda(
+    c6: &RepositorioC6,
+    areas: &crate::areas::ServicoAreas,
+    aviso: AvisoSinoAgenda,
+) {
+    let Ok(ident) = areas.resolver_identidade_sync(&aviso.email) else {
+        crate::util::registrar("sino da agenda: dono do agendado sem identidade");
+        return;
+    };
+    let chave: String = aviso.chave.chars().take(128).collect();
+    let req = NovoAvisoC6 {
+        destinatario: ident.pessoa_casca,
+        area_id: None,
+        origem_tipo: "sistema".to_owned(),
+        origem_id: chave.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: if aviso.grave {
+            GravidadeAviso::Atencao
+        } else {
+            GravidadeAviso::Info
+        },
+        chave_dedupe: chave,
+        titulo: aviso.texto.chars().take(140).collect(),
+        detalhe: aviso.detalhe.chars().take(300).collect(),
+        rota_destino: Some(aviso.caminho).filter(|c| !c.is_empty()),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s: crate::util::agora_unix(),
+    };
+    if let Err(e) = c6.emitir_aviso(&req, &RedatorSegredos::novo()).await {
+        crate::util::registrar(&format!("sino da agenda não gravado ({})", e.codigo));
+    }
+}
+
+impl HostAgendados for HostAgendaReal {
+    /// O trait é síncrono e o serviço da agenda chama de dentro de uma tarefa `tokio`: a
+    /// gravação no C6 segue em tarefa própria, sem segurar quem fechou o agendado. Fora de um
+    /// runtime (não acontece no serviço) o aviso não tem como ser gravado e vai ao log.
+    fn avisar_sino(&self, aviso: AvisoSinoAgenda) {
+        let c6 = Arc::clone(&self.c6);
+        let areas = Arc::clone(&self.areas);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move { gravar_sino_agenda(&c6, &areas, aviso).await });
+            }
+            Err(_) => crate::util::registrar("sino da agenda: sem runtime, aviso não gravado"),
+        }
+    }
+
+    fn criar_item<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        pedido: PedidoItemAgenda,
+    ) -> FutAgenda<'a, (i64, String)> {
+        Box::pin(async move {
+            let ent = EntradaCriarItem {
+                texto: pedido.texto,
+                area: pedido.area_trabalho,
+                funcionario_id: pedido.funcionario_id,
+                conversa: pedido.conversa_id,
+                modelo_tarefa: (!pedido.modelo_tarefa.is_empty()).then_some(pedido.modelo_tarefa),
+                esforco_tarefa: (!pedido.esforco_tarefa.is_empty())
+                    .then_some(pedido.esforco_tarefa),
+                forcar_modelo: pedido.forcar_modelo,
+                origem: pedido.origem_rotina.then(|| "rotina".to_owned()),
+                autoridade: (!pedido.autoridade.is_empty()).then_some(pedido.autoridade),
+                ..EntradaCriarItem::default()
+            };
+            self.fonte
+                .conferir_disparo(&pessoa.email, ent.conversa, ent.area.as_deref())
+                .await?;
+            let vivo = self.roteador_vivo.load(Ordering::Acquire);
+            let item = self
+                .fonte
+                .regras_vivas()
+                .await?
+                .criar_item(pessoa, &ent, vivo, agora_ms())
+                .await?;
+            self.cutucar_caixa.notify_one();
+            Ok((item.id, ent.texto))
+        })
+    }
+
+    fn conferir_disparo_conversa<'a>(
+        &'a self,
+        email: &'a str,
+        conversa_id: i64,
+    ) -> FutAgenda<'a, ()> {
+        Box::pin(async move {
+            self.fonte
+                .conferir_disparo(email, Some(conversa_id), None)
+                .await
+                .map(|_| ())
+        })
+    }
+}
+
+impl HostRotinasSo for HostAgendaReal {
+    fn conferir_disparo_rotina<'a>(&'a self, email: &'a str, area: &'a str) -> FutAgenda<'a, ()> {
+        Box::pin(async move {
+            // Rotina sem área é da casa (como o domínio a grava).
+            let alvo = if area.trim().is_empty() {
+                self.fonte.area_casa.as_str()
+            } else {
+                area
+            };
+            self.fonte
+                .conferir_disparo(email, None, Some(alvo))
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn criar_item<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        pedido: PedidoItemAgenda,
+    ) -> FutAgenda<'a, (i64, String)> {
+        HostAgendados::criar_item(self, pessoa, pedido)
+    }
+
+    fn despachar_no_pc<'a>(
+        &'a self,
+        email: &'a str,
+        pedido: PedidoExecucaoPc,
+    ) -> FutAgenda<'a, RetornoDespachoPc> {
+        Box::pin(async move {
+            let res = self
+                .desktop
+                .despachar_processamento(
+                    email,
+                    None,
+                    "servidor",
+                    PedidoProcessamento {
+                        no_id: None,
+                        no_slug: pedido.no_slug,
+                        titulo: Some(format!("Rotina {} ({})", pedido.nome, pedido.slug)),
+                        comando: pedido.comando,
+                        cwd: pedido.cwd,
+                        categoria: "pesado".to_owned(),
+                        timeout_seg: (pedido.teto_min * 60).clamp(60, 7_200),
+                        prioridade_baixa: Some(true),
+                        docker_imagem: String::new(),
+                        entradas: Vec::new(),
+                        saidas: Vec::new(),
+                        env: Some(pedido.env),
+                        rotina_id: Some(pedido.rotina_id),
+                        rotina_chave: Some(pedido.chave),
+                        conversa_origem_id: None,
+                        exigir_online: true,
+                    },
+                    agora_ms(),
+                )
+                .await;
+            match res {
+                Ok(tar) => Ok(RetornoDespachoPc {
+                    despachada: true,
+                    tarefa_id: Some(tar.id),
+                    no_slug: None,
+                    motivo: None,
+                }),
+                Err(err) => Ok(RetornoDespachoPc {
+                    despachada: false,
+                    tarefa_id: None,
+                    no_slug: None,
+                    motivo: Some(err.mensagem),
+                }),
+            }
+        })
+    }
+}
+
+pub(crate) struct ConectorTlsPinado {
+    tls: Option<tokio_rustls::TlsConnector>,
+}
+
+impl ConectorTlsPinado {
+    pub(crate) fn sistema() -> Self {
+        let mut raizes = rustls::RootCertStore::empty();
+        let mut candidatos: Vec<PathBuf> = Vec::new();
+        if let Ok(p) = std::env::var("SSL_CERT_FILE")
+            && !p.trim().is_empty()
+        {
+            candidatos.push(PathBuf::from(p));
+        }
+        candidatos.push(PathBuf::from("/etc/ssl/certs/ca-certificates.crt"));
+        candidatos.push(PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"));
+        candidatos.push(PathBuf::from("/etc/ssl/cert.pem"));
+        let mut carregados = 0usize;
+        for arq in candidatos {
+            if let Ok(iter) =
+                <rustls_pki_types::CertificateDer<'static> as rustls_pki_types::pem::PemObject>::pem_file_iter(&arq)
+            {
+                for cert in iter.flatten() {
+                    if raizes.add(cert).is_ok() {
+                        carregados += 1;
+                    }
+                }
+                if carregados > 0 {
+                    break;
+                }
+            }
+        }
+        if carregados == 0 {
+            return Self { tls: None };
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .ok()
+        .map(|b| b.with_root_certificates(raizes).with_no_client_auth());
+        Self {
+            tls: cfg.map(|c| tokio_rustls::TlsConnector::from(Arc::new(c))),
+        }
+    }
+}
+
+impl ConectorTransporte for ConectorTlsPinado {
+    fn conectar<'a>(
+        &'a self,
+        destino: &'a DestinoPinado,
+        timeout: std::time::Duration,
+    ) -> FutConectar<'a> {
+        Box::pin(async move {
+            let tcp = conectar_tcp_pinado(destino, timeout).await?;
+            if destino.esquema == EsquemaHttp::Http {
+                return Ok(Box::new(tcp) as Box<dyn FluxoHttp>);
+            }
+            let Some(tls) = self.tls.as_ref() else {
+                return Err(Recusa::nova(
+                    503,
+                    "Bundle de CAs raiz do sistema indisponível para webhook HTTPS.",
+                ));
+            };
+            let sni = rustls_pki_types::ServerName::try_from(destino.host.clone())
+                .map_err(|_| Recusa::entrada_invalida("Host inválido para SNI TLS."))?;
+            let fluxo = tokio::time::timeout(timeout, tls.connect(sni, tcp))
+                .await
+                .map_err(|_| Recusa::nova(504, "Tempo esgotado no handshake TLS do webhook."))?
+                .map_err(|e| Recusa::nova(502, format!("Falha TLS ao conectar no webhook: {e}")))?;
+            Ok(Box::new(fluxo) as Box<dyn FluxoHttp>)
+        })
+    }
+}
+
+struct HostGatilhosReal {
+    fonte: FonteRegras,
+    tarefas: Arc<GerenciadorTarefas>,
+    avisos_sse: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
+    conector_tls: Arc<ConectorTlsPinado>,
+    roteador_vivo: Arc<AtomicBool>,
+    cutucar_caixa: Arc<tokio::sync::Notify>,
+}
+
+impl HostGatilhos for HostGatilhosReal {
+    fn enviar_webhook_saida<'a>(
+        &'a self,
+        url: String,
+        corpo: Vec<u8>,
+        cabecalhos: Vec<(String, String)>,
+    ) -> FutGatilho<'a, u16> {
+        Box::pin(async move {
+            let opc = OpcoesPostHttp {
+                cabecalhos_extras: cabecalhos,
+                ..OpcoesPostHttp::default()
+            };
+            let resp = enviar_post_http_seguro_com(
+                &url,
+                &corpo,
+                &opc,
+                &ResolvedorSistema,
+                self.conector_tls.as_ref(),
+            )
+            .await?;
+            Ok(resp.status)
+        })
+    }
+    fn criar_item_caixa<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        texto: String,
+        funcionario_id: Option<i64>,
+    ) -> FutGatilho<'a, i64> {
+        Box::pin(async move {
+            let ent = EntradaCriarItem {
+                texto,
+                funcionario_id,
+                origem: Some("rotina".to_owned()),
+                autoridade: Some("app".to_owned()),
+                ..EntradaCriarItem::default()
+            };
+            self.fonte
+                .conferir_disparo(&pessoa.email, None, None)
+                .await?;
+            let vivo = self.roteador_vivo.load(Ordering::Acquire);
+            let item = self
+                .fonte
+                .regras_vivas()
+                .await?
+                .criar_item(pessoa, &ent, vivo, agora_ms())
+                .await?;
+            self.cutucar_caixa.notify_one();
+            Ok(item.id)
+        })
+    }
+
+    fn criar_tarefa<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        titulo: String,
+        objetivo: String,
+        dono: Option<String>,
+        prioridade: i64,
+        onde: String,
+    ) -> FutGatilho<'a, String> {
+        Box::pin(async move {
+            // R2 G N-02 / B-4: a área em que o dono grava (a dele, ou a da casa) passa pela
+            // mesma conferência dos outros disparos, e a tarefa nasce na raiz real da área.
+            let area_id = self
+                .fonte
+                .conferir_disparo(&pessoa.email, None, None)
+                .await?;
+            let caminho = self
+                .fonte
+                .areas_srv
+                .caminho_area_sync(&area_id)
+                .filter(|c| !c.trim().is_empty())
+                .ok_or_else(|| Recusa::proibido("Disparo recusado: área sem pasta."))?;
+            let area = AreaTarefa {
+                id: area_id,
+                caminho,
+            };
+            // C-B1: o `usuario` registrado da pessoa, nunca o começo do e-mail.
+            let usuario = self
+                .fonte
+                .areas_srv
+                .resolver_identidade_sync(&pessoa.email)
+                .ok()
+                .and_then(|i| i.usuario_dominio().map(str::to_owned));
+            let pt = PessoaTarefa {
+                email: pessoa.email.clone(),
+                nome: pessoa.nome.clone(),
+                usuario,
+                via: "gatilho".to_owned(),
+            };
+            let t = agora_ms();
+            let _ = self.tarefas.lista(&pt, &area, t).await;
+            let ent = EntradaCriarTarefa {
+                titulo,
+                objetivo,
+                proxima: dono.map(|d| format!("Encaminhar para @{d} (onde: {onde})")),
+                escopo: None,
+                autorizacao: Some("gatilho-automatico".to_owned()),
+                prioridade: Some(prioridade),
+                id: None,
+                fazer: false,
+                texto: None,
+            };
+            let (id, _) = self.tarefas.criar(&pt, &area, ent, t).await?;
+            Ok(id)
+        })
+    }
+
+    fn avisar_sse(&self, email: &str, nome: &str, dados: Value) {
+        if let Some(tx) = self.avisos_sse.get() {
+            let _ = tx.send(crate::Aviso {
+                seq_global: None,
+                nome: nome.to_owned(),
+                dados,
+                publico: crate::Publico::Pessoa(email.to_owned()),
+            });
+        }
+    }
+}
+
+struct HostRiscoReal;
+impl HostRevisaoRisco for HostRiscoReal {
+    fn despachar_revisao<'a>(
+        &'a self,
+        _pedido: PedidoDespachoRevisao,
+    ) -> FutAgenda<'a, RetornoDespachoRevisao> {
+        Box::pin(async {
+            Err(Recusa::nova(
+                503,
+                "Despachante de revisão de risco conectado sob demanda.",
+            ))
+        })
+    }
+}
+
+struct HostFiscalReal;
+impl HostFiscalSubidas for HostFiscalReal {}
+
+struct MotorDitadoPadrao;
+impl MotorDitado for MotorDitadoPadrao {
+    fn transcrever<'a>(
+        &'a self,
+        _pedido: PedidoMotorDitado,
+    ) -> FutDitado<'a, Result<ResultadoMotorDitado, ErroMotorDitado>> {
+        Box::pin(async {
+            Err(ErroMotorDitado {
+                status: 503,
+                mensagem_interna: "Motor de ditado externo não configurado nesta instância."
+                    .to_owned(),
+                mensagem_publica: Some(
+                    "Serviço de ditado temporariamente indisponível.".to_owned(),
+                ),
+            })
+        })
+    }
+}
+
+/// Executor real de navegadores da VPS integrado ao daemon UDS `nucleo-navegador` (`PS-N1`).
+/// Substitui [`ExecutorNavegadorPadrao`] sempre que `navegador.socket_daemon` estiver configurado.
+pub struct ExecutorCdpVps {
+    cliente: Arc<ClienteDaemonNavegador>,
+    teto_abas: usize,
+    teto_perfis: usize,
+    ocioso_min: u32,
+}
+
+impl ExecutorCdpVps {
+    pub fn novo(
+        cliente: Arc<ClienteDaemonNavegador>,
+        teto_abas: usize,
+        teto_perfis: usize,
+        ocioso_min: u32,
+    ) -> Self {
+        Self {
+            cliente,
+            teto_abas: teto_abas.clamp(1, 8),
+            teto_perfis: teto_perfis.clamp(1, 8),
+            ocioso_min: ocioso_min.clamp(2, 120),
+        }
+    }
+
+    fn perfil_do_alvo(alvo: &AlvoNavegador) -> (String, TipoPerfil) {
+        match alvo {
+            AlvoNavegador::Funcionario {
+                email,
+                funcionario_id,
+            } => {
+                let h = sha256_hex(&email.trim().to_ascii_lowercase());
+                (
+                    format!("func_{}_{}", &h[..12], funcionario_id),
+                    TipoPerfil::PersistenteFuncionario,
+                )
+            }
+            AlvoNavegador::Site {
+                email,
+                site_id,
+                slug,
+            } => {
+                let h = sha256_hex(&email.trim().to_ascii_lowercase());
+                let slug_limpo: String = slug
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .take(32)
+                    .collect();
+                (
+                    format!("site_{}_{}_{}", &h[..12], site_id, slug_limpo),
+                    TipoPerfil::PersistenteSite,
+                )
+            }
+        }
+    }
+
+    fn erro_para_recusa(e: ErroC7) -> Recusa {
+        Recusa::nova(e.status, e.mensagem)
+    }
+
+    async fn resolver_aba_alvo(&self, perfil_id: &str, params: &Value) -> Result<String, Recusa> {
+        if let Some(aba_id) = params
+            .get("aba_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(aba_id.to_owned());
+        }
+        let abas = self
+            .cliente
+            .listar_abas(perfil_id)
+            .await
+            .map_err(Self::erro_para_recusa)?;
+        if let Some(ativa) = abas.iter().find(|a| a.ativa).or_else(|| abas.first()) {
+            return Ok(ativa.aba_id.clone());
+        }
+        Err(Recusa::nao_encontrado(
+            "Nenhuma aba aberta neste perfil de navegador.",
+        ))
+    }
+}
+
+impl PortaExecutorNavegador for ExecutorCdpVps {
+    fn iniciar<'a>(
+        &'a self,
+        alvo: AlvoNavegador,
+        modo: ModoNavegador,
+        url_inicial: Option<String>,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async move {
+            let (perfil_id, tipo) = Self::perfil_do_alvo(&alvo);
+            let cfg = ConfigPerfilNavegador {
+                tipo,
+                motor: MotorCdp::Chrome,
+                ocioso_min: Some(self.ocioso_min),
+                max_ligados: Some(self.teto_perfis),
+                max_abas: Some(self.teto_abas),
+                semente_fp_sha256: None,
+            };
+            let resumo = self
+                .cliente
+                .abrir_perfil(&perfil_id, &cfg)
+                .await
+                .map_err(Self::erro_para_recusa)?;
+            let mut aba_aberta = None;
+            if let Some(url) = url_inicial
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let aba = self
+                    .cliente
+                    .abrir_aba(&perfil_id, Some(url), None, None, None)
+                    .await
+                    .map_err(Self::erro_para_recusa)?;
+                aba_aberta = Some(aba.aba_id);
+            }
+            Ok(ResultadoExecutor {
+                ok: true,
+                detalhe: "navegador CDP iniciado".to_owned(),
+                dados: json!({
+                    "perfil_id": resumo.perfil_id,
+                    "ligado": resumo.ligado,
+                    "abas_qtd": resumo.abas_qtd,
+                    "modo": modo,
+                    "aba_id": aba_aberta,
+                }),
+            })
+        })
+    }
+
+    fn parar<'a>(
+        &'a self,
+        alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+    ) -> FutComp<'a, Result<(), Recusa>> {
+        Box::pin(async move {
+            let (perfil_id, _) = Self::perfil_do_alvo(&alvo);
+            match self.cliente.encerrar_perfil(&perfil_id).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.status == 404 => Ok(()),
+                Err(e) => Err(Self::erro_para_recusa(e)),
+            }
+        })
+    }
+
+    fn executar_acao<'a>(
+        &'a self,
+        alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+        acao: String,
+        params: Value,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async move {
+            let (perfil_id, _) = Self::perfil_do_alvo(&alvo);
+            match acao.trim() {
+                "listar_abas" => {
+                    let abas = self
+                        .cliente
+                        .listar_abas(&perfil_id)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "listar_abas".to_owned(),
+                        dados: json!({ "abas": abas }),
+                    })
+                }
+                "abrir_aba" => {
+                    let url = params.get("url").and_then(Value::as_str);
+                    let largura = params
+                        .get("largura")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let altura = params
+                        .get("altura")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let dpr = params.get("dpr").and_then(Value::as_f64);
+                    let aba = self
+                        .cliente
+                        .abrir_aba(&perfil_id, url, largura, altura, dpr)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "abrir_aba".to_owned(),
+                        dados: json!({ "aba": aba }),
+                    })
+                }
+                "fechar_aba" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    self.cliente
+                        .fechar_aba(&perfil_id, &aba_id)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "fechar_aba".to_owned(),
+                        dados: json!({ "aba_id": aba_id }),
+                    })
+                }
+                "ativar_aba" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    self.cliente
+                        .ativar_aba(&perfil_id, &aba_id)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "ativar_aba".to_owned(),
+                        dados: json!({ "aba_id": aba_id }),
+                    })
+                }
+                "navegar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let Some(url) = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(Recusa::entrada_invalida("URL obrigatória para navegar."));
+                    };
+                    let final_url = self
+                        .cliente
+                        .navegar(&perfil_id, &aba_id, url)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "navegar".to_owned(),
+                        dados: json!({ "aba_id": aba_id, "url": final_url }),
+                    })
+                }
+                "voltar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let mudou = self
+                        .cliente
+                        .voltar(&perfil_id, &aba_id)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "voltar".to_owned(),
+                        dados: json!({ "aba_id": aba_id, "mudou": mudou }),
+                    })
+                }
+                "avancar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let mudou = self
+                        .cliente
+                        .avancar(&perfil_id, &aba_id)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "avancar".to_owned(),
+                        dados: json!({ "aba_id": aba_id, "mudou": mudou }),
+                    })
+                }
+                "recarregar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let ignorar_cache = params
+                        .get("ignorar_cache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.cliente
+                        .recarregar(&perfil_id, &aba_id, ignorar_cache)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "recarregar".to_owned(),
+                        dados: json!({ "aba_id": aba_id }),
+                    })
+                }
+                "redimensionar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let w = params
+                        .get("largura")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(1_280);
+                    let h = params
+                        .get("altura")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(800);
+                    let dpr = params.get("dpr").and_then(Value::as_f64);
+                    let (rw, rh, rd) = self
+                        .cliente
+                        .redimensionar(&perfil_id, &aba_id, w, h, dpr)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "redimensionar".to_owned(),
+                        dados: json!({ "aba_id": aba_id, "largura": rw, "altura": rh, "dpr": rd }),
+                    })
+                }
+                "capturar" => {
+                    let aba_id = self.resolver_aba_alvo(&perfil_id, &params).await?;
+                    let formato = params
+                        .get("formato")
+                        .and_then(Value::as_str)
+                        .unwrap_or("png");
+                    let pagina_inteira = params
+                        .get("pagina_inteira")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let (mime, dados_b64) = self
+                        .cliente
+                        .capturar(&perfil_id, &aba_id, formato, pagina_inteira)
+                        .await
+                        .map_err(Self::erro_para_recusa)?;
+                    Ok(ResultadoExecutor {
+                        ok: true,
+                        detalhe: "capturar".to_owned(),
+                        dados: json!({ "aba_id": aba_id, "mime": mime, "dados_b64": dados_b64 }),
+                    })
+                }
+                _ => Err(Recusa::proibido(
+                    "Ação de navegador fora da lista tipada permitida (PS-N1).",
+                )),
+            }
+        })
+    }
+
+    fn ler_clip<'a>(&'a self, alvo: AlvoNavegador) -> FutComp<'a, Result<String, Recusa>> {
+        Box::pin(async move {
+            let (perfil_id, _) = Self::perfil_do_alvo(&alvo);
+            let aba_id = self.resolver_aba_alvo(&perfil_id, &json!({})).await?;
+            self.cliente
+                .copiar_selecao(&perfil_id, &aba_id)
+                .await
+                .map_err(Self::erro_para_recusa)
+        })
+    }
+
+    fn aplicar_cookies<'a>(
+        &'a self,
+        alvo: AlvoNavegador,
+        cookies: Vec<CookieSanitizado>,
+        _storage: Vec<StorageOrigemSanitizado>,
+    ) -> FutComp<'a, Result<usize, Recusa>> {
+        Box::pin(async move {
+            let (perfil_id, _) = Self::perfil_do_alvo(&alvo);
+            self.cliente
+                .aplicar_cookies_interno(&perfil_id, &cookies)
+                .await
+                .map_err(Self::erro_para_recusa)
+        })
+    }
+}
+
+fn erro_executor_navegador_nao_ligado() -> Recusa {
+    Recusa::nova(
+        501,
+        "Executor de navegador não está ligado neste servidor (configure navegador.socket_daemon).",
+    )
+}
+
+struct ExecutorNavegadorPadrao;
+impl PortaExecutorNavegador for ExecutorNavegadorPadrao {
+    fn iniciar<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+        _url_inicial: Option<String>,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async { Err(erro_executor_navegador_nao_ligado()) })
+    }
+
+    fn parar<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+    ) -> FutComp<'a, Result<(), Recusa>> {
+        Box::pin(async { Err(erro_executor_navegador_nao_ligado()) })
+    }
+
+    fn executar_acao<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+        _acao: String,
+        _params: Value,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async { Err(erro_executor_navegador_nao_ligado()) })
+    }
+
+    fn ler_clip<'a>(&'a self, _alvo: AlvoNavegador) -> FutComp<'a, Result<String, Recusa>> {
+        Box::pin(async { Err(erro_executor_navegador_nao_ligado()) })
+    }
+
+    fn aplicar_cookies<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _cookies: Vec<CookieSanitizado>,
+        _storage: Vec<StorageOrigemSanitizado>,
+    ) -> FutComp<'a, Result<usize, Recusa>> {
+        Box::pin(async { Err(erro_executor_navegador_nao_ligado()) })
+    }
+}
+
+#[derive(Default)]
+struct VisibilidadeNoReal {
+    autorizados: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+impl VisibilidadeNoReal {
+    fn autorizar(&self, pessoa: &str, no_id: &str) {
+        let p = pessoa.trim().to_ascii_lowercase();
+        let n = no_id.trim().to_owned();
+        if p.is_empty() || n.is_empty() {
+            return;
+        }
+        let mut guard = self.autorizados.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(p).or_default().insert(n);
+    }
+
+    fn revogar(&self, pessoa: &str, no_id: &str) {
+        let p = pessoa.trim().to_ascii_lowercase();
+        let n = no_id.trim();
+        let mut guard = self.autorizados.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.get_mut(&p) {
+            set.remove(n);
+        }
+    }
+}
+
+impl PortaVisibilidadeNo for VisibilidadeNoReal {
+    fn pode_usar_no(&self, pessoa: &str, no_id: &str) -> bool {
+        let p = pessoa.trim().to_ascii_lowercase();
+        let n = no_id.trim();
+        if p.is_empty() || n.is_empty() {
+            return false;
+        }
+        // Default-deny S-22/S-23: apenas nós explicitamente pertencentes/autorizados à pessoa.
+        let guard = self.autorizados.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&p).is_some_and(|set| set.contains(n))
+    }
+}
+
+/// Registra `retomada.despachada`; com `envio` (R-WIRE etapa 3, o adaptador do `Srv`), só
+/// depois de o texto chegar à sessão. Falha no envio volta para a retomada, sem evento.
+struct MotorRetomadaLog {
+    eventos: Arc<ServicoEventos>,
+    envio: Option<Arc<dyn PortaMotorRetomada>>,
+}
+
+/// Fatia R: a retomada pede a passagem de bastão à equipe (que abre a sucessora pelo
+/// despachante de conversas e migra os vínculos).
+struct BastaoPelaEquipe {
+    equipe: Arc<ServicoEquipe>,
+}
+
+impl PortaBastaoRetomada for BastaoPelaEquipe {
+    fn continuar_mae<'a>(
+        &'a self,
+        email: String,
+        conversa_id: i64,
+        pedido: PedidoBastao,
+        agora_ms: i64,
+    ) -> FutRetomada<'a, Result<ResultadoBastao, Recusa>> {
+        Box::pin(async move {
+            self.equipe
+                .continuar_mae_quebrada(&email, conversa_id, &pedido, agora_ms)
+                .await
+        })
+    }
+}
+
+impl PortaMotorRetomada for MotorRetomadaLog {
+    fn enviar_retomada<'a>(
+        &'a self,
+        envio: EnvioRetomadaMotor,
+    ) -> FutRetomada<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(m) = &self.envio {
+                m.enviar_retomada(envio.clone()).await?;
+            }
+            let dados = json!({
+                "item_id": envio.item_id,
+                "manual": envio.manual,
+                "sessao": envio.sessao,
+            });
+            let _ = self
+                .eventos
+                .emitir(
+                    &envio.email,
+                    "retomada.despachada",
+                    &dados,
+                    Some(envio.conversa_id),
+                    OrigemEvento::App,
+                    agora_ms(),
+                )
+                .await;
+            Ok(())
+        })
+    }
+}
+
+fn erro_executor_sincronia_nao_ligado() -> Recusa {
+    Recusa::nova(
+        501,
+        "Executor de sincronia da VPS não está ligado neste servidor.",
+    )
+}
+
+struct ExecutorSincroniaPadrao;
+impl PortaExecutorSincronia for ExecutorSincroniaPadrao {
+    fn coletar_retrato_vps<'a>(
+        &'a self,
+        _email: &'a str,
+    ) -> FutSync<'a, Result<RetratoWorkspace, Recusa>> {
+        Box::pin(async { Err(erro_executor_sincronia_nao_ligado()) })
+    }
+
+    fn clonar_produto_vps<'a>(
+        &'a self,
+        _email: &'a str,
+        _slug: &'a str,
+        _origin_url: &'a str,
+    ) -> FutSync<'a, Result<ResultadoOpSyncVps, Recusa>> {
+        Box::pin(async { Err(erro_executor_sincronia_nao_ligado()) })
+    }
+
+    fn atualizar_repo_vps<'a>(
+        &'a self,
+        _email: &'a str,
+        _slug: &'a str,
+    ) -> FutSync<'a, Result<ResultadoOpSyncVps, Recusa>> {
+        Box::pin(async { Err(erro_executor_sincronia_nao_ligado()) })
+    }
+}
+
+#[cfg(test)]
+mod testes_boot_revisao_sem_grok {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_nucleo_dominio_migra_revisao_cross_sem_grok()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let pasta_bancos = tmp.path().join("bancos");
+        fs::create_dir_all(&pasta_bancos)?;
+        let bancos = abrir_conjunto_bancos(&pasta_bancos).await?;
+        let t0 = 1_800_000_000_000i64;
+        let rev_legado = json!([
+            {"harness":"claude","modelo":"fable","esforco":"max","esforcoEconomico":"high","nome":"Claude Fable 5.2","score":65.0,"precoIn":8.0,"precoOut":40.0,"motivo":"Fable"},
+            {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"xhigh","esforcoEconomico":"high","nome":"Gemini 4 Neon","score":61.6,"precoIn":3.0,"precoOut":15.0,"motivo":"Neon"},
+            {"harness":"grok","modelo":"grok-4.7","esforco":"high","esforcoEconomico":"medium","nome":"Grok 4.7","score":35.2,"precoIn":2.0,"precoOut":6.0,"motivo":"Grok"}
+        ])
+        .to_string();
+        let prop_grok = json!({
+            "especialidade": "revisao_cross",
+            "atual": {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"xhigh","nome":"Gemini 4 Neon","score":61.6,"motivo":"Neon"},
+            "sugerido": {"harness":"grok","modelo":"grok-4.7","esforco":"high","nome":"Grok 4.7","score":35.0,"motivo":"AA"},
+            "fonte": "artificial_analysis_v2",
+            "motivo": "Teste",
+            "em": t0
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES ('revisao_cross', 'artificial_analysis_v2', ?, ?, ?)",
+        )
+        .bind(&rev_legado)
+        .bind(&prop_grok)
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        bancos.fechar().await;
+
+        // Boot do NucleoDominio deve limpar grok/grok-4.7 e proposta antes de qualquer rota
+        fs::create_dir_all(tmp.path().join("areas").join("trabalho"))?;
+        let cfg = ConfigNucleoDominio::padrao(tmp.path().to_path_buf());
+        let dom = NucleoDominio::abrir(cfg).await?;
+        let (rk, prop): (String, String) = sqlx::query_as(
+            "SELECT ranking, proposta FROM benchmarks WHERE especialidade = 'revisao_cross'",
+        )
+        .fetch_one(dom.pool_nucleo())
+        .await?;
+        assert!(!rk.contains("grok-4.7"));
+        assert!(prop.is_empty());
+        let marca: Option<String> = sqlx::query_scalar(
+            "SELECT valor FROM empresa_config WHERE chave = 'migracao_revisao_sem_grok_20261210'",
+        )
+        .fetch_optional(dom.pool_nucleo())
+        .await?;
+        assert_eq!(marca.as_deref(), Some("1"));
+        Ok(())
+    }
+}

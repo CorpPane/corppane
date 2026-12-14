@@ -1,0 +1,787 @@
+# Tabela de particularidades por agente e versão (M-61).
+#
+# Particularidade de agente é dado, não desvio no código. O motor lê esta
+# tabela e não tem nenhum `if agente == ...` espalhado. Cada entrada vale para
+# uma faixa de versões do agente; versão fora de toda faixa conhecida é
+# tratada como desconhecida (o motor não abre sessão com ela até a tabela ser
+# revista).
+#
+# Fontes de cada fato: coluna `fonte` e PROVENANCE.md. "espec" = ESPEC-MOTOR.md
+# v1.0; "readme" = README do pacote; "pacote" = código publicado do pacote
+# (lido em 25/11/2026 para conferir a interface, não copiado).
+#
+# Nomes de classe de modo usados pela política local e pelo contrato:
+#   pergunta_sempre   pede permissão antes de qualquer mudança (padrão, M-11)
+#   aceita_edicoes    edita arquivo sem perguntar, pergunta o resto
+#   planejamento      só planeja, não muda nada
+#   automatico        decide a permissão sem pessoa: mesma classe de
+#                     sem_permissao na política (regra, P-3)
+#   sem_permissao     não pede permissão nenhuma (M-14)
+# Modo anunciado pelo agente e ausente da tabela tem classe "desconhecido" e é
+# recusado, salvo regra explícita da política pelo identificador.
+
+versao_tabela = 1
+
+# Destinos permitidos para o repasse de chave de API compartilhada (F8, docs/contas-compartilhadas.md §2.9).
+# Só o catálogo define destinos; nunca configuração da pessoa. Provedor fora desta tabela (opencode,
+# antigravity) falha fechado com `repasse.destino_proibido`.
+[repasse_destinos.claude]
+host = "api.anthropic.com"
+caminhos = ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"]
+consultas_permitidas = []
+cabecalhos_permitidos = ["anthropic-version", "anthropic-beta", "content-type", "accept"]
+auth_cabecalho = "x-api-key"
+auth_prefixo = ""
+
+[repasse_destinos.codex]
+host = "api.openai.com"
+caminhos = ["/v1/responses", "/v1/chat/completions", "/v1/models"]
+consultas_permitidas = []
+cabecalhos_permitidos = ["content-type", "accept"]
+auth_cabecalho = "authorization"
+auth_prefixo = "Bearer "
+
+[repasse_destinos.grok]
+host = "api.x.ai"
+caminhos = ["/v1/responses", "/v1/chat/completions", "/v1/models"]
+consultas_permitidas = []
+cabecalhos_permitidos = ["content-type", "accept"]
+auth_cabecalho = "authorization"
+auth_prefixo = "Bearer "
+
+[repasse_destinos.gemini]
+host = "generativelanguage.googleapis.com"
+caminhos = ["/v1beta/models/*"]
+consultas_permitidas = ["alt"]
+cabecalhos_permitidos = ["content-type", "accept"]
+auth_cabecalho = "x-goog-api-key"
+auth_prefixo = ""
+
+[[agente]]
+id = "claude"
+nome = "Claude (adaptador ACP público)"
+fornecedor = "anthropic"
+# M-63: o motor não empacota o adaptador nem o agente. A pessoa instala pelo
+# canal do fornecedor (npm). O motor só invoca o executável.
+pacote = "npm:@agentclientprotocol/claude-agent-acp"
+executavel = "claude-agent-acp"
+argumentos = []
+# Faixa de versões a que esta entrada se aplica: [minima, maxima_exclusiva).
+versao_minima = "0.112.0"
+versao_maxima_exclusiva = "0.113.0"
+versoes_medidas = ["0.112.0"]          # fonte: espec (M-18, M-21, M-27, M-37, M-54)
+protocolo_acp = 1
+
+[agente.credenciais]
+# M-40: chave de API é o tipo oferecido por padrão (o primeiro da lista).
+# Login no próprio agente só aparece se `login_no_agente_permitido = true`.
+# Resposta da P-26, alternativa (a) (nona entrega; muda a P-4): o Claude
+# passa a aceitar o login feito pela pessoa no próprio agente, dentro da pasta
+# do perfil. Ele só vale com `permitir_login_no_agente = true` na política
+# local (padrão: falso). O motor não vê, guarda, copia nem repassa token (M-41,
+# M-42); o tipo "token de assinatura" da quarta entrega continua fora.
+tipos = ["chave_api", "login_no_agente"]
+login_no_agente_permitido = true
+# Fluxo de login do agente oficial (`motor perfil login <perfil>`): o CLI do
+# Claude Code, sem modificação (M-45), no terminal da pessoa. fonte:
+# documentação pública do Claude Code (code.claude.com/docs/en/cli-reference,
+# 27/11/2026): "claude auth login: Sign in to your Anthropic account".
+# `claude setup-token`, que imprime um token para ser repassado, não vale.
+login = { executavel = "claude", argumentos = ["auth", "login"] }
+# Comando oficial de estado (EP10-08), fonte (a) de `perfil.conferir` e da prova de isolamento
+# (C10-07.8). Medido no Claude Code 2.1.337 em 13/12/2026: com CLAUDE_CONFIG_DIR vazio
+# imprime `{"loggedIn": false, ...}` e sai com 1, mesmo com HOME logado; com a pasta de uma conta
+# logada, `loggedIn: true`, `email` e `subscriptionType`. A saída 1 não importa: o formato `json`
+# lê o campo. Sem esta linha a prova caía na sessão ACP, que no Claude não diz se há login
+# (`autenticado = None`) e reprovava sempre.
+estado = { executavel = "claude", argumentos = ["auth", "status", "--json"], formato = "json", campo_autenticado = "loggedIn", campo_rotulo = "email", campo_plano = "subscriptionType" }
+# H12 / C10-06.3 e C10-14.3: forma fechada e domínios oficiais de login da assinatura Claude.
+login_forma = "link_codigo_colado"
+login_dominios = [{ dominio = "claude.ai" }, { dominio = "claude.com" }]
+login_retornos = []
+# Como a chave chega ao processo do adaptador (M-43): variável de ambiente só
+# do processo daquela sessão, nunca linha de comando.
+chave_api_variavel = "ANTHROPIC_API_KEY"   # fonte: pacote
+provedores_chave_api = ["anthropic"]
+# P-4, mudança do M-40: chave de API em provedor de nuvem fica fora desta
+# versão. Previsto aqui, sem implementação nem teste; o motor ignora a lista.
+provedores_nuvem_previstos = ["bedrock", "vertex"]
+# M-44: pasta de configuração própria por perfil.
+pasta_config_variavel = "CLAUDE_CONFIG_DIR" # fonte: pacote
+
+[agente.ambiente]
+# Variáveis que o motor tira do ambiente antes de subir o adaptador.
+# CLAUDE_CODE_EXECUTABLE: com ela o adaptador usa um CLI apontado por fora e a
+# configuração dos servidores de ferramentas vai na linha de comando (M-51;
+# fonte: readme, seção "Standalone executables"). As demais são credenciais
+# que não podem vazar de um perfil para outro (M-43, M-44).
+remover = [
+  "CLAUDE_CODE_EXECUTABLE",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  "CLAUDE_CONFIG_DIR",
+  # Modo de depuração desligado (entrega 3): com ele o agente grava um
+  # registro de depuração na pasta do perfil. fonte: documentação pública do
+  # Claude Code (code.claude.com/docs/en/env-vars, 26/11/2026: DEBUG,
+  # CLAUDE_CODE_DEBUG_LOGS_DIR, CLAUDE_CODE_DEBUG_LOG_LEVEL); pacote (o
+  # adaptador grava em CLAUDE_AGENT_LOGS; @anthropic-ai/sdk lê ANTHROPIC_LOG).
+  "DEBUG",
+  "CLAUDE_CODE_DEBUG_LOGS_DIR",
+  "CLAUDE_CODE_DEBUG_LOG_LEVEL",
+  "CLAUDE_AGENT_LOGS",
+  "ANTHROPIC_LOG",
+]
+# Fixa o ACP v1 no adaptador (M-60): ele também serve v2 em prévia.
+# fonte: readme, seção "ACP v2 (Preview)".
+[agente.ambiente.fixar]
+CLAUDE_AGENT_ACP_PROTOCOL = "v1"
+# Atualização automática do agente desligada (M-45, P-12: a versão é a que a
+# pessoa instalou pelo npm, conferida pela tabela). fonte: documentação
+# pública do Claude Code (code.claude.com/docs/en/env-vars, 26/11/2026):
+# "DISABLE_AUTOUPDATER: Set to 1 to disable automatic background updates".
+# DISABLE_UPDATES bloqueia também a atualização manual pelo próprio agente:
+# a troca de versão é pelo npm, com a tabela revista.
+DISABLE_AUTOUPDATER = "1"
+DISABLE_UPDATES = "1"
+# REC-23 (revisão 02/12/2026): retenção longa de histórico (3650 dias) e
+# auto-compactação ativa com janela de 400 mil tokens (sem DISABLE_AUTO_COMPACT).
+CLAUDE_CODE_CLEANUP_PERIOD_DAYS = "3650"
+CLAUDE_CODE_AUTO_COMPACT_WINDOW = "400000"
+# Etiqueta própria de entrypoint (02/12/2026): sem ela o @anthropic-ai/claude-agent-sdk
+# aplica o padrão "sdk-ts" (fonte: código publicado do pacote, core.mjs), que em perfis
+# de assinatura (login_no_agente) consome a janela de 5h mais rápido (fonte: issue
+# pública anthropics/claude-code).
+CLAUDE_CODE_ENTRYPOINT = "orquestrador"
+# M-55 / P-7: impede injeção automática de servidores MCP externos do claude.ai no
+# contexto (fonte: documentação pública code.claude.com/docs/en/env-vars).
+ENABLE_CLAUDEAI_MCP_SERVERS = "false"
+
+[agente.retencao]
+dias = 3650
+desligar_auto_compactacao = false
+janela_auto_compactacao_tokens = 400000
+desligar_limpeza_automatica = true
+
+# F8 (docs/contas-compartilhadas.md §2.9): perfil de repasse aponta o agente para o ouvinte local
+# 127.0.0.1:<p>/r/<segredo> sem levar chave de API ao nó de quem recebeu a concessão.
+# fonte: documentação pública do Claude Code (`ANTHROPIC_BASE_URL` é o prefixo raiz, sem `/v1`).
+[agente.repasse]
+base_url_variavel = "ANTHROPIC_BASE_URL"
+cabecalhos_permitidos = ["anthropic-version", "anthropic-beta", "content-type", "accept"]
+
+[agente.sessao]
+# Onde vão as opções próprias do adaptador na criação da sessão (`_meta`).
+# fonte: pacote (dist/v1/acp-agent.js lê `_meta.claudeCode.options`).
+opcoes_meta = "claudeCode.options"
+# M-55 e regra P-7: por padrão nenhuma fonte de configuração (lista vazia).
+# `carregar_config_pessoal` liga só a do usuário; `carregar_config_do_projeto`
+# liga as da pasta do projeto. O adaptador carrega ["user","project","local"]
+# se o cliente não disser nada. fonte: pacote.
+campo_fontes_config = "settingSources"
+fontes_config_pessoal = ["user"]
+fontes_config_do_projeto = ["project", "local"]
+# Quando a política não permite o modo sem permissão, o motor pede ao
+# adaptador para nem oferecer esse modo (defesa a mais para M-14).
+# fonte: pacote (`allowDangerouslySkipPermissions`).
+opcoes_sem_modo_sem_permissao = { allowDangerouslySkipPermissions = false }
+# Opções que o motor NUNCA manda: mudariam a entrega da configuração dos
+# servidores de ferramentas para a linha de comando (M-51). fonte: pacote.
+opcoes_proibidas = ["extraArgs", "pathToClaudeCodeExecutable", "executable"]
+# P-23: o adaptador diz o modelo de cada resposta no `_meta` do
+# `usage_update` (o ACP não tem campo pra isso). fonte: pacote
+# (dist/v1/acp-agent.js, `attachUsageModel`, lido em 27/11/2026). O motor
+# fixa o modelo da sessão, mas não há garantia de modelo nas chamadas internas
+# do agente: na entrega 3, com `haiku` fixado, uma resposta veio do Opus.
+uso_modelo_meta = "_claude/model"
+
+[agente.config_imposta]
+# M-56 e regra P-6: onde o agente procura configuração gerenciada no Linux.
+# fonte: documentação pública do Claude Code (code.claude.com/docs/en/settings
+# e /managed-settings, 25/11/2026). Achou algum: `ativa: true`. Não achou:
+# `ativa: null`, porque o agente também pode receber configuração gerenciada
+# pela rede (configuração gerenciada pelo servidor do fornecedor), que o motor
+# não vê.
+caminhos = [
+  "/etc/claude-code/managed-settings.json",
+  "/etc/claude-code/managed-settings.d",
+  "/etc/claude-code/managed-mcp.json",
+]
+remota_possivel = true
+
+[agente.revisor]
+# Revisor de plugins (contrato de plugins, seção 1.13; comando `revisor.perguntar`): uma
+# pergunta sem ferramenta nenhuma à CLI do próprio agente, não ao adaptador ACP. Só o agente
+# com esta marca serve; os outros respondem `revisor_sem_modo_seguro`. O motor lê a marca da
+# tabela embutida (uma tabela trocada em disco não amplia a lista).
+executavel = "claude"
+# Versões que passaram na prova com a CLI real (teste `prova_cli_real_modo_seguro`, só com
+# MOTOR_PROVA_REVISOR_CLI=1). Versão fora da lista não serve até provar de novo. Começa vazia:
+# falha fechada até a prova rodar na junção.
+versoes_provadas = []
+# A que a próxima prova roda (lida do binário instalado em 07/12/2026: "2.1.331 (Claude Code)").
+versao_candidata = "2.1.331"
+# fonte: `claude --help` da 2.1.331. `--tools ""`: nenhuma ferramenta; `--setting-sources=`
+# (vazio, a mesma forma que o SDK manda): nenhuma configuração de usuário, projeto ou local;
+# `--strict-mcp-config` com lista vazia: nenhum MCP; `--no-session-persistence`: nada gravado;
+# `dontAsk`: o que não foi liberado é negado sem perguntar. Nunca `--bare` (só chave de API).
+argumentos = [
+  "-p",
+  "--output-format", "json",
+  "--model", "{modelo}",
+  "--system-prompt", "{sistema}",
+  "--tools", "",
+  "--strict-mcp-config",
+  "--mcp-config", '{"mcpServers":{}}',
+  "--setting-sources=",
+  "--disable-slash-commands",
+  "--no-session-persistence",
+  "--permission-mode", "dontAsk",
+  "--max-turns", "2",
+]
+# A configuração da CLI vai para uma pasta vazia da pergunta.
+pasta_config_variavel = "CLAUDE_CONFIG_DIR"
+# A credencial de assinatura fica na pasta do perfil: a CLI lê, renova e trava ali, com a mesma
+# trava das sessões (`.oauth_refresh.lock`). fonte: binário 2.1.331 (a pasta da credencial e da
+# trava é CLAUDE_SECURESTORAGE_CONFIG_DIR quando definida; renova a 5 min do vencimento). Não é
+# documentada: vale só para a versão provada.
+armazenamento_credencial = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+chave_api_variavel = "ANTHROPIC_API_KEY"
+
+[agente.revisor.fixar]
+CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1"
+CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1"
+CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = "1"
+CLAUDE_CODE_DISABLE_BUNDLED_SKILLS = "1"
+CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1"
+CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING = "1"
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = "1"
+DISABLE_AUTOUPDATER = "1"
+DISABLE_UPDATES = "1"
+ENABLE_CLAUDEAI_MCP_SERVERS = "false"
+CLAUDE_CODE_ENTRYPOINT = "revisor"
+
+[agente.modos]
+# Identificador do modo no agente -> classe. fonte: pacote (buildAvailableModes).
+default = "pergunta_sempre"
+acceptEdits = "aceita_edicoes"
+plan = "planejamento"
+auto = "automatico"
+bypassPermissions = "sem_permissao"
+
+[agente.fatos_medidos]
+# Fatos da especificação (medidos em nov/2026 com 0.112.0). O motor não muda
+# de comportamento por causa deles (as regras valem para todo agente); eles
+# ficam aqui para os testes e para o diagnóstico.
+# Visto na entrega 3 (26/11/2026, 0.112.0, chave de API, com
+# allowDangerouslySkipPermissions=false): a sessão nasce em `auto`, classe
+# automatico (o agente decide sem pessoa), e não em bypassPermissions, que
+# nem é oferecido. Mesma classe pela regra P-3. P-20 (resposta da entrega 3,
+# muda a especificação): o fato do M-18 passa a ser este, "a sessão nasce num
+# modo em que o agente decide sem perguntar à pessoa (`auto`)".
+modo_inicial = "automatico"                    # M-18: fixar o modo antes do 1º pedido (P-20: `auto`)
+aceita_pedido_com_turno_rodando = true         # M-21: fila própria em memória
+permissao_sem_prazo = true                     # M-27: ficou pendente 60 s sem desistir
+repassa_marca_interrupcao_como_usuario = true  # M-37
+processos_por_sessao = 2                       # M-54, P-21 (aceito): adaptador e agente, com settingSources vazio
+# M-54: a faixa abaixo é a da especificação (3 processos), e é ela que
+# dimensiona. Medido na entrega 4 (27/11/2026, 0.112.0, 2 processos): sessão
+# OCIOSA, sem credencial e sem nenhum pedido ao Claude (initialize +
+# session/new com settingSources vazio), RSS somado da árvore de 256 a 299 MiB
+# (PSS 252 a 296), em 2 rodadas de 3 leituras. É um piso: sessão com turno
+# não foi medida, porque a bateria real ficou parada em P-26.
+memoria_por_sessao_mb = [370, 460]             # M-54 (espec)
+memoria_ociosa_sem_credencial_mb = [256, 299]  # M-54, P-21: piso medido na entrega 4
+# P-22 (amplia o M-78): "permitir sempre" num pedido de escrita faz o
+# adaptador passar a acceptEdits (fonte: pacote, dist/permissions/options/
+# filesystem.js e effects.js: `setMode` acceptEdits, destino "session"; lido
+# em 27/11/2026, não exercitado com o agente de verdade). O motor
+# aceita essa troca só com as travas da P-22 (contrato, seção 14).
+permitir_sempre_em_escrita_liga = "aceita_edicoes"
+# P-23: sem garantia de modelo nas chamadas internas do agente. O motor fixa
+# o modelo da sessão e informa no `uso` o modelo de cada resposta.
+modelo_das_chamadas_internas_garantido = false
+config_gerenciada_vale_sem_config_pessoal = true # M-56
+envia_config_ferramentas_pela_entrada = true   # M-51: com o CLI do próprio adaptador
+
+# ---------------------------------------------------------------------------
+# Lote 2 (§5.8A, agentes): OpenCode e Grok, que falam ACP sem adaptador à
+# parte. Fontes: "medido" = sonda ACP nesta máquina em 29/11/2026 (aperto de
+# mão, criação de sessão e os pedidos curtos contados em docs/agentes.md);
+# "doc" = documentação pública do fornecedor, lida no mesmo dia;
+# "executável" = nome de variável achado no executável, efeito não medido.
+# O Codex fica fora da tabela por ora (adaptador ACP público não instalado e
+# modos não medidos): ver docs/agentes.md.
+# ---------------------------------------------------------------------------
+
+[[agente]]
+id = "opencode"
+nome = "OpenCode (ACP nativo, opencode acp)"
+fornecedor = "opencode"
+# M-63: o motor não empacota o agente. A geração 1 (a instalada aqui) vem do
+# canal do fornecedor; a documentação atual já descreve a geração 2.
+pacote = "opencode V1 (canal do fornecedor, opencode.ai)"
+executavel = "opencode"
+argumentos = ["acp"]                       # doc: "opencode acp: start ACP server"
+versao_minima = "1.19.6"
+versao_maxima_exclusiva = "1.20.0"
+versoes_medidas = ["1.19.6"]               # medido: agentInfo.version
+protocolo_acp = 1                          # medido: protocolVersion 1
+
+[agente.credenciais]
+# Só chave de API. O login no próprio agente fica fora: a conta do console do
+# OpenCode, com organização ativa, traz a configuração remota da organização
+# (`${url}/api/config`) mesclada depois da configuração em linha do motor
+# (executável: tabelas account e account_state do opencode.db). Sem login pelo
+# motor, essa conta não entra na pasta do perfil.
+tipos = ["chave_api", "sem_credencial"]
+login_no_agente_permitido = false
+# Chave do provedor do próprio OpenCode. medido: o catálogo que o opencode
+# 1.19.6 baixa (models.json) dá `env = ["OPENCODE_API_KEY"]` ao provedor
+# "opencode". Sem chave, ficam só os modelos `opencode/*-free` (custo 0).
+chave_api_variavel = "OPENCODE_API_KEY"
+provedores_chave_api = ["opencode"]
+# M-44 / M-47: o OpenCode guarda dados (sessões), estado e cache nas pastas do
+# XDG e lê configuração, agentes e plugins de XDG_CONFIG_HOME/opencode e do
+# ~/.opencode do HOME (medido: plugins nas duas entram na configuração
+# resolvida, mesmo com OPENCODE_PURE). Dados, estado e cache ficam na pasta do
+# perfil; a configuração e o HOME (`pastas_novas`) nascem vazios e isolados
+# **por sessão** (na pasta de execução da sessão, apagados ao encerrar), sem
+# tocar no perfil compartilhado, para nenhuma regra, agente ou plugin de lá
+# ficar por cima da política do motor nem interferir entre sessões simultâneas.
+pasta_config_variavel = "XDG_DATA_HOME"
+pastas_extras = { XDG_CONFIG_HOME = "configuracao", HOME = "casa", XDG_STATE_HOME = "estado", XDG_CACHE_HOME = "cache" }
+pastas_novas = ["XDG_CONFIG_HOME", "HOME"]
+
+[agente.ambiente]
+# Credenciais e configurações por fora que não podem vazar de um perfil para
+# outro nem trocar a política do motor (M-43, M-44, M-51). O OpenCode lê a
+# variável de chave de todo provedor do catálogo; ficam aqui as mais comuns.
+remover = [
+  "OPENCODE_API_KEY",            # executável
+  "OPENCODE_AUTH_CONTENT",       # executável: login em linha
+  "OPENCODE_CONSOLE_TOKEN",      # executável
+  "OPENCODE_SERVER_PASSWORD",    # executável
+  "OPENCODE_SERVER_USERNAME",    # executável
+  "OPENCODE_CONFIG",             # executável: arquivo de configuração por fora
+  "OPENCODE_CONFIG_DIR",         # executável
+  "OPENCODE_PERMISSION",         # executável: permissões por fora
+  "OPENCODE_AUTO_SHARE",         # executável: compartilhar sessão sozinho, nunca
+  "OPENCODE_TUI_CONFIG",         # executável
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "XAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GROQ_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "MISTRAL_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]
+
+[agente.ambiente.fixar]
+# M-11. Sem configuração, todo agente do OpenCode começa com "tudo
+# permitido" (doc: opencode.ai/docs/permissions, "Defaults"; medido: o build
+# gravou um arquivo sem pedir). A política do motor pergunta tudo ("*"),
+# deixa ler (menos .env), nega `task` (subagente com permissão própria não
+# entra pelo build) e vale no topo e em build, plan, general e explore. As
+# regras dela ficam depois das padrão e das da configuração, e a última que
+# casa vale (medido pela `opencode debug agent`). Formato da geração 1.
+OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask","*.env.example":"allow"},"task":"deny","question":"allow"},"agent":{"build":{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask","*.env.example":"allow"},"task":"deny","question":"allow"}},"plan":{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask","*.env.example":"allow"},"task":"deny","question":"allow","edit":"deny"}},"general":{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask","*.env.example":"allow"},"task":"deny","question":"allow"}},"explore":{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask","*.env.example":"allow"},"task":"deny","question":"allow"}}}}'
+# M-55: a configuração do projeto (opencode.json e .opencode/ com agentes e
+# plugins) fica desligada; `carregar_config_do_projeto` não a liga nesta
+# versão. medido: agente e plugin do .opencode/ do projeto somem da
+# configuração resolvida, e a política acima continua valendo.
+OPENCODE_DISABLE_PROJECT_CONFIG = "1"
+# Plugins padrão desligados e só os embutidos. executável; efeito não medido
+# além de os modelos gratuitos seguirem funcionando.
+OPENCODE_DISABLE_DEFAULT_PLUGINS = "1"
+OPENCODE_PURE = "1"
+# M-55: não ler os arquivos do Claude Code da pessoa. executável.
+OPENCODE_DISABLE_CLAUDE_CODE = "1"
+# M-45, P-12: a versão é a que a pessoa instalou, conferida pela tabela. executável.
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+
+[agente.retencao]
+dias = 3650
+desligar_auto_compactacao = false
+desligar_limpeza_automatica = true
+
+[agente.sessao]
+# O OpenCode não recebe opções próprias no `_meta`.
+opcoes_meta = ""
+opcoes_sem_modo_sem_permissao = {}
+# P-22 / M-11 (auditoria): no OpenCode 1.19.6, responder "always" com
+# request.save persiste a regra na tabela `permission` do `opencode.db` (em
+# XDG_DATA_HOME), liberando sessões futuras em `pergunta_sempre` sem o motor
+# ver. O motor retém `permitir_sempre` como `permitir_sempre_proibido`.
+permitir_sempre_persiste = true
+
+[agente.modos]
+# medido: o OpenCode não anuncia `modes`; o modo é a opção de configuração
+# de categoria `mode` (valores build e plan; agente que a configuração
+# definir aparece ali também e cai em "desconhecido"). As classes valem com a
+# política de OPENCODE_CONFIG_CONTENT e as pastas novas acima.
+build = "pergunta_sempre"
+plan = "planejamento"
+
+[agente.fatos_medidos]
+modo_inicial = "pergunta_sempre"              # medido: a sessão nasce em build
+modo_por_opcao_de_configuracao = true         # medido: configOptions, categoria mode
+opcoes_de_modelo = "model"                    # medido: categoria model; sem opção de esforço
+retoma_sessao = true                          # medido: sessionCapabilities.resume
+sem_politica_nao_pergunta = true              # medido: build gravou arquivo sem pedir
+regra_propria_do_agente_vence_a_em_linha = true # medido: agent.build.permission da configuração passa por cima
+plugins_da_configuracao_e_do_home_entram = true # medido: mesmo com OPENCODE_PURE
+# Medido 08/12/2026 (1.19.6): `opencode acp` abre servidor HTTP em 127.0.0.1:<porta_efemera>
+# que responde 200 sem auth em /global/health, /session e /config quando OPENCODE_SERVER_PASSWORD
+# está ausente; com OPENCODE_SERVER_PASSWORD (+ OPENCODE_SERVER_USERNAME) exige Basic Auth (401)
+# mantendo o protocolo ACP via stdio íntegro.
+servidor_http_interno_exige_senha = true
+servidor_http_interno_senha_var = "OPENCODE_SERVER_PASSWORD"
+servidor_http_interno_usuario_var = "OPENCODE_SERVER_USERNAME"
+
+# ---------------------------------------------------------------------------
+# OpenCode V2 (2.5.1+, medido em 10/12/2026 no Linux x86_64 —,
+# ): suporta Google AI Ultra plan (piloto 30 dias até 09/01/2027,
+# `opencode --standalone auth login google-ai-plan --method google`, OAuth+PKCE+DPoP
+# vinculado à máquina em XDG_DATA_HOME/opencode/opencode.db) e chave paga
+# GEMINI_API_KEY por variante (`variante = "gemini"` / `"google"`, Paid Terms
+# + créditos mensais Ultra), além de OPENCODE_API_KEY e modelos gratuitos.
+# ---------------------------------------------------------------------------
+
+[[agente]]
+id = "opencode"
+nome = "OpenCode V2 (ACP nativo, opencode acp)"
+fornecedor = "opencode"
+pacote = "opencode V2 (canal do fornecedor, opencode.ai)"
+executavel = "opencode"
+argumentos = ["acp"]
+versao_minima = "2.5.1"
+versao_maxima_exclusiva = "2.6.0"
+versoes_medidas = ["2.5.1"]                # medido 10/12/2026: agentInfo.version = "2.5.1"
+protocolo_acp = 1                          # medido 10/12/2026: protocolVersion = 1
+
+[agente.credenciais]
+# M-40: chave de API primeiro; login_no_agente habilita o piloto Google AI Ultra
+# (`google-ai-plan`, oficialmente listado em aistudio.google.com/docs/google-ai-plan-in-other-apps)
+# sem tocar no OpenCode Console nem trazer config remota de organização.
+tipos = ["chave_api", "login_no_agente", "sem_credencial"]
+login_no_agente_permitido = true
+login_forma = "link_codigo_colado"
+login_imprime_credencial = false
+# Medido 10/12/2026 em PTY 40x160: `--standalone` isola do daemon compartilhado,
+# entra direto no fluxo Google AI Ultra sem menu, imprime URL de accounts.google.com
+# com callback 127.0.0.1:<porta>/oauth2callback e aceita colar a URL de retorno (\r).
+login = { executavel = "opencode", argumentos = ["--standalone", "auth", "login", "google-ai-plan", "--method", "google"] }
+login_dominios = [{ dominio = "accounts.google.com", exato = true }]
+login_retornos = []
+# Medido 10/12/2026: em perfil vazio retorna `[]`; autenticado retorna a integração
+# `google-ai-plan` com `connections[{type="credential", label="<email>", method="oauth"}]`
+# e `name="Google AI Ultra plan"`, sem imprimir tokens.
+estado = { executavel = "opencode", argumentos = ["--standalone", "auth", "list", "--format", "json"], formato = "lista_integracoes_json", integracao_id = "google-ai-plan", tipo_conexao = "credential" }
+sessao_exige_login = false
+# Medido 10/12/2026 (Linux x86_64): grava exclusivamente em XDG_DATA_HOME/opencode/opencode.db;
+# zero arquivos em HOME/XDG_CONFIG_HOME e zero uso do cofre do SO (DBUS desabilitado).
+isolamento_por_pasta = true
+teto_pessoais = 20
+chave_api_variavel = "OPENCODE_API_KEY"
+# Variante `gemini`/`google` injeta GEMINI_API_KEY (Paid Terms / créditos Ultra);
+# padrão e demais variantes usam OPENCODE_API_KEY.
+chave_api_variaveis_por_variante = { gemini = "GEMINI_API_KEY", google = "GEMINI_API_KEY", opencode = "OPENCODE_API_KEY" }
+provedores_chave_api = ["opencode", "google"]
+pasta_config_variavel = "XDG_DATA_HOME"
+pastas_extras = { XDG_CONFIG_HOME = "configuracao", HOME = "casa", XDG_STATE_HOME = "estado", XDG_CACHE_HOME = "cache" }
+pastas_novas = ["XDG_CONFIG_HOME", "HOME"]
+guarda_em_arquivo = { DBUS_SESSION_BUS_ADDRESS = "disabled:" }
+
+[agente.credenciais.login_padroes]
+endereco = '''(https://accounts\.google\.com/[^\s"'<>]+)'''
+pede_codigo = '(?i)(?:paste\s+the\s+URL|paste\s+code|cole\s+o\s+c[óo]digo|authorization\s+code)'
+codigo_recusado = '(?i)(?:different\s+sign-in|invalid\s+code|code\s+rejected|missing\s+code|invalid_grant|c[óo]digo\s+inv[áa]lido)'
+pergunta_inesperada = '(?i)(?:select\s+an?\s+|choose\s+|\[1/2\]|\[y/n\]|\[s/n\])'
+
+[agente.ambiente]
+remover = [
+  "OPENCODE_API_KEY",
+  "OPENCODE_AUTH_CONTENT",
+  "OPENCODE_CONSOLE_TOKEN",
+  "OPENCODE_PASSWORD",
+  "OPENCODE_SERVER_PASSWORD",
+  "OPENCODE_SERVER_USERNAME",
+  "OPENCODE_DB",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_PERMISSION",
+  "OPENCODE_AUTO_SHARE",
+  "OPENCODE_TUI_CONFIG",
+  "OPENTUNNEL_API",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "XAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_GEMINI_BASE_URL",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "OPENROUTER_API_KEY",
+  "GROQ_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "MISTRAL_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]
+
+[agente.ambiente.fixar]
+# Medido 10/12/2026 com `opencode --standalone debug agents` sob config hostil em
+# projeto e HOME: formato nativo V2 (`permissions` + `policies` + `agents` no plural).
+OPENCODE_CONFIG_CONTENT = '{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"read","resource":"*.env.*","effect":"ask"},{"action":"read","resource":"*.env.example","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"question","resource":"*","effect":"allow"}],"policies":[{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"experimental.server.pair","resource":"*","effect":"deny"},{"action":"tool.use","resource":"subagent:*","effect":"deny"}],"agents":{"build":{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"read","resource":"*.env.*","effect":"ask"},{"action":"read","resource":"*.env.example","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"question","resource":"*","effect":"allow"}]},"plan":{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"read","resource":"*.env.*","effect":"ask"},{"action":"read","resource":"*.env.example","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"question","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"deny"}]},"general":{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"read","resource":"*.env.*","effect":"ask"},{"action":"read","resource":"*.env.example","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"question","resource":"*","effect":"allow"}]},"explore":{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"read","resource":"*.env.*","effect":"ask"},{"action":"read","resource":"*.env.example","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"question","resource":"*","effect":"allow"}]}}}'
+OPENCODE_DISABLE_PROJECT_CONFIG = "1"
+OPENCODE_DISABLE_DEFAULT_PLUGINS = "1"
+OPENCODE_PURE = "1"
+OPENCODE_DISABLE_CLAUDE_CODE = "1"
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+NO_UPDATE_NOTIFIER = "1"
+DBUS_SESSION_BUS_ADDRESS = "disabled:"
+
+[agente.retencao]
+dias = 3650
+desligar_auto_compactacao = false
+desligar_limpeza_automatica = true
+
+[agente.sessao]
+opcoes_meta = ""
+opcoes_sem_modo_sem_permissao = {}
+# Medido 10/12/2026 (2.5.1): tabela `permission` persiste em opencode.db; manter retenção P-22.
+permitir_sempre_persiste = true
+
+[agente.modos]
+build = "pergunta_sempre"
+plan = "planejamento"
+
+[agente.grupos_cota]
+# Todos os modelos do piloto Google AI Ultra compartilham 1 único pool mensal (`google_ai_plan`),
+# separado da chave paga (`google_api`) e dos modelos do catálogo OpenCode (`opencode`).
+padrao_desconhecido = "padrao"
+prefixos = { "google-ai-plan/" = "google_ai_plan", "google/" = "google_api", "opencode/" = "opencode" }
+apelidos = { "google-ai-plan" = "google_ai_plan", "google_ai_plan" = "google_ai_plan", "Google AI Ultra plan" = "google_ai_plan", "google_api" = "google_api", "opencode" = "opencode" }
+
+[agente.fatos_medidos]
+modo_inicial = "pergunta_sempre"                # medido 10/12/2026: build
+modo_por_opcao_de_configuracao = true           # medido 10/12/2026: configOptions, categoria mode
+opcoes_de_modelo = "model"                      # medido 10/12/2026: google-ai-plan/* e google/*
+opcoes_de_esforco = "effort"                    # doc/medido 10/12/2026: categoria thought_level
+retoma_sessao = true                            # medido 10/12/2026: sessionCapabilities.resume
+# Medido 10/12/2026 (2.5.1): `opencode acp` sobe filho `opencode serve --stdio --port 0` em
+# 127.0.0.1:<porta>; `/api/v2/*` retorna 401 UnauthorizedError com OPENCODE_SERVER_PASSWORD.
+servidor_http_interno_exige_senha = true
+servidor_http_interno_senha_var = "OPENCODE_SERVER_PASSWORD"
+servidor_http_interno_usuario_var = "OPENCODE_SERVER_USERNAME"
+reauth_obrigatoria_dias = 7                     # doc oficial Google: invalid_grant após 7 dias
+piloto_google_ai_ultra_ate = "2027-01-09"       # doc oficial Google: piloto fixo de 30 dias
+
+[[agente]]
+id = "grok"
+nome = "Grok (ACP nativo, grok agent stdio)"
+fornecedor = "xai"
+pacote = "x.ai/cli/install.sh"             # doc: 01-getting-started.md
+executavel = "grok"
+# doc (15-agent-mode.md): "grok agent stdio" fala ACP pela entrada e saída
+# padrão. `--no-leader`: um processo por sessão, sem o processo líder
+# compartilhado (doc: grok agent --help). Nunca `--always-approve` nem
+# `--trust`.
+argumentos = ["agent", "--no-leader", "stdio"]
+versao_minima = "1.0.92"
+versao_maxima_exclusiva = "1.1.0"
+versoes_medidas = ["1.0.92"]
+# medido: o initialize não traz agentInfo; a versão vem em _meta.agentVersion.
+versao_anunciada = "/_meta/agentVersion"
+# Desligada até a medição (auditoria do Lote 2): o modo `default` vem da
+# documentação e pode ser trocado por `[ui] permission_mode` em
+# $GROK_HOME/config.toml ou managed_config.toml, por `defaultMode` ou regras
+# allow do ~/.claude/settings.json do HOME, e o `grok agent` não aceita
+# `--permission-mode` (medido na ajuda dele). A conta da máquina está sem
+# cota (402), então o turno com configuração hostil não foi medido. O que
+# falta está em docs/agentes.md.
+desligada = "o modo que sempre pergunta não foi medido (falta turno com configuração hostil); ver docs/agentes.md"
+protocolo_acp = 1                          # medido: protocolVersion 1
+
+[agente.credenciais]
+tipos = ["chave_api", "login_no_agente"]
+login_no_agente_permitido = true
+# doc: "grok login: Sign in to Grok"; medido: authMethods traz "grok.com", e
+# sem login o session/new responde -32000 (auth_required).
+login = { executavel = "grok", argumentos = ["login"] }
+chave_api_variavel = "XAI_API_KEY"         # doc: 02-authentication.md
+provedores_chave_api = ["xai"]
+# M-44. doc (26-config-reference.md): "Default $GROK_HOME is ~/.grok".
+pasta_config_variavel = "GROK_HOME"
+
+[agente.ambiente]
+# Credenciais, configuração por fora e confiança na pasta (M-43, M-44). doc
+# (26-config-reference.md e 22-permissions-and-safety.md).
+remover = [
+  "XAI_API_KEY",
+  "GROK_HOME",
+  "GROK_CONFIG",
+  "GROK_CONFIG_PATH",
+  "GROK_AUTH_PROVIDER_COMMAND",
+  "GROK_AUTH_PROVIDER_LABEL",
+  "GROK_OIDC_ISSUER",
+  "GROK_OIDC_CLIENT_ID",
+  "GROK_OAUTH",
+  "GROK_FOLDER_TRUST",                     # executável: confiança na pasta por fora, nunca
+  "GROK_AUTO_PERMISSION_MODE",             # auditoria: modo de permissão por fora, nunca
+  "GROK_LOG_FILE",
+]
+
+[agente.ambiente.fixar]
+# M-45, P-12. doc: "cli.auto_update ... Also GROK_DISABLE_AUTOUPDATER to suppress".
+GROK_DISABLE_AUTOUPDATER = "1"
+
+[agente.sessao]
+# O motor não manda `_meta`: nele caberia o `yoloMode`, que liga o modo que
+# aprova tudo (doc: 22-permissions-and-safety.md).
+opcoes_meta = ""
+opcoes_sem_modo_sem_permissao = {}
+opcoes_proibidas = ["yoloMode"]
+# medido: nem `modes` nem opção de categoria mode no session/new. doc: "grok
+# -p and grok agent start in ask mode". Trocar de modo pede outra linha de
+# comando, que esta entrada não faz.
+modo_fixo = "default"
+
+[agente.modos]
+# doc: default (ask) roda sem perguntar só as ferramentas de leitura e os
+# comandos de leitura embutidos; o resto pergunta. As regras do projeto
+# (.grok/config.toml, .claude/settings.json) só valem com a pasta confiada,
+# e o modo sem tela pede --trust ou concessão anterior (doc), que a pasta do
+# perfil não tem.
+default = "pergunta_sempre"
+
+[agente.fatos_medidos]
+modo_inicial = "pergunta_sempre"               # doc
+sem_agent_info = true                          # medido
+opcoes_de_modelo = "model"                     # medido: categoria model
+opcoes_de_esforco = "reasoning_effort"         # medido: categoria thought_level
+retoma_sessao = true                           # medido: sessionCapabilities.resume
+pedido_medido = false                          # 29/11: 402 "Grok Build usage balance exhausted"
+
+# ---------------------------------------------------------------------------
+# Marco N2d (Caderno 12, decisão D5): adaptador interno isolado fora do
+# motor-acp (`crates/motor-provedor-interno/`). Fatos medidos na fatia B1 em
+# 01/12/2026 contra a CLI oficial pinada `antigravity` 1.5.17 (Linux x86_64).
+# ---------------------------------------------------------------------------
+
+[[agente]]
+id = "antigravity"
+nome = "Antigravity (adaptador interno, antigravity acp)"
+fornecedor = "google"
+pacote = "antigravity CLI (canal oficial, antigravity.google)"
+executavel = "antigravity"
+argumentos = ["acp", "--stdio", "--disable-telemetry"]
+versao_minima = "1.5.17"
+versao_maxima_exclusiva = "1.6.0"
+versoes_medidas = ["1.5.17"]                  # medido em 01/12/2026: agentInfo.version
+protocolo_acp = 1                             # medido em 01/12/2026: protocolVersion 1
+renovacao_concorrente = "segura"              # medido em 01/12/2026 (M12-12: 8/8 OK em 10.84s)
+
+[agente.capacidades]                          # EP12-02 / ADR-003
+transporte = "adaptador_interno"
+aprovacao = "somente_automatico"              # medido em 01/12/2026 (M12-02: write_file autoaprovado em default)
+retomada = "session_resume"                   # medido em 01/12/2026 (M12-08: ok, 0 replay, lembrou contexto)
+injecao_no_turno = false                      # medido em 01/12/2026 (M12-04: 2o prompt encerra RPC 1 cedo)
+rotinas_suportadas = false                    # C12-04.3 (fail-closed até prova de estabilidade)
+verificacao_exige_sonda_turno = false         # M12-09 (fail-closed: --sandbox indisponível por AppArmor userns)
+uso_programatico_habilitado = false           # M12-06 (3.19-4.37s > 2s; parser pronto, leitura periódica desligada)
+identidade_conhecida = false                  # M12-11 (identidade não vem em campo estruturado RPC)
+
+[agente.credenciais]
+tipos = ["login_no_agente"]                   #  / C10-06.6 (somente assinatura)
+login_no_agente_permitido = true
+login_forma = "terminal_da_pessoa"            #  (importação p/ existentes; acp --login candidato p/ nova)
+login = { executavel = "antigravity", argumentos = ["acp", "--login", "--disable-telemetry"] }
+login_dominios = [{ dominio = "accounts.google.com", exato = true }]
+login_retornos = [{ dominio = "antigravity.google", exato = true }] # medido em 01/12/2026 (M12-10)
+sessao_exige_login = true                     # medido em 01/12/2026 (M12-09: vazio -> -32000)
+isolamento_por_pasta = true                   # medido Linux em 01/12/2026 (M12-01/M12-10); Windows pendente N5
+teto_pessoais = 1000                          # C10-18.2; teto do banco desde a 074
+pasta_config_variavel = "HOME"                # medido em 01/12/2026 (M12-01: $HOME/.gemini/antigravity-cli/antigravity-oauth-token)
+pastas_extras = { XDG_CONFIG_HOME = "xdg_config", XDG_DATA_HOME = "xdg_data", XDG_CACHE_HOME = "xdg_cache", XDG_STATE_HOME = "xdg_state" }
+pastas_novas = []                             # M12-01: NUNCA isolar HOME nem .gemini/antigravity-cli por sessão
+guarda_em_arquivo = { DBUS_SESSION_BUS_ADDRESS = "disabled:" }
+
+[agente.ambiente]
+remover = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_GEMINI_BASE_URL",
+  "AGY_ADC_AUTH",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "CLOUDSDK_*",
+  "GNOME_KEYRING_CONTROL",
+  "KDE_FULL_SESSION",
+  "LD_PRELOAD",
+  "NODE_OPTIONS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+]
+
+[agente.ambiente.fixar]
+DBUS_SESSION_BUS_ADDRESS = "disabled:"
+GEMINI_CLI_DISABLE_AUTO_UPDATE = "1"
+GEMINI_TELEMETRY_ENABLED = "false"
+DISABLE_AUTOUPDATER = "1"
+NO_UPDATE_NOTIFIER = "1"
+# REC-23 (02/12/2026): limita auto-compactação a 400 mil tokens (respeitando
+# teto menor do modelo). Fonte: changelog oficial da CLI Antigravity 1.5.15+.
+AGY_CLI_AUTO_COMPACT_OVERRIDE = "400000"
+
+[agente.sessao]
+opcoes_meta = ""
+opcoes_sem_modo_sem_permissao = {}
+opcoes_proibidas = ["dangerouslySkipPermissions"]
+permitir_sempre_persiste = true               # conservador (M12-02: CLI nem oferece allow_always)
+# flag_log_sessao omitida em sessões contínuas (M12-07: CLI não abre com O_APPEND e grava e-mail no log; C12-05.2)
+config_perfil_json = { caminho = ".gemini/antigravity-cli/settings.json", valores = { useG1Credits = false } }
+comando_uso = { executavel = "antigravity", argumentos = ["--print", "/usage", "--output-format", "json", "--disable-telemetry"] }
+# T3 da virada (ping de conta): log por processo da CLI, $HOME/.gemini/antigravity-cli/log/<data>-<pid>.log
+# (medido em 25/11/2026 e 04/12/2026 com o script de ping que rodava no cron)
+log_cli_pasta = ".gemini/antigravity-cli/log"
+
+[agente.config_imposta]
+remota_possivel = true
+
+[agente.modos]
+# M12-02 (01/12/2026): em default limpo, write_file na pasta de trabalho roda sem session/request_permission
+# (apenas run_command pergunta). Classificado fail-closed fora de pergunta_sempre (C12-20).
+default = "automatico"
+accept-edits = "aceita_edicoes"
+plan = "planejamento"
+
+[agente.grupos_cota]
+padrao_desconhecido = "desconhecido"
+prefixos = { gemini = "gemini", claude = "claude_gpt", gpt = "claude_gpt" }
+apelidos = { "Gemini Models" = "gemini", "Claude / GPT" = "claude_gpt", "Claude and GPT models" = "claude_gpt", "third-party" = "claude_gpt", "gemini-weekly" = "gemini", "gemini-5h" = "gemini", "claude-weekly" = "claude_gpt", "claude-5h" = "claude_gpt" }
+
+[agente.fatos_medidos]
+modo_inicial = "automatico"                   # medido 01/12/2026 (M12-02: default executa write_file sem pedir)
+processos_por_sessao = 1                      # medido 01/12/2026 (M12-13: 1 proc CLI sem --process-per-session)
+memoria_por_sessao_mb = [226, 251]            # medido 01/12/2026 (M12-13: RSS ocioso/turno; PSS [118, 134])
+retoma_sessao = true                          # medido 01/12/2026 (M12-08: session/resume 0 replay)
+log_suporta_o_append = false                  # medido 01/12/2026 (M12-07: ftruncate deixa buraco NUL)
+sandbox_linux_disponivel_host = false         # medido 01/12/2026 (M12-09: AppArmor bloqueia userns)
+uso_programatico_latencia_ms = [3190, 4370]   # medido 01/12/2026 (M12-06: /usage JSON, 0 tokens, 238 MiB RSS)
+identidade_em_rpc = false                     # medido 01/12/2026 (M12-11: só tier no RPC; email só no log interno)

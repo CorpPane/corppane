@@ -1,0 +1,1375 @@
+//! Canal dos nós (S-10): WebSocket sobre TLS 1.3, um objeto JSON por quadro
+//! de texto, teto de 16 MiB, quadro binário fecha com
+//! `contrato.mensagem_invalida`, ping a cada 30 s.
+//!
+//! Só dois caminhos existem aqui: `/pareamento` (S-13 a S-15) e `/contrato`
+//! (S-11, S-16 a S-19, S-32, S-34). Nenhuma rota da interface de consumo é
+//! servida neste ouvinte, e nada daqui vale como credencial de consumo
+//! (S-2).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use motor_contrato::contrato;
+use motor_contrato::identidade::{self, Papel, Transcricao};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use crate::banco::{self, CODIGOS, NOS, TENTATIVAS};
+use crate::{AoVivo, Conexao, Decisao, Espera, Pendente, Saida, Srv, projecao, travar, util};
+
+pub const TETO_MENSAGEM: usize = 16 * 1024 * 1024;
+
+/// S-33 (P-48): prazo de fechamento do lote de eventos de um nó, contado do
+/// primeiro evento do lote. Declarado; o teto da S-33 é 20 ms.
+pub const PRAZO_LOTE: Duration = Duration::from_millis(10);
+/// S-33: o lote fecha antes do prazo quando chega a este tamanho.
+pub const TETO_LOTE: usize = 64;
+type Ws = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
+/// Registro de um nó no banco de estado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct No {
+    pub no: String,
+    pub chave_publica: String,
+    pub impressao_digital: String,
+    pub dono: String,
+    #[serde(default)]
+    pub autorizados: Vec<String>,
+    /// `ativo` ou `revogado`.
+    pub estado: String,
+    pub maquina: String,
+    pub usuario: String,
+    #[serde(default)]
+    pub motor: Option<String>,
+    #[serde(default)]
+    pub ultimo_seq: u64,
+    #[serde(default)]
+    pub epoca: Option<String>,
+    #[serde(default)]
+    pub versao_incompativel: bool,
+    #[serde(default)]
+    pub ultimo_no_estado: Option<Value>,
+    #[serde(default)]
+    pub sinal_de_vida: Option<String>,
+    pub criado_em: String,
+}
+
+/// Código de pareamento: só o resumo vai ao banco (S-12).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Codigo {
+    pub resumo: String,
+    pub criador: String,
+    pub expira_unix: i64,
+    pub expira_em: String,
+    pub usado: bool,
+}
+
+/// Tentativa de pareamento (S-13).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tentativa {
+    pub tentativa: String,
+    pub codigo_resumo: String,
+    pub chave_publica: String,
+    pub impressao_digital: String,
+    pub maquina: String,
+    pub usuario: String,
+    pub motor: String,
+    pub criador: String,
+    /// `aguardando_confirmacao`, `confirmada`, `recusada`, `vencida`,
+    /// `abandonada`.
+    pub estado: String,
+    pub criada_em: String,
+    pub expira_unix: i64,
+    #[serde(default)]
+    pub no: Option<String>,
+}
+
+pub fn acceptor(cfg: &crate::config::Config) -> Result<TlsAcceptor, String> {
+    crate::ouvinte::acceptor(&cfg.certificado, &cfg.chave_tls)
+}
+
+/// Normaliza o código para o resumo: sem traços e espaços, maiúsculo.
+pub fn normalizar_codigo(c: &str) -> String {
+    c.chars()
+        .filter(|x| !matches!(x, '-' | ' '))
+        .map(|x| x.to_ascii_uppercase())
+        .collect()
+}
+
+/// Resumo do código (S-12). O código em claro nunca vai ao banco.
+pub fn resumo_codigo(c: &str) -> String {
+    util::sha256_hex(format!("motor-servico/codigo\0{}", normalizar_codigo(c)).as_bytes())
+}
+
+fn texto(v: &Value) -> Message {
+    Message::text(v.to_string())
+}
+
+fn erro_json(codigo: &str, mensagem: &str, pode_repetir: bool) -> Value {
+    json!({"codigo": codigo, "mensagem": mensagem, "pode_repetir": pode_repetir})
+}
+
+pub async fn atender(srv: Arc<Srv>, tls: TlsAcceptor, tcp: TcpStream, par: SocketAddr) {
+    if srv.desligando.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(Ok(t)) = tokio::time::timeout(Duration::from_secs(15), tls.accept(tcp)).await else {
+        return;
+    };
+    let mut exportado = [0u8; 32];
+    if t.get_ref()
+        .1
+        .export_keying_material(&mut exportado, identidade::ROTULO_EXPORTADOR_TLS, None)
+        .is_err()
+    {
+        return;
+    }
+    let caminho = Arc::new(std::sync::Mutex::new(String::new()));
+    let c2 = caminho.clone();
+    // A assinatura (com `ErrorResponse` grande) é a que o tungstenite pede.
+    #[allow(clippy::result_large_err)]
+    let cb = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let p = req.uri().path().to_owned();
+        if p == "/contrato" || p == "/pareamento" {
+            *travar(&c2) = p;
+            Ok(resp)
+        } else {
+            let mut r = ErrorResponse::new(Some("não encontrado".into()));
+            *r.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND;
+            Err(r)
+        }
+    };
+    let cfg_ws = WebSocketConfig::default()
+        .max_message_size(Some(TETO_MENSAGEM))
+        .max_frame_size(Some(TETO_MENSAGEM));
+    let Ok(Ok(mut ws)) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::accept_hdr_async_with_config(t, cb, Some(cfg_ws)),
+    )
+    .await
+    else {
+        return;
+    };
+    let caminho = travar(&caminho).clone();
+    let Some(v) = receber(&mut ws, Duration::from_secs(15)).await else {
+        let _ = ws.close(None).await;
+        return;
+    };
+    match (caminho.as_str(), v["tipo"].as_str()) {
+        ("/pareamento", Some("parear")) => pareamento(&srv, &mut ws, &v, par).await,
+        ("/contrato", Some("ola_no")) => contrato(&srv, ws, exportado, &v).await,
+        _ => {
+            let _ = ws.close(None).await;
+        }
+    }
+}
+
+/// Próxima mensagem de texto como JSON. Quadro binário ou JSON inválido:
+/// `None` (quem chama fecha).
+async fn receber(ws: &mut Ws, prazo: Duration) -> Option<Value> {
+    loop {
+        let m = tokio::time::timeout(prazo, ws.next()).await.ok()??.ok()?;
+        match m {
+            Message::Text(t) => {
+                return serde_json::from_str::<Value>(t.as_str())
+                    .ok()
+                    .filter(Value::is_object);
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return None,
+        }
+    }
+}
+
+// ------------------------------------------------------------ pareamento
+
+const JANELA_BLOQUEIO: Duration = Duration::from_secs(15 * 60);
+
+/// S-15: falhas por endereço, guardadas no banco de estado para o
+/// bloqueio sobreviver a um reinício. Banco ilegível conta como bloqueado.
+fn chave_falhas(ip: std::net::IpAddr) -> String {
+    format!("falhas_pareamento:{ip}")
+}
+
+fn falhas_recentes(l: Vec<i64>) -> Vec<i64> {
+    let limite = util::agora_unix() - i64::try_from(JANELA_BLOQUEIO.as_secs()).unwrap_or(900);
+    l.into_iter().filter(|t| *t > limite).collect()
+}
+
+fn bloqueado(srv: &Srv, ip: std::net::IpAddr) -> bool {
+    let _ordem = travar(&srv.falhas_pareamento);
+    match srv.banco.ler::<Vec<i64>>(banco::META, &chave_falhas(ip)) {
+        Ok(l) => falhas_recentes(l.unwrap_or_default()).len() >= 5,
+        Err(_) => true,
+    }
+}
+
+fn falhou(srv: &Srv, ip: std::net::IpAddr) {
+    let _ordem = travar(&srv.falhas_pareamento);
+    let k = chave_falhas(ip);
+    let r = srv.banco.transacao(move |tx| {
+        let mut l =
+            falhas_recentes(banco::ler::<Vec<i64>>(tx, banco::META, &k)?.unwrap_or_default());
+        l.push(util::agora_unix());
+        banco::gravar(tx, banco::META, &k, &l)?;
+        if l.len() >= 5 {
+            banco::auditar(
+                tx,
+                &json!({"tipo": "pareamento.bloqueio", "ip": ip.to_string()}),
+            )?;
+        }
+        Ok(())
+    });
+    if r.is_err() {
+        util::registrar("falha ao gravar tentativa de pareamento inválida");
+    }
+}
+
+async fn recusar_pareamento(ws: &mut Ws, codigo: &str, mensagem: &str) {
+    let _ = ws
+        .send(texto(
+            &json!({"tipo": "recusado", "erro": erro_json(codigo, mensagem, false)}),
+        ))
+        .await;
+    let _ = ws.close(None).await;
+}
+
+fn texto_curto(v: &Value, max: usize) -> Option<String> {
+    v.as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= max)
+        .map(str::to_owned)
+}
+
+async fn pareamento(srv: &Arc<Srv>, ws: &mut Ws, v: &Value, par: SocketAddr) {
+    let ip = par.ip();
+    if bloqueado(srv, ip) {
+        srv.banco
+            .auditar(json!({"tipo": "pareamento.recusado_bloqueado", "ip": ip.to_string()}));
+        return recusar_pareamento(
+            ws,
+            "pareamento.bloqueado",
+            "Tentativas demais deste endereço. Espere 15 minutos.",
+        )
+        .await;
+    }
+    let campos = (
+        texto_curto(&v["codigo"], 64),
+        v["chave_publica"]
+            .as_str()
+            .and_then(util::de_b64_fixo::<32>),
+        texto_curto(&v["maquina"], 256),
+        texto_curto(&v["usuario"], 256),
+        texto_curto(&v["motor"], 64),
+        v["versoes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_u64)),
+    );
+    let (Some(codigo), Some(chave), Some(maquina), Some(usuario), Some(motor), true) = campos
+    else {
+        return recusar_pareamento(
+            ws,
+            "contrato.campo_invalido",
+            "Campos do pareamento inválidos.",
+        )
+        .await;
+    };
+    let resumo = resumo_codigo(&codigo);
+    let registro: Option<Codigo> = srv.banco.ler(CODIGOS, &resumo).ok().flatten();
+    let valido = registro.as_ref().is_some_and(|c| {
+        util::iguais(c.resumo.as_bytes(), resumo.as_bytes())
+            && !c.usado
+            && c.expira_unix > util::agora_unix()
+    });
+    let Some(registro) = registro.filter(|_| valido) else {
+        falhou(srv, ip);
+        srv.banco
+            .auditar(json!({"tipo": "pareamento.codigo_invalido", "ip": ip.to_string()}));
+        return recusar_pareamento(
+            ws,
+            "pareamento.codigo_invalido",
+            "Código inválido, vencido ou já usado.",
+        )
+        .await;
+    };
+    let impressao = identidade::impressao(&chave);
+    let Ok(id) = util::novo_id("par") else {
+        return recusar_pareamento(ws, "no.interno", "Falha interna.").await;
+    };
+    let (tx, rx) = oneshot::channel();
+    // No máximo uma tentativa pendente por código (S-13, item 2).
+    let registrada: Result<(), (&str, &str)> = (|| {
+        let mut esperas = travar(&srv.esperas);
+        let pendentes: Vec<Tentativa> = esperas
+            .keys()
+            .filter_map(|k| srv.banco.ler::<Tentativa>(TENTATIVAS, k).ok().flatten())
+            .collect();
+        if pendentes
+            .iter()
+            .any(|t| t.codigo_resumo == resumo && t.estado == "aguardando_confirmacao")
+        {
+            srv.banco.auditar(
+                json!({"tipo": "pareamento.segunda_tentativa_recusada", "ip": ip.to_string()}),
+            );
+            return Err((
+                "pareamento.tentativa_pendente",
+                "Já existe uma tentativa aguardando confirmação para este código.",
+            ));
+        }
+        let t = Tentativa {
+            tentativa: id.clone(),
+            codigo_resumo: resumo.clone(),
+            chave_publica: util::b64(&chave),
+            impressao_digital: impressao.clone(),
+            maquina,
+            usuario,
+            motor,
+            criador: registro.criador.clone(),
+            estado: "aguardando_confirmacao".into(),
+            criada_em: util::agora(),
+            expira_unix: registro.expira_unix,
+            no: None,
+        };
+        if srv.banco.gravar(TENTATIVAS, &id, &t).is_err() {
+            return Err(("no.interno", "Falha ao gravar."));
+        }
+        esperas.insert(id.clone(), Espera { decisao: tx });
+        Ok(())
+    })();
+    if let Err((codigo, mensagem)) = registrada {
+        return recusar_pareamento(ws, codigo, mensagem).await;
+    }
+    srv.banco.auditar(json!({"tipo": "pareamento.aguardando", "tentativa": id, "criador": registro.criador, "impressao_digital": impressao}));
+    // C-21, S-13: só o criador do código ou administrador recebe.
+    let publico = crate::Publico::Pareamento(registro.criador.clone());
+    if let Ok(Some(t)) = srv.banco.ler::<Tentativa>(TENTATIVAS, &id) {
+        let expira_em = time::OffsetDateTime::from_unix_timestamp(t.expira_unix)
+            .map(util::hora_de)
+            .unwrap_or_default();
+        srv.avisar(
+            "pareamento.aguardando_confirmacao",
+            json!({"id": id, "maquina": t.maquina, "usuario": t.usuario, "impressao_digital": t.impressao_digital, "expira_em": expira_em}),
+            publico.clone(),
+        );
+    }
+    let falta =
+        Duration::from_secs(u64::try_from(registro.expira_unix - util::agora_unix()).unwrap_or(0));
+    let mut rx = rx;
+    let decisao = loop {
+        tokio::select! {
+            d = &mut rx => break d.ok(),
+            _ = tokio::time::sleep(falta) => break None,
+            m = ws.next() => match m {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                _ => { travar(&srv.esperas).remove(&id); marcar_tentativa(srv, &id, "abandonada"); return; }
+            },
+        }
+    };
+    travar(&srv.esperas).remove(&id);
+    let fim = match &decisao {
+        Some(Decisao::Confirmada { .. }) => "pareamento.confirmado",
+        Some(Decisao::Recusada) => "pareamento.recusado",
+        None => "pareamento.vencido",
+    };
+    let mut dados_fim = json!({"id": id});
+    if let Some(Decisao::Confirmada { no }) = &decisao {
+        dados_fim["no"] = json!(no);
+    }
+    srv.avisar(fim, dados_fim, publico);
+    match decisao {
+        Some(Decisao::Confirmada { no }) => {
+            let ass = srv
+                .chave
+                .assinar_bytes(&identidade::bytes_do_pareamento(&chave, &codigo));
+            let r = json!({"tipo": "pareado", "no": no, "servidor": srv.servidor, "chave_servidor": util::b64(&srv.chave.publica()),
+                "endereco": srv.endereco_publico(), "assinatura": util::b64(&ass)});
+            let _ = ws.send(texto(&r)).await;
+            let _ = ws.close(None).await;
+        }
+        Some(Decisao::Recusada) => {
+            marcar_tentativa(srv, &id, "recusada");
+            recusar_pareamento(ws, "pareamento.recusado", "A pessoa recusou o pareamento.").await
+        }
+        None => {
+            marcar_tentativa(srv, &id, "vencida");
+            recusar_pareamento(
+                ws,
+                "pareamento.codigo_invalido",
+                "O código venceu sem confirmação.",
+            )
+            .await
+        }
+    }
+}
+
+fn marcar_tentativa(srv: &Srv, id: &str, estado: &str) {
+    let id_s = id.to_owned();
+    let estado_s = estado.to_owned();
+    let r = srv.banco.transacao(move |tx| {
+        if let Some(mut t) = banco::ler::<Tentativa>(tx, TENTATIVAS, &id_s)?
+            && t.estado == "aguardando_confirmacao"
+        {
+            t.estado = estado_s;
+            banco::gravar(tx, TENTATIVAS, &id_s, &t)?;
+        }
+        Ok(())
+    });
+    if r.is_err() {
+        util::registrar("falha ao marcar tentativa de pareamento");
+    }
+}
+
+// ------------------------------------------------------------ contrato
+
+struct Aperto {
+    exportado: [u8; 32],
+    nonce: [u8; 32],
+    no: String,
+    servidor: String,
+}
+
+impl Aperto {
+    fn t<'a>(&'a self, desafio: &'a [u8; 32], versao: u16, codigo: &'a str) -> Transcricao<'a> {
+        Transcricao {
+            exportado_tls: &self.exportado,
+            nonce_no: &self.nonce,
+            desafio,
+            no: &self.no,
+            servidor: &self.servidor,
+            versao,
+            codigo,
+        }
+    }
+}
+
+/// `recusado` assinado sobre `T("recusa")` com o desafio vigente.
+fn recusa_assinada(
+    srv: &Srv,
+    a: &Aperto,
+    desafio: &[u8; 32],
+    codigo: &str,
+    mensagem: &str,
+) -> Value {
+    let ass = srv.chave.assinar(Papel::Recusa, &a.t(desafio, 0, codigo));
+    json!({"v": 0, "tipo": "recusado", "erro": erro_json(codigo, mensagem, codigo == contrato::CREDENCIAL_VENCIDA.codigo || codigo == contrato::DESAFIO_INVALIDO.codigo), "assinatura": util::b64(&ass)})
+}
+
+async fn fechar_com(ws: &mut Ws, v: &Value) {
+    let _ = ws.send(texto(v)).await;
+    let _ = ws.close(None).await;
+}
+
+/// Usuário do SO fixado no pareamento, normalizado como o espelho `nos_usuarios_so`
+/// (`agentes_contas::garantir_no_em_nos_usuarios_so`): sem espaço nas pontas, até 64 caracteres,
+/// `motor` quando o pareamento não trouxe usuário.
+fn usuario_so_fixado(usuario: &str) -> String {
+    let u = usuario.trim();
+    if u.is_empty() {
+        "motor".to_owned()
+    } else {
+        u.chars().take(64).collect()
+    }
+}
+
+async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) {
+    let no = ola["no"]
+        .as_str()
+        .filter(|s| util::id_valido(s))
+        .map(str::to_owned);
+    let nonce = ola["nonce"].as_str().and_then(util::de_b64_fixo::<32>);
+    let versoes: Option<Vec<u64>> = ola["versoes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_u64).collect());
+    let (Some(no), Some(nonce), Some(versoes)) = (no, nonce, versoes) else {
+        let _ = ws.send(texto(&json!({"v": 0, "tipo": "recusado", "erro": erro_json(contrato::DESAFIO_INVALIDO.codigo, "ola_no mal formado", true)}))).await;
+        let _ = ws.close(None).await;
+        return;
+    };
+    let a = Aperto {
+        exportado,
+        nonce,
+        no: no.clone(),
+        servidor: srv.servidor.clone(),
+    };
+    // S-11: maior versão em comum.
+    let versao: Option<u16> = crate::VERSOES
+        .iter()
+        .copied()
+        .filter(|v| versoes.contains(&u64::from(*v)))
+        .max()
+        .and_then(|v| u16::try_from(v).ok());
+    let Ok(desafio) = util::aleatorio::<32>() else {
+        return;
+    };
+    let ass = srv
+        .chave
+        .assinar(Papel::Servidor, &a.t(&desafio, versao.unwrap_or(0), ""));
+    let ola_srv = json!({"v": 0, "tipo": "ola_servidor", "versao": versao, "versoes": crate::VERSOES, "servidor": srv.servidor,
+        "desafio": util::b64(&desafio), "assinatura": util::b64(&ass)});
+    if ws.send(texto(&ola_srv)).await.is_err() {
+        return;
+    }
+    let mut incompativel = versao.is_none();
+    let prova = loop {
+        let Some(m) = receber(&mut ws, Duration::from_secs(15)).await else {
+            let _ = ws.close(None).await;
+            return;
+        };
+        match m["tipo"].as_str() {
+            Some("incompativel") => incompativel = true,
+            Some("prova") => break m,
+            _ => {
+                let _ = ws.close(None).await;
+                return;
+            }
+        }
+    };
+    let registro: Option<No> = srv.banco.ler(NOS, &no).ok().flatten();
+    let Some(registro) = registro else {
+        srv.banco
+            .auditar(json!({"tipo": "conexao.identidade_recusada", "no": no}));
+        return fechar_com(
+            &mut ws,
+            &recusa_assinada(
+                srv,
+                &a,
+                &desafio,
+                contrato::IDENTIDADE_RECUSADA.codigo,
+                "Nó desconhecido.",
+            ),
+        )
+        .await;
+    };
+    let versao_no = if incompativel { 0 } else { versao.unwrap_or(0) };
+    let chave_no = util::de_b64_fixo::<32>(&registro.chave_publica);
+    let assinatura = prova["assinatura"]
+        .as_str()
+        .and_then(util::de_b64_fixo::<64>);
+    let prova_ok = match (chave_no, assinatura) {
+        (Some(k), Some(s)) => {
+            identidade::conferir(&k, Papel::No, &a.t(&desafio, versao_no, ""), &s).is_ok()
+        }
+        _ => false,
+    };
+    if !prova_ok {
+        srv.banco
+            .auditar(json!({"tipo": "conexao.desafio_invalido", "no": no}));
+        return fechar_com(
+            &mut ws,
+            &recusa_assinada(
+                srv,
+                &a,
+                &desafio,
+                contrato::DESAFIO_INVALIDO.codigo,
+                "Prova inválida.",
+            ),
+        )
+        .await;
+    }
+    if registro.estado != "ativo" {
+        srv.banco
+            .auditar(json!({"tipo": "conexao.identidade_revogada", "no": no}));
+        return fechar_com(
+            &mut ws,
+            &recusa_assinada(
+                srv,
+                &a,
+                &desafio,
+                contrato::IDENTIDADE_REVOGADA.codigo,
+                "Nó revogado.",
+            ),
+        )
+        .await;
+    }
+    // CM-4.1/CM-4.3 (A7): o usuário do SO foi fixado no pareamento; o nó que reconecta declarando
+    // outro (campo opcional `usuario` no `ola_no`) é recusado na conexão, com aviso ao dono. O
+    // que o nó declara nunca muda o fixado: trocar exige novo pareamento.
+    if let Some(declarado) = ola.get("usuario").filter(|v| !v.is_null()) {
+        let fixado = usuario_so_fixado(&registro.usuario);
+        let confere = declarado
+            .as_str()
+            .is_some_and(|u| util::iguais(u.trim().as_bytes(), fixado.as_bytes()));
+        if !confere {
+            srv.banco.auditar(
+                json!({"tipo": "conexao.usuario_so_divergente", "no": no, "dono": registro.dono}),
+            );
+            let srv_av = srv.clone();
+            let dono = registro.dono.clone();
+            let no_av = no.clone();
+            tokio::spawn(async move {
+                crate::m1_aparelhos::avisar_seguranca_no_sino(
+                    &srv_av,
+                    &dono,
+                    &no_av,
+                    &format!("no.usuario_so_divergente:{no_av}"),
+                    "Nó recusado: usuário do sistema diferente",
+                    "Um nó seu tentou reconectar declarando outro usuário do sistema operacional e foi recusado. Para trocar o usuário, pareie o nó de novo.",
+                )
+                .await;
+            });
+            return fechar_com(
+                &mut ws,
+                &recusa_assinada(
+                    srv,
+                    &a,
+                    &desafio,
+                    contrato::IDENTIDADE_RECUSADA.codigo,
+                    "Usuário do sistema operacional diferente do fixado no pareamento.",
+                ),
+            )
+            .await;
+        }
+    }
+    // S-11: estado visível na consulta de nós.
+    let motor = ola["motor"]
+        .as_str()
+        .map(|s| s.chars().take(64).collect::<String>());
+    let no_tx = no.clone();
+    let r = srv.banco.transacao(move |tx| {
+        if let Some(mut n) = banco::ler::<No>(tx, NOS, &no_tx)? {
+            n.versao_incompativel = incompativel;
+            n.motor = motor;
+            banco::gravar(tx, NOS, &no_tx, &n)?;
+        }
+        Ok(())
+    });
+    if r.is_err() {
+        let _ = ws.close(None).await;
+        return;
+    }
+    // S-17: uma conexão autenticada por nó; a antiga fecha antes.
+    if let Some(antiga) = srv.conexao(&no) {
+        let _ = antiga.saida.send(Saida::Substituida);
+        let mut f = antiga.fechada.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), f.wait_for(|x| *x)).await;
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (fechou_tx, fechou_rx) = watch::channel(false);
+    let geracao = srv.geracao.fetch_add(1, Ordering::SeqCst);
+    let con = Arc::new(Conexao {
+        no: no.clone(),
+        geracao,
+        saida: tx,
+        pendentes: Default::default(),
+        fechada: fechou_rx,
+        compativel: !incompativel,
+    });
+    travar(&srv.conexoes).insert(no.clone(), con.clone());
+    srv.avisar(
+        "no.conexao",
+        json!({"no": no, "estado_conexao": if incompativel { "versao_incompativel" } else { "conectado" }}),
+        crate::Publico::No(no.clone()),
+    );
+    let validade = Duration::from_secs(srv.cfg.validade_conexao_s);
+    let expira = time::OffsetDateTime::now_utc() + validade;
+    let aceito = json!({"v": 0, "tipo": "aceito", "validade_s": srv.cfg.validade_conexao_s, "expira_em": util::hora_de(expira),
+        "ultimo_seq": registro.ultimo_seq, "epoca": registro.epoca});
+    srv.banco
+        .auditar(json!({"tipo": "conexao.aceita", "no": no, "versao_incompativel": incompativel}));
+    util::registrar(&format!("nó {no} conectado"));
+    if ws.send(texto(&aceito)).await.is_ok() {
+        {
+            let mut mapa = travar(&srv.em_voo);
+            if let Some(ab) = mapa.get_mut(&no)
+                && ab.geracao_conexao != geracao
+            {
+                ab.reconectou_em = Some(std::time::Instant::now());
+            }
+        }
+        srv.notificar_abertura(&no);
+        laco(srv, &mut ws, &a, desafio, versao_no, rx, &con).await;
+    }
+    let _ = fechou_tx.send(true);
+    srv.repasse.cancelar_do_no(&no);
+    {
+        let mut c = travar(&srv.conexoes);
+        if c.get(&no).is_some_and(|x| x.geracao == geracao) {
+            c.remove(&no);
+        }
+    }
+    travar(&con.pendentes).clear();
+    srv.notificar_abertura(&no);
+    if srv.conexao(&no).is_none() {
+        // B-4 (Base-2, item 2.6): nó já revogado no banco sai como
+        // `revogado`, não `desconectado` (a tela não espera ele voltar).
+        let revogado = srv
+            .banco
+            .ler::<No>(NOS, &no)
+            .ok()
+            .flatten()
+            .is_some_and(|n| n.estado == "revogado");
+        srv.avisar(
+            "no.conexao",
+            json!({"no": no, "estado_conexao": if revogado { "revogado" } else { "desconectado" }}),
+            crate::Publico::No(no.clone()),
+        );
+    }
+    util::registrar(&format!("nó {no} desconectado"));
+}
+
+async fn laco(
+    srv: &Arc<Srv>,
+    ws: &mut Ws,
+    a: &Aperto,
+    desafio_inicial: [u8; 32],
+    versao: u16,
+    mut rx: mpsc::UnboundedReceiver<Saida>,
+    con: &Arc<Conexao>,
+) {
+    let validade = Duration::from_secs(srv.cfg.validade_conexao_s);
+    let mut expira = tokio::time::Instant::now() + validade;
+    let mut desafio = desafio_inicial;
+    let mut renovando = false;
+    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    ping.tick().await;
+    let mut esperando_pong = false;
+    // S-33 (P-48): o lote aberto, só em memória. Nada dele foi confirmado,
+    // publicado nem respondido; se a conexão ou o processo cair, o nó
+    // reenvia a partir do `ultimo_seq` gravado.
+    let mut pend: Vec<Value> = Vec::new();
+    let mut prazo: Option<tokio::time::Instant> = None;
+    // F8: teto de tarefas `repasse.*` em voo simultaneamente nesta conexão de nó.
+    let sem_repasse = Arc::new(tokio::sync::Semaphore::new(64));
+    loop {
+        let fecha_em =
+            prazo.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+        tokio::select! {
+            biased;
+            s = rx.recv() => match s {
+                Some(Saida::Texto(t)) => { if ws.send(Message::text(t)).await.is_err() { return } }
+                Some(Saida::Revogar) => {
+                    // S-19: assina com o desafio vigente (o do aperto ou o da última renovação).
+                    // O lote aberto não é gravado nem confirmado.
+                    return fechar_com(ws, &recusa_assinada(srv, a, &desafio, contrato::IDENTIDADE_REVOGADA.codigo, "O nó foi revogado.")).await;
+                }
+                Some(Saida::Substituida | Saida::Encerrar) | None => {
+                    // S-40: o lote aberto fecha antes de a conexão sair.
+                    let _ = gravar_eventos(srv, ws, &a.no, std::mem::take(&mut pend)).await;
+                    let _ = ws.close(None).await;
+                    return
+                }
+            },
+            _ = tokio::time::sleep_until(fecha_em), if prazo.is_some() => {
+                // S-33: o lote fecha pelo prazo.
+                prazo = None;
+                if !gravar_eventos(srv, ws, &a.no, std::mem::take(&mut pend)).await { return }
+            }
+            _ = tokio::time::sleep_until(expira) => {
+                // S-18: venceu sem renovação concluída.
+                srv.banco.auditar(json!({"tipo": "conexao.credencial_vencida", "no": a.no}));
+                return fechar_com(ws, &recusa_assinada(srv, a, &desafio, contrato::CREDENCIAL_VENCIDA.codigo, "A credencial de conexão venceu.")).await;
+            }
+            _ = ping.tick() => {
+                if esperando_pong {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                esperando_pong = true;
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() { return }
+            }
+            m = ws.next() => {
+                let Some(Ok(m)) = m else { return };
+                let mut lote = vec![m];
+                // Lê de uma vez o que já chegou.
+                while lote.len() < TETO_LOTE {
+                    match ws.next().now_or_never() {
+                        Some(Some(Ok(x))) => lote.push(x),
+                        _ => break,
+                    }
+                }
+                let eventos = &mut pend;
+                for m in lote {
+                    let v = match m {
+                        Message::Text(t) => match serde_json::from_str::<Value>(t.as_str()) {
+                            Ok(v) if v.is_object() => v,
+                            _ => { fechar_invalida(ws).await; return }
+                        },
+                        Message::Pong(_) => { esperando_pong = false; continue }
+                        Message::Ping(_) | Message::Frame(_) => continue,
+                        Message::Binary(_) => { fechar_invalida(ws).await; return }
+                        Message::Close(_) => { let _ = gravar_eventos(srv, ws, &a.no, std::mem::take(eventos)).await; return }
+                    };
+                    if v["tipo"] == "evento" {
+                        // S-33: o lote abre no primeiro evento e fecha pelo
+                        // prazo (PRAZO_LOTE) ou pelo tamanho (TETO_LOTE).
+                        if eventos.is_empty() {
+                            prazo = Some(tokio::time::Instant::now() + PRAZO_LOTE);
+                        }
+                        eventos.push(v);
+                        if eventos.len() >= TETO_LOTE {
+                            prazo = None;
+                            if !gravar_eventos(srv, ws, &a.no, std::mem::take(eventos)).await { return }
+                        }
+                        continue;
+                    }
+                    // Qualquer outra mensagem do nó (resposta, recebido,
+                    // pedido, renovação) fecha o lote antes: a resposta de um
+                    // comando só segue depois de gravado tudo o que o nó
+                    // mandou antes dela (M-15, M-17, S-32).
+                    prazo = None;
+                    if !gravar_eventos(srv, ws, &a.no, std::mem::take(eventos)).await { return }
+                    match v["tipo"].as_str() {
+                        Some("renovar") => {
+                            let Ok(d) = util::aleatorio::<32>() else { return };
+                            desafio = d;
+                            renovando = true;
+                            if ws.send(texto(&json!({"v": 0, "tipo": "desafio", "desafio": util::b64(&desafio)}))).await.is_err() { return }
+                        }
+                        Some("prova") if renovando => {
+                            let chave: Option<No> = srv.banco.ler(NOS, &a.no).ok().flatten();
+                            let k = chave.and_then(|n| util::de_b64_fixo::<32>(&n.chave_publica));
+                            let s = v["assinatura"].as_str().and_then(util::de_b64_fixo::<64>);
+                            let ok = matches!((k, s), (Some(k), Some(s)) if identidade::conferir(&k, Papel::No, &a.t(&desafio, versao, ""), &s).is_ok());
+                            if !ok {
+                                return fechar_com(ws, &recusa_assinada(srv, a, &desafio, contrato::DESAFIO_INVALIDO.codigo, "Prova de renovação inválida.")).await;
+                            }
+                            renovando = false;
+                            expira = tokio::time::Instant::now() + validade;
+                            let nova = util::hora_de(time::OffsetDateTime::now_utc() + validade);
+                            srv.banco.auditar(json!({"tipo": "conexao.renovada", "no": a.no}));
+                            util::registrar(&format!("nó {}: credencial de conexão renovada", a.no));
+                            if ws.send(texto(&json!({"v": 0, "tipo": "aceito", "validade_s": srv.cfg.validade_conexao_s, "expira_em": nova}))).await.is_err() { return }
+                        }
+                        Some("recebido") => {
+                            if let Some(id) = v["id"].as_str()
+                                && let Some(p) = travar(&con.pendentes).get(id)
+                            {
+                                p.recebido.store(true, Ordering::SeqCst);
+                                util::registrar(&format!("nó {}: recebido {id}", a.no));
+                            }
+                        }
+                        Some("resposta") => {
+                            if let Some(id) = v["id"].as_str() {
+                                let p: Option<Pendente> = travar(&con.pendentes).remove(id);
+                                if let Some(p) = p {
+                                    let _ = p.resposta.send(v);
+                                } else {
+                                    reconciliar_abertura_tardia(srv, &a.no, id, &v);
+                                }
+                            }
+                        }
+                        Some("pedido") => {
+                            if matches!(
+                                v["nome"].as_str(),
+                                Some("repasse.abrir" | "repasse.ler" | "repasse.cancelar")
+                            ) {
+                                // F8 (§2.9): pedidos de repasse fazem rede/long-poll e rodam em
+                                // tarefa própria com teto por conexão para não bloquear o WS.
+                                match sem_repasse.clone().try_acquire_owned() {
+                                    Ok(perm) => {
+                                        let srv_c = srv.clone();
+                                        let no_c = a.no.clone();
+                                        let tx_c = con.saida.clone();
+                                        tokio::spawn(async move {
+                                            let _perm = perm;
+                                            let r = crate::agentes_repasse::tratar_pedido_no(
+                                                srv_c, no_c, v,
+                                            )
+                                            .await;
+                                            let _ = tx_c.send(Saida::Texto(r.to_string()));
+                                        });
+                                    }
+                                    Err(_) => {
+                                        let r = json!({
+                                            "v": 1,
+                                            "tipo": "retorno",
+                                            "id": v["id"].clone(),
+                                            "ok": false,
+                                            "erro": erro_json(
+                                                contrato::REPASSE_LIMITE.codigo,
+                                                "Muitos pedidos de repasse simultâneos neste nó.",
+                                                true,
+                                            ),
+                                        });
+                                        if ws.send(texto(&r)).await.is_err() { return }
+                                    }
+                                }
+                            } else {
+                                // F12: `chave.resolver` lê o banco; o resto responde na hora.
+                                let r = if v["nome"] == "chave.resolver" {
+                                    crate::cofre_processo::resolver(srv, &a.no, &v).await
+                                } else {
+                                    pedido_do_no(srv, &a.no, &v)
+                                };
+                                if ws.send(texto(&r)).await.is_err() { return }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Os eventos que sobraram ficam no lote aberto, até o prazo.
+            }
+        }
+    }
+}
+
+async fn fechar_invalida(ws: &mut Ws) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let _ = ws
+        .close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: contrato::MENSAGEM_INVALIDA.codigo.into(),
+        }))
+        .await;
+}
+
+/// Reconcilia uma `resposta` de `sessao.abrir` que chegou após `202 em_andamento`:
+/// - se `ok: true`, cria ou marca `SESSOES[sessao]` com dono/mãe/delegação ANTES de
+///   soltar `em_voo` (cobre a ordem do contrato §5.2 `resposta` → `sessao.aberta`);
+/// - se `ok: false`, libera `em_voo` para a próxima abertura não ficar presa;
+/// - também consulta `aberturas_tardias` caso a vaga ativa já tenha expirado após
+///   queda/reconexão sem reinício do motor.
+fn reconciliar_abertura_tardia(srv: &Srv, no: &str, cmd_id: &str, v: &Value) {
+    let ativa = travar(&srv.em_voo)
+        .get(no)
+        .filter(|cur| cur.cmd_ids.iter().any(|c| c == cmd_id))
+        .cloned();
+    let (ab, era_ativa) = match ativa {
+        Some(ab) => (ab, true),
+        None => {
+            let agora = std::time::Instant::now();
+            let mut tardias = travar(&srv.aberturas_tardias);
+            tardias.retain(|_, t| t.expira_em > agora);
+            let achada = tardias
+                .get(cmd_id)
+                .filter(|t| t.no == no)
+                .map(|t| t.abertura.clone());
+            if let Some(ref a) = achada {
+                for cid in &a.cmd_ids {
+                    tardias.remove(cid);
+                }
+            }
+            match achada {
+                Some(ab) => (ab, false),
+                None => return,
+            }
+        }
+    };
+    let mut sessao_para_notificar: Option<String> = None;
+    if v["ok"] == true
+        && let Some(sessao) = v["resultado"]["sessao"]
+            .as_str()
+            .filter(|s| util::id_valido(s))
+    {
+        let sessao_s = sessao.to_owned();
+        let no_s = no.to_owned();
+        let ab_tx = ab.clone();
+        let gravou = srv.banco.transacao(move |tx| {
+            let mut s: Value = banco::ler::<Value>(tx, crate::banco::SESSOES, &sessao_s)?
+                .unwrap_or_else(|| {
+                    projecao::sessao_nova(&sessao_s, &no_s, Some(&ab_tx.pessoa), &ab_tx.dados)
+                });
+            if s["no"] != no_s.as_str() {
+                return Ok(());
+            }
+            if s["dono_sessao"].is_null() {
+                s["dono_sessao"] = json!(ab_tx.pessoa);
+            }
+            if s["dono_sessao"] == ab_tx.pessoa.as_str() {
+                if s.get("area").is_none_or(Value::is_null)
+                    && let Some(ar) = &ab_tx.area
+                {
+                    s["area"] = json!(ar);
+                }
+                if s.get("sessao_mae").is_none()
+                    && let Some(m) = &ab_tx.sessao_mae
+                    && m != &sessao_s
+                {
+                    s["sessao_mae"] = json!(m);
+                    banco::registrar_vinculo_tx(tx, m, &sessao_s)?;
+                }
+                if s.get("delegacao").is_none()
+                    && let Some(del) = &ab_tx.delegacao
+                {
+                    s["delegacao"] = del.clone();
+                }
+                if s.get("tarefa_id").is_none_or(Value::is_null)
+                    && let Some(tid) = &ab_tx.tarefa_id
+                {
+                    s["tarefa_id"] = json!(tid);
+                }
+                if s.get("item_id").is_none_or(Value::is_null)
+                    && let Some(iid) = ab_tx.item_id
+                {
+                    s["item_id"] = json!(iid);
+                }
+                if s.get("reserva").is_none()
+                    && let Some(resv) = ab_tx.dados.get("reserva").filter(|v| v.is_array())
+                {
+                    s["reserva"] = resv.clone();
+                }
+                banco::gravar(tx, crate::banco::SESSOES, &sessao_s, &s)?;
+                // A10 (revisão R1) + R5 (MÉDIO): tenta persistir `agentes_contas_conversas` sob
+                // `SAVEPOINT` na abertura tardia (`202`), preservando `servico_sessoes` com
+                // `dono_sessao`/`reserva`/`delegacao` caso a conta tenha ficado inelegível.
+                if let Some((ref prov, ref cr)) = ab_tx.conta_resolvida {
+                    let _ = crate::agentes_contas::tentar_registrar_conta_da_conversa_tx(
+                        tx,
+                        &sessao_s,
+                        &ab_tx.pessoa,
+                        &no_s,
+                        prov,
+                        &cr.conta_id,
+                        cr.escolha,
+                        "resposta_tardia",
+                    )?;
+                }
+            }
+            Ok(())
+        });
+        if gravou.is_ok() && (ab.sessao_mae.is_some() || ab.delegacao.is_some()) {
+            sessao_para_notificar = Some(sessao.to_owned());
+        }
+    }
+    // : respondida (ok ou não), a abertura terminou: sai da vaga ativa e também de
+    // `aberturas_tardias`, caso tenha sido arquivada depois da leitura de `ativa`.
+    if era_ativa && srv.liberar_abertura(no, ab.id) {
+        srv.notificar_abertura(no);
+    }
+    if let Some(sid) = sessao_para_notificar {
+        crate::equipe::notificar_atualizacao(srv, &ab.pessoa, &sid);
+    }
+}
+
+/// Pedidos do nó (seção 7 do contrato): credenciais de servidores de
+/// ferramentas (S-26, S-28), código de login (`C10-26`) e credenciais de agente (`C10-28`).
+fn pedido_do_no(srv: &Srv, no: &str, v: &Value) -> Value {
+    let id = v["id"].clone();
+    match v["nome"].as_str() {
+        Some("credencial.emitir") => crate::ferramentas::emitir(srv, no, v),
+        Some("credencial.revogar") => crate::ferramentas::revogar_do_no(srv, no, v),
+        Some("perfil.login_codigo") => crate::agentes_contas::pedido_login_codigo(srv, no, v),
+        Some("credencial_agente.obter") => {
+            crate::agentes_contas::pedido_credencial_agente(srv, no, v)
+        }
+        _ => {
+            json!({"v": 1, "tipo": "retorno", "id": id, "ok": false, "erro": erro_json(contrato::COMANDO_DESCONHECIDO.codigo, "Pedido desconhecido.", false)})
+        }
+    }
+}
+
+/// Envelope mínimo de um evento (S-32).
+fn envelope_valido(e: &Value) -> bool {
+    e["seq"].as_u64().is_some_and(|s| s >= 1)
+        && e["epoca"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+        && e["nome"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+        && e["hora"].is_string()
+        && e["dados"].is_object()
+        && e.get("sessao")
+            .is_none_or(|s| s.as_str().is_some_and(util::id_valido))
+}
+
+/// Grava um lote de eventos antes de confirmar (S-32, S-33, S-34) e manda
+/// `confirmacao`. `false` quando a conexão tem de fechar.
+async fn gravar_eventos(srv: &Arc<Srv>, ws: &mut Ws, no: &str, lote: Vec<Value>) -> bool {
+    if lote.is_empty() {
+        return true;
+    }
+    if !lote.iter().all(envelope_valido) {
+        fechar_invalida(ws).await;
+        return false;
+    }
+    // M1-R2: aplica contrapressão antes de avançar `ultimo_seq` caso o worker FIFO de contas/limites
+    // deste nó tenha atingido o teto de lotes pendentes; o nó reconecta e reenvia sem perda.
+    if srv.agentes.fila_eventos_cheia(no) {
+        util::registrar(&format!(
+            "nó {no}: fila de pós-processamento de agentes cheia; fechando para reenvio"
+        ));
+        let _ = ws.close(None).await;
+        return false;
+    }
+    // A gravação (dois `fsync`) roda fora dos fios do tokio, para não parar
+    // o fluxo ao vivo nem as rotas enquanto o disco trabalha. A confirmação
+    // só sai quando ela volta (S-32, S-33).
+    let (srv2, no2) = (srv.clone(), no.to_owned());
+    let Ok(Some((ult, houve, salto, aceitos_agentes))) =
+        tokio::task::spawn_blocking(move || gravar_lote(&srv2, &no2, lote)).await
+    else {
+        return false;
+    };
+    // C1 (revisão R1) + M1-R2: enfileira IMEDIATAMENTE após o commit de `gravar_lote` e ANTES de
+    // `ws.send(confirmacao)`, no worker FIFO serializado por `no_id` (reutilizado em `Substituida`),
+    // evitando perda permanente se `ws.send(confirmacao)` falhar e mantendo `laco()` livre.
+    if !aceitos_agentes.is_empty() {
+        srv.agentes.enfileirar_eventos_no(srv, no, aceitos_agentes);
+    }
+    if houve
+        && ws
+            .send(texto(
+                &json!({"v": 1, "tipo": "confirmacao", "ate_seq": ult}),
+            ))
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    if salto {
+        util::registrar(&format!(
+            "nó {no}: salto na sequência; fechando para reenvio"
+        ));
+        let _ = ws.close(None).await;
+        return false;
+    }
+    true
+}
+
+/// : o `gravar_lote` do canal com uma pausa injetada entre a leitura da abertura em voo
+/// e a gravação (a "gravação lenta"), para o teste de integração fixar a ordem da disputa
+/// sem relógio. `pub` + `#[doc(hidden)]`; `true` = gravou.
+#[doc(hidden)]
+pub fn gravar_lote_com_pausa_para_teste(
+    srv: &Srv,
+    no: &str,
+    lote: Vec<Value>,
+    pausa: &dyn Fn(),
+) -> bool {
+    gravar_lote_com(srv, no, lote, Some(pausa)).is_some()
+}
+
+/// O mesmo `gravar_lote` do canal, para o teste de integração gravar um lote do nó sem
+/// WebSocket (`pub` + `#[doc(hidden)]`, como `m1_midias`). `true` = gravou.
+#[doc(hidden)]
+pub fn gravar_lote_do_no_para_teste(srv: &Srv, no: &str, lote: Vec<Value>) -> bool {
+    gravar_lote(srv, no, lote).is_some()
+}
+
+/// Confere a sequência e grava o lote (S-32). `None` quando a conexão tem
+/// de fechar; senão `(ate_seq, confirmar?, houve salto?, eventos_agentes)`.
+fn gravar_lote(srv: &Srv, no: &str, lote: Vec<Value>) -> Option<(u64, bool, bool, Vec<Value>)> {
+    gravar_lote_com(srv, no, lote, None)
+}
+
+fn gravar_lote_com(
+    srv: &Srv,
+    no: &str,
+    lote: Vec<Value>,
+    pausa: Option<&dyn Fn()>,
+) -> Option<(u64, bool, bool, Vec<Value>)> {
+    let registro: Option<No> = srv.banco.ler(NOS, no).ok().flatten();
+    let registro = registro?;
+    let (mut ult, mut ep) = (registro.ultimo_seq, registro.epoca.clone());
+    let mut aceitos = Vec::new();
+    let mut trocas = Vec::new();
+    let mut salto = None;
+    let mut houve = false;
+    for mut e in lote {
+        let (seq, epoca) = (
+            e["seq"].as_u64().unwrap_or(0),
+            e["epoca"].as_str().unwrap_or_default().to_owned(),
+        );
+        if ep.as_deref() != Some(epoca.as_str()) {
+            trocas.push(json!({"tipo": "eventos.troca_de_epoca", "no": no, "de": ep, "para": epoca, "primeiro_seq": seq}));
+            ep = Some(epoca);
+            ult = seq;
+            crate::agentes_contas::sanitizar_evento_antes_de_gravar(&mut e);
+            crate::nucleo::origem::anotar_evento(srv, &mut e);
+            aceitos.push(e);
+        } else if seq <= ult {
+            // M-32: reenvio duplicado; não grava nem publica, só confirma.
+            houve = true;
+        } else if seq == ult + 1 {
+            ult = seq;
+            crate::agentes_contas::sanitizar_evento_antes_de_gravar(&mut e);
+            crate::nucleo::origem::anotar_evento(srv, &mut e);
+            aceitos.push(e);
+        } else {
+            salto = Some((ult, seq));
+            break;
+        }
+    }
+    if !gravar_e_publicar(srv, no, &aceitos, ult, ep, &trocas, salto, pausa) {
+        return None;
+    }
+    let teve_aceitos = !aceitos.is_empty();
+    let aceitos_agentes: Vec<Value> = aceitos
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e["nome"].as_str(),
+                Some(
+                    "conta.estado"
+                        | "perfil.login"
+                        | "turno.inicio"
+                        | "turno.fim"
+                        | "limite"
+                        | "no.estado"
+                )
+            )
+        })
+        .collect();
+    Some((ult, houve || teve_aceitos, salto.is_some(), aceitos_agentes))
+}
+
+/// Uma transação atômica no `nucleo.db` (outbox + projeção + auditoria) seguida
+/// de repasse ao `eventos.db` e publicação ao vivo em ordem de `seq_global` (CM-2.4, S-42).
+#[allow(clippy::too_many_arguments)]
+fn gravar_e_publicar(
+    srv: &Srv,
+    no: &str,
+    aceitos: &[Value],
+    ult: u64,
+    ep: Option<String>,
+    trocas: &[Value],
+    salto: Option<(u64, u64)>,
+    pausa: Option<&dyn Fn()>,
+) -> bool {
+    let _ordem = travar(&srv.gravacao);
+    let para_gravar: Vec<Value> = aceitos
+        .iter()
+        .filter(|e| e["nome"] != "no.estado")
+        .cloned()
+        .collect();
+    // Enquanto houver abertura `202` arquivada pendente neste nó, uma `sessao.aberta`
+    // inédita pode ser da abertura antiga e não pode ser atribuída ao `em_voo` corrente
+    // (nem consumi-lo); quem reivindica dono/vínculo é a `resposta` correspondente.
+    let em_voo = if srv.tem_abertura_tardia_no(no) {
+        None
+    } else {
+        travar(&srv.em_voo).get(no).cloned()
+    };
+    if let Some(p) = pausa {
+        p();
+    }
+    let consumiu_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let consumiu_tx = consumiu_flag.clone();
+    let para_gravar_tx = para_gravar.clone();
+    let aceitos_tx = aceitos.to_vec();
+    let trocas_tx = trocas.to_vec();
+    let no_tx = no.to_owned();
+    let em_voo_tx = em_voo.clone();
+    let gravados = match srv
+        .banco
+        .gravar_lote_e_estado(no, &para_gravar, move |tx, gravados| {
+            let ids: std::collections::HashMap<(&str, u64), u64> = para_gravar_tx
+                .iter()
+                .zip(gravados)
+                .map(|(e, g)| {
+                    (
+                        (
+                            e["epoca"].as_str().unwrap_or_default(),
+                            e["seq"].as_u64().unwrap_or(0),
+                        ),
+                        g.evento_id,
+                    )
+                })
+                .collect();
+            let mut n = banco::ler::<No>(tx, NOS, &no_tx)?.ok_or("nó sumiu")?;
+            n.ultimo_seq = ult;
+            n.epoca = ep.clone();
+            let mut em_voo_restante = em_voo_tx.as_ref();
+            for e in &aceitos_tx {
+                let chave_ev = (
+                    e["epoca"].as_str().unwrap_or_default(),
+                    e["seq"].as_u64().unwrap_or(0),
+                );
+                let id = ids.get(&chave_ev).copied();
+                if projecao::aplicar(tx, &mut n, e, id, em_voo_restante)? {
+                    consumiu_tx.store(true, Ordering::SeqCst);
+                    em_voo_restante = None;
+                }
+            }
+            banco::gravar(tx, NOS, &no_tx, &n)?;
+            for t in &trocas_tx {
+                banco::auditar(tx, t)?;
+            }
+            if let Some((a, b)) = salto {
+                banco::auditar(
+                    tx,
+                    &json!({"tipo": "eventos.salto", "no": no_tx, "ultimo_seq": a, "recebido": b}),
+                )?;
+            }
+            Ok(())
+        }) {
+        Ok(g) => g,
+        Err(e) => {
+            util::registrar(&format!("nó {no}: falha ao gravar eventos/projeção: {e}"));
+            return false;
+        }
+    };
+    let consumiu_em_voo = consumiu_flag.load(Ordering::SeqCst);
+    // : entre a leitura de `em_voo` acima e aqui, a graça de outra abertura pode ter
+    // vencido e arquivado esta (já consumida) em `aberturas_tardias`; deixada lá, ela tiraria
+    // o dono da próxima sessão do nó por 10 min. `liberar_abertura` limpa as duas.
+    if consumiu_em_voo
+        && let Some(v) = &em_voo
+        && srv.liberar_abertura(no, v.id)
+    {
+        srv.notificar_abertura(no);
+    }
+    // C-21, S-22: o detalhe de `no.estado` vai só a dono e autorizados.
+    for e in aceitos.iter().filter(|e| e["nome"] == "no.estado") {
+        srv.avisar(
+            "no.estado",
+            json!({"no": no, "hora": e["hora"], "dados": e["dados"]}),
+            crate::Publico::DetalheDoNo(no.to_owned()),
+        );
+    }
+    let mut equipe_tocadas: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut gasto_tocadas: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for g in gravados {
+        let env = g.envelope;
+        let sessao = env["sessao"].as_str().map(str::to_owned);
+        if let Some(sid) = &sessao {
+            if matches!(
+                env["nome"].as_str(),
+                Some(
+                    "sessao.aberta"
+                        | "sessao.estado"
+                        | "sessao.info"
+                        | "turno.fim"
+                        | "fila.mudou"
+                        | "permissao.pedida"
+                        | "permissao.encerrada"
+                )
+            ) {
+                equipe_tocadas.insert(sid.clone());
+            }
+            if env["nome"].as_str() == Some("turno.fim")
+                || (env["nome"].as_str() == Some("uso") && env["dados"].get("custo").is_some())
+            {
+                gasto_tocadas.insert(sid.clone());
+            }
+        }
+        let _ = srv.ao_vivo.send(AoVivo {
+            seq_global: g.seq_global,
+            evento_id: g.evento_id,
+            sessao,
+            envelope: Arc::new(env),
+        });
+    }
+    // Solta a trava global `gravacao` antes de consultar/notificar equipe e gasto (evita bloquear outros nós).
+    drop(_ordem);
+    for sid in equipe_tocadas {
+        if let Ok(Some(s)) = srv.banco.ler::<Value>(crate::banco::SESSOES, &sid)
+            && let Some(dono) = s["dono_sessao"].as_str()
+        {
+            let tem_mae = s.get("sessao_mae").and_then(Value::as_str).is_some();
+            if tem_mae || srv.banco.tem_filhas(&sid).unwrap_or(false) {
+                crate::equipe::notificar_atualizacao(srv, dono, &sid);
+            }
+        }
+    }
+    for sid in gasto_tocadas {
+        if let Ok(Some(s)) = srv.banco.ler::<Value>(crate::banco::SESSOES, &sid)
+            && let Some(dono) = s["dono_sessao"].as_str()
+        {
+            crate::gasto::notificar_atualizacao(srv, dono, &sid);
+        }
+    }
+    true
+}

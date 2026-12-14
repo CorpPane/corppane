@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="claro">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CorpPane Chrome</title>
+  <link rel="stylesheet" href="./sidepanel.css">
+</head>
+<body>
+  <div class="painel-raiz">
+    <header class="cabecalho">
+      <div class="marca">
+        <span id="avatar-marca" class="av-moldura"></span>
+        <div class="marca-texto">
+          <h1 class="marca-nome">CorpPane</h1>
+          <span id="status-subtitulo" class="status-subtitulo">Desconectado</span>
+        </div>
+        <span id="indicador-ativo" class="ag-ativo" role="img" aria-label="Aguardando">
+          <i></i><i></i><i></i>
+        </span>
+      </div>
+      <button id="btn-tema" class="botao icone" type="button" aria-label="Alternar tema claro e escuro"></button>
+    </header>
+
+    <div id="aviso-global" class="aviso-faixa" role="alert" hidden></div>
+
+    <main id="visao-parear" class="visao-bloco" hidden>
+      <section class="superficie">
+        <h2 class="sec-titulo">Conectar este Chrome</h2>
+        <p class="apoio">Informe o endereço do seu CorpPane e o código gerado na aba Conexões.</p>
+
+        <form id="form-parear" class="pilha" novalidate>
+          <label class="campo-rotulo">
+            <span>Endereço do servidor</span>
+            <input
+              id="inp-url"
+              class="campo mono"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="https://servidor.exemplo.com"
+              required
+            >
+          </label>
+
+          <label class="campo-rotulo">
+            <span>Código de pareamento</span>
+            <input
+              id="inp-codigo"
+              class="campo mono"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="24"
+              placeholder="CHR-XXXX-XXXX"
+              required
+            >
+          </label>
+
+          <label class="campo-rotulo">
+            <span>Nome deste navegador (opcional)</span>
+            <input
+              id="inp-nome"
+              class="campo"
+              type="text"
+              autocomplete="off"
+              maxlength="80"
+              placeholder="Chrome do trabalho"
+            >
+          </label>
+
+          <button id="btn-parear" class="botao primario largura-total" type="submit">
+            Conectar Chrome
+          </button>
+        </form>
+      </section>
+    </main>
+
+    <main id="visao-conectada" class="visao-bloco" hidden>
+      <section class="barra-controle" aria-label="Controle imediato da sessão">
+        <div class="barra-controle-topo">
+          <div class="grupo-info">
+            <span class="ponto-grupo" aria-hidden="true"></span>
+            <span id="texto-grupo" class="apoio num">Grupo roxo: 0 abas</span>
+          </div>
+          <div class="controle-botoes">
+            <button id="btn-pausar" class="botao pequeno" type="button">Pausar</button>
+            <button id="btn-parar" class="botao pequeno perigo" type="button">Parar</button>
+          </div>
+        </div>
+        <div id="faixa-atualizar" class="aviso-inline" hidden></div>
+        <div id="faixa-ajuda" class="aviso-ajuda" hidden></div>
+        <div id="lista-aprovacoes" class="pilha-curta" hidden></div>
+      </section>
+
+      <nav class="abas-nav" role="tablist" aria-label="Seções da extensão">
+        <button id="aba-btn-painel" class="aba-item" type="button" role="tab" aria-selected="true" aria-controls="aba-painel">Painel</button>
+        <button id="aba-btn-caixa" class="aba-item" type="button" role="tab" aria-selected="false" aria-controls="aba-caixa">Caixa</button>
+        <button id="aba-btn-ajustes" class="aba-item" type="button" role="tab" aria-selected="false" aria-controls="aba-ajustes">Ajustes</button>
+      </nav>
+
+      <section id="aba-painel" class="superficie" role="tabpanel" aria-labelledby="aba-btn-painel">
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Modo de atuação</h2>
+          <div id="seletor-modo" class="segmentado" role="radiogroup" aria-label="Modo de atuação dos agentes">
+            <label class="seg-opcao">
+              <input type="radio" name="modo-op" value="todas">
+              <span>Todas</span>
+            </label>
+            <label class="seg-opcao">
+              <input type="radio" name="modo-op" value="grupo">
+              <span>Grupo</span>
+            </label>
+            <label class="seg-opcao">
+              <input type="radio" name="modo-op" value="aprovar">
+              <span>Aprovar</span>
+            </label>
+          </div>
+          <p id="descricao-modo" class="apoio"></p>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Atividade recente</h2>
+          <div id="bloco-atividade-atual" class="atividade-atual" hidden></div>
+          <ul id="lista-historico" class="lista-historico"></ul>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="rodape-sessao">
+          <div class="rodape-meta">
+            <span id="sessao-nome" class="texto-forte"></span>
+            <span id="sessao-detalhe" class="apoio mono"></span>
+          </div>
+          <button id="btn-desconectar" class="botao pequeno" type="button">Desconectar</button>
+        </div>
+      </section>
+
+      <section id="aba-caixa" class="superficie" role="tabpanel" aria-labelledby="aba-btn-caixa" hidden>
+        <h2 class="sec-titulo">Enviar aba para a Caixa</h2>
+        <div class="aba-preview">
+          <div id="caixa-aba-titulo" class="texto-forte truncar">Aba atual</div>
+          <div id="caixa-aba-host" class="apoio mono truncar">Nenhuma aba ativa</div>
+        </div>
+
+        <div class="bloco-citacao">
+          <button id="btn-citar" class="botao largura-total" type="button">Citar trecho da página</button>
+          <div id="citacao-selecionando" class="cartao-citacao" role="region" aria-label="Seleção de trecho em andamento" hidden>
+            <div class="texto-forte">Selecionando na página…</div>
+            <p class="apoio">Passe o mouse sobre o trecho e clique nele. Na página: ↑ e ↓ mudam o elemento, Enter cita, Esc cancela.</p>
+            <div class="citacao-acoes">
+              <button id="btn-citar-pai" class="botao pequeno" type="button">De fora</button>
+              <button id="btn-citar-filho" class="botao pequeno" type="button">De dentro</button>
+              <button id="btn-citar-confirmar" class="botao pequeno destaque" type="button">Citar este</button>
+              <button id="btn-citar-cancelar" class="botao pequeno perigo" type="button">Cancelar</button>
+            </div>
+          </div>
+          <div id="citacao-previa" class="cartao-citacao" role="region" aria-label="Prévia da citação" hidden>
+            <div class="citacao-cabeca">
+              <div class="citacao-meta">
+                <div id="citacao-titulo" class="texto-forte truncar"></div>
+                <div id="citacao-endereco" class="apoio mono truncar"></div>
+              </div>
+              <button id="btn-citacao-remover" class="botao pequeno perigo" type="button">Remover citação</button>
+            </div>
+            <div id="citacao-seletor" class="apoio mono citacao-seletor"></div>
+            <label class="campo-rotulo">
+              <span>Texto citado (pode editar)</span>
+              <textarea id="inp-citacao-texto" class="campo area-texto" rows="4" maxlength="3000"></textarea>
+            </label>
+            <label class="check-linha">
+              <input id="chk-citacao-html" type="checkbox" checked>
+              <span id="rotulo-citacao-html">Incluir HTML do trecho</span>
+            </label>
+            <details class="citacao-detalhes">
+              <summary>Ver HTML que será enviado</summary>
+              <pre id="citacao-html" class="citacao-html mono"></pre>
+            </details>
+            <p id="citacao-aviso-corte" class="apoio" hidden></p>
+          </div>
+          <div id="aviso-citacao" class="aviso-inline" role="status" aria-live="polite" hidden></div>
+        </div>
+
+        <form id="form-caixa" class="pilha" novalidate>
+          <label class="campo-rotulo">
+            <span>Destinatário da equipe</span>
+            <div class="linha-seletor">
+              <span id="avatar-funcionario" class="av-moldura-mini"></span>
+              <select id="sel-equipe" class="campo">
+                <option value="">Automático (roteador)</option>
+              </select>
+            </div>
+          </label>
+
+          <label class="campo-rotulo">
+            <span>Pedido</span>
+            <textarea
+              id="inp-pedido"
+              class="campo area-texto"
+              rows="4"
+              maxlength="8000"
+              placeholder="Descreva o que fazer com esta página..."
+              required
+            ></textarea>
+          </label>
+
+          <div class="opcoes-check">
+            <label class="check-linha">
+              <input id="chk-texto-aba" type="checkbox" checked>
+              <span>Incluir texto e seleção da aba</span>
+            </label>
+          </div>
+          <p id="nota-rascunho" class="apoio">
+            O pedido abre como rascunho no portal: você revisa e envia por lá. O print da aba não vai junto.
+          </p>
+
+          <button id="btn-enviar-caixa" class="botao primario largura-total" type="submit">
+            Enviar para Caixa
+          </button>
+          <div id="retorno-caixa" class="apoio" role="status" aria-live="polite"></div>
+        </form>
+      </section>
+
+      <section id="aba-ajustes" class="superficie" role="tabpanel" aria-labelledby="aba-btn-ajustes" hidden>
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Segurança e permissões</h2>
+
+          <label class="check-linha">
+            <input id="chk-perguntar-dominio" type="checkbox">
+            <span>Perguntar antes de abrir domínio novo</span>
+          </label>
+
+          <label class="check-linha">
+            <input id="chk-usar-debugger" type="checkbox">
+            <span>Permitir modo em segundo plano e captura completa</span>
+          </label>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Origens liberadas para transferência</h2>
+          <p class="apoio">Nasce vazia por segurança. Só arquivos de domínios listados aqui podem ser transferidos para abas.</p>
+          <form id="form-allowlist" class="linha-adicionar" novalidate>
+            <input
+              id="inp-allowlist"
+              class="campo mono"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="arquivos.exemplo.com"
+              aria-label="Adicionar domínio à lista de transferência"
+            >
+            <button class="botao" type="submit">Adicionar</button>
+          </form>
+          <ul id="lista-allowlist" class="lista-dominios"></ul>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Domínios bloqueados</h2>
+          <p class="apoio">Abas destes domínios ficam invisíveis e protegidas no modo Todas.</p>
+          <form id="form-bloqueados" class="linha-adicionar" novalidate>
+            <input
+              id="inp-bloqueado"
+              class="campo mono"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="banco.exemplo.com"
+              aria-label="Adicionar domínio bloqueado"
+            >
+            <button class="botao" type="submit">Bloquear</button>
+          </form>
+          <ul id="lista-bloqueados" class="lista-dominios"></ul>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Mensageiros protegidos</h2>
+          <p class="apoio">Bloqueia JavaScript (avaliar) e pede aprovação aqui antes de qualquer escrita; leitura segue livre.</p>
+          <form id="form-mensageiros" class="linha-adicionar" novalidate>
+            <input
+              id="inp-mensageiro"
+              class="campo mono"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="web.whatsapp.com"
+              aria-label="Adicionar mensageiro protegido"
+            >
+            <button class="botao" type="submit">Proteger</button>
+          </form>
+          <ul id="lista-mensageiros" class="lista-dominios"></ul>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Meta Muse AI (muse.ai)</h2>
+          <p class="apoio">Define como os agentes lidam com cartões de aprovação dentro da Muse AI. Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
+          <label class="campo-rotulo">
+            <span>Aprovação de cartões na Muse AI</span>
+            <select id="sel-muse-aprovacao" class="campo">
+              <option value="perguntar">Perguntar aqui sempre (padrão)</option>
+              <option value="somente_leitura">Auto-aprovar somente leitura</option>
+              <option value="tudo_exceto_pagamento">Auto-aprovar tudo exceto pagamentos (inclui Análise pendente)</option>
+            </select>
+          </label>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./sidepanel.js"></script>
+</body>
+</html>

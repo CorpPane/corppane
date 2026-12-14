@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Nome do produto que a pessoa vê (#3613). Mesmo valor de NOME_PRODUTO (OrquestradorFirebaseMessagingService.kt); a suíte confere. -->
+    <string name="app_name">CorpPane</string>
+</resources>

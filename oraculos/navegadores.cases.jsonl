@@ -1,0 +1,99 @@
+{"op":"normalizar_chave_computador","entrada":1,"out":"1"}
+{"op":"normalizar_chave_computador","entrada":42,"out":"42"}
+{"op":"normalizar_chave_computador","entrada":999999999,"out":"999999999"}
+{"op":"normalizar_chave_computador","entrada":0,"out":null}
+{"op":"normalizar_chave_computador","entrada":-5,"out":null}
+{"op":"normalizar_chave_computador","entrada":1000000000,"out":null}
+{"op":"normalizar_chave_computador","entrada":"12","out":"12"}
+{"op":"normalizar_chave_computador","entrada":"s7","out":"s7"}
+{"op":"normalizar_chave_computador","entrada":"s999","out":"s999"}
+{"op":"normalizar_chave_computador","entrada":" 42 ","out":"42"}
+{"op":"normalizar_chave_computador","entrada":"x1","out":null}
+{"op":"normalizar_chave_computador","entrada":"s0a","out":null}
+{"op":"normalizar_chave_computador","entrada":"","out":null}
+{"op":"normalizar_chave_computador","entrada":null,"out":null}
+{"op":"slugificar_site","entrada":"Kiwify Prod","out":"kiwify-prod"}
+{"op":"slugificar_site","entrada":"Mercado Livre (BR)!","out":"mercado-livre-br"}
+{"op":"slugificar_site","entrada":"a","out":"a-site"}
+{"op":"slugificar_site","entrada":"---","out":""}
+{"op":"slugificar_site","entrada":"Ação & Café 2026","out":"acao-cafe-2026"}
+{"op":"slugificar_site","entrada":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","out":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+{"op":"normalizar_url_site","entrada":"","out":""}
+{"op":"normalizar_url_site","entrada":"kiwify.com.br","out":"https://kiwify.com.br/"}
+{"op":"normalizar_url_site","entrada":"https://app.kiwify.com.br/login?a=1","out":"https://app.kiwify.com.br/login?a=1"}
+{"op":"normalizar_url_site","entrada":"http://sub.site.co.uk/p","out":"http://sub.site.co.uk/p"}
+{"op":"normalizar_url_site","entrada":"javascript:alert(1)","out":null}
+{"op":"normalizar_url_site","entrada":"ftp://files.example.com","out":null}
+{"op":"normalizar_url_site","entrada":"https://localhost:3000/a","out":null}
+{"op":"normalizar_url_site","entrada":"https://127.0.0.1/a","out":null}
+{"op":"normalizar_url_site","entrada":"https://com.br/teste","out":null}
+{"op":"normalizar_url_site","entrada":"not a url :::","out":null}
+{"op":"normalizar_dominio","entrada":"app.kiwify.com.br","out":"app.kiwify.com.br"}
+{"op":"normalizar_dominio","entrada":".kiwify.com.br","out":"kiwify.com.br"}
+{"op":"normalizar_dominio","entrada":"*.mercadolivre.com.br","out":"mercadolivre.com.br"}
+{"op":"normalizar_dominio","entrada":"https://Shop.Example.COM:8443/path?q=1","out":"shop.example.com"}
+{"op":"normalizar_dominio","entrada":"com.br","out":null}
+{"op":"normalizar_dominio","entrada":"co.uk","out":null}
+{"op":"normalizar_dominio","entrada":"localhost","out":null}
+{"op":"normalizar_dominio","entrada":"foo.local","out":null}
+{"op":"normalizar_dominio","entrada":"foo.internal","out":null}
+{"op":"normalizar_dominio","entrada":"192.168.1.1","out":null}
+{"op":"normalizar_dominio","entrada":"[::1]","out":null}
+{"op":"normalizar_dominio","entrada":"single","out":null}
+{"op":"normalizar_dominio","entrada":"a.123","out":null}
+{"op":"normalizar_dominio","entrada":"","out":null}
+{"op":"dominio_raiz","entrada":"app.kiwify.com.br","out":"kiwify.com.br"}
+{"op":"dominio_raiz","entrada":"a.b.c.co.uk","out":"c.co.uk"}
+{"op":"dominio_raiz","entrada":"sub.example.com","out":"example.com"}
+{"op":"dominio_raiz","entrada":"example.com","out":"example.com"}
+{"op":"dominio_raiz","entrada":"com.br","out":null}
+{"op":"dominio_raiz","entrada":"localhost","out":null}
+{"op":"normalizar_lista_dominios","entrada":["kiwify.com.br","app.kiwify.com.br","kiwify.com.br"],"urlInicial":"","out":{"ok":true,"dominios":["kiwify.com.br","app.kiwify.com.br"]}}
+{"op":"normalizar_lista_dominios","entrada":"ml.com.br, shopee.com.br; amazon.com.br","urlInicial":"","out":{"ok":true,"dominios":["ml.com.br","shopee.com.br","amazon.com.br"]}}
+{"op":"normalizar_lista_dominios","entrada":[],"urlInicial":"https://painel.kiwify.com.br/home","out":{"ok":true,"dominios":["kiwify.com.br"]}}
+{"op":"normalizar_lista_dominios","entrada":["com.br"],"urlInicial":"","out":{"ok":false,"erro":"Domínio inválido ou genérico demais para cookies: \"com.br\". Informe um domínio específico (ex.: kiwify.com.br)."}}
+{"op":"normalizar_lista_dominios","entrada":["d0.example.com","d1.example.com","d2.example.com","d3.example.com","d4.example.com","d5.example.com","d6.example.com","d7.example.com","d8.example.com","d9.example.com","d10.example.com"],"urlInicial":"","out":{"ok":false,"erro":"No máximo 10 domínios por navegador ou importação."}}
+{"op":"host_casa_com_dominios","host":"app.kiwify.com.br","dominios":["kiwify.com.br"],"out":true}
+{"op":"host_casa_com_dominios","host":"kiwify.com.br","dominios":["kiwify.com.br"],"out":true}
+{"op":"host_casa_com_dominios","host":"evilkiwify.com.br","dominios":["kiwify.com.br"],"out":false}
+{"op":"host_casa_com_dominios","host":"sub.a.co.uk","dominios":["a.co.uk"],"out":true}
+{"op":"host_casa_com_dominios","host":"localhost","dominios":["localhost"],"out":false}
+{"op":"sanitizar_e_playwright_cookie","entrada":{"name":"sid","value":"abc123","domain":".kiwify.com.br","path":"/","httpOnly":true,"secure":true,"sameSite":"no_restriction","expirationDate":1900000000.9},"sanitizado":{"name":"sid","value":"abc123","domain":".kiwify.com.br","path":"/","secure":true,"httpOnly":true,"hostOnly":false,"session":false,"sameSite":"None","expires":1900000000},"playwright":{"name":"sid","value":"abc123","httpOnly":true,"secure":true,"sameSite":"None","expires":1900000000,"domain":".kiwify.com.br","path":"/"}}
+{"op":"sanitizar_e_playwright_cookie","entrada":{"name":"__Host-tok","value":"v1","domain":"app.kiwify.com.br","path":"/sub","httpOnly":true,"secure":false,"hostOnly":true,"session":true},"sanitizado":{"name":"__Host-tok","value":"v1","domain":"app.kiwify.com.br","path":"/sub","secure":true,"httpOnly":true,"hostOnly":true,"session":true},"playwright":{"name":"__Host-tok","value":"v1","httpOnly":true,"secure":true,"url":"https://app.kiwify.com.br/"}}
+{"op":"sanitizar_e_playwright_cookie","entrada":{"name":"__Secure-x","value":"v2","domain":"example.com","secure":false,"sameSite":"lax"},"sanitizado":{"name":"__Secure-x","value":"v2","domain":"example.com","path":"/","secure":true,"httpOnly":false,"hostOnly":true,"session":true,"sameSite":"Lax"},"playwright":{"name":"__Secure-x","value":"v2","httpOnly":false,"secure":true,"sameSite":"Lax","url":"https://example.com/"}}
+{"op":"sanitizar_e_playwright_cookie","entrada":{"name":"bad\r\n","value":"v","domain":"example.com"},"sanitizado":{"name":"bad","value":"v","domain":"example.com","path":"/","secure":false,"httpOnly":false,"hostOnly":true,"session":true},"playwright":{"name":"bad","value":"v","httpOnly":false,"secure":false,"url":"http://example.com/"}}
+{"op":"sanitizar_e_playwright_cookie","entrada":{"name":"ok","value":"v","domain":"com.br"},"sanitizado":null,"playwright":null}
+{"op":"sanitizar_storage","entrada":[{"origin":"https://app.kiwify.com.br/x","localStorage":{"tok":"123","":"ignora"}},{"origin":"https://localhost:8080","localStorage":{"a":"1"}},{"origin":"ftp://example.com","localStorage":{"a":"1"}},{"origin":"https://site.com","localStorage":{}}],"out":[{"origin":"https://app.kiwify.com.br","localStorage":{"tok":"123"}}]}
+{"op":"ditado_tipo_mime","entrada":"audio/webm;codecs=opus","tipo":"audio/webm","valido":true}
+{"op":"ditado_tipo_mime","entrada":"AUDIO/OGG; charset=utf-8","tipo":"audio/ogg","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/mp4","tipo":"audio/mp4","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/mpeg","tipo":"audio/mpeg","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/wav","tipo":"audio/wav","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/x-wav","tipo":"audio/x-wav","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/aac","tipo":"audio/aac","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/x-m4a","tipo":"audio/x-m4a","valido":true}
+{"op":"ditado_tipo_mime","entrada":"audio/m4a","tipo":"audio/m4a","valido":true}
+{"op":"ditado_tipo_mime","entrada":"text/plain","tipo":"text/plain","valido":false}
+{"op":"ditado_tipo_mime","entrada":"video/mp4","tipo":"video/mp4","valido":false}
+{"op":"ditado_tipo_mime","entrada":"","tipo":"","valido":false}
+{"op":"nuvem_mascarar","entrada":"erro com bb_live_1234567890abcdef no corpo","out":"erro com bb_… no corpo"}
+{"op":"nuvem_mascarar","entrada":"chave bu_secret_ABCDEF987654 falhou e bb_short","out":"chave bu_… falhou e bb_short"}
+{"op":"nuvem_mascarar","entrada":"sem segredo nenhum aqui","out":"sem segredo nenhum aqui"}
+{"op":"nuvem_mascarar","entrada":"duas: bb_11111111 e bu_22222222_xyz","out":"duas: bb_… e bu_…"}
+{"op":"nuvem_impressao","entrada":"bb_live_1234567890abcdef","out":"9af3bac2febd2c8e"}
+{"op":"nuvem_impressao","entrada":"bu_prod_abcdef1234567890","out":"6cfd52453ba43ebf"}
+{"op":"chrome_comparar_versao","a":"0.2.4","b":"0.2.3","out":1}
+{"op":"chrome_comparar_versao","a":"0.2.0","b":"0.2.0","out":0}
+{"op":"chrome_comparar_versao","a":"v1.0.0","b":"0.9.9","out":1}
+{"op":"chrome_comparar_versao","a":"0.1.9","b":"0.2.0","out":-1}
+{"op":"chrome_comparar_versao","a":"1.2","b":"1.2.0","out":0}
+{"op":"chrome_comparar_versao","a":"","b":"0.1.0","out":-1}
+{"op":"chrome_slugificar","entrada":"Meu Chrome","out":"meu-chrome"}
+{"op":"chrome_slugificar","entrada":"Chrome Trabalho #1","out":"chrome-trabalho-1"}
+{"op":"chrome_slugificar","entrada":"A","out":"meu-chrome"}
+{"op":"chrome_slugificar","entrada":"---","out":"meu-chrome"}
+{"op":"chrome_slugificar","entrada":"Café & Código","out":"cafe-codigo"}
+{"op":"chrome_extrair_objetivo","texto":"<contexto-aba-chrome>ignorar</contexto-aba-chrome> Abrir painel [orquestrador · item #2]","maxChars":220,"out":"Abrir painel"}
+{"op":"chrome_extrair_objetivo","texto":"[SUB CHAT #9] Verificar pedidos (Como agir: /tmp/x) agora","maxChars":220,"out":"Verificar pedidos agora"}
+{"op":"chrome_extrair_objetivo","texto":"<evento>x</evento> Texto longo com varias palavras para testar o corte em espaco limpo sem quebrar palavra no meio","maxChars":45,"out":"Texto longo com varias palavras para testar…"}
+{"op":"chrome_resumir_params","entrada":{"acao":"cookies","sessao":"meu-chrome","cookies":[{"name":"sid","value":"SEGREDO_123"},{"name":"a","value":"SEGREDO_456"}],"storage":[{"origin":"https://x.com","localStorage":{"k":"SEGREDO_789"}}],"texto":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","codigo":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","url":"https://example.com/a"},"out":"{\"cookies\":\"[2 cookies]\",\"storage\":\"[1 origens]\",\"texto\":\"[120 chars]\",\"codigo\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc…\",\"url\":\"https://example.com/a\"}"}

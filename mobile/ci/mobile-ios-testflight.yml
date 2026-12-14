@@ -1,0 +1,166 @@
+name: Mobile iOS — TestFlight Internal (CM-44 / CM-45)
+
+# CM-45.1: distribuição interna via TestFlight Internal Testing (até 100 membros),
+# renovando automaticamente antes da expiração de 90 dias (ciclo <= 75 dias: dia 1 de cada 2 meses ~ 60 dias).
+on:
+  workflow_dispatch:
+    inputs:
+      host_instalacao:
+        description: "Host HTTPS do núcleo para Associated Domains (ex.: nucleo.exemplo)"
+        required: true
+        type: string
+  schedule:
+    # A cada ~60 dias (<= 75 dias, garantindo renovação antes do limite de 90 dias do TestFlight)
+    - cron: "0 8 1 */2 *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  build-e-publicar-testflight:
+    name: Build iOS (Xcode 26 + SPM) e TestFlight Internal
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validar assinatura obrigatória e host da instalação (CM-44.2 — falha fechada)
+        env:
+          IOS_SIGNING_CERT_P12_B64: ${{ secrets.IOS_SIGNING_CERT_P12_B64 }}
+          IOS_SIGNING_CERT_PASSWORD: ${{ secrets.IOS_SIGNING_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_B64 }}
+          IOS_APPSTORE_KEY_P8: ${{ secrets.IOS_APPSTORE_KEY_P8 }}
+          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+          IOS_APPSTORE_ISSUER_ID: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
+          HOST_INSTALACAO: ${{ inputs.host_instalacao || vars.HOST_INSTALACAO }}
+        run: |
+          set -euo pipefail
+          for v in IOS_SIGNING_CERT_P12_B64 IOS_SIGNING_CERT_PASSWORD IOS_PROVISIONING_PROFILE_B64 IOS_APPSTORE_KEY_P8 IOS_APPSTORE_KEY_ID IOS_APPSTORE_ISSUER_ID HOST_INSTALACAO; do
+            if [ -z "${!v:-}" ]; then
+              echo "ERRO CM-44.2: variável/segredo obrigatório de build iOS ausente: $v" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$HOST_INSTALACAO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || [ "$HOST_INSTALACAO" = "nucleo.exemplo" ]; then
+            echo "ERRO Sec-W6: HOST_INSTALACAO inválido ou placeholder: $HOST_INSTALACAO" >&2
+            exit 1
+          fi
+
+      - name: Empacotar ativos locais da UI e conferir CSP/orçamento C-33
+        run: |
+          node mobile/scripts/empacotar-web.mjs
+
+      - name: Rodar suíte mobile-testes e portão de higiene P10/P14
+        run: |
+          node --test mobile-testes/*.test.mjs
+          node scripts/gate-p10.mjs --json
+
+      - name: Instalar dependências Capacitor e sincronizar mobile/www para iOS
+        run: |
+          set -euo pipefail
+          cd mobile
+          npm ci --ignore-scripts
+          npx cap sync ios
+
+      - name: Aplicar host da instalação em Associated Domains (Orquestrador.entitlements)
+        env:
+          HOST_INSTALACAO: ${{ inputs.host_instalacao || vars.HOST_INSTALACAO }}
+        run: |
+          set -euo pipefail
+          ENTITLEMENTS="mobile/ios/App/App/Orquestrador.entitlements"
+          /usr/libexec/PlistBuddy -c "Set :com.apple.developer.associated-domains:0 applinks:${HOST_INSTALACAO}" "$ENTITLEMENTS"
+          if grep -q "applinks:nucleo.exemplo" "$ENTITLEMENTS"; then
+            echo "ERRO Sec-W6: placeholder applinks:nucleo.exemplo ainda presente em $ENTITLEMENTS" >&2
+            exit 1
+          fi
+          grep -q "applinks:${HOST_INSTALACAO}" "$ENTITLEMENTS"
+
+      - name: Conferir Xcode 26 e resolver dependências Capacitor 8 via SPM
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          cd mobile/ios/App
+          swift package resolve
+
+      - name: Instalar certificado de assinatura e perfil em Keychain efêmero
+        env:
+          IOS_SIGNING_CERT_P12_B64: ${{ secrets.IOS_SIGNING_CERT_P12_B64 }}
+          IOS_SIGNING_CERT_PASSWORD: ${{ secrets.IOS_SIGNING_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_B64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/orq-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "$IOS_SIGNING_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$IOS_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$IOS_PROVISIONING_PROFILE_B64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/orq.mobileprovision"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Compilar arquivo assinado Release (.xcarchive / .ipa)
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace mobile/ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/Orquestrador.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            archive
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Orquestrador.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist mobile/ios/App/ExportOptions.plist
+
+      - name: Verificar assinatura criptográfica e endurecimento de release (CM-44.1 / CM-44.2)
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="$RUNNER_TEMP/Orquestrador.xcarchive/Products/Applications/App.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+          # Confirma ATS fechado no Info.plist final
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" "$APP_BUNDLE/Info.plist" 2>/dev/null | grep -qi "true"; then
+            echo "ERRO Sec-W7: NSAllowsArbitraryLoads não pode ser true em release" >&2
+            exit 1
+          fi
+          # Confirma ausência de esquemas próprios de autenticação
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP_BUNDLE/Info.plist" >/dev/null 2>&1; then
+            echo "ERRO Sec-W6: CFBundleURLTypes com esquema próprio é proibido" >&2
+            exit 1
+          fi
+
+      - name: Enviar para TestFlight Internal Testing
+        env:
+          IOS_APPSTORE_KEY_P8: ${{ secrets.IOS_APPSTORE_KEY_P8 }}
+          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+          IOS_APPSTORE_ISSUER_ID: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/private_keys"
+          printf "%s" "$IOS_APPSTORE_KEY_P8" > "$RUNNER_TEMP/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          xcrun altool --upload-app \
+            -f "$RUNNER_TEMP/export/App.ipa" \
+            -t ios \
+            --apiKey "$IOS_APPSTORE_KEY_ID" \
+            --apiIssuer "$IOS_APPSTORE_ISSUER_ID"
+          rm -rf "$RUNNER_TEMP/private_keys"
+
+      - name: Limpar Keychain efêmero
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/orq-signing.keychain-db" 2>/dev/null || true

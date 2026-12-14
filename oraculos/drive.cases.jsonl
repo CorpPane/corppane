@@ -1,0 +1,51 @@
+{"fn":"caminho_seguro","entrada":"docs/plano.md","saida":"docs/plano.md"}
+{"fn":"caminho_seguro","entrada":"/docs/plano.md/","saida":"docs/plano.md"}
+{"fn":"caminho_seguro","entrada":"docs\\sub\\arq.txt","saida":"docs/sub/arq.txt"}
+{"fn":"caminho_seguro","entrada":"a/./b.txt","saida":"a/b.txt"}
+{"fn":"caminho_seguro","entrada":"../fora.txt","saida":null}
+{"fn":"caminho_seguro","entrada":"a/../b.txt","saida":null}
+{"fn":"caminho_seguro","entrada":".env","saida":null}
+{"fn":"caminho_seguro","entrada":"pasta/.oculto","saida":null}
+{"fn":"caminho_seguro","entrada":"a\u0000b.txt","saida":null}
+{"fn":"caminho_seguro","entrada":"","saida":null}
+{"fn":"caminho_seguro","entrada":"   ","saida":null}
+{"fn":"caminho_seguro","entrada":"/","saida":null}
+{"fn":"caminho_seguro","entrada":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","saida":null}
+{"fn":"caminho_seguro","entrada":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","saida":null}
+{"fn":"caminho_seguro","entrada":"pasta/sub/arquivo-final_v2.json","saida":"pasta/sub/arquivo-final_v2.json"}
+{"fn":"eh_texto","tipo":"text/plain","saida":true}
+{"fn":"eh_texto","tipo":"text/markdown","saida":true}
+{"fn":"eh_texto","tipo":"application/json","saida":true}
+{"fn":"eh_texto","tipo":"application/xml","saida":true}
+{"fn":"eh_texto","tipo":"application/javascript","saida":true}
+{"fn":"eh_texto","tipo":"application/yaml","saida":true}
+{"fn":"eh_texto","tipo":"application/toml","saida":true}
+{"fn":"eh_texto","tipo":"application/x-sh","saida":true}
+{"fn":"eh_texto","tipo":"application/octet-stream","saida":false}
+{"fn":"eh_texto","tipo":"image/png","saida":false}
+{"fn":"eh_texto","tipo":"application/pdf","saida":false}
+{"fn":"tamanho_legivel","bytes":0,"saida":"0 B"}
+{"fn":"tamanho_legivel","bytes":500,"saida":"500 B"}
+{"fn":"tamanho_legivel","bytes":1023,"saida":"1023 B"}
+{"fn":"tamanho_legivel","bytes":1024,"saida":"1 KB"}
+{"fn":"tamanho_legivel","bytes":1536,"saida":"2 KB"}
+{"fn":"tamanho_legivel","bytes":1048576,"saida":"1 MB"}
+{"fn":"tamanho_legivel","bytes":1572864,"saida":"1,5 MB"}
+{"fn":"tamanho_legivel","bytes":1073741824,"saida":"1 GB"}
+{"fn":"tamanho_legivel","bytes":2684354560,"saida":"2,5 GB"}
+{"fn":"cabecalhos_do_conteudo","nome":"foto.png","tipo":"image/png","baixar":false,"saida":{"tipo":"image/png","cabecalhos":{"content-disposition":"inline; filename=\"foto.png\"; filename*=UTF-8''foto.png","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"foto.png","tipo":"image/png","baixar":true,"saida":{"tipo":"application/octet-stream","cabecalhos":{"content-disposition":"attachment; filename=\"foto.png\"; filename*=UTF-8''foto.png","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"nota.md","tipo":"text/markdown","baixar":false,"saida":{"tipo":"text/plain; charset=utf-8","cabecalhos":{"content-disposition":"inline; filename=\"nota.md\"; filename*=UTF-8''nota.md","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"vetor.svg","tipo":"image/svg+xml","baixar":false,"saida":{"tipo":"application/octet-stream","cabecalhos":{"content-disposition":"attachment; filename=\"vetor.svg\"; filename*=UTF-8''vetor.svg","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"pagina.html","tipo":"text/html","baixar":false,"saida":{"tipo":"application/octet-stream","cabecalhos":{"content-disposition":"attachment; filename=\"pagina.html\"; filename*=UTF-8''pagina.html","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"manual.pdf","tipo":"application/pdf","baixar":false,"saida":{"tipo":"application/pdf","cabecalhos":{"content-disposition":"inline; filename=\"manual.pdf\"; filename*=UTF-8''manual.pdf","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"pacote.zip","tipo":"application/zip","baixar":false,"saida":{"tipo":"application/octet-stream","cabecalhos":{"content-disposition":"attachment; filename=\"pacote.zip\"; filename*=UTF-8''pacote.zip","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"cabecalhos_do_conteudo","nome":"relatório \"2026\".txt","tipo":"text/plain","baixar":false,"saida":{"tipo":"text/plain; charset=utf-8","cabecalhos":{"content-disposition":"inline; filename=\"relat_rio _2026_.txt\"; filename*=UTF-8''relat%C3%B3rio%20%222026%22.txt","content-security-policy":"sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","cross-origin-resource-policy":"same-origin"}}}
+{"fn":"diff_linhas","nomeCaso":"identico","a":"a\nb\nc","b":"a\nb\nc","saida":{"blocos":[],"mais":0,"menos":0}}
+{"fn":"diff_linhas","nomeCaso":"insercao_simples","a":"a\nb\nc","b":"a\nb\nX\nc","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":" ","s":"a"},{"t":" ","s":"b"},{"t":"+","s":"X"},{"t":" ","s":"c"}]}],"mais":1,"menos":0}}
+{"fn":"diff_linhas","nomeCaso":"remocao_simples","a":"a\nb\nc\nd","b":"a\nc\nd","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":" ","s":"a"},{"t":"-","s":"b"},{"t":" ","s":"c"},{"t":" ","s":"d"}]}],"mais":0,"menos":1}}
+{"fn":"diff_linhas","nomeCaso":"substituicao","a":"linha 1\nlinha 2\nlinha 3","b":"linha 1\nlinha 2 editada\nlinha 3","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":" ","s":"linha 1"},{"t":"-","s":"linha 2"},{"t":"+","s":"linha 2 editada"},{"t":" ","s":"linha 3"}]}],"mais":1,"menos":1}}
+{"fn":"diff_linhas","nomeCaso":"dois_blocos_separados","a":"L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11\nL12\nL13\nL14\nL15","b":"L1\nL2-mod\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11\nL12\nL13\nL14-mod\nL15","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":" ","s":"L1"},{"t":"-","s":"L2"},{"t":"+","s":"L2-mod"},{"t":" ","s":"L3"},{"t":" ","s":"L4"},{"t":" ","s":"L5"}]},{"de":11,"para":11,"linhas":[{"t":" ","s":"L11"},{"t":" ","s":"L12"},{"t":" ","s":"L13"},{"t":"-","s":"L14"},{"t":"+","s":"L14-mod"},{"t":" ","s":"L15"}]}],"mais":2,"menos":2}}
+{"fn":"diff_linhas","nomeCaso":"blocos_proximos_fundidos","a":"L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10","b":"L1\nL2-mod\nL3\nL4\nL5-mod\nL6\nL7\nL8\nL9\nL10","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":" ","s":"L1"},{"t":"-","s":"L2"},{"t":"+","s":"L2-mod"},{"t":" ","s":"L3"},{"t":" ","s":"L4"},{"t":"-","s":"L5"},{"t":"+","s":"L5-mod"},{"t":" ","s":"L6"},{"t":" ","s":"L7"},{"t":" ","s":"L8"}]}],"mais":2,"menos":2}}
+{"fn":"diff_linhas","nomeCaso":"crlf_normalizado","a":"a\r\nb\r\nc","b":"a\nb\nX\nc","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":"-","s":"a\r"},{"t":"-","s":"b\r"},{"t":"+","s":"a"},{"t":"+","s":"b"},{"t":"+","s":"X"},{"t":" ","s":"c"}]}],"mais":3,"menos":2}}
+{"fn":"diff_linhas","nomeCaso":"vazio_para_conteudo","a":"","b":"primeira\nsegunda","saida":{"blocos":[{"de":1,"para":1,"linhas":[{"t":"+","s":"primeira"},{"t":"+","s":"segunda"}]}],"mais":2,"menos":0}}

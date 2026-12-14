@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="claro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<title>CorpPane</title>
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="/ativos/pwa/lazy/apple-touch-icon.png">
+<link rel="icon" href="/ativos/icone.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/ativos/app.css">
+<link rel="preload" href="/ativos/css/lazy/config.css" as="style">
+<script src="/ativos/js/tema.js"></script>
+<script type="module" src="/ativos/js/main.js"></script>
+</head>
+<body>
+<div class="inicial" id="inicial" aria-busy="true" aria-label="Carregando">
+  <span class="marca"><img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="30" height="30"><span class="marca-nome">CorpPane</span></span>
+</div>
+
+<div class="acesso" id="acesso" hidden></div>
+
+<div class="casca" id="casca" data-rail="aberta" data-lat="fechado" data-lat-w="280" data-modo-casca="completo" hidden>
+  <header class="topo mob-topo">
+    <button class="botao fantasma mob-menu-bt" id="bt-mob-menu" type="button" aria-label="Abrir menu lateral" aria-expanded="false" aria-controls="rail">
+      <img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="24" height="24">
+      <span class="mob-sinal" id="mob-menu-sinal" hidden aria-hidden="true"></span>
+    </button>
+    <div class="mob-area-tit">
+      <span class="area-cor" id="mob-area-cor" data-cor-area="ouro" aria-hidden="true"></span>
+      <span class="mob-area-nome" id="mob-area-nome">Trabalho</span>
+    </div>
+    <button class="botao fantasma pequeno mob-abas-bt" id="bt-mob-abas" type="button" aria-haspopup="dialog" aria-controls="folha-abas">
+      <span>Abas</span>
+      <span class="contador-aba" id="mob-abas-cont">1</span>
+    </button>
+    <button class="botao primario icone mob-nova-bt" id="bt-mob-nova" type="button" aria-label="Nova aba">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+    </button>
+  </header>
+
+  <div class="rail-veu" id="rail-veu" hidden></div>
+
+  <aside class="rail" id="rail" aria-label="Navegação principal">
+    <div class="rail-topo">
+      <a class="marca" id="marca" href="/caixa" aria-label="CorpPane, início">
+        <img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="28" height="28">
+        <span class="marca-nome rail-txt">CorpPane</span>
+      </a>
+      <button class="botao fantasma pequeno icone rail-recolher" id="bt-rail-recolher" type="button" aria-label="Recolher menu lateral (Ctrl B)" aria-expanded="true" title="Recolher menu lateral (Ctrl+B)">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z"/><path d="M9 5v14"/><path d="M15 9l-3 3 3 3"/></svg>
+      </button>
+    </div>
+
+    <div class="rail-area-wrap so-completo" id="area-wrap">
+      <button class="area-seletor" id="bt-area" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-area">
+        <span class="area-cor" id="area-cor" data-cor-area="ouro" aria-hidden="true"></span>
+        <span class="area-nome rail-txt" id="area-nome">Trabalho</span>
+        <span class="contador-vez area-sinal" id="area-sinal" hidden>0</span>
+        <svg class="icone-svg rail-txt area-seta" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6l6-6"/></svg>
+      </button>
+      <div class="menu area-menu" id="menu-area" role="menu" hidden></div>
+    </div>
+
+    <div class="rail-acoes so-completo">
+      <button class="rail-busca busca-rapida" id="bt-busca" type="button" aria-label="Buscar ou ir (Ctrl K)" aria-keyshortcuts="Control+K" title="Buscar ou ir (Ctrl+K)">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z"/><path d="M20 20l-4-4"/></svg>
+        <span class="busca-rotulo rail-txt">Buscar ou ir</span>
+        <kbd class="rail-txt">Ctrl K</kbd>
+      </button>
+    </div>
+
+    <div class="rail-rolagem">
+      <nav class="rail-grupo rail-orq so-completo" aria-label="Orquestração">
+        <div class="rail-grp-tit rail-txt">Orquestração</div>
+        <button class="rail-item" id="aba-caixa" type="button" data-vista="caixa" title="Caixa">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M4 13h5l2 3h2l2-3h5"/></svg>
+          <span class="rail-txt">Caixa</span>
+          <span class="contador-aba" id="contador-caixa" hidden>0</span>
+        </button>
+        <button class="rail-item" id="aba-ideias" type="button" data-vista="ideias" title="Ideias">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg>
+          <span class="rail-txt">Ideias</span>
+        </button>
+        <button class="rail-item" id="aba-porti" type="button" data-vista="porti" title="Por ti">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2h18l-2-2v-4a7 7 0 0 0-7-7z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>
+          <span class="rail-txt">Por ti</span>
+          <span class="contador-vez" id="contador-porti" hidden>0</span>
+        </button>
+        <button class="rail-item" id="aba-subir" type="button" data-vista="subir" title="Subir">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M5 20h14"/></svg>
+          <span class="rail-txt">Subir</span>
+          <span class="contador-aba" id="contador-subir" hidden>0</span>
+        </button>
+        <button class="rail-item" id="aba-equipe" type="button" data-vista="equipe" title="Equipe">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z"/><path d="M3 20a6 6 0 0 1 12 0"/><path d="M16.5 11a2.5 2.5 0 1 0 0-5"/><path d="M17 14a4.5 4.5 0 0 1 4 4.5"/></svg>
+          <span class="rail-txt">Equipe</span>
+        </button>
+        <button class="rail-item" id="aba-agenda" type="button" data-vista="agenda" title="Agenda">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14v14H5z"/><path d="M8 3v4"/><path d="M16 3v4"/><path d="M5 10h14"/></svg>
+          <span class="rail-txt">Agenda</span>
+        </button>
+        <button class="rail-item" id="aba-conversas" type="button" data-vista="conversas" title="Conversas">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
+          <span class="rail-txt">Conversas</span>
+        </button>
+        <button class="rail-item" id="aba-conhecimento" type="button" data-vista="conhecimento" title="Drive e Wiki">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h10a2.5 2.5 0 0 1 2.5 2.5V20H7.5A2.5 2.5 0 0 1 5 17.5z"/><path d="M9 9h5"/><path d="M9 13h4"/></svg>
+          <span class="rail-txt">Drive &amp; Wiki</span>
+        </button>
+      </nav>
+
+      <nav class="rail-grupo rail-mesa so-completo" aria-label="Mesa e VPS">
+        <div class="rail-grp-tit rail-txt">Mesa &amp; VPS</div>
+        <button class="rail-item" id="aba-arquivos" type="button" data-vista="arquivos" title="Arquivos da VPS (Ctrl+\)">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span class="rail-txt">Arquivos da VPS</span>
+        </button>
+        <button class="rail-item" id="aba-navegador" type="button" data-vista="navegador" title="Navegador interno">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"/><path d="M3 12h18"/></svg>
+          <span class="rail-txt">Navegador interno</span>
+        </button>
+        <button class="rail-item" id="aba-terminal" type="button" data-vista="terminal" title="Terminal">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z"/><path d="M8 10l2.5 2L8 14"/><path d="M12.5 14H16"/></svg>
+          <span class="rail-txt">Terminal</span>
+        </button>
+        <button class="rail-item" id="bt-espacos" type="button" title="Espaços salvos">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h12v12H4z"/><path d="M8 4h11v11"/></svg>
+          <span class="rail-txt">Espaços</span>
+        </button>
+      </nav>
+
+      <section class="rail-grupo rail-apps" id="rail-apps-sec" aria-label="Apps">
+        <div class="rail-grp-cab">
+          <button class="rail-grp-bt rail-txt" id="bt-lanc-apps" type="button" title="Abrir lançador de apps (Ctrl+J)">Apps</button>
+        </div>
+        <div class="rail-apps-lista" id="rail-apps-lista"></div>
+        <button class="rail-item rail-mais-apps" id="bt-rail-mais-apps" type="button" hidden>Mais apps</button>
+        <button class="rail-item" id="aba-apps" type="button" data-vista="apps" title="Apps, Publicados e Habilidades">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6.5v6.5H4z"/><path d="M13.5 4H20v6.5h-6.5z"/><path d="M4 13.5h6.5V20H4z"/><path d="M13.5 13.5H20V20h-6.5z"/></svg>
+          <span class="rail-txt">Apps</span>
+        </button>
+      </section>
+
+      <nav class="rail-grupo rail-sistema so-completo" aria-label="Sistema">
+        <div class="rail-grp-tit rail-txt">Sistema</div>
+        <button class="rail-item" id="aba-conexoes" type="button" data-vista="conexoes" title="Conexões e máquinas">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v6H5z"/><path d="M5 13h14v6H5z"/><path d="M8 8h.01"/><path d="M8 16h.01"/></svg>
+          <span class="rail-txt">Conexões</span>
+        </button>
+        <div class="topo-maq-wrap">
+          <button class="rail-item topo-maq ind-nos" id="bt-nos-topo" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-maquinas">
+            <span class="led estado-desconectado" id="led-nos" aria-hidden="true"></span>
+            <span class="longo rail-txt" id="nos-longo">0 de 0 máquinas</span>
+            <span class="curto" id="nos-curto">0/0</span>
+          </button>
+          <div class="pop-maquinas" id="pop-maquinas" role="dialog" aria-label="Máquinas conectadas" hidden></div>
+        </div>
+        <button class="rail-item" id="aba-config" type="button" data-vista="config" title="Configurações">
+          <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3a1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8a1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5a1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          <span class="rail-txt">Configurações</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="rail-rodape">
+      <div class="pessoa">
+        <button class="botao fantasma pessoa-bt" id="bt-pessoa" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-pessoa" aria-label="Conta e preferências">
+          <span class="pessoa-inicial" id="pessoa-inicial" aria-hidden="true"></span>
+          <span class="rail-txt pessoa-nome" id="rail-pessoa-nome"></span>
+        </button>
+        <div class="menu menu-pessoa" id="menu-pessoa" role="menu" hidden>
+          <div class="menu-cab">
+            <div class="menu-cab-nome" id="menu-pessoa-nome"></div>
+            <div class="apoio" id="menu-pessoa-papel"></div>
+          </div>
+          <div class="menu-tema" role="group" aria-label="Tema">
+            <button class="botao fantasma pequeno" id="bt-tema-claro" type="button" data-tema-opcao="claro" aria-pressed="false">Claro</button>
+            <button class="botao fantasma pequeno" id="bt-tema-escuro" type="button" data-tema-opcao="escuro" aria-pressed="false">Escuro</button>
+            <button class="botao fantasma pequeno" id="bt-tema-sistema" type="button" data-tema-opcao="sistema" aria-pressed="false">Sistema</button>
+          </div>
+          <button class="botao fantasma" id="bt-conta-menu" type="button" role="menuitem">Conta e preferências</button>
+          <button class="botao fantasma perigo" id="bt-sair" type="button" role="menuitem">Sair</button>
+        </div>
+      </div>
+      <button class="botao fantasma pequeno icone" id="bt-sino" type="button" aria-label="Avisos" title="Avisos">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2h18l-2-2v-4a7 7 0 0 0-7-7z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>
+        <span class="contador-vez sino-cont" id="contador-sino" hidden>0</span>
+      </button>
+      <button class="botao fantasma pequeno icone" id="bt-tema-rapido" type="button" aria-label="Alternar tema claro e escuro" title="Alternar tema claro/escuro">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <aside class="painel-lat so-completo" id="painel-lat" aria-label="Painel lateral" hidden>
+    <div class="lat-cab">
+      <div class="lat-seg" role="group" aria-label="Conteúdo do painel lateral">
+        <button class="lat-seg-bt" id="bt-lat-arquivos" type="button" aria-pressed="false">Arquivos</button>
+        <button class="lat-seg-bt" id="bt-lat-conversas" type="button" aria-pressed="false">Conversas</button>
+      </div>
+      <button class="botao fantasma pequeno icone" id="bt-lat-fechar" type="button" aria-label="Recolher painel lateral (Ctrl \)" title="Recolher painel lateral (Ctrl+\)">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="lat-corpo" id="lat-corpo"></div>
+  </aside>
+  <div class="lat-div so-completo" id="divisor-lat" role="separator" aria-orientation="vertical" aria-label="Redimensionar painel lateral" aria-valuemin="240" aria-valuemax="420" aria-valuenow="280" title="Arraste para redimensionar · duplo clique volta a 280 px" tabindex="0" hidden></div>
+
+  <div class="workspace" id="workspace">
+    <div class="faixa" id="faixa-global" role="status" hidden>Reconectando às atualizações ao vivo…</div>
+    <main class="palco" id="palco">
+      <section class="coluna" id="coluna" aria-label="Conteúdo principal">
+        <div class="palco-abas" id="palco-abas"></div>
+      </section>
+      <div class="divisor-chat" id="divisor-chat" role="separator" aria-orientation="vertical" aria-label="Redimensionar painel da conversa" aria-controls="conversa" aria-valuemin="25" aria-valuemax="90" aria-valuenow="68" title="Arraste para redimensionar · duplo clique para restaurar" tabindex="0" hidden></div>
+      <section class="painel-conversa cvp" id="conversa" aria-label="Conversa" hidden></section>
+    </main>
+  </div>
+
+  <div id="vistas-deposito" hidden>
+    <div class="vista" id="vista-caixa" role="tabpanel"></div>
+    <div class="vista" id="vista-ideias" role="tabpanel"></div>
+    <div class="vista" id="vista-porti" role="tabpanel"></div>
+    <div class="vista" id="vista-subir" role="tabpanel"></div>
+    <div class="vista" id="vista-conversas" role="tabpanel"></div>
+    <div class="vista" id="vista-equipe" role="tabpanel"></div>
+    <div class="vista" id="vista-agenda" role="tabpanel"></div>
+    <div class="vista" id="vista-conhecimento" role="tabpanel"></div>
+    <div class="vista" id="vista-arquivos" role="tabpanel"></div>
+    <div class="vista" id="vista-navegador" role="tabpanel"></div>
+    <div class="vista" id="vista-terminal" role="tabpanel"></div>
+    <div class="vista" id="vista-apps" role="tabpanel"></div>
+    <div class="vista" id="vista-conexoes" role="tabpanel"></div>
+    <div class="vista" id="vista-config" role="tabpanel"></div>
+  </div>
+
+  <nav class="mob-barra so-completo" id="mob-barra" aria-label="Navegação rápida">
+    <button class="mob-nav-bt" id="mob-nav-caixa" type="button" data-mob-vista="caixa">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M4 13h5l2 3h2l2-3h5"/></svg>
+      <span>Caixa</span>
+    </button>
+    <button class="mob-nav-bt" id="mob-nav-porti" type="button" data-mob-vista="porti">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2h18l-2-2v-4a7 7 0 0 0-7-7z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>
+      <span>Por ti</span>
+      <span class="contador-vez mob-badge" id="mob-cont-porti" hidden>0</span>
+    </button>
+    <button class="mob-nav-bt" id="mob-nav-conversas" type="button" data-mob-vista="conversas">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
+      <span>Conversas</span>
+    </button>
+    <button class="mob-nav-bt" id="mob-nav-mesa" type="button" data-mob-vista="mesa">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3z"/><path d="M9 5v14"/></svg>
+      <span>Mesa</span>
+    </button>
+  </nav>
+
+  <div class="mais-veu" id="folha-abas-veu" hidden></div>
+  <aside class="mais-folha" id="folha-abas" role="dialog" aria-modal="true" aria-label="Abas abertas" hidden></aside>
+</div>
+
+<div class="avisos" id="avisos" role="status" aria-live="polite"></div>
+</body>
+</html>

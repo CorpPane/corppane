@@ -1,0 +1,75 @@
+{"fn":"normalizar_padrao","cru":"apps/servico/lib/regras.ts","raiz":null,"cwd":null,"saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"./apps/servico/lib/regras.ts","raiz":null,"cwd":null,"saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"apps\\servico\\lib\\regras.ts","raiz":null,"cwd":null,"saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"apps/servico/","raiz":null,"cwd":null,"saida":"apps/servico"}
+{"fn":"normalizar_padrao","cru":"apps/servico/**","raiz":null,"cwd":null,"saida":"apps/servico/**"}
+{"fn":"normalizar_padrao","cru":"apps/servico/*","raiz":null,"cwd":null,"saida":"apps/servico/*"}
+{"fn":"normalizar_padrao","cru":"apps/servico//lib///regras.ts","raiz":null,"cwd":null,"saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"/srv/area/trabalho/apps/servico/lib/regras.ts","raiz":"/srv/area/trabalho","cwd":null,"saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"/srv/area/trabalho/apps/servico/","raiz":"/srv/area/trabalho","cwd":null,"saida":"apps/servico"}
+{"fn":"normalizar_padrao","cru":"lib/regras.ts","raiz":"/srv/area/trabalho","cwd":"/srv/area/trabalho/apps/servico","saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"./lib/regras.ts","raiz":"/srv/area/trabalho","cwd":"/srv/area/trabalho/apps/servico","saida":"apps/servico/lib/regras.ts"}
+{"fn":"normalizar_padrao","cru":"../painel/index.ts","raiz":"/srv/area/trabalho","cwd":"/srv/area/trabalho/apps/servico","saida":null}
+{"fn":"normalizar_padrao","cru":"../fora.ts","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"/etc/passwd","raiz":"/srv/area/trabalho","cwd":null,"saida":"/etc/passwd"}
+{"fn":"normalizar_padrao","cru":"/srv/outro/arq.ts","raiz":"/srv/area/trabalho","cwd":null,"saida":"/srv/outro/arq.ts"}
+{"fn":"normalizar_padrao","cru":"/","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":".","raiz":"/srv/area/trabalho","cwd":null,"saida":"."}
+{"fn":"normalizar_padrao","cru":"","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"   ","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"*","raiz":"/srv/area/trabalho","cwd":null,"saida":"*"}
+{"fn":"normalizar_padrao","cru":"**","raiz":"/srv/area/trabalho","cwd":null,"saida":"**"}
+{"fn":"normalizar_padrao","cru":"**/*","raiz":"/srv/area/trabalho","cwd":null,"saida":"**/*"}
+{"fn":"normalizar_padrao","cru":"apps/servico/../../fora.ts","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"apps/servico/a\u0000b.ts","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"/srv/area/trabalho","raiz":"/srv/area/trabalho","cwd":null,"saida":null}
+{"fn":"normalizar_padrao","cru":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","raiz":null,"cwd":null,"saida":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"fn":"normalizar_padrao","cru":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","raiz":null,"cwd":null,"saida":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"fn":"normalizar_recurso","cru":"  Deploy:Prod  ","saida":"deploy:prod"}
+{"fn":"normalizar_recurso","cru":"banco   principal\tSQLite","saida":"banco principal sqlite"}
+{"fn":"normalizar_recurso","cru":"   ","saida":""}
+{"fn":"normalizar_recurso","cru":"API-Externa","saida":"api-externa"}
+{"fn":"padroes_batem","a":"a/b/c.ts","b":"a/b/c.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/c.ts","b":"a/b/d.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/b/*","b":"a/b/c.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/*","b":"a/b/c/d.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/**","b":"a/b/c/d.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/**","b":"a/b/c.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/**","b":"a/b","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b/**","b":"a/bc/x.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/*.ts","b":"a/regras.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/*.ts","b":"a/regras.md","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/*.ts","b":"a/x/*.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/regras.*","b":"a/*.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/regras.*","b":"a/outro.*","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/**/regras.ts","b":"a/x/y/regras.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/**/regras.ts","b":"a/regras.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/**/regras.ts","b":"a/x/y/outro.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/*/c.ts","b":"a/b/*.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/*/c.ts","b":"a/b/d.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/b*/c.ts","b":"a/*x/c.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/b*/c.ts","b":"a/c*/c.ts","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"a/b","b":"a/b/c.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"a/**","b":"a/b/**","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"x/**","b":"y/**","saida":false,"simetrico":false}
+{"fn":"padroes_batem","a":"apps/*/src/**","b":"apps/painel/src/index.ts","saida":true,"simetrico":true}
+{"fn":"padroes_batem","a":"apps/*/src/**","b":"apps/painel/test/index.ts","saida":false,"simetrico":false}
+{"fn":"ler_escopo_de_entrada","entrada":"mista_com_recusados","raiz":"/srv/area/trabalho","saida":{"arquivos":["apps/servico/a.ts","*","apps/servico/b"],"recursos":["deploy:prod","banco sqlite"],"recusados":["../escape.ts"]}}
+{"fn":"colisao_e_texto","a":{"arquivos":["apps/servico/**","README.md"],"recursos":["deploy:prod","fila-a"]},"b":{"arquivos":["apps/servico/lib/a.ts","outro.md"],"recursos":["deploy:prod"]},"colisao":{"arquivos":[["apps/servico/**","apps/servico/lib/a.ts"]],"recursos":["deploy:prod"]},"texto":"apps/servico/** × apps/servico/lib/a.ts; recurso deploy:prod","textoEscopoA":"arquivos: apps/servico/**, README.md · recursos: deploy:prod, fila-a"}
+{"fn":"colisao_e_texto","a":{"arquivos":["a/x.ts"],"recursos":["r1"]},"b":{"arquivos":["b/y.ts"],"recursos":["r2"]},"colisao":null,"texto":null,"textoEscopoA":"arquivos: a/x.ts · recursos: r1"}
+{"fn":"ler_escopo","json":null,"saida":null}
+{"fn":"ler_escopo","json":"","saida":null}
+{"fn":"ler_escopo","json":"invalido","saida":null}
+{"fn":"ler_escopo","json":"{}","saida":null}
+{"fn":"ler_escopo","json":"{\"arquivos\":[],\"recursos\":[]}","saida":null}
+{"fn":"ler_escopo","json":"{\"arquivos\":[\"a/b.ts\",\"..\"],\"recursos\":[\" Deploy \"],\"em\":1000,\"por\":\"repasse\"}","saida":{"arquivos":["a/b.ts",".."],"recursos":[" Deploy "],"em":1000,"por":"repasse"}}
+{"fn":"ler_escopo","json":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000,\"por\":\"desconhecido\"}","saida":{"arquivos":["a/b.ts"],"recursos":[],"em":1000,"por":"conversa"}}
+{"fn":"ler_padroes","json":null,"saida":[]}
+{"fn":"ler_padroes","json":"","saida":[]}
+{"fn":"ler_padroes","json":"invalido","saida":[]}
+{"fn":"ler_padroes","json":"[\"apps/a.ts\",\"../fora\",\"apps/a.ts\",\"apps/b/\"]","saida":["apps/a.ts","../fora","apps/a.ts","apps/b/"]}
+{"fn":"escopo_que_vale","estado":"ativa","situacao":"trabalhando","escopo":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000000,\"por\":\"conversa\"}","ultimaAtividade":1000000,"atualizadoEm":1000000,"t":1001000,"saida":{"arquivos":["a/b.ts"],"recursos":[],"em":1000000,"por":"conversa"}}
+{"fn":"escopo_que_vale","estado":"arquivada","situacao":"trabalhando","escopo":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000000,\"por\":\"conversa\"}","ultimaAtividade":1000000,"atualizadoEm":1000000,"t":1001000,"saida":null}
+{"fn":"escopo_que_vale","estado":"ativa","situacao":"concluida","escopo":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000000,\"por\":\"conversa\"}","ultimaAtividade":1000000,"atualizadoEm":1000000,"t":1001000,"saida":null}
+{"fn":"escopo_que_vale","estado":"ativa","situacao":"trabalhando","escopo":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000000,\"por\":\"conversa\"}","ultimaAtividade":1000000,"atualizadoEm":1000000,"t":87400001,"saida":null}
+{"fn":"escopo_que_vale","estado":"ativa","situacao":"trabalhando","escopo":"{\"arquivos\":[\"a/b.ts\"],\"recursos\":[],\"em\":1000000,\"por\":\"conversa\"}","ultimaAtividade":null,"atualizadoEm":1000000,"t":87400000,"saida":null}

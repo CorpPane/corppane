@@ -1,0 +1,1237 @@
+{
+  "_leia": "Gerado por `node scripts/validar-esquema-api-v1.mjs --gerar-so-servidor`; não edite à mão. Operações api-v1 com 200/201 application/json que o servidor simulado do portal não tem e que só os testes Rust cobrem; `dono` é o módulo de crates/servico/src que as declara. O teste de cobertura de portal-testes/unidade.test.mjs lê esta lista.",
+  "operacoes": [
+    {
+      "op": "DELETE /api/v1/config/agentes/concessoes/{id}",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/concessoes",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/contas/{conta_id}/concessoes",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/contas/{conta_id}/consumo-pessoas",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/{conta_id}/concessoes",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "PUT /api/v1/config/agentes/contas/{conta_id}/tetos-pessoa",
+      "dono": "agentes_concessoes"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/esperas/limite/{id}",
+      "dono": "agentes_limites"
+    },
+    {
+      "op": "GET /api/v1/agenda/esperas/limite",
+      "dono": "agentes_limites"
+    },
+    {
+      "op": "GET /api/v1/agentes/limites",
+      "dono": "agentes_limites"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/contas",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/contas/{conta_id}/modelos",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/contas/logins/{login_id}",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "PATCH /api/v1/config/agentes/contas/{conta_id}",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/{conta_id}/verificacao",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/logins/{login_id}/assumir",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/logins/{login_id}/cancelar",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "PUT /api/v1/config/agentes/contas/{conta_id}/acessos",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "PUT /api/v1/config/agentes/contas/{conta_id}/chave",
+      "dono": "agentes_rotas"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/consumo",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "GET /api/v1/config/agentes/regras",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/{conta_id}/residuos",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/adotar",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/contas/importar",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "POST /api/v1/config/agentes/provedores/{provedor}/liberar",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "PUT /api/v1/config/agentes/fila",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "PUT /api/v1/config/agentes/regras",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "PUT /api/v1/sessoes/{sessao}/conta",
+      "dono": "agentes_rotas_extra"
+    },
+    {
+      "op": "POST /api/v1/equipe/modelos/sincronizar",
+      "dono": "api_v1"
+    },
+    {
+      "op": "GET /api/v1/rede/borda",
+      "dono": "borda"
+    },
+    {
+      "op": "PUT /api/v1/config/rede/borda",
+      "dono": "borda"
+    },
+    {
+      "op": "DELETE /api/v1/config/rede/banda/limites",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "DELETE /api/v1/config/rede/bloqueios/{id}",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "DELETE /api/v1/config/rede/protegidos",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/banda/classes",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/banda/limites",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/bloqueios",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/politica",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/portas",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/config/rede/protegidos",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/rede/exposicao",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "GET /api/v1/rede/uso",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "PATCH /api/v1/config/rede/banda/limites",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/config/rede/alteracoes/{id}/cancelar",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/config/rede/alteracoes/{id}/confirmar",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/config/rede/banda/limites",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/config/rede/bloqueios",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/config/rede/protegidos",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "POST /api/v1/rede/exposicao/verificar",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "PUT /api/v1/config/rede",
+      "dono": "c11_rede"
+    },
+    {
+      "op": "DELETE /api/v1/areas/{id}/membros/{pessoa}",
+      "dono": "c3_admin"
+    },
+    {
+      "op": "GET /api/v1/config/ajudante/estado",
+      "dono": "c3_admin"
+    },
+    {
+      "op": "PUT /api/v1/areas/{id}/membros",
+      "dono": "c3_admin"
+    },
+    {
+      "op": "GET /api/v1/config/conta",
+      "dono": "c3_conta"
+    },
+    {
+      "op": "POST /api/v1/config/conta/passkeys/registrar/concluir",
+      "dono": "c3_conta"
+    },
+    {
+      "op": "POST /api/v1/config/conta/passkeys/registrar/iniciar",
+      "dono": "c3_conta"
+    },
+    {
+      "op": "POST /api/v1/sessao-web/passkey/concluir",
+      "dono": "c3_conta"
+    },
+    {
+      "op": "POST /api/v1/sessao-web/passkey/iniciar",
+      "dono": "c3_conta"
+    },
+    {
+      "op": "GET /api/v1/auth/nivel3/desafios/{id}",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "GET /api/v1/auth/titular/desafios/{id}",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "POST /api/v1/auth/nivel3/desafios",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "POST /api/v1/auth/nivel3/desafios/{id}/confirmar",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "POST /api/v1/auth/titular/desafios",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "POST /api/v1/auth/titular/desafios/{id}/confirmar",
+      "dono": "c3_pessoas"
+    },
+    {
+      "op": "DELETE /api/v1/apps/atalhos/{id}",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "DELETE /api/v1/publicados/{slug}",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "DELETE /api/v1/publicados/{slug}/dominio",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/apps/{app}",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/apps/{app}/chaves",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/apps/{app}/publicacoes",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/apps/atalhos",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/apps/manifestos",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "GET /api/v1/publicados",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "PATCH /api/v1/apps/atalhos/{id}",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "PATCH /api/v1/publicados/{slug}",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/apps/{app}/parar",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/apps/atalhos",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/publicados",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/publicados/{slug}/bilhete",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/publicados/{slug}/liberar",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/publicados/{slug}/ligar",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "POST /api/v1/publicados/{slug}/republicar",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "PUT /api/v1/apps/{app}/acessos",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "PUT /api/v1/publicados/{slug}/dominio",
+      "dono": "c4_apps"
+    },
+    {
+      "op": "DELETE /api/v1/plugins/{id}",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "DELETE /api/v1/plugins/{id}/concessoes/{nome}",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins/admin",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins/admin/revisor",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins/inspecoes/{id}/revisao",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins/rascunhos",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "GET /api/v1/plugins/rascunhos/{id}",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/{id}/abrir",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/{id}/desligar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/{id}/ligar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/{id}/ponte",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/admin/chave",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/admin/revisao/liberar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/admin/revisor",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/inspecionar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/inspecoes/{id}/revisar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/instalar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/rascunhos/{id}/dispensar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "POST /api/v1/plugins/rascunhos/{id}/enviar",
+      "dono": "c4_plugins"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/chaves/{id}",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/chaves/concessoes/{id}",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/cofres/{id}",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/chaves",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/chaves/{id}/concessoes",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/chaves/pedidos/{id}/dispensar",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/chaves/pedidos/{id}/guardar",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/cofres",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/conexoes/cofres/{id}/testar",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/chaves/{id}",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/chaves/{id}/modelo",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/cofres/{id}/acessos",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "POST /api/v1/uploads",
+      "dono": "c5_conteudo"
+    },
+    {
+      "op": "POST /api/v1/uploads/{id}/concluir",
+      "dono": "c5_conteudo"
+    },
+    {
+      "op": "PATCH /api/v1/ditado/glossario/{id}",
+      "dono": "c5_ditado"
+    },
+    {
+      "op": "POST /api/v1/ditado/transcrever",
+      "dono": "c5_ditado"
+    },
+    {
+      "op": "PUT /api/v1/config/ditado",
+      "dono": "c5_ditado"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/versoes/sincronizacao/pausar",
+      "dono": "c5_versoes"
+    },
+    {
+      "op": "PUT /api/v1/areas/{area}/versoes/sincronizacao",
+      "dono": "c5_versoes"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/agendados/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/gatilhos/chaves/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/gatilhos/fontes/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/gatilhos/regras/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/rotinas/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "DELETE /api/v1/agenda/scripts/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/agendados",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/app-timers",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/eventos",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/gatilhos/chaves",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/gatilhos/fontes",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/gatilhos/regras",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/rotinas",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/rotinas/{id}/execucoes",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/scripts",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/agenda/scripts/{id}/logs",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/apps/{app}/tarefas",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "PATCH /api/v1/agenda/agendados/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "PATCH /api/v1/agenda/gatilhos/fontes/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "PATCH /api/v1/agenda/gatilhos/regras/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "PATCH /api/v1/agenda/scripts/{id}",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/agendados",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/agendados/{id}/mandar-agora",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/dono-lote",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/esperas/no",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/esperas/no/{id}/cancelar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/esperas/no/{id}/seguir-sem-no",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/gatilhos/chaves",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/gatilhos/fontes",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/gatilhos/regras",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/rotinas/{id}/aprovar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/rotinas/{id}/ligar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/rotinas/{id}/pausar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/rotinas/{id}/token",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/scripts/{id}/aprovar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "GET /api/v1/avisos/{ref}",
+      "dono": "c6_avisos"
+    },
+    {
+      "op": "GET /api/v1/por-ti/avisos",
+      "dono": "c6_avisos"
+    },
+    {
+      "op": "POST /api/v1/avisos/emitir",
+      "dono": "c6_avisos"
+    },
+    {
+      "op": "POST /api/v1/leituras",
+      "dono": "c6_avisos"
+    },
+    {
+      "op": "POST /api/v1/por-ti/avisos/marcar-lidos",
+      "dono": "c6_avisos"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/conectores/{id}",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "GET /api/v1/conexoes/conectores",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "GET /api/v1/conexoes/conectores/pedidos",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "GET /api/v1/conexoes/conectores/usos",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "GET /api/v1/conexoes/integracoes",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "POST /api/v1/conexoes/conectores/pedidos/{id}/responder",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/conectores/{id}/chaves",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/conectores/{id}/modo",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/conectores/{id}/permissoes",
+      "dono": "c7_conectores"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/navegadores/perfis/{id}",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/nos/{no_id}/proxy/consentimentos/{id}",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/proxy/rotas/{id}",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/ajudas",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "GET /api/v1/conexoes/nos/{no_id}/proxy/consentimentos",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "GET /api/v1/conexoes/nos/{no_id}/proxy/pedidos",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "GET /api/v1/conexoes/proxy/rotas",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/{id}/sessoes",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/{id}/sessoes/{sessao_nav}/assumir",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/{id}/sessoes/{sessao_nav}/devolver",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/ajudas/{id}/resolver",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/perfis",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/nos/{no_id}/proxy/consentimentos",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "POST /api/v1/conexoes/nos/{no_id}/proxy/pedidos/{id}/decidir",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/nos/{no_id}/proxy/preferencias",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/proxy/rotas/{id}",
+      "dono": "c7_conexoes"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/navegadores/nuvem/chaves/{id}",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/navegadores/nuvem/sessoes/{id}",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/extensao/disponibilidade",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/extensao/pacote.zip",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/extensao/sessoes",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/nuvem/chaves",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/nuvem/sessoes",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/conexoes/navegadores/obscura/estado",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "PATCH /api/v1/conexoes/navegadores/extensao/sessoes/{id}",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/caixa",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/comandos",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/comandos/{id}/responder",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/pareamentos",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/parear",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/poll",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "POST /api/v1/conexoes/navegadores/nuvem/chaves",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/proxy/warp/config",
+      "dono": "c7_extensao"
+    },
+    {
+      "op": "GET /api/v1/config/atualizacoes",
+      "dono": "c8_instalacao"
+    },
+    {
+      "op": "GET /api/v1/config/instalacao",
+      "dono": "c8_instalacao"
+    },
+    {
+      "op": "POST /api/v1/config/atualizacoes/verificar",
+      "dono": "c8_instalacao"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/colab/contas/{id}",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/colab/padrao",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "GET /api/v1/conexoes/colab",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "GET /api/v1/conexoes/colab/execucoes/{id}",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "PATCH /api/v1/conexoes/colab/contas/{id}",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/contas/{id}/conferir",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/contas/{id}/reautenticar",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/contas/{id}/sessoes/encerrar",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/contas/iniciar-login",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/execucoes",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/execucoes/{id}/cancelar",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/colab/logins/{login_id}/codigo",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/colab/padrao",
+      "dono": "colab_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/nos/{no}/areas/{area}",
+      "dono": "distribuicao_rotas"
+    },
+    {
+      "op": "GET /api/v1/distribuicao/preferencias/{area}",
+      "dono": "distribuicao_rotas"
+    },
+    {
+      "op": "GET /api/v1/nos/{no}/areas",
+      "dono": "distribuicao_rotas"
+    },
+    {
+      "op": "PUT /api/v1/distribuicao/preferencias/{area}",
+      "dono": "distribuicao_rotas"
+    },
+    {
+      "op": "PUT /api/v1/nos/{no}/areas/{area}",
+      "dono": "distribuicao_rotas"
+    },
+    {
+      "op": "GET /api/v1/equipe/agentes",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "GET /api/v1/equipe/aplicacoes",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "GET /api/v1/equipe/funcionarios/{id}/reserva",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PATCH /api/v1/equipe/funcionarios/{id}",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PATCH /api/v1/equipe/projetos/{id}",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PATCH /api/v1/equipe/setores/{id}",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/aplicacoes/{id}/desfazer",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/funcionarios",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/funcionarios/{id}/reserva/recalcular",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/modelos/{slug}/proposta",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/projetos",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/reservas/aplicar",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/reservas/previa",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "POST /api/v1/equipe/setores",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PUT /api/v1/equipe/funcionarios/{id}/reserva",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PUT /api/v1/equipe/modelos",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "PUT /api/v1/equipe/modelos/{slug}",
+      "dono": "equipe_v1"
+    },
+    {
+      "op": "GET /api/v1/aparelhos/parear/{id}",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/{id}/revogar",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/atestacao",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/atestacao/desafio",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/parear",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/parear/{id}/confirmar",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/parear/{id}/recusar",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/parear/resgatar",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/renovar",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/sair",
+      "dono": "m1_aparelhos"
+    },
+    {
+      "op": "GET /api/v1/sincronizar/delta",
+      "dono": "m1_delta"
+    },
+    {
+      "op": "GET /api/v1/midias/{id}/texto",
+      "dono": "m1_midias"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/dois-passos",
+      "dono": "m1_primeira_entrada"
+    },
+    {
+      "op": "POST /api/v1/aparelhos/primeira-entrada",
+      "dono": "m1_primeira_entrada"
+    },
+    {
+      "op": "DELETE /api/v1/push/inscricoes/{id}",
+      "dono": "m1_push"
+    },
+    {
+      "op": "GET /api/v1/push/preferencias",
+      "dono": "m1_push"
+    },
+    {
+      "op": "GET /api/v1/push/vapid",
+      "dono": "m1_push"
+    },
+    {
+      "op": "POST /api/v1/push/inscricoes",
+      "dono": "m1_push"
+    },
+    {
+      "op": "PUT /api/v1/push/preferencias",
+      "dono": "m1_push"
+    },
+    {
+      "op": "GET /api/v1/por-ti/duvidas",
+      "dono": "n3a_por_ti"
+    },
+    {
+      "op": "GET /api/v1/por-ti/envios",
+      "dono": "n3a_por_ti"
+    },
+    {
+      "op": "POST /api/v1/por-ti/duvidas/{id}/responder",
+      "dono": "n3a_por_ti"
+    },
+    {
+      "op": "POST /api/v1/por-ti/envios/{id}/responder",
+      "dono": "n3a_por_ti"
+    },
+    {
+      "op": "DELETE /api/v1/areas/{area}/nuvem/politicas/{id}",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/areas/{area}/nuvem/vinculos/{id}",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/nuvem/destinos/{id}",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "GET /api/v1/areas/{area}/nuvem/politicas",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "GET /api/v1/areas/{area}/nuvem/trabalhos",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "GET /api/v1/areas/{area}/nuvem/vinculos",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "GET /api/v1/nuvem/destinos",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/nuvem/enviar",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/nuvem/indexar",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/nuvem/politicas",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/nuvem/trazer",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/nuvem/destinos",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "POST /api/v1/nuvem/destinos/{id}/testar",
+      "dono": "nuvem_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/servidores/{id}",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/servidores/{id}/tuneis/{tunel_id}",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/arquivos/ler",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/arquivos/listar",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/permissoes",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/tarefas",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/terminais",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "GET /api/v1/servidores/{id}/tuneis",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "PATCH /api/v1/servidores/{id}",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/arquivos/enviar",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/confirmar-chave",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/sondar",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/tarefas/{tarefa_id}/parar",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/terminais",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/terminais/{tid}/fechar",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/{id}/tuneis",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/importar-config-local",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "POST /api/v1/servidores/testar-chave",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "PUT /api/v1/servidores/{id}/permissoes",
+      "dono": "servidores_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/subir/sem-declaracao/{conversa}",
+      "dono": "subir_v1"
+    },
+    {
+      "op": "GET /api/v1/subir/sem-declaracao",
+      "dono": "subir_v1"
+    },
+    {
+      "op": "POST /api/v1/subir/sem-declaracao/{conversa}/pedir",
+      "dono": "subir_v1"
+    },
+    {
+      "op": "POST /api/v1/areas/{area}/terminal/sessoes/{id}/sinal",
+      "dono": "terminal"
+    }
+  ]
+}

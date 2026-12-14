@@ -1,0 +1,17 @@
+/* Subir N3-B (W-61): projetos, verificações, etapas em <progress>, latência e política. */
+.n3b-proj { display: flex; flex-direction: column; gap: 10px; }
+.n3b-proj-cab h2 { flex: 0 1 auto; margin: 0; }
+.n3b-entrega .orq-card-cab { flex-wrap: wrap; }
+.n3b-delta .ok { color: var(--ok-texto, var(--ok)); }
+.n3b-delta .erro { color: var(--erro-texto); }
+.n3b-verif, .n3b-lat { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none; font-size: var(--t-apoio); }
+.n3b-verif li, .n3b-lat li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.n3b-subida { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--linha); }
+.n3b-etapas { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.n3b-etapa { display: grid; grid-template-columns: 8px minmax(0, 1fr); align-items: center; column-gap: 10px; row-gap: 4px; font-size: var(--t-apoio); }
+.n3b-etapa .n3b-prog { grid-column: 2; }
+.n3b-etapa.falta { color: var(--apagado); }
+.n3b-etapa.ativa { font-weight: 620; }
+.n3b-fiscal-med { display: flex; flex-direction: column; gap: 6px; }
+.n3b-invariantes ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.n3b-sem-decl .n3b-cartao { gap: 6px; }

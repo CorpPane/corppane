@@ -1,0 +1,133 @@
+name: Mobile Android — Google Play Internal Testing (CM-44 / CM-45)
+
+# CM-45.2: distribuição interna primária via Google Play Internal Testing com targetSdk 36
+# e assinatura verificada obrigatória (CM-44.2).
+on:
+  workflow_dispatch:
+    inputs:
+      host_instalacao:
+        description: "Host HTTPS do núcleo para Android App Links (ex.: nucleo.exemplo)"
+        required: true
+        type: string
+      version_code:
+        description: "Version code crescente do Android"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-play
+  cancel-in-progress: false
+
+jobs:
+  build-e-publicar-play-internal:
+    name: Build Android (targetSdk 36) e Play Internal Testing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node 22 e Java 21
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configurar JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Validar assinatura obrigatória e host da instalação (CM-44.2 — falha fechada)
+        env:
+          ORQ_ANDROID_KEYSTORE_B64: ${{ secrets.ORQ_ANDROID_KEYSTORE_B64 }}
+          ORQ_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORQ_ANDROID_KEYSTORE_PASSWORD }}
+          ORQ_ANDROID_KEY_ALIAS: ${{ secrets.ORQ_ANDROID_KEY_ALIAS }}
+          ORQ_ANDROID_KEY_PASSWORD: ${{ secrets.ORQ_ANDROID_KEY_PASSWORD }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          HOST_INSTALACAO: ${{ inputs.host_instalacao }}
+        run: |
+          set -euo pipefail
+          for v in ORQ_ANDROID_KEYSTORE_B64 ORQ_ANDROID_KEYSTORE_PASSWORD ORQ_ANDROID_KEY_ALIAS ORQ_ANDROID_KEY_PASSWORD GOOGLE_PLAY_SERVICE_ACCOUNT_JSON HOST_INSTALACAO; do
+            if [ -z "${!v:-}" ]; then
+              echo "ERRO CM-44.2: variável/segredo obrigatório de assinatura Android ausente: $v" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$HOST_INSTALACAO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || [ "$HOST_INSTALACAO" = "nucleo.exemplo" ]; then
+            echo "ERRO Sec-W6: HOST_INSTALACAO inválido ou placeholder: $HOST_INSTALACAO" >&2
+            exit 1
+          fi
+
+      - name: Empacotar ativos locais da UI e conferir CSP/orçamento C-33
+        run: |
+          node mobile/scripts/empacotar-web.mjs
+
+      - name: Rodar suíte mobile-testes e portão de higiene P10/P14
+        run: |
+          node --test mobile-testes/*.test.mjs
+          node scripts/gate-p10.mjs --json
+
+      - name: Instalar dependências Capacitor e sincronizar mobile/www para Android
+        run: |
+          set -euo pipefail
+          cd mobile
+          npm ci --ignore-scripts
+          npx cap sync android
+
+      - name: Instalar Android SDK Platform 36 (targetSdk 36)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Compilar AAB assinado Release (targetSdk 36)
+        env:
+          ORQ_ANDROID_KEYSTORE_B64: ${{ secrets.ORQ_ANDROID_KEYSTORE_B64 }}
+          ORQ_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORQ_ANDROID_KEYSTORE_PASSWORD }}
+          ORQ_ANDROID_KEY_ALIAS: ${{ secrets.ORQ_ANDROID_KEY_ALIAS }}
+          ORQ_ANDROID_KEY_PASSWORD: ${{ secrets.ORQ_ANDROID_KEY_PASSWORD }}
+          ORQ_MOBILE_HOST: ${{ inputs.host_instalacao }}
+          ORQ_ANDROID_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          export ORQ_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/orq-upload.keystore"
+          echo "$ORQ_ANDROID_KEYSTORE_B64" | base64 --decode > "$ORQ_ANDROID_KEYSTORE_PATH"
+          chmod 600 "$ORQ_ANDROID_KEYSTORE_PATH"
+          cd mobile/android
+          ./gradlew clean bundleRelease --no-daemon
+
+      - name: Verificar assinatura criptográfica e manifesto final Release (CM-44.1 / CM-44.2)
+        run: |
+          set -euo pipefail
+          AAB="mobile/android/app/build/outputs/bundle/release/app-release.aab"
+          test -f "$AAB"
+          # CM-44.2: falha automaticamente se o artefato não estiver assinado de forma válida
+          jarsigner -verify -verbose -strict "$AAB"
+          # Confere manifesto mesclado de release (usesCleartextTraffic=false, allowBackup=false, targetSdk=36)
+          MERGED_MANIFEST="mobile/android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+          grep -q 'android:usesCleartextTraffic="false"' "$MERGED_MANIFEST"
+          grep -q 'android:allowBackup="false"' "$MERGED_MANIFEST"
+          grep -q 'android:targetSdkVersion="36"' "$MERGED_MANIFEST"
+          if grep -q 'android:debuggable="true"' "$MERGED_MANIFEST"; then
+            echo "ERRO Sec-W7: build release não pode ter debuggable=true" >&2
+            exit 1
+          fi
+
+      - name: Publicar no Google Play Internal Testing (track internal)
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.orquestrador.mobile
+          releaseFiles: mobile/android/app/build/outputs/bundle/release/app-release.aab
+          track: internal
+          status: completed
+
+      - name: Limpar keystore efêmero
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/orq-upload.keystore"

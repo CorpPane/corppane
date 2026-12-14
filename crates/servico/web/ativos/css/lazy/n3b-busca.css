@@ -1,0 +1,9 @@
+/* Busca N3-B (Ctrl+K). */
+dialog.n3b-dlg-busca .dlg { width: min(720px, calc(100vw - 16px)); }
+.n3b-busca-res { display: flex; flex-direction: column; gap: 12px; min-height: 120px; max-height: 60vh; overflow: auto; }
+.n3b-busca-grupo h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; font-size: var(--t-apoio); color: var(--apagado); }
+.n3b-busca-grupo ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.n3b-busca-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 10px; border: 0; border-radius: var(--raio-1); background: transparent; color: var(--texto); font: inherit; text-align: left; cursor: pointer; }
+.n3b-busca-item:hover, .n3b-busca-item:focus-visible { background: var(--realce); outline: none; }
+.n3b-busca-txt { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.n3b-busca-txt > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

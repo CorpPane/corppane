@@ -1,0 +1,12 @@
+/* Máquinas N3-B: histórico de 7 dias em SVG. */
+.n3b-hist7 summary { min-height: var(--alt); display: flex; align-items: center; cursor: pointer; font-weight: 600; }
+.n3b-metricas { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-top: 8px; }
+.n3b-metrica { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.n3b-metrica figcaption { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: var(--t-apoio); }
+.n3b-spark { display: block; width: 100%; height: 64px; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); }
+.n3b-spark-area { fill: var(--marca-suave); stroke: none; }
+.n3b-spark-linha { fill: none; stroke: var(--marca); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.n3b-spark-linha.atencao { stroke: var(--vez-led); }
+.n3b-spark-linha.critico { stroke: var(--erro); }
+.n3b-spark-limite { stroke: var(--linha-botao); stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+@media (max-width: 720px), (pointer: coarse) { .n3b-hist7 summary { min-height: 44px; } }

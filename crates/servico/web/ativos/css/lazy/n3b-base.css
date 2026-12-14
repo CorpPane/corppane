@@ -1,0 +1,130 @@
+/* Peças comuns N3-B: barras, segmentado, faixas M-73, estados, menu, chips, progresso.
+   Só tokens da paleta do app.css. Transição só por propriedade nomeada; alvos >= 40 px no toque (W-4). */
+
+.n3b-vista { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.n3b-corpo { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.n3b-subabas { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; padding-bottom: 2px; }
+.n3b-subabas::-webkit-scrollbar { display: none; }
+.n3b-subabas .sub-aba { flex: none; }
+
+.n3b-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.n3b-barra .campo { flex: 1 1 200px; min-width: 0; }
+.n3b-barra select.campo { flex: 0 1 180px; }
+.n3b-barra .n3b-esp { flex: 1 1 auto; }
+.n3b-resumo { font-size: var(--t-apoio); color: var(--apagado); }
+
+.n3b-seg { display: inline-flex; flex-wrap: nowrap; gap: 2px; padding: 3px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--campo); max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.n3b-seg::-webkit-scrollbar { display: none; }
+.n3b-seg-op { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--alt-p); padding: 0 11px; border: 1px solid transparent; border-radius: var(--raio-1); background: transparent; color: var(--apagado); font: inherit; font-size: var(--t-apoio); font-weight: 560; cursor: pointer; transition: background-color var(--dur) var(--desliza), color var(--dur) var(--desliza); }
+.n3b-seg-op:hover { color: var(--texto); background: var(--realce); }
+.n3b-seg-op[aria-checked="true"] { background: var(--painel); border-color: var(--linha-botao); color: var(--texto); box-shadow: var(--sombra-cartao); }
+.n3b-seg-n { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--realce); color: var(--apagado); font-size: 13px; text-align: center; }
+.n3b-seg-op[aria-checked="true"] .n3b-seg-n { background: var(--marca-suave); color: var(--marca-texto); }
+
+.n3b-faixa { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); font-size: var(--t-apoio); line-height: 1.45; }
+.n3b-faixa svg { margin-top: 1px; }
+.n3b-faixa.vez { background: var(--vez-suave); border-color: var(--vez-linha); color: var(--texto); }
+.n3b-faixa.erro { background: var(--erro-suave); border-color: var(--erro-linha); }
+.n3b-faixa.ok { background: var(--ok-suave); border-color: var(--ok-linha); }
+.n3b-faixa .acoes { margin-left: auto; }
+.n3b-faixa > span, .n3b-faixa > div:not(.acoes) { flex: 1 1 auto; min-width: 0; }
+
+.n3b-vazio { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 34px 18px; border: 1px dashed var(--linha-botao); border-radius: var(--raio-3); text-align: center; }
+.n3b-vazio p { max-width: 52ch; margin: 0; }
+.n3b-erro { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border: 1px solid var(--erro-linha); border-radius: var(--raio-2); background: var(--erro-suave); }
+.n3b-erro p { margin: 0; }
+.n3b-erro strong { color: var(--erro-texto); }
+
+.n3b-cartao { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.n3b-cartao-cab { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.n3b-cartao-cab > :is(strong, h3, .n3b-tit) { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.n3b-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: var(--t-apoio); color: var(--apagado); min-width: 0; }
+.n3b-meta > * { min-width: 0; }
+.n3b-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.n3b-lista { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.n3b-sec { display: flex; flex-direction: column; gap: 10px; }
+.n3b-sec-cab { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.n3b-sec-cab h2 { flex: 1 1 auto; }
+.n3b-pre { margin: 0; padding: 10px 12px; max-height: 360px; overflow: auto; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); font: 12.5px/1.55 var(--f-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.n3b-pre:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n3b-trecho { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--texto-2, var(--apagado)); font-size: var(--t-apoio); }
+.n3b-tem-oculto .u-oculto { margin: 0 1px; }
+
+.n3b-campo { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.n3b-campo-rot { font-size: var(--t-apoio); font-weight: 600; color: var(--texto); }
+.n3b-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.n3b-form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.n3b-check { display: flex; align-items: center; gap: 8px; min-height: var(--alt); font-size: var(--t-corpo); }
+.n3b-check input { width: 18px; height: 18px; accent-color: var(--marca); }
+
+.n3b-menu { position: relative; flex: none; }
+.n3b-menu > summary { list-style: none; cursor: pointer; }
+.n3b-menu > summary::-webkit-details-marker { display: none; }
+.n3b-menu-lista { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; display: flex; flex-direction: column; min-width: 200px; padding: 5px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); box-shadow: var(--sombra-flutua); }
+.n3b-menu-item { display: flex; align-items: center; min-height: var(--alt); padding: 0 10px; border: 0; border-radius: var(--raio-1); background: transparent; color: var(--texto); font: inherit; text-align: left; cursor: pointer; }
+.n3b-menu-item:hover, .n3b-menu-item:focus-visible { background: var(--realce); }
+.n3b-menu-item.perigo { color: var(--erro-texto); }
+
+.n3b-chip { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: var(--t-apoio); }
+.n3b-chip-txt { display: inline-flex; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.n3b-chip-bt { min-height: var(--alt-p); padding: 2px 10px 2px 4px; border: 1px solid var(--linha); border-radius: 999px; background: var(--painel); color: var(--texto); font: inherit; font-size: var(--t-apoio); cursor: pointer; }
+.n3b-chip-bt:hover { background: var(--realce); }
+.n3b-link-conv { padding: 0; min-height: var(--alt-p); border: 0; background: none; color: var(--marca-texto); font: inherit; font-size: var(--t-apoio); font-weight: 560; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+
+.n3b-prog { width: 100%; height: 8px; border: 0; border-radius: 999px; background: var(--realce); overflow: hidden; -webkit-appearance: none; appearance: none; accent-color: var(--marca); }
+.n3b-prog::-webkit-progress-bar { background: var(--realce); border-radius: 999px; }
+.n3b-prog::-webkit-progress-value { background: var(--marca); border-radius: 999px; }
+.n3b-prog::-moz-progress-bar { background: var(--marca); border-radius: 999px; }
+.n3b-prog.atencao::-webkit-progress-value { background: var(--vez-led); }
+.n3b-prog.atencao::-moz-progress-bar { background: var(--vez-led); }
+.n3b-prog.critico::-webkit-progress-value { background: var(--erro); }
+.n3b-prog.critico::-moz-progress-bar { background: var(--erro); }
+.n3b-prog.ok::-webkit-progress-value { background: var(--ok); }
+.n3b-prog.ok::-moz-progress-bar { background: var(--ok); }
+
+.n3b-led { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--linha-campo); }
+.n3b-led.ok { background: var(--ok); }
+.n3b-led.erro { background: var(--erro); }
+.n3b-led.vez { background: var(--vez-led); }
+
+.n3b-tabela-wrap { overflow-x: auto; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); }
+.n3b-tabela { width: 100%; border-collapse: collapse; font-size: var(--t-apoio); }
+.n3b-tabela th, .n3b-tabela td { padding: 8px 12px; border-bottom: 1px solid var(--linha); text-align: left; vertical-align: middle; }
+.n3b-tabela th { font-weight: 600; color: var(--apagado); white-space: nowrap; }
+.n3b-tabela tr:last-child td { border-bottom: 0; }
+.n3b-tabela td.num, .n3b-tabela th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+dialog .n3b-dlg-largo { width: min(760px, calc(100vw - 24px)); }
+.n3b-dlg-corpo { display: flex; flex-direction: column; gap: 12px; max-height: min(70vh, 720px); overflow: auto; min-width: 0; }
+
+[aria-busy="true"].botao { opacity: 0.7; cursor: progress; }
+
+@container coluna (max-width: 720px) {
+  .n3b-form-2 { grid-template-columns: 1fr; }
+  .n3b-barra .campo, .n3b-barra select.campo { flex: 1 1 100%; }
+  .n3b-faixa { flex-wrap: wrap; }
+  .n3b-faixa .acoes { margin-left: 0; }
+}
+.n3b-resumo-scripts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; padding: 12px 16px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); }
+.n3b-num { display: flex; align-items: baseline; gap: 6px; }
+.n3b-num strong { font-size: 1.3rem; font-variant-numeric: tabular-nums; }
+.n3b-num.erro strong { color: var(--erro-texto); }
+.n3b-resumo-frase { flex: 1 1 220px; margin: 0; }
+.n3b-intro { margin: 0; max-width: 72ch; }
+.n3b-nota-seg { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 6px 10px; border-radius: var(--raio-1); background: var(--vez-suave); font-size: var(--t-apoio); }
+@media (max-width: 720px) {
+  .n3b-form-2 { grid-template-columns: 1fr; }
+  .n3b-barra .campo, .n3b-barra select.campo { flex: 1 1 100%; }
+}
+.n3b-tarefa-tit { flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: none; color: var(--texto); font: inherit; font-weight: 640; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.n3b-tarefa-tit:hover { text-decoration: underline; text-underline-offset: 2px; }
+.n3b-tarefa-tit:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; border-radius: 2px; }
+@media (max-width: 720px), (pointer: coarse) {
+  .n3b-tarefa-tit { min-height: 40px; }
+  .n3b-seg-op { min-height: 40px; }
+  .n3b-chip-bt, .n3b-link-conv { min-height: 40px; }
+  .n3b-menu-item { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n3b-seg-op { transition: none; }
+}

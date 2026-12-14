@@ -1,0 +1,79 @@
+/* Paleta Lavanda · gerado por scripts/gerar-paletas.mjs, não editar à mão */
+:root[data-paleta="lavanda"],
+[data-amostra-paleta="lavanda"] {
+  color-scheme: light;
+  --fundo: oklch(0.965 0.014 296);
+  --painel: oklch(0.993 0.003 296);
+  --campo: oklch(0.949 0.016 296);
+  --realce: oklch(0.929 0.018 296);
+  --linha: oklch(0.893 0.02 296);
+  --linha-botao: oklch(0.835 0.024 296);
+  --linha-campo: oklch(0.58 0.034 296);
+  --texto: oklch(0.21 0.036 296);
+  --texto-2: oklch(0.37 0.036 296);
+  --apagado: oklch(0.48 0.034 296);
+  --marca: oklch(0.47 0.17 298);
+  --marca-forte: oklch(0.41 0.162 298);
+  --marca-sobre: oklch(0.99 0 298);
+  --marca-texto: oklch(0.45 0.162 298);
+  --marca-suave: oklch(0.945 0.027 298);
+  --marca-linha: oklch(0.8 0.071 298);
+  --vez: oklch(0.83 0.15 78);
+  --vez-sobre: oklch(0.24 0.05 72);
+  --vez-led: oklch(0.635 0.136 72);
+  --vez-texto: oklch(0.46 0.1 68);
+  --vez-suave: oklch(0.949 0.045 86);
+  --vez-linha: oklch(0.8 0.1 76);
+  --ok: oklch(0.51 0.106 164);
+  --ok-texto: oklch(0.42 0.088 164);
+  --ok-suave: oklch(0.949 0.04 164);
+  --ok-linha: oklch(0.85 0.07 164);
+  --erro: oklch(0.41 0.166 25);
+  --erro-texto: oklch(0.4 0.16 25);
+  --erro-suave: oklch(0.949 0.022 25);
+  --erro-linha: oklch(0.85 0.06 25);
+  --dif-mais: oklch(0.943 0.05 164);
+  --dif-mais-forte: oklch(0.88 0.09 164);
+  --dif-menos: oklch(0.943 0.027 25);
+  --dif-menos-forte: oklch(0.88 0.063 25);
+  --foco: oklch(0.47 0.17 298);
+}
+:root[data-paleta="lavanda"][data-tema="escuro"],
+:root[data-tema="escuro"] [data-amostra-paleta="lavanda"] {
+  color-scheme: dark;
+  --fundo: oklch(0.16 0.028 296);
+  --painel: oklch(0.215 0.034 296);
+  --campo: oklch(0.188 0.031 296);
+  --realce: oklch(0.265 0.039 296);
+  --linha: oklch(0.31 0.039 296);
+  --linha-botao: oklch(0.37 0.042 296);
+  --linha-campo: oklch(0.58 0.045 296);
+  --texto: oklch(0.94 0.015 296);
+  --texto-2: oklch(0.85 0.013 296);
+  --apagado: oklch(0.72 0.01 296);
+  --marca: oklch(0.8 0.116 300);
+  --marca-forte: oklch(0.73 0.12 300);
+  --marca-sobre: oklch(0.16 0.03 300);
+  --marca-texto: oklch(0.8 0.096 300);
+  --marca-suave: oklch(0.29 0.036 300);
+  --marca-linha: oklch(0.44 0.066 300);
+  --vez: oklch(0.83 0.15 82);
+  --vez-sobre: oklch(0.24 0.05 82);
+  --vez-led: oklch(0.85 0.15 82);
+  --vez-texto: oklch(0.87 0.12 86);
+  --vez-suave: oklch(0.29 0.05 82);
+  --vez-linha: oklch(0.46 0.09 82);
+  --ok: oklch(0.72 0.14 166);
+  --ok-texto: oklch(0.83 0.12 166);
+  --ok-suave: oklch(0.28 0.05 166);
+  --ok-linha: oklch(0.42 0.08 166);
+  --erro: oklch(0.59 0.21 22);
+  --erro-texto: oklch(0.8 0.112 22);
+  --erro-suave: oklch(0.29 0.06 22);
+  --erro-linha: oklch(0.42 0.09 22);
+  --dif-mais: oklch(0.27 0.055 166);
+  --dif-mais-forte: oklch(0.37 0.074 166);
+  --dif-menos: oklch(0.27 0.06 22);
+  --dif-menos-forte: oklch(0.37 0.1 22);
+  --foco: oklch(0.8 0.096 300);
+}

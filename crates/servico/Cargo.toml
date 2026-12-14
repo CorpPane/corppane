@@ -1,0 +1,89 @@
+[package]
+name = "servico"
+description = "Servidor do contrato do motor (Caderno 1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[[bin]]
+name = "servico"
+path = "src/main.rs"
+
+[lib]
+name = "servico"
+path = "src/lib.rs"
+
+# S-1, M-60: nada de `motor` nem de `motor-acp` aqui. O contrato vem da
+# crate `motor-contrato`, a mesma que o motor usa.
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+base64 = "0.23.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+hayro = "0.9.0"
+hmac = "0.13.0"
+# Visualizador de mídia (D1): miniatura de imagem. Só PNG, JPEG e WebP, sem `rayon` nem os
+# outros formatos; a decodificação roda só no subprocesso confinado `img-mini-worker`
+# (`arquivos_mini.rs`), nunca no processo do servico. A crate já vinha na árvore pelo `hayro`.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+http-body-util = "0.1.5"
+icu_normalizer = "2.4.0"
+libc = "0.2.191"
+motor-contrato = { path = "../motor-contrato" }
+nucleo-agenda = { path = "../agenda" }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+# Clientes Nativos: Passkey da I-2 (`i2_comum::passkey`) e, desde a M1-WIRE-1a, sessões de
+# aparelho com DPoP e pareamento (`m1_aparelhos`).
+nucleo-clientes-nativos = { path = "../clientes-nativos" }
+nucleo-colab = { path = "../colab" }
+nucleo-codemode = { path = "../codemode" }
+nucleo-conectores = { path = "../conectores" }
+nucleo-equipe = { path = "../equipe" }
+nucleo-fundacao = { path = "../fundacao" }
+nucleo-mcp = { path = "../mcp" }
+nucleo-navegadores = { path = "../navegadores" }
+nucleo-nuvem-arquivos = { path = "../nuvem-arquivos" }
+nucleo-redesenho = { path = "../nucleo-redesenho" }
+nucleo-regras = { path = "../regras" }
+nucleo-segredo = { path = "../segredo" }
+nucleo-servidores = { path = "../servidores" }
+nucleo-shell-rapido = { path = "../shell-rapido" }
+nucleo-subir = { path = "../subir" }
+nucleo-wiki = { path = "../wiki" }
+redb = "5.0.0"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+zeroize = "1.8.2"
+subtle = "2.6.1"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "process"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
+# Base-3, item 1.2: o `build.rs` embute `web/` e calcula a `versao_ativos`.
+# Mesma `sha2` das dependências normais; nenhuma crate nova.
+[build-dependencies]
+sha2 = "0.11.2"
+
+[dev-dependencies]
+# M1-WIRE-1a: o teste assina DPoP e prova de posse como o aparelho (mesma versão da crate).
+ed25519-dalek = "3.0.0"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+tempfile = "3.20.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }

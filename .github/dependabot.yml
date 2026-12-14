@@ -1,0 +1,34 @@
+# Atualizações de dependência. Só abre pull request; nada é fundido sozinho.
+# Dependência nova ou de versão maior passa pelo gate de licenças
+# (scripts/gate-p10.mjs) e pede linha em THIRD-PARTY-NOTICES.md e PROVENANCE.md.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      rust-correcoes:
+        update-types: [patch]
+    commit-message:
+      prefix: "deps(cargo)"
+
+  - package-ecosystem: npm
+    directory: /mobile
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(mobile)"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(ci)"

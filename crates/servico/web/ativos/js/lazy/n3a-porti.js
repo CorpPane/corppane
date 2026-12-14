@@ -1,0 +1,1688 @@
+// N3-A · Por ti completo (CADERNO-TELA-N3b W-83 + EM-N3b/EM-T5): Dúvidas, Avisos e Envios do núcleo
+// (GET /api/v1/por-ti/{duvidas,avisos,envios}), somados ao que a tela já mostra (permissões e as
+// dúvidas do Orquestrador em /api/orq). Estende a VistaPorTi sem reescrever: ganha a sub-aba
+// "Envios", as seções do núcleo e os contadores somados. Tudo que vem de agente ou app passa por
+// revelação M-73; responder exige pessoa (S-24) e manda o `resumo` do item como veio.
+// CSP C-8 / Trusted Types: só h() e textContent.
+
+import { h, botao, limpar } from '../dom.js';
+import { chamar, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
+import { abrirDialogo, avisar } from '../dialogos.js';
+import { revelarEm } from '../revelar.js';
+import { estado, emitir, ouvir, vistaVisivel } from '../estado.js';
+import { criarAvatar } from '../avatar.js';
+import { txt, tempoRelativo, PRODUTO, bytesUtf8 } from '../util.js';
+import { garantirCss, inserirAntes } from './n3a-compositor.js';
+import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
+import { secaoCoordenacao, contarPrecisaAcao, limparEnvios } from './n3a-coordenacao.js';
+import { criarContagemDesfazer, DESFAZER_MS } from './n3a-conversa.js';
+import { ligarSimbolos } from './simbolos-agentes.js';
+import {
+  motivoEsperaSessao, rotuloEsperandoOk, entregaLigaSessao, orqEsperandoOk, garantirCssLembrete, ligarCasca,
+} from './n3a-lembrete.js';
+import { iniciarTextoChat } from './n3a-texto-chat.js';
+import { renderizarMarkdown } from './markdown-doc.js';
+
+export const RECARGA_MS = 10000;
+export const LIMITE_AVISOS = 50;
+export const MAX_LIMITE_AVISOS = 200; // teto do servidor por pedido (c6_avisos.rs MAX_ITENS_POR_TI)
+export const DETALHE_AVISO_MAX_CURTO = 140;
+export const FILTROS_AVISOS = Object.freeze([
+  ['nao_lidos', 'Não lidos'],
+  ['precisa_de_ti', 'Precisa de ti'],
+  ['todos', 'Todos'],
+  ['rotinas', 'Rotinas'],
+  ['pessoas', 'Pessoas'],
+]);
+const SUBS = ['duvidas', 'avisos', 'envios'];
+const SECOES_CONFIG_AVISO = new Set([
+  'conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'ditado', 'empresa', 'instalacao',
+  'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre',
+]);
+const ESQUEMAS_PROIBIDOS_ROTA = ['javascript', 'data', 'vbscript', 'file'];
+
+/** Converte timestamp de aviso (segundos Unix, ms Unix ou ISO) para tempo relativo sem NaN. */
+export function formatarHoraAviso(valor, agora = Date.now()) {
+  if (valor === null || valor === undefined || valor === '') return '';
+  let ms = NaN;
+  if (typeof valor === 'number') {
+    if (!Number.isFinite(valor) || valor <= 0) return '';
+    ms = valor < 1e11 ? valor * 1000 : valor;
+  } else if (typeof valor === 'string') {
+    const s = valor.trim();
+    if (!s) return '';
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      ms = n < 1e11 ? n * 1000 : n;
+    } else {
+      ms = Date.parse(s);
+    }
+  }
+  if (!Number.isFinite(ms)) return '';
+  return tempoRelativo(new Date(ms).toISOString(), agora);
+}
+
+/** Normaliza gravidade do aviso para o conjunto fechado do C6 (`critico`, `atencao`, `info`). */
+export function gravidadeAviso(a) {
+  const g = txt(a && a.gravidade).trim().toLowerCase();
+  if (g === 'critico' || g === 'atencao' || g === 'info') return g;
+  const n = txt(a && a.nivel).trim().toLowerCase();
+  if (n === 'critico' || n === 'erro') return 'critico';
+  if (n === 'atencao' || n === 'alerta') return 'atencao';
+  if (a && a.origem_tipo === 'seguranca') return 'critico';
+  return 'info';
+}
+
+/** True para avisos `atencao`/`critico`: "Marcar todos como lidos" nunca os fecha sozinho. */
+export function avisoPrecisaAtencao(a) {
+  const g = gravidadeAviso(a);
+  return g === 'critico' || g === 'atencao';
+}
+
+/** IDs não lidos que podem ser marcados em lote (somente `info`, nunca `atencao`/`critico`). */
+export function idsMarcaveisEmLote(avisos) {
+  const vistos = new Set();
+  const out = [];
+  for (const a of Array.isArray(avisos) ? avisos : []) {
+    if (!a || a.lido || a.lido_em || avisoPrecisaAtencao(a)) continue;
+    if (typeof a.id !== 'string' && typeof a.id !== 'number') continue;
+    const id = String(a.id).trim();
+    if (!id || vistos.has(id)) continue;
+    vistos.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/** True se o detalhe passa de 3 linhas prováveis no cartão (140 chars ou > 3 quebras). */
+export function detalheEhLongo(texto) {
+  const s = txt(texto).trim();
+  if (!s) return false;
+  if (s.length > DETALHE_AVISO_MAX_CURTO) return true;
+  return s.split(/\r\n|\r|\n/).length > 3;
+}
+
+/** Validação anti-open-redirect (espelho de validar_rota_destino C6-16.1 / W-92). */
+export function rotaDestinoSegura(bruta) {
+  if (typeof bruta !== 'string') return '';
+  const r = bruta.trim();
+  if (!r || r.length > 512 || !r.startsWith('/')) return '';
+  if (r.includes('//') || r.includes('\\') || r.includes('..')) return '';
+  if (/[\u0000-\u001f\u007f-\u009f\s]/.test(r)) return '';
+  const low = r.toLowerCase();
+  if (low.includes('://') || ESQUEMAS_PROIBIDOS_ROTA.some((e) => low.includes(`${e}:`))) return '';
+  if (
+    low.startsWith('/%2f') || low.startsWith('/%5c')
+    || /%(?:5c|2e%2e|2f%2f|00|0a|0d)/.test(low)
+    || low.includes('%2e.') || low.includes('.%2e')
+  ) return '';
+  try {
+    const dec = decodeURIComponent(r);
+    const decLow = dec.toLowerCase();
+    if (
+      decLow.includes('//') || decLow.includes('\\') || decLow.includes('..')
+      || decLow.includes('://') || ESQUEMAS_PROIBIDOS_ROTA.some((e) => decLow.includes(`${e}:`))
+      || /[\u0000-\u001f\u007f-\u009f\s]/.test(dec)
+    ) return '';
+  } catch {
+    return '';
+  }
+  return r;
+}
+
+/** Resolve o destino de abertura de um aviso: prioriza `rota_destino` do C6 e mantém fallback `sessao`/`vista`. */
+export function resolverDestinoAviso(a) {
+  if (!a || typeof a !== 'object') return null;
+  const rota = rotaDestinoSegura(a.rota_destino);
+  if (rota) {
+    const qIdx = rota.search(/[?#]/);
+    const camBruto = qIdx >= 0 ? rota.slice(0, qIdx) : rota;
+    const p = camBruto.replace(/\/+$/, '') || '/';
+    if (p === '/conversas/nova') return { tipo: 'vista', vista: 'caixa', subvista: null, rotulo: 'Abrir Caixa', rota };
+    const mSes = /^\/(?:conversas|sessoes)\/([A-Za-z0-9._:%-]{1,128})$/.exec(p);
+    if (mSes) {
+      let sid = mSes[1];
+      try { sid = decodeURIComponent(sid); } catch { /* usa bruto validado */ }
+      if (/^[A-Za-z0-9._:-]{1,128}$/.test(sid)) {
+        return { tipo: 'sessao', sessao: sid, rotulo: 'Abrir conversa', rota };
+      }
+    }
+    if (p === '/' || p === '/caixa' || p === '/orq/caixa') return { tipo: 'vista', vista: 'caixa', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/por-ti' || p === '/orq/por-ti') return { tipo: 'vista', vista: 'porti', subvista: null, rotulo: 'Abrir', rota };
+    const mPorti = /^\/por-ti\/([a-z-]{2,20})$/.exec(p);
+    if (mPorti) return { tipo: 'vista', vista: 'porti', subvista: mPorti[1], rotulo: 'Abrir', rota };
+    if (p === '/subir' || p === '/orq/subir') return { tipo: 'vista', vista: 'subir', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/conversas' || p === '/orq/conversas') return { tipo: 'vista', vista: 'conversas', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/equipe' || p === '/orq/equipe') return { tipo: 'vista', vista: 'equipe', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/agenda' || p === '/orq/agenda') return { tipo: 'vista', vista: 'agenda', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/agenda/gatilhos' || p === '/orq/agenda/gatilhos') return { tipo: 'vista', vista: 'agenda', subvista: 'gatilhos', rotulo: 'Abrir', rota };
+    const mAgSub = /^\/agenda\/(rotinas|scripts|tarefas|agendados|gatilhos)(?:\/[^/]+)?$/.exec(p);
+    if (mAgSub) return { tipo: 'vista', vista: 'agenda', subvista: mAgSub[1], rotulo: 'Abrir', rota };
+    if (p === '/rotinas' || p.startsWith('/rotinas/')) return { tipo: 'vista', vista: 'agenda', subvista: 'rotinas', rotulo: 'Abrir', rota };
+    if (p === '/conhecimento' || p === '/orq/conhecimento') return { tipo: 'vista', vista: 'conhecimento', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/ideias' || p === '/orq/ideias') return { tipo: 'vista', vista: 'ideias', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/arquivos' || p === '/arquivos/pastas') return { tipo: 'vista', vista: 'arquivos', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/navegador') return { tipo: 'vista', vista: 'navegador', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/terminal') return { tipo: 'vista', vista: 'terminal', subvista: null, rotulo: 'Abrir', rota };
+    if (p === '/apps') return { tipo: 'vista', vista: 'apps', subvista: 'apps', rotulo: 'Abrir', rota };
+    // aviso de app (c6_avisos.rs): a rota é o lançador do próprio app, que abre em aba própria como em Apps
+    const mApp = /^\/apps\/([A-Za-z0-9_-]{1,64})(?:\/abrir)?$/.exec(p);
+    if (mApp) return { tipo: 'externo', url: `/apps/${mApp[1]}/abrir`, rotulo: 'Abrir app ↗', rota };
+    if (p === '/publicados') return { tipo: 'vista', vista: 'apps', subvista: 'publicados', rotulo: 'Abrir', rota };
+    if (p === '/habilidades') return { tipo: 'vista', vista: 'apps', subvista: 'habilidades', rotulo: 'Abrir', rota };
+    if (p === '/conexoes' || p === '/conexoes/maquinas' || p === '/nos') return { tipo: 'vista', vista: 'conexoes', subvista: 'servidores', rotulo: 'Abrir', rota };
+    if (p === '/conexoes/servidores/parear') return { tipo: 'vista', vista: 'conexoes', subvista: 'parear', rotulo: 'Abrir', rota };
+    const mRede = /^\/conexoes\/maquinas\/([^/]+)\/rede$/.exec(p);
+    if (mRede) return { tipo: 'vista', vista: 'conexoes', subvista: `rede:${mRede[1]}`, rotulo: 'Abrir', rota };
+    if (p === '/config' || p === '/seguranca') return { tipo: 'vista', vista: 'config', subvista: 'conta', rotulo: 'Abrir', rota };
+    const mCfg = /^\/config\/([a-z-]{1,20})$/.exec(p);
+    if (mCfg && SECOES_CONFIG_AVISO.has(mCfg[1])) return { tipo: 'vista', vista: 'config', subvista: mCfg[1], rotulo: 'Abrir', rota };
+    const mN3b = /^\/(equipe|agenda|subir|arquivos|apps|conexoes|ideias)\/([a-z-]{2,20})$/.exec(p);
+    if (mN3b) return { tipo: 'vista', vista: mN3b[1] === 'arquivos' ? 'conhecimento' : mN3b[1], subvista: mN3b[2], rotulo: 'Abrir', rota };
+    return { tipo: 'rota', rota, rotulo: 'Abrir' };
+  }
+  if (typeof a.sessao === 'string' && a.sessao.trim()) {
+    return { tipo: 'sessao', sessao: a.sessao.trim(), rotulo: 'Abrir conversa', rota: null };
+  }
+  if (typeof a.vista === 'string' && a.vista.trim()) {
+    return { tipo: 'vista', vista: a.vista.trim(), subvista: a.subvista ? txt(a.subvista) : null, rotulo: 'Abrir', rota: null };
+  }
+  return null;
+}
+
+/**
+ * Monta a URL de GET /api/v1/por-ti/avisos com filtro, cursor e limite.
+ * Sem `area` de propósito: o sino e os contadores são da pessoa, e o servidor, quando recebe `area`,
+ * tira da lista todo aviso sem área (segurança, sistema, agenda e app nascem com `area_id` nulo).
+ */
+export function urlAvisos({ filtro = 'nao_lidos', cursor = '', limite = LIMITE_AVISOS } = {}) {
+  const f = FILTROS_AVISOS.some(([id]) => id === filtro) ? filtro : 'nao_lidos';
+  const lim = Number.isInteger(limite) ? Math.max(1, Math.min(MAX_LIMITE_AVISOS, limite)) : LIMITE_AVISOS;
+  const q = new URLSearchParams();
+  q.set('filtro', f);
+  if (cursor) q.set('cursor', String(cursor));
+  q.set('limite', String(lim));
+  return `/api/v1/por-ti/avisos?${q.toString()}`;
+}
+
+/** Filtra avisos em memória com a mesma semântica do SQL de c6_avisos.rs (mantém tela consistente entre recargas). */
+export function filtrarAvisosLocal(avisos, filtro = 'nao_lidos') {
+  const todos = (Array.isArray(avisos) ? avisos : []).filter(Boolean);
+  switch (filtro) {
+    case 'todos': return todos;
+    case 'precisa_de_ti': return todos.filter((a) => !a.lido && !a.lido_em && avisoPrecisaAtencao(a));
+    case 'pessoas': return todos.filter((a) => a.origem_tipo === 'pessoa');
+    case 'rotinas': return todos.filter((a) => a.origem_tipo === 'rotina' || a.origem_tipo === 'script');
+    case 'nao_lidos':
+    default: return todos.filter((a) => !a.lido && !a.lido_em);
+  }
+}
+
+/** True se `a` vem depois de `ref` na ordem da lista do servidor (`atualizado_em DESC, id DESC`). */
+function depoisNaOrdemAvisos(a, ref) {
+  const ta = Number(a && a.atualizado_em);
+  const tr = Number(ref && ref.atualizado_em);
+  if (!Number.isFinite(ta) || !Number.isFinite(tr)) return false;
+  return ta < tr || (ta === tr && String(a.id) < String(ref.id));
+}
+
+/**
+ * Recarga do topo da lista. Até MAX_LIMITE_AVISOS itens carregados a resposta já é a lista inteira;
+ * acima disso o servidor só devolve os mais recentes, e a cauda que a pessoa já tinha carregado fica
+ * (com o cursor dela), para a lista não encolher a cada recarga.
+ */
+export function fundirRecargaAvisos(antigos, frescos, cursorFresco, cursorAntigo) {
+  const novos = (Array.isArray(frescos) ? frescos : []).filter(Boolean);
+  const velhos = (Array.isArray(antigos) ? antigos : []).filter(Boolean);
+  const cursor = typeof cursorFresco === 'string' && cursorFresco ? cursorFresco : null;
+  if (velhos.length <= MAX_LIMITE_AVISOS || !cursor || !novos.length) return { avisos: novos, cursor };
+  const ult = novos[novos.length - 1];
+  const ids = new Set(novos.map((a) => String(a.id)));
+  const cauda = velhos.filter((a) => !ids.has(String(a.id)) && depoisNaOrdemAvisos(a, ult));
+  if (!cauda.length) return { avisos: novos, cursor };
+  return { avisos: novos.concat(cauda), cursor: typeof cursorAntigo === 'string' && cursorAntigo ? cursorAntigo : null };
+}
+
+/**
+ * "Ver mais" só fica à vista quando o detalhe de fato passa das 3 linhas na largura atual (em tela larga
+ * cabe mais texto que no celular). Sem layout (fora da tela ou sem navegador) vale a conta de `detalheEhLongo`.
+ */
+export function ajustarVerMaisAvisos(raiz) {
+  if (!raiz || typeof raiz.querySelectorAll !== 'function') return 0;
+  let medidos = 0;
+  for (const det of raiz.querySelectorAll('.n3a-aviso-det.truncado')) {
+    const bt = det.nextElementSibling;
+    if (!bt || typeof bt.getAttribute !== 'function' || bt.getAttribute('data-acao') !== 'aviso-expandir') continue;
+    const alt = Number(det.clientHeight) || 0;
+    if (!alt) continue;
+    bt.hidden = !(Number(det.scrollHeight) > alt + 1);
+    medidos++;
+  }
+  return medidos;
+}
+
+let ajusteVerMaisMarcado = false;
+function agendarAjusteVerMais(v) {
+  if (ajusteVerMaisMarcado || typeof requestAnimationFrame !== 'function') return;
+  ajusteVerMaisMarcado = true;
+  requestAnimationFrame(() => {
+    ajusteVerMaisMarcado = false;
+    if (v && v.subvista === 'avisos' && v.corpo) ajustarVerMaisAvisos(v.corpo);
+  });
+}
+
+// sequência dos pedidos de avisos: do módulo, para não repetir número depois de novoEstado() (troca de área, sair)
+let seqAvisos = 0;
+
+const MAX_BYTES_DUV = 128 * 1024;
+const RE_DUV_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[ \t]*$/;
+const RE_DUV_BLOCO = /^ {0,3}(?:#{1,6}[ \t]+|>[ \t]?|[-*_](?:[ \t]*[-*_]){2,}[ \t]*$)/;
+const RE_DUV_LISTA = /^[ \t]*(?:[-*+][ \t]+|\d{1,9}[.)][ \t]+)/;
+const RE_DUV_SEP_TAB = /^[ \t]*(?:\|[ \t]*)?:?-{3,}:?(?:[ \t]*\|[ \t]*:?-{3,}:?)*(?:[ \t]*\|)?[ \t]*$/;
+const RE_DUV_ANTES_NUM1 = /[:.?!;)`»"'*]$/;
+const RE_DUV_ANTES_NUMK = /[.?!;)`»"'*]$/;
+const RE_DUV_ANTES_BULLET = /[:.?!;]$/;
+const RE_DUV_ANTES_BULLET_CONT = /[.?!;]$/;
+const RE_DUV_ITEM_INICIO = /^[A-Za-zÀ-ÿ*`(["«]/;
+
+const cortarInicio = (s) => s.replace(/^[ \t]+/, '');
+const cortarFim = (s) => s.replace(/[ \t]+$/, '');
+const cortarPontas = (s) => cortarFim(cortarInicio(s));
+const soEspacoAscii = (s) => /^[ \t]*$/.test(s);
+
+/** Intervalos [ini, fim] de uma linha fora de trechos em crases inline (`...`). */
+function spansForaCrase(s) {
+  const out = [];
+  let ini = 0;
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '`') {
+      const fim = s.indexOf('`', i + 1);
+      if (fim > i) {
+        if (i > ini) out.push([ini, i]);
+        i = fim + 1;
+        ini = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (ini < s.length) out.push([ini, s.length]);
+  return out;
+}
+
+/**
+ * Colapsa runs longos de espaços em linhas fora de blocos cercados (evita backtracking O(N²) em
+ * markdown-doc.js em parágrafos, blockquotes e crases inline, mantendo U+FEFF intacto para M-73).
+ */
+function normalizarEspacosLinha(linha, preservarIndent) {
+  let prefixo = '';
+  let corpo = linha;
+  if (preservarIndent) {
+    const m = /^([ \t]+)/.exec(linha);
+    if (m) {
+      prefixo = m[1].slice(0, 32);
+      corpo = linha.slice(m[1].length);
+    }
+  } else {
+    corpo = cortarInicio(linha);
+  }
+  if (!corpo.includes('   ')) return prefixo + corpo;
+  const hard = corpo.endsWith('  ');
+  const colapsado = corpo.replace(/ {3,}/g, ' ');
+  return prefixo + (hard && !colapsado.endsWith('  ') ? `${colapsado.replace(/ $/, '')}  ` : colapsado);
+}
+
+/** Quebra bullets inline (`- **...**`) colados após pontuação forte numa mesma linha (sem fatiar travessão solto). */
+function expandirBulletsInline(linha) {
+  if (!linha || linha.length < 12) return [linha];
+  if (/^ {0,3}(?:#{1,6}[ \t]+|>[ \t]?|\|)/.test(linha)) return [linha];
+  const jaLista = /^ {0,3}[-*+][ \t]+/.test(linha);
+  const cortes = [];
+  for (const [ini, fim] of spansForaCrase(linha)) {
+    let p = ini;
+    while (p < fim) {
+      const idx = linha.indexOf('- **', p);
+      if (idx < 0 || idx + 4 > fim) break;
+      if (idx > 0 && /[ \t]/.test(linha[idx - 1])) {
+        let prev = idx - 1;
+        while (prev >= 0 && /[ \t]/.test(linha[prev])) prev--;
+        if (prev >= 0) {
+          const re = jaLista || cortes.length > 0 ? RE_DUV_ANTES_BULLET_CONT : RE_DUV_ANTES_BULLET;
+          if (re.test(linha[prev])) cortes.push({ corte: prev + 1, item: idx });
+        }
+      }
+      p = idx + 4;
+    }
+  }
+  if (!cortes.length || (!jaLista && cortes.length < 2)) return [linha];
+  const out = [];
+  const pref = cortarFim(linha.slice(0, cortes[0].corte));
+  if (pref) {
+    out.push(pref);
+    if (!jaLista) out.push('');
+  }
+  for (let k = 0; k < cortes.length; k++) {
+    const start = cortes[k].item;
+    const end = k + 1 < cortes.length ? cortes[k + 1].corte : linha.length;
+    const item = cortarPontas(linha.slice(start, end));
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+/** Quebra listas numeradas inline (`1. ... 2. ...` ou `1) ... 2) ...`) em O(M) sem afetar prosa ou métricas com `:`. */
+function expandirNumeradosInline(linha) {
+  if (!linha || linha.length < 12) return [linha];
+  if (/^ {0,3}(?:#{1,6}[ \t]+|>[ \t]?|\|)/.test(linha)) return [linha];
+  const marcs = [];
+  for (const [ini, fim] of spansForaCrase(linha)) {
+    for (let i = ini; i < fim; i++) {
+      const ch = linha[i];
+      if (ch < '1' || ch > '9') continue;
+      if (i > 0 && !/[ \t]/.test(linha[i - 1])) continue;
+      let j = i + 1;
+      if (j < fim && linha[j] >= '0' && linha[j] <= '9') j++;
+      if (j + 1 >= fim) continue;
+      const sep = linha[j];
+      if (sep !== '.' && sep !== ')') continue;
+      if (!/[ \t]/.test(linha[j + 1])) continue;
+      let k = j + 1;
+      while (k < linha.length && /[ \t]/.test(linha[k])) k++;
+      if (k >= linha.length) continue;
+      const resto = linha.slice(k, Math.min(linha.length, k + 2));
+      if (!RE_DUV_ITEM_INICIO.test(resto)) continue;
+      const num = Number(linha.slice(i, j));
+      let corte = i;
+      let antesChar = '';
+      if (i > 0) {
+        let prev = i - 1;
+        while (prev >= 0 && /[ \t]/.test(linha[prev])) prev--;
+        if (prev < 0) {
+          corte = 0;
+        } else {
+          antesChar = linha[prev];
+          corte = prev + 1;
+        }
+      }
+      const podeIniciar = !antesChar || RE_DUV_ANTES_NUM1.test(antesChar);
+      const podeContinuar = Boolean(antesChar) && RE_DUV_ANTES_NUMK.test(antesChar);
+      if ((num === 1 && podeIniciar) || (num >= 2 && podeContinuar)) {
+        marcs.push({ corte, item: i, num, sep });
+      }
+      i = j;
+    }
+  }
+  if (marcs.length < 2) return [linha];
+  let melhor = null;
+  const sepTentado = new Set();
+  for (let a = 0; a < marcs.length; a++) {
+    if (marcs[a].num !== 1 || sepTentado.has(marcs[a].sep)) continue;
+    sepTentado.add(marcs[a].sep);
+    const cadeia = [marcs[a]];
+    let prox = 2;
+    for (let b = a + 1; b < marcs.length && prox <= 12; b++) {
+      if (marcs[b].sep === marcs[a].sep && marcs[b].num === prox) {
+        cadeia.push(marcs[b]);
+        prox++;
+      }
+    }
+    if (cadeia.length >= 2) {
+      melhor = cadeia;
+      break;
+    }
+  }
+  if (!melhor) return [linha];
+  const out = [];
+  const pref = cortarFim(linha.slice(0, melhor[0].corte));
+  if (pref) {
+    out.push(pref);
+    out.push('');
+  }
+  for (let k = 0; k < melhor.length; k++) {
+    const start = melhor[k].item;
+    const end = k + 1 < melhor.length ? melhor[k + 1].corte : linha.length;
+    const item = cortarPontas(linha.slice(start, end));
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Normaliza o texto de uma dúvida para Markdown legível (preservando quebras de linha,
+ * expandindo listas `1. ... 2. ...` e `- **...**` coladas numa linha e respeitando blocos cercados e crases).
+ */
+export function prepararMarkdownDuvida(bruto) {
+  const entradas = String(bruto ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const expandidas = [];
+  let cerca = null;
+  for (const linha of entradas) {
+    if (cerca) {
+      expandidas.push(linha);
+      const t = cortarPontas(linha);
+      if (t.startsWith(cerca[0].repeat(cerca.length)) && t.replace(/[`~]/g, '') === '') cerca = null;
+      continue;
+    }
+    const mf = RE_DUV_FENCE.exec(linha);
+    if (mf) {
+      cerca = mf[1];
+      expandidas.push(linha);
+      continue;
+    }
+    for (const sub of expandirNumeradosInline(linha)) {
+      for (const s2 of expandirBulletsInline(sub)) expandidas.push(s2);
+    }
+  }
+  // Preserva quebras de linha simples (\n) em parágrafos comuns como hard break (`  \n`) em O(N)
+  const saida = [];
+  cerca = null;
+  let emTabela = false;
+  for (let i = 0; i < expandidas.length; i++) {
+    const l = expandidas[i];
+    if (cerca) {
+      saida.push(l);
+      const t = cortarPontas(l);
+      if (t.startsWith(cerca[0].repeat(cerca.length)) && t.replace(/[`~]/g, '') === '') cerca = null;
+      continue;
+    }
+    const mf = RE_DUV_FENCE.exec(l);
+    if (mf) {
+      emTabela = false;
+      cerca = mf[1];
+      saida.push(l);
+      continue;
+    }
+    const prox = i + 1 < expandidas.length ? expandidas[i + 1] : '';
+    if (soEspacoAscii(l)) {
+      emTabela = false;
+      saida.push(l);
+      continue;
+    }
+    if (emTabela) {
+      if (l.includes('|')) {
+        saida.push(l);
+        continue;
+      }
+      emTabela = false;
+    }
+    const ehBloco = RE_DUV_BLOCO.test(l) || RE_DUV_LISTA.test(l);
+    if (!ehBloco && l.includes('|') && i + 1 < expandidas.length && RE_DUV_SEP_TAB.test(prox)) {
+      emTabela = true;
+      saida.push(l);
+      continue;
+    }
+    const limpa = normalizarEspacosLinha(l, ehBloco);
+    const linhaPar = !ehBloco;
+    const proxBloco = RE_DUV_FENCE.test(prox) || RE_DUV_BLOCO.test(prox) || RE_DUV_LISTA.test(prox);
+    const proxTabela = !proxBloco && prox.includes('|') && i + 2 < expandidas.length && RE_DUV_SEP_TAB.test(expandidas[i + 2]);
+    const proxPar = !soEspacoAscii(prox) && !proxBloco && !proxTabela;
+    if (linhaPar && proxPar && !limpa.endsWith('  ') && !limpa.endsWith('\\')) saida.push(`${limpa}  `);
+    else saida.push(limpa);
+  }
+  // Evita que um separador `---` (mesmo com U+FEFF) na linha 1 vire frontmatter YAML colapsado em markdown-doc.js
+  if (saida.length && saida[0].trim() === '---') saida[0] = saida[0].replace('---', '***');
+  return saida.join('\n');
+}
+
+function renderizarFallbackLongo(alvo, bruto) {
+  const p = h('p');
+  revelarEm(p, bruto.slice(0, 16000));
+  alvo.replaceChildren(p, h('p.apoio', 'Texto da dúvida resumido por exceder o limite de exibição.'));
+  alvo.setAttribute('data-md-duvida', '1');
+  return alvo;
+}
+
+/**
+ * Renderiza o corpo de uma dúvida com o parser Markdown seguro do portal (CSP + Trusted Types + M-73).
+ */
+export function renderizarTextoDuvida(alvo, texto) {
+  if (!alvo) return alvo;
+  const bruto = String(texto ?? '');
+  if (bytesUtf8(bruto) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
+  const preparado = prepararMarkdownDuvida(bruto);
+  if (bytesUtf8(preparado) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
+  const res = renderizarMarkdown(preparado, { maxBytes: MAX_BYTES_DUV, maxNos: 2000, maxProf: 16 });
+  // Links internos sem handler em Por ti viram referência textual/code (nunca <a> clicável morto)
+  for (const a of [...res.el.querySelectorAll('a.md-link-interno')]) {
+    const cam = a.getAttribute('data-caminho-rel');
+    if (cam) {
+      const sp = h('span.duv-ref-arq');
+      const rotulo = (a.textContent || '').trim();
+      const cod = h('code');
+      revelarEm(cod, cam);
+      if (rotulo && rotulo !== cam) {
+        for (const f of [...a.childNodes]) sp.append(f);
+        sp.append(document.createTextNode(' ('), cod, document.createTextNode(')'));
+      } else {
+        sp.append(cod);
+      }
+      a.replaceWith(sp);
+    } else {
+      const href = a.getAttribute('href') || '';
+      const slug = href.startsWith('#') ? href.slice(1) : '';
+      const temAlvo = slug && res.titulos.some((t) => t.id === slug || t.id.endsWith(`-${slug}`));
+      if (!temAlvo) {
+        const sp = h('span');
+        for (const f of [...a.childNodes]) sp.append(f);
+        a.replaceWith(sp);
+      }
+    }
+  }
+  alvo.replaceChildren(...[...res.el.childNodes]);
+  alvo.setAttribute('data-md-duvida', '1');
+  return alvo;
+}
+
+const souPessoa = () => !estado.eu || !estado.eu.tipo_ator || estado.eu.tipo_ator === 'pessoa';
+
+function revelado(tag, texto) {
+  const el = h(tag);
+  revelarEm(el, texto);
+  return el;
+}
+
+/** Estado do módulo por vista (dados do núcleo, situação de carga, filtro e paginação de avisos). */
+function novoEstado() {
+  return {
+    dados: { duvidas: [], avisos: [], envios: [] },
+    situacao: { duvidas: 'nunca', avisos: 'nunca', envios: 'nunca' }, // nunca | carregando | ok | erro | ausente
+    erro: {},
+    em: 0,
+    filtroAvisos: 'nao_lidos',
+    avisosCursor: null,
+    avisosContadores: null,
+    avisosSeq: 0,
+    avisosMaisSeq: 0, // pedido da página seguinte em voo (0 = nenhum)
+    avisosRecargaPendente: false,
+    avisosFiltroLista: null, // filtro da lista que está na tela: a recarga só funde com a lista do mesmo filtro
+    avisosExpandidos: new Set(),
+    carregando: null,
+  };
+}
+
+export function ligar(v) {
+  if (!v || v.n3a) return;
+  garantirCss();
+  ligarSimbolos(estado.sessoes);
+  garantirCssLembrete();
+  ligarCasca();
+  iniciarTextoChat();
+  const st = novoEstado();
+  v.n3a = st;
+  v.enriquecerDuvida = renderizarTextoDuvida;
+  // sub-aba Envios ao lado das que já existem
+  const primeira = v.abas.values().next().value;
+  const barra = primeira && primeira.bt.parentNode;
+  if (barra && !v.abas.has('envios')) {
+    const cont = h('span.sub-cont', '0');
+    const bt = h('button.sub-aba', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-subvista': 'envios' }, 'Envios', ' ', cont);
+    bt.addEventListener('click', () => {
+      v.subvista = 'envios';
+      estado.subvista.porti = 'envios';
+      for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
+      v.render();
+    });
+    const resp = v.abas.get('respondidas');
+    inserirAntes(barra, bt, resp && resp.bt);
+    v.abas.set('envios', { bt, cont });
+  }
+  const definirOrig = v.definirSubvista.bind(v);
+  v.definirSubvista = (id) => {
+    if (id === 'envios') {
+      v.subvista = 'envios';
+      estado.subvista.porti = 'envios';
+      for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
+      return v.render();
+    }
+    return definirOrig(id);
+  };
+  const renderOrig = v.render.bind(v);
+  v.render = () => {
+    if (v.subvista === 'envios') {
+      // a base não conhece Envios: a contagem dela roda, mas o corpo é só nosso
+      const sub = v.subvista;
+      v.subvista = 'permissoes';
+      renderOrig();
+      v.subvista = sub;
+      limpar(v.corpo);
+    } else renderOrig();
+    depoisDoRender(v);
+  };
+  ouvir('n3a-porti', () => {
+    if (v.raiz && v.raiz.isConnected === false) return;
+    carregar(v, true);
+  });
+  ouvir('n3a-situacao', () => {
+    if (v.raiz && v.raiz.isConnected === false) return;
+    v.render();
+  });
+  // a largura (e a fonte, quando termina de carregar) muda quantas linhas o detalhe do aviso ocupa
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', () => agendarAjusteVerMais(v));
+  }
+  if (typeof document !== 'undefined' && document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(() => agendarAjusteVerMais(v), () => {});
+  }
+  const cancelarDesfazeres = () => {
+    if (!st.desfazeres) return;
+    for (const fn of st.desfazeres) fn(false);
+    st.desfazeres.clear();
+  };
+  ouvir('estado-limpo', () => {
+    cancelarDesfazeres();
+    limparEnvios();
+    estado.n3aPorTiAvisos = null;
+    estado.n3aPorTi = null;
+    Object.assign(st, novoEstado());
+    if (st.secao) st.secao.replaceChildren();
+  });
+  ouvir('area-trocada', () => {
+    cancelarDesfazeres();
+    estado.n3aPorTiAvisos = null;
+    estado.n3aPorTi = null;
+    Object.assign(st, novoEstado());
+  });
+  // P2 · "Desfazer" de 3 s também nas dúvidas de clique único do Orquestrador (/api/orq) — nunca em permissao.js.
+  if (typeof v.cartaoDuvida === 'function') {
+    const cartaoOrqOrig = v.cartaoDuvida.bind(v);
+    v.cartaoDuvida = (d) => {
+      const li = cartaoOrqOrig(d);
+      const art = li && li.querySelector ? li.querySelector('article[data-duvida]') : null;
+      if (!art) return li;
+      const acoesEl = art.querySelector('.duv-acoes');
+      const campo = acoesEl && acoesEl.querySelector('input.campo');
+      const btResp = acoesEl && acoesEl.querySelector('button.primario');
+      const acoesBts = acoesEl ? [...acoesEl.querySelectorAll('button')] : [];
+      let ativo = null;
+      const travarLivre = (tr) => {
+        if (campo) campo.disabled = tr;
+        for (const b of acoesBts) b.disabled = tr;
+      };
+      if (campo && btResp) {
+        campo.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !ativo && !btResp.disabled) {
+            e.preventDefault();
+            if (typeof btResp.click === 'function') btResp.click();
+          }
+        });
+      }
+      const opsWrap = art.querySelector('.perm-opcoes');
+      if (!opsWrap) return li;
+      const bts = [...opsWrap.querySelectorAll('button')];
+      if (!bts.length) return li;
+      const slotDesf = h('div.n3a-desfazer-slot', { hidden: true });
+      opsWrap.after(slotDesf);
+      for (const bOrig of bts) {
+        const opTexto = bOrig.textContent || '';
+        const bNovo = botao(opTexto, { classe: 'pequeno', 'data-opcao-orq': opTexto }, () => {
+          if (ativo) return;
+          for (const b of opsWrap.querySelectorAll('button')) b.disabled = true;
+          travarLivre(true);
+          st.desfazeres ||= new Set();
+          ativo = criarContagemDesfazer({
+            rotulo: opTexto,
+            duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
+            cont: slotDesf,
+            aoConfirmar: async () => {
+              if (ativo) st.desfazeres.delete(ativo.cancelar);
+              ativo = null;
+              try {
+                await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo: { resposta: opTexto }, chave: `orq-duv-${d.id}-${Date.now()}` });
+                d.respondida = true;
+                d.estado = 'respondida';
+                avisar('Dúvida respondida.');
+                emitir('orq-estado');
+                emitir('contador');
+                v.render();
+              } catch (e) {
+                for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
+                travarLivre(false);
+                avisar(mensagemAmigavel(e), true);
+              }
+            },
+            aoDesfazer: () => {
+              if (ativo) st.desfazeres.delete(ativo.cancelar);
+              ativo = null;
+              for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
+              travarLivre(false);
+              avisar('Envio cancelado.');
+            },
+          });
+          st.desfazeres.add(ativo.cancelar);
+        });
+        bOrig.replaceWith(bNovo);
+      }
+      return li;
+    };
+  }
+  if (estado.subvista && estado.subvista.porti === 'envios') v.definirSubvista('envios');
+  else v.render();
+}
+
+function depoisDoRender(v) {
+  const st = v.n3a;
+  const vis = vistaVisivel(v.raiz);
+  if (vis && Date.now() - st.em > RECARGA_MS) carregar(v);
+  contadores(v);
+  const sub = v.subvista;
+  if (vis) setTimeout(() => marcarVistos(v), 0);
+  if (sub === 'envios') return limpar(v.corpo, secaoEnvios(v));
+  if (sub === 'duvidas') return anexarSecao(v, secaoDuvidas(v, false));
+  if (sub === 'avisos') {
+    anexarSecao(v, secaoAvisos(v));
+    return agendarAjusteVerMais(v);
+  }
+  // Fatia R: coordenadora com erro, retornos guardados e passagem de bastão (fluxo.coordenacao)
+  if (sub === 'paradas') return anexarSecao(v, secaoCoordenacao(() => v.render()));
+  if (sub === 'tudo') {
+    anexarSecao(v, secaoCoordenacao(() => v.render()));
+    const partes = [];
+    const secOk = secaoEsperandoOk(v);
+    if (secOk) partes.push(secOk);
+    if (st.dados.duvidas.length) partes.push(secaoDuvidas(v, true));
+    const envs = st.dados.envios.filter(pendenteEnvio);
+    if (envs.length) partes.push(secaoEnvios(v, true));
+    if (partes.length) anexarSecao(v, h('div.n3a-porti-tudo', partes));
+  }
+}
+
+/**
+ * M1-WIRE-2a (CM-25.3): o que está na tela visível vira leitura (dúvida, entrega, permissão), uma vez
+ * por item, com o cursor global de agora; assim os outros aparelhos tiram o aviso. Só pessoa marca.
+ */
+export function marcarVistos(v) {
+  const cursor = estado.cursorGlobal;
+  if (!souPessoa() || !vistaVisivel(v.raiz) || !/^g1:\d+$/.test(cursor || '')) return 0;
+  const st = v.n3a;
+  const sub = v.subvista;
+  const itens = [];
+  if (sub === 'duvidas' || sub === 'tudo') for (const d of st.dados.duvidas) if (d && !d.respondida) itens.push(['duvida', d.id]);
+  if (sub === 'envios' || sub === 'tudo') for (const e of st.dados.envios.filter(pendenteEnvio)) itens.push(['entrega', e.id]);
+  if (sub === 'permissoes' || sub === 'tudo') for (const el of v.corpo.querySelectorAll('[data-pedido]')) itens.push(['permissao', el.getAttribute('data-pedido')]);
+  let n = 0;
+  for (const [tipo, id] of itens) {
+    if (id === null || id === undefined) continue;
+    n++;
+    marcarLeitura(tipo, String(id), cursor, { soUmaVez: true }).catch(() => {});
+  }
+  return n;
+}
+
+/** Seção do núcleo vai depois do que a base desenhou; o estado vazio da base sai se houver itens. */
+function anexarSecao(v, secao) {
+  if (!secao) return;
+  const temItens = secao.querySelector && secao.querySelector('.porti-item');
+  if (temItens) for (const vazio of [...v.corpo.querySelectorAll('.estado-vazio, .vazio')]) vazio.remove();
+  else if (v.corpo.querySelector('.porti-item, .estado-vazio, .vazio')) {
+    // a base já mostra algo (itens ou vazio): a seção do núcleo só entra se tiver o que mostrar ou estado próprio
+    if (!secao.hasAttribute('data-estado-n3a')) return;
+  }
+  v.corpo.append(secao);
+}
+
+/**
+ * Reúne itens que estão "Esperando teu ok" em Por ti › Tudo:
+ * entregas `pronta`/`falhou` de `estado.orqEstado.entregas` + sessões com `orqEsperandoOk(s.orq)`
+ * (respeitando `esperando_ok: false` explícito), deduplicadas contra envios pendentes de `/api/v1/por-ti/envios`.
+ */
+export function coletarEsperandoOk({
+  orqEstado = estado.orqEstado,
+  sessoes = [...estado.sessoes.values()],
+  enviosPendentes = [],
+} = {}) {
+  const envIds = new Set();
+  const envSessoes = new Set();
+  for (const ev of Array.isArray(enviosPendentes) ? enviosPendentes : []) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.id !== undefined && ev.id !== null && String(ev.id) !== '') envIds.add(String(ev.id));
+    if (ev.entrega_id !== undefined && ev.entrega_id !== null && String(ev.entrega_id) !== '') envIds.add(String(ev.entrega_id));
+    if (ev.sessao) envSessoes.add(String(ev.sessao));
+    if (ev.conversa_id !== undefined && ev.conversa_id !== null && String(ev.conversa_id) !== '') envSessoes.add(String(ev.conversa_id));
+  }
+
+  const listaSessoes = Array.isArray(sessoes) ? sessoes.filter(Boolean) : [];
+  const entregas = orqEstado && Array.isArray(orqEstado.entregas) ? orqEstado.entregas : [];
+  const itens = [];
+  const sessoesIncluidas = new Set();
+
+  for (const e of entregas) {
+    if (!e || (e.estado !== 'pronta' && e.estado !== 'falhou')) continue;
+    const eid = e.id !== undefined && e.id !== null ? String(e.id) : '';
+    const eCid = e.conversa_id !== undefined && e.conversa_id !== null ? String(e.conversa_id) : '';
+    if (eid && envIds.has(eid)) continue;
+    if (e.sessao && envSessoes.has(String(e.sessao))) continue;
+    if (eCid && envSessoes.has(eCid)) continue;
+
+    const sesMatch = listaSessoes.find((s) => entregaLigaSessao(e, s)) || null;
+    const sid = sesMatch ? sesMatch.sessao : (e.sessao ? String(e.sessao) : '');
+    if (sid && envSessoes.has(sid)) continue;
+    if (sid) sessoesIncluidas.add(sid);
+
+    const falhou = e.estado === 'falhou';
+    itens.push({
+      tipo: 'entrega',
+      chave: `ent:${eid || sid || itens.length}`,
+      entrega: e,
+      sessao: sid,
+      tom: falhou ? 'erro' : 'vez',
+      selo: falhou ? 'Falhou ao subir' : 'Pronta para subir',
+      titulo: txt(e.produto || e.repo || (eid ? `Entrega #${eid}` : 'Entrega')),
+      detalhe: txt(e.muda || e.resultado || e.branch),
+      agente: sesMatch ? txt(sesMatch.agente) : '',
+      quando: e.atualizado_em || e.criado_em || null,
+    });
+  }
+
+  for (const s of listaSessoes) {
+    const o = s.orq && typeof s.orq === 'object' ? s.orq : null;
+    if (!o || !orqEsperandoOk(o)) continue;
+    const sid = String(s.sessao || '');
+    if (!sid || sessoesIncluidas.has(sid)) continue;
+    if (envSessoes.has(sid)) continue;
+    if (o.conversa_id !== undefined && o.conversa_id !== null && envSessoes.has(String(o.conversa_id))) continue;
+    sessoesIncluidas.add(sid);
+
+    const motivo = motivoEsperaSessao(s, orqEstado);
+    const maeTit = txt(o.mae_titulo).trim();
+    itens.push({
+      tipo: 'sessao',
+      chave: `ses:${sid}`,
+      sessaoObj: s,
+      sessao: sid,
+      motivo,
+      tom: 'vez',
+      selo: rotuloEsperandoOk(motivo),
+      titulo: txt(s.titulo) || sid,
+      detalhe: maeTit ? `Conversa filha de ${maeTit}` : '',
+      agente: txt(s.agente),
+      quando: s.ultima_atividade || null,
+    });
+  }
+
+  return itens;
+}
+
+function secaoEsperandoOk(v) {
+  const itens = coletarEsperandoOk({
+    orqEstado: estado.orqEstado,
+    sessoes: [...estado.sessoes.values()],
+    enviosPendentes: v.n3a.dados.envios.filter(pendenteEnvio),
+  });
+  if (!itens.length) return null;
+  return h('section.n3a-porti-sec.n3a-ok-sec', { 'aria-label': 'Esperando teu ok', 'data-secao-porti': 'esperando-ok' },
+    h('h2', 'Esperando teu ok'),
+    h('ul.lista', itens.map((it) => {
+      const acoes = [];
+      if (it.sessao) {
+        acoes.push(botao('Abrir conversa', {
+          classe: 'primario pequeno',
+          'data-acao': 'ok-abrir-conversa',
+          'data-abrir-sessao': it.sessao,
+        }, (e) => emitir('abrir-sessao', { sessao: it.sessao, origem: e.currentTarget })));
+      }
+      if (it.tipo === 'entrega' || it.motivo === 'subir') {
+        acoes.push(botao('Ver em Subir', {
+          classe: it.sessao ? 'pequeno' : 'primario pequeno',
+          'data-acao': 'ok-ver-subir',
+        }, () => emitir('navegar', { vista: 'subir' })));
+      }
+      return h('li.porti-item',
+        h('article.cartao.n3a-ok-card', { 'data-tom': it.tom, 'data-esperando-ok-item': it.chave },
+          h('div.n3a-ok-cab',
+            h(`span.selo.${it.tom}`, it.selo),
+            it.agente ? h('span.agente-nome', `@${it.agente}`) : null,
+            it.quando ? h('span.apoio', tempoRelativo(it.quando)) : null,
+          ),
+          revelado('strong.n3a-ok-tit', it.titulo),
+          it.detalhe ? revelado('p.n3a-ok-det', it.detalhe.slice(0, 400)) : null,
+          acoes.length ? h('div.n3a-ok-acoes', acoes) : null,
+        ));
+    })),
+  );
+}
+
+/** Não lidos da pessoa segundo o servidor (`contadores.nao_lidos_total`); null quando não veio contador. */
+export function totalNaoLidosServidor(st) {
+  const c = st && st.avisosContadores;
+  const bruto = c && typeof c === 'object' ? c.nao_lidos_total : undefined;
+  if (bruto === null || bruto === undefined || bruto === '' || typeof bruto === 'boolean') return null;
+  const n = Number(bruto);
+  return Number.isFinite(n) ? Math.max(0, n) : null;
+}
+
+function contadores(v) {
+  const st = v.n3a;
+  const nDuv = st.dados.duvidas.filter((d) => d && !d.respondida).length;
+  const totalServidor = totalNaoLidosServidor(st);
+  const nAv = totalServidor === null
+    ? st.dados.avisos.filter((a) => a && !a.lido && !a.lido_em).length
+    : totalServidor;
+  const envPendentes = st.dados.envios.filter(pendenteEnvio);
+  const nEnv = envPendentes.length;
+  const nOk = coletarEsperandoOk({
+    orqEstado: estado.orqEstado,
+    sessoes: [...estado.sessoes.values()],
+    enviosPendentes: envPendentes,
+  }).length;
+  const somar = (id, n) => {
+    const a = v.abas.get(id);
+    if (!a) return;
+    if (id === 'envios') a.cont.textContent = String(n);
+    else a.cont.textContent = String((Number(a.cont.textContent) || 0) + n);
+  };
+  somar('duvidas', nDuv);
+  somar('avisos', nAv);
+  somar('envios', nEnv);
+  somar('tudo', nDuv + nEnv + nOk + contarPrecisaAcao(estado.orqEstado));
+  // Sino (n3a-lembrete.js, contarAvisosSinoUnificado): com o total do servidor vai só o número, que é da
+  // pessoa; a lista carregada depende do filtro escolhido e das páginas já trazidas (dava 50 no sino com
+  // 56 não lidos, ou 3 em "Precisa de ti"). Sem contador, a lista segue indo para a contagem com dedupe.
+  estado.n3aPorTiAvisos = totalServidor === null ? st.dados.avisos : null;
+  const assinCont = `${nDuv}|${nAv}|${nEnv}|${nOk}`;
+  if (assinCont !== st.assinContAnterior) {
+    st.assinContAnterior = assinCont;
+    estado.n3aPorTi = { duvidas: nDuv, avisos: nAv, envios: nEnv, esperandoOk: nOk };
+    emitir('contador');
+  }
+}
+
+const pendenteEnvio = (e) => e && (!e.situacao || e.situacao === 'pendente');
+
+function normalizarListaAvisos(dados) {
+  const lista = Array.isArray(dados && dados.itens)
+    ? dados.itens
+    : Array.isArray(dados && dados.avisos)
+      ? dados.avisos
+      : [];
+  for (const a of lista) {
+    if (a && (a.lido_em !== null && a.lido_em !== undefined && a.lido_em !== '' && a.lido_em !== 0)) a.lido = true;
+  }
+  return lista;
+}
+
+/**
+ * Busca a página 1 (troca de filtro) ou a página seguinte (`mais: true`) de avisos com `filtro`, `cursor` e
+ * `limite`. A marca da página seguinte tem dono: só o pedido que a ligou a desliga, então troca de filtro
+ * ou recarga no meio não deixam o botão preso em "Carregando…".
+ */
+export async function carregarAvisos(v, { mais = false, limite = LIMITE_AVISOS } = {}) {
+  const st = v && v.n3a;
+  if (!st) return false;
+  if (mais && (!st.avisosCursor || st.avisosMaisSeq)) return false;
+  const ger = estado.geracaoArea;
+  const filtroPedido = st.filtroAvisos;
+  const seq = ++seqAvisos;
+  st.avisosSeq = seq;
+  st.avisosMaisSeq = mais ? seq : 0;
+  if (!mais) {
+    st.avisosCursor = null;
+    st.avisosRecargaPendente = false;
+    if (st.situacao.avisos !== 'ausente') st.situacao.avisos = 'carregando';
+  }
+  v.render();
+  const url = urlAvisos({ filtro: filtroPedido, cursor: mais ? st.avisosCursor : '', limite });
+  try {
+    const { dados } = await chamar(url);
+    if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return false;
+    const novos = normalizarListaAvisos(dados);
+    if (mais) {
+      const vistos = new Set(st.dados.avisos.map((x) => (x && x.id !== undefined && x.id !== null ? String(x.id) : '')));
+      for (const a of novos) {
+        const chave = a && a.id !== undefined && a.id !== null ? String(a.id) : '';
+        if (chave && vistos.has(chave)) continue;
+        if (chave) vistos.add(chave);
+        st.dados.avisos.push(a);
+      }
+    } else {
+      st.dados.avisos = novos;
+    }
+    st.avisosCursor = typeof dados.proximo_cursor === 'string' && dados.proximo_cursor ? dados.proximo_cursor : null;
+    if (!mais) st.avisosFiltroLista = filtroPedido;
+    if (dados.contadores && typeof dados.contadores === 'object') st.avisosContadores = dados.contadores;
+    st.situacao.avisos = 'ok';
+    return true;
+  } catch (e) {
+    if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return false;
+    if (mais) {
+      if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`, true);
+    } else if (e instanceof ErroApi && (e.status === 404 || e.status === 501)) {
+      st.situacao.avisos = 'ausente';
+    } else if (!(e instanceof ErroApi && e.status === 401)) {
+      st.situacao.avisos = 'erro';
+      st.erro.avisos = e;
+    }
+    return false;
+  } finally {
+    const eraMais = st.avisosMaisSeq === seq;
+    if (eraMais) st.avisosMaisSeq = 0;
+    if (st.avisosSeq === seq) v.render();
+    // recarga que chegou com a página seguinte em voo esperou a vez: roda agora
+    if (eraMais && st.avisosRecargaPendente) {
+      st.avisosRecargaPendente = false;
+      carregar(v, true);
+    }
+  }
+}
+
+/** Busca as 3 listas do núcleo. Rota ausente (404/501) vira "ausente", sem erro na tela. */
+export async function carregar(v, forcar = false) {
+  const st = v.n3a;
+  if (!st || (st.carregando && !forcar)) return st && st.carregando;
+  st.em = Date.now();
+  const area = estado.areaAtiva ? `?area=${enc(estado.areaAtiva)}` : '';
+  const ger = estado.geracaoArea;
+  for (const k of SUBS) if (st.situacao[k] === 'nunca') st.situacao[k] = 'carregando';
+  st.carregando = Promise.all(SUBS.map(async (k) => {
+    if (st.situacao[k] === 'ausente' && !forcar) return;
+    if (k === 'avisos') {
+      // página seguinte em voo: esta rodada não a atropela (a resposta dela seria descartada); roda quando ela fechar
+      if (st.avisosMaisSeq) {
+        st.avisosRecargaPendente = true;
+        return;
+      }
+      const seq = ++seqAvisos;
+      st.avisosSeq = seq;
+      // recarrega o que a pessoa já tinha na tela (até o teto do servidor), não só a primeira página
+      // a lista na tela pode ser de outro filtro (a troca ainda em voo): aí não se funde nem se mede por ela
+      const filtroPedido = st.filtroAvisos;
+      const mesmoFiltro = st.avisosFiltroLista === filtroPedido;
+      const limite = mesmoFiltro ? Math.max(LIMITE_AVISOS, Math.min(MAX_LIMITE_AVISOS, st.dados.avisos.length)) : LIMITE_AVISOS;
+      try {
+        const { dados } = await chamar(urlAvisos({ filtro: st.filtroAvisos, limite }));
+        if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return;
+        const fundida = fundirRecargaAvisos(mesmoFiltro ? st.dados.avisos : [], normalizarListaAvisos(dados), dados.proximo_cursor, mesmoFiltro ? st.avisosCursor : null);
+        st.avisosFiltroLista = filtroPedido;
+        st.dados.avisos = fundida.avisos;
+        st.avisosCursor = fundida.cursor;
+        if (dados.contadores && typeof dados.contadores === 'object') st.avisosContadores = dados.contadores;
+        st.situacao.avisos = 'ok';
+      } catch (e) {
+        if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return;
+        if (e instanceof ErroApi && (e.status === 404 || e.status === 501)) st.situacao.avisos = 'ausente';
+        else if (!(e instanceof ErroApi && e.status === 401)) {
+          st.situacao.avisos = 'erro';
+          st.erro.avisos = e;
+        }
+      }
+      return;
+    }
+    try {
+      const { dados } = await chamar(`/api/v1/por-ti/${k}${area}`);
+      if (ger !== estado.geracaoArea) return;
+      st.dados[k] = Array.isArray(dados[k]) ? dados[k] : Array.isArray(dados.itens) ? dados.itens : [];
+      st.situacao[k] = 'ok';
+    } catch (e) {
+      if (e instanceof ErroApi && (e.status === 404 || e.status === 501)) st.situacao[k] = 'ausente';
+      else if (!(e instanceof ErroApi && e.status === 401)) {
+        st.situacao[k] = 'erro';
+        st.erro[k] = e;
+      }
+    }
+  })).finally(() => {
+    st.carregando = null;
+    // sempre pela render: a base zera os contadores e só então somamos os do núcleo (sem contar em dobro)
+    v.render();
+  });
+  return st.carregando;
+}
+
+function estadoCarga(v, k, vazioTit, vazioTxt) {
+  const st = v.n3a;
+  const s = st.situacao[k];
+  if (s === 'carregando' || s === 'nunca') {
+    return h('div.esqueleto.n3a-porti-esq', { 'aria-busy': 'true', 'aria-label': 'Carregando', 'data-estado-n3a': 'carregando' }, h('div.esqueleto-item'), h('div.esqueleto-item'));
+  }
+  if (s === 'erro') {
+    const e = st.erro[k];
+    return h('div.bloco-erro', { role: 'alert', 'data-estado-n3a': 'erro' },
+      h('strong', mensagemAmigavel(e)),
+      h('span.codigo', e instanceof ErroApi ? `código: ${e.codigo}${e.status ? ` · HTTP ${e.status}` : ''}` : 'código: desconhecido'),
+      h('div.acoes', botao('Tentar novamente', { classe: 'primario', 'data-acao': 'porti-repetir' }, () => carregar(v, true))));
+  }
+  if (s === 'ausente') return null;
+  return vazioTit ? h('div.estado-vazio', { 'data-estado-n3a': 'vazio', 'data-vazio': `n3a-${k}` }, h('h2', vazioTit), h('p', vazioTxt)) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Dúvidas
+// ---------------------------------------------------------------------------
+function secaoDuvidas(v, compacta) {
+  const st = v.n3a;
+  const lista = st.dados.duvidas.filter((d) => d && !d.respondida);
+  if (!lista.length) return compacta ? null : estadoCarga(v, 'duvidas', '', '');
+  return h('section.n3a-porti-sec', { 'aria-label': 'Dúvidas dos agentes (núcleo)' },
+    h('ul.lista', lista.map((d) => h('li.porti-item', cartaoDuvida(v, d)))));
+}
+
+function cartaoDuvida(v, d) {
+  st0(v).cartoes ||= new Map();
+  const chave = `d:${d.id}`;
+  const antigo = v.n3a.cartoes.get(chave);
+  // anti-clobbering: o cartão (com o que já foi digitado) é reaproveitado entre recargas
+  if (antigo && antigo.assin === assin(d)) return antigo.el;
+  const campo = h('input.campo', { type: 'text', maxlength: '20000', placeholder: 'Responder…', 'aria-label': `Resposta para a dúvida ${txt(d.titulo || d.pergunta)}` });
+  if (antigo) campo.value = antigo.campo.value;
+  const erro = h('div.alerta', { role: 'alert', hidden: true });
+  const int = new Intencao();
+  const responder = async (corpoExtra) => {
+    if (!souPessoa()) return mostrar(erro, 'Só uma pessoa responde dúvidas (S-24).');
+    const corpo = { ...corpoExtra, origem_entrada: 'app' };
+    if (typeof d.resumo === 'string') corpo.resumo = d.resumo;
+    if (typeof d.visto_ate_evento_id === 'string') corpo.visto_ate_evento_id = d.visto_ate_evento_id;
+    try {
+      const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
+      if (r) {
+        d.respondida = true;
+        avisar('Dúvida respondida.');
+        v.render();
+      }
+    } catch (e) {
+      if (!(e instanceof ErroApi && e.status === 401)) mostrar(erro, `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`);
+    }
+  };
+  const ops = Array.isArray(d.opcoes) ? d.opcoes.filter((o) => o && (typeof o === 'string' || typeof o.id === 'string')).slice(0, 12) : [];
+  const slotDesfazer = h('div.n3a-desfazer-slot', { hidden: true });
+  let desfazerAtivo = null;
+  let opsEl = null;
+  const btResponder = botao('Responder', { classe: 'primario pequeno', 'data-acao': 'duvida-responder' }, () => enviarLivre());
+  const travarOpcoes = (tr) => {
+    if (opsEl) for (const bt of opsEl.querySelectorAll('button')) bt.disabled = tr;
+    campo.disabled = tr;
+    btResponder.disabled = tr;
+  };
+  const escolherOpcao = (id, rotulo) => {
+    if (!souPessoa()) return mostrar(erro, 'Só uma pessoa responde dúvidas (S-24).');
+    if (desfazerAtivo) return;
+    travarOpcoes(true);
+    v.n3a.desfazeres ||= new Set();
+    desfazerAtivo = criarContagemDesfazer({
+      rotulo,
+      duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
+      cont: slotDesfazer,
+      aoConfirmar: () => {
+        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
+        desfazerAtivo = null;
+        responder({ opcoes: [id] }).finally(() => {
+          if (!d.respondida) travarOpcoes(false);
+        });
+      },
+      aoDesfazer: () => {
+        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
+        desfazerAtivo = null;
+        travarOpcoes(false);
+        avisar('Envio cancelado.');
+      },
+    });
+    v.n3a.desfazeres.add(desfazerAtivo.cancelar);
+  };
+  opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o) => {
+    const id = typeof o === 'string' ? o : o.id;
+    const rotulo = typeof o === 'string' ? o : txt(o.rotulo, o.id);
+    const b = botao('', { classe: 'pequeno', 'data-opcao': id }, () => escolherOpcao(id, rotulo));
+    revelarEm(b, rotulo);
+    return b;
+  })) : null;
+  const enviarLivre = () => {
+    if (desfazerAtivo || campo.disabled) return;
+    const t = campo.value.trim();
+    if (t) responder({ texto: t });
+  };
+  campo.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !desfazerAtivo && !campo.disabled) {
+      e.preventDefault();
+      enviarLivre();
+    }
+  });
+  const titTxt = cortarPontas(txt(d.titulo));
+  const pergTxt = cortarPontas(txt(d.pergunta));
+  const textoPerg = titTxt && pergTxt && titTxt !== pergTxt
+    ? `${titTxt}\n\n${pergTxt}`
+    : (titTxt || pergTxt || 'Dúvida sem descrição');
+  const pergEl = h('div.duv-pergunta');
+  renderizarTextoDuvida(pergEl, textoPerg);
+  let ctxEl = null;
+  const ctxBruto = txt(d.contexto);
+  if (ctxBruto.trim()) {
+    ctxEl = h('div.duv-contexto.n3a-contexto');
+    renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
+  }
+  const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
+    h('div.perm-cab',
+      criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
+      h('div.perm-id',
+        h('div.perm-titulo', d.agente ? `@${txt(d.agente)}` : 'Dúvida'),
+        h('div.perm-sessao',
+          d.agente ? h('span.selo.vez', 'Dúvida') : null,
+          d.origem ? h('span.selo', txt(d.origem)) : null,
+          d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null))),
+    pergEl,
+    ctxEl,
+    opsEl,
+    slotDesfazer,
+    souPessoa() ? h('div.acoes.duv-acoes', campo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
+    erro,
+    d.sessao ? h('div.acoes', botao('Abrir conversa', { classe: 'fantasma pequeno', 'data-abrir-sessao': txt(d.sessao) }, (e) => emitir('abrir-sessao', { sessao: d.sessao, origem: e.currentTarget }))) : null,
+  );
+  v.n3a.cartoes.set(chave, { el, campo, assin: assin(d) });
+  return el;
+}
+
+const st0 = (v) => v.n3a;
+const assin = (x) => JSON.stringify([x.id, x.titulo, x.pergunta, x.contexto, x.opcoes, x.situacao, x.lido, x.respondida]);
+// Envio: qualquer mudança no que sai (destino, assunto, canal, prévia, resumo) refaz o cartão e
+// volta ao passo 1; "Sim, enviar agora" nunca confirma um conteúdo que a pessoa não viu.
+const assinEnvio = (x) => JSON.stringify([x.id, x.situacao, x.canal, x.destinatario, x.destino, x.assunto, x.previa, x.conteudo, x.resumo, x.agente, x.app]);
+const mostrar = (el, m) => {
+  el.hidden = !m;
+  el.textContent = m || '';
+};
+
+// ---------------------------------------------------------------------------
+// Avisos
+// ---------------------------------------------------------------------------
+function rotuloFiltroAviso(st, id, rotBase, todos) {
+  const c = st.avisosContadores;
+  if (id === 'nao_lidos') {
+    const total = totalNaoLidosServidor(st);
+    const n = total === null ? todos.filter((a) => !a.lido && !a.lido_em).length : total;
+    return `${rotBase} (${n})`;
+  }
+  if (id === 'rotinas' && c && Number.isFinite(Number(c.nao_lidos_rotinas)) && Number(c.nao_lidos_rotinas) > 0) {
+    return `${rotBase} (${Number(c.nao_lidos_rotinas)})`;
+  }
+  if (id === 'precisa_de_ti') {
+    const nLocal = todos.filter((a) => !a.lido && !a.lido_em && avisoPrecisaAtencao(a)).length;
+    const nCrit = c && Number.isFinite(Number(c.nao_lidos_criticos)) ? Number(c.nao_lidos_criticos) : 0;
+    const n = Math.max(nLocal, nCrit);
+    return n > 0 ? `${rotBase} (${n})` : rotBase;
+  }
+  if (id === 'todos' && st.filtroAvisos === 'todos' && st.situacao.avisos === 'ok') {
+    return st.avisosCursor ? `${rotBase} (${todos.length}+)` : `${rotBase} (${todos.length})`;
+  }
+  return rotBase;
+}
+
+function secaoAvisos(v) {
+  const st = v.n3a;
+  const todos = st.dados.avisos.filter(Boolean);
+  const lista = filtrarAvisosLocal(todos, st.filtroAvisos);
+  const naoLidosVisiveis = lista.filter((a) => !a.lido && !a.lido_em);
+  const idsInfo = idsMarcaveisEmLote(naoLidosVisiveis);
+  const naoLidosAtencao = naoLidosVisiveis.filter((a) => avisoPrecisaAtencao(a));
+  const filtro = h('div.n3a-filtro', { role: 'radiogroup', 'aria-label': 'Filtro de avisos' },
+    FILTROS_AVISOS.map(([id, rot]) => {
+      const b = botao(rotuloFiltroAviso(st, id, rot, todos), { classe: 'pequeno', role: 'radio', 'aria-checked': st.filtroAvisos === id ? 'true' : 'false', 'data-filtro': id }, () => {
+        if (st.filtroAvisos === id) return;
+        st.filtroAvisos = id;
+        st.avisosCursor = null;
+        carregarAvisos(v, { mais: false });
+      });
+      return b;
+    }));
+  const acaoLote = !souPessoa()
+    ? null
+    : idsInfo.length
+      ? botao('Marcar todos como lidos', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'avisos-lidos',
+        title: naoLidosAtencao.length ? 'Marca avisos informativos como lidos; atenção e críticos ficam abertos para confirmação individual' : undefined,
+      }, () => marcarLidos(v, idsInfo, { preservouAtencao: naoLidosAtencao.length }))
+      : naoLidosAtencao.length
+        ? h('span.apoio.n3a-avisos-nota', { 'data-nota-atencao': '1' }, 'Avisos de atenção e críticos são confirmados um a um.')
+        : null;
+  const topo = h('div.n3a-porti-topo', filtro, acaoLote, h('span.n3a-push-slot'));
+  preencherPush(topo.querySelector('.n3a-push-slot'));
+  const carga = st.situacao.avisos === 'ok' ? null : estadoCarga(v, 'avisos', '', '');
+  if (st.situacao.avisos === 'ausente') return h('section.n3a-porti-sec', { 'data-estado-n3a': 'ausente' }, topo);
+  const vazioTxt = st.filtroAvisos === 'todos'
+    ? 'Nenhum aviso do núcleo.'
+    : st.filtroAvisos === 'precisa_de_ti'
+      ? 'Nenhum aviso de atenção ou crítico pendente.'
+      : st.filtroAvisos === 'pessoas'
+        ? 'Nenhum aviso de pessoas.'
+        : st.filtroAvisos === 'rotinas'
+          ? 'Nenhum aviso de rotinas.'
+          : 'Nenhum aviso não lido.';
+  const buscandoMais = !!st.avisosMaisSeq;
+  const rodape = st.avisosCursor && st.situacao.avisos === 'ok'
+    ? h('div.n3a-avisos-rodape',
+      botao(buscandoMais ? 'Carregando…' : 'Carregar mais avisos', {
+        classe: 'pequeno n3a-avisos-mais',
+        'data-acao': 'avisos-mais',
+        disabled: buscandoMais,
+        'aria-busy': buscandoMais ? 'true' : undefined,
+      }, () => carregarAvisos(v, { mais: true })))
+    : null;
+  const corpo = lista.length
+    ? h('ul.lista', { 'aria-label': 'Avisos do núcleo' }, lista.map((a) => h('li.porti-item', cartaoAviso(v, a))))
+    : carga || h('div.estado-vazio', { 'data-vazio': 'n3a-avisos' }, h('p', vazioTxt));
+  return h('section.n3a-porti-sec', { 'data-estado-n3a': st.situacao.avisos }, topo, corpo, rodape);
+}
+
+export function cartaoAviso(v, a) {
+  // Aviso de segurança (origem_tipo "seguranca", ex.: aparelho novo na primeira entrada, WIRE-1b-b2):
+  // selo próprio; título, detalhe, gravidade, criado_em (segundos) e rota_destino vêm do servidor.
+  const grav = gravidadeAviso(a);
+  const seg = a.origem_tipo === 'seguranca';
+  const cat = seg ? 'segurança' : txt(a.categoria || a.tipo, 'aviso');
+  const tom = seg || grav === 'critico' || /falha|erro|acesso/.test(cat)
+    ? 'erro'
+    : grav === 'atencao' || /cota|latencia|limite/.test(cat)
+      ? 'vez'
+      : 'marca';
+  const horaStr = formatarHoraAviso(a.criado_em || a.atualizado_em);
+  const detalheTxt = txt(a.detalhe || a.texto).trim();
+  const longo = detalheEhLongo(detalheTxt);
+  const expSet = v && v.n3a && v.n3a.avisosExpandidos instanceof Set ? v.n3a.avisosExpandidos : null;
+  const chaveId = txt(a.id);
+  let expandido = !!(expSet && chaveId && expSet.has(chaveId));
+  let detEl = null;
+  let btExpandir = null;
+  if (detalheTxt) {
+    detEl = revelado(`p.apoio.n3a-aviso-det${longo && !expandido ? '.truncado' : ''}`, detalheTxt.slice(0, 2000));
+    if (longo) {
+      btExpandir = botao(expandido ? 'Ver menos' : 'Ver mais', {
+        classe: 'fantasma pequeno n3a-aviso-mais',
+        'data-acao': 'aviso-expandir',
+        'aria-expanded': expandido ? 'true' : 'false',
+      }, () => {
+        expandido = !expandido;
+        if (expSet && chaveId) {
+          if (expandido) expSet.add(chaveId);
+          else expSet.delete(chaveId);
+        }
+        detEl.classList.toggle('truncado', !expandido);
+        btExpandir.textContent = expandido ? 'Ver menos' : 'Ver mais';
+        btExpandir.setAttribute('aria-expanded', expandido ? 'true' : 'false');
+        // recolheu numa largura em que o texto já cabe (a janela cresceu com ele aberto): o botão some
+        if (!expandido && detEl.parentNode) ajustarVerMaisAvisos(detEl.parentNode);
+      });
+    }
+  }
+  const dest = resolverDestinoAviso(a);
+  let btAbrir = null;
+  if (dest) {
+    if (dest.tipo === 'sessao') {
+      btAbrir = botao(dest.rotulo, {
+        classe: 'fantasma pequeno',
+        'data-abrir-sessao': dest.sessao,
+        ...(dest.rota ? { 'data-rota-destino': dest.rota } : {}),
+      }, (e) => emitir('abrir-sessao', { sessao: dest.sessao, origem: e.currentTarget }));
+    } else if (dest.tipo === 'vista') {
+      btAbrir = botao(dest.rotulo, {
+        classe: 'fantasma pequeno',
+        'data-abrir-vista': dest.vista,
+        ...(dest.rota ? { 'data-rota-destino': dest.rota } : {}),
+      }, () => emitir('navegar', { vista: dest.vista, subvista: dest.subvista || null }));
+    } else if (dest.tipo === 'externo') {
+      btAbrir = h('a.botao.fantasma.pequeno', {
+        href: dest.url,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        'data-rota-destino': dest.rota,
+      }, dest.rotulo);
+    } else if (dest.tipo === 'rota') {
+      btAbrir = botao(dest.rotulo, {
+        classe: 'fantasma pequeno',
+        'data-rota-destino': dest.rota,
+      }, () => {
+        if (typeof location !== 'undefined' && typeof location.assign === 'function') location.assign(dest.rota);
+      });
+    }
+  }
+  const gravRot = grav === 'critico' ? 'Crítico' : grav === 'atencao' ? 'Atenção' : '';
+  return h(`article.cartao.n3a-aviso${a.lido ? '.lido' : ''}`, { 'data-aviso': chaveId, 'data-gravidade': grav },
+    h('div.n3a-aviso-cab',
+      h(`span.selo.${tom}`, cat),
+      gravRot ? h(`span.n3a-aviso-grav.${grav}`, { 'data-gravidade-rotulo': grav }, gravRot) : null,
+      Number(a.ocorrencias) > 1 ? h('span.apoio.num', `${Number(a.ocorrencias)}×`) : null,
+      horaStr ? h('span.apoio.n3a-aviso-hora', horaStr) : null),
+    revelado('strong.n3a-aviso-tit', txt(a.titulo || a.mensagem, 'Aviso')),
+    detEl,
+    btExpandir,
+    h('div.acoes',
+      !a.lido && souPessoa() ? botao('Marcar como lido', { classe: 'pequeno', 'data-acao': 'aviso-lido' }, () => marcarLidos(v, [a.id])) : null,
+      btAbrir,
+    ));
+}
+
+/**
+ * C6-16.3 / C6-18: conta completa marca em lote por POST /por-ti/avisos/marcar-lidos;
+ * conta so_apps ou aparelho de leitura (403 ali) marca um a um por POST /leituras.
+ */
+async function marcarLidos(v, ids, opcoes = {}) {
+  const vistos = new Set();
+  const limpos = [];
+  for (const x of Array.isArray(ids) ? ids : []) {
+    if (typeof x !== 'string' && typeof x !== 'number') continue;
+    const s = String(x).trim();
+    if (!s || vistos.has(s)) continue;
+    vistos.add(s);
+    limpos.push(s);
+  }
+  if (!limpos.length) return;
+  const eu = estado.eu || {};
+  let porLeituras = eu.escopo_acesso === 'so_apps' || eu.escopo_aparelho === 'leitura';
+  let ultContadores = null;
+  try {
+    if (!porLeituras) {
+      try {
+        for (let i = 0; i < limpos.length; i += 200) {
+          const fatia = limpos.slice(i, i + 200);
+          const r = await new Intencao().executar('/api/v1/por-ti/avisos/marcar-lidos', { metodo: 'POST', corpo: { ids: fatia } });
+          if (r && r.dados && r.dados.contadores && typeof r.dados.contadores === 'object') ultContadores = r.dados.contadores;
+        }
+      } catch (e) {
+        if (!(e instanceof ErroApi && e.status === 403)) throw e;
+        porLeituras = true;
+      }
+    }
+    if (porLeituras) {
+      for (const id of limpos) {
+        // sair no meio: para aqui, sem mandar mais nada com a sessão que está caindo
+        if (!podeLer()) return;
+        const r = await comSinal((sinal) => new Intencao().executar('/api/v1/leituras', { metodo: 'POST', corpo: { recurso_tipo: 'aviso', recurso_id: id }, sinal }));
+        if (r && r.dados && r.dados.contadores && typeof r.dados.contadores === 'object') ultContadores = r.dados.contadores;
+      }
+    }
+    let marcadosLocais = 0;
+    const conjunto = new Set(limpos);
+    for (const a of v.n3a.dados.avisos) {
+      if (a && conjunto.has(String(a.id)) && !a.lido) {
+        a.lido = true;
+        marcadosLocais++;
+      }
+    }
+    if (ultContadores) {
+      v.n3a.avisosContadores = ultContadores;
+    } else if (totalNaoLidosServidor(v.n3a) !== null) {
+      v.n3a.avisosContadores = {
+        ...v.n3a.avisosContadores,
+        nao_lidos_total: Math.max(0, totalNaoLidosServidor(v.n3a) - marcadosLocais),
+      };
+    }
+    if (opcoes && opcoes.preservouAtencao > 0) {
+      avisar('Avisos informativos marcados como lidos. Avisos de atenção e críticos continuam abertos.');
+    }
+    const filtroAtual = v.n3a.filtroAvisos;
+    const restamVisiveis = filtrarAvisosLocal(v.n3a.dados.avisos, filtroAtual).length;
+    if (!restamVisiveis && v.n3a.avisosCursor && (filtroAtual === 'nao_lidos' || filtroAtual === 'precisa_de_ti')) {
+      carregarAvisos(v, { mais: false });
+      return;
+    }
+    v.render();
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo || 'erro'})`, true);
+  }
+}
+
+async function preencherPush(slot) {
+  if (!slot) return;
+  let m;
+  try {
+    m = await import('./n3a-pwa.js');
+  } catch {
+    return;
+  }
+  if (!m.pushDisponivel()) return;
+  // ligado:false (sem chave VAPID no servidor) ou rota ausente: não oferece push
+  const vapid = await m.estadoPush().catch(() => ({ ligado: false }));
+  if (!vapid.ligado || !slot.isConnected) return;
+  const ativo = await m.pushAtivo().catch(() => false);
+  const bt = botao(ativo ? 'Avisos neste aparelho: ligados' : 'Receber avisos neste aparelho', { classe: 'fantasma pequeno', 'aria-pressed': ativo ? 'true' : 'false', 'data-acao': 'push' }, async () => {
+    bt.disabled = true;
+    try {
+      if (bt.getAttribute('aria-pressed') === 'true') {
+        await m.cancelarPush();
+        bt.setAttribute('aria-pressed', 'false');
+        bt.textContent = 'Receber avisos neste aparelho';
+      } else {
+        await m.assinarPush(vapid);
+        bt.setAttribute('aria-pressed', 'true');
+        bt.textContent = 'Avisos neste aparelho: ligados';
+      }
+    } catch (e) {
+      avisar(e instanceof ErroApi ? mensagemAmigavel(e) : txt(e && e.message, 'Não deu para ligar os avisos.'), true);
+    } finally {
+      bt.disabled = false;
+    }
+  });
+  const pref = botao('Preferências de avisos', { classe: 'fantasma pequeno', 'data-acao': 'push-preferencias' }, () => dialogoPreferencias(m));
+  slot.replaceChildren(bt, ' ', pref);
+}
+
+const CATEGORIAS = [['duvida', 'Dúvidas dos agentes'], ['permissao', 'Pedidos de permissão'], ['aviso', 'Avisos'], ['entrega', 'Envios esperando confirmação']];
+const paraHora = (min) => (min === null ? '' : `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`);
+const deHora = (t) => {
+  const m = /^(\d{2}):(\d{2})$/.exec(t || '');
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+};
+
+/** CM-26: categorias, janela de silêncio e fuso (lista fechada do servidor). PUT troca o conjunto inteiro. */
+export async function dialogoPreferencias(m) {
+  let p;
+  try {
+    p = await m.lerPreferencias();
+  } catch (e) {
+    if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`, true);
+    return null;
+  }
+  const caixas = CATEGORIAS.map(([k, rot]) => {
+    const c = h('input', { type: 'checkbox', 'data-pref': k });
+    c.checked = p[k];
+    return [k, c, h('label.n3a-ciente', c, h('span', rot))];
+  });
+  const ini = h('input.campo', { type: 'time', 'aria-label': 'Silêncio começa', 'data-pref': 'silencio_inicio_min', value: paraHora(p.silencio_inicio_min) });
+  const fim = h('input.campo', { type: 'time', 'aria-label': 'Silêncio termina', 'data-pref': 'silencio_fim_min', value: paraHora(p.silencio_fim_min) });
+  const fusos = [...m.FUSOS];
+  if (!fusos.includes(p.fuso_iana)) fusos.push(p.fuso_iana);
+  const fuso = h('select.campo', { 'aria-label': 'Fuso', 'data-pref': 'fuso_iana' }, fusos.map((f) => h('option', { value: f }, f)));
+  fuso.value = p.fuso_iana;
+  const erro = h('div.alerta', { role: 'alert', hidden: true });
+  const int = { ocupado: false };
+  const dlg = abrirDialogo({
+    titulo: 'Avisos neste aparelho',
+    classe: 'n3a-prefs',
+    corpo: [
+      h('fieldset.n3a-perg-etapa', h('legend', 'O que chega por push'), caixas.map((x) => x[2])),
+      h('fieldset.n3a-perg-etapa', h('legend', 'Silêncio (sem push nesse horário)'),
+        h('label.n3a-campo', h('span', 'Começa'), ini), h('label.n3a-campo', h('span', 'Termina'), fim)),
+      h('label.n3a-campo', h('span', 'Fuso do silêncio'), fuso),
+      erro,
+    ],
+    rodape: [
+      botao('Cancelar', {}, () => dlg.close()),
+      botao('Salvar', { classe: 'primario', 'data-acao': 'push-preferencias-salvar' }, async () => {
+        if (int.ocupado) return;
+        const novo = { fuso_iana: fuso.value, silencio_inicio_min: deHora(ini.value), silencio_fim_min: deHora(fim.value) };
+        for (const [k, c] of caixas) novo[k] = c.checked;
+        int.ocupado = true;
+        try {
+          await m.gravarPreferencias(novo);
+          avisar('Preferências de avisos salvas.');
+          dlg.close();
+        } catch (e) {
+          if (!(e instanceof ErroApi && e.status === 401)) mostrar(erro, e instanceof ErroApi ? `${mensagemAmigavel(e)}${e.codigo ? ` (${e.codigo})` : ''}` : txt(e && e.message, 'Não deu para salvar.'));
+        } finally {
+          int.ocupado = false;
+        }
+      }),
+    ],
+  });
+  return dlg;
+}
+
+// ---------------------------------------------------------------------------
+// Envios (ações externas em dois passos)
+// ---------------------------------------------------------------------------
+function secaoEnvios(v, compacta = false) {
+  const st = v.n3a;
+  const lista = st.dados.envios.filter(pendenteEnvio);
+  if (!lista.length) {
+    if (compacta) return null;
+    if (st.situacao.envios === 'ausente') {
+      return h('div.estado-vazio', { 'data-vazio': 'n3a-envios' }, h('h2', 'Nenhum envio esperando'), h('p', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) esperam aqui a tua confirmação.'));
+    }
+    return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) esperam aqui a tua confirmação.');
+  }
+  return h('section.n3a-porti-sec', { 'aria-label': 'Envios esperando confirmação' },
+    h('ul.lista', lista.map((e) => h('li.porti-item', cartaoEnvio(v, e)))));
+}
+
+function cartaoEnvio(v, e) {
+  v.n3a.cartoes ||= new Map();
+  const chave = `e:${e.id}`;
+  const ant = v.n3a.cartoes.get(chave);
+  if (ant && ant.assin === assinEnvio(e)) return ant.el;
+  const erro = h('div.alerta', { role: 'alert', hidden: true });
+  const int = new Intencao();
+  const decidir = async (decisao) => {
+    if (!souPessoa()) return mostrar(erro, 'Só uma pessoa confirma envios (S-24).');
+    const corpo = { decisao, origem_entrada: 'app' };
+    if (typeof e.resumo === 'string') corpo.resumo = e.resumo;
+    try {
+      const r = await int.executar(`/api/v1/por-ti/envios/${enc(e.id)}/responder`, { metodo: 'POST', corpo });
+      if (r) {
+        e.situacao = decisao === 'confirmar' ? 'confirmado' : 'cancelado';
+        avisar(decisao === 'confirmar' ? 'Envio confirmado.' : 'Envio cancelado.');
+        v.render();
+      }
+    } catch (err) {
+      if (!(err instanceof ErroApi && err.status === 401)) mostrar(erro, `${mensagemAmigavel(err)}${err && err.codigo ? ` (${err.codigo})` : ''}`);
+    }
+  };
+  const passo2 = h('div.n3a-envio-confirma', { hidden: true, role: 'group', 'aria-label': 'Confirmar envio' },
+    h('p', `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
+    h('div.acoes',
+      botao('Voltar', { classe: 'pequeno' }, () => {
+        passo2.hidden = true;
+        passo1.hidden = false;
+      }),
+      botao('Sim, enviar agora', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' }, () => decidir('confirmar'))));
+  const passo1 = h('div.acoes',
+    botao('Confirmar envio', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' }, () => {
+      passo1.hidden = true;
+      passo2.hidden = false;
+    }),
+    botao('Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
+  const previa = h('pre.n3a-envio-previa');
+  revelarEm(previa, txt(e.previa || e.conteudo).slice(0, 20000));
+  const el = h('article.cartao.n3a-envio', { 'data-envio': txt(e.id) },
+    h('div.perm-cab',
+      criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
+      h('div.perm-id',
+        h('div.perm-titulo', `Envio por ${txt(e.canal, 'canal externo')}`),
+        h('div.perm-sessao',
+          e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
+          e.app ? h('span.selo', txt(e.app)) : null,
+          e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null))),
+    h('p', 'Para: ', revelado('strong', txt(e.destinatario || e.destino, '—'))),
+    e.assunto ? h('p', 'Assunto: ', revelado('span', txt(e.assunto))) : null,
+    previa,
+    souPessoa() ? h('div', passo1, passo2) : h('div.perm-nota', 'Só uma pessoa confirma envios.'),
+    erro);
+  v.n3a.cartoes.set(chave, { el, assin: assinEnvio(e) });
+  return el;
+}

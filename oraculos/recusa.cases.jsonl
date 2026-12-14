@@ -1,0 +1,8 @@
+{"status":400,"mensagem":"entrada inválida","ehError":true}
+{"status":401,"mensagem":"não autenticado","ehError":true}
+{"status":403,"mensagem":"acesso negado","ehError":true}
+{"status":404,"mensagem":"item não encontrado","ehError":true}
+{"status":409,"mensagem":"conflito de estado","ehError":true}
+{"status":422,"mensagem":"dados inconsistentes","ehError":true}
+{"status":500,"mensagem":"erro interno","ehError":true}
+{"status":503,"mensagem":"serviço indisponível","ehError":true}

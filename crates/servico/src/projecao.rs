@@ -1,0 +1,298 @@
+//! Projeção (S-34, S-35, S-36): estado atual de nós, sessões, filas e
+//! permissões pendentes, atualizado na mesma transação que avança o
+//! `ultimo_seq` do nó. Evento de nome desconhecido é gravado e confirmado,
+//! e aqui só é ignorado. `sinais_texto` e `mascarado` do envelope vão
+//! intactos para a permissão pendente.
+
+use serde_json::{Value, json};
+
+use crate::banco::{self, PERMISSOES, Res, SESSOES, Tx};
+use crate::canal::No;
+
+pub fn chave_permissao(sessao: &str, pedido: &str) -> String {
+    format!("{sessao}\u{1f}{pedido}")
+}
+
+/// Cria o registro da sessão quando ainda não existe.
+pub fn sessao_nova(sessao: &str, no: &str, dono: Option<&str>, dados: &Value) -> Value {
+    json!({
+        "sessao": sessao, "no": no, "dono_sessao": dono, "estado": "livre",
+        "agente": dados["agente"], "perfil": dados["perfil"], "pasta": dados["pasta"], "modo": dados["modo"],
+        "modelo": dados.get("modelo"), "esforco": dados.get("esforco"),
+        "turno": null, "fila": null, "criada_em": crate::util::agora(), "ultima_atividade": crate::util::agora(),
+    })
+}
+
+/// Junta um retrato `no.estado` novo ao último guardado do nó.
+///
+/// O motor manda no sinal de vida (30 s) só os campos obrigatórios; `politica`, `agentes`,
+/// `perfis` e os demais do retrato completo só vêm no comando `no.estado` (contrato, 4.6).
+/// Trocar o retrato inteiro a cada batida apagava o completo: quem lê
+/// `ultimo_no_estado["perfis"]` ou `["politica"]` ficava sem nada 30 s depois.
+///
+/// - retrato com `politica` (só o completo traz, sempre) substitui o guardado por inteiro;
+/// - retrato reduzido sobrepõe as suas chaves ao guardado e mantém as demais;
+/// - retrato que não é objeto (defeito do nó) não apaga o guardado.
+pub fn mesclar_retrato_no(anterior: Option<&Value>, novo: &Value) -> Value {
+    let Some(novo_obj) = novo.as_object() else {
+        return anterior.cloned().unwrap_or_else(|| novo.clone());
+    };
+    if novo_obj.contains_key("politica") {
+        return novo.clone();
+    }
+    match anterior.and_then(Value::as_object) {
+        Some(ant) => {
+            let mut junto = ant.clone();
+            for (k, v) in novo_obj {
+                junto.insert(k.clone(), v.clone());
+            }
+            Value::Object(junto)
+        }
+        None => novo.clone(),
+    }
+}
+
+/// Aplica um evento na projeção. Retorna `true` somente quando uma `sessao.aberta`
+/// inédita consumiu a `AberturaEmVoo` corrente do nó.
+pub fn aplicar(
+    tx: &mut Tx<'_>,
+    no: &mut No,
+    e: &Value,
+    evento_id: Option<u64>,
+    em_voo: Option<&crate::AberturaEmVoo>,
+) -> Res<bool> {
+    let nome = e["nome"].as_str().unwrap_or_default();
+    let d = &e["dados"];
+    if nome == "no.estado" {
+        // S-34: último retrato e hora do sinal de vida; não vai a eventos.db.
+        // Sem apagar o retrato completo a cada sinal de vida reduzido.
+        no.ultimo_no_estado = Some(mesclar_retrato_no(no.ultimo_no_estado.as_ref(), d));
+        no.sinal_de_vida = e["hora"].as_str().map(str::to_owned);
+        return Ok(false);
+    }
+    let Some(sessao) = e["sessao"].as_str() else {
+        return Ok(false);
+    };
+    let existente: Option<Value> = banco::ler(tx, SESSOES, sessao)?;
+    let nova_sessao = existente.is_none();
+    let mut s = match existente {
+        // Sessão com o mesmo identificador vinda de outro nó: não mistura.
+        Some(s) if s["no"] != no.no.as_str() => return Ok(false),
+        Some(s) => s,
+        None if nome == "sessao.aberta" => {
+            sessao_nova(sessao, &no.no, em_voo.map(|v| v.pessoa.as_str()), d)
+        }
+        None => return Ok(false),
+    };
+    // Só aplica (e consome) `em_voo` quando a `sessao.aberta` cria um registro novo.
+    // Quando a `resposta` de uma abertura anterior chegou antes da `sessao.aberta`
+    // (contrato §5.2), `SESSOES[sessao]` já existe com dono/mãe/delegação corretos:
+    // não podemos aplicar nem consumir o `em_voo` de uma abertura posterior.
+    let mut consumiu_em_voo = false;
+    if nome == "sessao.aberta"
+        && nova_sessao
+        && let Some(v) = em_voo
+    {
+        consumiu_em_voo = true;
+        if s["dono_sessao"].is_null() {
+            s["dono_sessao"] = json!(v.pessoa);
+        }
+        // Também cobre abertura que voltou 202 (`em_andamento`) antes da `sessao.aberta`.
+        if s["dono_sessao"] == v.pessoa.as_str() {
+            if s.get("area").is_none_or(Value::is_null)
+                && let Some(ar) = &v.area
+            {
+                s["area"] = json!(ar);
+            }
+            if s.get("sessao_mae").is_none()
+                && let Some(m) = &v.sessao_mae
+                && m != sessao
+            {
+                s["sessao_mae"] = json!(m);
+                banco::registrar_vinculo_tx(tx, m, sessao)?;
+            }
+            if s.get("delegacao").is_none()
+                && let Some(del) = &v.delegacao
+            {
+                s["delegacao"] = del.clone();
+            }
+            if s.get("tarefa_id").is_none_or(Value::is_null)
+                && let Some(tid) = &v.tarefa_id
+            {
+                s["tarefa_id"] = json!(tid);
+            }
+            if s.get("item_id").is_none_or(Value::is_null)
+                && let Some(iid) = v.item_id
+            {
+                s["item_id"] = json!(iid);
+            }
+            // S6: em abertura tardia (`202 Accepted`) onde `sessao.aberta` chega antes de
+            // `resposta`, preserva `reserva` e grava `agentes_contas_conversas` na MESMA
+            // transação antes de `canal.rs` remover `srv.em_voo[no]`.
+            if s.get("reserva").is_none()
+                && let Some(resv) = v.dados.get("reserva").filter(|x| x.is_array())
+            {
+                s["reserva"] = resv.clone();
+            }
+        }
+    }
+    match nome {
+        "sessao.aberta" => {
+            for k in [
+                "agente",
+                "perfil",
+                "pasta",
+                "modo",
+                "modelo",
+                "esforco",
+                "servidores_ferramentas",
+                "config_imposta",
+            ] {
+                if let Some(v) = d.get(k) {
+                    s[k] = v.clone();
+                }
+            }
+        }
+        "sessao.estado" => {
+            s["estado"] = d["estado"].clone();
+            // S-28: sessão `fechada` ou em `erro` derruba as credenciais dela.
+            if matches!(d["estado"].as_str(), Some("fechada" | "erro")) {
+                let n = no.no.clone();
+                crate::ferramentas::revogar_tx(tx, "sessao.estado", |c| {
+                    c.no == n && c.sessao == sessao
+                })?;
+            }
+            s["motivo"] = d.get("motivo").cloned().unwrap_or(Value::Null);
+            if let Some(i) = d.get("interrompida") {
+                s["interrompida"] = i.clone();
+            }
+        }
+        "sessao.info" => {
+            for k in ["titulo", "comandos", "modo", "modelo", "esforco"] {
+                if let Some(v) = d.get(k) {
+                    s[k] = v.clone();
+                }
+            }
+        }
+        "turno.inicio" => s["turno"] = d["turno"].clone(),
+        "turno.fim" => {
+            s["turno"] = Value::Null;
+            s["ultimo_turno_fim"] = d.clone();
+        }
+        "fila.mudou" => s["fila"] = d.clone(),
+        "uso" => s["contexto"] = json!({"usado": d["contexto_usado"], "janela": d["janela"]}),
+        "permissao.pedida" => {
+            let pedido = d["pedido"].as_str().unwrap_or_default();
+            let mut p = json!({"sessao": sessao, "no": no.no, "pendente": true, "evento_id": evento_id,
+                "sinais_texto": e.get("sinais_texto").cloned().unwrap_or(json!([])), "mascarado": e.get("mascarado").cloned().unwrap_or(json!(false))});
+            for k in [
+                "pedido",
+                "turno",
+                "chamada",
+                "tipo_ferramenta",
+                "titulo",
+                "conteudo_cru",
+                "resumo",
+                "caminhos",
+                "fora_da_pasta",
+                "opcoes",
+                "vence_em",
+            ] {
+                p[k] = d.get(k).cloned().unwrap_or(Value::Null);
+            }
+            if p["turno"].is_null() {
+                p["turno"] = e["turno"].clone();
+            }
+            banco::gravar(tx, PERMISSOES, &chave_permissao(sessao, pedido), &p)?;
+        }
+        "permissao.encerrada" => {
+            let pedido = d["pedido"].as_str().unwrap_or_default();
+            let k = chave_permissao(sessao, pedido);
+            if let Some(mut p) = banco::ler::<Value>(tx, PERMISSOES, &k)? {
+                p["pendente"] = json!(false);
+                p["motivo_encerramento"] = d["motivo"].clone();
+                banco::gravar(tx, PERMISSOES, &k, &p)?;
+            }
+        }
+        "limite" | "conta.estado" | "troca" | "aviso" | "lacuna" | "erro" => {
+            s[format!("ultimo_{}", nome.replace('.', "_"))] = d.clone();
+        }
+        // Evento desconhecido (revisão futura): fica só gravado (S-36).
+        _ => {}
+    }
+    let _ = crate::gasto::aplicar_evento_sessao(&mut s, nome, d, e["turno"].as_str());
+    if let Some(h) = e["hora"].as_str() {
+        s["ultima_atividade"] = json!(h);
+    }
+    if let Some(id) = evento_id {
+        s["ultimo_evento_id"] = json!(id);
+    }
+    banco::gravar(tx, SESSOES, sessao, &s)?;
+    // S6 + R5 (ALTO): em abertura tardia (`202 Accepted`) onde `sessao.aberta` chega antes de
+    // `resposta`, tenta persistir `agentes_contas_conversas` sob `SAVEPOINT` na mesma transação
+    // de `servico_sessoes` sem derrubar o lote nem desconectar o WS se a conta ficou inelegível.
+    if consumiu_em_voo
+        && let Some(v) = em_voo
+        && s["dono_sessao"] == v.pessoa.as_str()
+        && let Some((ref prov, ref cr)) = v.conta_resolvida
+    {
+        let _ = crate::agentes_contas::tentar_registrar_conta_da_conversa_tx(
+            tx,
+            sessao,
+            &v.pessoa,
+            &no.no,
+            prov,
+            &cr.conta_id,
+            cr.escolha,
+            "sessao.aberta",
+        )?;
+    }
+    Ok(consumiu_em_voo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mesclar_retrato_no;
+    use serde_json::json;
+
+    fn reduzido(mem: u64) -> serde_json::Value {
+        json!({"motor": "1", "contrato": [1], "sessoes_abertas": 0, "sessoes_rodando": 0,
+               "sessoes_acordadas": 0, "memoria_bytes": mem})
+    }
+
+    #[test]
+    fn sinal_de_vida_reduzido_nao_apaga_o_retrato_completo() {
+        let completo = json!({"motor": "1", "contrato": [1], "sessoes_abertas": 2, "sessoes_rodando": 1,
+            "sessoes_acordadas": 1, "memoria_bytes": 10,
+            "politica": {"valida": true, "teto_sessoes_acordadas": 4},
+            "perfis": [{"nome": "p1", "tipo": "chave_api", "estado": "pronto"}],
+            "agentes": [{"agente": "claude", "instalado": true}]});
+        let j = mesclar_retrato_no(Some(&completo), &reduzido(99));
+        assert_eq!(j["memoria_bytes"], 99, "o reduzido atualiza o que traz");
+        assert_eq!(j["sessoes_abertas"], 0);
+        assert_eq!(j["politica"]["teto_sessoes_acordadas"], 4, "{j}");
+        assert_eq!(j["perfis"][0]["nome"], "p1");
+        assert_eq!(j["agentes"][0]["agente"], "claude");
+    }
+
+    #[test]
+    fn retrato_completo_novo_substitui_por_inteiro() {
+        let velho =
+            json!({"politica": {"valida": true}, "perfis": [{"nome": "sumiu"}], "rede": {"x": 1}});
+        let novo = json!({"motor": "2", "politica": {"valida": false}, "perfis": []});
+        let j = mesclar_retrato_no(Some(&velho), &novo);
+        assert_eq!(j, novo, "o completo não herda perfil nem bloco antigo");
+    }
+
+    #[test]
+    fn sem_anterior_ou_retrato_invalido() {
+        assert_eq!(mesclar_retrato_no(None, &reduzido(1)), reduzido(1));
+        let ant = reduzido(5);
+        assert_eq!(
+            mesclar_retrato_no(Some(&ant), &json!(null)),
+            ant,
+            "lixo não apaga"
+        );
+        assert_eq!(mesclar_retrato_no(None, &json!("x")), json!("x"));
+    }
+}

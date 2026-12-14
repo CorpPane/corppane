@@ -1,0 +1,1007 @@
+//! Processo do agente: ambiente, grupo de processos e encerramento
+//! (M-43, M-44, M-45, M-51, M-53, M-70, M-74, M-77).
+//!
+//! Cada sessão sobe o agente numa sessão Unix nova (`setsid`): o processo
+//! do agente é o líder do grupo e da sessão, e todos os filhos herdam isso.
+//! "Matar" (M-74) manda SIGKILL ao grupo e a todo processo cuja sessão Unix
+//! é a do agente, o que pega também os filhos que mudaram de grupo. Quem
+//! chama `setsid` de novo escapa: isso só o grupo do sistema com teto
+//! (cgroup, M-53) resolve, e ele cai no M-77 nesta entrega.
+//!
+//! M-70: por padrão o processo nasce com `no_new_privs`, salvo liberação
+//! explícita na política.
+//!
+//! Ponto de encaixe do M-53/M-76: o trait `Isolamento`. Nesta entrega só
+//! existe `SemIsolamento`, que diz em `no.estado` que não impõe limites.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::agentes::Entrada;
+use crate::segredos::Segredo;
+use crate::sistema::processos::{Atual, Processos};
+
+/// M-53, M-76, M-77: o que o motor consegue impor nesta máquina.
+pub trait Isolamento: Send + Sync {
+    /// Teto por sessão (memória, processador, processos).
+    fn por_sessao(&self) -> bool;
+    /// Teto do nó inteiro.
+    fn no(&self) -> bool;
+    fn motivo(&self) -> Option<String>;
+    /// Sem os tetos, a política pode liberar abrir sessão mesmo assim
+    /// (M-77)? No esqueleto do Windows, não.
+    fn liberavel(&self) -> bool {
+        true
+    }
+}
+
+/// Sem grupo de processos com teto (cgroup delegado). O motor só abre
+/// sessão com liberação explícita na política (M-77).
+pub struct SemIsolamento {
+    motivo: String,
+    liberavel: bool,
+}
+
+impl SemIsolamento {
+    /// O que o sistema desta compilação diz (`sistema::isolamento`).
+    pub fn conferir() -> Self {
+        use crate::sistema::isolamento::{Atual, Tetos};
+        Self::de(Atual::conferir())
+    }
+
+    pub fn de(r: Result<(), crate::sistema::isolamento::SemTetos>) -> Self {
+        match r {
+            Err(s) => SemIsolamento {
+                motivo: s.motivo,
+                liberavel: s.liberavel,
+            },
+            // O sistema teria os tetos, mas o motor ainda não os aplica.
+            Ok(()) => SemIsolamento {
+                motivo: "limites de recurso não impostos: o motor ainda não os aplica (M-53)"
+                    .into(),
+                liberavel: true,
+            },
+        }
+    }
+}
+
+impl Isolamento for SemIsolamento {
+    fn por_sessao(&self) -> bool {
+        false
+    }
+    fn no(&self) -> bool {
+        false
+    }
+    fn motivo(&self) -> Option<String> {
+        Some(self.motivo.clone())
+    }
+    fn liberavel(&self) -> bool {
+        self.liberavel
+    }
+}
+
+pub fn limites_para_no_estado(i: &dyn Isolamento) -> Value {
+    json!({"por_sessao": i.por_sessao(), "no": i.no(), "motivo": i.motivo()})
+}
+
+/// M-77: abre sessão? Com os tetos, sim; sem eles, só com a liberação da
+/// política, e só onde a falta é liberável.
+pub fn abrir_permitido(i: &dyn Isolamento, liberado_pela_politica: bool) -> bool {
+    i.por_sessao() || (liberado_pela_politica && i.liberavel())
+}
+
+/// Acha o executável: caminho com `/` vale como está; senão procura no PATH.
+pub fn achar_executavel(nome: &str) -> Option<PathBuf> {
+    if nome.contains('/') {
+        let p = PathBuf::from(nome);
+        return p.is_file().then_some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(nome))
+        .find(|p| p.is_file())
+}
+
+/// O que vai no ambiente do agente. Não tem `Debug`: a chave do perfil vai
+/// à parte (`segredo`) e só vira texto no ambiente do processo filho.
+/// Ao sair de escopo, os valores de `vars` (incluindo eventuais senhas de
+/// servidor interno por sessão) são zerados em memória.
+pub struct AmbienteAgente {
+    pub vars: BTreeMap<OsString, OsString>,
+    /// Variável e valor da chave de API do perfil (M-43).
+    pub segredo: Option<(OsString, Segredo)>,
+}
+
+impl Drop for AmbienteAgente {
+    fn drop(&mut self) {
+        for (_, v) in std::mem::take(&mut self.vars) {
+            crate::segredos::apagar_bytes(v.into_encoded_bytes());
+        }
+    }
+}
+
+/// P0: gera senha aleatória CSPRNG (256 bits em base64url sem padding) protegida
+/// por `Zeroizing` para autenticar servidores HTTP internos de agentes (ex.:
+/// `OPENCODE_SERVER_PASSWORD` no `opencode acp`). Nunca deve ir para log, SQLite ou SSE.
+pub fn gerar_senha_servidor_sessao() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    if getrandom::fill(&mut *bytes).is_err() {
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        bytes[..16].copy_from_slice(u1.as_bytes());
+        bytes[16..].copy_from_slice(u2.as_bytes());
+    }
+    Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*bytes))
+}
+
+/// P0: gera usuário aleatório por sessão protegido por `Zeroizing` para
+/// acompanhar a senha do servidor interno do agente (ex.: `OPENCODE_SERVER_USERNAME`).
+pub fn gerar_usuario_servidor_sessao() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0u8; 12]);
+    if getrandom::fill(&mut *bytes).is_err() {
+        let u = uuid::Uuid::new_v4();
+        bytes.copy_from_slice(&u.as_bytes()[..12]);
+    }
+    let sufixo = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*bytes);
+    Zeroizing::new(format!("corppane-{sufixo}"))
+}
+
+fn e_pasta_nova(e: &Entrada, var: &str) -> bool {
+    e.credenciais.pastas_novas.iter().any(|v| v == var)
+}
+
+/// Confere se uma variável de ambiente casa uma regra de `ambiente.remover`
+/// (igualdade exata ou prefixo com sufixo curinga `*`, ex.: `CLOUDSDK_*`).
+pub fn casa_remocao_env(chave: &std::ffi::OsStr, regra: &str) -> bool {
+    if let Some(prefixo) = regra.strip_suffix('*') {
+        !prefixo.is_empty() && chave.to_string_lossy().starts_with(prefixo)
+    } else {
+        chave == regra
+    }
+}
+
+impl AmbienteAgente {
+    /// Parte do ambiente do motor, tira as variáveis da tabela (M-51, M-43),
+    /// fixa as da tabela e põe a chave, a pasta do perfil (M-43, M-44) e as
+    /// pastas efêmeras da sessão (`pastas_novas`, M-47).
+    /// Monta o ambiente limpo de uma sessão do agente (`variante = None`).
+    pub fn montar(
+        e: &Entrada,
+        chave: Option<&Segredo>,
+        pasta_config: &Path,
+        pasta_sessao: Option<&Path>,
+        marca_sessao: &str,
+    ) -> Self {
+        Self::montar_com_variante(e, chave, None, pasta_config, pasta_sessao, marca_sessao)
+    }
+
+    /// Monta o ambiente limpo de uma sessão do agente, escolhendo a variável de chave
+    /// de API conforme `variante` (ex.: `gemini` -> `GEMINI_API_KEY` no OpenCode V2).
+    pub fn montar_com_variante(
+        e: &Entrada,
+        chave: Option<&Segredo>,
+        variante: Option<&str>,
+        pasta_config: &Path,
+        pasta_sessao: Option<&Path>,
+        marca_sessao: &str,
+    ) -> Self {
+        let mut vars: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        vars.retain(|k, _| !e.ambiente.remover.iter().any(|r| casa_remocao_env(k, r)));
+        // Variáveis do próprio motor que não são do agente.
+        vars.retain(|k, _| !k.to_string_lossy().starts_with("MOTOR_"));
+        // REC-23 (revisão 02/12/2026): retenção longa de histórico (3650 dias),
+        // limpeza automática desligada e janela configurável de auto-compactação
+        // (padrão 400k tokens em vez de desligar toda auto-compactação).
+        // Vai por cima do ambiente herdado do motor e antes do `fixar` da tabela.
+        vars.insert(
+            OsString::from("CLAUDE_CODE_CLEANUP_PERIOD_DAYS"),
+            OsString::from(e.retencao.dias.to_string()),
+        );
+        if e.retencao.desligar_auto_compactacao {
+            vars.remove(&OsString::from("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+            vars.insert(
+                OsString::from("CLAUDE_CODE_DISABLE_AUTO_COMPACT"),
+                OsString::from("1"),
+            );
+            vars.insert(OsString::from("DISABLE_AUTO_COMPACT"), OsString::from("1"));
+        } else {
+            vars.remove(&OsString::from("CLAUDE_CODE_DISABLE_AUTO_COMPACT"));
+            vars.remove(&OsString::from("DISABLE_AUTO_COMPACT"));
+            if let Some(janela) = e.retencao.janela_auto_compactacao_tokens.filter(|&n| n > 0) {
+                vars.insert(
+                    OsString::from("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+                    OsString::from(janela.to_string()),
+                );
+            }
+        }
+        if e.retencao.desligar_limpeza_automatica {
+            vars.insert(
+                OsString::from("DISABLE_HISTORY_CLEANUP"),
+                OsString::from("1"),
+            );
+        }
+        for (k, v) in &e.ambiente.fixar {
+            vars.insert(k.into(), v.into());
+        }
+        // C10-07.8: opções que forçam guarda em arquivo em vez do cofre do SO.
+        for (k, v) in &e.credenciais.guarda_em_arquivo {
+            vars.insert(k.into(), v.into());
+        }
+        let dbus_fixado = e.ambiente.fixar.contains_key("DBUS_SESSION_BUS_ADDRESS")
+            || e.credenciais
+                .guarda_em_arquivo
+                .contains_key("DBUS_SESSION_BUS_ADDRESS");
+        if chave.is_none() && e.credenciais.login_no_agente_permitido && !dbus_fixado {
+            vars.insert(
+                OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+                OsString::from("unix:path=/nonexistent"),
+            );
+        }
+        for var_v in e.credenciais.chave_api_variaveis_por_variante.values() {
+            vars.remove(&OsString::from(var_v));
+        }
+        let segredo = match (e.variavel_chave_api(variante), chave) {
+            (Some(var), Some(c)) => {
+                vars.remove(&OsString::from(var));
+                Some((OsString::from(var), Segredo::novo(c.expor().to_owned())))
+            }
+            _ => None,
+        };
+        if let Some(var) = &e.credenciais.pasta_config_variavel {
+            vars.insert(var.into(), pasta_config.as_os_str().to_owned());
+        }
+        // M-44 / M-47: pastas extras persistentes ficam na pasta do perfil;
+        // as de `pastas_novas` ficam isoladas na pasta da sessão (sem tocar no
+        // perfil compartilhado). Sem `pasta_sessao`, falha fechada removendo a
+        // variável para não herdar a do ambiente do motor nem usar o perfil.
+        for (var, sub) in &e.credenciais.pastas_extras {
+            if e_pasta_nova(e, var) {
+                match pasta_sessao {
+                    Some(ps) => {
+                        vars.insert(var.into(), ps.join(sub).into_os_string());
+                    }
+                    None => {
+                        vars.remove(&OsString::from(var));
+                    }
+                }
+            } else {
+                vars.insert(var.into(), pasta_config.join(sub).into_os_string());
+            }
+        }
+        // P0: agentes que sobem servidor HTTP interno (ex.: `opencode acp`) recebem
+        // senha (e usuário, se declarado na tabela) aleatória por sessão em `Zeroizing`,
+        // somente no ambiente do processo do agente (nunca em log, SQLite ou SSE).
+        if let Some(var_senha) = e
+            .fatos_medidos
+            .get("servidor_http_interno_senha_var")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let senha = gerar_senha_servidor_sessao();
+            vars.insert(OsString::from(var_senha), OsString::from(senha.as_str()));
+            if let Some(var_usuario) = e
+                .fatos_medidos
+                .get("servidor_http_interno_usuario_var")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let usuario = gerar_usuario_servidor_sessao();
+                vars.insert(
+                    OsString::from(var_usuario),
+                    OsString::from(usuario.as_str()),
+                );
+            }
+        }
+        // Marca sem segredo que identifica os processos da sessão.
+        vars.insert("MOTOR_SESSAO".into(), marca_sessao.into());
+        AmbienteAgente { vars, segredo }
+    }
+
+    /// F8 (§2.9): configura o ambiente do processo para falar com o ouvinte local de repasse.
+    /// Escreve o endereço base e a chave fictícia fixa (`repasse`) nas variáveis do fornecedor
+    /// e garante que nenhum segredo real do cofre vai para o processo do agente.
+    pub fn aplicar_repasse(&mut self, e: &Entrada, url_base: &str) {
+        self.segredo = None;
+        if let Some(rep) = &e.repasse {
+            self.vars.insert(
+                OsString::from(&rep.base_url_variavel),
+                OsString::from(url_base),
+            );
+        }
+        if let Some(var_chave) = &e.credenciais.chave_api_variavel {
+            self.vars.insert(
+                OsString::from(var_chave),
+                OsString::from(crate::contrato::REPASSE_CHAVE_FICTICIA),
+            );
+        }
+    }
+}
+
+/// Pasta privada do perfil: criada 0o700 se falta (com as de cima), posta
+/// em 0o700 se existe com outro modo. Já privada, o motor não toca nela (a
+/// pasta do login da pessoa, P-26). Link simbólico ou arquivo no lugar é
+/// recusado.
+fn pasta_privada(p: &Path) -> std::io::Result<()> {
+    let recusa = |o_que: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} {o_que}", p.display()),
+        )
+    };
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Err(recusa("é link simbólico")),
+        Ok(m) if !m.is_dir() => Err(recusa("não é pasta")),
+        Ok(m) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o7777 != 0o700 {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = m;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(p)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Apaga o que houver em `p` (link simbólico sai sem ser seguido).
+fn esvaziar(p: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => std::fs::remove_file(p),
+        Ok(_) => std::fs::remove_dir_all(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Garante que `p` existe como pasta privada (0o700) e recusa link simbólico
+/// ou arquivo no lugar.
+pub fn garantir_pasta_privada(p: &Path) -> std::io::Result<()> {
+    pasta_privada(p)
+}
+
+/// M-44 / M-47 / EP12-02: antes de o agente (ou o login dele) subir, a pasta do perfil,
+/// as `pastas_extras` persistentes e as subpastas de `pasta_config_flags` existem e são
+/// privadas (`0o700`). Aplica também eventual `sessao.config_perfil_json` (ex.: `useG1Credits: false`,
+/// `C12-16.1`) com permissão `0o600` e sem seguir links simbólicos.
+pub fn preparar_pastas_do_perfil(e: &Entrada, pasta_config: &Path) -> std::io::Result<()> {
+    if !e.tem_pasta_perfil() {
+        return Ok(());
+    }
+    pasta_privada(pasta_config)?;
+    for (var, sub) in &e.credenciais.pastas_extras {
+        if e_pasta_nova(e, var) {
+            continue;
+        }
+        pasta_privada(&pasta_config.join(sub))?;
+    }
+    for sub in e.credenciais.pasta_config_flags.values() {
+        pasta_privada(&pasta_config.join(sub))?;
+    }
+    if let Some(cfg_json) = &e.sessao.config_perfil_json {
+        aplicar_config_perfil_json(pasta_config, cfg_json)?;
+    }
+    Ok(())
+}
+
+/// EP12-02 / C12-18.2: expande `credenciais.pasta_config_flags` em pares `[flag, caminho]`
+/// apontando para subpastas `0700` validadas dentro da pasta do perfil (sem symlink/travessia).
+pub fn argumentos_de_pasta_perfil(
+    e: &Entrada,
+    pasta_config: &Path,
+) -> std::io::Result<Vec<String>> {
+    if e.credenciais.pasta_config_flags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = Vec::with_capacity(e.credenciais.pasta_config_flags.len() * 2);
+    for (flag, sub) in &e.credenciais.pasta_config_flags {
+        if sub.is_empty() || sub == "." || sub == ".." || sub.contains(['/', '\\', '\0']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("subpasta inválida em pasta_config_flags: {sub}"),
+            ));
+        }
+        let alvo = pasta_config.join(sub);
+        pasta_privada(&alvo)?;
+        args.push(flag.clone());
+        args.push(alvo.to_string_lossy().into_owned());
+    }
+    Ok(args)
+}
+
+/// C12-16.1: grava/mescla valores obrigatórios em arquivo JSON relativo à pasta do perfil
+/// (ex.: `.gemini/antigravity-cli/settings.json` com `{"useG1Credits": false}`), recusando
+/// qualquer link simbólico ao longo do caminho e mantendo permissões `0700`/`0600`.
+fn aplicar_config_perfil_json(
+    pasta_config: &Path,
+    cfg: &crate::agentes::ConfigPerfilJson,
+) -> std::io::Result<()> {
+    let partes: Vec<&str> = cfg.caminho.split('/').collect();
+    if partes.is_empty()
+        || partes.iter().any(|s| {
+            s.is_empty() || *s == "." || *s == ".." || s.contains('\\') || s.contains('\0')
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("caminho inseguro em config_perfil_json: {}", cfg.caminho),
+        ));
+    }
+    let mut atual = pasta_config.to_path_buf();
+    for dir in &partes[..partes.len() - 1] {
+        atual.push(dir);
+        pasta_privada(&atual)?;
+    }
+    let Some(nome_arq) = partes.last() else {
+        return Ok(());
+    };
+    let alvo = atual.join(nome_arq);
+
+    let mut ja_igual = false;
+    let mut obj = match std::fs::symlink_metadata(&alvo) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} é link simbólico", alvo.display()),
+            ));
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} não é arquivo regular", alvo.display()),
+            ));
+        }
+        Ok(m) => {
+            let txt = std::fs::read_to_string(&alvo).unwrap_or_default();
+            let parsed =
+                serde_json::from_str::<serde_json::Map<String, Value>>(&txt).unwrap_or_default();
+            #[cfg(unix)]
+            let modo_ok = {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777 == 0o600
+            };
+            #[cfg(not(unix))]
+            let modo_ok = {
+                let _ = m;
+                true
+            };
+            if modo_ok
+                && let Ok(Value::Object(ref novos)) = serde_json::to_value(&cfg.valores)
+                && novos.iter().all(|(k, v)| parsed.get(k) == Some(v))
+            {
+                ja_igual = true;
+            }
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(e),
+    };
+    if ja_igual {
+        return Ok(());
+    }
+
+    if let Ok(Value::Object(novos)) = serde_json::to_value(&cfg.valores) {
+        for (k, v) in novos {
+            obj.insert(k, v);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&Value::Object(obj))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    // Arquivo temporário único por gravação para ser seguro sob partidas concorrentes (`M12-12`).
+    let tmp = atual.join(format!(
+        ".{nome_arq}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut f = opts.open(&tmp)?;
+    use std::io::Write as _;
+    if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, &alvo) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// M-47: prepara as `pastas_novas` do agente (ex.: `configuracao` e `casa`)
+/// isoladas dentro da pasta de execução da sessão (0o700), sempre vazias a
+/// cada subida e sem tocar no perfil compartilhado. Link simbólico não é
+/// seguido; link no lugar de `pasta_sessao` é recusado.
+pub fn preparar_pastas_da_sessao(e: &Entrada, pasta_sessao: &Path) -> std::io::Result<()> {
+    if e.credenciais.pastas_novas.is_empty() {
+        return Ok(());
+    }
+    pasta_privada(pasta_sessao)?;
+    for var in &e.credenciais.pastas_novas {
+        let Some(sub) = e.credenciais.pastas_extras.get(var) else {
+            continue;
+        };
+        let p = pasta_sessao.join(sub);
+        esvaziar(&p)?;
+        pasta_privada(&p)?;
+    }
+    Ok(())
+}
+
+/// Apaga a pasta efêmera de uma sessão ao encerrar (link simbólico não é seguido).
+pub fn limpar_pastas_da_sessao(pasta_sessao: &Path) {
+    let _ = esvaziar(pasta_sessao);
+}
+
+/// Prepara o processo do agente num grupo próprio, sem subir. No Linux,
+/// sessão Unix nova, `no_new_privs` salvo liberação (M-70), e o ambiente
+/// fora do `Command` (M-43). No esqueleto do Windows, recusa.
+pub fn preparar(
+    exe: &Path,
+    args: &[String],
+    pasta: &Path,
+    amb: AmbienteAgente,
+    privilegio_liberado: bool,
+) -> std::io::Result<tokio::process::Command> {
+    Atual::preparar(exe, args, pasta, amb, privilegio_liberado)
+}
+
+/// Sobe o processo do agente num grupo próprio.
+pub fn subir(
+    exe: &Path,
+    args: &[String],
+    pasta: &Path,
+    amb: AmbienteAgente,
+    privilegio_liberado: bool,
+) -> std::io::Result<tokio::process::Child> {
+    preparar(exe, args, pasta, amb, privilegio_liberado)?.spawn()
+}
+
+/// C10-25.4: sobe uma CLI de login conduzido ligada a um pseudoterminal próprio.
+#[cfg(target_os = "linux")]
+pub fn subir_em_pty(
+    exe: &Path,
+    args: &[String],
+    pasta: &Path,
+    amb: AmbienteAgente,
+    privilegio_liberado: bool,
+) -> std::io::Result<(tokio::process::Child, std::fs::File)> {
+    crate::sistema::processos::linux::subir_em_pty(exe, args, pasta, amb, privilegio_liberado)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn subir_em_pty(
+    _exe: &Path,
+    _args: &[String],
+    _pasta: &Path,
+    amb: AmbienteAgente,
+    _privilegio_liberado: bool,
+) -> std::io::Result<(tokio::process::Child, std::fs::File)> {
+    drop(amb);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "pseudoterminal de login conduzido não suportado nesta plataforma",
+    ))
+}
+
+/// Processos do grupo da sessão (no Linux, a sessão Unix `sid`).
+pub fn processos_da_sessao(sid: i32) -> Vec<i32> {
+    Atual::processos_da_sessao(sid).unwrap_or_default()
+}
+
+/// M-74: encerra a árvore de processos inteira da sessão.
+pub fn matar_arvore(lider: i32) {
+    let _ = Atual::matar_arvore(lider);
+}
+
+/// O processo `pid` é o agente da sessão `sessao`? Sem como conferir, não é.
+pub fn e_da_sessao(pid: i32, sessao: &str) -> bool {
+    Atual::e_da_sessao(pid, sessao).unwrap_or(false)
+}
+
+/// Memória (RSS) dos processos de uma sessão, em bytes.
+pub fn memoria_da_sessao(sid: i32) -> u64 {
+    processos_da_sessao(sid).into_iter().map(rss).sum()
+}
+
+pub fn rss(pid: i32) -> u64 {
+    Atual::rss(pid).unwrap_or(0)
+}
+
+/// SEG-06: lê `oom_score_adj` de um processo (no Linux via `/proc/<pid>/oom_score_adj`).
+pub fn ler_oom_score_adj(pid: i32) -> std::io::Result<i32> {
+    Atual::ler_oom_score_adj(pid)
+}
+
+/// SEG-06: ajusta `/proc/<pid>/oom_score_adj` de um filho auxiliar (login/conferência).
+pub fn definir_oom_score_adj(pid: i32, score: i32) -> std::io::Result<()> {
+    Atual::definir_oom_score_adj(pid, score)
+}
+
+/// `pid` é o próprio motor? Ele nunca recebe ajuste de `oom_score_adj` daqui.
+fn e_o_motor(pid: i32) -> bool {
+    u32::try_from(pid).is_ok_and(|p| p == std::process::id())
+}
+
+/// Recusa do kernel ou do contêiner, ou processo que já sumiu: degrada.
+fn recusa_graciosa(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::Unsupported
+    )
+}
+
+/// SEG-06: aplica `oom_score_adj` com degradação graciosa se o kernel/contêiner
+/// recusar (`PermissionDenied`/`NotFound`/`Unsupported`). Retorna `Ok(true)` se
+/// gravado, `Ok(false)` se degradado graciosamente, e `Err` em entrada inválida
+/// (inclusive o PID do próprio motor).
+pub fn aplicar_oom_score_adj_gracioso(pid: i32, score: i32) -> std::io::Result<bool> {
+    if pid <= 1 || !(-1000..=1000).contains(&score) || e_o_motor(pid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pid ou oom_score_adj inválido",
+        ));
+    }
+    match Atual::definir_oom_score_adj(pid, score) {
+        Ok(()) => Ok(true),
+        Err(e) if recusa_graciosa(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// SEG-06: como `aplicar_oom_score_adj_gracioso`, mas só grava se o processo
+/// tiver a marca da sessão (`MOTOR_SESSAO=<sessao>`), conferida no mesmo
+/// processo que recebe o ajuste. `Ok(false)`: não é da sessão, ou o kernel
+/// recusou.
+pub fn aplicar_oom_score_adj_da_sessao(
+    pid: i32,
+    sessao: &str,
+    score: i32,
+) -> std::io::Result<bool> {
+    if pid <= 1 || !(-1000..=1000).contains(&score) || e_o_motor(pid) || sessao.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pid, sessão ou oom_score_adj inválido",
+        ));
+    }
+    match Atual::definir_oom_score_adj_da_sessao(pid, sessao, score) {
+        Ok(gravou) => Ok(gravou),
+        Err(e) if recusa_graciosa(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// SEG-06: aplica a hierarquia explícita de `oom_score_adj` na árvore da sessão:
+/// - motor base mantém `<= 0` (nunca é ajustado aqui);
+/// - líder do agente recebe `OOM_ADJ_AGENTE` (`+200`);
+/// - filhos/comandos/builds na mesma sessão Unix recebem `OOM_ADJ_FILHO_COMANDO` (`+600`).
+///
+/// Só mexe em processo que é comprovadamente da sessão `sessao`: o líder e
+/// cada filho precisam ter a marca `MOTOR_SESSAO=<sessao>` no ambiente
+/// (PID reaproveitado por processo alheio fica como está). Filho que limpou
+/// o próprio ambiente também fica como está.
+///
+/// Degrada graciosamente em caso de `EPERM`/`EACCES` do kernel.
+pub fn aplicar_oom_hierarquia(pid_agente: i32, sessao: &str) -> (bool, usize) {
+    if pid_agente <= 1 || e_o_motor(pid_agente) || sessao.is_empty() {
+        return (false, 0);
+    }
+    let lider_ok =
+        aplicar_oom_score_adj_da_sessao(pid_agente, sessao, crate::padroes::OOM_ADJ_AGENTE)
+            .unwrap_or(false);
+    if !lider_ok && !e_da_sessao(pid_agente, sessao) {
+        // O líder não é desta sessão (PID reaproveitado): a árvore dele também não.
+        return (false, 0);
+    }
+    let mut filhos_ajustados = 0usize;
+    for p in processos_da_sessao(pid_agente) {
+        if p != pid_agente
+            && !e_o_motor(p)
+            && aplicar_oom_score_adj_da_sessao(p, sessao, crate::padroes::OOM_ADJ_FILHO_COMANDO)
+                .unwrap_or(false)
+        {
+            filhos_ajustados += 1;
+        }
+    }
+    (lider_ok, filhos_ajustados)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    /// M-43: a chave chega ao ambiente do filho, mas não aparece no `Debug`
+    /// do `Command` (nem no normal, nem no alternativo).
+    #[tokio::test]
+    async fn chave_fora_do_debug_do_command() {
+        let chave = format!("sk-teste-{}", std::process::id());
+        let mut vars = BTreeMap::new();
+        vars.insert(OsString::from("PATH"), OsString::from("/usr/bin:/bin"));
+        let amb = AmbienteAgente {
+            vars,
+            segredo: Some(("CHAVE_X".into(), Segredo::novo(chave.clone()))),
+        };
+        let mut c = preparar(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 5".into()],
+            Path::new("/"),
+            amb,
+            false,
+        )
+        .unwrap();
+        let dbg = format!("{c:?} {c:#?}");
+        assert!(
+            !dbg.contains(&chave),
+            "a chave apareceu no Debug do Command"
+        );
+        let mut f = c.spawn().unwrap();
+        let pid = f.id().unwrap() as i32;
+        let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        assert!(
+            env.split(|b| *b == 0)
+                .any(|v| v == format!("CHAVE_X={chave}").as_bytes())
+        );
+        assert!(env.split(|b| *b == 0).any(|v| v == b"PATH=/usr/bin:/bin"));
+        // Só o que o motor montou: nada herdado do processo de teste.
+        assert!(!env.split(|b| *b == 0).any(|v| v.starts_with(b"CARGO")));
+        matar_arvore(pid);
+        let _ = f.wait().await;
+    }
+
+    #[tokio::test]
+    async fn matar_pega_filho_em_outro_grupo() {
+        let amb = AmbienteAgente {
+            vars: std::env::vars_os().collect(),
+            segredo: None,
+        };
+        // O filho muda de grupo (setpgid via `set -m`?) — usamos um sh que
+        // sobe um sleep em segundo plano e espera.
+        let mut f = subir(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 30 & sleep 30".into()],
+            Path::new("/"),
+            amb,
+            false,
+        )
+        .unwrap();
+        let pid = f.id().unwrap() as i32;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(processos_da_sessao(pid).len() >= 2);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(
+            status
+                .lines()
+                .any(|l| l.starts_with("NoNewPrivs:") && l.ends_with('1'))
+        );
+        matar_arvore(pid);
+        let _ = f.wait().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(processos_da_sessao(pid).iter().all(|p| {
+            std::fs::read_to_string(format!("/proc/{p}/stat")).map_or(true, |s| s.contains(") Z"))
+        }));
+    }
+
+    /// M-44 / M-47 (auditoria): a pasta do perfil e as extras persistentes
+    /// (`estado`, `cache`) nascem 0o700 sem nunca criar/apagar `pastas_novas`
+    /// (`configuracao`, `casa`) no perfil compartilhado; `pastas_novas` ficam
+    /// isoladas por sessão, vazias a cada subida, sem seguir link simbólico e
+    /// apagadas ao encerrar sem afetar o perfil nem outra sessão viva.
+    #[test]
+    fn pastas_do_perfil_privadas_e_novas_isoladas_por_sessao() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::agentes::Tabela::embutida();
+        let e = t.entrada("opencode", "1.19.6").expect("opencode");
+        let raiz = std::env::temp_dir().join(format!("motor-pastas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let pasta_perfil = raiz.join("perfis/p/config");
+        let sessao1 = raiz.join("execucao/a/sessao-1");
+        let sessao2 = raiz.join("execucao/a/sessao-2");
+        let modo = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        preparar_pastas_do_perfil(e, &pasta_perfil).unwrap();
+        for sub in ["", "estado", "cache"] {
+            assert_eq!(modo(&pasta_perfil.join(sub)), 0o700, "{sub}");
+        }
+        assert!(
+            !pasta_perfil.join("configuracao").exists(),
+            "pastas_novas não nascem no perfil compartilhado"
+        );
+        assert!(
+            !pasta_perfil.join("casa").exists(),
+            "pastas_novas não nascem no perfil compartilhado"
+        );
+        std::fs::write(pasta_perfil.join("estado/fica.txt"), "fica").unwrap();
+
+        // Sessão 1 sobe e grava arquivos na sua própria `configuracao` e `casa`.
+        preparar_pastas_da_sessao(e, &sessao1).unwrap();
+        for sub in ["", "configuracao", "casa"] {
+            assert_eq!(modo(&sessao1.join(sub)), 0o700, "s1/{sub}");
+        }
+        std::fs::write(sessao1.join("configuracao/viva.txt"), "s1-cfg").unwrap();
+        std::fs::write(sessao1.join("casa/viva.txt"), "s1-casa").unwrap();
+
+        // Sessão 2 sobe no MESMO perfil: perfil e sessão 1 ficam intactos!
+        preparar_pastas_do_perfil(e, &pasta_perfil).unwrap();
+        preparar_pastas_da_sessao(e, &sessao2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sessao1.join("configuracao/viva.txt")).unwrap(),
+            "s1-cfg"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sessao1.join("casa/viva.txt")).unwrap(),
+            "s1-casa"
+        );
+        assert_eq!(
+            std::fs::read_dir(sessao2.join("configuracao"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(std::fs::read_dir(sessao2.join("casa")).unwrap().count(), 0);
+
+        // Ambiente montado aponta persistentes pro perfil e novas pra sessão.
+        let amb1 = AmbienteAgente::montar(e, None, &pasta_perfil, Some(&sessao1), "sessao-1");
+        let var = |a: &AmbienteAgente, k: &str| a.vars.get(&OsString::from(k)).cloned();
+        assert_eq!(
+            var(&amb1, "XDG_DATA_HOME"),
+            Some(pasta_perfil.as_os_str().to_owned())
+        );
+        assert_eq!(
+            var(&amb1, "XDG_STATE_HOME"),
+            Some(pasta_perfil.join("estado").into_os_string())
+        );
+        assert_eq!(
+            var(&amb1, "XDG_CACHE_HOME"),
+            Some(pasta_perfil.join("cache").into_os_string())
+        );
+        assert_eq!(
+            var(&amb1, "XDG_CONFIG_HOME"),
+            Some(sessao1.join("configuracao").into_os_string())
+        );
+        assert_eq!(
+            var(&amb1, "HOME"),
+            Some(sessao1.join("casa").into_os_string())
+        );
+        // Sem pasta_sessao: falha fechada (remove XDG_CONFIG_HOME e HOME).
+        let amb_sem = AmbienteAgente::montar(e, None, &pasta_perfil, None, "sem");
+        assert!(var(&amb_sem, "XDG_CONFIG_HOME").is_none());
+        assert!(var(&amb_sem, "HOME").is_none());
+
+        // Links simbólicos: recusado no lugar de pasta que fica (cache/sessao),
+        // e não seguido ao esvaziar pasta nova ou limpar a sessão.
+        let fora = raiz.join("fora");
+        std::fs::create_dir_all(&fora).unwrap();
+        std::fs::write(fora.join("nao-apagar.txt"), "x").unwrap();
+        std::fs::remove_dir_all(pasta_perfil.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&fora, pasta_perfil.join("cache")).unwrap();
+        assert!(
+            preparar_pastas_do_perfil(e, &pasta_perfil).is_err(),
+            "link no lugar da pasta de cache"
+        );
+        std::fs::remove_file(pasta_perfil.join("cache")).unwrap();
+        preparar_pastas_do_perfil(e, &pasta_perfil).unwrap();
+
+        std::fs::remove_dir_all(sessao2.join("casa")).unwrap();
+        std::os::unix::fs::symlink(&fora, sessao2.join("casa")).unwrap();
+        preparar_pastas_da_sessao(e, &sessao2).unwrap();
+        assert_eq!(std::fs::read_dir(sessao2.join("casa")).unwrap().count(), 0);
+        assert!(
+            !std::fs::symlink_metadata(sessao2.join("casa"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fora.join("nao-apagar.txt").exists(), "o link foi seguido");
+
+        // Limpar sessão 1 apaga só sessão 1; sessão 2 e perfil ficam intactos.
+        limpar_pastas_da_sessao(&sessao1);
+        assert!(!sessao1.exists());
+        assert!(sessao2.join("casa").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(pasta_perfil.join("estado/fica.txt")).unwrap(),
+            "fica"
+        );
+        assert_eq!(modo(&pasta_perfil.join("cache")), 0o700);
+        limpar_pastas_da_sessao(&sessao2);
+        assert!(!sessao2.exists());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Garante que o ambiente montado para o adaptador `claude` aplica o entrypoint
+    /// próprio (`CLAUDE_CODE_ENTRYPOINT`) e desliga servidores MCP externos do claude.ai
+    /// (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), propagando ambos até o processo filho.
+    #[tokio::test]
+    async fn ambiente_claude_fixa_entrypoint_e_desliga_mcp_externo() {
+        let t = crate::agentes::Tabela::embutida();
+        let e = t.entrada("claude", "0.112.0").expect("claude");
+        let raiz = std::env::temp_dir().join(format!("motor-claude-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let pasta_perfil = raiz.join("perfis/c/config");
+        std::fs::create_dir_all(&pasta_perfil).unwrap();
+
+        let amb = AmbienteAgente::montar(e, None, &pasta_perfil, None, "sessao-claude-env");
+        let var = |k: &str| amb.vars.get(&OsString::from(k)).cloned();
+        assert_eq!(
+            var("CLAUDE_CODE_ENTRYPOINT"),
+            Some(OsString::from("orquestrador"))
+        );
+        assert_eq!(
+            var("ENABLE_CLAUDEAI_MCP_SERVERS"),
+            Some(OsString::from("false"))
+        );
+        assert_eq!(
+            var("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(OsString::from("400000"))
+        );
+
+        let saida = preparar(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "printf '%s|%s' \"$CLAUDE_CODE_ENTRYPOINT\" \"$ENABLE_CLAUDEAI_MCP_SERVERS\""
+                    .into(),
+            ],
+            Path::new("/"),
+            amb,
+            false,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(saida.status.success());
+        assert_eq!(String::from_utf8_lossy(&saida.stdout), "orquestrador|false");
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn aplicar_repasse_poe_url_base_e_chave_ficticia_sem_segredo() {
+        let t = crate::agentes::Tabela::embutida();
+        let Some(e) = t.entrada("claude", "0.112.0") else {
+            return;
+        };
+        let mut amb = AmbienteAgente::montar(e, None, Path::new("/tmp/cfg"), None, "sess-rep");
+        assert!(!amb.vars.contains_key(&OsString::from("ANTHROPIC_BASE_URL")));
+        amb.aplicar_repasse(e, "http://127.0.0.1:43210/r/segredo-local");
+        assert_eq!(
+            amb.vars.get(&OsString::from("ANTHROPIC_BASE_URL")),
+            Some(&OsString::from("http://127.0.0.1:43210/r/segredo-local"))
+        );
+        assert_eq!(
+            amb.vars.get(&OsString::from("ANTHROPIC_API_KEY")),
+            Some(&OsString::from(crate::contrato::REPASSE_CHAVE_FICTICIA))
+        );
+        assert!(amb.segredo.is_none());
+    }
+}

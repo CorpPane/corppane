@@ -1,0 +1,432 @@
+// Vista Conexões › Máquinas e pareamento (W-25, W-26, W-39, C-18, S-12..S-15, S-19, S-21, S-22).
+
+import { h, botao, limpar } from '../dom.js';
+import { estado, ouvir, emitir, souDonoOuAutorizado, souAdmin, sinalAreaAtual, geracaoValida, logado } from '../estado.js';
+import { api, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from '../api.js';
+import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
+import { blocoErro } from '../conversa.js';
+import { esqueleto, estadoVazio } from '../vistas.js';
+import { ROTULO_CONEXAO, txt, tempoRelativo, bytes, grupos4, dataHora } from '../util.js';
+import { historico7d } from './n3b-maquinas.js';
+
+/**
+ * Erro do PUT /nos/{no}/autorizados. WIRE-1b-b2: 403 `no.isolamento_usuario_so` (o usuário do SO fixado
+ * no pareamento é de outra pessoa) vale também para administrador e tem texto próprio.
+ */
+export function textoErroAutorizados(e) {
+  if (e && e.codigo === 'no.isolamento_usuario_so') {
+    return 'Esta máquina roda com o usuário do sistema de outra pessoa: os autorizados dela não mudam por aqui, nem para administrador. Peça a quem é dono desse usuário.';
+  }
+  return `${mensagemAmigavel(e)} (${e && e.codigo})`;
+}
+
+const SUBVISTAS_CONEXOES = [['maquinas', 'Máquinas']];
+
+
+export async function carregarNos() {
+  if (!logado()) return;
+  const ger = estado.geracaoArea;
+  const sinal = sinalAreaAtual();
+  try {
+    const [{ dados: dn }, pares] = await Promise.all([
+      api.nos(sinal),
+      api.pareamentos(sinal).catch((e) => {
+        if (e instanceof ErroApi && e.status === 401) throw e;
+        return { dados: { pareamentos: [] } };
+      }),
+    ]);
+    if (!geracaoValida(ger)) return;
+    estado.nos = Array.isArray(dn.nos) ? dn.nos : [];
+    estado.pareamentos = Array.isArray(pares.dados.pareamentos) ? pares.dados.pareamentos : [];
+    estado.nosSituacao = 'ok';
+    estado.nosErro = null;
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (e instanceof ErroApi && e.status === 401) return;
+    if (!geracaoValida(ger)) return;
+    estado.nosSituacao = 'erro';
+    estado.nosErro = e;
+  }
+  emitir('nos-lista');
+}
+
+export async function carregarPareamentos() {
+  if (!logado()) return;
+  const ger = estado.geracaoArea;
+  try {
+    const { dados } = await api.pareamentos(sinalAreaAtual());
+    if (!geracaoValida(ger)) return;
+    estado.pareamentos = Array.isArray(dados.pareamentos) ? dados.pareamentos : [];
+    emitir('nos-lista');
+  } catch {
+    // mantém a lista anterior
+  }
+}
+
+/**
+ * Selo da relação da pessoa com a máquina. "autorizado" segue souDonoOuAutorizado
+ * (S-22, C-18; Base-3, item 3.2): com a lista `autorizados`, só se a pessoa
+ * constar nela; sem a lista (api-v1 a omite para quem não é dono nem
+ * administrador, B-7), autorizado = não é administrador e não é o dono.
+ */
+export function rotuloRelacao(no) {
+  const eu = estado.eu && estado.eu.pessoa;
+  if (eu && no.dono === eu) return h('span.selo.marca', 'você é dono');
+  if (souDonoOuAutorizado(no)) return h('span.selo.ok', `autorizado · máquina de ${txt(no.dono, 'outra pessoa')}`);
+  return h('span.selo', `máquina de ${txt(no.dono, 'outra pessoa')}`);
+}
+
+/** Linha "autorizados:" só quando o servidor mandou a lista (dono/administrador). */
+export function linhaAutorizados(no) {
+  if (!Array.isArray(no.autorizados)) return null;
+  return h('span', { 'data-autorizados': '' }, `autorizados: ${no.autorizados.length ? no.autorizados.join(', ') : 'nenhum'}`);
+}
+
+export class VistaNos {
+  constructor(raiz, { aoNovaSessao, embutida = false } = {}) {
+    this.raiz = raiz;
+    this.aoNovaSessao = aoNovaSessao;
+    this.embutida = !!embutida;
+    this.subvista = 'maquinas';
+    this.resultados = new Map(); // no → resultado de sondar
+    this.errosTentativa = new Map();
+    this.corpo = h('div.lista');
+    this.btParear = botao('Parear máquina', { classe: 'primario', icone: 'novo', 'data-acao': 'parear' }, () => this.parear());
+    this.abas = new Map();
+
+    if (this.embutida) {
+      limpar(raiz, this.corpo);
+    } else {
+      const barraAbas = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Conexões' },
+        SUBVISTAS_CONEXOES.map(([id, rot]) => {
+          const b = h('button.sub-aba', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': id === this.subvista ? 'true' : 'false',
+            'data-subvista': id,
+          }, rot);
+          b.addEventListener('click', () => this.definirSubvista(id));
+          this.abas.set(id, b);
+          return b;
+        }),
+      );
+      limpar(raiz,
+        h('div.vista-cab', h('h1', 'Conexões'), this.btParear),
+        barraAbas,
+        this.corpo,
+      );
+    }
+    ouvir('nos-lista', () => this.render());
+    // W-95: sair / 401 apaga sondagens e erros de pareamento da pessoa anterior.
+    ouvir('estado-limpo', () => {
+      this.resultados.clear();
+      this.errosTentativa.clear();
+      limpar(this.corpo);
+    });
+    setInterval(() => this.tique(), 1000);
+  }
+
+  definirSubvista(id) {
+    if (!SUBVISTAS_CONEXOES.some((x) => x[0] === id)) id = 'maquinas';
+    this.subvista = id;
+    estado.subvista.conexoes = id;
+    for (const [k, bt] of this.abas) bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    if (this.btParear) this.btParear.hidden = id !== 'maquinas';
+    this.render();
+  }
+
+  tique() {
+    const c = estado.codigoPareamento;
+    if (!c || !this.elValidade) return;
+    const s = Math.floor((Date.parse(c.expira_em) - Date.now()) / 1000);
+    if (s <= 0) {
+      this.elValidade.textContent = 'Código vencido. Gere outro.';
+      return;
+    }
+    this.elValidade.textContent = `Válido por ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (s % 5 === 0 && !estado.pareamentoAoVivo) carregarPareamentos();
+  }
+
+  async parear() {
+    if (!logado()) return; // W-95
+    if (!this.embutida) this.definirSubvista('maquinas');
+    if (this.btParear) this.btParear.disabled = true;
+    const ger = estado.geracaoArea;
+    try {
+      const { dados } = await api.gerarPareamento(sinalAreaAtual());
+      // M-2: código que volta depois do sair/troca não aparece (nem para a próxima pessoa).
+      if (!logado() || !geracaoValida(ger)) return;
+      const exp = dados.expira_em || new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      estado.codigoPareamento = { codigo: txt(dados.codigo), expira_em: exp, endereco: txt(dados.endereco) || location.host, executavel: txt(dados.executavel) || 'motor' };
+      this.render();
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (!logado() || !geracaoValida(ger)) return;
+      if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo || 'erro'})`, true);
+    } finally {
+      if (this.btParear) this.btParear.disabled = false;
+    }
+  }
+
+  render() {
+    if (estado.nosSituacao === 'carregando') {
+      limpar(this.corpo, esqueleto(3));
+      return;
+    }
+    if (estado.nosSituacao === 'erro') {
+      limpar(this.corpo, blocoErro(estado.nosErro, () => carregarNos()));
+      return;
+    }
+    const partes = [];
+    const total = estado.nos.length;
+    const online = estado.nos.filter((n) => n.estado_conexao === 'conectado').length;
+    const aut = estado.nos.filter((n) => souDonoOuAutorizado(n)).length;
+    partes.push(h('div.cx-resumo.cartao',
+      h('div.cx-resumo-item', h('span.cx-resumo-num.num', `${online} de ${total}`), h('span.apoio', 'máquinas conectadas')),
+      h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(aut)), h('span.apoio', 'liberadas para você')),
+      estado.pareamentos.length
+        ? h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(estado.pareamentos.length)), h('span.apoio', 'aguardando confirmação'))
+        : null,
+    ));
+
+    const c = estado.codigoPareamento;
+    if (c && c.codigo) {
+      // W-26: comando posicional no executável já instalado; nunca "curl | sh" nem "irm | iex"
+      const comando = `${c.executavel} parear ${c.endereco} ${c.codigo}`;
+      this.elValidade = h('span.apoio.num');
+      partes.push(h('section.cartao.pareamento', { 'aria-label': 'Código de pareamento' },
+        h('h2', 'Código de pareamento'),
+        h('div.codigo-par', { 'data-codigo': c.codigo }, c.codigo),
+        this.elValidade,
+        h('p', 'Na máquina que você quer conectar, com o motor já instalado e assinado, rode:'),
+        h('div.comando-par', h('code', { 'data-comando': '' }, comando), botao('Copiar', { classe: 'pequeno' }, (e) => copiar(comando, e.currentTarget))),
+        h('p.apoio', 'O código é de uso único. Quando a máquina se conectar, a impressão digital aparece aqui para você conferir.'),
+      ));
+      this.tique();
+    }
+    for (const t of estado.pareamentos) partes.push(this.cartaoTentativa(t));
+    if (!estado.nos.length) {
+      partes.push(estadoVazio('nos-vazio', 'Nenhuma máquina pareada', 'Pareie a máquina onde o motor roda para abrir conversas nela.',
+        botao('Parear máquina', { classe: 'primario' }, () => this.parear())));
+    }
+    for (const no of estado.nos) partes.push(this.cartaoNo(no));
+    limpar(this.corpo, ...partes);
+  }
+
+  cartaoTentativa(t) {
+    const erro = this.errosTentativa.get(t.id);
+    const btOk = botao('Confirmar', { classe: 'primario', 'data-acao': 'confirmar-pareamento' }, async () => {
+      btOk.disabled = true;
+      try {
+        await api.confirmarPareamento(t.id, t.impressao_digital);
+        this.errosTentativa.delete(t.id);
+        estado.codigoPareamento = null;
+        avisar('Máquina pareada.');
+        await carregarNos();
+      } catch (e) {
+        if (e instanceof ErroApi && e.status === 401) return;
+        this.errosTentativa.set(t.id, e.status === 409
+          ? `A impressão digital não confere (HTTP 409, ${e.codigo}). O pareamento não foi concluído.`
+          : `${mensagemAmigavel(e)} (${e.codigo})`);
+        this.render();
+      }
+    });
+    const btNao = botao('Recusar', { classe: 'perigo', 'data-acao': 'recusar-pareamento' }, async () => {
+      btNao.disabled = true;
+      try {
+        await api.recusarPareamento(t.id);
+        estado.pareamentos = estado.pareamentos.filter((x) => x.id !== t.id);
+        this.render();
+        carregarPareamentos();
+      } catch (e) {
+        btNao.disabled = false;
+        if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo})`, true);
+      }
+    });
+    return h('section.cartao.tentativa', { 'aria-label': 'Tentativa de pareamento aguardando confirmação', 'data-tentativa': t.id },
+      h('div.no-cab', h('h2', 'Confirme o pareamento'), h('span.selo.vez', 'aguardando confirmação')),
+      h('dl.no-detalhe',
+        h('div', h('dt', 'Máquina'), h('dd', txt(t.maquina))),
+        h('div', h('dt', 'Usuário'), h('dd', txt(t.usuario))),
+        t.expira_em ? h('div', h('dt', 'Expira'), h('dd', dataHora(t.expira_em))) : null,
+      ),
+      h('div', h('div.apoio', 'Impressão digital da chave da máquina'), h('div.impressao', { 'data-impressao': txt(t.impressao_digital) }, grupos4(t.impressao_digital))),
+      h('p.apoio', 'Compare caractere por caractere com a impressão mostrada no terminal da máquina. Só confirme se forem idênticas.'),
+      erro ? h('div.alerta', { role: 'alert' }, erro) : null,
+      h('div.acoes', btOk, btNao),
+    );
+  }
+
+  cartaoNo(no) {
+    const meu = souDonoOuAutorizado(no);
+    const podeGerir = no.dono === (estado.eu && estado.eu.pessoa) || souAdmin();
+    const st = txt(no.estado_conexao, 'desconectado');
+    const partes = [
+      h('div.no-cab',
+        h('h2', txt(no.maquina) || txt(no.no)),
+        h('span.cs-estado', h('span', { classe: `led estado-${st}`, 'aria-hidden': 'true' }), ' ', ROTULO_CONEXAO[st] || st),
+        rotuloRelacao(no)),
+      h('div.no-meta',
+        h('span.mono', txt(no.no)),
+        no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
+        no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
+        h('span', `dono: ${txt(no.dono, '—')}`),
+        linhaAutorizados(no)),
+    ];
+    if (st === 'versao_incompativel') {
+      partes.push(h('div.faixa.erro', { role: 'status' }, h('span.faixa-tit', 'Versão incompatível'), h('span', 'A máquina e o servidor não têm versão do contrato em comum. Nenhum comando é enviado até ela reconectar com versão compatível.')));
+    }
+    if (meu) {
+      const e = no.ultimo_estado && typeof no.ultimo_estado === 'object' ? no.ultimo_estado : null;
+      if (e) partes.push(detalheEstado(e));
+      else partes.push(h('p.apoio', 'Sem retrato de estado ainda.'));
+      const agentes = e && Array.isArray(e.agentes) ? e.agentes.filter((a) => a && a.instalado) : [];
+      const selAg = h('select.campo', { 'aria-label': 'Agente para sondar' }, agentes.map((a) => h('option', { value: a.agente }, txt(a.agente))));
+      const res = this.resultados.get(no.no);
+      const conectado = st === 'conectado';
+      partes.push(h('div.acoes',
+        agentes.length ? selAg : null,
+        botao('Sondar agente', { classe: 'pequeno', disabled: !conectado || !agentes.length, 'data-acao': 'sondar' }, (ev) => this.sondar(no, selAg.value, ev.currentTarget)),
+        botao('Abrir conversa nesta máquina', { classe: 'primario pequeno', disabled: !conectado, 'data-acao': 'abrir-no' }, (ev) => this.aoNovaSessao && this.aoNovaSessao(ev.currentTarget, no.no)),
+        botao('Atualizar estado', { classe: 'pequeno', disabled: !conectado }, (ev) => this.estadoAoVivo(no, ev.currentTarget)),
+      ));
+      if (res) partes.push(res);
+      partes.push(historico7d(no));
+    } else {
+      partes.push(h('div.nota', { role: 'note' }, `Você não é dono desta máquina nem consta em autorizados. Detalhes, sondagem de agentes e abertura de conversas ficam indisponíveis${souAdmin() ? ', mesmo para administrador' : ''} (S-22).`));
+    }
+    if (podeGerir) {
+      partes.push(h('div.acoes',
+        botao('Autorizar usuário', { classe: 'pequeno', 'data-acao': 'autorizados' }, () => this.dialogoAutorizados(no)),
+        st !== 'revogado' ? botao('Revogar máquina', { classe: 'perigo pequeno', 'data-acao': 'revogar' }, () => this.revogar(no)) : null,
+      ));
+    }
+    return h('article.cartao.cartao-no.cx-maq', { 'data-no': no.no, 'aria-label': `Máquina ${txt(no.maquina) || txt(no.no)}` }, ...partes);
+  }
+
+  async sondar(no, agente, bt) {
+    if (!agente) return;
+    bt.disabled = true;
+    try {
+      const dados = resultadoDe((await api.sondar(no.no, agente)).dados);
+      const tipos = Array.isArray(dados.tipos_credencial) ? dados.tipos_credencial.join(', ') : '';
+      const modos = Array.isArray(dados.modos_conhecidos) ? dados.modos_conhecidos.map((m) => txt(m.id)).join(', ') : '';
+      this.resultados.set(no.no, h('div.nota', { role: 'status' },
+        `Agente ${txt(dados.agente, agente)}: ${dados.instalado ? 'instalado' : 'não instalado'}${dados.versao ? ` · versão ${txt(dados.versao)}` : ''}${dados.versao_conhecida === false ? ' · versão fora da tabela' : ''}${tipos ? ` · credenciais: ${tipos}` : ''}${modos ? ` · modos: ${modos}` : ''}`));
+    } catch (e) {
+      if (e instanceof ErroApi && e.status === 401) return;
+      this.resultados.set(no.no, h('div.alerta', { role: 'alert' }, `${mensagemAmigavel(e)} (${e.codigo})`));
+    }
+    this.render();
+  }
+
+  async estadoAoVivo(no, bt) {
+    bt.disabled = true;
+    try {
+      const { dados } = await api.noEstado(no.no);
+      const e = noEstadoDe(dados);
+      const alvo = estado.nos.find((x) => x.no === no.no);
+      if (alvo && e) alvo.ultimo_estado = e;
+    } catch (e) {
+      if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo})`, true);
+    }
+    this.render();
+  }
+
+  dialogoAutorizados(no) {
+    let lista = Array.isArray(no.autorizados) ? [...no.autorizados] : [];
+    const ul = h('ul.lista-autorizados');
+    const erro = h('div.alerta', { role: 'alert', hidden: true });
+    const campo = h('input.campo', { type: 'text', 'aria-label': 'Identificador da pessoa', placeholder: 'identificador da pessoa', autocomplete: 'off' });
+    const desenhar = () => limpar(ul, lista.length ? lista.map((p) => h('li', h('span', p), botao('Remover', { classe: 'pequeno' }, () => {
+      lista = lista.filter((x) => x !== p);
+      desenhar();
+    }))) : h('li.apoio', 'Ninguém além do dono.'));
+    desenhar();
+    const adicionar = () => {
+      const v = campo.value.trim();
+      if (!/^[A-Za-z0-9._:@-]{1,128}$/.test(v)) {
+        erro.hidden = false;
+        erro.textContent = 'Identificador inválido (1 a 128 caracteres: letras, números e . _ : @ -).';
+        return;
+      }
+      erro.hidden = true;
+      if (!lista.includes(v)) lista.push(v);
+      campo.value = '';
+      desenhar();
+    };
+    campo.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        adicionar();
+      }
+    });
+    const dlg = abrirDialogo({
+      titulo: `Autorizados em ${txt(no.maquina) || txt(no.no)}`,
+      corpo: [h('p.apoio', 'Pessoas autorizadas podem ver o estado da máquina, sondar agentes e abrir conversas nela.'), ul, h('div.comp-linha', campo, botao('Adicionar', {}, adicionar)), erro],
+      rodape: [
+        botao('Cancelar', {}, () => dlg.close()),
+        botao('Salvar', { classe: 'primario' }, async () => {
+          try {
+            await api.autorizados(no.no, lista);
+            dlg.close();
+            avisar('Autorizados atualizados.');
+            carregarNos();
+          } catch (e) {
+            erro.hidden = false;
+            erro.textContent = textoErroAutorizados(e);
+          }
+        }),
+      ],
+    });
+  }
+
+  async revogar(no) {
+    const ok = await confirmar({
+      titulo: 'Revogar esta máquina?',
+      texto: `A conexão de ${txt(no.maquina) || txt(no.no)} cai na hora e a máquina volta ao estado desparelhado. Para usá-la de novo será preciso parear outra vez.`,
+      rotuloOk: 'Revogar máquina',
+      perigo: true,
+    });
+    if (!ok) return;
+    try {
+      await api.revogar(no.no);
+      avisar('Máquina revogada.');
+      await carregarNos();
+    } catch (e) {
+      if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo})`, true);
+    }
+  }
+}
+
+function detalheEstado(e) {
+  const pol = e.politica && typeof e.politica === 'object' ? e.politica : null;
+  const lim = e.limites && typeof e.limites === 'object' ? e.limites : null;
+  const ci = e.config_imposta && typeof e.config_imposta === 'object' ? e.config_imposta : null;
+  const itens = [
+    ['Motor', txt(e.motor, '—')],
+    ['Sessões abertas', Number.isFinite(e.sessoes_abertas) ? String(e.sessoes_abertas) : '—'],
+    ['Sessões rodando', Number.isFinite(e.sessoes_rodando) ? String(e.sessoes_rodando) : '—'],
+    ['Sessões acordadas', Number.isFinite(e.sessoes_acordadas) ? String(e.sessoes_acordadas) : '—'],
+    ['Memória', Number.isFinite(e.memoria_bytes) ? bytes(e.memoria_bytes) : '—'],
+    ['Impõe limites', lim ? `${lim.por_sessao ? 'por sessão' : 'sem limite por sessão'} · ${lim.no ? 'no nó' : 'sem limite no nó'}` : 'não informado'],
+    ['Configuração imposta', ci ? (ci.ativa === true ? 'ativa' : ci.ativa === false ? 'não' : 'não sabe dizer') : 'não informado'],
+    ['Política', pol ? (pol.valida ? 'válida' : `inválida${pol.motivo ? `: ${txt(pol.motivo)}` : ''}`) : 'não informado'],
+  ];
+  const agentes = Array.isArray(e.agentes) ? e.agentes : [];
+  const perfis = Array.isArray(e.perfis) ? e.perfis : [];
+  return h('div',
+    h('dl.no-detalhe', itens.map(([k, v]) => h('div', h('dt', k), h('dd', v)))),
+    agentes.length ? h('div.apoio', `Agentes: ${agentes.map((a) => `${txt(a.agente)}${a.instalado ? (a.versao ? ` ${txt(a.versao)}` : '') : ' (não instalado)'}`).join(', ')}`) : null,
+    perfis.length ? h('div.apoio', `Perfis: ${perfis.map((p) => `${txt(p.nome)} (${txt(p.tipo)}, ${txt(p.estado)})`).join(', ')}`) : null,
+  );
+}
+
+function copiar(texto, bt) {
+  try {
+    const p = navigator.clipboard && navigator.clipboard.writeText(texto);
+    if (p && p.then) p.then(() => (bt.textContent = 'Copiado'), () => (bt.textContent = 'Não copiou'));
+  } catch {
+    bt.textContent = 'Não copiou';
+  }
+}

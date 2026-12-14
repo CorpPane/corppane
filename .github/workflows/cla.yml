@@ -1,0 +1,42 @@
+# Confere se a descrição do pull request traz a caixa do acordo de contribuição marcada.
+#
+# ESCRITO E NUNCA EXECUTADO.
+#
+# Segurança (repositório público):
+# - gatilho `pull_request`, NUNCA `pull_request_target`: em fork o token é só de
+#   leitura e não há segredo;
+# - não faz checkout: nenhum código do pull request é baixado nem executado;
+# - a descrição do pull request é DADO: chega por variável de ambiente e só é
+#   comparada com uma expressão fixa, nunca interpolada em comando;
+# - `permissions: {}`: o job não precisa de permissão nenhuma.
+
+name: Acordo de contribuição
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  caixa-marcada:
+    name: Caixa do CLA marcada
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Conferir a descrição
+        env:
+          CORPO: ${{ github.event.pull_request.body }}
+          AUTOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          # Robôs de dependência não assinam acordo (não há autoria humana a licenciar).
+          if [ "$AUTOR" = "dependabot[bot]" ]; then
+            echo "Pull request de dependência: dispensado."
+            exit 0
+          fi
+          if printf '%s\n' "$CORPO" | grep -Eiq '^[[:space:]]*[-*][[:space:]]*\[x\][[:space:]]*Li e concordo com o acordo de contribuição \(CLA\.md\)'; then
+            echo "Acordo de contribuição aceito na descrição do pull request."
+          else
+            echo "::error::Falta marcar, na descrição do pull request, a caixa: [x] Li e concordo com o acordo de contribuição (CLA.md)"
+            exit 1
+          fi

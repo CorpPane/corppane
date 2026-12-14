@@ -1,0 +1,21 @@
+# Segredos: nunca no repositório
+.env
+.env.*
+!.env.exemplo
+
+# Cada produto tem git próprio; o contexto de negócio fica em produtos/<slug>.md, aqui
+produtos/*/
+
+# Produção de mídia é pesada: fica fora do git (guarde no Drive ou num bucket)
+/conteudo/
+
+# Entradas brutas
+dados/*
+!dados/README.md
+
+# Sistema e ferramentas
+node_modules/
+.DS_Store
+Thumbs.db
+.claude/settings.local.json
+.agents/

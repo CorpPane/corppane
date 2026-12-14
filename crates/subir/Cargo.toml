@@ -1,0 +1,26 @@
+[package]
+name = "nucleo-subir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = "0.3.4"
+nucleo-agenda = { path = "../agenda" }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+nucleo-equipe = { path = "../equipe" }
+nucleo-fundacao = { path = "../fundacao" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

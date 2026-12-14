@@ -1,0 +1,5 @@
+{"fn":"listar_e_ultima","arquivosNoDir":[],"lista":[],"ultima":0}
+{"fn":"listar_e_ultima","arquivosNoDir":["002-itens.sql","001-base.sql","README.md","12-curto.sql","003-.sql"],"lista":["001-base.sql","002-itens.sql"],"ultima":2}
+{"fn":"abrir_novo_v0_para_v2","userVersion":2,"foreignKeys":1,"journalMode":"wal","busyTimeout":15000,"qtdBackups":0}
+{"fn":"upgrade_v2_para_v3","userVersion":3,"valorMeta":"v3","criouSnapshot":true,"prefixoSnapshot":"pre-mig-v002-para-v003-"}
+{"fn":"rollback_migracao_invalida","falhouMig":true,"erroContemNome":true,"userVersionAposRollback":3,"existeTabelaParcial":false}

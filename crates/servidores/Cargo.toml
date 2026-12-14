@@ -1,0 +1,37 @@
+[package]
+name = "nucleo-servidores"
+description = "Servidores Remotos Conectados (CADERNO-13): domínio puro e transporte SSH real em Rust (russh + russh-sftp + ssh-key, backend ring), com pinning de host key, pool multiplexado, SFTP confinado, túneis locais e tarefas desanexadas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_servidores"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = "0.3.4"
+nucleo-fundacao = { path = "../fundacao" }
+# C13-06.3: backend `ring` + `flate2`, sem `aws-lc-rs`, OpenSSL ou libssh2; sem `key-rsa`
+# (Seção 14.1 #1: `cargo tree -i rsa` vazio) e sem cifras CBC/3DES nem SHA-1.
+russh = { version = "0.66.0", default-features = false, features = ["ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "kex-dh", "kex-mlkem", "key-ecdsa"] }
+russh-sftp = "4.0.0"
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# Mesma versão que o russh fixa; `encryption` decifra chave importada com passphrase (C13-14.2).
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["alloc", "std", "ed25519", "p256", "p384", "encryption"] }
+subtle = "2.6.1"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

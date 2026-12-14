@@ -1,0 +1,18 @@
+[package]
+name = "nucleo-ajudante-fio"
+description = "Protocolo e fio do ajudante privilegiado (C3-28..C3-33), só serde e serde_json"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lints]
+workspace = true
+
+# Só `serde` e `serde_json`: é o que o binário root (`nucleo-ajudante`) e o `nucleo-equipe`
+# compartilham. Nada de `sqlx`, `tokio`, `aes-gcm` ou `reqwest` aqui nem abaixo.
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

@@ -1,0 +1,138 @@
+/* P2 leve · Narrador Fase 1 no navegador (Web Speech API, zero TTS no servidor).
+   Tokens OKLCH da paleta, zero estilo inline, textos >= 13px, alvos >= 40px em 360-430px. */
+
+/* ---------- Rodapé do turno do agente com botão de alto-falante ---------- */
+.n3a-turno-rodape {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.n3a-narrar-turno {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 6px;
+  color: var(--texto-2);
+  border-radius: var(--raio-1);
+  transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.n3a-narrar-turno:hover,
+.n3a-narrar-turno:focus-visible {
+  color: var(--texto);
+}
+
+.n3a-narrar-turno[aria-pressed="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+.n3a-narrar-ico {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+
+/* ---------- Barra de controle do narrador ---------- */
+.n3a-narrador-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--linha);
+  background: var(--campo);
+  color: var(--texto);
+  font-size: 13px;
+  min-width: 0;
+}
+
+.n3a-narrador-bar[hidden] {
+  display: none;
+}
+
+.n3a-narrador-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.n3a-narrador-status {
+  font-weight: 600;
+  color: var(--marca-texto);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.n3a-narrador-controles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.n3a-narrador-bt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 4px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.n3a-narrador-bt[aria-pressed="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .n3a-narrar-turno {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .n3a-narrador-bar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .n3a-narrador-info {
+    flex: 1 1 100%;
+  }
+
+  .n3a-narrador-controles {
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .n3a-narrador-bt {
+    min-height: 40px;
+    min-width: 40px;
+    flex: 1 1 auto;
+    padding: 6px 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-narrar-turno {
+    transition: none;
+  }
+}

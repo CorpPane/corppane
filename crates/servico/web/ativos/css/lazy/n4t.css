@@ -1,0 +1,200 @@
+/* N4 (lazy): Apps, Conexões, Configurações e Rede (W-62..W-74, W-136..W-139).
+   Só tokens do app.css; nada de transition: all; alvos de toque >= 40 px no celular (W-60, TW-40). */
+
+/* ---------- Cabeçalhos, grades e linhas ---------- */
+.n4t-corpo, .n4t-secao, .n4t-aba-corpo { display: grid; gap: 14px; min-width: 0; }
+.n4t-cab { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; min-width: 0; }
+.n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; }
+.n4t-cab-txt h2, .n4t-cab h2 { margin: 0; }
+.n4t-sub { font-size: var(--t-corpo); margin: 6px 0 8px; }
+.n4t-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; min-width: 0; }
+.n4t-grade > * { min-width: 0; }
+.n4t-linha { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
+.n4t-linha > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.n4t-filtros { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; min-width: 0; }
+.n4t-filtros > * { min-width: 0; }
+.n4t-meta { display: grid; gap: 6px; margin: 0; min-width: 0; }
+.n4t-meta > div { display: grid; grid-template-columns: minmax(90px, 140px) minmax(0, 1fr); gap: 8px; }
+.n4t-meta dt { color: var(--apagado); font-size: var(--t-apoio); }
+.n4t-meta dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.n4t-quebra, .n4t-mono-lista { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
+.n4t-check { display: flex; align-items: flex-start; gap: 8px; min-height: var(--alt-p); line-height: 1.4; }
+.n4t-check input { margin-top: 3px; flex: none; width: 18px; height: 18px; }
+.n4t-fieldset { border: 1px solid var(--linha); border-radius: var(--raio-2); padding: 8px 12px; display: grid; gap: 4px; min-width: 0; }
+
+/* ---------- Resumo no topo ---------- */
+.n4t-resumo { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.n4t-resumo-item { display: grid; gap: 2px; padding: 8px 12px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); min-width: 96px; }
+.n4t-resumo-num { font-variant-numeric: tabular-nums; font-weight: 700; font-size: var(--t-h2); }
+.n4t-resumo-acao { margin-left: auto; align-self: center; }
+
+/* ---------- Interruptor (role=switch) ---------- */
+.n4t-switch { display: inline-flex; align-items: center; justify-content: center; min-width: 48px; min-height: var(--alt-p); padding: 0 4px; border: 0; background: transparent; cursor: pointer; border-radius: 999px; flex: none; }
+.n4t-switch:disabled { cursor: not-allowed; opacity: .55; }
+.n4t-switch:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n4t-switch-trilho { position: relative; display: block; width: 40px; height: 22px; border-radius: 999px; background: var(--linha-botao); border: 1px solid var(--linha-campo); transition: background-color var(--dur) var(--desliza), border-color var(--dur) var(--desliza); }
+.n4t-switch-bola { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--painel); box-shadow: var(--sombra-cartao); transition: transform var(--dur) var(--desliza); }
+.n4t-switch[aria-checked="true"] .n4t-switch-trilho { background: var(--marca); border-color: var(--marca); }
+.n4t-switch[aria-checked="true"] .n4t-switch-bola { transform: translateX(18px); background: var(--marca-sobre); }
+
+/* ---------- Segmentos (radiogroup) ---------- */
+.n4t-seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border: 1px solid var(--linha-botao); border-radius: var(--raio-2); background: var(--campo); max-width: 100%; }
+.n4t-seg-op { min-height: var(--alt-p); padding: 0 12px; border: 1px solid transparent; border-radius: var(--raio-1); background: transparent; color: var(--texto-2); font: inherit; font-size: var(--t-apoio); cursor: pointer; }
+.n4t-seg-op:hover { background: var(--realce); color: var(--texto); }
+.n4t-seg-op[aria-checked="true"] { background: var(--painel); border-color: var(--foco); color: var(--marca-texto); font-weight: 600; }
+.n4t-seg-op:disabled { cursor: not-allowed; opacity: .6; }
+.n4t-seg-op:focus-visible { outline: 2px solid var(--foco); outline-offset: 1px; }
+
+/* ---------- Abas internas ---------- */
+.n4t-abas { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+
+/* ---------- Tabela acessível com rolagem própria ---------- */
+.n4t-tabela-wrap { overflow-x: auto; max-width: 100%; min-width: 0; border: 1px solid var(--linha); border-radius: var(--raio-2); }
+.n4t-tabela-wrap:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n4t-tabela { width: 100%; border-collapse: collapse; font-size: var(--t-apoio); }
+.n4t-tabela th, .n4t-tabela td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--linha); vertical-align: top; overflow-wrap: break-word; hyphens: manual; }
+.n4t-tabela th { color: var(--apagado); font-weight: 600; background: var(--realce); white-space: nowrap; }
+.n4t-tabela tr:last-child td { border-bottom: 0; }
+.n4t-tabela td.num, .n4t-tabela th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.n4t-tabela td[data-pode="sim"] { color: var(--ok-texto); font-weight: 600; }
+
+/* ---------- Uso, progresso e grupos de cota ---------- */
+.n4t-uso { display: grid; gap: 4px; min-width: 0; }
+.n4t-uso-cab { display: flex; justify-content: space-between; gap: 8px; font-size: var(--t-apoio); }
+.n4t-uso progress, .n4t-progresso { width: 100%; height: 10px; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: var(--realce); accent-color: var(--marca); }
+.n4t-progresso { width: min(160px, 100%); vertical-align: middle; }
+.n4t-uso progress::-webkit-progress-bar, .n4t-progresso::-webkit-progress-bar { background: var(--realce); }
+.n4t-uso progress::-webkit-progress-value, .n4t-progresso::-webkit-progress-value { background: var(--marca); }
+.n4t-uso progress::-moz-progress-bar, .n4t-progresso::-moz-progress-bar { background: var(--marca); }
+.n4t-uso progress[data-faixa="atencao"]::-webkit-progress-value { background: var(--vez-led); }
+.n4t-uso progress[data-faixa="atencao"]::-moz-progress-bar { background: var(--vez-led); }
+.n4t-uso progress[data-faixa="critico"]::-webkit-progress-value { background: var(--erro); }
+.n4t-uso progress[data-faixa="critico"]::-moz-progress-bar { background: var(--erro); }
+.n4t-grupos { display: grid; gap: 10px; }
+.n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); }
+.n4t-grupo-tit { display: flex; gap: 8px; align-items: center; }
+
+/* ---------- Cartões e itens ---------- */
+.n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; }
+.n4t-app-ic { width: 28px; height: 28px; border-radius: var(--raio-1); flex: none; }
+.n4t-perfil { display: inline-flex; gap: 4px; align-items: center; margin-right: 8px; }
+.n4t-ini { display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--marca-suave); color: var(--marca-texto); font-weight: 700; font-size: var(--t-apoio); flex: none; }
+.n4t-pilha { display: inline-flex; }
+.n4t-pilha-item { display: inline-grid; place-items: center; width: 24px; height: 24px; margin-left: -6px; border-radius: 50%; border: 2px solid var(--painel); background: var(--realce); font-size: 13px; font-weight: 700; }
+.n4t-pilha-item:first-child { margin-left: 0; }
+.n4t-simbolo { width: 16px; height: 16px; }
+.n4t-quem, .n4t-dominio, .n4t-caps, .n4t-ferramentas, .n4t-alertas, .n4t-revisao, .n4t-roteiro { display: grid; gap: 8px; min-width: 0; }
+.n4t-alertas { padding: 10px 12px; border-radius: var(--raio-2); border: 1px solid var(--vez-linha); background: var(--vez-suave); }
+
+/* ---------- Pedidos pendentes (destaque "tua vez") ---------- */
+.n4t-pedidos { display: grid; gap: 10px; padding: 12px; border-radius: var(--raio-2); border: 1px solid var(--vez-linha); background: var(--vez-suave); min-width: 0; }
+.n4t-pedidos h2 { margin: 0; font-size: var(--t-corpo); color: var(--vez-texto); }
+.n4t-pedido { display: grid; gap: 8px; }
+
+/* ---------- Texto com caracteres ocultos revelados (M-73) ---------- */
+.n4t-oculto { outline: 1px dashed var(--erro-linha); outline-offset: 1px; }
+.n4t-aviso-oculto { margin: 0 0 6px; }
+.n4t-pre { margin: 0; padding: 10px 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--f-mono); font-size: var(--t-apoio); background: var(--campo); border: 1px solid var(--linha); border-radius: var(--raio-2); }
+.n4t-pre:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n4t-codigo { display: inline-block; padding: 2px 8px; border-radius: var(--raio-1); background: var(--campo); border: 1px solid var(--linha); font-family: var(--f-mono); overflow-wrap: anywhere; max-width: 100%; }
+.n4t-codigos { columns: 2; gap: 16px; padding-left: 22px; margin: 0; }
+.n4t-segredo { font-family: var(--f-mono); }
+
+/* ---------- Faixas ---------- */
+.n4t-faixa-segura { margin: 0; padding: 10px 12px; border-left: 3px solid var(--vez-led); background: var(--vez-suave); border-radius: var(--raio-1); color: var(--texto); }
+.n4t-cobranca { padding: 8px 10px; border: 1px solid var(--vez-linha); background: var(--vez-suave); border-radius: var(--raio-2); }
+
+/* W-138: faixa global da alteração de rede aberta (fica no topo da casca, em todas as telas). */
+.n4t-faixa-rede { position: sticky; top: 0; z-index: 30; display: grid; gap: 6px; padding: 10px 14px; background: var(--vez); color: var(--vez-sobre); border-bottom: 1px solid var(--vez-linha); }
+.n4t-faixa-rede-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.n4t-faixa-rede .botao { min-height: 40px; }
+.n4t-faixa-rede .n4t-contagem { font-weight: 700; }
+.n4t-faixa-prova { margin: 0; font-size: var(--t-apoio); }
+.n4t-faixa-prova[data-prova="vista"] { font-weight: 700; }
+
+/* Faixa global crítica de esgotamento total de cotas de IA */
+.n4t-faixa-cota { position: sticky; top: 0; z-index: 29; display: grid; gap: 6px; padding: 10px 14px; background: var(--erro-suave); color: var(--texto); border-bottom: 1px solid var(--erro-linha); }
+.n4t-faixa-cota strong { color: var(--erro-texto); }
+.n4t-faixa-cota-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.n4t-faixa-cota .botao { min-height: 36px; }
+
+/* ---------- Estados ---------- */
+.n4t-erro, .n4t-vazio { display: grid; gap: 8px; justify-items: start; padding: 16px; }
+.n4t-contagem { font-variant-numeric: tabular-nums; }
+
+/* ---------- Gráficos e ao vivo ---------- */
+.n4t-figura { margin: 0; display: grid; gap: 6px; min-width: 0; }
+.n4t-grafico { width: 100%; height: 180px; display: block; color: var(--marca); }
+.n4t-ao-vivo { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: baseline; }
+.n4t-vivo { font-variant-numeric: tabular-nums; font-size: var(--t-h2); font-weight: 700; }
+.n4t-leg-ent { color: var(--marca-texto); }
+.n4t-leg-sai { color: var(--ok-texto); }
+.n4t-rede-atalhos { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.n4t-ao-vivo canvas, canvas.n4t-tela { max-width: 100%; height: auto; display: block; border: 1px solid var(--linha); border-radius: var(--raio-2); }
+
+/* ---------- Pareamento, medidor, guia e passos ---------- */
+.n4t-qr-box { display: grid; place-items: center; min-height: 120px; }
+.n4t-qr { width: min(232px, 100%); height: auto; image-rendering: pixelated; border-radius: var(--raio-2); }
+.n4t-medidor { width: min(280px, 100%); height: 24px; display: block; color: var(--marca); background: var(--realce); border-radius: var(--raio-1); }
+.n4t-passo { display: inline-flex; align-items: center; gap: 6px; }
+.n4t-valor { min-width: 2ch; text-align: center; font-weight: 700; }
+.n4t-guia, .n4t-passos, .n4t-etapas, .n4t-mudancas, .n4t-fila { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
+.n4t-guia li[data-feito="sim"] { color: var(--ok-texto); }
+.n4t-passos li[data-atual="sim"] { font-weight: 700; color: var(--marca-texto); }
+.n4t-etapas li { display: grid; gap: 4px; }
+.n4t-fila { padding-left: 0; list-style: none; }
+.n4t-fila-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 8px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); }
+.n4t-fila-item .n4t-check { flex: 1 1 200px; min-width: 0; }
+.n4t-modos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.n4t-modo { display: grid; gap: 4px; text-align: left; padding: 12px; min-height: 64px; border: 1px solid var(--linha-botao); border-radius: var(--raio-2); background: var(--painel); color: var(--texto); font: inherit; cursor: pointer; }
+.n4t-modo[aria-checked="true"] { border-color: var(--foco); background: var(--marca-suave); }
+.n4t-modo:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n4t-assistente { display: grid; gap: 10px; padding: 12px; border: 1px dashed var(--marca-linha); border-radius: var(--raio-2); }
+.n4t-assistente h3 { margin: 0; }
+.n4t-relato { display: grid; gap: 10px; min-width: 0; }
+
+/* ---------- Diálogos ---------- */
+dialog.n4t-dlg .dlg { width: min(560px, calc(100vw - 24px)); }
+dialog.n4t-dlg-largo .dlg { width: min(860px, calc(100vw - 24px)); }
+dialog.n4t-dlg .form-grade { min-width: 0; }
+
+/* ---------- Contadores nas sub-abas ---------- */
+.n4t-cont { margin-left: 6px; display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--vez); color: var(--vez-sobre); font-size: 13px; font-weight: 700; }
+
+/* ---------- Configurações: <select> e Anterior/Próxima no celular (§5) ---------- */
+.cfg-select { display: none; }
+.cfg-conteudo { display: grid; gap: 14px; min-width: 0; }
+.cfg-rodape { display: none; justify-content: space-between; gap: 10px; }
+.cfg-passo { display: inline-flex; align-items: center; min-height: 40px; padding: 0 4px; color: var(--marca-texto); font-weight: 600; text-decoration: none; }
+.cfg-passo:hover { text-decoration: underline; }
+@media (max-width: 720px) {
+  .cfg { grid-template-columns: minmax(0, 1fr); }
+  .cfg .cfg-nav { display: none; }
+  .cfg-select { display: block; width: 100%; margin-bottom: 12px; min-height: 40px; }
+  .cfg-rodape { display: flex; }
+  .n4t-meta > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .n4t-codigos { columns: 1; }
+  .n4t-seg { display: flex; width: 100%; }
+  .n4t-seg-op { flex: 1 1 auto; }
+  .n4t-faixa-rede .botao { flex: 1 1 140px; }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .n4t-seg-op, .n4t-switch, .cfg-passo { min-height: 40px; }
+  .n4t-check { min-height: 40px; align-items: center; }
+  .n4t-check input { margin-top: 0; }
+  /* Mobile item 2 / W-4: todo alvo das vistas N4 com 40×40 no mínimo. */
+  :is(#vista-apps, #vista-conexoes, #vista-config) :is(button, select, [role="switch"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"])) { min-height: 40px; min-width: 40px; }
+  :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n4t-switch-trilho, .n4t-switch-bola { transition: none; }
+}
+
+/* Consumo do N3-B embutido em Agentes (W-69): não alarga a coluna no celular. */
+[data-consumo="n3b"], .n4t-consumo-n3b, .n4t-consumo-n3b .n3b-vista, .n4t-consumo-n3b .n3b-corpo { min-width: 0; max-width: 100%; }
+.n4t-consumo-n3b .n3b-barra > * { min-width: 0; max-width: 100%; }
+
+/* Ação fora de onda (sem consumidor no núcleo novo): botão desabilitado e o motivo ao lado. */
+.n4t-fora-onda { display: inline-flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.n4t-fora-onda .botao:disabled { cursor: not-allowed; opacity: .55; }
+.n4t-fora-onda-motivo { font-size: var(--t-apoio); color: var(--texto-2); }

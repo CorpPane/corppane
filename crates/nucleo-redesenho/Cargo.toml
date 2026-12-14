@@ -1,0 +1,39 @@
+[package]
+name = "nucleo-redesenho"
+description = "5 módulos redesenhados sobre o núcleo Rust (desktop -> nós, computadores -> executor, equipe-conversa -> motor, retomada -> eventos, sincronia -> modo nó)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+authors = ["Nerd Software House LTDA"]
+
+[lib]
+name = "nucleo_redesenho"
+path = "src/lib.rs"
+
+[dependencies]
+nucleo-agenda = { path = "../agenda" }
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+nucleo-equipe = { path = "../equipe" }
+nucleo-fundacao = { path = "../fundacao" }
+nucleo-mcp = { path = "../mcp" }
+nucleo-navegadores = { path = "../navegadores" }
+nucleo-regras = { path = "../regras" }
+nucleo-subir = { path = "../subir" }
+# B2: verificador Ed25519 da assinatura do servidor no pareamento (mesma versão e
+# features dos crates que já o usam: clientes-nativos, servico, motor-contrato).
+ed25519-dalek = "3.0.0"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

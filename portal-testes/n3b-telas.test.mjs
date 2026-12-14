@@ -1,0 +1,686 @@
+// Suíte N3-B: Equipe, Agenda, Subir, Drive/Wiki/Mídia, Consumo, Máquinas (7 dias) e Busca.
+// Rodar: node --test portal-testes/n3b-telas.test.mjs
+// DOM falso (sem innerHTML nem element.style: qualquer uso quebra o teste) e fetch simulado.
+
+import { test, describe, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+import { instalarDomFalso } from './dom-falso.mjs';
+
+const RAIZ = new URL('../crates/servico/web/ativos/', import.meta.url);
+const js = (rel) => new URL(`js/${rel}`, RAIZ);
+const assentar = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0)); };
+
+/** fetch simulado: mapa "MÉTODO caminho" → corpo (ou função); registra os pedidos. */
+function fetchFalso(mapa) {
+  const pedidos = [];
+  const f = async (url, opc = {}) => {
+    const u = new URL(String(url), 'http://x');
+    const metodo = (opc.method || 'GET').toUpperCase();
+    let corpo = null;
+    try { corpo = opc.body ? JSON.parse(opc.body) : null; } catch { corpo = opc.body; }
+    pedidos.push({ metodo, caminho: u.pathname, busca: u.searchParams, corpo, cab: opc.headers || {} });
+    const k = `${metodo} ${u.pathname}`;
+    let r = mapa[k];
+    if (typeof r === 'function') r = r(u, corpo);
+    if (r === undefined) return new Response(JSON.stringify({ erro: { codigo: 'rota.inexistente', mensagem: 'Rota não encontrada.' } }), { status: 404, headers: { 'content-type': 'application/json' } });
+    if (r && r.__status) return new Response(JSON.stringify({ erro: r.erro || { codigo: 'erro', mensagem: 'Erro.' } }), { status: r.__status, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ ok: true, ...r }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  f.pedidos = pedidos;
+  return f;
+}
+
+let E;
+let desinstalar;
+let fetchOrig;
+before(async () => {
+  desinstalar = instalarDomFalso();
+  fetchOrig = globalThis.fetch;
+  E = await import(js('estado.js'));
+});
+after(() => { globalThis.fetch = fetchOrig; desinstalar(); });
+
+function logar(papel = 'administrador', areaPapel = 'dono') {
+  E.limparEstado();
+  E.estado.eu = { pessoa: papel === 'administrador' ? 'ana' : 'bia', nome: 'Ana', papel, tipo_ator: 'pessoa', escopo_acesso: 'completo', capacidades: {} };
+  E.estado.areaAtiva = 'trabalho';
+  E.estado.areas = [{ id: 'trabalho', nome: 'Trabalho', papel: areaPapel, somente_leitura: areaPapel === 'somente_leitura', arquivada: false }];
+  for (const d of document.querySelectorAll('dialog')) d.remove();
+}
+
+const TAREFAS = {
+  tarefas: [
+    { id: 't-pronta', titulo: 'Pronta baixa', status: 'prontas', prioridade: 4, owner: 'dev' },
+    { id: 't-urg', titulo: 'Urgente', status: 'prontas', prioridade: 1, owner: 'dev' },
+    { id: 't-and', titulo: 'Andando', status: 'em-andamento', prioridade: 3, owner: 'ops' },
+    { id: 't-esp', titulo: 'Espera', status: 'prontas', espera: true, pede: 'Aprovar o gasto', prioridade: 2 },
+    { id: 't-blq', titulo: 'Bloqueada', status: 'bloqueadas', bloqueio: { motivo: 'falta chave' }, onde: 'pc' },
+  ],
+  concluidas: [{ id: 't-ok', titulo: 'Feita', status: 'concluidas' }],
+};
+
+describe('Agenda N3-B (W-48..W-51)', () => {
+  beforeEach(() => logar());
+
+  test('estados, filtros e ordenação por prioridade', async () => {
+    const A = await import(js('lazy/n3b-agenda.js'));
+    const todas = [...TAREFAS.tarefas, ...TAREFAS.concluidas];
+    assert.deepEqual(todas.map(A.colunaDe), ['prontas', 'prontas', 'andando', 'espera', 'bloqueadas', 'concluidas']);
+    assert.deepEqual(A.contarFiltros(todas), { espera: 1, prontas: 2, andando: 1, bloqueadas: 1, maquina: 1, todas: 5 });
+    assert.deepEqual(A.ordenarPorPrioridade(TAREFAS.tarefas).map((t) => t.id).slice(0, 2), ['t-urg', 't-esp']);
+    assert.deepEqual(A.filtrarTarefas(TAREFAS.tarefas, { busca: '@ops' }).map((t) => t.id), ['t-and']);
+    assert.deepEqual(A.filtrarTarefas(TAREFAS.tarefas, { busca: 't-blq' }).map((t) => t.id), ['t-blq']);
+    assert.equal(A.fraseCron('0 9 * * 1-5', 'UTC'), 'de segunda a sexta às 09:00 (UTC)');
+    assert.equal(A.fraseCron('15 * * * *', 'UTC'), 'de hora em hora, aos 15 min (UTC)');
+    assert.match(A.fraseRotina({ cron: '0 9 * * *', funcionario_slug: 'ops', avisar: 'so-erro' }), /Todo dia às 09:00.*@ops faz.*avisa só em erro/);
+    assert.equal(A.grupoRotina({ gatilho_evento: 'subir.no_ar' }), 'evento');
+  });
+
+  test('Lista: título continua o 1º form, Precisa de ti, filtros com contagem, ações por estado', async () => {
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/tarefas': TAREFAS });
+    const { VistaAgenda } = await import(js('lazy/orq-agenda.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new VistaAgenda(raiz);
+    v.definirSubvista('tarefas');
+    await assentar();
+    assert.equal(raiz.querySelector('form').getAttribute('aria-label'), 'Criar tarefa', 'primeiro form segue o do título');
+    assert.equal(raiz.querySelector('input').getAttribute('aria-label'), 'Título da nova tarefa');
+    assert.ok(raiz.querySelector('.n3b-precisa'), 'faixa Precisa de ti');
+    assert.match(raiz.querySelector('.n3b-precisa').textContent, /1 tarefa esperando por ti/);
+    assert.equal(raiz.querySelectorAll('article[data-tarefa-id]').length, 6, '5 abertas + 1 concluída');
+    assert.equal(raiz.querySelector('article[data-tarefa-id="t-urg"]').getAttribute('data-prioridade'), '1');
+    const textos = (id) => raiz.querySelector(`article[data-tarefa-id="${id}"]`).querySelectorAll('button').map((b) => b.textContent);
+    assert.ok(textos('t-urg').includes('Tocar a tarefa'));
+    assert.ok(textos('t-esp').includes('Aprovar') && textos('t-esp').includes('Negar'), 'decisão humana só pra pessoa');
+    assert.ok(textos('t-blq').includes('Desbloquear'));
+    assert.ok(raiz.querySelector('.orq-concluidas'));
+    // Tocar → POST /api/orq/tarefas/{id}/acao {acao:'fazer', area}
+    const f = globalThis.fetch;
+    raiz.querySelector('article[data-tarefa-id="t-urg"]').querySelectorAll('button').find((b) => b.textContent === 'Tocar a tarefa').dispatch('click');
+    await assentar();
+    const p = f.pedidos.find((x) => x.metodo === 'POST' && x.caminho === '/api/orq/tarefas/t-urg/acao');
+    assert.deepEqual(p.corpo, { acao: 'fazer', area: 'trabalho' });
+    assert.ok(p.cab['Idempotency-Key'] || p.cab['idempotency-key'], 'Idempotency-Key');
+    // Kanban: 5 colunas
+    v.n3b.modo = 'kanban';
+    v.render();
+    assert.deepEqual(raiz.querySelectorAll('section.n3b-kan-col').map((c) => c.getAttribute('data-coluna')), ['prontas', 'andando', 'espera', 'bloqueadas', 'concluidas']);
+    raiz.remove();
+  });
+
+  test('Somente leitura: sem Nova tarefa, sem ações e sem Aprovar', async () => {
+    logar('usuario', 'somente_leitura');
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/tarefas': TAREFAS });
+    const { VistaAgenda } = await import(js('lazy/orq-agenda.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new VistaAgenda(raiz);
+    v.definirSubvista('tarefas');
+    await assentar();
+    const rot = raiz.querySelectorAll('button').map((b) => b.textContent);
+    for (const proibido of ['Nova tarefa', 'Tocar a tarefa', 'Aprovar', 'Desbloquear', 'Concluir']) assert.ok(!rot.includes(proibido), proibido);
+    assert.equal(raiz.querySelectorAll('form').length, 0);
+    raiz.remove();
+  });
+
+  test('Agendados: selo "da conversa" com a nota S-24 e Editar a hora; Scripts com resumo', async () => {
+    const quando = Date.now() + 3600000;
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/agendados': { agendados: [{ id: 7, texto: 'Lembrar', quando, de_agente: true, conversa_id: 12 }] },
+      'GET /api/orq/rotinas-so': { rotinas: [{ id: 'r1', nome: 'Backup', modo: 'script', comando: 'tar czf x', cron: '0 3 * * *', ultimo_codigo: 1 }, { id: 'r2', nome: 'Resumo', cron: '0 9 * * 1-5' }] },
+      'PATCH /api/orq/agendados/7': {},
+    });
+    const { VistaAgenda } = await import(js('lazy/orq-agenda.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new VistaAgenda(raiz);
+    v.definirSubvista('agendados');
+    await assentar();
+    const art = raiz.querySelector('article[data-agendado-id="7"]');
+    assert.ok(art.querySelector('.n3b-da-conversa'));
+    assert.match(art.textContent, /não autoriza gasto, deploy nem ação externa/);
+    assert.ok(raiz.querySelector('form[aria-label="Novo agendamento"]'));
+    assert.ok(art.querySelectorAll('button').some((b) => b.textContent === 'Editar a hora'));
+    v.definirSubvista('scripts');
+    await assentar();
+    assert.ok(raiz.querySelector('.n3b-resumo-scripts'));
+    assert.match(raiz.querySelector('.n3b-resumo-scripts').textContent, /1\s*falharam/);
+    assert.ok(raiz.querySelector('article[data-rotina-id="r1"]').querySelector('pre'));
+    v.definirSubvista('rotinas');
+    await assentar();
+    assert.ok(raiz.querySelector('section[data-grupo-rotina="horario"]'));
+    assert.ok(raiz.querySelector('.n3b-fronteira'), 'fronteira S-8/S-24 visível');
+    raiz.remove();
+  });
+});
+
+describe('Subir N3-B (W-61)', () => {
+  beforeEach(() => logar());
+  const ENT = [
+    { id: 1, estado: 'pronta', produto: 'bot', branch: 'b1', sha: 'aaaaaaaaaaaa', testes: 'ok 120', revisao_estado: 'aprovada', risco: 'baixo', conversa_id: 9 },
+    { id: 2, estado: 'pronta', produto: 'hp', branch: 'b2', sha: 'bbbbbbbbbbbb' },
+    { id: 3, estado: 'subindo', produto: 'bot', lote: 4, mandada_em: 1 },
+    { id: 5, estado: 'no_ar', produto: 'hp', sha: 'cccccccccc', latencia: { '10m': 'aprovado' } },
+  ];
+
+  test('agrupa por projeto, marca subida em curso e mostra verificações', async () => {
+    const S = await import(js('lazy/n3b-subir.js'));
+    const g = S.agruparPorProjeto(ENT.slice(0, 2), [ENT[2]]);
+    assert.deepEqual(g.map((x) => [x.projeto, x.emCurso]), [['bot', true], ['hp', false]]);
+    assert.equal(S.etapaAtiva(ENT[2]), 2);
+    assert.deepEqual(S.verificacoes(ENT[0]).map((v) => v[0]), ['testes', 'revisao', 'risco']);
+    globalThis.fetch = fetchFalso({ 'GET /api/v1/subir/politica': { modo_automatico: 'desligada', revisao_cruzada: 'sempre', etag: 'e1' } });
+    E.estado.orqEstado = { entregas: ENT };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    assert.deepEqual(raiz.querySelectorAll('section.n3b-proj').map((s) => s.getAttribute('data-projeto')), ['bot', 'hp']);
+    assert.equal(raiz.querySelectorAll('button[data-acao="aprovar-entrega"]').length, 2);
+    assert.equal(raiz.querySelectorAll('button[data-acao="retirar-entrega"]').length, 2);
+    assert.ok(raiz.querySelector('ul.n3b-verif'));
+    vs.definirSubvista('subindo');
+    await assentar();
+    assert.ok(raiz.querySelector('ol.n3b-etapas'));
+    assert.ok(raiz.querySelector('progress'), 'etapa ativa com <progress>');
+    vs.definirSubvista('no-ar');
+    assert.ok(raiz.querySelector('ul.n3b-lat'));
+    assert.ok(raiz.querySelector('button[data-acao="reverter"]'));
+    vs.definirSubvista('como-sobe');
+    await assentar();
+    assert.match(raiz.textContent, /Nasce desligada/);
+    assert.match(raiz.textContent, /Uma subida por projeto por vez/);
+    raiz.remove();
+  });
+});
+
+describe('Arquivos N3-B (W-54..W-56)', () => {
+  beforeEach(() => logar());
+
+  test('migalhas, ligações [[…]] e filtro de mídia', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const m = A.migalhas('a/b', () => {});
+    assert.deepEqual(m.querySelectorAll('li').map((l) => l.textContent), ['Drive', 'a', 'b']);
+    const partes = A.partesComLigacoes('Veja [[Margem]] e [[Nada|outra]].', (t) => t === 'Margem');
+    assert.deepEqual(partes.filter((p) => p.link).map((p) => [p.link, p.rot, p.ok]), [['Margem', 'Margem', true], ['Nada', 'outra', false]]);
+    const itens = [{ id: 1, nome: 'a.png', tipo: 'image/png' }, { id: 2, nome: 'b.mp4' }, { id: 3, nome: 'c.txt' }, { id: 4, nome: 'd.pdf', por: { funcionario: 'ops' } }];
+    assert.deepEqual(A.filtrarMidia(itens, 'tudo', '').map((x) => x.id), [1, 2, 4]);
+    assert.deepEqual(A.filtrarMidia(itens, 'tudo', '@ops').map((x) => x.id), [4]);
+    const corpo = A.corpoDaPagina('## Título\n- item [[X]]\ntexto', () => false, () => {});
+    assert.ok(corpo.querySelector('h3') && corpo.querySelector('li'));
+    assert.ok(corpo.querySelector('button.n3b-wiki-link'), 'ligação quebrada vira botão marcado');
+  });
+
+  test('Drive: tabela, cota, lixeira com contagem e drive-entrar; Wiki com 4 partes; Mídia em grade', async () => {
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/drive': (u) => (u.searchParams.get('pasta') === 'rel'
+        ? { pastas: [], arquivos: [{ id: 3, nome: 'dentro.txt', caminho: 'rel/dentro.txt', versao: 1, por: { nome: 'Ana', funcionario: '', via: 'tela' } }], lixeira: 2, uso: { bytes: 900, limite: 1000, arquivos: 2 } }
+        : { pastas: [{ nome: 'rel', caminho: 'rel', itens: 1 }], arquivos: [{ id: 1, nome: 'foto.png', caminho: 'foto.png', tipo: 'image/png', tamanho: 10, por: { funcionario: 'ops' } }], lixeira: 2, uso: { bytes: 900, limite: 1000, arquivos: 2 } }),
+      'GET /api/orq/wiki/projetos': { projetos: [] },
+      'GET /api/orq/wiki/paginas': { paginas: [{ id: 1, titulo: 'Margem por loja', tipo: 'regra', links: ['Outra'] }] },
+    });
+    const { VistaConhecimento } = await import(js('lazy/orq-conhecimento.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vk = new VistaConhecimento(raiz);
+    vk.definirSubvista('drive');
+    await assentar();
+    assert.ok(raiz.querySelector('table.n3b-tabela'));
+    assert.ok(raiz.querySelector('progress'), 'cota em <progress>');
+    assert.match(raiz.querySelector('button[data-acao="drive-lixeira"]').textContent, /Lixeira \(2\)/);
+    raiz.querySelector('button[data-acao="drive-entrar"]').dispatch('click');
+    await assentar();
+    assert.match(raiz.textContent, /dentro\.txt/);
+    assert.deepEqual(raiz.querySelector('nav.n3b-migalhas').querySelectorAll('li').map((l) => l.textContent), ['Drive', 'rel']);
+    vk.definirSubvista('wiki');
+    await assentar();
+    assert.deepEqual(raiz.querySelectorAll('.n3b-seg-op').map((b) => b.getAttribute('data-valor')), ['paginas', 'grafo', 'revisao', 'fontes']);
+    assert.match(raiz.textContent, /Margem por loja/);
+    vk.abrirPasta('');
+    vk.definirSubvista('midia');
+    await assentar();
+    assert.equal(raiz.querySelectorAll('button.mid-cartao').length, 1);
+    raiz.remove();
+  });
+
+  test('grafo em SVG sem style', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const g = A.grafoSvg({ wikiPaginas: [] }, { nos: [{ id: 'a', titulo: 'A', tipo: 'regra', grau: 2 }, { id: 'b', titulo: 'B', tipo: 'produto', grau: 1 }], arestas: [{ origem: 'a', destino: 'b' }] });
+    const svg = g.querySelector('svg');
+    assert.ok(svg);
+    assert.equal(svg.querySelectorAll('circle').length, 2);
+    assert.equal(svg.querySelectorAll('line').length, 1);
+  });
+});
+
+describe('Consumo, Máquinas e Busca', () => {
+  beforeEach(() => logar());
+
+  test('Consumo: período, limites 5 h e semanal em <progress> e tokens por modelo', async () => {
+    const C = await import(js('lazy/n3b-consumo.js'));
+    assert.deepEqual(C.periodo(7, Date.UTC(2026, 11, 5)), { de: '2026-11-29', ate: '2026-12-05' });
+    assert.equal(C.custoTotal([{ moeda: 'USD', custo_micros: 1500000 }]), 1.5);
+    globalThis.fetch = fetchFalso({
+      'GET /api/v1/agentes/limites': { atualizado_em: Date.now(), contas: [{ provedor: 'claude', conta_id: 'c1', apelido: 'Pessoal', escopo: 'pessoal', estado_conta: 'ativa', grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 85, uso_semanal_pct: 40, livre: true }] }], resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_total: 1, contas_livres: 1 }], esperas_ativas_qtd: 0 },
+      'GET /api/v1/config/agentes/consumo': { de: '2026-11-29', ate: '2026-12-05', agrupar: 'modelo', total: { tokens_entrada: 1000, tokens_saida: 500, sessoes: 3 }, custos: [], linhas: [{ chave: 'opus', tokens_entrada: 1000, tokens_saida: 500, sessoes: 3, participacao_pct: 100 }] },
+    });
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    v.render();
+    await assentar();
+    const prog = raiz.querySelectorAll('progress');
+    assert.equal(prog.length, 2);
+    assert.match(prog[0].className, /atencao/, '85% fica em atenção');
+    v.definirSubvista('tokens');
+    await assentar();
+    assert.ok(raiz.querySelector('tr[data-chave="opus"]'));
+    const p = globalThis.fetch.pedidos.find((x) => x.caminho === '/api/v1/config/agentes/consumo');
+    assert.equal(p.busca.get('agrupar'), 'modelo');
+    assert.equal(p.busca.get('escopo'), 'minha');
+    raiz.remove();
+  });
+
+  test('Máquinas: pontos de 7 dias viram séries SVG', async () => {
+    const M = await import(js('lazy/n3b-maquinas.js'));
+    const pts = M.pontosDe({ pontos: [{ em: '2026-12-05T02:00:00Z', cpu_pct: 50, ram_pct: 70, disco_pct: 30, rede_rx_bps: 10, rede_tx_bps: 5 }, { em: '2026-12-05T01:00:00Z', cpu_pct: 90, ram_pct: 60, disco_pct: 30, rede_rx_bps: 0, rede_tx_bps: 0 }] });
+    assert.deepEqual(pts.map((p) => p.cpu), [90, 50]);
+    assert.equal(pts[1].rede, 15);
+    assert.deepEqual(M.resumoSerie(pts, 'cpu'), { min: 50, max: 90, media: 70, atual: 50 });
+    const fig = M.grafico(pts, 'cpu', 'CPU', '%');
+    assert.ok(fig.querySelector('svg').querySelectorAll('path').length >= 2);
+    assert.match(fig.querySelector('svg').querySelectorAll('path').at(-1).getAttribute('class'), /atencao/);
+  });
+
+  test('Busca: agrupa por tipo na ordem fixa', async () => {
+    const B = await import(js('lazy/n3b-busca.js'));
+    const g = B.agrupar([{ tipo: 'wiki', titulo: 'x' }, { tipo: 'conversa', titulo: 'y' }, { tipo: 'nada' }]);
+    assert.deepEqual(g.map(([t]) => t), ['conversa', 'wiki']);
+  });
+
+  test('urlDe: toda ida das telas N3-B cai numa URL que o rotaAtual conhece', async () => {
+    const B = await import(js('lazy/n3b-base.js'));
+    assert.equal(B.urlDe('conhecimento', 'wiki'), '/arquivos/wiki');
+    assert.equal(B.urlDe('arquivos', 'rel/a b.md'), '/vps/arquivo?caminho=rel%2Fa%20b.md');
+    assert.equal(B.urlDe('config', 'modelos'), '/config/modelos');
+    assert.equal(B.urlDe('conexoes', 'maquinas'), '/conexoes/maquinas');
+    assert.equal(B.urlDe('subir', 'como-sobe'), '/subir/como-sobe');
+    assert.equal(B.urlDe('caixa'), '/caixa');
+  });
+
+  test('rotaAtual conhece as sub-URLs N3-B', async () => {
+    const { rotaAtual } = await import(js('main.js'));
+    const loc = globalThis.location;
+    const casos = [
+      ['/equipe/memoria', { vista: 'equipe', subvista: 'memoria' }],
+      ['/agenda/scripts', { vista: 'agenda', subvista: 'scripts' }],
+      ['/subir/ajustes', { vista: 'subir', subvista: 'ajustes' }],
+      ['/arquivos/wiki', { vista: 'conhecimento', subvista: 'wiki' }],
+      ['/arquivos/pastas', { vista: 'arquivos' }],
+      ['/equipe/pastas', { vista: 'equipe', subvista: 'pastas' }],
+      ['/agenda/pastas', { vista: 'agenda', subvista: 'pastas' }],
+      ['/arquivos', { vista: 'arquivos' }],
+      ['/config/xyz', { vista: 'caixa' }],
+    ];
+    try {
+      for (const [p, esperado] of casos) {
+        globalThis.location = { pathname: p };
+        assert.deepEqual(rotaAtual(), esperado, p);
+      }
+    } finally {
+      if (loc === undefined) delete globalThis.location; else globalThis.location = loc;
+    }
+  });
+});
+
+// Validação igual à de post_wiki_revisao_responder (nucleo_rotas_api.rs) + resolver_revisao (wiki.rs).
+function validarRespostaRevisao(corpo) {
+  const e = String((corpo && (corpo.estado ?? corpo.acao)) || '').trim();
+  const norm = { resolver: 'resolvida', resolvida: 'resolvida', aprovar: 'resolvida', ignorar: 'ignorada', ignorada: 'ignorada', descartar: 'ignorada', reabrir: 'aberta', aberta: 'aberta' }[e];
+  if (!norm) return { __status: 400, erro: { codigo: 'entrada.invalida', mensagem: `estado inválido: ${e}` } };
+  return { estado: norm };
+}
+
+const ultimoDialogo = () => document.querySelectorAll('dialog').at(-1);
+const botaoPorTexto = (raiz, t) => raiz.querySelectorAll('button').find((b) => b.textContent.trim() === t);
+
+describe('Ajustes do @rev-codigo (#2862)', () => {
+  beforeEach(() => logar());
+
+  test('Wiki: frontmatter separado ao abrir e regravado mantendo sources, aliases e tags', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const orig = '---\ntitle: "Deploy"\ntype: regra\nsources:\n  - fontes/a.md\naliases: [dep]\ntags:\n  - x\n---\n\nTexto [[Latência]]\n';
+    const f = A.separarFrontmatter(orig);
+    assert.deepEqual(f.blocos.map((b) => b.chave), ['title', 'type', 'sources', 'aliases', 'tags']);
+    assert.equal(f.corpo, 'Texto [[Latência]]\n');
+    const novo = A.juntarFrontmatter(f.blocos, { title: 'Deploy 2', type: 'regra', summary: '' }, f.corpo);
+    assert.equal((novo.match(/^---$/gm) || []).length, 2, 'um cabeçalho só');
+    assert.match(novo, /sources:\n {2}- fontes\/a\.md\naliases: \[dep\]\ntags:\n {2}- x/);
+    assert.match(novo, /title: "Deploy 2"/);
+    assert.doesNotMatch(novo, /summary/, 'campo vazio ausente não entra');
+    const f2 = A.separarFrontmatter(novo);
+    assert.equal(A.juntarFrontmatter(f2.blocos, { title: 'Deploy 2', type: 'regra', summary: '' }, f2.corpo), novo, 'editar de novo não muda nada');
+    assert.deepEqual(A.separarFrontmatter('sem cabeçalho'), { blocos: [], corpo: 'sem cabeçalho' });
+
+    // Fluxo do editor: o textarea abre sem o frontmatter e o POST leva os campos de volta.
+    globalThis.fetch = fetchFalso({ 'POST /api/orq/wiki/paginas': { pagina: { caminho: 'regra/deploy.md' } } });
+    A.editarPagina({ projetoAtivo: '', carregar() {} }, { caminho: 'regra/deploy.md', titulo: 'Deploy', tipo: 'regra', resumo: '', conteudo: orig });
+    const dlg = ultimoDialogo();
+    assert.equal(dlg.querySelector('textarea').value, 'Texto [[Latência]]\n');
+    botaoPorTexto(dlg, 'Salvar').dispatch('click');
+    await assentar();
+    const p = globalThis.fetch.pedidos.find((x) => x.metodo === 'POST' && x.caminho === '/api/orq/wiki/paginas');
+    assert.equal((p.corpo.conteudo.match(/^---$/gm) || []).length, 2);
+    assert.match(p.corpo.conteudo, /sources:\n {2}- fontes\/a\.md/);
+    assert.match(p.corpo.conteudo, /tags:\n {2}- x\n---\n\nTexto \[\[Latência\]\]/);
+  });
+
+  test('Wiki: titulo/tipo/resumo/description casam sem diferenciar maiúscula e trocam no lugar', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const f = A.separarFrontmatter('---\nTitulo: "A"\nTIPO: regra\nresumo: velho\nDescription: velho2\ntags: [x]\n---\n\ncorpo');
+    const novo = A.juntarFrontmatter(f.blocos, { title: 'B', type: 'decisao', summary: 'novo' }, f.corpo);
+    assert.equal(novo, '---\nTitulo: "B"\nTIPO: "decisao"\nresumo: "novo"\nDescription: "novo"\ntags: [x]\n---\n\ncorpo');
+    assert.doesNotMatch(novo, /^title:/m, 'não cria title ao lado de Titulo (o servidor leria o último)');
+    // Sem nenhum sinônimo, entra a chave canônica no topo.
+    const g = A.separarFrontmatter('---\ntags: [x]\n---\n\nc');
+    assert.match(A.juntarFrontmatter(g.blocos, { title: 'B', type: 'regra', summary: '' }, g.corpo), /^---\ntitle: "B"\ntype: "regra"\ntags: \[x\]\n---/);
+  });
+
+  test('Revisão da Wiki: Aprovar e Rejeitar mandam o que o servidor aceita (aprovar / ignorar)', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const respostas = [];
+    globalThis.fetch = fetchFalso({ 'POST /api/orq/wiki/revisoes/9/responder': (_u, corpo) => { const r = validarRespostaRevisao(corpo); respostas.push(r); return r; } });
+    for (const rot of ['Aprovar', 'Rejeitar']) {
+      const el = A.renderRevisao({ projetoAtivo: '', carregarWikiParte() {} }, [{ id: 9, tipo: 'atualizar', titulo: 'Atualizar Deploy', detalhe: '+ a', paginas: ['Deploy'], origem: 'curadora' }], { problemas: [] });
+      botaoPorTexto(el, rot).dispatch('click');
+      await assentar();
+    }
+    assert.deepEqual(globalThis.fetch.pedidos.map((x) => x.corpo.estado), ['aprovar', 'ignorar']);
+    assert.deepEqual(respostas.map((r) => r.estado), ['resolvida', 'ignorada'], 'nenhuma recusa 400');
+    assert.equal(validarRespostaRevisao({ estado: 'aprovada' }).__status, 400, 'o valor antigo seria recusado');
+  });
+
+  test('ehFaltando: rota.inexistente, recurso.nao_encontrado, 404 sem JSON, 405 e 501; o resto não', async () => {
+    const B = await import(js('lazy/n3b-base.js'));
+    const { ErroApi } = await import(js('api.js'));
+    assert.ok(B.ehFaltando(new ErroApi(404, { codigo: 'rota.inexistente' })));
+    assert.ok(B.ehFaltando(new ErroApi(404, { codigo: 'recurso.nao_encontrado' })));
+    assert.ok(B.ehFaltando(new ErroApi(404, null)), '404 em texto puro vira http_404');
+    assert.ok(B.ehFaltando(new ErroApi(405, null)) && B.ehFaltando(new ErroApi(501, null)));
+    assert.ok(!B.ehFaltando(new ErroApi(403, { codigo: 'acesso.negado' })));
+    assert.ok(!B.ehFaltando(new ErroApi(500, null)));
+  });
+
+  test('Como sobe: falha ao ler a política não aparece como "Desligada"', async () => {
+    const S = await import(js('lazy/n3b-subir.js'));
+    for (const [resp, esperado] of [[{ __status: 500, erro: { codigo: 'interno', mensagem: 'falhou' } }, 'erro'], [{ __status: 404, erro: { codigo: 'recurso.nao_encontrado', mensagem: 'x' } }, 'faltando']]) {
+      globalThis.fetch = fetchFalso({ 'GET /api/v1/subir/politica': resp });
+      const vs = { subvista: 'como-sobe' };
+      const corpo = document.createElement('div');
+      document.body.append(corpo);
+      S.renderComoSobe(vs, corpo);
+      await assentar();
+      assert.equal(vs.n3b.polSit, esperado);
+      assert.doesNotMatch(corpo.textContent, /Desligada/, esperado);
+      assert.equal(corpo.querySelectorAll('[role="radio"]').length, 0, 'sem controles sem política lida');
+      assert.match(corpo.textContent, /Uma subida por projeto por vez/);
+      corpo.remove();
+    }
+  });
+
+  test('Subir: o 2º clique relê a entrega, aborta se o commit mudou e manda sha_esperado', async () => {
+    const S = await import(js('lazy/n3b-subir.js'));
+    assert.ok(S.mesmoCommit('3f9a1c2d7e', '3f9a1c2d7e55aa'));
+    assert.ok(!S.mesmoCommit('3f9a1c2d7e', '4f9a1c2d7e'));
+    const ent = { id: 801, estado: 'pronta', produto: 'bot', branch: 'b', sha: '3f9a1c2d7e55aa', conversa_id: 1 };
+    let shaServidor = 'ffff000011112222';
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/estado': () => ({ entregas: [{ ...ent, sha: shaServidor }] }),
+      'POST /api/orq/subidas/lotes/aprovar': { lote: { id: 4 } },
+    });
+    E.estado.orqEstado = { entregas: [ent] };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    const aprovar = async () => {
+      raiz.querySelector('article[data-entrega="801"]').querySelector('[data-acao="aprovar-entrega"]').dispatch('click');
+      await assentar();
+      const dlg = ultimoDialogo();
+      assert.match(dlg.textContent, /Confirmar promoção 3f9a1c2d7e/);
+      assert.match(dlg.textContent, /põe a entrega no lote/);
+      dlg.querySelector('[data-confirmar]').dispatch('click');
+      await assentar(16);
+    };
+    await aprovar();
+    assert.equal(globalThis.fetch.pedidos.filter((x) => x.caminho === '/api/orq/subidas/lotes/aprovar').length, 0, 'commit mudou: não aprova');
+    shaServidor = ent.sha;
+    E.estado.orqEstado = { entregas: [ent] };
+    vs.render();
+    await aprovar();
+    const p = globalThis.fetch.pedidos.find((x) => x.caminho === '/api/orq/subidas/lotes/aprovar');
+    assert.deepEqual(p.corpo, { entregas: [801], sha_esperado: { 801: ent.sha }, commit_confirmado: ent.sha });
+    raiz.remove();
+  });
+
+  test('Subir: releitura que falha aborta a aprovação (não compara com o estado antigo)', async () => {
+    const ent = { id: 801, estado: 'pronta', produto: 'bot', branch: 'b', sha: '3f9a1c2d7e55aa' };
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/estado': { __status: 503, erro: { codigo: 'indisponivel', mensagem: 'fora' } },
+      'POST /api/orq/subidas/lotes/aprovar': { lote: { id: 4 } },
+    });
+    E.estado.orqEstado = { entregas: [ent] };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    raiz.querySelector('article[data-entrega="801"]').querySelector('[data-acao="aprovar-entrega"]').dispatch('click');
+    await assentar();
+    ultimoDialogo().querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.ok(globalThis.fetch.pedidos.some((x) => x.caminho === '/api/orq/estado'), 'tentou reler');
+    assert.equal(globalThis.fetch.pedidos.filter((x) => x.caminho === '/api/orq/subidas/lotes/aprovar').length, 0, 'sem releitura, não aprova');
+    assert.equal(E.estado.orqEstado.entregas[0].sha, ent.sha, 'estado antigo intacto');
+    raiz.remove();
+  });
+
+  test('Subir: usuário comum e serviço não veem Subir, Retirar nem Reverter (S-4/S-24)', async () => {
+    for (const quem of ['usuario', 'servico']) {
+      logar(quem === 'usuario' ? 'usuario' : 'administrador');
+      if (quem === 'servico') E.estado.eu.tipo_ator = 'servico';
+      globalThis.fetch = fetchFalso({});
+      E.estado.orqEstado = { entregas: [{ id: 1, estado: 'pronta', produto: 'bot', sha: 'aaaaaaaaaa', conversa_id: 2 }, { id: 5, estado: 'no_ar', produto: 'hp', sha: 'cccccccccc' }] };
+      const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const vs = new VistaSubir(raiz);
+      vs.definirSubvista('esperando');
+      await assentar();
+      assert.equal(raiz.querySelectorAll('[data-acao="aprovar-entrega"]').length, 0, quem);
+      assert.equal(raiz.querySelectorAll('[data-acao="retirar-entrega"]').length, 0, quem);
+      vs.definirSubvista('no-ar');
+      assert.equal(raiz.querySelectorAll('[data-acao="reverter"]').length, 0, quem);
+      raiz.remove();
+    }
+  });
+
+  test('C-F4 com S-4: pessoa com papel usuario não vê o botão Subir; administradora vê', async () => {
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const contar = async (papel) => {
+      logar();
+      E.estado.eu = { pessoa: 'ana', nome: 'Ana', papel, tipo_ator: 'pessoa' };
+      globalThis.fetch = fetchFalso({});
+      E.estado.orqEstado = { entregas: [{ id: 801, estado: 'pronta', produto: 'bot', sha: 'aaaaaaaaaa' }, { id: 802, estado: 'pronta', produto: 'hp', sha: 'bbbbbbbbbb' }] };
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const vs = new VistaSubir(raiz);
+      vs.definirSubvista('esperando');
+      await assentar();
+      const n = raiz.querySelectorAll('button[data-acao="aprovar-entrega"]').length;
+      raiz.remove();
+      return n;
+    };
+    assert.equal(await contar('usuario'), 0, 'usuario não aprova subida');
+    assert.equal(await contar('administrador'), 2, 'administradora aprova');
+  });
+
+  test('Consumo sai da Equipe: 6 sub-vistas e montarConsumo(raiz, opcoes) pra Config', async () => {
+    const Q = await import(js('lazy/orq-equipe.js'));
+    assert.deepEqual(Q.SUBVISTAS_EQUIPE.map((x) => x[0]), ['funcionarios', 'organograma', 'setores', 'modelos', 'trocas', 'memoria']);
+    const C = await import(js('lazy/n3b-consumo.js'));
+    globalThis.fetch = fetchFalso({ 'GET /api/v1/agentes/limites': { contas: [], resumo_por_grupo: [], esperas_ativas_qtd: 0 } });
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    let ligou = 0;
+    const v = C.montarConsumo(raiz, { aoLigarConta: () => { ligou += 1; } });
+    await assentar();
+    assert.equal(v.aba, 'limites');
+    assert.ok(globalThis.fetch.pedidos.some((x) => x.caminho === '/api/v1/agentes/limites'));
+    botaoPorTexto(raiz, 'Ligar uma conta').dispatch('click');
+    assert.equal(ligou, 1);
+    assert.doesNotMatch(raiz.textContent, /Config ›/);
+    raiz.remove();
+  });
+
+  test('Equipe: reserva com os agentes das máquinas e conversas quando /api/orq/equipe vem vazio', async () => {
+    const Q = await import(js('lazy/orq-equipe.js'));
+    const nos = [{ ultimo_estado: { agentes: [{ agente: 'claude', versao: '2.1' }, { agente: 'codex' }] } }];
+    const sessoes = new Map([['s1', { agente: 'claude', estado: 'rodando' }], ['s2', { agente: 'grok', estado: 'livre' }]]);
+    const r = Q.funcionariosDeReserva(nos, sessoes);
+    assert.deepEqual(r.map((f) => [f.slug, f.cargo]), [['claude', 'agente 2.1'], ['codex', 'agente local'], ['grok', 'em conversa']]);
+    assert.equal(Q.estadoDoFuncionario(r[0].bruto, new Map()).estado, 'rodando');
+    assert.ok(r.every((f) => f.bruto.reserva === true));
+  });
+
+  test('Equipe: busca de memória antiga não sobrescreve a nova (seqMem)', async () => {
+    const Q = await import(js('lazy/orq-equipe.js'));
+    let soltar;
+    const lenta = new Promise((ok) => { soltar = ok; });
+    let n = 0;
+    globalThis.fetch = async (url) => {
+      n += 1;
+      const corpo = n === 1 ? (await lenta, { memorias: [{ id: 1, titulo: 'velha' }] }) : { memorias: [{ id: 2, titulo: 'nova' }] };
+      return new Response(JSON.stringify({ ok: true, ...corpo }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new Q.VistaEquipe(raiz);
+    const a = v.carregarMemorias(true);
+    const b = v.carregarMemorias(true);
+    await b;
+    soltar();
+    await a;
+    assert.deepEqual(v.memorias.map((m) => m.titulo), ['nova']);
+    raiz.remove();
+  });
+
+  test('M-73: rótulo de [[ligação]], texto e title do grafo mostram o caractere oculto', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    const oculto = 'De‮ploy';
+    const corpo = A.corpoDaPagina(`ver [[${oculto}]]`, () => true, () => {});
+    assert.ok(corpo.querySelector('button.n3b-wiki-link').querySelector('.u-oculto'), 'ligação');
+    assert.notEqual(A.textoRevelado(oculto), oculto);
+    const g = A.grafoSvg({}, { nos: [{ id: 'a', titulo: oculto, tipo: 'regra', grau: 1 }], arestas: [] });
+    assert.ok(g.querySelector('text').querySelector('.u-oculto'), 'texto do nó');
+    assert.doesNotMatch(g.querySelector('title').textContent, /‮/, 'title sem o caractere cru');
+    assert.ok(g.querySelector('ol.n3b-grafo-lista').querySelector('.u-oculto'), 'lista do grafo');
+  });
+
+  test('Equipe › Modelos: botão Sincronizar Kaggle + AA só para admin, envia X-Nucleo-Acao/Idempotency-Key e lê dados da resposta', async () => {
+    const eqDados = {
+      funcionarios: [],
+      setores: [],
+      startups: [],
+      benchmarks: [{ especialidade: 'arquitetura', rotulo: 'Arquitetura', ranking: [{ harness: 'claude', modelo: 'fable', nome: 'Claude Fable 5.2', score: 65 }] }],
+      memorias: [],
+      disputas: [],
+      trocas: [],
+      config: { perfil_benchmark: 'desempenho' },
+      propostas_pendentes: 0,
+    };
+    const { VistaEquipe } = await import(js('lazy/orq-equipe.js'));
+
+    // Não-admin não vê o botão
+    logar('usuario');
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/equipe': eqDados });
+    const raizUser = document.createElement('section');
+    document.body.append(raizUser);
+    const vUser = new VistaEquipe(raizUser);
+    vUser.definirSubvista('modelos');
+    await assentar(16);
+    assert.equal(raizUser.querySelector('button[data-acao="sincronizar-benchmarks"]'), null);
+    raizUser.remove();
+
+    // Admin vê, clica e recebe aviso com os contadores de `dados`
+    logar('administrador');
+    const avisos = document.createElement('div');
+    avisos.id = 'avisos';
+    document.body.append(avisos);
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/equipe': eqDados,
+      'POST /api/v1/equipe/modelos/sincronizar': { boards_consultados: 17, boards_com_sucesso: 17, linhas_lidas_kaggle: 320, modelos_aa_lidos: 0, mapeados: 9, propostas: 2 },
+    });
+    const raizAdm = document.createElement('section');
+    document.body.append(raizAdm);
+    const vAdm = new VistaEquipe(raizAdm);
+    vAdm.definirSubvista('modelos');
+    await assentar(16);
+    const btSync = raizAdm.querySelector('button[data-acao="sincronizar-benchmarks"]');
+    assert.ok(btSync, 'botão sincronizar-benchmarks visível para admin');
+    btSync.dispatch('click');
+    await assentar(16);
+    const reqSync = globalThis.fetch.pedidos.find((x) => x.metodo === 'POST' && x.caminho === '/api/v1/equipe/modelos/sincronizar');
+    assert.ok(reqSync, 'chamou POST /api/v1/equipe/modelos/sincronizar');
+    assert.equal(reqSync.cab['X-Nucleo-Acao'], '1');
+    assert.ok(reqSync.cab['Idempotency-Key'] || reqSync.cab['idempotency-key']);
+    assert.match(avisos.textContent, /17 placares Kaggle · 2 propostas/);
+    raizAdm.remove();
+    avisos.remove();
+  });
+});
+
+describe('CSP, P10 e orçamento (W-11, W-41)', () => {
+  const lazyDir = fileURLToPath(new URL('js/lazy/', RAIZ));
+  const cssDir = fileURLToPath(new URL('css/lazy/', RAIZ));
+  const n3b = readdirSync(lazyDir).filter((f) => f.startsWith('n3b-'));
+
+  test('nenhum arquivo N3-B usa innerHTML, element.style, eval ou transition: all', () => {
+    for (const f of n3b) {
+      const s = readFileSync(lazyDir + f, 'utf8').replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+      assert.doesNotMatch(s, /\.innerHTML|\.outerHTML|insertAdjacentHTML|\.style\b|\beval\(|new Function\(/, f);
+    }
+    for (const f of readdirSync(cssDir).filter((x) => x.startsWith('n3b-'))) {
+      assert.doesNotMatch(readFileSync(cssDir + f, 'utf8'), /transition:\s*all/, f);
+    }
+  });
+
+  test('cada área fica abaixo de 60 KiB gzip (JS + CSS lazy)', () => {
+    const gz = (arqs) => arqs.reduce((t, a) => t + gzipSync(readFileSync(a)).length, 0);
+    const L = (n) => lazyDir + n;
+    const C = (n) => cssDir + n;
+    const areas = {
+      equipe: [L('orq-equipe.js'), L('n3b-base.js'), L('n3b-equipe-mais.js'), L('n3b-equipe-ficha.js'), C('n3b-base.css'), C('n3b-equipe.css')],
+      agenda: [L('orq-agenda.js'), L('n3b-base.js'), L('n3b-agenda.js'), C('n3b-base.css'), C('n3b-agenda.css')],
+      subir: [L('orq-subir.js'), L('n3b-base.js'), L('n3b-subir.js'), C('n3b-base.css'), C('n3b-subir.css')],
+      arquivos: [L('orq-conhecimento.js'), L('n3b-base.js'), L('n3b-arquivos.js'), C('n3b-base.css'), C('n3b-arquivos.css')],
+      consumo: [L('n3b-consumo.js'), L('n3b-base.js'), C('n3b-base.css'), C('n3b-consumo.css')],
+      maquinas: [L('n3b-maquinas.js'), C('n3b-maquinas.css')],
+      busca: [L('n3b-busca.js'), C('n3b-busca.css')],
+    };
+    for (const [nome, arqs] of Object.entries(areas)) {
+      const kib = gz(arqs) / 1024;
+      assert.ok(kib < 60, `${nome}: ${kib.toFixed(1)} KiB gzip`);
+    }
+  });
+});

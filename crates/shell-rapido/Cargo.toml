@@ -1,0 +1,66 @@
+[package]
+name = "nucleo-shell-rapido"
+description = "Motor nativo cross-platform (Linux + Windows) de execução rápida, run_batch paralelo/DAG, built-ins sem spawn, destilador smart_digest + fetch SSRF-safe (rustls), sessões em segundo plano e métricas de economia para o CorpPane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_shell_rapido"
+path = "src/lib.rs"
+
+# Executor confinado para os testes deste pacote. Em produção quem faz esse papel é o próprio
+# `servico`, reexecutado como `servico shell-rapido-worker` (mesma função `worker_main`).
+[[bin]]
+name = "shell-rapido-worker"
+path = "src/bin/shell-rapido-worker.rs"
+test = false
+doctest = false
+
+# As mesmas regras do workspace, com uma diferença: `unsafe_code` fica em `deny` (não `forbid`)
+# para um único módulo do executor confinado (`confinado::herdados`) poder fechar descritores
+# herdados com `close_range` antes do `exec`. Nenhum outro módulo do pacote usa `unsafe`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+
+[dependencies]
+aho-corasick = "1.1.5"
+memchr = "2"
+nucleo-fundacao = { path = "../fundacao" }
+regex = "1.13.2"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154" }
+sha2 = "0.10.9"
+similar = "3.2.1"
+tokio = { version = "1.54.1", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+url = "2.5.9"
+
+# Confinamento do executor (Landlock ABI v4, `openat2` com RESOLVE_BENEATH, `setsid`, rlimits,
+# `close_range`): as mesmas versões que o `servico` já usa nos workers git/pdf/img e no banco
+# (nada novo no Cargo.lock).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2.191"
+# Filtro seccomp do executor (socket por domínio, io_uring, sinal, x32). Apache-2.0 OR
+# BSD-3-Clause; dependência obrigatória só `libc`.
+seccompiler = "0.5.0"
+# `net` só liga recursos do `rustix`/`linux-raw-sys` que já estão no lock (o `servidores` e o
+# `ajudante` já usam): o binário de teste abre soquete netlink sem `unsafe`.
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

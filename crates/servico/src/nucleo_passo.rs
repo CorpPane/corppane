@@ -1,0 +1,3542 @@
+//! Loop periódico cooperativo (`passo()`) dos serviços de domínio N2.
+//!
+//! Executa em tarefa Tokio própria com encerramento gracioso via `watch::Receiver<bool>`,
+//! sem nunca bloquear threads HTTP e sem vazar tarefas no desligamento.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::http::{HeaderMap, HeaderValue};
+use nucleo_agenda::agendados::{
+    OpcoesMandarAgendado, PessoaAgenda, ResultadoDisparoAgendado, TipoRecusaAgendado,
+};
+use nucleo_mcp::jev_orq::{
+    ConversaJev, EntradaRotearJev, FuncionarioJev, StartupJev, rotear_com_jev,
+};
+use nucleo_mcp::prompt::{
+    AnexoPrompt, CandidataPrompt, EntradaMontarPedido, FuncionarioPrompt,
+    SISTEMA as SISTEMA_ROTEADOR, corta_espacos, esquema_decisao, ler_decisao, montar_pedido,
+};
+use nucleo_regras::regras::{
+    DecisaoRoteadorPayload, EntradaDecisao, LinhaPessoa, OpcoesExecucaoItem, ResultadoEntregaItem,
+    normalizar_classe_modo_item,
+};
+use serde_json::{Value, json};
+use sqlx::Row;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+use crate::autenticacao::Ator;
+use crate::banco::SESSOES;
+use crate::config::{Papel, TipoAtor};
+use crate::nucleo::estado::{MAX_TENTATIVAS_ENTREGA_CAIXA, NucleoDominio, agora_ms};
+use crate::{Srv, api, util};
+
+const MAX_AGENDADOS_POR_PASSO: i64 = 50;
+const MAX_PESSOAS_ROTEAR_POR_PASSO: i64 = 50;
+const MAX_PENDENTES_POR_PESSOA_PASSO: usize = 4;
+const MAX_ENTREGAS_POR_PESSOA_PASSO: usize = 4;
+const RECUPERAR_ENTREGANDO_MS: i64 = 5 * 60 * 1000;
+const RECENTE_CAIXA_MS: i64 = 15 * 60 * 1000;
+const PRAZO_ROTEADOR_LLM: Duration = Duration::from_secs(30);
+const PRAZO_ENTREGA_CAIXA: Duration = Duration::from_secs(15);
+const MAX_SAIDA_ROTEADOR_CLI_BYTES: u64 = 256 * 1024;
+const TETO_RESPOSTA_CAIXA: usize = 4 * 1024 * 1024;
+/// G8: intervalo entre tentativas de um agendado de conversa que não foi entregue (conversa
+/// em turno, sessão desconhecida aqui, nó fora ou envio recusado). Com a entrega ligada
+/// (parte 2), o caso comum é a conversa em turno: 2 min põe o lembrete logo depois que o
+/// turno acaba, sem martelar (no máximo 30 tentativas por hora por agendado).
+const INTERVALO_CONVERSA_RETIDA_MS: i64 = 2 * 60 * 1000;
+/// G8: teto de entregas de conversa por passo. Cada entrega espera o nó até o prazo da
+/// entrega (no servidor, menor que o prazo do comando: `api::EnviadorAgendadoSrv`); com um
+/// nó lento, o resto do lote fica intocado para o próximo passo.
+const MAX_ENTREGAS_CONVERSA_POR_PASSO: usize = 10;
+/// G8: orçamento de tempo das entregas de um passo. Passado, os de conversa que faltam ficam
+/// intocados para o passo seguinte, e rotinas, risco e conectores do mesmo passo não esperam
+/// mais que isso (mais uma entrega em curso) por causa de um nó lento.
+const ORCAMENTO_ENTREGAS: Duration = Duration::from_secs(20);
+/// G8: agendado de conversa em `mandando` há mais que isto ficou órfão (o processo caiu entre
+/// o CAS e a volta, ou o fechamento falhou depois da entrega aceita). Folgado: bem maior que
+/// o prazo de uma entrega e que o do comando (`prazo_comando_s`, 30 s por padrão), e o passo
+/// é uma tarefa só, então nenhuma entrega dele está em curso quando a recuperação roda.
+const RECUPERAR_MANDANDO_MS: i64 = 10 * 60 * 1000;
+/// G8: recusa que a pessoa pode desfazer (conta bloqueada, `409`) é retentada como passageira
+/// até o agendado estar vencido há tanto tempo; depois, encerra como permanente.
+const TETO_BLOQUEADA_MS: i64 = 24 * 60 * 60 * 1000;
+/// Fatia R: prazo do dreno de retornos guardados dentro de um passo.
+const PRAZO_RETORNOS: Duration = Duration::from_secs(30);
+/// R-WIRE: prazo do dreno da fila de trocas dentro de um passo.
+const PRAZO_FILA_TROCAS: Duration = Duration::from_secs(30);
+
+/// G8 parte 2: o que aconteceu com a entrega de um agendado de conversa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntregaConversa {
+    /// O nó aceitou o `sessao.enviar` (ou confirmou um já aceito pela mesma chave): o
+    /// agendado fecha (`mandado`, ou o próximo `quando` se repete).
+    Aceita,
+    /// Passageira (conversa em turno, sessão desconhecida aqui, nó fora, nó ainda
+    /// processando, limite, 5xx, prazo da entrega): volta para `agendado` e é tentada de novo
+    /// a cada `INTERVALO_CONVERSA_RETIDA_MS`, sem fim; entra só na contagem do relatório.
+    Retida(String),
+    /// Recusa que a pessoa pode desfazer (conta bloqueada, provedor desligado no nó: `409`):
+    /// passageira enquanto o agendado está vencido há menos de `TETO_BLOQUEADA_MS`; depois,
+    /// permanente.
+    Bloqueada(String),
+    /// Permanente (dono ou área, provedor sem rotinas, sessão fechada ou em erro, pedido
+    /// inválido): o agendado encerra (ou, se repete, pula a ocorrência), como a Caixa faz com
+    /// a recusa 4xx permanente, com o motivo na trilha e uma linha em `erros`.
+    Recusada(String),
+}
+
+/// G8 parte 2: o agendado de conversa que o passo pede para entregar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PedidoEntregaConversa {
+    pub agendado_id: i64,
+    /// O `quando` desta ocorrência: com o id, faz a chave de idempotência da entrega.
+    pub quando: i64,
+    /// Dono do agendado (e-mail do domínio N2).
+    pub email: String,
+    /// `conversas.sessao`: a sessão da casca.
+    pub sessao: String,
+    pub texto: String,
+    pub como_pessoa: bool,
+    pub de_agente: bool,
+}
+
+pub type FutEntrega<'a> = Pin<Box<dyn Future<Output = EntregaConversa> + Send + 'a>>;
+
+/// G8 parte 2: quem entrega o texto do agendado na conversa. No servidor é o `Srv`, pela
+/// mesma `sessao.enviar` da rota HTTP (`api::EnviadorAgendadoSrv`); nos testes, um falso.
+pub trait EnviadorConversa: Send + Sync {
+    fn entregar<'a>(&'a self, pedido: &'a PedidoEntregaConversa) -> FutEntrega<'a>;
+}
+
+/// Pedido para o roteador LLM reserva (usado quando o JEV não decide e `eu.modelo != "jev"`).
+#[derive(Debug, Clone)]
+pub struct PedidoRoteadorLlm {
+    pub sistema: String,
+    pub prompt: String,
+    pub esquema: Value,
+    pub modelo: String,
+    pub esforco: String,
+    pub email: String,
+    pub area_trabalho: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErroRoteadorLlm {
+    /// Limite, login, saldo ou indisponibilidade passageira deste degrau: a escada segue para o
+    /// próximo modelo e, se nenhum decidir, o item fica `pendente` para nova tentativa.
+    Adiado(String),
+    /// Este degrau falhou de vez (modelo inválido, erro inesperado): a escada segue para o
+    /// próximo modelo e, se nenhum decidir nem estiver só adiado, o item vai para `erro`.
+    Permanente(String),
+}
+
+pub type FutRoteadorLlm<'a> =
+    Pin<Box<dyn Future<Output = Result<String, ErroRoteadorLlm>> + Send + 'a>>;
+
+/// Porta do roteador LLM para o fallback de `crates/mcp/src/prompt.rs`.
+pub trait PortaRoteadorLlm: Send + Sync {
+    fn decidir<'a>(&'a self, pedido: &'a PedidoRoteadorLlm) -> FutRoteadorLlm<'a>;
+}
+
+/// Ordem completa de entrega de um item `decidido` da Caixa (regras + opções persistidas em v95).
+#[derive(Debug, Clone)]
+pub enum PedidoEntregaItemCaixa {
+    Abrir {
+        item_id: i64,
+        email: String,
+        area_trabalho: String,
+        origem_item: String,
+        agente: String,
+        sessao: String,
+        titulo: String,
+        texto: String,
+        cwd: String,
+        conversa: i64,
+        como_pessoa: bool,
+        opcoes: OpcoesExecucaoItem,
+    },
+    Nova {
+        item_id: i64,
+        email: String,
+        area_trabalho: String,
+        origem_item: String,
+        texto: String,
+        titulo: String,
+        agente: String,
+        modelo: String,
+        esforco: String,
+        conta: String,
+        cwd: String,
+        permissao: Vec<String>,
+        conversa: i64,
+        funcionario_id: Option<i64>,
+        area: String,
+        como_pessoa: bool,
+        forcado: bool,
+        opcoes: OpcoesExecucaoItem,
+    },
+}
+
+/// Resultado do despacho de um item da Caixa para o motor de sessões ou PC pareado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoDespachoCaixa {
+    Entregue {
+        sessao: String,
+        agente: Option<String>,
+        cwd: Option<String>,
+        aviso: Option<String>,
+    },
+    /// Sessão foi aberta no nó (200 com `sessao` válida), mas o `primeiro_pedido` veio nulo ou em
+    /// erro: o laço vincula `conversas.sessao` (evitando sessão órfã) e devolve o item para reenvio.
+    SessaoAbertaSemPedido {
+        sessao: String,
+        agente: Option<String>,
+        cwd: Option<String>,
+        erro: String,
+        passageiro: bool,
+    },
+    /// A sessão vinculada à conversa não existe mais neste servidor: dispara `destino_sumiu`.
+    SessaoSumida(String),
+    Passageiro(String),
+    Permanente(String),
+}
+
+/// Classe de uma falha do CLI do roteador, portada de `classificarErroRoteador` (`roteador.mjs`),
+/// mais a sobrecarga passageira da API. Quem decide o que fazer com cada uma é a escada de
+/// modelos em `drenar_caixa_pendentes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClasseErroRoteador {
+    /// Login vencido, verificação pendente ou assinatura bloqueada: a conta inteira está fora.
+    Auth,
+    /// Limite só daquele modelo ("Switch to another model").
+    LimiteModelo,
+    /// Chave ou conta sem saldo.
+    Credito,
+    /// Limite da conta (semana, 5 h, cota, taxa).
+    Conta,
+    /// O modelo recusa `--effort`: repete a chamada sem o esforço.
+    Esforco,
+    /// Modelo inválido ou sem acesso nesta conta.
+    ModeloInvalido,
+    /// O executável não rodou.
+    Indisponivel,
+    /// API sobrecarregada ou fora por instantes.
+    Sobrecarga,
+    /// Erro inesperado (JSON torto, teto de turnos, saída vazia).
+    Outro,
+}
+
+impl ClasseErroRoteador {
+    /// Verdadeiro quando esperar resolve (limite, login, saldo, sobrecarga): o pedido fica
+    /// `pendente` se nenhum degrau da escada decidir.
+    pub fn adiavel(self) -> bool {
+        matches!(
+            self,
+            Self::Auth
+                | Self::LimiteModelo
+                | Self::Credito
+                | Self::Conta
+                | Self::Indisponivel
+                | Self::Sobrecarga
+        )
+    }
+}
+
+fn acha_bytes(palheiro: &[u8], de: usize, agulha: &[u8]) -> Option<usize> {
+    if agulha.is_empty() {
+        return None;
+    }
+    palheiro
+        .get(de..)?
+        .windows(agulha.len())
+        .position(|w| w == agulha)
+        .map(|i| i + de)
+}
+
+/// `\bN\b`: o número aparece sem letra, dígito ou `_` colado (não casa `duration_ms: 4290`).
+fn tem_numero_isolado(t: &[u8], numero: &str) -> bool {
+    let n = numero.as_bytes();
+    let palavra = |b: Option<&u8>| b.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let mut de = 0usize;
+    while let Some(i) = acha_bytes(t, de, n) {
+        let fim = i + n.len();
+        let antes = i.checked_sub(1).and_then(|a| t.get(a));
+        if !palavra(antes) && !palavra(t.get(fim)) {
+            return true;
+        }
+        de = fim;
+    }
+    false
+}
+
+/// `a.*b` na mesma linha, com `b` começando até `alcance` bytes depois do fim de `a`.
+fn tem_em_ordem(t: &[u8], a: &str, b: &[&str], alcance: usize) -> bool {
+    let mut de = 0usize;
+    while let Some(i) = acha_bytes(t, de, a.as_bytes()) {
+        let ini = i + a.len();
+        let fim_linha = t
+            .get(ini..)
+            .and_then(|r| r.iter().position(|c| *c == b'\n'))
+            .map_or(t.len(), |p| ini + p);
+        let fim = fim_linha.min(ini.saturating_add(alcance));
+        if let Some(janela) = t.get(ini..fim)
+            && b.iter()
+                .any(|x| acha_bytes(janela, 0, x.as_bytes()).is_some())
+        {
+            return true;
+        }
+        de = ini;
+    }
+    false
+}
+
+/// Classifica o texto de uma falha do CLI (a mensagem, nunca o envelope JSON inteiro, que traz
+/// `session_id` e durações e casaria número por acaso).
+pub fn classificar_erro_roteador(texto: &str) -> ClasseErroRoteador {
+    let baixo = texto.to_lowercase();
+    let t = baixo.as_bytes();
+    let tem = |p: &str| acha_bytes(t, 0, p.as_bytes()).is_some();
+    let algum = |ps: &[&str]| ps.iter().any(|p| acha_bytes(t, 0, p.as_bytes()).is_some());
+
+    if algum(&[
+        "can't use your claude subscription",
+        "claude.ai/settings/billing",
+        "oauth_not_allowed_for_organization",
+        "oauth_org_not_allowed",
+        "account_on_hold",
+    ]) || tem_em_ordem(t, "claude subscription", &["payment is past due"], 80)
+    {
+        return ClasseErroRoteador::Auth;
+    }
+    if algum(&[
+        "requires usage credits",
+        "fable limit",
+        "switch to another model",
+    ]) {
+        return ClasseErroRoteador::LimiteModelo;
+    }
+    if algum(&[
+        "credit balance is too low",
+        "insufficient balance",
+        "insufficient_balance",
+        "insufficient-balance",
+        "insufficientbalance",
+        "balance exhausted",
+        "payment required",
+    ]) || tem_numero_isolado(t, "402")
+    {
+        return ClasseErroRoteador::Credito;
+    }
+    if algum(&[
+        "usage limit reached",
+        "limit reached",
+        "out of usage",
+        "usage_limit",
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "ratelimit",
+        "quota reached",
+        "quota exceeded",
+        "resource_exhausted",
+        "resource exhausted",
+    ]) || tem_em_ordem(t, "hit your ", &["limit"], 80)
+        || tem_em_ordem(t, "reached your ", &["limit"], 80)
+        || tem_numero_isolado(t, "429")
+    {
+        return ClasseErroRoteador::Conta;
+    }
+    if tem("--effort is not supported") {
+        return ClasseErroRoteador::Esforco;
+    }
+    if algum(&["invalid model selection", "unknown model"])
+        || tem_em_ordem(
+            t,
+            "model",
+            &["not supported", "not found", "not available"],
+            100,
+        )
+    {
+        return ClasseErroRoteador::ModeloInvalido;
+    }
+    if algum(&[
+        "verification required",
+        "failed to authenticate",
+        "authentication_error",
+        "authentication required",
+        "not logged in",
+        "oauth token has expired",
+        "token could not be refreshed",
+        "not signed in",
+        "missing_credential",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid-api-key",
+        "invalidapikey",
+    ]) || tem_numero_isolado(t, "401")
+        || tem_numero_isolado(t, "403")
+    {
+        return ClasseErroRoteador::Auth;
+    }
+    if algum(&["enoent", "não consegui rodar"]) {
+        return ClasseErroRoteador::Indisponivel;
+    }
+    if algum(&["overloaded", "temporarily unavailable"])
+        || tem_numero_isolado(t, "529")
+        || tem_numero_isolado(t, "503")
+        || tem_numero_isolado(t, "502")
+    {
+        return ClasseErroRoteador::Sobrecarga;
+    }
+    ClasseErroRoteador::Outro
+}
+
+/// As variáveis da sessão de um agente não passam para o CLI sem tela (`DA_SESSAO` no oráculo):
+/// importam quando o serviço nasce de dentro de uma conversa.
+pub fn variavel_da_sessao_de_agente(nome: &str) -> bool {
+    matches!(
+        nome,
+        "CLAUDECODE"
+            | "CLAUDE_PID"
+            | "CLAUDE_EFFORT"
+            | "CLAUDE_AGENT_SDK_VERSION"
+            | "AGY_GEMINI_DIR"
+    ) || nome.strip_prefix("CLAUDE_CODE_").is_some_and(|resto| {
+        matches!(
+            resto,
+            "ENTRYPOINT"
+                | "SESSION_ID"
+                | "CHILD_SESSION"
+                | "MESSAGING_SOCKET"
+                | "MESSAGING_TOKEN"
+                | "EMIT_SESSION_STATE_EVENTS"
+                | "SESSION_ATTENDED"
+                | "EXECPATH"
+                | "EXECUTABLE"
+                | "ARTIFACT"
+                | "ARTIFACT_AUTO_OPEN"
+        )
+    }) || nome.starts_with("ANTIGRAVITY_")
+        || nome.starts_with("GEMINI_CLI_")
+}
+
+/// Linha de comando do `claude` roteador, a mesma do oráculo (`chamarClaude`): sem ferramenta,
+/// sem MCP, sem `CLAUDE.md` nem skills do host (`--safe-mode`); só o modelo, a conta e o esquema
+/// da resposta. Não leva `--max-turns`: a saída estruturada gasta mais de um turno, e com teto
+/// de 1 o CLI sai com `error_max_turns` e sem decisão (R2).
+pub fn linha_de_comando_claude(
+    esquema: &str,
+    sistema: &str,
+    modelo: &str,
+    esforco: Option<&str>,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-p".to_owned()];
+    if !modelo.trim().is_empty() {
+        a.push("--model".to_owned());
+        a.push(modelo.trim().to_owned());
+    }
+    if let Some(e) = esforco.map(str::trim).filter(|e| !e.is_empty()) {
+        a.push("--effort".to_owned());
+        a.push(e.to_owned());
+    }
+    a.extend(
+        [
+            "--output-format",
+            "json",
+            "--json-schema",
+            esquema,
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--system-prompt",
+            sistema,
+        ]
+        .map(str::to_owned),
+    );
+    a
+}
+
+/// Linha de comando do `codex` roteador, a mesma do oráculo (`chamarCodex`): efêmero, sem a
+/// configuração nem as regras do usuário, só leitura, esquema por arquivo e a última mensagem
+/// gravada em `arq_saida`. O pedido vai pela entrada padrão (`-`).
+pub fn linha_de_comando_codex(arq_esquema: &Path, arq_saida: &Path, modelo: &str) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "exec",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "-s",
+        "read-only",
+        "--output-schema",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    a.push(arq_esquema.to_string_lossy().into_owned());
+    a.push("-o".to_owned());
+    a.push(arq_saida.to_string_lossy().into_owned());
+    if !modelo.trim().is_empty() {
+        a.push("-m".to_owned());
+        a.push(modelo.trim().to_owned());
+    }
+    a.push("-".to_owned());
+    a
+}
+
+/// Implementação de produção de [`PortaRoteadorLlm`] via CLI local (`claude -p` / `codex exec`).
+///
+/// O texto do pedido pode vir de fora (app, rotina, e-mail): o CLI roda numa pasta vazia, sem as
+/// variáveis da sessão de um agente e sem nada do host (MCP, `CLAUDE.md`, skills, regras).
+pub struct RoteadorLlmCli {
+    claude_bin: Option<PathBuf>,
+    codex_bin: Option<PathBuf>,
+    pasta: PathBuf,
+    sequencia: AtomicU64,
+}
+
+struct SaidaCli {
+    codigo: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Apaga os arquivos de apoio da chamada, inclusive quando o prazo derruba a chamada no meio.
+struct ApagaAoSair(Vec<PathBuf>);
+
+impl Drop for ApagaAoSair {
+    fn drop(&mut self) {
+        for arq in &self.0 {
+            let _ = std::fs::remove_file(arq);
+        }
+    }
+}
+
+type FalhaCli = (ClasseErroRoteador, String);
+
+fn criar_pasta_privada(pasta: &Path) -> std::io::Result<()> {
+    let mut construtor = std::fs::DirBuilder::new();
+    construtor.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        construtor.mode(0o700);
+    }
+    construtor.create(pasta)
+}
+
+fn falha_cli(texto: String) -> FalhaCli {
+    (classificar_erro_roteador(&texto), texto)
+}
+
+/// Erro declarado no envelope JSON do CLI (`is_error`), lido como `prompt::ler_decisao` lê.
+fn erro_do_envelope(saida: &str) -> Option<String> {
+    let j: Value = serde_json::from_str(saida).ok()?;
+    if !j.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let msg = j
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| j.get("subtype").and_then(Value::as_str))
+        .unwrap_or("o Claude devolveu erro");
+    Some(corta_espacos(msg, 300))
+}
+
+impl RoteadorLlmCli {
+    /// A pasta de trabalho fica na pasta temporária, por processo; o servidor usa
+    /// [`RoteadorLlmCli::com_pasta`] para pôr na pasta de dados dele.
+    pub fn novo(claude_bin: Option<PathBuf>, codex_bin: Option<PathBuf>) -> Self {
+        Self {
+            claude_bin,
+            codex_bin,
+            pasta: std::env::temp_dir()
+                .join(format!("corppane-roteador-llm-{}", std::process::id())),
+            sequencia: AtomicU64::new(0),
+        }
+    }
+
+    /// Troca a pasta de trabalho: o CLI roda em `<pasta>/vazia` e os arquivos de apoio do Codex
+    /// ficam em `<pasta>/apoio`.
+    #[must_use]
+    pub fn com_pasta(mut self, pasta: PathBuf) -> Self {
+        self.pasta = pasta;
+        self
+    }
+
+    fn pasta_vazia(&self) -> Result<PathBuf, FalhaCli> {
+        let vazia = self.pasta.join("vazia");
+        criar_pasta_privada(&vazia).map_err(|e| {
+            (
+                ClasseErroRoteador::Indisponivel,
+                format!("Falha ao preparar a pasta do roteador CLI: {e}"),
+            )
+        })?;
+        Ok(vazia)
+    }
+
+    async fn rodar(
+        bin: &Path,
+        args: &[String],
+        entrada: &str,
+        cwd: &Path,
+        sem_navegador: bool,
+    ) -> Result<SaidaCli, FalhaCli> {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (nome, _) in std::env::vars_os() {
+            if nome.to_str().is_some_and(variavel_da_sessao_de_agente) {
+                cmd.env_remove(&nome);
+            }
+        }
+        if sem_navegador {
+            cmd.env("NO_BROWSER", "1");
+        }
+        let mut filho = cmd.spawn().map_err(|e| {
+            (
+                ClasseErroRoteador::Indisponivel,
+                format!("Falha ao iniciar o roteador CLI: {e}"),
+            )
+        })?;
+        if let Some(mut stdin) = filho.stdin.take() {
+            let _ = stdin.write_all(entrada.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let stdout_h = filho.stdout.take();
+        let stderr_h = filho.stderr.take();
+        let (out_bytes, err_bytes, status) = tokio::join!(
+            async move {
+                match stdout_h {
+                    Some(r) => ler_limitado(r).await,
+                    None => Vec::new(),
+                }
+            },
+            async move {
+                match stderr_h {
+                    Some(r) => ler_limitado(r).await,
+                    None => Vec::new(),
+                }
+            },
+            filho.wait(),
+        );
+        Ok(SaidaCli {
+            codigo: status.ok().and_then(|s| s.code()),
+            stdout: String::from_utf8_lossy(&out_bytes).trim().to_owned(),
+            stderr: String::from_utf8_lossy(&err_bytes).trim().to_owned(),
+        })
+    }
+
+    /// Como o oráculo: havendo saída, ela vale mesmo com código de saída diferente de zero (o
+    /// envelope diz se é erro); sem saída, o erro é o código mais o começo do `stderr`.
+    fn ler_saida(nome: &str, s: &SaidaCli) -> Result<String, FalhaCli> {
+        let codigo = s
+            .codigo
+            .map_or_else(|| "sinal".to_owned(), |c| c.to_string());
+        if s.stdout.is_empty() {
+            let detalhe = if s.stderr.is_empty() {
+                "sem saída".to_owned()
+            } else {
+                corta_espacos(&s.stderr, 300)
+            };
+            return Err(falha_cli(format!(
+                "o {nome} saiu com código {codigo}: {detalhe}"
+            )));
+        }
+        if let Some(msg) = erro_do_envelope(&s.stdout) {
+            return Err(falha_cli(msg));
+        }
+        if s.codigo != Some(0) && serde_json::from_str::<Value>(&s.stdout).is_err() {
+            let detalhe = if s.stderr.is_empty() {
+                corta_espacos(&s.stdout, 300)
+            } else {
+                corta_espacos(&s.stderr, 300)
+            };
+            return Err(falha_cli(format!(
+                "o {nome} saiu com código {codigo}: {detalhe}"
+            )));
+        }
+        Ok(s.stdout.clone())
+    }
+
+    async fn decidir_claude(
+        &self,
+        pedido: &PedidoRoteadorLlm,
+        modelo: &str,
+    ) -> Result<String, FalhaCli> {
+        let Some(bin) = self.claude_bin.as_deref() else {
+            return Err((
+                ClasseErroRoteador::Outro,
+                "O executável do Claude não está neste servidor.".to_owned(),
+            ));
+        };
+        let cwd = self.pasta_vazia()?;
+        let esquema = serde_json::to_string(&pedido.esquema).unwrap_or_default();
+        let esforco = Some(pedido.esforco.trim()).filter(|e| !e.is_empty());
+        let args = linha_de_comando_claude(&esquema, &pedido.sistema, modelo, esforco);
+        let saida = Self::rodar(bin, &args, &pedido.prompt, &cwd, false).await?;
+        match Self::ler_saida("Claude", &saida) {
+            // O modelo recusa `--effort`: repete uma vez sem o esforço, como o oráculo.
+            Err((ClasseErroRoteador::Esforco, _)) if esforco.is_some() => {
+                let args = linha_de_comando_claude(&esquema, &pedido.sistema, modelo, None);
+                let saida = Self::rodar(bin, &args, &pedido.prompt, &cwd, false).await?;
+                Self::ler_saida("Claude", &saida)
+            }
+            r => r,
+        }
+    }
+
+    async fn decidir_codex(
+        &self,
+        pedido: &PedidoRoteadorLlm,
+        modelo: &str,
+    ) -> Result<String, FalhaCli> {
+        let Some(bin) = self.codex_bin.as_deref() else {
+            return Err((
+                ClasseErroRoteador::Outro,
+                "O executável do Codex não está neste servidor.".to_owned(),
+            ));
+        };
+        let cwd = self.pasta_vazia()?;
+        let apoio = self.pasta.join("apoio");
+        criar_pasta_privada(&apoio).map_err(|e| {
+            (
+                ClasseErroRoteador::Indisponivel,
+                format!("Falha ao preparar a pasta do roteador CLI: {e}"),
+            )
+        })?;
+        let marca = format!(
+            "{}-{}",
+            std::process::id(),
+            self.sequencia.fetch_add(1, Ordering::Relaxed)
+        );
+        let arq_esquema = apoio.join(format!("codex-esquema-{marca}.json"));
+        let arq_saida = apoio.join(format!("codex-saida-{marca}.json"));
+        let _limpeza = ApagaAoSair(vec![arq_esquema.clone(), arq_saida.clone()]);
+        std::fs::write(
+            &arq_esquema,
+            serde_json::to_string(&pedido.esquema).unwrap_or_default(),
+        )
+        .map_err(|e| {
+            (
+                ClasseErroRoteador::Indisponivel,
+                format!("Falha ao gravar o esquema do roteador CLI: {e}"),
+            )
+        })?;
+        let args = linha_de_comando_codex(&arq_esquema, &arq_saida, modelo);
+        let entrada = format!("{}\n\n{}", pedido.sistema, pedido.prompt);
+        let saida = Self::rodar(bin, &args, &entrada, &cwd, true).await?;
+        // A última mensagem gravada pelo `-o` é a resposta; sem ela, vale a saída padrão.
+        let do_arquivo = std::fs::read_to_string(&arq_saida)
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default();
+        let texto = if do_arquivo.is_empty() {
+            Self::ler_saida("Codex", &saida)?
+        } else {
+            do_arquivo
+        };
+        // JSON cru da decisão vira `structured_output`; prosa em volta do JSON vai em `result`,
+        // de onde `prompt::ler_decisao` tira o bloco `{...}`.
+        match serde_json::from_str::<Value>(&texto) {
+            Ok(v) if v.get("structured_output").is_some() || v.get("result").is_some() => Ok(texto),
+            Ok(v) if v.get("destino").is_some() => {
+                Ok(json!({ "structured_output": v }).to_string())
+            }
+            _ => Ok(json!({ "result": texto }).to_string()),
+        }
+    }
+}
+
+fn achar_executavel(env_override: &str, nome: &str) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(env_override) {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(nome);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in [".local/bin", ".npm-global/bin"] {
+            let cand = PathBuf::from(&home).join(rel).join(nome);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Carrega a implementação de produção de [`PortaRoteadorLlm`] a partir dos executáveis presentes
+/// no servidor (`ORQ_ROTEADOR_CLAUDE_BIN`/`claude` e `ORQ_ROTEADOR_CODEX_BIN`/`codex`). A pasta
+/// de trabalho do CLI fica em `<pasta_dados>/roteador-llm`.
+pub fn carregar_roteador_llm_ambiente(pasta_dados: &Path) -> Option<Arc<dyn PortaRoteadorLlm>> {
+    if std::env::var("ORQ_ROTEADOR_LLM_DESATIVADO")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "sim"))
+    {
+        return None;
+    }
+    let claude = achar_executavel("ORQ_ROTEADOR_CLAUDE_BIN", "claude");
+    let codex = achar_executavel("ORQ_ROTEADOR_CODEX_BIN", "codex");
+    if claude.is_none() && codex.is_none() {
+        return None;
+    }
+    Some(Arc::new(
+        RoteadorLlmCli::novo(claude, codex).com_pasta(pasta_dados.join("roteador-llm")),
+    ))
+}
+
+async fn ler_limitado<R: tokio::io::AsyncRead + Unpin>(leitor: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = leitor
+        .take(MAX_SAIDA_ROTEADOR_CLI_BYTES)
+        .read_to_end(&mut out)
+        .await;
+    out
+}
+
+impl PortaRoteadorLlm for RoteadorLlmCli {
+    fn decidir<'a>(&'a self, pedido: &'a PedidoRoteadorLlm) -> FutRoteadorLlm<'a> {
+        Box::pin(async move {
+            // `codex/gpt-5.4` escolhe o agente; modelo sem barra é do Claude.
+            let (agente, modelo) = match pedido.modelo.split_once('/') {
+                Some((ag, m)) => (ag.trim().to_ascii_lowercase(), m.trim().to_owned()),
+                None => ("claude".to_owned(), pedido.modelo.trim().to_owned()),
+            };
+            let res = match agente.as_str() {
+                "claude" => self.decidir_claude(pedido, &modelo).await,
+                "codex" => self.decidir_codex(pedido, &modelo).await,
+                // Agente que este servidor não roda como roteador (Antigravity, Grok): o degrau
+                // falha e a escada segue para as reservas do Claude, em vez de o modelo padrão
+                // da conta decidir no lugar do escolhido na tela.
+                outro => Err((
+                    ClasseErroRoteador::Outro,
+                    format!("O agente \"{outro}\" não roda como roteador neste servidor."),
+                )),
+            };
+            res.map_err(|(classe, msg)| {
+                if classe.adiavel() {
+                    ErroRoteadorLlm::Adiado(msg)
+                } else {
+                    ErroRoteadorLlm::Permanente(msg)
+                }
+            })
+        })
+    }
+}
+
+pub type FutEntregaCaixa<'a> = Pin<Box<dyn Future<Output = ResultadoDespachoCaixa> + Send + 'a>>;
+
+/// Porta de entrega automática de itens da Caixa (`EntregadorCaixaSrv` em produção; mock em testes).
+pub trait EntregadorItemCaixa: Send + Sync {
+    fn entregar<'a>(
+        &'a self,
+        pedido: &'a PedidoEntregaItemCaixa,
+        agora: i64,
+    ) -> FutEntregaCaixa<'a>;
+}
+
+/// Relatório resumido de uma rodada do `passo()` cooperativo.
+#[derive(Debug, Default, Clone)]
+pub struct RelatorioPasso {
+    pub agendados_promovidos: u64,
+    pub agendados_disparados: usize,
+    /// G8 parte 2: agendados de conversa entregues (e fechados) neste passo.
+    pub agendados_conversa_entregues: usize,
+    /// G8 parte 2: agendados de conversa encerrados (ou com a ocorrência pulada) neste passo
+    /// por recusa permanente da entrega.
+    pub agendados_conversa_encerrados: usize,
+    /// G8 parte 2: agendados de conversa órfãos em `mandando` devolvidos para `agendado`.
+    pub agendados_mandando_recuperados: u64,
+    /// G8: agendados de conversa vencidos que seguem `agendado` depois do passo (não
+    /// entregues: conversa em turno, sem sessão, nó fora, recusa ou sem enviador), tentados
+    /// no máximo a cada `INTERVALO_CONVERSA_RETIDA_MS`; aviso agregado, fora de `erros`.
+    pub agendados_conversa_retidos: u64,
+    pub rotinas_ok: bool,
+    pub risco_ok: bool,
+    pub conectores_ok: bool,
+    pub chrome_expirados: usize,
+    pub nuvem_ok: bool,
+    pub desktop_ok: bool,
+    pub retomada_disparadas: usize,
+    /// Fatia R: retornos guardados de delegados (mãe com erro, nascendo ou envio falho)
+    /// entregues neste passo à mãe viva ou à sucessora (passando o bastão se preciso).
+    pub retornos_devolvidos: usize,
+    /// R-WIRE: trocas enfileiradas (vaga de conversa, escopo) despachadas neste passo.
+    pub trocas_despachadas: usize,
+    /// : eventos `sessao.situacao` emitidos pela varredura (mudanças de `situacao` fora
+    /// do `atualizar`, que emite na hora).
+    pub situacoes_emitidas: usize,
+    /// : conversas com `rodando` preso (sessão sem turno aberto) soltas neste passo.
+    pub rodando_soltos: usize,
+    ///  P1: trocas cujo prazo de resposta venceu neste passo (lembrete e "sem resposta"
+    /// decididos).
+    pub esperas_vencidas: usize,
+    ///  P1: sinos de espera emitidos neste passo (um por troca).
+    pub sinos_de_espera: usize,
+    /// Paridade da Caixa: itens `pendente` roteados neste passo.
+    pub caixa_roteados: usize,
+    /// Paridade da Caixa: itens `decidido` entregues neste passo.
+    pub caixa_entregues: usize,
+    /// Paridade da Caixa: itens da Caixa que entraram em `erro` neste passo.
+    pub caixa_erros: usize,
+    /// Paridade da Caixa: itens órfãos em `entregando` devolvidos para `decidido`.
+    pub caixa_entregando_recuperados: u64,
+    /// R2: itens `decidido`/`entregando` que saíram da janela de entrega do servidor
+    /// (15 min) e foram para `erro`, o que devolve o "Rotear de novo" na tela.
+    pub caixa_expirados: usize,
+    /// R2: o orçamento de tempo cortou o roteamento de pendentes neste passo; o que
+    /// faltou fica para o passo seguinte.
+    pub caixa_roteamento_cortado: bool,
+    pub erros: Vec<String>,
+}
+
+/// Drena agendados vencidos (incluindo transição `armado -> agendado` quando já prontos).
+async fn drenar_agendados(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    enviador: Option<&dyn EnviadorConversa>,
+    rel: &mut RelatorioPasso,
+) {
+    // 0. G8: agendado de conversa órfão em `mandando` (o processo caiu entre o CAS e a volta,
+    //    ou `agendado_mandado` falhou depois da entrega aceita) volta para `agendado`, com o
+    //    mesmo `quando`, e entra no lote deste passo. A garantia contra entrega dupla é a
+    //    chave de idempotência `agendado-<id>-<quando>` (C-25): se a primeira chegou ao nó, a
+    //    reentrega volta repetida (pelo cache `idempotencia_http` ou pelo nó) e só fecha.
+    //    A volta segue o `agendado_voltou` (teste de rotina armada volta para `armado`, sem
+    //    `evento_dados`) e carimba `max(agora, quando + 1)`, como a volta do passo. Da Caixa
+    //    não: lá não há chave, e reabrir duplicaria o pedido.
+    let recuperados: Vec<i64> = match sqlx::query_scalar::<_, i64>(
+        "UPDATE agendados \
+         SET estado = CASE WHEN evento != '' AND json_valid(evento_dados) \
+                           THEN CASE WHEN json_extract(evento_dados, '$.teste') = 1 \
+                                     THEN 'armado' ELSE 'agendado' END \
+                           ELSE 'agendado' END, \
+             evento_dados = CASE WHEN evento != '' AND json_valid(evento_dados) \
+                                 THEN CASE WHEN json_extract(evento_dados, '$.teste') = 1 \
+                                           THEN '' ELSE evento_dados END \
+                                 ELSE evento_dados END, \
+             atualizado_em = MAX(?1, quando + 1) \
+         WHERE estado = 'mandando' AND conversa_id IS NOT NULL AND atualizado_em <= ?2 \
+         RETURNING id",
+    )
+    .bind(agora)
+    .bind(agora.saturating_sub(RECUPERAR_MANDANDO_MS))
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            rel.erros
+                .push(format!("agendados recuperar 'mandando' órfão: {e}"));
+            Vec::new()
+        }
+    };
+    rel.agendados_mandando_recuperados = u64::try_from(recuperados.len()).unwrap_or(u64::MAX);
+
+    // 1. Transição `armado -> agendado` para registros prontos para disparo. Os ids voltam
+    //    para o lote abaixo: a promoção grava `atualizado_em = agora`, e sem isso o de
+    //    conversa promovido só seria tentado um intervalo depois (ressalva (a) da parte 1).
+    let promovidos: Vec<i64> = match sqlx::query_scalar::<_, i64>(
+        "UPDATE agendados \
+         SET estado = 'agendado', atualizado_em = ?1 \
+         WHERE estado = 'armado' \
+           AND ((evento != '' AND evento_dados != '' AND quando <= ?1) \
+                OR (evento = '' AND quando > 0 AND quando <= ?1)) \
+         RETURNING id",
+    )
+    .bind(agora)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            rel.erros.push(format!("agendados promover armado: {e}"));
+            return;
+        }
+    };
+    rel.agendados_promovidos = u64::try_from(promovidos.len()).unwrap_or(u64::MAX);
+    // Promovidos e recuperados entram no lote deste passo, fora da regra do intervalo.
+    let extras: Vec<i64> = promovidos
+        .iter()
+        .chain(recuperados.iter())
+        .copied()
+        .collect();
+    let extras_json = serde_json::to_string(&extras).unwrap_or_else(|_| "[]".to_owned());
+
+    // 2. Drena agendados vencidos (`estado = 'agendado' AND quando <= agora`).
+    //
+    //    G8: o de conversa é entregue pelo `enviador` (parte 2). Não entregue, volta para
+    //    `agendado` e, pra não martelar (CAS + volta a cada 15 s), entra no lote na primeira
+    //    vez que vence (`atualizado_em <= quando`: nada mexeu nele depois da hora), quando
+    //    acabou de ser promovido de `armado` ou recuperado de `mandando` (ids dos passos 0 e
+    //    1) e depois só a cada
+    //    `INTERVALO_CONVERSA_RETIDA_MS`, medido pelo `atualizado_em` que a volta grava. A volta
+    //    grava pelo menos `quando + 1`, senão um `quando == agora` passaria de novo no
+    //    `atualizado_em <= quando` do passo seguinte (ressalva (b) da parte 1). Os da Caixa
+    //    vão primeiro no lote.
+    let linhas = match sqlx::query(
+        "SELECT id, email, quando, \
+                conversa_id IS NOT NULL AS de_conversa, \
+                (conversa_id IS NOT NULL AND TRIM(texto) = '') AS sem_texto \
+           FROM agendados \
+          WHERE estado = 'agendado' AND quando <= ?1 \
+            AND (conversa_id IS NULL OR TRIM(texto) = '' OR atualizado_em <= quando OR atualizado_em <= ?3 \
+                 OR id IN (SELECT value FROM json_each(?4))) \
+            AND NOT EXISTS ( \
+                 SELECT 1 FROM agenda_itens ai \
+                  WHERE ai.agendado_id = agendados.id \
+                    AND ai.dono_motor != 'novo' \
+            ) \
+          ORDER BY (conversa_id IS NOT NULL AND TRIM(texto) != '') ASC, quando ASC, id ASC \
+          LIMIT ?2",
+    )
+    .bind(agora)
+    .bind(MAX_AGENDADOS_POR_PASSO)
+    .bind(agora.saturating_sub(INTERVALO_CONVERSA_RETIDA_MS))
+    .bind(&extras_json)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            rel.erros.push(format!("agendados buscar vencidos: {e}"));
+            return;
+        }
+    };
+
+    let mut entregas_tentadas: usize = 0;
+    let inicio_entregas = tokio::time::Instant::now();
+    for row in linhas {
+        let id: i64 = row.try_get("id").unwrap_or(0);
+        let email: String = row.try_get("email").unwrap_or_default();
+        let quando: i64 = row.try_get("quando").unwrap_or(0);
+        let de_conversa = row.try_get::<i64, _>("de_conversa").unwrap_or(0) != 0;
+        let sem_texto = row.try_get::<i64, _>("sem_texto").unwrap_or(0) != 0;
+        if id <= 0 || email.trim().is_empty() {
+            continue;
+        }
+        // Teto de entregas e orçamento de tempo: o resto dos de conversa fica intocado (sem
+        // CAS) para o próximo passo; o `atualizado_em` deles não muda, então seguem elegíveis.
+        if de_conversa
+            && !sem_texto
+            && enviador.is_some()
+            && (entregas_tentadas >= MAX_ENTREGAS_CONVERSA_POR_PASSO
+                || inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS)
+        {
+            continue;
+        }
+        // C-B1 (R2 B-2 / R4-1): o `usuario` registrado da pessoa, nunca o começo do e-mail.
+        // Falha na resolução (ex.: identidade ambígua) não vira `""` nem cancela o agendado:
+        // registra no relatório e pula a linha até o administrador corrigir.
+        let ident = match nucleo.areas_srv.resolver_identidade_sync(&email) {
+            Ok(i) => i,
+            Err(e) => {
+                rel.erros
+                    .push(format!("agendado {id} identidade: {}", e.mensagem));
+                continue;
+            }
+        };
+        let usuario = ident
+            .usuario_dominio()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let pessoa = PessoaAgenda {
+            email,
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario,
+            eh_ponte: false,
+        };
+        let opc = OpcoesMandarAgendado {
+            agora: false,
+            so_pessoa: false,
+            forcar: false,
+        };
+        match nucleo
+            .agendados
+            .mandar_agendado_tipado(&pessoa, id, opc, agora)
+            .await
+        {
+            Ok(ResultadoDisparoAgendado::Caixa { item, .. }) => {
+                rel.agendados_disparados += 1;
+                let area_item: String =
+                    sqlx::query_scalar("SELECT area_trabalho FROM itens WHERE id = ?1")
+                        .bind(item)
+                        .fetch_optional(nucleo.pool_nucleo())
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                nucleo.emitir_aviso_orq(
+                    "item.criado",
+                    &area_item,
+                    Some(pessoa.email.clone()),
+                    json!({ "item_id": item, "origem": "agendado" }),
+                );
+            }
+            Ok(ResultadoDisparoAgendado::Lembrar {
+                conversa_id,
+                sessao,
+                titulo,
+            }) => {
+                rel.agendados_disparados += 1;
+                if let Err(e) = sqlx::query(
+                    "INSERT INTO conversas_lembretes (conversa_id, lembrado_em) VALUES (?1, ?2) \
+                     ON CONFLICT(conversa_id) DO UPDATE SET lembrado_em = excluded.lembrado_em",
+                )
+                .bind(conversa_id)
+                .bind(agora)
+                .execute(nucleo.pool_nucleo())
+                .await
+                {
+                    rel.erros.push(format!(
+                        "agendado {id} lembrou conversa {conversa_id}, mas falhou ao gravar lembrado_em: {e}"
+                    ));
+                } else {
+                    let _ = sqlx::query("UPDATE conversas SET atualizado_em = ?1 WHERE id = ?2")
+                        .bind(agora)
+                        .bind(conversa_id)
+                        .execute(nucleo.pool_nucleo())
+                        .await;
+                }
+                if let Some(srv) = nucleo
+                    .vinculo_servidores
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    srv.avisar(
+                        "sessao.lembrete",
+                        serde_json::json!({
+                            "sessao": sessao,
+                            "conversa_id": conversa_id,
+                            "lembrado_em": agora,
+                            "titulo": titulo,
+                        }),
+                        crate::Publico::Sessao {
+                            sessao,
+                            pessoa: pessoa.email.clone(),
+                        },
+                    );
+                }
+            }
+            Ok(ResultadoDisparoAgendado::Abrir {
+                como_pessoa,
+                de_agente,
+                sessao,
+                texto,
+                ..
+            }) => {
+                // G8 parte 2: o agendado está em `mandando`. Só a entrega aceita fecha
+                // (`agendado_mandado`); o resto volta para `agendado` com o mesmo `quando` e
+                // `evento_dados` (`agendado_voltou`), e a volta segura a próxima tentativa.
+                let entrega = match enviador {
+                    None => EntregaConversa::Retida("sem executor de sessão".to_owned()),
+                    Some(env) => {
+                        entregas_tentadas += 1;
+                        let pedido = PedidoEntregaConversa {
+                            agendado_id: id,
+                            quando,
+                            email: pessoa.email.clone(),
+                            sessao,
+                            texto,
+                            como_pessoa,
+                            de_agente,
+                        };
+                        env.entregar(&pedido).await
+                    }
+                };
+                let permanente = match entrega {
+                    EntregaConversa::Aceita => {
+                        // Falha aqui deixa a linha em `mandando`: o passo 0 a recupera depois
+                        // de `RECUPERAR_MANDANDO_MS`, e a reentrega pela mesma chave só fecha.
+                        match nucleo.agendados.agendado_mandado(&pessoa, id, agora).await {
+                            Ok(()) => rel.agendados_conversa_entregues += 1,
+                            Err(e) => rel.erros.push(format!(
+                                "agendado {id} entregue na conversa, mas não fechou: {}",
+                                e.mensagem
+                            )),
+                        }
+                        continue;
+                    }
+                    EntregaConversa::Retida(_) => None,
+                    EntregaConversa::Bloqueada(m) => (agora.saturating_sub(quando)
+                        >= TETO_BLOQUEADA_MS)
+                        .then(|| format!("{m} (bloqueado há mais de 24 h)")),
+                    EntregaConversa::Recusada(m) => Some(m),
+                };
+                if let Some(m) = permanente {
+                    match nucleo
+                        .agendados
+                        .entrega_recusada_permanente(&pessoa, id, &m, agora)
+                        .await
+                    {
+                        Ok(feito) => {
+                            rel.agendados_conversa_encerrados += 1;
+                            let oque = if feito == TipoRecusaAgendado::Pulado {
+                                "pulado"
+                            } else {
+                                "cancelado"
+                            };
+                            rel.erros.push(format!(
+                                "agendado {id} {oque}: a conversa recusou a entrega: {m}"
+                            ));
+                            continue;
+                        }
+                        // Não encerrou (o estado mudou no meio): segue para a volta abaixo,
+                        // que só age se ele ainda estiver em `mandando`.
+                        Err(e) => rel.erros.push(format!(
+                            "agendado {id} recusado na conversa, mas não encerrou: {}",
+                            e.mensagem
+                        )),
+                    }
+                }
+                let volta_em = agora.max(quando.saturating_add(1));
+                if let Err(e) = nucleo
+                    .agendados
+                    .agendado_voltou(&pessoa, id, volta_em)
+                    .await
+                {
+                    rel.erros.push(format!(
+                        "agendado {id} não entregue, mas não voltou de 'mandando': {}",
+                        e.mensagem
+                    ));
+                }
+            }
+            Err(e) if e.tipo == TipoRecusaAgendado::Corrida => {
+                // Concorrência / estado mudou entre SELECT e CAS, ou ainda não é a hora: benigno.
+            }
+            Err(e) if e.tipo == TipoRecusaAgendado::Encerrado => {
+                // Recusa permanente (R3-B2 / R4-1): o agendado já foi cancelado, com motivo e
+                // aviso no sino, e não volta ao lote. Fica uma linha no relatório deste passo.
+                rel.erros
+                    .push(format!("agendado {id} cancelado: {}", e.recusa.mensagem));
+            }
+            Err(e) if e.tipo == TipoRecusaAgendado::Pulado => {
+                // Recusa 4xx em série ou rotina contínua (R4-1): apenas esta ocorrência foi
+                // pulada (avançou `quando` ou voltou para `armado`), com motivo anotado.
+                rel.erros
+                    .push(format!("agendado {id} pulado: {}", e.recusa.mensagem));
+            }
+            Err(e) => {
+                // Inclui erro passageiro (5xx, R3-M1): o agendado voltou para `agendado`.
+                rel.erros
+                    .push(format!("agendado {id}: {}", e.recusa.mensagem));
+            }
+        }
+    }
+
+    // 3. G8: quantos agendados de conversa seguem vencidos e não entregues.
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM agendados \
+         WHERE estado = 'agendado' AND quando <= ?1 AND conversa_id IS NOT NULL",
+    )
+    .bind(agora)
+    .fetch_one(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(n) => rel.agendados_conversa_retidos = u64::try_from(n).unwrap_or(0),
+        Err(e) => rel
+            .erros
+            .push(format!("agendados contar retidos de conversa: {e}")),
+    }
+}
+
+/// Executa uma rodada única de todos os serviços periódicos do domínio N2, sem entregar
+/// agendado de conversa (ficam retidos, como na parte 1 do G8).
+/// Exportado para uso determinístico em testes de integração.
+pub async fn executar_passo_unico(nucleo: &NucleoDominio, agora: i64) -> RelatorioPasso {
+    executar_passo_com_entrega(nucleo, agora, None).await
+}
+
+/// Executa uma rodada única de todos os serviços periódicos do domínio N2; o agendado de
+/// conversa vencido é entregue pelo `enviador` (G8 parte 2). Usado pelo loop de fundo e
+/// pelos testes com enviador falso.
+pub async fn executar_passo_com_entrega(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    enviador: Option<&dyn EnviadorConversa>,
+) -> RelatorioPasso {
+    let mut rel = RelatorioPasso::default();
+
+    // : antes da retomada (que marca `rodando` pelo CAS dela neste mesmo passo), solta o
+    // `rodando` preso de turno sem `turno.fim` (reinício do motor ou do serviço).
+    let srv = nucleo
+        .vinculo_servidores
+        .get()
+        .and_then(std::sync::Weak::upgrade);
+    rel.rodando_soltos = nucleo.situacao.reconciliar_rodando(srv, agora).await;
+
+    drenar_agendados(nucleo, agora, enviador, &mut rel).await;
+
+    // Paridade da Caixa: roteia pendentes e entrega decididos logo após os
+    // agendados, para que agendados da Caixa já saiam no mesmo ciclo.
+    nucleo.registrar_passo_roteador(agora);
+    drenar_caixa_pendentes(nucleo, agora, &mut rel).await;
+    drenar_caixa_decididos(nucleo, agora, &mut rel).await;
+
+    match nucleo.rotinas_so.passo(agora).await {
+        Ok(()) => rel.rotinas_ok = true,
+        Err(e) => rel.erros.push(format!("rotinas_so: {}", e.mensagem)),
+    }
+
+    match nucleo.risco.passo_agora(agora).await {
+        Ok(_) => rel.risco_ok = true,
+        Err(e) => rel.erros.push(format!("risco: {}", e.mensagem)),
+    }
+
+    match nucleo.conectores.passo(agora).await {
+        Ok(()) => rel.conectores_ok = true,
+        Err(e) => rel.erros.push(format!("conectores: {}", e.mensagem)),
+    }
+
+    rel.chrome_expirados = nucleo.chrome.passo().await;
+
+    match nucleo.nuvem.passo().await {
+        Ok(_) => rel.nuvem_ok = true,
+        Err(e) => rel.erros.push(format!("nuvem: {}", e.mensagem)),
+    }
+
+    match nucleo.desktop.passo(agora).await {
+        Ok(()) => rel.desktop_ok = true,
+        Err(e) => rel.erros.push(format!("desktop: {}", e.mensagem)),
+    }
+
+    match nucleo.retomada.passo_agora(agora).await {
+        Ok(r) => rel.retomada_disparadas = r.retomadas,
+        Err(e) => rel.erros.push(format!("retomada: {}", e.mensagem)),
+    }
+
+    // Fatia R: retornos guardados saem no passo da retomada (trava própria, fora da fila de
+    // trocas); sem despachante da equipe, não faz nada. Com prazo: despachante pendurado não
+    // segura o passo (o que ficou pela metade é retomado pela posse no banco, no próximo).
+    match tokio::time::timeout(
+        PRAZO_RETORNOS,
+        nucleo.equipe.devolver_retornos_pendentes(agora),
+    )
+    .await
+    {
+        Ok(Ok(n)) => rel.retornos_devolvidos = n,
+        Ok(Err(e)) => rel.erros.push(format!("retornos: {}", e.mensagem)),
+        Err(_) => rel.erros.push(format!(
+            "retornos: passou do prazo de {} s",
+            PRAZO_RETORNOS.as_secs()
+        )),
+    }
+
+    //  P1: prazos de resposta (lembrete, "sem resposta", sino), depois do dreno: a
+    // resposta que acabou de sair não é cobrada. Trava própria e prazo, como o dreno.
+    match tokio::time::timeout(PRAZO_RETORNOS, nucleo.equipe.cobrar_esperas(agora)).await {
+        Ok(Ok(c)) => {
+            rel.esperas_vencidas = c.vencidas;
+            rel.sinos_de_espera =
+                crate::nucleo::situacao::emitir_sinos_de_espera(nucleo, &c.sinos).await;
+        }
+        Ok(Err(e)) => rel.erros.push(format!("esperas: {}", e.mensagem)),
+        Err(_) => rel.erros.push(format!(
+            "esperas: passou do prazo de {} s",
+            PRAZO_RETORNOS.as_secs()
+        )),
+    }
+    crate::nucleo::situacao::retirar_sinos_de_espera(nucleo).await;
+
+    // R-WIRE: a fila de trocas (esperando vaga ou escopo) também sai no passo, com prazo; a
+    // trava própria dela faz a chamada concorrente voltar 0 sem esperar.
+    match tokio::time::timeout(PRAZO_FILA_TROCAS, nucleo.equipe.drenar_fila_trocas(agora)).await {
+        Ok(Ok(n)) => rel.trocas_despachadas = n,
+        Ok(Err(e)) => rel.erros.push(format!("fila de trocas: {}", e.mensagem)),
+        Err(_) => rel.erros.push(format!(
+            "fila de trocas: passou do prazo de {} s",
+            PRAZO_FILA_TROCAS.as_secs()
+        )),
+    }
+
+    // : por último, para já pegar o que os passos acima mudaram nesta rodada.
+    match nucleo.situacao.varrer(agora).await {
+        Ok(n) => rel.situacoes_emitidas = n,
+        Err(e) => rel
+            .erros
+            .push(format!("situação das sessões: {}", e.mensagem)),
+    }
+
+    rel
+}
+
+/// Inicia a tarefa de fundo periódica do domínio N2, sem entrega de agendado de conversa.
+/// Encerra imediatamente assim que `parar` sinalizar `true` ou o canal fechar.
+pub fn iniciar_loop(
+    nucleo: Arc<NucleoDominio>,
+    intervalo: Duration,
+    parar: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    iniciar_loop_com_entrega(nucleo, intervalo, parar, None)
+}
+
+/// Drena somente a fila da Caixa (roteamento de `pendente` + entrega de `decidido`), usado
+/// pelo cutucão imediato via `Notify` após `POST /api/orq/itens` ou `destinar`.
+pub async fn drenar_caixa_passo(nucleo: &NucleoDominio, agora: i64) -> RelatorioPasso {
+    let mut rel = RelatorioPasso::default();
+    nucleo.registrar_passo_roteador(agora);
+    drenar_caixa_pendentes(nucleo, agora, &mut rel).await;
+    drenar_caixa_decididos(nucleo, agora, &mut rel).await;
+    rel
+}
+
+struct GuardLoopRoteador {
+    nucleo: Arc<NucleoDominio>,
+}
+
+impl Drop for GuardLoopRoteador {
+    fn drop(&mut self) {
+        self.nucleo.marcar_loop_roteador(false);
+    }
+}
+
+/// Igual a `iniciar_loop`, com o enviador do agendado de conversa (G8 parte 2): no servidor,
+/// `api::EnviadorAgendadoSrv` sobre o `Srv` (`lib.rs`).
+pub fn iniciar_loop_com_entrega(
+    nucleo: Arc<NucleoDominio>,
+    intervalo: Duration,
+    mut parar: watch::Receiver<bool>,
+    enviador: Option<Arc<dyn EnviadorConversa>>,
+) -> tokio::task::JoinHandle<()> {
+    let passo_seguro = intervalo.max(Duration::from_millis(50));
+    // Marca vivo sincronamente antes de retornar o JoinHandle para que chamadas imediatas após
+    // o boot já enxerguem `roteador_vivo() == true`.
+    nucleo.marcar_loop_roteador(true);
+    let cutucar = nucleo.notificador_caixa();
+    tokio::spawn(async move {
+        let _guard = GuardLoopRoteador {
+            nucleo: Arc::clone(&nucleo),
+        };
+        // Condição estável não vai ao log a cada passo: só quando a contagem muda.
+        let mut retidos_avisados: u64 = 0;
+        let mut prox_passo = tokio::time::Instant::now() + passo_seguro;
+        loop {
+            if *parar.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(prox_passo) => {
+                    if *parar.borrow() {
+                        break;
+                    }
+                    let rel =
+                        executar_passo_com_entrega(&nucleo, agora_ms(), enviador.as_deref()).await;
+                    prox_passo = tokio::time::Instant::now() + passo_seguro;
+                    if rel.agendados_conversa_retidos != retidos_avisados {
+                        retidos_avisados = rel.agendados_conversa_retidos;
+                        util::registrar(&format!(
+                            "nucleo passo: {retidos_avisados} agendado(s) de conversa vencido(s) \
+                             aguardando entrega (conversa em turno, sem sessão, nó fora ou recusa)"
+                        ));
+                    }
+                    if !rel.erros.is_empty() {
+                        util::registrar(&format!(
+                            "nucleo passo com {} aviso(s): {}",
+                            rel.erros.len(),
+                            rel.erros.join("; ")
+                        ));
+                    }
+                }
+                _ = cutucar.notified() => {
+                    if *parar.borrow() {
+                        break;
+                    }
+                    let rel = drenar_caixa_passo(&nucleo, agora_ms()).await;
+                    if !rel.erros.is_empty() {
+                        util::registrar(&format!(
+                            "caixa passo com {} aviso(s): {}",
+                            rel.erros.len(),
+                            rel.erros.join("; ")
+                        ));
+                    }
+                }
+                res = parar.changed() => {
+                    if res.is_err() || *parar.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+// ── Roteador e Entregador automático da Caixa ────────────────────────────────
+
+fn extrair_anexos_para_roteador(anexos_json: &str) -> (Vec<String>, Vec<AnexoPrompt>) {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(anexos_json) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut nomes = Vec::with_capacity(arr.len());
+    let mut prompts = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let n = s.trim();
+            if !n.is_empty() {
+                nomes.push(n.to_owned());
+                prompts.push(AnexoPrompt {
+                    nome: n.to_owned(),
+                    tamanho: 0,
+                });
+            }
+        } else if let Some(obj) = item.as_object() {
+            let nome = obj
+                .get("nome")
+                .or_else(|| obj.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = nome {
+                let tam = obj.get("tamanho").and_then(Value::as_u64).unwrap_or(0);
+                nomes.push(n.to_owned());
+                prompts.push(AnexoPrompt {
+                    nome: n.to_owned(),
+                    tamanho: tam,
+                });
+            }
+        }
+    }
+    (nomes, prompts)
+}
+
+async fn carregar_pessoa_linha(
+    nucleo: &NucleoDominio,
+    email: &str,
+) -> Result<Option<LinhaPessoa>, String> {
+    let row = sqlx::query("SELECT * FROM pessoas WHERE email = ?1")
+        .bind(email)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| format!("ler pessoa {email}: {e}"))?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    Ok(Some(LinhaPessoa {
+        email: r.try_get("email").unwrap_or_else(|_| email.to_owned()),
+        nome: r.try_get("nome").unwrap_or_default(),
+        usuario: r.try_get("usuario").unwrap_or(None),
+        uid: r.try_get("uid").unwrap_or(None),
+        modelo: r.try_get("modelo").unwrap_or_else(|_| "jev".to_owned()),
+        esforco: r.try_get("esforco").unwrap_or_else(|_| "low".to_owned()),
+        considerar_abertas: r.try_get::<i64, _>("considerar_abertas").unwrap_or(1) != 0,
+        criado_em: r.try_get("criado_em").unwrap_or(0),
+        visto_em: r.try_get("visto_em").unwrap_or(0),
+        modelo_tarefa: r.try_get("modelo_tarefa").unwrap_or_default(),
+        esforco_tarefa: r.try_get("esforco_tarefa").unwrap_or_default(),
+        area_trabalho: r.try_get("area_trabalho").unwrap_or_default(),
+        subida_auto: r.try_get("subida_auto").unwrap_or_default(),
+        subida_auto_em: r.try_get("subida_auto_em").unwrap_or(None),
+        entrega_servidor: r.try_get::<i64, _>("entrega_servidor").unwrap_or(1) != 0,
+        subida_auto_fora: r.try_get::<i64, _>("subida_auto_fora").unwrap_or(0) != 0,
+        permissao: r
+            .try_get("permissao")
+            .unwrap_or_else(|_| "bypass".to_owned()),
+        subida_release: r.try_get::<i64, _>("subida_release").unwrap_or(1) != 0,
+        auto_retomar: r.try_get::<i64, _>("auto_retomar").unwrap_or(1) != 0,
+        gancho_turno: r.try_get::<i64, _>("gancho_turno").unwrap_or(0) != 0,
+        gancho_estado: r.try_get("gancho_estado").unwrap_or_default(),
+        revisao_auto: r
+            .try_get("revisao_auto")
+            .unwrap_or_else(|_| "migracao".to_owned()),
+    }))
+}
+
+/// O roteador da pessoa está em `jev` (modo palpite): o JEV decide até na dúvida.
+fn roteador_em_modo_palpite(modelo_pessoa: &str) -> bool {
+    modelo_pessoa.trim() == "jev"
+}
+
+/// A escada de modelos entra depois do JEV? Com outro modelo, sempre que o JEV não decidiu.
+/// No modo palpite, só com o JEV fora (sem chave, teto, erro): indeciso vira conversa nova.
+fn escada_entra_apos_jev(modo_palpite: bool, estado_jev: &str) -> bool {
+    !(modo_palpite && matches!(estado_jev, "indeciso" | "palpite"))
+}
+
+fn escada_modelos_roteador(modelo_pessoa: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut add = |m: &str| {
+        let s = m.trim();
+        if !s.is_empty() && s != "jev" && vistos.insert(s.to_ascii_lowercase()) {
+            out.push(s.to_owned());
+        }
+    };
+    add(modelo_pessoa);
+    add("claude-sonnet-4-6");
+    add("claude-haiku-4-5");
+    out
+}
+
+async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut RelatorioPasso) {
+    // Fila justa por pessoa (nunca um único usuário com itens adiados/travados segura a fila global).
+    let emails_pendentes: Vec<String> = match sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT email \
+           FROM itens \
+          WHERE estado = 'pendente' \
+          ORDER BY email ASC \
+          LIMIT ?1",
+    )
+    .bind(MAX_PESSOAS_ROTEAR_POR_PASSO)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            rel.erros.push(format!("caixa buscar pendentes: {e}"));
+            return;
+        }
+    };
+    if emails_pendentes.is_empty() {
+        return;
+    }
+    // Orçamento de tempo do roteamento (R2): cada pedido indeciso pode custar o JEV mais
+    // até três chamadas de CLI. Passado o orçamento, o que falta fica para o passo seguinte, e
+    // a entrega de decididos, os agendados e as rotinas deste passo não esperam. O rodízio faz
+    // o passo seguinte começar por quem ficou de fora.
+    let inicio_roteamento = tokio::time::Instant::now();
+    let orcamento_roteamento = nucleo.orcamento_roteamento_caixa();
+    let giro = usize::try_from(nucleo.rodizio_roteador()).unwrap_or(0) % emails_pendentes.len();
+    let mut emails_pendentes = emails_pendentes;
+    emails_pendentes.rotate_left(giro);
+
+    let regras = match nucleo.regras_vivas().await {
+        Ok(r) => r,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa regras_vivas (rotear): {}", e.mensagem));
+            return;
+        }
+    };
+
+    // Carrega diretório ativo da equipe (funcionários + startups) uma vez para o lote.
+    let func_rows = sqlx::query(
+        "SELECT f.id, f.slug, f.nome, f.cargo, f.papel, f.especialidade, \
+                s.slug AS setor_slug, st.slug AS startup_slug \
+           FROM funcionarios f \
+           LEFT JOIN setores s ON s.id = f.setor_id \
+           LEFT JOIN startups st ON st.id = f.startup_id \
+          WHERE f.ativo = 1 \
+          ORDER BY f.id ASC \
+          LIMIT 64",
+    )
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .unwrap_or_default();
+
+    let mut slug_por_func_id: HashMap<i64, String> = HashMap::with_capacity(func_rows.len());
+    let mut funcs_jev: Vec<FuncionarioJev> = Vec::with_capacity(func_rows.len());
+    let mut funcs_prompt: Vec<FuncionarioPrompt> = Vec::with_capacity(func_rows.len());
+    for fr in func_rows {
+        let fid: i64 = fr.try_get("id").unwrap_or(0);
+        let slug: String = fr.try_get("slug").unwrap_or_default();
+        if fid <= 0 || slug.is_empty() {
+            continue;
+        }
+        let nome: String = fr.try_get("nome").unwrap_or_default();
+        let cargo: String = fr.try_get("cargo").unwrap_or_default();
+        let papel: String = fr.try_get("papel").unwrap_or_default();
+        let especialidade: String = fr.try_get("especialidade").unwrap_or_default();
+        let setor: Option<String> = fr.try_get("setor_slug").unwrap_or(None);
+        let startup_slug: Option<String> = fr.try_get("startup_slug").unwrap_or(None);
+        slug_por_func_id.insert(fid, slug.clone());
+        funcs_jev.push(FuncionarioJev {
+            slug: slug.clone(),
+            nome: nome.clone(),
+            cargo: cargo.clone(),
+            papel,
+            setor,
+            startup_slug: startup_slug.clone(),
+            especialidade: especialidade.clone(),
+        });
+        funcs_prompt.push(FuncionarioPrompt {
+            slug,
+            nome,
+            cargo,
+            especialidade,
+            startup: startup_slug.unwrap_or_default(),
+            conversa_id: None,
+        });
+    }
+
+    let startup_rows =
+        sqlx::query("SELECT slug, nome, repos FROM startups ORDER BY id ASC LIMIT 24")
+            .fetch_all(nucleo.pool_nucleo())
+            .await
+            .unwrap_or_default();
+    let mut startups_jev: Vec<StartupJev> = Vec::with_capacity(startup_rows.len());
+    for sr in startup_rows {
+        let slug: String = sr.try_get("slug").unwrap_or_default();
+        if slug.is_empty() {
+            continue;
+        }
+        let nome: String = sr.try_get("nome").unwrap_or_default();
+        let repos_raw: String = sr.try_get("repos").unwrap_or_default();
+        let repos: Vec<String> = serde_json::from_str(&repos_raw).unwrap_or_default();
+        startups_jev.push(StartupJev { slug, nome, repos });
+    }
+
+    let diretorio = DiretorioRoteador {
+        slug_por_func_id,
+        funcs_jev,
+        funcs_prompt,
+        startups_jev,
+    };
+    let mut tentados_no_passo = 0usize;
+    'pessoas: for (pos_pessoa, email) in emails_pendentes.into_iter().enumerate() {
+        if email.trim().is_empty() {
+            continue;
+        }
+        let pes = match carregar_pessoa_linha(nucleo, &email).await {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                // Evita itens órfãos de e-mail sem linha em `pessoas` presos eternamente em
+                // pendente: vão para `erro` com registro e aviso na tela, como qualquer falha.
+                match regras
+                    .falhar_pendentes_sem_pessoa(
+                        &email,
+                        "Conta não configurada para roteamento.",
+                        agora,
+                    )
+                    .await
+                {
+                    Ok(falhos) => {
+                        for (item_id, area_item) in falhos {
+                            rel.caixa_erros += 1;
+                            nucleo.limpar_backoff_item(item_id);
+                            notificar_falha_rotina_item(
+                                nucleo,
+                                item_id,
+                                "Conta não configurada para roteamento.",
+                                agora,
+                            )
+                            .await;
+                            let area_aviso = if area_item.trim().is_empty() {
+                                nucleo.area_casa.clone()
+                            } else {
+                                area_item.trim().to_owned()
+                            };
+                            nucleo.emitir_aviso_orq(
+                                "item.erro",
+                                &area_aviso,
+                                Some(email.clone()),
+                                json!({
+                                    "item_id": item_id,
+                                    "erro": "Conta não configurada para roteamento.",
+                                }),
+                            );
+                        }
+                    }
+                    Err(e) => rel.erros.push(format!(
+                        "caixa pendentes sem pessoa {email}: {}",
+                        e.mensagem
+                    )),
+                }
+                continue;
+            }
+            Err(e) => {
+                rel.erros.push(format!("caixa pendentes {email}: {e}"));
+                continue;
+            }
+        };
+
+        let pendentes = match sqlx::query(
+            "SELECT id, area_trabalho \
+               FROM itens \
+              WHERE email = ?1 AND estado = 'pendente' \
+              ORDER BY criado_em ASC, id ASC \
+              LIMIT 20",
+        )
+        .bind(&email)
+        .fetch_all(nucleo.pool_nucleo())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                rel.erros
+                    .push(format!("caixa buscar pendentes de {email}: {e}"));
+                continue;
+            }
+        };
+
+        let mut processados_pessoa = 0usize;
+        for row in pendentes {
+            if processados_pessoa >= MAX_PENDENTES_POR_PESSOA_PASSO {
+                break;
+            }
+            let item_id: i64 = row.try_get("id").unwrap_or(0);
+            let area_raw: String = row.try_get("area_trabalho").unwrap_or_default();
+            if item_id <= 0 {
+                continue;
+            }
+            if nucleo.pendente_adiado(item_id, agora) {
+                continue;
+            }
+            // O primeiro pedido do passo sempre é tentado: com a máquina lenta, o preparo não
+            // pode gastar o orçamento sozinho e deixar a fila sem andar.
+            if tentados_no_passo > 0 && inicio_roteamento.elapsed() >= orcamento_roteamento {
+                // Quem já teve pedido roteado neste passo cede a vez no próximo.
+                let proximo = giro + pos_pessoa + usize::from(processados_pessoa > 0);
+                nucleo.definir_rodizio_roteador(u64::try_from(proximo).unwrap_or(0));
+                rel.caixa_roteamento_cortado = true;
+                break 'pessoas;
+            }
+            let area_ef = if area_raw.trim().is_empty() {
+                nucleo.area_casa.clone()
+            } else {
+                area_raw.trim().to_owned()
+            };
+            let Ok(item) = regras.um_item(&email, item_id).await else {
+                continue;
+            };
+            if item.estado != "pendente" {
+                continue;
+            }
+            processados_pessoa += 1;
+            tentados_no_passo += 1;
+
+            Box::pin(rotear_um_pendente(
+                nucleo,
+                &regras,
+                &diretorio,
+                PendenteARotear {
+                    email: &email,
+                    pes: &pes,
+                    item,
+                    item_id,
+                    area_ef,
+                    inicio_roteamento,
+                },
+                agora,
+                rel,
+            ))
+            .await;
+        }
+    }
+}
+
+/// Diretório ativo da equipe, carregado uma vez por passo do roteador.
+struct DiretorioRoteador {
+    slug_por_func_id: HashMap<i64, String>,
+    funcs_jev: Vec<FuncionarioJev>,
+    funcs_prompt: Vec<FuncionarioPrompt>,
+    startups_jev: Vec<StartupJev>,
+}
+
+/// Um pedido `pendente` que o laço de [`drenar_caixa_pendentes`] já escolheu rotear.
+struct PendenteARotear<'a> {
+    email: &'a str,
+    pes: &'a LinhaPessoa,
+    item: nucleo_regras::fluxo::ItemDados,
+    item_id: i64,
+    area_ef: String,
+    inicio_roteamento: tokio::time::Instant,
+}
+
+/// Roteia um pedido pendente: candidatas, JEV, escada de modelos e aplicação da decisão. É o
+/// corpo por pedido de [`drenar_caixa_pendentes`] em função própria, chamada com `Box::pin`,
+/// para a máquina de estados do passo não crescer com ele. O `continue` do laço de
+/// pedidos virou `return`.
+async fn rotear_um_pendente(
+    nucleo: &NucleoDominio,
+    regras: &nucleo_regras::regras::ServicoRegras,
+    diretorio: &DiretorioRoteador,
+    alvo: PendenteARotear<'_>,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let PendenteARotear {
+        email,
+        pes,
+        item,
+        item_id,
+        area_ef,
+        inicio_roteamento,
+    } = alvo;
+    let email = email.to_owned();
+    let DiretorioRoteador {
+        slug_por_func_id,
+        funcs_jev,
+        funcs_prompt,
+        startups_jev,
+    } = diretorio;
+    // Carrega candidatas respeitando `eu.considerar_abertas` e a área do item.
+    let sql_cand = if pes.considerar_abertas {
+        "SELECT id, titulo, area, funcionario_id, contexto_tokens, inicio, resumo, \
+                        ultima_resposta, situacao, orquestrada, estado, ultima_atividade, criado_em \
+                   FROM conversas \
+                  WHERE email = ?1 AND estado != 'arquivada' \
+                    AND (area_trabalho = ?2 OR (area_trabalho = '' AND ?2 = ?3)) \
+                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC \
+                  LIMIT 40"
+    } else {
+        "SELECT id, titulo, area, funcionario_id, contexto_tokens, inicio, resumo, \
+                        ultima_resposta, situacao, orquestrada, estado, ultima_atividade, criado_em \
+                   FROM conversas \
+                  WHERE email = ?1 AND estado != 'arquivada' AND orquestrada = 1 \
+                    AND (area_trabalho = ?2 OR (area_trabalho = '' AND ?2 = ?3)) \
+                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC \
+                  LIMIT 40"
+    };
+    let cand_rows = match sqlx::query(sql_cand)
+        .bind(&email)
+        .bind(&area_ef)
+        .bind(&nucleo.area_casa)
+        .fetch_all(nucleo.pool_nucleo())
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa item {item_id} candidatas: {e}"));
+            return;
+        }
+    };
+
+    let mut cand_jev: Vec<ConversaJev> = Vec::with_capacity(cand_rows.len());
+    let mut cand_prompt: Vec<CandidataPrompt> = Vec::with_capacity(cand_rows.len());
+    for cr in cand_rows {
+        let cid: i64 = cr.try_get("id").unwrap_or(0);
+        if cid <= 0 {
+            continue;
+        }
+        let titulo: String = cr.try_get("titulo").unwrap_or_default();
+        let area: String = cr.try_get("area").unwrap_or_default();
+        let func_id: Option<i64> = cr.try_get("funcionario_id").unwrap_or(None);
+        let f_slug = func_id.and_then(|id| slug_por_func_id.get(&id).cloned());
+        let contexto_tokens: Option<i64> = cr.try_get("contexto_tokens").unwrap_or(None);
+        let contexto_mil = contexto_tokens.map(|tk| (tk + 500) / 1000);
+        let inicio: String = cr.try_get("inicio").unwrap_or_default();
+        let resumo: String = cr.try_get("resumo").unwrap_or_default();
+        let ultima_resposta: String = cr.try_get("ultima_resposta").unwrap_or_default();
+        let situacao: String = cr.try_get("situacao").unwrap_or_default();
+        let orquestrada = cr.try_get::<i64, _>("orquestrada").unwrap_or(0) != 0;
+        let estado: String = cr.try_get("estado").unwrap_or_default();
+        let ult_ativ: Option<i64> = cr.try_get("ultima_atividade").unwrap_or(None);
+        let criado_em: i64 = cr.try_get("criado_em").unwrap_or(agora);
+        let parada_min = Some(agora.saturating_sub(ult_ativ.unwrap_or(criado_em)).max(0) / 60_000);
+        cand_jev.push(ConversaJev {
+            id: cid,
+            titulo: titulo.clone(),
+            area: area.clone(),
+            funcionario_slug: f_slug,
+            contexto_mil,
+            inicio: inicio.clone(),
+            resumo: resumo.clone(),
+            ultima_resposta: ultima_resposta.clone(),
+        });
+        cand_prompt.push(CandidataPrompt {
+            id: cid,
+            titulo,
+            area,
+            resumo,
+            inicio,
+            situacao,
+            orquestrada,
+            nascendo: estado == "nascendo",
+            parada_min,
+            contexto_mil,
+            ultimas: Vec::new(),
+            ultima_resposta,
+        });
+    }
+
+    let fixo_slug = item
+        .funcionario_id
+        .and_then(|fid| slug_por_func_id.get(&fid).cloned());
+    let (anexos_jev, anexos_prompt) = extrair_anexos_para_roteador(&item.anexos);
+    let inicio_t = tokio::time::Instant::now();
+
+    // JEV é sempre a 1ª camada (rápida e barata); em teto, erro ou indecisão, a escada
+    // de modelos LLM assume como reserva usando o modelo escolhido na tela. Com o roteador em
+    // `jev` (modo palpite), a dúvida do JEV vira conversa nova com o melhor palpite e a
+    // escada só entra com o JEV fora (sem chave, teto, erro).
+    let modo_palpite = roteador_em_modo_palpite(&pes.modelo);
+    let ent_jev = EntradaRotearJev {
+        texto: item.texto.clone(),
+        candidatas: cand_jev,
+        funcionarios: funcs_jev.clone(),
+        startups: startups_jev.clone(),
+        anexos: anexos_jev,
+        limiar: None,
+        fixo: fixo_slug.clone(),
+        agora: Some(agora),
+        usar_disjuntor: true,
+        palpite: modo_palpite,
+    };
+    let res_jev = rotear_com_jev(
+        &ent_jev,
+        nucleo.cliente_jev.as_deref(),
+        &nucleo.disjuntor_jev,
+    )
+    .await;
+
+    let entrada_dec = if let Some(dec) = res_jev.decisao {
+        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+        EntradaDecisao {
+            item: item_id,
+            ok: true,
+            adiado: false,
+            volta: None,
+            erro: None,
+            duracao_ms: dur,
+            decisao: Some(DecisaoRoteadorPayload {
+                destino: dec.destino,
+                conversa: dec.conversa,
+                area: dec.area,
+                titulo: dec.titulo,
+                motivo: dec.motivo,
+                funcionario_slug: dec.funcionario_slug,
+                especialidade: Some(dec.especialidade),
+                colega_secundario: dec.colegas.first().cloned(),
+            }),
+        }
+    } else if let Some(ref llm) = nucleo.roteador_llm
+        && escada_entra_apos_jev(modo_palpite, &res_jev.estado)
+    {
+        let prompt_txt = montar_pedido(&EntradaMontarPedido {
+            texto: item.texto.clone(),
+            candidatas: cand_prompt,
+            anexos: anexos_prompt,
+            funcionarios: funcs_prompt.clone(),
+            agora,
+        });
+        let esquema = esquema_decisao();
+        let escada = escada_modelos_roteador(&pes.modelo);
+        // A escada desce em qualquer falha do degrau (R2): modelo sem acesso,
+        // esforço recusado, erro inesperado e prazo não param no primeiro modelo. Se
+        // nenhum degrau decidir, o pedido fica `pendente` quando algum falhou por limite,
+        // login ou saldo (esperar resolve), e vai para `erro` quando todos falharam de vez.
+        let mut decidido_llm: Option<EntradaDecisao> = None;
+        let mut ultimo_adiado: Option<String> = None;
+        let mut ultimo_erro_perm: Option<String> = None;
+
+        for modelo_llm in escada {
+            let pedido_llm = PedidoRoteadorLlm {
+                sistema: SISTEMA_ROTEADOR.to_owned(),
+                prompt: prompt_txt.clone(),
+                esquema: esquema.clone(),
+                modelo: modelo_llm,
+                esforco: pes.esforco.clone(),
+                email: email.clone(),
+                area_trabalho: area_ef.clone(),
+            };
+            let res_llm = tokio::time::timeout(PRAZO_ROTEADOR_LLM, llm.decidir(&pedido_llm)).await;
+            let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+            match res_llm {
+                Ok(Ok(saida)) => match ler_decisao(&saida) {
+                    Ok(dec) => {
+                        decidido_llm = Some(EntradaDecisao {
+                            item: item_id,
+                            ok: true,
+                            adiado: false,
+                            volta: None,
+                            erro: None,
+                            duracao_ms: dur,
+                            decisao: Some(DecisaoRoteadorPayload {
+                                destino: dec.destino,
+                                conversa: dec.conversa,
+                                area: dec.area,
+                                titulo: dec.titulo,
+                                motivo: dec.motivo,
+                                funcionario_slug: dec.funcionario_slug,
+                                especialidade: dec.especialidade,
+                                colega_secundario: None,
+                            }),
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        ultimo_erro_perm = Some(e.mensagem);
+                    }
+                },
+                Ok(Err(ErroRoteadorLlm::Adiado(m))) => {
+                    ultimo_adiado = Some(m);
+                }
+                Ok(Err(ErroRoteadorLlm::Permanente(m))) => {
+                    ultimo_erro_perm = Some(m);
+                }
+                Err(_) => {
+                    ultimo_erro_perm = Some(format!(
+                        "O modelo roteador não respondeu em {} s.",
+                        PRAZO_ROTEADOR_LLM.as_secs()
+                    ));
+                }
+            }
+        }
+
+        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+        if let Some(d) = decidido_llm {
+            d
+        } else if let Some(msg) = ultimo_adiado {
+            let volta_em = nucleo.adiar_pendente(item_id, agora);
+            EntradaDecisao {
+                item: item_id,
+                ok: false,
+                adiado: true,
+                volta: Some(volta_em),
+                erro: Some(msg),
+                duracao_ms: dur,
+                decisao: None,
+            }
+        } else {
+            EntradaDecisao {
+                item: item_id,
+                ok: false,
+                adiado: false,
+                volta: None,
+                erro: Some(ultimo_erro_perm.unwrap_or_else(|| {
+                    "Nenhum modelo do roteador decidiu este pedido.".to_owned()
+                })),
+                duracao_ms: dur,
+                decisao: None,
+            }
+        }
+    } else if res_jev.estado == "teto" || res_jev.estado == "erro" {
+        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+        let volta_em = nucleo.adiar_pendente(item_id, agora);
+        EntradaDecisao {
+            item: item_id,
+            ok: false,
+            adiado: true,
+            volta: Some(volta_em),
+            erro: Some(res_jev.erro.unwrap_or_else(|| {
+                if res_jev.estado == "teto" {
+                    "JEV no teto do dia; tentando novamente depois.".to_owned()
+                } else {
+                    "Falha temporária ao consultar o JEV; tentando novamente.".to_owned()
+                }
+            })),
+            duracao_ms: dur,
+            decisao: None,
+        }
+    } else {
+        // Sem JEV/LLM configurado ou JEV indeciso sem modelo reserva: abre conversa nova limpa.
+        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+        let motivo = if modo_palpite && res_jev.estado == "indeciso" {
+            "JEV, palpite (sem palpite claro): na dúvida, conversa nova.".to_owned()
+        } else if res_jev.estado == "indeciso" {
+            "Conversa nova (JEV indeciso e sem modelo reserva configurado).".to_owned()
+        } else {
+            "Conversa nova (roteamento local direto, sem JEV/LLM externo configurado).".to_owned()
+        };
+        let area_dest = if let Some(ref sl) = fixo_slug {
+            let st = funcs_jev
+                .iter()
+                .find(|f| f.slug == *sl)
+                .and_then(|f| f.startup_slug.as_deref())
+                .unwrap_or("empresa");
+            format!("{st}/{sl}")
+        } else if item.origem == "rotina" {
+            "rotina/geral".to_owned()
+        } else {
+            "geral/manual".to_owned()
+        };
+        let titulo_dest = if let Some(ref sl) = fixo_slug {
+            format!("@{sl} · {}", corta_espacos(&item.texto, 48))
+        } else {
+            corta_espacos(&item.texto, 58)
+        };
+        EntradaDecisao {
+            item: item_id,
+            ok: true,
+            adiado: false,
+            volta: None,
+            erro: None,
+            duracao_ms: dur,
+            decisao: Some(DecisaoRoteadorPayload {
+                destino: "nova".to_owned(),
+                conversa: None,
+                area: area_dest,
+                titulo: titulo_dest,
+                motivo,
+                funcionario_slug: fixo_slug,
+                especialidade: None,
+                colega_secundario: None,
+            }),
+        }
+    };
+
+    // Sinal de vida a cada pedido: um passo longo não vira "sem pulso recente" na tela.
+    nucleo.registrar_passo_roteador(
+        agora.saturating_add(i64::try_from(inicio_roteamento.elapsed().as_millis()).unwrap_or(0)),
+    );
+    if let Err(e) = regras.aplicar_decisao(pes, &entrada_dec, agora).await {
+        rel.erros.push(format!(
+            "caixa aplicar_decisao item {item_id}: {}",
+            e.mensagem
+        ));
+        return;
+    }
+    if let Ok(atual) = regras.um_item(&email, item_id).await {
+        match atual.estado.as_str() {
+            "decidido" => {
+                rel.caixa_roteados += 1;
+                nucleo.limpar_backoff_item(item_id);
+                nucleo.emitir_aviso_orq(
+                    "item.decidido",
+                    &area_ef,
+                    Some(email.clone()),
+                    json!({
+                        "item_id": item_id,
+                        "conversa_id": atual.conversa_id,
+                        "destino": atual.destino,
+                        "area": atual.area,
+                        "quem": atual.quem,
+                    }),
+                );
+            }
+            "erro" => {
+                rel.caixa_erros += 1;
+                nucleo.limpar_backoff_item(item_id);
+                nucleo.emitir_aviso_orq(
+                    "item.erro",
+                    &area_ef,
+                    Some(email.clone()),
+                    json!({
+                        "item_id": item_id,
+                        "erro": atual.erro,
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn vincular_sessao_conversa_caixa(
+    pool: &sqlx::SqlitePool,
+    conv_id: i64,
+    email: &str,
+    sessao: &str,
+    agente: Option<&str>,
+    cwd: Option<&str>,
+    agora: i64,
+) -> Result<(), sqlx::Error> {
+    if !sessao.trim().is_empty() {
+        sqlx::query(
+            "UPDATE conversas \
+                SET sessao = ?1, \
+                    agente = COALESCE(NULLIF(?2, ''), agente), \
+                    cwd = COALESCE(NULLIF(?3, ''), cwd), \
+                    estado = 'ativa', \
+                    rodando = 1, \
+                    ultima_atividade = ?4, \
+                    atualizado_em = ?4 \
+              WHERE id = ?5 AND email = ?6",
+        )
+        .bind(sessao)
+        .bind(agente.unwrap_or(""))
+        .bind(cwd.unwrap_or(""))
+        .bind(agora)
+        .bind(conv_id)
+        .bind(email)
+        .execute(pool)
+        .await?;
+    } else {
+        // Entrega via PC pareado (`pc:<id>`): não grava pseudo-sessão em `conversas.sessao` nem
+        // trava `rodando = 1` (o retorno volta pela `conversa_id` via `desktop`).
+        sqlx::query(
+            "UPDATE conversas \
+                SET agente = COALESCE(NULLIF(?1, ''), agente), \
+                    cwd = COALESCE(NULLIF(?2, ''), cwd), \
+                    estado = 'ativa', \
+                    rodando = 0, \
+                    ultima_atividade = ?3, \
+                    atualizado_em = ?3 \
+              WHERE id = ?4 AND email = ?5",
+        )
+        .bind(agente.unwrap_or(""))
+        .bind(cwd.unwrap_or(""))
+        .bind(agora)
+        .bind(conv_id)
+        .bind(email)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// R2: se o item que terminou em `erro` na Caixa veio de uma `rotina_agente`, propaga a
+/// falha para `agenda_execucoes_hist` + disjuntor e arquiva eventual conversa `nascendo` sem sessão.
+async fn notificar_falha_rotina_item(
+    nucleo: &NucleoDominio,
+    item_id: i64,
+    motivo: &str,
+    agora_ms: i64,
+) {
+    if let Err(e) =
+        crate::c6_executor::registrar_falha_item_rotina(nucleo, item_id, motivo, agora_ms / 1000)
+            .await
+    {
+        crate::util::registrar(&format!(
+            "nucleo_passo: falha ao propagar erro do item {item_id} para a rotina: {e}"
+        ));
+    }
+}
+
+struct CtxFalhaEntregaCaixa<'a> {
+    nucleo: &'a NucleoDominio,
+    regras: &'a nucleo_regras::regras::ServicoRegras,
+    pessoa: &'a PessoaAgenda,
+    item_id: i64,
+    conv_id: i64,
+    area_ef: &'a str,
+    email: &'a str,
+    agora: i64,
+}
+
+async fn tratar_falha_passageira_entrega_caixa(
+    ctx: &CtxFalhaEntregaCaixa<'_>,
+    motivo: &str,
+    rel: &mut RelatorioPasso,
+) {
+    if let Some((_tentativas, _proximo_em, mudou)) =
+        ctx.nucleo
+            .registrar_falha_entrega_caixa(ctx.item_id, ctx.agora, motivo)
+    {
+        let _ = ctx
+            .regras
+            .entrega_voltou(ctx.pessoa, ctx.item_id, motivo, ctx.agora)
+            .await;
+        if mudou {
+            ctx.nucleo.emitir_aviso_orq(
+                "item.erro",
+                ctx.area_ef,
+                Some(ctx.email.to_owned()),
+                json!({
+                    "item_id": ctx.item_id,
+                    "conversa_id": ctx.conv_id,
+                    "erro": motivo,
+                    "passageiro": true,
+                }),
+            );
+        }
+    } else {
+        let msg_final = format!(
+            "Desistiu após {MAX_TENTATIVAS_ENTREGA_CAIXA} tentativas automáticas: {motivo}"
+        );
+        let _ = ctx
+            .regras
+            .falhar_entrega(ctx.pessoa, ctx.item_id, &msg_final, ctx.agora)
+            .await;
+        notificar_falha_rotina_item(ctx.nucleo, ctx.item_id, &msg_final, ctx.agora).await;
+        rel.caixa_erros += 1;
+        ctx.nucleo.emitir_aviso_orq(
+            "item.erro",
+            ctx.area_ef,
+            Some(ctx.email.to_owned()),
+            json!({
+                "item_id": ctx.item_id,
+                "conversa_id": ctx.conv_id,
+                "erro": msg_final,
+                "passageiro": false,
+            }),
+        );
+    }
+}
+
+async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut RelatorioPasso) {
+    // 0. Recupera itens órfãos presos em `entregando` entre 5 min e 15 min, SOMENTE para pessoas
+    //    com `entrega_servidor = 1` (não reentrega itens legados antigos nem interfere em clientes
+    //    externos que entregam via API com `entrega_servidor = 0`).
+    let recuperados: Vec<i64> = match sqlx::query_scalar::<_, i64>(
+        "UPDATE itens \
+            SET estado = 'decidido' \
+          WHERE estado = 'entregando' \
+            AND COALESCE(decidido_em, criado_em) <= ?1 \
+            AND COALESCE(decidido_em, criado_em) >= ?2 \
+            AND EXISTS ( \
+                SELECT 1 FROM pessoas p \
+                 WHERE p.email = itens.email AND p.entrega_servidor = 1 \
+            ) \
+          RETURNING id",
+    )
+    .bind(agora.saturating_sub(RECUPERAR_ENTREGANDO_MS))
+    .bind(agora.saturating_sub(RECENTE_CAIXA_MS))
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa recuperar 'entregando' órfão: {e}"));
+            Vec::new()
+        }
+    };
+    rel.caixa_entregando_recuperados = u64::try_from(recuperados.len()).unwrap_or(u64::MAX);
+
+    // 0b. O que saiu da janela de 15 min não volta para a fila do servidor (R2): no
+    //     oráculo a tela entregava pela ponte; aqui a tela só tem "Rotear de novo", que recusa
+    //     `decidido` e `entregando`. Sem isto, o item ficava mudo para sempre (serviço 16 min
+    //     fora, entrega que caiu no meio). Em `erro`, o botão volta. O passo é uma tarefa só,
+    //     então nenhuma entrega dele está em curso aqui.
+    match nucleo.regras_vivas().await {
+        Ok(regras) => match regras.expirar_entregas_fora_da_janela(agora).await {
+            Ok(expirados) => {
+                for exp in expirados {
+                    rel.caixa_erros += 1;
+                    rel.caixa_expirados += 1;
+                    nucleo.limpar_backoff_item(exp.item_id);
+                    notificar_falha_rotina_item(nucleo, exp.item_id, &exp.erro, agora).await;
+                    let area_aviso = if exp.area_trabalho.trim().is_empty() {
+                        nucleo.area_casa.clone()
+                    } else {
+                        exp.area_trabalho.trim().to_owned()
+                    };
+                    nucleo.emitir_aviso_orq(
+                        "item.erro",
+                        &area_aviso,
+                        Some(exp.email.clone()),
+                        json!({
+                            "item_id": exp.item_id,
+                            "erro": exp.erro,
+                        }),
+                    );
+                }
+            }
+            Err(e) => rel
+                .erros
+                .push(format!("caixa expirar fora da janela: {}", e.mensagem)),
+        },
+        Err(e) => rel
+            .erros
+            .push(format!("caixa regras_vivas (expirar): {}", e.mensagem)),
+    }
+
+    let entregador_srv = nucleo
+        .vinculo_servidores
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .map(|srv| EntregadorCaixaSrv {
+            srv,
+            nucleo_pool: nucleo.pool_nucleo().clone(),
+        });
+    let entregador: &dyn EntregadorItemCaixa = if let Some(ref custom) = nucleo.entregador_caixa {
+        custom.as_ref()
+    } else if let Some(ref srv_ent) = entregador_srv {
+        srv_ent
+    } else {
+        return;
+    };
+
+    let regras = match nucleo.regras_vivas().await {
+        Ok(r) => r,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa regras_vivas (entregar): {}", e.mensagem));
+            return;
+        }
+    };
+
+    // Fila por pessoa com janela de recência (`RECENTE_MS = 15 min`) e `sem_destino` (`2 h`),
+    // usando a regra oficial já portada em `ServicoRegras::fila_do_servidor`.
+    let fila_pessoas = match regras.fila_do_servidor(agora).await {
+        Ok(f) => f,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa fila_do_servidor: {}", e.mensagem));
+            return;
+        }
+    };
+    if fila_pessoas.is_empty() {
+        return;
+    }
+
+    let inicio_entregas = tokio::time::Instant::now();
+    'pessoas: for fp in fila_pessoas {
+        if inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
+            break;
+        }
+        if fp.itens.is_empty() {
+            continue;
+        }
+        let email = fp.email;
+        let ident = match nucleo.areas_srv.resolver_identidade_sync(&email) {
+            Ok(i) => i,
+            Err(e) => {
+                rel.erros
+                    .push(format!("caixa identidade {email}: {}", e.mensagem));
+                continue;
+            }
+        };
+        let usuario = ident
+            .usuario_dominio()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let pessoa = PessoaAgenda {
+            email: email.clone(),
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario,
+            eh_ponte: false,
+        };
+
+        let mut tentados_pessoa = 0usize;
+        for item_id in fp.itens {
+            if inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
+                break 'pessoas;
+            }
+            if tentados_pessoa >= MAX_ENTREGAS_POR_PESSOA_PASSO {
+                break;
+            }
+            if nucleo.item_em_backoff(item_id, agora) {
+                continue;
+            }
+            let Ok(item_atual) = regras.um_item(&email, item_id).await else {
+                continue;
+            };
+            if item_atual.estado != "decidido" {
+                continue;
+            }
+            let area_ef = if item_atual.area_trabalho.trim().is_empty() {
+                nucleo.area_casa.clone()
+            } else {
+                item_atual.area_trabalho.trim().to_owned()
+            };
+            let origem_item = item_atual.origem.clone();
+            let opcoes = match regras.opcoes_item(item_id).await {
+                Ok(op) => op,
+                Err(e) => {
+                    rel.erros
+                        .push(format!("caixa item {item_id} opções: {}", e.mensagem));
+                    continue;
+                }
+            };
+            tentados_pessoa += 1;
+
+            Box::pin(entregar_um_decidido(
+                nucleo,
+                &regras,
+                entregador,
+                DecididoAEntregar {
+                    pessoa: &pessoa,
+                    item_id,
+                    area_ef,
+                    origem_item,
+                    opcoes,
+                },
+                agora,
+                rel,
+            ))
+            .await;
+        }
+    }
+}
+
+/// Um pedido `decidido` pronto para a entrega, com o que o laço de
+/// [`drenar_caixa_decididos`] já conferiu.
+struct DecididoAEntregar<'a> {
+    pessoa: &'a PessoaAgenda,
+    item_id: i64,
+    area_ef: String,
+    origem_item: String,
+    opcoes: OpcoesExecucaoItem,
+}
+
+/// Entrega um pedido decidido: pede a ordem às regras, despacha e fecha o estado. É o corpo por
+/// entrega de [`drenar_caixa_decididos`] em função própria, chamada com `Box::pin`, para a
+/// máquina de estados do passo não crescer com ele. O `continue` do laço virou `return`.
+async fn entregar_um_decidido(
+    nucleo: &NucleoDominio,
+    regras: &nucleo_regras::regras::ServicoRegras,
+    entregador: &dyn EntregadorItemCaixa,
+    alvo: DecididoAEntregar<'_>,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let DecididoAEntregar {
+        pessoa,
+        item_id,
+        area_ef,
+        origem_item,
+        opcoes,
+    } = alvo;
+    let email = pessoa.email.clone();
+    let ordem = match regras
+        .entregar(pessoa, item_id, false, false, None, agora)
+        .await
+    {
+        Ok(o) => o,
+        Err(e) if e.status == 409 => {
+            // Destino arquivado ou sumiu da lista: tenta reabrir via `destino_sumiu`;
+            // se não for recuperável, marca erro definitivo para não ficar preso na fila.
+            match regras.destino_sumiu(pessoa, item_id, false, agora).await {
+                Ok(ids) if !ids.is_empty() => match regras
+                    .entregar(pessoa, item_id, false, false, None, agora)
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(e2) => {
+                        let _ = regras
+                            .falhar_entrega(pessoa, item_id, &e2.mensagem, agora)
+                            .await;
+                        nucleo.limpar_backoff_item(item_id);
+                        notificar_falha_rotina_item(nucleo, item_id, &e2.mensagem, agora).await;
+                        rel.caixa_erros += 1;
+                        nucleo.emitir_aviso_orq(
+                            "item.erro",
+                            &area_ef,
+                            Some(email.clone()),
+                            json!({
+                                "item_id": item_id,
+                                "erro": e2.mensagem,
+                                "passageiro": false,
+                            }),
+                        );
+                        return;
+                    }
+                },
+                _ => {
+                    let _ = regras
+                        .falhar_entrega(pessoa, item_id, &e.mensagem, agora)
+                        .await;
+                    nucleo.limpar_backoff_item(item_id);
+                    notificar_falha_rotina_item(nucleo, item_id, &e.mensagem, agora).await;
+                    rel.caixa_erros += 1;
+                    nucleo.emitir_aviso_orq(
+                        "item.erro",
+                        &area_ef,
+                        Some(email.clone()),
+                        json!({
+                            "item_id": item_id,
+                            "erro": e.mensagem,
+                            "passageiro": false,
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa entregar item {item_id}: {}", e.mensagem));
+            return;
+        }
+    };
+
+    let (eh_nova, conv_id, pedido) = match ordem {
+        ResultadoEntregaItem::Esperar => return,
+        ResultadoEntregaItem::Abrir {
+            agente,
+            sessao,
+            titulo,
+            texto,
+            cwd,
+            conversa,
+            como_pessoa,
+        } => (
+            false,
+            conversa,
+            PedidoEntregaItemCaixa::Abrir {
+                item_id,
+                email: email.clone(),
+                area_trabalho: area_ef.clone(),
+                origem_item,
+                agente,
+                sessao,
+                titulo,
+                texto,
+                cwd,
+                conversa,
+                como_pessoa,
+                opcoes,
+            },
+        ),
+        ResultadoEntregaItem::Nova {
+            texto,
+            titulo,
+            agente,
+            modelo,
+            esforco,
+            conta,
+            cwd,
+            permissao,
+            conversa,
+            funcionario_id,
+            area,
+            como_pessoa,
+            forcado,
+        } => (
+            true,
+            conversa,
+            PedidoEntregaItemCaixa::Nova {
+                item_id,
+                email: email.clone(),
+                area_trabalho: area_ef.clone(),
+                origem_item,
+                texto,
+                titulo,
+                agente,
+                modelo,
+                esforco,
+                conta,
+                cwd,
+                permissao,
+                conversa,
+                funcionario_id,
+                area,
+                como_pessoa,
+                forcado,
+                opcoes,
+            },
+        ),
+    };
+
+    match entregador.entregar(&pedido, agora).await {
+        ResultadoDespachoCaixa::Entregue {
+            sessao,
+            agente,
+            cwd,
+            aviso,
+        } => {
+            if eh_nova
+                && let Err(e) = vincular_sessao_conversa_caixa(
+                    nucleo.pool_nucleo(),
+                    conv_id,
+                    &email,
+                    &sessao,
+                    agente.as_deref(),
+                    cwd.as_deref(),
+                    agora,
+                )
+                .await
+            {
+                rel.erros.push(format!(
+                            "caixa item {item_id}: sessão {sessao} aberta mas falhou vínculo em conversas: {e}"
+                        ));
+            }
+            match regras
+                .marcar_entregue(pessoa, item_id, aviso.as_deref(), agora)
+                .await
+            {
+                Ok(_) => {
+                    nucleo.limpar_backoff_item(item_id);
+                    rel.caixa_entregues += 1;
+                    nucleo.emitir_aviso_orq(
+                        "item.entregue",
+                        &area_ef,
+                        Some(email.clone()),
+                        json!({
+                            "item_id": item_id,
+                            "conversa_id": conv_id,
+                            "sessao": sessao,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    rel.erros.push(format!(
+                        "caixa item {item_id} entregue na sessão, mas não fechou: {}",
+                        e.mensagem
+                    ));
+                }
+            }
+        }
+        ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+            sessao,
+            agente,
+            cwd,
+            erro,
+            passageiro,
+        } => {
+            // Vincula a sessão aberta para não deixá-la órfã; na próxima tentativa
+            // `regras.entregar()` gerará `Abrir` e reenviará o pedido na mesma sessão.
+            if eh_nova
+                && !sessao.trim().is_empty()
+                && let Err(e) = vincular_sessao_conversa_caixa(
+                    nucleo.pool_nucleo(),
+                    conv_id,
+                    &email,
+                    &sessao,
+                    agente.as_deref(),
+                    cwd.as_deref(),
+                    agora,
+                )
+                .await
+            {
+                rel.erros.push(format!(
+                    "caixa item {item_id}: sessão {sessao} aberta sem pedido e falhou vínculo: {e}"
+                ));
+            }
+            if passageiro {
+                let ctx_f = CtxFalhaEntregaCaixa {
+                    nucleo,
+                    regras,
+                    pessoa,
+                    item_id,
+                    conv_id,
+                    area_ef: &area_ef,
+                    email: &email,
+                    agora,
+                };
+                tratar_falha_passageira_entrega_caixa(&ctx_f, &erro, rel).await;
+            } else {
+                let _ = regras.falhar_entrega(pessoa, item_id, &erro, agora).await;
+                nucleo.limpar_backoff_item(item_id);
+                notificar_falha_rotina_item(nucleo, item_id, &erro, agora).await;
+                rel.caixa_erros += 1;
+                nucleo.emitir_aviso_orq(
+                    "item.erro",
+                    &area_ef,
+                    Some(email.clone()),
+                    json!({
+                        "item_id": item_id,
+                        "conversa_id": conv_id,
+                        "erro": erro,
+                        "passageiro": false,
+                    }),
+                );
+            }
+        }
+        ResultadoDespachoCaixa::SessaoSumida(motivo) => {
+            let _ = regras.entrega_voltou(pessoa, item_id, &motivo, agora).await;
+            match regras.destino_sumiu(pessoa, item_id, false, agora).await {
+                Ok(ids) if !ids.is_empty() => {
+                    nucleo.limpar_backoff_item(item_id);
+                    nucleo.cutucar_caixa();
+                }
+                _ => {
+                    let _ = regras.falhar_entrega(pessoa, item_id, &motivo, agora).await;
+                    nucleo.limpar_backoff_item(item_id);
+                    notificar_falha_rotina_item(nucleo, item_id, &motivo, agora).await;
+                    rel.caixa_erros += 1;
+                    nucleo.emitir_aviso_orq(
+                        "item.erro",
+                        &area_ef,
+                        Some(email.clone()),
+                        json!({
+                            "item_id": item_id,
+                            "conversa_id": conv_id,
+                            "erro": motivo,
+                            "passageiro": false,
+                        }),
+                    );
+                }
+            }
+        }
+        ResultadoDespachoCaixa::Passageiro(motivo) => {
+            let ctx_f = CtxFalhaEntregaCaixa {
+                nucleo,
+                regras,
+                pessoa,
+                item_id,
+                conv_id,
+                area_ef: &area_ef,
+                email: &email,
+                agora,
+            };
+            tratar_falha_passageira_entrega_caixa(&ctx_f, &motivo, rel).await;
+        }
+        ResultadoDespachoCaixa::Permanente(motivo) => {
+            let _ = regras.falhar_entrega(pessoa, item_id, &motivo, agora).await;
+            nucleo.limpar_backoff_item(item_id);
+            notificar_falha_rotina_item(nucleo, item_id, &motivo, agora).await;
+            rel.caixa_erros += 1;
+            nucleo.emitir_aviso_orq(
+                "item.erro",
+                &area_ef,
+                Some(email.clone()),
+                json!({
+                    "item_id": item_id,
+                    "conversa_id": conv_id,
+                    "erro": motivo,
+                    "passageiro": false,
+                }),
+            );
+        }
+    }
+}
+
+struct EntregadorCaixaSrv {
+    srv: Arc<Srv>,
+    nucleo_pool: sqlx::SqlitePool,
+}
+
+impl EntregadorItemCaixa for EntregadorCaixaSrv {
+    fn entregar<'a>(
+        &'a self,
+        pedido: &'a PedidoEntregaItemCaixa,
+        agora: i64,
+    ) -> FutEntregaCaixa<'a> {
+        let prazo = Duration::from_secs(self.srv.cfg.prazo_comando_s / 2)
+            .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+        Box::pin(async move {
+            match tokio::time::timeout(
+                prazo,
+                entregar_item_pelo_srv(&self.srv, &self.nucleo_pool, pedido, agora),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => ResultadoDespachoCaixa::Passageiro(
+                    "A entrega do pedido passou do prazo; tentando novamente.".to_owned(),
+                ),
+            }
+        })
+    }
+}
+
+fn cabecalho_idempotencia(chave: &str) -> HeaderMap {
+    let mut c = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(chave) {
+        c.insert("idempotency-key", v);
+    }
+    c
+}
+
+async fn ler_corpo_resposta(r: axum::response::Response) -> (u16, Value) {
+    let st = r.status().as_u16();
+    match axum::body::to_bytes(r.into_body(), TETO_RESPOSTA_CAIXA).await {
+        Ok(b) => (st, serde_json::from_slice(&b).unwrap_or(Value::Null)),
+        Err(e) => (
+            st,
+            json!({ "erro": { "mensagem": format!("Resposta {st} ilegível: {e}") } }),
+        ),
+    }
+}
+
+fn msg_erro_corpo(st: u16, v: &Value) -> String {
+    v["erro"]["mensagem"]
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("O servidor respondeu {st}."))
+}
+
+/// R2: defesa em profundidade para erro de `/perfil` ausente na abertura sem conta.
+fn normalizar_erro_abertura_caixa(agente: &str, v: &Value, msg: String) -> String {
+    let cod = v["erro"]["codigo"].as_str().unwrap_or_default();
+    let campo = v["erro"]["detalhes"]["campo"].as_str().unwrap_or_default();
+    if cod == "contrato.campo_invalido" && (campo == "/perfil" || msg.contains("/perfil")) {
+        format!(
+            "Sem conta disponível para o agente '{agente}'. Conecte uma conta nas Configurações."
+        )
+    } else {
+        msg
+    }
+}
+
+fn resolver_modo_abertura_caixa(
+    opcoes_modo: Option<&Value>,
+    permissao_modos: &[String],
+    como_pessoa: bool,
+    origem_item: &str,
+) -> Value {
+    let classe_bruta = opcoes_modo
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("classe").and_then(Value::as_str))
+                .or_else(|| v.get("id").and_then(Value::as_str))
+        })
+        .and_then(normalizar_classe_modo_item)
+        .or_else(|| {
+            permissao_modos
+                .first()
+                .and_then(|s| normalizar_classe_modo_item(s))
+        })
+        .unwrap_or("pergunta_sempre");
+    // Trava de segurança: item sem autoridade humana (ex.: app/ponte fora de rotina) nunca eleva acima de `pergunta_sempre`.
+    let classe = if !como_pessoa && origem_item != "rotina" {
+        if classe_bruta == "planejamento" {
+            "planejamento"
+        } else {
+            "pergunta_sempre"
+        }
+    } else {
+        classe_bruta
+    };
+    json!({ "classe": classe })
+}
+
+async fn entregar_item_pelo_srv(
+    srv: &Arc<Srv>,
+    pool: &sqlx::SqlitePool,
+    pedido: &PedidoEntregaItemCaixa,
+    agora: i64,
+) -> ResultadoDespachoCaixa {
+    use ResultadoDespachoCaixa as R;
+    let Some(n) = srv.nucleo() else {
+        return R::Passageiro("Núcleo desligado.".to_owned());
+    };
+    match pedido {
+        PedidoEntregaItemCaixa::Abrir { .. } => {
+            Box::pin(entregar_abrir_pelo_srv(srv, n, pedido)).await
+        }
+        PedidoEntregaItemCaixa::Nova { .. } => {
+            Box::pin(entregar_nova_pelo_srv(srv, pool, n, pedido, agora)).await
+        }
+    }
+}
+
+/// Ramo `Abrir` de [`entregar_item_pelo_srv`]: reenvia o pedido numa sessão que já existe.
+/// Função própria (e chamada com `Box::pin`) para o compilador não montar uma máquina de
+/// estados só com os dois ramos juntos.
+async fn entregar_abrir_pelo_srv(
+    srv: &Arc<Srv>,
+    n: &NucleoDominio,
+    pedido: &PedidoEntregaItemCaixa,
+) -> ResultadoDespachoCaixa {
+    use ResultadoDespachoCaixa as R;
+    let PedidoEntregaItemCaixa::Abrir {
+        item_id,
+        email,
+        origem_item,
+        sessao,
+        texto,
+        como_pessoa,
+        opcoes,
+        ..
+    } = pedido
+    else {
+        return R::Permanente("Pedido de entrega fora do ramo de sessão existente.".to_owned());
+    };
+    if !util::id_valido(sessao) {
+        return R::SessaoSumida(
+            "A conversa possui identificador de sessão inválido neste servidor.".to_owned(),
+        );
+    }
+    let sess = match srv.banco.ler::<Value>(SESSOES, sessao) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return R::SessaoSumida(
+                "Sessão desconhecida neste servidor; reabrindo conversa.".to_owned(),
+            );
+        }
+        Err(e) => return R::Passageiro(format!("Falha ao ler a sessão: {e}")),
+    };
+    if matches!(sess["estado"].as_str(), Some("fechada" | "erro")) {
+        return R::Permanente("A sessão da conversa está fechada ou em erro.".to_owned());
+    }
+    let no_sess = sess["no"].as_str().unwrap_or_default();
+    if !srv.conectado(no_sess) {
+        return R::Passageiro("A máquina da conversa está desconectada.".to_owned());
+    }
+    let ident = match n.areas_srv.resolver_identidade_sync(email) {
+        Ok(i) => i,
+        Err(e) => return R::Permanente(format!("Identidade: {}", e.mensagem)),
+    };
+    let ator = Ator {
+        pessoa: ident.pessoa_casca,
+        nome: String::new(),
+        papel: Papel::Usuario,
+        tipo_ator: if *como_pessoa {
+            TipoAtor::Pessoa
+        } else {
+            TipoAtor::Servico
+        },
+        escopos: Vec::new(),
+    };
+    let origem_str = if *como_pessoa {
+        "pessoa"
+    } else if origem_item == "rotina" {
+        "rotina"
+    } else {
+        "aplicativo"
+    };
+    let mut corpo = json!({
+        "texto": texto,
+        "origem": origem_str,
+    });
+    if *como_pessoa && !opcoes.anexos_ids.is_empty() {
+        corpo["anexos_ids"] = json!(opcoes.anexos_ids);
+    }
+    if let Some(ref m) = opcoes.modo {
+        corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], *como_pessoa, origem_item);
+    }
+    let chave = format!("caixa-item-enviar-{item_id}");
+    let headers = cabecalho_idempotencia(&chave);
+    match api::enviar_na_sessao(srv, &ator, sessao, &corpo, &headers).await {
+        Ok(_) => R::Entregue {
+            sessao: sessao.clone(),
+            agente: None,
+            cwd: None,
+            aviso: None,
+        },
+        Err(resp) => {
+            let (st, v) = ler_corpo_resposta(*resp).await;
+            let msg = msg_erro_corpo(st, &v);
+            match st {
+                202 | 404 | 409 | 429 | 500..=599 => R::Passageiro(msg),
+                _ => R::Permanente(msg),
+            }
+        }
+    }
+}
+
+/// Ramo `Nova` de [`entregar_item_pelo_srv`]: abre a sessão (PC pareado ou máquina da rota) e
+/// manda o pedido nela. Função própria pelo mesmo motivo de [`entregar_abrir_pelo_srv`].
+async fn entregar_nova_pelo_srv(
+    srv: &Arc<Srv>,
+    pool: &sqlx::SqlitePool,
+    n: &NucleoDominio,
+    pedido: &PedidoEntregaItemCaixa,
+    agora: i64,
+) -> ResultadoDespachoCaixa {
+    use ResultadoDespachoCaixa as R;
+    let PedidoEntregaItemCaixa::Nova {
+        item_id,
+        email,
+        area_trabalho,
+        origem_item,
+        texto,
+        titulo,
+        agente,
+        modelo,
+        esforco,
+        cwd,
+        permissao,
+        conversa,
+        funcionario_id,
+        como_pessoa,
+        opcoes,
+        ..
+    } = pedido
+    else {
+        return R::Permanente("Pedido de entrega fora do ramo de conversa nova.".to_owned());
+    };
+    // Sub-caso 1: roteamento explícito para PC pareado (`no_id = pc:<id>`).
+    if let Some(pc_ref) = opcoes.no_id.as_deref().filter(|s| s.starts_with("pc:")) {
+        let func_slug: String = match funcionario_id {
+            Some(fid) => sqlx::query_scalar("SELECT slug FROM funcionarios WHERE id = ?1")
+                .bind(fid)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let modelo_pc = if !modelo.is_empty() && !agente.is_empty() && agente != "claude" {
+            format!("{agente}/{modelo}")
+        } else {
+            modelo.clone()
+        };
+        match n
+            .desktop
+            .enfileirar_tarefa_caixa(
+                email,
+                pc_ref,
+                *item_id,
+                *conversa,
+                *funcionario_id,
+                &func_slug,
+                titulo,
+                texto,
+                &modelo_pc,
+                esforco,
+                cwd,
+                agora,
+            )
+            .await
+        {
+            Ok((no_desk, tid)) => R::Entregue {
+                // Não grava pseudo-sessão `"pc:..."` em `conversas.sessao`: o retorno do
+                // PC volta pela `conversa_id` sem prender `reconciliar_rodando`.
+                sessao: String::new(),
+                agente: (!agente.is_empty()).then(|| agente.clone()),
+                cwd: (!cwd.is_empty()).then(|| cwd.clone()),
+                aviso: Some(format!(
+                    "Enfileirado no PC {} (tarefa #{tid}).",
+                    no_desk.nome
+                )),
+            },
+            Err(e) if e.status == 409 || e.status >= 500 => R::Passageiro(e.mensagem),
+            Err(e) => R::Permanente(e.mensagem),
+        }
+    } else {
+        // Sub-caso 2: abertura de sessão no motor (máquina escolhida, D5 ou nó próprio único).
+        let ident = match n.areas_srv.resolver_identidade_sync(email) {
+            Ok(i) => i,
+            Err(e) => return R::Permanente(format!("Identidade: {}", e.mensagem)),
+        };
+        let ator = Ator {
+            pessoa: ident.pessoa_casca,
+            nome: String::new(),
+            papel: Papel::Usuario,
+            tipo_ator: if *como_pessoa {
+                TipoAtor::Pessoa
+            } else {
+                TipoAtor::Servico
+            },
+            escopos: Vec::new(),
+        };
+        let usar_distribuicao = opcoes
+            .no_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && srv.cfg.distribuicao.ligada;
+        let no_escolhido = if usar_distribuicao {
+            None
+        } else {
+            match api::escolher_no_para_caixa(srv, &ator, opcoes.no_id.as_deref()) {
+                Ok(no) => Some(no),
+                Err(e) => {
+                    return if e.pode_repetir || e.status >= 500 || e.status == 429 {
+                        R::Passageiro(e.mensagem)
+                    } else {
+                        R::Permanente(e.mensagem)
+                    };
+                }
+            }
+        };
+        let agente_ef = if agente.trim().is_empty() {
+            "claude"
+        } else {
+            agente.trim()
+        };
+        let origem_str = if *como_pessoa {
+            "pessoa"
+        } else if origem_item == "rotina" {
+            "rotina"
+        } else {
+            "aplicativo"
+        };
+        let mut primeiro = json!({
+            "texto": texto,
+            "origem": origem_str,
+        });
+        if *como_pessoa && !opcoes.anexos_ids.is_empty() {
+            primeiro["anexos_ids"] = json!(opcoes.anexos_ids);
+        }
+        // `fila_offline` é da criação do item (replay do cliente, com
+        // `visto_ate_evento_id`); no envio à sessão ela exigiria o cursor de novo.
+        if let Some(ref oe) = opcoes.origem_entrada
+            && oe != "fila_offline"
+        {
+            primeiro["origem_entrada"] = json!(oe);
+        }
+        if opcoes.auxiliado_por_ditado {
+            primeiro["auxiliado_por_ditado"] = json!(true);
+        }
+        if let Some(ref ctx) = opcoes.contexto_tela {
+            primeiro["contexto_tela"] = ctx.clone();
+        }
+
+        let mut d = json!({
+            "agente": agente_ef,
+            "area": area_trabalho,
+            "item_id": item_id,
+            "modo": resolver_modo_abertura_caixa(
+                opcoes.modo.as_ref(),
+                permissao,
+                *como_pessoa,
+                origem_item,
+            ),
+            "primeiro_pedido": primeiro,
+        });
+        if !modelo.trim().is_empty() {
+            d["modelo"] = json!(modelo.trim());
+        }
+        if !esforco.trim().is_empty() {
+            d["esforco"] = json!(esforco.trim());
+        }
+        if !cwd.trim().is_empty() {
+            d["pasta"] = json!(cwd.trim());
+        }
+        if *como_pessoa
+            && let Some(ref cid) = opcoes.conta_id
+            && !cid.trim().is_empty()
+        {
+            d["conta_id"] = json!(cid.trim());
+        }
+
+        // Chave de idempotência derivada do conteúdo (como `nucleo_despachante.rs`):
+        // mesma tentativa repetida reutiliza a resposta, mas "Rotear de novo" com
+        // modelo/conta/máquina diferente não colide com `409 contrato.conflito_idempotencia`.
+        let alvo_chave = no_escolhido.as_deref().unwrap_or("d5");
+        let chave = format!(
+            "caixa-abrir-{}",
+            util::sha256_hex(
+                json!([item_id, conversa, alvo_chave, &d])
+                    .to_string()
+                    .as_bytes()
+            )
+        );
+        let headers = cabecalho_idempotencia(&chave);
+        let resp_abertura = match no_escolhido {
+            Some(no) => api::abrir_sessao_da_rota(Arc::clone(srv), ator, headers, no, d).await,
+            None => {
+                crate::distribuicao_abertura::abrir_pela_rota(Arc::clone(srv), ator, headers, d)
+                    .await
+            }
+        };
+        match resp_abertura {
+            Ok(resp) => {
+                // Abertura com anexo cujo envio falhou depois de a sessão abrir: a rota
+                // devolve o erro do envio e, no cabeçalho, a sessão que ficou aberta.
+                let sessao_aberta = resp
+                    .headers()
+                    .get(api::CABECALHO_SESSAO_ABERTA)
+                    .and_then(|h| h.to_str().ok())
+                    .filter(|s| util::id_valido(s))
+                    .map(str::to_owned);
+                let (st, v) = ler_corpo_resposta(resp).await;
+                match st {
+                            _ if st != 200 && st != 202 && sessao_aberta.is_some() => {
+                                R::SessaoAbertaSemPedido {
+                                    sessao: sessao_aberta.unwrap_or_default(),
+                                    agente: Some(agente_ef.to_owned()),
+                                    cwd: None,
+                                    erro: msg_erro_corpo(st, &v),
+                                    passageiro: st == 429
+                                        || st >= 500
+                                        || v["erro"]["pode_repetir"].as_bool() == Some(true),
+                                }
+                            }
+                            200 => {
+                                let res = &v["resultado"];
+                                let sess = res["sessao"].as_str().unwrap_or_default().to_owned();
+                                if util::id_valido(&sess) {
+                                    let ag_res = res["agente"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .or_else(|| Some(agente_ef.to_owned()));
+                                    let pasta_res = res["pasta"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    // B13: confere `primeiro_pedido` (no `resultado` da abertura
+                                    // direta ou na raiz em `abrir_com_anexos`) e `primeiro_pedido_erro`
+                                    // — se o motor abriu a sessão mas recusou o primeiro pedido,
+                                    // vincula a sessão sem marcar o item como entregue para reenviar.
+                                    let pp_err_ext = res
+                                        .get("primeiro_pedido_erro")
+                                        .or_else(|| v.get("primeiro_pedido_erro"))
+                                        .filter(|e| !e.is_null());
+                                    let pp = res
+                                        .get("primeiro_pedido")
+                                        .or_else(|| v.get("primeiro_pedido"));
+                                    let pp_falhou = if let Some(err_v) = pp_err_ext {
+                                        let msg_pp = err_v
+                                            .get("mensagem")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| err_v.as_str())
+                                            .unwrap_or("O primeiro pedido falhou ao abrir a conversa.")
+                                            .to_owned();
+                                        let rep = err_v
+                                            .get("pode_repetir")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true);
+                                        Some((msg_pp, rep))
+                                    } else {
+                                        match pp {
+                                            None | Some(Value::Null) => Some((
+                                                "A sessão abriu, mas o primeiro pedido não foi aceito pelo nó."
+                                                    .to_owned(),
+                                                true,
+                                            )),
+                                            Some(Value::Object(obj)) => {
+                                                if let Some(err_v) =
+                                                    obj.get("erro").filter(|e| !e.is_null())
+                                                {
+                                                    let msg_pp = err_v
+                                                        .get("mensagem")
+                                                        .and_then(Value::as_str)
+                                                        .or_else(|| err_v.as_str())
+                                                        .unwrap_or(
+                                                            "O primeiro pedido falhou ao abrir a conversa.",
+                                                        )
+                                                        .to_owned();
+                                                    let rep = err_v
+                                                        .get("pode_repetir")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true);
+                                                    Some((msg_pp, rep))
+                                                } else if obj.get("ok").and_then(Value::as_bool)
+                                                    == Some(false)
+                                                    || obj.get("situacao").and_then(Value::as_str)
+                                                        == Some("erro")
+                                                {
+                                                    Some((
+                                                        "O primeiro pedido não foi concluído na abertura."
+                                                            .to_owned(),
+                                                        true,
+                                                    ))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some((erro_pp, passageiro)) = pp_falhou {
+                                        R::SessaoAbertaSemPedido {
+                                            sessao: sess,
+                                            agente: ag_res,
+                                            cwd: pasta_res,
+                                            erro: erro_pp,
+                                            passageiro,
+                                        }
+                                    } else {
+                                        R::Entregue {
+                                            sessao: sess,
+                                            agente: ag_res,
+                                            cwd: pasta_res,
+                                            aviso: None,
+                                        }
+                                    }
+                                } else {
+                                    R::Passageiro(
+                                        "O nó abriu a conversa sem devolver identificador de sessão."
+                                            .to_owned(),
+                                    )
+                                }
+                            }
+                            202 => R::Passageiro(
+                                "A máquina recebeu o pedido e ainda está abrindo a conversa; tentando novamente."
+                                    .to_owned(),
+                            ),
+                            409 if v["erro"]["pode_repetir"].as_bool() == Some(true)
+                                || v["erro"]["codigo"].as_str()
+                                    == Some("sessao.abertura_em_andamento") =>
+                            {
+                                R::Passageiro(msg_erro_corpo(st, &v))
+                            }
+                            429 | 500..=599 => R::Passageiro(msg_erro_corpo(st, &v)),
+                            _ => R::Permanente(normalizar_erro_abertura_caixa(
+                                agente_ef,
+                                &v,
+                                msg_erro_corpo(st, &v),
+                            )),
+                        }
+            }
+            Err(e) => {
+                let eh_perfil_ausente = e.codigo == "contrato.campo_invalido"
+                    && (e.detalhes.as_deref().and_then(|d| d["campo"].as_str()) == Some("/perfil")
+                        || e.mensagem.contains("/perfil"));
+                if eh_perfil_ausente {
+                    R::Permanente(format!(
+                        "Sem conta disponível para o agente '{agente_ef}'. Conecte uma conta nas Configurações."
+                    ))
+                } else if e.pode_repetir
+                    || e.status >= 500
+                    || e.status == 429
+                    || (e.status == 409 && e.codigo == "sessao.abertura_em_andamento")
+                {
+                    R::Passageiro(e.mensagem)
+                } else {
+                    R::Permanente(e.mensagem)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes_palpite {
+    //! Modo palpite do roteador: com `pessoas.modelo = 'jev'` a dúvida do JEV vira
+    //! conversa nova; com outro modelo, segue para a escada de modelos.
+    use super::*;
+    use nucleo_fundacao::Recusa;
+    use nucleo_mcp::jev_orq::{ClienteJev, DisjuntorJev, FutJev, VIA_JEV_PALPITE};
+
+    struct JevIndeciso;
+    impl ClienteJev for JevIndeciso {
+        fn chamar<'a>(
+            &'a self,
+            _state: Value,
+            _questions: Value,
+            _rotina: &'a str,
+        ) -> FutJev<'a, Result<Value, Recusa>> {
+            Box::pin(async move {
+                Ok(json!({
+                    "destino": { "probabilities": { "f_dev": 0.45, "f_front": 0.40, "nova_geral": 0.15 } },
+                    "especialidade": { "probabilities": { "backend_sql": 0.9, "geral": 0.1 } },
+                }))
+            })
+        }
+    }
+
+    async fn rotear_como(modelo: &str) -> (bool, nucleo_mcp::jev_orq::ResultadoRotearJev) {
+        let palpite = roteador_em_modo_palpite(modelo);
+        let funcionarios = ["dev", "front"]
+            .into_iter()
+            .map(|s| FuncionarioJev {
+                slug: s.to_owned(),
+                nome: s.to_owned(),
+                setor: Some("eng".to_owned()),
+                ..Default::default()
+            })
+            .collect();
+        let res = rotear_com_jev(
+            &EntradaRotearJev {
+                texto: "Ajustar a fila".to_owned(),
+                funcionarios,
+                usar_disjuntor: true,
+                palpite,
+                ..Default::default()
+            },
+            Some(&JevIndeciso),
+            &DisjuntorJev::novo(),
+        )
+        .await;
+        (palpite, res)
+    }
+
+    #[tokio::test]
+    async fn indeciso_com_modelo_jev_vira_conversa_nova_sem_escada() {
+        let (palpite, res) = rotear_como("jev").await;
+        assert!(palpite);
+        assert_eq!(res.estado, "palpite");
+        let dec = res.decisao.as_ref();
+        assert!(dec.is_some_and(|d| d.destino == "nova"
+            && d.conversa.is_none()
+            && d.via == VIA_JEV_PALPITE
+            && d.motivo.starts_with("JEV, palpite (")));
+        assert!(!escada_entra_apos_jev(palpite, &res.estado));
+    }
+
+    #[tokio::test]
+    async fn indeciso_com_opus_segue_para_a_escada() {
+        let (palpite, res) = rotear_como("opus").await;
+        assert!(!palpite);
+        assert_eq!(res.estado, "indeciso");
+        assert!(res.decisao.is_none());
+        assert!(escada_entra_apos_jev(palpite, &res.estado));
+        assert_eq!(
+            escada_modelos_roteador("opus").first().map(String::as_str),
+            Some("opus")
+        );
+    }
+
+    #[test]
+    fn modo_palpite_so_entra_a_escada_com_o_jev_fora() {
+        for estado in ["teto", "erro", "indisponivel"] {
+            assert!(escada_entra_apos_jev(true, estado), "{estado}");
+            assert!(escada_entra_apos_jev(false, estado), "{estado}");
+        }
+        assert!(!escada_entra_apos_jev(true, "indeciso"));
+        assert!(escada_entra_apos_jev(false, "indeciso"));
+        assert!(roteador_em_modo_palpite(" jev "));
+        assert!(!roteador_em_modo_palpite("claude/jev"));
+        assert!(!roteador_em_modo_palpite("sonnet"));
+        assert!(
+            !escada_modelos_roteador("jev").iter().any(|m| m == "jev"),
+            "jev nunca é degrau da escada"
+        );
+    }
+}

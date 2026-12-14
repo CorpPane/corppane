@@ -1,0 +1,1467 @@
+//! Armazenamento local (M-17, M-22, M-30..M-34, M-66, M-72).
+//!
+//! Um arquivo redb, `0600`, numa pasta `0700`, com **um escritor só**: o
+//! processo do motor segura uma trava exclusiva (`flock`) em
+//! `armazenamento.trava` enquanto vive; um segundo motor no mesmo usuário
+//! não sobe. Toda mudança é uma transação: ou grava tudo, ou nada, e uma
+//! falha no meio (inclusive disco cheio) não corrompe o arquivo (M-72).
+//!
+//! Tabelas: `meta`, `eventos` (seq → envelope já mascarado), `ev_sessao`
+//! (índice sessão+seq), `comandos` (chave de idempotência → registro),
+//! `sessoes`, `pedidos` (pedidos de permissão), `saidas` (saída completa de
+//! comando, M-36).
+//!
+//! Eventos: cada um recebe `seq` crescente por nó, sem buraco (M-30), é
+//! mascarado (M-38) e gravado antes de ser mandado (M-31). Fica até o
+//! servidor confirmar; o descarte normal (M-34) só tira evento já
+//! confirmado. Os degraus do M-72 estão em `retencao` e em `Transacao::evento`.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use crate::caminhos::{self, Pastas};
+use crate::contrato;
+use crate::mascara::{self, Mascara};
+use crate::politica::Config;
+use crate::sistema::diversos::{self as sistema, Diversos};
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const EVENTOS: TableDefinition<u64, &[u8]> = TableDefinition::new("eventos");
+const EV_SESSAO: TableDefinition<(&str, u64), ()> = TableDefinition::new("ev_sessao");
+const COMANDOS: TableDefinition<&str, &[u8]> = TableDefinition::new("comandos");
+const SESSOES: TableDefinition<&str, &[u8]> = TableDefinition::new("sessoes");
+const PEDIDOS: TableDefinition<&str, &[u8]> = TableDefinition::new("pedidos");
+const PERGUNTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("perguntas");
+const SAIDAS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("saidas");
+
+/// Erro de armazenamento. `cheio` quando o disco não tem espaço (M-72).
+#[derive(Debug, Clone)]
+pub struct ErroArm {
+    pub cheio: bool,
+    pub msg: String,
+}
+
+impl std::fmt::Display for ErroArm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for ErroArm {}
+
+fn erro<E: std::fmt::Display>(e: E) -> ErroArm {
+    let msg = e.to_string();
+    // ENOSPC (28), EDQUOT (122, cota do usuário) e EFBIG (27, teto de
+    // tamanho de arquivo): em todos, o armazenamento não tem como crescer.
+    let cheio = [
+        "os error 28)",
+        "os error 122)",
+        "os error 27)",
+        "No space left",
+        "StorageFull",
+    ]
+    .iter()
+    .any(|m| msg.contains(m));
+    ErroArm { cheio, msg }
+}
+
+impl ErroArm {
+    pub fn para_contrato(&self) -> contrato::Erro {
+        if self.cheio {
+            contrato::Erro::novo(
+                contrato::ARMAZENAMENTO_CHEIO,
+                "O disco do armazenamento local está cheio.",
+            )
+        } else {
+            contrato::Erro::novo(
+                contrato::ARMAZENAMENTO_FALHOU,
+                format!("Falha ao gravar o armazenamento local: {}", self.msg),
+            )
+        }
+    }
+}
+
+pub type Res<T> = Result<T, ErroArm>;
+
+/// Hora RFC 3339 em UTC com milissegundos.
+pub fn hora_agora() -> String {
+    hora_de(time::OffsetDateTime::now_utc())
+}
+
+pub fn hora_de(t: time::OffsetDateTime) -> String {
+    let f = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    t.to_offset(time::UtcOffset::UTC)
+        .format(&f)
+        .unwrap_or_default()
+}
+
+pub fn agora_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Gravação em lote (entrega 8). Cada `escrever` é uma transação do redb.
+/// As que só têm eventos de volume (pedaço de texto, uso, plano,
+/// ferramenta, sinal de vida) e o registro da sessão confirmam com
+/// `Durability::None`, sem `fsync`. O lote fecha com uma transação
+/// `Durability::Immediate`, que torna durável tudo o que veio antes dela
+/// (documentação do redb, `Durability`). Isso acontece quando:
+/// - passa `PRAZO_LOTE` desde a primeira gravação do lote;
+/// - o lote chega a `TETO_LOTE_GRAVACOES` gravações ou `TETO_LOTE_BYTES`;
+/// - a gravação tem evento de estado, comando (chave de idempotência e
+///   resultado) ou pedido de permissão: ela mesma fecha o lote, na hora;
+/// - alguém espera a durabilidade (`esperar_duravel`, antes de responder
+///   a um comando) ou o motor sai.
+///
+/// M-31: o envio só lê até `seq_duravel`, o último `seq` de um lote já
+/// fechado. M-30, M-32: o `seq` é dado dentro da transação, junto com o
+/// `proximo_seq` em `meta`. Se o motor cair com o lote aberto, os dois
+/// voltam juntos ao último lote fechado, e nenhum número que não ficou
+/// durável chegou a sair.
+pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(5);
+pub const TETO_LOTE_GRAVACOES: u64 = 256;
+pub const TETO_LOTE_BYTES: u64 = 1024 * 1024;
+
+/// Eventos que não fecham o lote (os de volume). Todo o resto é evento de
+/// estado e fecha o lote na hora (M-72).
+pub fn evento_de_volume(nome: &str) -> bool {
+    matches!(
+        nome,
+        "mensagem.pedaco" | "uso" | "plano" | "ferramenta" | "no.estado"
+    )
+}
+
+/// Um evento a gravar.
+#[derive(Debug, Clone)]
+pub struct EventoNovo {
+    pub nome: &'static str,
+    pub sessao: Option<String>,
+    pub turno: Option<String>,
+    pub dados: Value,
+}
+
+impl EventoNovo {
+    pub fn novo(
+        nome: &'static str,
+        sessao: Option<&str>,
+        turno: Option<&str>,
+        dados: Value,
+    ) -> Self {
+        EventoNovo {
+            nome,
+            sessao: sessao.map(str::to_owned),
+            turno: turno.map(str::to_owned),
+            dados,
+        }
+    }
+}
+
+/// Lacuna aberta de uma sessão (M-72, degrau 2).
+#[derive(Debug, Clone)]
+struct Lacuna {
+    seq_anterior: u64,
+    de_hora: String,
+    ate_hora: String,
+    pedacos: u64,
+    bytes: u64,
+    /// `disco_cheio` quando vem de um lote perdido (entrega 8).
+    motivo: Option<&'static str>,
+}
+
+/// Contadores do registro de eventos, mantidos em memória sob a trava de
+/// escrita e gravados em `meta`.
+#[derive(Debug, Clone)]
+struct Contadores {
+    epoca: String,
+    proximo_seq: u64,
+    confirmado_ate: u64,
+    bytes_nao_confirmados: u64,
+    bytes_total: u64,
+    lacunas: HashMap<String, Lacuna>,
+    /// Transações confirmadas desde a abertura (com e sem `fsync`).
+    geracao: u64,
+    /// O lote aberto: gravações sem `fsync`, bytes e hora da primeira.
+    lote_gravacoes: u64,
+    lote_bytes: u64,
+    lote_desde: Option<std::time::Instant>,
+    /// Eventos de volume de cada sessão no lote aberto. Se o lote se
+    /// perder (falha de escrita ao fechar), viram `lacuna` (M-72).
+    lote_sessoes: HashMap<String, Lacuna>,
+}
+
+/// Situação do registro de eventos frente aos degraus do M-72.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Retencao {
+    pub nao_confirmados: u64,
+    pub bytes_nao_confirmados: u64,
+    pub degrau: u8,
+}
+
+pub struct Armazenamento {
+    /// `None` só entre fechar e reabrir depois de uma falha de escrita: o
+    /// redb recusa tudo depois de um erro de E/S até ser reaberto.
+    db: RwLock<Option<Database>>,
+    arquivo: PathBuf,
+    /// M-72: a última escrita falhou por falta de espaço.
+    cheio: AtomicBool,
+    /// Acordado quando o armazenamento passa a estar cheio.
+    pub aviso_cheio: Notify,
+    /// Última conferência do espaço livre e o resultado.
+    espaco: Mutex<(Option<std::time::Instant>, bool)>,
+    _trava: File,
+    escrita: Mutex<Contadores>,
+    pub mascara: Arc<Mascara>,
+    cfg: Config,
+    /// Acordado quando há evento novo **durável** (o envio espera aqui).
+    pub novo_evento: Notify,
+    /// Último `seq` durável (de um lote fechado).
+    seq_duravel: std::sync::atomic::AtomicU64,
+    /// Última geração durável.
+    duravel: watch::Sender<u64>,
+    /// Faixas `(antes, depois]` de gerações que podem não ter sobrevivido a uma
+    /// reabertura do banco (disco cheio): eram as do lote aberto, sem `fsync`.
+    /// Elas nunca entram em `duravel`, mas um fechamento seguinte passa delas: quem
+    /// confirma algo por geração (o ACK ao anfitrião, ADR-001) confere aqui.
+    perdidas: Mutex<Vec<(u64, u64)>>,
+    /// Acordado quando um lote abre.
+    pub lote_aberto: Notify,
+    /// Pedido para fechar o lote já.
+    pub fechar_ja: Notify,
+    /// A última tentativa de fechar o lote falhou.
+    lote_falhou: AtomicBool,
+    /// Só nos testes de unidade (fora do binário): toda escrita falha como
+    /// disco cheio, sem passar pelo redb, para exercitar quem desfaz.
+    #[cfg(test)]
+    pub(crate) falhar_escritas: AtomicBool,
+    /// Com `falhar_escritas`: quantas gravações ainda passam antes de falhar.
+    #[cfg(test)]
+    pub(crate) passam_antes_de_falhar: std::sync::atomic::AtomicI64,
+}
+
+/// Registro de um comando que muda estado (M-15, M-17).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistroComando {
+    pub nome: String,
+    /// Resumo SHA-256 do conteúdo canônico (`nome` + `dados`).
+    pub conteudo: String,
+    pub hora_ms: u64,
+    /// `None` enquanto o comando não terminou.
+    pub resposta: Option<RespostaGuardada>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RespostaGuardada {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resultado: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erro: Option<contrato::Erro>,
+}
+
+pub struct Transacao<'a> {
+    tx: redb::WriteTransaction,
+    c: &'a mut Contadores,
+    arm: &'a Armazenamento,
+    gravados: u64,
+    /// A transação tem evento de estado, comando ou pedido: fecha o lote.
+    estado: bool,
+    bytes: u64,
+    /// Eventos de volume com sessão: (sessão, hora, é pedaço, bytes do texto).
+    volume: Vec<(String, String, bool, u64)>,
+}
+
+/// Bytes livres (para quem não é administrador) no disco de `p`.
+fn espaco_livre(p: &std::path::Path) -> Option<u64> {
+    sistema::Atual::espaco_livre(p).ok()
+}
+
+/// O mesmo `statvfs` para o bloco `carga` de `no.estado` (revisão 9).
+pub fn espaco_livre_em(p: &std::path::Path) -> Option<u64> {
+    espaco_livre(p)
+}
+
+fn trava_exclusiva(f: &File) -> std::io::Result<()> {
+    sistema::Atual::trava_exclusiva(f)
+}
+
+impl Armazenamento {
+    pub fn abrir(pastas: &Pastas, mascara: Arc<Mascara>, cfg: Config) -> Res<Self> {
+        pastas.preparar().map_err(erro)?;
+        let trava = caminhos::abrir_privado(&pastas.trava()).map_err(erro)?;
+        trava_exclusiva(&trava).map_err(|e| ErroArm {
+            cheio: false,
+            msg: format!("outro motor já usa este armazenamento ({e})"),
+        })?;
+        let arquivo = pastas.armazenamento();
+        // Cria o arquivo `0600` antes de o redb abrir (M-66).
+        drop(caminhos::abrir_privado(&arquivo).map_err(erro)?);
+        let db = Database::create(&arquivo).map_err(erro)?;
+        let tx = db.begin_write().map_err(erro)?;
+        {
+            for t in [META, COMANDOS, SESSOES, PEDIDOS, PERGUNTAS] {
+                tx.open_table(t).map_err(erro)?;
+            }
+            tx.open_table(EVENTOS).map_err(erro)?;
+            tx.open_table(EV_SESSAO).map_err(erro)?;
+            tx.open_table(SAIDAS).map_err(erro)?;
+        }
+        let c = {
+            let mut meta = tx.open_table(META).map_err(erro)?;
+            let ler = |m: &redb::Table<&str, &[u8]>, k: &str| -> Res<Option<Value>> {
+                Ok(m.get(k)
+                    .map_err(erro)?
+                    .and_then(|v| serde_json::from_slice(v.value()).ok()))
+            };
+            let epoca = match ler(&meta, "epoca")?.and_then(|v| v.as_str().map(str::to_owned)) {
+                Some(e) => e,
+                None => {
+                    let e = uuid::Uuid::new_v4().to_string();
+                    meta.insert("epoca", serde_json::to_vec(&e).unwrap().as_slice())
+                        .map_err(erro)?;
+                    e
+                }
+            };
+            let num = |k: &str, p: u64| -> Res<u64> {
+                Ok(ler(&meta, k)?.and_then(|v| v.as_u64()).unwrap_or(p))
+            };
+            Contadores {
+                proximo_seq: num("proximo_seq", 1)?,
+                confirmado_ate: num("confirmado_ate", 0)?,
+                bytes_nao_confirmados: num("bytes_nao_confirmados", 0)?,
+                bytes_total: num("bytes_total", 0)?,
+                epoca,
+                lacunas: HashMap::new(),
+                geracao: 0,
+                lote_gravacoes: 0,
+                lote_bytes: 0,
+                lote_desde: None,
+                lote_sessoes: HashMap::new(),
+            }
+        };
+        tx.commit().map_err(erro)?;
+        let seq_duravel = c.proximo_seq - 1;
+        Ok(Armazenamento {
+            db: RwLock::new(Some(db)),
+            arquivo,
+            cheio: AtomicBool::new(false),
+            aviso_cheio: Notify::new(),
+            espaco: Mutex::new((None, false)),
+            _trava: trava,
+            escrita: Mutex::new(c),
+            mascara,
+            cfg,
+            novo_evento: Notify::new(),
+            seq_duravel: std::sync::atomic::AtomicU64::new(seq_duravel),
+            duravel: watch::channel(0).0,
+            perdidas: Mutex::new(Vec::new()),
+            lote_aberto: Notify::new(),
+            fechar_ja: Notify::new(),
+            lote_falhou: AtomicBool::new(false),
+            #[cfg(test)]
+            falhar_escritas: AtomicBool::new(false),
+            #[cfg(test)]
+            passam_antes_de_falhar: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+
+    fn com_db<R>(&self, f: impl FnOnce(&Database) -> Res<R>) -> Res<R> {
+        let g = self.db.read().expect("db");
+        match g.as_ref() {
+            Some(d) => f(d),
+            None => Err(ErroArm {
+                cheio: self.esta_cheio(),
+                msg: "armazenamento fechado depois de uma falha de escrita".into(),
+            }),
+        }
+    }
+
+    fn ler(&self) -> Res<redb::ReadTransaction> {
+        self.com_db(|d| d.begin_read().map_err(erro))
+    }
+
+    /// M-72 (contrato, seção 9.1): abaixo da reserva de espaço livre no
+    /// disco do armazenamento vale o degrau 2. Conferido no máximo uma vez
+    /// por segundo (`statvfs`).
+    fn pouco_espaco(&self) -> bool {
+        if self.cfg.reserva_disco_bytes == 0 {
+            return false;
+        }
+        let mut g = self.espaco.lock().expect("espaco");
+        if g.0
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return g.1;
+        }
+        let livre = espaco_livre(&self.arquivo);
+        let pouco = livre.is_some_and(|l| l < self.cfg.reserva_disco_bytes);
+        if pouco && !g.1 {
+            eprintln!(
+                "motor: menos de {} bytes livres no disco do armazenamento: degrau 2 do M-72",
+                self.cfg.reserva_disco_bytes
+            );
+        }
+        *g = (Some(std::time::Instant::now()), pouco);
+        pouco
+    }
+
+    /// M-72: o armazenamento está sem espaço (a última escrita falhou assim).
+    pub fn esta_cheio(&self) -> bool {
+        self.cheio.load(Ordering::SeqCst)
+    }
+
+    /// Marca a falha. Falta de espaço, ou qualquer falha enquanto já está
+    /// cheio (o redb passa a dizer só "erro de E/S anterior"), conta como
+    /// cheio. Na primeira, acorda quem vigia o disco.
+    fn falha(&self, mut e: ErroArm) -> ErroArm {
+        if e.cheio || self.esta_cheio() {
+            e.cheio = true;
+            if !self.cheio.swap(true, Ordering::SeqCst) {
+                eprintln!("motor: armazenamento local sem espaço: {}", e.msg);
+                self.aviso_cheio.notify_one();
+            }
+        }
+        e
+    }
+
+    /// Fecha e reabre o banco depois de uma falha de escrita (o redb não
+    /// aceita mais nada até isso). A reabertura confere o arquivo e volta
+    /// à última transação confirmada: nada pela metade fica valendo.
+    pub fn reabrir(&self) -> Res<()> {
+        let _escrita = self.escrita.lock().expect("trava de escrita");
+        let mut g = self.db.write().expect("db");
+        *g = None;
+        let novo = Database::create(&self.arquivo).map_err(erro)?;
+        // O que estava no lote aberto (sem `fsync`) pode ter voltado com a
+        // reabertura: os contadores voltam com ele, lidos do arquivo. Nada
+        // desse lote tinha saído (M-31).
+        let mut c = _escrita;
+        {
+            let tx = novo.begin_read().map_err(erro)?;
+            let meta = tx.open_table(META).map_err(erro)?;
+            let num = |k: &str, p: u64| -> Res<u64> {
+                Ok(meta
+                    .get(k)
+                    .map_err(erro)?
+                    .and_then(|v| serde_json::from_slice::<Value>(v.value()).ok())
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(p))
+            };
+            c.proximo_seq = num("proximo_seq", 1)?;
+            c.confirmado_ate = num("confirmado_ate", 0)?;
+            c.bytes_nao_confirmados = num("bytes_nao_confirmados", 0)?;
+            c.bytes_total = num("bytes_total", 0)?;
+        }
+        // M-72: o que o lote perdido tinha de cada sessão vira `lacuna`
+        // antes do próximo evento gravado dela.
+        let ultimo = c.proximo_seq - 1;
+        for (s, mut l) in std::mem::take(&mut c.lote_sessoes) {
+            l.seq_anterior = ultimo;
+            match c.lacunas.get_mut(&s) {
+                Some(x) => {
+                    x.pedacos += l.pedacos;
+                    x.bytes += l.bytes;
+                    x.ate_hora = l.ate_hora;
+                }
+                None => {
+                    c.lacunas.insert(s, l);
+                }
+            }
+        }
+        *g = Some(novo);
+        drop(g);
+        // O lote aberto pode não ter sobrevivido: as gerações dele não se
+        // publicam como duráveis. Ficam marcadas como perdidas, e quem
+        // esperava por elas regrava o estado inteiro (ver `geracao_perdida_em`).
+        let antes = *self.duravel.borrow();
+        if c.geracao > antes {
+            let mut p = self.perdidas.lock().unwrap_or_else(|e| e.into_inner());
+            match p.last_mut() {
+                // Disco cheio por várias voltas: as faixas se encostam.
+                Some((ini, fim)) if *fim >= antes => {
+                    *ini = (*ini).min(antes);
+                    *fim = (*fim).max(c.geracao);
+                }
+                _ => p.push((antes, c.geracao)),
+            }
+        }
+        self.zerar_lote(&mut c);
+        Ok(())
+    }
+
+    /// Depois de uma transação confirmada. `fechou`: foi `Immediate`, e
+    /// tudo até aqui está em disco.
+    fn depois_do_commit(&self, c: &mut Contadores, fechou: bool, bytes: u64) {
+        c.geracao += 1;
+        if fechou {
+            if self.cheio.swap(false, Ordering::SeqCst) {
+                eprintln!("motor: armazenamento local voltou a gravar");
+            }
+            self.lote_fechado(c);
+        } else {
+            c.lote_gravacoes += 1;
+            c.lote_bytes += bytes;
+            if c.lote_desde.is_none() {
+                c.lote_desde = Some(std::time::Instant::now());
+                self.lote_aberto.notify_one();
+            }
+        }
+    }
+
+    /// Zera os contadores do lote aberto e passa `seq_duravel` ao que está no
+    /// arquivo, sem publicar geração nenhuma como durável.
+    fn zerar_lote(&self, c: &mut Contadores) {
+        c.lote_sessoes.clear();
+        self.lote_falhou.store(false, Ordering::SeqCst);
+        c.lote_gravacoes = 0;
+        c.lote_bytes = 0;
+        c.lote_desde = None;
+        let seq = c.proximo_seq - 1;
+        let antes = self.seq_duravel.swap(seq, Ordering::SeqCst);
+        if seq != antes {
+            self.novo_evento.notify_waiters();
+        }
+    }
+
+    /// Um lote fechou de verdade (`fsync` feito): a geração atual é durável.
+    fn lote_fechado(&self, c: &mut Contadores) {
+        self.zerar_lote(c);
+        self.duravel.send_replace(c.geracao);
+    }
+
+    /// A próxima transação fecha o lote por tamanho?
+    fn fecha_lote(c: &Contadores, bytes: u64) -> bool {
+        c.lote_gravacoes + 1 >= TETO_LOTE_GRAVACOES || c.lote_bytes + bytes >= TETO_LOTE_BYTES
+    }
+
+    /// Fecha o lote aberto: uma transação `Immediate` que torna durável tudo
+    /// o que veio antes dela.
+    pub fn fechar_lote(&self) -> Res<()> {
+        let mut c = self.escrita.lock().expect("trava de escrita");
+        if c.lote_desde.is_none() {
+            return Ok(());
+        }
+        let falhou = |e: ErroArm| {
+            self.lote_falhou.store(true, Ordering::SeqCst);
+            self.falha(e)
+        };
+        let tx = self
+            .com_db(|d| d.begin_write().map_err(erro))
+            .map_err(falhou)?;
+        let r = (|| {
+            let mut meta = tx.open_table(META).map_err(erro)?;
+            meta.insert(
+                "proximo_seq",
+                serde_json::to_vec(&c.proximo_seq).map_err(erro)?.as_slice(),
+            )
+            .map_err(erro)?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            let _ = tx.abort();
+            return Err(falhou(e));
+        }
+        tx.commit().map_err(|e| falhou(erro(e)))?;
+        self.depois_do_commit(&mut c, true, 0);
+        Ok(())
+    }
+
+    /// Hora da primeira gravação do lote aberto.
+    pub fn lote_desde(&self) -> Option<std::time::Instant> {
+        self.escrita.lock().expect("trava").lote_desde
+    }
+
+    /// Espera até que tudo o que foi gravado até agora esteja durável. Se
+    /// o lote está aberto, pede que feche já (M-15, M-17: resposta de
+    /// comando só depois de durável).
+    ///
+    /// Com o armazenamento falhando, o lote não fecha: devolve o erro, e quem
+    /// ia responder manda o erro no lugar.
+    pub async fn esperar_duravel(&self) -> Res<()> {
+        let alvo = self.escrita.lock().expect("trava").geracao;
+        let mut rx = self.duravel.subscribe();
+        loop {
+            if *rx.borrow_and_update() >= alvo {
+                return Ok(());
+            }
+            if self.esta_cheio() || self.lote_falhou.load(Ordering::SeqCst) {
+                return Err(ErroArm {
+                    cheio: self.esta_cheio(),
+                    msg: "o lote de gravação não fechou".into(),
+                });
+            }
+            self.fechar_ja.notify_one();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed()).await;
+        }
+    }
+
+    /// Último `seq` durável: o envio não passa dele (M-31).
+    pub fn seq_duravel(&self) -> u64 {
+        self.seq_duravel.load(Ordering::SeqCst)
+    }
+
+    /// Geração atual de escrita (confirmada em memória; durável quando `observar_duravel()` a alcança).
+    pub fn geracao_atual(&self) -> u64 {
+        self.escrita
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .geracao
+    }
+
+    /// Receptor de `watch` que avança sempre que um lote fecha de forma durável (ADR-001).
+    /// Uma geração que está numa faixa perdida (ver `geracao_perdida_em`) pode ser menor
+    /// que o valor daqui sem estar em disco: quem confirma por geração confere as duas coisas.
+    pub fn observar_duravel(&self) -> watch::Receiver<u64> {
+        self.duravel.subscribe()
+    }
+
+    /// `true` quando alguma geração de `(antes, ate]` era do lote que uma
+    /// reabertura do banco (disco cheio) pode ter descartado: o que se gravou
+    /// nessa janela não se confirma, e o estado tem de ser regravado inteiro
+    /// antes. A janela, e não só a última geração: a reabertura (noutra thread)
+    /// pode cair entre a gravação e a leitura da geração, e a gravação de outra
+    /// sessão logo depois já é de uma geração posterior à faixa.
+    pub fn geracao_perdida_em(&self, antes: u64, ate: u64) -> bool {
+        self.perdidas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(ini, fim)| ini.max(antes) < fim.min(ate))
+    }
+
+    /// Roda `f` numa transação de escrita. Ou grava tudo, ou nada.
+    pub fn escrever<R>(&self, f: impl FnOnce(&mut Transacao<'_>) -> Res<R>) -> Res<R> {
+        #[cfg(test)]
+        if self.falhar_escritas.load(Ordering::SeqCst)
+            && self.passam_antes_de_falhar.fetch_sub(1, Ordering::SeqCst) <= 0
+        {
+            return Err(self.falha(ErroArm {
+                cheio: true,
+                msg: "falha de escrita simulada no teste".into(),
+            }));
+        }
+        let mut guarda = self.escrita.lock().expect("trava de escrita");
+        let copia = guarda.clone();
+        let tx = self
+            .com_db(|d| d.begin_write().map_err(erro))
+            .map_err(|e| self.falha(e))?;
+        let mut t = Transacao {
+            tx,
+            c: &mut guarda,
+            arm: self,
+            gravados: 0,
+            estado: false,
+            bytes: 0,
+            volume: Vec::new(),
+        };
+        let r = match f(&mut t) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = t.tx.abort();
+                *guarda = copia;
+                return Err(self.falha(e));
+            }
+        };
+        let bytes = t.bytes;
+        let volume = std::mem::take(&mut t.volume);
+        // Com o disco cheio, toda gravação fecha o lote: a falha aparece
+        // para quem gravou, como antes (M-72).
+        let fechar = t.estado || Self::fecha_lote(t.c, bytes) || self.esta_cheio();
+        let r_commit = t.gravar_contadores().and_then(|_| {
+            let mut tx = t.tx;
+            if !fechar {
+                tx.set_durability(Durability::None).map_err(erro)?;
+            }
+            tx.commit().map_err(erro)
+        });
+        if let Err(e) = r_commit {
+            *guarda = copia;
+            return Err(self.falha(e));
+        }
+        if !fechar {
+            for (s, hora, pedaco, b) in volume {
+                let l = guarda.lote_sessoes.entry(s).or_insert_with(|| Lacuna {
+                    seq_anterior: 0,
+                    de_hora: hora.clone(),
+                    ate_hora: hora.clone(),
+                    pedacos: 0,
+                    bytes: 0,
+                    motivo: Some("disco_cheio"),
+                });
+                l.ate_hora = hora;
+                if pedaco {
+                    l.pedacos += 1;
+                    l.bytes += b;
+                }
+            }
+        }
+        self.depois_do_commit(&mut guarda, fechar, bytes);
+        let precisa_podar = guarda.bytes_total > self.cfg.teto_registro_bytes;
+        drop(guarda);
+        if precisa_podar {
+            let _ = self.podar();
+        }
+        Ok(r)
+    }
+
+    pub fn epoca(&self) -> String {
+        self.escrita.lock().expect("trava").epoca.clone()
+    }
+
+    pub fn ultimo_seq(&self) -> u64 {
+        self.escrita.lock().expect("trava").proximo_seq - 1
+    }
+
+    pub fn confirmado_ate(&self) -> u64 {
+        self.escrita.lock().expect("trava").confirmado_ate
+    }
+
+    /// M-72: em que degrau está o registro.
+    pub fn retencao(&self) -> Retencao {
+        let c = self.escrita.lock().expect("trava");
+        self.retencao_de(&c)
+    }
+
+    fn retencao_de(&self, c: &Contadores) -> Retencao {
+        let n = c.proximo_seq - 1 - c.confirmado_ate;
+        let b = c.bytes_nao_confirmados;
+        let degrau = if n >= self.cfg.degrau2_eventos
+            || b >= self.cfg.degrau2_bytes
+            || self.pouco_espaco()
+        {
+            2
+        } else if n >= self.cfg.degrau1_eventos || b >= self.cfg.degrau1_bytes {
+            1
+        } else {
+            0
+        };
+        Retencao {
+            nao_confirmados: n,
+            bytes_nao_confirmados: b,
+            degrau,
+        }
+    }
+
+    /// O servidor confirmou até `ate` (M-31). Devolve `false` se `ate` é
+    /// maior que o último evento gravado.
+    pub fn confirmar(&self, ate: u64) -> Res<bool> {
+        let mut c = self.escrita.lock().expect("trava");
+        let ultimo = c.proximo_seq - 1;
+        let ate_valido = ate.min(ultimo);
+        if ate_valido <= c.confirmado_ate {
+            return Ok(ate <= ultimo);
+        }
+        let mut tx = self
+            .com_db(|d| d.begin_write().map_err(erro))
+            .map_err(|e| self.falha(e))?;
+        // A confirmação entra no lote: perdê-la numa queda só faz o servidor
+        // receber de novo o que já tem.
+        let fechar = Self::fecha_lote(&c, 0);
+        if !fechar {
+            tx.set_durability(Durability::None)
+                .map_err(|e| self.falha(erro(e)))?;
+        }
+        let mut liberados = 0u64;
+        {
+            let ev = tx.open_table(EVENTOS).map_err(erro)?;
+            for r in ev.range(c.confirmado_ate + 1..=ate_valido).map_err(erro)? {
+                let (_, v) = r.map_err(erro)?;
+                liberados += v.value().len() as u64;
+            }
+            let mut meta = tx.open_table(META).map_err(erro)?;
+            let nb = c.bytes_nao_confirmados.saturating_sub(liberados);
+            meta.insert(
+                "confirmado_ate",
+                serde_json::to_vec(&ate_valido).unwrap().as_slice(),
+            )
+            .map_err(erro)?;
+            meta.insert(
+                "bytes_nao_confirmados",
+                serde_json::to_vec(&nb).unwrap().as_slice(),
+            )
+            .map_err(erro)?;
+        }
+        tx.commit().map_err(|e| self.falha(erro(e)))?;
+        c.confirmado_ate = ate_valido;
+        c.bytes_nao_confirmados = c.bytes_nao_confirmados.saturating_sub(liberados);
+        self.depois_do_commit(&mut c, fechar, 0);
+        Ok(ate <= ultimo)
+    }
+
+    /// M-34: tira os eventos mais antigos **já confirmados** até caber no
+    /// teto. Evento não confirmado não sai por aqui.
+    fn podar(&self) -> Res<()> {
+        let mut c = self.escrita.lock().expect("trava");
+        let tx = self
+            .com_db(|d| d.begin_write().map_err(erro))
+            .map_err(|e| self.falha(e))?;
+        {
+            let mut ev = tx.open_table(EVENTOS).map_err(erro)?;
+            let mut idx = tx.open_table(EV_SESSAO).map_err(erro)?;
+            while c.bytes_total > self.cfg.teto_registro_bytes {
+                let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
+                    let s = serde_json::from_slice::<Value>(v.value())
+                        .ok()
+                        .and_then(|j| j["sessao"].as_str().map(str::to_owned));
+                    (k.value(), v.value().len() as u64, s)
+                }) else {
+                    break;
+                };
+                if seq > c.confirmado_ate {
+                    break;
+                }
+                ev.remove(seq).map_err(erro)?;
+                if let Some(s) = sessao {
+                    idx.remove((s.as_str(), seq)).map_err(erro)?;
+                }
+                c.bytes_total = c.bytes_total.saturating_sub(tam);
+            }
+            let mut meta = tx.open_table(META).map_err(erro)?;
+            meta.insert(
+                "bytes_total",
+                serde_json::to_vec(&c.bytes_total).unwrap().as_slice(),
+            )
+            .map_err(erro)?;
+        }
+        tx.commit().map_err(|e| self.falha(erro(e)))?;
+        self.depois_do_commit(&mut c, true, 0);
+        Ok(())
+    }
+
+    /// Eventos com `seq` em `[desde, ...)`, até `limite`, como bytes do envelope.
+    pub fn eventos_desde(&self, desde: u64, limite: usize) -> Res<Vec<(u64, Vec<u8>)>> {
+        let tx = self.ler()?;
+        let ev = tx.open_table(EVENTOS).map_err(erro)?;
+        let mut v = Vec::new();
+        for r in ev.range(desde..).map_err(erro)? {
+            let (k, val) = r.map_err(erro)?;
+            v.push((k.value(), val.value().to_vec()));
+            if v.len() >= limite {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    /// Como `eventos_desde`, mas só os duráveis (M-31): é o que o envio lê.
+    pub fn eventos_duraveis_desde(&self, desde: u64, limite: usize) -> Res<Vec<(u64, Vec<u8>)>> {
+        let ate = self.seq_duravel();
+        if desde > ate {
+            return Ok(Vec::new());
+        }
+        let tx = self.ler()?;
+        let ev = tx.open_table(EVENTOS).map_err(erro)?;
+        let mut v = Vec::new();
+        for r in ev.range(desde..=ate).map_err(erro)? {
+            let (k, val) = r.map_err(erro)?;
+            v.push((k.value(), val.value().to_vec()));
+            if v.len() >= limite {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    /// Primeiro `seq` ainda guardado.
+    pub fn primeiro_seq(&self) -> Res<Option<u64>> {
+        let tx = self.ler()?;
+        let ev = tx.open_table(EVENTOS).map_err(erro)?;
+        Ok(ev.first().map_err(erro)?.map(|(k, _)| k.value()))
+    }
+
+    /// Eventos de uma sessão com `seq > desde`, até `limite`. Devolve
+    /// também se há mais.
+    pub fn eventos_da_sessao(
+        &self,
+        sessao: &str,
+        desde: u64,
+        limite: usize,
+    ) -> Res<(Vec<Value>, bool)> {
+        let tx = self.ler()?;
+        let idx = tx.open_table(EV_SESSAO).map_err(erro)?;
+        let ev = tx.open_table(EVENTOS).map_err(erro)?;
+        let mut v = Vec::new();
+        let mut mais = false;
+        for r in idx
+            .range((sessao, desde.saturating_add(1))..=(sessao, u64::MAX))
+            .map_err(erro)?
+        {
+            let (k, _) = r.map_err(erro)?;
+            if v.len() >= limite {
+                mais = true;
+                break;
+            }
+            let seq = k.value().1;
+            if let Some(b) = ev.get(seq).map_err(erro)?
+                && let Ok(j) = serde_json::from_slice::<Value>(b.value())
+            {
+                v.push(j);
+            }
+        }
+        Ok((v, mais))
+    }
+
+    pub fn comando(&self, chave: &str) -> Res<Option<RegistroComando>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(COMANDOS).map_err(erro)?;
+        Ok(t.get(chave)
+            .map_err(erro)?
+            .and_then(|v| serde_json::from_slice(v.value()).ok()))
+    }
+
+    pub fn sessoes(&self) -> Res<Vec<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(SESSOES).map_err(erro)?;
+        let mut v = Vec::new();
+        for r in t.iter().map_err(erro)? {
+            let (_, val) = r.map_err(erro)?;
+            if let Ok(j) = serde_json::from_slice(val.value()) {
+                v.push(j);
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn sessao(&self, id: &str) -> Res<Option<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(SESSOES).map_err(erro)?;
+        Ok(t.get(id)
+            .map_err(erro)?
+            .and_then(|v| serde_json::from_slice(v.value()).ok()))
+    }
+
+    pub fn pedido(&self, id: &str) -> Res<Option<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(PEDIDOS).map_err(erro)?;
+        Ok(t.get(id)
+            .map_err(erro)?
+            .and_then(|v| serde_json::from_slice(v.value()).ok()))
+    }
+
+    pub fn pedidos(&self) -> Res<Vec<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(PEDIDOS).map_err(erro)?;
+        let mut v = Vec::new();
+        for r in t.iter().map_err(erro)? {
+            let (_, val) = r.map_err(erro)?;
+            if let Ok(j) = serde_json::from_slice(val.value()) {
+                v.push(j);
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn pergunta(&self, id: &str) -> Res<Option<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(PERGUNTAS).map_err(erro)?;
+        Ok(t.get(id)
+            .map_err(erro)?
+            .and_then(|v| serde_json::from_slice(v.value()).ok()))
+    }
+
+    pub fn perguntas(&self) -> Res<Vec<Value>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(PERGUNTAS).map_err(erro)?;
+        let mut v = Vec::new();
+        for r in t.iter().map_err(erro)? {
+            let (_, val) = r.map_err(erro)?;
+            if let Ok(j) = serde_json::from_slice(val.value()) {
+                v.push(j);
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn saida(&self, sessao: &str, chamada: &str) -> Res<Option<String>> {
+        let tx = self.ler()?;
+        let t = tx.open_table(SAIDAS).map_err(erro)?;
+        Ok(t.get((sessao, chamada))
+            .map_err(erro)?
+            .map(|v| String::from_utf8_lossy(v.value()).into_owned()))
+    }
+
+    /// Comandos lembrados por mais que a janela (M-15) são esquecidos; os que
+    /// ficaram sem resposta porque o motor caiu ganham um erro guardado.
+    pub fn arrumar_comandos(&self) -> Res<()> {
+        let limite = agora_ms().saturating_sub(self.cfg.janela_idempotencia.as_millis() as u64);
+        self.escrever(|t| {
+            let mut tab = t.tx.open_table(COMANDOS).map_err(erro)?;
+            let mut mudar = Vec::new();
+            for r in tab.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                if let Ok(reg) = serde_json::from_slice::<RegistroComando>(v.value()) {
+                    mudar.push((k.value().to_owned(), reg));
+                }
+            }
+            for (k, mut reg) in mudar {
+                if reg.hora_ms < limite {
+                    tab.remove(k.as_str()).map_err(erro)?;
+                } else if reg.resposta.is_none() {
+                    reg.resposta = Some(RespostaGuardada {
+                        ok: false,
+                        resultado: None,
+                        erro: Some(contrato::Erro {
+                            pode_repetir: false,
+                            ..contrato::Erro::novo(
+                                contrato::INTERNO,
+                                "O motor reiniciou antes de terminar este comando. Mande de novo com outra chave.",
+                            )
+                        }),
+                    });
+                    tab.insert(k.as_str(), serde_json::to_vec(&reg).unwrap().as_slice()).map_err(erro)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Armazenamento {
+    fn drop(&mut self) {
+        if let Err(e) = self.fechar_lote() {
+            eprintln!("motor: falha ao fechar o último lote: {e}");
+        }
+    }
+}
+
+impl Transacao<'_> {
+    fn gravar_contadores(&mut self) -> Res<()> {
+        let mut meta = self.tx.open_table(META).map_err(erro)?;
+        for (k, v) in [
+            ("proximo_seq", self.c.proximo_seq),
+            ("bytes_nao_confirmados", self.c.bytes_nao_confirmados),
+            ("bytes_total", self.c.bytes_total),
+        ] {
+            meta.insert(k, serde_json::to_vec(&v).unwrap().as_slice())
+                .map_err(erro)?;
+        }
+        Ok(())
+    }
+
+    fn gravar_envelope(&mut self, mut ev: EventoNovo, hora: String) -> Res<u64> {
+        let seq = self.c.proximo_seq;
+        let mascarado = self.arm.mascara.valor(&mut ev.dados);
+        let sinais = if matches!(ev.nome, "mensagem.pedaco" | "no.estado" | "uso" | "plano") {
+            Vec::new()
+        } else {
+            mascara::sinais(&ev.dados)
+        };
+        let mut env = json!({
+            "v": 1, "tipo": "evento", "seq": seq, "epoca": self.c.epoca, "nome": ev.nome,
+            "hora": hora, "dados": ev.dados,
+        });
+        if let Some(s) = &ev.sessao {
+            env["sessao"] = json!(s);
+        }
+        if let Some(t) = &ev.turno {
+            env["turno"] = json!(t);
+        }
+        if !sinais.is_empty() {
+            env["sinais_texto"] = Value::Array(sinais);
+        }
+        if mascarado {
+            env["mascarado"] = json!(true);
+        }
+        let bytes = serde_json::to_vec(&env).map_err(erro)?;
+        if !evento_de_volume(ev.nome) {
+            self.estado = true;
+        } else if let Some(s) = &ev.sessao {
+            let pedaco = ev.nome == "mensagem.pedaco";
+            let b = if pedaco {
+                ev.dados["texto"].as_str().map_or(0, str::len) as u64
+            } else {
+                0
+            };
+            self.volume.push((s.clone(), hora.clone(), pedaco, b));
+        }
+        self.bytes += bytes.len() as u64;
+        {
+            let mut t = self.tx.open_table(EVENTOS).map_err(erro)?;
+            t.insert(seq, bytes.as_slice()).map_err(erro)?;
+        }
+        if let Some(s) = &ev.sessao {
+            let mut idx = self.tx.open_table(EV_SESSAO).map_err(erro)?;
+            idx.insert((s.as_str(), seq), ()).map_err(erro)?;
+        }
+        self.c.proximo_seq += 1;
+        self.c.bytes_nao_confirmados += bytes.len() as u64;
+        self.c.bytes_total += bytes.len() as u64;
+        self.gravados += 1;
+        Ok(seq)
+    }
+
+    fn fechar_lacuna(&mut self, sessao: &str) -> Res<()> {
+        if let Some(l) = self.c.lacunas.remove(sessao) {
+            let dados = json!({
+                "seq_anterior": l.seq_anterior, "de_hora": l.de_hora, "ate_hora": l.ate_hora,
+                "pedacos": l.pedacos, "bytes": l.bytes,
+            });
+            let mut dados = dados;
+            if let Some(m) = l.motivo {
+                dados["motivo"] = json!(m);
+            }
+            self.gravar_envelope(
+                EventoNovo::novo("lacuna", Some(sessao), None, dados),
+                hora_agora(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Grava um evento (M-30, M-31, M-38, M-73). No degrau 2 do M-72,
+    /// pedaço de texto não é gravado e devolve `None`; antes do próximo
+    /// evento gravado da sessão vai um `lacuna`.
+    pub fn evento(&mut self, ev: EventoNovo) -> Res<Option<u64>> {
+        let hora = hora_agora();
+        let degrau = self.arm.retencao_de(self.c).degrau;
+        if ev.nome == "mensagem.pedaco" && degrau >= 2 {
+            let s = ev.sessao.clone().unwrap_or_default();
+            let tam = ev.dados["texto"].as_str().map_or(0, str::len) as u64;
+            let ultimo = self.c.proximo_seq - 1;
+            let l = self.c.lacunas.entry(s).or_insert_with(|| Lacuna {
+                seq_anterior: ultimo,
+                de_hora: hora.clone(),
+                ate_hora: hora.clone(),
+                pedacos: 0,
+                bytes: 0,
+                motivo: None,
+            });
+            l.ate_hora = hora;
+            l.pedacos += 1;
+            l.bytes += tam;
+            return Ok(None);
+        }
+        if let Some(s) = ev.sessao.clone() {
+            self.fechar_lacuna(&s)?;
+        }
+        self.gravar_envelope(ev, hora).map(Some)
+    }
+
+    pub fn sessao(&mut self, id: &str, v: &Value) -> Res<()> {
+        let mut v = v.clone();
+        self.arm.mascara.valor(&mut v);
+        let v = &v;
+        let mut t = self.tx.open_table(SESSOES).map_err(erro)?;
+        t.insert(id, serde_json::to_vec(v).map_err(erro)?.as_slice())
+            .map_err(erro)?;
+        Ok(())
+    }
+
+    pub fn pedido(&mut self, id: &str, v: &Value) -> Res<()> {
+        let mut v = v.clone();
+        self.arm.mascara.valor(&mut v);
+        let v = &v;
+        self.estado = true;
+        let mut t = self.tx.open_table(PEDIDOS).map_err(erro)?;
+        t.insert(id, serde_json::to_vec(v).map_err(erro)?.as_slice())
+            .map_err(erro)?;
+        Ok(())
+    }
+
+    /// CONV-50: persiste pergunta estruturada de formulário (distinta de `PEDIDOS`).
+    pub fn pergunta(&mut self, id: &str, v: &Value) -> Res<()> {
+        let mut v = v.clone();
+        self.arm.mascara.valor(&mut v);
+        let v = &v;
+        self.estado = true;
+        let mut t = self.tx.open_table(PERGUNTAS).map_err(erro)?;
+        t.insert(id, serde_json::to_vec(v).map_err(erro)?.as_slice())
+            .map_err(erro)?;
+        Ok(())
+    }
+
+    /// M-15, M-17: comando, chave e resultado fecham o lote na hora.
+    pub fn comando(&mut self, chave: &str, r: &RegistroComando) -> Res<()> {
+        self.estado = true;
+        let mut t = self.tx.open_table(COMANDOS).map_err(erro)?;
+        t.insert(chave, serde_json::to_vec(r).map_err(erro)?.as_slice())
+            .map_err(erro)?;
+        Ok(())
+    }
+
+    /// Guarda a saída completa de uma chamada (M-36), já mascarada e cortada
+    /// no teto.
+    pub fn saida(&mut self, sessao: &str, chamada: &str, texto: &str, teto: usize) -> Res<()> {
+        let mascarado = self.arm.mascara.texto(texto);
+        let t0 = mascarado.as_deref().unwrap_or(texto);
+        let mut fim = t0.len().min(teto);
+        while !t0.is_char_boundary(fim) {
+            fim -= 1;
+        }
+        let mut t = self.tx.open_table(SAIDAS).map_err(erro)?;
+        t.insert((sessao, chamada), &t0.as_bytes()[..fim])
+            .map_err(erro)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn pastas(nome: &str) -> (PathBuf, Pastas) {
+        let raiz = std::env::temp_dir().join(format!("motor-arm-{}-{}", nome, std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        (raiz, p)
+    }
+
+    fn cfg(d1: u64, d2: u64) -> Config {
+        let mut c = Config::carregar(std::path::Path::new("/nao/existe"));
+        c.degrau1_eventos = d1;
+        c.degrau2_eventos = d2;
+        c
+    }
+
+    fn pedaco(s: &str, t: &str) -> EventoNovo {
+        EventoNovo::novo(
+            "mensagem.pedaco",
+            Some(s),
+            Some("t1"),
+            json!({"de": "agente", "texto": t}),
+        )
+    }
+
+    #[test]
+    fn permissoes_e_um_escritor_so() {
+        let (raiz, p) = pastas("perm");
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).unwrap();
+        let modo = |f: &std::path::Path| std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(modo(&p.armazenamento()), 0o600);
+        assert_eq!(modo(&p.dados), 0o700);
+        assert!(Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).is_err());
+        drop(a);
+        assert!(Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).is_ok());
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn sequencia_mascara_confirmacao_e_reabertura() {
+        let (raiz, p) = pastas("seq");
+        let m = Arc::new(Mascara::nova());
+        m.registrar("segredo-exato-123456");
+        let a = Armazenamento::abrir(&p, m.clone(), cfg(100, 300)).unwrap();
+        a.escrever(|t| {
+            t.evento(pedaco("s1", "um segredo-exato-123456"))?;
+            t.evento(pedaco("s2", "dois"))?;
+            t.evento(pedaco("s1", "três"))
+        })
+        .unwrap();
+        let ev = a.eventos_desde(1, 10).unwrap();
+        assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3]);
+        let j: Value = serde_json::from_slice(&ev[0].1).unwrap();
+        assert_eq!(j["dados"]["texto"], "um [mascarado:credencial]");
+        assert_eq!(j["mascarado"], true);
+        let (s1, mais) = a.eventos_da_sessao("s1", 0, 10).unwrap();
+        assert_eq!(s1.len(), 2);
+        assert!(!mais);
+        assert_eq!(a.retencao().nao_confirmados, 3);
+        a.confirmar(2).unwrap();
+        assert_eq!(a.retencao().nao_confirmados, 1);
+        let epoca = a.epoca();
+        drop(a);
+        let a = Armazenamento::abrir(&p, m, cfg(100, 300)).unwrap();
+        assert_eq!(a.epoca(), epoca);
+        assert_eq!(a.ultimo_seq(), 3);
+        assert_eq!(a.confirmado_ate(), 2);
+        // Transação que falha não deixa nada nem gasta seq.
+        let r: Res<()> = a.escrever(|t| {
+            t.evento(pedaco("s1", "x"))?;
+            Err(ErroArm {
+                cheio: true,
+                msg: "simulado".into(),
+            })
+        });
+        assert!(r.is_err());
+        assert_eq!(a.ultimo_seq(), 3);
+        a.escrever(|t| t.evento(pedaco("s1", "y"))).unwrap();
+        assert_eq!(a.ultimo_seq(), 4);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    /// Revisão (rodada 2): o lote aberto, sem `fsync`, que a reabertura
+    /// por disco cheio pode ter descartado não vira durável, e um fechamento
+    /// seguinte não o declara durável por engano.
+    #[test]
+    fn reabertura_marca_o_lote_perdido_e_nao_o_publica_como_duravel() {
+        let (raiz, p) = pastas("perdidas");
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).unwrap();
+        let rx = a.observar_duravel();
+        let estado =
+            || EventoNovo::novo("sessao.estado", Some("s"), None, json!({"estado": "livre"}));
+        // Evento de estado: fecha o lote na hora, durável.
+        a.escrever(|t| t.evento(estado())).unwrap();
+        let g1 = a.geracao_atual();
+        assert_eq!(*rx.borrow(), g1);
+
+        // Lote aberto: dois pedaços sem `fsync`.
+        a.escrever(|t| t.evento(pedaco("s", "um"))).unwrap();
+        a.escrever(|t| t.evento(pedaco("s", "dois"))).unwrap();
+        let g3 = a.geracao_atual();
+        assert_eq!(g3, g1 + 2);
+        assert_eq!(*rx.borrow(), g1, "lote aberto não é durável");
+
+        // A reabertura (disco cheio) não publica o lote que pode ter se perdido.
+        a.reabrir().unwrap();
+        assert_eq!(*rx.borrow(), g1, "reabrir publicou geração perdida");
+        assert!(
+            !a.geracao_perdida_em(0, g1),
+            "a geração durável não se perdeu"
+        );
+        assert!(a.geracao_perdida_em(g1, g1 + 1) && a.geracao_perdida_em(g3 - 1, g3));
+
+        // Reabrir de novo, com o lote vazio, não muda a faixa nem publica.
+        a.reabrir().unwrap();
+        assert_eq!(*rx.borrow(), g1);
+        assert!(a.geracao_perdida_em(g1, g3) && !a.geracao_perdida_em(g3, g3 + 1));
+
+        // O fechamento seguinte passa da faixa e publica a geração nova, que é
+        // durável de verdade; a perdida continua perdida. Uma janela que começou
+        // antes da reabertura e terminou depois dela também conta como perdida
+        // (gravação, reabertura noutra thread, gravação de outra sessão).
+        a.escrever(|t| t.evento(estado())).unwrap();
+        let g4 = a.geracao_atual();
+        assert_eq!(*rx.borrow(), g4);
+        assert!(a.geracao_perdida_em(g3 - 1, g3) && !a.geracao_perdida_em(g3, g4));
+        assert!(a.geracao_perdida_em(g1, g4));
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn degraus_e_lacuna() {
+        let (raiz, p) = pastas("degraus");
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(3, 5)).unwrap();
+        for i in 0..3 {
+            a.escrever(|t| t.evento(pedaco("s", &format!("p{i}"))))
+                .unwrap();
+        }
+        assert_eq!(a.retencao().degrau, 1);
+        for i in 3..5 {
+            a.escrever(|t| t.evento(pedaco("s", &format!("p{i}"))))
+                .unwrap();
+        }
+        assert_eq!(a.retencao().degrau, 2);
+        // Pedaços não são gravados nem ganham seq.
+        for i in 5..9 {
+            assert_eq!(
+                a.escrever(|t| t.evento(pedaco("s", &format!("p{i}"))))
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(a.ultimo_seq(), 5);
+        // Evento de estado é gravado, com a lacuna antes.
+        let fim = EventoNovo::novo(
+            "turno.fim",
+            Some("s"),
+            Some("t1"),
+            json!({"turno": "t1", "motivo": "fim"}),
+        );
+        assert_eq!(a.escrever(|t| t.evento(fim)).unwrap(), Some(7));
+        let ev = a.eventos_desde(6, 10).unwrap();
+        let l: Value = serde_json::from_slice(&ev[0].1).unwrap();
+        assert_eq!(l["nome"], "lacuna");
+        assert_eq!(l["dados"]["seq_anterior"], 5);
+        assert_eq!(l["dados"]["pedacos"], 4);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    /// Vazão da gravação em lote (entrega 8): 4 fios gravam pedaços com o
+    /// registro da sessão, como o ator da sessão, e um fio fecha o lote a
+    /// cada `PRAZO_LOTE`. `cargo test --release --lib -- --ignored vazao --nocapture`.
+    #[test]
+    #[ignore]
+    fn vazao_da_gravacao_em_lote() {
+        let (raiz, p) = pastas("vazao");
+        let a = Arc::new(
+            Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(1_000_000, 2_000_000)).unwrap(),
+        );
+        let fim = Arc::new(AtomicBool::new(false));
+        let fechador = {
+            let (a, fim) = (a.clone(), fim.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !fim.load(Ordering::SeqCst) {
+                    std::thread::sleep(PRAZO_LOTE);
+                    a.fechar_lote().unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let registro = json!({"sessao": "s", "estado": "rodando", "fila": [], "pasta": "/tmp/projeto", "agente": "falso"});
+        let t0 = std::time::Instant::now();
+        let fios: Vec<_> = (0..4)
+            .map(|f| {
+                let (a, registro) = (a.clone(), registro.clone());
+                std::thread::spawn(move || {
+                    let s = format!("s{f}");
+                    for i in 0..2500 {
+                        a.escrever(|t| {
+                            t.sessao(&s, &registro)?;
+                            t.evento(pedaco(
+                                &s,
+                                &format!("pedaço {i} com um texto de tamanho médio"),
+                            ))
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for f in fios {
+            f.join().unwrap();
+        }
+        let dt = t0.elapsed();
+        fim.store(true, Ordering::SeqCst);
+        let lotes = fechador.join().unwrap();
+        a.fechar_lote().unwrap();
+        assert_eq!(a.seq_duravel(), 10_000);
+        eprintln!(
+            "vazão: 10000 gravações em {:.2} s ({:.0}/s), {lotes} lotes fechados pelo prazo",
+            dt.as_secs_f64(),
+            10_000.0 / dt.as_secs_f64()
+        );
+        drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn comandos_e_janela() {
+        let (raiz, p) = pastas("cmd");
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).unwrap();
+        let reg = RegistroComando {
+            nome: "sessao.enviar".into(),
+            conteudo: "x".into(),
+            hora_ms: agora_ms(),
+            resposta: None,
+        };
+        a.escrever(|t| t.comando("chave-0123456789abcdef", &reg))
+            .unwrap();
+        let velho = RegistroComando { hora_ms: 1, ..reg };
+        a.escrever(|t| t.comando("chave-velha-0123456789", &velho))
+            .unwrap();
+        a.arrumar_comandos().unwrap();
+        assert!(a.comando("chave-velha-0123456789").unwrap().is_none());
+        let r = a.comando("chave-0123456789abcdef").unwrap().unwrap();
+        assert_eq!(r.resposta.unwrap().erro.unwrap().codigo, "no.interno");
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+}

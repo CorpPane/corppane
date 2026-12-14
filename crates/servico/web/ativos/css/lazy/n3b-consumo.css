@@ -1,0 +1,9 @@
+/* Consumo N3-B: limites por conta (5 h e semanal) e tokens por janela. */
+.n3b-cons-conta { gap: 10px; }
+.n3b-cons-grupo { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--linha); }
+.n3b-cons-barra { display: grid; grid-template-columns: 110px minmax(0, 1fr) 44px auto; align-items: center; gap: 10px; font-size: var(--t-apoio); }
+.n3b-cons-barra .num { text-align: right; font-variant-numeric: tabular-nums; }
+.n3b-cons-rot { color: var(--apagado); }
+.n3b-cons-resumo .n3b-cartao { gap: 2px; }
+@container coluna (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }
+@media (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }

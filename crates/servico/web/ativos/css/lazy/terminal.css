@@ -1,0 +1,196 @@
+/* Onda 3 (lazy): Terminal Interativo (100% CSP C-8 / PS-C4 / ANSI 16 cores / WCAG AA) */
+.term-aba-host, .term-aba {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--painel);
+}
+
+.term-cab, .term-entrada-barra, .term-mob-barra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--linha);
+  flex: none;
+  min-width: 0;
+}
+
+.term-cab {
+  justify-content: space-between;
+  background: var(--campo);
+}
+
+.term-grp {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.term-dims {
+  font-variant-numeric: tabular-nums;
+}
+
+.term-m73-alerta {
+  margin: 6px 10px 0;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.term-m73-alerta[hidden] {
+  display: none;
+}
+
+.term-palco {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #100e0b;
+  color: #ecebe8;
+  overflow: hidden;
+}
+
+.term-saida {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  font-family: var(--f-mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  outline: none;
+  tab-size: 4;
+}
+
+.term-saida:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: -2px;
+}
+
+.term-linha {
+  min-height: 1.45em;
+}
+
+.term-entrada-barra {
+  border-bottom: 0;
+  border-top: 1px solid var(--linha);
+  background: var(--painel);
+}
+
+.term-prompt-simb {
+  font-family: var(--f-mono);
+  font-weight: 700;
+  color: var(--apagado);
+  user-select: none;
+}
+
+.term-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 10px;
+  font-family: var(--f-mono);
+  font-size: var(--t-apoio);
+}
+
+.term-mob-barra {
+  display: none;
+  border-bottom: 0;
+  border-top: 1px solid var(--linha);
+  background: var(--campo);
+  justify-content: space-between;
+}
+
+.term-estado-faixa {
+  padding: 8px 12px;
+  border-top: 1px solid var(--linha);
+  background: var(--campo);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--t-apoio);
+  flex: none;
+}
+
+.term-estado-faixa[hidden] {
+  display: none;
+}
+
+/* ANSI básico 16 cores + negrito/esmaecido (100% CSS estático, contraste legível sobre e0b) */
+.ansi-bold { font-weight: 700; }
+.ansi-dim { opacity: 0.7; }
+.ansi-fg-0 { color: #8c897f; }
+.ansi-fg-1 { color: #ff887c; }
+.ansi-fg-2 { color: #29c090; }
+.ansi-fg-3 { color: #ffd666; }
+.ansi-fg-4 { color: #79b8ff; }
+.ansi-fg-5 { color: #d2a8ff; }
+.ansi-fg-6 { color: #76e3ea; }
+.ansi-fg-7 { color: #ecebe8; }
+.ansi-fg-8 { color: #a5a298; }
+.ansi-fg-9 { color: #ffa198; }
+.ansi-fg-10 { color: #9be9a8; }
+.ansi-fg-11 { color: #ffe58f; }
+.ansi-fg-12 { color: #a5d6ff; }
+.ansi-fg-13 { color: #e2c5ff; }
+.ansi-fg-14 { color: #a5f3fc; }
+.ansi-fg-15 { color: #ffffff; }
+
+.ansi-bg-0 { background: #242420; }
+.ansi-bg-1 { background: #5c1e1a; }
+.ansi-bg-2 { background: #19452a; }
+.ansi-bg-3 { background: #574108; }
+.ansi-bg-4 { background: #173a63; }
+.ansi-bg-5 { background: #3f225c; }
+.ansi-bg-6 { background: #12484f; }
+.ansi-bg-7 { background: #5a5851; }
+.ansi-bg-8 { background: #383832; }
+.ansi-bg-9 { background: #7a2822; }
+.ansi-bg-10 { background: #235c38; }
+.ansi-bg-11 { background: #73570e; }
+.ansi-bg-12 { background: #204e85; }
+.ansi-bg-13 { background: #552e7d; }
+.ansi-bg-14 { background: #19626b; }
+.ansi-bg-15 { background: #78756c; }
+
+.term-saida .u-oculto {
+  background: var(--vez);
+  color: var(--vez-sobre);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-weight: 700;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .term-mob-barra {
+    display: flex;
+  }
+
+  .term-cab .botao,
+  .term-entrada-barra .botao,
+  .term-mob-barra .botao {
+    min-height: 40px;
+    min-width: 40px;
+  }
+
+  .term-input {
+    font-size: 16px;
+    min-height: 40px;
+  }
+}

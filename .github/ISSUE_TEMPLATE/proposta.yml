@@ -1,0 +1,21 @@
+name: Proposta
+description: Uma mudança ou função nova.
+labels: [proposta]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Que problema isto resolve
+      description: Conte a situação concreta, antes da solução.
+    validations:
+      required: true
+  - type: textarea
+    id: ideia
+    attributes:
+      label: O que você propõe
+    validations:
+      required: true
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: O que já tentou ou considerou

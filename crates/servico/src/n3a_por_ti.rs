@@ -1,0 +1,1104 @@
+//! S1 (rotas do núcleo para a N3-A): Por ti › Dúvidas e Envios em `/api/v1`.
+//!
+//! A tela (`web/ativos/js/lazy/n3a-porti.js`) lê `GET /api/v1/por-ti/{duvidas,avisos,envios}`;
+//! só `avisos` existia (`c6_avisos.rs`). Este módulo liga as outras duas, sem armazenamento
+//! novo e sem migração:
+//!
+//! - **Dúvidas** são as linhas de `duvidas` (as mesmas do legado `/api/orq/duvidas/*` e do
+//!   contador `GET /api/orq/por-ti/resumo`), e responder chama o mesmo domínio
+//!   (`ServicoRegras::responder_duvida`), que entrega a resposta à conversa do agente.
+//! - **Envios** são as ações externas que um agente preparou e esperam a confirmação da pessoa:
+//!   no servidor, os pedidos de conector em `pendente` (`conector_chamadas`, os mesmos de
+//!   `c7_conectores.rs` e do `pedidos_conector` do resumo). Confirmar = `aprovar` (roda a
+//!   ferramenta); cancelar = `negar`. O `resumo` S-24 é o mesmo do c7 (`Pedido::resumo`).
+//!
+//! ## Contrato (`ROTAS-FALTANDO-N3A.md` §12; nenhum caderno de backend define estas rotas)
+//!
+//! | Método | Caminho | Entrada → saída |
+//! |---|---|---|
+//! | GET | `/api/v1/por-ti/duvidas?area=` | → 200 `{ok, duvidas:[{id, titulo, pergunta, opcoes, contexto, origem, agente, sessao, conversa_id, area, criada_em, criado_em, respondida, resumo, pode_responder}]}` |
+//! | POST | `/api/v1/por-ti/duvidas/{id}/responder` | `{texto \| opcao \| opcoes:[1], resumo, visto_ate_evento_id?, origem_entrada}` → 200 `{ok, duvida:{id, respondida, respondida_em, executor, item}}`; `409 duvida.ja_respondida` |
+//! | GET | `/api/v1/por-ti/envios?area=` | → 200 `{ok, envios:[{id, titulo, canal, destino, acao, previa, parametros, agente, conversa_id, area, criado_em, situacao, resumo, pode_responder}]}` |
+//! | POST | `/api/v1/por-ti/envios/{id}/responder` | `{decisao:"confirmar"\|"cancelar", resumo, origem_entrada, motivo?}` → 200 `{ok, envio:{id, situacao, estado, entregue}}`; `409 envio.ja_decidido` |
+//!
+//! - **Quem:** só pessoa (`tipo_ator == pessoa`, S-24); serviço → `403`. Conta `so_apps` ou sem
+//!   linha em `auth_contas` não tem dúvida nem envio: o `GET` devolve lista vazia (como o
+//!   `GET /por-ti/avisos` faz para conta sem linha) e o `POST` dá `403 acesso.somente_apps` /
+//!   `401`. Aparelho `leitura` lê e não responde (`403 auth.aparelho_somente_leitura`).
+//! - **Isolamento:** o item é da pessoa (`email` = identidade resolvida, a chave do legado) e da
+//!   área do item (dúvida: `duvidas.area_trabalho`, senão a da conversa, senão a da mãe; envio: a
+//!   da conversa, senão a da mãe; vazia = área da casa). A lista mostra só as áreas ativas que a
+//!   pessoa vê (`?area=` restringe a uma delas; área que ela não vê dá lista vazia, sem oráculo).
+//!   Responder exige escrita na área (`somente_leitura` → `403 acesso.somente_leitura`).
+//!   Inexistente, alheio ou de área que ela não vê: o mesmo `404`.
+//! - **S-24:** `resumo` é montado pelo servidor e tem de voltar **exato** no `POST` (comparação
+//!   em tempo constante; outro → `409 …resumo_divergente`). Na dúvida, prende id, título,
+//!   pergunta, opções e contexto; no envio, o do c7 (id, conector, ferramenta, argumentos).
+//! - **Mutação:** `X-Nucleo-Acao: 1` e `Idempotency-Key` obrigatórios; conferências e domínio
+//!   dentro de `com_idempotencia` (o replay devolve a resposta guardada; chave nova depois de
+//!   decidido → `409`). Na dúvida, `visto_ate_evento_id` passa por `api::validar_visto_ate`
+//!   (cursor `g1:<n>`; `origem_entrada = fila_offline` o exige, com TTL de 24 h). No envio,
+//!   `fila_offline` é recusada (`422 envio.fila_offline_recusada`): confirmar roda ação externa.
+//! - **Eventos:** SSE `por_ti.duvida` / `por_ti.envio` só para a pessoa, com `{tipo, id}` (sem
+//!   texto); o envio também emite `conector.pedido_decidido` (o mesmo do legado e do c7).
+
+#![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo
+)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path as AxPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use nucleo_agenda::agendados::PessoaAgenda;
+use nucleo_conectores::conectores::PessoaConector;
+use nucleo_fundacao::Recusa;
+use nucleo_regras::regras::EntradaResponderDuvida;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::Row;
+use subtle::ConstantTimeEq;
+
+use crate::api::ErroApi;
+use crate::autenticacao::Ator;
+use crate::c7_conectores::{Pedido, SQL_COLUNAS, area_efetiva, parametros, pedido_da_linha};
+use crate::i2_comum::{
+    agora_ms, com_idempotencia, exigir_acao, exigir_chave_idempotencia, exigir_humano,
+};
+use crate::nucleo::{NucleoDominio, recusa_para_erro};
+use crate::seguranca::{Credencial, Identidade};
+use crate::{Publico, Srv, util};
+
+/// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco S1 de `api_v1::ROTAS`.
+pub const ROTAS: &[(&str, &str)] = &[
+    ("GET", "/api/v1/por-ti/duvidas"),
+    ("POST", "/api/v1/por-ti/duvidas/{id}/responder"),
+    ("GET", "/api/v1/por-ti/envios"),
+    ("POST", "/api/v1/por-ti/envios/{id}/responder"),
+];
+
+/// Subconjunto de [`ROTAS`] em que o filtro não exige login: nenhum.
+pub const ROTAS_PUBLICAS: &[(&str, &str)] = &[];
+
+/// Sub-roteador da fatia, juntado em `api_v1::rotas()`.
+pub(crate) fn rotas() -> Router<Arc<Srv>> {
+    Router::new()
+        .route("/api/v1/por-ti/duvidas", get(listar_duvidas))
+        .route(
+            "/api/v1/por-ti/duvidas/{id}/responder",
+            post(responder_duvida),
+        )
+        .route("/api/v1/por-ti/envios", get(listar_envios))
+        .route(
+            "/api/v1/por-ti/envios/{id}/responder",
+            post(responder_envio),
+        )
+}
+
+/// Teto de itens devolvidos por lista (os mais novos primeiro).
+const TETO_LISTA: i64 = 200;
+/// Teto da resposta em texto (o mesmo do domínio, `regras.rs` `responder_duvida`).
+const MAX_RESPOSTA: usize = 8_000;
+/// Teto do `resumo` aceito no corpo (o do servidor tem bem menos).
+const MAX_RESUMO: usize = 1_024;
+/// Teto do `motivo` do cancelamento (o mesmo do domínio de conectores).
+const MAX_MOTIVO: usize = 500;
+/// Teto da prévia do envio (a tela corta em 20.000).
+const MAX_PREVIA: usize = 20_000;
+/// Rótulo do resumo da dúvida (S-24).
+const ROTULO_RESUMO_DUVIDA: &str = "n3a-por-ti-duvida-v1";
+/// Valores aceitos de `origem_entrada` (a tela manda `app`; a fila offline, `fila_offline`).
+const ORIGENS_ENTRADA: &[&str] = &["app", "fila_offline"];
+
+// ------------------------------------------------------------ quem chama
+
+/// Pessoa, domínio, e-mail e `usuario` da identidade (a chave de `duvidas` e
+/// `conector_chamadas`). `completo` é falso para `so_apps` e para conta sem linha.
+struct Quem<'a> {
+    ator: Ator,
+    nucleo: &'a Arc<NucleoDominio>,
+    email: String,
+    usuario: String,
+    escopo: Option<String>,
+    aparelho_leitura: bool,
+}
+
+impl Quem<'_> {
+    fn completo(&self) -> bool {
+        self.escopo.as_deref() == Some("completo")
+    }
+
+    /// Para o `POST`: conta `completo` e aparelho que não é só de leitura.
+    fn exigir_resposta(&self) -> Result<(), ErroApi> {
+        match self.escopo.as_deref() {
+            Some("completo") => {}
+            Some(_) => {
+                return Err(ErroApi::novo(
+                    403,
+                    "acesso.somente_apps",
+                    "Conta com acesso só a apps não responde dúvida nem envio.",
+                    false,
+                ));
+            }
+            None => {
+                return Err(ErroApi::novo(
+                    401,
+                    "acesso.nao_autenticado",
+                    "Conta ausente.",
+                    false,
+                ));
+            }
+        }
+        if self.aparelho_leitura {
+            return Err(ErroApi::novo(
+                403,
+                "auth.aparelho_somente_leitura",
+                "Aparelho com escopo leitura não responde dúvida nem envio.",
+                false,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn quem<'a>(
+    srv: &'a Srv,
+    ident: &Identidade,
+    cred: &Credencial,
+) -> Result<Quem<'a>, ErroApi> {
+    // S-24: serviço (ponte, token de máquina) nunca lê nem responde o Por ti.
+    let (ator, nucleo) = exigir_humano(srv, ident)?;
+    let escopo: Option<String> =
+        sqlx::query_scalar("SELECT escopo_acesso FROM auth_contas WHERE pessoa = ?1")
+            .bind(&ator.pessoa)
+            .fetch_optional(nucleo.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: consultar conta: {e}")))?;
+    let aparelho_leitura = match cred.escopo_aparelho.as_deref() {
+        None | Some("operacao" | "admin") => false,
+        Some("leitura") => true,
+        Some(_) => return Err(ErroApi::proibido("Escopo de aparelho inválido.")),
+    };
+    // C-B1: a mesma chave que o legado grava em `duvidas.email` e `conector_chamadas.email`.
+    let ident_res = nucleo
+        .areas_srv
+        .resolver_identidade_sync(&ator.pessoa)
+        .map_err(recusa_para_erro)?;
+    Ok(Quem {
+        ator,
+        nucleo,
+        email: ident_res.email,
+        usuario: ident_res.usuario,
+        escopo,
+        aparelho_leitura,
+    })
+}
+
+/// Áreas ativas que a pessoa vê, com `true` onde ela escreve (papel diferente de `somente_leitura`).
+async fn areas_da_pessoa(q: &Quem<'_>) -> Result<HashMap<String, bool>, ErroApi> {
+    let lista = q.nucleo.areas_srv.listar_para_ator(&q.ator, false).await?;
+    Ok(lista
+        .into_iter()
+        .filter(|(a, papel, _)| !a.arquivada && papel.is_some())
+        .map(|(a, papel, _)| {
+            let escreve = papel.as_deref().is_some_and(|p| p != "somente_leitura");
+            (a.id, escreve)
+        })
+        .collect())
+}
+
+/// `?area=`: ausente ou vazio = todas as que a pessoa vê; senão um id curto e ASCII seguro.
+fn area_da_consulta(q: &HashMap<String, String>) -> Result<Option<String>, ErroApi> {
+    match q.get("area").map(|a| a.trim()) {
+        None | Some("") => Ok(None),
+        Some(a)
+            if a.len() <= 64
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            Ok(Some(a.to_owned()))
+        }
+        Some(_) => Err(ErroApi::invalido("area inválida.")),
+    }
+}
+
+/// Escrita na área do item: não vê → o `404` do item; só lê → `403`.
+fn conferir_escrita(
+    areas: &HashMap<String, bool>,
+    area: &str,
+    nao_encontrado: fn() -> ErroApi,
+) -> Result<(), ErroApi> {
+    match areas.get(area) {
+        None => Err(nao_encontrado()),
+        Some(false) => Err(ErroApi::novo(
+            403,
+            "acesso.somente_leitura",
+            "Nesta área tu só lê: quem escreve nela é que responde.",
+            false,
+        )),
+        Some(true) => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------ apoio
+
+/// Por ti é dado pessoal: nunca em cache.
+fn resposta_privada(status: StatusCode, corpo: Value) -> Response {
+    let mut r = (status, axum::Json(corpo)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn duvida_nao_encontrada() -> ErroApi {
+    ErroApi::novo(
+        404,
+        "duvida.nao_encontrada",
+        "Dúvida não encontrada.",
+        false,
+    )
+}
+
+fn envio_nao_encontrado() -> ErroApi {
+    ErroApi::novo(404, "envio.nao_encontrado", "Envio não encontrado.", false)
+}
+
+fn corpo_invalido(m: &str) -> ErroApi {
+    ErroApi::novo(400, "pedido.invalido", m, false)
+}
+
+fn iguais_ct(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+/// Id do caminho: só dígitos ASCII (1..=19) e positivo; fora disso, o `404` do item.
+fn id_do_caminho(id: &str, nao_encontrado: fn() -> ErroApi) -> Result<i64, ErroApi> {
+    if id.is_empty() || id.len() > 19 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(nao_encontrado());
+    }
+    match id.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(nao_encontrado()),
+    }
+}
+
+/// Objeto JSON do corpo; `quem` → `422` (S-24: quem responde vem da sessão).
+fn mapa_do_corpo(corpo: &Bytes) -> Result<Map<String, Value>, ErroApi> {
+    let mapa: Map<String, Value> = serde_json::from_slice(corpo)
+        .map_err(|_| corpo_invalido("Corpo JSON inválido: esperado um objeto."))?;
+    if mapa.contains_key("quem") {
+        return Err(ErroApi::novo(
+            422,
+            "contrato.campo_proibido",
+            "Quem responde vem da sessão: o corpo não leva 'quem'.",
+            false,
+        ));
+    }
+    Ok(mapa)
+}
+
+fn conferir_resumo_e_origem(resumo: &str, origem: &str) -> Result<(), ErroApi> {
+    if resumo.is_empty() || resumo.chars().count() > MAX_RESUMO {
+        return Err(corpo_invalido("resumo obrigatório (até 1024 caracteres)."));
+    }
+    if !ORIGENS_ENTRADA.contains(&origem) {
+        return Err(corpo_invalido(
+            "origem_entrada inválida (use app ou fila_offline).",
+        ));
+    }
+    Ok(())
+}
+
+/// `Vec<String>` de um texto JSON de lista (o formato de `duvidas.opcoes`); outra coisa = vazio.
+fn lista_de_textos(s: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<Value>>(s)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+// ------------------------------------------------------------ Dúvidas
+
+/// Área da dúvida como o legado a situa (`nucleo_rotas_api::area_do_objeto`, `get_por_ti_resumo`).
+const SQL_DUVIDAS: &str = "SELECT d.id, d.titulo, d.pergunta, d.opcoes, d.contexto, d.origem, \
+            d.estado, d.criado_em, d.conversa_id, COALESCE(c.agente, '') AS agente, c.sessao, \
+            CASE WHEN d.area_trabalho != '' THEN d.area_trabalho \
+                 ELSE COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') END AS area \
+     FROM duvidas d \
+     LEFT JOIN conversas c ON c.id = d.conversa_id AND c.email = d.email \
+     LEFT JOIN conversas mae ON mae.id = c.mae_id";
+
+/// Linha de `duvidas` que estas rotas leem.
+struct Duvida {
+    id: i64,
+    titulo: String,
+    pergunta: String,
+    opcoes: String,
+    contexto: String,
+    origem: String,
+    estado: String,
+    criado_em: i64,
+    conversa_id: i64,
+    agente: String,
+    sessao: Option<String>,
+    area: String,
+}
+
+fn duvida_da_linha(r: &sqlx::sqlite::SqliteRow) -> Duvida {
+    Duvida {
+        id: r.try_get("id").unwrap_or(0),
+        titulo: r.try_get("titulo").unwrap_or_default(),
+        pergunta: r.try_get("pergunta").unwrap_or_default(),
+        opcoes: r.try_get("opcoes").unwrap_or_default(),
+        contexto: r.try_get("contexto").unwrap_or_default(),
+        origem: r.try_get("origem").unwrap_or_default(),
+        estado: r.try_get("estado").unwrap_or_default(),
+        criado_em: r.try_get("criado_em").unwrap_or(0),
+        conversa_id: r.try_get("conversa_id").unwrap_or(0),
+        agente: r.try_get("agente").unwrap_or_default(),
+        sessao: r.try_get::<Option<String>, _>("sessao").ok().flatten(),
+        area: r.try_get("area").unwrap_or_default(),
+    }
+}
+
+/// Resumo da dúvida (S-24), montado só pelo servidor: `"duvida <id> · <16 hex>"`, com os 16 hex
+/// do `sha256(rótulo \0 id \0 titulo \0 pergunta \0 opcoes \0 contexto)`.
+fn resumo_duvida(id: i64, titulo: &str, pergunta: &str, opcoes: &str, contexto: &str) -> String {
+    let base = format!("{ROTULO_RESUMO_DUVIDA}\0{id}\0{titulo}\0{pergunta}\0{opcoes}\0{contexto}");
+    let h = util::sha256_hex(base.as_bytes());
+    let curto = h.get(..16).unwrap_or(h.as_str());
+    format!("duvida {id} · {curto}")
+}
+
+impl Duvida {
+    fn resumo(&self) -> String {
+        resumo_duvida(
+            self.id,
+            &self.titulo,
+            &self.pergunta,
+            &self.opcoes,
+            &self.contexto,
+        )
+    }
+}
+
+/// `GET /api/v1/por-ti/duvidas`: as dúvidas abertas (e as respondidas que ainda não chegaram ao
+/// agente) da pessoa, nas áreas que ela vê.
+async fn listar_duvidas(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    Query(consulta): Query<HashMap<String, String>>,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let q = quem(&srv, &ident, &cred).await?;
+    let filtro_area = area_da_consulta(&consulta)?;
+    if !q.completo() {
+        return Ok(resposta_privada(
+            StatusCode::OK,
+            json!({ "ok": true, "duvidas": [] }),
+        ));
+    }
+    let areas = areas_da_pessoa(&q).await?;
+    let sql = format!(
+        "{SQL_DUVIDAS} WHERE d.email = ?1 AND d.estado IN ('aberta', 'respondida') \
+         ORDER BY d.id DESC LIMIT ?2"
+    );
+    let linhas = sqlx::query(&sql)
+        .bind(&q.email)
+        .bind(TETO_LISTA)
+        .fetch_all(q.nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: listar duvidas: {e}")))?;
+    let mut duvidas = Vec::with_capacity(linhas.len());
+    for r in &linhas {
+        let d = duvida_da_linha(r);
+        let area = area_efetiva(q.nucleo, &d.area);
+        let Some(&escreve) = areas.get(&area) else {
+            continue;
+        };
+        if filtro_area.as_deref().is_some_and(|f| f != area) {
+            continue;
+        }
+        let aberta = d.estado == "aberta";
+        duvidas.push(json!({
+            "id": d.id.to_string(),
+            "titulo": &d.titulo,
+            "pergunta": &d.pergunta,
+            "opcoes": lista_de_textos(&d.opcoes),
+            "contexto": &d.contexto,
+            "origem": &d.origem,
+            "agente": &d.agente,
+            "sessao": &d.sessao,
+            "conversa_id": if d.conversa_id > 0 { json!(d.conversa_id) } else { Value::Null },
+            "area": area,
+            "criada_em": d.criado_em,
+            "criado_em": d.criado_em,
+            "respondida": !aberta,
+            "resumo": d.resumo(),
+            "pode_responder": aberta && escreve && !q.aparelho_leitura,
+        }));
+    }
+    Ok(resposta_privada(
+        StatusCode::OK,
+        json!({ "ok": true, "duvidas": duvidas }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoResponderDuvida {
+    #[serde(default)]
+    texto: Option<String>,
+    /// Índice (0..) da opção em `opcoes`, ou o próprio texto da opção.
+    #[serde(default)]
+    opcao: Option<Value>,
+    /// O que a tela N3-A manda no botão de opção: `{ opcoes: [<texto da opção>] }` (exatamente uma).
+    #[serde(default)]
+    opcoes: Option<Vec<String>>,
+    resumo: String,
+    #[serde(default)]
+    visto_ate_evento_id: Option<Value>,
+    origem_entrada: String,
+}
+
+impl CorpoResponderDuvida {
+    /// Os dois campos que `api::validar_visto_ate` lê, tirados do corpo já tipado.
+    fn cursor_para_validar(&self) -> Value {
+        json!({
+            "visto_ate_evento_id": self.visto_ate_evento_id,
+            "origem_entrada": self.origem_entrada,
+        })
+    }
+}
+
+/// Resposta já resolvida contra as opções da dúvida: o texto que vai ao agente e o índice.
+#[derive(Debug, PartialEq, Eq)]
+struct RespostaEscolhida {
+    resposta: String,
+    opcao: Option<usize>,
+}
+
+/// Uma, e só uma, das três formas: `texto`, `opcao` ou `opcoes:[x]`. Opção fora da lista → `400`.
+fn escolher_resposta(
+    c: &CorpoResponderDuvida,
+    opcoes: &[String],
+) -> Result<RespostaEscolhida, ErroApi> {
+    let formas = usize::from(c.texto.is_some())
+        + usize::from(c.opcao.is_some())
+        + usize::from(c.opcoes.is_some());
+    if formas != 1 {
+        return Err(corpo_invalido(
+            "Mande texto, opcao ou opcoes (só um deles).",
+        ));
+    }
+    if let Some(t) = c.texto.as_deref() {
+        let t = t.trim();
+        if t.is_empty() || t.chars().count() > MAX_RESPOSTA {
+            return Err(corpo_invalido("texto deve ter de 1 a 8000 caracteres."));
+        }
+        return Ok(RespostaEscolhida {
+            resposta: t.to_owned(),
+            opcao: None,
+        });
+    }
+    let fora = || corpo_invalido("Opção fora das opções da dúvida.");
+    let idx = match (&c.opcao, &c.opcoes) {
+        (Some(Value::Number(n)), _) => n
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| *i < opcoes.len())
+            .ok_or_else(fora)?,
+        (Some(Value::String(s)), _) => opcoes.iter().position(|o| o == s).ok_or_else(fora)?,
+        (Some(_), _) => return Err(fora()),
+        (None, Some(lista)) => match lista.as_slice() {
+            [uma] => opcoes.iter().position(|o| o == uma).ok_or_else(fora)?,
+            _ => return Err(corpo_invalido("opcoes leva exatamente uma opção.")),
+        },
+        (None, None) => return Err(fora()),
+    };
+    let resposta = opcoes.get(idx).cloned().ok_or_else(fora)?;
+    Ok(RespostaEscolhida {
+        resposta,
+        opcao: Some(idx),
+    })
+}
+
+/// `Recusa` do domínio para o S-44 desta rota.
+fn erro_duvida(r: Recusa) -> ErroApi {
+    match r.status {
+        403 | 404 => duvida_nao_encontrada(),
+        409 => ErroApi::novo(409, "duvida.conflito", &r.mensagem, false),
+        _ => recusa_para_erro(r),
+    }
+}
+
+/// Conferências baratas, nesta ordem: existe e é da pessoa (`404`), área visível (`404`) e com
+/// escrita (`403`), ainda aberta (`409`) e o `resumo` exato (`409`, tempo constante).
+async fn conferir_duvida(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Duvida, ErroApi> {
+    let sql = format!("{SQL_DUVIDAS} WHERE d.id = ?1 AND d.email = ?2");
+    let linha = sqlx::query(&sql)
+        .bind(id)
+        .bind(&q.email)
+        .fetch_optional(q.nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: ler duvida: {e}")))?
+        .ok_or_else(duvida_nao_encontrada)?;
+    let d = duvida_da_linha(&linha);
+    let areas = areas_da_pessoa(q).await?;
+    conferir_escrita(
+        &areas,
+        &area_efetiva(q.nucleo, &d.area),
+        duvida_nao_encontrada,
+    )?;
+    match d.estado.as_str() {
+        "aberta" => {}
+        "respondida" | "entregue" => {
+            return Err(ErroApi::novo(
+                409,
+                "duvida.ja_respondida",
+                "Essa dúvida já foi respondida.",
+                false,
+            ));
+        }
+        _ => {
+            return Err(ErroApi::novo(
+                409,
+                "duvida.encerrada",
+                "Essa dúvida foi encerrada.",
+                false,
+            ));
+        }
+    }
+    if !iguais_ct(&d.resumo(), resumo) {
+        return Err(ErroApi::novo(
+            409,
+            "duvida.resumo_divergente",
+            "A dúvida não é mais a que a tela mostrou: recarregue e confira antes de responder.",
+            false,
+        ));
+    }
+    Ok(d)
+}
+
+/// `POST /api/v1/por-ti/duvidas/{id}/responder`: a resposta vai à conversa do agente pelo domínio.
+async fn responder_duvida(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let q = quem(&srv, &ident, &cred).await?;
+    exigir_acao(&cab)?;
+    q.exigir_resposta()?;
+    let chave = exigir_chave_idempotencia(&cab)?;
+    let id = id_do_caminho(&id, duvida_nao_encontrada)?;
+    let mapa = mapa_do_corpo(&corpo)?;
+    let c: CorpoResponderDuvida = serde_json::from_value(Value::Object(mapa))
+        .map_err(|_| corpo_invalido("Corpo JSON com tipo errado ou campo desconhecido."))?;
+    conferir_resumo_e_origem(&c.resumo, &c.origem_entrada)?;
+    // Cursor `g1:<n>` já entregue a esta pessoa; `fila_offline` exige e confere o TTL. Uma fonte
+    // só: o struct tipado (o `validar_visto_ate` lê os dois campos deste objeto).
+    crate::api::validar_visto_ate(&srv, &q.ator, &c.cursor_para_validar())?;
+    // Corpo sem segredo: sha256 do corpo cru.
+    let resumo_idem = util::sha256_hex(&corpo);
+    let rota = format!("/api/v1/por-ti/duvidas/{id}/responder");
+    let pessoa = q.ator.pessoa.clone();
+    let srv_r: &Srv = &srv;
+    com_idempotencia(
+        srv_r,
+        &pessoa,
+        "POST",
+        &rota,
+        &chave,
+        &resumo_idem,
+        || async move {
+            let d = conferir_duvida(&q, id, &c.resumo).await?;
+            let escolha = escolher_resposta(&c, &lista_de_textos(&d.opcoes))?;
+            let p = PessoaAgenda {
+                email: q.email.clone(),
+                nome: q.ator.nome.clone(),
+                via: "tela".to_owned(),
+                usuario: q.usuario.clone(),
+                eh_ponte: false,
+            };
+            let ent = EntradaResponderDuvida {
+                resposta: escolha.resposta,
+                opcao: escolha.opcao,
+                jeito: None,
+            };
+            let res = q
+                .nucleo
+                .regras_vivas()
+                .await
+                .map_err(recusa_para_erro)?
+                .responder_duvida(&p, d.id, &ent, agora_ms())
+                .await
+                .map_err(erro_duvida)?;
+            if res.executor {
+                // C6-26.1: a resposta é para o executor da rotina; o despacho acorda na hora.
+                crate::c6_despacho_duvidas::acordar(srv_r);
+            }
+            srv_r.avisar(
+                "por_ti.duvida",
+                json!({ "tipo": "respondida", "id": d.id.to_string() }),
+                Publico::Pessoa(q.ator.pessoa.clone()),
+            );
+            Ok(resposta_privada(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "duvida": {
+                        "id": d.id.to_string(),
+                        "respondida": true,
+                        "respondida_em": res.respondida_em,
+                        "executor": res.executor,
+                        "item": res.item,
+                    },
+                }),
+            ))
+        },
+    )
+    .await
+}
+
+// ------------------------------------------------------------ Envios
+
+/// Prévia do envio: os argumentos da chamada em JSON legível, cortada no teto da tela.
+fn previa_envio(argumentos: &str) -> String {
+    let v = parametros(argumentos);
+    let txt = serde_json::to_string_pretty(&v).unwrap_or_default();
+    if txt.chars().count() > MAX_PREVIA {
+        txt.chars().take(MAX_PREVIA).collect()
+    } else {
+        txt
+    }
+}
+
+/// `GET /api/v1/por-ti/envios`: as ações externas pendentes da pessoa, nas áreas que ela vê.
+async fn listar_envios(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    Query(consulta): Query<HashMap<String, String>>,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let q = quem(&srv, &ident, &cred).await?;
+    let filtro_area = area_da_consulta(&consulta)?;
+    if !q.completo() {
+        return Ok(resposta_privada(
+            StatusCode::OK,
+            json!({ "ok": true, "envios": [] }),
+        ));
+    }
+    let areas = areas_da_pessoa(&q).await?;
+    let sql = format!(
+        "{SQL_COLUNAS} WHERE p.email = ?1 AND p.estado = 'pendente' ORDER BY p.id DESC LIMIT ?2"
+    );
+    let linhas = sqlx::query(&sql)
+        .bind(&q.email)
+        .bind(TETO_LISTA)
+        .fetch_all(q.nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: listar envios: {e}")))?;
+    let mut envios = Vec::with_capacity(linhas.len());
+    for r in &linhas {
+        let p = pedido_da_linha(r);
+        let area = area_efetiva(q.nucleo, &p.area);
+        let Some(&escreve) = areas.get(&area) else {
+            continue;
+        };
+        if filtro_area.as_deref().is_some_and(|f| f != area) {
+            continue;
+        }
+        let nome: String = r.try_get("conector_nome").unwrap_or_default();
+        let conector = if nome.is_empty() {
+            if p.slug.is_empty() {
+                "conector apagado".to_owned()
+            } else {
+                p.slug.clone()
+            }
+        } else {
+            nome
+        };
+        envios.push(json!({
+            "id": p.id.to_string(),
+            "titulo": format!("{} em {conector}", p.ferramenta),
+            "canal": "conector",
+            "destino": &conector,
+            "conector_slug": &p.slug,
+            "acao": &p.ferramenta,
+            "previa": previa_envio(&p.argumentos),
+            "parametros": parametros(&p.argumentos),
+            "agente": r.try_get::<String, _>("agente").unwrap_or_default(),
+            "conversa_id": r.try_get::<Option<i64>, _>("conversa_id").ok().flatten(),
+            "area": area,
+            "criado_em": r.try_get::<i64, _>("criado_em").unwrap_or(0),
+            "situacao": "pendente",
+            "resumo": p.resumo(),
+            "pode_responder": escreve && !q.aparelho_leitura,
+        }));
+    }
+    Ok(resposta_privada(
+        StatusCode::OK,
+        json!({ "ok": true, "envios": envios }),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum DecisaoEnvio {
+    Confirmar,
+    Cancelar,
+}
+
+impl DecisaoEnvio {
+    fn situacao(self) -> &'static str {
+        match self {
+            DecisaoEnvio::Confirmar => "confirmado",
+            DecisaoEnvio::Cancelar => "cancelado",
+        }
+    }
+
+    /// Rótulo do evento `conector.pedido_decidido` (o mesmo vocabulário do c7).
+    fn rotulo_conector(self) -> &'static str {
+        match self {
+            DecisaoEnvio::Confirmar => "permitir",
+            DecisaoEnvio::Cancelar => "negar",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoResponderEnvio {
+    decisao: DecisaoEnvio,
+    resumo: String,
+    origem_entrada: String,
+    /// Motivo do cancelamento (o domínio leva à conversa do agente). Só com `cancelar`.
+    #[serde(default)]
+    motivo: Option<String>,
+}
+
+fn ler_corpo_envio(corpo: &Bytes) -> Result<CorpoResponderEnvio, ErroApi> {
+    let mapa = mapa_do_corpo(corpo)?;
+    let c: CorpoResponderEnvio = serde_json::from_value(Value::Object(mapa))
+        .map_err(|_| corpo_invalido("Corpo JSON com tipo errado ou campo desconhecido."))?;
+    conferir_resumo_e_origem(&c.resumo, &c.origem_entrada)?;
+    // Confirmar um envio roda uma ação externa sem volta: não sai de fila offline. O envio não
+    // tem cursor `g1:<n>` próprio que prove o que a pessoa viu (a trava é o `resumo`), então a
+    // fila é recusada em vez de aceita sem a trava do TTL.
+    if c.origem_entrada == "fila_offline" {
+        return Err(ErroApi::novo(
+            422,
+            "envio.fila_offline_recusada",
+            "Envio não se decide pela fila offline: confirme com a tela aberta.",
+            false,
+        ));
+    }
+    if let Some(m) = c.motivo.as_deref()
+        && (c.decisao != DecisaoEnvio::Cancelar
+            || m.chars().count() > MAX_MOTIVO
+            || m.chars().any(|ch| ch.is_control() && ch != '\n'))
+    {
+        return Err(corpo_invalido(
+            "Motivo só com 'cancelar', até 500 caracteres e sem caracteres de controle.",
+        ));
+    }
+    Ok(c)
+}
+
+/// `Recusa` do domínio de conectores para o S-44 desta rota.
+fn erro_envio(r: Recusa) -> ErroApi {
+    match r.status {
+        403 | 404 => envio_nao_encontrado(),
+        409 => ErroApi::novo(409, "envio.conflito", &r.mensagem, false),
+        _ => recusa_para_erro(r),
+    }
+}
+
+/// Conferências baratas, nesta ordem: existe e é da pessoa (`404`), área visível (`404`) e com
+/// escrita (`403`), ainda pendente (`409`) e o `resumo` exato (`409`, tempo constante).
+async fn conferir_envio(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Pedido, ErroApi> {
+    let sql = format!("{SQL_COLUNAS} WHERE p.id = ?1 AND p.email = ?2");
+    let linha = sqlx::query(&sql)
+        .bind(id)
+        .bind(&q.email)
+        .fetch_optional(q.nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: ler envio: {e}")))?
+        .ok_or_else(envio_nao_encontrado)?;
+    let p = pedido_da_linha(&linha);
+    let areas = areas_da_pessoa(q).await?;
+    conferir_escrita(
+        &areas,
+        &area_efetiva(q.nucleo, &p.area),
+        envio_nao_encontrado,
+    )?;
+    match p.estado.as_str() {
+        "pendente" => {}
+        "vencido" => {
+            return Err(ErroApi::novo(
+                409,
+                "envio.vencido",
+                "Esse envio venceu (ficou mais de 24 h sem decisão).",
+                false,
+            ));
+        }
+        _ => {
+            return Err(ErroApi::novo(
+                409,
+                "envio.ja_decidido",
+                "Esse envio já foi decidido.",
+                false,
+            ));
+        }
+    }
+    if !iguais_ct(&p.resumo(), resumo) {
+        return Err(ErroApi::novo(
+            409,
+            "envio.resumo_divergente",
+            "O envio não é mais o que a tela mostrou: recarregue e confira antes de responder.",
+            false,
+        ));
+    }
+    Ok(p)
+}
+
+/// `POST /api/v1/por-ti/envios/{id}/responder`: confirmar (roda a ferramenta) ou cancelar.
+async fn responder_envio(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let q = quem(&srv, &ident, &cred).await?;
+    exigir_acao(&cab)?;
+    q.exigir_resposta()?;
+    let chave = exigir_chave_idempotencia(&cab)?;
+    let id = id_do_caminho(&id, envio_nao_encontrado)?;
+    let c = ler_corpo_envio(&corpo)?;
+    // Corpo sem segredo: sha256 do corpo cru.
+    let resumo_idem = util::sha256_hex(&corpo);
+    let rota = format!("/api/v1/por-ti/envios/{id}/responder");
+    let pessoa = q.ator.pessoa.clone();
+    let srv_r: &Srv = &srv;
+    com_idempotencia(
+        srv_r,
+        &pessoa,
+        "POST",
+        &rota,
+        &chave,
+        &resumo_idem,
+        || async move {
+            let p = conferir_envio(&q, id, &c.resumo).await?;
+            let pc = PessoaConector {
+                email: q.email.clone(),
+                nome: q.ator.nome.clone(),
+                via: "tela".to_owned(),
+            };
+            let t = agora_ms();
+            let res = match c.decisao {
+                DecisaoEnvio::Confirmar => q.nucleo.conectores.aprovar(&pc, p.id, t).await,
+                DecisaoEnvio::Cancelar => {
+                    q.nucleo
+                        .conectores
+                        .negar(&pc, p.id, c.motivo.as_deref(), t)
+                        .await
+                }
+            }
+            .map_err(erro_envio)?;
+            q.nucleo.emitir_aviso_orq(
+                "conector.pedido_decidido",
+                &area_efetiva(q.nucleo, &p.area),
+                Some(q.email.clone()),
+                json!({ "id": p.id, "decisao": c.decisao.rotulo_conector() }),
+            );
+            srv_r.avisar(
+                "por_ti.envio",
+                json!({ "tipo": c.decisao.situacao(), "id": p.id.to_string() }),
+                Publico::Pessoa(q.ator.pessoa.clone()),
+            );
+            Ok(resposta_privada(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "envio": {
+                        "id": p.id.to_string(),
+                        "situacao": c.decisao.situacao(),
+                        "estado": res.estado,
+                        "entregue": res.entregue,
+                    },
+                }),
+            ))
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod testes {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn corpo_duvida(v: Value) -> CorpoResponderDuvida {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn id_do_caminho_so_aceita_positivo_em_digitos() {
+        assert_eq!(id_do_caminho("42", duvida_nao_encontrada).ok(), Some(42));
+        for ruim in ["", "0", "-1", "1a", " 1", "99999999999999999999", "x1"] {
+            let e = id_do_caminho(ruim, envio_nao_encontrado).err().unwrap();
+            assert_eq!((e.status, e.codigo.as_str()), (404, "envio.nao_encontrado"));
+        }
+    }
+
+    #[test]
+    fn resumo_da_duvida_prende_o_que_a_pessoa_viu() {
+        let a = resumo_duvida(1, "t", "p?", r#"["a","b"]"#, "ctx");
+        assert!(a.starts_with("duvida 1 · "));
+        assert_eq!(a, resumo_duvida(1, "t", "p?", r#"["a","b"]"#, "ctx"));
+        assert_ne!(a, resumo_duvida(2, "t", "p?", r#"["a","b"]"#, "ctx"));
+        assert_ne!(a, resumo_duvida(1, "t", "p!", r#"["a","b"]"#, "ctx"));
+        assert_ne!(a, resumo_duvida(1, "t", "p?", r#"["a"]"#, "ctx"));
+        assert_ne!(a, resumo_duvida(1, "t", "p?", r#"["a","b"]"#, "outro"));
+    }
+
+    #[test]
+    fn resposta_aceita_uma_forma_so_e_opcao_da_lista() {
+        let ops = vec!["sim".to_owned(), "não".to_owned()];
+        let base = |extra: Value| {
+            let mut m = json!({ "resumo": "r", "origem_entrada": "app" });
+            if let (Value::Object(a), Value::Object(b)) = (&mut m, extra) {
+                a.extend(b);
+            }
+            corpo_duvida(m)
+        };
+        let r = escolher_resposta(&base(json!({ "texto": "  ok  " })), &ops).unwrap();
+        assert_eq!(
+            r,
+            RespostaEscolhida {
+                resposta: "ok".into(),
+                opcao: None
+            }
+        );
+        let r = escolher_resposta(&base(json!({ "opcao": 1 })), &ops).unwrap();
+        assert_eq!(
+            r,
+            RespostaEscolhida {
+                resposta: "não".into(),
+                opcao: Some(1)
+            }
+        );
+        let r = escolher_resposta(&base(json!({ "opcao": "sim" })), &ops).unwrap();
+        assert_eq!(r.opcao, Some(0));
+        let r = escolher_resposta(&base(json!({ "opcoes": ["não"] })), &ops).unwrap();
+        assert_eq!(r.opcao, Some(1));
+        for ruim in [
+            json!({}),
+            json!({ "texto": "a", "opcao": 0 }),
+            json!({ "texto": "   " }),
+            json!({ "opcao": 2 }),
+            json!({ "opcao": -1 }),
+            json!({ "opcao": "talvez" }),
+            json!({ "opcao": true }),
+            json!({ "opcoes": [] }),
+            json!({ "opcoes": ["sim", "não"] }),
+            json!({ "opcoes": ["talvez"] }),
+        ] {
+            let e = escolher_resposta(&base(ruim.clone()), &ops).err();
+            assert_eq!(e.map(|e| e.status), Some(400), "{ruim}");
+        }
+    }
+
+    #[test]
+    fn corpo_da_duvida_recusa_campo_desconhecido_e_quem() {
+        let b = |s: &str| Bytes::from(s.to_owned());
+        let e = mapa_do_corpo(&b(
+            r#"{"texto":"a","resumo":"r","origem_entrada":"app","quem":"x"}"#,
+        ));
+        assert_eq!(e.err().map(|e| e.status), Some(422));
+        let v: Value = serde_json::from_str(
+            r#"{"texto":"a","resumo":"r","origem_entrada":"app","jeito":"executar"}"#,
+        )
+        .unwrap();
+        assert!(serde_json::from_value::<CorpoResponderDuvida>(v).is_err());
+        assert_eq!(
+            conferir_resumo_e_origem("r", "teclado")
+                .err()
+                .map(|e| e.status),
+            Some(400)
+        );
+        assert_eq!(
+            conferir_resumo_e_origem("", "app").err().map(|e| e.status),
+            Some(400)
+        );
+        assert!(conferir_resumo_e_origem("r", "fila_offline").is_ok());
+    }
+
+    #[test]
+    fn corpo_do_envio_confere_decisao_e_motivo() {
+        let b = |s: &str| Bytes::from(s.to_owned());
+        let ok = ler_corpo_envio(&b(
+            r#"{"decisao":"cancelar","resumo":"r","origem_entrada":"app","motivo":"não"}"#,
+        ))
+        .unwrap();
+        assert_eq!(ok.decisao, DecisaoEnvio::Cancelar);
+        for ruim in [
+            r#"{"decisao":"permitir","resumo":"r","origem_entrada":"app"}"#,
+            r#"{"decisao":"confirmar","resumo":"r","origem_entrada":"app","motivo":"m"}"#,
+            r#"{"decisao":"confirmar","resumo":"","origem_entrada":"app"}"#,
+            r#"{"decisao":"confirmar","resumo":"r"}"#,
+            r#"{"decisao":"confirmar","resumo":"r","origem_entrada":"app","pedido_id":"1"}"#,
+        ] {
+            assert_eq!(
+                ler_corpo_envio(&b(ruim)).err().map(|e| e.status),
+                Some(400),
+                "{ruim}"
+            );
+        }
+        let e = ler_corpo_envio(&b(
+            r#"{"decisao":"confirmar","resumo":"r","origem_entrada":"app","quem":"x"}"#,
+        ));
+        assert_eq!(e.err().map(|e| e.status), Some(422));
+        for decisao in ["confirmar", "cancelar"] {
+            let e = ler_corpo_envio(&b(&format!(
+                r#"{{"decisao":"{decisao}","resumo":"r","origem_entrada":"fila_offline"}}"#
+            )))
+            .err()
+            .unwrap();
+            assert_eq!(
+                (e.status, e.codigo.as_str()),
+                (422, "envio.fila_offline_recusada")
+            );
+        }
+    }
+
+    #[test]
+    fn previa_e_lista_de_opcoes_toleram_lixo() {
+        assert_eq!(lista_de_textos("nao json"), Vec::<String>::new());
+        assert_eq!(lista_de_textos(r#"["a",1,"b"]"#), vec!["a", "b"]);
+        assert_eq!(previa_envio("[1,2]"), "{}");
+        assert!(previa_envio(r#"{"para":"x"}"#).contains("\"para\""));
+    }
+}

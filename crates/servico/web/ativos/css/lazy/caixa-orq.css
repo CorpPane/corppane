@@ -1,0 +1,464 @@
+/* Paridade completa da Caixa do CorpPane com o Orquestrador (modo roteado, @funcionário,
+   Onde, Modelo/Esforço/Forçar, Agendar inline, Ajustes do roteador e fila de itens).
+   Usa exclusivamente tokens da paleta (claro/escuro), sem transição genérica nem estilo inline.
+   No celular (360-430 px): campos >= 16 px, alvos de toque >= 40 px e zero rolagem horizontal. */
+
+/* ---------- grupo de seletores inline da Caixa roteada ---------- */
+.caixa-orq-escolhas {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.caixa-orq-escolha {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  min-height: var(--alt-p);
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+}
+
+.caixa-orq-escolha-rot {
+  font-weight: 600;
+  color: var(--texto-2);
+  white-space: nowrap;
+  flex: none;
+}
+
+.caixa-orq-av {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.caixa-orq-sel {
+  width: auto;
+  min-width: 0;
+  max-width: 220px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--texto);
+  font-family: var(--f-texto);
+  font-size: var(--t-apoio);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.caixa-orq-sel option {
+  background: var(--painel);
+  color: var(--texto);
+}
+
+.caixa-orq-sel:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: 1px;
+}
+
+.caixa-orq-sel-esforco {
+  max-width: 210px;
+  border-left: 1px solid var(--linha);
+  border-radius: 0;
+  padding-left: 8px;
+}
+
+/* ---------- checkbox Forçar (por pedido) ---------- */
+.caixa-orq-forcar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  min-height: 26px;
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-1);
+  background: var(--painel);
+  color: var(--texto);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+.caixa-orq-forcar input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--marca);
+  flex: none;
+}
+
+.caixa-orq-forcar.ativo {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+/* ---------- botão Agendar ativo ---------- */
+.compor [data-acao="agendar"][aria-expanded="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+/* ---------- barra inline de agendamento (.caixa-quando) ---------- */
+.caixa-quando {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  min-width: 0;
+}
+
+.caixa-quando-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+}
+
+.caixa-quando-tit {
+  font-weight: 600;
+  color: var(--texto);
+}
+
+.caixa-quando-nota {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- painel recolhível Ajustes do roteador ---------- */
+.caixa-ajustes {
+  padding-top: 8px;
+  border-top: 1px dashed var(--linha);
+  min-width: 0;
+}
+
+.caixa-ajustes > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  cursor: pointer;
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  list-style: none;
+}
+
+.caixa-ajustes > summary::-webkit-details-marker {
+  display: none;
+}
+
+.caixa-ajustes > summary::before {
+  display: none;
+  content: none;
+}
+
+.caixa-ajustes > summary:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.caixa-ajustes-ind {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+
+.caixa-ajustes[data-roteador="parado"] .caixa-ajustes-ind {
+  background: var(--vez-led);
+}
+
+.caixa-ajustes-resumo {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  flex: 1 1 auto;
+}
+
+.caixa-ajustes-seta {
+  flex: none;
+  color: var(--apagado);
+  transition: transform 140ms ease-out;
+}
+
+.caixa-ajustes[open] .caixa-ajustes-seta {
+  transform: rotate(180deg);
+}
+
+.caixa-ajustes-corpo {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  min-width: 0;
+}
+
+.caixa-ajustes-linha {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.caixa-ajustes-campo {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.caixa-ajustes-campo .campo {
+  width: 100%;
+  min-width: 0;
+}
+
+.caixa-ajustes-checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.caixa-ajustes-chk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.caixa-ajustes-chk input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--marca);
+  flex: none;
+}
+
+.caixa-ajustes-chk[data-desabilitado="1"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Opção travada ligada (entrega pelo servidor): continua lida como marcada, só não é clicável. */
+.caixa-ajustes-chk[data-travado="1"] {
+  color: var(--texto-2);
+  cursor: default;
+}
+
+.caixa-ajustes-nota {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+}
+
+.caixa-ajustes-nota.alerta-modo {
+  border-color: var(--vez-linha);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
+}
+
+/* ---------- aviso pós-agendamento / pós-envio ---------- */
+.caixa-agendou {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--ok-linha);
+  border-radius: var(--raio-2);
+  background: var(--ok-suave);
+  color: var(--ok-texto);
+  font-size: var(--t-apoio);
+  min-width: 0;
+}
+
+.caixa-agendou-txt {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- faixa de itens roteados da Caixa ---------- */
+.caixa-itens-orq {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.caixa-itens-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.caixa-itens-lista {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.caixa-item-orq {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.caixa-item-topo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.caixa-item-texto {
+  margin: 0;
+  color: var(--texto);
+  font-size: var(--t-texto);
+  overflow-wrap: anywhere;
+}
+
+.caixa-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  min-width: 0;
+}
+
+.caixa-item-erro {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--erro-texto);
+  overflow-wrap: anywhere;
+}
+
+.caixa-item-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* ---------- modo roteado: oculta seletores duplicados de modelo/esforço em Opções ---------- */
+.compor.caixa-modo-roteado .caixa-par-direto {
+  display: none;
+}
+
+/* ---------- celular (360-430 px) e toque ---------- */
+@media (max-width: 720px), (pointer: coarse) {
+  .caixa-orq-escolhas {
+    flex-basis: 100%;
+  }
+
+  .caixa-orq-escolha {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    padding: 4px 8px;
+    min-height: 40px;
+  }
+
+  .caixa-orq-sel,
+  .caixa-orq-sel-esforco {
+    flex: 1 1 130px;
+    max-width: none;
+    min-height: 40px;
+    font-size: 16px;
+  }
+
+  .caixa-orq-sel-esforco {
+    border-left: 0;
+    padding-left: 6px;
+  }
+
+  .caixa-orq-forcar {
+    min-height: 40px;
+    padding: 0 10px;
+  }
+
+  .caixa-orq-forcar input,
+  .caixa-ajustes-chk input {
+    width: 18px;
+    height: 18px;
+  }
+
+  .caixa-ajustes > summary {
+    min-height: 40px;
+  }
+
+  .caixa-ajustes-chk {
+    min-height: 40px;
+  }
+
+  .caixa-ajustes-campo .campo {
+    font-size: 16px;
+    min-height: 40px;
+  }
+
+  .caixa-quando-cab .botao,
+  .caixa-agendou .botao,
+  .caixa-item-acoes .botao {
+    min-height: 40px;
+  }
+}
+
+@media (max-width: 430px) {
+  .caixa-quando {
+    padding: 10px;
+  }
+
+  .caixa-ajustes-linha,
+  .caixa-ajustes-checks {
+    grid-template-columns: 1fr;
+  }
+
+  .caixa-item-acoes .botao {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caixa-orq-forcar,
+  .caixa-ajustes-seta {
+    transition: none;
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "_leia": "Fonte única de 'quantos produtos temos'. Conferir: node scripts/montar-estrutura.mjs conferir",
+  "_kinds": {
+    "product": "roda ou vende sozinho: é isto que conta como produto",
+    "component": "peça de outro produto; canonical aponta o dono",
+    "plan": "documentado, ainda não construído",
+    "alias": "slug duplicado de outro; canonical aponta o de verdade",
+    "arquivado": "versão congelada guardada como referência",
+    "doc": "pesquisa, decisão ou relatório: nunca foi produto",
+    "temp": "temporário, pode sumir"
+  },
+  "itens": {}
+}

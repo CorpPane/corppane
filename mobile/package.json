@@ -1,0 +1,39 @@
+{
+  "name": "@orquestrador/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Casca mobile Capacitor 8.6 (iOS/Android) do Orquestrador com pacote local, cliente HTTP/SSE nativo e ponte window.orquestradorNativo.",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "author": "Nerd Software House LTDA",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "empacotar": "node scripts/empacotar-web.mjs",
+    "empacotar:checar": "node scripts/empacotar-web.mjs --checar",
+    "test": "node --test ../mobile-testes/*.test.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.0",
+    "@capacitor/core": "8.6.0",
+    "@capacitor/ios": "8.6.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.0"
+  },
+  "orquestrador": {
+    "capacitor": "8.6.x",
+    "android": {
+      "compileSdk": 36,
+      "targetSdk": 36,
+      "minSdk": 26,
+      "systemBars": true
+    },
+    "ios": {
+      "packageManager": "spm",
+      "xcode": "26",
+      "deploymentTarget": "16.0"
+    }
+  }
+}

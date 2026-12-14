@@ -1,0 +1,28 @@
+{
+  "id": "/",
+  "name": "CorpPane",
+  "short_name": "CorpPane",
+  "description": "CorpPane: caixa de pedidos, permissões, conversas ao vivo e máquinas.",
+  "lang": "pt-BR",
+  "start_url": "/caixa",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#efece7",
+  "theme_color": "#23211d",
+  "icons": [
+    { "src": "/ativos/pwa/lazy/icone-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/ativos/pwa/lazy/icone-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/ativos/pwa/lazy/icone-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Novo pedido", "url": "/caixa?foco=compor" },
+    { "name": "Por ti", "url": "/por-ti" },
+    { "name": "Conversas", "url": "/conversas" }
+  ],
+  "share_target": {
+    "action": "/compartilhar/receber",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": { "title": "title", "text": "text", "url": "url", "files": [{ "name": "arquivos", "accept": ["*/*"] }] }
+  }
+}
