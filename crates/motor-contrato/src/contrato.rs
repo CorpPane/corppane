@@ -296,11 +296,21 @@ pub struct CargaNo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_disponivel_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_cpu_some10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_mem_some10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disco_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disco_livre_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disco_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rede_rx_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rede_tx_bps: Option<u64>,
     pub fila_local: u32,
     pub tetos: TetosCarga,
     pub saturado: bool,
@@ -716,6 +726,12 @@ pub const COMANDOS: &[Comando] = &[
         nome: "revisor.perguntar",
         muda_estado: false,
     },
+    // Leo: login de CLI do nó com o token do cofre. Não muda estado do contrato (nada no
+    // M-17): o token não vem no comando, o nó o puxa por `credencial_cli.obter`.
+    Comando {
+        nome: "cli.login",
+        muda_estado: false,
+    },
 ];
 
 /// Pedidos que o nó faz ao servidor (seção 7 da especificação, revisão 7 e revisão 11).
@@ -728,6 +744,7 @@ pub const PEDIDOS_DO_NO: &[&str] = &[
     "repasse.abrir",
     "repasse.ler",
     "repasse.cancelar",
+    "credencial_cli.obter",
 ];
 
 /// Um evento do nó (seção 6 da especificação).

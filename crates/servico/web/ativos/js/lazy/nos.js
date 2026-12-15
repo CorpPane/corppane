@@ -451,20 +451,58 @@ export class VistaNos {
   }
 }
 
+function fmtTaxaBps(v) {
+  if (!Number.isFinite(v)) return '—';
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)} MB/s`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(0)} kB/s`;
+  return `${Math.round(v)} B/s`;
+}
+
 function detalheEstado(e) {
   const pol = e.politica && typeof e.politica === 'object' ? e.politica : null;
   const lim = e.limites && typeof e.limites === 'object' ? e.limites : null;
   const ci = e.config_imposta && typeof e.config_imposta === 'object' ? e.config_imposta : null;
+  const cg = e.carga && typeof e.carga === 'object' ? e.carga : null;
   const itens = [
     ['Motor', txt(e.motor, '—')],
     ['Sessões abertas', Number.isFinite(e.sessoes_abertas) ? String(e.sessoes_abertas) : '—'],
     ['Sessões rodando', Number.isFinite(e.sessoes_rodando) ? String(e.sessoes_rodando) : '—'],
     ['Sessões acordadas', Number.isFinite(e.sessoes_acordadas) ? String(e.sessoes_acordadas) : '—'],
     ['Memória', Number.isFinite(e.memoria_bytes) ? bytes(e.memoria_bytes) : '—'],
+  ];
+  if (cg) {
+    if (Number.isFinite(cg.cpu_pct)) itens.push(['CPU', `${Math.round(cg.cpu_pct)}%`]);
+    const ramPct = Number.isFinite(cg.ram_pct)
+      ? cg.ram_pct
+      : (Number.isFinite(cg.mem_total_bytes) && cg.mem_total_bytes > 0 && Number.isFinite(cg.mem_disponivel_bytes)
+        ? ((cg.mem_total_bytes - cg.mem_disponivel_bytes) / cg.mem_total_bytes) * 100
+        : null);
+    if (ramPct != null) {
+      const detRam = Number.isFinite(cg.mem_total_bytes) && Number.isFinite(cg.mem_disponivel_bytes)
+        ? ` (${bytes(Math.max(0, cg.mem_total_bytes - cg.mem_disponivel_bytes))} / ${bytes(cg.mem_total_bytes)})`
+        : '';
+      itens.push(['RAM', `${Math.round(ramPct)}%${detRam}`]);
+    }
+    const discoPct = Number.isFinite(cg.disco_pct)
+      ? cg.disco_pct
+      : (Number.isFinite(cg.disco_total_bytes) && cg.disco_total_bytes > 0 && Number.isFinite(cg.disco_livre_bytes)
+        ? ((cg.disco_total_bytes - cg.disco_livre_bytes) / cg.disco_total_bytes) * 100
+        : null);
+    if (discoPct != null) {
+      const detDisco = Number.isFinite(cg.disco_livre_bytes) ? ` (${bytes(cg.disco_livre_bytes)} livres)` : '';
+      itens.push(['Disco', `${Math.round(discoPct)}%${detDisco}`]);
+    } else if (Number.isFinite(cg.disco_livre_bytes)) {
+      itens.push(['Disco livre', bytes(cg.disco_livre_bytes)]);
+    }
+    if (Number.isFinite(cg.rede_rx_bps) || Number.isFinite(cg.rede_tx_bps)) {
+      itens.push(['Rede', `↓ ${fmtTaxaBps(cg.rede_rx_bps || 0)} · ↑ ${fmtTaxaBps(cg.rede_tx_bps || 0)}`]);
+    }
+  }
+  itens.push(
     ['Impõe limites', lim ? `${lim.por_sessao ? 'por sessão' : 'sem limite por sessão'} · ${lim.no ? 'no nó' : 'sem limite no nó'}` : 'não informado'],
     ['Configuração imposta', ci ? (ci.ativa === true ? 'ativa' : ci.ativa === false ? 'não' : 'não sabe dizer') : 'não informado'],
     ['Política', pol ? (pol.valida ? 'válida' : `inválida${pol.motivo ? `: ${txt(pol.motivo)}` : ''}`) : 'não informado'],
-  ];
+  );
   const agentes = Array.isArray(e.agentes) ? e.agentes : [];
   const perfis = Array.isArray(e.perfis) ? e.perfis : [];
   return h('div',

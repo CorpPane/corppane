@@ -5852,11 +5852,9 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         .collect::<String>();
     let conta_chave = conta_id_opt.as_deref().unwrap_or("");
 
-    let funcionario = srv
-        .banco
-        .ler::<Value>(SESSOES, sessao_id)
-        .ok()
-        .flatten()
+    let sess_val = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
+    let funcionario = sess_val
+        .as_ref()
         .and_then(|s| {
             s["delegacao"]["para"]
                 .as_str()
@@ -5865,6 +5863,7 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                 .map(|x| x.trim().chars().take(64).collect::<String>())
         })
         .unwrap_or_default();
+    let origem_consumo = classificar_origem_consumo(sess_val.as_ref(), dados);
 
     let pessoa_existe: Option<String> =
         sqlx::query_scalar("SELECT pessoa FROM auth_contas WHERE pessoa = ?1")
@@ -5918,6 +5917,39 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         .bind(&funcionario)
         .execute(pool)
         .await;
+
+        // Fatia 2: contabiliza também por origem (`chat`, `rotina`, `script`, `subchat`).
+        let _ = sqlx::query(
+            "INSERT INTO agentes_consumo_origem_diario \
+             (dia, pessoa, origem, provedor, modelo, \
+              turnos, sessoes, tokens_entrada, tokens_saida, tokens_cache_lida, \
+              tokens_cache_gravada, custo_micros, atualizado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(dia, pessoa, origem, provedor, modelo) DO UPDATE SET \
+                 turnos = agentes_consumo_origem_diario.turnos + 1, \
+                 sessoes = agentes_consumo_origem_diario.sessoes + excluded.sessoes, \
+                 tokens_entrada = agentes_consumo_origem_diario.tokens_entrada + excluded.tokens_entrada, \
+                 tokens_saida = agentes_consumo_origem_diario.tokens_saida + excluded.tokens_saida, \
+                 tokens_cache_lida = agentes_consumo_origem_diario.tokens_cache_lida + excluded.tokens_cache_lida, \
+                 tokens_cache_gravada = agentes_consumo_origem_diario.tokens_cache_gravada + excluded.tokens_cache_gravada, \
+                 custo_micros = agentes_consumo_origem_diario.custo_micros + excluded.custo_micros, \
+                 atualizado_em = excluded.atualizado_em",
+        )
+        .bind(&dia)
+        .bind(&pessoa)
+        .bind(origem_consumo)
+        .bind(&provedor)
+        .bind(&modelo)
+        .bind(sessao_nova_hoje)
+        .bind(tok_in)
+        .bind(tok_out)
+        .bind(tok_cl)
+        .bind(tok_cg)
+        .bind(custo_micros)
+        .bind(agora)
+        .execute(pool)
+        .await;
+
         srv.agentes.invalidar_cache_consumo();
     }
 
@@ -6029,6 +6061,8 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
 }
 
 async fn processar_no_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
+    // Fatia 3: grava telemetria (CPU, RAM, disco, rede) do sinal de vida de 30 s.
+    crate::nos_metricas::registrar_de_no_estado(srv, no_id, &ev["dados"]).await;
     let Some(perfis_arr) = ev["dados"]["perfis"].as_array() else {
         return;
     };
@@ -6716,4 +6750,93 @@ pub async fn aplicar_resultado_conferencia_no_banco(
 
     let _ = recomputar_estado_conta(srv, conta_id).await?;
     Ok(ResultadoConferenciaBanco::Ok)
+}
+
+/// Classifica a origem do consumo de IA de um turno/sessão em uma das quatro categorias
+/// fechadas do Consumo integrado (`chat`, `rotina`, `script`, `subchat`).
+pub fn classificar_origem_consumo(sessao: Option<&Value>, dados_turno: &Value) -> &'static str {
+    if let Some(s) = sessao
+        && s.get("sessao_mae")
+            .and_then(Value::as_str)
+            .is_some_and(|m| !m.trim().is_empty())
+    {
+        return "subchat";
+    }
+    let bruto = dados_turno
+        .get("origem")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            sessao.and_then(|s| {
+                s.get("ultima_origem_turno")
+                    .and_then(Value::as_str)
+                    .or_else(|| s.get("origem").and_then(Value::as_str))
+            })
+        })
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match bruto.as_str() {
+        "rotina" | "agendado" => "rotina",
+        "script" | "aplicativo" => "script",
+        "subchat" => "subchat",
+        "colega" => {
+            if sessao.is_some_and(|s| s.get("delegacao").is_some_and(Value::is_object)) {
+                "subchat"
+            } else {
+                "chat"
+            }
+        }
+        _ => {
+            if sessao.is_some_and(|s| {
+                s.get("delegacao")
+                    .and_then(|d| d.get("de"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| !x.trim().is_empty())
+            }) {
+                "subchat"
+            } else {
+                "chat"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes_origem_consumo {
+    use super::classificar_origem_consumo;
+    use serde_json::json;
+
+    #[test]
+    fn classifica_chat_rotina_script_e_subchat() {
+        assert_eq!(classificar_origem_consumo(None, &json!({})), "chat");
+        assert_eq!(
+            classificar_origem_consumo(
+                Some(&json!({"sessao_mae": "s-1"})),
+                &json!({"origem": "rotina"})
+            ),
+            "subchat"
+        );
+        assert_eq!(
+            classificar_origem_consumo(Some(&json!({"ultima_origem_turno": "rotina"})), &json!({})),
+            "rotina"
+        );
+        assert_eq!(
+            classificar_origem_consumo(
+                Some(&json!({"ultima_origem_turno": "aplicativo"})),
+                &json!({})
+            ),
+            "script"
+        );
+        assert_eq!(
+            classificar_origem_consumo(Some(&json!({})), &json!({"origem": "script"})),
+            "script"
+        );
+        assert_eq!(
+            classificar_origem_consumo(
+                Some(&json!({"delegacao": {"de": "a coordenação"}})),
+                &json!({})
+            ),
+            "subchat"
+        );
+    }
 }

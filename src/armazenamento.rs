@@ -292,6 +292,11 @@ pub fn espaco_livre_em(p: &std::path::Path) -> Option<u64> {
     espaco_livre(p)
 }
 
+/// `(total_bytes, livre_bytes)` no disco de `p` para o bloco `carga`.
+pub fn espaco_disco_em(p: &std::path::Path) -> Option<(u64, u64)> {
+    sistema::Atual::espaco_disco(p).ok()
+}
+
 fn trava_exclusiva(f: &File) -> std::io::Result<()> {
     sistema::Atual::trava_exclusiva(f)
 }

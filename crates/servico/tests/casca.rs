@@ -3014,6 +3014,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "41233dcf2e59721153013680dfd54cc441c32dd131ccf86a059711ec0cad49ee",
     ),
     (
+        "ativos/css/lazy/leitor-md.css",
+        "24c894a7fa6d7290f178b512a5292019e31e12e5af68014c865e6f356b770c99",
+    ),
+    (
         "ativos/css/lazy/n3a-conversa-folha.css",
         "a0b3a6b89a171557bbfef948a1fbe576e7d66d413111578762f89d2cd1d0e350",
     ),
@@ -3055,7 +3059,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-consumo.css",
-        "7ece317a8700385a91735c7549c3d051d1c1f3fd1b2606c6acef1047f84c2108",
+        "098227c2a4ecf3f47e273f5aad19702c15f33035ddd3c627cb91a9d929880d67",
     ),
     (
         "ativos/css/lazy/n3b-equipe.css",
@@ -3071,7 +3075,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "c3141c012d9e89ddb17e434150d9e6265a8c6799cd07785e53a8c4c76955a6ad",
+        "482acfada1655c7cb9f19efd47157d382a01fd9bcb2eda87cf7e96123c5d1d23",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3211,7 +3215,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/arquivos-vis.js",
-        "9d47827330ca05d44bf60e033fe69d26e695be715cc4ca2a9322b24998efe54a",
+        "90ed5e2a7c1dff0fe8096024419118d3e8f61a02392bc1b960ce661de4f93113",
     ),
     (
         "ativos/js/lazy/arvore-vps.js",
@@ -3254,6 +3258,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "1e90bef674c61cac28fec779beda26f1dd63f34a4458ed78106f20540adaaba7",
     ),
     (
+        "ativos/js/lazy/login-cli.js",
+        "94771e483d1c8afc6f42a6c35e47eadda5378a13284a72e8306dbf3e06f80497",
+    ),
+    (
         "ativos/js/lazy/login-dois-passos.js",
         "b286cc1035ca3cae36635de46f449076111c98c92d3e9d2334ec80b4ca2e7874",
     ),
@@ -3279,7 +3287,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "dcbe39dc8022f6a7b02169c59ce9691328c0487ba98aa07e184502de732d6c22",
+        "04191a6df69cca4d2d773bf0ea5a5a60a1e81bb9c5d0dcd1d085d4d018873731",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3296,6 +3304,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-espacos.js",
         "03a45c21bece0f383d541f6a956ce046244cd96fcd234fe5c13c690c8d28c399",
+    ),
+    (
+        "ativos/js/lazy/n3a-leitor-md.js",
+        "4be0cfd21a5051c52e21370b2a0ad30b74e316a67936cc86f656887c53e98f7e",
     ),
     (
         "ativos/js/lazy/n3a-leituras.js",
@@ -3355,7 +3367,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-consumo.js",
-        "fd1619bb98d2d57c4a97ebcf074ee1e285cbb5fb67dd4777a0418bea4c369744",
+        "621ae1ea5820a1e5ad182be3ee25c12b5282e5365c3d881684c1ffee2b1b7ee9",
     ),
     (
         "ativos/js/lazy/n3b-equipe-ficha.js",
@@ -3395,11 +3407,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "08241b3f399873c2559ba6a4f88eebab4f2890a9eabb7cd74c8ec8d8a219688f",
+        "ac17925a508bee47cb13674fdd93e7a2ec29e2d95e76b0252bfe2c9e85b492e9",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
-        "2e72709d78166fac58793845feb59646dff10441a219290aa634a15db558b4da",
+        "c56922feeeeff942444ba84cf0a9fbe990320e082703a5cf62ca3ba9a96c17a8",
     ),
     (
         "ativos/js/lazy/n4t-desafio.js",
@@ -3435,7 +3447,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/nos.js",
-        "3307ad3d2d87c3ade03a9a8cfd82670b9dddab5d9612bc54959f4e2638792836",
+        "738d7996d24e53cf057f1430cdbccbaba279413c82a58597c11bb4c27cdd6ff6",
     ),
     (
         "ativos/js/lazy/novaSessao.js",
@@ -3467,7 +3479,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/realce-codigo.js",
-        "ff690067f8a3bf517137a6e69cbee9d804c134fd5446e92a45f5d8f6e9380c4a",
+        "6c48962edf73b903961db0e41a1d68eb169fa4a9b02e48740aa918d1ae3bcf7a",
     ),
     (
         "ativos/js/lazy/servidores-abas.js",
@@ -3519,7 +3531,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "1281b870b6ba70bb13a54816da0f7c46bc4c9957d5604fdfb85be57ff486399c",
+        "e216bc16fa8216d9596fab0c22ad3068382de294d817feb03bdd1e0b163787d8",
     ),
     (
         "ativos/js/multiAgente.js",

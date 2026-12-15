@@ -2079,19 +2079,35 @@ pub async fn resumo_gasto_area(
         let mut arvore = BTreeSet::new();
         idx.expandir_arvore_sessao(sid, &mut arvore);
         let mut acum = AcumuladorParcial::default();
+        let mut modelos_ped: BTreeMap<String, AcumuladorModelo> = BTreeMap::new();
         for a_sid in &arvore {
             if let Some(st) = idx.estados.get(a_sid) {
                 acum.somar(&st.acum);
+                for (mk, mv) in &st.por_modelo {
+                    let ent = modelos_ped
+                        .entry(mk.clone())
+                        .or_insert_with(|| AcumuladorModelo {
+                            agente: mv.agente.clone(),
+                            acum: AcumuladorParcial::default(),
+                        });
+                    if ent.agente.is_empty() && !mv.agente.is_empty() {
+                        ent.agente = mv.agente.clone();
+                    }
+                    ent.acum.somar(&mv.acum);
+                }
             }
         }
         let item = resumo_sessao_item(sid, s, &acum);
+        let origem_ped = crate::agentes_contas::classificar_origem_consumo(Some(s), &Value::Null);
         por_pedido.push(json!({
             "sessao": item.sessao,
             "titulo": item.titulo,
             "agente": item.agente,
             "modelo": item.modelo,
+            "origem": origem_ped,
             "estado": s.get("estado").cloned().unwrap_or(Value::Null),
             "delegados_sessoes": arvore.len().saturating_sub(1),
+            "por_modelo": agregar_por_modelo(&modelos_ped),
             "gasto": com_semanal_20x(json!(GastoNumeros::de_acumulador(&acum, Some(arvore.len()))), idx.semanal_20x.as_ref()),
         }));
     }

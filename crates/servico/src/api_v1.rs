@@ -53,7 +53,9 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/nos"),
     ("PATCH", "/api/v1/nos/{no}"),
     ("GET", "/api/v1/nos/{no}/estado"),
+    ("GET", "/api/v1/nos/{no}/metricas"),
     ("POST", "/api/v1/nos/{no}/sondar"),
+    ("POST", "/api/v1/nos/{no}/logins-cli/github"),
     ("PUT", "/api/v1/nos/{no}/autorizados"),
     ("POST", "/api/v1/nos/{no}/revogar"),
     ("POST", "/api/v1/nos/pareamento"),
@@ -860,6 +862,10 @@ pub fn rotas() -> Router<Arc<Srv>> {
         )
         .route("/api/v1/nos/{no}", axum::routing::patch(api::renomear_no))
         .route("/api/v1/nos/{no}/estado", get(estado_no))
+        .route(
+            "/api/v1/nos/{no}/metricas",
+            get(crate::nos_metricas::obter_metricas_no),
+        )
         .route("/api/v1/nos/{no}/sondar", post(sondar))
         .route("/api/v1/nos/{no}/autorizados", put(api::autorizados))
         .route("/api/v1/nos/{no}/revogar", post(api::revogar_no))
@@ -1017,6 +1023,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/agenda/esperas/limite/{id}",
             axum::routing::delete(crate::agentes_limites::cancelar_espera_limite),
         )
+        .merge(crate::login_cli::rotas())
         .merge(crate::navegador::rotas())
         .merge(crate::terminal::rotas())
         // CADERNO-13 · S2-WIRE: Servidores SSH remotos.

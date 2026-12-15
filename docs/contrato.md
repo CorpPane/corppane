@@ -34,11 +34,11 @@ O aperto de mão (`ola_no`, `ola_servidor`, `prova`, `aceito`, `recusado`, `inco
 1. O nó manda em `ola_no` a lista `versoes` que fala (hoje `[1]`).
 2. O servidor escolhe a maior versão em comum e devolve em `ola_servidor.versao`. Sem versão em comum, devolve `versao: null` e a própria lista em `versoes`.
 3. Se `versao` for `null`, ou uma versão que o nó não fala, o nó:
-   - manda `incompativel` com as versões dele e o erro `contrato.versao_incompativel`;
-   - **fica conectado e recusa todo comando** com `resposta` de erro `contrato.versao_incompativel`, frase incluída;
-   - não manda eventos. Eles continuam gravados em disco, sujeitos a M-72;
-   - **não derruba nenhuma sessão.** Turnos em andamento seguem;
-   - mostra o estado "versão incompatível" na máquina (`motor estado`, em entrega futura) e tenta de novo na próxima reconexão.
+ - manda `incompativel` com as versões dele e o erro `contrato.versao_incompativel`;
+ - **fica conectado e recusa todo comando** com `resposta` de erro `contrato.versao_incompativel`, frase incluída;
+ - não manda eventos. Eles continuam gravados em disco, sujeitos a M-72;
+ - **não derruba nenhuma sessão.** Turnos em andamento seguem;
+ - mostra o estado "versão incompatível" na máquina (`motor estado`, em entrega futura) e tenta de novo na próxima reconexão.
 
 ---
 
@@ -61,7 +61,7 @@ Toda mensagem tem `v` (versão do contrato, ou `0` no aperto de mão) e `tipo`.
 | `resposta` | nó → servidor | resultado ou erro de um comando (M-16) |
 | `evento` | nó → servidor | algo aconteceu (seção 5) |
 | `confirmacao` | servidor → nó | o servidor gravou os eventos até `ate_seq` (M-31) |
-| `pedido` | nó → servidor | o nó pede algo ao servidor: credencial de servidor de ferramentas (seção 7), credencial de agente (`credencial_agente.obter`), código de login conduzido (`perfil.login_codigo`) (revisão 7) ou item do cofre para `orq-chave` (`chave.resolver`, revisão 11) |
+| `pedido` | nó → servidor | o nó pede algo ao servidor: credencial de servidor de ferramentas (seção 7), credencial de agente (`credencial_agente.obter`), token de CLI do cofre (`credencial_cli.obter`, Leo), código de login conduzido (`perfil.login_codigo`) (revisão 7) ou item do cofre para `orq-chave` (`chave.resolver`, revisão 11) |
 | `retorno` | servidor → nó | resultado de um `pedido` |
 
 Campos de cada tipo: `$defs/msg_*` no esquema.
@@ -92,14 +92,14 @@ O nó pareia com **um** servidor. Parear de novo troca a identidade guardada. An
 Os dois lados calculam o **valor exportado da sessão TLS**: 32 bytes do exportador de material de chave do TLS (RFC 5705; no rustls, `export_keying_material`), com o rótulo `EXPORTER-motor-contrato` e contexto vazio. Esse valor amarra as assinaturas àquela conexão TLS: elas não servem em outra conexão nem passam por um intermediário que termine o TLS.
 
 ```
-nó       → ola_no        { v:0, versoes:[1], no, motor, nonce: b64url(32 bytes), usuario? }
-servidor → ola_servidor  { v:0, versao, versoes, servidor, desafio: b64url(32 bytes),
-                           assinatura: Ed25519_servidor(T("servidor")) }
+nó → ola_no { v:0, versoes:[1], no, motor, nonce: b64url(32 bytes), usuario? }
+servidor → ola_servidor { v:0, versao, versoes, servidor, desafio: b64url(32 bytes),
+ assinatura: Ed25519_servidor(T("servidor")) }
 nó: confere servidor == guardado e a assinatura com a chave guardada.
-    Falhou → fecha a conexão, registra conexao.identidade_servidor_invalida, reconecta com espera (M-6, M-67).
-nó       → prova         { v:0, assinatura: Ed25519_no(T("no")) }
-servidor → aceito        { v:0, validade_s, expira_em, ultimo_seq, epoca }
-        ou recusado      { v:0, erro, assinatura: Ed25519_servidor(T("recusa")) }
+ Falhou → fecha a conexão, registra conexao.identidade_servidor_invalida, reconecta com espera (M-6, M-67).
+nó → prova { v:0, assinatura: Ed25519_no(T("no")) }
+servidor → aceito { v:0, validade_s, expira_em, ultimo_seq, epoca }
+ ou recusado { v:0, erro, assinatura: Ed25519_servidor(T("recusa")) }
 ```
 
 `usuario` (opcional, `CM-4` do Caderno 9): o usuário do sistema operacional sob o qual o nó roda. Ele foi fixado no pareamento; se o nó o mandar e ele for diferente do fixado, o servidor responde `recusado` com `conexao.identidade_recusada` depois da prova, registra `conexao.usuario_so_divergente` e avisa o dono no sino. Trocar o usuário exige parear de novo. Sem o campo, nada muda.
@@ -107,14 +107,14 @@ servidor → aceito        { v:0, validade_s, expira_em, ultimo_seq, epoca }
 Transcrição `T(papel)`, os bytes que se assinam (implementação de referência: `src/identidade.rs`):
 
 ```
-rótulo do papel              "motor-contrato/servidor\0" | "motor-contrato/no\0" | "motor-contrato/recusa\0"
-exportado_tls                32 bytes
-nonce do nó                  32 bytes
-desafio do servidor          32 bytes
-len16 || no                  identificador do nó, UTF-8, com 2 bytes de tamanho (big-endian) antes
-len16 || servidor            identificador do servidor, idem
-versao                       2 bytes big-endian: servidor = versão escolhida (0 se nenhuma); nó = versão em uso; recusa = 0
-len16 || codigo              recusa: o código do erro; demais: vazio
+rótulo do papel "motor-contrato/servidor\0" | "motor-contrato/no\0" | "motor-contrato/recusa\0"
+exportado_tls 32 bytes
+nonce do nó 32 bytes
+desafio do servidor 32 bytes
+len16 || no identificador do nó, UTF-8, com 2 bytes de tamanho (big-endian) antes
+len16 || servidor identificador do servidor, idem
+versao 2 bytes big-endian: servidor = versão escolhida (0 se nenhuma); nó = versão em uso; recusa = 0
+len16 || codigo recusa: o código do erro; demais: vazio
 ```
 
 Comandos só são aceitos depois de `aceito`. Mensagem que não seja do aperto de mão antes disso fecha a conexão. Como a conexão só existe depois de o servidor provar a identidade guardada, todo comando vem do servidor do pareamento (M-6).
@@ -145,20 +145,20 @@ Queda de canal não para sessão nem turno. O nó reconecta sozinho com espera c
 
 ```
 servidor → { v:1, tipo:"comando", id, nome, chave?, dados }
-nó       → { v:1, tipo:"recebido", id }                                  (só comando que muda estado)
-nó       → { v:1, tipo:"resposta", id, ok:true,  resultado, repetida? }
-        ou { v:1, tipo:"resposta", id, ok:false, erro:{codigo, mensagem, pode_repetir, regra?, detalhes?} }
+nó → { v:1, tipo:"recebido", id } (só comando que muda estado)
+nó → { v:1, tipo:"resposta", id, ok:true, resultado, repetida? }
+ ou { v:1, tipo:"resposta", id, ok:false, erro:{codigo, mensagem, pode_repetir, regra?, detalhes?} }
 ```
 
 - `id` casa comando e resposta. É escolhido pelo servidor e não precisa ser único fora da conexão.
 - **Comando que muda estado** (coluna "muda estado" abaixo) DEVE trazer `chave`, a chave de idempotência, com 16 a 128 caracteres em `[A-Za-z0-9._:-]`. Sem chave: erro `contrato.chave_ausente`.
 - **M-17:** o nó grava o comando em disco (com a chave) e só depois manda `recebido`. A `resposta` vem quando a ação termina. Ela pode demorar: `sessao.abrir` sobe o agente.
 - **Idempotência (M-15):** o nó lembra cada chave, com o resumo do conteúdo e o resultado, por **7 dias**.
-  - Mesma chave, mesmo conteúdo: o nó não repete o efeito. Devolve o resultado guardado com `repetida: true`. Se a primeira execução ainda não terminou, responde `recebido` de novo e a `resposta` única quando terminar.
-  - Mesma chave, conteúdo diferente: erro `contrato.conflito_idempotencia`.
-  - Mesma chave, mesmo conteúdo, e a primeira execução parou sem resposta (o motor reiniciou no meio, ou a gravação da resposta falhou) e não está mais em andamento: erro `comando.interrompido`, na hora. O nó não repete o comando, porque o efeito pode ter ficado pela metade, e guarda esse erro como a resposta da chave. Pra tentar de novo, o servidor confere o estado e usa chave nova.
-  - "Mesmo conteúdo" = mesmo `nome` e mesmo `dados` como valor JSON. A ordem das chaves e os espaços não contam.
-  - O erro também fica guardado: repetir um comando que deu erro devolve o mesmo erro, sem tentar de novo. Pra tentar de novo, o servidor usa chave nova.
+ - Mesma chave, mesmo conteúdo: o nó não repete o efeito. Devolve o resultado guardado com `repetida: true`. Se a primeira execução ainda não terminou, responde `recebido` de novo e a `resposta` única quando terminar.
+ - Mesma chave, conteúdo diferente: erro `contrato.conflito_idempotencia`.
+ - Mesma chave, mesmo conteúdo, e a primeira execução parou sem resposta (o motor reiniciou no meio, ou a gravação da resposta falhou) e não está mais em andamento: erro `comando.interrompido`, na hora. O nó não repete o comando, porque o efeito pode ter ficado pela metade, e guarda esse erro como a resposta da chave. Pra tentar de novo, o servidor confere o estado e usa chave nova.
+ - "Mesmo conteúdo" = mesmo `nome` e mesmo `dados` como valor JSON. A ordem das chaves e os espaços não contam.
+ - O erro também fica guardado: repetir um comando que deu erro devolve o mesmo erro, sem tentar de novo. Pra tentar de novo, o servidor usa chave nova.
 - Caiu a conexão antes da `resposta`: o servidor reenvia o mesmo comando com a mesma chave. Comando que só lê não tem chave e pode ser reenviado à vontade.
 - **Todo comando tem resposta (M-16).** Comando desconhecido: `contrato.comando_desconhecido`. Campo faltando ou do tipo errado: `contrato.campo_invalido`, com o caminho do campo em `detalhes.campo`.
 - **Política (M-13):** comando barrado pela política local recebe erro `politica.*` com `regra`, a chave do arquivo de política que barrou. O motor não tenta outro caminho.
@@ -370,9 +370,10 @@ Dados: nenhum. Resultado: o objeto `no_estado`, o mesmo do evento `no.estado`, a
 | `cpus` | inteiro | CPUs que o motor pode usar (paralelismo disponível, limitado por `cpu.max` do cgroup v2) |
 | `carga_1m` | número | primeiro valor de `/proc/loadavg` |
 | `cpu_pct` | número 0..100 | uso de CPU entre esta leitura de `/proc/stat` e a anterior; ausente na primeira |
-| `mem_total_bytes`, `mem_disponivel_bytes` | inteiro | `MemTotal`/`MemAvailable`, limitados por `memory.max` (e `memory.max - memory.current`) do cgroup v2 |
+| `mem_total_bytes`, `mem_disponivel_bytes`, `ram_pct` | inteiro / número 0..100 | `MemTotal`/`MemAvailable` (limitados por `memory.max` e `memory.max - memory.current` do cgroup v2) e percentual de RAM usada |
 | `psi_cpu_some10`, `psi_mem_some10` | número | `some avg10` de `/proc/pressure/{cpu,memory}`; ausente sem PSI |
-| `disco_livre_bytes` | inteiro | livre para não administrador na pasta de dados do motor |
+| `disco_total_bytes`, `disco_livre_bytes`, `disco_pct` | inteiro / número 0..100 | total, livre para não administrador na pasta de dados do motor (`statvfs`) e percentual usado |
+| `rede_rx_bps`, `rede_tx_bps` | inteiro | taxa instantânea de recepção e transmissão em bytes/s |
 | `fila_local` | inteiro | sessões esperando vaga para acordar (M-25) |
 | `tetos` | `{sessoes_acordadas, memoria_no_mb}` | da política vigente (o sinal de vida não leva a política) |
 | `saturado` | booleano | opinião do nó; o servidor recalcula e vale o pior dos dois |
@@ -397,6 +398,7 @@ Dados: `agente` (obrig.). O motor sobe o agente, faz só o `initialize` do ACP e
 | `perfil.conferir` | não | `perfil?` (`id`), `agente?`, `prova_isolamento?`, `ler_opcoes?`, `ler_url_verificacao?` (`EP12-04`), `confirmar_desbloqueio?` (`EP12-04`) | `{ autenticado (bool \| null), falta_login?, verificacao_pendente?, host_verificacao?, url_verificacao? (volátil, <= 2048, EP12-04), isolamento? ("ok" \| "reprovado"), plano?, rotulo?, impressao?, opcoes?, versao_agente? }`. Só lê, sem `chave`, nunca gravado; único lugar onde `rotulo` e `url_verificacao` aparecem |
 | `perfil.importar` | sim | `perfil` (`id`), `agente`, `origem: { tipo: "pasta", caminho }` | `{ perfil, arquivos, bytes }`. Exige `permitir_importar_perfil = true` e origem dentro de `pastas_importacao`; sem link simbólico, arquivo especial nem hardlink externo; sem listar nomes ou conteúdo |
 | `revisor.perguntar` | não | `perfil` (`id`), `modelo`, `texto` (até 4 MiB), `prazo_s?` (`1..600`, padrão `300`); ou, no lugar de `texto`, `apenas_conferir: true`; campo desconhecido é recusado | `{ texto, tokens_entrada, tokens_saida, versao }`; com `apenas_conferir`, `{ versao, pronto: true }` (todas as conferências, inclusive a versão provada, sem perguntar nada). Revisor de plugins (contrato de plugins, seção 1.13): uma pergunta sem ferramenta nenhuma à CLI do agente do perfil, nunca ao adaptador ACP e nunca numa sessão. Só agente com a marca `[agente.revisor]` na tabela embutida e versão instalada em `versoes_provadas` (senão `agente.recurso_nao_suportado` com `detalhes.motivo = "revisor_sem_modo_seguro"`). Pasta privada vazia em `execucao/` como pasta de trabalho, `HOME`, `TMPDIR` e configuração da CLI; ambiente montado do zero; pedido pela entrada padrão; saída lida até 256 KiB, saída de erro descartada; no prazo ou no teto a sessão Unix do filho é morta (`agente.morreu` com `detalhes.motivo`: `prazo`, `saida_grande`, `erro_da_cli`, `saiu_com_erro`, `saida_invalida`), e no fim o que sobrou dela também; a pasta é apagada. Conta de assinatura: a credencial fica na pasta do perfil e a CLI a lê, renova e trava ali (variável `armazenamento_credencial` da marca), sem cópia. Só lê, sem `chave`, nunca gravado; texto e resposta nunca vão para registro, evento ou erro. *Exceção nomeada:* a configuração gerenciada da máquina (`/etc/claude-code/managed-settings*`, `/etc/claude-code/CLAUDE.md`) continua valendo e pode entrar no que a CLI manda ao provedor |
+| `cli.login` | não | `cli` (`"github"`), `bilhete` (`[A-Za-z0-9_-]{16,128}`) | `{ cli, feito, estado?, motivo?, falha?, conta? }`. Leo: login de CLI do nó com um token do cofre. O token **não** vem no comando: o nó o pede por `credencial_cli.obter` com o bilhete de uso único que o servidor separou, guarda só em memória (e na máscara do M-38), entra com `gh auth login --with-token` pela entrada padrão (nunca em argumento), roda `gh auth setup-git` e confere o login de novo na hora (o bloco `logins_cli` do `no.estado` muda junto). `falha`: `gh_ausente`, `gh_recusou_token`, `token_sem_escopo`, `setup_git_falhou`, `interno`. Só lê do ponto de vista do contrato: sem `chave`, nunca gravado no M-17; a saída do `gh` não sai do nó |
 
 ---
 
@@ -430,8 +432,8 @@ Dentro de uma sessão, a ordem de `seq` é a ordem em que as coisas aconteceram 
 - **`recebido` e respostas (entrega 8).** O `recebido`, e toda resposta de comando, só sai depois de durável tudo o que o nó gravou até ali, inclusive o comando, a chave e o resultado. Na fila de envio, `recebido`, respostas e pedidos vão à frente dos eventos, e o `pong` do WebSocket sai antes do próximo quadro. A ordem dos eventos entre si não muda (M-33), e a resposta de um comando pode chegar antes do evento que ela causou. Se o lote não fecha (disco cheio), a resposta é o erro de armazenamento, e os eventos de volume perdidos viram `lacuna` com `motivo: "disco_cheio"`.
 - O servidor confirma com `confirmacao { ate_seq }`, uma confirmação acumulada, depois de gravar. O nó guarda tudo o que não foi confirmado.
 - Ao reconectar, `aceito` traz `ultimo_seq` e `epoca`. O nó manda a partir de `ultimo_seq + 1`, em ordem, sem repetir nem pular (M-32).
-  - `epoca` diferente da do nó (ou `null`): o servidor não tem nada desta época, e o nó manda desde o primeiro evento que ainda guarda.
-  - `ultimo_seq` maior que o último do nó, na mesma época: o nó registra `aviso` e recomeça a mandar a partir do seu próximo `seq`. Isso não deveria acontecer e indica armazenamento restaurado de cópia.
+ - `epoca` diferente da do nó (ou `null`): o servidor não tem nada desta época, e o nó manda desde o primeiro evento que ainda guarda.
+ - `ultimo_seq` maior que o último do nó, na mesma época: o nó registra `aviso` e recomeça a mandar a partir do seu próximo `seq`. Isso não deveria acontecer e indica armazenamento restaurado de cópia.
 - Os pedaços de texto descartados no degrau 2 do M-72 **não recebem `seq`**. O `lacuna` que os registra recebe. Assim a sequência continua sem buraco.
 - Descarte normal (M-34): o registro em disco tem teto de 1 GiB. Passou, sai o evento mais antigo **já confirmado**. Evento não confirmado só sai pela regra do M-72, e evento de estado nunca sai.
 
@@ -485,8 +487,8 @@ Coluna "estado": evento de estado nunca é descartado (M-72). Todo campo de text
 **Bytes:** o rótulo `motor-contrato/resumo-permissao` seguido de um byte `0x00` e dos **bytes exatos do valor de `params`** da mensagem JSON-RPC `session/request_permission`, como chegaram na linha da saída padrão do agente. Do primeiro ao último byte do valor, sem o `\n` do transporte, antes de qualquer análise, máscara, normalização ou reformatação.
 
 ```
-resumo = "hmac-sha256:" || base64url_sem_preenchimento( HMAC-SHA-256(chave_de_resumo,
-             "motor-contrato/resumo-permissao" || 0x00 || params_crus) )
+resumo = "hmac-sha256:" || base64url_sem_preenchimento(HMAC-SHA-256(chave_de_resumo,
+ "motor-contrato/resumo-permissao" || 0x00 || params_crus))
 ```
 
 - O motor calcula **uma vez**, quando o pedido chega, e manda em `permissao.pedida.resumo`. O servidor só devolve o valor.
@@ -498,9 +500,9 @@ resumo = "hmac-sha256:" || base64url_sem_preenchimento( HMAC-SHA-256(chave_de_re
 **Vetor de teste** (conferido com `openssl dgst -sha256 -mac HMAC`):
 
 ```
-chave          = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f (hex)
-params_crus    = {"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[]}
-resumo         = hmac-sha256:GRNW5ZiuXuS5xXIiTx1ZTFUktqaAsQuOG5fw1MJgNDA
+chave = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f (hex)
+params_crus = {"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[]}
+resumo = hmac-sha256:GRNW5ZiuXuS5xXIiTx1ZTFUktqaAsQuOG5fw1MJgNDA
 ```
 
 Implementação de referência: `src/resumo.rs`. Leitura dos bytes crus: `motor_acp::ler_linha`.
@@ -519,7 +521,7 @@ Implementação de referência: `src/resumo.rs`. Leitura dos bytes crus: `motor_
 
 1. `sessao.abrir` traz `servidores_ferramentas: [{nome, url, ferramentas}]`. O comando **não** traz credencial. Assim nada secreto passa pelo registro de comandos em disco (M-17).
 2. Antes de subir o agente, o motor faz um `pedido` ao servidor pela conexão autenticada:
-   `credencial.emitir { sessao, servidor_ferramentas: nome, url, ferramentas }`.
+ `credencial.emitir { sessao, servidor_ferramentas: nome, url, ferramentas }`.
 3. O servidor emite a credencial com **escopo fechado** (M-80): este nó, esta sessão, este servidor de ferramentas (a audiência é a `url`, como no indicador de recurso do MCP) e só as `ferramentas` pedidas. Validade de **600 segundos**. O servidor responde em `retorno`: `{ credencial, id, expira_em }`. `credencial` é opaca. `id` não é segredo e serve para revogar.
 4. Se a emissão falhar, a abertura falha com `ferramentas.credencial_indisponivel`, sem sessão aberta pela metade.
 
@@ -550,6 +552,7 @@ Para manter segredos fora do registro de comandos em disco (`M-17`) e da tabela 
 
 - **`perfil.login_codigo`** `{ login, tentativa (1..3) }` → `retorno` `{ codigo }` (linha única, até `2048` bytes). Respondido uma única vez por `(login, tentativa)`; uma segunda chamada recebe `perfil.login_nao_encontrado`. O nó entrega o código diretamente à entrada da CLI de login e zera a memória após o uso.
 - **`credencial_agente.obter`** `{ perfil, sessao?, finalidade: "sessao" | "conferir" }` → `retorno` `{ segredo, id }` (ou erro `perfil.credencial_indisponivel`, `pode_repetir: true`). Usado quando o perfil `chave_api` não tem chave local em arquivo e busca a chave no cofre do servidor; o valor fica só na memória do processo do agente (e na máscara do M-38) e é esquecido ao fim do processo.
+- **`credencial_cli.obter`** `{ cli: "github", bilhete }` → `retorno` `{ segredo }` (ou erro `perfil.credencial_indisponivel`). Leo: só depois de um `cli.login` que o servidor mandou a este nó; o bilhete vale uma vez e por 2 min, e o valor é o item do cofre que a pessoa escolheu (aberto para ela, com `uso = processo`, auditado sem valor).
 - **`chave.resolver`** (revisão 11; neste ramo `REVISAO_CONTRATO` segue 9, a da `main`, e sobe para 11 na junção, depois da revisão 10 do repasse das contas) `{ sessao, nome, executavel }` → `retorno` `{ nome, valor }` (ou erro `chave.recusada`, `pode_repetir: false`). Usado por `orq-chave NOME -- comando`: o agente roda o comando com `ORQ_MOTOR` e o soquete `ORQ_CHAVE_SOQUETE` da sessão (`0600`, conferido por `SO_PEERCRED`); o servidor só entrega item com `uso = processo`, liberado para a conversa da sessão e com a conversa sem leitura externa recente, e audita a abertura sem valor (`processo:<executável>`). O nó põe o valor só no ambiente do filho, entrada fechada, prazo de 10 minutos, e devolve a saída redigida (valor exato, base64, URL e hex); o valor entra na máscara do M-38.
 
 ---
@@ -700,10 +703,10 @@ Todos ficam na configuração local do motor (`src/padroes.rs`). O servidor não
 ## 10. Máscara de segredos e sinais de texto (M-38, M-73)
 
 - **Máscara (M-38):** antes de gravar ou mandar, o motor troca por `[mascarado:<tipo>]`:
-  1. os valores exatos das credenciais que ele mesmo entregou a algum processo: chave de API do perfil e credencial de servidor de ferramentas (`<tipo>` = `credencial`);
-  2. o que tem forma de segredo: chaves de API com prefixo conhecido, `Bearer …`, tokens JWT, senha em URL (`usuario:senha@`), chaves privadas PEM (`<tipo>` = `forma_de_segredo`).
+ 1. os valores exatos das credenciais que ele mesmo entregou a algum processo: chave de API do perfil e credencial de servidor de ferramentas (`<tipo>` = `credencial`);
+ 2. o que tem forma de segredo: chaves de API com prefixo conhecido, `Bearer …`, tokens JWT, senha em URL (`usuario:senha@`), chaves privadas PEM (`<tipo>` = `forma_de_segredo`).
 
-  O evento que teve máscara leva `mascarado: true`. O `resumo` (seção 6) é calculado antes da máscara.
+ O evento que teve máscara leva `mascarado: true`. O `resumo` (seção 6) é calculado antes da máscara.
 - **Sinais (M-73):** em comandos, caminhos, endereços, mudanças e pedidos de permissão, o motor lista em `sinais_texto` os campos que têm caracteres de direção de texto (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), de largura zero (U+200B–U+200D, U+2060, U+FEFF, U+E0000–U+E007F) ou de controle (C0 menos `\t` e `\n`, DEL e C1). Cada entrada é `{campo: ponteiro JSON dentro de dados, tipos: [...]}`. O texto não é alterado.
 
 ---
@@ -848,11 +851,11 @@ Respostas de `012-nona-entrega.md`. Nenhuma muda o fio: a revisão segue a 4. Os
 - O tipo só pode ser usado com `permitir_login_no_agente = true` na **política local** (padrão: falso). O contrato não muda esse valor, e o `no.estado` não o traz. Sem a liberação, o perfil não é criado, e o `sessao.abrir` responde `perfil.tipo_nao_aceito` com `detalhes.regra: "permitir_login_no_agente"`, antes de subir qualquer processo.
 - A pessoa entra pelo fluxo do próprio agente, dentro da pasta de configuração daquele perfil (M-44). O motor não vê, guarda, copia nem repassa token nenhum (M-41, M-42). Ele só aponta o agente para a pasta do perfil (`CLAUDE_CONFIG_DIR`). O tipo token de assinatura da quarta entrega continua fora. Vale só o login que o agente grava na pasta do perfil; o `setup-token`, que imprime um token para alguém repassar, não vale.
 - **`motor perfil login <perfil>` não é uma tela de login do motor (M-42).** Ele só sobe o agente oficial, sem modificação (M-45), no fluxo dele (`claude auth login`, da tabela). Travas:
-  - roda só na linha de comando local do motor. Não é comando do contrato, e o servidor não consegue dispará-lo (essa garantia continua valendo para `motor perfil login`; desde a revisão 7, o login conduzido é um segundo caminho, novo, opcional e fechado pelas chaves locais da política — `EP10-07`);
-  - herda o terminal direto (entrada, saída e erro), sem pty nem cano do motor, e sem registro;
-  - o executável e os argumentos vêm da tabela de agentes (`credenciais.login`), sem passar por shell;
-  - o ambiente é limpo. Leva só as variáveis de terminal, idioma, tela e pasta pessoal (`login::PASSAR`), as fixadas pela tabela e a pasta do perfil. Não leva variável de credencial nem de proxy (P-50);
-  - `permitir_login_no_agente` mora na política local.
+ - roda só na linha de comando local do motor. Não é comando do contrato, e o servidor não consegue dispará-lo (essa garantia continua valendo para `motor perfil login`; desde a revisão 7, o login conduzido é um segundo caminho, novo, opcional e fechado pelas chaves locais da política — `EP10-07`);
+ - herda o terminal direto (entrada, saída e erro), sem pty nem cano do motor, e sem registro;
+ - o executável e os argumentos vêm da tabela de agentes (`credenciais.login`), sem passar por shell;
+ - o ambiente é limpo. Leva só as variáveis de terminal, idioma, tela e pasta pessoal (`login::PASSAR`), as fixadas pela tabela e a pasta do perfil. Não leva variável de credencial nem de proxy (P-50);
+ - `permitir_login_no_agente` mora na política local.
 - Com esse tipo, o processo do agente não recebe nenhuma variável de credencial do Claude, `ANTHROPIC_API_KEY` inclusive. As que existirem no ambiente do motor saem (`ambiente.remover`), e a chave do perfil nem é lida.
 - **`conta.estado` vem só do que o agente informa.** Quando o agente responde `auth_required` (`-32000`, ACP) ao `session/new`, sai `conta.estado { perfil, autenticado: false, falta_login: true }`, e o `sessao.abrir` responde `perfil.sem_login`. A sessão não abre. O motor não olha a pasta do perfil para saber se há login, e o `no.estado.perfis` traz `estado: "desconhecido"` para esse tipo.
 - **M-47.** Contando o perfil da sessão, a lista de reserva não pode ter dois perfis distintos de login de assinatura do mesmo fornecedor (pelo `fornecedor` da tabela). Se tiver, a resposta é `sessao.reserva_invalida` com `detalhes.fornecedor`, antes de subir o agente. O mesmo perfil com outro modelo, ou perfis de chave de API, podem. A troca pela reserva durante o turno ainda não está feita (P-51). Na revisão 7 (`EP10-07`), a trava da M-47 segue valendo para o campo `reserva`, e a troca entre contas é sempre decisão e comando explícito do servidor (`sessao.trocar_perfil`).
@@ -878,14 +881,14 @@ Ajustes da auditoria do Lote 1 (sem mudar o fio; a revisão segue a 5):
 Mudanças exclusivamente aditivas dentro da versão 1 (ver também `docs/anfitriao.md`):
 
 - **Presença de visualização (`sessao.presenca`, `muda_estado: false`):** comando leve de lease curto (sem entrada na tabela de idempotência do `redb`, permitindo renovação periódica pela interface).
-  - Entrada: `{ sessao, observando: bool, prazo_s?: 1..=120, acordar?: bool, hibernar_se_ociosa?: bool }`.
-  - Com `observando: true`, segura a sessão acordada pelo prazo pedido (padrão `30 s`, teto `120 s`) e, se `acordar: true` com a sessão em `dormindo`, acorda o agente sem perder o histórico.
-  - Com `observando: false`, libera o lease imediatamente; se `hibernar_se_ociosa: true` ou o prazo de ociosidade já tiver vencido e todos os guardas de segurança permitirem, hiberna a sessão na hora.
+ - Entrada: `{ sessao, observando: bool, prazo_s?: 1..=120, acordar?: bool, hibernar_se_ociosa?: bool }`.
+ - Com `observando: true`, segura a sessão acordada pelo prazo pedido (padrão `30 s`, teto `120 s`) e, se `acordar: true` com a sessão em `dormindo`, acorda o agente sem perder o histórico.
+ - Com `observando: false`, libera o lease imediatamente; se `hibernar_se_ociosa: true` ou o prazo de ociosidade já tiver vencido e todos os guardas de segurança permitirem, hiberna a sessão na hora.
 - **Fronteira de hibernação segura:** o motor só hiberna uma sessão quando o estado é `livre`, o último turno fechou e foi confirmado no `redb` e no anfitrião, não há aprovações (`permissao.pedida`) nem perguntas (`pergunta.pedida`) pendentes, não há trabalho em 2º plano ativo, ninguém está observando (`observada_ate` vencido ou ausente), não há erro de disco/cancelamento pendente e o agente suporta retomada nativa (`session/resume` ou `session/load`). Consultas de leitura (`sessao.listar`, `sessao.historico`, `fila.listar`, `no.estado`) nunca acordam sessão hibernada.
 - **Campos opcionais novos:**
-  - `sessao.estado`: `hibernada_em` (RFC 3339 UTC) e `motivo: "ociosidade"` ao hibernar.
-  - `sessao.listar`: `hibernada_em` (quando hibernada) e `anfitriao_persistente` (quando sob processo anfitrião vivo).
-  - `no.estado` completo: `anfitriao_persistente` (indica se o modo anfitrião destacado está ativo no nó).
+ - `sessao.estado`: `hibernada_em` (RFC 3339 UTC) e `motivo: "ociosidade"` ao hibernar.
+ - `sessao.listar`: `hibernada_em` (quando hibernada) e `anfitriao_persistente` (quando sob processo anfitrião vivo).
+ - `no.estado` completo: `anfitriao_persistente` (indica se o modo anfitrião destacado está ativo no nó).
 
 ## 21. Revisão 7 (Perfis geridos, login conduzido, conferência, importação, credencial por pedido, identidade sem e-mail e rede do nó)
 
@@ -929,7 +932,7 @@ A revisão 10 está reservada à multi-instalação. Só acréscimo; nenhum coma
 - **Anúncio do nó:** `no.estado` ganha `revisao_contrato` (inteiro, 11) e o recurso `repasse` em `no.estado.recursos`. O servidor só cria perfil de repasse em nó que anuncia esse suporte; nó antigo recebe recusa normal da rota (`422 conta.compartilhamento_indisponivel`, `motivo: "no_desatualizado"`), sem erro de protocolo.
 - **Perfil de repasse:** `perfil.criar` aceita o booleano opcional `repasse: true` com `tipo: "sem_credencial"`. Nenhuma chave de API fica no nó; o motor abre um ouvinte local `127.0.0.1:0` por sessão com segredo aleatório de 32 bytes no caminho (`/r/<segredo>`) e passa ao agente o endereço base e a chave fictícia fixa `repasse`.
 - **Pedidos do nó:**
-  - `repasse.abrir` `{ sessao, perfil, id_repasse, metodo, caminho, consulta?, cabecalhos, corpo_b64? }` → `{ status, cabecalhos, fluxo, corpo_b64?, fim }`. Cabeçalhos são filtrados pela lista do provedor no motor e de novo no servidor; cabeçalho de autenticação do agente é descartado. Nó novo contra servidor antigo trata `contrato.comando_desconhecido` como repasse indisponível e devolve HTTP 503 no ouvinte local sem derrubar a conexão do nó.
-  - `repasse.ler` `{ id_repasse, seq }` → `{ partes, seq, fim, erro? }` (long-poll de até 25 s, partes de até 256 KiB).
-  - `repasse.cancelar` `{ id_repasse }` → `{}` (quando o agente fecha a conexão ou a sessão encerra).
+ - `repasse.abrir` `{ sessao, perfil, id_repasse, metodo, caminho, consulta?, cabecalhos, corpo_b64? }` → `{ status, cabecalhos, fluxo, corpo_b64?, fim }`. Cabeçalhos são filtrados pela lista do provedor no motor e de novo no servidor; cabeçalho de autenticação do agente é descartado. Nó novo contra servidor antigo trata `contrato.comando_desconhecido` como repasse indisponível e devolve HTTP 503 no ouvinte local sem derrubar a conexão do nó.
+ - `repasse.ler` `{ id_repasse, seq }` → `{ partes, seq, fim, erro? }` (long-poll de até 25 s, partes de até 256 KiB).
+ - `repasse.cancelar` `{ id_repasse }` → `{}` (quando o agente fecha a conexão ou a sessão encerra).
 - **Códigos de erro novos:** `repasse.sem_alcance`, `repasse.destino_proibido`, `repasse.grande_demais`, `repasse.tempo_esgotado`, `repasse.fornecedor_indisponivel`, `repasse.limite`, `conta.teto_pessoa_atingido`.

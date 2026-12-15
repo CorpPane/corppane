@@ -174,7 +174,16 @@ pub fn aplicar(
                 }
             }
         }
-        "turno.inicio" => s["turno"] = d["turno"].clone(),
+        "turno.inicio" => {
+            s["turno"] = d["turno"].clone();
+            if let Some(orig) = d
+                .get("origem")
+                .and_then(Value::as_str)
+                .filter(|o| !o.is_empty())
+            {
+                s["ultima_origem_turno"] = json!(orig);
+            }
+        }
         "turno.fim" => {
             s["turno"] = Value::Null;
             s["ultimo_turno_fim"] = d.clone();

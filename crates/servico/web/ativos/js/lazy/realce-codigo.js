@@ -1747,6 +1747,47 @@ export function montarDiffUnificado(textoDiff, opcoes = {}) {
   return { el: h('div.dif.arq-ver-diff-wrap', tab), ocultos, adicionadas, removidas };
 }
 
+const EXT_POR_LANG = Object.freeze({
+  markdown: 'md', html: 'html', xml: 'xml', js: 'js', jsx: 'jsx', ts: 'ts', tsx: 'tsx',
+  css: 'css', rust: 'rs', go: 'go', python: 'py', c: 'c', java: 'java', php: 'php',
+  ruby: 'rb', json: 'json', yaml: 'yml', toml: 'toml', ini: 'ini', sql: 'sql',
+  shell: 'sh', dockerfile: 'dockerfile', makefile: 'mk', diff: 'diff', log: 'log', texto: 'txt',
+});
+
+/** Infere extensão de arquivo para download a partir da linguagem do bloco. */
+export function extensaoParaLinguagem(langId, dica = '') {
+  const d = String(dica || '').trim().toLowerCase().replace(/^\.+/, '');
+  if (/^[a-z0-9]{1,10}$/.test(d) && d !== 'código' && d !== 'codigo' && d !== 'plaintext' && d !== 'text') {
+    if (d === 'markdown') return 'md';
+    if (d === 'javascript') return 'js';
+    if (d === 'typescript') return 'ts';
+    if (d === 'python') return 'py';
+    if (d === 'rust') return 'rs';
+    if (d === 'ruby') return 'rb';
+    if (d === 'shell' || d === 'bash') return 'sh';
+    if (d === 'yaml') return 'yml';
+    return d;
+  }
+  return EXT_POR_LANG[langId] || 'txt';
+}
+
+export function baixarTextoComoArquivo(conteudo, nomeArquivo = 'trecho.txt') {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+  const blob = new Blob([String(conteudo ?? '')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = String(nomeArquivo || 'trecho.txt');
+  a.rel = 'noopener noreferrer';
+  document.body.append(a);
+  if (typeof a.click === 'function') a.click();
+  a.remove();
+  setTimeout(() => {
+    try { URL.revokeObjectURL(url); } catch { /* ignora */ }
+  }, 1000);
+  return true;
+}
+
 /**
  * Pós-processador DOM (0 B na Faixa 1) para blocos `.codigo-bloco` e diffs `.dif-tabela` na conversa.
  * Mantém o botão Copiar original, adiciona linguagem formatada + Quebrar + gutter + realce léxico.
@@ -1765,7 +1806,8 @@ export function realcarBlocosNaConversa(raiz) {
     if (prosaAtiva && bloco === prosaAtiva.lastElementChild) continue;
     const texto = code.textContent || '';
     const cab = bloco.querySelector('.codigo-cab');
-    const rotOrig = cab && cab.firstElementChild ? (cab.getAttribute('data-lang-orig') ?? cab.firstElementChild.textContent ?? '') : '';
+    const primCab = cab ? (cab.firstElementChild || (cab.children && cab.children[0])) : null;
+    const rotOrig = primCab ? (cab.getAttribute('data-lang-orig') ?? primCab.textContent ?? '') : '';
     const chave = `${rotOrig}:${texto.length}:${texto.slice(0, 24)}:${texto.slice(-24)}`;
     if (bloco.getAttribute('data-realce-chave') === chave) continue;
 
@@ -1802,12 +1844,15 @@ export function realcarBlocosNaConversa(raiz) {
 
     if (cab) {
       if (!cab.hasAttribute('data-lang-orig')) cab.setAttribute('data-lang-orig', rotOrig);
-      const btCopiar = [...cab.querySelectorAll('button')].find((b) => b.getAttribute('data-acao') !== 'cod-quebra') || null;
+      const btCopiar = [...cab.querySelectorAll('button')].find((b) => !b.getAttribute('data-acao')) || null;
       const esq = h('span.cod-barra-esq',
         h('span.cod-lang', { 'data-lang-grupo': res.lang.grupo }, res.lang.rotulo),
         res.linhas >= 4 ? h('span.cod-meta-txt', `${res.linhas} linhas`) : null,
       );
       const acoes = h('span.cod-bloco-acoes');
+      const ehMd = res.lang.id === 'markdown';
+      const ext = extensaoParaLinguagem(res.lang.id, dica);
+
       const btQuebra = botao('Quebrar', {
         classe: 'fantasma pequeno',
         'aria-pressed': bloco.getAttribute('data-quebra') === '1' ? 'true' : 'false',
@@ -1824,7 +1869,70 @@ export function realcarBlocosNaConversa(raiz) {
         }
         btQuebra.setAttribute('aria-pressed', ativo ? 'false' : 'true');
       });
-      acoes.append(btQuebra);
+
+      if (ehMd) {
+        let mdBox = corpo.querySelector('.cod-md-formatado');
+        const definirModoMd = async (formatado) => {
+          btFmt.setAttribute('aria-pressed', formatado ? 'true' : 'false');
+          btCod.setAttribute('aria-pressed', formatado ? 'false' : 'true');
+          bloco.setAttribute('data-md-modo', formatado ? 'formatado' : 'codigo');
+          const gutter = corpo.querySelector('.cod-gutter');
+          if (formatado) {
+            const mod = await import('./n3a-leitor-md.js');
+            if (bloco.getAttribute('data-md-modo') !== 'formatado') return;
+            if (!mdBox) {
+              mdBox = h('div.cod-md-formatado');
+              corpo.append(mdBox);
+            }
+            mod.renderizarBlocoMarkdown(mdBox, texto);
+            mdBox.hidden = false;
+            pre.hidden = true;
+            if (gutter) gutter.hidden = true;
+            btQuebra.hidden = true;
+          } else {
+            if (mdBox) mdBox.hidden = true;
+            pre.hidden = false;
+            if (gutter) gutter.hidden = false;
+            btQuebra.hidden = false;
+          }
+        };
+        const btFmt = botao('Formatado', {
+          classe: 'fantasma pequeno',
+          'aria-pressed': 'false',
+          'data-acao': 'cod-md-formatado',
+        }, () => { void definirModoMd(true); });
+        const btCod = botao('Código', {
+          classe: 'fantasma pequeno',
+          'aria-pressed': 'true',
+          'data-acao': 'cod-md-codigo',
+        }, () => { void definirModoMd(false); });
+        acoes.append(h('span.cod-bloco-seg', { role: 'group', 'aria-label': 'Modo de exibição' }, btFmt, btCod));
+      }
+
+      const btLeitor = botao('Abrir no leitor', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'cod-leitor',
+        title: 'Abrir em leitor amplo',
+      }, () => {
+        void import('./n3a-leitor-md.js').then((mod) => mod.abrirLeitorMemoria({
+          titulo: ehMd ? `Markdown (${ext.toUpperCase()})` : `${res.lang.rotulo} · Trecho`,
+          conteudo: texto,
+          langId: res.lang.id,
+          rotuloLang: res.lang.rotulo,
+          extensao: ext,
+          dica,
+          nomeArquivo: `trecho.${ext}`,
+          formatadoInicial: ehMd,
+        }));
+      });
+
+      const btBaixar = botao('Baixar', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'cod-baixar',
+        title: `Baixar trecho.${ext}`,
+      }, () => baixarTextoComoArquivo(texto, `trecho.${ext}`));
+
+      acoes.append(btQuebra, btLeitor, btBaixar);
       if (btCopiar) acoes.append(btCopiar);
       cab.replaceChildren(esq, acoes);
     }

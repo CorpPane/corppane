@@ -3026,7 +3026,10 @@ pub async fn obter_consumo(
     }
 
     let agrupar = param_query(&uri, "agrupar").unwrap_or("modelo");
-    if !matches!(agrupar, "modelo" | "conta" | "provedor" | "funcionario") {
+    if !matches!(
+        agrupar,
+        "modelo" | "conta" | "provedor" | "funcionario" | "origem"
+    ) {
         return Err(erro_campo_invalido("/agrupar"));
     }
 
@@ -3068,33 +3071,7 @@ pub async fn obter_consumo(
     }
 
     let pool = srv.banco.pool_nucleo();
-    let rows = if escopo == "instalacao" {
-        sqlx::query(
-            "SELECT provedor, conta_id, modelo, funcionario, moeda, \
-                    turnos, sessoes, tokens_entrada, tokens_saida, \
-                    tokens_cache_lida, tokens_cache_gravada, custo_micros \
-               FROM agentes_consumo_diario \
-              WHERE dia >= ?1 AND dia <= ?2",
-        )
-        .bind(&de_str)
-        .bind(&ate_str)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query(
-            "SELECT provedor, conta_id, modelo, funcionario, moeda, \
-                    turnos, sessoes, tokens_entrada, tokens_saida, \
-                    tokens_cache_lida, tokens_cache_gravada, custo_micros \
-               FROM agentes_consumo_diario \
-              WHERE pessoa = ?1 AND dia >= ?2 AND dia <= ?3",
-        )
-        .bind(&ctx.pessoa)
-        .bind(&de_str)
-        .bind(&ate_str)
-        .fetch_all(pool)
-        .await
-    }
-    .map_err(|e| ErroApi::interno(&e.to_string()))?;
+    let tabela_precos = crate::gasto::TabelaPrecos::carregar_do_banco(pool).await;
 
     #[derive(Default)]
     struct Acum {
@@ -3104,81 +3081,259 @@ pub async fn obter_consumo(
         tok_out: i64,
         tok_cl: i64,
         tok_cg: i64,
+        custo_inf: i64,
+        custo_est: i64,
     }
+
+    let estimar_micros_linha = |prov: &str,
+                                mod_s: &str,
+                                t_in: i64,
+                                t_out: i64,
+                                t_cl: i64,
+                                t_cg: i64,
+                                custo_inf: i64,
+                                moeda: &str|
+     -> i64 {
+        if custo_inf > 0 && moeda.eq_ignore_ascii_case("USD") {
+            return custo_inf;
+        }
+        if let Some(preco) = tabela_precos.resolver(prov, mod_s) {
+            let tk = crate::gasto::TokensTurnoNormalizados {
+                entrada: t_in.max(0) as u64,
+                saida: t_out.max(0) as u64,
+                cache_lida: t_cl.max(0) as u64,
+                cache_gravada: t_cg.max(0) as u64,
+                total: (t_in.max(0) + t_out.max(0) + t_cl.max(0) + t_cg.max(0)) as u64,
+            };
+            crate::gasto::estimar_micros(tk, preco) as i64
+        } else {
+            0
+        }
+    };
 
     let mut total = Acum::default();
     let mut custos_map: BTreeMap<String, i64> = BTreeMap::new();
     let mut grupos: HashMap<String, Acum> = HashMap::new();
+    let mut por_dia_map: BTreeMap<String, Acum> = BTreeMap::new();
 
-    for r in rows {
-        let prov: String = r
-            .try_get("provedor")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let cid: String = r
-            .try_get("conta_id")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let mod_s: String = r
-            .try_get("modelo")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let func: String = r
-            .try_get("funcionario")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let moeda: String = r
-            .try_get("moeda")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let turnos: i64 = r
-            .try_get("turnos")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let sessoes: i64 = r
-            .try_get("sessoes")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let t_in: i64 = r
-            .try_get("tokens_entrada")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let t_out: i64 = r
-            .try_get("tokens_saida")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let t_cl: i64 = r
-            .try_get("tokens_cache_lida")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let t_cg: i64 = r
-            .try_get("tokens_cache_gravada")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-        let custo: i64 = r
-            .try_get("custo_micros")
-            .map_err(|e| ErroApi::interno(&e.to_string()))?;
-
-        total.turnos += turnos;
-        total.sessoes += sessoes;
-        total.tok_in += t_in;
-        total.tok_out += t_out;
-        total.tok_cl += t_cl;
-        total.tok_cg += t_cg;
-        if !moeda.is_empty() {
-            *custos_map.entry(moeda).or_insert(0) += custo;
+    if agrupar == "origem" {
+        let rows = if escopo == "instalacao" {
+            sqlx::query(
+                "SELECT dia, origem, provedor, modelo, \
+                        turnos, sessoes, tokens_entrada, tokens_saida, \
+                        tokens_cache_lida, tokens_cache_gravada, custo_micros \
+                   FROM agentes_consumo_origem_diario \
+                  WHERE dia >= ?1 AND dia <= ?2",
+            )
+            .bind(&de_str)
+            .bind(&ate_str)
+            .fetch_all(pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT dia, origem, provedor, modelo, \
+                        turnos, sessoes, tokens_entrada, tokens_saida, \
+                        tokens_cache_lida, tokens_cache_gravada, custo_micros \
+                   FROM agentes_consumo_origem_diario \
+                  WHERE pessoa = ?1 AND dia >= ?2 AND dia <= ?3",
+            )
+            .bind(&ctx.pessoa)
+            .bind(&de_str)
+            .bind(&ate_str)
+            .fetch_all(pool)
+            .await
         }
+        .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-        let chave = match agrupar {
-            "conta" => cid,
-            "provedor" => prov,
-            "funcionario" => func,
-            _ => mod_s,
-        };
-        let ent = grupos.entry(chave).or_default();
-        ent.turnos += turnos;
-        ent.sessoes += sessoes;
-        ent.tok_in += t_in;
-        ent.tok_out += t_out;
-        ent.tok_cl += t_cl;
-        ent.tok_cg += t_cg;
+        for r in rows {
+            let dia_s: String = r
+                .try_get("dia")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let orig: String = r
+                .try_get("origem")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let prov: String = r
+                .try_get("provedor")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let mod_s: String = r
+                .try_get("modelo")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let turnos: i64 = r
+                .try_get("turnos")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let sessoes: i64 = r
+                .try_get("sessoes")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_in: i64 = r
+                .try_get("tokens_entrada")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_out: i64 = r
+                .try_get("tokens_saida")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_cl: i64 = r
+                .try_get("tokens_cache_lida")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_cg: i64 = r
+                .try_get("tokens_cache_gravada")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let custo: i64 = r
+                .try_get("custo_micros")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let moeda = if custo > 0 { "USD" } else { "" };
+            let custo_est =
+                estimar_micros_linha(&prov, &mod_s, t_in, t_out, t_cl, t_cg, custo, moeda);
+
+            total.turnos += turnos;
+            total.sessoes += sessoes;
+            total.tok_in += t_in;
+            total.tok_out += t_out;
+            total.tok_cl += t_cl;
+            total.tok_cg += t_cg;
+            total.custo_inf += custo;
+            total.custo_est += custo_est;
+            if custo > 0 {
+                *custos_map.entry("USD".to_owned()).or_insert(0) += custo;
+            }
+
+            let ent = grupos.entry(orig).or_default();
+            ent.turnos += turnos;
+            ent.sessoes += sessoes;
+            ent.tok_in += t_in;
+            ent.tok_out += t_out;
+            ent.tok_cl += t_cl;
+            ent.tok_cg += t_cg;
+            ent.custo_inf += custo;
+            ent.custo_est += custo_est;
+
+            let d_ent = por_dia_map.entry(dia_s).or_default();
+            d_ent.turnos += turnos;
+            d_ent.sessoes += sessoes;
+            d_ent.tok_in += t_in;
+            d_ent.tok_out += t_out;
+            d_ent.tok_cl += t_cl;
+            d_ent.tok_cg += t_cg;
+            d_ent.custo_inf += custo;
+            d_ent.custo_est += custo_est;
+        }
+    } else {
+        let rows = if escopo == "instalacao" {
+            sqlx::query(
+                "SELECT dia, provedor, conta_id, modelo, funcionario, moeda, \
+                        turnos, sessoes, tokens_entrada, tokens_saida, \
+                        tokens_cache_lida, tokens_cache_gravada, custo_micros \
+                   FROM agentes_consumo_diario \
+                  WHERE dia >= ?1 AND dia <= ?2",
+            )
+            .bind(&de_str)
+            .bind(&ate_str)
+            .fetch_all(pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT dia, provedor, conta_id, modelo, funcionario, moeda, \
+                        turnos, sessoes, tokens_entrada, tokens_saida, \
+                        tokens_cache_lida, tokens_cache_gravada, custo_micros \
+                   FROM agentes_consumo_diario \
+                  WHERE pessoa = ?1 AND dia >= ?2 AND dia <= ?3",
+            )
+            .bind(&ctx.pessoa)
+            .bind(&de_str)
+            .bind(&ate_str)
+            .fetch_all(pool)
+            .await
+        }
+        .map_err(|e| ErroApi::interno(&e.to_string()))?;
+
+        for r in rows {
+            let dia_s: String = r
+                .try_get("dia")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let prov: String = r
+                .try_get("provedor")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let cid: String = r
+                .try_get("conta_id")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let mod_s: String = r
+                .try_get("modelo")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let func: String = r
+                .try_get("funcionario")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let moeda: String = r
+                .try_get("moeda")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let turnos: i64 = r
+                .try_get("turnos")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let sessoes: i64 = r
+                .try_get("sessoes")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_in: i64 = r
+                .try_get("tokens_entrada")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_out: i64 = r
+                .try_get("tokens_saida")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_cl: i64 = r
+                .try_get("tokens_cache_lida")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let t_cg: i64 = r
+                .try_get("tokens_cache_gravada")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let custo: i64 = r
+                .try_get("custo_micros")
+                .map_err(|e| ErroApi::interno(&e.to_string()))?;
+            let custo_est =
+                estimar_micros_linha(&prov, &mod_s, t_in, t_out, t_cl, t_cg, custo, &moeda);
+
+            total.turnos += turnos;
+            total.sessoes += sessoes;
+            total.tok_in += t_in;
+            total.tok_out += t_out;
+            total.tok_cl += t_cl;
+            total.tok_cg += t_cg;
+            total.custo_inf += custo;
+            total.custo_est += custo_est;
+            if !moeda.is_empty() {
+                *custos_map.entry(moeda).or_insert(0) += custo;
+            }
+
+            let chave = match agrupar {
+                "conta" => cid,
+                "provedor" => prov,
+                "funcionario" => func,
+                _ => mod_s,
+            };
+            let ent = grupos.entry(chave).or_default();
+            ent.turnos += turnos;
+            ent.sessoes += sessoes;
+            ent.tok_in += t_in;
+            ent.tok_out += t_out;
+            ent.tok_cl += t_cl;
+            ent.tok_cg += t_cg;
+            ent.custo_inf += custo;
+            ent.custo_est += custo_est;
+
+            let d_ent = por_dia_map.entry(dia_s).or_default();
+            d_ent.turnos += turnos;
+            d_ent.sessoes += sessoes;
+            d_ent.tok_in += t_in;
+            d_ent.tok_out += t_out;
+            d_ent.tok_cl += t_cl;
+            d_ent.tok_cg += t_cg;
+            d_ent.custo_inf += custo;
+            d_ent.custo_est += custo_est;
+        }
     }
 
     let total_tokens = (total.tok_in + total.tok_out) as f64;
     let total_turnos = total.turnos as f64;
     let mut linhas_vec: Vec<(String, Acum)> = grupos.into_iter().collect();
     linhas_vec.sort_by(|a, b| {
-        (b.1.tok_in + b.1.tok_out)
-            .cmp(&(a.1.tok_in + a.1.tok_out))
+        b.1.custo_est
+            .cmp(&a.1.custo_est)
+            .then_with(|| (b.1.tok_in + b.1.tok_out).cmp(&(a.1.tok_in + a.1.tok_out)))
             .then_with(|| b.1.turnos.cmp(&a.1.turnos))
             .then_with(|| a.0.cmp(&b.0))
     });
@@ -3199,7 +3354,30 @@ pub async fn obter_consumo(
                 "sessoes": ac.sessoes,
                 "tokens_entrada": ac.tok_in,
                 "tokens_saida": ac.tok_out,
+                "tokens_cache_lida": ac.tok_cl,
+                "tokens_cache_gravada": ac.tok_cg,
+                "custo_micros": ac.custo_inf,
+                "custo_estimado_micros": ac.custo_est,
+                "custo_usd": crate::gasto::micros_para_usd(ac.custo_est.max(0) as u64),
                 "participacao_pct": pct,
+            })
+        })
+        .collect();
+
+    let por_dia: Vec<Value> = por_dia_map
+        .into_iter()
+        .map(|(dia_s, ac)| {
+            json!({
+                "dia": dia_s,
+                "turnos": ac.turnos,
+                "sessoes": ac.sessoes,
+                "tokens_entrada": ac.tok_in,
+                "tokens_saida": ac.tok_out,
+                "tokens_cache_lida": ac.tok_cl,
+                "tokens_cache_gravada": ac.tok_cg,
+                "custo_micros": ac.custo_inf,
+                "custo_estimado_micros": ac.custo_est,
+                "custo_usd": crate::gasto::micros_para_usd(ac.custo_est.max(0) as u64),
             })
         })
         .collect();
@@ -3221,9 +3399,12 @@ pub async fn obter_consumo(
             "tokens_saida": total.tok_out,
             "tokens_cache_lida": total.tok_cl,
             "tokens_cache_gravada": total.tok_cg,
+            "custo_estimado_micros": total.custo_est,
+            "custo_usd": crate::gasto::micros_para_usd(total.custo_est.max(0) as u64),
         },
         "custos": custos,
         "linhas": linhas,
+        "por_dia": por_dia,
         // : régua do `%` da semana de uma conta 20x (some sem base).
         "semanal_20x": crate::gasto_semanal::base_guardada(&srv),
     });

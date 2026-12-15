@@ -1,0 +1,291 @@
+/* Leitor integrado de Markdown/código em memória e chips de arquivos citados (lazy, 0 B na Faixa 1) */
+
+.cod-md-formatado {
+  padding: 14px 18px;
+  background: var(--painel);
+  color: var(--texto);
+  overflow-x: auto;
+}
+
+.cod-md-formatado .md-doc {
+  max-width: 100%;
+  font-size: var(--tam-texto, 14px);
+  line-height: 1.62;
+}
+
+.cod-md-formatado .md-doc h1,
+.cod-md-formatado .md-doc h2,
+.cod-md-formatado .md-doc h3,
+.cod-md-formatado .md-doc h4 {
+  margin: 0.9em 0 0.45em;
+  line-height: 1.3;
+  color: var(--texto);
+}
+
+.cod-md-formatado .md-doc > :first-child {
+  margin-top: 0;
+}
+
+.cod-md-formatado .md-doc > :last-child {
+  margin-bottom: 0;
+}
+
+.cod-md-formatado .md-doc p,
+.cod-md-formatado .md-doc ul,
+.cod-md-formatado .md-doc ol,
+.cod-md-formatado .md-doc blockquote,
+.cod-md-formatado .md-doc pre {
+  margin: 0.55em 0;
+}
+
+.cod-md-formatado .md-doc ul,
+.cod-md-formatado .md-doc ol {
+  padding-left: 1.4em;
+}
+
+.cod-md-formatado .md-doc blockquote {
+  padding: 6px 12px;
+  border-left: 3px solid var(--marca-linha);
+  background: var(--campo);
+  color: var(--texto-fraco);
+  border-radius: 0 var(--raio-p, 6px) var(--raio-p, 6px) 0;
+}
+
+.cod-md-formatado .md-doc code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--campo);
+  border: 1px solid var(--borda);
+}
+
+.cod-md-formatado .md-doc pre {
+  padding: 10px 12px;
+  border-radius: var(--raio-p, 6px);
+  background: var(--campo);
+  border: 1px solid var(--borda);
+  overflow-x: auto;
+}
+
+.cod-md-formatado .md-doc pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.cod-md-formatado .md-doc table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.65em 0;
+  font-size: 0.93em;
+}
+
+.cod-md-formatado .md-doc th,
+.cod-md-formatado .md-doc td {
+  border: 1px solid var(--borda);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.cod-md-formatado .md-doc th {
+  background: var(--campo);
+  font-weight: 600;
+}
+
+.cod-bloco-acoes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.cod-bloco-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--borda);
+  border-radius: var(--raio-p, 6px);
+  overflow: hidden;
+  background: var(--campo);
+}
+
+.cod-bloco-seg .botao {
+  border: 0;
+  border-radius: 0;
+}
+
+.cod-bloco-seg .botao[aria-pressed="true"] {
+  background: var(--marca-suave);
+  color: var(--marca-texto);
+}
+
+/* Modal leitor em memória */
+.leitor-md-fundo {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--veu, var(--fundo-veu));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.leitor-md-modal {
+  width: min(980px, 96vw);
+  height: min(88vh, 840px);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--painel);
+  color: var(--texto);
+  border: 1px solid var(--borda);
+  border-radius: var(--raio-m, 10px);
+  overflow: hidden;
+  box-shadow: var(--sombra-g, 0 18px 48px var(--borda));
+}
+
+.leitor-md-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--campo);
+}
+
+.leitor-md-tit-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.leitor-md-tit {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.leitor-md-acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.leitor-md-corpo {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 18px 22px;
+  background: var(--painel);
+}
+
+.leitor-md-corpo.modo-codigo {
+  padding: 0;
+}
+
+.leitor-md-corpo .md-doc {
+  max-width: 78ch;
+  margin: 0 auto;
+  line-height: 1.65;
+}
+
+.leitor-md-corpo .cod-bloco-corpo {
+  min-height: 100%;
+  border-radius: 0;
+}
+
+/* Chips de arquivos citados no chat (.prosa) */
+.n3a-arq-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  vertical-align: baseline;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: var(--raio-p, 6px);
+  border: 1px solid var(--borda);
+  background: var(--campo);
+  color: var(--texto);
+  font-size: 0.92em;
+  line-height: 1.4;
+}
+
+.n3a-arq-chip.fora-area {
+  border-style: dashed;
+}
+
+.n3a-arq-bt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--texto);
+  font: inherit;
+  cursor: pointer;
+}
+
+.n3a-arq-bt-abrir {
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--marca-texto);
+}
+
+.n3a-arq-bt:hover,
+.n3a-arq-bt:focus-visible {
+  background: var(--marca-suave);
+  color: var(--marca-texto);
+  outline: 2px solid var(--foco);
+  outline-offset: 1px;
+}
+
+.n3a-arq-bt[data-copiado="1"] {
+  background: var(--ok-suave);
+  color: var(--ok-texto);
+}
+
+.n3a-arq-nome-fora {
+  font-family: var(--mono);
+  color: var(--texto);
+}
+
+.n3a-arq-selo {
+  font-size: 0.78em;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--painel);
+  border: 1px solid var(--borda);
+  color: var(--texto-fraco);
+}
+
+@media (max-width: 640px) {
+  .leitor-md-fundo {
+    padding: 0;
+  }
+  .leitor-md-modal {
+    width: 100vw;
+    height: 100vh;
+    max-height: 100vh;
+    border-radius: 0;
+    border: 0;
+  }
+  .leitor-md-corpo {
+    padding: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-arq-bt {
+    transition: none;
+  }
+}

@@ -18,11 +18,17 @@
 //! required`), com no máximo uma checagem por minuto. O `no.estado` só lê o último retrato
 //! (`logins_cli`), inclusive no sinal de vida de 30 s: o servidor vê a mudança em seguida.
 //!
+//! `cli.login` (fatia 2): o servidor separa o token de um item do cofre num bilhete de uso único e
+//! manda o comando; o motor puxa o valor por `credencial_cli.obter`, guarda só em memória (e na
+//! máscara), entra com `gh auth login --with-token` pela entrada padrão, roda `gh auth setup-git`
+//! e confere de novo na hora. O token nunca vai em argumento, arquivo do motor, log ou resposta.
+//!
 //! O desenho serve a outras CLIs (wrangler e afins): cada uma é uma linha de [`CLIS`] com a sua
 //! função de leitura, e o servidor trata o mesmo `estado`/`motivo` de qualquer uma.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -255,6 +261,140 @@ fn login_limpo(l: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Login pelo token do cofre (`cli.login`)
+// ---------------------------------------------------------------------------
+
+/// Roda um programa com entrada opcional (o token vai só por ela, nunca em argumento).
+pub type RodarComEntrada<'a> = dyn Fn(&str, &[&str], Option<&str>) -> Option<Saida> + 'a;
+
+/// Teto do token aceito do servidor.
+pub const TETO_TOKEN: usize = 512;
+
+/// Token com cara de token: sem espaço nem controle, de 20 a [`TETO_TOKEN`] bytes.
+pub fn token_valido(t: &str) -> bool {
+    (20..=TETO_TOKEN).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Bilhete de uso único do servidor (`[A-Za-z0-9_-]`, 16 a 128).
+pub fn bilhete_valido(b: &str) -> bool {
+    (16..=128).contains(&b.len())
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// Entra no GitHub com o token pela entrada padrão e liga o git ao login do `gh`.
+/// Devolve o motivo da falha (sem a saída dos comandos, que fica no nó).
+pub fn entrar_github(rodar: &RodarComEntrada<'_>, token: &str) -> Result<(), &'static str> {
+    let login = rodar(
+        "gh",
+        &[
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--git-protocol",
+            "https",
+            "--with-token",
+        ],
+        Some(token),
+    )
+    .ok_or("gh_ausente")?;
+    if login.codigo != Some(0) {
+        return Err(
+            if contem_sem_caixa(&login.texto, "missing required scope") {
+                "token_sem_escopo"
+            } else {
+                "gh_recusou_token"
+            },
+        );
+    }
+    let setup = rodar(
+        "gh",
+        &["auth", "setup-git", "--hostname", "github.com"],
+        None,
+    )
+    .ok_or("gh_ausente")?;
+    if setup.codigo != Some(0) {
+        return Err("setup_git_falhou");
+    }
+    Ok(())
+}
+
+/// `cli.login` `{cli: "github", bilhete}`: pede o token ao servidor (`credencial_cli.obter`),
+/// guarda só em memória (e na máscara), entra com `gh auth login --with-token` pela entrada
+/// padrão, roda `gh auth setup-git` e confere de novo na hora. O resultado traz o estado novo,
+/// nunca o token nem a saída do `gh`.
+pub async fn comando_login(
+    m: Arc<crate::nucleo::Motor>,
+    d: &Value,
+) -> Result<Value, motor_contrato::contrato::Erro> {
+    use motor_contrato::contrato::{self, Erro};
+    let invalido = |campo: &str| {
+        Erro::novo(
+            contrato::CAMPO_INVALIDO,
+            format!("Campo ausente ou inválido: {campo}."),
+        )
+    };
+    if d["cli"].as_str() != Some("github") {
+        return Err(invalido("cli"));
+    }
+    let bilhete = d["bilhete"]
+        .as_str()
+        .filter(|b| bilhete_valido(b))
+        .ok_or_else(|| invalido("bilhete"))?;
+    if crate::processo::achar_executavel("gh").is_none() {
+        return Ok(json!({"cli": "github", "feito": false, "falha": "gh_ausente"}));
+    }
+    let ret = m
+        .pedir_ao_servidor_com_erro(
+            "credencial_cli.obter",
+            json!({"cli": "github", "bilhete": bilhete}),
+            Duration::from_secs(15),
+            contrato::PERFIL_CREDENCIAL_INDISPONIVEL,
+        )
+        .await?;
+    let token = zeroize::Zeroizing::new(
+        ret.get("segredo")
+            .and_then(Value::as_str)
+            .filter(|t| token_valido(t))
+            .ok_or_else(|| {
+                Erro::novo(
+                    contrato::PERFIL_CREDENCIAL_INDISPONIVEL,
+                    "O servidor devolveu o token ausente ou mal formado.",
+                )
+            })?
+            .to_owned(),
+    );
+    m.mascara.registrar(&token);
+    let feito = tokio::task::spawn_blocking(move || {
+        let r = entrar_github(&rodar_de_verdade, &token);
+        drop(token);
+        let leitura = ler_github(&rodar_sem_entrada);
+        guardar(gestor(), vec![("github", leitura.clone())]);
+        (r, leitura)
+    })
+    .await;
+    let Ok((r, leitura)) = feito else {
+        return Ok(json!({"cli": "github", "feito": false, "falha": "interno"}));
+    };
+    let mut v = json!({
+        "cli": "github",
+        "feito": r.is_ok() && leitura.estado == Estado::Ok,
+        "estado": leitura.estado.como_str(),
+    });
+    if let Err(f) = r {
+        v["falha"] = json!(f);
+    }
+    if let Some(mo) = leitura.estado.motivo() {
+        v["motivo"] = json!(mo.como_str());
+    }
+    if let Some(c) = leitura.conta {
+        v["conta"] = json!(c);
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
 // Erro visto na saída de um comando do agente
 // ---------------------------------------------------------------------------
 
@@ -431,28 +571,41 @@ fn laco() {
         ultima = Some(Instant::now());
         let leituras: Vec<(&'static str, Leitura)> = CLIS
             .iter()
-            .map(|(nome, ler)| (*nome, ler(&rodar_de_verdade)))
+            .map(|(nome, ler)| (*nome, ler(&rodar_sem_entrada)))
             .collect();
-        let agora = agora_s();
-        let mut i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
-        let novos: Vec<EstadoGuardado> = leituras
-            .into_iter()
-            .map(|(cli, l)| {
-                let ant = i.estados.iter().find(|e| e.cli == cli);
-                juntar(ant, cli, l, agora)
-            })
-            .collect();
-        i.estados = novos;
-        i.conferido_em = Some(agora);
+        guardar(g, leituras);
     }
 }
 
-/// Roda de verdade, como o motor, sem terminal e sem pergunta, com prazo.
-fn rodar_de_verdade(programa: &str, args: &[&str]) -> Option<Saida> {
+/// Junta leituras novas ao retrato guardado (as CLIs que não vieram ficam como estavam).
+fn guardar(g: &Gestor, leituras: Vec<(&'static str, Leitura)>) {
+    let agora = agora_s();
+    let mut i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
+    for (cli, l) in leituras {
+        let novo = juntar(i.estados.iter().find(|e| e.cli == cli), cli, l, agora);
+        match i.estados.iter_mut().find(|e| e.cli == cli) {
+            Some(e) => *e = novo,
+            None => i.estados.push(novo),
+        }
+    }
+    i.conferido_em = Some(agora);
+}
+
+fn rodar_sem_entrada(programa: &str, args: &[&str]) -> Option<Saida> {
+    rodar_de_verdade(programa, args, None)
+}
+
+/// Roda de verdade, como o motor, sem terminal e sem pergunta, com prazo. `entrada` vai pela
+/// entrada padrão (fechada logo depois); sem ela, a entrada é nula.
+fn rodar_de_verdade(programa: &str, args: &[&str], entrada: Option<&str>) -> Option<Saida> {
     let exe = crate::processo::achar_executavel(programa)?;
     let mut filho = Command::new(exe)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if entrada.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GH_PROMPT_DISABLED", "1")
@@ -462,6 +615,13 @@ fn rodar_de_verdade(programa: &str, args: &[&str]) -> Option<Saida> {
         .env("LC_ALL", "C")
         .spawn()
         .ok()?;
+    if let Some(e) = entrada {
+        // O valor só passa pelo cano; `stdin` cai (fecha) ao fim do bloco.
+        if let Some(mut stdin) = filho.stdin.take() {
+            let _ = stdin.write_all(e.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+    }
     let ler = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -733,6 +893,64 @@ mod testes {
         assert_eq!(v["clis"][0]["estado"], "pendente");
         assert_eq!(v["clis"][0]["motivo"], "git_sem_credencial");
         assert_eq!(v["clis"][0]["desde"], 100);
+    }
+
+    #[test]
+    fn entrar_github_manda_o_token_so_pela_entrada() {
+        use std::sync::Mutex;
+        let vistos: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+        let rodar = |p: &str, a: &[&str], e: Option<&str>| {
+            vistos
+                .lock()
+                .unwrap()
+                .push((format!("{p} {}", a.join(" ")), e.map(str::to_owned)));
+            saida(0, "")
+        };
+        let token = "ghp_TOKENDETESTE1234567890";
+        assert_eq!(entrar_github(&rodar, token), Ok(()));
+        let v = vistos.lock().unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].0.ends_with("--with-token"), "{}", v[0].0);
+        assert_eq!(v[0].1.as_deref(), Some(token));
+        assert_eq!(v[1].0, "gh auth setup-git --hostname github.com");
+        assert!(v[1].1.is_none());
+        assert!(v.iter().all(|(args, _)| !args.contains(token)));
+    }
+
+    #[test]
+    fn entrar_github_falhas() {
+        let recusa = |_: &str, a: &[&str], _: Option<&str>| {
+            if a.contains(&"login") {
+                saida(
+                    1,
+                    "error validating token: missing required scope 'read:org'",
+                )
+            } else {
+                saida(0, "")
+            }
+        };
+        assert_eq!(entrar_github(&recusa, "x"), Err("token_sem_escopo"));
+        let setup = |_: &str, a: &[&str], _: Option<&str>| {
+            if a.contains(&"setup-git") {
+                saida(1, "")
+            } else {
+                saida(0, "")
+            }
+        };
+        assert_eq!(entrar_github(&setup, "x"), Err("setup_git_falhou"));
+        let sem = |_: &str, _: &[&str], _: Option<&str>| None;
+        assert_eq!(entrar_github(&sem, "x"), Err("gh_ausente"));
+    }
+
+    #[test]
+    fn token_e_bilhete() {
+        assert!(token_valido("ghp_abcdefghijklmnopqrstu"));
+        assert!(!token_valido("curto"));
+        assert!(!token_valido("ghp_abcdefghij klmnopqrstu"));
+        assert!(!token_valido("ghp_abcdefghijklmnopqrstu\n"));
+        assert!(bilhete_valido("lc-0123456789abcdef"));
+        assert!(!bilhete_valido("curto"));
+        assert!(!bilhete_valido("lc-0123456789abcdef/../x"));
     }
 
     #[test]

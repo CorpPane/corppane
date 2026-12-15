@@ -267,6 +267,7 @@ describe('Consumo, Máquinas e Busca', () => {
     const C = await import(js('lazy/n3b-consumo.js'));
     assert.deepEqual(C.periodo(7, Date.UTC(2026, 11, 5)), { de: '2026-11-29', ate: '2026-12-05' });
     assert.equal(C.custoTotal([{ moeda: 'USD', custo_micros: 1500000 }]), 1.5);
+    assert.equal(C.custoTotal([{ moeda: 'USD', custo_micros: 1500000 }], { custo_estimado_micros: 4200000 }), 4.2);
     globalThis.fetch = fetchFalso({
       'GET /api/v1/agentes/limites': { atualizado_em: Date.now(), contas: [{ provedor: 'claude', conta_id: 'c1', apelido: 'Pessoal', escopo: 'pessoal', estado_conta: 'ativa', grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 85, uso_semanal_pct: 40, livre: true }] }], resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_total: 1, contas_livres: 1 }], esperas_ativas_qtd: 0 },
       'GET /api/v1/config/agentes/consumo': { de: '2026-11-29', ate: '2026-12-05', agrupar: 'modelo', total: { tokens_entrada: 1000, tokens_saida: 500, sessoes: 3 }, custos: [], linhas: [{ chave: 'opus', tokens_entrada: 1000, tokens_saida: 500, sessoes: 3, participacao_pct: 100 }] },
@@ -307,6 +308,65 @@ describe('Consumo, Máquinas e Busca', () => {
     assert.deepEqual(rot.map((x) => x && x.textContent), ['hydrogen', 'Opus 5.5']);
     assert.equal(rot[0].getAttribute('title'), 'antigravity · antigravity/gemini-4-hydrogen');
     assert.equal(celulas[0].querySelector('[data-sim-agente]').getAttribute('data-sim-agente'), 'antigravity');
+    raiz.remove();
+  });
+
+  test('Consumo fatia 2 (#2383): origem, cache escrito/lido, por dia, US$ e conversa abrindo na gaveta', async () => {
+    const C = await import(js('lazy/n3b-consumo.js'));
+    globalThis.fetch = fetchFalso({
+      'GET /api/v1/config/agentes/consumo': {
+        de: '2026-12-09',
+        ate: '2026-12-15',
+        agrupar: 'origem',
+        total: {
+          turnos: 12,
+          sessoes: 4,
+          tokens_entrada: 50000,
+          tokens_saida: 10000,
+          tokens_cache_lida: 120000,
+          tokens_cache_gravada: 30000,
+          custo_estimado_micros: 2_500_000,
+          custo_usd: 2.5,
+        },
+        custos: [],
+        linhas: [
+          { chave: 'rotina', turnos: 7, sessoes: 2, tokens_entrada: 30000, tokens_saida: 6000, tokens_cache_lida: 80000, tokens_cache_gravada: 20000, custo_estimado_micros: 1_500_000, participacao_pct: 60 },
+          { chave: 'subchat', turnos: 5, sessoes: 2, tokens_entrada: 20000, tokens_saida: 4000, tokens_cache_lida: 40000, tokens_cache_gravada: 10000, custo_estimado_micros: 1_000_000, participacao_pct: 40 },
+        ],
+        por_dia: [
+          { dia: '2026-12-14', turnos: 5, sessoes: 2, tokens_entrada: 20000, tokens_saida: 4000, tokens_cache_lida: 40000, tokens_cache_gravada: 10000, custo_estimado_micros: 1_000_000 },
+          { dia: '2026-12-15', turnos: 7, sessoes: 2, tokens_entrada: 30000, tokens_saida: 6000, tokens_cache_lida: 80000, tokens_cache_gravada: 20000, custo_estimado_micros: 1_500_000 },
+        ],
+      },
+      'GET /api/orq/gasto': {
+        por_pedido: [
+          { sessao: 's-barata', titulo: 'Muitos tokens baratos', agente: 'antigravity', modelo: 'gemini-4-hydrogen', origem: 'chat', gasto: { tokens_total: 500000, custo_micros: 500_000, custo_usd: 0.5, turnos: 3, tokens_entrada: 10000, tokens_saida: 2000, tokens_cache_gravada: 5000, tokens_cache_lida: 483000 } },
+          { sessao: 's-cara', titulo: 'Menos tokens mais caros', agente: 'claude', modelo: 'claude-opus-5-5', origem: 'rotina', delegados_sessoes: 2, gasto: { tokens_total: 80000, custo_micros: 3_200_000, custo_usd: 3.2, turnos: 9, tokens_entrada: 40000, tokens_saida: 10000, tokens_cache_gravada: 15000, tokens_cache_lida: 15000 } },
+        ],
+      },
+    });
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    v.agrupar = 'origem';
+    v.definirSubvista('tokens');
+    await assentar();
+    assert.ok(raiz.querySelector('tr[data-chave="rotina"]'));
+    assert.ok(raiz.querySelector('tr[data-chave="subchat"]'));
+    assert.ok(raiz.querySelector('tr[data-dia="2026-12-15"]'));
+    assert.match(raiz.textContent, /cache escrito/i);
+    assert.match(raiz.textContent, /US\$\s*2,50/);
+
+    v.definirSubvista('conversas');
+    await assentar();
+    const linhas = [...raiz.querySelectorAll('tr[data-sessao]')];
+    assert.deepEqual(linhas.map((r) => r.getAttribute('data-sessao')), ['s-cara', 's-barata'], 'ordena pelo valor em US$ antes dos tokens');
+    linhas[0].querySelector('button[data-abrir-gaveta="s-cara"]').dispatch('click');
+    const gaveta = raiz.querySelector('[data-gaveta-conversa="s-cara"]');
+    assert.ok(gaveta, 'clicar na conversa abre a gaveta');
+    assert.match(gaveta.textContent, /Abrir no chat/);
+    assert.match(gaveta.textContent, /cache escrito/i);
+    assert.match(gaveta.textContent, /Rotina/);
     raiz.remove();
   });
 

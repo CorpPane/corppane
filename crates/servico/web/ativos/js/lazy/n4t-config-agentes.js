@@ -18,6 +18,7 @@ import {
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 import { comSimbolo } from './simbolos-agentes.js';
+import { blocoGithub } from './login-cli.js';
 
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
@@ -103,6 +104,7 @@ export class PainelAgentes {
         cabSecao('Contas de agentes', 'Cada agente usa uma conta tua ou do time. Assinatura é o jeito padrão: o login é conduzido na máquina, sem senha nem token no navegador.',
           botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
         ...[...this.logins.values()].map((x) => this.painelLogin(x)),
+        blocoGithub({ aoMudar: this.aoMudar, admin }),
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
         h('section', { 'aria-label': 'Minhas contas' }, h('h2.n4t-sub', 'Minhas contas'),

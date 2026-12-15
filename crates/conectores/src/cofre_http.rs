@@ -309,6 +309,37 @@ impl ServicoConectores {
         Ok(zeroize::Zeroizing::new(aberto.valor.as_str().to_owned()))
     }
 
+    /// Leo: abre um item para o login de uma CLI num nó (`gh auth login --with-token`),
+    /// pedido pela pessoa na tela (Config › Agentes). Mesma regra do `orq-chave`: só item com
+    /// `uso = processo`, liberado para esta pessoa (dela ou por concessão) e sem área ou da área
+    /// geral; auditado sem valor como `processo:<executável>`. Sem conversa e sem funcionário.
+    pub async fn abrir_para_cli(
+        &self,
+        pessoa: &str,
+        nome: &str,
+        executavel: &str,
+    ) -> Result<zeroize::Zeroizing<String>, Recusa> {
+        let usuario = UsuarioItemCofre {
+            pessoa: pessoa.trim().to_owned(),
+            funcionario_id: None,
+            area_id: AREA_SEM_AREA.to_owned(),
+        };
+        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let aberto = repo
+            .abrir_item_para_saida(
+                &self.cofre,
+                &usuario,
+                nome,
+                &SaidaItemCofre::Processo {
+                    executavel: executavel.to_owned(),
+                },
+                agora_segundos(),
+            )
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok(zeroize::Zeroizing::new(aberto.valor.as_str().to_owned()))
+    }
+
     /// `orq.chave.pedir`: pede à pessoa da conversa que cadastre um item; o pedido aparece na
     /// tela de chaves e o valor nunca volta ao agente.
     pub async fn pedir_chave_pelo_agente(

@@ -51,7 +51,10 @@ pub struct Medida {
     pub mem_disponivel_bytes: Option<u64>,
     pub psi_cpu_some10: Option<f64>,
     pub psi_mem_some10: Option<f64>,
+    pub disco_total_bytes: Option<u64>,
     pub disco_livre_bytes: Option<u64>,
+    pub rede_rx_bps: Option<u64>,
+    pub rede_tx_bps: Option<u64>,
 }
 
 /// `(total, ocioso)` em jiffies da linha `cpu` de `/proc/stat`.
@@ -160,6 +163,53 @@ fn arredondar(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Soma de `(rx_bytes, tx_bytes)` de todas as interfaces de `/proc/net/dev` exceto `lo`.
+pub fn ler_net_dev(texto: &str) -> Option<(u64, u64)> {
+    let mut rx_tot: u64 = 0;
+    let mut tx_tot: u64 = 0;
+    let mut achou = false;
+    for linha in texto.lines().skip(2) {
+        let Some((iface, resto)) = linha.split_once(':') else {
+            continue;
+        };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let nums: Vec<u64> = resto
+            .split_whitespace()
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect();
+        if nums.len() >= 9 {
+            rx_tot = rx_tot.saturating_add(nums[0]);
+            tx_tot = tx_tot.saturating_add(nums[8]);
+            achou = true;
+        }
+    }
+    achou.then_some((rx_tot, tx_tot))
+}
+
+/// Taxa `(rx_bps, tx_bps)` entre duas leituras de `/proc/net/dev` separadas por `dt_s > 0`.
+pub fn rede_bps_entre(antes: (u64, u64), agora: (u64, u64), dt_s: f64) -> Option<(u64, u64)> {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return None;
+    }
+    let drx = agora.0.checked_sub(antes.0)?;
+    let dtx = agora.1.checked_sub(antes.1)?;
+    Some((
+        (drx as f64 / dt_s).round() as u64,
+        (dtx as f64 / dt_s).round() as u64,
+    ))
+}
+
+fn pct_usado(total: Option<u64>, livre: Option<u64>) -> Option<f64> {
+    let t = total.filter(|&v| v > 0)?;
+    let l = livre?;
+    let usado = t.saturating_sub(l);
+    Some(arredondar(
+        (usado as f64 / t as f64 * 100.0).clamp(0.0, 100.0),
+    ))
+}
+
 /// Opinião do nó: o primeiro motivo que satura, na ordem do contrato. `None` = não saturado
 /// pelo que o nó sabe (CPU sustentada fica para o servidor, que vê as batidas em sequência).
 pub fn motivo_saturado(m: &Medida, c: &Contagens, t: &Tetos) -> Option<&'static str> {
@@ -201,9 +251,20 @@ pub fn montar(lido_em: &str, m: &Medida, c: &Contagens, t: &Tetos) -> Value {
         "mem_disponivel_bytes",
         m.mem_disponivel_bytes.map(|x| json!(x)),
     );
+    por(
+        "ram_pct",
+        pct_usado(m.mem_total_bytes, m.mem_disponivel_bytes).map(|x| json!(x)),
+    );
     por("psi_cpu_some10", m.psi_cpu_some10.map(|x| json!(x)));
     por("psi_mem_some10", m.psi_mem_some10.map(|x| json!(x)));
+    por("disco_total_bytes", m.disco_total_bytes.map(|x| json!(x)));
     por("disco_livre_bytes", m.disco_livre_bytes.map(|x| json!(x)));
+    por(
+        "disco_pct",
+        pct_usado(m.disco_total_bytes, m.disco_livre_bytes).map(|x| json!(x)),
+    );
+    por("rede_rx_bps", m.rede_rx_bps.map(|x| json!(x)));
+    por("rede_tx_bps", m.rede_tx_bps.map(|x| json!(x)));
     o.insert("fila_local".into(), json!(c.fila_local));
     o.insert(
         "tetos".into(),
@@ -215,11 +276,12 @@ pub fn montar(lido_em: &str, m: &Medida, c: &Contagens, t: &Tetos) -> Value {
     Value::Object(o)
 }
 
-/// Lê a máquina. Guarda a última leitura de `/proc/stat` para o `cpu_pct` da próxima.
+/// Lê a máquina. Guarda a última leitura de `/proc/stat` e `/proc/net/dev` para `cpu_pct` e rede.
 pub struct LeitorCarga {
     raiz_proc: PathBuf,
     raiz_cgroup: PathBuf,
     ultima_cpu: Mutex<Option<(u64, u64)>>,
+    ultima_rede: Mutex<Option<(std::time::Instant, u64, u64)>>,
 }
 
 impl Default for LeitorCarga {
@@ -235,6 +297,7 @@ impl LeitorCarga {
             raiz_proc: proc_.into(),
             raiz_cgroup: cgroup.into(),
             ultima_cpu: Mutex::new(None),
+            ultima_rede: Mutex::new(None),
         }
     }
 
@@ -249,6 +312,15 @@ impl LeitorCarga {
 
     /// Uma leitura. `disco` é a pasta de dados do motor (`statvfs` via `livre_em`).
     pub fn medir(&self, disco: &Path, livre_em: impl Fn(&Path) -> Option<u64>) -> Medida {
+        self.medir_com_disco(disco, |p| livre_em(p).map(|l| (0, l)))
+    }
+
+    /// Uma leitura completa incluindo total/livre do disco e taxa de rede RX/TX.
+    pub fn medir_com_disco(
+        &self,
+        disco: &Path,
+        disco_em: impl Fn(&Path) -> Option<(u64, u64)>,
+    ) -> Medida {
         let mut m = Medida {
             cpus: std::thread::available_parallelism()
                 .ok()
@@ -310,7 +382,27 @@ impl LeitorCarga {
                 }
             }
         }
-        m.disco_livre_bytes = livre_em(disco);
+        if let Some((rx, tx)) = self.ler("net/dev").as_deref().and_then(ler_net_dev) {
+            let agora = std::time::Instant::now();
+            let mut u = self.ultima_rede.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((t_ant, rx_ant, tx_ant)) = *u
+                && let Some((rx_bps, tx_bps)) = rede_bps_entre(
+                    (rx_ant, tx_ant),
+                    (rx, tx),
+                    agora.saturating_duration_since(t_ant).as_secs_f64(),
+                )
+            {
+                m.rede_rx_bps = Some(rx_bps);
+                m.rede_tx_bps = Some(tx_bps);
+            }
+            *u = Some((agora, rx, tx));
+        }
+        if let Some((total, livre)) = disco_em(disco) {
+            if total > 0 {
+                m.disco_total_bytes = Some(total);
+            }
+            m.disco_livre_bytes = Some(livre);
+        }
         m
     }
 }
@@ -651,5 +743,49 @@ mod tests {
             Some("memoria_host"),
             "active_file/anon/shmem altos não podem ser descontados e devem continuar saturando"
         );
+    }
+
+    #[test]
+    fn net_dev_rede_bps_e_pct_disco_ram() {
+        let net = "Inter-|   Receive                                                |  Transmit\n\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+    lo:  999999   100    0    0    0     0          0         0   999999   100    0    0    0     0       0          0\n\
+  eth0:   10000    10    0    0    0     0          0         0     5000     5    0    0    0     0       0          0\n\
+ ens18:    2000     2    0    0    0     0          0         0     1000     1    0    0    0     0       0          0\n";
+        assert_eq!(ler_net_dev(net), Some((12_000, 6_000)));
+        assert_eq!(
+            rede_bps_entre((12_000, 6_000), (22_000, 11_000), 10.0),
+            Some((1_000, 500))
+        );
+        assert_eq!(
+            rede_bps_entre((22_000, 11_000), (12_000, 6_000), 10.0),
+            None
+        );
+        let m = Medida {
+            mem_total_bytes: Some(1000),
+            mem_disponivel_bytes: Some(250),
+            disco_total_bytes: Some(2000),
+            disco_livre_bytes: Some(500),
+            rede_rx_bps: Some(1024),
+            rede_tx_bps: Some(512),
+            ..Medida::default()
+        };
+        let v = montar(
+            "2026-12-15T00:00:00Z",
+            &m,
+            &Contagens {
+                sessoes_acordadas: 0,
+                memoria_bytes: 0,
+                fila_local: 0,
+            },
+            &Tetos {
+                sessoes_acordadas: 0,
+                memoria_no_mb: 0,
+            },
+        );
+        assert_eq!(v["ram_pct"].as_f64(), Some(75.0));
+        assert_eq!(v["disco_pct"].as_f64(), Some(75.0));
+        assert_eq!(v["rede_rx_bps"].as_u64(), Some(1024));
+        assert_eq!(v["rede_tx_bps"].as_u64(), Some(512));
     }
 }

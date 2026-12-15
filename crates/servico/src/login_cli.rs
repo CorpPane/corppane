@@ -16,18 +16,39 @@
 //! Nenhum token passa por aqui: o retrato só traz estado, motivo, conta pública e hora.
 //!
 //! Desliga com `ORQ_LOGINS_CLI=0` (ou `nao`, `desligado`).
+//!
+//! **Entrar com o token do cofre** (`POST /api/v1/nos/{no}/logins-cli/github`, dono do nó ou
+//! administrador, `{ item }`): o servidor abre o item do cofre para a pessoa que clicou (mesma
+//! regra do `orq-chave`: `uso = processo`, liberado para ela, auditado sem valor), guarda o valor
+//! num bilhete de uso único em memória (2 min, preso ao nó) e manda `cli.login { cli, bilhete }`.
+//! O nó puxa o valor por `credencial_cli.obter` (o mesmo canal autenticado da credencial de
+//! conta), entra com `gh auth login --with-token` pela entrada padrão, roda `gh auth setup-git` e
+//! responde o estado novo. Onde o token passa: cofre (cifrado) → memória deste processo (bilhete,
+//! `Zeroizing`) → canal do nó (wss) → memória do motor (máscara) → entrada padrão do `gh`, que o
+//! grava onde ele grava (`hosts.yml` ou o chaveiro). Onde não passa: chat, corpo ou resposta da
+//! rota, comando ao nó, registro M-17, argumento de linha de comando, log, auditoria e evento.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
-use crate::agentes_contas::{emitir_aviso_dedup, listar_admins_ativos};
+use crate::agentes_contas::{emitir_aviso_dedup, encaminhar_no, listar_admins_ativos};
+use crate::api::ErroApi;
 use crate::banco::NOS;
 use crate::canal::No;
+use crate::comandos::Resultado;
+use crate::seguranca::Identidade;
 use crate::{Srv, util};
 
 /// `origem_tipo` dos avisos.
@@ -333,6 +354,259 @@ async fn retirar(srv: &Srv, avisos: &[(String, String)]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Entrar com o token do cofre
+// ---------------------------------------------------------------------------
+
+/// Rota do passo GitHub (Config › Agentes e primeiros passos).
+pub const ROTA_ENTRAR_GITHUB: &str = "/api/v1/nos/{no}/logins-cli/github";
+/// Rotas `/api/v1` deste módulo (entram em `api_v1::ROTAS`).
+pub const ROTAS: &[(&str, &str)] = &[("POST", "/api/v1/nos/{no}/logins-cli/github")];
+/// Validade do bilhete: o nó puxa logo depois do comando.
+const VALIDADE_BILHETE: Duration = Duration::from_secs(120);
+/// Teto de bilhetes guardados ao mesmo tempo (um por nó, na prática).
+const TETO_BILHETES: usize = 64;
+/// Prazo do `cli.login` no nó (login com validação na rede, `setup-git` e conferência).
+const PRAZO_LOGIN: Duration = Duration::from_secs(75);
+/// Nome do item do cofre quando a tela não manda outro.
+pub const ITEM_PADRAO: &str = "GITHUB_TOKEN";
+
+struct Bilhete {
+    no: String,
+    token: Zeroizing<String>,
+    vence: Instant,
+}
+
+static BILHETES: OnceLock<Mutex<HashMap<String, Bilhete>>> = OnceLock::new();
+
+fn bilhetes() -> std::sync::MutexGuard<'static, HashMap<String, Bilhete>> {
+    BILHETES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Guarda o token num bilhete de uso único preso ao nó. `None`: guarda cheia ou sem aleatório.
+fn separar_bilhete(no: &str, token: Zeroizing<String>, agora: Instant) -> Option<String> {
+    let id = util::novo_id("lc").ok()?;
+    let mut b = bilhetes();
+    b.retain(|_, x| x.vence > agora);
+    if b.len() >= TETO_BILHETES {
+        return None;
+    }
+    b.insert(
+        id.clone(),
+        Bilhete {
+            no: no.to_owned(),
+            token,
+            vence: agora + VALIDADE_BILHETE,
+        },
+    );
+    Some(id)
+}
+
+/// Tira o bilhete (uma vez só). Bilhete de outro nó não sai nem é gasto.
+fn retirar_bilhete(no: &str, id: &str, agora: Instant) -> Option<Zeroizing<String>> {
+    let mut b = bilhetes();
+    let bom = b.get(id).is_some_and(|x| x.no == no && x.vence > agora);
+    if !bom {
+        if b.get(id).is_some_and(|x| x.vence <= agora) {
+            b.remove(id);
+        }
+        return None;
+    }
+    b.remove(id).map(|x| x.token)
+}
+
+fn descartar_bilhete(id: &str) {
+    bilhetes().remove(id);
+}
+
+/// Nome de item do cofre aceito aqui (`[A-Z_][A-Z0-9_]*`, até 64), como no `orq-chave`.
+pub fn item_valido(nome: &str) -> bool {
+    let mut b = nome.bytes();
+    (1..=64).contains(&nome.len())
+        && b.next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == b'_')
+        && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn bilhete_valido(b: &str) -> bool {
+    (16..=128).contains(&b.len())
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// `credencial_cli.obter` do nó: devolve o token do bilhete que o servidor separou para ele.
+pub fn pedido_credencial_cli(no: &str, v: &Value) -> Value {
+    let id = &v["id"];
+    let d = &v["dados"];
+    let recusa = |m: &str| {
+        json!({"v": 1, "tipo": "retorno", "id": id, "ok": false,
+            "erro": {"codigo": "perfil.credencial_indisponivel", "mensagem": m, "pode_repetir": false}})
+    };
+    let Some(bilhete) = d["bilhete"].as_str().filter(|b| bilhete_valido(b)) else {
+        return recusa("Bilhete ausente ou inválido.");
+    };
+    if d["cli"].as_str() != Some("github") {
+        return recusa("CLI desconhecida.");
+    }
+    match retirar_bilhete(no, bilhete, Instant::now()) {
+        Some(token) => json!({"v": 1, "tipo": "retorno", "id": id, "ok": true,
+            "resultado": {"segredo": token.as_str()}}),
+        None => recusa("Bilhete vencido, já usado ou de outro nó."),
+    }
+}
+
+pub(crate) fn rotas() -> Router<Arc<Srv>> {
+    Router::new().route("/api/v1/nos/{no}/logins-cli/github", post(entrar_github))
+}
+
+/// `POST /api/v1/nos/{no}/logins-cli/github` `{ item? }`: entra no GitHub do nó com o item do
+/// cofre (padrão `GITHUB_TOKEN`). Responde `{ ok, cli, feito, estado, motivo?, falha?, conta? }`.
+async fn entrar_github(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Path(no): Path<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let (ator, nucleo) = crate::i2_comum::exigir_humano(&srv, &ident)?;
+    crate::i2_comum::exigir_acao(&cab)?;
+    let d: Value = crate::i2_comum::json_corpo(&corpo)?;
+    let item = d["item"].as_str().map(str::trim).unwrap_or(ITEM_PADRAO);
+    if !item_valido(item) {
+        return Err(ErroApi::invalido(
+            "item deve ser o nome do item do cofre (letras maiúsculas, números e _).",
+        ));
+    }
+    if !util::id_valido(&no) {
+        return Err(ErroApi::invalido("Nó inválido."));
+    }
+    let n = crate::api::ler_no(&srv, &no)?;
+    if n.dono != ator.pessoa && !ator.admin() {
+        return Err(ErroApi::proibido(
+            "Só o dono do nó ou um administrador liga o GitHub dele.",
+        ));
+    }
+    if n.estado != "ativo" {
+        return Err(ErroApi::novo(
+            409,
+            "no.revogado",
+            "O nó foi revogado.",
+            false,
+        ));
+    }
+    if !srv.conectado(&no) {
+        return Err(ErroApi::novo(
+            409,
+            "no.desconectado",
+            "O nó está desconectado agora.",
+            true,
+        ));
+    }
+    let token = nucleo
+        .conectores
+        .abrir_para_cli(&ator.pessoa, item, "gh")
+        .await
+        .map_err(|e| {
+            ErroApi::novo(
+                e.status.max(400),
+                "login_cli.cofre_recusou",
+                &e.mensagem,
+                false,
+            )
+        })?;
+    let Some(bilhete) = separar_bilhete(&no, token, Instant::now()) else {
+        return Err(ErroApi::novo(
+            503,
+            "login_cli.ocupado",
+            "Muitos logins em andamento; tente de novo em instantes.",
+            true,
+        ));
+    };
+    let r = encaminhar_no(
+        &srv,
+        &no,
+        "cli.login",
+        json!({"cli": "github", "bilhete": bilhete}),
+        PRAZO_LOGIN,
+    )
+    .await;
+    descartar_bilhete(&bilhete);
+    let auditar = |resultado: &str| {
+        srv.banco.auditar(
+            json!({"tipo": "login_cli.entrar", "no": no, "cli": "github",
+            "pessoa": ator.pessoa, "item": item, "resultado": resultado}),
+        );
+    };
+    match r {
+        Ok(Resultado::Resposta(v)) if v["ok"] == true => {
+            let res = resposta_do_no(&v["resultado"]);
+            auditar(if res["feito"] == true {
+                "feito"
+            } else {
+                "nao_feito"
+            });
+            Ok((StatusCode::OK, axum::Json(res)).into_response())
+        }
+        Ok(Resultado::Resposta(v)) => {
+            let codigo = v["erro"]["codigo"].as_str().unwrap_or("no.erro");
+            auditar(codigo);
+            if codigo == "contrato.comando_desconhecido" {
+                return Err(ErroApi::novo(
+                    409,
+                    "login_cli.motor_antigo",
+                    "O motor deste nó ainda não sabe fazer este login: atualize o nó.",
+                    false,
+                ));
+            }
+            Err(ErroApi::novo(
+                502,
+                "login_cli.no_recusou",
+                "O nó não concluiu o login.",
+                true,
+            ))
+        }
+        Ok(Resultado::EmAndamento { .. }) => {
+            auditar("em_andamento");
+            Err(ErroApi::novo(
+                504,
+                "login_cli.prazo",
+                "O nó não respondeu a tempo; confira o estado em instantes.",
+                true,
+            ))
+        }
+        Err(e) => {
+            auditar("erro");
+            Err(e)
+        }
+    }
+}
+
+/// Só os campos conhecidos da resposta do nó vão à tela.
+pub fn resposta_do_no(r: &Value) -> Value {
+    let curto = |c: &str| {
+        r[c].as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 40
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null)
+    };
+    let mut v = json!({"ok": true, "cli": "github", "feito": r["feito"] == true});
+    for c in ["estado", "motivo", "falha", "conta"] {
+        let x = curto(c);
+        if !x.is_null() {
+            v[c] = x;
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod testes {
@@ -437,6 +711,79 @@ mod testes {
             assert!(t.chars().count() <= 140, "{t}");
             assert!(d.chars().count() <= 300, "{d}");
         }
+    }
+
+    fn tk() -> Zeroizing<String> {
+        Zeroizing::new("ghp_TOKENDETESTE1234567890".to_owned())
+    }
+
+    #[test]
+    fn bilhete_e_de_uso_unico_e_preso_ao_no() {
+        let agora = Instant::now();
+        let b = separar_bilhete("no-a", tk(), agora).unwrap();
+        assert!(bilhete_valido(&b), "{b}");
+        // Outro nó não leva nem gasta.
+        assert!(retirar_bilhete("no-b", &b, agora).is_none());
+        assert_eq!(
+            retirar_bilhete("no-a", &b, agora).unwrap().as_str(),
+            "ghp_TOKENDETESTE1234567890"
+        );
+        assert!(retirar_bilhete("no-a", &b, agora).is_none());
+    }
+
+    #[test]
+    fn bilhete_vence() {
+        let agora = Instant::now();
+        let b = separar_bilhete("no-v", tk(), agora).unwrap();
+        assert!(retirar_bilhete("no-v", &b, agora + VALIDADE_BILHETE).is_none());
+        let b2 = separar_bilhete("no-v", tk(), agora).unwrap();
+        descartar_bilhete(&b2);
+        assert!(retirar_bilhete("no-v", &b2, agora).is_none());
+    }
+
+    #[test]
+    fn pedido_do_no_devolve_segredo_uma_vez() {
+        let b = separar_bilhete("no-p", tk(), Instant::now()).unwrap();
+        let v = json!({"id": "p1", "nome": "credencial_cli.obter", "dados": {"cli": "github", "bilhete": b}});
+        let r = pedido_credencial_cli("no-p", &v);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["resultado"]["segredo"], "ghp_TOKENDETESTE1234567890");
+        let r = pedido_credencial_cli("no-p", &v);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["erro"]["codigo"], "perfil.credencial_indisponivel");
+        assert!(!r.to_string().contains("ghp_"));
+        let r = pedido_credencial_cli(
+            "no-p",
+            &json!({"id": "p2", "dados": {"cli": "github", "bilhete": "../x"}}),
+        );
+        assert_eq!(r["ok"], false);
+    }
+
+    #[test]
+    fn itens_do_cofre() {
+        assert!(item_valido("GITHUB_TOKEN"));
+        assert!(item_valido("_GH"));
+        assert!(!item_valido("github_token"));
+        assert!(!item_valido("GH-TOKEN"));
+        assert!(!item_valido(""));
+    }
+
+    #[test]
+    fn resposta_do_no_so_leva_campos_conhecidos() {
+        let r = resposta_do_no(
+            &json!({"feito": true, "estado": "ok", "conta": "robo", "saida": "gho_x", "falha": "x y"}),
+        );
+        assert_eq!(
+            r,
+            json!({"ok": true, "cli": "github", "feito": true, "estado": "ok", "conta": "robo"})
+        );
+    }
+
+    #[test]
+    fn rota_no_catalogo() {
+        assert_eq!(ROTAS, &[("POST", "/api/v1/nos/{no}/logins-cli/github")]);
+        assert_eq!(ROTAS[0].1, ROTA_ENTRAR_GITHUB);
+        assert!(crate::api_v1::ROTAS.contains(&ROTAS[0]));
     }
 
     #[test]

@@ -794,7 +794,22 @@ pub const SQL_NUCLEO_LEGADO_SATELITES: &str = include_str!(concat!(
     arquivo_migracao_legado_satelites_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO;
+// Consumo integrado no CorpPane (Leo): histórico semanal de cotas e deduplicação
+// de avisos de cota no sino (80%, 95% e sobra >= 30% a 24 h da renovação).
+macro_rules! arquivo_migracao_consumo_cotas_nucleo {
+    () => {
+        "108-consumo-historico-avisos.sql"
+    };
+}
+/// Versão (`user_version`) do histórico de cotas e avisos do Consumo em `nucleo.db`.
+pub const VERSAO_MIGRACAO_CONSUMO_COTAS_NUCLEO: u32 = 108;
+pub const NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO: &str = arquivo_migracao_consumo_cotas_nucleo!();
+pub const SQL_NUCLEO_CONSUMO_COTAS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_consumo_cotas_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CONSUMO_COTAS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -845,6 +860,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO,
     NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
     NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
+    NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1076,6 +1092,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO,
         nome: NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
         sql: SQL_NUCLEO_LEGADO_SATELITES,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_CONSUMO_COTAS_NUCLEO,
+        nome: NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO,
+        sql: SQL_NUCLEO_CONSUMO_COTAS,
     },
 ];
 
@@ -1398,6 +1419,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO,
         "table",
         "legado_anexos",
+    ),
+    // Consumo integrado no CorpPane: histórico semanal e avisos no sino (108).
+    sentinela(
+        VERSAO_MIGRACAO_CONSUMO_COTAS_NUCLEO,
+        "table",
+        "agentes_cotas_semanas",
     ),
 ];
 
@@ -3148,6 +3175,42 @@ pub const INVENTARIO_TABELAS: &[RegistroTabela] = &[
         destino: DestinoBanco::Nucleo,
         origem_ts: false,
         observacao: "sincronização do Orquestrador antigo: arquivos e transcrições trazidos, base da fusão por arquivo (107)",
+    },
+    RegistroTabela {
+        nome: "agentes_cotas_semanas",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "histórico semanal de pico de cota e tokens por conta e grupo (108)",
+    },
+    RegistroTabela {
+        nome: "agentes_cotas_avisos",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "deduplicação de avisos de cota no sino por janela/semana da conta (108)",
+    },
+    RegistroTabela {
+        nome: "agentes_consumo_origem_diario",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "consumo diário de IA agrupado por origem (chat, rotina, script, subchat) (108)",
+    },
+    RegistroTabela {
+        nome: "nos_metricas",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "amostras de 7 dias de CPU, RAM, disco e rede reportadas pelos nós (108)",
+    },
+    RegistroTabela {
+        nome: "consumo_importado_diario",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "controle idempotente da importação de tokens diários do consumo.db legado (108)",
+    },
+    RegistroTabela {
+        nome: "consumo_historico_conversas",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "totais numéricos por conversa importados do consumo.db legado, sem texto (108)",
     },
 ];
 

@@ -389,7 +389,7 @@ export class VisualizadorArquivo {
     this.aoRenomear = opcoes.aoRenomear || (() => {});
 
     this.tipo = classificarArquivo(this.caminho, this.metaInicial.mime);
-    this.modo = this.modoPadraoPara(this.tipo); // 'previa' | 'tabela' | 'codigo' | 'editar'
+    this.modo = this.modoInicialValido(opcoes.modo) || this.modoPadraoPara(this.tipo); // 'previa' | 'tabela' | 'codigo' | 'editar'
     this.zoom = 'ajustar';
     this.fundoImg = 'xadrez';
     this.velocidade = 1;
@@ -432,6 +432,14 @@ export class VisualizadorArquivo {
 
     this.ligarOuvintes();
     this.carregar();
+  }
+
+  modoInicialValido(modo) {
+    const m = String(modo || '').trim();
+    if (!m) return null;
+    if (['markdown', 'html', 'svg', 'texto'].includes(this.tipo) && (m === 'previa' || m === 'codigo')) return m;
+    if (this.tipo === 'csv' && (m === 'tabela' || m === 'codigo')) return m;
+    return null;
   }
 
   modoPadraoPara(tipo) {
@@ -934,7 +942,10 @@ export class VisualizadorArquivo {
 
     const podeEdit = this.podeEditarArquivo();
     const modos = [];
-    if (this.tipo === 'markdown' || this.tipo === 'html') {
+    if (this.tipo === 'markdown') {
+      modos.push(['previa', 'Formatado'], ['codigo', 'Código']);
+      if (podeEdit) modos.push(['editar', 'Editar']);
+    } else if (this.tipo === 'html') {
       modos.push(['previa', 'Prévia'], ['codigo', 'Código']);
       if (podeEdit) modos.push(['editar', 'Editar']);
     } else if (this.tipo === 'svg') {
@@ -943,7 +954,7 @@ export class VisualizadorArquivo {
       modos.push(['tabela', 'Tabela'], ['codigo', 'Código']);
       if (podeEdit) modos.push(['editar', 'Editar']);
     } else if (this.tipo === 'texto') {
-      modos.push(['codigo', 'Código']);
+      modos.push(['codigo', 'Código'], ['previa', 'Markdown']);
       if (podeEdit) modos.push(['editar', 'Editar']);
     }
 
@@ -2073,7 +2084,7 @@ export class VisualizadorArquivo {
       conteudoEl = this.montarImagem();
     } else if (this.tipo === 'audio') {
       conteudoEl = this.montarAudio();
-    } else if (this.tipo === 'markdown' && this.modo === 'previa') {
+    } else if ((this.tipo === 'markdown' || this.tipo === 'texto') && this.modo === 'previa') {
       const r = this.montarMarkdown();
       conteudoEl = r.el;
       ocultos += r.ocultos;
@@ -2168,6 +2179,7 @@ export function montarAbaArquivo(aba, box, area, hooks = {}) {
     caminho: aba.caminho,
     meta: aba.meta || {},
     linha: aba.linha || null,
+    modo: aba.modo || null,
     abrirVersoes: !!aba.abrirVersoes,
     ...hooks,
   });
@@ -2179,6 +2191,8 @@ export function notificarAbaArquivo(abaId, opcoes = {}) {
   const vis = abasVis.get(abaId);
   if (!vis) return;
   if (opcoes.linha) vis.irParaLinha(opcoes.linha);
+  const m = opcoes.modo ? vis.modoInicialValido(opcoes.modo) : null;
+  if (m && m !== vis.modo) vis.definirModo(m);
   if (opcoes.abrirVersoes && !vis.versoesAberto) {
     vis.versoesAberto = true;
     vis.carregarVersoes();

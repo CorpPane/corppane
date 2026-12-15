@@ -12,6 +12,7 @@ import {
   botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR, MOTIVO_COPIA_AGORA,
 } from './n4t-comum.js';
 import { souAdminPessoaCfg } from './n4t-config-a.js';
+import { githubPronto } from './login-cli.js';
 import {
   PALETAS, MATIZES_NOMEADAS, APARENCIA_PADRAO, matizValida, ligarPaleta,
   normalizarAparenciaEmpresa, aplicarPadraoEmpresaSeSemPreferencia,
@@ -31,21 +32,29 @@ export const PRIMEIROS_PASSOS = [
   ['empresa', 'Dar nome à empresa e escolher o fuso'],
   ['pessoas', 'Convidar o time'],
   ['agentes', 'Conectar uma conta de agente'],
+  // Leo: o passo do GitHub fica em Config › Agentes; feito quando as máquinas têm o login.
+  ['github', 'Ligar o GitHub das máquinas', 'agentes'],
   ['avisos', 'Parear o celular para receber avisos'],
   ['instalacao', 'Conferir onde roda e a cópia de segurança'],
 ];
 
+/** Os feitos do servidor mais o do GitHub, que a tela sabe pelo retrato das máquinas. */
+export function feitosDoGuia(feitos, nos = estado.nos) {
+  const l = lista(feitos).filter((id) => id !== 'github');
+  return githubPronto(nos) ? [...l, 'github'] : l;
+}
+
 export function abrirGuia(feitos, aoIrSecao) {
-  const set = new Set(lista(feitos));
+  const set = new Set(feitosDoGuia(feitos));
   dialogoForm({
     titulo: 'Primeiros passos',
     rotuloOk: 'Fechar',
-    corpo: [h('ol.n4t-guia', PRIMEIROS_PASSOS.map(([id, rot]) => h('li', { 'data-passo': id, 'data-feito': set.has(id) ? 'sim' : 'nao' },
+    corpo: [h('ol.n4t-guia', PRIMEIROS_PASSOS.map(([id, rot, secao]) => h('li', { 'data-passo': id, 'data-feito': set.has(id) ? 'sim' : 'nao' },
       h('span', set.has(id) ? '✓ ' : '', rot), ' ',
       botao('Ir', { classe: 'pequeno', 'data-acao': 'ir-passo', rotuloAria: `Ir para: ${rot}` }, () => {
         const d = document.querySelector('dialog.n4t-dlg[open]');
         if (d) d.close();
-        aoIrSecao(id);
+        aoIrSecao(secao || id);
       }))))],
     enviar: async () => {},
   });
@@ -231,7 +240,7 @@ export class PainelEmpresa {
             h('td', p.pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-projeto' }, () => this.aoIrSecao(`pasta:${txt(p.pasta)}`)) : null)))) : h('p.apoio', 'Nenhum projeto.')),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Primeiros passos' },
           h('h2', 'Primeiros passos'),
-          barraUso('Configuração inicial', lista(pp.feitos).length, PRIMEIROS_PASSOS.length, `${lista(pp.feitos).length} de ${PRIMEIROS_PASSOS.length}`),
+          barraUso('Configuração inicial', feitosDoGuia(pp.feitos).length, PRIMEIROS_PASSOS.length, `${feitosDoGuia(pp.feitos).length} de ${PRIMEIROS_PASSOS.length}`),
           h('div.acoes', botao('Abrir guia de primeiros passos', { classe: 'pequeno', 'data-acao': 'abrir-guia' }, () => abrirGuia(pp.feitos, this.aoIrSecao)))),
         admin ? this.blocoAparenciaEmpresa() : null,
         admin ? h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-empresa' }, async () => {
