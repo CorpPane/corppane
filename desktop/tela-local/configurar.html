@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>CorpPane</title>
+<link rel="stylesheet" href="tela.css">
+</head>
+<body>
+<main>
+<h1>Endereço do portal</h1>
+<p>Digite o endereço do CorpPane da sua empresa. Ele fica guardado neste computador e dá para trocar pelo ícone da bandeja.</p>
+<form action="/salvar-endereco" method="get" autocomplete="off">
+<label for="portal">Endereço</label>
+<input id="portal" name="portal" type="text" inputmode="url" required maxlength="512" spellcheck="false" placeholder="corppane.suaempresa.com.br" autofocus>
+<button type="submit">Abrir o portal</button>
+</form>
+</main>
+</body>
+</html>

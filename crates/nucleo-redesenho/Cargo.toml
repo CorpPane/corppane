@@ -15,6 +15,9 @@ path = "src/lib.rs"
 [dependencies]
 nucleo-agenda = { path = "../agenda" }
 nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
+# D2-C fatia 2: o desktop_core mora em crate próprio portável; reexportado em `desktop_core`.
+nucleo-atualizacao = { path = "../atualizacao" }
+nucleo-desktop-core = { path = "../desktop-core" }
 nucleo-equipe = { path = "../equipe" }
 nucleo-fundacao = { path = "../fundacao" }
 nucleo-mcp = { path = "../mcp" }

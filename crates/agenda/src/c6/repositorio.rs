@@ -56,13 +56,13 @@ use crate::c6::avisos::{
     preparar_texto_aviso, push_em_cooldown, validar_chave_dedupe_rede, validar_rota_destino,
 };
 use crate::c6::esperas_e_virada::{
-    ChaveDedupImportacao, ColisaoImportacao, EntradaImportacaoRotinaSo, EntradaImportacaoScript,
-    EntradaInventarioWrapper, EntradaTelemetriaWrapper, ErroEsperaViradaC6, EstadoEsperaNo,
-    EstadoImportadorAgenda, LoteImportacaoAgenda, LoteViradaN6, MAX_ESPERAS_NO_ATIVAS_POR_PESSOA,
-    NoPareadoInfo, OrigemImportacao, PRAZO_ESPERA_NO_MAX_S, PRAZO_ESPERA_NO_MIN_S,
-    RelatorioImportacao, RelatorioValidacaoP14, SolicitacaoEsperaNo, TipoWrapperTransitorio,
-    TitularEsperaNo, sanitizar_motivo_espera_no, validar_conclusao_p14, validar_isolamento_no_a7,
-    validar_prazo_espera_no_horas,
+    ChaveDedupImportacao, ColisaoImportacao, EntradaImportacaoAgendado, EntradaImportacaoRotinaSo,
+    EntradaImportacaoScript, EntradaInventarioWrapper, EntradaTelemetriaWrapper,
+    ErroEsperaViradaC6, EstadoEsperaNo, EstadoImportadorAgenda, LoteImportacaoAgenda, LoteViradaN6,
+    MAX_ESPERAS_NO_ATIVAS_POR_PESSOA, NoPareadoInfo, OrigemImportacao, PRAZO_ESPERA_NO_MAX_S,
+    PRAZO_ESPERA_NO_MIN_S, RelatorioImportacao, RelatorioValidacaoP14, SolicitacaoEsperaNo,
+    TipoWrapperTransitorio, TitularEsperaNo, sanitizar_motivo_espera_no, validar_conclusao_p14,
+    validar_isolamento_no_a7, validar_prazo_espera_no_horas,
 };
 use crate::c6::execucao::{
     CODIGO_SAIDA_FREIO_TETO, CODIGO_SAIDA_ITEM_ERRO, CODIGO_SAIDA_RELIGADA,
@@ -4302,6 +4302,23 @@ pub const ACOES_APROVACAO_SCRIPT_N3: [&str; 4] = [
     "agenda.rotina.aprovar",
 ];
 
+/// Código de ação (`auth_desafios.acao_codigo`) da aprovação em lote
+/// ([`RepositorioC6::aprovar_scripts_nivel3_lote_com_prova`]): um desafio cujo `alvo` lista cada
+/// item e o seu hash. Fica fora de [`ACOES_APROVACAO_SCRIPT_N3`] de propósito: a aprovação
+/// individual não aceita uma prova de lote.
+pub const ACAO_APROVACAO_LOTE_N3: &str = "agenda.aprovar_lote";
+
+/// Teto de itens de uma aprovação em lote ([`RepositorioC6::aprovar_scripts_nivel3_lote_com_prova`]).
+pub const APROVACAO_LOTE_MAX_ITENS: usize = 100;
+
+/// Um item de [`RepositorioC6::aprovar_scripts_nivel3_lote_com_prova`]: o `agenda_itens.id` e o
+/// `hash_exec_sha256` que a pessoa viu no resumo do desafio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemAprovacaoLoteC6 {
+    pub item_id: String,
+    pub hash_exec_esperado: String,
+}
+
 /// Token de gatilho externo recém-rotacionado ([`RepositorioC6::rotacionar_token_rotina`]).
 /// O `token` claro só existe aqui (some da memória ao cair); `Debug` não o mostra.
 pub struct TokenRotinaRotacionado {
@@ -5281,6 +5298,11 @@ impl RepositorioC6 {
     ///    atômica e idempotente (incluindo troca de administrador publicador sem violar
     ///    `trg_agenda_itens_protege_script_aprovado_upd`);
     /// 4. queima o desafio `auth_desafios` (`estado = 'queimado'`) no final da mesma transação.
+    ///
+    /// `timers_ligados = false` (`app publicar --tarefas desligadas`): os timers do
+    /// manifesto entram (ou ficam) selados e aprovados, mas desligados como uma pausa à mão
+    /// (`ligada = 0`, `suspensa_por = 'manual'`), na mesma transação: nenhum dispara até
+    /// `app tarefas ligar`. `true` é o comportamento de sempre.
     #[allow(clippy::too_many_arguments)]
     pub async fn sincronizar_app_timers_publicacao(
         &self,
@@ -5292,7 +5314,10 @@ impl RepositorioC6 {
         chave: &ChaveAprovacao,
         agora_s: i64,
         redator: &RedatorSegredos,
+        timers_ligados: bool,
     ) -> Result<ResultadoSincroniaAppTimersPublicacao, ErroRepositorioC6> {
+        let ligada_nova = i64::from(timers_ligados);
+        let suspensa_nova = if timers_ligados { "" } else { "manual" };
         validar_timestamp(agora_s, "agora_s")?;
         validar_app_slug(app_slug)?;
 
@@ -5653,8 +5678,8 @@ impl RepositorioC6 {
                                 descricao = ?5, \
                                 app_slug = ?6, \
                                 dono_motor = 'novo', \
-                                ligada = 1, \
-                                suspensa_por = '', \
+                                ligada = ?15, \
+                                suspensa_por = ?16, \
                                 cron_expr = ?7, \
                                 fuso = ?8, \
                                 politica_misfire = ?9, \
@@ -5683,6 +5708,8 @@ impl RepositorioC6 {
                     .bind(&etag)
                     .bind(agora_s)
                     .bind(&ex.id)
+                    .bind(ligada_nova)
+                    .bind(suspensa_nova)
                     .execute(&mut *conn)
                     .await
                     .map_err(mapear_erro_sqlx)?;
@@ -5696,7 +5723,7 @@ impl RepositorioC6 {
                             autoridade, proxima_em, falhas_seguidas, etag, criado_em, atualizado_em \
                          ) VALUES ( \
                             ?1, 'app_timer', ?2, ?3, ?4, ?5, ?6, ?7, \
-                            'novo', 1, '', ?8, ?9, ?10, \
+                            'novo', ?15, ?16, ?8, ?9, ?10, \
                             300, 'pular_se_rodando', ?11, 'so_erro', \
                             'app', ?12, 0, ?13, ?14, ?14 \
                          )",
@@ -5715,6 +5742,8 @@ impl RepositorioC6 {
                     .bind(proxima_efetiva)
                     .bind(&etag)
                     .bind(agora_s)
+                    .bind(ligada_nova)
+                    .bind(suspensa_nova)
                     .execute(&mut *conn)
                     .await
                     .map_err(mapear_erro_sqlx)?;
@@ -7242,6 +7271,192 @@ impl RepositorioC6 {
         Ok(aprovado)
     }
 
+    /// Aprova vários scripts/`gate_cmd` (de script ou de rotina) com **uma** prova de Nível 3, já
+    /// conferida e queimada por quem chama (`CM-27`, `C6-09.3`), numa transação só: ou todos
+    /// ficam `aprovado`, ou nada muda.
+    ///
+    /// É a [`Self::aprovar_script_nivel3_com_prova`] estendida a N itens: as mesmas conferências por
+    /// item (item e especificação existem, a entrada valida, o hash recalculado na transação é o
+    /// que a pessoa viu) e a mesma gravação (selo HMAC, `desafio_n3_id`/`desafio_n3_hash`, religa
+    /// item suspenso por `manual`). Diferenças: o desafio tem de ser da ação
+    /// [`ACAO_APROVACAO_LOTE_N3`]; todos os itens gravam o mesmo `desafio_n3_id` (o banco não pede
+    /// unicidade, e os gatilhos só exigem o desafio `consumido` da pessoa com esse hash); e o
+    /// desafio só é queimado depois do último item, porque os gatilhos recusam desafio queimado.
+    ///
+    /// Recusas: `400 script.prova_invalida` (formato), `400 script.lote_invalido` (vazio, acima de
+    /// [`APROVACAO_LOTE_MAX_ITENS`] ou item repetido), `404 agenda.item_nao_encontrado` /
+    /// `404 script.nao_encontrado`, `409 script.hash_divergente` (qualquer item), `409
+    /// script.desafio_n3_ja_utilizado`, `403 script.aprovacao_nivel3_obrigatoria`. Audita
+    /// `script.aprovado` por item, com `lote: true`, depois do commit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aprovar_scripts_nivel3_lote_com_prova(
+        &self,
+        itens: &[ItemAprovacaoLoteC6],
+        aprovador: &str,
+        desafio_id: &str,
+        acao_hash_desafio: &str,
+        chave: &ChaveAprovacao,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+    ) -> Result<Vec<ScriptAgendaRegistro>, ErroRepositorioC6> {
+        validar_timestamp(agora_s, "agora_s")?;
+        let desafio_id = desafio_id.trim();
+        let acao_hash_desafio = acao_hash_desafio.trim().to_ascii_lowercase();
+        if desafio_id.is_empty()
+            || desafio_id.len() > 128
+            || !desafio_id.bytes().all(|b| b.is_ascii_graphic())
+            || !hash_hex_valido(&acao_hash_desafio)
+        {
+            return Err(ErroRepositorioC6::invalido(
+                "script.prova_invalida",
+                "Prova de Nível 3 ou hash do script fora do formato.",
+            )
+            .com_regra("C6-09.3"));
+        }
+        if itens.is_empty() || itens.len() > APROVACAO_LOTE_MAX_ITENS {
+            return Err(ErroRepositorioC6::invalido(
+                "script.lote_invalido",
+                format!("O lote precisa ter de 1 a {APROVACAO_LOTE_MAX_ITENS} itens."),
+            )
+            .com_regra("C6-09.3"));
+        }
+        let mut vistos = BTreeSet::new();
+        let mut pares: Vec<(String, String)> = Vec::with_capacity(itens.len());
+        for it in itens {
+            let id = it.item_id.trim().to_owned();
+            let hash = it.hash_exec_esperado.trim().to_ascii_lowercase();
+            if id.is_empty() || id.len() > 64 || !hash_hex_valido(&hash) {
+                return Err(ErroRepositorioC6::invalido(
+                    "script.prova_invalida",
+                    "Prova de Nível 3 ou hash do script fora do formato.",
+                )
+                .com_regra("C6-09.3"));
+            }
+            if !vistos.insert(id.clone()) {
+                return Err(ErroRepositorioC6::invalido(
+                    "script.lote_invalido",
+                    "Item repetido no lote.",
+                )
+                .com_regra("C6-09.3"));
+            }
+            pares.push((id, hash));
+        }
+
+        let aprovados = tx_imediata!(&self.nucleo, |conn| {
+            let ja_usado: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM agenda_scripts WHERE desafio_n3_id = ?1")
+                    .bind(desafio_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sqlx)?;
+            if ja_usado > 0 {
+                return Err(ErroRepositorioC6::conflito(
+                    "script.desafio_n3_ja_utilizado",
+                    "Desafio admin_nivel3 já foi utilizado em outra aprovação de script.",
+                )
+                .com_regra("C6-09.3"));
+            }
+
+            let confere: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 \
+                   FROM auth_desafios d \
+                   JOIN auth_contas c ON c.pessoa = d.pessoa \
+                  WHERE d.id = ?1 \
+                    AND d.tipo = 'admin_nivel3' \
+                    AND d.estado = 'consumido' \
+                    AND d.pessoa = ?2 \
+                    AND d.acao_codigo = ?3 \
+                    AND lower(d.acao_hash_sha256) = ?4 \
+                    AND c.papel = 'administrador' \
+                    AND c.escopo_acesso = 'completo' \
+                    AND c.estado = 'ativa'",
+            )
+            .bind(desafio_id)
+            .bind(aprovador)
+            .bind(ACAO_APROVACAO_LOTE_N3)
+            .bind(&acao_hash_desafio)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+            if confere.is_none() {
+                return Err(ErroRepositorioC6::proibido(
+                    "script.aprovacao_nivel3_obrigatoria",
+                    "Aprovação de script exige administrador completo ativo com desafio admin_nivel3 consumido para esta ação.",
+                )
+                .com_regra("C6-09.3"));
+            }
+
+            let mut gravados = Vec::with_capacity(pares.len());
+            for (item_id, hash_esperado) in &pares {
+                let item = carregar_item_tx(&mut *conn, item_id).await?;
+                let script = carregar_script_tx(&mut *conn, item_id)
+                    .await?
+                    .ok_or_else(|| {
+                        ErroRepositorioC6::nao_encontrado(
+                            "script.nao_encontrado",
+                            "Especificação de script não encontrada para este item.",
+                        )
+                    })?;
+                let entrada = montar_entrada_script(&item, &script);
+                entrada.validar()?;
+                let hash_atual = hash_exec_sha256_c6(&entrada);
+                if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                    hash_esperado.as_bytes(),
+                    hash_atual.as_bytes(),
+                )) {
+                    return Err(ErroRepositorioC6::conflito(
+                        "script.hash_divergente",
+                        format!(
+                            "O script do item '{item_id}' mudou depois da confirmação; confira e confirme de novo."
+                        ),
+                    )
+                    .com_regra("C6-09.3"));
+                }
+                let selo = selo_hmac_c6(chave, &hash_atual)?;
+                let row = gravar_selo_script_tx(
+                    &mut *conn,
+                    &item,
+                    &hash_atual,
+                    &selo,
+                    aprovador,
+                    desafio_id,
+                    &acao_hash_desafio,
+                    agora_s,
+                )
+                .await?;
+                gravados.push(ScriptAgendaRegistro::try_from(row)?);
+            }
+            queimar_desafio_aprovacao_tx(&mut *conn, desafio_id).await?;
+            Ok(gravados)
+        })?;
+
+        for aprovado in &aprovados {
+            let detalhe_aprov = json!({
+                "hash_exec_sha256": aprovado.hash_exec_sha256,
+                "modo_exec": aprovado.modo_exec.as_str(),
+                "desafio_id": desafio_id,
+                "acao_hash": acao_hash_desafio,
+                "lote": true,
+                "lote_itens": aprovados.len(),
+            });
+            let _ = self
+                .registrar_auditoria(
+                    &EntradaAuditoriaC6 {
+                        email: aprovador,
+                        via: "nivel3",
+                        acao: "script.aprovado",
+                        alvo: &aprovado.item_id,
+                        detalhe_json: &detalhe_aprov,
+                        em_s: agora_s,
+                    },
+                    redator,
+                )
+                .await;
+        }
+
+        Ok(aprovados)
+    }
+
     /// Rotaciona o token de gatilho externo de uma rotina (`POST /agenda/rotinas/{id}/token`,
     /// `C6:176`, W-50; Z12a item 2). `item_id` é o `agenda_itens.id` de tipo rotina, ligado a
     /// `rotinas_so` por `rotina_so_id`.
@@ -8014,6 +8229,51 @@ async fn gravar_aprovacao_script_tx(
     desafio_hash: &str,
     agora_s: i64,
 ) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
+    let row = gravar_selo_script_tx(
+        &mut *conn,
+        item,
+        hash_atual,
+        selo,
+        aprovador,
+        desafio_id,
+        desafio_hash,
+        agora_s,
+    )
+    .await?;
+    queimar_desafio_aprovacao_tx(&mut *conn, desafio_id).await?;
+    Ok(row)
+}
+
+/// Queima o desafio `admin_nivel3` já `consumido` de uma aprovação de script (uso único).
+async fn queimar_desafio_aprovacao_tx(
+    conn: &mut SqliteConnection,
+    desafio_id: &str,
+) -> Result<(), ErroRepositorioC6> {
+    sqlx::query(
+        "UPDATE auth_desafios SET estado = 'queimado' \
+          WHERE id = ?1 AND estado = 'consumido'",
+    )
+    .bind(desafio_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(mapear_erro_sqlx)?;
+    Ok(())
+}
+
+/// Grava selo e prova de um script e religa o item suspenso por `manual`, **sem** queimar o
+/// desafio: os gatilhos `trg_agenda_scripts_aprovador_admin_*` exigem o desafio ainda
+/// `consumido`, então a aprovação em lote grava todos os itens e só queima no fim.
+#[allow(clippy::too_many_arguments)]
+async fn gravar_selo_script_tx(
+    conn: &mut SqliteConnection,
+    item: &ItemAgendaRegistro,
+    hash_atual: &str,
+    selo: &str,
+    aprovador: &str,
+    desafio_id: &str,
+    desafio_hash: &str,
+    agora_s: i64,
+) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
     let row: ScriptAgendaRow = sqlx::query_as(
         "UPDATE agenda_scripts \
             SET estado_aprovacao = 'aprovado', \
@@ -8038,15 +8298,6 @@ async fn gravar_aprovacao_script_tx(
     .bind(agora_s)
     .bind(&item.id)
     .fetch_one(&mut *conn)
-    .await
-    .map_err(mapear_erro_sqlx)?;
-
-    sqlx::query(
-        "UPDATE auth_desafios SET estado = 'queimado' \
-          WHERE id = ?1 AND estado = 'consumido'",
-    )
-    .bind(desafio_id)
-    .execute(&mut *conn)
     .await
     .map_err(mapear_erro_sqlx)?;
 
@@ -13204,13 +13455,7 @@ impl RepositorioC6 {
                 let Ok(fuso_val) = validar_fuso_iana(&ent.fuso) else {
                     continue;
                 };
-                let hash_orig = sha256_hex(
-                    format!(
-                        "agendado:{}:{}:{}:{}:{}:{}",
-                        ent.pessoa, ent.slug, cron_expr, fuso_val, ent.de_agente, ent.ligada
-                    )
-                    .as_bytes(),
-                );
+                let hash_orig = hash_origem_agendado(ent, &cron_expr, &fuso_val);
                 match prev_mapa.get(&("agendado".to_owned(), origem_chave.clone())) {
                     Some((_, h, dono)) if dono == "novo" || h == &hash_orig => inalterados += 1,
                     Some(_) => atualizados += 1,
@@ -14127,13 +14372,7 @@ impl RepositorioC6 {
                 };
                 let lote_idx = i64::from(ent.lote_virada.unwrap_or(0).min(3));
                 let cron_expr = ent.quando.como_texto_frontmatter();
-                let hash_orig = sha256_hex(
-                    format!(
-                        "agendado:{}:{}:{}:{}:{}:{}",
-                        ent.pessoa, ent.slug, cron_expr, fuso_val, ent.de_agente, ent.ligada
-                    )
-                    .as_bytes(),
-                );
+                let hash_orig = hash_origem_agendado(ent, &cron_expr, &fuso_val);
                 let prev_mig: Option<PrevMigItemRow> = sqlx::query_as(
                     "SELECT me.item_id, me.hash_origem_sha256, ai.dono_motor \
                        FROM agenda_migracao_estado me \
@@ -14831,17 +15070,46 @@ fn hash_origem_rotina_so(ent: &EntradaImportacaoRotinaSo) -> Result<String, Erro
     Ok(sha256_hex(payload.as_bytes()))
 }
 
+/// Hash de origem do agendado: tudo o que o upsert grava em `agenda_itens`, senão a
+/// reimportação que só muda `nome` ou `area_id` cai em `inalterados` e não os aplica
+/// (DeepSeek 1214 #9).
+fn hash_origem_agendado(
+    ent: &EntradaImportacaoAgendado,
+    cron_expr: &str,
+    fuso_val: &str,
+) -> String {
+    sha256_hex(
+        format!(
+            "agendado:{}:{}:{}:{}:{}:{}:{}:{}",
+            ent.pessoa,
+            ent.area_id.as_deref().unwrap_or(""),
+            ent.slug,
+            ent.nome.trim(),
+            cron_expr,
+            fuso_val,
+            ent.de_agente,
+            ent.ligada
+        )
+        .as_bytes(),
+    )
+}
+
+/// Hash de origem do script: inclui `nome`, `fuso` e `teto_min`, que o upsert grava,
+/// como já faz [`hash_origem_rotina_so`] (DeepSeek 1214 #10).
 fn hash_origem_script_crontab(ent: &EntradaImportacaoScript) -> Result<String, ErroRepositorioC6> {
     let args_json = serializar_json(&ent.args)?;
     let env_json = serializar_json(&ent.env_nao_secreto)?;
     let chaves_json = serializar_json(&ent.chaves_refs)?;
     let lote_idx = ent.lote_virada.unwrap_or(0).min(3);
     let payload = format!(
-        "script_crontab:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "script_crontab:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         ent.pessoa,
         ent.area_id.as_deref().unwrap_or(""),
         ent.slug,
+        ent.nome.trim(),
         ent.cron_expr,
+        ent.fuso.trim(),
+        ent.teto_min.unwrap_or(30),
         ent.ligada,
         ent.modo_exec.as_str(),
         ent.executavel,

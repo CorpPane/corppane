@@ -32,6 +32,7 @@ const MOTIVO_ROTULO = {
   subir: 'Esperando ok · Subir',
   publicar: 'Esperando ok · Publicar',
   aprovacao: 'Esperando ok · Aprovação',
+  duvida: 'Esperando ok · Dúvida',
 };
 
 export function garantirCssLembrete() {

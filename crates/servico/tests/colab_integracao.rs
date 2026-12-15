@@ -367,6 +367,7 @@ async fn subir_ambiente() -> Ambiente {
         instalacao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     let srv = Srv::novo(cfg_srv).expect("criar Srv");

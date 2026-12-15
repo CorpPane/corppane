@@ -958,6 +958,45 @@ export function montarPayloadDonoLoteC6(itemIds, de, para) {
   };
 }
 
+/** Teto de itens de `POST /api/v1/agenda/aprovar-lote` (`APROVACAO_LOTE_MAX_ITENS` no C6). */
+export const APROVAR_LOTE_MAX_ITENS = 100;
+
+/** Item da seleção que entra na aprovação em lote: script ou rotina com gate, hash válido e ainda não aprovado. */
+export function aprovavelEmLoteC6(item) {
+  return Boolean(item && item.id && (item.tipo === 'script' || item.tipo === 'rotina_agente')
+    && item.precisa_aprovacao_n3);
+}
+
+/** Monta ação, rota, alvo N3 e corpo exatos de `aprovar_lote` (`POST /api/v1/agenda/aprovar-lote`) em `c6_agenda.rs`. */
+export function montarPayloadAprovarLoteC6(itens) {
+  const vistos = new Set();
+  const lista = [];
+  for (const it of Array.isArray(itens) ? itens : []) {
+    const id = txt(it && it.id);
+    if (!id || vistos.has(id)) continue;
+    if (it.tipo !== 'script' && it.tipo !== 'rotina_agente') {
+      throw new Error(`Item ${id}: tipo sem aprovação Nível 3.`);
+    }
+    const hash = txt(it.hash_exec_sha256 || (it.script && it.script.hash_exec_sha256)).trim().toLowerCase();
+    if (!RE_HASH_SHA256.test(hash)) {
+      throw new Error(`Item ${id}: hash SHA-256 da especificação ausente ou fora do formato (64 hex).`);
+    }
+    vistos.add(id);
+    lista.push({ tipo: it.tipo === 'script' ? 'script' : 'rotina', id, hash_exec_sha256: hash });
+  }
+  if (!lista.length || lista.length > APROVAR_LOTE_MAX_ITENS) {
+    throw new Error(`Selecione entre 1 e ${APROVAR_LOTE_MAX_ITENS} itens pendentes para aprovar.`);
+  }
+  // Ordem por bytes (ids ASCII), igual a `itens.sort_by(id)` em c6_agenda.rs: é a do resumo canônico.
+  lista.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return {
+    acao_codigo: 'agenda.aprovar_lote',
+    rota: '/api/v1/agenda/aprovar-lote',
+    alvo: { itens: lista },
+    corpoBase: { itens: lista },
+  };
+}
+
 /** Mensagem legível para erros 403/409 de Nível 3 e do C6, com sinalizador para orientar Conta → Passkeys. */
 export function erroNivel3Agenda(err) {
   if (typeof err === 'string') return { texto: err, irPasskeys: false };
@@ -986,6 +1025,8 @@ export function erroNivel3Agenda(err) {
       return { texto: 'Tipo de confirmação inválido para esta ação; use o diálogo de Nível 3.', irPasskeys: false };
     case 'script.hash_divergente':
       return { texto: 'O script mudou depois da leitura. Atualize a Agenda, confira o novo hash e aprove novamente.', irPasskeys: false };
+    case 'script.lote_invalido':
+      return { texto: 'O lote precisa ter de 1 a 100 itens, sem repetir nenhum.', irPasskeys: false };
     case 'script.desafio_n3_ja_utilizado':
       return { texto: 'Esta prova de Nível 3 já foi usada. Confirme de novo com a Passkey.', irPasskeys: false };
     case 'agenda.etag_divergente':
@@ -1186,6 +1227,95 @@ export function abrirEditarChavesC6(v, item) {
   });
   u.c6Dlg = dlg;
   try { area.focus(); } catch { /* */ }
+  return dlg;
+}
+
+/** Abre diálogo para aprovar em lote (`POST /api/v1/agenda/aprovar-lote`) com uma Passkey só. */
+export function abrirAprovarLoteC6(v, itens) {
+  if (!podeNivel3C6()) return null;
+  const u = ui(v);
+  const marcados = itens.filter((it) => u.c6Sel.has(it.id));
+  const selecionados = marcados.filter(aprovavelEmLoteC6)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const deFora = marcados.length - selecionados.length;
+  if (!selecionados.length) {
+    avisar('Nenhum item selecionado está pendente de aprovação Nível 3.', true);
+    return null;
+  }
+  if (selecionados.length > APROVAR_LOTE_MAX_ITENS) {
+    avisar(`Selecione no máximo ${APROVAR_LOTE_MAX_ITENS} itens pendentes por aprovação.`, true);
+    return null;
+  }
+  garantirCss('agenda');
+  carregarCssN4();
+
+  const erro = h('div.n3b-faixa.erro', { role: 'alert', hidden: true, 'data-c6-dlg-erro': '1' });
+  const btConfirmar = botao(`Aprovar ${selecionados.length} com Passkey`, { classe: 'primario', 'data-acao': 'c6-aprovar-lote-confirmar' });
+  let voando = false;
+  let dlg;
+
+  btConfirmar.addEventListener('click', async () => {
+    if (voando) return;
+    const marca = typeof v._marca === 'function' ? v._marca() : null;
+    erro.hidden = true;
+    voando = true;
+    btConfirmar.disabled = true;
+    btConfirmar.setAttribute('aria-busy', 'true');
+    try {
+      const okPk = await garantirPasskeyDisponivel(v, marca);
+      if (!okPk || !marcaValidaDe(v, marca) || !dlg.isConnected) return;
+      const { acao_codigo, rota, alvo, corpoBase } = montarPayloadAprovarLoteC6(selecionados);
+      const desafioId = await obterDesafioPara(v)('admin_nivel3', { acao_codigo, alvo });
+      if (!desafioId || !marcaValidaDe(v, marca) || !dlg.isConnected) return;
+      const { dados } = await mandar('POST', rota, { ...corpoBase, desafio_id: desafioId }, novaChave());
+      if (!marcaValidaDe(v, marca)) return;
+      for (const it of alvo.itens) u.c6Sel.delete(it.id);
+      u.c6Erro = null;
+      if (dlg.isConnected) dlg.close();
+      const qtd = dados && dados.aprovados != null ? dados.aprovados : alvo.itens.length;
+      avisar(`${qtd} item(ns) aprovado(s) com Passkey.`);
+      await v.carregarSubvista(v.subvista, true, { silencioso: true });
+    } catch (err) {
+      if (!marcaValidaDe(v, marca) || ehAbortOu401(err) || !dlg.isConnected) return;
+      const info = erroNivel3Agenda(err);
+      const itemErr = err && err.detalhes && typeof err.detalhes === 'object' ? txt(err.detalhes.item_id) : '';
+      pintarErroDialogo(erro, itemErr ? { ...info, texto: `${info.texto} Item: ${itemErr}. Nada foi aprovado.` } : info, dlg);
+    } finally {
+      voando = false;
+      if (dlg && dlg.isConnected) {
+        btConfirmar.disabled = false;
+        btConfirmar.removeAttribute('aria-busy');
+      }
+    }
+  });
+
+  const metadeHash = (hs) => [h('span.mono', T(hs.slice(0, 32))), h('span.mono', T(hs.slice(32)))];
+  const corpo = h('div.n3b-dlg-corpo.n3b-form',
+    h('p.n3b-faixa.vez', icone('cadeado'), h('span', 'Confira cada item e o hash da especificação. A Passkey assina exatamente esta lista; se qualquer script mudar até lá, nada é aprovado.')),
+    deFora > 0 ? h('p.n3b-campo-rot', { 'data-c6-lote-fora': '1' }, `${deFora} item(ns) da seleção já aprovado(s) ou sem gate ficam de fora.`) : null,
+    h('div',
+      h('p.n3b-campo-rot', `Itens a aprovar (${selecionados.length}):`),
+      h('ul.orq-mini-lista', { 'data-c6-aprovar-itens': '1' }, selecionados.map((it) => h('li', { 'data-c6-aprovar-item': it.id },
+        h('span.mono', T(it.id)),
+        T(it.nome),
+        h('span.selo', it.tipo === 'script' ? 'script' : 'rotina'),
+        h('span', { 'data-c6-hash': '1', title: it.hash_exec_sha256 }, h('span', 'sha256 '), ...metadeHash(it.hash_exec_sha256)),
+      ))),
+    ),
+    erro,
+  );
+  const avisoM73 = faixaOcultos(corpo, 'nos itens selecionados');
+  if (avisoM73) noInicio(corpo, avisoM73);
+
+  dlg = abrirDialogo({
+    titulo: `Aprovar com Passkey (${selecionados.length})`,
+    rotulo: 'Aprovar scripts e rotinas selecionados com Passkey',
+    classe: 'n3b-dlg-tarefa',
+    corpo: [corpo],
+    rodape: [botao('Cancelar', { classe: 'fantasma', 'data-acao': 'c6-aprovar-lote-cancelar' }, () => dlg.close()), btConfirmar],
+    aoFechar: () => { if (u.c6Dlg === dlg) u.c6Dlg = null; },
+  });
+  u.c6Dlg = dlg;
   return dlg;
 }
 
@@ -1460,6 +1590,7 @@ export function secaoNucleoC6(v) {
   const c = contarFiltrosC6(itens);
   const visiveis = itens.filter((it) => passaFiltroC6(it, u.c6Filtro));
   const qtdSel = u.c6Sel.size;
+  const qtdAprovSel = itens.filter((it) => u.c6Sel.has(it.id) && aprovavelEmLoteC6(it)).length;
 
   const avisoParcial = (stS === 'erro' && stR === 'erro')
     ? h('div.n3b-faixa.vez', { role: 'status' }, icone('porti'), h('span', 'Não foi possível atualizar scripts e rotinas do núcleo agora; exibindo a última leitura.'))
@@ -1502,6 +1633,12 @@ export function secaoNucleoC6(v) {
         u.c6Sel.clear();
         v.render();
       }) : null,
+      botao(qtdAprovSel > 0 ? `Aprovar selecionados (Passkey) · ${qtdAprovSel}` : 'Aprovar selecionados (Passkey)', {
+        classe: 'pequeno',
+        disabled: qtdAprovSel === 0 || qtdAprovSel > APROVAR_LOTE_MAX_ITENS || Boolean(u.c6AprovandoId),
+        title: qtdAprovSel > APROVAR_LOTE_MAX_ITENS ? `No máximo ${APROVAR_LOTE_MAX_ITENS} por aprovação.` : undefined,
+        'data-acao': 'c6-aprovar-lote',
+      }, () => abrirAprovarLoteC6(v, itens)),
       botao(qtdSel > 0 ? `Virar lote (Passkey) · ${qtdSel}` : 'Virar lote (Passkey)', {
         classe: 'primario pequeno',
         disabled: qtdSel === 0 || Boolean(u.c6AprovandoId),

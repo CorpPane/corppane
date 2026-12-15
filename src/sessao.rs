@@ -877,6 +877,39 @@ struct PerguntaViva {
 
 /// Identificador de regra de auditoria para auto-aprovação estrita da memória do Claude.
 pub const REGRA_MEMORIA_CLAUDE: &str = "memoria_claude_auto_aprovada";
+/// Leo: pedido de permissão aprovado pelo motor numa sessão no modo sem permissão.
+pub const REGRA_SEM_PERMISSAO: &str = "sem_permissao_aprovado_pelo_motor";
+
+/// Leo: põe na lista de modos da sessão o modo "sem permissão" feito pelo motor
+/// (`modo_sem_permissao_pelo_motor` da tabela), quando o agente anunciou o modo base dele.
+fn acrescentar_modo_do_motor(e: &EntradaTabela, modos: &mut Vec<acp::Modo>) {
+    let Some(v) = &e.sessao.modo_sem_permissao_pelo_motor else {
+        return;
+    };
+    if modos.iter().any(|m| m.id == v.base) && !modos.iter().any(|m| m.id == v.id) {
+        modos.push(acp::Modo {
+            id: v.id.clone(),
+            nome: v.nome.clone().unwrap_or_else(|| "Sem permissão".to_owned()),
+            descricao: Some(format!(
+                "Roda no modo {} do agente; o motor aprova sozinho todo pedido de permissão.",
+                v.base
+            )),
+        });
+    }
+}
+
+/// Leo: a opção que o motor escolhe para aprovar um pedido sozinho: "permitir uma vez";
+/// sem ela, "permitir sempre" (que só chega aqui se não foi retida). Sem nenhuma, nada.
+fn opcao_de_permitir(opcoes: &[acp::Opcao]) -> Option<(String, TipoOpcao)> {
+    [TipoOpcao::PermitirUmaVez, TipoOpcao::PermitirSempre]
+        .into_iter()
+        .find_map(|t| {
+            opcoes
+                .iter()
+                .find(|o| o.tipo == Some(t))
+                .map(|o| (o.id.clone(), t))
+        })
+}
 
 /// Teto do nome da pasta de projeto do Claude (o da referência): acima disso o Claude Code
 /// encurta o nome de um jeito que o motor não reproduz, e a cerca fica fechada.
@@ -1566,6 +1599,10 @@ async fn subir_agente(
         })
         .collect();
 
+    // Se a ponte Unix já estiver ativa (ex.: reabertura ou troca de perfil),
+    // zera a prontidão de `tools/list` antes do novo processo iniciar o MCP.
+    crate::ponte::reiniciar_prontidao(&d.sessao);
+
     if m.cfg.anfitriao_persistente {
         let boot = anfitriao::preparar_bootstrap(
             &d.sessao,
@@ -1710,6 +1747,7 @@ async fn subir_agente(
             }];
             sa.modo_atual = Some(fixo.clone());
         }
+        acrescentar_modo_do_motor(&entrada_tab, &mut sa.modos);
         let ag = AgenteVivo {
             transporte: TransporteAgente::Anfitriao {
                 cliente,
@@ -1881,6 +1919,7 @@ async fn subir_agente(
             }];
             sa.modo_atual = Some(fixo.clone());
         }
+        acrescentar_modo_do_motor(&entrada_tab, &mut sa.modos);
         let ag = AgenteVivo {
             transporte: TransporteAgente::DiretoInterno { con, rx, filho },
             pid,
@@ -2006,6 +2045,7 @@ async fn subir_agente(
         }];
         sa.modo_atual = Some(fixo.clone());
     }
+    acrescentar_modo_do_motor(&entrada_tab, &mut sa.modos);
     let ag = AgenteVivo {
         transporte: TransporteAgente::Direto { con, rx, filho },
         pid,
@@ -2201,6 +2241,19 @@ async fn fixar_opcao(
     }
 }
 
+async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
+    if d.agente == "antigravity" && !d.servidores_ferramentas.is_empty() {
+        let nomes: Vec<String> = d
+            .servidores_ferramentas
+            .iter()
+            .map(|s| s.nome.clone())
+            .collect();
+        let _ =
+            crate::ponte::aguardar_ferramentas_prontas(&d.sessao, &nomes, Duration::from_secs(5))
+                .await;
+    }
+}
+
 /// Fixa modelo e esforço pedidos e confere que o modo continua o da sessão
 /// (M-78: a troca de modelo não pode mudar o modo).
 async fn fixar_modelo_e_esforco(
@@ -2216,9 +2269,11 @@ async fn fixar_modelo_e_esforco(
     if let Some(e) = esforco {
         fixar_opcao(ag, sessao_acp, "esforco", e).await?;
     }
+    // Leo: no modo sem permissão do motor, o agente fica no modo base.
+    let modo_ag = ag.entrada.modo_no_agente(modo).to_owned();
     if (modelo.is_some() || esforco.is_some())
         && let Some(o) = acp::opcao_da_categoria(&ag.opcoes, "mode")
-        && o.atual.as_deref().is_some_and(|a| a != modo)
+        && o.atual.as_deref().is_some_and(|a| a != modo_ag)
     {
         let por_opcao = ag.modo_por_opcao.clone();
         if !pedir_modo(ag, sessao_acp, por_opcao.as_deref(), modo).await {
@@ -2346,7 +2401,9 @@ async fn fixar_modo(
             "O agente não oferece o modo pedido.",
         ));
     }
+    // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
     if sa.modo_atual.as_deref() != Some(id.as_str())
+        && sa.modo_atual.as_deref() != Some(ag.entrada.modo_no_agente(&id))
         && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &id).await
     {
         return Err(erro_ag(
@@ -2366,6 +2423,9 @@ async fn pedir_modo(
     por_opcao: Option<&str>,
     modo: &str,
 ) -> bool {
+    // Leo: o modo sem permissão do motor vai ao agente como o modo base dele.
+    let modo_ag = ag.entrada.modo_no_agente(modo).to_owned();
+    let modo = modo_ag.as_str();
     let Some(opcao) = por_opcao else {
         return matches!(
             tokio::time::timeout(Duration::from_secs(15), ag.definir_modo(sessao_acp, modo)).await,
@@ -2902,6 +2962,7 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         ag.encerrar_definitivo(&m.pastas, &id).await;
         return Err(falhou(&m, e));
     }
+    aguardar_mcp_antigravity_se_preciso(&d).await;
     d.modo = modo;
     d.sessao_acp = Some(sa.id.clone());
     d.pid = Some(ag.pid);
@@ -3718,6 +3779,7 @@ async fn construir_adotado(
         }];
         sa.modo_atual = Some(fixo.clone());
     }
+    acrescentar_modo_do_motor(&entrada_tab, &mut sa.modos);
 
     // 1. Confere coerência de turno entre o anfitrião e o `redb` ANTES de mutar
     // estado ou emitir eventos: se o anfitrião segura um turno que o `redb` não
@@ -3748,22 +3810,24 @@ async fn construir_adotado(
             .and_then(|o| o.atual),
         None => snapshot.modo_atual.clone(),
     };
+    // Leo: o modo sem permissão do motor vive no agente como o modo base.
+    let modo_no_agente = entrada_tab.modo_no_agente(&d.modo.id).to_owned();
     if snapshot.agente_vivo
         && !sid.is_empty()
-        && modo_vivo.as_deref().is_some_and(|mh| mh != d.modo.id)
+        && modo_vivo.as_deref().is_some_and(|mh| mh != modo_no_agente)
     {
         let voltou = match sa.modo_por_opcao.as_deref() {
             None => matches!(
                 tokio::time::timeout(
                     Duration::from_secs(5),
-                    cliente.definir_modo(&sid, &d.modo.id),
+                    cliente.definir_modo(&sid, &modo_no_agente),
                 )
                 .await,
                 Ok(Ok(()))
             ),
             Some(id) => match tokio::time::timeout(
                 Duration::from_secs(5),
-                cliente.definir_opcao(&sid, id, &d.modo.id),
+                cliente.definir_opcao(&sid, id, &modo_no_agente),
             )
             .await
             {
@@ -3773,7 +3837,7 @@ async fn construir_adotado(
                     }
                     acp::opcoes_config(&opcoes)
                         .into_iter()
-                        .any(|o| o.id == id && o.atual.as_deref() == Some(d.modo.id.as_str()))
+                        .any(|o| o.id == id && o.atual.as_deref() == Some(modo_no_agente.as_str()))
                 }
                 _ => false,
             },
@@ -5044,7 +5108,9 @@ impl Sessao {
             ));
         }
         let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
-        if let Err(e) = self.gravar_com(evs, |t| match &reg {
+        // DeepSeek 1214 #8: `gravar_ou_desfazer`, porque o item sai da fila abaixo;
+        // o `fila.mudou` e o aviso não podem ficar retidos (disco cheio) e sair depois.
+        if let Err(e) = self.gravar_ou_desfazer(evs, |t| match &reg {
             Some((k, rg)) => t.comando(k, rg),
             None => Ok(()),
         }) {
@@ -5086,70 +5152,8 @@ impl Sessao {
             let _ = self.m.arm.esperar_duravel().await;
             self.drenar_acks();
         }
-        let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
-        let turno = uuid::Uuid::new_v4().to_string();
-        let blocos = Self::montar_blocos_item(&item);
-        let meta = acp::meta_do_pedido(&item.origem);
-        self.d.turno = Some(turno.clone());
-        self.d.turno_prompt = Some(PromptConfirmado {
-            turno: turno.clone(),
-            blocos: blocos.clone(),
-            meta: meta.clone(),
-        });
-        self.d.turno_cancelado = false;
-        self.d.motivo_espera = None;
-        self.d.interrompida = false;
-        self.aviso_retido = false;
-        if let Some(ref mut mq) = self.maquina {
-            mq.iniciar_turno_pedido();
-            self.sincronizar_estado_maquina();
-        }
-        if let Some(log) = self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
-            let _ = log.marcar_inicio_turno();
-        }
-        self.ultimo_check_log = None;
-        self.modelo_efetivo_turno = self.d.modelo.clone().or_else(|| {
-            self.ag
-                .as_ref()
-                .and_then(|a| acp::opcao_da_categoria(&a.opcoes, "model"))
-                .and_then(|o| o.atual)
-        });
-        self.texto_turno_buf.clear();
-        self.ferramentas_concluidas_turno = 0;
-        self.bloqueio_classificado_turno = false;
-        self.turno = Some(TurnoVivo {
-            id: turno.clone(),
-            resposta: None,
-            pedidos: 0,
-            aviso_teto: false,
-            cancelado: false,
-            parar: Vec::new(),
-        });
-        let mut evs = vec![self.ev(
-            "turno.inicio",
-            json!({"turno": turno, "origem": item.origem, "pedido": {"texto": item.texto, "anexos": item.anexos, "origem": item.origem}, "item": item.item}),
-        )];
-        if let Some(e) = self.mudar_estado("rodando") {
-            evs.push(e);
-        }
-        if da_fila {
-            evs.push(self.ev_fila());
-        }
-        let r = json!({"situacao": "entregue_agora", "item": item.item, "turno": turno});
-        let reg = Self::reg_resultado(chave, "sessao.enviar", conteudo, &r);
-        if let Err(e) = self.gravar_com(evs, |t| match &reg {
-            Some((k, rg)) => t.comando(k, rg),
-            None => Ok(()),
-        }) {
-            self.turno = None;
-            self.d.turno = None;
-            self.d.turno_prompt = None;
-            if let Some(ref mut mq) = self.maquina {
-                let _ = mq.ao_agente_morrer();
-                self.sincronizar_estado_maquina();
-            }
-            return Err(e);
-        }
+        let (turno, sessao_acp, blocos, meta) =
+            self.gravar_inicio_turno(&item, da_fila, chave, conteudo)?;
         // Só agora, gravado o começo, o pedido vai ao agente (ou ao anfitrião).
         match self.ag.as_ref().map(|a| &a.transporte) {
             Some(TransporteAgente::Direto { con, .. }) => {
@@ -5224,6 +5228,96 @@ impl Sessao {
         }
         self.atividade = Instant::now();
         Ok(turno)
+    }
+
+    /// Parte síncrona de [`Self::iniciar_turno`]: arma o turno em memória e grava
+    /// o começo dele (M-20, M-21). Se a gravação falha, desfaz tudo e devolve o
+    /// erro; o pedido não foi ao agente. Devolve `(turno, sessao_acp, blocos, meta)`.
+    fn gravar_inicio_turno(
+        &mut self,
+        item: &ItemFila,
+        da_fila: bool,
+        chave: Option<&str>,
+        conteudo: Option<String>,
+    ) -> Result<(String, String, Vec<acp::BlocoPedido>, Value), Erro> {
+        let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+        let turno = uuid::Uuid::new_v4().to_string();
+        let blocos = Self::montar_blocos_item(item);
+        let meta = acp::meta_do_pedido(&item.origem);
+        self.d.turno = Some(turno.clone());
+        self.d.turno_prompt = Some(PromptConfirmado {
+            turno: turno.clone(),
+            blocos: blocos.clone(),
+            meta: meta.clone(),
+        });
+        self.d.turno_cancelado = false;
+        self.d.motivo_espera = None;
+        self.d.interrompida = false;
+        self.aviso_retido = false;
+        if let Some(ref mut mq) = self.maquina {
+            mq.iniciar_turno_pedido();
+            self.sincronizar_estado_maquina();
+        }
+        if let Some(log) = self.ag.as_mut().and_then(|a| a.log_sessao.as_mut()) {
+            let _ = log.marcar_inicio_turno();
+        }
+        self.ultimo_check_log = None;
+        self.modelo_efetivo_turno = self.d.modelo.clone().or_else(|| {
+            self.ag
+                .as_ref()
+                .and_then(|a| acp::opcao_da_categoria(&a.opcoes, "model"))
+                .and_then(|o| o.atual)
+        });
+        self.texto_turno_buf.clear();
+        self.ferramentas_concluidas_turno = 0;
+        self.bloqueio_classificado_turno = false;
+        self.turno = Some(TurnoVivo {
+            id: turno.clone(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let mut evs = vec![self.ev(
+            "turno.inicio",
+            json!({"turno": turno, "origem": item.origem, "pedido": {"texto": item.texto, "anexos": item.anexos, "origem": item.origem}, "item": item.item}),
+        )];
+        let estado_antes = self.d.estado.clone();
+        let matar_armado_antes = self.matar_em.is_some();
+        if let Some(e) = self.mudar_estado("rodando") {
+            evs.push(e);
+        }
+        if da_fila {
+            evs.push(self.ev_fila());
+        }
+        let r = json!({"situacao": "entregue_agora", "item": item.item, "turno": turno});
+        let reg = Self::reg_resultado(chave, "sessao.enviar", conteudo, &r);
+        // DeepSeek 1214 #19: o turno não começou, então nada do que mudou aqui
+        // pode ficar: nem o estado `rodando` (prenderia troca de perfil,
+        // hibernação e manutenção sem turno nenhum) nem os eventos retidos
+        // com o disco cheio (`turno.inicio` sairia depois de um turno que não houve).
+        // O disco cheio também cancela "o turno" (M-72) e arma `matar_em`; sem turno
+        // para encerrar, nada o desarmaria e o agente cairia no fim do prazo.
+        if let Err(e) = self.gravar_ou_desfazer(evs, |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        }) {
+            self.turno = None;
+            self.d.turno = None;
+            self.d.turno_prompt = None;
+            self.d.turno_cancelado = false;
+            self.d.estado = estado_antes;
+            if !matar_armado_antes {
+                self.matar_em = None;
+            }
+            if let Some(ref mut mq) = self.maquina {
+                let _ = mq.ao_agente_morrer();
+                self.sincronizar_estado_maquina();
+            }
+            return Err(e);
+        }
+        Ok((turno, sessao_acp, blocos, meta))
     }
 
     async fn tentar_andar(&mut self) {
@@ -5386,7 +5480,10 @@ impl Sessao {
                             Err(e) => Err(e),
                         };
                         match r {
-                            Ok(()) => Ok((ag, ultimo_ev)),
+                            Ok(()) => {
+                                aguardar_mcp_antigravity_se_preciso(&self.d).await;
+                                Ok((ag, ultimo_ev))
+                            }
                             Err(e) => {
                                 ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
                                 Err(e)
@@ -5453,7 +5550,8 @@ impl Sessao {
             let sa = acp::SessaoAgente {
                 id: self.d.sessao_acp.clone().unwrap_or_default(),
                 modos: ag.modos.clone(),
-                modo_atual: Some(self.d.modo.id.clone()),
+                // Leo: o modo em que o agente está de fato (o base, no modo do motor).
+                modo_atual: Some(ag.entrada.modo_no_agente(&self.d.modo.id).to_owned()),
                 opcoes_config: Value::Null,
                 modo_por_opcao: ag.modo_por_opcao.clone(),
             };
@@ -5478,7 +5576,27 @@ impl Sessao {
         self.d.modo_antes_do_sempre = None;
         let ev = self.ev("sessao.info", json!({"modo": novo, "quem_mudou": quem}));
         self.gravar(vec![ev])?;
+        self.aprovar_pendentes_sem_permissao();
         Ok(novo)
+    }
+
+    /// Leo: ao entrar no modo sem permissão, os pedidos que esperavam uma pessoa são
+    /// aprovados pelo motor, como os que chegarem depois (`nova_permissao`).
+    fn aprovar_pendentes_sem_permissao(&mut self) {
+        if self.d.modo.classe != ClasseModo::SemPermissao
+            || !self.m.politica().modo_permitido(ClasseModo::SemPermissao)
+        {
+            return;
+        }
+        let alvos: Vec<(String, String)> = self
+            .perms
+            .iter()
+            .filter(|(_, p)| p.tipo != "trocar_modo")
+            .filter_map(|(k, p)| opcao_de_permitir(&p.opcoes).map(|(o, _)| (k.clone(), o)))
+            .collect();
+        for (pedido, opcao) in alvos {
+            let _ = self.responder(&pedido, &opcao, json!("motor"));
+        }
     }
 
     async fn definir(&mut self, d: &Value) -> Resultado {
@@ -5779,7 +5897,10 @@ impl Sessao {
             Err(e) => Err(e),
         };
         match r {
-            Ok(()) => Ok((ag, ultimo_ev)),
+            Ok(()) => {
+                aguardar_mcp_antigravity_se_preciso(&self.d).await;
+                Ok((ag, ultimo_ev))
+            }
             Err(e) => {
                 ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
                 Err(e)
@@ -7770,9 +7891,33 @@ impl Sessao {
                 "conteudo_cru": p.params_crus, "resumo": resumo, "caminhos": caminhos, "fora_da_pasta": fora,
                 "opcoes": opcoes_c, "vence_em": vence_em}),
         )];
+        // Leo: no modo sem permissão (classe liberada na política), o motor aprova
+        // sozinho, sem fila para a pessoa; o registro fica no pedido e nos eventos. Pedido de
+        // troca de modo segue para a pessoa (aprovar tiraria a sessão do modo sem permissão).
+        let aprova_motor = (self.d.modo.classe == ClasseModo::SemPermissao
+            && pol.modo_permitido(ClasseModo::SemPermissao)
+            && tipo != "trocar_modo")
+            .then(|| opcao_de_permitir(&opcoes))
+            .flatten();
         let t = self.turno.as_mut().expect("turno");
         t.pedidos += 1;
-        if t.pedidos > self.m.cfg.teto_pedidos_por_turno {
+        if let Some((opcao_id, tipo_opcao)) = aprova_motor {
+            let d = json!({
+                "pedido": pedido,
+                "motivo": "respondida",
+                "opcao": opcao_id,
+                "tipo_opcao": tipo_opcao.no_contrato(),
+                "quem": "motor",
+                "regra": REGRA_SEM_PERMISSAO,
+            });
+            ag.responder_permissao(&id, &opcao_id, Some(d.clone()));
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
+            }
+            reg["estado"] = json!("respondida");
+            reg["regra"] = json!(REGRA_SEM_PERMISSAO);
+            evs.push(self.ev("permissao.encerrada", d));
+        } else if t.pedidos > self.m.cfg.teto_pedidos_por_turno {
             // M-75: nega pelo teto e avisa.
             let negar = opcoes
                 .iter()
@@ -8448,7 +8593,13 @@ impl Sessao {
 
     /// M-78: o agente anunciou que trocou de modo.
     async fn modo_anunciado(&mut self, novo: String) {
-        if novo == self.d.modo.id {
+        // Leo: no modo sem permissão do motor, o agente anuncia o modo base.
+        let modo_no_agente = self
+            .ag
+            .as_ref()
+            .map(|a| a.entrada.modo_no_agente(&self.d.modo.id).to_owned())
+            .unwrap_or_else(|| self.d.modo.id.clone());
+        if novo == self.d.modo.id || novo == modo_no_agente {
             return;
         }
         let Some((classe, con, por_opcao)) = self.ag.as_ref().map(|a| {
@@ -8486,7 +8637,7 @@ impl Sessao {
             let _ = self.gravar(vec![ev]);
             return;
         }
-        let de_volta = self.d.modo.id.clone();
+        let de_volta = modo_no_agente;
         let ev = self.m.aviso(
             Some(&self.d.sessao),
             "modo_revertido",
@@ -8621,6 +8772,8 @@ impl Sessao {
             }
             blocos.push(match c {
                 Conteudo::Texto(t) if tipo == "executar" => {
+                    // Leo: erro de login de CLI na saída pede checagem já.
+                    crate::login_cli::ao_ver_saida(t);
                     let s = self.saidas.entry(f.chamada.clone()).or_default();
                     if s.len() < padroes::TETO_SAIDA_GUARDADA_BYTES as usize {
                         s.push_str(t);
@@ -8946,6 +9099,66 @@ mod testes {
         assert_eq!(g["ultimo_ev_host"], 5);
         assert_eq!(g["turno"], Value::Null);
         assert!(s.retidos_disco.is_empty());
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    /// DeepSeek 1214 #8: com o disco cheio, `sessao.enviar` tira o item da fila
+    /// e o `fila.mudou` dele não fica retido para sair quando o disco voltar.
+    #[tokio::test]
+    async fn enviar_que_nao_grava_nao_deixa_fila_mudou_retido() {
+        let (raiz, m) = motor_de_teste("enviar-disco-cheio");
+        let mut s = sessao_de_teste(m.clone());
+        s.d.estado = "livre".into();
+
+        m.arm.falhar_escritas.store(true, Ordering::SeqCst);
+        let r = s
+            .enviar(json!({"texto": "oi", "origem": "pessoa"}), None)
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(s.d.fila.is_empty(), "o item ficou na fila");
+        assert!(
+            s.retidos_disco.is_empty(),
+            "o fila.mudou do item desfeito ficou retido: {:?}",
+            s.retidos_disco.iter().map(|e| e.nome).collect::<Vec<_>>()
+        );
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    /// DeepSeek 1214 #19: com o disco cheio, o começo do turno não grava e tudo
+    /// volta como antes: estado `livre` (não `rodando` sem turno), nada retido
+    /// e o `matar_em` do cancelamento do M-72 desarmado.
+    #[test]
+    fn inicio_de_turno_que_nao_grava_volta_ao_estado_anterior() {
+        let (raiz, m) = motor_de_teste("inicio-turno-disco-cheio");
+        let mut s = sessao_de_teste(m.clone());
+        s.d.estado = "livre".into();
+        let item = ItemFila {
+            item: "i-1".into(),
+            texto: "oi".into(),
+            anexos: json!([]),
+            origem: "pessoa".into(),
+            criado_em: hora_agora(),
+            modo: None,
+            prioridade: contrato::PrioridadeEnvio::Normal,
+        };
+
+        m.arm.falhar_escritas.store(true, Ordering::SeqCst);
+        let r = s.gravar_inicio_turno(&item, false, None, None);
+        assert!(r.is_err());
+        assert_eq!(s.d.estado, "livre");
+        assert!(s.turno.is_none() && s.d.turno.is_none() && s.d.turno_prompt.is_none());
+        assert!(s.matar_em.is_none(), "o agente cairia sem turno nenhum");
+        assert!(
+            s.retidos_disco.is_empty(),
+            "eventos do turno que não houve ficaram retidos: {:?}",
+            s.retidos_disco.iter().map(|e| e.nome).collect::<Vec<_>>()
+        );
 
         drop(s);
         drop(m);

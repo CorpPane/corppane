@@ -749,6 +749,12 @@ async fn tratar_duvida(
     //    rotina é deste motor, a dúvida reabre pedindo conferência.
     if d.reivindicada() {
         let idade_ms = agora_ms().saturating_sub(d.mandando_em);
+        // Sem executor elegível a dúvida fica `em_andamento`, de propósito (decidido no,
+        // DeepSeek 1214 #18). `elegiveis` vazio junta dois casos e os dois pedem esperar:
+        // (a) o item é do motor antigo, que pode estar executando agora, e reabrir aqui
+        //     arriscaria uma segunda execução;
+        // (b) o item é deste motor, mas está desligado ou suspenso: quando religar, a carência
+        //     já passou e a dúvida reabre pedindo conferência na mesma passada.
         if executores.elegiveis.is_empty() || idade_ms < ctx.opcoes.carencia_sem_execucao_ms {
             resumo.em_andamento += 1;
             return;

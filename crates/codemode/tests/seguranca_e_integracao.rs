@@ -1328,3 +1328,213 @@ async fn codemode_corrida_promise_all_taint_bloqueada_e_teto_args_rpc_413() {
         "host não pode ser chamado quando payload RPC excede MAX_ARGS_RPC_BYTES"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_chamadas_limpas_desktop_chrome_wiki_nao_se_autocontaminam_e_taint_segue_bloqueado()
+ {
+    #[derive(Default)]
+    struct DespachanteRegistro {
+        chamadas: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+    impl DespachanteCodeMode for DespachanteRegistro {
+        fn chamar_modulo<'a>(
+            &'a self,
+            _pessoa: &'a PessoaConector,
+            _conversa: &'a ConversaConector,
+            chamada: ChamadaHostModulo,
+        ) -> FuturoHost<'a> {
+            let chamadas = Arc::clone(&self.chamadas);
+            Box::pin(async move {
+                chamadas
+                    .lock()
+                    .unwrap()
+                    .push((chamada.alvo.clone(), Value::Object(chamada.args)));
+                match chamada.alvo.as_str() {
+                    "drive" => Ok(Value::String(
+                        "docs/a.md · No disco: /tmp/a.md\n<conteudo-de-arquivo>\noi\n</conteudo-de-arquivo>".to_owned(),
+                    )),
+                    "desktop" => Ok(json!({ "ok": true, "stdout": "PRINCIPAL1_OK" })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let p = PessoaConector {
+        email: "dona@exemplo.com".to_owned(),
+        nome: "Dona".to_owned(),
+        via: "chat".to_owned(),
+    };
+    let conv_base = |id: i64| ConversaConector {
+        id,
+        email: "dona@exemplo.com".to_owned(),
+        funcionario_id: Some(1),
+        agente: "claude".to_owned(),
+        sessao: Some(format!("s-{id}")),
+        cwd: "/srv".to_owned(),
+    };
+
+    // 1) orq.desktop.rodar em script limpo passa e sai cercado com fontes="desktop"
+    let chamadas_desk = Arc::new(Mutex::new(Vec::new()));
+    let svc_desk = ServicoCodeMode::novo(
+        None,
+        Some(Arc::new(DespachanteRegistro {
+            chamadas: Arc::clone(&chamadas_desk),
+        })),
+        None,
+    );
+    let out_desk = svc_desk
+        .executar_pelo_chat(
+            &p,
+            &conv_base(801),
+            &EntradaCodigo {
+                codigo: r#"return await orq.desktop.rodar({ no: "principal1", comando: "echo PRINCIPAL1_OK" });"#.to_owned(),
+            },
+            1_760_000_000_600,
+        )
+        .await
+        .expect("orq.desktop.rodar em script limpo deve passar");
+    assert!(
+        out_desk.starts_with("<resultado-de-codigo fontes=\"desktop\">"),
+        "saida={out_desk}"
+    );
+    assert!(out_desk.contains("PRINCIPAL1_OK"), "saida={out_desk}");
+    assert_eq!(chamadas_desk.lock().unwrap().len(), 1);
+
+    // 2) orq.desktop.estado() seguido de orq.desktop.rodar() (e Promise.all) segue bloqueado com 403
+    for (cid, codigo) in [
+        (
+            802,
+            r#"
+            await orq.desktop.estado();
+            return await orq.desktop.rodar({ no: "principal1", comando: "echo nao" });
+            "#,
+        ),
+        (
+            803,
+            r#"
+            return await Promise.all([
+                orq.desktop.estado(),
+                orq.desktop.rodar({ no: "principal1", comando: "echo nao" }),
+            ]);
+            "#,
+        ),
+    ] {
+        let chamadas = Arc::new(Mutex::new(Vec::new()));
+        let svc = ServicoCodeMode::novo(
+            None,
+            Some(Arc::new(DespachanteRegistro {
+                chamadas: Arc::clone(&chamadas),
+            })),
+            None,
+        );
+        let err = svc
+            .executar_pelo_chat(
+                &p,
+                &conv_base(cid),
+                &EntradaCodigo {
+                    codigo: codigo.to_owned(),
+                },
+                1_760_000_000_610,
+            )
+            .await
+            .expect_err("desktop.estado + desktop.rodar deve levar 403");
+        assert_eq!(err.status, 403, "erro={err:?}");
+        assert!(
+            err.mensagem.contains("injeção de prompt"),
+            "{}",
+            err.mensagem
+        );
+        let reg = chamadas.lock().unwrap();
+        assert!(
+            reg.iter()
+                .all(|(_, a)| a.get("acao").and_then(Value::as_str) != Some("rodar")),
+            "rodar não pode chegar ao despachante: {reg:?}"
+        );
+    }
+
+    // 3) orq.chrome escrita em script limpo passa; depois de ler, bloqueia com 403
+    let chamadas_chr = Arc::new(Mutex::new(Vec::new()));
+    let svc_chr = ServicoCodeMode::novo(
+        None,
+        Some(Arc::new(DespachanteRegistro {
+            chamadas: Arc::clone(&chamadas_chr),
+        })),
+        None,
+    );
+    let out_chr = svc_chr
+        .executar_pelo_chat(
+            &p,
+            &conv_base(804),
+            &EntradaCodigo {
+                codigo: r##"return await orq.chrome({ acao: "clicar", alvo: "#ok" });"##.to_owned(),
+            },
+            1_760_000_000_620,
+        )
+        .await
+        .expect("chrome clicar em script limpo deve passar");
+    assert!(
+        out_chr.starts_with("<resultado-de-codigo fontes=\"chrome\">"),
+        "saida={out_chr}"
+    );
+    let err_chr = svc_chr
+        .executar_pelo_chat(
+            &p,
+            &conv_base(805),
+            &EntradaCodigo {
+                codigo: r##"
+                await orq.chrome({ acao: "ler" });
+                return await orq.chrome({ acao: "clicar", alvo: "#ok" });
+                "##
+                .to_owned(),
+            },
+            1_760_000_000_630,
+        )
+        .await
+        .expect_err("chrome ler + clicar deve levar 403");
+    assert_eq!(err_chr.status, 403, "erro={err_chr:?}");
+    assert!(err_chr.mensagem.contains("injeção de prompt"));
+
+    // 4) orq.wiki.capturarUrl com ingerir="agente" em script limpo passa; após drive.ler bloqueia com 403
+    let chamadas_wk = Arc::new(Mutex::new(Vec::new()));
+    let svc_wk = ServicoCodeMode::novo(
+        None,
+        Some(Arc::new(DespachanteRegistro {
+            chamadas: Arc::clone(&chamadas_wk),
+        })),
+        None,
+    );
+    let out_wk = svc_wk
+        .executar_pelo_chat(
+            &p,
+            &conv_base(806),
+            &EntradaCodigo {
+                codigo: r#"return await orq.wiki.capturarUrl("https://exemplo.test", { ingerir: "agente" });"#
+                    .to_owned(),
+            },
+            1_760_000_000_640,
+        )
+        .await
+        .expect("wiki.capturarUrl com ingerir=agente em script limpo deve passar");
+    assert!(
+        out_wk.starts_with("<resultado-de-codigo fontes=\"wiki:url\">"),
+        "saida={out_wk}"
+    );
+    let err_wk = svc_wk
+        .executar_pelo_chat(
+            &p,
+            &conv_base(807),
+            &EntradaCodigo {
+                codigo: r#"
+                await orq.drive.ler("docs/a.md");
+                return await orq.wiki.capturarUrl("https://exemplo.test", { ingerir: "agente" });
+                "#
+                .to_owned(),
+            },
+            1_760_000_000_650,
+        )
+        .await
+        .expect_err("drive.ler + wiki.capturarUrl(ingerir=agente) deve levar 403");
+    assert_eq!(err_wk.status, 403, "erro={err_wk:?}");
+    assert!(err_wk.mensagem.contains("injeção de prompt"));
+}

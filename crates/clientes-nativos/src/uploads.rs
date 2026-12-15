@@ -960,7 +960,16 @@ pub async fn gravar_chunk_upload(
         ));
     }
 
-    armazem.gravar_chunk(upload_id, offset_atual, chunk)?;
+    // A transação é imediata: até o commit, `offset_atual` é a verdade do staging. Escrita
+    // que falha no meio (disco cheio, cota) volta ao offset, senão todo reenvio do cliente
+    // com o offset certo daria `upload_offset_conflito` até a sessão expirar (DeepSeek
+    // 1214 #11). O conflito do próprio armazém é antes de escrever: nada a desfazer.
+    if let Err(e) = armazem.gravar_chunk(upload_id, offset_atual, chunk) {
+        if e.codigo != "upload_offset_conflito" {
+            let _ = armazem.truncar_staging(upload_id, offset_atual);
+        }
+        return Err(e);
+    }
 
     let novo_offset_i64 = i64::try_from(novo_offset).unwrap_or(i64::MAX);
     let upd = match sqlx::query(

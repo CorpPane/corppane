@@ -3,7 +3,7 @@
 // do envelope geram alerta visível.
 
 import { h, botao, limpar } from './dom.js';
-import { revelarEm, segmentar, ROTULO_TIPO } from './revelar.js';
+import { revelarEm, segmentar, contarOcultos, textoDeTerminal, ROTULO_TIPO } from './revelar.js';
 import { ROTULO_FERRAMENTA, txt, bytes } from './util.js';
 import { api, ErroApi, mensagemAmigavel } from './api.js';
 
@@ -28,11 +28,24 @@ function estadoFer(estado) {
   return h(`span.fer-estado.${estado || 'pendente'}`, h(`span.led.${classeLed}`, { 'aria-hidden': 'true' }), ROTULO_FERRAMENTA[estado] || txt(estado, 'Pendente'));
 }
 
-function notasSinais(env, conta) {
+/**
+ * Sinal do motor sobre a saída de comando que só tinha CRLF: eventos
+ * gravados antes da correção do motor ainda trazem esse alerta.
+ */
+function sinalSoDeCrlf(s, d) {
+  const m = /^\/conteudo\/(\d+)\/(cauda|prefixo)$/.exec(s.campo);
+  if (!m) return false;
+  const bloco = Array.isArray(d && d.conteudo) ? d.conteudo[Number(m[1])] : null;
+  if (!bloco || bloco.tipo !== 'saida_comando' || typeof bloco[m[2]] !== 'string') return false;
+  return contarOcultos(textoDeTerminal(bloco[m[2]])) === 0;
+}
+
+function notasSinais(env, conta, d) {
   const out = [];
   if (conta.n > 0) out.push(h('div.perm-nota.alerta', `${conta.n} ${conta.n === 1 ? 'caractere invisível revelado' : 'caracteres invisíveis revelados'} (U+XXXX).`));
   for (const s of Array.isArray(env.sinais_texto) ? env.sinais_texto : []) {
     if (!s || typeof s.campo !== 'string') continue;
+    if (sinalSoDeCrlf(s, d)) continue;
     const tipos = (Array.isArray(s.tipos) ? s.tipos : []).map((t) => ROTULO_TIPO[t] || txt(t)).join(', ');
     out.push(h('div.perm-nota.alerta', `Alerta do motor: o campo ${s.campo} contém ${tipos || 'caracteres sinalizados'}.`));
   }
@@ -73,7 +86,7 @@ export function renderFerramenta(el, item, ctx) {
       ...blocos.filter((b) => b && b.tipo === 'imagem').map((b) => h('div.apoio', `Imagem ${txt(b.mime)}${Number.isFinite(b.tamanho) ? ' · ' + bytes(b.tamanho) : ''}`)),
       ...blocos.filter((b) => b && b.tipo === 'outro').map(() => h('div.apoio', 'Conteúdo de tipo não traduzido pelo motor.')),
     ];
-    const notas = notasSinais(env, conta);
+    const notas = notasSinais(env, conta, d);
     if (notas) filhos.push(notas);
     if (!det) {
       const novo = h('details.trilha', { 'data-chamada': d.chamada });
@@ -97,7 +110,7 @@ export function renderFerramenta(el, item, ctx) {
       ...blocos.filter((b) => b && b.tipo === 'texto').map((b) => revelado('div.dif-aviso', b.texto, conta)),
     ];
   }
-  const notas = notasSinais(env, conta);
+  const notas = notasSinais(env, conta, d);
   const alvo = el && el.tagName === 'DIV' ? el : h(`div.bloco-fer${visual === 'terminal' ? '.terminal' : ''}`, { 'data-chamada': d.chamada });
   limpar(alvo, ...corpo, notas ? h('div.dif-aviso', notas) : null);
   return alvo;
@@ -156,7 +169,7 @@ export function blocoMudanca(m, conta) {
 /** Cauda de saída de comando + "Ver saída completa" via saida_de (M-36, S-43). */
 function blocoSaida(b, d, ctx, conta) {
   const pre = h('pre.saida');
-  conta.n += revelarEm(pre, txt(b.cauda));
+  conta.n += revelarEm(pre, textoDeTerminal(txt(b.cauda)));
   const info = h('div.dif-aviso',
     `${bytes(b.total_bytes || 0)} no total${b.completa ? '' : ' · mostrando a cauda'}`);
   const caixa = h('div', pre, info);
@@ -169,7 +182,7 @@ function blocoSaida(b, d, ctx, conta) {
         const { dados } = await api.saidaDe(ctx.sessao, d.chamada);
         const s = dados.saida || {};
         const pre2 = h('pre.saida.completa');
-        revelarEm(pre2, txt(s.texto));
+        revelarEm(pre2, textoDeTerminal(txt(s.texto)));
         limpar(caixa, pre2, h('div.dif-aviso', `Saída completa · ${bytes(Number(s.total_bytes) || 0)}`));
       } catch (e) {
         bt.disabled = false;

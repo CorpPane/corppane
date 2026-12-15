@@ -170,11 +170,18 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     // dados pela coordenação); depois a 101 da borda (R5), a 102 das reservas de modelo
     // da equipe (M4 + M5), a 103 da estratégia de fila de contas e a 104 do
     // mapa da sincronização do legado; depois a 105 da opção `mesmo_site_aceito` da
-    // hospedagem, última do núcleo.
+    // hospedagem, a 106 da hospedagem por caminho e a 107 dos satélites da
+    // sincronização do legado, última do núcleo.
     assert_eq!(
         VERSAO_ESQUEMA_NUCLEO,
-        nucleo_fundacao::esquema::VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO
+        nucleo_fundacao::esquema::VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO
+                < VERSAO_ESQUEMA_NUCLEO
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_LEGADO_MAPA_NUCLEO < VERSAO_ESQUEMA_NUCLEO
@@ -706,46 +713,54 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
     // da auditoria do Colab, depois da 012 das ações de concessão e da 011 da instalação.
     assert_eq!(
         MIGRACOES_NUCLEO.last().map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(1).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_MAPA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(2).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(3).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_EQUIPE_RESERVAS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_MAPA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(4).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_BORDA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(5).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_REVISAO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_EQUIPE_RESERVAS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(6).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_PROCESSO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_BORDA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(7).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_REVISAO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(8).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONECTORES_PERMITIDAS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_PROCESSO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(9).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CAIXA_ITENS_OPCOES_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(10).map(|m| m.nome),
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONECTORES_PERMITIDAS_NUCLEO)
+    );
+    assert_eq!(
+        MIGRACOES_NUCLEO.iter().rev().nth(11).map(|m| m.nome),
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CAIXA_ITENS_OPCOES_NUCLEO)
+    );
+    assert_eq!(
+        MIGRACOES_NUCLEO.iter().rev().nth(12).map(|m| m.nome),
         Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COLAB_GPU_NUCLEO)
     );
     assert_eq!(
@@ -785,6 +800,8 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
         nucleo_fundacao::esquema::NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO,
         nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_MAPA_NUCLEO,
         nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO,
+        nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+        nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
     ];
     for par in ordem.windows(2) {
         assert!(
@@ -4401,5 +4418,228 @@ async fn banco_em_104_sobe_para_105_desligado_e_rebaixado_adota() -> Res {
             .fetch_one(&conj.nucleo.pool)
             .await?;
     assert_eq!(ligado, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migracao_106_so_soma_host_hospedagem() -> Res {
+    use nucleo_fundacao::esquema::{
+        NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO, SQL_NUCLEO_HOSPEDAGEM_POR_CAMINHO,
+        VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+    };
+    let mn = alvo(
+        MIGRACOES_NUCLEO,
+        VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+    )?;
+    assert_eq!(mn.nome, NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO);
+    assert_eq!(mn.nome, "106-hospedagem-por-caminho.sql");
+    assert!(eh_migracao_consolidada_cadernos(mn.nome));
+    let on = objetos_da_migracao(MIGRACOES_NUCLEO, &mn).await?;
+    assert!(on.criados.is_empty(), "{:?}", on.criados.keys());
+    assert_eq!(
+        on.alterados.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["table:hospedagem_config"]
+    );
+    assert!(SQL_NUCLEO_HOSPEDAGEM_POR_CAMINHO.contains("host_hospedagem"));
+    Ok(())
+}
+
+/// : a 106 soma `host_hospedagem` (NULL = modo subdomínio) sem mexer na linha que já existe;
+/// o CHECK recusa maiúscula e o host do portal. Banco rebaixado para 104 com as colunas da 105 e
+/// da 106 (duas migrações alterando a mesma tabela) é adotado pela forma final oficial.
+#[tokio::test]
+async fn banco_em_105_sobe_para_106_em_subdominio_e_rebaixado_adota() -> Res {
+    use nucleo_fundacao::esquema::{
+        VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO, VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dados");
+    let an = anteriores(
+        MIGRACOES_NUCLEO,
+        VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+    );
+    let n =
+        abrir_banco_com_migracoes(dir.join("nucleo.db").to_str().ok_or("caminho")?, 2, &an).await?;
+    assert_eq!(
+        ler_versao_esquema(&n.pool).await?,
+        VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO - 1
+    );
+    sqlx::query(
+        "INSERT INTO hospedagem_config (id, dominio_portal, dominio_apps, dominio_publicados, \
+         atualizado_em, mesmo_site_aceito) \
+         VALUES (1, 'corppane.exemplo.com', 'ratoeira.exemplo.com', 'apps.exemplo.com', 1, 1)",
+    )
+    .execute(&n.pool)
+    .await?;
+    n.pool.close().await;
+
+    let mut conj = abrir_conjunto_bancos(&dir).await?;
+    assert_eq!(
+        ler_versao_esquema(&conj.nucleo.pool).await?,
+        VERSAO_ESQUEMA_NUCLEO
+    );
+    let p = &conj.nucleo.pool;
+    let (portal, mesmo_site, host): (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT dominio_portal, mesmo_site_aceito, host_hospedagem FROM hospedagem_config WHERE id = 1",
+    )
+    .fetch_one(p)
+    .await?;
+    assert_eq!(portal, "corppane.exemplo.com");
+    assert_eq!(mesmo_site, 1);
+    assert_eq!(host, None, "linha antiga fica no modo subdomínio");
+    for ruim in ["App.exemplo.com", "corppane.exemplo.com", "ab"] {
+        assert!(
+            sqlx::query("UPDATE hospedagem_config SET host_hospedagem = ? WHERE id = 1")
+                .bind(ruim)
+                .execute(p)
+                .await
+                .is_err(),
+            "{ruim} passou no CHECK"
+        );
+    }
+    sqlx::query(
+        "UPDATE hospedagem_config SET dominio_apps = '', dominio_publicados = '', \
+         host_hospedagem = 'app.exemplo.com' WHERE id = 1",
+    )
+    .execute(p)
+    .await?;
+    conferir_esquema_oficial(p, Some(&conj.eventos.pool)).await?;
+
+    for rebaixada in [
+        VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO - 1,
+        VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO - 1,
+    ] {
+        sqlx::query(&format!("PRAGMA user_version = {rebaixada}"))
+            .execute(&conj.nucleo.pool)
+            .await?;
+        conj.fechar().await;
+        conj = abrir_conjunto_bancos(&dir).await?;
+        assert_eq!(
+            ler_versao_esquema(&conj.nucleo.pool).await?,
+            VERSAO_ESQUEMA_NUCLEO,
+            "rebaixado para {rebaixada}"
+        );
+        let host: Option<String> =
+            sqlx::query_scalar("SELECT host_hospedagem FROM hospedagem_config WHERE id = 1")
+                .fetch_one(&conj.nucleo.pool)
+                .await?;
+        assert_eq!(host.as_deref(), Some("app.exemplo.com"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn migracao_107_do_legado_so_cria_os_satelites() -> Res {
+    use nucleo_fundacao::esquema::{
+        NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO, SQL_NUCLEO_LEGADO_SATELITES,
+        VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO,
+    };
+    let mn = alvo(MIGRACOES_NUCLEO, VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO)?;
+    assert_eq!(mn.nome, NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO);
+    assert_eq!(mn.nome, "107-legado-satelites.sql");
+    assert!(eh_migracao_consolidada_cadernos(mn.nome));
+    let on = objetos_da_migracao(MIGRACOES_NUCLEO, &mn).await?;
+    assert_eq!(
+        on.criados.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "index:legado_anexos_conversa",
+            "index:legado_envios_conversa",
+            "table:legado_anexos",
+            "table:legado_envios",
+        ]
+    );
+    assert!(on.alterados.is_empty(), "{:?}", on.alterados.keys());
+    assert!(!SQL_NUCLEO_LEGADO_SATELITES.contains("ALTER TABLE"));
+    let creates: Vec<&str> = SQL_NUCLEO_LEGADO_SATELITES
+        .lines()
+        .filter(|l| l.starts_with("CREATE "))
+        .collect();
+    assert_eq!(creates.len(), 4);
+    assert!(
+        creates.iter().all(|l| l.contains(" IF NOT EXISTS ")),
+        "{creates:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn banco_em_105_sobe_para_107_e_rebaixado_adota_os_satelites() -> Res {
+    use nucleo_fundacao::esquema::VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dados");
+    let an = anteriores(MIGRACOES_NUCLEO, VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO);
+    let n =
+        abrir_banco_com_migracoes(dir.join("nucleo.db").to_str().ok_or("caminho")?, 2, &an).await?;
+    let antes = ler_versao_esquema(&n.pool).await?;
+    assert!(antes < VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO);
+    n.pool.close().await;
+
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    assert_eq!(
+        ler_versao_esquema(&conj.nucleo.pool).await?,
+        VERSAO_ESQUEMA_NUCLEO
+    );
+    let p = &conj.nucleo.pool;
+    let sha = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO legado_anexos (caminho, tipo, origem, conversa_id, sessao, tamanho, origem_tamanho, \
+         origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+         VALUES ('legado/transcricoes/7/s.jsonl', 'transcricao', 'claude/p/s.jsonl', 7, 's', 3, 3, 1, ?1, 'importada', 1, 1)",
+    )
+    .bind(&sha)
+    .execute(p)
+    .await?;
+    sqlx::query(
+        "INSERT INTO legado_envios (id, email, conversa_id, tipo, ref, marca, agente, sessao, texto, mandado_em, criado_em) \
+         VALUES (5, 'ana@exemplo.com', 7, 'item', 9, 'm', 'claude', 's', 't', 1, 1)",
+    )
+    .execute(p)
+    .await?;
+    for ruim in [
+        // Caminho absoluto, tipo fora da lista, sha curto e `como` fora da lista.
+        format!(
+            "INSERT INTO legado_anexos (caminho, tipo, origem, tamanho, origem_tamanho, origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+             VALUES ('/etc/x', 'anexos', 'x', 1, 1, 1, '{sha}', 'importada', 1, 1)"
+        ),
+        format!(
+            "INSERT INTO legado_anexos (caminho, tipo, origem, tamanho, origem_tamanho, origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+             VALUES ('x', 'outro', 'x', 1, 1, 1, '{sha}', 'importada', 1, 1)"
+        ),
+        "INSERT INTO legado_anexos (caminho, tipo, origem, tamanho, origem_tamanho, origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+         VALUES ('y', 'anexos', 'y', 1, 1, 1, 'abc', 'importada', 1, 1)"
+            .to_owned(),
+        format!(
+            "INSERT INTO legado_anexos (caminho, tipo, origem, tamanho, origem_tamanho, origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+             VALUES ('z', 'anexos', 'z', 1, 1, 1, '{sha}', 'copiada', 1, 1)"
+        ),
+        // Mesmo caminho duas vezes.
+        format!(
+            "INSERT INTO legado_anexos (caminho, tipo, origem, tamanho, origem_tamanho, origem_mtime_ms, sha256, como, criado_em, atualizado_em) \
+             VALUES ('legado/transcricoes/7/s.jsonl', 'transcricao', 'w', 1, 1, 1, '{sha}', 'importada', 1, 1)"
+        ),
+    ] {
+        assert!(sqlx::query(&ruim).execute(p).await.is_err(), "{ruim}");
+    }
+    conferir_esquema_oficial(p, Some(&conj.eventos.pool)).await?;
+
+    // Rebaixado com os satélites já lá: reabrir adota (IF NOT EXISTS) e as linhas ficam.
+    sqlx::query(&format!(
+        "PRAGMA user_version = {}",
+        VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO - 1
+    ))
+    .execute(p)
+    .await?;
+    conj.fechar().await;
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    assert_eq!(
+        ler_versao_esquema(&conj.nucleo.pool).await?,
+        VERSAO_ESQUEMA_NUCLEO
+    );
+    let linhas: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM legado_anexos) + (SELECT COUNT(*) FROM legado_envios)",
+    )
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+    assert_eq!(linhas, 2);
     Ok(())
 }

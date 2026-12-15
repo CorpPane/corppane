@@ -7,7 +7,7 @@
 
 import { h, botao, limpar, icone } from '../dom.js';
 import { criarAvatar } from '../avatar.js';
-import { estado, ouvir, emitir, logado, aindaValido, sinalAreaAtual, atualizarSessao, salvarPastaNo, podeEscrever, ehSoApps, vistaVisivel } from '../estado.js';
+import { estado, ouvir, emitir, logado, aindaValido, sinalAreaAtual, atualizarSessao, salvarPastaNo, podeEscrever, ehSoApps, vistaVisivel, rotuloNo } from '../estado.js';
 import { chamar, Intencao, ErroApi, mensagemAmigavel, resultadoDe, enc } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt, ROTULO_CONEXAO, bytesUtf8, LIMITE_TEXTO } from '../util.js';
@@ -659,7 +659,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       { valor: '', nome: 'Remoto · VPS (padrão)' },
       ...nos.map((n) => ({
         valor: `no:${n.no}`,
-        nome: `Máquina · ${txt(n.maquina, n.no)} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`,
+        nome: `Máquina · ${rotuloNo(n) || txt(n.no)} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`,
       })),
       ...pcs.map((p) => {
         const online = p.online === true || p.estado === 'online' || (p.ultimo_visto_em && Date.now() - Number(p.ultimo_visto_em) <= JANELA_PC_ONLINE_MS);

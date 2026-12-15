@@ -420,6 +420,27 @@ fn ler_resposta(bytes: &[u8]) -> Result<Resposta, &'static str> {
     })
 }
 
+/// Uma linha no log por `(agente, versão)` fora de `versoes_provadas`: a CLI do nó atualiza
+/// sozinha e o revisor passa a falhar fechado sem mais nenhum sinal. Só a versão e o agente
+/// vão para o log (nada do pedido nem do perfil).
+fn avisar_versao_fora_da_lista(agente: &str, versao: Option<&str>) {
+    static AVISADAS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let chave = format!("{agente}@{}", versao.unwrap_or("?"));
+    let nova = AVISADAS
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut g| g.insert(chave))
+        .unwrap_or(false);
+    if nova {
+        eprintln!(
+            "motor: revisor: CLI {agente} versão {} fora de versoes_provadas; o revisor falha \
+             fechado até a prova da versão nova (MOTOR_PROVA_REVISOR_CLI=1)",
+            versao.unwrap_or("desconhecida")
+        );
+    }
+}
+
 /// `revisor.perguntar`.
 pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
     let p = ler_pedido(d)?;
@@ -522,6 +543,7 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
     let versao = match versao {
         Some(v) if marca.versoes_provadas.contains(&v) => v,
         outra => {
+            avisar_versao_fora_da_lista(&meta.agente, outra.as_deref());
             return Err(sem_modo_seguro(
                 "A versão instalada da CLI não passou na prova de modo seguro.",
                 json!({ "versao": outra }),

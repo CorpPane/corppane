@@ -339,6 +339,13 @@
           "maquina": {
             "type": "string"
           },
+          "nome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Leo #5829: nome dado pelo dono ou administrador; sem ele, a tela mostra maquina (o hostname)"
+          },
           "usuario": {
             "type": "string"
           },
@@ -988,6 +995,34 @@
           "delegados_sessoes": {
             "type": "integer",
             "minimum": 0
+          },
+          "semanal_20x": {
+            "type": "object",
+            "description": "#5932: régua do % da semana de uma conta 20x (mesma do fim de turno); ausente sem base.",
+            "properties": {
+              "usd": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "fonte": {
+                "type": "string",
+                "enum": [
+                  "calibrado",
+                  "config"
+                ]
+              },
+              "calibrado_em": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "usd",
+              "fonte",
+              "calibrado_em"
+            ]
           }
         },
         "required": [
@@ -1016,13 +1051,45 @@
             "type": "array"
           },
           "por_turno": {
-            "type": "object"
+            "type": "object",
+            "description": "Por id de turno: tokens, custo_usd, origem_custo, modelo e pct_semana_20x (% do semanal de uma conta Claude Max 20x, null sem base; #5671)."
           },
           "tarefas_ids": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "semanal_20x": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "#5671: base do % do fim de turno. fonte: calibrado (conta 20x com uso semanal >= 5%) ou config ([gasto] semanal_20x_usd). null sem base.",
+            "properties": {
+              "usd": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "fonte": {
+                "type": "string",
+                "enum": [
+                  "calibrado",
+                  "config"
+                ]
+              },
+              "calibrado_em": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "usd",
+              "fonte",
+              "calibrado_em"
+            ]
           }
         },
         "required": [
@@ -2912,6 +2979,119 @@
             }
           },
           "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nos/{no}": {
+      "patch": {
+        "summary": "Leo #5829: nome de exibição da máquina (dono ou administrador, como pessoa); null ou vazio volta ao hostname (`maquina`); auditoria no.renomeado",
+        "parameters": [
+          {
+            "name": "no",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nome": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 40,
+                    "description": "1 a 40 caracteres depois do trim, sem controle nem marca invisível (M-73)"
+                  }
+                },
+                "required": [
+                  "nome"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "no": {
+                      "type": "string"
+                    },
+                    "nome": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "maquina": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "no",
+                    "nome",
+                    "maquina"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
@@ -13286,6 +13466,37 @@
                       "items": {
                         "type": "object"
                       }
+                    },
+                    "semanal_20x": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "#5932: régua do % da semana de uma conta 20x para o custo do período; null sem base.",
+                      "properties": {
+                        "usd": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "fonte": {
+                          "type": "string",
+                          "enum": [
+                            "calibrado",
+                            "config"
+                          ]
+                        },
+                        "calibrado_em": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "usd",
+                        "fonte",
+                        "calibrado_em"
+                      ]
                     }
                   },
                   "required": [
@@ -36870,6 +37081,195 @@
         "description": "acao_codigo agenda.dono_lote; alvo {item_ids: ordenados e sem repetição, de, para}. para = novo dá 409 agenda.agendador_a6_desligado enquanto o A6 estiver desligado (P2)."
       }
     },
+    "/api/v1/agenda/aprovar-lote": {
+      "post": {
+        "summary": "#5972 (c6_agenda)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "{ok, aprovados, itens: [{tipo, id, script}]} (sem selo nem resumo do desafio)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "aprovados",
+                    "itens"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "aprovados": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100
+                    },
+                    "itens": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "tipo",
+                          "id"
+                        ],
+                        "properties": {
+                          "tipo": {
+                            "enum": [
+                              "script",
+                              "rotina"
+                            ]
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "script": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "pedido.invalido / contrato.campo_invalido / script.prova_invalida / script.lote_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido (não administrador) / Nível 3 (auth.*) / script.aprovacao_nivel3_obrigatoria",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agenda.item_nao_encontrado / script.nao_encontrado (detalhes.item_id)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "script.hash_divergente (detalhes.item_id antes da prova; na transação, o lote inteiro) / script.desafio_n3_ja_utilizado / contrato.conflito_idempotencia",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "itens"
+                ],
+                "properties": {
+                  "itens": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "tipo",
+                        "id",
+                        "hash_exec_sha256"
+                      ],
+                      "properties": {
+                        "tipo": {
+                          "enum": [
+                            "script",
+                            "rotina"
+                          ]
+                        },
+                        "id": {
+                          "type": "string",
+                          "maxLength": 64
+                        },
+                        "hash_exec_sha256": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Hash da especificação que a pessoa viu (GET /api/v1/agenda/scripts ou /rotinas); vai no alvo."
+                        }
+                      }
+                    }
+                  },
+                  "desafio_id": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Confirmação de Nível 3 (POST /api/v1/auth/nivel3/desafios + /confirmar) com acao_codigo e alvo iguais aos do servidor."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "description": "C6-09.3. Administrador + pessoa + aparelho admin + Nível 3, com Idempotency-Key. acao_codigo agenda.aprovar_lote; alvo {itens: [{tipo, id, hash_exec_sha256}] em ordem de id (bytes), sem repetição}: o resumo canônico do desafio lista cada item e o seu hash. Antes da prova (não a gasta): item inexistente ou de outro tipo dá 404 e hash diferente do gravado dá 409 script.hash_divergente, ambos com detalhes.item_id. Depois, uma transação só grava aprov_selo_hmac e desafio_n3_id em todos os itens; qualquer divergência recusa o lote inteiro, sem aprovação parcial."
+      }
+    },
     "/api/v1/agenda/esperas/no": {
       "post": {
         "summary": "Z9 (c6_agenda)",
@@ -38382,6 +38782,155 @@
           },
           "503": {
             "description": "webhook.fontes_demais_no_slug (mais de 16 fontes ativas no slug) | servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v1/script/texto": {
+      "post": {
+        "summary": "#6301 (script_texto): texto por modelo, sem ferramenta, para script da agenda. Autentica pelo token da execução (NUCLEO_TEXTO_TOKEN, Bearer), só de loopback e enquanto o script roda.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "pedido"
+                ],
+                "properties": {
+                  "pedido": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 524288
+                  },
+                  "prazo_s": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 600
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "texto do modelo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "texto",
+                    "agente",
+                    "conta",
+                    "modelo",
+                    "tokens_entrada",
+                    "tokens_saida",
+                    "duracao_ms"
+                  ],
+                  "properties": {
+                    "texto": {
+                      "type": "string"
+                    },
+                    "agente": {
+                      "type": "string"
+                    },
+                    "conta": {
+                      "type": "string"
+                    },
+                    "modelo": {
+                      "type": "string"
+                    },
+                    "tokens_entrada": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tokens_saida": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "duracao_ms": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "pedido.invalido (pedido vazio, acima de 512 KiB ou com NUL; prazo_s fora de 10..600)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado (token da execução ausente, vencido, inválido ou fora de loopback)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "texto.teto_custo (passou do teto de tokens)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "texto.ocupado (um pedido por vez) | texto.limite (30 por execução)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "texto.falhou (a conta não respondeu)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "texto.sem_conta (nenhuma conta serve agora; detalhes.contas com o motivo de cada uma) | servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "texto.prazo",
             "content": {
               "application/json": {
                 "schema": {

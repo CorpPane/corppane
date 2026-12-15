@@ -399,6 +399,22 @@ impl Default for RetencaoHistorico {
     }
 }
 
+/// Leo: modo "sem permissão" de um agente que não tem esse modo no ACP. Para o agente,
+/// a sessão roda no modo `base`; o motor responde "permitir" sozinho a todo pedido de
+/// permissão que chegar (`Sessao::nova_permissao`), sem fila para a pessoa. Só abre com a
+/// classe `sem_permissao` liberada na política local (M-14), como qualquer outro modo.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModoSemPermissaoMotor {
+    /// Id do modo no contrato (tem de estar em `modos` com a classe `sem_permissao`).
+    pub id: String,
+    /// Modo do agente em que a sessão roda de fato (tem de estar em `modos`).
+    pub base: String,
+    /// Nome mostrado na lista de modos da sessão.
+    #[serde(default)]
+    pub nome: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpcoesSessao {
     /// Caminho, com pontos, das opções próprias do adaptador no `_meta` da
@@ -419,6 +435,9 @@ pub struct OpcoesSessao {
     pub opcoes_sem_modo_sem_permissao: toml::Table,
     #[serde(default)]
     pub opcoes_proibidas: Vec<String>,
+    /// Leo: modo "sem permissão" feito pelo motor (ver [`ModoSemPermissaoMotor`]).
+    #[serde(default)]
+    pub modo_sem_permissao_pelo_motor: Option<ModoSemPermissaoMotor>,
     /// P-23: chave do `_meta` do `usage_update` em que o agente diz o
     /// modelo da resposta. Sem ela, o `uso` não traz modelo.
     #[serde(default)]
@@ -689,6 +708,23 @@ impl Tabela {
             {
                 return errado(format!("{}: modo fixo {m} fora da tabela de modos", e.id));
             }
+            if let Some(v) = &e.sessao.modo_sem_permissao_pelo_motor {
+                if e.modos.get(&v.id) != Some(&ClasseModo::SemPermissao) {
+                    return errado(format!(
+                        "{}: modo sem permissão do motor {} fora da tabela de modos ou de outra classe",
+                        e.id, v.id
+                    ));
+                }
+                match e.modos.get(&v.base) {
+                    Some(c) if *c != ClasseModo::SemPermissao && v.base != v.id => {}
+                    _ => {
+                        return errado(format!(
+                            "{}: base {} do modo sem permissão do motor fora da tabela de modos",
+                            e.id, v.base
+                        ));
+                    }
+                }
+            }
             if !e.credenciais.pastas_extras.is_empty() && !tem_pasta_perfil {
                 return errado(format!("{}: pastas extras sem a pasta do perfil", e.id));
             }
@@ -817,6 +853,13 @@ impl Tabela {
                         e.id
                     ));
                 }
+                // Leo: a variável de uma variante nunca vem do ambiente do motor.
+                if !e.ambiente.remover.iter().any(|r| r == env_var) {
+                    return errado(format!(
+                        "{}: {env_var} (variante {var_nome}) precisa constar em ambiente.remover",
+                        e.id
+                    ));
+                }
             }
             if let Err(msg) = e.grupos_cota.conferir() {
                 return errado(format!("{}: {msg}", e.id));
@@ -891,6 +934,15 @@ impl Tabela {
 }
 
 impl Entrada {
+    /// Leo: o id que vai ao agente (`session/set_mode` ou a opção de modo). O modo
+    /// "sem permissão" feito pelo motor vira o `base`; os outros passam iguais.
+    pub fn modo_no_agente<'a>(&'a self, id_modo: &'a str) -> &'a str {
+        match &self.sessao.modo_sem_permissao_pelo_motor {
+            Some(v) if v.id == id_modo => v.base.as_str(),
+            _ => id_modo,
+        }
+    }
+
     /// Classe de um modo anunciado pelo agente.
     pub fn classe_do_modo(&self, id_modo: &str) -> ClasseModo {
         self.modos
@@ -1145,6 +1197,142 @@ mod testes {
     }
 
     #[test]
+    fn opencode_lyber_por_variante_nas_duas_geracoes() {
+        // Leo: conta chave_api com variante `lyber` põe a chave em LYBER_API_KEY nas
+        // duas gerações; a variável sai do ambiente do motor.
+        let t = Tabela::embutida();
+        for versao in ["1.19.6", "2.5.1"] {
+            let e = t.entrada("opencode", versao).expect("opencode");
+            assert_eq!(
+                e.variavel_chave_api(Some("lyber")),
+                Some("LYBER_API_KEY"),
+                "{versao}"
+            );
+            assert_eq!(
+                e.variavel_chave_api(Some(" Lyber ")),
+                Some("LYBER_API_KEY"),
+                "{versao}"
+            );
+            assert_eq!(
+                e.variavel_chave_api(None),
+                Some("OPENCODE_API_KEY"),
+                "{versao}"
+            );
+            assert_eq!(
+                e.variavel_chave_api(Some("opencode")),
+                Some("OPENCODE_API_KEY"),
+                "{versao}"
+            );
+            assert!(
+                e.credenciais
+                    .provedores_chave_api
+                    .iter()
+                    .any(|p| p == "lyber"),
+                "{versao}"
+            );
+            assert!(
+                !e.credenciais
+                    .chave_api_variaveis_por_variante
+                    .contains_key("openrouter"),
+                "{versao}"
+            );
+            for var in e.credenciais.chave_api_variaveis_por_variante.values() {
+                assert!(
+                    e.ambiente.remover.iter().any(|r| r == var),
+                    "{versao}: {var} fora de ambiente.remover"
+                );
+            }
+            // Sem destino de repasse: a conta Lyber não vai por concessão (F8, §2.9).
+            assert!(!e.suporta_repasse(), "{versao}");
+        }
+        let v2 = t.entrada("opencode", "2.5.1").expect("opencode v2");
+        assert_eq!(
+            v2.grupos_cota
+                .resolver("lyber/deepseek-v4.1-flash-1214-abliterated", None)
+                .grupo,
+            "lyber"
+        );
+        // V2: o provedor ainda não entra na configuração (formato `providers`, não medido).
+        let cfg2: serde_json::Value =
+            serde_json::from_str(&v2.ambiente.fixar["OPENCODE_CONFIG_CONTENT"]).expect("JSON V2");
+        assert!(cfg2.get("providers").is_none() && cfg2.get("provider").is_none());
+    }
+
+    #[test]
+    fn opencode_v1_traz_o_provedor_lyber_em_linha_sem_chave() {
+        // Leo: medido na 1.19.6. O provedor vem na configuração fixada e lê a chave
+        // só de `{env:LYBER_API_KEY}`; a política continua no mesmo JSON.
+        let t = Tabela::embutida();
+        let v1 = t.entrada("opencode", "1.19.6").expect("opencode v1");
+        let txt = &v1.ambiente.fixar["OPENCODE_CONFIG_CONTENT"];
+        let cfg: serde_json::Value = serde_json::from_str(txt).expect("JSON V1");
+        let ly = &cfg["provider"]["lyber"];
+        assert_eq!(ly["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(ly["options"]["baseURL"], "https://api.lyber.ai/v1");
+        assert_eq!(ly["options"]["apiKey"], "{env:LYBER_API_KEY}");
+        assert_eq!(
+            ly["models"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["deepseek-v4.1-flash-1214-abliterated".to_owned()])
+        );
+        let m = &ly["models"]["deepseek-v4.1-flash-1214-abliterated"];
+        assert_eq!(m["limit"]["output"], 40000);
+        assert_eq!(m["options"]["thinking_token_budget"], 24000);
+        assert_eq!(m["options"]["reasoningEffort"], "high");
+        // O orçamento de raciocínio cabe na saída, com folga para a resposta.
+        let saida = m["limit"]["output"].as_u64().unwrap_or(0);
+        let pensar = m["options"]["thinking_token_budget"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        assert!(pensar + 8000 <= saida);
+        // Teto de saída do opencode acompanha o `limit.output`.
+        assert_eq!(
+            v1.ambiente
+                .fixar
+                .get("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX")
+                .map(String::as_str),
+            Some("40000")
+        );
+        // A política não mudou com o provedor.
+        assert_eq!(cfg["permission"]["*"], "ask");
+        assert_eq!(cfg["permission"]["task"], "deny");
+        assert_eq!(cfg["agent"]["build"]["permission"]["*"], "ask");
+        // Nenhuma chave escrita: só a referência à variável.
+        assert_eq!(txt.matches("{env:").count(), 1);
+        assert!(v1.ambiente.remover.iter().any(|r| r == "LYBER_API_KEY"));
+    }
+
+    #[test]
+    fn variante_fora_do_remover_e_recusada() {
+        // Leo: tirar LYBER_API_KEY do `remover` de qualquer entrada do opencode
+        // recusa a tabela (a chave de fora passaria ao agente).
+        let linha =
+            "  \"LYBER_API_KEY\",                # Leo #5852: só a do perfil (variante lyber)\n";
+        assert_eq!(TABELA_EMBUTIDA.matches(linha).count(), 2);
+        let sem_v1 = TABELA_EMBUTIDA.replacen(linha, "", 1);
+        let erro = Tabela::ler(&sem_v1).err().map(|e| e.to_string());
+        assert!(
+            erro.as_deref()
+                .is_some_and(|m| m.contains("LYBER_API_KEY") && m.contains("remover")),
+            "{erro:?}"
+        );
+        let i = TABELA_EMBUTIDA.rfind(linha).expect("linha da V2");
+        let sem_v2 = format!(
+            "{}{}",
+            &TABELA_EMBUTIDA[..i],
+            &TABELA_EMBUTIDA[i + linha.len()..]
+        );
+        let erro = Tabela::ler(&sem_v2).err().map(|e| e.to_string());
+        assert!(
+            erro.as_deref()
+                .is_some_and(|m| m.contains("LYBER_API_KEY") && m.contains("remover")),
+            "{erro:?}"
+        );
+        assert!(Tabela::ler(TABELA_EMBUTIDA).is_ok());
+    }
+
+    #[test]
     fn classes_que_exigem_liberacao() {
         assert!(ClasseModo::SemPermissao.exige_liberacao_explicita());
         assert!(ClasseModo::Automatico.exige_liberacao_explicita());
@@ -1181,6 +1369,21 @@ mod testes {
             "tipos = [\"login_no_agente\", \"chave_api\"]",
         );
         assert!(Tabela::ler(&ruim).is_err());
+        // Leo: o modo sem permissão do motor tem de estar nos modos, na classe
+        // sem_permissao, e o base também, em outra classe.
+        assert!(Tabela::ler(TABELA_EMBUTIDA).is_ok());
+        for (de, para) in [
+            ("base = \"default\", nome", "base = \"nao-ha\", nome"),
+            (
+                "id = \"sem-permissao\", base = \"build\"",
+                "id = \"livre\", base = \"build\"",
+            ),
+            ("base = \"build\", nome", "base = \"sem-permissao\", nome"),
+        ] {
+            let ruim = TABELA_EMBUTIDA.replacen(de, para, 1);
+            assert_ne!(ruim, TABELA_EMBUTIDA, "{de}");
+            assert!(Tabela::ler(&ruim).is_err(), "{para}");
+        }
     }
 
     fn anuncio(r: serde_json::Value) -> motor_acp::cliente::Anuncio {
@@ -1406,6 +1609,14 @@ mod testes {
         assert!(a.sessao.flag_log_sessao.is_none());
         assert!(a.sessao.permitir_sempre_persiste);
         assert_eq!(a.classe_do_modo("default"), ClasseModo::Automatico);
+        // Leo: "sem permissão" feito pelo motor sobre o `default` do agente.
+        assert_eq!(a.classe_do_modo("sem-permissao"), ClasseModo::SemPermissao);
+        assert_eq!(
+            a.modo_da_classe(ClasseModo::SemPermissao),
+            Some("sem-permissao")
+        );
+        assert_eq!(a.modo_no_agente("sem-permissao"), "default");
+        assert_eq!(a.modo_no_agente("plan"), "plan");
         assert_eq!(
             a.ambiente
                 .fixar

@@ -932,6 +932,63 @@ async fn bloco2_anti_spoofing_ampliado_limites_payload_e_validacao_runtime_26_to
     assert_eq!(chamadas.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// Lyber 1214 #20: as ações `nuvem_*` que o schema do `drive` anuncia passam pela validação e
+/// chegam ao serviço (antes, `validar_acao_enum` as recusava como "Ação inválida em drive").
+#[tokio::test]
+async fn drive_acoes_nuvem_do_schema_chegam_ao_servico() {
+    let chamadas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let srv = ServidorMcp::novo(
+        ConfigMcp::default(),
+        ServicosMcp {
+            validador_conversa: Some(Arc::new(ValidadorDonoFixo {
+                dono: "ana@example.com".to_owned(),
+                conversa_ok: 10,
+            })),
+            porta_generica: Some(Arc::new(PortaContadora {
+                chamadas: Arc::clone(&chamadas),
+            })),
+            ..Default::default()
+        },
+    );
+    let ctx = ContextoChamadaMcp {
+        email: "ana@example.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        conversa_id: 10,
+        funcionario_id: 1,
+    };
+    let acoes = [
+        "nuvem_destinos",
+        "nuvem_vinculos",
+        "nuvem_trabalhos",
+        "nuvem_enviar",
+        "nuvem_trazer",
+        "nuvem_indexar",
+    ];
+    for (i, acao) in acoes.iter().enumerate() {
+        let r = srv
+            .atender(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "tools/call",
+                    "params": { "name": "drive", "arguments": { "acao": acao } }
+                }),
+            )
+            .await;
+        let corpo = r.corpo.unwrap();
+        assert!(
+            corpo["result"].get("isError").is_none(),
+            "drive {acao} foi recusado: {corpo}"
+        );
+    }
+    assert_eq!(
+        chamadas.load(std::sync::atomic::Ordering::SeqCst),
+        acoes.len()
+    );
+}
+
 #[tokio::test]
 async fn bloco3_redacao_segredos_ampliada_jev_erro_http_e_teto_finito() {
     let amostra = concat!(

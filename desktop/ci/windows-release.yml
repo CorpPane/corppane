@@ -54,7 +54,7 @@ jobs:
           node --check desktop/ponte/nativo-desktop.mjs
           node --check desktop/scripts/verificar-desktop.mjs
           node desktop/scripts/verificar-desktop.mjs --checar --json
-          node --test desktop-testes/auditoria-desktop-tauri2.test.mjs desktop-testes/ponte-e-isolamento.test.mjs
+          node --test desktop-testes/auditoria-desktop-tauri2.test.mjs desktop-testes/ponte-e-isolamento.test.mjs desktop-testes/d2c-rust-paridade.test.mjs
           node scripts/gate-p10.mjs --json
 
       - name: Conferir orcamento gzip -9 da ponte JS (<= 3072 B)
@@ -210,4 +210,6 @@ jobs:
           minisign -Vm dist-release/manifesto-desktop.json -P "${MINISIGN_PUBKEY}"
           minisign -Vm dist-release/orquestrador-desktop.exe -P "${MINISIGN_PUBKEY}"
           # 3. Somente apos Minisign + anti-downgrade aprovados invoca vpk pack.
-          vpk pack --packId com.orquestrador.desktop --packVersion "${VERSAO_RELEASE}" --packDir dist-release --mainExe orquestrador-desktop.exe
+          # Identificador do app mora so no tauri.conf.json (ate o Leo fixar o definitivo).
+          PACK_ID="$(node -p "require('./desktop/tauri.conf.json').identifier")"
+          vpk pack --packId "${PACK_ID}" --packVersion "${VERSAO_RELEASE}" --packDir dist-release --mainExe orquestrador-desktop.exe

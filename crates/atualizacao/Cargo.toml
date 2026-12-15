@@ -1,0 +1,31 @@
+[package]
+name = "nucleo-atualizacao"
+description = "Barreira portável da atualização (D1-A): assinatura Minisign contra 2 chaves fixadas e versao_seq estritamente crescente; compila no Linux e no Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_atualizacao"
+path = "src/lib.rs"
+
+[dependencies]
+# Versão fixa: a 0.3.0 (09/2026) não tem dependência nenhuma; a 0.3.1/0.3.2 (10/12/2026)
+# trouxeram SLH-DSA e SHA-256 próprios, que não usamos. Subir só com revisão.
+minisign-verify = "=0.3.0"
+base64 = "0.22.1"
+serde_json = "1.0.140"
+nucleo-recusa = { path = "../recusa" }
+serde = { version = "1.0.219", features = ["derive"] }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+# Só para os testes gerarem assinaturas Minisign com uma chave de teste de semente fixa.
+blake2 = "0.11.0"
+ed25519-dalek = "3.0.0"
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

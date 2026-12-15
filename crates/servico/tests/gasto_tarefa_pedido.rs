@@ -193,6 +193,10 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        // : régua do `%` da semana 20x como em produção (sem conta 20x calibrada).
+        gasto: servico::config::GastoConfig {
+            semanal_20x_usd: Some(2100.0),
+        },
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
@@ -240,6 +244,7 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
                 autorizados: Vec::new(),
                 estado: "ativo".to_owned(),
                 maquina: "vps-ana".to_owned(),
+                nome: None,
                 usuario: "ana".to_owned(),
                 motor: Some("1".to_owned()),
                 ultimo_seq: 0,
@@ -262,6 +267,7 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
                 autorizados: Vec::new(),
                 estado: "ativo".to_owned(),
                 maquina: "vps-bob".to_owned(),
+                nome: None,
                 usuario: "bob".to_owned(),
                 motor: Some("1".to_owned()),
                 ultimo_seq: 0,
@@ -456,6 +462,9 @@ async fn t01_gasto_por_pedido_arvore_isolamento_e_modelos() -> Res<()> {
     assert_eq!(item_mae["gasto"]["total"]["tokens_total"], 1_115_000);
     assert_eq!(item_mae["gasto"]["total"]["custo_micros"], 1_715_000);
     assert_eq!(item_mae["gasto"]["total"]["origem_custo"], "misto");
+    // : a lista leva a régua da semana 20x dentro do `gasto`.
+    assert_eq!(item_mae["gasto"]["semanal_20x"]["usd"], 2100.0);
+    assert_eq!(item_mae["gasto"]["semanal_20x"]["fonte"], "config");
 
     let item_desc = sessoes
         .iter()
@@ -491,6 +500,7 @@ async fn t01_gasto_por_pedido_arvore_isolamento_e_modelos() -> Res<()> {
     assert_eq!(ses["gasto"]["por_turno"]["t1"]["custo_micros"], 100_000);
     assert_eq!(ses["gasto"]["por_turno"]["t2"]["custo_micros"], 40_000);
     assert_eq!(ses["gasto"]["tarefas_ids"], json!(["tar-demo"]));
+    assert_eq!(ses["gasto"]["semanal_20x"]["usd"], 2100.0);
 
     // Valida evento ao vivo `gasto.atualizado`: entrega ao dono Ana, nunca ao Bob
     let mut rx = amb.srv.avisos.subscribe();
@@ -677,6 +687,13 @@ async fn t02_gasto_por_tarefa_orq_multi_fontes_e_anti_idor() -> Res<()> {
     assert_eq!(j_tars["gasto_resumo"]["tarefas_com_gasto"], 3);
     assert_eq!(j_tars["gasto_resumo"]["total"]["tokens_total"], 935_000);
     assert_eq!(j_tars["gasto_resumo"]["total"]["custo_micros"], 3_400_000);
+    // : régua em cada tarefa, no resumo e no total do resumo.
+    assert_eq!(alfa["gasto"]["semanal_20x"]["usd"], 2100.0);
+    assert_eq!(j_tars["gasto_resumo"]["semanal_20x"]["usd"], 2100.0);
+    assert_eq!(
+        j_tars["gasto_resumo"]["total"]["semanal_20x"]["usd"],
+        2100.0
+    );
 
     // Verifica GET /api/orq/tarefas/tar-alfa/gasto
     let r_det = http_req(
@@ -692,6 +709,7 @@ async fn t02_gasto_por_tarefa_orq_multi_fontes_e_anti_idor() -> Res<()> {
     assert_eq!(j_det["tarefa_id"], "tar-alfa");
     assert_eq!(j_det["resumo"]["tokens_total"], 35000);
     assert_eq!(j_det["resumo"]["custo_micros"], 700_000);
+    assert_eq!(j_det["resumo"]["semanal_20x"]["usd"], 2100.0);
     assert_eq!(j_det["por_sessao"].as_array().map(Vec::len), Some(3));
     assert_eq!(j_det["por_modelo"].as_array().map(Vec::len), Some(1));
 
@@ -710,6 +728,16 @@ async fn t02_gasto_por_tarefa_orq_multi_fontes_e_anti_idor() -> Res<()> {
     assert_eq!(j_area["total"]["custo_micros"], 3_400_000);
     assert!(j_area["por_pedido"].as_array().map(Vec::len).unwrap_or(0) >= 4);
     assert_eq!(j_area["por_tarefa"].as_array().map(Vec::len), Some(3));
+    assert_eq!(j_area["semanal_20x"]["usd"], 2100.0);
+    assert_eq!(j_area["total"]["semanal_20x"]["usd"], 2100.0);
+    assert_eq!(
+        j_area["por_pedido"][0]["gasto"]["semanal_20x"]["usd"],
+        2100.0
+    );
+    assert_eq!(
+        j_area["por_tarefa"][0]["gasto"]["semanal_20x"]["usd"],
+        2100.0
+    );
 
     // Verifica GET /api/orq/estado: conversa 101 e item 501 têm `gasto` preenchido
     let r_est = http_req(
@@ -728,6 +756,7 @@ async fn t02_gasto_por_tarefa_orq_multi_fontes_e_anti_idor() -> Res<()> {
         .ok_or("item 501 ausente em /api/orq/estado")?;
     assert_eq!(item501["gasto"]["tokens_total"], 35000);
     assert_eq!(item501["gasto"]["custo_micros"], 700_000);
+    assert_eq!(item501["gasto"]["semanal_20x"]["usd"], 2100.0);
 
     // Anti-IDOR: Bob não tem acesso às sessões de Ana na área trabalho (vê 0) e Ana não vê área restrita de Bob se tentar acesso inválido
     let auth_bob = bearer(TOKEN_BOB);

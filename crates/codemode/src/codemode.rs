@@ -1524,17 +1524,7 @@ impl PonteCodeMode {
     async fn tratar_wiki(&self, metodo: &str, args: Map<String, Value>) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo Wiki indisponível.")?;
         let mut norm = normalizar_args_wiki(metodo, &args);
-        if metodo == "ingerir" {
-            let modo = norm.get("modo").and_then(Value::as_str).unwrap_or("");
-            if modo != "estrutural" && modo != "direto" {
-                self.exigir_sem_contaminacao("orq.wiki.ingerir")?;
-            }
-        }
-        if (metodo == "adicionar_fonte" || metodo == "capturar_url")
-            && norm.get("ingerir").and_then(Value::as_str) == Some("agente")
-        {
-            self.exigir_sem_contaminacao(&format!("orq.wiki.{metodo}"))?;
-        }
+        // `preparar_chamada` já aplicou `exigir_sem_contaminacao` antes de registrar `wiki:url`.
         if metodo == "ler" {
             let caminho = norm
                 .get("caminho")
@@ -1669,19 +1659,8 @@ impl PonteCodeMode {
             .and_then(Value::as_str)
             .unwrap_or("estado")
             .to_owned();
-        let op = args
-            .get("operacao")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if eh_acao_escrita_chrome(&acao, &op) {
-            let rotulo = if acao == "muse" && !op.is_empty() {
-                format!("orq.chrome(muse:{op})")
-            } else {
-                format!("orq.chrome({acao})")
-            };
-            self.exigir_sem_contaminacao(&rotulo)?;
-        }
+        // `preparar_chamada` já aplicou `exigir_sem_contaminacao` sincronamente antes de
+        // registrar `"chrome"`, evitando auto-contaminação da própria chamada limpa.
         if acao != "estado" && acao != "status" {
             self.registrar_fonte("chrome".to_owned());
         }
@@ -1701,15 +1680,8 @@ impl PonteCodeMode {
 
     async fn tratar_desktop(&self, args: Map<String, Value>) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo Desktop indisponível.")?;
-        let acao = args
-            .get("acao")
-            .and_then(Value::as_str)
-            .unwrap_or("estado")
-            .to_owned();
-        let op = args.get("operacao").and_then(Value::as_str).unwrap_or("");
-        if !eh_acao_leitura_desktop(&acao, op) {
-            self.exigir_sem_contaminacao(&format!("orq.desktop({acao})"))?;
-        }
+        // `preparar_chamada` já aplicou `exigir_sem_contaminacao` sincronamente antes de
+        // registrar `"desktop"`, evitando que `rodar` em script limpo bloqueie a si mesmo.
         self.registrar_fonte("desktop".to_owned());
         let val = desp
             .chamar_modulo(

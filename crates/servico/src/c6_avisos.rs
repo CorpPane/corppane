@@ -191,7 +191,7 @@ pub(crate) async fn manutencao(
 /// Teto de corpo de `POST /api/v1/apps/{app}/avisos`. O maior aviso válido (50 contas de até
 /// 128 bytes, título de 140 e detalhe de 300 caracteres de até 4 bytes, `assunto_id` de 64)
 /// fica abaixo de 10 KiB.
-const LIMITE_CORPO_AVISO_APP_BYTES: usize = 16 * 1024;
+pub(crate) const LIMITE_CORPO_AVISO_APP_BYTES: usize = 16 * 1024;
 
 /// Tentativas por minuto em `POST /api/v1/apps/{app}/avisos`, contadas antes de olhar slug ou
 /// assinatura: um balde por IP do cliente (`chave_ip`: IPv6 por `/64`) e um global da rota.
@@ -273,7 +273,7 @@ fn somente_apps() -> ErroApi {
 /// A única resposta de falha de autenticação do aviso de app (`C4-26.2`): app inexistente,
 /// fora do ar, sem segredo legível, cabeçalho ausente ou malformado, fora da janela e
 /// assinatura errada saem iguais.
-fn falha_assinatura_app() -> ErroApi {
+pub(crate) fn falha_assinatura_app() -> ErroApi {
     let mut e = ErroApi::novo(
         401,
         "app.aviso_assinatura_invalida",
@@ -1409,7 +1409,7 @@ async fn registrar_leitura(
 /// Segredo HMAC do app em claro (zerado ao sair) e se o app está `no_ar`. `None` quando o app
 /// não existe, não tem segredo ou o cofre não abre: quem chama responde a mesma `401`.
 /// Z9 (R7): leitura pelo leitor tipado do C4 (`obter_segredo_hmac_app`, Z4), não por SELECT.
-async fn segredo_do_app(
+pub(crate) async fn segredo_do_app(
     nucleo: &NucleoDominio,
     slug: &str,
 ) -> Result<Option<(Zeroizing<String>, bool)>, ErroApi> {
@@ -1458,7 +1458,7 @@ async fn papel_no_app(
 /// Quem recebe: só contas com acesso efetivo ao app (`C4-12`). Os outros são filtrados em
 /// silêncio, sem dizer se existem. No máximo 50; por papel, mais de 50 ou varredura que não
 /// esgota as contas é erro explícito, nunca entrega parcial calada.
-async fn destinatarios_autorizados(
+pub(crate) async fn destinatarios_autorizados(
     nucleo: &NucleoDominio,
     slug: &str,
     destino: &DestinoAvisoApp,
@@ -1533,7 +1533,7 @@ async fn destinatarios_autorizados(
     Ok(out)
 }
 
-fn validar_payload_app(p: &PayloadAvisoApp) -> Result<(), ErroApi> {
+pub(crate) fn validar_payload_app(p: &PayloadAvisoApp) -> Result<(), ErroApi> {
     match &p.destino {
         DestinoAvisoApp::UmaPessoa(d) => {
             if !pessoa_valida(&d.pessoa) {
@@ -1609,23 +1609,7 @@ async fn aviso_de_app(
             true,
         ));
     };
-    // Baldes antes de qualquer leitura, nenhum pelo slug (Z9, F4): por IP primeiro (mapa
-    // anônimo), depois o global (chave fixa). Recusa no por IP não gasta vaga do global.
-    let msg_taxa = "Tentativas de aviso por minuto acima do limite.";
-    if let Err(espera) = srv.taxa.contar_anonimo(
-        &chave_ip(ip),
-        "app_aviso_ip",
-        TENTATIVAS_AVISO_APP_POR_IP_MINUTO,
-    ) {
-        return Err(muitos_em(msg_taxa, espera));
-    }
-    if let Err(espera) = srv.taxa.contar_com_espera(
-        CHAVE_GLOBAL_AVISO_APP,
-        "app_aviso_global",
-        TENTATIVAS_AVISO_APP_GLOBAL_POR_MINUTO,
-    ) {
-        return Err(muitos_em(msg_taxa, espera));
-    }
+    contar_tentativa_aviso_app(&srv, ip)?;
     if !slug_app_valido(&slug) {
         return Err(falha_assinatura_app());
     }
@@ -1669,23 +1653,74 @@ async fn aviso_de_app(
     // coisas antes da entrega, sem ordem entre elas. Assim, um erro interno ao resolver o acesso
     // não gasta o nonce (o app pode repetir o mesmo pedido).
     let destinatarios = destinatarios_autorizados(nucleo, &slug, &payload.destino).await?;
+    if let Err(r) = entregar_aviso_app(
+        &srv,
+        nucleo,
+        &slug,
+        &payload,
+        destinatarios,
+        &verificada.nonce_hash_sha256,
+        claro,
+        agora,
+    )
+    .await
+    {
+        return Ok(r);
+    }
 
+    // Nem contagem de entregues: o app não descobre quem tem ou não acesso.
+    Ok(resposta(StatusCode::ACCEPTED, json!({ "ok": true })))
+}
+
+/// Baldes de tentativas de aviso de app, antes de qualquer leitura e nenhum pelo slug (Z9, F4):
+/// por IP primeiro (mapa anônimo), depois o global (chave fixa). Recusa no por IP não gasta vaga
+/// do global. Também para o aviso no contrato da Ratoeira (`c4_ponte_ratoeira`).
+pub(crate) fn contar_tentativa_aviso_app(srv: &Srv, ip: std::net::IpAddr) -> Result<(), ErroApi> {
+    let msg_taxa = "Tentativas de aviso por minuto acima do limite.";
+    if let Err(espera) = srv.taxa.contar_anonimo(
+        &chave_ip(ip),
+        "app_aviso_ip",
+        TENTATIVAS_AVISO_APP_POR_IP_MINUTO,
+    ) {
+        return Err(muitos_em(msg_taxa, espera));
+    }
+    if let Err(espera) = srv.taxa.contar_com_espera(
+        CHAVE_GLOBAL_AVISO_APP,
+        "app_aviso_global",
+        TENTATIVAS_AVISO_APP_GLOBAL_POR_MINUTO,
+    ) {
+        return Err(muitos_em(msg_taxa, espera));
+    }
+    Ok(())
+}
+
+/// Entrega de um aviso de app já autenticado e validado, aos `destinatarios` já filtrados pelo
+/// acesso (`C4-12`): nonce (`409` replay, `429` teto de 60/h, primeira gravação), emissão no C6
+/// com o segredo do app no redator e `por_ti.aviso` a cada um. Devolve quem recebeu; a recusa
+/// sai pronta (com `Retry-After` no `429`). Também a usa o aviso no contrato da Ratoeira
+/// (`c4_ponte_ratoeira`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn entregar_aviso_app(
+    srv: &Arc<Srv>,
+    nucleo: &NucleoDominio,
+    slug: &str,
+    payload: &PayloadAvisoApp,
+    destinatarios: Vec<String>,
+    nonce_hash: &str,
+    claro: Zeroizing<String>,
+    agora: i64,
+) -> Result<Vec<String>, Response> {
     // Primeira gravação: anti-replay e teto de 60/h por app, na mesma transação (C4-26.2/.3).
     if let Err((e, retry)) = nucleo
         .c4
-        .registrar_nonce_aviso_app(
-            &slug,
-            &verificada.nonce_hash_sha256,
-            payload.assunto_id.as_deref(),
-            agora,
-        )
+        .registrar_nonce_aviso_app(slug, nonce_hash, payload.assunto_id.as_deref(), agora)
         .await
     {
         let err = erro_c4(e);
-        return match retry {
-            Some(s) => Ok(com_retry_after(err, s)),
-            None => Err(err),
-        };
+        return Err(match retry {
+            Some(s) => com_retry_after(err, s),
+            None => err.into_response(),
+        });
     }
 
     // O próprio segredo do app entra no redator: o app não consegue vazá-lo pelo aviso.
@@ -1701,13 +1736,13 @@ async fn aviso_de_app(
     let rota = format!("/apps/{slug}/abrir");
     let chave_dedupe = payload.assunto_id.clone().unwrap_or_default();
     let mut falhas_internas: usize = 0;
-    let mut emitidos: usize = 0;
+    let mut entregues: Vec<String> = Vec::new();
     for pessoa in destinatarios {
         let req = NovoAvisoC6 {
             destinatario: pessoa.clone(),
             area_id: None,
             origem_tipo: "app".to_owned(),
-            origem_id: slug.clone(),
+            origem_id: slug.to_owned(),
             categoria_push: "aviso".to_owned(),
             gravidade,
             chave_dedupe: chave_dedupe.clone(),
@@ -1727,9 +1762,8 @@ async fn aviso_de_app(
                 contadores,
                 ..
             }) => {
-                emitidos += 1;
                 avisar_por_ti(
-                    &srv,
+                    srv,
                     &pessoa,
                     json!({
                         "tipo": if deduplicado { "atualizado" } else { "novo" },
@@ -1739,6 +1773,7 @@ async fn aviso_de_app(
                         "nao_lidos_total": contadores.nao_lidos_total,
                     }),
                 );
+                entregues.push(pessoa);
             }
             Ok(ResultadoEmissaoAvisoC6::Limitado { .. }) => {}
             // Recusa do C6 para a pessoa (conta que ficou inativa entre a resolução e a emissão):
@@ -1754,8 +1789,8 @@ async fn aviso_de_app(
             }
         }
     }
-    if emitidos > 0 {
-        crate::i2_manutencao::cutucar_dreno(&srv);
+    if !entregues.is_empty() {
+        crate::i2_manutencao::cutucar_dreno(srv);
     }
     if falhas_internas > 0 {
         // O nonce já foi gasto: o app reenvia com nonce novo; com `assunto_id`, quem já recebeu
@@ -1765,11 +1800,10 @@ async fn aviso_de_app(
             "app.aviso_entrega_incompleta",
             "Falha interna ao entregar o aviso a parte dos destinatários; reenvie com nonce novo.",
             true,
-        ));
+        )
+        .into_response());
     }
-
-    // Nem contagem de entregues: o app não descobre quem tem ou não acesso.
-    Ok(resposta(StatusCode::ACCEPTED, json!({ "ok": true })))
+    Ok(entregues)
 }
 
 #[cfg(test)]

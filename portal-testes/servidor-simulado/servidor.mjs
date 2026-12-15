@@ -1018,83 +1018,109 @@ export function criarServidor(opcoes = {}) {
     if (!ehAdminEu(eu)) return erro(res, 403, 'acesso.admin', 'Apenas administradores.');
     return json(res, 200, { ok: true });
   });
-  rota('GET', '/api/v1/config/aparencia', (req, res, eu) => {
-    if (!ehAdminEu(eu)) return erro(res, 403, 'acesso.admin', 'Apenas administradores podem ver ou alterar a aparência padrão da empresa.');
-    return json(res, 200, { ok: true, ...mundo.aparenciaEmpresa });
+  // Formas de c3_aparencia.rs: `versao` = 16 hex do sha256 de `paleta:matiz:atualizado_em`; a rota
+  // pública só leva ok/paleta/matiz/versao; GET da config vale para qualquer pessoa logada.
+  const aparenciaComVersao = (paleta, matiz, atualizadoEm) => ({
+    paleta,
+    matiz,
+    atualizado_em: atualizadoEm,
+    versao: createHash('sha256').update(`${paleta}:${matiz === null ? 'None' : `Some(${matiz})`}:${atualizadoEm}`).digest('hex').slice(0, 16),
   });
+  const aparenciaAtual = () => {
+    const a = mundo.aparenciaEmpresa || {};
+    return aparenciaComVersao(a.paleta || 'grade', a.matiz === undefined ? 268 : a.matiz, a.atualizado_em || 0);
+  };
+  rota('GET', '/api/v1/config/aparencia', (req, res) => json(res, 200, { ok: true, ...aparenciaAtual() }));
   rota('PUT', '/api/v1/config/aparencia', (req, res, eu, _, corpo) => {
     if (!ehAdminEu(eu)) return erro(res, 403, 'acesso.admin', 'Apenas administradores podem alterar a aparência padrão da empresa.');
     const paleta = String(corpo.paleta || '').trim();
-    if (!PALETAS_VALIDAS.includes(paleta)) return erro(res, 400, 'contrato.campo_invalido', 'Paleta inválida.');
-    let matiz = 268;
-    if (paleta === 'grade' && corpo.matiz !== undefined && corpo.matiz !== null) {
+    if (!PALETAS_VALIDAS.includes(paleta)) return erro(res, 400, 'contrato.campo_invalido', 'Paleta inválida. Use uma das 10 paletas oficiais verificadas.');
+    let matiz = null;
+    if (corpo.matiz !== undefined && corpo.matiz !== null) {
+      if (paleta !== 'grade') return erro(res, 400, 'contrato.campo_invalido', 'Matiz só se aplica à paleta "grade"; paletas com nome preservam contraste fixo.');
       const m = Number(corpo.matiz);
-      if (!matizValidaAp(m)) return erro(res, 400, 'contrato.campo_invalido', 'Matiz inválida.');
+      if (!matizValidaAp(m)) return erro(res, 400, 'contrato.campo_invalido', 'Matiz inválida: use múltiplo de 5 entre 0 e 355 (ou 268, padrão da grade).');
       matiz = m;
     }
-    mundo.aparenciaEmpresa = {
-      paleta,
-      matiz: paleta === 'grade' ? matiz : null,
-      versao: (mundo.aparenciaEmpresa.versao || 1) + 1,
-    };
+    mundo.aparenciaEmpresa = aparenciaComVersao(paleta, matiz, Math.max(Date.now(), ((mundo.aparenciaEmpresa && mundo.aparenciaEmpresa.atualizado_em) || 0) + 1));
     return json(res, 200, { ok: true, ...mundo.aparenciaEmpresa });
   });
 
-  rota('GET', '/api/v1/sessoes/([^/]+)/lembretes', (req, res, eu, [sid]) => {
-    const s = mundo.sessoes.get(sid);
-    if (!s) return erro(res, 404, 'sessao.nao_encontrada', 'Sessão não encontrada.');
+  // Formas de sessoes_lembretes.rs: id inteiro (agendado), `quando` RFC 3339 UTC + `quando_ms`,
+  // estado 'agendado', origem 'pessoa' (tela), lista em ordem de `quando`; DELETE devolve `cancelado`.
+  const quandoRfc = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
+  const quandoParaMs = (v) => {
+    if (Number.isInteger(v)) return v;
+    if (typeof v !== 'string' || !/(Z|[+-]\d{2}:\d{2})$/i.test(v.trim())) return NaN;
+    return Date.parse(v.trim());
+  };
+  const resumoLembrete = (l) => (l ? { id: l.id, quando: l.quando, quando_ms: l.quando_ms, sem_texto: l.sem_texto, texto_previa: l.texto_previa } : null);
+  const lembretesDe = (sid) => {
     const lista = mundo.lembretesPorSessao.get(sid) || [];
-    return json(res, 200, { ok: true, lembretes: lista });
+    lista.sort((a, b) => a.quando_ms - b.quando_ms || a.id - b.id);
+    return lista;
+  };
+  const comTexto = (item, texto) => {
+    const limpo = String(texto || '').trim();
+    item.texto = String(texto || '');
+    item.sem_texto = limpo.length === 0;
+    item.texto_previa = [...limpo].slice(0, 140).join('');
+  };
+  const sessaoDoDono = (res, eu, sid) => {
+    const s = mundo.sessoes.get(sid);
+    if (!s) { erro(res, 404, 'sessao.nao_encontrada', 'Sessão não encontrada.'); return null; }
+    return s;
+  };
+  rota('GET', '/api/v1/sessoes/([^/]+)/lembretes', (req, res, eu, [sid]) => {
+    if (!sessaoDoDono(res, eu, sid)) return undefined;
+    return json(res, 200, { ok: true, sessao: sid, lembretes: lembretesDe(sid) });
   });
   rota('POST', '/api/v1/sessoes/([^/]+)/lembretes', (req, res, eu, [sid], corpo) => {
-    const s = mundo.sessoes.get(sid);
-    if (!s) return erro(res, 404, 'sessao.nao_encontrada', 'Sessão não encontrada.');
-    const quando = String(corpo.quando || '').trim();
-    if (!quando || !Number.isFinite(Date.parse(quando))) return erro(res, 400, 'contrato.campo_invalido', 'Data/hora do lembrete inválida.');
-    const texto = typeof corpo.texto === 'string' ? corpo.texto.trim() : '';
-    const item = {
-      id: `lemb-${mundo.lembreteSeq++}`,
-      quando,
-      texto,
-      sem_texto: texto.length === 0,
-      texto_previa: texto.slice(0, 140),
-      estado: 'ativo',
-    };
-    const lista = mundo.lembretesPorSessao.get(sid) || [];
-    lista.unshift(item);
+    const s = sessaoDoDono(res, eu, sid);
+    if (!s) return undefined;
+    const quandoMs = quandoParaMs(corpo.quando);
+    if (!Number.isFinite(quandoMs)) return erro(res, 400, 'contrato.campo_invalido', 'Data/hora do lembrete inválida.');
+    const agora = Date.now();
+    const item = { id: mundo.lembreteSeq++, quando: quandoRfc(quandoMs), quando_ms: quandoMs, estado: 'agendado', origem: 'pessoa', de_agente: false, criado_em: agora, atualizado_em: agora };
+    comTexto(item, corpo.texto);
+    const lista = lembretesDe(sid);
+    lista.push(item);
     mundo.lembretesPorSessao.set(sid, lista);
-    s.orq = { ...(s.orq || {}), lembrete: { id: item.id, quando: item.quando, sem_texto: item.sem_texto, texto_previa: item.texto_previa }, lembrado_em: null };
+    s.orq = { ...(s.orq || {}), lembrete: resumoLembrete(lembretesDe(sid)[0]), lembrado_em: null };
     return json(res, 201, { ok: true, lembrete: item });
   });
+  const acharLembrete = (res, sid, lid) => {
+    const id = /^\d+$/.test(String(lid).trim()) ? Number(lid) : NaN;
+    if (!(id > 0)) { erro(res, 400, 'contrato.campo_invalido', 'Identificador de lembrete inválido.'); return null; }
+    const item = lembretesDe(sid).find((x) => x.id === id);
+    if (!item) { erro(res, 404, 'recurso.nao_encontrado', 'Lembrete não encontrado.'); return null; }
+    return item;
+  };
   rota('PATCH', '/api/v1/sessoes/([^/]+)/lembretes/([^/]+)', (req, res, eu, [sid, lid], corpo) => {
-    const s = mundo.sessoes.get(sid);
-    if (!s) return erro(res, 404, 'sessao.nao_encontrada', 'Sessão não encontrada.');
-    const lista = mundo.lembretesPorSessao.get(sid) || [];
-    const item = lista.find((x) => String(x.id) === String(lid));
-    if (!item) return erro(res, 404, 'lembrete.nao_encontrado', 'Lembrete não encontrado.');
-    if (corpo.quando !== undefined) {
-      const q = String(corpo.quando || '').trim();
-      if (!q || !Number.isFinite(Date.parse(q))) return erro(res, 400, 'contrato.campo_invalido', 'Data/hora inválida.');
-      item.quando = q;
+    const s = sessaoDoDono(res, eu, sid);
+    if (!s) return undefined;
+    const item = acharLembrete(res, sid, lid);
+    if (!item) return undefined;
+    if (corpo.quando !== undefined && corpo.quando !== null) {
+      const q = quandoParaMs(corpo.quando);
+      if (!Number.isFinite(q)) return erro(res, 400, 'contrato.campo_invalido', 'Data/hora inválida.');
+      item.quando_ms = q;
+      item.quando = quandoRfc(q);
     }
-    if (corpo.texto !== undefined) {
-      const t = String(corpo.texto || '').trim();
-      item.texto = t;
-      item.sem_texto = t.length === 0;
-      item.texto_previa = t.slice(0, 140);
-    }
-    s.orq = { ...(s.orq || {}), lembrete: { id: item.id, quando: item.quando, sem_texto: item.sem_texto, texto_previa: item.texto_previa } };
+    if (corpo.texto !== undefined && corpo.texto !== null) comTexto(item, corpo.texto);
+    item.atualizado_em = Date.now();
+    s.orq = { ...(s.orq || {}), lembrete: resumoLembrete(lembretesDe(sid)[0]) };
     return json(res, 200, { ok: true, lembrete: item });
   });
   rota('DELETE', '/api/v1/sessoes/([^/]+)/lembretes/([^/]+)', (req, res, eu, [sid, lid]) => {
-    const s = mundo.sessoes.get(sid);
-    if (!s) return erro(res, 404, 'sessao.nao_encontrada', 'Sessão não encontrada.');
-    const lista = mundo.lembretesPorSessao.get(sid) || [];
-    const idx = lista.findIndex((x) => String(x.id) === String(lid));
-    if (idx < 0) return erro(res, 404, 'lembrete.nao_encontrado', 'Lembrete não encontrado.');
-    lista.splice(idx, 1);
-    if (s.orq) s.orq.lembrete = lista[0] ? { id: lista[0].id, quando: lista[0].quando, sem_texto: lista[0].sem_texto, texto_previa: lista[0].texto_previa } : null;
-    return json(res, 200, { ok: true });
+    const s = sessaoDoDono(res, eu, sid);
+    if (!s) return undefined;
+    const item = acharLembrete(res, sid, lid);
+    if (!item) return undefined;
+    const lista = lembretesDe(sid);
+    lista.splice(lista.indexOf(item), 1);
+    if (s.orq) s.orq.lembrete = resumoLembrete(lista[0]);
+    return json(res, 200, { ok: true, cancelado: item.id });
   });
 
   rota('GET', '/api/orq/subidas/entregas', (req, res, eu) => json(res, 200, { ok: true, entregas: orqArea(areaAtivaDe(eu)).entregas || [] }));
@@ -2133,7 +2159,7 @@ export function criarServidor(opcoes = {}) {
     // recebe null (S-22).
     const nos = [...mundo.nos.values()].filter((n) => visivelNo(n, eu)).map((n) => {
       const item = {
-        no: n.no, maquina: n.maquina, dono: n.dono, estado_conexao: n.estado_conexao,
+        no: n.no, maquina: n.maquina, nome: n.nome ?? null, dono: n.dono, estado_conexao: n.estado_conexao,
         versao_motor: n.versao_motor ?? null, ultimo_sinal_em: n.ultimo_sinal_em ?? null,
         ultimo_estado: donoOuAut(n, eu) ? n.ultimo_estado ?? null : null,
       };
@@ -2165,6 +2191,18 @@ export function criarServidor(opcoes = {}) {
     const ag = (n.ultimo_estado.agentes || []).find((a) => a.agente === corpo.agente);
     if (!ag) return erro(res, 400, 'agente.desconhecido', 'Agente desconhecido para o motor.');
     comResultado(res, { agente: ag.agente, instalado: ag.instalado, versao: ag.versao, versao_conhecida: ag.versao_conhecida, anuncio: anuncioDe(ag.agente) || anuncioPadrao(ag.agente), tipos_credencial: ['chave_api'], modos_conhecidos: [{ classe: 'pergunta_sempre', id: 'default' }, { classe: 'aceita_edicoes', id: 'acceptEdits' }, { classe: 'planejamento', id: 'plan' }] });
+  });
+  // Leo: nome de exibição (dono ou administrador); null ou vazio volta ao hostname.
+  rota('PATCH', '/api/v1/nos/([^/]+)', (req, res, eu, [id], corpo) => {
+    const n = noVisivel(res, eu, id);
+    if (!n) return;
+    if (n.dono !== eu.pessoa && eu.papel !== 'administrador') return erro(res, 403, 'acesso.negado', 'Só o dono da máquina ou administrador muda o nome dela.');
+    const v = typeof corpo.nome === 'string' ? corpo.nome.trim() : corpo.nome;
+    // eslint-disable-next-line no-control-regex
+    const vale = v === null || (typeof v === 'string' && [...v].length <= 40 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u.test(v));
+    if (!vale) return erro(res, 400, 'pedido.campo_invalido', 'nome: até 40 caracteres, sem controle nem invisível, ou null.', false, { detalhes: { campo: 'nome' } });
+    n.nome = v || null;
+    json(res, 200, { ok: true, no: n.no, nome: n.nome, maquina: n.maquina });
   });
   rota('PUT', '/api/v1/nos/([^/]+)/autorizados', (req, res, eu, [id], corpo) => {
     const n = noVisivel(res, eu, id);
@@ -2687,7 +2725,8 @@ export function criarServidor(opcoes = {}) {
     const ip = req.socket.remoteAddress || '';
 
     if (caminho === '/api/v1/publico/aparencia' && metodo === 'GET') {
-      return json(res, 200, { ok: true, ...mundo.aparenciaEmpresa });
+      const { paleta, matiz, versao } = aparenciaAtual();
+      return json(res, 200, { ok: true, paleta, matiz, versao }, { 'Cache-Control': 'no-cache', ETag: `"ap-${versao}"` });
     }
 
     if (caminho === '/api/v1/sessao-web/entrar' && metodo === 'POST') {

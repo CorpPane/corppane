@@ -1,0 +1,37 @@
+[package]
+name = "nucleo-desktop-core"
+description = "Núcleo puro e portável do App Desktop (D2-A, D2-C fatia 2): compila em Linux e em x86_64-pc-windows-msvc, sem Tauri nem Win32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_desktop_core"
+path = "src/lib.rs"
+
+# Sem crates do núcleo: `nucleo-subir`, `nucleo-fundacao`, `nucleo-agenda`,
+# `nucleo-arquivos-eventos` e `nucleo-navegadores` não compilam no Windows. O que este crate
+# usava deles mora copiado em `src/base/`, com a paridade provada no `nucleo-redesenho`.
+# Mesmas versões e features dos crates de onde as peças vieram.
+[dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+ed25519-dalek = "3.0.0"
+getrandom = "0.3.3"
+hkdf = "0.12.4"
+nucleo-recusa = { path = "../recusa" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+url = "2.5.9"
+zeroize = { version = "1.8.1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints]
+workspace = true

@@ -300,6 +300,9 @@ pub fn planejar_reconciliacao_orfas(
 
     let mut plano = PlanoReconciliacao::default();
     let mut endpoints_vistos: HashSet<&str> = HashSet::new();
+    // Registros casados com uma sessão remota (pelo endpoint ou, sem ele, pelo nome): já têm
+    // destino no plano e não podem também sair como "já encerrados" (DeepSeek 1214 #33).
+    let mut casados: HashSet<&str> = HashSet::new();
 
     for rem in remotas {
         endpoints_vistos.insert(rem.endpoint.as_str());
@@ -320,6 +323,7 @@ pub fn planejar_reconciliacao_orfas(
             continue;
         };
 
+        casados.insert(reg.execucao_id.as_str());
         let limite_ms = reg
             .iniciada_em_ms
             .saturating_add(i64::from(reg.teto_total_s).saturating_mul(1_000))
@@ -356,6 +360,9 @@ pub fn planejar_reconciliacao_orfas(
     }
 
     for reg in registradas {
+        if casados.contains(reg.execucao_id.as_str()) {
+            continue;
+        }
         if !reg.endpoint_remoto.is_empty() {
             if !endpoints_vistos.contains(reg.endpoint_remoto.as_str()) {
                 plano.registros_ja_encerrados.push(reg.execucao_id.clone());

@@ -1,0 +1,46 @@
+[package]
+name = "nucleo-desktop-win32"
+description = "FFI Win32 isolado da casca desktop (D2-B): captura de tela, área de transferência sensível, Explorer, identidade de arquivo e política da WebView2. Único crate do núcleo com unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_desktop_win32"
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+# Não herda `[workspace.lints]`: lá `unsafe_code = "forbid"`, e este é o único crate que fala
+# com a API do Windows. Mesmas travas do workspace, com `unsafe_code = "deny"` liberado só no
+# módulo `ffi` (`#[allow(unsafe_code)]`) e cada bloco `unsafe` com `// SAFETY:` obrigatório.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

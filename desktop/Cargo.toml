@@ -37,9 +37,14 @@ default = []
 # `unstable` habilita Window::add_child para webviews filhas isoladas (D-8, D-9).
 # `compression` otimiza o empacotamento dos ativos locais dentro do teto <= 35 MB.
 # `common-controls-v6` ativa controles nativos modernos Win32 no Windows 11.
-tauri = { version = "2.5", default-features = false, features = ["isolation", "tray-icon", "wry", "unstable", "compression", "common-controls-v6"] }
-tray-icon = "0.21"
-muda = "0.17"
+# 2.7: `on_new_window` (window.open/target=_blank vai para o navegador, nunca janela solta).
+tauri = { version = "2.7", default-features = false, features = ["isolation", "tray-icon", "wry", "unstable", "compression", "common-controls-v6"] }
+# Instancia unica: abrir o app de novo traz a janela da instancia da bandeja (D-1).
+tauri-plugin-single-instance = "2"
+# Link externo e "Abrir no navegador (reserva)" (D-26) por ShellExecuteW, sem interpretador (R1-DSK-06).
+tauri-plugin-opener = "2"
+tray-icon = "0.27"
+muda = "0.22"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 velopack = "0.0.1298"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -47,12 +52,21 @@ serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time"] }
 url = "2"
 
-# Ligacao D2-C pos-G0 no Windows 11 (`onde: pc`, apos D1-A + D2-A + D2-B pousarem na main):
-# nucleo-redesenho = { path = "../crates/nucleo-redesenho" }
-# nucleo-desktop-win32 = { path = "../crates/desktop-win32" }
-# nucleo-atualizacao = { path = "../crates/atualizacao" }
+# Nucleo puro portavel (D2-C fatia 2): guarda de partida, seguranca de URL, atalhos,
+# bandeja, midia, sessao. Compila em x86_64-pc-windows-msvc (o nucleo-redesenho nao compila).
+nucleo-desktop-core = { path = "../crates/desktop-core" }
+
+# Barreira da atualizacao (D1-A, D-25): Minisign + versao_seq antes do Velopack.
+nucleo-atualizacao = { path = "../crates/atualizacao" }
+
+# Ligacao das fatias seguintes no Windows 11 (`onde: pc`):
 # servico = { path = "../crates/servico" }
 # motor = { path = ".." }
+
+# FFI Win32 isolado (D2-B): unico crate com unsafe; aqui so a API segura (politica da WebView2,
+# captura de tela, area de transferencia sensivel, Explorer).
+[target.'cfg(windows)'.dependencies]
+nucleo-desktop-win32 = { path = "../crates/desktop-win32" }
 
 [build-dependencies]
 tauri-build = { version = "2.5", features = ["isolation"] }

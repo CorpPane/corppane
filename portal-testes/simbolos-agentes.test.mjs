@@ -30,14 +30,15 @@ function idsDaTabela() {
 }
 
 describe('símbolos dos agentes (#3772)', () => {
-  test('todo id de PROVEDORES_CONHECIDOS e de dados/agentes.toml tem símbolo próprio', () => {
+  test('todo id de PROVEDORES_CONHECIDOS e de dados/agentes.toml tem símbolo oficial e o próprio de reserva', () => {
     const ids = [...new Set([...provedoresDoCatalogo(), ...idsDaTabela(), 'deepseek'])];
     assert.ok(ids.length >= 7, `ids lidos: ${ids.join(', ')}`);
     for (const id of ids) {
       assert.equal(M.idDoAgente(id), id, `${id}: idDoAgente`);
       assert.ok(Array.isArray(M.GLIFOS[id]) && M.GLIFOS[id].length, `${id}: sem glifo em GLIFOS`);
       assert.ok(M.NOMES[id], `${id}: sem nome acessível em NOMES`);
-      assert.deepEqual(M.desenhoDe(id), ['proprio', id]);
+      assert.deepEqual(M.desenhoDe(id), ['oficial', id]);
+      assert.deepEqual(M.desenhoDe(id, 'proprio'), ['proprio', id]);
     }
   });
 
@@ -99,7 +100,10 @@ describe('símbolos dos agentes (#3772)', () => {
       assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|\.style\b|'style'|"style"/, nome);
       assert.doesNotMatch(src.replace('http://www.w3.org/2000/svg', ''), /https?:\/\//, `${nome}: endereço externo`);
     }
-    assert.doesNotMatch(semComentario(css), /#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i, 'CSS sem cor fixa: o glifo herda currentColor');
+    // Só o Claude leva cor própria (Leo, o tom da marca); o resto herda currentColor.
+    const semClaude = semComentario(css).replace(/^[^{\n]*\[data-sim-agente="claude"\]\[data-sim-fonte="oficial"\][^{]*\{[^}]*\}/gm, '');
+    assert.doesNotMatch(semClaude, /#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i, 'CSS sem cor fixa fora do Claude');
+    assert.match(css, /\[data-sim-agente="claude"\]\[data-sim-fonte="oficial"\] \{ color: #d97757; \}/);
   });
 
   test('o módulo não entra no pacote inicial e nenhum arquivo inicial o importa', () => {
@@ -114,8 +118,26 @@ describe('símbolos dos agentes (#3772)', () => {
     assert.ok(lazy && lazy.gzip <= ORCAMENTO_LAZY_KIB * 1024);
   });
 
-  test('opção (B): padrão é (A); só entra símbolo oficial com origem em PROVENANCE.md', () => {
-    assert.equal(M.ESTILO_PADRAO, 'proprio');
+  test('opção (B), padrão desde #5827: todo id tem símbolo oficial com origem em PROVENANCE.md', () => {
+    assert.equal(M.ESTILO_PADRAO, 'oficial');
+    for (const id of Object.keys(M.NOMES)) {
+      assert.ok(M.OFICIAIS[id], `${id}: sem símbolo oficial`);
+      assert.deepEqual(M.desenhoDe(id), ['oficial', id], `${id}: padrão é o oficial`);
+      assert.deepEqual(M.desenhoDe(id, 'proprio'), ['proprio', id], `${id}: (A) segue de reserva`);
+      assert.equal(M.OFICIAIS[id].viewBox, '0 0 24 24');
+      for (const d of M.OFICIAIS[id].caminhos) assert.match(d, /^[MmLlHhVvCcSsQqTtAaZz0-9., e-]+$/, `${id}: path só com comandos`);
+    }
+    assert.deepEqual(M.desenhoDe('desconhecido-qualquer'), ['proprio', M.GENERICO], 'desconhecido: genérico próprio');
+    const tirar = instalarDomFalso();
+    try {
+      const svg = M.simboloAgente('claude');
+      assert.equal(svg.getAttribute('data-sim-fonte'), 'oficial');
+      const p = [...elementos(svg)].find((n) => n.tagName.toLowerCase() === 'path');
+      assert.equal(p.getAttribute('fill'), 'currentColor');
+      assert.equal(p.getAttribute('fill-rule'), 'evenodd');
+    } finally {
+      tirar();
+    }
     const prov = readFileSync(join(RAIZ, 'PROVENANCE.md'), 'utf8');
     assert.match(prov, /Símbolos dos agentes/);
     for (const id of Object.keys(M.OFICIAIS)) {

@@ -19,7 +19,7 @@ import { medirPacote, medirModulosLazy, auditar, documentosObrigatorios, fontes,
 import { ROTAS_SIM_USADAS, CENARIOS_SIM_USADOS, barreira } from './tw-playwright.mjs';
 
 import { urlSegura, analisar, inline, renderizar } from '../crates/servico/web/ativos/js/formatar.js';
-import { tipoOculto, marcador, segmentar, contarOcultos, revelarEm, lerPonteiro } from '../crates/servico/web/ativos/js/revelar.js';
+import { tipoOculto, marcador, segmentar, contarOcultos, revelarEm, lerPonteiro, textoDeTerminal } from '../crates/servico/web/ativos/js/revelar.js';
 import {
   PALETAS, CHAVES_PALETA, OLHOS, ACESSORIOS, PRESETS, fnv1a32, aparencia, estadoAvatar, indicadorAtivo,
   desenhar, criarAvatar, definirEstadoAvatar, repintarTodos, estatisticasAvatares, pausarAvataresPor,
@@ -28,8 +28,8 @@ import { renderFerramenta } from '../crates/servico/web/ativos/js/ferramenta.js'
 import { abrirDialogo } from '../crates/servico/web/ativos/js/dialogos.js';
 import { Conversa, LOTE_RENDER, LIMITE_PAGINA, assinaturaFila, textoDivisor, PAUSA_AVATARES_ROLAGEM_MS, FLUXO_RESERVA_MS } from '../crates/servico/web/ativos/js/conversa.js';
 import { VistaSessoes, cartaoDaOrigem, mesmosFilhos, camposConta } from '../crates/servico/web/ativos/js/vistas.js';
-import { estado, limparEstado, souDonoOuAutorizado } from '../crates/servico/web/ativos/js/estado.js';
-import { VistaNos, rotuloRelacao, linhaAutorizados } from '../crates/servico/web/ativos/js/lazy/nos.js';
+import { estado, limparEstado, souDonoOuAutorizado, contarDuvidasAbertas, duvidaAberta, rotuloNo, nomeMaquina } from '../crates/servico/web/ativos/js/estado.js';
+import { VistaNos, rotuloRelacao, linhaAutorizados, erroNomeNo } from '../crates/servico/web/ativos/js/lazy/nos.js';
 import * as util from '../crates/servico/web/ativos/js/util.js';
 import { AnalisadorSSE, Fluxo } from '../crates/servico/web/ativos/js/sse.js';
 import { api, chamar, Intencao, ErroApi, definirToken, novaChave, RE_CHAVE, mensagemAmigavel, resultadoDe, retratoDe, noEstadoDe } from '../crates/servico/web/ativos/js/api.js';
@@ -223,6 +223,144 @@ describe('W-15 / C-28 · revelação de caracteres ocultos M-73 (revelar.js)', (
       assert.equal(el.textContent, 'rm U+202Etxt.exeU+E0001');
       assert.ok(!el.textContent.includes('\u202E'), 'o caractere invisível não chega ao DOM');
     } finally {
+      des();
+    }
+  });
+
+  test('#5815/#5826: textoDeTerminal troca CRLF e o \\r da barra de progresso por \\n; o sino segue revelado', () => {
+    assert.equal(textoDeTerminal('a\r\nb\r\n'), 'a\nb\n');
+    assert.equal(contarOcultos(textoDeTerminal('a\r\nb\r\n')), 0);
+    assert.equal(textoDeTerminal('10%\r20%\r\n'), '10%\n20%\n');
+    assert.equal(contarOcultos(textoDeTerminal('10%\r20%\r\n')), 0);
+    assert.equal(contarOcultos(textoDeTerminal('sino\u0007\r\n')), 1);
+    assert.equal(contarOcultos(textoDeTerminal('a\u202Eb\r\n')), 1);
+    assert.equal(textoDeTerminal(null), '');
+    assert.equal(textoDeTerminal(undefined), '');
+  });
+
+  test('#5828: modelo curto e rótulo de agente com os ids da produção', () => {
+    const casos = [
+      ['antigravity', 'antigravity/gemini-4-hydrogen', 'hydrogen'],
+      ['antigravity', 'antigravity.gemini-4-hydrogen', 'hydrogen'],
+      ['antigravity', 'gemini-4-neon', 'neon'],
+      ['antigravity', 'gemini-3.8-flash', '3.8 flash'],
+      ['gemini', 'gemini-3.8-pro-preview', '3.8 pro preview'],
+      ['claude', 'claude-opus-5-5', 'Opus 5.5'],
+      ['claude', 'opus', 'Opus'],
+      ['claude', 'sonnet', 'Sonnet'],
+      ['claude', 'claude-haiku-5-5-20261001', 'Haiku 5.5'],
+      ['claude', 'claude/claude-sonnet-5-5[1m]', 'Sonnet 5.5'],
+      ['codex', 'gpt-5.5-codex', 'gpt-5.5-codex'],
+      ['grok', 'grok/grok-5', 'grok-5'],
+      ['opencode', 'anthropic/claude-sonnet-5-5', 'Sonnet 5.5'],
+      ['deepseek', 'deepseek-v4', 'deepseek-v4'],
+      ['xpto', 'modelo-estranho', 'modelo-estranho'],
+    ];
+    for (const [ag, mod, esperado] of casos) assert.equal(util.modeloCurto(ag, mod), esperado, `${ag} ${mod}`);
+    assert.equal(util.modeloCurto('claude', ''), '');
+    assert.equal(util.modeloCurto('claude', null), '');
+    assert.deepEqual(util.rotuloAgenteModelo('antigravity', 'antigravity/gemini-4-hydrogen'),
+      { texto: 'hydrogen', dica: 'antigravity · antigravity/gemini-4-hydrogen' });
+    assert.deepEqual(util.rotuloAgenteModelo('codex', ''), { texto: 'Codex', dica: 'codex' });
+    assert.deepEqual(util.rotuloAgenteModelo('', ''), { texto: 'Agente', dica: '' });
+    assert.equal(util.nomeAgente('xpto'), 'xpto');
+  });
+
+  test('#5825: dúvida aberta é só a `aberta` (ou sem estado); entregue, respondida e descartada não', () => {
+    assert.equal(duvidaAberta({ id: 'a', estado: 'aberta' }), true);
+    assert.equal(duvidaAberta({ id: 'b' }), true);
+    for (const e of ['entregue', 'respondida', 'descartada', 'expirada']) {
+      assert.equal(duvidaAberta({ id: 'c', estado: e }), false, e);
+    }
+    assert.equal(duvidaAberta({ id: 'd', estado: 'aberta', respondida: true }), false);
+    assert.equal(duvidaAberta(null), false);
+  });
+
+  test('Leo #5834: a dúvida aberta da conversa aparece nela, com as opções; as outras não', async () => {
+    const des = instalarDomFalso();
+    const guardadas = estado.orqDuvidas;
+    try {
+      const { duvidasAbertasDaConversa, atualizarDuvidaConversa } = await import('../crates/servico/web/ativos/js/lazy/n3a-duvida-conversa.js');
+      estado.orqDuvidas = [
+        { id: 2252, conversa_id: 103694, estado: 'aberta', pergunta: 'Cadastro em inglês entra?', opcoes: '["Só português","Inglês pode entrar"]' },
+        { id: 2253, conversa_id: 103694, estado: 'entregue', pergunta: 'Já resolvida' },
+        { id: 2254, conversa_id: 999, estado: 'aberta', pergunta: 'De outra conversa' },
+      ];
+      assert.deepEqual(duvidasAbertasDaConversa(103694).map((d) => d.id), [2252]);
+      assert.deepEqual(duvidasAbertasDaConversa('103694').map((d) => d.id), [2252]);
+      assert.deepEqual(duvidasAbertasDaConversa(''), []);
+      assert.deepEqual(duvidasAbertasDaConversa(0), []);
+
+      const alvo = document.createElement('div');
+      assert.equal(atualizarDuvidaConversa(alvo, 103694), 1);
+      assert.equal(alvo.hidden, false);
+      assert.match(alvo.textContent, /Dúvida #2252 esperando tua resposta/);
+      assert.match(alvo.textContent, /Cadastro em inglês entra\?/);
+      const botoes = [...elementos(alvo)].filter((e) => e.tagName === 'BUTTON').map((b) => b.textContent);
+      assert.ok(botoes.includes('Só português') && botoes.includes('Inglês pode entrar'), String(botoes));
+      assert.ok(botoes.includes('Responder'), String(botoes));
+      assert.doesNotMatch(alvo.textContent, /Já resolvida|De outra conversa/);
+
+      // Respondida (ou entregue) some; conversa sem dúvida esconde o espaço.
+      estado.orqDuvidas[0].estado = 'respondida';
+      assert.equal(atualizarDuvidaConversa(alvo, 103694), 0);
+      assert.equal(alvo.hidden, true);
+      assert.equal(alvo.textContent, '');
+      assert.equal(atualizarDuvidaConversa(alvo, 555), 0);
+      assert.equal(alvo.hidden, true);
+    } finally {
+      estado.orqDuvidas = guardadas;
+      des();
+    }
+  });
+
+  test('Leo #5935: no clique a dúvida vira "Resposta enviada" sem botões, some com o ok e volta com erro', async () => {
+    const des = instalarDomFalso();
+    const guardadas = estado.orqDuvidas;
+    const original = api.orqResponderDuvida;
+    const { respostaDuvida, duvidaAberta: aberta } = await import('../crates/servico/web/ativos/js/estado.js');
+    try {
+      const { atualizarDuvidaConversa } = await import('../crates/servico/web/ativos/js/lazy/n3a-duvida-conversa.js');
+      estado.orqDuvidas = [{ id: 59351, conversa_id: 4242, estado: 'aberta', pergunta: 'Pode rodar?', opcoes: '["Autorizo","Não"]' }];
+      const pedidos = [];
+      let soltar;
+      let falhar;
+      api.orqResponderDuvida = (id, corpo) => {
+        pedidos.push([id, corpo.resposta]);
+        return new Promise((ok, erro) => { soltar = ok; falhar = erro; });
+      };
+      const alvo = document.createElement('div');
+      atualizarDuvidaConversa(alvo, 4242);
+      const botaoDe = (rot) => [...elementos(alvo)].find((e) => e.tagName === 'BUTTON' && e.textContent === rot);
+
+      // Clique: na hora, "Resposta enviada" e nenhum botão; segundo clique não manda de novo.
+      const clique = botaoDe('Autorizo');
+      clique.dispatch('click');
+      assert.match(alvo.textContent, /Resposta enviada: Autorizo/);
+      assert.equal(botaoDe('Autorizo'), undefined);
+      assert.equal(botaoDe('Responder'), undefined);
+      clique.dispatch('click');
+      assert.deepEqual(pedidos, [[59351, 'Autorizo']]);
+
+      // Erro: volta como estava, com os botões.
+      falhar(new Error('fora do ar'));
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(botaoDe('Autorizo'), alvo.textContent);
+      assert.doesNotMatch(alvo.textContent, /Resposta enviada/);
+      assert.equal(respostaDuvida.has('59351'), false);
+
+      // De novo, agora com o ok: o cartão some, e uma leitura antiga que ainda a traz aberta não a volta.
+      botaoDe('Não').dispatch('click');
+      soltar({ dados: { ok: true } });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(alvo.hidden, true);
+      estado.orqDuvidas = [{ id: 59351, conversa_id: 4242, estado: 'aberta', pergunta: 'Pode rodar?', opcoes: '["Autorizo","Não"]' }];
+      assert.equal(aberta(estado.orqDuvidas[0]), false);
+      assert.equal(atualizarDuvidaConversa(alvo, 4242), 0);
+    } finally {
+      api.orqResponderDuvida = original;
+      respostaDuvida.delete('59351');
+      estado.orqDuvidas = guardadas;
       des();
     }
   });
@@ -1532,6 +1670,43 @@ describe('Rodada 003 · regressões do Chrome real (TW-1, TW-4, TW-6, TW-8, TW-1
     }
   });
 
+  test('#5815/#5826: CRLF e barra de progresso da saída de comando são linhas, sem nota nem alerta; sino e U+202E seguem marcados', () => {
+    const des = instalarDomFalso();
+    try {
+      const ctx = { sessao: 's-x' };
+      const term = (cauda, sinais) => ({
+        dados: { chamada: 'c-crlf', tipo: 'executar', titulo: 'printf', estado: 'concluida', conteudo: [{ tipo: 'saida_comando', cauda, total_bytes: new TextEncoder().encode(cauda).length, completa: true }] },
+        env: { sinais_texto: sinais },
+      });
+      const ctrl = [{ campo: '/conteudo/0/cauda', tipos: ['controle'] }];
+      // Evento gravado antes da correção do motor ainda traz o alerta do CRLF.
+      for (const sinais of [ctrl, []]) {
+        const ok = renderFerramenta(null, term('a\r\nb\r\n', sinais), ctx);
+        assert.equal(ok.querySelector('pre.saida').textContent, 'a\nb\n', '2 linhas, sem U+000D');
+        assert.equal(ok.querySelector('div.perm-notas'), null, 'sem nota de invisível nem alerta do motor');
+      }
+      // Leo: barra de progresso (\r sozinho) vira linhas, mesmo com o alerta antigo gravado.
+      for (const sinais of [ctrl, []]) {
+        const so = renderFerramenta(null, term('10%\r20%\r\n', sinais), ctx);
+        assert.equal(so.querySelector('pre.saida').textContent, '10%\n20%\n');
+        assert.equal(so.querySelector('div.perm-notas'), null, 'sem nota nem alerta do motor');
+      }
+      const sino = renderFerramenta(null, term('sino\u0007\r\n', ctrl), ctx);
+      assert.equal(sino.querySelector('pre.saida').textContent, 'sinoU+0007\n');
+      const notasSino = sino.querySelector('div.perm-notas').textContent;
+      assert.match(notasSino, /1 caractere invisível revelado/);
+      assert.match(notasSino, /Alerta do motor: o campo \/conteudo\/0\/cauda/);
+      const rlo = renderFerramenta(null, term('a\u202Eb\r\n', [{ campo: '/conteudo/0/cauda', tipos: ['direcao'] }]), ctx);
+      assert.equal(rlo.querySelector('pre.saida').textContent, 'aU+202Eb\n');
+      assert.match(rlo.querySelector('div.perm-notas').textContent, /Alerta do motor: o campo \/conteudo\/0\/cauda contém caractere de direção/);
+      // Alerta de outro campo (título) segue mesmo com CRLF.
+      const tit = renderFerramenta(null, { ...term('ok\r\n', [{ campo: '/titulo', tipos: ['controle'] }]), dados: { ...term('ok\r\n').dados, titulo: 'a\r\nb' } }, ctx);
+      assert.match(tit.querySelector('div.perm-notas').textContent, /Alerta do motor: o campo \/titulo/);
+    } finally {
+      des();
+    }
+  });
+
   test('TW-15: Conversa hidrata 2.000 eventos do historico com 1 mensagem por turno e lote inicial enxuto', () => {
     const des = instalarDomFalso();
     const rel = relogioFalso();
@@ -2350,7 +2525,7 @@ describe('Rodada 005 · TW-15 (formatadores em cache, divisor preguiçoso, SSE a
   });
 
   test('TW-15: divisor de turno.fim guarda { motivo, tokens } e só formata em montarItem (lote visível e sob demanda)', () => {
-    assert.equal(textoDivisor('fim', 18200), 'Turno concluído · 18.200 tokens');
+    assert.equal(textoDivisor('fim', 18200), 'Turno concluído · 18 mil tokens');
     assert.equal(textoDivisor('cancelado', null), 'Turno cancelado');
     assert.equal(textoDivisor('desconhecido', 5), 'Fim do turno · 5 tokens');
     assert.equal(textoDivisor('__proto__', undefined), 'Fim do turno', 'chave herdada não vira rótulo');
@@ -2386,10 +2561,10 @@ describe('Rodada 005 · TW-15 (formatadores em cache, divisor preguiçoso, SSE a
       const montados = divisores.filter((i) => i.el);
       assert.ok(montados.length >= 1 && montados.length <= LOTE_RENDER, 'só os divisores do lote inicial montados');
       assert.ok(divisores.filter((i) => !i.el).every((i) => !('texto' in i)), 'divisores fora do DOM continuam sem texto');
-      // texto idêntico à fórmula anterior
+      // texto idêntico à fórmula do fim de turno (: tokens arredondados)
       const antigo = (e) => {
         const tk = e.dados.tokens && Number.isFinite(e.dados.tokens.total) ? e.dados.tokens.total : null;
-        return `${util.ROTULO_FIM[e.dados.motivo] || 'Fim do turno'}${tk !== null ? ` · ${Math.round(tk).toLocaleString('pt-BR')} tokens` : ''}`;
+        return `${util.ROTULO_FIM[e.dados.motivo] || 'Fim do turno'}${tk !== null ? ` · ${util.tokensResumo(tk)} tokens` : ''}`;
       };
       const fins = evs.filter((e) => e.nome === 'turno.fim');
       for (const i of montados) {
@@ -2411,7 +2586,7 @@ describe('Rodada 005 · TW-15 (formatadores em cache, divisor preguiçoso, SSE a
       c.descarregar();
       const vivo = c.itens.at(-1);
       assert.equal(vivo.tipo, 'divisor');
-      assert.equal(vivo.el.textContent, 'Parou no limite de tokens · 1.234.567 tokens');
+      assert.equal(vivo.el.textContent, 'Parou no limite de tokens · 1,2 mi tokens');
       assert.equal(c.lt.lastChild, vivo.el);
       c.fechar();
       raiz.remove();
@@ -2466,7 +2641,7 @@ describe('Rodada 005 · TW-15 (formatadores em cache, divisor preguiçoso, SSE a
       assert.equal(conta.fluxo.length, 0, 'SSE não abre na tarefa da hidratação');
       await new Promise((r) => setTimeout(r, 80));
       assert.equal(conta.fluxo.length, 1, 'SSE aberto no quadro seguinte à 1ª pintura');
-      assert.deepEqual(conta.fluxo[0], { ocupado: false, divisor: 'Turno concluído · 4.200 tokens' }, 'conteúdo já montado quando o SSE abre');
+      assert.deepEqual(conta.fluxo[0], { ocupado: false, divisor: 'Turno concluído · 4,2 mil tokens' }, 'conteúdo já montado quando o SSE abre');
       await new Promise((r) => setTimeout(r, FLUXO_RESERVA_MS + 50));
       assert.equal(conta.fluxo.length, 1, 'a reserva da aba oculta não abre um 2º fluxo');
       c.fechar();
@@ -2721,6 +2896,9 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       assert.equal((await ana('POST', '/api/v1/nos/no-estacao/sondar', { agente: 'claude' })).status, 200);
       assert.equal((await ana('POST', '/api/v1/nos/no-estacao/sondar', { agente: 'inexistente' })).status, 400);
       assert.equal((await ana('PUT', '/api/v1/nos/no-estacao/autorizados', { autorizados: [] })).status, 200);
+      assert.equal((await ana('PATCH', '/api/v1/nos/no-estacao', { nome: 'kvm-1' })).status, 200);
+      assert.equal((await ana('PATCH', '/api/v1/nos/no-estacao', { nome: 'x'.repeat(41) })).status, 400);
+      assert.equal((await ana('PATCH', '/api/v1/nos/no-estacao', { nome: null })).status, 200);
       const g = await ana('POST', '/api/v1/nos/pareamento', {});
       const t = await sim_('tentativa', { codigo: g.json.codigo, maquina: 'm-tela2', usuario: 'dev' });
       assert.equal((await ana('GET', '/api/v1/nos/pareamentos')).status, 200);
@@ -2860,6 +3038,44 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       assert.equal((await ana('POST', `/api/v1/ideias/${idNova}/dispensar`, {}, cabAcao)).status, 200);
       assert.equal((await ana('POST', `/api/v1/ideias/${idNova}/restaurar`, {}, cabAcao)).status, 200);
       assert.equal((await ana('DELETE', `/api/v1/ideias/${idNova}?etag_base=${encodeURIComponent(idEdit.json.ideia.etag)}`, undefined, cabAcao)).status, 200);
+      // Lembretes da conversa (sessoes_lembretes.rs): id inteiro, quando RFC 3339 + quando_ms, DELETE com `cancelado`
+      const sLemb = 's-deps';
+      assert.deepEqual((await ana('GET', `/api/v1/sessoes/${sLemb}/lembretes`)).json, { ok: true, sessao: sLemb, lembretes: [] });
+      const lembMs = Date.parse('2031-03-04T15:00:00Z');
+      const lembA = await ana('POST', `/api/v1/sessoes/${sLemb}/lembretes`, { quando: '2031-03-04T12:00:00-03:00', texto: 'revisar o PR' }, cabAcao);
+      assert.equal(lembA.status, 201);
+      assert.equal(typeof lembA.json.lembrete.id, 'number');
+      assert.deepEqual([lembA.json.lembrete.quando, lembA.json.lembrete.quando_ms, lembA.json.lembrete.estado, lembA.json.lembrete.origem, lembA.json.lembrete.de_agente],
+        ['2031-03-04T15:00:00Z', lembMs, 'agendado', 'pessoa', false]);
+      const lembB = await ana('POST', `/api/v1/sessoes/${sLemb}/lembretes`, { quando: lembMs - 60_000 }, cabAcao);
+      assert.equal(lembB.json.lembrete.sem_texto, true);
+      assert.equal((await ana('POST', `/api/v1/sessoes/${sLemb}/lembretes`, { quando: 'amanhã' }, cabAcao)).status, 400);
+      const lembLista = await ana('GET', `/api/v1/sessoes/${sLemb}/lembretes`);
+      assert.deepEqual(lembLista.json.lembretes.map((l) => l.id), [lembB.json.lembrete.id, lembA.json.lembrete.id], 'lista em ordem de quando, como o Rust');
+      const lembMud = await ana('PATCH', `/api/v1/sessoes/${sLemb}/lembretes/${lembA.json.lembrete.id}`, { texto: 'revisar e subir' }, cabAcao);
+      assert.equal(lembMud.status, 200);
+      assert.equal(lembMud.json.lembrete.texto_previa, 'revisar e subir');
+      assert.equal((await ana('PATCH', `/api/v1/sessoes/${sLemb}/lembretes/lemb-1`, { texto: 'x' }, cabAcao)).status, 400);
+      assert.equal((await ana('PATCH', `/api/v1/sessoes/${sLemb}/lembretes/999999`, { texto: 'x' }, cabAcao)).status, 404);
+      const lembDel = await ana('DELETE', `/api/v1/sessoes/${sLemb}/lembretes/${lembB.json.lembrete.id}`, undefined, cabAcao);
+      assert.deepEqual(lembDel.json, { ok: true, cancelado: lembB.json.lembrete.id });
+      // Sem validar o esquema aqui: sessão sem conversa orquestrada ganha `orq: { lembrete, lembrado_em, nao_lida }`
+      // no Rust (enriquecer_lembretes_sessoes), que não tem os campos obrigatórios de OrqSessao (divergência
+      // Rust × esquema relatada no; o GET /sessoes/{s} já é validado acima, antes do lembrete).
+      assert.equal((await ana('GET', `/api/v1/sessoes/${sLemb}`, undefined, { validarComo: false })).json.sessao.orq.lembrete.id, lembA.json.lembrete.id, 'resumo da sessão aponta o próximo');
+      // Aparência (c3_aparencia.rs): `versao` texto; pública só ok/paleta/matiz/versao; GET da config para qualquer logado
+      const apPub = await chamarSim('GET', '/api/v1/publico/aparencia');
+      assert.deepEqual(Object.keys(apPub.json).sort(), ['matiz', 'ok', 'paleta', 'versao']);
+      assert.equal(apPub.headers.get('etag'), `"ap-${apPub.json.versao}"`);
+      assert.equal((await bia('GET', '/api/v1/config/aparencia')).status, 200);
+      const apAntes = await ana('GET', '/api/v1/config/aparencia');
+      assert.equal(apAntes.json.versao, apPub.json.versao);
+      const apNova = await ana('PUT', '/api/v1/config/aparencia', { paleta: 'sepia' }, cabAcao);
+      assert.deepEqual([apNova.status, apNova.json.paleta, apNova.json.matiz], [200, 'sepia', null]);
+      assert.notEqual(apNova.json.versao, apAntes.json.versao);
+      assert.equal((await ana('PUT', '/api/v1/config/aparencia', { paleta: 'sepia', matiz: 30 }, cabAcao)).status, 400);
+      assert.equal((await bia('PUT', '/api/v1/config/aparencia', { paleta: 'grade', matiz: 30 }, cabAcao)).status, 403);
+      assert.equal((await chamarSim('GET', '/api/v1/publico/aparencia')).json.versao, apNova.json.versao);
       // Rotas exclusivas do servidor Rust: portal-testes/so-servidor.json, gerado por
       // `node scripts/validar-esquema-api-v1.mjs --gerar-so-servidor` (dono = módulo de crates/servico/src)
       const SO_SERVIDOR_LISTA = JSON.parse(readFileSync(new URL('./so-servidor.json', import.meta.url), 'utf8')).operacoes;
@@ -2960,6 +3176,55 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       } finally {
         limparEstado();
         des();
+        await sim_('reiniciar');
+      }
+    });
+
+    test('Leo #5829: renomear máquina (dono ou administrador), nome no lugar do hostname e hostname como detalhe', async () => {
+      try {
+        // dona renomeia; a lista devolve `nome` e mantém `maquina`
+        const r = await bia('PATCH', '/api/v1/nos/no-servidor-bia', { nome: '  kvm-1 ' });
+        assert.equal(r.status, 200);
+        assert.deepEqual([r.json.nome, r.json.maquina], ['kvm-1', 'servidor-bia']);
+        // autorizada não dona: 403; nó invisível: 404; inválido: 400
+        assert.equal((await bia('PATCH', '/api/v1/nos/no-reserva', { nome: 'da-bia' })).status, 403);
+        assert.equal((await bia('PATCH', '/api/v1/nos/no-estacao', { nome: 'da-bia' })).status, 404);
+        for (const nome of ['k'.repeat(41), 'kvm\n1', 'kvm\u202e1', 'kvm\u200b1', 7]) {
+          assert.equal((await bia('PATCH', '/api/v1/nos/no-servidor-bia', { nome })).status, 400, JSON.stringify(nome));
+        }
+        const des = instalarDomFalso();
+        try {
+          estado.eu = { pessoa: 'bia', nome: 'Bia', papel: 'usuario' };
+          estado.nos = (await bia('GET', '/api/v1/nos')).json.nos;
+          const propria = estado.nos.find((n) => n.no === 'no-servidor-bia');
+          assert.deepEqual([propria.nome, propria.maquina], ['kvm-1', 'servidor-bia']);
+          assert.equal(rotuloNo(propria), 'kvm-1');
+          assert.equal(nomeMaquina('no-servidor-bia'), 'kvm-1', 'cartões e cabeçalhos usam o nome');
+          assert.equal(nomeMaquina('no-reserva'), 'reserva', 'sem nome: o hostname');
+          assert.equal(nomeMaquina('no-desconhecido'), 'no-desconhecido', 'nó fora da lista: o id');
+          assert.equal(nomeMaquina(''), '');
+          const cartao = VistaNos.prototype.cartaoNo.call({ resultados: new Map(), aoNovaSessao() {} }, propria);
+          assert.equal(cartao.querySelector('h2').textContent, 'kvm-1');
+          assert.match(cartao.querySelector('[data-hostname]').textContent, /^hostname servidor-bia$/);
+          assert.ok(cartao.querySelector('button[data-acao="renomear"]'), 'dona vê Renomear');
+          const alheio = VistaNos.prototype.cartaoNo.call({ resultados: new Map(), aoNovaSessao() {} }, estado.nos.find((n) => n.no === 'no-reserva'));
+          assert.equal(alheio.querySelector('button[data-acao="renomear"]'), null, 'autorizada não renomeia');
+          assert.equal(alheio.querySelector('[data-hostname]'), null, 'sem nome, o hostname já é o título');
+          // validação na tela, igual à do servidor
+          assert.equal(erroNomeNo('kvm-1'), '');
+          assert.equal(erroNomeNo(''), '', 'vazio volta ao hostname');
+          assert.equal(erroNomeNo('á'.repeat(40)), '', 'conta caractere, não byte');
+          assert.match(erroNomeNo('k'.repeat(41)), /até 40/);
+          assert.match(erroNomeNo('kvm\u202e1'), /invisível/);
+          // limpar volta ao hostname
+          assert.equal((await bia('PATCH', '/api/v1/nos/no-servidor-bia', { nome: null })).status, 200);
+          estado.nos = (await bia('GET', '/api/v1/nos')).json.nos;
+          assert.equal(nomeMaquina('no-servidor-bia'), 'servidor-bia');
+        } finally {
+          limparEstado();
+          des();
+        }
+      } finally {
         await sim_('reiniciar');
       }
     });
@@ -3330,7 +3595,14 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       estado.eu = { pessoa: 'ana', nome: 'Ana Silva', papel: 'administrador', modo_auth: 'cookie', tipo_ator: 'pessoa' };
       estado.permissoesSituacao = 'ok';
       estado.sessoesSituacao = 'ok';
-      estado.orqDuvidas = [{ id: 'd-1', pergunta: 'Aprovar ajuste de orçamento?', opcoes: ['Aprovar'] }];
+      // Leo: `entregue` (já respondida e entregue ao agente) e `descartada` não são pendência.
+      estado.orqDuvidas = [
+        { id: 'd-1', pergunta: 'Aprovar ajuste de orçamento?', opcoes: ['Aprovar'] },
+        { id: 'd-2', estado: 'entregue', pergunta: 'Dúvida já entregue ao agente?', opcoes: ['Sim'] },
+        { id: 'd-3', estado: 'descartada', pergunta: 'Dúvida descartada?', opcoes: ['Sim'] },
+        { id: 'd-4', estado: 'respondida', pergunta: 'Dúvida respondida?', opcoes: ['Sim'] },
+      ];
+      assert.equal(contarDuvidasAbertas(), 1, 'selo conta só a aberta');
       estado.sessoes.set('s-err', { sessao: 's-err', titulo: 'Deploy travado', agente: 'claude', no: 'no-ana', estado: 'erro', ultima_atividade: new Date().toISOString() });
 
       const clicar = (el) => el.dispatch('click');
@@ -3343,6 +3615,7 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       assert.equal(vp.abas.get('duvidas').cont.textContent, '1');
       clicar(vp.abas.get('duvidas').bt);
       assert.match(rPt.textContent, /Aprovar ajuste de orçamento/);
+      assert.doesNotMatch(rPt.textContent, /já entregue|descartada\?|respondida\?/, '#5825: só a aberta aparece');
       clicar(vp.abas.get('avisos').bt);
       assert.match(rPt.textContent, /Nenhum aviso|avisos/i);
       clicar(vp.abas.get('paradas').bt);
@@ -3633,7 +3906,7 @@ describe('Redimensionamento do painel de chat (#1570) · divisor arrastável, te
     const {
       CHAT_LARG_MIN, CHAT_LARG_MAX, CHAT_LARG_PADRAO,
       validarLarguraChat, limitarLarguraChat, calcularLarguraChatPx,
-    } = await import(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url));
+    } = await import(new URL('../crates/servico/web/ativos/js/lazy/divisor-chat.js', import.meta.url));
 
     assert.equal(CHAT_LARG_MIN, 25);
     assert.equal(CHAT_LARG_MAX, 90);
@@ -3663,7 +3936,7 @@ describe('Redimensionamento do painel de chat (#1570) · divisor arrastável, te
   });
 
   test('faixaEfetivaChat (C-F7, #1905): End/Home param onde o CSS deixa o painel ir de 1280 a 2560 px', async () => {
-    const { faixaEfetivaChat } = await import(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url));
+    const { faixaEfetivaChat } = await import(new URL('../crates/servico/web/ativos/js/lazy/divisor-chat.js', import.meta.url));
     // max = floor((palco - 268) / palco), min = ceil(340 / palco), dentro de 25..90.
     assert.deepEqual(faixaEfetivaChat(1280), { min: 27, max: 79 });
     assert.deepEqual(faixaEfetivaChat(1440), { min: 25, max: 81 });
@@ -3674,7 +3947,7 @@ describe('Redimensionamento do painel de chat (#1570) · divisor arrastável, te
   });
 
   test('montarDivisorChat: arraste, teclado, duplo clique, focus/resize aria-valuenow, persistência, foco/fechar/mobile e navegação privada', async () => {
-    const { montarDivisorChat } = await import(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url));
+    const { montarDivisorChat } = await import(new URL('../crates/servico/web/ativos/js/lazy/divisor-chat.js', import.meta.url));
     const des = instalarDomFalso();
     const antesStorage = globalThis.localStorage;
     const antesWin = globalThis.window;
@@ -4408,7 +4681,7 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
   });
 
   test('R2 B-14: depois de encolher a janela, aria-valuenow e a base das setas são a largura efetiva', async () => {
-    const { montarDivisorChat } = await import(js('main.js'));
+    const { montarDivisorChat } = await import(js('lazy/divisor-chat.js'));
     const des = instalarDomFalso();
     try {
       let largPalco = 1920;

@@ -1244,6 +1244,10 @@ async fn post_responder_duvida(
     if res.executor {
         // C6-26.1: a resposta é para o executor da rotina; o despacho acorda na hora.
         crate::c6_despacho_duvidas::acordar(&st.srv);
+    } else {
+        // : a resposta de dúvida de conversa sai no passo da Caixa
+        // (`entregar_duvidas_respondidas`); acorda na hora em vez de esperar a volta de 15 s.
+        st.nucleo.cutucar_caixa();
     }
     ok_json(res)
 }

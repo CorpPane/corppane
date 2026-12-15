@@ -4,7 +4,7 @@ Gerado por `node scripts/avisos-de-terceiros.mjs` a partir do `Cargo.lock` (alvo
 
 Inclui todas as dependências diretas e transitivas, exceto as de teste. "binário" = entra no executável `motor`; "só compilação" = macro ou script de compilação que roda na compilação e não é ligado ao executável.
 
-Total: 432 (380 no binário). Licença fora da lista do M-62: 28 aprovadas, 0 pendentes.
+Total: 434 (382 no binário). Licença fora da lista do M-62: 28 aprovadas, 0 pendentes.
 
 Nenhuma dependência traz arquivo `NOTICE`. Quando trouxer, o texto aparece na seção "Avisos (NOTICE)" abaixo.
 
@@ -171,6 +171,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | hayro-postscript | 0.2.0 | Apache-2.0 OR MIT | binário | ok |
 | hayro-syntax | 0.9.0 | Apache-2.0 OR MIT | binário | ok |
 | heck | 0.5.0 | MIT OR Apache-2.0 | só compilação | ok |
+| hex | 0.4.3 | MIT OR Apache-2.0 | binário | ok |
 | hex-literal | 1.1.0 | MIT OR Apache-2.0 | binário | ok |
 | hkdf | 0.12.4 | MIT OR Apache-2.0 | binário | ok |
 | hkdf | 0.13.0 | MIT OR Apache-2.0 | binário | ok |
@@ -221,6 +222,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | binário | ok |
 | memchr | 2.8.3 | Unlicense OR MIT | binário | ok |
 | mime | 0.3.18 | MIT OR Apache-2.0 | binário | ok |
+| minisign-verify | 0.3.0 | MIT | binário | ok |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | binário | ok |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | binário | ok |
 | mio | 1.2.5 | MIT | binário | ok |
@@ -777,6 +779,46 @@ Ferramentas de linha de comando opcionais invocadas como subprocessos externos i
 | Ferramenta | Versão | Licença | Uso | Situação |
 |---|---|---|---|---|
 | google-colab-cli | 0.8.1 | Apache-2.0 | CLI externa opcional (Python/uv, não embutida no binário Rust) | ok |
+
+## Símbolos dos agentes no portal web (MIT)
+
+Leo (15/12/2026): o portal embutido no executável `servico` mostra o símbolo de cada agente ao lado do nome. O `d` de cada SVG mono de `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub; tarball conferido pelo `integrity` do registro npm) foi copiado sem modificação para `crates/servico/web/ativos/js/lazy/simbolos-agentes.js` (`OFICIAIS`). A licença MIT cobre os arquivos; as marcas continuam dos donos e só identificam qual agente roda.
+
+| Agente | Pacote (versão) | Arquivo de origem | SHA-256 do `.svg` |
+|---|---|---|---|
+| Claude | `@lobehub/icons-static-svg@1.107.0` | `icons/claude.svg` | `365a70a7eb3956d9b9a96086058ebe04e1dbd8e291a756ad964e8a283fbd6d38` |
+| Codex | `@lobehub/icons-static-svg@1.107.0` | `icons/codex.svg` | `d08b4e824cd6727e89617f59e4737273ff53e44c1da849d016dd64dfd08b33e1` |
+| Grok | `@lobehub/icons-static-svg@1.107.0` | `icons/grok.svg` | `9175fc90c22655160231976c849f25a03b888d7cc0e04c5f1b987b659bb07c95` |
+| opencode | `@lobehub/icons-static-svg@1.107.0` | `icons/opencode.svg` | `7cfa6e9d6726f7c9fa26c7d9aef0dfec52d20a137380454340f30f12ccbfd302` |
+| Antigravity | `@lobehub/icons-static-svg@1.107.0` | `icons/antigravity.svg` | `43f551fd125c17fb54c8c74eb461924fb97f32bb64ac89f73bb73852753a6461` |
+| Gemini | `@lobehub/icons-static-svg@1.107.0` | `icons/gemini.svg` | `87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3` |
+| DeepSeek | `@lobehub/icons-static-svg@1.107.0` | `icons/deepseek.svg` | `8f9443e351b6dacce71871790201b799d92e8bf96a45ef79aeb5e9bf4db423e2` |
+
+### `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub)
+
+```text
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Avisos (NOTICE)
 

@@ -51,6 +51,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/areas/{area}/arquivos/item"),
     ("GET", "/api/v1/areas/{area}/arquivos/versoes"),
     ("GET", "/api/v1/nos"),
+    ("PATCH", "/api/v1/nos/{no}"),
     ("GET", "/api/v1/nos/{no}/estado"),
     ("POST", "/api/v1/nos/{no}/sondar"),
     ("PUT", "/api/v1/nos/{no}/autorizados"),
@@ -421,6 +422,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/agenda/eventos"),
     ("GET", "/api/v1/areas/{area}/agenda/externas"),
     ("POST", "/api/v1/agenda/dono-lote"),
+    ("POST", "/api/v1/agenda/aprovar-lote"),
     ("POST", "/api/v1/agenda/esperas/no"),
     ("POST", "/api/v1/agenda/esperas/no/{id}/cancelar"),
     ("POST", "/api/v1/agenda/esperas/no/{id}/seguir-sem-no"),
@@ -437,6 +439,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PATCH", "/api/v1/agenda/gatilhos/regras/{id}"),
     ("DELETE", "/api/v1/agenda/gatilhos/regras/{id}"),
     ("POST", "/api/v1/webhooks/{slug}"),
+    ("POST", "/api/v1/script/texto"),
     ("GET", "/api/v1/apps/{app}/tarefas"),
     ("GET", "/api/v1/agenda/agendados"),
     ("POST", "/api/v1/agenda/agendados"),
@@ -855,6 +858,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/nos/pareamentos/{id}/recusar",
             post(api::recusar_pareamento),
         )
+        .route("/api/v1/nos/{no}", axum::routing::patch(api::renomear_no))
         .route("/api/v1/nos/{no}/estado", get(estado_no))
         .route("/api/v1/nos/{no}/sondar", post(sondar))
         .route("/api/v1/nos/{no}/autorizados", put(api::autorizados))
@@ -1136,7 +1140,7 @@ async fn nos(
             .map(|n| {
                 // S-22: `ultimo_estado` só para dono ou autorizados (a
                 // função do Caderno 1 só preenche nesse caso).
-                let mut o = json!({"no": n["no"], "maquina": n["maquina"], "usuario": n["usuario"], "dono": n["dono"],
+                let mut o = json!({"no": n["no"], "maquina": n["maquina"], "nome": n["nome"], "usuario": n["usuario"], "dono": n["dono"],
                     "estado": n["estado"], "estado_conexao": n["estado_conexao"], "versao_motor": n["motor"],
                     "ultimo_sinal_em": n["sinal_de_vida"], "impressao_digital": n["impressao_digital"],
                     "ultimo_estado": n.get("ultimo_no_estado").cloned().unwrap_or(Value::Null)});
@@ -1474,7 +1478,15 @@ async fn sessao(
         None => crate::gasto::TabelaPrecos::curada(),
     };
     let eq = crate::equipe::projetar_sessao_do_banco(&srv, &ator.pessoa, &s);
-    let gasto = crate::gasto::projetar_sessao_detalhe(&srv, &ator.pessoa, &s, &tabela_precos);
+    let mut gasto = crate::gasto::projetar_sessao_detalhe(&srv, &ator.pessoa, &s, &tabela_precos);
+    // : base do `%` do semanal 20x no fim de turno (calibrada pela conta 20x ou da config).
+    let base_20x = crate::gasto_semanal::base_semanal_20x(
+        srv.banco.pool_nucleo(),
+        srv.cfg.gasto.semanal_20x_usd,
+        crate::util::agora_unix(),
+    )
+    .await;
+    gasto.aplicar_semanal_20x(base_20x);
     let sess = &mut v["sessao"];
     if let Some(obj) = sess.as_object_mut() {
         obj.remove("sessao_mae");

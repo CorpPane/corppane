@@ -760,7 +760,41 @@ pub const SQL_NUCLEO_HOSPEDAGEM_MESMO_SITE: &str = include_str!(concat!(
     arquivo_migracao_hospedagem_mesmo_site_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO;
+// Hospedagem por caminho (decisão do Leo -): `hospedagem_config.host_hospedagem`,
+// um host só onde apps e publicados ficam em `/<nome>/`. NULL = modo subdomínio (o de antes).
+// Slot dado pela coordenação: 106.
+macro_rules! arquivo_migracao_hospedagem_por_caminho_nucleo {
+    () => {
+        "106-hospedagem-por-caminho.sql"
+    };
+}
+/// Versão (`user_version`) da hospedagem por caminho em `nucleo.db`.
+pub const VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO: u32 = 106;
+pub const NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO: &str =
+    arquivo_migracao_hospedagem_por_caminho_nucleo!();
+pub const SQL_NUCLEO_HOSPEDAGEM_POR_CAMINHO: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_hospedagem_por_caminho_nucleo!()
+));
+
+// Satélites da sincronização do Orquestrador antigo, fatias 2 e 3:
+// `legado_envios` (a fila `envios` que o `migrar-legado` descartou, como histórico) e
+// `legado_anexos` (arquivos e transcrições trazidos do antigo, só leitura). Entra depois da 106
+// (hospedagem por caminho).
+macro_rules! arquivo_migracao_legado_satelites_nucleo {
+    () => {
+        "107-legado-satelites.sql"
+    };
+}
+/// Versão (`user_version`) dos satélites da sincronização do legado em `nucleo.db`.
+pub const VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO: u32 = 107;
+pub const NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO: &str = arquivo_migracao_legado_satelites_nucleo!();
+pub const SQL_NUCLEO_LEGADO_SATELITES: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_legado_satelites_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -809,6 +843,8 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO,
     NOME_MIGRACAO_LEGADO_MAPA_NUCLEO,
     NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO,
+    NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+    NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1030,6 +1066,16 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO,
         nome: NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO,
         sql: SQL_NUCLEO_HOSPEDAGEM_MESMO_SITE,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+        nome: NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+        sql: SQL_NUCLEO_HOSPEDAGEM_POR_CAMINHO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO,
+        nome: NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
+        sql: SQL_NUCLEO_LEGADO_SATELITES,
     },
 ];
 
@@ -1340,6 +1386,19 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         nome: "hospedagem_config",
         trecho: Some("mesmo_site_aceito"),
     },
+    // Hospedagem por caminho: coluna `host_hospedagem` em `hospedagem_config` (106).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO,
+        tipo: "table",
+        nome: "hospedagem_config",
+        trecho: Some("host_hospedagem"),
+    },
+    // Satélites da sincronização do legado: `legado_anexos` (107).
+    sentinela(
+        VERSAO_MIGRACAO_LEGADO_SATELITES_NUCLEO,
+        "table",
+        "legado_anexos",
+    ),
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.
@@ -3077,6 +3136,18 @@ pub const INVENTARIO_TABELAS: &[RegistroTabela] = &[
         destino: DestinoBanco::Nucleo,
         origem_ts: false,
         observacao: "sincronização do Orquestrador antigo: relatório de cada rodada que gravou (104)",
+    },
+    RegistroTabela {
+        nome: "legado_envios",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "sincronização do Orquestrador antigo: a fila `envios` descartada no 10/12, como histórico só leitura (107)",
+    },
+    RegistroTabela {
+        nome: "legado_anexos",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "sincronização do Orquestrador antigo: arquivos e transcrições trazidos, base da fusão por arquivo (107)",
     },
 ];
 

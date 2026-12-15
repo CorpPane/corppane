@@ -15,6 +15,35 @@ export function aoReceber401(fn) {
   aoNaoAutenticado = fn;
 }
 
+// : leitura (GET/HEAD) com falha passageira repete com recuo 1..30 s (jitter 20%), um recuo
+// só para todas; `aoReconectando` liga o aviso. Mutação não repete; 503 S-44 do servidor é erro.
+export const RECUO_MS = Object.freeze([1000, 2000, 4000, 8000, 16000, 30000]);
+const rec = {};
+let falhas = 0;
+let proximaEm = 0;
+let esperando = 0;
+let aoRec = () => {};
+export function aoReconectando(fn) {
+  aoRec = fn || (() => {});
+}
+/** Testes: troca recuo, jitter e prazo total (padrão 10 min). */
+export function definirReconexao({ recuoMs = RECUO_MS, jitter = 0.2, prazoMs = 6e5 } = {}) {
+  Object.assign(rec, { recuoMs, jitter, prazoMs });
+  falhas = proximaEm = 0;
+}
+definirReconexao();
+export const reconectando = () => esperando > 0;
+export const ehFalhaPassageira = (e) => e instanceof ErroApi
+  && (e.rede || e.status === 502 || e.status === 504 || (e.status === 503 && (!e.doServidor || e.codigo === 'servico.iniciando')));
+
+const esperarMs = (ms, sinal) => new Promise((ok, falha) => {
+  const t = setTimeout(ok, ms);
+  sinal?.addEventListener('abort', () => {
+    clearTimeout(t);
+    falha(new DOMException('Aborted', 'AbortError'));
+  }, { once: true });
+});
+
 export function cabecalhosAuth(extra = {}) {
   const c = { ...extra };
   if (tokenEmMemoria) c.Authorization = `Bearer ${tokenEmMemoria}`;
@@ -40,6 +69,7 @@ export class ErroApi extends Error {
     this.detalhes = erro && erro.detalhes;
     this.rede = rede;
     this.esperarS = null;
+    this.doServidor = !!(erro && typeof erro === 'object' && typeof erro.codigo === 'string');
   }
 }
 
@@ -67,9 +97,50 @@ export function ehIndisponivel(e) {
 
 /**
  * Chamada JSON. `opcoes`: { metodo, corpo, chave (Idempotency-Key), sinal }.
- * Devolve { status, dados }. Lança ErroApi em erro HTTP/rede.
+ * Devolve { status, dados }. Lança ErroApi em erro HTTP/rede. GET/HEAD repete falha passageira.
  */
 export async function chamar(caminho, opcoes = {}) {
+  if (!/^(GET|HEAD)$/i.test(opcoes.metodo || 'GET')) return chamarEscrita(caminho, opcoes);
+  const inicio = Date.now();
+  let avisou = false;
+  try {
+    for (;;) {
+      try {
+        const r = await chamarUmaVez(caminho, opcoes);
+        falhas = proximaEm = 0;
+        return r;
+      } catch (e) {
+        if (!ehFalhaPassageira(e) || Date.now() - inicio >= rec.prazoMs) throw e;
+        if (!avisou) {
+          avisou = true;
+          if (++esperando === 1) aoRec(true);
+        }
+        const agora = Date.now();
+        if (agora >= proximaEm) {
+          const r = rec.recuoMs;
+          const base = Math.min(Math.max(r[Math.min(falhas++, r.length - 1)], (e.esperarS || 0) * 1e3), r[r.length - 1]);
+          proximaEm = agora + base + Math.floor(base * rec.jitter * Math.random());
+        }
+        await esperarMs(proximaEm - agora, opcoes.sinal);
+      }
+    }
+  } finally {
+    if (avisou && --esperando === 0) aoRec(false);
+  }
+}
+
+// : escrita com chave que bateu no teto por minuto com espera de até 5 s repete uma vez, com a mesma chave
+async function chamarEscrita(caminho, opcoes) {
+  try {
+    return await chamarUmaVez(caminho, opcoes);
+  } catch (e) {
+    if (!(e instanceof ErroApi) || e.status !== 429 || !opcoes.chave || !(e.esperarS > 0) || e.esperarS > 5) throw e;
+    await esperarMs(e.esperarS * 1e3, opcoes.sinal);
+    return chamarUmaVez(caminho, opcoes);
+  }
+}
+
+async function chamarUmaVez(caminho, opcoes) {
   const { metodo = 'GET', corpo, chave, sinal } = opcoes;
   const metodoNorm = String(metodo || 'GET').toUpperCase();
   const cab = cabecalhosAuth({ Accept: 'application/json' });

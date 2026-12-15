@@ -1264,6 +1264,47 @@ fn verificar_legado_pendente(pasta_bancos: &Path) -> Res<()> {
     Ok(())
 }
 
+/// : lê em sequência `nucleo.db`, `eventos.db` e `busca.db` (e os `-wal`) para o cache de
+/// páginas do sistema, antes de o SQLite abrir. Com o cache frio (depois de pressão de memória),
+/// o `PRAGMA quick_check` da subida lê as páginas fora de ordem e levava dezenas de segundos;
+/// com o arquivo já lido em sequência, leva menos de um. A conferência continua inteira: isto
+/// só antecipa a leitura. Devolve os bytes lidos; erro de leitura não impede a subida (o SQLite
+/// abre e confere como antes).
+///
+/// **Só antes de qualquer conexão SQLite deste processo nesses arquivos:** fechar um descritor
+/// do mesmo arquivo solta as travas POSIX que o SQLite tenha nele. Por isso quem chama é só o
+/// `executar`, logo depois da trava da pasta e antes do `Srv::novo`.
+pub fn aquecer_cache_bancos(pasta: &Path) -> u64 {
+    use std::io::Read;
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    for nome in [
+        "nucleo.db",
+        "nucleo.db-wal",
+        "eventos.db",
+        "eventos.db-wal",
+        "busca.db",
+        "busca.db-wal",
+    ] {
+        let caminho = pasta.join(nome);
+        // Só arquivo comum: link simbólico é recusado depois pelo próprio `abrir_conjunto`.
+        let comum = std::fs::symlink_metadata(&caminho).is_ok_and(|m| m.file_type().is_file());
+        if !comum {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(&caminho) else {
+            continue;
+        };
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n as u64,
+            }
+        }
+    }
+    total
+}
+
 impl Banco {
     pub fn abrir(pasta: &Path) -> Res<Banco> {
         Self::abrir_com_raiz(pasta, None)

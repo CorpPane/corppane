@@ -1,20 +1,50 @@
-/* Símbolos dos agentes (Leo): glifo 16–20 px em currentColor ao lado do nome do agente.
-   Módulo sob demanda: ligado por js/lazy/simbolos-agentes.js. Sem cor própria: herda a do texto,
-   então vale em toda paleta, clara e escura. */
+/* Símbolos dos agentes (Leo): 16–20 px em currentColor ao lado do nome do agente.
+   Módulo sob demanda: ligado por js/lazy/simbolos-agentes.js. Herda a cor do texto, então vale em
+   toda paleta, clara e escura; só o Claude leva o tom da marca. */
 .sim-ag { flex: none; width: 16px; height: 16px; min-width: 16px; max-width: 20px; vertical-align: -3px; overflow: visible; }
-.sim-ag-par { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+
+/* Espaço até o nome (Leo): 2,5 px entre a tinta do glifo e o texto, num lugar só. O JS corta
+   a folga do viewBox à direita (a tinta encosta na borda da caixa), então a caixa é a medida. */
+.sim-ag, .sim-ag-par { --sim-ag-espaco: 2.5px; }
+.sim-ag-par { display: inline-flex; align-items: center; gap: var(--sim-ag-espaco); min-width: 0; max-width: 100%; }
 .sim-ag-par > :last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
-/* Decoração das telas do pacote inicial: o símbolo é irmão anterior do texto. */
-.sim-ag[data-sim-de] { margin-inline-end: 6px; }
-.cs-meta > .sim-ag[data-sim-de] { margin-inline-end: -6px; align-self: center; }
-.perm-sessao > .sim-ag[data-sim-de] { margin-inline-end: -4px; }
-.conv-sub > .sim-ag[data-sim-de] { margin-inline-end: -4px; color: var(--texto-2); }
-.ma-chip > .sim-ag[data-sim-de] { width: 16px; height: 16px; margin-inline-end: -2px; }
+/* Decoração das telas do pacote inicial: o símbolo é irmão anterior do texto. O gap do pai, quando
+   ele é flex ou grade em linha, vem em data-sim-vao (o JS lê) e sai da margem: vale em qualquer pai. */
+.sim-ag[data-sim-de] { margin-inline-end: calc(var(--sim-ag-espaco) - var(--sim-ag-vao, 0px)); }
+.sim-ag[data-sim-vao="1"] { --sim-ag-vao: 1px; }
+.sim-ag[data-sim-vao="2"] { --sim-ag-vao: 2px; }
+.sim-ag[data-sim-vao="3"] { --sim-ag-vao: 3px; }
+.sim-ag[data-sim-vao="4"] { --sim-ag-vao: 4px; }
+.sim-ag[data-sim-vao="5"] { --sim-ag-vao: 5px; }
+.sim-ag[data-sim-vao="6"] { --sim-ag-vao: 6px; }
+.sim-ag[data-sim-vao="7"] { --sim-ag-vao: 7px; }
+.sim-ag[data-sim-vao="8"] { --sim-ag-vao: 8px; }
+.sim-ag[data-sim-vao="9"] { --sim-ag-vao: 9px; }
+.sim-ag[data-sim-vao="10"] { --sim-ag-vao: 10px; }
+.sim-ag[data-sim-vao="11"] { --sim-ag-vao: 11px; }
+.sim-ag[data-sim-vao="12"] { --sim-ag-vao: 12px; }
+.sim-ag[data-sim-vao="13"] { --sim-ag-vao: 13px; }
+.sim-ag[data-sim-vao="14"] { --sim-ag-vao: 14px; }
+.sim-ag[data-sim-vao="15"] { --sim-ag-vao: 15px; }
+.sim-ag[data-sim-vao="16"] { --sim-ag-vao: 16px; }
+
+/* O <select> de agente vai junto com o símbolo num campo próprio (num rótulo em grade o símbolo
+   caía numa linha só dele, acima do seletor). */
+.sim-ag-campo { display: inline-flex; align-items: center; gap: 0; min-width: 0; max-width: 100%; }
+.sim-ag-campo > select { flex: 1 1 auto; min-width: 0; }
+
+.cs-meta > .sim-ag[data-sim-de] { align-self: center; }
+.conv-sub > .sim-ag[data-sim-de] { color: var(--texto-2); }
 
 @container conversa (max-width: 620px) {
   .conv-sub > .sim-ag[data-sim-de] { display: none; }
 }
+
+/* Claude no laranja da marca (Leo, como a Ratoeira); os demais na cor do texto. O mesmo tom
+   passa de 3:1 contra o fundo claro e o escuro ganha um pouco mais de luz. */
+.sim-ag[data-sim-agente="claude"][data-sim-fonte="oficial"] { color: #d97757; }
+:root[data-tema="escuro"] .sim-ag[data-sim-agente="claude"][data-sim-fonte="oficial"] { color: #e08c70; }
 
 @media (forced-colors: active) {
   .sim-ag { color: CanvasText; }

@@ -167,7 +167,7 @@ pub fn registrar_motor_revisor(pasta_dados: &Path, motor: Arc<dyn MotorRevisor>)
     }
 }
 
-fn motor_de(nucleo: &NucleoDominio) -> Option<Arc<dyn MotorRevisor>> {
+pub(crate) fn motor_de(nucleo: &NucleoDominio) -> Option<Arc<dyn MotorRevisor>> {
     MOTORES
         .lock()
         .ok()

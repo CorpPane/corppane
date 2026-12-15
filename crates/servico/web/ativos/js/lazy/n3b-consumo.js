@@ -6,12 +6,18 @@
 // GET /api/v1/config/agentes/consumo e GET /api/orq/gasto. Zero segredos na tela.
 
 import { estado, ouvir, sinalAreaAtual, vistaVisivel, souAdmin } from '../estado.js';
-import { textoGastoCurto, tokensCurto, dolar } from '../util.js';
+import { textoGastoCurto, tokensCurto, dolar, rotuloAgenteModelo, pctSemana, pctSemanaDe } from '../util.js';
 import { comSimbolo } from './simbolos-agentes.js';
 import {
   garantirCss, ler, listaDe, num, quando, T, pegar, qs, enc, segmentado, barra, faixaUso,
   avatarDe, linkConversa, blocoErroN3b, carregando, h, botao, limpar, txt,
 } from './n3b-base.js';
+
+/** Leo: o modelo curto ("hydrogen", "Opus 5.5") ao lado do símbolo; o id inteiro na dica. */
+function rotuloCurto(agente, modelo) {
+  const r = rotuloAgenteModelo(agente, modelo);
+  return h('span', r.dica ? { title: r.dica, 'aria-label': r.dica } : {}, r.texto);
+}
 
 export const ABAS_CONSUMO = [['limites', 'Limites'], ['tokens', 'Tokens'], ['conversas', 'Conversas'], ['time', 'Time']];
 export const JANELAS = [['7', '7 dias'], ['30', '30 dias'], ['90', '90 dias']];
@@ -27,6 +33,11 @@ export function custoTotal(custos) {
   const usd = listaDe({ c: custos }, 'c').find((c) => txt(c.moeda).toUpperCase() === 'USD');
   return usd ? num(usd.custo_micros) / 1e6 : null;
 }
+
+/** : o `gasto` sem a régua, para o texto curto não repetir o `%` que já tem coluna própria. */
+const semRegua = (g) => (g && g.semanal_20x ? { ...g, semanal_20x: null } : g);
+/** Bloco "% da semana de uma conta 20x" (equivalente, mesma régua para qualquer conta); some sem base. */
+const blocoSemana20x = (p) => (p ? h('div.n3b-num', { 'data-semana-20x': '1' }, h('strong.num', p), h('span.apoio', 'da semana de uma conta 20x (equivalente)')) : null);
 
 const pctGrupo = (g, janela) => num(janela === '5h' ? g.uso_5h_pct : g.uso_semanal_pct);
 
@@ -147,6 +158,7 @@ export class VistaConsumo {
         h('div.n3b-num', h('strong.num', tokensCurto(num(t.tokens_cache_lida))), h('span.apoio', 'lidos do cache')),
         h('div.n3b-num', h('strong.num', String(num(t.sessoes))), h('span.apoio', 'conversas')),
         custo != null ? h('div.n3b-num', h('strong.num', dolar(custo) || 'US$ 0,00'), h('span.apoio', 'custo (chave de API)')) : null,
+        custo != null && d.semanal_20x && num(d.semanal_20x.usd) > 0 ? blocoSemana20x(pctSemana((custo / num(d.semanal_20x.usd)) * 100)) : null,
         h('p.apoio.n3b-resumo-frase', `${txt(d.de)} a ${txt(d.ate)} (UTC)${this.aba === 'time' ? ' · toda a instalação' : ' · só tuas'}`)),
       linhas.length ? h('div.n3b-tabela-wrap', h('table.n3b-tabela',
         h('thead', h('tr', h('th', (AGRUPAR.find(([id]) => id === this.agrupar) || [, ''])[1].replace('Por ', '')), h('th.num', 'Tokens'), h('th.n3b-col-autor', 'Participação'), h('th.num', 'Conversas'))),
@@ -164,16 +176,21 @@ export class VistaConsumo {
   renderConversas(d) {
     const pedidos = listaDe(d, 'por_pedido').slice().sort((a, b) => num(b.gasto && b.gasto.tokens_total) - num(a.gasto && a.gasto.tokens_total)).slice(0, 25);
     const modelos = listaDe(d, 'por_modelo');
+    const base = d.semanal_20x && num(d.semanal_20x.usd) > 0 ? d.semanal_20x : null;
+    const temBase = Boolean(base);
     return h('div.n3b-corpo',
-      h('div.n3b-resumo-scripts', h('div.n3b-num', h('strong.num', textoGastoCurto(d.total) || '0 tok'), h('span.apoio', 'nesta área'))),
+      h('div.n3b-resumo-scripts', h('div.n3b-num', h('strong.num', textoGastoCurto(semRegua(d.total)) || '0 tok'), h('span.apoio', 'nesta área')),
+        blocoSemana20x(pctSemanaDe(d.total, d.semanal_20x || (d.total && d.total.semanal_20x)))),
       modelos.length ? h('section.n3b-sec', h('h2', 'Por modelo'), h('ul.orq-mini-lista', modelos.map((m) => h('li', h('span.mono', txt(m.modelo)), h('span', textoGastoCurto(m) || '—'))))) : null,
       h('section.n3b-sec', h('h2', 'Conversas que mais gastaram'),
         pedidos.length ? h('div.n3b-tabela-wrap', h('table.n3b-tabela',
-          h('thead', h('tr', h('th', 'Conversa'), h('th.n3b-col-autor', 'Agente'), h('th.num', 'Gasto'))),
+          h('thead', h('tr', h('th', 'Conversa'), h('th.n3b-col-autor', 'Agente'), h('th.num', 'Gasto'),
+            temBase ? h('th.num', { title: 'Custo ÷ semana de uma conta Claude Max 20x (equivalente, mesma régua para qualquer conta)' }, 'Semana 20x') : null)),
           h('tbody', pedidos.map((p) => h('tr', { 'data-sessao': txt(p.sessao) },
             h('td', linkConversa(p.sessao, txt(p.titulo, `conversa #${txt(p.sessao)}`))),
-            h('td.n3b-col-autor', comSimbolo(txt(p.agente), h('span.mono', `${txt(p.agente)}${p.modelo ? ` · ${txt(p.modelo)}` : ''}`))),
-            h('td.num', textoGastoCurto(p.gasto) || '—')))))) : h('p.apoio', 'Nenhuma conversa com gasto registrado nesta área.')));
+            h('td.n3b-col-autor', comSimbolo(txt(p.agente), rotuloCurto(p.agente, p.modelo))),
+            h('td.num', textoGastoCurto(semRegua(p.gasto)) || '—'),
+            temBase ? h('td.num', { 'data-semana-20x': '1' }, pctSemanaDe(p.gasto, base) || '—') : null))))) : h('p.apoio', 'Nenhuma conversa com gasto registrado nesta área.')));
   }
 }
 

@@ -4,7 +4,7 @@
 // Contadores nas abas sinalizam pedidos pendentes (Navegadores, Conectores e Chaves).
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, ouvir, logado, vistaVisivel } from '../estado.js';
+import { estado, ouvir, logado, vistaVisivel, rotuloNo } from '../estado.js';
 import { txt } from '../util.js';
 import { VistaNos } from './nos.js';
 import { carregarCssN4 } from './n4t-comum.js';
@@ -226,7 +226,7 @@ export class VistaConexoes {
       h('span.apoio', 'Rede:'),
       ...nos.slice(0, 12).map((n) => {
         const id = txt(n.no);
-        return RE_NO.test(id) ? botao(txt(n.maquina, id), { classe: 'pequeno fantasma', icone: 'globo', 'data-rede-no': id, rotuloAria: `Rede da máquina ${txt(n.maquina, id)}` }, () => this.definirSubvista(`rede:${id}`, true)) : null;
+        return RE_NO.test(id) ? botao(rotuloNo(n) || id, { classe: 'pequeno fantasma', icone: 'globo', 'data-rede-no': id, rotuloAria: `Rede da máquina ${rotuloNo(n) || id}` }, () => this.definirSubvista(`rede:${id}`, true)) : null;
       }));
   }
 

@@ -22,8 +22,13 @@ desktop/
 ├── ci/
 │   ├── windows-release.yml                   # Workflow CI Windows 11 MSVC (zero devtools, <= 35 MB, Minisign, SAC/CA D7, cargo-deny)
 │   └── ultima-versao-seq.txt                 # Sequencia monotonica versionada para anti-downgrade no release Windows
+├── build.rs                                  # AppManifest::commands com os 34 comandos (paridade com permissions/)
+├── icons/                                    # Icones do app e da bandeja (bundle NSIS)
 ├── src/
-│   └── README-D2C.md                         # Blueprint dos 7 modulos Rust para ligacao D2-C pos-G0 (onde: pc)
+│   ├── main.rs                               # Entrada, guarda de partida, instancia unica, core na bandeja
+│   ├── janela.rs                             # Janela principal sob demanda, navegacao presa ao portal, bandeja
+│   ├── ipc_comandos.rs                       # Os 34 comandos nucleo_* (5 ligados, 29 respondem 501)
+│   └── README-D2C.md                         # Blueprint dos 7 modulos e estado das fatias D2-C
 └── README.md
 ```
 

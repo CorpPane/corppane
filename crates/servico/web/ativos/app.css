@@ -1325,8 +1325,7 @@ progress.uso-critico::-moz-progress-bar { background: var(--erro); }
   padding: 4px 12px; border: 0; border-top: 1px solid var(--linha); background: var(--campo);
   text-align: left; font-size: var(--t-apoio); color: var(--texto-2);
 }
-/* W-4 / W-10 / TW-1: a faixa do plano é alvo de toque; vem depois da regra
-   base (mesma especificidade) para vencer os 36px. Cromo em 390×844 ≤ 120px. */
+/* W-4 / W-10 / TW-1: faixa do plano é alvo de toque (depois da base, vence os 36px). */
 @media (max-width: 720px), (pointer: coarse) {
   .plano-faixa { min-height: 40px; }
 }
@@ -1349,6 +1348,8 @@ progress.uso-critico::-moz-progress-bar { background: var(--erro); }
 .lt-anteriores { align-self: center; }
 /* W-28 / TW-15 (rodada 004): sem content-visibility nos itens. Só contenção de estilo. */
 .linha-tempo > :not(.lt-anteriores):not(.esqueleto) { contain: style; }
+/* : item da linha do tempo nunca encolhe (o.bloco-fer sumia); quem rola é ela. */
+.linha-tempo > * { flex-shrink: 0; }
 /* Folga interna para o anel de foco de W-5 (2px + 2px de afastamento). */
 .linha-tempo > .turno-agente { padding: 4px; margin: -4px; }
 .linha-tempo > details.raciocinio { padding-top: 4px; padding-bottom: 4px; padding-right: 4px; margin-top: -2px; margin-bottom: -2px; margin-right: -4px; }
@@ -2138,8 +2139,7 @@ button.ma-chip:hover { background: var(--realce); border-color: var(--foco); }
   }
 }
 
-/* W-4: todo <input>, <select> e <textarea> com 16px em ≤ 720px. Fica no fim
-   e repete os seletores mais específicos para vencer por ordem e especificidade. */
+/* W-4: campos com 16px em ≤ 720px (no fim, para vencer por ordem e especificidade). */
 @media (max-width: 720px) {
   input, select, textarea, .campo, input.campo, select.campo, textarea.campo,
   .comp-texto, .comp-ajustes select.campo, .compor-sel, .compor-pasta, .compor-texto { font-size: 16px; }

@@ -112,6 +112,12 @@ describe('0. Trava Faixa 1 <= 0 B, módulos lazy, TW-16/PS-C4 e Bricolage', () =
 // 1. P0 (#6) — Filha esperando ok não some
 // ---------------------------------------------------------------------------
 describe('1. P0 (#6) · Esperando ok em Por ti, listas (veto Concluídas) e badge da mãe', () => {
+  test('Leo #5834: motivo `duvida` vira "Esperando ok · Dúvida" (não "Aprovação")', () => {
+    assert.equal(lembMod.rotuloEsperandoOk('duvida'), 'Esperando ok · Dúvida');
+    assert.equal(lembMod.rotuloEsperandoOk('aprovacao'), 'Esperando ok · Aprovação');
+    assert.equal(lembMod.rotuloEsperandoOk(''), 'Esperando ok');
+  });
+
   test('coletarEsperandoOk reúne entregas pronta/falhou + sessões esperando_ok e deduplica contra envios', () => {
     const itens = portiN3a.coletarEsperandoOk({
       orqEstado: {
@@ -591,6 +597,43 @@ describe('6. P1 (#3) · Topo compacto desktop (Aberta por + pasta + Ligadas + Ar
       assert.match(css, /@container conversa \(min-width: 621px\)/);
       assert.match(css, /@container conversa \(max-width: 620px\)/);
       assert.match(css, /\.conv-mae-slot\s*\{\s*display:\s*none;/);
+      c.fechar();
+    } finally {
+      des();
+    }
+  });
+
+  test('#5704: topo mostra aviso discreto quando o agente não tem a classe pedida', () => {
+    const des = montarDom();
+    try {
+      limparEstado();
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-topo-5704', raiz, {});
+      c.info = {
+        ...c.info,
+        agente: 'antigravity',
+        modo: { classe: 'automatico' },
+        modo_rebaixado: {
+          agente: 'antigravity',
+          pedida: 'sem_permissao',
+          efetiva: 'automatico',
+          aviso: "modo automático: este agente não tem 'sem permissão'",
+        },
+      };
+      topoMod.ligarTopoConversa(c);
+      topoMod.atualizarTopoConversa(c);
+      const bar = raiz.querySelector('[data-n3a-topo="1"]');
+      const aviso = bar.querySelector('[data-modo-rebaixado]');
+      assert.ok(aviso, 'aviso de rebaixamento no topo');
+      assert.equal(aviso.getAttribute('data-modo-rebaixado'), 'automatico');
+      assert.match(aviso.textContent, /modo automático: este agente não tem 'sem permissão'/);
+      assert.equal(bar.querySelector('[data-acesso-total]'), null, 'sem selo de acesso total');
+
+      // Modo trocado depois (a classe atual não é mais a rebaixada): o aviso some.
+      c.info = { ...c.info, modo: { classe: 'pergunta_sempre' } };
+      topoMod.atualizarTopoConversa(c);
+      assert.equal(bar.querySelector('[data-modo-rebaixado]'), null, 'aviso some quando o modo muda');
       c.fechar();
     } finally {
       des();

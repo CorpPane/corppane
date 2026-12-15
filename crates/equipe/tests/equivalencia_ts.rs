@@ -14,10 +14,11 @@ use nucleo_equipe::benchmarks::{
     ESPECIALIDADES, EntradaBenchmarkManual, EntradaRanking, EntradaRankingEnriquecida,
     FuncionarioModeloRef, ItemReserva, OpcoesAgentes, OpcoesResolverModelo, PerfilBenchmark,
     ResolucaoModelo, benchmark_padrao, com_agente_conhecido, custo_blended, dividir_modelo,
-    esforco_que_cabe, familia_de, garantir_migracao_gemini_neon, garantir_migracao_revisao_sem_grok,
-    indice_eficiencia, ler_limitados, ler_opcoes_agentes, listar_benchmarks, nivel_esforco,
-    normalizar_id_modelo, ordenar_ranking_por_perfil, parsear_artificial_analysis,
-    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
+    esforco_que_cabe, familia_de, garantir_migracao_gemini_neon,
+    garantir_migracao_revisao_sem_grok, indice_eficiencia, ler_limitados, ler_opcoes_agentes,
+    listar_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
+    parsear_artificial_analysis, problema_na_escolha, reserva_do_funcionario, resolver_modelo,
+    resolver_proposta_benchmark,
 };
 use nucleo_equipe::empresa::{
     EntradaConfigEmpresa, EntradaFuncionario, EntradaModeloFuncionario, EntradaPessoa,
@@ -678,6 +679,45 @@ async fn memorias_fts5_busca_disputa_resolucao_e_reconstrucao_busca() -> Res {
     assert_eq!(est.disputas.len(), 1);
     assert_eq!(est.disputas[0].antiga.as_ref().map(|a| a.id), Some(m1.id));
 
+    // DeepSeek 1214 #15: no modo normal, com mais de 120 memórias ativas mais novas que a antiga,
+    // ela sai do SELECT e a disputa ainda tem de trazer `antiga`. A ordem é fixada à mão: antiga,
+    // depois as 120 de recheio, depois a nova em disputa.
+    sqlx::query("UPDATE memorias SET atualizado_em = CASE id WHEN ?1 THEN ?2 ELSE ?3 END WHERE id IN (?1, ?4)")
+        .bind(m1.id)
+        .bind(t0 - 1)
+        .bind(t0 + 1_000)
+        .bind(m2.id)
+        .execute(&conj.nucleo.pool)
+        .await?;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120) \
+         INSERT INTO memorias (escopo, escopo_id, tipo, titulo, conteudo, confianca, estado, \
+                               criado_em, atualizado_em, area_id) \
+         SELECT 'global', '', 'fato', 'Recheio ' || i, 'x', 'aprendida', 'ativa', ?1, ?1, \
+                (SELECT area_id FROM memorias WHERE id = ?2) \
+           FROM n",
+    )
+    .bind(t0 + 500)
+    .bind(m1.id)
+    .execute(&conj.nucleo.pool)
+    .await?;
+    let est = svc
+        .estado_empresa(&p_tela.email, &OpcoesAgentes::new(), false, t0 + 200)
+        .await?;
+    assert!(
+        !est.memorias.iter().any(|m| m.id == m1.id),
+        "a antiga ainda cabe nas 120"
+    );
+    let disputa = est
+        .disputas
+        .iter()
+        .find(|d| d.memoria.id == m2.id)
+        .ok_or("a disputa sumiu do estado")?;
+    assert_eq!(disputa.antiga.as_ref().map(|a| a.id), Some(m1.id));
+    sqlx::query("DELETE FROM memorias WHERE titulo LIKE 'Recheio %'")
+        .execute(&conj.nucleo.pool)
+        .await?;
+
     // 3. Resolver disputa aceitando a nova substitui a antiga e atualiza FTS5
     svc.resolver_disputa_memoria(&p_tela, m2.id, "aceitar_nova", t0 + 300)
         .await?;
@@ -1268,10 +1308,11 @@ async fn migracao_revisao_sem_grok_concorrencia_wal_proposta_e_json_ts() -> Res 
     .bind(t0)
     .execute(&conj_prop.nucleo.pool)
     .await?;
-    let err_prop = resolver_proposta_benchmark(&conj_prop.nucleo.pool, "revisao_cross", true, t0 + 50)
-        .await
-        .err()
-        .ok_or("proposta legada de grok deveria ser rejeitada com 404")?;
+    let err_prop =
+        resolver_proposta_benchmark(&conj_prop.nucleo.pool, "revisao_cross", true, t0 + 50)
+            .await
+            .err()
+            .ok_or("proposta legada de grok deveria ser rejeitada com 404")?;
     assert_eq!(err_prop.status, 404);
     conj_prop.fechar().await;
 
@@ -1289,15 +1330,24 @@ async fn migracao_revisao_sem_grok_concorrencia_wal_proposta_e_json_ts() -> Res 
     .execute(&conj_ts.nucleo.pool)
     .await?;
     let res_ts = garantir_migracao_revisao_sem_grok(&conj_ts.nucleo.pool, t0 + 500).await?;
-    assert!(!res_ts.mudou, "JSON sem grok vindo do TS não deve reportar mudou=true");
+    assert!(
+        !res_ts.mudou,
+        "JSON sem grok vindo do TS não deve reportar mudou=true"
+    );
     assert_eq!(res_ts.benchmarks, 0);
     let (ranking_apos, atualizado_apos): (String, i64) = sqlx::query_as(
         "SELECT ranking, atualizado_em FROM benchmarks WHERE especialidade = 'revisao_cross'",
     )
     .fetch_one(&conj_ts.nucleo.pool)
     .await?;
-    assert_eq!(atualizado_apos, t_orig, "não deve fazer UPDATE cosmético em atualizado_em");
-    assert_eq!(ranking_apos, json_ts_sem_grok, "não deve reescrever JSON intacto vindo do TS");
+    assert_eq!(
+        atualizado_apos, t_orig,
+        "não deve fazer UPDATE cosmético em atualizado_em"
+    );
+    assert_eq!(
+        ranking_apos, json_ts_sem_grok,
+        "não deve reescrever JSON intacto vindo do TS"
+    );
     conj_ts.fechar().await;
     Ok(())
 }

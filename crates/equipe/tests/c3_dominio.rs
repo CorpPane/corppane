@@ -1902,6 +1902,19 @@ fn c3_28_a_c3_32_ajudante_envelope_matriz_6x15_validadores_e_systemd() -> Res {
         assert!(validar_requisicao_ajudante(&r_ruim, &ctx).is_err());
     }
 
+    // C11-36.1 (DeepSeek 1214 #27): `hash_sha256` só acompanha `lote_rel`; com `itens`
+    // no quadro é campo incompatível.
+    let mut r_itens_hash = req_as_delta_ok.clone();
+    if let AcaoAjudante::RedeAplicar { hash_sha256, .. } = &mut r_itens_hash.acao {
+        *hash_sha256 = Some("ab".repeat(32));
+    }
+    assert_eq!(
+        validar_requisicao_ajudante(&r_itens_hash, &ctx)
+            .err()
+            .map(|e| e.codigo),
+        Some("ajudante.campo_incompativel_modo".to_owned())
+    );
+
     // coleta_rede: só rede_ler (contadores/estado) com grava_ajudante_operacoes == false
     let req_coleta = RequisicaoAjudante {
         v: 1,

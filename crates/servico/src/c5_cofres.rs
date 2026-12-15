@@ -120,8 +120,9 @@ use nucleo_arquivos_eventos::c5::repositorio::{
 use nucleo_arquivos_eventos::c5::{ErroC5, PapelConta, TipoAtor as TipoAtorC5};
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::cofre::EscopoCofre;
+use nucleo_fundacao::confinado::openat2_confinado;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fstat, openat, openat2, statat,
+    AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fstat, openat, statat,
 };
 use rustix::io::Errno;
 use serde::Deserialize;
@@ -2167,7 +2168,7 @@ fn varrer_area(raiz: &Path) -> Result<Varredura, ErroApi> {
         } else {
             pai_rel.as_str()
         };
-        let Ok(dir_fd) = openat2(
+        let Ok(dir_fd) = openat2_confinado(
             &raiz_fd,
             alvo,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -2263,7 +2264,7 @@ fn eh_script(nome_min: &str) -> bool {
 /// Lê o arquivo confinado (regular, ≤ 1 MiB, UTF-8, sem NUL) num buffer zerado ao sair e anota
 /// só nomes. O valor de cada linha só é olhado para saber se está vazio ou se é referência.
 fn ler_e_anotar(raiz_fd: &rustix::fd::OwnedFd, rel: &str, env: bool, out: &mut Varredura) {
-    let Ok(fd) = openat2(
+    let Ok(fd) = openat2_confinado(
         raiz_fd,
         rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -2536,6 +2537,418 @@ async fn nomes_registrados(q: &Quem<'_>) -> Result<HashSet<String>, ErroApi> {
         .await
         .map_err(erro_c5)?;
     Ok(chaves.into_iter().map(|k| k.nome).collect())
+}
+
+// ------------------------------------------------------------ operador local
+
+/// O que o `servico operar cofre gravar` faria ou fez com a chave (nunca o valor).
+fn saida_cofre_operador(meta: &ChaveMetadados, acao: &str) -> Value {
+    json!({
+        "ok": true,
+        "nome": meta.nome,
+        "escopo": meta.escopo.as_str(),
+        "versao": meta.etag,
+        "acao": acao,
+    })
+}
+
+/// `servico operar cofre gravar --nome X --escopo pessoal|time [--substituir]`: grava um
+/// segredo no cofre local do núcleo pelo mesmo repositório da tela (`salvar_chave_cofre` do
+/// `POST /conexoes/chaves`, ou `rotacionar_valor_chave` do `PUT /conexoes/chaves/{id}` com
+/// `--substituir`), com a prova Nível 3 gerada pelo operador local (`conexoes.chaves.criar` ou
+/// `conexoes.chaves.trocar`, o mesmo `alvo` das rotas, sem o valor). A pessoa do operador é a
+/// titular da chave `pessoal`; `time` pede administradora, que o operador já exige.
+///
+/// O valor chega só pela entrada padrão do cliente (nunca como argumento), fica em `Zeroizing`
+/// até a cifra e não volta em resposta, erro, auditoria nem log: a saída leva só nome, escopo,
+/// versão (o `etag` da chave, que muda a cada gravação) e se criou ou substituiu. O nome passa
+/// por `validar_nome_chave` do C5 e o valor por `validar_valor_segredo` (uma linha, até 8 KiB).
+/// Sem `--substituir`, nome que já existe no escopo dá `409 chave.ja_existe`, sem gravar.
+///
+/// O cofre de destino é o cofre local (`local_hkdf`) do escopo: o pessoal da pessoa ou o do
+/// time, o de menor `prioridade` (a mesma ordem da resolução por nome); sem ele, `409
+/// cofre.sem_cofre_local` (crie pela tela). `ensaiar` confere tudo e diz o que faria.
+pub(crate) async fn gravar_pelo_operador(
+    srv: &Srv,
+    nucleo: &Arc<NucleoDominio>,
+    pessoa: &str,
+    dados: &Value,
+    valor: Zeroizing<String>,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    if let Some(app) = dados["escopo"]
+        .as_str()
+        .map(str::trim)
+        .and_then(|e| e.strip_prefix("app:"))
+    {
+        return gravar_app_pelo_operador(srv, nucleo, pessoa, app, dados, valor, ensaiar).await;
+    }
+    let nome = nome_chave(dados["nome"].as_str().unwrap_or("").trim())?;
+    let escopo = match dados["escopo"].as_str().map(str::trim) {
+        Some("pessoal") => EscopoChaveC5::Pessoal,
+        Some("time") => EscopoChaveC5::Time,
+        _ => {
+            return Err(ErroApi::invalido(
+                "--escopo é pessoal, time ou app:<app> (restrito, pela tela).",
+            ));
+        }
+    };
+    let substituir = dados["substituir"].as_bool().unwrap_or(false);
+    if valor.is_empty() {
+        return Err(ErroApi::invalido(
+            "Valor vazio: mande o segredo pela entrada padrão.",
+        ));
+    }
+    valor_segredo(&valor)?;
+    let pessoa = pessoa.trim().to_ascii_lowercase();
+    let eh_pessoal = escopo == EscopoChaveC5::Pessoal;
+    let dono = if eh_pessoal {
+        pessoa.clone()
+    } else {
+        "_".to_owned()
+    };
+    let mut ctx = ContextoAutorizacaoC5::admin_valido(false);
+    ctx.autenticado_por_cookie = false;
+    ctx.papel_area = None;
+    let cofre = nucleo
+        .c5
+        .listar_cofres_visiveis(&ctx, &pessoa)
+        .await
+        .map_err(erro_c5)?
+        .into_iter()
+        .filter(|c| c.provedor == ProvedorCofre::LocalHkdf)
+        .filter(|c| match escopo {
+            EscopoChaveC5::Pessoal => {
+                c.escopo == EscopoCofreC5::Pessoal
+                    && c.dono_pessoa
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&pessoa))
+            }
+            _ => c.escopo == EscopoCofreC5::Time,
+        })
+        .min_by(|a, b| (a.prioridade, &a.id).cmp(&(b.prioridade, &b.id)))
+        .ok_or_else(|| {
+            ErroApi::novo(
+                409,
+                "cofre.sem_cofre_local",
+                "Não há cofre local deste escopo; crie o cofre pela tela antes.",
+                false,
+            )
+        })?;
+    let existente: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, etag, tipo_valor FROM chaves_cofre \
+          WHERE nome = ?1 AND escopo = ?2 AND dono_ou_app_id = ?3",
+    )
+    .bind(&nome)
+    .bind(escopo.as_str())
+    .bind(&dono)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler chaves_cofre: {e}")))?;
+    match (&existente, substituir) {
+        (Some(_), false) => {
+            return Err(ErroApi::novo(
+                409,
+                "chave.ja_existe",
+                "Já existe uma chave com este nome neste escopo; use --substituir para trocar o valor.",
+                false,
+            )
+            .com_detalhes(json!({ "nome": nome, "escopo": escopo.as_str() })));
+        }
+        (Some((_, _, tipo)), true) if tipo != TipoValorChave::SecretoLocal.as_str() => {
+            return Err(ErroApi::novo(
+                409,
+                "chave.cofre_externo",
+                "A chave existente aponta para cofre externo; troque pela tela.",
+                false,
+            ));
+        }
+        _ => {}
+    }
+    if ensaiar {
+        let acao_ensaio = if existente.is_some() {
+            "substituiria"
+        } else {
+            "criaria"
+        };
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "nome": nome,
+            "escopo": escopo.as_str(),
+            "cofre_id": cofre.id,
+            "acao": acao_ensaio,
+        }));
+    }
+    let agora = agora_s();
+    let meta = if let Some((chave_id, etag, _)) = existente {
+        let alvo = json!({ "chave_id": chave_id });
+        crate::c3_pessoas::prova_nivel3_operador_local(
+            srv,
+            nucleo,
+            &pessoa,
+            ACAO_CHAVE_TROCAR,
+            &alvo,
+        )
+        .await?;
+        ctx.nivel3_confirmado = true;
+        let cas = CasChave {
+            chave_id: &chave_id,
+            etag_base: &etag,
+            agora_s: agora,
+        };
+        let meta = nucleo
+            .c5
+            .rotacionar_valor_chave(&ctx, &pessoa, eh_pessoal, &nucleo.cofre, &valor, &cas)
+            .await
+            .map_err(erro_chave)?;
+        drop(valor);
+        saida_cofre_operador(&meta, "substituida")
+    } else {
+        // O mesmo `alvo` do `POST /conexoes/chaves` (nunca o valor).
+        let dono_alvo: Option<&str> = eh_pessoal.then_some(pessoa.as_str());
+        let alvo = json!({
+            "nome": nome,
+            "escopo": escopo.as_str(),
+            "cofre_id": cofre.id,
+            "dono_ou_app_id": dono_alvo,
+        });
+        crate::c3_pessoas::prova_nivel3_operador_local(
+            srv,
+            nucleo,
+            &pessoa,
+            ACAO_CHAVE_CRIAR,
+            &alvo,
+        )
+        .await?;
+        ctx.nivel3_confirmado = true;
+        let mut valor = valor;
+        let mut pedido = PedidoSalvarChave {
+            nome,
+            escopo,
+            dono_ou_app_id: eh_pessoal.then(|| pessoa.clone()),
+            cofre_id: cofre.id,
+            valor: std::mem::take(&mut *valor),
+            servico: String::new(),
+            finalidade: String::new(),
+            expira_em: None,
+        };
+        let r = nucleo
+            .c5
+            .salvar_chave_cofre(&ctx, &pessoa, eh_pessoal, &nucleo.cofre, &pedido, agora)
+            .await;
+        pedido.valor.zeroize();
+        saida_cofre_operador(&r.map_err(erro_c5)?, "criada")
+    };
+    Ok(meta)
+}
+
+/// `cofre gravar --escopo app:<app>`: grava no cofre do app (`chaves_cofre` de escopo
+/// `app`, `dono_ou_app_id = <app>`, cifra HKDF no escopo `app:<app>`), onde o `app publicar`
+/// confere as chaves obrigatórias e o C6 abre as dos `app_timer`. Mesmas regras do escopo
+/// pessoal/time: valor só pela entrada padrão, `--substituir` explícito, prova Nível 3 do
+/// operador na ação da tela, `409 chave.ja_existe`, `409 cofre.sem_cofre_local` (o cofre local
+/// do time guarda as chaves de app, como na tela e no `chaves importar`).
+///
+/// O app tem de existir: registrado no núcleo, ou com `--manifesto` cujo `nome` é o app
+/// (`c4_apps::app_para_chave_do_operador`). O nome tem de estar declarado no manifesto, salvo o
+/// reservado [`crate::c4_apps::NOME_CHAVE_IDENTIDADE_APP`]: o segredo de identidade com que o
+/// processo vivo do app já valida (`app publicar` o adota em vez de gerar outro; com o app já
+/// registrado, passa a valer na hora). Esse valor tem de ter ao menos 32 bytes.
+async fn gravar_app_pelo_operador(
+    srv: &Srv,
+    nucleo: &Arc<NucleoDominio>,
+    pessoa: &str,
+    app: &str,
+    dados: &Value,
+    valor: Zeroizing<String>,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    use nucleo_subir::c4::ciclo_vida_e_ponte::validar_nome_chave_app;
+    use nucleo_subir::c4::manifesto_e_acesso::MIN_SEGREDO_HMAC_BYTES;
+    let nome = nome_chave(dados["nome"].as_str().unwrap_or("").trim())?;
+    let substituir = dados["substituir"].as_bool().unwrap_or(false);
+    let manifesto = dados["manifesto"].as_str().filter(|m| !m.is_empty());
+    let (slug, declaradas, registrado) =
+        crate::c4_apps::app_para_chave_do_operador(nucleo, app, manifesto.map(str::as_bytes))
+            .await?;
+    let identidade = nome == crate::c4_apps::NOME_CHAVE_IDENTIDADE_APP;
+    if !identidade {
+        if validar_nome_chave_app(&nome).is_err() {
+            return Err(ErroApi::invalido(
+                "Nome de chave de app inválido ou reservado (NUCLEO_*).",
+            ));
+        }
+        if !declaradas.contains(&nome) {
+            let mut lista: Vec<&String> = declaradas.iter().collect();
+            lista.sort();
+            return Err(ErroApi::novo(
+                409,
+                "app.chave_nao_declarada",
+                "A chave não está declarada no manifesto do app.",
+                false,
+            )
+            .com_detalhes(json!({ "app": slug, "nome": nome, "declaradas": lista })));
+        }
+    }
+    if valor.is_empty() {
+        return Err(ErroApi::invalido(
+            "Valor vazio: mande o segredo pela entrada padrão.",
+        ));
+    }
+    valor_segredo(&valor)?;
+    if identidade && valor.len() < MIN_SEGREDO_HMAC_BYTES {
+        return Err(ErroApi::invalido(
+            "O segredo de identidade do app tem de ter ao menos 32 bytes.",
+        ));
+    }
+    let pessoa = pessoa.trim().to_ascii_lowercase();
+    let mut ctx = ContextoAutorizacaoC5::admin_valido(false);
+    ctx.autenticado_por_cookie = false;
+    ctx.papel_area = None;
+    let cofre = nucleo
+        .c5
+        .listar_cofres_visiveis(&ctx, &pessoa)
+        .await
+        .map_err(erro_c5)?
+        .into_iter()
+        .filter(|c| c.provedor == ProvedorCofre::LocalHkdf && c.escopo == EscopoCofreC5::Time)
+        .min_by(|a, b| (a.prioridade, &a.id).cmp(&(b.prioridade, &b.id)))
+        .ok_or_else(|| {
+            ErroApi::novo(
+                409,
+                "cofre.sem_cofre_local",
+                "Não há cofre local do time (que guarda as chaves de app); crie pela tela antes.",
+                false,
+            )
+        })?;
+    let existente: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, etag, tipo_valor FROM chaves_cofre \
+          WHERE nome = ?1 AND escopo = 'app' AND dono_ou_app_id = ?2",
+    )
+    .bind(&nome)
+    .bind(&slug)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler chaves_cofre: {e}")))?;
+    match (&existente, substituir) {
+        (Some(_), false) => {
+            return Err(ErroApi::novo(
+                409,
+                "chave.ja_existe",
+                "Já existe uma chave com este nome neste escopo; use --substituir para trocar o valor.",
+                false,
+            )
+            .com_detalhes(json!({ "nome": nome, "escopo": format!("app:{slug}") })));
+        }
+        (Some((_, _, tipo)), true) if tipo != TipoValorChave::SecretoLocal.as_str() => {
+            return Err(ErroApi::novo(
+                409,
+                "chave.cofre_externo",
+                "A chave existente aponta para cofre externo; troque pela tela.",
+                false,
+            ));
+        }
+        _ => {}
+    }
+    let escopo_txt = format!("app:{slug}");
+    if ensaiar {
+        let acao_ensaio = if existente.is_some() {
+            "substituiria"
+        } else {
+            "criaria"
+        };
+        let mut r = json!({
+            "ok": true,
+            "ensaio": true,
+            "nome": nome,
+            "escopo": escopo_txt,
+            "cofre_id": cofre.id,
+            "acao": acao_ensaio,
+        });
+        if identidade {
+            r["identidade"] = json!(true);
+            r["adotaria_no_app"] = json!(registrado);
+        }
+        return Ok(r);
+    }
+    let agora = agora_s();
+    let meta = if let Some((chave_id, etag, _)) = existente {
+        let alvo = json!({ "chave_id": chave_id });
+        crate::c3_pessoas::prova_nivel3_operador_local(
+            srv,
+            nucleo,
+            &pessoa,
+            ACAO_CHAVE_TROCAR,
+            &alvo,
+        )
+        .await?;
+        ctx.nivel3_confirmado = true;
+        let cas = CasChave {
+            chave_id: &chave_id,
+            etag_base: &etag,
+            agora_s: agora,
+        };
+        let meta = nucleo
+            .c5
+            .rotacionar_valor_chave(&ctx, &pessoa, false, &nucleo.cofre, &valor, &cas)
+            .await
+            .map_err(erro_chave)?;
+        drop(valor);
+        (meta, "substituida")
+    } else {
+        // O mesmo `alvo` do `POST /conexoes/chaves` (nunca o valor).
+        let alvo = json!({
+            "nome": nome,
+            "escopo": EscopoChaveC5::App.as_str(),
+            "cofre_id": cofre.id,
+            "dono_ou_app_id": slug,
+        });
+        crate::c3_pessoas::prova_nivel3_operador_local(
+            srv,
+            nucleo,
+            &pessoa,
+            ACAO_CHAVE_CRIAR,
+            &alvo,
+        )
+        .await?;
+        ctx.nivel3_confirmado = true;
+        let mut valor = valor;
+        let mut pedido = PedidoSalvarChave {
+            nome,
+            escopo: EscopoChaveC5::App,
+            dono_ou_app_id: Some(slug.clone()),
+            cofre_id: cofre.id,
+            valor: std::mem::take(&mut *valor),
+            servico: String::new(),
+            finalidade: if identidade {
+                "Segredo de identidade do app (fase dupla)".to_owned()
+            } else {
+                String::new()
+            },
+            expira_em: None,
+        };
+        let r = nucleo
+            .c5
+            .salvar_chave_cofre(&ctx, &pessoa, false, &nucleo.cofre, &pedido, agora)
+            .await;
+        pedido.valor.zeroize();
+        (r.map_err(erro_c5)?, "criada")
+    };
+    let (meta, acao) = meta;
+    let mut saida = json!({
+        "ok": true,
+        "nome": meta.nome,
+        "escopo": escopo_txt,
+        "versao": meta.etag,
+        "acao": acao,
+    });
+    if identidade {
+        saida["identidade"] = json!(true);
+        saida["adotado_no_app"] =
+            json!(crate::c4_apps::adotar_segredo_identidade(nucleo, &slug).await?);
+    }
+    Ok(saida)
 }
 
 #[cfg(test)]

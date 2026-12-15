@@ -151,6 +151,7 @@ async fn subir() -> Amb {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     let srv = Srv::novo(cfg).unwrap();

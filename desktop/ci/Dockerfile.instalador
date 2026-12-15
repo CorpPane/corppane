@@ -1,0 +1,23 @@
+# Instalador NSIS do CorpPane Desktop gerado num contêiner Linux, sem Visual Studio Build Tools
+# nem SDK do Windows: alvo x86_64-pc-windows-gnu (mingw-w64) e makensis do Ubuntu. O tauri-bundler
+# 2.x empacota NSIS fora do Windows ("cross-platform compilation is experimental") e, no alvo
+# -gnu, põe o WebView2Loader.dll que vem dentro do crate webview2-com-sys ao lado do .exe.
+# Sem assinatura: Authenticode e Minisign não se geram nem se usam aqui.
+# Uso (PC): docker build -f Dockerfile.instalador -t corppane-instalador .
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential curl ca-certificates git pkg-config xz-utils python3 \
+      gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nsis libayatana-appindicator3-dev \
+    && rm -rf /var/lib/apt/lists/* && makensis -VERSION && x86_64-w64-mingw32-windres --version | head -1
+RUN mkdir -p /target /work /cargo/registry /rustup && chown -R ubuntu:ubuntu /target /work /cargo /rustup
+USER ubuntu
+ENV CARGO_HOME=/cargo RUSTUP_HOME=/rustup PATH=/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CARGO_TARGET_DIR=/target CARGO_INCREMENTAL=0 \
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+RUN curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 \
+      --component clippy --target x86_64-pc-windows-gnu \
+    && rm -f /tmp/rustup-init.sh
+# CLI do Tauri na mesma linha 2.x da casca, com o lock dela (rustls, sem OpenSSL).
+RUN cargo install tauri-cli --version 2.13.1 --locked && cargo tauri --version
+WORKDIR /work

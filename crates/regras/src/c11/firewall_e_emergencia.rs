@@ -1643,6 +1643,42 @@ pub fn decodificar_e_conferir_documento_politica(
     })
 }
 
+/// Abertura TCP que cobre a `porta_emergencia` não pode alargar a restrição de
+/// `emergencia_origens` (DeepSeek 1214 #6): com origens CIDR, só vale com origens
+/// contidas nelas; `qualquer` ou origem de fora é recusada. Com `emergencia_origens` igual a
+/// `["qualquer"]` (ou vazia, fora da gestão) nada muda.
+fn exigir_abertura_emergencia_contida(
+    regra: &RegraPortaValidada,
+    porta_emergencia: u16,
+    origens_emergencia: &OrigensPorta,
+) -> Result<(), ErroC11> {
+    let OrigensPorta::Cidrs(permitidas) = origens_emergencia else {
+        return Ok(());
+    };
+    if permitidas.is_empty()
+        || regra.acao != AcaoPorta::Abrir
+        || regra.proto != ProtocoloPorta::Tcp
+        || !(regra.porta_inicio..=regra.porta_fim).contains(&porta_emergencia)
+    {
+        return Ok(());
+    }
+    let contida = match &regra.origens {
+        OrigensPorta::Qualquer => false,
+        OrigensPorta::Cidrs(origens) => origens
+            .iter()
+            .all(|o| permitidas.iter().any(|p| p.cobre(o))),
+    };
+    if contida {
+        return Ok(());
+    }
+    Err(ErroC11::entrada_invalida(
+        ERRO_ORIGEM_INVALIDA,
+        "Abertura da porta de emergência só vale com origens contidas em emergencia_origens.",
+    )
+    .com_regra("C11-18.5")
+    .com_detalhes(json!({ "porta_emergencia": porta_emergencia })))
+}
+
 /// Contexto soberano do `ajudante` para validar um `DocumentoPoliticaAjudante` sem confiar no
 /// `servico` (`C11-37.1`..`C11-37.7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1687,7 +1723,7 @@ pub fn validar_documento_politica_ajudante(
             )
             .com_regra("C11-20"));
         }
-        let _ = validar_origens_porta(&ufw.emergencia_origens, true, false)?;
+        let origens_em_ufw = validar_origens_porta(&ufw.emergencia_origens, true, false)?;
         for pm in &ufw.portas_manter {
             let _ = comentario_ufw_para_id(&pm.id)?;
             let entrada = EntradaRegraPorta {
@@ -1699,12 +1735,13 @@ pub fn validar_documento_politica_ajudante(
                 gancho: Some(GanchoPorta::Entrada),
                 comentario: pm.comentario.clone(),
             };
-            let _ = validar_regra_porta(
+            let validada = validar_regra_porta(
                 &entrada,
                 ModoGestaoFirewall::Ufw,
                 doc.porta_emergencia,
                 false,
             )?;
+            exigir_abertura_emergencia_contida(&validada, doc.porta_emergencia, &origens_em_ufw)?;
         }
     }
 
@@ -1753,6 +1790,10 @@ pub fn validar_documento_politica_ajudante(
     }
 
     // `C11-37.2`: validar portas do documento (incluindo ID canônico `orq:<id>`).
+    // Já validadas acima quando a gestão não é `somente_leitura`; nesse modo `validar_regra_porta`
+    // recusa qualquer porta, então a falta de restrição aqui não abre nada.
+    let origens_em_doc = validar_origens_porta(&doc.emergencia_origens, true, true)
+        .unwrap_or(OrigensPorta::Qualquer);
     let mut fechar_ativos = Vec::new();
     for regra in &doc.portas {
         let _ = comentario_ufw_para_id(&regra.id)?;
@@ -1765,7 +1806,9 @@ pub fn validar_documento_politica_ajudante(
             gancho: Some(regra.gancho),
             comentario: Some(regra.comentario.clone()),
         };
-        let _ = validar_regra_porta(&entrada, doc.gestao_firewall, doc.porta_emergencia, false)?;
+        let validada =
+            validar_regra_porta(&entrada, doc.gestao_firewall, doc.porta_emergencia, false)?;
+        exigir_abertura_emergencia_contida(&validada, doc.porta_emergencia, &origens_em_doc)?;
         if regra.acao == AcaoPorta::Fechar {
             fechar_ativos.push(FaixaFecharAtiva {
                 proto: regra.proto,

@@ -45,6 +45,7 @@ comandos_em_voo_por_no = 64
 fila_fluxo = 1024 # S-42, por assinante
 # contas_pessoais_por_provedor # contas de IA por pessoa e provedor; padrão = teto do banco (o catálogo só baixa)
 # contas_time_por_provedor # contas de IA do time por provedor; padrão = teto do banco
+uploads_ocupacao_max_pct = 85 #: ocupação máxima do volume dos uploads (50..98); suba se ele é o disco inteiro da máquina
 
 [retencao] # S-38; padrões
 volume_s = 7776000 # 90 dias
@@ -156,6 +157,7 @@ O `servico` e o domínio N2 compartilham o mesmo `ConjuntoBancos` em `<pasta_dad
 | `GET /v1/nos` | nós visíveis, com `estado_conexao` (`conectado`, `desconectado`, `versao_incompativel`, `revogado`) | dono e autorizados (detalhe); administrador (metadados) |
 | `POST /v1/nos/{no}/revogar` | revoga o nó e as credenciais de ferramentas das sessões dele | dono ou administrador |
 | `PUT /v1/nos/{no}/autorizados` | `{"autorizados": [...]}` | dono ou administrador |
+| `PATCH /v1/nos/{no}` | `{"nome": "kvm-1"}` (1 a 40 caracteres, sem controle nem invisível); `null` ou vazio volta ao hostname; auditoria `no.renomeado` (Leo) | dono ou administrador, como pessoa |
 | `GET /v1/nos/{no}/estado`, `POST /v1/nos/{no}/sondar` | `no.estado` e `agente.sondar` ao vivo | dono ou autorizado |
 | `POST /v1/nos/{no}/sessoes` | `sessao.abrir`, com `servidores_ferramentas` opcional (lista branca, só `https://`) | dono ou autorizado (o administrador também precisa estar em `autorizados`) |
 | `GET /v1/sessoes` | da projeção; filtros `no`, `estados`, `agente`, `pasta` | as do dono da sessão |
@@ -278,3 +280,13 @@ O agente falso escolhe o roteiro pelo texto do pedido: "permissão", "lento", "r
 cargo test -p servico --test casca -- --nocapture # CT-1..CT-9, CT-12..CT-14, CT-17 e Base-2, com as linhas MEDICAO
 cargo test -p servico --lib sessao_web # limitador, vagas do Argon2id, relógio 14/30 dias e limpeza 24 h
 ```
+
+## Publicados de página: cópia (`foto`) e ao vivo (`aovivo`) (Caderno 4)
+
+O servidor de conteúdo (`c4_estatico.rs`) responde no host isolado do publicado (Domínio 2, domínio próprio liberado ou `https://<host>/<slug>/` na hospedagem por caminho) as páginas em `estado = 'ativo'`. As duas formas usam a mesma moldura: só `GET`/`HEAD`, visibilidade conferida a cada pedido (`time` pela sessão `__Host-pub_<slug>` que o lançador `/publicados/{slug}/abrir` e o bilhete dão; `senha` e `publico` só liberados, `PUB-15`), CSP fechada, `nosniff`, `X-Robots-Tag: noindex, nofollow`, `Range` de intervalo único com ETag forte (`If-Range`, `If-None-Match`, `416`) e `404` igual para tudo que não existe ou não pode sair.
+
+- **Cópia (`foto`, `C4-27.2`):** `origem_rel` é o arquivo principal; a cópia imutável fica em `<pasta_dados>/publicados/<slug>/<sha>` (teto de 200 arquivos e 50 MiB). Mudar a pasta não muda o servido: é `republicar`.
+- **Ao vivo (`aovivo`, `C4-27.3`):** `origem_rel` é a pasta (subpasta real da área, nunca a raiz) e o principal é o `index.html` dela. Cada pedido abre o arquivo na pasta da área: raiz da área sem seguir link, pasta e arquivo por `openat2` confinado (`RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV`, `O_NOFOLLOW`), com a queda para `openat` componente a componente quando o kernel dá `ENOSYS` (`RestrictSUIDSGID`). Pasta pedida sem a barra: `308` para `<nome>/`; com a barra: o `index.html` dela (sem ele `404`, nunca listagem). Arquivo que o processo do núcleo não lê: `403 publicado.sem_leitura` com o conserto (`chmod g+r`). Sem teto de tamanho (vídeo de GB sai por `Range`). `republicar` responde `422 publicado.republicar_so_foto`.
+- **Alcance do ao vivo (`arquivos_permitidos`):** guarda regras, não a lista de arquivos. `["*"]` é a pasta inteira; qualquer outra lista vale por segmento: a entrada `e` libera `e` e tudo abaixo de `e/` (arquivo ou pasta), como o `junto` da Ratoeira, em que cada nome vale pelo primeiro segmento. O `index.html` sai sempre. `"*"` só vale sozinho (`400` misturado). Por cima de qualquer regra, oculto, `.git`, trancados (`C5-07.3`), `nucleo-play.json` e `ratoeira-play.json` dão `404`. Porquê: listar arquivo por arquivo congelaria a página no dia da criação (arquivo novo daria `404`), incharia o JSON que entra no `config_hash_sha256` e faria toda mudança de conteúdo pedir nova liberação `PUB-15`; com regras, o hash muda só quando muda o alcance, que é o que quem administra aprova.
+- **Ligar/desligar (`POST /api/v1/publicados/{slug}/ligar`):** página (`foto` e `aovivo`) com CAS por `etag`; desligar revoga sessões e bilhetes e tira do ar na hora (a pasta e a cópia ficam). Religar o que é `publico` ou tem domínio próprio pede Nível 3 `publicados.ligar`. `docker`/`porta`: `501 publicado.modo_exige_ajudante`.
+- **Operador local:** `servico operar publicado criar --area <id> --slug <s> --titulo <t> --modo aovivo --origem-rel <pasta> [--junto a,b,pasta]` (sem `--junto`, a pasta inteira). Com `--de-ratoeira playground/<nome>/ratoeira-play.json`: página sem `modo` vira `aovivo` da pasta inteira (o que a Ratoeira serve hoje), `modo: "aovivo"` leva o `junto`, `modo: "foto"` copia. No ao vivo a entrada tem de ser o `index.html`. `--ensaiar` diz modo, origem, alcance e o que sairia hoje, sem gravar.

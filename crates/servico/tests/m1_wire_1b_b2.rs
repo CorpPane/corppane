@@ -42,6 +42,7 @@ fn no_de(dono: &str, id: &str, usuario: &str) -> No {
         autorizados: Vec::new(),
         estado: "ativo".to_owned(),
         maquina: "maquina-teste".to_owned(),
+        nome: None,
         usuario: usuario.to_owned(),
         motor: None,
         ultimo_seq: 0,

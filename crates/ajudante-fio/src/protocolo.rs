@@ -2020,6 +2020,15 @@ fn validar_rede_aplicar(
             }
             match (itens, lote_rel) {
                 (Some(dados), None) => {
+                    // C11-36.1 (DeepSeek 1214 #27): `hash_sha256` só acompanha `lote_rel`;
+                    // com `itens` no quadro ele é campo incompatível.
+                    if hash_sha256.is_some() {
+                        return Err(ErroProtocolo::invalido(
+                            "ajudante.campo_incompativel_modo",
+                            "hash_sha256 só é aceito com lote_rel em rede_aplicar modo bloqueio_delta.",
+                        )
+                        .com_regra("C11-36.1"));
+                    }
                     let total_itens = dados.adicionar.len().saturating_add(dados.remover.len());
                     if total_itens == 0 || total_itens > MAX_ITENS_BLOQUEIO_DELTA_QUADRO {
                         return Err(ErroProtocolo::invalido(

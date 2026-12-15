@@ -30,6 +30,7 @@ pub mod http;
 pub use motor_contrato::identidade;
 pub mod importar;
 pub mod login;
+pub mod login_cli;
 pub mod login_conduzido;
 pub mod mascara;
 pub mod mudanca;

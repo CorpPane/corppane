@@ -282,6 +282,24 @@ struct ParadaEmCurso {
     silencio_desde: Option<Instant>,
 }
 
+/// Silêncio de desarme depois de atividade (pedaço ou plano) durante a parada: em
+/// `AguardandoPassos*` sem ferramenta aberta, a janela recomeça em `agora`. Zerar sem rearmar
+/// deixava a parada esperando o M-74 (kill do filho) em vez de concluir pelo silêncio.
+fn silencio_rearmado(
+    modo: ModoParada,
+    ferramentas_abertas: &BTreeMap<String, FerramentaRastreada>,
+    agora: Instant,
+) -> Option<Instant> {
+    match modo {
+        ModoParada::AguardandoPassosComFerramentas | ModoParada::AguardandoPassosSemFerramentas
+            if ferramentas_abertas.is_empty() =>
+        {
+            Some(agora)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModoParada {
     /// Em `RpcAtivo`: espera resposta do RPC + `ferramentas_abertas` vazia.
@@ -618,8 +636,9 @@ impl MaquinaTurnoReal {
             return EfeitoEvento::IgnorarReplay;
         }
         if let Some(ref mut parada) = self.parada_em_curso {
-            // Chegou atividade durante parada → reseta silêncio de desarme.
-            parada.silencio_desde = None;
+            // Chegou atividade durante parada → a janela de silêncio recomeça agora.
+            parada.silencio_desde =
+                silencio_rearmado(parada.modo, &self.ferramentas_abertas, agora);
             return EfeitoEvento::Nenhum;
         }
         let efeito = self.garantir_turno_para_atividade(agora);
@@ -637,7 +656,8 @@ impl MaquinaTurnoReal {
             return EfeitoEvento::IgnorarReplay;
         }
         if let Some(ref mut parada) = self.parada_em_curso {
-            parada.silencio_desde = None;
+            parada.silencio_desde =
+                silencio_rearmado(parada.modo, &self.ferramentas_abertas, agora);
             return EfeitoEvento::Nenhum;
         }
         let efeito = self.garantir_turno_para_atividade(agora);
@@ -1361,6 +1381,43 @@ mod testes {
                 tokens: Value::Null
             }
         );
+    }
+
+    #[test]
+    fn parada_sem_ferramentas_com_pedaco_no_meio_conclui_pelo_silencio_e_nao_pelo_m74() {
+        let mut m = MaquinaTurnoReal::nova(cfg_curta());
+        let t0 = Instant::now();
+        m.iniciar_turno_pedido();
+        m.ao_pedaco_modelo(t0);
+        m.ao_interacao_aberta(false, t0);
+        assert_eq!(
+            m.ao_fim_rpc(true, "fim", &Value::Null, t0),
+            EfeitoFimRpc::AguardandoPassos
+        );
+        assert_eq!(
+            m.ao_sessao_parar(t0 + Duration::from_millis(100)),
+            AcaoParada::CancelarAguardandoPassos {
+                tinha_ferramentas: false
+            }
+        );
+        // Um pedaço e um plano chegam durante a parada: a janela de 500 ms recomeça.
+        let t1 = t0 + Duration::from_millis(400);
+        assert_eq!(m.ao_pedaco_modelo(t1), EfeitoEvento::Nenhum);
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(m.ao_plano(t2), EfeitoEvento::Nenhum);
+        assert_eq!(m.proximo_prazo(), Some(t2 + Duration::from_millis(500)));
+        assert!(
+            m.avancar_tempo(t2 + Duration::from_millis(499), "2026-12-01T00:00:01Z")
+                .is_empty()
+        );
+        assert_eq!(
+            m.avancar_tempo(t2 + Duration::from_millis(500), "2026-12-01T00:00:01Z"),
+            vec![EventoTemporizador::ParadaConcluida {
+                emitir_turno_fim: true,
+                tokens: Value::Null
+            }]
+        );
+        assert_eq!(m.fase(), FaseTurnoReal::Ocioso);
     }
 
     #[test]

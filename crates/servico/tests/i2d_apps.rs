@@ -72,6 +72,7 @@ async fn com_hospedagem(a: &Ambiente) {
                 etag: "et-hosp-1".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )

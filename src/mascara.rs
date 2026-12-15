@@ -94,7 +94,10 @@ impl Mascara {
             f(r"\bwhsec_[0-9A-Za-z]{24,}", MARCA_FORMA),
             f(r"\bgsk_[A-Za-z0-9]{40,}", MARCA_FORMA),
             f(r"\bxai-[A-Za-z0-9]{40,}", MARCA_FORMA),
-            f(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}", MARCA_FORMA),
+            f(
+                r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
+                MARCA_FORMA,
+            ),
             f(
                 r"(^|[^0-9])[0-9]{8,10}:[A-Za-z0-9_\-]{35,}",
                 "${1}[mascarado:forma_de_segredo]",
@@ -217,17 +220,38 @@ pub fn tipos_de_sinal(s: &str) -> Vec<&'static str> {
     t
 }
 
+/// M-73 em texto de terminal (Leo): CRLF e o `\r` sozinho da barra de progresso
+/// são quebra de linha e não se sinalizam; os outros controles (sino, ESC, C1) seguem marcados.
+pub fn tipos_de_sinal_terminal(s: &str) -> Vec<&'static str> {
+    if s.contains('\r') {
+        tipos_de_sinal(&s.replace('\r', "\n"))
+    } else {
+        tipos_de_sinal(s)
+    }
+}
+
+/// Campo de texto de terminal: `cauda`/`prefixo` de um bloco `saida_comando`.
+fn campo_de_terminal(obj: &serde_json::Map<String, Value>, chave: &str) -> bool {
+    matches!(chave, "cauda" | "prefixo")
+        && obj.get("tipo").and_then(Value::as_str) == Some("saida_comando")
+}
+
 fn escapar_ponteiro(k: &str) -> String {
     k.replace('~', "~0").replace('/', "~1")
 }
 
 /// M-73: lista `{campo, tipos}` para todo texto de `dados` que tem
 /// caracteres de direção, de largura zero ou de controle. Não altera nada.
+/// Na saída de comando (`saida_comando`), CRLF conta como quebra de linha.
 pub fn sinais(dados: &Value) -> Vec<Value> {
-    fn andar(v: &Value, ponteiro: &mut String, saida: &mut Vec<Value>) {
+    fn andar(v: &Value, terminal: bool, ponteiro: &mut String, saida: &mut Vec<Value>) {
         match v {
             Value::String(s) => {
-                let t = tipos_de_sinal(s);
+                let t = if terminal {
+                    tipos_de_sinal_terminal(s)
+                } else {
+                    tipos_de_sinal(s)
+                };
                 if !t.is_empty() {
                     saida.push(serde_json::json!({ "campo": ponteiro.clone(), "tipos": t }));
                 }
@@ -236,7 +260,7 @@ pub fn sinais(dados: &Value) -> Vec<Value> {
                 for (i, x) in a.iter().enumerate() {
                     let n = ponteiro.len();
                     ponteiro.push_str(&format!("/{i}"));
-                    andar(x, ponteiro, saida);
+                    andar(x, false, ponteiro, saida);
                     ponteiro.truncate(n);
                 }
             }
@@ -245,7 +269,7 @@ pub fn sinais(dados: &Value) -> Vec<Value> {
                     let n = ponteiro.len();
                     ponteiro.push('/');
                     ponteiro.push_str(&escapar_ponteiro(k));
-                    andar(x, ponteiro, saida);
+                    andar(x, campo_de_terminal(o, k), ponteiro, saida);
                     ponteiro.truncate(n);
                 }
             }
@@ -253,7 +277,7 @@ pub fn sinais(dados: &Value) -> Vec<Value> {
         }
     }
     let mut saida = Vec::new();
-    andar(dados, &mut String::new(), &mut saida);
+    andar(dados, false, &mut String::new(), &mut saida);
     saida
 }
 
@@ -303,10 +327,14 @@ mod testes {
     fn novas_formas_e_anti_falso_positivo_sk() {
         let m = Mascara::nova();
         // `sk-` sem dígito (identificador comum hifenizado) não é mascarado.
-        assert_eq!(m.texto("chave sk-identificador-sem-nenhum-digito-aqui"), None);
+        assert_eq!(
+            m.texto("chave sk-identificador-sem-nenhum-digito-aqui"),
+            None
+        );
         // `sk-` com dígito (ex.: DeepSeek / OpenAI) é mascarado.
         assert_eq!(
-            m.texto("chave sk-0123456789abcdef0123456789abcdef").unwrap(),
+            m.texto("chave sk-0123456789abcdef0123456789abcdef")
+                .unwrap(),
             "chave [mascarado:forma_de_segredo]"
         );
         // Formatos novos: npm, hf, Stripe, whsec, ASIA, LTAI, AKID, Telegram, SendGrid.
@@ -350,5 +378,43 @@ mod testes {
         assert!(s.contains(&json!({"campo": "/x/1", "tipos": ["largura_zero"]})));
         assert!(s.contains(&json!({"campo": "/d", "tipos": ["controle"]})));
         assert_eq!(s.len(), 3);
+    }
+
+    /// Leo: `printf 'a\r\nb\r\n'` são 2 linhas e a barra de progresso
+    /// (`10%\r20%`) também, sem alerta; sino e direção seguem marcados, e CR fora da saída
+    /// de comando também.
+    #[test]
+    fn sinais_crlf_na_saida_de_comando() {
+        let bloco = |cauda: &str| json!({"conteudo": [{"tipo": "saida_comando", "cauda": cauda, "total_bytes": 6}]});
+        assert!(sinais(&bloco("a\r\nb\r\n")).is_empty());
+        assert!(
+            sinais(&json!({"conteudo": [{"tipo": "saida_comando", "prefixo": "x\r\ny"}]}))
+                .is_empty()
+        );
+        assert!(sinais(&bloco("10%\r20%\r\n")).is_empty());
+        assert_eq!(
+            sinais(&bloco("a\u{202E}b\r\n")),
+            vec![json!({"campo": "/conteudo/0/cauda", "tipos": ["direcao"]})]
+        );
+        assert_eq!(
+            sinais(&bloco("sino\u{7}\r\n")),
+            vec![json!({"campo": "/conteudo/0/cauda", "tipos": ["controle"]})]
+        );
+        // Outro tipo de bloco, outro campo do bloco e campo fora do conteúdo seguem marcando.
+        let v = json!({
+            "titulo": "a\r\nb",
+            "conteudo": [
+                {"tipo": "texto", "cauda": "a\r\nb"},
+                {"tipo": "saida_comando", "cauda": "ok\r\n", "rotulo": "a\r\nb"}
+            ]
+        });
+        let s = sinais(&v);
+        assert!(s.contains(&json!({"campo": "/titulo", "tipos": ["controle"]})));
+        assert!(s.contains(&json!({"campo": "/conteudo/0/cauda", "tipos": ["controle"]})));
+        assert!(s.contains(&json!({"campo": "/conteudo/1/rotulo", "tipos": ["controle"]})));
+        assert_eq!(s.len(), 3);
+        assert_eq!(tipos_de_sinal_terminal("a\r\nb"), Vec::<&str>::new());
+        assert_eq!(tipos_de_sinal_terminal("a\rb"), Vec::<&str>::new());
+        assert_eq!(tipos_de_sinal_terminal("a\r\u{1b}[2Kb"), vec!["controle"]);
     }
 }

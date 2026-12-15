@@ -119,6 +119,7 @@ async fn subir() -> Amb {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: ConfigDistribuicao {
             ligada: true,
             ..ConfigDistribuicao::default()

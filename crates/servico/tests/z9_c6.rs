@@ -255,6 +255,7 @@ async fn semear_app(amb: &Ambiente) {
             etag: "hc-z9-1".to_owned(),
             ator_pessoa: "adm".to_owned(),
             mesmo_site_aceito: false,
+            host_hospedagem: None,
         },
         agora,
     )

@@ -217,8 +217,17 @@ mod testes {
         assert!(e.contains("pasta de dados em uso"), "{e}");
         assert!(e.contains(&format!("pid {}", std::process::id())), "{e}");
         drop(t1);
-        let t2 = TravaPasta::tomar(&pasta).unwrap();
-        drop(t2);
+        // Um filho que outro teste cria em paralelo herda o descritor entre o `fork` e o `exec`
+        // e segura o `flock` por um instante: tenta de novo por até 2 s antes de falhar.
+        let mut t2 = TravaPasta::tomar(&pasta);
+        for _ in 0..100 {
+            if t2.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t2 = TravaPasta::tomar(&pasta);
+        }
+        drop(t2.unwrap());
         // Outra pasta nunca conflita.
         let _a = TravaPasta::tomar(&d.path().join("a")).unwrap();
         let _b = TravaPasta::tomar(&d.path().join("b")).unwrap();

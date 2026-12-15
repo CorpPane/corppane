@@ -36,10 +36,10 @@ use crate::c5::arquivos_e_previas::{
     EstadoCotaPessoaUpload, EstadoSessaoUpload, EstadoVolumeUpload,
     PREVIA_ISOLADA_ESTADO_MAX_BYTES, PREVIA_ISOLADA_TTL_MAX_S, PapelArea, PedidoInicioUpload,
     PoliticaConflitoUpload, RegrasCaminhoAditivas, ResultadoConclusaoUpload, SessaoUpload,
-    TTL_ABSOLUTO_UPLOAD_S, TTL_OCIOSIDADE_UPLOAD_S, TipoOperacaoC5, aplicar_fatia_upload,
-    cancelar_sessao_upload, classificar_caminho_com_aditivas, concluir_sessao_upload,
-    conferir_titular_upload, iniciar_sessao_upload, normalizar_pasta_previa_isolada,
-    sessao_upload_expirada, validar_autorizacao_c5,
+    TETO_OCUPACAO_VOLUME_PCT, TTL_ABSOLUTO_UPLOAD_S, TTL_OCIOSIDADE_UPLOAD_S, TipoOperacaoC5,
+    aplicar_fatia_upload, cancelar_sessao_upload, classificar_caminho_com_aditivas,
+    concluir_sessao_upload, conferir_titular_upload, iniciar_sessao_upload_com_teto,
+    normalizar_pasta_previa_isolada, sessao_upload_expirada, validar_autorizacao_c5,
 };
 use crate::c5::habilidades::{
     AlvoDiscoHabilidade, CamadaHabilidade, ClassificacaoLicencaSpdx, ContextoInstalacaoHabilidade,
@@ -2779,6 +2779,8 @@ pub struct OpcoesReservaUploadRepo {
     pub teto_drive_custom: Option<u64>,
     pub nome_arquivo: Option<String>,
     pub arquivo_local_id: Option<String>,
+    /// Teto de ocupação do volume da instalação (Leo); `None` = o da especificação (85%).
+    pub teto_ocupacao_volume_pct: Option<u64>,
 }
 
 /// Registro persistido em `habilidades_instaladas` (`C5-31..34.3`).
@@ -5555,7 +5557,7 @@ impl RepositorioC5 {
                 dois_paralelos_habilitados: opcoes.dois_paralelos_habilitados,
             };
 
-            let sessao = iniciar_sessao_upload(
+            let sessao = iniciar_sessao_upload_com_teto(
                 ctx,
                 pedido,
                 &volume,
@@ -5563,6 +5565,9 @@ impl RepositorioC5 {
                 opcoes.teto_drive_custom,
                 agora_s,
                 aditivas,
+                opcoes
+                    .teto_ocupacao_volume_pct
+                    .unwrap_or(TETO_OCUPACAO_VOLUME_PCT),
             )?;
 
             let tamanho_i64 = u64_para_i64(sessao.tamanho_bytes, "tamanho_bytes")?;

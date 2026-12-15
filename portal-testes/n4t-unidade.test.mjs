@@ -804,9 +804,12 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
     // Leo: pedidos de conector e trocar chave viraram ação de verdade.
     for (const n of ['conector_permitir', 'conector_negar', 'chave_trocar', 'chave_mover', 'aparelho_parear_admin', 'navegador_pedido_dispensar']) assert.ok(!fora.has(n), `${n} já ligado`);
     // : o que o c4_apps.rs/c4_ponte.rs ainda responde 501 fica desligado com o motivo.
-    // : Abrir link é real em foto ligada; nos outros modos o motivo depende do modo.
-    assert.ok(telas.includes("nome: 'publicado_abrir', motivo: p.modo === 'foto' ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_ABRIR }"), 'publicado_abrir com motivo por modo');
-    for (const [n, mot] of [['publicado_ligar', 'MOTIVO_LIGAR'], ['publicado_republicar', 'MOTIVO_LIGAR'], ['publicado_programa', 'MOTIVO_PROGRAMA'], ['publicado_apagar_processo', 'MOTIVO_PROGRAMA'], ['publicado_titulo_porta', 'MOTIVO_TITULO_PORTA']]) assert.equal(motivoDe(n), mot, n);
+    // : Abrir link é real em página (foto e ao vivo) ligada; desligada ou programa/serviço, o motivo.
+    assert.ok(telas.includes("nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }"), 'publicado_abrir com motivo por modo');
+    // : ligar ao vivo é real; o motivo velho saiu da tela.
+    assert.ok(!fora.has('publicado_ligar'), 'publicado_ligar já ligado');
+    for (const velho of ['MOTIVO_LIGAR', 'MOTIVO_ABRIR ', "MOTIVO_ABRIR =", 'aovivo_nao_servido']) assert.ok(!telas.includes(velho), `tela ainda tem ${velho}`);
+    for (const [n, mot] of [['publicado_republicar', 'MOTIVO_REPUBLICAR'], ['publicado_ligar_processo', 'MOTIVO_PROGRAMA'], ['publicado_republicar_processo', 'MOTIVO_PROGRAMA'], ['publicado_programa', 'MOTIVO_PROGRAMA'], ['publicado_apagar_processo', 'MOTIVO_PROGRAMA'], ['publicado_titulo_porta', 'MOTIVO_TITULO_PORTA']]) assert.equal(motivoDe(n), mot, n);
     const apps = ler('n4t-apps.js');
     for (const velho of ["quem_ve: 'senha'", 'editar({ ligado', 'pasta: pasta.value.trim(), tipo', '/republicar`, {}', 'p.id || p.slug', '{ dominio: d }', '/dominio`, {}']) assert.ok(!apps.includes(velho), `Publicados ainda manda ${velho}`);
     // T1 (onda das ações): estas três saíram da onda e viraram ação de verdade.
@@ -1472,7 +1475,8 @@ describe('Publicados (#3989): tela e mundo como c4_apps.rs (slug no caminho, cor
     assert.equal(origemPub('docs/proposta/'), 'docs/proposta');
     for (const o of ['docs', '/docs/x', 'docs/../x', '../x/y', './x/y', 'docs/.git', '']) assert.equal(origemPub(o), null, o);
     const c = corpoNovoPublicado({ titulo: 'T', slug: 't', area_id: 'trabalho', origem_rel: 'docs/proposta', visibilidade: 'time', senha: 'ignorada' });
-    assert.deepEqual(c, { slug: 't', titulo: 'T', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/proposta', visibilidade: 'time' });
+    // : a pasta inteira (`["*"]`), como a Ratoeira serve a pasta publicada.
+    assert.deepEqual(c, { slug: 't', titulo: 'T', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/proposta', arquivos_permitidos: ['*'], visibilidade: 'time' });
     assert.deepEqual(conferirCorpo('POST', '/api/v1/publicados', c), []);
     assert.deepEqual(conferirCorpo('POST', '/api/v1/publicados', corpoNovoPublicado({ ...c, visibilidade: 'senha', senha: '12345678' })), []);
     assert.notDeepEqual(conferirCorpo('POST', '/api/v1/publicados', { nome: 'P', pasta: 'docs', tipo: 'pagina', quem_ve: 'equipe' }), [], 'formato antigo fora do esquema');
@@ -1561,7 +1565,7 @@ describe('Publicados (#3989): tela e mundo como c4_apps.rs (slug no caminho, cor
     assert.deepEqual(m.divergencias.filter((d) => d.esquema), []);
   });
 
-  test('DELETE: confirmar_slug, docker/porta 501, Nível 3 só se público ou com domínio; ligar/republicar 501', () => {
+  test('DELETE: confirmar_slug, docker/porta 501, Nível 3 só se público ou com domínio; ligar/republicar como c4_apps.rs', () => {
     const { m, pedir, des, noEsquema } = novoMundo();
     const P = '/api/v1/publicados/proposta';
     assert.equal(pedir('DELETE', P, { desafio_id: 'x' }).json.erro.codigo, 'requisicao.fora_do_esquema', 'formato antigo sem confirmar_slug');
@@ -1577,11 +1581,59 @@ describe('Publicados (#3989): tela e mundo como c4_apps.rs (slug no caminho, cor
     assert.deepEqual(r.json, { ok: true, slug: 'proposta', removido: true });
     pedir('POST', '/api/v1/publicados', { slug: 'eq', titulo: 'Eq', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/relatorio' });
     assert.equal(pedir('DELETE', '/api/v1/publicados/eq', { confirmar_slug: 'eq' }).status, 200, 'só da equipe: sem Nível 3');
-    for (const x of ['ligar', 'republicar']) {
-      const n = pedir('POST', `/api/v1/publicados/metabase/${x}`);
+    // ligar/republicar (c4_apps.rs): o corpo do esquema é obrigatório; programa e serviço dão 501
+    // modo_exige_ajudante; ao vivo liga e desliga de verdade (CAS por etag) e republicar dá 422 republicar_so_foto.
+    assert.equal(pedir('POST', '/api/v1/publicados/metabase/ligar').json.erro.codigo, 'requisicao.fora_do_esquema', 'sem ligado/etag_base');
+    m.divergencias.length = 0;
+    for (const [x, corpo] of [['ligar', { ligado: false, etag_base: 'p2' }], ['republicar', { etag_base: 'p2' }]]) {
+      const n = pedir('POST', `/api/v1/publicados/metabase/${x}`, corpo);
       assert.equal(n.status, 501, x);
+      assert.equal(n.json.erro.detalhes.motivo, 'publicado.modo_exige_ajudante', x);
       noEsquema('POST', `/api/v1/publicados/{slug}/${x}`, n);
     }
+    const av = pedir('POST', '/api/v1/publicados', { slug: 'av', titulo: 'Av', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/relatorio', arquivos_permitidos: ['*'] });
+    assert.equal(av.status, 201);
+    assert.deepEqual(av.json.publicado.arquivos_permitidos, ['*']);
+    assert.equal(pedir('POST', '/api/v1/publicados', { slug: 'av2', titulo: 'Av', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/relatorio', arquivos_permitidos: ['*', 'img'] }).json.erro.codigo, 'publicado.origem_invalida', '"*" só vale sozinho');
+    assert.equal(pedir('POST', '/api/v1/publicados/av/ligar', { ligado: false, etag_base: 'qualquer' }).json.erro.codigo, 'publicado.etag_conflito');
+    const aoVivoL = pedir('POST', '/api/v1/publicados/av/ligar', { ligado: false, etag_base: av.json.publicado.etag });
+    assert.deepEqual([aoVivoL.status, aoVivoL.json.mudou, aoVivoL.json.publicado.estado], [200, true, 'desligado']);
+    noEsquema('POST', '/api/v1/publicados/{slug}/ligar', aoVivoL);
+    const aoVivoL2 = pedir('POST', '/api/v1/publicados/av/ligar', { ligado: true, etag_base: aoVivoL.json.publicado.etag });
+    assert.deepEqual([aoVivoL2.status, aoVivoL2.json.publicado.estado], [200, 'ativo']);
+    const aoVivoR = pedir('POST', '/api/v1/publicados/av/republicar', { etag_base: 'qualquer' });
+    assert.deepEqual([aoVivoR.status, aoVivoR.json.erro.codigo], [422, 'publicado.republicar_so_foto']);
+    noEsquema('POST', '/api/v1/publicados/{slug}/republicar', aoVivoR);
+    assert.deepEqual(m.divergencias.filter((d) => d.esquema), []);
+  });
+
+  test('ligar/republicar da cópia (foto) como c4_apps.rs: CAS por etag, mudou, Nível 3 ao religar exposto, foto nova', () => {
+    const { m, pedir, des, noEsquema } = novoMundo();
+    m.publicados.push({ ...m.publicados[0], slug: 'catalogo', titulo: 'Catálogo', modo: 'foto', etag: 'f1', origem_alterada: true });
+    const L = '/api/v1/publicados/catalogo/ligar';
+    const des1 = pedir('POST', L, { ligado: false, etag_base: 'f1' });
+    assert.equal(des1.status, 200);
+    noEsquema('POST', '/api/v1/publicados/{slug}/ligar', des1);
+    assert.deepEqual([des1.json.mudou, des1.json.publicado.estado], [true, 'desligado']);
+    assert.notEqual(des1.json.publicado.etag, 'f1', 'etag novo a cada mudança');
+    const velho = pedir('POST', L, { ligado: false, etag_base: 'f1' });
+    assert.deepEqual([velho.status, velho.json.erro.codigo, velho.json.erro.detalhes.etag_atual], [409, 'publicado.etag_conflito', des1.json.publicado.etag]);
+    const igual = pedir('POST', L, { ligado: false, etag_base: des1.json.publicado.etag });
+    assert.deepEqual([igual.status, igual.json.mudou, igual.json.publicado.etag], [200, false, des1.json.publicado.etag], 'mesmo estado: não grava');
+    // Exposto (público): religar pede Nível 3 `publicados.ligar` { publicado }; desligar não pede.
+    const pub = pedir('PATCH', '/api/v1/publicados/catalogo', { etag_base: des1.json.publicado.etag, visibilidade: 'publico' });
+    assert.equal(pub.status, 200);
+    assert.equal(pedir('POST', L, { ligado: true, etag_base: pub.json.publicado.etag }).status, 403, 'sem prova');
+    const lig = pedir('POST', L, { ligado: true, etag_base: pub.json.publicado.etag, desafio_id: des('publicados.ligar', { publicado: 'catalogo' }) });
+    assert.deepEqual([lig.status, lig.json.mudou, lig.json.publicado.estado], [200, true, 'ativo']);
+    const R = '/api/v1/publicados/catalogo/republicar';
+    assert.equal(pedir('POST', R, { etag_base: lig.json.publicado.etag, desafio_id: 'x' }).json.erro.codigo, 'requisicao.fora_do_esquema', 'republicar não leva prova');
+    m.divergencias.length = 0;
+    const rep = pedir('POST', R, { etag_base: lig.json.publicado.etag });
+    assert.equal(rep.status, 200);
+    noEsquema('POST', '/api/v1/publicados/{slug}/republicar', rep);
+    assert.deepEqual([rep.json.publicado.origem_alterada, rep.json.publicado.estado, rep.json.publicado.visibilidade], [false, 'ativo', 'publico'], 'zera origem_alterada; estado e visibilidade ficam');
+    assert.deepEqual(Object.keys(rep.json.foto).sort(), ['ignorados', 'itens', 'tamanho_bytes']);
     assert.deepEqual(m.divergencias.filter((d) => d.esquema), []);
   });
 });
@@ -2186,13 +2238,16 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     }
   });
 
-  test('#4550 publicados: Abrir link só em foto ligada (lançador real); ao vivo e desligado ficam desligados com motivo', async () => {
+  test('#4550/#6352 publicados: Abrir link em página ligada, cópia e ao vivo (lançador real); desligado e programa ficam desligados com motivo', async () => {
     await comTela('admin', ANA, async ({ m }) => {
       const { PainelPublicados, abreLink } = await import(js('lazy/n4t-apps.js'));
       assert.equal(abreLink({ modo: 'foto', estado: 'ativo' }), true);
       assert.equal(abreLink({ modo: 'foto', estado: 'hibernado' }), true);
       assert.equal(abreLink({ modo: 'foto', estado: 'desligado' }), false);
-      assert.equal(abreLink({ modo: 'aovivo', estado: 'ativo' }), false, 'ao vivo não é servido hoje');
+      assert.equal(abreLink({ modo: 'aovivo', estado: 'ativo' }), true, '#6352: ao vivo é servido');
+      assert.equal(abreLink({ modo: 'aovivo', estado: 'desligado' }), false);
+      assert.equal(abreLink({ modo: 'porta', estado: 'ativo' }), false, 'programa/serviço: ajudante');
+      m.publicados.push({ ...m.publicados[0], slug: 'vivo-off', titulo: 'Desligada', modo: 'aovivo', estado: 'desligado', etag: 'p8' });
       m.publicados.push({ ...m.publicados[0], slug: 'catalogo', titulo: 'Catálogo', modo: 'foto', etag: 'p9' });
       const { raiz } = await painel(PainelPublicados, { aoAbrirPasta: () => {} });
       const cartao = (slug) => raiz.querySelectorAll('[data-publicado]').find((x) => x.getAttribute('data-publicado') === slug);
@@ -2201,9 +2256,90 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.equal(a.getAttribute('href'), '/publicados/catalogo/abrir');
       assert.equal(a.getAttribute('target'), '_blank');
       assert.equal(a.getAttribute('rel'), 'noopener noreferrer');
-      const b = cartao('proposta').querySelector('button[data-fora-de-onda="publicado_abrir"]');
-      assert.ok(b && b.disabled, 'ao vivo: desligado');
-      assert.match(cartao('proposta').textContent, /ao vivo ainda não é servida/);
+      const av = cartao('proposta').querySelector('a[data-acao="abrir-publicado"]');
+      assert.ok(av, 'ao vivo: link real');
+      assert.equal(av.getAttribute('href'), '/publicados/proposta/abrir');
+      assert.ok(!cartao('proposta').querySelector('button[data-fora-de-onda="publicado_abrir"]'));
+      const b = cartao('vivo-off').querySelector('button[data-fora-de-onda="publicado_abrir"]');
+      assert.ok(b && b.disabled, 'ao vivo desligado: desligado');
+      assert.match(cartao('vivo-off').textContent, /Só abre publicado ligado/);
+      const bp = cartao('metabase').querySelector('button[data-fora-de-onda="publicado_abrir"]');
+      assert.ok(bp && bp.disabled, 'serviço: desligado');
+      assert.match(cartao('metabase').textContent, /dependem do ajudante/);
+      assert.ok(!/ao vivo ainda não é servida/.test(raiz.textContent), 'motivo velho saiu');
+    });
+  });
+
+  test('publicados: Ligar/Desligar de verdade na cópia e no ao vivo, Republicar na cópia (corpo exato do esquema, Nível 3 ao religar exposto); republicar ao vivo e processo seguem desligados', async () => {
+    await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
+      const { PainelPublicados } = await import(js('lazy/n4t-apps.js'));
+      m.publicados.push({ ...m.publicados[0], slug: 'catalogo', titulo: 'Catálogo', modo: 'foto', etag: 'f1', visibilidade: 'publico', origem_alterada: true });
+      const provas = [];
+      const obter = async (tipo, corpo) => { provas.push({ tipo, ...corpo }); return des('nivel3', corpo.acao_codigo, corpo.alvo); };
+      const { raiz } = await painel(PainelPublicados, { aoAbrirPasta: () => {}, obter });
+      const cartao = (slug) => raiz.querySelectorAll('[data-publicado]').find((x) => x.getAttribute('data-publicado') === slug);
+      const confirmar = async () => { document.body.querySelectorAll('dialog[open]').at(-1).querySelector('button[data-confirmar]').dispatch('click'); await assentar(); };
+      // republicar ao vivo e porta: sem chamada, com o motivo de cada modo
+      for (const [slug, nomes] of [['proposta', ['publicado_republicar']], ['metabase', ['publicado_ligar_processo', 'publicado_republicar_processo']]]) {
+        for (const n of nomes) assert.ok(cartao(slug).querySelector(`button[data-fora-de-onda="${n}"]`).disabled, `${slug}: ${n} desligado`);
+      }
+      assert.ok(!cartao('proposta').querySelector('[data-fora-de-onda="publicado_ligar"]'), '#6352: ligar ao vivo não está fora de onda');
+      // : ao vivo desliga (confirma, POST { ligado: false, etag_base }, sem prova) e religa (time: sem prova).
+      const btVivo = cartao('proposta').querySelector('button[data-acao="ligar-publicado"]');
+      assert.ok(btVivo && !btVivo.disabled && !btVivo.hasAttribute('data-fora-de-onda'));
+      assert.equal(btVivo.textContent, 'Desligar');
+      btVivo.dispatch('click');
+      await assentar();
+      assert.match(document.body.querySelectorAll('dialog[open]').at(-1).textContent, /A pasta fica como está/);
+      await confirmar();
+      const v1 = envios.find((x) => x.caminho === '/api/v1/publicados/proposta/ligar');
+      assert.deepEqual(v1.corpo, { ligado: false, etag_base: 'p1' });
+      assert.equal(m.publicados.find((x) => x.slug === 'proposta').estado, 'desligado');
+      await assentar();
+      const etagVivo = m.publicados.find((x) => x.slug === 'proposta').etag;
+      cartao('proposta').querySelector('button[data-acao="ligar-publicado"]').dispatch('click');
+      await assentar();
+      const v2 = envios.filter((x) => x.caminho === '/api/v1/publicados/proposta/ligar').at(-1);
+      assert.deepEqual(v2.corpo, { ligado: true, etag_base: etagVivo });
+      assert.equal(m.publicados.find((x) => x.slug === 'proposta').estado, 'ativo');
+      assert.equal(provas.length, 0, 'ao vivo time: sem Nível 3');
+      await assentar();
+      // Desligar: confirma, POST /ligar { ligado: false, etag_base }, sem prova
+      const btDes = cartao('catalogo').querySelector('button[data-acao="ligar-publicado"]');
+      assert.ok(btDes && !btDes.disabled && !btDes.hasAttribute('data-fora-de-onda'));
+      assert.equal(btDes.textContent, 'Desligar');
+      btDes.dispatch('click');
+      await assentar();
+      await confirmar();
+      const e1 = envios.find((x) => x.caminho === '/api/v1/publicados/catalogo/ligar');
+      assert.deepEqual(e1.corpo, { ligado: false, etag_base: 'f1' });
+      assert.ok(e1.chave && e1.acao === '1', 'Idempotency-Key e X-Nucleo-Acao');
+      assert.equal(provas.length, 0, 'desligar não pede Nível 3');
+      assert.equal(m.publicados.find((x) => x.slug === 'catalogo').estado, 'desligado');
+      await assentar();
+      // Ligar o que fica público: Nível 3 `publicados.ligar` { publicado }
+      const btLig = cartao('catalogo').querySelector('button[data-acao="ligar-publicado"]');
+      assert.equal(btLig.textContent, 'Ligar');
+      const etagDesligado = m.publicados.find((x) => x.slug === 'catalogo').etag;
+      btLig.dispatch('click');
+      await assentar();
+      assert.deepEqual(provas, [{ tipo: 'admin_nivel3', acao_codigo: 'publicados.ligar', alvo: { publicado: 'catalogo' } }]);
+      const e2 = envios.filter((x) => x.caminho === '/api/v1/publicados/catalogo/ligar').at(-1);
+      assert.deepEqual(Object.keys(e2.corpo).sort(), ['desafio_id', 'etag_base', 'ligado']);
+      assert.deepEqual([e2.corpo.ligado, e2.corpo.etag_base], [true, etagDesligado]);
+      assert.equal(m.publicados.find((x) => x.slug === 'catalogo').estado, 'ativo');
+      await assentar();
+      // Republicar: confirma, POST /republicar { etag_base } e nada mais
+      const etagAtivo = m.publicados.find((x) => x.slug === 'catalogo').etag;
+      cartao('catalogo').querySelector('button[data-acao="republicar"]').dispatch('click');
+      await assentar();
+      await confirmar();
+      const e3 = envios.find((x) => x.caminho === '/api/v1/publicados/catalogo/republicar');
+      assert.deepEqual(e3.corpo, { etag_base: etagAtivo });
+      assert.match(avisos.textContent, /Republicado: 3 arquivos/);
+      assert.equal(m.publicados.find((x) => x.slug === 'catalogo').origem_alterada, false);
+      assert.ok(!envios.some((x) => /\/publicados\/(proposta\/republicar|metabase\/(ligar|republicar))$/.test(x.caminho)), 'republicar ao vivo e porta: nenhuma chamada');
+      assert.deepEqual(m.divergencias, []);
     });
   });
 
@@ -2216,14 +2352,17 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     assert.ok(!ler('n4t-config-b.js').includes('/instalacao/copias`, {'), '#4550: Fazer agora não chama (501 em /config/backup/agora; /instalacao/copias não existe no Rust)');
     for (const f of ['n4t-config-b.js', 'n4t-rede.js', 'n4t-apps.js']) {
       const src = ler(f);
-      for (const rota of ['/config/backup/restaurar', '/config/rede/portas`, {', "'/api/v1/config/rede/portas', {", '/banda/classes`, {', "'/api/v1/config/rede/banda/classes', {", '/ligar`', '/republicar`', '/apagar/preparar`', '/chaves`, {']) {
+      for (const rota of ['/config/backup/restaurar', '/config/rede/portas`, {', "'/api/v1/config/rede/portas', {", '/banda/classes`, {', "'/api/v1/config/rede/banda/classes', {", '/apagar/preparar`', '/chaves`, {']) {
         assert.ok(!src.includes(rota), `${f} não chama ${rota}`);
       }
     }
+    // ligar existe no Rust para página (cópia e ao vivo) e republicar para a cópia: a tela chama só ali (teste próprio).
+    for (const f of ['n4t-config-b.js', 'n4t-rede.js']) for (const rota of ['/ligar`', '/republicar`']) assert.ok(!ler(f).includes(rota), `${f} não chama ${rota}`);
     // Mundo: o que o Rust dá 501 continua 501 (ninguém liga por engano).
     const { pedir, des, soltar } = montar();
     try {
-      for (const x of ['ligar', 'republicar']) assert.equal(pedir('POST', `/api/v1/publicados/proposta/${x}`).status, 501, x);
+      // ao vivo: republicar 422 (republicar_so_foto), como c4_apps.rs; ligar é real (teste acima).
+      assert.equal(pedir('POST', '/api/v1/publicados/proposta/republicar', { etag_base: 'p1' }).status, 422);
       assert.equal(pedir('POST', '/api/v1/apps/achados/apagar/preparar', { apagar_dados: false, desafio_id: des('nivel3', 'apps.apagar.preparar', { app: 'achados', apagar_dados: false }) }).status, 501);
       assert.equal(pedir('DELETE', '/api/v1/apps/achados/chaves/API_TOKEN', { desafio_id: des('nivel3', 'apps.chaves.remover', { app: 'achados', nome: 'API_TOKEN' }) }).status, 501);
     } finally { soltar(); }

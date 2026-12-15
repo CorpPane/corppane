@@ -627,6 +627,13 @@ fn tc5_11_e_c5_33_3_pacote_seletivo_validacoes_tetos_e_url_arroba() -> Res {
         "../fora",
         "skills/../fora",
         "skills/%2e%2e/fora",
+        // C5-05 (DeepSeek 1214 #5): os quatro escapes no texto cru, e o duplo `%252f`.
+        "skills/%2E%2E",
+        "skills/a%2fb",
+        "skills/a%2Fb",
+        "skills/a%5cb",
+        "skills/a%00b",
+        "skills/a%252fb",
         "/etc/passwd",
         "skills\\win",
         "skills/a\0b",

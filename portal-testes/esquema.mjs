@@ -7,7 +7,9 @@
 import { readFileSync } from 'node:fs';
 
 const ANOTACOES = new Set(['description', 'title', 'default', 'examples', '$comment']);
-const SUPORTADAS = new Set(['$ref', 'type', 'const', 'enum', 'properties', 'required', 'items', 'minimum', 'maximum', 'minLength', 'maxLength', 'oneOf']);
+const SUPORTADAS = new Set(['$ref', 'type', 'const', 'enum', 'properties', 'required', 'items', 'minimum', 'maximum', 'minLength', 'maxLength', 'oneOf', 'format', 'additionalProperties']);
+/** `format` conferido: `date-time` (RFC 3339 com fuso, como o `Rfc3339` do Rust); os outros (`binary`) são anotação. */
+const RE_DATA_HORA = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 export function carregarEsquema(caminho) {
   return JSON.parse(readFileSync(caminho, 'utf8'));
@@ -69,11 +71,20 @@ export function validar(raiz, esquema, valor, caminho = '$', erros = []) {
     const n = [...valor].length;
     if (esquema.minLength !== undefined && n < esquema.minLength) erros.push(`${caminho}: comprimento < ${esquema.minLength}`);
     if (esquema.maxLength !== undefined && n > esquema.maxLength) erros.push(`${caminho}: comprimento > ${esquema.maxLength}`);
+    if (esquema.format === 'date-time' && !(RE_DATA_HORA.test(valor) && Number.isFinite(Date.parse(valor)))) erros.push(`${caminho}: formato date-time inválido`);
   }
   if (tipoDe(valor) === 'object') {
     for (const r of esquema.required || []) if (!(r in valor)) erros.push(`${caminho}: falta "${r}"`);
     for (const [k, sub] of Object.entries(esquema.properties || {})) {
       if (k in valor) validar(raiz, sub, valor[k], `${caminho}.${k}`, erros);
+    }
+    // `additionalProperties`: false recusa chave fora de `properties`; esquema valida cada chave a mais.
+    if (esquema.additionalProperties !== undefined && esquema.additionalProperties !== true) {
+      for (const k of Object.keys(valor)) {
+        if (esquema.properties && k in esquema.properties) continue;
+        if (esquema.additionalProperties === false) erros.push(`${caminho}: chave a mais "${k}"`);
+        else validar(raiz, esquema.additionalProperties, valor[k], `${caminho}.${k}`, erros);
+      }
     }
   }
   if (Array.isArray(valor) && esquema.items !== undefined) {

@@ -208,3 +208,13 @@ button.n3a-acesso-selo:focus-visible {
     transition: none;
   }
 }
+
+/* ---------- Leo: dúvida aberta da conversa, acima do campo de mensagem ---------- */
+.n3a-duvida-conv {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+.n3a-duvida-conv[hidden] {
+  display: none;
+}

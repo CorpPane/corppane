@@ -93,8 +93,9 @@ use nucleo_arquivos_eventos::c5::terminal_e_ditado::{
     TERMINAL_MAX_SESSOES_AREA, TERMINAL_MAX_SESSOES_NO, TERMINAL_VIDA_MAXIMA_S,
 };
 use nucleo_arquivos_eventos::c5::{ErroC5, PapelConta, TipoAtor as TipoAtorC5};
+use nucleo_fundacao::confinado::openat2_confinado;
 #[cfg(unix)]
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat, openat2};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat};
 #[cfg(unix)]
 use rustix::io::Errno;
 #[cfg(unix)]
@@ -888,7 +889,7 @@ fn confinar_cwd_area(raiz: &Path, subpasta: Option<&str>) -> Result<PathBuf, Err
         ));
     }
     // openat2 garante no kernel que não há symlink escape, travessia ou cruzamento de mount.
-    let _sub_fd = openat2(
+    let _sub_fd = openat2_confinado(
         &raiz_fd,
         &rel,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,

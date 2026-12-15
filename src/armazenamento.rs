@@ -1014,7 +1014,7 @@ impl Armazenamento {
                         erro: Some(contrato::Erro {
                             pode_repetir: false,
                             ..contrato::Erro::novo(
-                                contrato::INTERNO,
+                                contrato::COMANDO_INTERROMPIDO,
                                 "O motor reiniciou antes de terminar este comando. Mande de novo com outra chave.",
                             )
                         }),
@@ -1461,7 +1461,10 @@ mod testes {
         a.arrumar_comandos().unwrap();
         assert!(a.comando("chave-velha-0123456789").unwrap().is_none());
         let r = a.comando("chave-0123456789abcdef").unwrap().unwrap();
-        assert_eq!(r.resposta.unwrap().erro.unwrap().codigo, "no.interno");
+        assert_eq!(
+            r.resposta.unwrap().erro.unwrap().codigo,
+            "comando.interrompido"
+        );
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }

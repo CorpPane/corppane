@@ -1077,21 +1077,27 @@ impl GerenciadorCdpPipe {
                     return Err(e);
                 }
             };
-            let ctx_id = resp
+            let Some(ctx_id) = resp
                 .get("browserContextId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ErroC7::nova(
-                        502,
-                        ERRO_CDP_PROTOCOLO,
-                        "Target.createBrowserContext não devolveu browserContextId.",
-                        false,
-                        Some("PS-N4"),
-                    )
-                })?
-                .to_owned();
-            Some(ctx_id)
+            else {
+                // Mesmo teardown dos outros erros da subida: sem ele ficavam o Chrome e a
+                // pasta efêmera do perfil.
+                conexao.encerrar().await;
+                let _ = controle.encerrar().await;
+                if let Some(ref p) = pasta_efemera_limpar {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+                return Err(ErroC7::nova(
+                    502,
+                    ERRO_CDP_PROTOCOLO,
+                    "Target.createBrowserContext não devolveu browserContextId.",
+                    false,
+                    Some("PS-N4"),
+                ));
+            };
+            Some(ctx_id.to_owned())
         } else {
             None
         };
@@ -2178,6 +2184,9 @@ impl GerenciadorCdpPipe {
             let Some(aba) = perfil.abas.get_mut(aba_id) else {
                 return Err(erro_aba_ausente(aba_id));
             };
+            // Decidido: manter (#22). O pedido é de uso único também quando a
+            // validação abaixo recusa (PS-N4, falha fechada); para tentar de
+            // novo, clicar outra vez no campo abre outro seletor.
             let Some(ped) = aba.pedidos_upload.remove(pedido_id) else {
                 return Err(ErroC7::entrada_invalida(
                     ERRO_UPLOAD_INVALIDO,

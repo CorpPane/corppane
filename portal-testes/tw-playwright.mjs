@@ -323,6 +323,8 @@ export async function executar(opcoes = {}) {
       throw new Error('caso já encerrado (tempo limite): contexto novo recusado');
     }
     await ctx.addInitScript(monitor);
+    // : os TW antigos provam a vista Detalhada; a Simplificada tem roteiro próprio (conversa-simples-playwright.mjs)
+    await ctx.addInitScript(() => localStorage.setItem('portal.vistaConversa', 'detalhada'));
     // Aparência guardada antes do tema.js rodar (: sem escolha, o padrão é a Grade)
     if (aparencia) await ctx.addInitScript((a) => localStorage.setItem('portal.aparencia', a), JSON.stringify(aparencia));
     const obs = { console: [], pagina: [], rede: [], externas: [], falhasReq: [], consoleTexto: [], urls: [], corteSse: 0 };
@@ -1371,7 +1373,7 @@ export async function executar(opcoes = {}) {
     await a.page.locator('#vista-conexoes .cartao-no').first().waitFor();
     await a.page.locator('#aba-porti').click();
     const arm = await a.page.evaluate(() => ({ local: Object.keys(localStorage).map((k) => [k, localStorage.getItem(k)]), sessao: sessionStorage.length, url: location.href }));
-    const chavePermitida = (k) => ['portal.tema', 'portal.aparencia', 'portal.pastas', 'portal.chatLarg', 'nucleo.rail', 'nucleo.lat', 'nucleo.latW'].includes(k) || /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/.test(k);
+    const chavePermitida = (k) => ['portal.tema', 'portal.aparencia', 'portal.pastas', 'portal.chatLarg', 'portal.vistaConversa', 'nucleo.rail', 'nucleo.lat', 'nucleo.latW'].includes(k) || /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/.test(k);
     v.ok(arm.local.every(([k]) => chavePermitida(k)), `localStorage só com preferências não sensíveis: ${JSON.stringify(arm.local.map(([k]) => k))}`);
     v.ok(!JSON.stringify(arm.local).includes(cred.token), 'token fora do localStorage');
     v.igual(arm.sessao, 0, 'sessionStorage vazio');

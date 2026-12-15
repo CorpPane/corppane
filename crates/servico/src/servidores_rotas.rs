@@ -1575,7 +1575,7 @@ async fn painel(
             // para dono e autorizados).
             let pode = n.get("ultimo_seq").is_some();
             nos.push(json!({
-                "no": n["no"], "maquina": n["maquina"], "usuario": n["usuario"], "dono": n["dono"],
+                "no": n["no"], "maquina": n["maquina"], "nome": n["nome"], "usuario": n["usuario"], "dono": n["dono"],
                 "estado": n["estado"], "estado_conexao": n["estado_conexao"],
                 "ultimo_sinal_em": n["sinal_de_vida"],
                 "ultimo_estado": if pode { n.get("ultimo_no_estado").cloned().unwrap_or(Value::Null) } else { Value::Null },

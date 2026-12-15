@@ -151,6 +151,7 @@ async fn subir() -> Amb {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     let srv = Srv::novo(cfg).unwrap();
@@ -1171,6 +1172,8 @@ async fn c7_memoria_por_acao_e_wiki_sem_ok_falso() {
 
     let r = chamar(&amb, TOK_MCP_A, "orq_wiki", json!({"acao": "projetos"})).await;
     assert!(!r.deu_erro(), "{}", r.texto());
+    // : `ingerir` vai ao domínio; sem fonte pendente, a recusa é dele (nada de
+    // `ok` falso nem de "não implementada").
     let r = chamar(
         &amb,
         TOK_MCP_A,
@@ -1180,7 +1183,7 @@ async fn c7_memoria_por_acao_e_wiki_sem_ok_falso() {
     .await;
     assert!(r.deu_erro(), "{}", r.texto());
     assert!(
-        r.saida().contains("ainda não está disponível"),
+        !r.saida().contains("ainda não está disponível"),
         "{}",
         r.saida()
     );
@@ -2066,6 +2069,160 @@ async fn t4394_wiki_ler_buscar_escrever_pela_ferramenta() {
     .await
     .unwrap();
     assert_eq!(paginas, 0);
+}
+
+async fn wiki_a(amb: &Amb, args: Value) -> Resp {
+    chamar(amb, TOK_MCP_A, "orq_wiki", args).await
+}
+
+fn json_de(r: &Resp) -> Value {
+    serde_json::from_str(&r.saida()).unwrap_or_else(|e| panic!("{e}: {}", r.saida()))
+}
+
+///  (rotina `so-wiki-ingerir`, Leo dúvida 102263): a rodada inteira pela ferramenta, como
+/// o pedido da rotina a faz: fonte, `revarrer`, `ingerir` direto, os dois passos por
+/// `ingestao_atualizar`, `salvar_pagina`, a fila de Revisão e o `lint` que reconstrói o índice.
+/// O modo `agente` (sem despachante no núcleo) é recusado no esquema; quem não é dona da sessão
+/// não abre job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t6384_wiki_ingestao_em_dois_passos_e_revisao_pela_ferramenta() {
+    let amb = subir().await;
+    let _log = ligar_no(&amb, "no-ana", ANA, "s-ana").await;
+    let s_a = abrir_sessao(&amb, "PEDIDO-A", None).await;
+    let a = conversa(&amb, &s_a, "A", None).await;
+    token_mcp(&amb, TOK_MCP_A, a);
+
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "adicionar_fonte", "titulo": "Fornecedor",
+                        "conteudo": "O fornecedor ZEBU-77 entrega queijo às terças."}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let fonte = json_de(&r)["fonte"]["caminho"].as_str().unwrap().to_owned();
+
+    let r = wiki_a(&amb, json!({"acao": "revarrer"})).await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["ok"], true);
+
+    // O modo `agente` não passa do esquema.
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "ingerir", "caminho": fonte, "modo": "agente"}),
+    )
+    .await;
+    assert!(r.deu_erro(), "{}", r.texto());
+
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "ingerir", "caminho": fonte, "modo": "direto"}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let ing = json_de(&r);
+    assert_eq!(ing["ingestao"]["modo"], "direto", "{ing}");
+    assert_eq!(ing["ingestao"]["estado"], "analisando", "{ing}");
+    let id = ing["ingestao"]["id"].as_i64().unwrap();
+
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "ingestao_atualizar", "ingestao_id": id, "estado": "gerando",
+                        "analise_resumo": "Fornecedor e dia de entrega."}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["estado"], "gerando");
+
+    let r = wiki_a(&amb, json!({"acao": "salvar_pagina", "caminho": "wiki/entities/zebu-77.md",
+                        "conteudo": "---\ntitle: ZEBU-77\ntype: entity\n---\n# ZEBU-77\n\nEntrega às terças."}))
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["caminho"], "wiki/entities/zebu-77.md");
+
+    let r = wiki_a(&amb, json!({"acao": "criar_revisao", "tipo": "lacuna",
+                        "titulo": "Falta o preço do queijo", "paginas": ["wiki/entities/zebu-77.md"]}))
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let rev = json_de(&r)["id"].as_i64().unwrap();
+    let r = wiki_a(&amb, json!({"acao": "revisoes"})).await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert!(
+        r.saida().contains("Falta o preço do queijo"),
+        "{}",
+        r.saida()
+    );
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "resolver_revisao", "revisao_id": rev, "resolucao": "fora do escopo"}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["estado"], "resolvida");
+
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "ingestao_atualizar", "ingestao_id": id, "estado": "concluida",
+                        "paginas_geradas": ["wiki/entities/zebu-77.md"]}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["estado"], "concluida");
+    let estado_fonte: String =
+        sqlx::query_scalar("SELECT estado FROM wiki_fontes WHERE caminho = ?")
+            .bind(&fonte)
+            .fetch_one(amb.pool())
+            .await
+            .unwrap();
+    assert_eq!(estado_fonte, "ingerida");
+
+    let r = wiki_a(&amb, json!({"acao": "lint", "reconstruir_index": true})).await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    assert_eq!(json_de(&r)["reconstruiuIndex"], true, "{}", r.saida());
+
+    // Auditoria com a conversa, uma linha por ação que grava.
+    for acao in [
+        "wiki-agente-adicionar_fonte",
+        "wiki-agente-revarrer",
+        "wiki-agente-ingerir",
+        "wiki-agente-ingestao_atualizar",
+        "wiki-agente-escrever",
+        "wiki-agente-criar_revisao",
+        "wiki-agente-resolver_revisao",
+        "wiki-agente-lint",
+    ] {
+        let detalhe: Option<String> = sqlx::query_scalar(
+            "SELECT detalhe FROM registro WHERE acao = ? AND email = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(acao)
+        .bind(ANA)
+        .fetch_optional(amb.nucleo.pool_eventos())
+        .await
+        .unwrap();
+        assert_eq!(
+            detalhe.as_deref(),
+            Some(format!("conversa #{a}").as_str()),
+            "{acao}"
+        );
+    }
+
+    // Identidade: sessão de outra pessoa -> nada de job novo, e o `revisoes` (só leitura) segue.
+    let mut sess: Value = amb.srv.banco.ler(SESSOES, &s_a).unwrap().unwrap();
+    sess["dono_sessao"] = json!(BIA);
+    amb.srv.banco.gravar(SESSOES, &s_a, &sess).unwrap();
+    let r = wiki_a(
+        &amb,
+        json!({"acao": "ingerir", "caminho": fonte, "forcar": true}),
+    )
+    .await;
+    assert!(r.deu_erro(), "{}", r.texto());
+    assert!(r.saida().contains("dona da sessão"), "{}", r.saida());
+    let r = wiki_a(&amb, json!({"acao": "revisoes", "estado": "resolvida"})).await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wiki_ingestoes")
+        .fetch_one(amb.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1);
 }
 
 // ------------------------------------------------------------------- (ninguém calado)

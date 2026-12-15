@@ -158,6 +158,7 @@ async fn hospedagem(amb: &Ambiente) {
                 etag: "hc-e1-1".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -303,6 +304,26 @@ async fn expor(amb: &Ambiente, visibilidade: &str, dominio: Option<&str>, libera
     .execute(amb.nucleo.c4.nucleo())
     .await
     .expect("expor publicado");
+    servico::c4_ponte::invalidar_dominios();
+}
+
+/// Outro hash de configuração aprovado, para liberar de novo depois de mudar a exposição.
+const HEX_REAPROVADO: &str = "0ddba11c0ddba11c0ddba11c0ddba11c0ddba11c0ddba11c0ddba11c0ddba11c";
+
+/// Libera de novo a configuração atual: `config_hash_sha256` e `aprovacao_hash_sha256` mudam
+/// juntos para `hex` (o gatilho `trg_publicados_invalida_aprovacao` só anula aprovação repetida
+/// ou que não bate com a configuração).
+async fn reaprovar(amb: &Ambiente, hex: &str) {
+    sqlx::query(
+        "UPDATE publicados SET config_hash_sha256 = ?1, aprovacao_hash_sha256 = ?1, \
+         liberado_por = 'adm', liberado_em = ?2 WHERE slug = ?3",
+    )
+    .bind(hex)
+    .bind(servico::util::agora_unix())
+    .bind(SLUG)
+    .execute(amb.nucleo.c4.nucleo())
+    .await
+    .expect("reaprovar publicado");
     servico::c4_ponte::invalidar_dominios();
 }
 
@@ -1085,6 +1106,7 @@ async fn i_mesmo_site_mantem_a_csp_de_conteudo_sem_o_portal() {
                 etag: "hc-e1-ms".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: true,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -1120,4 +1142,325 @@ async fn i_mesmo_site_mantem_a_csp_de_conteudo_sem_o_portal() {
     );
     assert!(!csp.contains("portal."), "{csp}");
     assert!(!csp.contains("exemplo-pub.invalid"), "{csp}");
+}
+
+// ------------------------------------------------------------ j. hospedagem por caminho
+
+const HOST_CAMINHO: &str = "app.exemplo-app.invalid";
+
+/// Troca a hospedagem para o modo caminho (`https://app.exemplo-app.invalid/<nome>/`).
+async fn hospedagem_por_caminho(amb: &Ambiente) {
+    amb.nucleo
+        .c4
+        .salvar_hospedagem_config(
+            &EntradaHospedagemConfig {
+                dominio_portal: "portal.exemplo.invalid".to_owned(),
+                dominio_apps: String::new(),
+                dominio_publicados: None,
+                modo_dev_loopback: false,
+                bilhete_ttl_s: 45,
+                previa_isolada_habilitada: false,
+                previa_estado_habilitado: false,
+                previa_segredo_enc: None,
+                etag: "hc-e1-caminho".to_owned(),
+                ator_pessoa: "adm".to_owned(),
+                mesmo_site_aceito: false,
+                host_hospedagem: Some(HOST_CAMINHO.to_owned()),
+            },
+            servico::util::agora_unix(),
+        )
+        .await
+        .expect("hospedagem por caminho");
+    servico::c4_ponte::invalidar_dominios();
+}
+
+async fn no_caminho(amb: &Ambiente, metodo: &str, caminho: &str) -> Resp {
+    pedir_host(amb.porta, metodo, caminho, HOST_CAMINHO, &[], None, "").await
+}
+
+/// : publicado `foto` público pelo host por caminho: `/relatorio/` serve a cópia com a URI
+/// sem o prefixo e a moldura do host isolado; `/relatorio` → `308`; raiz → `302` ao portal;
+/// nome desconhecido ou reservado → `404`; caminho torto → `400`; nada do portal; o host de
+/// subdomínio antigo deixa de ser atendido (`421`); `time` responde `501` até a sessão por caminho.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn j_publicado_publico_pelo_caminho() {
+    let amb = subir().await;
+    com_publicado(&amb).await;
+    expor(&amb, "publico", None, true).await;
+    hospedagem_por_caminho(&amb).await;
+
+    // Conteúdo, com o prefixo tirado antes do servidor estático.
+    let r = no_caminho(&amb, "GET", "/relatorio/").await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(texto(&r), INDEX);
+    confere_moldura(&r);
+    let r = no_caminho(&amb, "GET", "/relatorio/css/a.css").await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(texto(&r), "p{color:red}");
+    // Cookie do portal ou de outro nome não muda nada nem é emitido.
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/relatorio/",
+        HOST_CAMINHO,
+        &[par(
+            "Cookie",
+            "__Host-motor_web=lixo; __Secure-pub_outro=lixo",
+        )],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(r.h("set-cookie").is_none());
+
+    // Sem a barra: 308 para a pasta, com a query.
+    let r = no_caminho(&amb, "GET", "/relatorio").await;
+    assert_eq!(r.status, 308, "{}", texto(&r));
+    assert_eq!(r.h("location"), Some("/relatorio/"));
+    let r = no_caminho(&amb, "GET", "/relatorio?x=1").await;
+    assert_eq!(r.status, 308);
+    assert_eq!(r.h("location"), Some("/relatorio/?x=1"));
+    // Raiz: 302 ao portal.
+    let r = no_caminho(&amb, "GET", "/").await;
+    assert_eq!(r.status, 302, "{}", texto(&r));
+    assert_eq!(r.h("location"), Some("https://portal.exemplo.invalid/"));
+    assert!(r.h("set-cookie").is_none());
+
+    // Nome desconhecido ou reservado, e as rotas do portal: 404 isolado, sem nada do portal.
+    for caminho in [
+        "/nada/",
+        "/nada",
+        "/saude",
+        "/api/v1/apps",
+        "/api/v1/sessao-web/atual",
+        "/api/orq/estado",
+        "/api/orq/webhooks/fontes",
+        "/_nucleo/tema.css",
+        "/_nucleo/entrar",
+        "/_corppane/x",
+        "/.well-known/security.txt",
+        "/favicon.ico",
+        "/robots.txt",
+        "/v1/fluxo",
+    ] {
+        let r = no_caminho(&amb, "GET", caminho).await;
+        assert_eq!(r.status, 404, "{caminho}: {}", texto(&r));
+        let t = texto(&r).to_ascii_lowercase();
+        assert!(
+            !t.contains("<html") && !t.contains("\"ok\":true"),
+            "{caminho}: {t}"
+        );
+        assert!(r.h("set-cookie").is_none(), "{caminho}");
+    }
+    // Mutação no host por caminho nunca chega a rota do portal.
+    let r = pedir_host(
+        amb.porta,
+        "POST",
+        "/api/v1/sessao-web/sair",
+        HOST_CAMINHO,
+        &[par("Origin", "https://app.exemplo-app.invalid"), acao()],
+        Some("application/json"),
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+
+    // Caminho torto: 400, sem tocar no disco.
+    for torto in [
+        "/relatorio/../x",
+        "/relatorio/%2e%2e/fora.txt",
+        "/relatorio/%2E%2E/fora.txt",
+        "/relatorio%2Fcss/a.css",
+        "/relatorio/css%2fa.css",
+        "//relatorio/",
+        "/relatorio//css/a.css",
+        "/relatorio/./index.html",
+        "/Relatorio/",
+        "/RELATORIO",
+        "/relatorio/%5c..%5cfora.txt",
+    ] {
+        let r = no_caminho(&amb, "GET", torto).await;
+        assert_eq!(r.status, 400, "{torto}: {}", texto(&r));
+        assert_eq!(r.codigo(), "pedido.caminho_invalido", "{torto}");
+    }
+
+    // O host de subdomínio deixa de existir neste modo.
+    let r = get(&amb, "/", &[]).await;
+    assert_eq!(r.status, 421, "{}", texto(&r));
+
+    // `senha` recém-gravado com a aprovação anterior: o gatilho `trg_publicados_invalida_aprovacao`
+    // anula a liberação, e o publicado vale como `time` pendente: sem sessão, `303` ao lançador.
+    expor(&amb, "senha", None, true).await;
+    let r = no_caminho(&amb, "GET", "/relatorio/").await;
+    assert_eq!(r.status, 303, "{}", texto(&r));
+    assert_eq!(
+        r.h("location"),
+        Some("https://portal.exemplo.invalid/publicados/relatorio/abrir")
+    );
+    // `senha` liberado de novo (aprovação nova = config nova): a página de senha ainda não existe
+    // no caminho, `501` explícito.
+    reaprovar(&amb, HEX_REAPROVADO).await;
+    let r = no_caminho(&amb, "GET", "/relatorio/").await;
+    assert_eq!(r.status, 501, "{}", texto(&r));
+    assert_eq!(r.codigo(), "hospedagem.caminho_sessao_pendente");
+    assert!(r.h("set-cookie").is_none());
+    // `time` sem sessão: 303 ao lançador do portal.
+    expor(&amb, "time", None, true).await;
+    let r = no_caminho(&amb, "GET", "/relatorio/").await;
+    assert_eq!(r.status, 303, "{}", texto(&r));
+    assert_eq!(
+        r.h("location"),
+        Some("https://portal.exemplo.invalid/publicados/relatorio/abrir")
+    );
+}
+
+async fn bilhete_pub_caminho(amb: &Ambiente, slug: &str, chave: &str) -> Value {
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/publicados/{slug}/bilhete"),
+        &[bearer(TOK_ANA), origem(), acao(), idem(chave)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    r.json()
+}
+
+async fn entrar_caminho(amb: &Ambiente, nome: &str, origin: &str, bilhete: &str) -> Resp {
+    pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{nome}/_nucleo/entrar"),
+        HOST_CAMINHO,
+        &[par("Origin", origin)],
+        Some(FORM),
+        &format!("bilhete={bilhete}"),
+    )
+    .await
+}
+
+///  etapa 2: sessão de publicado pelo caminho. O lançador do portal posta em
+/// `https://<host>/<slug>/_nucleo/entrar`; a troca dá `__Secure-pub_<slug>` com
+/// `Path=/<slug>/` (sem `Domain`) e `303` para `/<slug>/`; o bilhete é preso ao nome (em outro
+/// prefixo, `401` sem gastar) e de uso único; a sessão de A não abre B, nem com o nome de B;
+/// `/<nome>/_nucleo/*` fora a troca é `404`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn j_sessao_de_publicado_pelo_caminho() {
+    let amb = subir().await;
+    com_publicado(&amb).await;
+    // Um segundo publicado `time`, `outro`, na mesma área.
+    let r = criar(
+        &amb,
+        "cria-outro",
+        &corpo_foto("outro", "site/index.html", &[]),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", texto(&r));
+    hospedagem_por_caminho(&amb).await;
+
+    // Lançador do portal: form para o caminho do publicado.
+    let r = pedir(amb.porta, "GET", "/publicados/relatorio/abrir", &[], None).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        texto(&r).contains("action=\"https://app.exemplo-app.invalid/relatorio/_nucleo/entrar\""),
+        "{}",
+        texto(&r)
+    );
+
+    // Bilhete: host único e URL da troca sob o prefixo.
+    let j = bilhete_pub_caminho(&amb, SLUG, "b1").await;
+    assert_eq!(j["host_destino"], HOST_CAMINHO, "{j}");
+    assert_eq!(
+        j["url_troca"], "https://app.exemplo-app.invalid/relatorio/_nucleo/entrar",
+        "{j}"
+    );
+    let b = j["bilhete"].as_str().unwrap().to_owned();
+
+    // Em outro prefixo: 401, sem gastar; com Origin que não é o portal: 403.
+    let r = entrar_caminho(&amb, "outro", ORIGEM_PORTAL, &b).await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+    let r = entrar_caminho(&amb, SLUG, "https://app.exemplo-app.invalid", &b).await;
+    assert_eq!(r.status, 403, "{}", texto(&r));
+    // GET da troca: 405; outra rota do núcleo sob o prefixo e nome sem dono: 404.
+    let r = no_caminho(&amb, "GET", "/relatorio/_nucleo/entrar").await;
+    assert_eq!(r.status, 405, "{}", texto(&r));
+    for caminho in [
+        "/relatorio/_nucleo/tema.css",
+        "/relatorio/_nucleo",
+        "/nada/_nucleo/entrar",
+    ] {
+        let r = no_caminho(&amb, "GET", caminho).await;
+        assert_eq!(r.status, 404, "{caminho}: {}", texto(&r));
+    }
+    let r = entrar_caminho(&amb, "nada", ORIGEM_PORTAL, &b).await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+
+    // A troca certa.
+    let t = entrar_caminho(&amb, SLUG, ORIGEM_PORTAL, &b).await;
+    assert_eq!(t.status, 303, "{}", texto(&t));
+    assert_eq!(t.h("location"), Some("/relatorio/"));
+    let set = t.h("set-cookie").unwrap_or_default().to_owned();
+    assert!(set.starts_with("__Secure-pub_relatorio="), "{set}");
+    for parte in [
+        "; HttpOnly",
+        "; Secure",
+        "; SameSite=Lax",
+        "; Path=/relatorio/",
+    ] {
+        assert!(set.contains(parte), "{parte}: {set}");
+    }
+    assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+    let ck = set.split(';').next().unwrap().to_owned();
+    let sid = ck.trim_start_matches("__Secure-pub_relatorio=").to_owned();
+    // Uso único.
+    let r = entrar_caminho(&amb, SLUG, ORIGEM_PORTAL, &b).await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+
+    // Com a sessão, abre; sem ela ou com o nome do subdomínio, não.
+    let com = |c: String| vec![par("Cookie", &c)];
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/relatorio/",
+        HOST_CAMINHO,
+        &com(ck.clone()),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(texto(&r), INDEX);
+    confere_moldura(&r);
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/relatorio/",
+        HOST_CAMINHO,
+        &com(format!("__Host-pub_relatorio={sid}")),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 303, "{}", texto(&r));
+
+    // A sessão de A não abre B: nem com o nome de A, nem renomeada para B.
+    for c in [ck.clone(), format!("__Secure-pub_outro={sid}")] {
+        let r = pedir_host(
+            amb.porta,
+            "GET",
+            "/outro/",
+            HOST_CAMINHO,
+            &com(c.clone()),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 303, "{c}: {}", texto(&r));
+        assert_eq!(
+            r.h("location"),
+            Some("https://portal.exemplo.invalid/publicados/outro/abrir")
+        );
+    }
 }

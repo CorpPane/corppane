@@ -340,6 +340,7 @@ pub async fn subir_com(ajuste: impl FnOnce(&mut Config)) -> Ambiente {
         origens_apps_permitidas: Vec::new(),
         pasta_ativos: None,
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),

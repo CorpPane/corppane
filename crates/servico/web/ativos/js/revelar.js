@@ -42,6 +42,14 @@ export function segmentar(texto) {
   return { segs, total };
 }
 
+/**
+ * Texto de terminal (saída de comando, Leo): CRLF e o \r sozinho da barra de
+ * progresso são quebra de linha, não caractere oculto. Os outros controles seguem revelados.
+ */
+export function textoDeTerminal(texto) {
+  return texto === null || texto === undefined ? '' : String(texto).replace(/\r\n?/g, '\n');
+}
+
 export function contarOcultos(texto) {
   return segmentar(texto).total;
 }

@@ -113,6 +113,54 @@ pub struct Config {
     /// por padrão: sem a seção, nada muda.
     #[serde(default)]
     pub distribuicao: crate::distribuicao_abertura::ConfigDistribuicao,
+    /// `[gasto]`: base do `%` do semanal 20x no fim de turno. Sem a seção, nada muda.
+    #[serde(default)]
+    pub gasto: GastoConfig,
+}
+
+/// `[gasto]` do `servico.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GastoConfig {
+    /// Equivalente em US$ do semanal de uma conta Claude Max 20x. Só vale quando não há conta 20x
+    /// calibrada (`gasto_semanal.rs`). Sem padrão: ausente, o `%` some.
+    pub semanal_20x_usd: Option<f64>,
+}
+
+/// Faixa plausível de `[gasto] semanal_20x_usd` (US$ por semana); fora dela só avisa.
+pub const SEMANAL_20X_FAIXA_USD: (f64, f64) = (100.0, 100_000.0);
+
+impl GastoConfig {
+    /// Recusa valor não finito ou ≤ 0; ausente não é erro (o `%` some).
+    pub fn conferir(&self) -> Result<(), String> {
+        match self.semanal_20x_usd {
+            Some(v) if !v.is_finite() || v <= 0.0 => Err(format!(
+                "gasto.semanal_20x_usd = {v}: tem de ser um número finito maior que zero (US$ por semana)"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Avisos que não impedem a subida (valor fora de 100–100000).
+    pub fn avisos(&self) -> Vec<String> {
+        let (min, max) = SEMANAL_20X_FAIXA_USD;
+        match self.semanal_20x_usd {
+            Some(v) if v.is_finite() && v > 0.0 && !(min..=max).contains(&v) => vec![format!(
+                "aviso: gasto.semanal_20x_usd = {v} fora da faixa esperada ({min} a {max} US$ por semana); confira o valor"
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Linha do `servico conferir` sobre a base do `%` da semana 20x.
+    pub fn resumo(&self) -> String {
+        match self.semanal_20x_usd {
+            Some(v) => format!(
+                "gasto.semanal_20x_usd = {v} (base do % da semana 20x quando não há conta 20x calibrada)"
+            ),
+            None => "gasto.semanal_20x_usd ausente: o % da semana 20x só aparece com conta 20x calibrada".to_owned(),
+        }
+    }
 }
 
 /// Lista fechada de 8 chaves de cor para áreas (CADERNO-3 §7.1 / zero inline style).
@@ -194,6 +242,10 @@ pub struct Limites {
     /// Contas de IA do time por provedor. Padrão: o teto do banco
     /// ([`crate::agentes_catalogo::TETO_BANCO_CONTAS_TIME`]); vale de 1 até ele.
     pub contas_time_por_provedor: usize,
+    /// Leo: ocupação máxima do volume dos uploads (anexos, ditado, arquivos da área) para
+    /// aceitar um upload novo. Padrão 85 (C5-11.4); vale de 50 a 98. Quem guarda os uploads no
+    /// disco inteiro da máquina, que vive acima de 85% por outros motivos, sobe aqui.
+    pub uploads_ocupacao_max_pct: u64,
 }
 
 impl Default for Limites {
@@ -210,6 +262,8 @@ impl Default for Limites {
             fila_fluxo: 1024,
             contas_pessoais_por_provedor: crate::agentes_catalogo::TETO_BANCO_CONTAS_PESSOAIS,
             contas_time_por_provedor: crate::agentes_catalogo::TETO_BANCO_CONTAS_TIME,
+            uploads_ocupacao_max_pct:
+                nucleo_arquivos_eventos::c5::arquivos_e_previas::TETO_OCUPACAO_VOLUME_PCT,
         }
     }
 }
@@ -226,6 +280,21 @@ impl Limites {
         if !(1..=TETO_BANCO_CONTAS_TIME).contains(&self.contas_time_por_provedor) {
             return Err(format!(
                 "limites.contas_time_por_provedor: de 1 a {TETO_BANCO_CONTAS_TIME}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Leo: teto de ocupação do volume dos uploads dentro da faixa do C5.
+    pub fn conferir_uploads(&self) -> Result<(), String> {
+        use nucleo_arquivos_eventos::c5::arquivos_e_previas::{
+            TETO_OCUPACAO_VOLUME_PCT_MAX, TETO_OCUPACAO_VOLUME_PCT_MIN,
+        };
+        if !(TETO_OCUPACAO_VOLUME_PCT_MIN..=TETO_OCUPACAO_VOLUME_PCT_MAX)
+            .contains(&self.uploads_ocupacao_max_pct)
+        {
+            return Err(format!(
+                "limites.uploads_ocupacao_max_pct: de {TETO_OCUPACAO_VOLUME_PCT_MIN} a {TETO_OCUPACAO_VOLUME_PCT_MAX}"
             ));
         }
         Ok(())
@@ -510,6 +579,7 @@ impl Config {
             return Err("limites: valores fora do aceitável (S-45)".into());
         }
         l.conferir_contas()?;
+        l.conferir_uploads()?;
         if self
             .endereco_publico
             .as_ref()
@@ -527,6 +597,7 @@ impl Config {
         self.distribuicao
             .conferir()
             .map_err(|e| format!("distribuicao: {e}"))?;
+        self.gasto.conferir()?;
         let permite_pessoa_teste = self.token_pessoa_teste_permitido();
         for t in &self.token {
             if t.tipo_ator == TipoAtor::Pessoa && !permite_pessoa_teste {
@@ -1122,6 +1193,25 @@ mod testes_tetos_contas {
     }
 
     #[test]
+    fn uploads_ocupacao_padrao_faixa_e_arquivo_5845() {
+        use nucleo_arquivos_eventos::c5::arquivos_e_previas::TETO_OCUPACAO_VOLUME_PCT;
+        let padrao = Limites::default();
+        assert_eq!(padrao.uploads_ocupacao_max_pct, TETO_OCUPACAO_VOLUME_PCT);
+        assert!(padrao.conferir_uploads().is_ok());
+        let lido: Limites = toml::from_str("uploads_ocupacao_max_pct = 95\n").unwrap();
+        assert_eq!(lido.uploads_ocupacao_max_pct, 95);
+        assert!(lido.conferir_uploads().is_ok());
+        for ruim in [0, 49, 99, 100] {
+            let l = Limites {
+                uploads_ocupacao_max_pct: ruim,
+                ..Limites::default()
+            };
+            let e = l.conferir_uploads().unwrap_err();
+            assert!(e.contains("uploads_ocupacao_max_pct"), "{ruim}: {e}");
+        }
+    }
+
+    #[test]
     fn catalogo_so_baixa_o_teto_configurado() {
         let cat = CatalogoAgentes::global();
         // Sem `teto_pessoais` no catálogo, vale o configurado.
@@ -1137,5 +1227,61 @@ mod testes_tetos_contas {
         assert_eq!(cat.teto_pessoais("antigravity", 7), 7);
         // Provedor desconhecido: o configurado, dentro do banco.
         assert_eq!(cat.teto_pessoais("nao-existe", 0), 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod testes_gasto {
+    use super::GastoConfig;
+
+    fn ler(t: &str) -> Result<GastoConfig, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raiz {
+            #[serde(default)]
+            gasto: GastoConfig,
+        }
+        let r: Raiz = toml::from_str(t).map_err(|e| e.to_string())?;
+        r.gasto.conferir()?;
+        Ok(r.gasto)
+    }
+
+    #[test]
+    fn semanal_20x_presente_ausente_e_invalido() {
+        let g = ler("[gasto]\nsemanal_20x_usd = 2100\n").unwrap();
+        assert_eq!(g.semanal_20x_usd, Some(2100.0));
+        assert!(g.avisos().is_empty());
+        assert!(g.resumo().contains("= 2100"));
+        let g = ler("").unwrap();
+        assert_eq!(g.semanal_20x_usd, None);
+        assert!(g.avisos().is_empty());
+        assert!(g.resumo().contains("ausente"));
+        for ruim in ["0", "-5", "nan", "inf"] {
+            let e = ler(&format!("[gasto]\nsemanal_20x_usd = {ruim}\n")).unwrap_err();
+            assert!(e.contains("gasto.semanal_20x_usd"), "{ruim}: {e}");
+        }
+        assert!(ler("[gasto]\nsemanal_20x_usd = \"2100\"\n").is_err());
+        assert!(ler("[gasto]\nsemanal_20x = 2100\n").is_err());
+        assert_eq!(
+            ler("[gasto]\nsemanal_20x_usd = 50\n")
+                .unwrap()
+                .avisos()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ler("[gasto]\nsemanal_20x_usd = 250000\n")
+                .unwrap()
+                .avisos()
+                .len(),
+            1
+        );
+        assert!(
+            ler("[gasto]\nsemanal_20x_usd = 100000\n")
+                .unwrap()
+                .avisos()
+                .is_empty()
+        );
     }
 }

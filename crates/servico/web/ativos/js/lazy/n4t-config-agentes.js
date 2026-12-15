@@ -35,8 +35,9 @@ const ROT_GRUPO = {
   google_ai_plan: 'Google AI Ultra (piloto)',
   google_api: 'Gemini API',
   opencode: 'OpenCode',
+  lyber: 'Lyber',
 };
-const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode' };
+const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
 
 function rotuloTipoConta(c) {
@@ -330,6 +331,7 @@ export class PainelAgentes {
     const selVariante = seletor('Provedor da chave', [
       ['gemini', 'Gemini API (GEMINI_API_KEY · Paid Terms / créditos Ultra)'],
       ['opencode', 'OpenCode (OPENCODE_API_KEY)'],
+      ['lyber', 'Lyber (LYBER_API_KEY · modelos lyber/…)'],
     ], 'gemini');
     const blocoVariante = h('label.rotulo', { hidden: true, 'data-bloco': 'variante' }, 'Provedor da chave', selVariante);
     const seg = campoSegredo('Chave de API');

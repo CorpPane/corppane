@@ -118,6 +118,11 @@ pub(crate) fn classificar_esperando_ok(
     if tem_entrega_pronta || tem_pede_subir {
         return (true, Some("subir"));
     }
+    // Leo: com dúvida aberta, o que falta é a resposta dela (não uma "aprovação" sem
+    // nada para aprovar na sessão); a tela mostra "Esperando ok · Dúvida" e leva à pergunta.
+    if tem_duvida_aberta {
+        return (true, Some("duvida"));
+    }
     let norm = sem_acento_minusculo(&format!("{espera} {pede_subir_txt}"));
     if norm.contains("publicar")
         || norm.contains("publique")
@@ -1241,5 +1246,46 @@ impl PortaSino for SinoC6 {
                 util::registrar(&format!("sino da conclusão não gravado ({})", e.codigo));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod testes_motivo_espera {
+    use super::classificar_esperando_ok;
+    use std::collections::HashSet;
+
+    /// Leo: conversa com dúvida aberta espera a resposta dela ("duvida"), não uma
+    /// "aprovação" que a sessão não mostra; entrega pronta segue mandando ("subir").
+    #[test]
+    fn duvida_aberta_da_o_motivo_duvida() {
+        let slugs = HashSet::new();
+        assert_eq!(
+            classificar_esperando_ok("ativa", "concluida", "", "", true, false, &slugs),
+            (true, Some("duvida"))
+        );
+        assert_eq!(
+            classificar_esperando_ok(
+                "ativa",
+                "esperando",
+                "publicar o post",
+                "",
+                true,
+                false,
+                &slugs
+            ),
+            (true, Some("duvida"))
+        );
+        assert_eq!(
+            classificar_esperando_ok("ativa", "esperando", "", "", true, true, &slugs),
+            (true, Some("subir"))
+        );
+        assert_eq!(
+            classificar_esperando_ok("ativa", "esperando", "teu ok", "", false, false, &slugs),
+            (true, Some("aprovacao"))
+        );
+        assert_eq!(
+            classificar_esperando_ok("arquivada", "esperando", "", "", true, false, &slugs),
+            (false, None)
+        );
     }
 }

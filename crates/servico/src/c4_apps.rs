@@ -9,7 +9,7 @@
 //! Ligadas: `GET /apps/manifestos`, `GET /apps/{app}`, `GET /apps/{app}/publicacoes`,
 //! `GET /apps/{app}/chaves` (só nomes e estado, nunca valor), os quatro de `/apps/atalhos*`,
 //! `GET|POST /publicados` (o `POST` nos modos `aovivo` e `foto`; a cópia da foto e o servidor de
-//! conteúdo estão em `c4_estatico`, E1), `PATCH|DELETE /publicados/{slug}`,
+//! conteúdo, que serve a cópia e a pasta do ao vivo, estão em `c4_estatico`, E1), `PATCH|DELETE /publicados/{slug}`,
 //! `POST /publicados/{slug}/bilhete` e, com Nível 3 (Z7, PLANO-Z N4; T5),
 //! `POST /apps/{app}/publicar` (manifesto v1 confinado via `openat2`, chaves obrigatórias,
 //! persistência C4 + sincronização atômica de `app_timer` selados no C6; unidade/pacotes do
@@ -56,10 +56,9 @@
 //!   (`substituir_foto_publicado`) e apaga a antiga depois do commit; `aovivo` responde
 //!   `422 publicado.republicar_so_foto` e `docker`/`porta` `501` com
 //!   `detalhes.motivo = "publicado.modo_exige_ajudante"`.
-//! - `POST /publicados/{slug}/ligar` liga e desliga a cópia (`foto`) com CAS por `etag`
-//!   (`alternar_ligado_publicado`); `aovivo` responde `501` com `detalhes.motivo =
-//!   "publicado.aovivo_nao_servido"` (o núcleo ainda não serve a página ao vivo, a ação não
-//!   teria efeito) e `docker`/`porta` com `"publicado.modo_exige_ajudante"`, os dois antes da prova.
+//! - `POST /publicados/{slug}/ligar` liga e desliga página (`foto` e `aovivo`) com CAS por
+//!   `etag` (`alternar_ligado_publicado`); `docker`/`porta` respondem `501` com
+//!   `detalhes.motivo = "publicado.modo_exige_ajudante"`, antes da prova.
 //!   `apagar/preparar` fica junto do passo 2: um código que nada consegue consumir não serve;
 //! - `publicar` e `parar` fecham a camada do núcleo (manifesto v1, histórico de publicações,
 //!   chaves obrigatórias, sincronia/suspensão atômica de `app_timer` no C6, revogação de sessões
@@ -177,29 +176,31 @@ use nucleo_agenda::c6::repositorio::{
     ProvaPublicacaoAppC6, SpecAppTimerPublicacaoC6, calcular_proximo_disparo_cron,
 };
 use nucleo_fundacao::Recusa;
+use nucleo_fundacao::confinado::openat2_confinado;
 use nucleo_subir::c4::ciclo_vida_e_ponte::{
     EntradaAtalhoApp, TipoAtalhoApp, escopo_cofre_app, planejar_sincronizacao_timers_app,
 };
 use nucleo_subir::c4::dominios_e_proxy::{
     BILHETE_TTL_PADRAO_S, ConfiguracaoDominiosHospedagem, DominiosHospedagemValidados,
-    TipoAlvoBilhete, validar_dominios_hospedagem_com,
+    TipoAlvoBilhete, validar_dominios_hospedagem_com, validar_hospedagem_por_caminho,
 };
 use nucleo_subir::c4::manifesto_e_acesso::{
     ChaveDeclaradaApp, MAX_MANIFESTO_APP_BYTES, ManifestoApp, PapelBaseApp,
     parsear_e_validar_manifesto_app,
 };
 use nucleo_subir::c4::publicados::{
-    MAX_ITENS_FOTO, MAX_TAMANHO_FOTO_BYTES, ModoPublicado, TextosPublicado, VisibilidadePublicado,
+    AOVIVO_PASTA_INTEIRA, MAX_ITENS_FOTO, MAX_TAMANHO_FOTO_BYTES, ModoPublicado, PRINCIPAL_AOVIVO,
+    TextosPublicado, VisibilidadePublicado, validar_origem_aovivo,
 };
 use nucleo_subir::c4::repositorio::{
     AlteracaoPublicado, AppHospedadoLinha, AppManualLinha, AtalhoAppLinha,
     ERRO_PUBLICADO_ETAG_CONFLITO, EntradaAppHospedado, EntradaCriarPublicado, EntradaEmitirBilhete,
-    EntradaHospedagemConfig, EntradaIniciarPublicacaoApp, OrigemBilhete, PublicacaoAppLinha,
-    PublicadoLinha,
+    EntradaHospedagemConfig, EntradaIniciarPublicacaoApp, HospedagemConfigLinha, OrigemBilhete,
+    PublicacaoAppLinha, PublicadoLinha,
 };
 use nucleo_subir::c4::{ERRO_ACESSO_SOMENTE_APPS, ERRO_PUBLICADO_REPUBLICAR_SO_FOTO};
 #[cfg(unix)]
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat, openat2};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat};
 #[cfg(unix)]
 use rustix::io::Errno;
 use serde::Deserialize;
@@ -650,6 +651,17 @@ async fn dominios(
 ) -> Result<DominiosHospedagemValidados, ErroApi> {
     let mut mesmo_site_aceito = false;
     let cfg = match nucleo.c4.obter_hospedagem_config().await.map_err(erro_c4)? {
+        // Modo caminho: o host único vale como apps e publicados.
+        Some(hc) if hc.host_hospedagem.is_some() => {
+            return validar_hospedagem_por_caminho(
+                &hc.dominio_portal,
+                hc.host_hospedagem.as_deref().unwrap_or_default(),
+                hc.mesmo_site_aceito == 1,
+                &srv.cfg.cadernos.borda.hosts_webhook_normalizados(),
+                &[],
+            )
+            .map_err(erro_c4);
+        }
         Some(hc) => {
             // Opção gravada: reavalia com ela, senão a hospedagem irmã no mesmo eTLD+1
             // aceita pelo operador seria recusada aqui.
@@ -1568,19 +1580,32 @@ async fn criar_publicado(
 
 // ── Operador local: hospedagem e publicado ─────────────────────────────────────────
 
-/// `servico operar hospedagem configurar`: valida os três domínios por
-/// `validar_dominios_hospedagem_com` (contra os domínios próprios de publicados) e grava por
+/// Modo de roteamento da hospedagem pedido ao operador.
+pub(crate) enum ModoHospedagemOperador<'a> {
+    /// Um subdomínio por app e por publicado sob `apps` e `publicados` (o padrão).
+    Subdominio { apps: &'a str, publicados: &'a str },
+    /// Tudo em `https://<host>/<nome>/`; o portal fica no host dele.
+    Caminho { host: &'a str },
+}
+
+/// `servico operar hospedagem configurar`: valida os domínios e grava por
 /// `salvar_hospedagem_config` (que audita `hospedagem.config.salvar` em nome da pessoa),
-/// mantendo o resto da configuração gravada (TTL do bilhete, prévia, modo dev). `ensaiar`: só
-/// valida e mostra o diff contra o gravado. `mesmo_site_aceito` (`--mesmo-site-aceito`) é
-/// explícito a cada chamada: sem a opção, grava desligado e o mesmo eTLD+1 volta a ser recusado.
+/// mantendo o resto da configuração gravada (TTL do bilhete, modo dev e, no modo subdomínio, a
+/// prévia). `ensaiar`: só valida e mostra o diff contra o gravado.
+/// - `--modo subdominio` (padrão): `--apps --publicados` por `validar_dominios_hospedagem_com`;
+/// - `--modo caminho --host`: `validar_hospedagem_por_caminho` contra o portal, os hosts de
+///   webhook (`[cadernos.borda] hosts_webhook`) e os domínios próprios de publicados; grava
+///   `dominio_apps` e `dominio_publicados` vazios e desliga a prévia isolada.
+///
+/// `mesmo_site_aceito` (`--mesmo-site-aceito`) é explícito a cada chamada: sem a opção,
+/// grava desligado e o mesmo eTLD+1 volta a ser recusado.
 pub(crate) async fn configurar_hospedagem_pelo_operador(
     nucleo: &NucleoDominio,
     pessoa: &str,
     portal: &str,
-    apps: &str,
-    publicados: &str,
+    modo: ModoHospedagemOperador<'_>,
     mesmo_site_aceito: bool,
+    hosts_webhook: &[String],
     ensaiar: bool,
 ) -> Result<Value, ErroApi> {
     let atual = nucleo.c4.obter_hospedagem_config().await.map_err(erro_c4)?;
@@ -1590,35 +1615,63 @@ pub(crate) async fn configurar_hospedagem_pelo_operador(
     .fetch_all(nucleo.c4.nucleo())
     .await
     .map_err(|e| erro_sqlx("ler domínios próprios de publicados", e))?;
-    let validados = validar_dominios_hospedagem_com(
-        &ConfiguracaoDominiosHospedagem {
-            dominio_portal: portal.to_owned(),
-            dominio_apps: apps.to_owned(),
-            dominio_publicados: Some(publicados.to_owned()),
-        },
-        &dominios_pub,
-        mesmo_site_aceito,
-    )
+    let validados = match modo {
+        ModoHospedagemOperador::Subdominio { apps, publicados } => validar_dominios_hospedagem_com(
+            &ConfiguracaoDominiosHospedagem {
+                dominio_portal: portal.to_owned(),
+                dominio_apps: apps.to_owned(),
+                dominio_publicados: Some(publicados.to_owned()),
+            },
+            &dominios_pub,
+            mesmo_site_aceito,
+        ),
+        ModoHospedagemOperador::Caminho { host } => validar_hospedagem_por_caminho(
+            portal,
+            host,
+            mesmo_site_aceito,
+            hosts_webhook,
+            &dominios_pub,
+        ),
+    }
     .map_err(erro_c4)?;
-    let depois = json!({
-        "dominio_portal": validados.dominio_portal,
-        "dominio_apps": validados.dominio_apps,
-        "dominio_publicados": validados.dominio_publicados.clone().unwrap_or_default(),
-        "mesmo_site_aceito": mesmo_site_aceito,
-    });
-    let antes = atual.as_ref().map(|h| {
+    let caminho = validados.host_caminho.is_some();
+    let depois = if caminho {
         json!({
+            "modo": "caminho",
+            "dominio_portal": validados.dominio_portal,
+            "dominio_apps": "",
+            "dominio_publicados": "",
+            "host_hospedagem": validados.host_caminho,
+            "mesmo_site_aceito": mesmo_site_aceito,
+        })
+    } else {
+        json!({
+            "modo": "subdominio",
+            "dominio_portal": validados.dominio_portal,
+            "dominio_apps": validados.dominio_apps,
+            "dominio_publicados": validados.dominio_publicados.clone().unwrap_or_default(),
+            "host_hospedagem": Value::Null,
+            "mesmo_site_aceito": mesmo_site_aceito,
+        })
+    };
+    let gravado = |h: &HospedagemConfigLinha| {
+        json!({
+            "modo": if h.host_hospedagem.is_some() { "caminho" } else { "subdominio" },
             "dominio_portal": h.dominio_portal,
             "dominio_apps": h.dominio_apps,
             "dominio_publicados": h.dominio_publicados,
+            "host_hospedagem": h.host_hospedagem,
             "mesmo_site_aceito": h.mesmo_site_aceito == 1,
         })
-    });
+    };
+    let antes = atual.as_ref().map(gravado);
     let mut diff = serde_json::Map::new();
     for k in [
+        "modo",
         "dominio_portal",
         "dominio_apps",
         "dominio_publicados",
+        "host_hospedagem",
         "mesmo_site_aceito",
     ] {
         let a = antes.as_ref().map_or(Value::Null, |x| x[k].clone());
@@ -1627,6 +1680,11 @@ pub(crate) async fn configurar_hospedagem_pelo_operador(
         }
     }
     let muda = !diff.is_empty();
+    // A prévia isolada exige domínio de publicados separado: o modo caminho a desliga.
+    let previa_isolada = !caminho
+        && atual
+            .as_ref()
+            .is_some_and(|h| h.previa_isolada_habilitada != 0);
     if ensaiar {
         return Ok(json!({
             "ok": true,
@@ -1635,27 +1693,37 @@ pub(crate) async fn configurar_hospedagem_pelo_operador(
             "ficaria": depois,
             "diff": diff,
             "muda": muda,
+            "previa_isolada_desligada": caminho
+                && atual.as_ref().is_some_and(|h| h.previa_isolada_habilitada != 0),
         }));
     }
     let entrada = EntradaHospedagemConfig {
         dominio_portal: validados.dominio_portal,
-        dominio_apps: validados.dominio_apps,
-        dominio_publicados: validados.dominio_publicados,
+        dominio_apps: if caminho {
+            String::new()
+        } else {
+            validados.dominio_apps
+        },
+        dominio_publicados: if caminho {
+            None
+        } else {
+            validados.dominio_publicados
+        },
         modo_dev_loopback: atual.as_ref().is_some_and(|h| h.modo_dev_loopback != 0),
         bilhete_ttl_s: atual
             .as_ref()
             .and_then(|h| u16::try_from(h.bilhete_ttl_s).ok())
             .unwrap_or(BILHETE_TTL_PADRAO_S),
-        previa_isolada_habilitada: atual
-            .as_ref()
-            .is_some_and(|h| h.previa_isolada_habilitada != 0),
-        previa_estado_habilitado: atual
-            .as_ref()
-            .is_some_and(|h| h.previa_estado_habilitado != 0),
+        previa_isolada_habilitada: previa_isolada,
+        previa_estado_habilitado: previa_isolada
+            && atual
+                .as_ref()
+                .is_some_and(|h| h.previa_estado_habilitado != 0),
         previa_segredo_enc: atual.as_ref().and_then(|h| h.previa_segredo_enc.clone()),
         etag: util::novo_id("et").map_err(|e| ErroApi::interno(&e))?,
         ator_pessoa: pessoa.to_owned(),
         mesmo_site_aceito,
+        host_hospedagem: validados.host_caminho,
     };
     let linha = nucleo
         .c4
@@ -1665,12 +1733,7 @@ pub(crate) async fn configurar_hospedagem_pelo_operador(
     crate::c4_ponte::invalidar_dominios();
     Ok(json!({
         "ok": true,
-        "gravado": {
-            "dominio_portal": linha.dominio_portal,
-            "dominio_apps": linha.dominio_apps,
-            "dominio_publicados": linha.dominio_publicados,
-            "mesmo_site_aceito": linha.mesmo_site_aceito == 1,
-        },
+        "gravado": gravado(&linha),
         "diff": diff,
         "muda": muda,
     }))
@@ -1702,7 +1765,6 @@ struct RatoeiraPlay {
     #[serde(default)]
     pasta: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     junto: Option<Vec<String>>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -1768,7 +1830,7 @@ fn ler_ratoeira_play_confinado(raiz_area: &Path, rel: &str) -> Result<Vec<u8>, E
         Mode::empty(),
     )
     .map_err(|e| ErroApi::interno(&format!("c4 abrir raiz da área: {e}")))?;
-    let fd = match openat2(
+    let fd = match openat2_confinado(
         &raiz_fd,
         rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
@@ -1835,6 +1897,9 @@ struct PlanoPublicadoOperador {
     pasta_rel: String,
     /// Arquivo principal dentro da pasta.
     entrada: String,
+    /// Alcance do ao vivo (`arquivos_permitidos`, `C4-27.3`): `["*"]` é a pasta inteira; senão os
+    /// nomes que vão junto, cada um valendo pelo primeiro segmento. Vazio fora do `aovivo`.
+    alcance_aovivo: Vec<String>,
 }
 
 fn texto_de<'a>(dados: &'a Value, nome: &str) -> Option<&'a str> {
@@ -1847,17 +1912,21 @@ fn texto_de<'a>(dados: &'a Value, nome: &str) -> Option<&'a str> {
 fn plano_de_ratoeira(bytes: &[u8], rel_json: &str) -> Result<PlanoPublicadoOperador, ErroApi> {
     let p: RatoeiraPlay = serde_json::from_slice(bytes)
         .map_err(|e| ratoeira_invalido(&format!("ratoeira-play.json fora do esquema: {e}")))?;
-    let modo = match p.tipo.as_str() {
-        "pagina" => ModoPublicado::Foto,
-        "programa" => ModoPublicado::Porta,
-        _ => return Err(ratoeira_invalido("tipo tem de ser pagina ou programa.")),
-    };
     if let Some(m) = p.modo.as_deref()
         && m != "foto"
         && m != "aovivo"
     {
         return Err(ratoeira_invalido("modo tem de ser foto ou aovivo."));
     }
+    // Página sem `modo` a Ratoeira serve com a pasta inteira (menos oculto e manifesto): vira
+    // `aovivo` com `["*"]`. `modo: "aovivo"` serve a entrada e o `junto`; `modo: "foto"`, a cópia.
+    let (modo, alcance_aovivo) = match (p.tipo.as_str(), p.modo.as_deref()) {
+        ("pagina", None) => (ModoPublicado::Aovivo, vec![AOVIVO_PASTA_INTEIRA.to_owned()]),
+        ("pagina", Some("aovivo")) => (ModoPublicado::Aovivo, p.junto.clone().unwrap_or_default()),
+        ("pagina", _) => (ModoPublicado::Foto, Vec::new()),
+        ("programa", _) => (ModoPublicado::Porta, Vec::new()),
+        _ => return Err(ratoeira_invalido("tipo tem de ser pagina ou programa.")),
+    };
     if p.acesso != "time" {
         return Err(visibilidade_so_time());
     }
@@ -1874,7 +1943,8 @@ fn plano_de_ratoeira(bytes: &[u8], rel_json: &str) -> Result<PlanoPublicadoOpera
         descricao: p.descricao,
         modo,
         pasta_rel,
-        entrada: p.entrada.unwrap_or_else(|| "index.html".to_owned()),
+        entrada: p.entrada.unwrap_or_else(|| PRINCIPAL_AOVIVO.to_owned()),
+        alcance_aovivo,
     })
 }
 
@@ -1901,7 +1971,7 @@ fn vizinhos_da_pasta(
         Mode::empty(),
     )
     .map_err(|e| ErroApi::interno(&format!("c4 abrir raiz da área: {e}")))?;
-    let dir = match openat2(
+    let dir = match openat2_confinado(
         &raiz_fd,
         pasta_rel,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -1992,12 +2062,25 @@ fn medir_copia(
     (itens, bytes, principal_ok)
 }
 
+/// : endereço de um app ou publicado na hospedagem por caminho (`https://<host>/<nome>/`);
+/// `None` no modo subdomínio.
+pub(crate) fn endereco_por_caminho(
+    h: Option<&HospedagemConfigLinha>,
+    nome: &str,
+) -> Option<String> {
+    h.and_then(|h| h.host_hospedagem.as_deref())
+        .map(|host| format!("https://{host}/{nome}/"))
+}
+
 /// `servico operar publicado criar`: o miolo de `POST /api/v1/publicados`
 /// (`efeito_criar_publicado`) com a área autorizada para escrita como na rota. Campos pelas
-/// opções (`--slug --titulo --modo foto|porta --origem-rel <pasta> [--entrada] [--porta]`) ou
-/// por `--de-ratoeira <playground/x/ratoeira-play.json>` (esquema estrito, confinado à área,
-/// sem link simbólico; `pagina` vira foto e `programa` vira porta). Só visibilidade `time`.
-/// A foto leva o principal (`entrada`, padrão `index.html`) e o que está na pasta dele.
+/// opções (`--slug --titulo --modo foto|aovivo|porta --origem-rel <pasta> [--entrada]
+/// [--junto a,b] [--porta]`) ou por `--de-ratoeira <playground/x/ratoeira-play.json>` (esquema
+/// estrito, confinado à área, sem link simbólico; `pagina` sem `modo` vira `aovivo` da pasta
+/// inteira, `modo: "aovivo"` vira `aovivo` da entrada mais o `junto`, `modo: "foto"` vira foto;
+/// `programa` vira porta). Só visibilidade `time`. A foto leva o principal (`entrada`, padrão
+/// `index.html`) e o que está na pasta dele; o ao vivo aponta para a pasta (`origem_rel`), com
+/// o `index.html` dela de principal e `arquivos_permitidos` `["*"]` ou o `junto` (`C4-27.3`).
 pub(crate) async fn criar_publicado_pelo_operador(
     srv: &Srv,
     nucleo: &NucleoDominio,
@@ -2025,12 +2108,13 @@ pub(crate) async fn criar_publicado_pelo_operador(
             "origem_rel",
             "entrada",
             "descricao",
+            "junto",
         ]
         .iter()
         .any(|k| texto_de(dados, k).is_some())
         {
             return Err(ErroApi::invalido(
-                "--de-ratoeira já traz slug, título, modo, pasta e entrada; não misture com as opções.",
+                "--de-ratoeira já traz slug, título, modo, pasta, entrada e junto; não misture com as opções.",
             ));
         }
         let rel = rel_na_area(&raiz, caminho)?;
@@ -2048,8 +2132,24 @@ pub(crate) async fn criar_publicado_pelo_operador(
         };
         let modo = match campo("modo")?.as_str() {
             "foto" => ModoPublicado::Foto,
+            "aovivo" => ModoPublicado::Aovivo,
             "porta" => ModoPublicado::Porta,
-            _ => return Err(ErroApi::invalido("--modo é foto ou porta.")),
+            _ => return Err(ErroApi::invalido("--modo é foto, aovivo ou porta.")),
+        };
+        // `--junto a,b,pasta`: o que vai junto da entrada no ao vivo; sem ele, a pasta inteira.
+        let junto = texto_de(dados, "junto");
+        if junto.is_some() && modo != ModoPublicado::Aovivo {
+            return Err(ErroApi::invalido("--junto só vale no modo aovivo."));
+        }
+        let alcance_aovivo = match (modo, junto) {
+            (ModoPublicado::Aovivo, Some(j)) => j
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            (ModoPublicado::Aovivo, None) => vec![AOVIVO_PASTA_INTEIRA.to_owned()],
+            _ => Vec::new(),
         };
         PlanoPublicadoOperador {
             slug: campo("slug")?,
@@ -2058,8 +2158,9 @@ pub(crate) async fn criar_publicado_pelo_operador(
             modo,
             pasta_rel: campo("origem_rel")?,
             entrada: texto_de(dados, "entrada")
-                .unwrap_or("index.html")
+                .unwrap_or(PRINCIPAL_AOVIVO)
                 .to_owned(),
+            alcance_aovivo,
         }
     };
     if texto_de(dados, "porta").is_some() && plano.modo != ModoPublicado::Porta {
@@ -2083,20 +2184,51 @@ pub(crate) async fn criar_publicado_pelo_operador(
             false,
         ));
     }
+    let ao_vivo = plano.modo == ModoPublicado::Aovivo;
+    // Ao vivo: a pasta é a origem e o principal é o `index.html` dela (é o que o servidor de
+    // conteúdo abre em `/`); outra entrada não teria como abrir.
+    if ao_vivo && plano.entrada != PRINCIPAL_AOVIVO {
+        return Err(ErroApi::novo(
+            400,
+            "publicado.origem_invalida",
+            "No modo aovivo a entrada é o index.html da pasta.",
+            false,
+        ));
+    }
     let entrada = plano.entrada.clone();
+    // Lista a pasta pelo `openat2` confinado nos dois modos: pasta por link simbólico ou fora da
+    // área é recusada já aqui (o servidor do ao vivo daria `404` em tudo).
     let (raiz2, pasta2, entrada2) = (raiz.clone(), pasta_rel.clone(), entrada.clone());
     let vizinhos =
         tokio::task::spawn_blocking(move || vizinhos_da_pasta(&raiz2, &pasta2, &entrada2))
             .await
             .map_err(|e| ErroApi::interno(&format!("c4 listar pasta: {e}")))??;
-    let origem_rel = format!("{pasta_rel}/{entrada}");
+    let (origem_rel, arquivos_permitidos) = if ao_vivo {
+        (pasta_rel.clone(), plano.alcance_aovivo.clone())
+    } else {
+        (format!("{pasta_rel}/{entrada}"), vizinhos.clone())
+    };
+    // Mesma validação do repositório, antes do ensaio também: `junto` com oculto, trancado,
+    // manifesto ou `*` misturado não passa (`C4-27.3`).
+    if ao_vivo {
+        validar_origem_aovivo(&origem_rel, &arquivos_permitidos).map_err(erro_c4)?;
+    }
     if ensaiar {
-        let (raiz2, pasta2, entrada2, viz2) = (
-            raiz.clone(),
-            pasta_rel.clone(),
-            entrada.clone(),
-            vizinhos.clone(),
-        );
+        // O que sairia: na foto, o que a cópia leva; no ao vivo, o alcance de hoje (a pasta
+        // inteira ou o `junto`), só para informar (o ao vivo não tem teto).
+        let medir: Vec<String> = if ao_vivo
+            && !matches!(arquivos_permitidos.as_slice(), [x] if x == AOVIVO_PASTA_INTEIRA)
+        {
+            arquivos_permitidos
+                .iter()
+                .filter(|x| x.as_str() != entrada)
+                .cloned()
+                .collect()
+        } else {
+            vizinhos.clone()
+        };
+        let (raiz2, pasta2, entrada2, viz2) =
+            (raiz.clone(), pasta_rel.clone(), entrada.clone(), medir);
         let (itens, bytes, principal_ok) =
             tokio::task::spawn_blocking(move || medir_copia(&raiz2, &pasta2, &entrada2, &viz2))
                 .await
@@ -2110,20 +2242,20 @@ pub(crate) async fn criar_publicado_pelo_operador(
         .fetch_one(nucleo.c4.nucleo())
         .await
         .map_err(|e| erro_sqlx("checar slug do publicado", e))?;
-        let dominio_publicados = nucleo
-            .c4
-            .obter_hospedagem_config()
-            .await
-            .map_err(erro_c4)?
-            .is_some_and(|h| !h.dominio_publicados.trim().is_empty());
+        let hospedagem = nucleo.c4.obter_hospedagem_config().await.map_err(erro_c4)?;
+        // : no modo caminho o host único faz as vezes do domínio de publicados.
+        let dominio_publicados = hospedagem.as_ref().is_some_and(|h| {
+            !h.dominio_publicados.trim().is_empty() || h.host_hospedagem.is_some()
+        });
+        let endereco = endereco_por_caminho(hospedagem.as_ref(), &slug);
         let mut motivos = Vec::new();
         if !principal_ok {
-            motivos.push(format!("principal ausente: {origem_rel}"));
+            motivos.push(format!("principal ausente: {pasta_rel}/{entrada}"));
         }
-        if itens > MAX_ITENS_FOTO {
+        if !ao_vivo && itens > MAX_ITENS_FOTO {
             motivos.push(format!("itens demais: {itens} > {MAX_ITENS_FOTO}"));
         }
-        if bytes > MAX_TAMANHO_FOTO_BYTES {
+        if !ao_vivo && bytes > MAX_TAMANHO_FOTO_BYTES {
             motivos.push(format!(
                 "cópia grande demais: {bytes} > {MAX_TAMANHO_FOTO_BYTES} bytes"
             ));
@@ -2139,35 +2271,49 @@ pub(crate) async fn criar_publicado_pelo_operador(
             "ensaio": true,
             "slug": slug,
             "titulo": plano.titulo.trim(),
-            "modo": "foto",
+            "modo": plano.modo.as_str(),
             "area_id": area.id,
             "origem_rel": origem_rel,
-            "arquivos_permitidos": vizinhos,
+            "arquivos_permitidos": arquivos_permitidos,
             "itens": itens,
             "tamanho_bytes": bytes,
             "visibilidade": "time",
+            "endereco": endereco,
             "criaria": motivos.is_empty(),
             "motivos": motivos,
         }));
     }
-    efeito_criar_publicado(
+    let mut v = efeito_criar_publicado(
         srv,
         nucleo,
         &ator.pessoa,
         &area,
         PedidoCriarPublicado {
-            slug,
+            slug: slug.clone(),
             titulo: plano.titulo,
             descricao: plano.descricao,
             modo: plano.modo,
             origem_rel,
-            arquivos_permitidos: vizinhos,
+            arquivos_permitidos,
             visibilidade: VisibilidadePublicado::Time,
             senha_hash: None,
             confirmar_servico_proprio_ou_publico: None,
         },
     )
-    .await
+    .await?;
+    // : no modo caminho, o endereço do publicado é `https://<host>/<slug>/`.
+    if let Some(e) = endereco_por_caminho(
+        nucleo
+            .c4
+            .obter_hospedagem_config()
+            .await
+            .map_err(erro_c4)?
+            .as_ref(),
+        &slug,
+    ) {
+        v["endereco"] = json!(e);
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize)]
@@ -2312,6 +2458,22 @@ struct CorpoBilhetePublicado {
 /// Publicado `senha`/`publico`/com domínio próprio sem liberação PUB-15 vigente: o C4 recusa com
 /// `404 publicado.nao_encontrado` (Z12b item 2), repassado como está por `erro_c4`.
 async fn emitir_bilhete_publicado(
+    srv: State<Arc<Srv>>,
+    ident: Extension<Identidade>,
+    cred: Extension<Credencial>,
+    slug: AxumPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let alvo = slug.0.clone();
+    let r = emitir_bilhete_publicado_dentro(srv, ident, cred, slug, cab, corpo).await;
+    if let Err(e) = &r {
+        crate::api::registrar_recusa_bilhete("publicado", &alvo, e);
+    }
+    r
+}
+
+async fn emitir_bilhete_publicado_dentro(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
@@ -2334,8 +2496,10 @@ async fn emitir_bilhete_publicado(
             false,
         ));
     };
-    // C4-31.2: o domínio próprio liberado e com TLS ativo é o host da troca; senão o padrão.
-    let host = crate::c4_estatico::host_destino(&p, dom_pub);
+    // C4-31.2: o domínio próprio liberado e com TLS ativo é o host da troca; senão o padrão
+    // (no modo caminho,, o host único com `/<slug>/_nucleo/entrar`).
+    let (host, url_troca) =
+        crate::c4_estatico::troca_publicado(&p, dom_pub, doms.host_caminho.as_deref());
 
     let (origem_tipo, sessao_origem_ref) = match cred.sessao_web.as_deref() {
         Some(h) if h.len() >= 16 => (OrigemBilhete::Web, h.to_owned()),
@@ -2372,7 +2536,7 @@ async fn emitir_bilhete_publicado(
             "host_destino": emitido.host_destino,
             "caminho_relativo": emitido.caminho_relativo,
             "url_lancador": format!("/publicados/{}/abrir", p.slug),
-            "url_troca": format!("https://{host}/_nucleo/entrar"),
+            "url_troca": url_troca,
             "expira_em": unix_para_iso(emitido.expira_em),
             "expira_em_unix": emitido.expira_em,
         }),
@@ -2523,7 +2687,7 @@ fn ler_manifesto_confinado_sync(
             Mode::empty(),
         )
         .map_err(|e| ErroApi::interno(&format!("c4 abrir raiz da área: {e}")))?;
-        match openat2(
+        match openat2_confinado(
             &raiz_fd,
             &rel_manifesto,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -2909,7 +3073,7 @@ async fn garantir_dir_dados_app(raiz_dados: PathBuf, slug: String) -> Result<Pat
                     )));
                 }
             };
-            let dir_fd = openat2(
+            let dir_fd = openat2_confinado(
                 &raiz_fd,
                 &slug,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -3075,6 +3239,273 @@ fn gerar_segredo_hmac_app_enc(nucleo: &NucleoDominio, slug: &str) -> Result<Stri
         .cofre
         .cifrar_no_escopo(&escopo, claro.as_str())
         .map_err(|e| ErroApi::interno(&format!("c4 cifrar segredo HMAC do app: {e}")))
+}
+
+/// Nome reservado da chave de escopo `app` que guarda o segredo de identidade do app
+/// importado pelo operador (`cofre gravar --escopo app:<app> --nome NUCLEO_IDENTIDADE_APP`): o
+/// mesmo segredo com que o processo vivo do app já valida a identidade, para a fase dupla não
+/// trocar credencial. `NUCLEO_*` é reservado no manifesto (`C4-17.3`): nenhum app declara esse
+/// nome e o C6 nunca o injeta em `app_timer`.
+pub(crate) const NOME_CHAVE_IDENTIDADE_APP: &str = "NUCLEO_IDENTIDADE_APP";
+
+/// O segredo de identidade importado pelo operador, ainda cifrado no escopo `app:<slug>` (o mesmo
+/// escopo HKDF de `apps_hospedados.segredo_hmac_enc`), se houver e estiver válido.
+async fn segredo_identidade_importado(
+    nucleo: &NucleoDominio,
+    slug: &str,
+) -> Result<Option<String>, ErroApi> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT valor_enc FROM chaves_cofre \
+          WHERE escopo = 'app' AND dono_ou_app_id = ?1 AND nome = ?2 \
+            AND tipo_valor = 'secreto_local' AND valor_enc LIKE 'v2:%' \
+            AND (expira_em IS NULL OR expira_em > ?3)",
+    )
+    .bind(slug)
+    .bind(NOME_CHAVE_IDENTIDADE_APP)
+    .bind(agora_s())
+    .fetch_optional(nucleo.c4.nucleo())
+    .await
+    .map_err(|e| erro_sqlx("ler segredo de identidade importado", e))
+}
+
+/// Segredo de identidade que a publicação grava em `apps_hospedados.segredo_hmac_enc` e de onde
+/// ele vem: `importado` (a chave [`NOME_CHAVE_IDENTIDADE_APP`] do operador vence),
+/// `preservado` (o `v2:` que o app já tem) ou `novo` (CSPRNG, como antes). Com `gerar = false`
+/// (ensaio) só diz a origem e não gera nada (o texto volta vazio).
+async fn segredo_identidade_para_publicar(
+    nucleo: &NucleoDominio,
+    slug: &str,
+    gerar: bool,
+) -> Result<(String, &'static str), ErroApi> {
+    if let Some(enc) = segredo_identidade_importado(nucleo, slug).await? {
+        return Ok((enc, "importado"));
+    }
+    if let Some((enc, _)) = nucleo
+        .c4
+        .obter_segredo_hmac_app(slug)
+        .await
+        .map_err(erro_c4)?
+        && enc.starts_with("v2:")
+    {
+        return Ok((enc, "preservado"));
+    }
+    if gerar {
+        Ok((gerar_segredo_hmac_app_enc(nucleo, slug)?, "novo"))
+    } else {
+        Ok((String::new(), "novo"))
+    }
+}
+
+/// Depois de `cofre gravar` do segredo de identidade: se o app já está em
+/// `apps_hospedados`, passa a assinar com o segredo importado na hora (o proxy e a ponte leem
+/// `segredo_hmac_enc` a cada pedido). Devolve se adotou.
+pub(crate) async fn adotar_segredo_identidade(
+    nucleo: &NucleoDominio,
+    slug: &str,
+) -> Result<bool, ErroApi> {
+    let Some(enc) = segredo_identidade_importado(nucleo, slug).await? else {
+        return Ok(false);
+    };
+    let r = sqlx::query(
+        "UPDATE apps_hospedados SET segredo_hmac_enc = ?1, atualizado_em = ?2 WHERE slug = ?3",
+    )
+    .bind(&enc)
+    .bind(agora_s())
+    .bind(slug)
+    .execute(nucleo.c4.nucleo())
+    .await
+    .map_err(|e| erro_sqlx("adotar segredo de identidade do app", e))?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// O app de `cofre gravar --escopo app:<app>` existe e que chaves ele declara: o app já
+/// registrado em `apps_hospedados` (chaves gravadas na última publicação) e, com `--manifesto`,
+/// as do manifesto que vai ser publicado (o mesmo validador do `app publicar`; o `nome` tem de
+/// ser o app). Nem registrado nem com manifesto: `404 app.nao_encontrado`. Devolve o slug
+/// normalizado, as chaves declaradas e se o app já está registrado.
+pub(crate) async fn app_para_chave_do_operador(
+    nucleo: &NucleoDominio,
+    app: &str,
+    manifesto: Option<&[u8]>,
+) -> Result<(String, HashSet<String>, bool), ErroApi> {
+    let slug = exigir_slug(app)?;
+    let registrado = nucleo.c4.obter_app(&slug).await.map_err(erro_c4)?;
+    if registrado.is_none() && manifesto.is_none() {
+        return Err(ErroApi::novo(
+            404,
+            "app.nao_encontrado",
+            "App não registrado no núcleo; passe --manifesto <nucleo-app.json> do app.",
+            false,
+        ));
+    }
+    let mut declaradas: HashSet<String> = HashSet::new();
+    if let Some(a) = &registrado {
+        let lista: Vec<ChaveDeclaradaApp> = serde_json::from_str(&a.chaves_declaradas_json)
+            .map_err(|_| ErroApi::interno("c4: chaves_declaradas_json ilegível"))?;
+        declaradas.extend(lista.into_iter().map(|k| k.nome));
+    }
+    if let Some(bytes) = manifesto {
+        let m = parsear_e_validar_manifesto_app(bytes).map_err(erro_c4)?;
+        if m.nome != slug {
+            return Err(ErroApi::novo(
+                400,
+                "app.manifesto_invalido",
+                "O nome do manifesto não é o do --escopo app:<app>.",
+                false,
+            ));
+        }
+        declaradas.extend(m.chaves.into_iter().map(|k| k.nome));
+    }
+    Ok((slug, declaradas, registrado.is_some()))
+}
+
+/// O núcleo ainda não roda processo de app hospedado: um `app_timer` rodaria como o
+/// usuário do serviço, sem a pasta de dados nem as chaves do app. Enquanto for assim, `app
+/// tarefas ligar` recusa (`409 app.sem_processo_no_nucleo`); vira junto com o runtime de apps.
+const NUCLEO_RODA_PROCESSO_DE_APP: bool = false;
+
+/// `servico operar app tarefas ligar|desligar --app <slug> [--tarefa <id>]`: vira os
+/// `app_timer` do app junto com o processo no corte da fase dupla, pelo mesmo miolo do
+/// pausar/ligar da tela (`c6_agenda::pausar_ou_ligar_item_c6`: `etag`, marco de religada,
+/// auditoria com `via = operador_local`). `--tarefa` é o `id` da tarefa no manifesto. Antes de
+/// mudar qualquer um, confere todos: ligar exige processo do app sob o núcleo (hoje nunca:
+/// [`NUCLEO_RODA_PROCESSO_DE_APP`]), app `no_ar` e pausa à mão (ou da publicação com
+/// `--tarefas desligadas`). `ensaiar` diz o que mudaria.
+pub(crate) async fn tarefas_pelo_operador(
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    app: &str,
+    tarefa: Option<&str>,
+    ligar: bool,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    use nucleo_agenda::c6::fontes_e_bastidores::MotivoSuspensaoItem as M;
+    let slug = exigir_slug(app)?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM agenda_itens WHERE tipo = 'app_timer' AND app_slug = ?1 ORDER BY id",
+    )
+    .bind(&slug)
+    .fetch_all(nucleo.c4.nucleo())
+    .await
+    .map_err(|e| erro_sqlx("ler app_timer do app", e))?;
+    let mut itens = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(i) = nucleo.c6.obter_item(id).await.map_err(erro_c6)? {
+            itens.push(i);
+        }
+    }
+    if let Some(t) = tarefa.map(str::trim).filter(|t| !t.is_empty()) {
+        let id_alvo = format!("app_timer:{slug}:{t}");
+        let slug_alvo = format!("{slug}.{t}");
+        itens.retain(|i| i.id == id_alvo || i.slug == slug_alvo);
+        if itens.is_empty() {
+            return Err(ErroApi::novo(
+                404,
+                "app.tarefa_nao_encontrada",
+                &format!("O app '{slug}' não tem a tarefa '{t}' publicada."),
+                false,
+            ));
+        }
+    } else if itens.is_empty() {
+        return Err(ErroApi::novo(
+            404,
+            "app.sem_tarefas",
+            &format!("O app '{slug}' não tem tarefa periódica publicada."),
+            false,
+        ));
+    }
+    if ligar && !NUCLEO_RODA_PROCESSO_DE_APP {
+        return Err(ErroApi::novo(
+            409,
+            "app.sem_processo_no_nucleo",
+            "O processo deste app não roda sob o núcleo (fase dupla: o app e as tarefas dele \
+             seguem no sistema anterior). As tarefas só se ligam junto com o processo, quando \
+             o núcleo rodar o app com o usuário e a pasta de dados dele.",
+            false,
+        )
+        .com_detalhes(json!({ "app": slug })));
+    }
+    if ligar {
+        let estado = nucleo
+            .c4
+            .obter_app(&slug)
+            .await
+            .map_err(erro_c4)?
+            .map(|a| a.estado);
+        if estado.as_deref() != Some("no_ar") {
+            return Err(ErroApi::novo(
+                409,
+                "app.nao_no_ar",
+                "Só se ligam as tarefas de app no ar.",
+                false,
+            )
+            .com_detalhes(json!({ "estado": estado })));
+        }
+        if let Some(i) = itens
+            .iter()
+            .find(|i| !matches!(i.suspensa_por, M::Nenhum | M::Manual))
+        {
+            return Err(ErroApi::novo(
+                409,
+                "agenda.item_suspenso",
+                &format!(
+                    "A tarefa {} está suspensa por '{}'; resolva o motivo antes de ligar.",
+                    i.id,
+                    i.suspensa_por.as_str_sql()
+                ),
+                false,
+            )
+            .com_detalhes(json!({ "id": i.id, "suspensa_por": i.suspensa_por.as_str_sql() })));
+        }
+    }
+    let operacao = if ligar { "ligar" } else { "desligar" };
+    if ensaiar {
+        let mut mudariam = 0usize;
+        let tarefas: Vec<Value> = itens
+            .iter()
+            .map(|i| {
+                let ativo = i.ligada && i.suspensa_por == M::Nenhum;
+                let muda = if ligar { !ativo } else { i.ligada };
+                mudariam += usize::from(muda);
+                json!({
+                    "id": i.id,
+                    "slug": i.slug,
+                    "ligada": i.ligada,
+                    "suspensa_por": i.suspensa_por.as_str_sql(),
+                    "proxima_em": i.proxima_em,
+                    "ficaria_ligada": ligar,
+                    "muda": muda,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "app": slug,
+            "operacao": operacao,
+            "tarefas": tarefas,
+            "mudariam": mudariam,
+        }));
+    }
+    let mut tarefas = Vec::with_capacity(itens.len());
+    for i in &itens {
+        let r = crate::c6_agenda::pausar_ou_ligar_item_c6(
+            nucleo,
+            i,
+            &i.etag,
+            ligar,
+            pessoa,
+            crate::operador_local::ORIGEM,
+        )
+        .await?;
+        tarefas.push(r);
+    }
+    Ok(json!({
+        "ok": true,
+        "app": slug,
+        "operacao": operacao,
+        "tarefas": tarefas,
+    }))
 }
 
 async fn queimar_desafio_n3_db(nucleo: &NucleoDominio, desafio_id: &str) {
@@ -3250,6 +3681,8 @@ pub(crate) struct PedidoPublicarOperador<'a> {
     pub manifesto: &'a [u8],
     pub area: Option<&'a str>,
     pub pasta: Option<&'a str>,
+    /// `--tarefas desligadas`: os `app_timer` entram desligados (fase dupla).
+    pub tarefas_ligadas: bool,
 }
 
 pub(crate) async fn publicar_pelo_operador(
@@ -3272,6 +3705,7 @@ pub(crate) async fn publicar_pelo_operador(
         area_id: &area_id,
         pasta_rel: &pasta_rel,
         manifesto: &manifesto,
+        tarefas_ligadas: pedido.tarefas_ligadas,
     };
     if ensaiar {
         return ensaio_publicar(nucleo, pub_app, pedido.manifesto).await;
@@ -3303,9 +3737,11 @@ async fn ensaio_publicar(
         area_id,
         pasta_rel,
         manifesto,
+        tarefas_ligadas,
         ..
     } = pub_app;
     let agora = agora_s();
+    let (_, origem_segredo) = segredo_identidade_para_publicar(nucleo, slug, false).await?;
     // Prova fictícia: o selo sai e é jogado fora; só valida planejamento e entrada C6.
     let specs = montar_specs_timers_app(nucleo, pub_app, &"0".repeat(64), agora)?;
     let chaves_faltantes = chaves_obrigatorias_faltantes(nucleo, slug, manifesto, agora).await?;
@@ -3353,6 +3789,8 @@ async fn ensaio_publicar(
         "versao_nova": versao_nova,
         "chaves_faltantes": chaves_faltantes,
         "publicaria": chaves_faltantes.is_empty(),
+        "segredo_identidade": origem_segredo,
+        "tarefas": if tarefas_ligadas { "ligadas" } else { "desligadas" },
         "timers": { "entram": entram, "ficam": ficam, "saem": saem },
     }))
 }
@@ -3428,6 +3866,7 @@ async fn efeito_publicar(
             area_id: &area_id,
             pasta_rel: &pasta_rel,
             manifesto: &manifesto,
+            tarefas_ligadas: true,
         },
         &prova,
     )
@@ -3448,6 +3887,8 @@ struct PublicacaoApp<'a> {
     area_id: &'a str,
     pasta_rel: &'a str,
     manifesto: &'a ManifestoApp,
+    /// `false` só pelo operador (`--tarefas desligadas`); a rota sempre liga.
+    tarefas_ligadas: bool,
 }
 
 /// Planeja e sela os `app_timer` do manifesto (`C4-18.3`, `C6-09.3`): `cwd_rel = pasta_rel`,
@@ -3538,6 +3979,7 @@ async fn efeito_publicar_pos_nivel3(
         area_id,
         pasta_rel,
         manifesto,
+        tarefas_ligadas,
     } = pub_app;
     let agora = agora_s();
     let redator = RedatorSegredos::novo();
@@ -3561,7 +4003,8 @@ async fn efeito_publicar_pos_nivel3(
         // Só registra linha inicial em `apps_hospedados` se o app ainda não existir (1ª publicação),
         // permitindo consulta das chaves faltantes em `GET /apps/{slug}/chaves` sem corromper v1.
         if app_atual.is_none() {
-            let segredo_hmac_enc = gerar_segredo_hmac_app_enc(nucleo, slug)?;
+            let (segredo_hmac_enc, _) =
+                segredo_identidade_para_publicar(nucleo, slug, true).await?;
             let etag_app = util::novo_id("et").map_err(|e| ErroApi::interno(&e))?;
             nucleo
                 .c4
@@ -3622,15 +4065,8 @@ async fn efeito_publicar_pos_nivel3(
 
     // 5. Prepara segredo HMAC preservado; para 1ª publicação cria a linha base (FK de `apps_publicacoes`).
     // Para app já existente, `apps_hospedados` só é promovido após trava `'publicando'` + C6 OK.
-    let segredo_hmac_enc = match nucleo
-        .c4
-        .obter_segredo_hmac_app(slug)
-        .await
-        .map_err(erro_c4)?
-    {
-        Some((enc, _)) if enc.starts_with("v2:") => enc,
-        _ => gerar_segredo_hmac_app_enc(nucleo, slug)?,
-    };
+    // : o segredo importado pelo operador (`cofre gravar --escopo app:<app>`) vence.
+    let (segredo_hmac_enc, _) = segredo_identidade_para_publicar(nucleo, slug, true).await?;
     let etag_app = util::novo_id("et").map_err(|e| ErroApi::interno(&e))?;
     let entrada_app = preparar_entrada_app(segredo_hmac_enc, etag_app);
     if app_atual.is_none() {
@@ -3697,6 +4133,7 @@ async fn efeito_publicar_pos_nivel3(
             &nucleo.chave_aprovacao,
             agora,
             &redator,
+            tarefas_ligadas,
         )
         .await
     {
@@ -3987,15 +4424,35 @@ async fn efeito_parar(
         nucleo,
         ator,
         cred,
-        "apps.parar",
+        ACAO_PARAR_APP,
         &alvo,
         desafio_id.as_deref(),
     )
     .await?;
+    Ok(json_resp(
+        StatusCode::OK,
+        efetivar_parar_app(srv, nucleo, &ator.pessoa, slug).await?,
+    ))
+}
+
+/// Ação do Nível 3 de `POST /apps/{app}/parar`.
+const ACAO_PARAR_APP: &str = "apps.parar";
+/// Ação do Nível 3 de `PUT /apps/{app}/acessos`.
+const ACAO_ACESSOS_APP: &str = "apps.acessos";
+
+/// Miolo de `POST /apps/{app}/parar` depois da prova (a rota e o operador local): grava
+/// `parado` e derruba sessões, bilhetes e vínculos MCP (`parar_app`, que audita
+/// `c4.ciclo_vida app.parar`), suspende os `app_timer` no C6 e cancela as execuções em voo.
+async fn efetivar_parar_app(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    slug: &str,
+) -> Result<Value, ErroApi> {
     let agora = agora_s();
     let r = nucleo
         .c4
-        .parar_app(slug, &ator.pessoa, agora)
+        .parar_app(slug, pessoa, agora)
         .await
         .map_err(erro_c4)?;
     let timers_susp = nucleo
@@ -4010,19 +4467,92 @@ async fn efeito_parar(
     )
     .await;
     crate::i2_manutencao::cutucar_dreno(srv);
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({
+    Ok(json!({
+        "ok": true,
+        "slug": slug,
+        "estado": "parado",
+        "sessoes_revogadas": r.sessoes_revogadas,
+        "bilhetes_revogados": r.bilhetes_revogados,
+        "timers_suspensos": timers_susp.itens_afetados,
+        // A unidade do app é gerida pelo ajudante, que o núcleo ainda não tem.
+        "unidade": "sem_ajudante",
+    }))
+}
+
+/// Uma contagem `SELECT COUNT(*) … WHERE … = ?1` para o ensaio do operador.
+async fn contar_do_app(nucleo: &NucleoDominio, sql: &str, slug: &str) -> Result<i64, ErroApi> {
+    sqlx::query_scalar(sql)
+        .bind(slug)
+        .fetch_one(nucleo.c4.nucleo())
+        .await
+        .map_err(|e| erro_sqlx("contar para o ensaio", e))
+}
+
+/// `servico operar app parar --app <slug>`: o miolo de `POST /apps/{app}/parar`
+/// ([`efetivar_parar_app`]) com a prova Nível 3 `apps.parar` gerada pelo operador, como em
+/// `app publicar`. Religar um app parado é `app publicar` de novo (não há rota de religar).
+/// `ensaiar` diz o estado e o que cairia (sessões, bilhetes, `app_timer`), sem prova nem
+/// gravação.
+pub(crate) async fn parar_pelo_operador(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    app: &str,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let slug = exigir_slug(app)?;
+    let atual = app_existente(nucleo, &slug).await?;
+    if ensaiar {
+        let sessoes = contar_do_app(
+            nucleo,
+            "SELECT COUNT(*) FROM apps_sessoes \
+              WHERE tipo_alvo = 'app' AND alvo_slug = ?1 AND revogada_em IS NULL",
+            &slug,
+        )
+        .await?;
+        let bilhetes = contar_do_app(
+            nucleo,
+            "SELECT COUNT(*) FROM bilhetes_app \
+              WHERE tipo_alvo = 'app' AND alvo_slug = ?1 \
+                AND consumido_em IS NULL AND revogado_em IS NULL",
+            &slug,
+        )
+        .await?;
+        let timers = contar_do_app(
+            nucleo,
+            "SELECT COUNT(*) FROM agenda_itens \
+              WHERE tipo = 'app_timer' AND app_slug = ?1 AND ligada = 1",
+            &slug,
+        )
+        .await?;
+        let mut motivos: Vec<&str> = Vec::new();
+        match atual.estado.as_str() {
+            "publicando" => motivos.push("publicação em curso"),
+            "arquivado" => motivos.push("app arquivado"),
+            _ => {}
+        }
+        return Ok(json!({
             "ok": true,
+            "ensaio": true,
             "slug": slug,
-            "estado": "parado",
-            "sessoes_revogadas": r.sessoes_revogadas,
-            "bilhetes_revogados": r.bilhetes_revogados,
-            "timers_suspensos": timers_susp.itens_afetados,
-            // A unidade do app é gerida pelo ajudante, que o núcleo ainda não tem.
-            "unidade": "sem_ajudante",
-        }),
-    ))
+            "estado_atual": atual.estado,
+            "versao_ativa": atual.versao_ativa,
+            "sessoes_ativas": sessoes,
+            "bilhetes_abertos": bilhetes,
+            "timers_ligados": timers,
+            "pararia": motivos.is_empty(),
+            "motivos": motivos,
+        }));
+    }
+    let alvo = json!({ "app": slug });
+    let prova =
+        crate::c3_pessoas::prova_nivel3_operador_local(srv, nucleo, pessoa, ACAO_PARAR_APP, &alvo)
+            .await?;
+    let r = efetivar_parar_app(srv, nucleo, pessoa, &slug).await;
+    if r.is_err() {
+        queimar_desafio_n3_db(nucleo, &prova.desafio_id).await;
+    }
+    r
 }
 
 #[derive(Deserialize)]
@@ -4073,30 +4603,9 @@ async fn definir_acessos_app(
         ));
     }
     let pessoas = c.pessoas.unwrap_or_default();
-    if pessoas.is_empty() || pessoas.len() > MAX_PESSOAS_ACESSO {
-        return Err(ErroApi::invalido("pessoas precisa ter de 1 a 200 itens."));
-    }
-    {
-        let mut vistas: Vec<&str> = Vec::with_capacity(pessoas.len());
-        for a in &pessoas {
-            if !pessoa_valida(&a.pessoa) || vistas.contains(&a.pessoa.as_str()) {
-                return Err(ErroApi::invalido("pessoa inválida ou repetida."));
-            }
-            vistas.push(&a.pessoa);
-        }
-    }
+    conferir_pessoas_acesso(&pessoas)?;
     app_existente(p.nucleo, &slug).await?;
-    let alvo = json!({
-        "app": slug,
-        "pessoas": pessoas
-            .iter()
-            .map(|a| json!({
-                "pessoa": a.pessoa,
-                "papel_app": a.papel_app.as_str(),
-                "papel_custom": a.papel_custom,
-            }))
-            .collect::<Vec<_>>(),
-    });
+    let alvo = alvo_acessos(&slug, &pessoas);
     let rota = format!("/api/v1/apps/{slug}/acessos");
     let resumo = util::sha256_hex(&corpo);
     let (nucleo, ator) = (p.nucleo, &p.ator);
@@ -4115,6 +4624,37 @@ async fn definir_acessos_app(
     .await
 }
 
+/// O `alvo` do Nível 3 `apps.acessos` (o mesmo campo a campo na rota e no operador).
+fn alvo_acessos(slug: &str, pessoas: &[AcessoPessoaApp]) -> Value {
+    json!({
+        "app": slug,
+        "pessoas": pessoas
+            .iter()
+            .map(|a| json!({
+                "pessoa": a.pessoa,
+                "papel_app": a.papel_app.as_str(),
+                "papel_custom": a.papel_custom,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// As conferências baratas do corpo de `PUT /apps/{app}/acessos`: de 1 a 200 pessoas, cada uma
+/// válida e sem repetir.
+fn conferir_pessoas_acesso(pessoas: &[AcessoPessoaApp]) -> Result<(), ErroApi> {
+    if pessoas.is_empty() || pessoas.len() > MAX_PESSOAS_ACESSO {
+        return Err(ErroApi::invalido("pessoas precisa ter de 1 a 200 itens."));
+    }
+    let mut vistas: Vec<&str> = Vec::with_capacity(pessoas.len());
+    for a in pessoas {
+        if !pessoa_valida(&a.pessoa) || vistas.contains(&a.pessoa.as_str()) {
+            return Err(ErroApi::invalido("pessoa inválida ou repetida."));
+        }
+        vistas.push(&a.pessoa);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn efeito_acessos(
     srv: &Srv,
@@ -4131,14 +4671,29 @@ async fn efeito_acessos(
         nucleo,
         ator,
         cred,
-        "apps.acessos",
+        ACAO_ACESSOS_APP,
         &alvo,
         desafio_id.as_deref(),
     )
     .await?;
+    Ok(json_resp(
+        StatusCode::OK,
+        efetivar_acessos_app(nucleo, &ator.pessoa, slug, &pessoas).await?,
+    ))
+}
+
+/// Miolo de `PUT /apps/{app}/acessos` depois da prova (a rota e o operador local):
+/// `definir_acesso_app_pessoa` pessoa a pessoa (cada uma uma transação, auditada pelo C4 como
+/// `c4.acesso app.acesso.definir`).
+async fn efetivar_acessos_app(
+    nucleo: &NucleoDominio,
+    concedido_por: &str,
+    slug: &str,
+    pessoas: &[AcessoPessoaApp],
+) -> Result<Value, ErroApi> {
     let agora = agora_s();
     let mut feitas = Vec::with_capacity(pessoas.len());
-    for a in &pessoas {
+    for a in pessoas {
         let r = nucleo
             .c4
             .definir_acesso_app_pessoa(
@@ -4146,7 +4701,7 @@ async fn efeito_acessos(
                 &a.pessoa,
                 a.papel_app,
                 a.papel_custom.as_deref(),
-                &ator.pessoa,
+                concedido_por,
                 agora,
             )
             .await
@@ -4159,10 +4714,121 @@ async fn efeito_acessos(
             "bilhetes_revogados": r.bilhetes_revogados,
         }));
     }
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({ "ok": true, "slug": slug, "pessoas": feitas }),
-    ))
+    Ok(json!({ "ok": true, "slug": slug, "pessoas": feitas }))
+}
+
+/// `--pessoas <pessoa>=<papel>[:<papel_custom>][,…]` do operador, no formato do corpo da rota.
+fn pessoas_do_operador(bruto: &str) -> Result<Vec<AcessoPessoaApp>, ErroApi> {
+    let mut pessoas = Vec::new();
+    for parte in bruto.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((pessoa, papel)) = parte.rsplit_once('=') else {
+            return Err(ErroApi::invalido(
+                "--pessoas: cada item é pessoa=papel ou pessoa=papel:papel_custom.",
+            ));
+        };
+        let (base, custom) = match papel.split_once(':') {
+            Some((b, c)) => (b.trim(), Some(c.trim().to_owned())),
+            None => (papel.trim(), None),
+        };
+        let papel_app: PapelBaseApp = serde_json::from_value(json!(base)).map_err(|_| {
+            ErroApi::invalido(
+                "--pessoas: o papel é administrador, operador, leitura ou sem_acesso.",
+            )
+        })?;
+        pessoas.push(AcessoPessoaApp {
+            pessoa: pessoa.trim().to_owned(),
+            papel_app,
+            papel_custom: custom,
+        });
+    }
+    Ok(pessoas)
+}
+
+/// `servico operar app acessos --app <slug> --pessoas …`: o miolo de
+/// `PUT /apps/{app}/acessos` ([`efetivar_acessos_app`]) com as mesmas conferências do corpo e a
+/// prova Nível 3 `apps.acessos` gerada pelo operador, com o mesmo `alvo`. `--acesso-padrao` e
+/// `--palco-liberado` respondem `501` como a rota. `ensaiar` mostra o acesso de hoje e o novo de
+/// cada pessoa e o que o C4 recusaria, sem prova nem gravação.
+pub(crate) async fn acessos_pelo_operador(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    app: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let slug = exigir_slug(app)?;
+    let presente = |n: &str| dados.get(n).is_some_and(|v| !v.is_null());
+    if presente("acesso_padrao") || presente("palco_liberado") {
+        return Err(nao_ligado_aqui(
+            "Trocar acesso_padrao ou palco_liberado do app",
+        ));
+    }
+    let bruto = texto_de(dados, "pessoas")
+        .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/pessoas"))?;
+    let pessoas = pessoas_do_operador(bruto)?;
+    conferir_pessoas_acesso(&pessoas)?;
+    let atual = app_existente(nucleo, &slug).await?;
+    if ensaiar {
+        let papeis: Vec<String> = serde_json::from_str(&atual.papeis_json).unwrap_or_default();
+        let mut linhas = Vec::with_capacity(pessoas.len());
+        let mut recusas = 0usize;
+        for a in &pessoas {
+            let hoje: Option<String> = sqlx::query_scalar(
+                "SELECT papel_app FROM pessoas_apps_acesso WHERE app_slug = ?1 AND pessoa = ?2",
+            )
+            .bind(&slug)
+            .bind(&a.pessoa)
+            .fetch_optional(nucleo.c4.nucleo())
+            .await
+            .map_err(|e| erro_sqlx("ler pessoas_apps_acesso", e))?;
+            let custom_hoje: Option<String> = sqlx::query_scalar(
+                "SELECT papel_custom FROM apps_papeis_pessoa WHERE app_slug = ?1 AND pessoa = ?2",
+            )
+            .bind(&slug)
+            .bind(&a.pessoa)
+            .fetch_optional(nucleo.c4.nucleo())
+            .await
+            .map_err(|e| erro_sqlx("ler apps_papeis_pessoa", e))?;
+            let recusa = match a.papel_custom.as_deref() {
+                Some(_) if a.papel_app == PapelBaseApp::SemAcesso => {
+                    Some("papel customizado com sem_acesso")
+                }
+                Some(c) if !papeis.iter().any(|p| p == c) => {
+                    Some("papel customizado fora do manifesto")
+                }
+                _ => None,
+            };
+            recusas += usize::from(recusa.is_some());
+            linhas.push(json!({
+                "pessoa": a.pessoa,
+                "hoje": { "papel_app": hoje, "papel_custom": custom_hoje },
+                "novo": { "papel_app": a.papel_app.as_str(), "papel_custom": a.papel_custom },
+                "recusa": recusa,
+            }));
+        }
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "slug": slug,
+            "pessoas": linhas,
+            "gravaria": recusas == 0,
+        }));
+    }
+    let alvo = alvo_acessos(&slug, &pessoas);
+    let prova = crate::c3_pessoas::prova_nivel3_operador_local(
+        srv,
+        nucleo,
+        pessoa,
+        ACAO_ACESSOS_APP,
+        &alvo,
+    )
+    .await?;
+    let r = efetivar_acessos_app(nucleo, pessoa, &slug, &pessoas).await;
+    if r.is_err() {
+        queimar_desafio_n3_db(nucleo, &prova.desafio_id).await;
+    }
+    r
 }
 
 /// Nome de chave de app (`C4-17`): `[A-Z0-9_]`, 1..=64, começando por letra.
@@ -4665,15 +5331,6 @@ struct CorpoLigarPublicado {
     desafio_id: Option<String>,
 }
 
-/// `501` de publicado `aovivo`: o servidor de conteúdo só serve a cópia (`c4_estatico::servir`),
-/// então ligar ou desligar não mudaria o que alguém vê. A rota diz isso em vez de fingir sucesso.
-fn aovivo_nao_servido(oque: &str) -> ErroApi {
-    nao_ligado_aqui(oque).com_detalhes(json!({
-        "motivo": "publicado.aovivo_nao_servido",
-        "explicacao": "A página ao vivo ainda não é servida pelo núcleo; esta ação não teria efeito.",
-    }))
-}
-
 /// `501` de publicado com processo (`docker`/`porta`): só o ajudante liga, desliga ou republica.
 fn processo_sem_ajudante(oque: &str) -> ErroApi {
     nao_ligado_aqui(oque).com_detalhes(json!({
@@ -4743,8 +5400,7 @@ async fn conferir_ligar(
 ) -> Result<PublicadoLinha, ErroApi> {
     let atual = publicado_mutavel(nucleo, ator, slug).await?;
     match atual.modo.as_str() {
-        "foto" => {}
-        "aovivo" => return Err(aovivo_nao_servido("Ligar ou desligar página ao vivo")),
+        "foto" | "aovivo" => {}
         _ => {
             return Err(processo_sem_ajudante(
                 "Ligar ou desligar programa ou serviço",
@@ -4763,8 +5419,10 @@ async fn conferir_ligar(
 
 /// `POST /api/v1/publicados/{slug}/ligar` (`C4-34`): `{ligado, etag_base, desafio_id?}`.
 ///
-/// Dono ou administrador; `so_apps` e aparelho de leitura recusados. Só a cópia (`foto`): `aovivo`
-/// e `docker`/`porta` respondem `501` com o motivo, antes de qualquer prova. Ligar um publicado
+/// Dono ou administrador; `so_apps` e aparelho de leitura recusados. Página (`foto` e `aovivo`):
+/// o servidor de conteúdo serve só `estado = 'ativo'`, então desligar tira do ar na hora (a
+/// pasta do ao vivo fica intacta). `docker`/`porta` respondem `501` com o motivo, antes de
+/// qualquer prova. Ligar um publicado
 /// `desligado` ou `hibernado` que é `publico` ou tem domínio próprio volta a expô-lo na internet:
 /// Nível 3 `publicados.ligar` com `alvo {publicado}`. Desligar não pede prova. CAS por `etag` na
 /// transação: de dois pedidos com o mesmo `etag_base`, um grava e o outro recebe
@@ -4823,14 +5481,32 @@ async fn efeito_ligar_publicado(
         )
         .await?;
     }
+    Ok(json_resp(
+        StatusCode::OK,
+        efetivar_ligar_publicado(srv, nucleo, ator, atual, c.ligado, &c.etag_base, None).await?,
+    ))
+}
+
+/// Miolo de `POST /publicados/{slug}/ligar` depois das conferências e da prova (a rota
+/// e o operador local): CAS por `etag` (`alternar_ligado_publicado`) e, se mudou, auditoria
+/// `c4.publicado publicado.ligar|desligar`; `origem` vai no detalhe da auditoria.
+async fn efetivar_ligar_publicado(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    atual: &PublicadoLinha,
+    ligado: bool,
+    etag_base: &str,
+    origem: Option<&str>,
+) -> Result<Value, ErroApi> {
     let agora = agora_s();
     let etag_novo = util::novo_id("et").map_err(|e| ErroApi::interno(&e))?;
     let r = nucleo
         .c4
         .alternar_ligado_publicado(
             &atual.slug,
-            c.ligado,
-            &c.etag_base,
+            ligado,
+            etag_base,
             &etag_novo,
             &ator.pessoa,
             agora,
@@ -4840,26 +5516,90 @@ async fn efeito_ligar_publicado(
     if r.mudou {
         crate::i2_manutencao::cutucar_dreno(srv);
         crate::c4_ponte::invalidar_dominios();
-        let acao = if c.ligado {
+        let acao = if ligado {
             "publicado.ligar"
         } else {
             "publicado.desligar"
         };
-        let detalhe = format!(
+        let mut detalhe = format!(
             "modo={} de={} para={}",
             r.linha.modo, r.estado_anterior, r.linha.estado
         );
+        if let Some(o) = origem {
+            detalhe.push_str(&format!(" origem={o}"));
+        }
         auditar_publicado(nucleo, ator, acao, &atual.slug, &detalhe, agora).await?;
     }
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({
+    Ok(json!({
+        "ok": true,
+        "publicado": publicado_json(&r.linha),
+        "mudou": r.mudou,
+        "pendente_liberacao": pendente_liberacao(&r.linha),
+    }))
+}
+
+/// `servico operar publicado ligar|desligar --slug <slug>`: as conferências de
+/// `POST /publicados/{slug}/ligar` (`conferir_ligar`, com o `etag` lido agora) e o miolo
+/// [`efetivar_ligar_publicado`], com `origem=operador_local` na auditoria. Desligar sempre.
+/// Religar só o que não fica exposto na internet (visibilidade `time` e sem domínio próprio),
+/// o mesmo limite do `publicado criar`; o resto é `409 operador.exposicao_pela_tela` (a rota
+/// pede Nível 3 a `publico` e domínio; o operador não gera essa prova). `ensaiar` diz o estado
+/// e se mudaria.
+pub(crate) async fn ligar_publicado_pelo_operador(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    slug: &str,
+    ligado: bool,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let slug = exigir_slug(slug)?;
+    let lido = publicado_mutavel(nucleo, ator, &slug).await?;
+    let c = CorpoLigarPublicado {
+        ligado,
+        etag_base: lido.etag,
+        desafio_id: None,
+    };
+    let atual = conferir_ligar(nucleo, ator, &slug, &c).await?;
+    let religa = ligado && matches!(atual.estado.as_str(), "desligado" | "hibernado");
+    if religa && (atual.visibilidade != "time" || atual.dominio_proprio.is_some()) {
+        return Err(ErroApi::novo(
+            409,
+            "operador.exposicao_pela_tela",
+            "Religar este publicado volta a expô-lo na internet (visibilidade senha ou público, \
+             ou domínio próprio): isso é pela tela, com Nível 3.",
+            false,
+        )
+        .com_detalhes(json!({
+            "visibilidade": atual.visibilidade,
+            "dominio_proprio": atual.dominio_proprio,
+        })));
+    }
+    if ensaiar {
+        let (muda, aceita) = match (atual.estado.as_str(), ligado) {
+            ("ativo", true) | ("desligado", false) => (false, true),
+            ("desligado" | "hibernado", true) | ("ativo" | "hibernado", false) => (true, true),
+            _ => (false, false),
+        };
+        return Ok(json!({
             "ok": true,
-            "publicado": publicado_json(&r.linha),
-            "mudou": r.mudou,
-            "pendente_liberacao": pendente_liberacao(&r.linha),
-        }),
-    ))
+            "ensaio": true,
+            "publicado": publicado_json(&atual),
+            "ficaria": if ligado { "ativo" } else { "desligado" },
+            "muda": muda,
+            "aceita": aceita,
+        }));
+    }
+    efetivar_ligar_publicado(
+        srv,
+        nucleo,
+        ator,
+        &atual,
+        ligado,
+        &c.etag_base,
+        Some(crate::operador_local::ORIGEM),
+    )
+    .await
 }
 
 // ------------------------------------------------------------ republicar a cópia
@@ -4949,6 +5689,24 @@ async fn efeito_republicar_publicado(
     raiz_area: &str,
     c: CorpoRepublicarPublicado,
 ) -> Result<Response, ErroApi> {
+    let v = efetivar_republicar_publicado(srv, nucleo, ator, atual, raiz_area, &c.etag_base, None)
+        .await?;
+    Ok(json_resp(StatusCode::OK, v))
+}
+
+/// Miolo de `POST /publicados/{slug}/republicar` depois das conferências (a rota e o
+/// operador local): cópia nova fora da transação, troca com CAS por `etag`
+/// (`substituir_foto_publicado`), cópia antiga apagada e auditoria
+/// `c4.publicado publicado.republicado`; `origem` vai no detalhe da auditoria.
+async fn efetivar_republicar_publicado(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    atual: &PublicadoLinha,
+    raiz_area: &str,
+    etag_base: &str,
+    origem: Option<&str>,
+) -> Result<Value, ErroApi> {
     let vizinhos: Vec<String> =
         serde_json::from_str(&atual.arquivos_permitidos_json).unwrap_or_default();
     let foto = crate::c4_estatico::preparar_foto(
@@ -4971,7 +5729,7 @@ async fn efeito_republicar_publicado(
         .c4
         .substituir_foto_publicado(
             &atual.slug,
-            &c.etag_base,
+            etag_base,
             &etag_novo,
             &foto.itens,
             &foto.origem_sha256,
@@ -4995,10 +5753,13 @@ async fn efeito_republicar_publicado(
     let ignorados = foto.ignorados;
     drop(foto);
     crate::i2_manutencao::cutucar_dreno(srv);
-    let detalhe = format!(
+    let mut detalhe = format!(
         "sha_de={} sha_para={} itens={} bytes={}",
         r.sha_anterior, r.linha.origem_sha256, r.linha.itens_qtd, r.linha.tamanho_total_bytes
     );
+    if let Some(o) = origem {
+        detalhe.push_str(&format!(" origem={o}"));
+    }
     auditar_publicado(
         nucleo,
         ator,
@@ -5008,19 +5769,81 @@ async fn efeito_republicar_publicado(
         agora,
     )
     .await?;
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({
+    Ok(json!({
+        "ok": true,
+        "publicado": publicado_json(&r.linha),
+        "pendente_liberacao": pendente_liberacao(&r.linha),
+        "foto": {
+            "itens": r.linha.itens_qtd,
+            "tamanho_bytes": r.linha.tamanho_total_bytes,
+            "ignorados": ignorados,
+        },
+    }))
+}
+
+/// `servico operar publicado republicar --slug <slug>`: as conferências de
+/// `POST /publicados/{slug}/republicar` (`conferir_republicar`: só `foto`, escrita ativa na área
+/// de origem, com o `etag` lido agora) e o miolo [`efetivar_republicar_publicado`], com
+/// `origem=operador_local` na auditoria. Sem Nível 3, como a rota (senha, visibilidade e
+/// liberação ficam). `ensaiar` mede a cópia que sairia da pasta, sem copiar nem gravar.
+pub(crate) async fn republicar_pelo_operador(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    slug: &str,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let slug = exigir_slug(slug)?;
+    let lido = publicado_mutavel(nucleo, ator, &slug).await?;
+    let c = CorpoRepublicarPublicado {
+        etag_base: lido.etag,
+    };
+    let (atual, raiz_area) = conferir_republicar(nucleo, ator, &slug, &c).await?;
+    if ensaiar {
+        let vizinhos: Vec<String> =
+            serde_json::from_str(&atual.arquivos_permitidos_json).unwrap_or_default();
+        let (pasta, entrada) = match atual.origem_rel.rsplit_once('/') {
+            Some((p, e)) => (p.to_owned(), e.to_owned()),
+            None => (String::new(), atual.origem_rel.clone()),
+        };
+        let raiz = PathBuf::from(&raiz_area);
+        let (itens, bytes, principal_ok) =
+            tokio::task::spawn_blocking(move || medir_copia(&raiz, &pasta, &entrada, &vizinhos))
+                .await
+                .map_err(|e| ErroApi::interno(&format!("c4 medir cópia: {e}")))?;
+        let mut motivos = Vec::new();
+        if !principal_ok {
+            motivos.push(format!("principal ausente: {}", atual.origem_rel));
+        }
+        if itens > MAX_ITENS_FOTO {
+            motivos.push(format!("itens demais: {itens} > {MAX_ITENS_FOTO}"));
+        }
+        if bytes > MAX_TAMANHO_FOTO_BYTES {
+            motivos.push(format!(
+                "cópia grande demais: {bytes} > {MAX_TAMANHO_FOTO_BYTES} bytes"
+            ));
+        }
+        return Ok(json!({
             "ok": true,
-            "publicado": publicado_json(&r.linha),
-            "pendente_liberacao": pendente_liberacao(&r.linha),
-            "foto": {
-                "itens": r.linha.itens_qtd,
-                "tamanho_bytes": r.linha.tamanho_total_bytes,
-                "ignorados": ignorados,
-            },
-        }),
-    ))
+            "ensaio": true,
+            "publicado": publicado_json(&atual),
+            "origem_rel": atual.origem_rel,
+            "itens": itens,
+            "tamanho_bytes": bytes,
+            "republicaria": motivos.is_empty(),
+            "motivos": motivos,
+        }));
+    }
+    efetivar_republicar_publicado(
+        srv,
+        nucleo,
+        ator,
+        &atual,
+        &raiz_area,
+        &c.etag_base,
+        Some(crate::operador_local::ORIGEM),
+    )
+    .await
 }
 
 /// `remover_publicado` falhou. Se o publicado ainda existe, a transação não fechou: o erro vai

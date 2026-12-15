@@ -102,6 +102,27 @@ pub struct Motor {
     /// Sessões que tinham servidor de ferramentas antes do reinício: a
     /// primeira conexão manda `credencial.revogar` (contrato, seção 7.5).
     pub revogar_na_conexao: Mutex<Vec<String>>,
+    /// Chaves de idempotência com a primeira execução em andamento neste processo (M-15).
+    /// Registro sem resposta e fora daqui parou no meio: o reenvio recebe
+    /// `comando.interrompido` (Lyber 1214 #28).
+    comandos_em_voo: Mutex<HashSet<String>>,
+}
+
+/// Tira a chave de `comandos_em_voo` ao sair de `receber_comando`, em qualquer caminho.
+/// Sai depois da gravação da resposta, então quem vê a chave fora do conjunto já vê a resposta.
+struct GuardaComandoEmVoo {
+    motor: Arc<Motor>,
+    chave: String,
+}
+
+impl Drop for GuardaComandoEmVoo {
+    fn drop(&mut self) {
+        self.motor
+            .comandos_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.chave);
+    }
 }
 
 fn campo_invalido(campo: &str) -> Erro {
@@ -229,6 +250,7 @@ impl Motor {
             desparelhado: AtomicBool::new(desparelhado),
             saindo: AtomicBool::new(false),
             revogar_na_conexao: Mutex::new(Vec::new()),
+            comandos_em_voo: Mutex::new(HashSet::new()),
         })
     }
 
@@ -919,13 +941,22 @@ impl Motor {
                 if !self.recebido(&id).await {
                     return;
                 }
-                // Primeira execução ainda andando: espera a resposta única.
+                // Primeira execução ainda andando: espera a resposta única. Fora de
+                // `comandos_em_voo` e sem resposta, ela parou no meio (Lyber 1214 #28): responde
+                // `comando.interrompido` sem repetir. O conjunto é lido antes do registro, e a
+                // execução grava a resposta antes de sair dele.
                 loop {
+                    let em_voo = self
+                        .comandos_em_voo
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&chave);
                     match self.arm.comando(&chave) {
                         Ok(Some(RegistroComando {
                             resposta: Some(r), ..
                         })) => return self.responder(&id, &r, true).await,
-                        Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Ok(_) if em_voo => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Ok(reg) => return self.responder_interrompido(&id, &chave, reg).await,
                         Err(e) => {
                             return self.responder(&id, &erro(e.para_contrato()), false).await;
                         }
@@ -935,6 +966,15 @@ impl Motor {
             Ok(None) => {}
             Err(e) => return self.responder(&id, &erro(e.para_contrato()), false).await,
         }
+        // Em voo desde antes de gravar o registro até depois de gravar a resposta.
+        self.comandos_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chave.clone());
+        let _em_voo = GuardaComandoEmVoo {
+            motor: self.clone(),
+            chave: chave.clone(),
+        };
         // M-17: grava antes do `recebido`.
         let reg = RegistroComando {
             nome: nome.clone(),
@@ -967,6 +1007,35 @@ impl Motor {
             return self.responder(&id, &erro(e.para_contrato()), false).await;
         }
         self.responder(&id, &r, false).await;
+    }
+
+    /// Reenvio de chave cuja primeira execução parou sem resposta: `comando.interrompido`,
+    /// guardado como a resposta da chave (Lyber 1214 #28).
+    async fn responder_interrompido(&self, id: &str, chave: &str, reg: Option<RegistroComando>) {
+        let r = RespostaGuardada {
+            ok: false,
+            resultado: None,
+            erro: Some(Erro::novo(
+                contrato::COMANDO_INTERROMPIDO,
+                "A execução deste comando parou antes da resposta e o efeito pode ter ficado pela metade. Confira o estado e mande de novo com outra chave.",
+            )),
+        };
+        if let Some(reg) = reg {
+            let reg = RegistroComando {
+                resposta: Some(r.clone()),
+                ..reg
+            };
+            if let Err(e) = self.arm.escrever(|t| t.comando(chave, &reg)) {
+                eprintln!("motor: falha ao guardar comando.interrompido: {e}");
+                let r = RespostaGuardada {
+                    ok: false,
+                    resultado: None,
+                    erro: Some(e.para_contrato()),
+                };
+                return self.responder(id, &r, false).await;
+            }
+        }
+        self.responder(id, &r, true).await;
     }
 
     async fn para_sessao(
@@ -1539,6 +1608,8 @@ impl Motor {
         });
         // Revisão 9: a carga vai em todo retrato, inclusive no sinal de vida (só lê arquivos).
         v["carga"] = self.carga_para_no_estado(acordadas, mem);
+        // Leo: login das CLIs dos agentes (só lê o último retrato do fio de checagem).
+        v["logins_cli"] = crate::login_cli::retrato();
         if completo {
             let pol = self.politica();
             v["politica"] = pol.para_no_estado();
@@ -1682,5 +1753,124 @@ mod testes {
         assert_eq!(resumo_conteudo("n", &a), resumo_conteudo("n", &b));
         let c: Value = serde_json::from_str(r#"{"a":"t","b":[{"x":1,"y":2},1]}"#).unwrap();
         assert_ne!(resumo_conteudo("n", &a), resumo_conteudo("n", &c));
+    }
+
+    fn motor_de_teste(nome: &str) -> (PathBuf, Arc<Motor>) {
+        let raiz = std::env::temp_dir().join(format!("motor-nucleo-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        let mascara = Arc::new(Mascara::nova());
+        let cfg = Config::carregar(&raiz.join("nao-existe.toml"));
+        let segredos = Segredos::novo(&p).expect("segredos");
+        let arm = Armazenamento::abrir(&p, mascara.clone(), cfg.clone()).expect("armazenamento");
+        let m = Motor::novo(
+            p,
+            arm,
+            mascara,
+            cfg,
+            Tabela::embutida(),
+            segredos,
+            [7u8; 32],
+            Box::new(crate::processo::SemIsolamento::de(Ok(()))),
+        );
+        (raiz, m)
+    }
+
+    async fn proxima_resposta(rx: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        loop {
+            let txt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("resposta em 5 s")
+                .expect("saída aberta");
+            let v: Value = serde_json::from_str(&txt).expect("json");
+            if v["tipo"] == "resposta" {
+                return v;
+            }
+        }
+    }
+
+    /// Lyber 1214 #28: reenvio cuja primeira execução parou no meio (motor
+    /// reiniciou: registro sem resposta e nada em voo) recebe `comando.interrompido` na hora, e
+    /// o erro fica guardado; reenvio com a primeira execução ainda em voo espera e recebe a
+    /// resposta dela.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reenvio_de_comando_parado_no_meio_recebe_interrompido_e_em_voo_espera() {
+        let (raiz, m) = motor_de_teste("interrompido");
+        tokio::spawn(m.clone().fechar_lotes());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.ligar_saida(Some(tx));
+        let nome = "sessao.enviar";
+        let dados = json!({"sessao": "s-x", "texto": "oi", "origem": "pessoa"});
+        let reg = || RegistroComando {
+            nome: nome.to_owned(),
+            conteudo: resumo_conteudo(nome, &dados),
+            hora_ms: agora_ms(),
+            resposta: None,
+        };
+        let msg = |id: &str, k: &str| json!({"v": 1, "tipo": "comando", "id": id, "nome": nome, "chave": k, "dados": dados});
+
+        // (1) Parou no meio: registro sem resposta e a chave fora do conjunto em voo.
+        let k1 = "chave-interrompida-0001";
+        m.arm.escrever(|t| t.comando(k1, &reg())).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            m.clone().receber_comando(msg("r1", k1), true),
+        )
+        .await
+        .expect("responde na hora, sem esperar para sempre");
+        let r1 = proxima_resposta(&mut rx).await;
+        assert_eq!(r1["id"], "r1");
+        assert_eq!(r1["ok"], false, "{r1}");
+        assert_eq!(r1["erro"]["codigo"], "comando.interrompido", "{r1}");
+        assert_eq!(r1["erro"]["pode_repetir"], false, "{r1}");
+        let guardada = m.arm.comando(k1).unwrap().unwrap().resposta.unwrap();
+        assert_eq!(guardada.erro.unwrap().codigo, "comando.interrompido");
+
+        // (2) Primeira execução ainda em voo: o reenvio espera e recebe a resposta dela.
+        let k2 = "chave-em-voo-000000002";
+        m.arm.escrever(|t| t.comando(k2, &reg())).unwrap();
+        m.comandos_em_voo.lock().unwrap().insert(k2.to_owned());
+        let h = tokio::spawn(m.clone().receber_comando(msg("r2", k2), true));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!h.is_finished(), "com a primeira em voo, o reenvio espera");
+        while let Ok(txt) = rx.try_recv() {
+            assert!(
+                !txt.contains("\"resposta\""),
+                "respondeu antes da hora: {txt}"
+            );
+        }
+        let primeira = RespostaGuardada {
+            ok: true,
+            resultado: Some(json!({"pedido": "p-1"})),
+            erro: None,
+        };
+        m.arm
+            .escrever(|t| {
+                t.comando(
+                    k2,
+                    &RegistroComando {
+                        resposta: Some(primeira),
+                        ..reg()
+                    },
+                )
+            })
+            .unwrap();
+        m.comandos_em_voo.lock().unwrap().remove(k2);
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("termina depois da primeira")
+            .unwrap();
+        let r2 = proxima_resposta(&mut rx).await;
+        assert_eq!(r2["id"], "r2");
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(r2["resultado"], json!({"pedido": "p-1"}));
+        assert_eq!(r2["repetida"], true);
+
+        m.ligar_saida(None);
+        let _ = std::fs::remove_dir_all(raiz);
     }
 }

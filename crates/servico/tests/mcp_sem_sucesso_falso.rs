@@ -28,6 +28,8 @@ const EMAIL: &str = "ana@exemplo.invalid";
 /// dedicado com validação própria, ou ferramenta sem `acao`); `""` = chamada sem `acao`.
 const LIGADAS: &[(&str, &str)] = &[
     ("atualizar", "*"),
+    // Leo (b9ca62bb): as regras do agente vêm embutidas pela `orq_regras`, que só lê.
+    ("regras", "*"),
     ("equipe", "*"),
     ("conversas", "*"),
     ("conectores", "*"),
@@ -53,6 +55,18 @@ const LIGADAS: &[(&str, &str)] = &[
     ("wiki", "escrever"),
     ("wiki", "grafo"),
     ("wiki", "lint"),
+    // : ingestão em 2 passos e fila de Revisão (`nucleo_wiki_agente.rs`).
+    ("wiki", "revisoes"),
+    ("wiki", "revisar"),
+    ("wiki", "salvar_pagina"),
+    ("wiki", "apagar_pagina"),
+    ("wiki", "adicionar_fonte"),
+    ("wiki", "capturar_url"),
+    ("wiki", "revarrer"),
+    ("wiki", "ingerir"),
+    ("wiki", "ingestao_atualizar"),
+    ("wiki", "criar_revisao"),
+    ("wiki", "resolver_revisao"),
     ("agendar", "*"),
     ("rotinas", ""),
     ("rotinas", "listar"),
@@ -212,7 +226,6 @@ async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
         ("escopo", json!({ "soltar": true })),
         ("computador", json!({ "acao": "estado" })),
         ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
-        ("wiki", json!({ "acao": "ingerir" })),
         ("rotinas", json!({ "acao": "propor", "slug": "x" })),
         ("fiscal_subidas", json!({ "acao": "cobrar" })),
         ("desktop", json!({ "acao": "rodar", "comando": "true" })),

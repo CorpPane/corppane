@@ -623,6 +623,13 @@ pub struct RegistroTurnoGasto {
     pub custo_micros: u64,
     #[serde(default)]
     pub origem_custo: String,
+    /// Unix (s) do `turno.fim`; `0` nos turnos gravados antes do (calibração semanal 20x).
+    #[serde(default, skip_serializing_if = "fim_em_vazio")]
+    pub fim_em: i64,
+}
+
+fn fim_em_vazio(v: &i64) -> bool {
+    *v == 0
 }
 
 /// Estado incremental persistido em `servico_sessoes.dados_json["gasto_estado"]`.
@@ -730,6 +737,8 @@ pub struct GastoTurnoItem {
     pub custo_usd: f64,
     pub origem_custo: String,
     pub modelo: String,
+    /// `%` do semanal de uma conta Claude Max 20x; `null` sem base ou sem custo.
+    pub pct_semana_20x: Option<f64>,
 }
 
 /// Projeção enxuta embutida em `GET /api/v1/sessoes` e no SSE `gasto.atualizado`.
@@ -738,6 +747,9 @@ pub struct GastoSessaoLista {
     pub proprio: GastoNumeros,
     pub total: GastoNumeros,
     pub delegados_sessoes: usize,
+    /// Régua do `%` da semana de uma conta 20x; some sem base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semanal_20x: Option<crate::gasto_semanal::Semanal20x>,
 }
 
 /// Projeção detalhada embutida em `GET /api/v1/sessoes/{sessao}`.
@@ -750,6 +762,22 @@ pub struct GastoSessaoDetalhe {
     pub filhas: Vec<GastoSessaoItem>,
     pub por_turno: BTreeMap<String, GastoTurnoItem>,
     pub tarefas_ids: Vec<String>,
+    /// Base do `%` do fim de turno; `null` quando não há calibração nem config.
+    pub semanal_20x: Option<crate::gasto_semanal::Semanal20x>,
+}
+
+impl GastoSessaoDetalhe {
+    /// Põe a base semanal 20x e o `%` de cada turno (a tela só formata).
+    pub fn aplicar_semanal_20x(&mut self, base: Option<crate::gasto_semanal::Semanal20x>) {
+        for t in self.por_turno.values_mut() {
+            t.pct_semana_20x = if t.origem_custo == "indisponivel" {
+                None
+            } else {
+                crate::gasto_semanal::pct_do_turno(t.custo_usd, base.as_ref())
+            };
+        }
+        self.semanal_20x = base;
+    }
 }
 
 /// Resumo de gasto acoplado a cada tarefa em `GET /api/orq/tarefas`.
@@ -758,6 +786,9 @@ pub struct GastoTarefaResumo {
     #[serde(flatten)]
     pub numeros: GastoNumeros,
     pub pedidos: usize,
+    /// Régua do `%` da semana de uma conta 20x; some sem base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semanal_20x: Option<crate::gasto_semanal::Semanal20x>,
 }
 
 /// Detalhe completo de gasto de uma tarefa (`GET /api/orq/tarefas/{id}/gasto`).
@@ -1069,6 +1100,7 @@ pub fn aplicar_evento_sessao(
                     tokens_total: tk.total,
                     custo_micros: delta_inf.saturating_add(delta_est),
                     origem_custo: origem_turno.to_owned(),
+                    fim_em: crate::util::agora_unix(),
                 });
             }
 
@@ -1343,6 +1375,7 @@ pub fn projetar_sessao_lista(
             proprio: GastoNumeros::de_acumulador(&zero, None),
             total: GastoNumeros::de_acumulador(&zero, Some(0)),
             delegados_sessoes: 0,
+            semanal_20x: None,
         };
     };
     if !sessao_visivel_para(srv, pessoa, &raiz, &mut nos_cache) {
@@ -1351,6 +1384,7 @@ pub fn projetar_sessao_lista(
             proprio: GastoNumeros::de_acumulador(&zero, None),
             total: GastoNumeros::de_acumulador(&zero, Some(0)),
             delegados_sessoes: 0,
+            semanal_20x: None,
         };
     }
     let st_raiz = recomputar_com_tabela(&raiz, tabela);
@@ -1369,6 +1403,7 @@ pub fn projetar_sessao_lista(
         proprio: GastoNumeros::de_acumulador(&st_raiz.acum, None),
         total: GastoNumeros::de_acumulador(&total, Some(sessoes_tot)),
         delegados_sessoes: filhas_com_uso.max(desc.len()),
+        semanal_20x: crate::gasto_semanal::base_guardada(srv),
     }
 }
 
@@ -1390,6 +1425,7 @@ pub fn projetar_sessao_detalhe(
             filhas: Vec::new(),
             por_turno: BTreeMap::new(),
             tarefas_ids: Vec::new(),
+            semanal_20x: None,
         };
     };
     if !sessao_visivel_para(srv, pessoa, &raiz, &mut nos_cache) {
@@ -1402,6 +1438,7 @@ pub fn projetar_sessao_detalhe(
             filhas: Vec::new(),
             por_turno: BTreeMap::new(),
             tarefas_ids: Vec::new(),
+            semanal_20x: None,
         };
     }
 
@@ -1448,6 +1485,7 @@ pub fn projetar_sessao_detalhe(
                 custo_usd: micros_para_usd(tr.custo_micros),
                 origem_custo: tr.origem_custo.clone(),
                 modelo: tr.modelo.clone(),
+                pct_semana_20x: None,
             },
         );
     }
@@ -1460,6 +1498,7 @@ pub fn projetar_sessao_detalhe(
         filhas,
         por_turno,
         tarefas_ids: st_raiz.tarefas_tocadas,
+        semanal_20x: None,
     }
 }
 
@@ -1533,6 +1572,7 @@ struct IndiceOrqArea {
     conversas: HashMap<i64, ConversaRow>,
     filhas_conversa: HashMap<i64, Vec<i64>>,
     itens: HashMap<i64, ItemRow>,
+    semanal_20x: Option<crate::gasto_semanal::Semanal20x>,
 }
 
 impl IndiceOrqArea {
@@ -1654,6 +1694,7 @@ impl IndiceOrqArea {
             conversas,
             filhas_conversa,
             itens,
+            semanal_20x: crate::gasto_semanal::base_guardada(srv),
         }
     }
 
@@ -1884,6 +1925,7 @@ impl IndiceOrqArea {
             resumo: GastoTarefaResumo {
                 numeros: GastoNumeros::de_acumulador(&total, Some(qtd_sessoes)),
                 pedidos: qtd_pedidos,
+                semanal_20x: self.semanal_20x.clone(),
             },
             por_sessao,
             por_modelo: agregar_por_modelo(&modelos),
@@ -1954,7 +1996,8 @@ pub async fn enriquecer_lista_tarefas_json(
             json!({
                 "tarefas_com_gasto": tarefas_com_gasto,
                 "sessoes": sessoes_unicas_area.len(),
-                "total": GastoNumeros::de_acumulador(&total_area, Some(sessoes_unicas_area.len())),
+                "total": com_semanal_20x(json!(GastoNumeros::de_acumulador(&total_area, Some(sessoes_unicas_area.len()))), idx.semanal_20x.as_ref()),
+                "semanal_20x": idx.semanal_20x,
             }),
         );
     }
@@ -2049,7 +2092,7 @@ pub async fn resumo_gasto_area(
             "modelo": item.modelo,
             "estado": s.get("estado").cloned().unwrap_or(Value::Null),
             "delegados_sessoes": arvore.len().saturating_sub(1),
-            "gasto": GastoNumeros::de_acumulador(&acum, Some(arvore.len())),
+            "gasto": com_semanal_20x(json!(GastoNumeros::de_acumulador(&acum, Some(arvore.len()))), idx.semanal_20x.as_ref()),
         }));
     }
     por_pedido.sort_by(|a, b| {
@@ -2101,11 +2144,23 @@ pub async fn resumo_gasto_area(
     json!({
         "ok": true,
         "area": area_id,
-        "total": GastoNumeros::de_acumulador(&total_geral, Some(idx.sessoes.len())),
+        "total": com_semanal_20x(json!(GastoNumeros::de_acumulador(&total_geral, Some(idx.sessoes.len()))), idx.semanal_20x.as_ref()),
         "por_modelo": agregar_por_modelo(&modelos_geral),
         "por_pedido": por_pedido,
         "por_tarefa": por_tarefa,
+        "semanal_20x": idx.semanal_20x,
     })
+}
+
+/// Põe a régua `semanal_20x` dentro de um objeto `gasto` já serializado; sem base, nada muda.
+pub fn com_semanal_20x(mut gasto: Value, base: Option<&crate::gasto_semanal::Semanal20x>) -> Value {
+    if let Some(b) = base
+        && let Some(obj) = gasto.as_object_mut()
+        && let Ok(bv) = serde_json::to_value(b)
+    {
+        obj.insert("semanal_20x".to_owned(), bv);
+    }
+    gasto
 }
 
 /// Enriquece a resposta de `GET /api/orq/estado` com `gasto` em cada item da Caixa e conversa.
@@ -2138,7 +2193,10 @@ pub async fn enriquecer_estado_orq_json(
                     && let Some(obj) = c.as_object_mut()
                     && let Ok(gv) = serde_json::to_value(g)
                 {
-                    obj.insert("gasto".to_owned(), gv);
+                    obj.insert(
+                        "gasto".to_owned(),
+                        com_semanal_20x(gv, idx.semanal_20x.as_ref()),
+                    );
                 }
             }
         }
@@ -2158,7 +2216,10 @@ pub async fn enriquecer_estado_orq_json(
                     && let Some(obj) = it.as_object_mut()
                     && let Ok(gv) = serde_json::to_value(g)
                 {
-                    obj.insert("gasto".to_owned(), gv);
+                    obj.insert(
+                        "gasto".to_owned(),
+                        com_semanal_20x(gv, idx.semanal_20x.as_ref()),
+                    );
                 }
             }
         }
@@ -2168,6 +2229,37 @@ pub async fn enriquecer_estado_orq_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regua_semanal_20x_so_entra_com_base() {
+        let base = crate::gasto_semanal::Semanal20x {
+            usd: 2100.0,
+            fonte: "config",
+            calibrado_em: None,
+        };
+        let g = com_semanal_20x(json!({"custo_usd": 0.82}), Some(&base));
+        assert_eq!(g["semanal_20x"]["usd"], 2100.0);
+        assert_eq!(g["semanal_20x"]["fonte"], "config");
+        let sem = com_semanal_20x(json!({"custo_usd": 0.82}), None);
+        assert!(sem.get("semanal_20x").is_none());
+        let zero = AcumuladorParcial::default();
+        let lista = GastoSessaoLista {
+            proprio: GastoNumeros::de_acumulador(&zero, None),
+            total: GastoNumeros::de_acumulador(&zero, Some(0)),
+            delegados_sessoes: 0,
+            semanal_20x: None,
+        };
+        let v = serde_json::to_value(&lista).unwrap_or_default();
+        assert!(v.get("semanal_20x").is_none(), "sem base o campo some");
+        let r = GastoTarefaResumo {
+            numeros: GastoNumeros::de_acumulador(&zero, None),
+            pedidos: 0,
+            semanal_20x: Some(base),
+        };
+        let v = serde_json::to_value(&r).unwrap_or_default();
+        assert_eq!(v["semanal_20x"]["usd"], 2100.0);
+        assert_eq!(v["pedidos"], 0);
+    }
 
     #[test]
     fn normaliza_tokens_anthropic_e_openai_sem_contagem_dupla() {

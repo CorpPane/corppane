@@ -41,7 +41,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match servico::config::Config::ler(std::path::Path::new(caminho)) {
-                Ok(_) => {
+                Ok(c) => {
+                    for a in c.gasto.avisos() {
+                        eprintln!("servico: {a}");
+                    }
+                    println!("{}", c.gasto.resumo());
                     println!("configuração válida");
                     ExitCode::SUCCESS
                 }
@@ -67,6 +71,9 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            for a in cfg.gasto.avisos() {
+                eprintln!("servico: {a}");
+            }
             if let Some(i) = args.iter().position(|a| a == "--pasta-ativos") {
                 let Some(p) = args.get(i + 1) else {
                     eprintln!("{USO}");

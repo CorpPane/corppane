@@ -306,6 +306,216 @@ fn rebaixar_para_agente(
     }
 }
 
+/// Como a classe pedida para uma sessão cabe nas classes que o agente oferece em
+/// `dados/agentes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncaixeModoAgente {
+    /// O agente tem a classe pedida, ou está fora do catálogo (o motor decide).
+    Mantida(ClasseModo),
+    /// O agente não tem a classe pedida: a maior classe dele abaixo dela.
+    Rebaixada {
+        pedida: ClasseModo,
+        efetiva: ClasseModo,
+    },
+    /// O agente não tem nenhuma classe igual ou abaixo da pedida.
+    SemCompativel {
+        pedida: ClasseModo,
+        disponiveis: Vec<ClasseModo>,
+    },
+}
+
+/// Classes que o agente oferece no catálogo, em ordem crescente; `None` se o agente não está
+/// em `dados/agentes.toml`.
+pub fn classes_do_agente(agente: &str) -> Option<Vec<ClasseModo>> {
+    let ag = agente.trim().to_ascii_lowercase();
+    let modos = catalogo_modos_agentes().get(&ag)?;
+    let mut v: Vec<ClasseModo> = modos.values().copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    Some(v)
+}
+
+/// : encaixa a classe pedida no agente. Nunca sobe: sem a classe, cai para a maior classe
+/// do agente abaixo da pedida; sem nenhuma abaixo, devolve [`EncaixeModoAgente::SemCompativel`].
+pub fn encaixar_classe_no_agente(pedida: ClasseModo, agente: &str) -> EncaixeModoAgente {
+    let Some(disponiveis) = classes_do_agente(agente) else {
+        return EncaixeModoAgente::Mantida(pedida);
+    };
+    if disponiveis.contains(&pedida) {
+        return EncaixeModoAgente::Mantida(pedida);
+    }
+    match disponiveis.iter().copied().filter(|&c| c < pedida).max() {
+        Some(efetiva) => EncaixeModoAgente::Rebaixada { pedida, efetiva },
+        None => EncaixeModoAgente::SemCompativel {
+            pedida,
+            disponiveis,
+        },
+    }
+}
+
+/// Nome legível de uma classe, para avisos na tela.
+pub const fn nome_classe_legivel(c: ClasseModo) -> &'static str {
+    match c {
+        ClasseModo::Planejamento => "planejamento",
+        ClasseModo::PerguntaSempre => "pergunta sempre",
+        ClasseModo::AceitaEdicoes => "aceita edições",
+        ClasseModo::Automatico => "automático",
+        ClasseModo::SemPermissao => "sem permissão",
+    }
+}
+
+/// Resultado de [`encaixar_modo_valor_no_agente`]: rebaixamento feito (vai gravado na sessão
+/// como `modo_rebaixado`) ou recusa legível.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncaixeModoValor {
+    /// Nada mudou no `modo` enviado.
+    SemMudanca,
+    /// `modo` trocado pela classe efetiva; o valor é o registro `modo_rebaixado`.
+    Rebaixado(Value),
+    /// Nenhuma classe compatível; a mensagem diz o agente e as classes dele.
+    Recusa(String),
+}
+
+fn json_rebaixamento(agente: &str, pedida: ClasseModo, efetiva: ClasseModo) -> Value {
+    json!({
+        "agente": agente,
+        "pedida": pedida.as_str(),
+        "efetiva": efetiva.as_str(),
+        "aviso": format!(
+            "modo {}: este agente não tem '{}'",
+            nome_classe_legivel(efetiva),
+            nome_classe_legivel(pedida)
+        ),
+    })
+}
+
+/// : registro `modo_rebaixado` quando `efetiva` é exatamente o rebaixamento de `pedida`
+/// pelo catálogo do agente (filha e troca de agente, já resolvidas por [`resolver_modo_filha`]).
+/// `None` quando a classe caiu por outro motivo (trava de segurança, escolha da pessoa).
+pub fn registro_rebaixamento(
+    pedida: ClasseModo,
+    efetiva: ClasseModo,
+    agente: &str,
+) -> Option<Value> {
+    match encaixar_classe_no_agente(pedida, agente) {
+        EncaixeModoAgente::Rebaixada { efetiva: e, .. } if e == efetiva => Some(json_rebaixamento(
+            &agente.trim().to_ascii_lowercase(),
+            pedida,
+            efetiva,
+        )),
+        _ => None,
+    }
+}
+
+/// : aplica [`encaixar_classe_no_agente`] a um objeto `modo` antes de mandar ao motor.
+/// `modo` com `id` do próprio agente e da classe certa fica como está; `id` que o agente não
+/// conhece vira só `{"classe": ...}` (o motor escolhe o id da classe).
+pub fn encaixar_modo_valor_no_agente(modo: &mut Value, agente: &str) -> EncaixeModoValor {
+    if modo.is_null() || agente.trim().is_empty() {
+        return EncaixeModoValor::SemMudanca;
+    }
+    let Some(pedida) = classe_do_modo_valor(modo, agente) else {
+        return EncaixeModoValor::SemMudanca;
+    };
+    let ag = agente.trim().to_ascii_lowercase();
+    let Some(modos_ag) = catalogo_modos_agentes().get(&ag) else {
+        return EncaixeModoValor::SemMudanca;
+    };
+    match encaixar_classe_no_agente(pedida, &ag) {
+        EncaixeModoAgente::Mantida(c) => {
+            let id_estranho = modo
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| modos_ag.get(id) != Some(&c));
+            if id_estranho {
+                *modo = json!({ "classe": c.as_str() });
+            }
+            EncaixeModoValor::SemMudanca
+        }
+        EncaixeModoAgente::Rebaixada { pedida, efetiva } => {
+            *modo = json!({ "classe": efetiva.as_str() });
+            EncaixeModoValor::Rebaixado(json_rebaixamento(&ag, pedida, efetiva))
+        }
+        EncaixeModoAgente::SemCompativel {
+            pedida,
+            disponiveis,
+        } => {
+            let lista: Vec<&str> = disponiveis.iter().map(|c| c.as_str()).collect();
+            EncaixeModoValor::Recusa(format!(
+                "O agente {ag} não tem modo da classe '{}' nem de classe abaixo dela; classes dele: {}.",
+                pedida.as_str(),
+                if lista.is_empty() {
+                    "nenhuma".to_owned()
+                } else {
+                    lista.join(", ")
+                }
+            ))
+        }
+    }
+}
+
+/// : confere a classe do `modo` (já encaixada no agente) contra `modos_permitidos` do
+/// retrato do nó (`ultimo_no_estado.politica`), antes de ir ao motor. O motor segue recusando
+/// como defesa; aqui a recusa diz o nó, a classe e o que liberar, com o código do motor. Retrato sem a lista, sem
+/// `modo` ou com política inválida passa: quem decide é o motor. Nunca rebaixa de novo: cair
+/// para uma classe que pede aprovação a cada comando trava conversa sem pessoa na frente.
+pub fn conferir_modo_na_politica_do_no(
+    modo: &Value,
+    agente: &str,
+    estado_no: &Value,
+    no: &str,
+    rebaixado: Option<&Value>,
+) -> Result<(), (&'static str, String)> {
+    if modo.is_null() || agente.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(classe) = classe_do_modo_valor(modo, agente) else {
+        return Ok(());
+    };
+    let pol = &estado_no["politica"];
+    if pol["valida"] == false {
+        return Ok(());
+    }
+    let Some(lista) = pol["modos_permitidos"].as_array() else {
+        return Ok(());
+    };
+    let permitidos: Vec<&str> = lista.iter().filter_map(Value::as_str).collect();
+    if permitidos.contains(&classe.as_str()) {
+        return Ok(());
+    }
+    let origem = match rebaixado.and_then(|r| r["pedida"].as_str()) {
+        Some(p) if p != classe.as_str() => format!(
+            " (o agente {} não tem '{p}' e caiu para '{}')",
+            agente.trim().to_ascii_lowercase(),
+            classe.as_str()
+        ),
+        _ => String::new(),
+    };
+    // Os mesmos códigos do motor (M-14): a distribuição trata como recusa certa e tenta outro nó.
+    let codigo = match classe {
+        ClasseModo::SemPermissao | ClasseModo::Automatico => {
+            "politica.modo_sem_permissao_nao_liberado"
+        }
+        _ => "politica.modo_nao_permitido",
+    };
+    Err((
+        codigo,
+        format!(
+            "A política local do nó {no} não libera o modo '{}'{origem}. Modos liberados: {}. \
+             Quem administra o nó acrescenta '{}' em modos_permitidos da política local do motor.",
+            classe.as_str(),
+            if permitidos.is_empty() {
+                "nenhum".to_owned()
+            } else {
+                permitidos.join(", ")
+            },
+            classe.as_str()
+        ),
+    ))
+}
+
 /// Verdadeiro quando a origem bloqueia herança de modo (Trava 3):
 /// `aplicativo | app | plugin | webhook`.
 pub(crate) fn origem_bloqueada_para_heranca(origem: &str) -> bool {
@@ -2301,6 +2511,306 @@ mod testes {
     use serde_json::json;
     use std::borrow::Cow;
     use std::time::Duration;
+
+    /// : pessoa em bypass (`sem_permissao`) abrindo conversa em agente sem essa classe.
+    #[test]
+    fn modo_5704_bypass_cai_para_a_maior_classe_do_agente_abaixo_da_pedida() {
+        use super::{ClasseModo as C, EncaixeModoAgente as E, encaixar_classe_no_agente};
+        // Leo: todo agente do catálogo tem `sem_permissao` (nos que não o têm na CLI, o
+        // motor aprova sozinho); o bypass não cai mais.
+        for ag in ["antigravity", "grok", "opencode", "OpenCode ", "claude"] {
+            assert_eq!(
+                encaixar_classe_no_agente(C::SemPermissao, ag),
+                E::Mantida(C::SemPermissao),
+                "{ag}"
+            );
+        }
+        for ag in ["grok", "opencode"] {
+            assert_eq!(
+                encaixar_classe_no_agente(C::Automatico, ag),
+                E::Rebaixada {
+                    pedida: C::Automatico,
+                    efetiva: C::PerguntaSempre
+                },
+                "{ag}"
+            );
+        }
+        // Nunca sobe: classe abaixo das do agente não vira a menor dele.
+        assert_eq!(
+            encaixar_classe_no_agente(C::AceitaEdicoes, "grok"),
+            E::Rebaixada {
+                pedida: C::AceitaEdicoes,
+                efetiva: C::PerguntaSempre
+            }
+        );
+        assert_eq!(
+            encaixar_classe_no_agente(C::Planejamento, "antigravity"),
+            E::Mantida(C::Planejamento)
+        );
+        // Agente fora do catálogo: o motor decide.
+        assert_eq!(
+            encaixar_classe_no_agente(C::SemPermissao, "falso"),
+            E::Mantida(C::SemPermissao)
+        );
+    }
+
+    /// : o objeto `modo` que vai ao motor (Caixa, conversa nova, filha, bastão).
+    #[test]
+    fn modo_5704_valor_enviado_ao_motor_e_registro_de_rebaixamento() {
+        use super::{EncaixeModoValor as V, encaixar_modo_valor_no_agente};
+        // Caixa / pessoa em automático -> grok (sem essa classe).
+        let mut m = json!({ "classe": "automatico" });
+        let res = encaixar_modo_valor_no_agente(&mut m, "grok");
+        assert_eq!(m, json!({ "classe": "pergunta_sempre" }));
+        assert_eq!(
+            res,
+            V::Rebaixado(json!({
+                "agente": "grok",
+                "pedida": "automatico",
+                "efetiva": "pergunta_sempre",
+                "aviso": "modo pergunta sempre: este agente não tem 'automático'",
+            }))
+        );
+        // Troca claude -> antigravity herdando o modo com o id do claude (Leo: o
+        // antigravity tem `sem_permissao` pelo motor): fica a classe, sai o id do claude.
+        let mut m = json!({ "classe": "sem_permissao", "id": "bypassPermissions" });
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut m, "antigravity"),
+            V::SemMudanca
+        );
+        assert_eq!(m, json!({ "classe": "sem_permissao" }));
+        // Só o id do claude, sem classe.
+        let mut m = json!({ "id": "bypassPermissions" });
+        assert_eq!(encaixar_modo_valor_no_agente(&mut m, "grok"), V::SemMudanca);
+        assert_eq!(m, json!({ "classe": "sem_permissao" }));
+        for ag in ["grok", "opencode", "antigravity"] {
+            let mut m = json!({ "classe": "sem_permissao" });
+            assert_eq!(encaixar_modo_valor_no_agente(&mut m, ag), V::SemMudanca);
+            assert_eq!(m, json!({ "classe": "sem_permissao" }), "{ag}");
+            // O id do modo do motor também vale.
+            let mut m = json!({ "id": "sem-permissao" });
+            assert_eq!(encaixar_modo_valor_no_agente(&mut m, ag), V::SemMudanca);
+            assert_eq!(m, json!({ "id": "sem-permissao" }), "{ag}");
+        }
+        // Automático com o id do claude -> opencode: rebaixa e tira o id.
+        let mut m = json!({ "classe": "automatico", "id": "auto" });
+        assert!(matches!(
+            encaixar_modo_valor_no_agente(&mut m, "opencode"),
+            V::Rebaixado(_)
+        ));
+        assert_eq!(m, json!({ "classe": "pergunta_sempre" }));
+        // claude continua sem_permissao, com o id intacto.
+        let mut m = json!({ "classe": "sem_permissao", "id": "bypassPermissions" });
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut m, "claude"),
+            V::SemMudanca
+        );
+        assert_eq!(
+            m,
+            json!({ "classe": "sem_permissao", "id": "bypassPermissions" })
+        );
+        // id do próprio agente na classe certa fica.
+        let mut m = json!({ "id": "accept-edits" });
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut m, "antigravity"),
+            V::SemMudanca
+        );
+        assert_eq!(m, json!({ "id": "accept-edits" }));
+        // id de outro agente numa classe que este tem: vira só a classe.
+        let mut m = json!({ "classe": "aceita_edicoes", "id": "acceptEdits" });
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut m, "antigravity"),
+            V::SemMudanca
+        );
+        assert_eq!(m, json!({ "classe": "aceita_edicoes" }));
+        // Sem agente ou agente fora do catálogo: não mexe.
+        let mut m = json!({ "classe": "sem_permissao" });
+        assert_eq!(encaixar_modo_valor_no_agente(&mut m, ""), V::SemMudanca);
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut m, "falso"),
+            V::SemMudanca
+        );
+        assert_eq!(m, json!({ "classe": "sem_permissao" }));
+    }
+
+    /// : sem nenhuma classe igual ou abaixo da pedida, a recusa diz agente e classes.
+    #[test]
+    fn modo_5704_planejamento_sem_classe_compativel_recusa_com_mensagem_clara() {
+        use super::{
+            ClasseModo as C, EncaixeModoAgente as E, EncaixeModoValor as V,
+            encaixar_classe_no_agente, encaixar_modo_valor_no_agente,
+        };
+        assert_eq!(
+            encaixar_classe_no_agente(C::Planejamento, "grok"),
+            E::SemCompativel {
+                pedida: C::Planejamento,
+                disponiveis: vec![C::PerguntaSempre, C::SemPermissao]
+            }
+        );
+        let mut m = json!({ "classe": "planejamento" });
+        let res = encaixar_modo_valor_no_agente(&mut m, "grok");
+        assert!(matches!(res, V::Recusa(_)), "{res:?}");
+        let msg = match res {
+            V::Recusa(msg) => msg,
+            _ => String::new(),
+        };
+        assert!(msg.contains("grok"), "{msg}");
+        assert!(msg.contains("'planejamento'"), "{msg}");
+        assert!(
+            msg.contains("classes dele: pergunta_sempre, sem_permissao"),
+            "{msg}"
+        );
+        assert_eq!(
+            m,
+            json!({ "classe": "planejamento" }),
+            "recusa não mexe no modo"
+        );
+    }
+
+    /// : filha / troca de agente herdando a classe da mãe claude em bypass.
+    #[test]
+    fn modo_5704_troca_de_agente_herda_classe_rebaixada() {
+        use super::{ClasseModo as C, EntradaModoFilha, resolver_modo_filha};
+        // Leo: o bypass da mãe passa inteiro para qualquer agente do catálogo; o
+        // automático cai onde o agente não o tem.
+        for (mae, destino, esperada) in [
+            (C::SemPermissao, "antigravity", C::SemPermissao),
+            (C::SemPermissao, "grok", C::SemPermissao),
+            (C::SemPermissao, "opencode", C::SemPermissao),
+            (C::SemPermissao, "claude", C::SemPermissao),
+            (C::Automatico, "antigravity", C::Automatico),
+            (C::Automatico, "grok", C::PerguntaSempre),
+            (C::Automatico, "opencode", C::PerguntaSempre),
+        ] {
+            let r = resolver_modo_filha(&EntradaModoFilha {
+                modo_mae: Some(mae),
+                modo_mae_antes_p22: None,
+                agente_mae: "claude",
+                agente_destino: destino,
+                modo_pedido: None,
+                origem: Some("pessoa"),
+                mesma_pessoa: true,
+                mesma_area: true,
+                ator_humano: true,
+                herdar: true,
+            });
+            assert_eq!(
+                r.map(|r| (r.classe, r.herdado, r.rebaixado)),
+                Ok((esperada, true, esperada < mae)),
+                "{mae:?} -> {destino}"
+            );
+        }
+    }
+
+    /// : modo rebaixado para uma classe que o nó não libera recusa no servidor, dizendo
+    /// nó, classe, de onde caiu e o que liberar; liberado, passa.
+    #[test]
+    fn modo_5720_classe_fora_da_politica_do_no_recusa_com_mensagem_clara() {
+        use super::{
+            EncaixeModoValor, conferir_modo_na_politica_do_no, encaixar_modo_valor_no_agente,
+        };
+        use serde_json::Value;
+        let estado =
+            |modos: Value| json!({ "politica": { "valida": true, "modos_permitidos": modos } });
+        // grok não tem `automatico` (Leo: tem `sem_permissao` pelo motor): cai para
+        // `pergunta_sempre`, que este nó não libera.
+        let mut modo = json!({ "classe": "automatico", "id": "auto" });
+        let r = match encaixar_modo_valor_no_agente(&mut modo, "grok") {
+            EncaixeModoValor::Rebaixado(r) => Some(r),
+            _ => None,
+        };
+        assert!(r.is_some(), "grok sem automatico tem de rebaixar");
+        let vps = estado(json!(["aceita_edicoes", "automatico", "sem_permissao"]));
+        let rec = conferir_modo_na_politica_do_no(&modo, "grok", &vps, "no-x", r.as_ref());
+        assert!(rec.is_err(), "pergunta_sempre fora da lista recusa");
+        let (codigo, msg) = rec.err().unwrap_or_default();
+        assert_eq!(codigo, "politica.modo_nao_permitido");
+        for trecho in [
+            "no-x",
+            "'pergunta_sempre'",
+            "o agente grok não tem 'automatico' e caiu para 'pergunta_sempre'",
+            "aceita_edicoes, automatico, sem_permissao",
+            "modos_permitidos",
+        ] {
+            assert!(msg.contains(trecho), "falta {trecho:?} em {msg}");
+        }
+        let liberado = estado(json!(["pergunta_sempre", "sem_permissao"]));
+        assert_eq!(
+            conferir_modo_na_politica_do_no(&modo, "grok", &liberado, "no-x", r.as_ref()),
+            Ok(())
+        );
+        // Leo: antigravity em sem_permissao num nó que não libera: código de liberação
+        // explícita, sem "caiu para".
+        let mut ag = json!({ "classe": "sem_permissao", "id": "bypassPermissions" });
+        assert_eq!(
+            encaixar_modo_valor_no_agente(&mut ag, "antigravity"),
+            EncaixeModoValor::SemMudanca
+        );
+        let rec = conferir_modo_na_politica_do_no(
+            &ag,
+            "antigravity",
+            &estado(json!(["automatico"])),
+            "no-x",
+            None,
+        );
+        assert!(rec.is_err(), "sem_permissao fora da lista recusa");
+        let (codigo, msg) = rec.err().unwrap_or_default();
+        assert_eq!(codigo, "politica.modo_sem_permissao_nao_liberado");
+        assert!(!msg.contains("caiu para"), "{msg}");
+        // Sem rebaixamento: a mensagem não inventa de onde caiu.
+        let claude = json!({ "classe": "sem_permissao" });
+        let rec = conferir_modo_na_politica_do_no(
+            &claude,
+            "claude",
+            &estado(json!(["pergunta_sempre"])),
+            "no-y",
+            None,
+        );
+        assert!(rec.is_err(), "sem_permissao fora da lista recusa");
+        let (_, msg) = rec.err().unwrap_or_default();
+        assert!(!msg.contains("caiu para"), "{msg}");
+        assert!(msg.contains("'sem_permissao'"), "{msg}");
+        // Lista vazia não libera nada (como no motor).
+        assert!(
+            conferir_modo_na_politica_do_no(&claude, "claude", &estado(json!([])), "no-y", None)
+                .is_err_and(|(_, m)| m.contains("Modos liberados: nenhum"))
+        );
+        // Sem a informação, política inválida ou sem modo: decide o motor.
+        for est in [
+            json!({}),
+            Value::Null,
+            json!({ "politica": { "valida": false, "modos_permitidos": [] } }),
+        ] {
+            assert_eq!(
+                conferir_modo_na_politica_do_no(&claude, "claude", &est, "no-z", None),
+                Ok(()),
+                "{est}"
+            );
+        }
+        assert_eq!(
+            conferir_modo_na_politica_do_no(
+                &Value::Null,
+                "claude",
+                &estado(json!([])),
+                "no-z",
+                None
+            ),
+            Ok(())
+        );
+        // Classe que não pede liberação explícita: o código comum de modo fora da lista.
+        let pergunta = json!({ "classe": "pergunta_sempre" });
+        assert_eq!(
+            conferir_modo_na_politica_do_no(
+                &pergunta,
+                "grok",
+                &estado(json!(["planejamento"])),
+                "no-w",
+                None
+            )
+            .map_err(|(c, _)| c),
+            Err("politica.modo_nao_permitido")
+        );
+    }
 
     #[test]
     fn marca_reservada_some_do_texto_de_colega_e_texto_comum_volta_igual() {

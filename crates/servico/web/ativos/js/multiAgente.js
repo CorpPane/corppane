@@ -3,7 +3,7 @@
 
 import { h, botao } from './dom.js';
 import { criarAvatar, indicadorAtivo } from './avatar.js';
-import { txt } from './util.js';
+import { txt, modeloCurto } from './util.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -152,7 +152,7 @@ export function tooltipParticipante(d) {
   const linhas = [`${quem} · ${ROTULO_PAPEL[d.papel] || 'Delegado'} · ${est}`];
   if (d.assunto) linhas.push(truncar(d.assunto, 84));
   if (d.sessao) linhas.push('Clique para abrir conversa');
-  else if (d.modelo) linhas.push(truncar(d.modelo, 60));
+  else if (d.modelo) linhas.push(truncar(modeloCurto(d.agente, d.modelo), 60));
   return linhas.slice(0, 3).join('\n');
 }
 

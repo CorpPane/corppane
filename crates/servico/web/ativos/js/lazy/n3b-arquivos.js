@@ -7,7 +7,7 @@
 import { abrirDialogo, confirmar } from '../dialogos.js';
 import { revelarEm, segmentar } from '../revelar.js';
 import { podeEscrever, podeMudarEmpresa } from '../estado.js';
-import { bytes } from '../util.js';
+import { bytes, rotuloAgenteModelo } from '../util.js';
 import {
   garantirCss, ler, listaDe, num, quando, dataHoraCurta, T, faixaOcultos, ehPessoa, pegar, mandar, enc, qs,
   ehFaltando, acaoIdem, segmentado, subAbas, rotulado, campoTexto, campoArea, seletor, menuMais, avatarDe,
@@ -224,7 +224,9 @@ export async function abrirArquivo(vc, it) {
     limpar(versoes, h('h3', `Versões (${lista.length})`), lista.length ? h('ol.n3b-versoes-lista', lista.map((v) => {
       const chatAlvo = txt(v.sessao_id || v.conversa_id);
       const encerrado = txt(v.conversa_estado).toLowerCase() === 'encerrada';
-      const iaRot = [txt(v.agente), txt(v.modelo)].filter(Boolean).join(' · ');
+      // Leo: modelo curto no selo, o id inteiro na dica.
+      const ia = v.agente || v.modelo ? rotuloAgenteModelo(v.agente, v.modelo) : null;
+      const iaRot = ia ? ia.texto : '';
       const ctxDrive = txt(v.contexto || v.resumo);
       return h('li', { 'data-versao': txt(v.n) },
         h('div.n3b-meta', h('strong', `v${txt(v.n)}`), h('span', dataHoraCurta(v.quando)), h('span', bytes(num(v.tamanho)))),

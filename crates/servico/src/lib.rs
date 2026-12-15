@@ -67,10 +67,13 @@ pub mod c3_admin;
 pub mod c3_conta;
 pub mod c3_pessoas;
 pub mod c4_apps;
+pub mod c4_caminho;
 pub mod c4_estatico;
 pub mod c4_plugins;
 pub mod c4_plugins_n3;
 pub mod c4_ponte;
+pub mod c4_ponte_ratoeira;
+pub mod c4_proxy_caminho;
 pub mod c5_cofres;
 pub mod c5_conteudo;
 pub mod c5_ditado;
@@ -102,16 +105,19 @@ pub mod equipe;
 pub mod equipe_v1;
 pub mod ferramentas;
 pub mod gasto;
+pub mod gasto_semanal;
 pub mod i2_comum;
 pub mod i2_manutencao;
 pub mod importar_redb;
 pub mod instancia;
 pub mod legado_sincronizar;
+pub mod login_cli;
 pub mod m1_aparelhos;
 pub mod m1_delta;
 pub mod m1_midias;
 pub mod m1_primeira_entrada;
 pub mod m1_push;
+pub mod modo_reconciliar;
 pub mod n3a_por_ti;
 pub mod navegador;
 pub mod nucleo;
@@ -126,12 +132,14 @@ pub mod rede_coletor;
 pub mod rede_filtro_l7;
 pub mod reserva_modelos;
 pub mod retencao;
+pub mod script_texto;
 pub mod seguranca;
 pub mod servidores_rotas;
 pub mod sessao_web;
 pub mod shell_rapido_rotas;
 pub mod subir_v1;
 pub mod terminal;
+pub mod teto_script;
 pub mod util;
 pub mod web;
 
@@ -362,8 +370,45 @@ pub fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// : cronômetro das fases da subida (só tempo, sem dado).
+#[derive(Default)]
+pub struct FasesSubida {
+    ultima: Option<Instant>,
+    fases: Vec<(String, u128)>,
+}
+
+impl FasesSubida {
+    /// Cronômetro já correndo (a primeira fase conta daqui).
+    pub fn iniciar() -> Self {
+        Self {
+            ultima: Some(Instant::now()),
+            fases: Vec::new(),
+        }
+    }
+    /// Fecha a fase que acabou agora com o nome dado.
+    pub fn marcar(&mut self, nome: &str) {
+        let agora = Instant::now();
+        let desde = *self.ultima.get_or_insert(agora);
+        self.fases
+            .push((nome.to_owned(), agora.duration_since(desde).as_millis()));
+        self.ultima = Some(agora);
+    }
+    pub fn texto(&self) -> String {
+        self.fases
+            .iter()
+            .map(|(n, ms)| format!("{n} {ms} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 impl Srv {
     pub fn novo(cfg: config::Config) -> Result<Arc<Srv>, String> {
+        Self::novo_medindo(cfg, &mut FasesSubida::default())
+    }
+
+    /// [`Srv::novo`] marcando em `fases` o tempo de cada parte.
+    pub fn novo_medindo(cfg: config::Config, fases: &mut FasesSubida) -> Result<Arc<Srv>, String> {
         let permite_pessoa_teste = cfg.token_pessoa_teste_permitido();
         if !permite_pessoa_teste
             && cfg
@@ -375,6 +420,13 @@ impl Srv {
                 "[[token]] com tipo_ator = \"pessoa\" foi desativado (CM-3.1); use conta local com sessão de navegador ou token de serviço".to_owned(),
             );
         }
+        // : gancho de teste da queda do `openat2` (em produção, `RestrictSUIDSGID=yes` dá
+        // ENOSYS). Só em modo de teste no laço local; a queda continua confinada.
+        if permite_pessoa_teste
+            && std::env::var_os("NUCLEO_TESTE_QUEDA_OPENAT2").is_some_and(|v| v == "1")
+        {
+            nucleo_fundacao::confinado::forcar_queda_openat2();
+        }
         // PS-A1: as raízes proibidas desta instalação valem também quando a config não
         // passou por `conferir` (montada em código, como nos testes).
         config::acrescentar_raizes_proibidas(&cfg.raizes_proibidas_extras);
@@ -385,6 +437,7 @@ impl Srv {
             .unwrap_or_else(|| cfg.pasta_dados.join("areas"));
         let banco =
             banco::Banco::abrir_com_raiz(&cfg.pasta_dados.join("bancos"), Some(&raiz_areas))?;
+        fases.marcar("bancos (migrações, esquema, quick_check, outbox)");
         let (chave, servidor, semente_srv) =
             chave::carregar_ou_gerar_com_semente(&cfg.pasta_dados, &banco)?;
         let agentes = Arc::new(agentes_contas::EstadoAgentes::novo(
@@ -401,6 +454,7 @@ impl Srv {
         banco.transacao(|tx| {
             ferramentas::revogar_tx(tx, "reinício do servidor", |c| c.provisoria)
         })?;
+        fases.marcar("chave, cofre e aparelhos");
         let proxy = match &cfg.proxy_confiavel {
             Some(p) => Some(autenticacao::Proxy::novo(config::ler_chave_proxy(
                 &p.chave,
@@ -414,6 +468,7 @@ impl Srv {
         let (tx, _) = broadcast::channel(1024);
         let (avisos, _) = broadcast::channel(256);
         let ativos = web::Ativos::carregar(cfg.pasta_ativos.as_deref())?;
+        fases.marcar("ativos do portal");
         // C-11: o resumo de enfeite (conta inexistente) já pronto na subida,
         // para a primeira tentativa não custar o dobro.
         let _ = sessao_web::enfeite();
@@ -434,6 +489,7 @@ impl Srv {
         let executor_a6 = Arc::new(c6_executor::EstadoExecutorA6::novo(
             cfg.cadernos.c6_agenda.max_concorrentes,
         ));
+        fases.marcar("enfeite de senha e caches");
         Ok(Arc::new(Srv {
             cfg,
             chave,
@@ -819,7 +875,13 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     // I1 (`docs/multi-instalacao.md`): antes de abrir banco ou porta, a pasta de dados fica só
     // deste processo até ele sair (a trava cai com o processo, inclusive num `kill -9`).
     let _trava = instancia::TravaPasta::tomar(&cfg.pasta_dados)?;
-    let srv = Srv::novo(cfg)?;
+    // : tempo de cada fase até a borda ouvir, numa linha só no fim (`subida: …`).
+    let inicio_subida = Instant::now();
+    let mut fases = FasesSubida::iniciar();
+    // Antes de qualquer conexão SQLite deste processo (ver `aquecer_cache_bancos`).
+    let lidos = banco::aquecer_cache_bancos(&cfg.pasta_dados.join("bancos"));
+    fases.marcar(&format!("cache dos bancos ({} MiB)", lidos >> 20));
+    let srv = Srv::novo_medindo(cfg, &mut fases)?;
     let ouvinte_nos = tokio::net::TcpListener::bind(srv.cfg.endereco_nos)
         .await
         .map_err(|e| format!("canal dos nós: {e}"))?;
@@ -852,6 +914,7 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         }
         None => ouvinte_api,
     };
+    fases.marcar("portas, TLS e soquete da borda");
     let enderecos = serde_json::json!({"nos": end_nos.to_string(), "api": end_api.to_string(), "servidor": srv.servidor,
         "instancia": srv.cfg.instalacao.instancia});
     let caminho = srv.cfg.pasta_dados.join("enderecos.json");
@@ -909,6 +972,7 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     } else {
         None
     };
+    fases.marcar("núcleo N2");
     let dominio_passo = dominio_n2.clone();
     // `montar_app` liga `srv.nucleo()`, de que a entrega do agendado de conversa depende:
     // o laço do passo nasce depois dele (G8 parte 2), já com o enviador pelo `Srv`.
@@ -982,6 +1046,12 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     } else {
         None
     };
+    fases.marcar("rotas, navegador e laços");
+    util::registrar(&format!(
+        "subida: {} (total {} ms até servir a API)",
+        fases.texto(),
+        inicio_subida.elapsed().as_millis()
+    ));
     let mut parar_api = parar_rx.clone();
     let http = tokio::spawn(async move {
         let servir = axum::serve(
@@ -1006,6 +1076,15 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         parar_rx.clone(),
     );
 
+    // Leo: aviso de login de CLI pendente nos nós (sino), pelo retrato `logins_cli`.
+    let logins_cli = login_cli::iniciar(srv.clone(), parar_rx.clone());
+
+    //  : teto de memória por script da agenda (cgroup delegado, se houver).
+    teto_script::preparar();
+
+    // Leo: sessão rebaixada pelo catálogo volta à classe pedida quando o agente a ganha.
+    let modo_volta = modo_reconciliar::iniciar(srv.clone());
+
     // S-38: a limpeza periódica.
     let srv_limpeza = srv.clone();
     let limpeza = tokio::spawn(async move {
@@ -1023,6 +1102,7 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
 
     esperar_sinal().await;
     limpeza.abort();
+    modo_volta.abort();
     util::registrar("sinal de término: parando de aceitar comandos");
     srv.desligando.store(true, Ordering::SeqCst);
     let _ = parar_tx.send(true);
@@ -1032,6 +1112,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         let _ = std::fs::remove_file(&caminho_soquete_operador);
     }
     if let Some(t) = ping_contas {
+        t.abort();
+    }
+    if let Some(t) = logins_cli {
         t.abort();
     }
     let conexoes: Vec<Arc<Conexao>> = travar(&srv.conexoes).values().cloned().collect();

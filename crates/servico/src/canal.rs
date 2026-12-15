@@ -49,6 +49,10 @@ pub struct No {
     /// `ativo` ou `revogado`.
     pub estado: String,
     pub maquina: String,
+    /// Leo: nome de exibição dado pelo dono ou administrador (`PATCH /api/v1/nos/{no}`);
+    /// sem ele, as telas mostram `maquina` (o hostname do pareamento).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nome: Option<String>,
     pub usuario: String,
     #[serde(default)]
     pub motor: Option<String>,

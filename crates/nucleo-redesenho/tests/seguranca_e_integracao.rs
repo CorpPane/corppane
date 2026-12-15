@@ -746,7 +746,8 @@ fn seguranca_cerca_ponto_fixo_e_varredura_estatica_sem_row_get_ou_unsafe()
             path
         );
     }
-    assert_eq!(arquivos_verificados, 6);
+    // 7 desde o D2-C fatia 2: `desktop_core.rs` virou a fachada do crate portável.
+    assert_eq!(arquivos_verificados, 7);
     Ok(())
 }
 

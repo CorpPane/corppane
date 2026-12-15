@@ -433,3 +433,255 @@ pub fn carregar_nucleo(pasta_agente: &Path) -> Result<String, Recusa> {
     }
     ler_arquivo_limitado(&canon, "AGENTS.md", TETO_NUCLEO)
 }
+
+// ------------------------------------------------------------ regras embutidas (CorpPane)
+
+/// Núcleo das regras do CorpPane, embutido na versão (Leo). Chega ao agente pela
+/// ferramenta `orq_regras`: o arquivo em `pasta_agente` não vinha na release, e mesmo vindo ficaria
+/// fora da pasta da sessão (o motor não lê a pasta de dados e a tela marca "Fora da pasta").
+pub const NUCLEO_EMBUTIDO: &str = include_str!("../regras/AGENTS.md");
+
+/// Os 20 tópicos escritos para o CorpPane (Leo, parte 2), na ordem de [`TOPICOS`].
+/// Mesmas restrições do núcleo: sem caminho de arquivo e só ferramentas que o MCP tem.
+const TOPICOS_EMBUTIDOS: &[(Topico, &str)] = &[
+    (Topico::Pedido, include_str!("../regras/topicos/pedido.md")),
+    (
+        Topico::Retomada,
+        include_str!("../regras/topicos/retomada.md"),
+    ),
+    (Topico::Subir, include_str!("../regras/topicos/subir.md")),
+    (
+        Topico::Release,
+        include_str!("../regras/topicos/release.md"),
+    ),
+    (
+        Topico::Agendar,
+        include_str!("../regras/topicos/agendar.md"),
+    ),
+    (
+        Topico::Tarefas,
+        include_str!("../regras/topicos/tarefas.md"),
+    ),
+    (Topico::Equipe, include_str!("../regras/topicos/equipe.md")),
+    (
+        Topico::Revisao,
+        include_str!("../regras/topicos/revisao.md"),
+    ),
+    (
+        Topico::Subchats,
+        include_str!("../regras/topicos/subchats.md"),
+    ),
+    (Topico::Escopo, include_str!("../regras/topicos/escopo.md")),
+    (Topico::Drive, include_str!("../regras/topicos/drive.md")),
+    (Topico::Wiki, include_str!("../regras/topicos/wiki.md")),
+    (
+        Topico::Conectores,
+        include_str!("../regras/topicos/conectores.md"),
+    ),
+    (Topico::Codigo, include_str!("../regras/topicos/codigo.md")),
+    (
+        Topico::Computador,
+        include_str!("../regras/topicos/computador.md"),
+    ),
+    (Topico::Nuvem, include_str!("../regras/topicos/nuvem.md")),
+    (Topico::Chrome, include_str!("../regras/topicos/chrome.md")),
+    (
+        Topico::Desktop,
+        include_str!("../regras/topicos/desktop.md"),
+    ),
+    (Topico::Dados, include_str!("../regras/topicos/dados.md")),
+    (Topico::Tela, include_str!("../regras/topicos/tela.md")),
+];
+
+/// Nome da ferramenta das regras no MCP de produção (prefixo `orq_`).
+pub const FERRAMENTA_REGRAS: &str = "orq_regras";
+
+/// Texto de um tópico embutido, se já foi escrito para o CorpPane.
+pub fn topico_embutido(topico: Topico) -> Option<&'static str> {
+    TOPICOS_EMBUTIDOS
+        .iter()
+        .find_map(|&(t, texto)| (t == topico).then_some(texto))
+}
+
+/// O que a ferramenta `regras` devolve: o núcleo (sem `topico` ou `"nucleo"`) ou o tópico.
+pub fn regras_embutidas(topico: Option<&str>) -> Result<String, Recusa> {
+    let nome = topico.map(str::trim).unwrap_or("");
+    if nome.is_empty() || nome == "nucleo" {
+        return Ok(NUCLEO_EMBUTIDO.to_owned());
+    }
+    let t = validar_nome_topico(nome)?;
+    Ok(match topico_embutido(t) {
+        Some(texto) => texto.to_owned(),
+        None => format!(
+            "Tópico `{}`: ainda sem texto próprio do CorpPane. Vale o núcleo ({FERRAMENTA_REGRAS} sem `topico`) e a descrição de cada ferramenta.",
+            t.as_str()
+        ),
+    })
+}
+
+/// Linha do app que lembra o núcleo, sem caminho de arquivo.
+pub fn leia_o_nucleo_embutido() -> String {
+    format!(
+        "(Regras do Orquestrador, se ainda não leu nesta conversa: ferramenta {FERRAMENTA_REGRAS}, sem argumento.)"
+    )
+}
+
+/// `(Como agir: …)` pelo tópico embutido; sem texto do tópico, lembra o núcleo.
+pub fn como_agir_embutido(topico: Topico) -> String {
+    if topico_embutido(topico).is_some() {
+        format!(
+            "(Como agir: ferramenta {FERRAMENTA_REGRAS} com topico \"{}\".)",
+            topico.as_str()
+        )
+    } else {
+        leia_o_nucleo_embutido()
+    }
+}
+
+/// [`linha_do_pedido`] com as regras embutidas.
+pub fn linha_do_pedido_embutida(texto: &str) -> String {
+    if texto.starts_with("Toca a tarefa `") {
+        como_agir_embutido(Topico::Tarefas)
+    } else if eh_resposta_duvida_de_rotina(texto) {
+        como_agir_embutido(Topico::Pedido)
+    } else {
+        leia_o_nucleo_embutido()
+    }
+}
+
+#[cfg(test)]
+mod testes_embutidos {
+    use super::*;
+
+    /// O que o texto embutido não pode citar: o produto antigo, caminho de dados e arquivo de
+    /// regras (o agente não lê nada fora da pasta da sessão; tudo chega pela `orq_regras`).
+    const PROIBIDOS: [&str; 5] = ["ratoeira", "/var/lib", "/srv/", ".db", "agents.md"];
+
+    /// Ferramentas do MCP fora das 26 de [`TOPICO_DA_FERRAMENTA`]. Lista fixa porque
+    /// `nucleo-fundacao` não depende de `nucleo-mcp` (é o contrário); veio de
+    /// `crates/mcp/src/mcp.rs`: `FERRAMENTAS_REGRAS`, `FERRAMENTAS_COLAB`, `FERRAMENTAS_IDEIAS`,
+    /// `FERRAMENTAS_SHELL_RAPIDO` e `FERRAMENTAS_SERVIDORES`. Ferramenta nova citada num tópico
+    /// entra aqui junto com o catálogo.
+    const OUTRAS_DO_CATALOGO: [&str; 12] = [
+        "regras",
+        "colab",
+        "ideias",
+        "shell_executar",
+        "shell_lote",
+        "shell_sessao",
+        "servidores_listar",
+        "servidor_sondar",
+        "servidor_executar",
+        "servidor_tarefa",
+        "servidor_arquivos",
+        "servidor_tunel",
+    ];
+
+    /// Os nomes `orq_<x>` citados no texto (o `<x>` sem o prefixo).
+    fn ferramentas_citadas(texto: &str) -> Vec<&str> {
+        texto
+            .match_indices("orq_")
+            .filter_map(|(i, _)| {
+                let resto = &texto[i + 4..];
+                let fim = resto
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(resto.len());
+                let nome = &resto[..fim];
+                (!nome.is_empty()).then_some(nome)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn os_vinte_topicos_existem_cabem_e_so_citam_o_que_existe() {
+        assert_eq!(TOPICOS_EMBUTIDOS.len(), TOPICOS.len());
+        for (i, &nome) in TOPICOS.iter().enumerate() {
+            let t = Topico::de_nome(nome).unwrap_or(Topico::Pedido);
+            assert_eq!(t.as_str(), nome);
+            assert_eq!(TOPICOS_EMBUTIDOS[i].0, t, "ordem de TOPICOS em {nome}");
+            let texto = topico_embutido(t).unwrap_or_default();
+            assert!(!texto.trim().is_empty(), "tópico {nome} vazio");
+            assert!(texto.starts_with("# "), "tópico {nome} sem título");
+            assert!(
+                texto.len() <= TETO_NUCLEO,
+                "tópico {nome}: {} bytes",
+                texto.len()
+            );
+            let minusculo = texto.to_lowercase();
+            for proibido in PROIBIDOS {
+                assert!(!minusculo.contains(proibido), "{nome}: {proibido}");
+            }
+            for citada in ferramentas_citadas(texto) {
+                let existe =
+                    topico_da_ferramenta(citada).is_some() || OUTRAS_DO_CATALOGO.contains(&citada);
+                assert!(existe, "{nome} cita orq_{citada}, que o MCP não tem");
+            }
+            let pela_ferramenta = regras_embutidas(Some(nome)).unwrap_or_default();
+            assert_eq!(pela_ferramenta, texto, "{nome} pela orq_regras");
+            assert!(
+                como_agir_embutido(t).contains(&format!("\"{nome}\"")),
+                "{nome}"
+            );
+        }
+    }
+
+    #[test]
+    fn ferramentas_citadas_le_o_nome_inteiro() {
+        assert_eq!(
+            ferramentas_citadas("use `orq_fiscal_subidas`, depois orq_atualizar. E orq_."),
+            vec!["fiscal_subidas", "atualizar"]
+        );
+    }
+
+    #[test]
+    fn nucleo_embutido_cabe_e_nao_aponta_para_o_antigo() {
+        assert!(
+            NUCLEO_EMBUTIDO.len() <= TETO_NUCLEO,
+            "{}",
+            NUCLEO_EMBUTIDO.len()
+        );
+        let minusculo = NUCLEO_EMBUTIDO.to_lowercase();
+        for proibido in PROIBIDOS {
+            assert!(!minusculo.contains(proibido), "{proibido}");
+        }
+        assert!(NUCLEO_EMBUTIDO.contains(FERRAMENTA_REGRAS));
+        for t in TOPICOS {
+            assert!(
+                NUCLEO_EMBUTIDO.contains(&format!("`{t}`")),
+                "tópico {t} no índice"
+            );
+        }
+    }
+
+    #[test]
+    fn regras_pela_ferramenta_sem_caminho() {
+        assert_eq!(
+            regras_embutidas(None).ok().as_deref(),
+            Some(NUCLEO_EMBUTIDO)
+        );
+        assert_eq!(
+            regras_embutidas(Some(" nucleo ")).ok().as_deref(),
+            Some(NUCLEO_EMBUTIDO)
+        );
+        let sub = regras_embutidas(Some("subir")).unwrap_or_default();
+        assert_eq!(Some(sub.as_str()), topico_embutido(Topico::Subir));
+        assert!(
+            sub.contains("orq_entregar") && sub.contains("orq_subida"),
+            "{sub}"
+        );
+        assert!(!sub.contains("ainda sem texto"), "{sub}");
+        for ruim in ["../AGENTS", "x/y", "nao-existe", "a\0b"] {
+            assert!(regras_embutidas(Some(ruim)).is_err(), "{ruim}");
+        }
+        for linha in [
+            leia_o_nucleo_embutido(),
+            como_agir_embutido(Topico::Subir),
+            linha_do_pedido_embutida("Toca a tarefa `x`"),
+            linha_do_pedido_embutida("Resposta minha à dúvida #12 da rotina y"),
+            linha_do_pedido_embutida("faz o deploy"),
+        ] {
+            assert!(!linha.contains('/'), "sem caminho: {linha}");
+            assert!(linha.contains(FERRAMENTA_REGRAS), "{linha}");
+        }
+    }
+}

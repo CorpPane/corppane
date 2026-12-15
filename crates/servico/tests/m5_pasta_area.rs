@@ -357,6 +357,7 @@ async fn subir() -> Pilha {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),

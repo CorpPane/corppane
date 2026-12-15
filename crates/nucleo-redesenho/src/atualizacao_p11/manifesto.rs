@@ -7,6 +7,12 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use nucleo_atualizacao::ComentarioConfiavel;
+// Movidos para o crate portável `nucleo-atualizacao` (`D2-C`); os caminhos daqui seguem.
+pub use nucleo_atualizacao::{
+    AssinaturaMinisignVerificada, CanalAtualizacao, ChavePublicaMinisignPinada,
+    ChavesPublicasPinadas, VerificadorAssinaturaMinisign,
+};
 use nucleo_fundacao::recusa::Recusa;
 use nucleo_fundacao::ssrf::{
     EsquemaHttp, UrlValidada, ip_privado_ou_reservado, validar_url_sintaxe,
@@ -28,30 +34,6 @@ pub const TETO_BINARIO_WINDOWS_BYTES: u64 = 35 * 1024 * 1024;
 pub const JANELA_FUTURO_PUBLICACAO_S: i64 = 300;
 pub const MAX_VALIDADE_MANIFESTO_S: i64 = 7_776_000;
 pub const MIN_DISCO_LIVRE_BYTES: u64 = 512 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CanalAtualizacao {
-    Estavel,
-    Previa,
-}
-
-impl CanalAtualizacao {
-    pub const fn como_str(self) -> &'static str {
-        match self {
-            Self::Estavel => "estavel",
-            Self::Previa => "previa",
-        }
-    }
-
-    pub fn de_str(valor: &str) -> Option<Self> {
-        match valor {
-            "estavel" => Some(Self::Estavel),
-            "previa" => Some(Self::Previa),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlvoRelease {
@@ -145,112 +127,6 @@ pub struct ManifestoRelease {
     pub artefatos: Vec<ArtefatoRelease>,
 }
 
-/// Uma chave pública Minisign Ed25519 compilada/fixada em modo offline (`C8-06.2`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChavePublicaMinisignPinada {
-    pub key_id: String,
-    pub chave_publica_b64: String,
-}
-
-/// Par estritamente fechado de exatamente `2` chaves públicas offline (`chave_primaria` + `chave_rotacao`).
-/// Nunca aceita chaves externas recebidas do servidor de releases, cabeçalhos HTTP ou API (`P11`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChavesPublicasPinadas {
-    chave_primaria: ChavePublicaMinisignPinada,
-    chave_rotacao: ChavePublicaMinisignPinada,
-}
-
-impl ChavesPublicasPinadas {
-    pub fn novas(
-        chave_primaria: ChavePublicaMinisignPinada,
-        chave_rotacao: ChavePublicaMinisignPinada,
-    ) -> Result<Self, Recusa> {
-        validar_chave_pinada(&chave_primaria)?;
-        validar_chave_pinada(&chave_rotacao)?;
-        if chave_primaria
-            .key_id
-            .eq_ignore_ascii_case(&chave_rotacao.key_id)
-        {
-            return Err(Recusa::nova(
-                422,
-                "atualizacao.assinatura_invalida: chave_primaria e chave_rotacao devem ter key_id distintos",
-            ));
-        }
-        Ok(Self {
-            chave_primaria: ChavePublicaMinisignPinada {
-                key_id: chave_primaria.key_id.to_ascii_lowercase(),
-                chave_publica_b64: chave_primaria.chave_publica_b64,
-            },
-            chave_rotacao: ChavePublicaMinisignPinada {
-                key_id: chave_rotacao.key_id.to_ascii_lowercase(),
-                chave_publica_b64: chave_rotacao.chave_publica_b64,
-            },
-        })
-    }
-
-    pub fn chave_primaria(&self) -> &ChavePublicaMinisignPinada {
-        &self.chave_primaria
-    }
-
-    pub fn chave_rotacao(&self) -> &ChavePublicaMinisignPinada {
-        &self.chave_rotacao
-    }
-
-    pub fn ambas(&self) -> [&ChavePublicaMinisignPinada; 2] {
-        [&self.chave_primaria, &self.chave_rotacao]
-    }
-
-    pub fn buscar_por_key_id(&self, key_id: &str) -> Option<&ChavePublicaMinisignPinada> {
-        let norm = key_id.to_ascii_lowercase();
-        if self.chave_primaria.key_id == norm {
-            Some(&self.chave_primaria)
-        } else if self.chave_rotacao.key_id == norm {
-            Some(&self.chave_rotacao)
-        } else {
-            None
-        }
-    }
-}
-
-fn validar_chave_pinada(chave: &ChavePublicaMinisignPinada) -> Result<(), Recusa> {
-    if !eh_hex_exato(&chave.key_id, 16, false) {
-        return Err(Recusa::nova(
-            422,
-            "atualizacao.assinatura_invalida: key_id Minisign pinado deve ter exatamente 16 hex",
-        ));
-    }
-    if chave.chave_publica_b64.is_empty()
-        || chave.chave_publica_b64.len() > 256
-        || chave
-            .chave_publica_b64
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F)
-    {
-        return Err(Recusa::nova(
-            422,
-            "atualizacao.assinatura_invalida: chave pública Minisign pinada inválida",
-        ));
-    }
-    Ok(())
-}
-
-/// Resultado da verificação criptográfica offline de um `.minisig`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssinaturaMinisignVerificada {
-    pub key_id: String,
-    pub trusted_comment: String,
-}
-
-/// Trait puro de verificação Minisign Ed25519 (isolando `minisign-verify` para promoção em `D1-WIRE`).
-pub trait VerificadorAssinaturaMinisign: Send + Sync {
-    fn verificar(
-        &self,
-        mensagem: &[u8],
-        assinatura_minisig: &str,
-        chaves_pinadas: &ChavesPublicasPinadas,
-    ) -> Result<AssinaturaMinisignVerificada, Recusa>;
-}
-
 /// Comentário autenticado canônico obrigatório em `.minisig` (`C8-06.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedCommentCanonica {
@@ -285,140 +161,16 @@ impl TrustedCommentCanonica {
 
     /// Parseia estritamente os `5` pares `k=v` obrigatórios separados por espaço ASCII único (`' '`),
     /// sem extras, duplicatas, omissões, TAB/whitespace Unicode ou `versao_seq` não-canônico (`#11`).
+    /// O parser mora em [`nucleo_atualizacao::ComentarioConfiavel::parsear`] (`D2-C`).
     pub fn parsear(bruto: &str) -> Result<Self, Recusa> {
-        if !detectar_sinais_m73(bruto).is_empty()
-            || bruto.contains('\n')
-            || bruto.contains('\r')
-            || bruto.contains('\t')
-            || bruto.chars().any(|c| c.is_whitespace() && c != ' ')
-        {
-            return Err(Recusa::nova(
-                422,
-                "atualizacao.assinatura_invalida: trusted comment contém controles ou whitespace não-canônico",
-            ));
-        }
-        let tokens: Vec<&str> = bruto.split(' ').collect();
-        if tokens.len() != 5 || tokens.iter().any(|t| t.is_empty()) {
-            return Err(Recusa::nova(
-                422,
-                "atualizacao.assinatura_invalida: trusted comment deve conter exatamente 5 pares canônicos separados por espaço único",
-            ));
-        }
-
-        let mut produto: Option<String> = None;
-        let mut versao: Option<String> = None;
-        let mut versao_seq: Option<i64> = None;
-        let mut canal: Option<CanalAtualizacao> = None;
-        let mut sha256: Option<String> = None;
-
-        for tok in tokens {
-            let Some((k, v)) = tok.split_once('=') else {
-                return Err(Recusa::nova(
-                    422,
-                    "atualizacao.assinatura_invalida: par malformado no trusted comment",
-                ));
-            };
-            if v.is_empty() {
-                return Err(Recusa::nova(
-                    422,
-                    "atualizacao.assinatura_invalida: valor vazio no trusted comment",
-                ));
-            }
-            match k {
-                "produto" => {
-                    if produto.replace(v.to_owned()).is_some() {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: campo produto duplicado no trusted comment",
-                        ));
-                    }
-                }
-                "versao" => {
-                    if versao.replace(v.to_owned()).is_some() {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: campo versao duplicado no trusted comment",
-                        ));
-                    }
-                }
-                "versao_seq" => {
-                    if !v.bytes().all(|b| b.is_ascii_digit()) || v.starts_with('0') {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: versao_seq deve ser inteiro positivo canônico sem sinal nem zero à esquerda",
-                        ));
-                    }
-                    let parsed = v.parse::<i64>().map_err(|_| {
-                        Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: versao_seq inválido no trusted comment",
-                        )
-                    })?;
-                    if parsed < 1 {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: versao_seq deve ser >= 1",
-                        ));
-                    }
-                    if versao_seq.replace(parsed).is_some() {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: campo versao_seq duplicado no trusted comment",
-                        ));
-                    }
-                }
-                "canal" => {
-                    let c = CanalAtualizacao::de_str(v).ok_or_else(|| {
-                        Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: canal inválido no trusted comment",
-                        )
-                    })?;
-                    if canal.replace(c).is_some() {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: campo canal duplicado no trusted comment",
-                        ));
-                    }
-                }
-                "sha256" => {
-                    if !eh_hex_exato(v, 64, true) {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: sha256 inválido no trusted comment",
-                        ));
-                    }
-                    if sha256.replace(v.to_owned()).is_some() {
-                        return Err(Recusa::nova(
-                            422,
-                            "atualizacao.assinatura_invalida: campo sha256 duplicado no trusted comment",
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(Recusa::nova(
-                        422,
-                        "atualizacao.assinatura_invalida: campo desconhecido no trusted comment",
-                    ));
-                }
-            }
-        }
-
-        match (produto, versao, versao_seq, canal, sha256) {
-            (Some(produto), Some(versao), Some(versao_seq), Some(canal), Some(sha256)) => {
-                Ok(Self {
-                    produto,
-                    versao,
-                    versao_seq,
-                    canal,
-                    sha256,
-                })
-            }
-            _ => Err(Recusa::nova(
-                422,
-                "atualizacao.assinatura_invalida: trusted comment incompleto",
-            )),
-        }
+        let c = ComentarioConfiavel::parsear(bruto)?;
+        Ok(Self {
+            produto: c.produto,
+            versao: c.versao,
+            versao_seq: c.versao_seq,
+            canal: c.canal,
+            sha256: c.sha256,
+        })
     }
 
     pub fn conferir_contra_manifesto(

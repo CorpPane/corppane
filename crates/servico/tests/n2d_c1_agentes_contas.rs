@@ -91,6 +91,21 @@ async fn req_raw(
     idem: Option<&str>,
     corpo: Option<&Value>,
 ) -> Resp {
+    req_raw_prazo(porta, metodo, caminho, tok, origem_opt, idem, corpo, 15).await
+}
+
+/// [`req_raw`] com prazo de leitura próprio (a rota que espera o nó até 25 s precisa de mais).
+#[allow(clippy::too_many_arguments)]
+async fn req_raw_prazo(
+    porta: u16,
+    metodo: &str,
+    caminho: &str,
+    tok: Option<&str>,
+    origem_opt: Option<&str>,
+    idem: Option<&str>,
+    corpo: Option<&Value>,
+    prazo_s: u64,
+) -> Resp {
     let corpo_str = corpo.map(|v| v.to_string()).unwrap_or_default();
     let dados = corpo_str.as_bytes();
     let mut s = format!(
@@ -114,7 +129,7 @@ async fn req_raw(
     c.write_all(s.as_bytes()).await.unwrap();
     c.write_all(dados).await.unwrap();
     let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), c.read_to_end(&mut buf))
+    tokio::time::timeout(Duration::from_secs(prazo_s), c.read_to_end(&mut buf))
         .await
         .unwrap()
         .unwrap();
@@ -284,6 +299,7 @@ impl Ambiente {
             apps: Default::default(),
             origens_apps_permitidas: Vec::new(),
             instalacao: Default::default(),
+            gasto: Default::default(),
             distribuicao: Default::default(),
             permitir_token_pessoa_teste: true,
             cadernos: Default::default(),
@@ -389,6 +405,14 @@ impl Ambiente {
                     let id = v["id"].as_str().unwrap_or_default().to_owned();
                     let nome = v["nome"].as_str().unwrap_or_default();
                     let resp_body = handler(nome, &v["dados"]);
+                    // `{"__so_recebido": true}`: o nó confirma o recebimento e não responde (o
+                    // servidor espera o prazo e fica com `Resultado::EmAndamento`).
+                    if resp_body["__so_recebido"] == true {
+                        if let Some(p) = travar(&con_c.pendentes).get(&id) {
+                            p.recebido.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        continue;
+                    }
                     let envelope = if resp_body.get("ok").is_some() {
                         let mut e = resp_body;
                         e["v"] = json!(1);
@@ -8828,4 +8852,187 @@ async fn orq6024_importar_e_adotar_sem_desafio() {
         .await
         .unwrap();
     assert_eq!(antes, depois);
+}
+
+// =========================================================================
+//  (caça DeepSeek 1214, achado 1): o nó confirma o recebimento do `perfil.conferir` e não
+// responde no prazo -> 503 `no.indisponivel`, auditoria `falhou` e nada de 202 na idempotência.
+// =========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orq6334_verificacao_concluida_sem_resposta_do_no_nao_vira_202() {
+    let amb = Ambiente::novo().await;
+    let mudo = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mudo_c = mudo.clone();
+    amb.registrar_no(
+        "no-ana",
+        "ana@exemplo.com",
+        &[],
+        None,
+        move |nome, dados| {
+            if nome == "perfil.conferir" && mudo_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({ "__so_recebido": true });
+            }
+            handler_ok(nome, dados)
+        },
+    )
+    .await;
+    let ct = amb
+        .inserir_conta_ativa(
+            "antigravity",
+            "pessoal",
+            Some("ana@exemplo.com"),
+            "AG Ana",
+            "no-ana",
+            "c10-ag-6334",
+        )
+        .await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let pool_ev = amb.srv.banco.pool_eventos();
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET estado_local = 'verificacao_pendente', motivo_local = '' \
+          WHERE conta_id = ?1",
+    )
+    .bind(&ct)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let caminho = format!("/api/v1/config/agentes/contas/{ct}/verificacao-concluida");
+    let idem = "idem-6334-verif-001";
+    let r = req_raw_prazo(
+        amb.porta,
+        "POST",
+        &caminho,
+        Some(TOK_ANA),
+        Some(ORIGEM_OK),
+        Some(idem),
+        Some(&json!({})),
+        40,
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.texto());
+    assert_eq!(r.codigo(), "no.indisponivel");
+
+    let ct_ref = &ct;
+    let contar = |resultado: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM agentes_contas_auditoria \
+              WHERE conta_id = ?1 AND acao = 'verificacao_declarada' AND resultado = ?2",
+        )
+        .bind(ct_ref)
+        .bind(resultado)
+        .fetch_one(pool_ev)
+        .await
+        .unwrap()
+    };
+    assert_eq!(contar("ok").await, 0, "sem resposta do nó não audita ok");
+    assert_eq!(contar("falhou").await, 1);
+    let estado: String =
+        sqlx::query_scalar("SELECT estado_local FROM agentes_contas_perfis WHERE conta_id = ?1")
+            .bind(&ct)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(estado, "verificacao_pendente");
+
+    // A mesma chave, com o nó respondendo, processa de novo (nada foi guardado) e conclui.
+    mudo.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = req_raw(
+        amb.porta,
+        "POST",
+        &caminho,
+        Some(TOK_ANA),
+        Some(ORIGEM_OK),
+        Some(idem),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.texto());
+    assert_eq!(contar("ok").await, 1);
+}
+
+// =========================================================================
+// Lyber 1214 #13 (irmão do): o nó confirma o recebimento do `perfil.conferir` pedido por
+// `/conferir` e não responde no prazo -> 503 `no.indisponivel`, auditoria `falhou` e nada de 202
+// na idempotência.
+// =========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lyber13_conferir_sem_resposta_do_no_nao_vira_202() {
+    let amb = Ambiente::novo().await;
+    let mudo = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mudo_c = mudo.clone();
+    amb.registrar_no(
+        "no-ana",
+        "ana@exemplo.com",
+        &[],
+        None,
+        move |nome, dados| {
+            if nome == "perfil.conferir" && mudo_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({ "__so_recebido": true });
+            }
+            handler_ok(nome, dados)
+        },
+    )
+    .await;
+    let ct = amb
+        .inserir_conta_ativa(
+            "antigravity",
+            "pessoal",
+            Some("ana@exemplo.com"),
+            "AG Ana",
+            "no-ana",
+            "c10-ag-lyber13",
+        )
+        .await;
+    let pool_ev = amb.srv.banco.pool_eventos();
+
+    let caminho = format!("/api/v1/config/agentes/contas/{ct}/conferir");
+    let idem = "idem-lyber13-conferir-001";
+    let corpo = json!({ "no_id": "no-ana" });
+    let r = req_raw_prazo(
+        amb.porta,
+        "POST",
+        &caminho,
+        Some(TOK_ANA),
+        Some(ORIGEM_OK),
+        Some(idem),
+        Some(&corpo),
+        40,
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.texto());
+    assert_eq!(r.codigo(), "no.indisponivel");
+
+    let ct_ref = &ct;
+    let contar = |resultado: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM agentes_contas_auditoria \
+              WHERE conta_id = ?1 AND acao = 'perfil_conferido' AND resultado = ?2",
+        )
+        .bind(ct_ref)
+        .bind(resultado)
+        .fetch_one(pool_ev)
+        .await
+        .unwrap()
+    };
+    assert_eq!(contar("ok").await, 0, "sem resposta do nó não audita ok");
+    assert_eq!(contar("falhou").await, 1);
+
+    // A mesma chave, com o nó respondendo, processa de novo (nada foi guardado) e conclui.
+    mudo.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = req_raw_prazo(
+        amb.porta,
+        "POST",
+        &caminho,
+        Some(TOK_ANA),
+        Some(ORIGEM_OK),
+        Some(idem),
+        Some(&corpo),
+        40,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.texto());
+    assert_eq!(contar("ok").await, 1);
 }

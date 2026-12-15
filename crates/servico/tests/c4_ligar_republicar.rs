@@ -10,7 +10,8 @@
 //! - duas chamadas ao mesmo tempo com o mesmo `etag_base`: uma `200`, a outra `409`, uma auditoria;
 //! - permissões: membro que não é dono `403`; publicado de área alheia `404`; `so_apps` `403`;
 //!   dona que perdeu a área não religa (`403`), mas desliga;
-//! - `aovivo` e `docker` respondem `501` com o motivo, sem mudar nada e sem pedir prova;
+//! - `aovivo` liga e desliga como a cópia (CAS por `etag`, sessão revogada, conteúdo some e
+//!   volta, a pasta fica); `docker` responde `501` com o motivo, sem mudar nada e sem pedir prova;
 //! - religar publicado `publico` desligado: Nível 3 de administrador (`publicados.ligar`);
 //! - `erro_manifesto` não liga (`409 publicado.estado_invalido`); campo a mais no corpo `400`.
 //!
@@ -132,6 +133,7 @@ async fn com_hospedagem(a: &Ambiente) {
                 etag: "et-hosp-lr".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -483,7 +485,7 @@ async fn ligar_dona_fora_da_area_desliga_mas_nao_religa() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ligar_aovivo_e_docker_dao_501_com_motivo() {
+async fn ligar_aovivo_de_verdade_e_docker_501_com_motivo() {
     let a = subir().await;
     com_hospedagem(&a).await;
     std::fs::create_dir_all(a.raiz_trabalho.join("docs/site")).unwrap();
@@ -505,15 +507,44 @@ async fn ligar_aovivo_e_docker_dao_501_com_motivo() {
     )
     .await;
     assert_eq!(r.status, 201, "{}", texto(&r));
-    let etag = r.json()["publicado"]["etag"].as_str().unwrap().to_owned();
+    expor_publico_liberado(&a, "vivo").await;
+    let host = format!("vivo.{DOMINIO_PUB}");
+    let (st, txt) = get_no_host(a.porta, &host).await;
+    assert_eq!(st, 200, "{txt}");
+    assert!(txt.contains("<p>oi</p>"), "{txt}");
+    let etag = linha(&a, "vivo").await.etag;
+
+    // Desliga: 200, estado `desligado`, etag novo, conteúdo some (404), pasta intacta.
     let r = mudar(&a, TOK_ANA, &caminho("vivo"), "a1", &ligar(false, &etag)).await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
-    assert_eq!(r.codigo(), "servidor.nao_ligado");
-    assert_eq!(
-        r.json()["erro"]["detalhes"]["motivo"],
-        "publicado.aovivo_nao_servido"
-    );
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(r.json()["mudou"], true);
+    assert_eq!(r.json()["publicado"]["estado"], "desligado");
+    let l = linha(&a, "vivo").await;
+    assert_eq!(l.estado, "desligado");
+    assert_ne!(l.etag, etag);
+    assert_eq!(status_no_host(a.porta, &host).await, 404);
+    assert!(a.raiz_trabalho.join("docs/site/index.html").is_file());
+    assert_eq!(auditorias(&a, "publicado.desligar", "vivo").await, 1);
+
+    // `etag_base` velho: 409, nada muda.
+    let r = mudar(&a, TOK_ANA, &caminho("vivo"), "a2", &ligar(true, &etag)).await;
+    assert_eq!(r.status, 409, "{}", texto(&r));
+    assert_eq!(linha(&a, "vivo").await.estado, "desligado");
+
+    // Religar um `publico` liberado pede Nível 3 (como a foto); `time` liga direto.
+    sqlx::query(
+        "UPDATE publicados SET visibilidade = 'time', aprovacao_hash_sha256 = NULL, \
+         liberado_por = NULL, liberado_em = NULL WHERE slug = 'vivo'",
+    )
+    .execute(a.nucleo.c4.nucleo())
+    .await
+    .expect("voltar a time");
+    let r = mudar(&a, TOK_ANA, &caminho("vivo"), "a3", &ligar(true, &l.etag)).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
     assert_eq!(linha(&a, "vivo").await.estado, "ativo");
+    assert_eq!(auditorias(&a, "publicado.ligar", "vivo").await, 1);
+    // `time` sem sessão: o host volta a responder (303 ao lançador), não 404.
+    assert_eq!(status_no_host(a.porta, &host).await, 303);
 
     let agora = servico::util::agora_unix();
     sqlx::query(

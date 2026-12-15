@@ -705,6 +705,7 @@ async fn subir_ambiente_com(com_daemon: bool, ajuste: impl FnOnce(&mut Config)) 
         origens_apps_permitidas: vec![ORIGEM_APP_ACHADOS.to_owned()],
         pasta_ativos: None,
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
@@ -1830,6 +1831,7 @@ async fn onda3_apps_bilhete_single_use_rascunho_cas_m73_rate_limit_e_telas() {
                 etag: "hc-o3-1".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             agora,
         )

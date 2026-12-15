@@ -590,6 +590,10 @@
       "dono": "c6_agenda"
     },
     {
+      "op": "POST /api/v1/agenda/aprovar-lote",
+      "dono": "c6_agenda"
+    },
+    {
       "op": "POST /api/v1/agenda/dono-lote",
       "dono": "c6_agenda"
     },
@@ -635,6 +639,10 @@
     },
     {
       "op": "POST /api/v1/agenda/scripts/{id}/aprovar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/script/texto",
       "dono": "c6_agenda"
     },
     {

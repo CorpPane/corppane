@@ -99,7 +99,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use base64::Engine as _;
@@ -215,7 +215,10 @@ pub(crate) async fn ao_subir(srv: &Srv, _nucleo: &NucleoDominio) -> Result<(), R
     if !webhooks.is_empty() {
         let d = dominios(srv).await;
         for h in &webhooks {
-            for dom in [&d.portal, &d.apps, &d.publicados].into_iter().flatten() {
+            for dom in [&d.portal, &d.apps, &d.publicados, &d.caminho]
+                .into_iter()
+                .flatten()
+            {
                 if crate::borda_access::host_igual_ou_sob(h, dom)
                     || crate::borda_access::host_igual_ou_sob(dom, h)
                 {
@@ -270,6 +273,10 @@ struct Dominios {
     gravada: bool,
     /// Z7 (M25): `(dominio_proprio, slug)` dos publicados com domínio próprio.
     proprios: Vec<(String, String)>,
+    /// : host da hospedagem por caminho (`hospedagem_config.host_hospedagem`). Com ele,
+    /// `apps` e `publicados` ficam vazios (nem o `[apps]` da config vale) e o host atende só o
+    /// roteamento por caminho de `c4_caminho`.
+    caminho: Option<String>,
 }
 
 /// Teto de domínios próprios lidos para a porta de `Host` (o resto fica `404` até sobrar vaga).
@@ -384,6 +391,28 @@ fn montar_dominios(srv: &Srv, banco: Option<&HospedagemConfigLinha>) -> Dominios
         db.and_then(dominio_limpo)
             .or_else(|| c.and_then(dominio_limpo))
     };
+    // : modo caminho. Nenhum subdomínio de app ou publicado vale, nem o da config, e a
+    // prévia isolada (que exige domínio de publicados) fica desligada.
+    let caminho = banco
+        .and_then(|b| b.host_hospedagem.as_deref())
+        .and_then(dominio_limpo);
+    if let Some(host) = caminho {
+        let portal = escolher(
+            banco.map(|b| b.dominio_portal.as_str()),
+            cfg.dominio_portal.as_deref(),
+        );
+        return Dominios {
+            gravada: portal.is_some(),
+            portal,
+            apps: None,
+            publicados: None,
+            previa_isolada: false,
+            previa_estado: false,
+            mesmo_site: banco.is_some_and(|b| b.mesmo_site_aceito == 1),
+            proprios: Vec::new(),
+            caminho: Some(host),
+        };
+    }
     Dominios {
         portal: escolher(
             banco.map(|b| b.dominio_portal.as_str()),
@@ -404,6 +433,7 @@ fn montar_dominios(srv: &Srv, banco: Option<&HospedagemConfigLinha>) -> Dominios
                 && dominio_limpo(&b.dominio_publicados).is_some()
         }),
         proprios: Vec::new(),
+        caminho: None,
     }
 }
 
@@ -553,7 +583,31 @@ pub(crate) async fn host_isolado(srv: &Srv, cab: &HeaderMap) -> bool {
     if srv.cfg.apps.dominio_apps.is_none() && srv.nucleo().is_none() {
         return false;
     }
-    classificar(&host, &dominios(srv).await).is_some()
+    let d = dominios(srv).await;
+    // : o host por caminho também é isolado (nada do portal responde nele).
+    d.caminho.as_deref() == Some(host.as_str()) || classificar(&host, &d).is_some()
+}
+
+/// : pedido para o host da hospedagem por caminho. `portal` é o domínio do portal, para o
+/// `302` da raiz.
+pub(crate) struct AlvoCaminho {
+    pub host: String,
+    pub portal: Option<String>,
+}
+
+/// : `Some` só se o `Host` é o da hospedagem por caminho gravada. Mesma leitura de domínios
+/// (com cache) da porta de `Host`.
+pub(crate) async fn alvo_caminho(srv: &Srv, cab: &HeaderMap) -> Option<AlvoCaminho> {
+    srv.nucleo()?;
+    let host = host_do_pedido(cab)?;
+    let d = dominios(srv).await;
+    if d.caminho.as_deref() != Some(host.as_str()) {
+        return None;
+    }
+    Some(AlvoCaminho {
+        host,
+        portal: d.portal,
+    })
 }
 
 /// : o que a borda faz com o `Host` antes de qualquer rota.
@@ -573,7 +627,7 @@ pub(crate) enum PortaHost {
 
 /// : `Host` sem porta, sem ponto final e em minúsculas. IPv6 só entre colchetes (`[::1]`,
 /// devolvido sem eles). `None` se vazio, com credencial ou com porta não numérica.
-fn host_normalizado(bruto: &str) -> Option<String> {
+pub(crate) fn host_normalizado(bruto: &str) -> Option<String> {
     let b = bruto.trim();
     if b.is_empty() || b.contains('@') {
         return None;
@@ -597,7 +651,7 @@ fn host_normalizado(bruto: &str) -> Option<String> {
 }
 
 /// : nomes de loopback que seguem servindo o portal (saúde e operação locais).
-fn host_loopback(h: &str) -> bool {
+pub(crate) fn host_loopback(h: &str) -> bool {
     matches!(h, "localhost" | "127.0.0.1" | "::1")
 }
 
@@ -656,6 +710,9 @@ pub(crate) async fn porta_do_host(srv: &Srv, cab: &HeaderMap, uri: &Uri) -> Port
     if d.portal.as_deref() == Some(h.as_str()) || portal_cfg.as_deref() == Some(h.as_str()) {
         return PortaHost::Segue;
     }
+    if d.caminho.as_deref() == Some(h.as_str()) {
+        return PortaHost::Segue;
+    }
     if validar_fqdn_ascii(&h).is_ok() && classificar(&h, &d).is_some() {
         return PortaHost::Segue;
     }
@@ -695,6 +752,9 @@ pub(crate) struct AlvoPublicado {
     pub host: String,
     pub slug: String,
     pub portal: Option<String>,
+    /// : servido pelo host por caminho (`https://<host>/<slug>/`), com a URI já sem o
+    /// prefixo. Sem sessão por caminho ainda, só o publicado público é servido.
+    pub por_caminho: bool,
 }
 
 /// E1: `Some` só se o `Host` é de um publicado (rótulo único válido, nunca prévia `pv*`, app ou
@@ -721,6 +781,7 @@ pub(crate) async fn alvo_publicado(srv: &Srv, cab: &HeaderMap) -> Option<AlvoPub
             host,
             slug,
             portal: dom.portal,
+            por_caminho: false,
         }),
         _ => None,
     }
@@ -822,7 +883,7 @@ fn erro_borda(e: ErroC4) -> ErroApi {
     }
 }
 
-fn nucleo_arc(srv: &Srv) -> Result<Arc<NucleoDominio>, ErroApi> {
+pub(crate) fn nucleo_arc(srv: &Srv) -> Result<Arc<NucleoDominio>, ErroApi> {
     srv.nucleo().cloned().ok_or_else(|| {
         ErroApi::novo(
             503,
@@ -834,7 +895,7 @@ fn nucleo_arc(srv: &Srv) -> Result<Arc<NucleoDominio>, ErroApi> {
 }
 
 /// Época global de segurança: falha fechada (`503`) se o banco não responder.
-fn epoca_global(srv: &Srv) -> Result<i64, ErroApi> {
+pub(crate) fn epoca_global(srv: &Srv) -> Result<i64, ErroApi> {
     srv.banco
         .epoca_seguranca_global()
         .map(|e| e.max(1))
@@ -1076,6 +1137,76 @@ async fn entrar_post(
     // Sem open redirect: só caminho relativo do próprio host, revalidado (`C4-03.2`).
     let destino = validar_caminho_relativo(Some(&emitida.caminho_relativo)).map_err(erro_c4)?;
     let local = HeaderValue::from_str(&destino).map_err(|_| ErroApi::interno("Location"))?;
+    let biscoito =
+        HeaderValue::from_str(&emitida.set_cookie).map_err(|_| ErroApi::interno("Set-Cookie"))?;
+    let cab_troca = gerar_cabecalhos_seguros(&ClasseRotaCsp::TrocaEntrar).map_err(erro_c4)?;
+    let mut r = StatusCode::SEE_OTHER.into_response();
+    r.headers_mut().insert(header::LOCATION, local);
+    r.headers_mut().insert(header::SET_COOKIE, biscoito);
+    Ok(aplicar(r, &cab_troca))
+}
+
+/// : `POST /<nome>/_nucleo/entrar` da hospedagem por caminho. As mesmas travas da troca do
+/// host isolado (só `POST`, nada na query, `Content-Type` de formulário, `Origin` do portal), com
+/// o bilhete preso ao host único e ao `nome` do prefixo; a sessão sai em
+/// `__Secure-{app,pub}_<nome>` com `Path=/<nome>/` e o `303` vai a `/<nome>/<caminho do bilhete>`.
+/// `GET` responde como o `GET /_nucleo/entrar` (`405`, ou `401` com segredo na URL).
+pub(crate) async fn entrar_por_caminho(
+    srv: &Srv,
+    alvo: &AlvoCaminho,
+    nome: &str,
+    metodo: &Method,
+    uri: &Uri,
+    cab: &HeaderMap,
+    corpo: &Bytes,
+) -> Result<Response, ErroApi> {
+    if *metodo != Method::POST {
+        return Ok(entrar_get(uri.clone()).await);
+    }
+    let portal = alvo.portal.as_deref().ok_or_else(|| {
+        ErroApi::novo(
+            503,
+            "hospedagem.dominio_portal_ausente",
+            "Domínio do portal não configurado.",
+            false,
+        )
+    })?;
+    let content_type = texto(cab, "content-type");
+    validar_requisicao_entrar(&RequisicaoEntrar {
+        metodo: "POST".to_owned(),
+        query: uri.query().map(str::to_owned),
+        content_type: content_type.clone(),
+        tamanho_corpo: corpo.len(),
+        origin: texto(cab, "origin"),
+        sec_fetch_site: texto(cab, "sec-fetch-site"),
+        modo_embutido: false,
+        origem_portal: format!("https://{portal}"),
+        origem_propria_host: format!("https://{}", alvo.host),
+    })
+    .map_err(erro_c4)?;
+    let bilhete = extrair_bilhete_corpo_entrar(content_type.as_deref().unwrap_or_default(), corpo)
+        .map_err(erro_c4)?;
+    let epoca = epoca_global(srv)?;
+    let nucleo = nucleo_arc(srv)?;
+    let emitida = nucleo
+        .c4
+        .consumir_bilhete_e_emitir_sessao_por_caminho(
+            &EntradaConsumirBilhete {
+                bilhete_claro: bilhete.expor().to_owned(),
+                host_requisicao: alvo.host.clone(),
+                modo_embutido_esperado: false,
+                epoca_seguranca_global_atual: epoca,
+                ttl_sessao_s: None,
+            },
+            nome,
+            util::agora_unix(),
+        )
+        .await
+        .map_err(erro_c4)?;
+    // Sem open redirect: caminho relativo revalidado, sempre sob o prefixo do nome.
+    let destino = validar_caminho_relativo(Some(&emitida.caminho_relativo)).map_err(erro_c4)?;
+    let local = HeaderValue::from_str(&format!("/{nome}{destino}"))
+        .map_err(|_| ErroApi::interno("Location"))?;
     let biscoito =
         HeaderValue::from_str(&emitida.set_cookie).map_err(|_| ErroApi::interno("Set-Cookie"))?;
     let cab_troca = gerar_cabecalhos_seguros(&ClasseRotaCsp::TrocaEntrar).map_err(erro_c4)?;
@@ -1892,13 +2023,21 @@ async fn previa_estado(
 /// Script fixo do lançador (`C4-03.3`): pede o bilhete com a sessão do portal e posta para
 /// `/_nucleo/entrar`. Nunca lê `#b=` (C4-03.4 reserva o bilhete por fragmento ao aparelho pareado,
 /// `repositorio.rs:4380`; aceitá-lo aqui sem sessão seria login CSRF): só apaga o fragmento.
-const LANCADOR_JS: &str = r##"(function(){"use strict";var c=document.body,f=document.getElementById("f"),m=document.getElementById("m");if(location.hash){history.replaceState(null,"",location.pathname);}function falha(){if(m){m.textContent="Não foi possível abrir. Volte e tente de novo.";}}function enviar(b){if(!f||typeof b!=="string"||!/^[A-Za-z0-9_-]{16,256}$/.test(b)){falha();return;}f.elements.namedItem("bilhete").value=b;f.submit();}var api=c.getAttribute("data-bilhete");if(!api){falha();return;}var k=(self.crypto&&crypto.randomUUID)?crypto.randomUUID():String(Date.now())+String(Math.random()).slice(2);fetch(api,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-Nucleo-Acao":"1","Idempotency-Key":k},body:"{}"}).then(function(r){return r.ok?r.json():null;}).then(function(j){enviar(j&&typeof j.bilhete==="string"?j.bilhete:null);}).catch(function(){falha();});})();"##;
+/// Na recusa (Leo) mostra o status e o código e diz o que fazer, com "Tentar de novo" (e o
+/// login no 401).
+const LANCADOR_JS: &str = r##"(function(){"use strict";var c=document.body,f=document.getElementById("f"),m=document.getElementById("m");if(location.hash){history.replaceState(null,"",location.pathname);}
+function dica(s){if(s===401){return "Sua sessão no CorpPane acabou: entre de novo e abra outra vez.";}if(s===403||s===404){return "Você não tem acesso a esta página, ou ela não está mais publicada.";}if(s===429||s===503){return "O servidor está ocupado: tente de novo em alguns segundos.";}return "Volte e tente de novo.";}
+function falha(s,cod){if(!m){return;}m.textContent="Não foi possível abrir. "+dica(s)+(s?" (erro "+s+(cod?" "+cod:"")+")":"");var p=document.createElement("p");if(s===401){var a=document.createElement("a");a.href="/";a.textContent="Entrar no CorpPane";p.appendChild(a);p.appendChild(document.createTextNode(" "));}var b=document.createElement("button");b.type="button";b.textContent="Tentar de novo";b.addEventListener("click",function(){location.reload();});p.appendChild(b);if(m.parentNode){m.parentNode.insertBefore(p,m.nextSibling);}}
+function enviar(b){if(!f||typeof b!=="string"||!/^[A-Za-z0-9_-]{16,256}$/.test(b)){falha(0,"");return;}f.elements.namedItem("bilhete").value=b;f.submit();}
+var api=c.getAttribute("data-bilhete");if(!api){falha(0,"");return;}var k=(self.crypto&&crypto.randomUUID)?crypto.randomUUID():String(Date.now())+String(Math.random()).slice(2);
+fetch(api,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-Nucleo-Acao":"1","Idempotency-Key":k},body:"{}"}).then(function(r){if(r.ok){return r.json().then(function(j){enviar(j&&typeof j.bilhete==="string"?j.bilhete:null);});}return r.json().catch(function(){return null;}).then(function(j){var cod=j&&j.erro&&typeof j.erro.codigo==="string"?j.erro.codigo:"";falha(r.status,/^[a-z0-9_.]{1,64}$/.test(cod)?cod:"");});}).catch(function(){falha(0,"");});})();"##;
 
 /// Página do lançador com a CSP do portal trocando só `form-action` (e o `sha256` do script fixo).
 /// `publicado`: classe `LancadorPublicado` da tabela `C4-06.4` (a de app nos demais).
 fn lancador(
     srv: &Srv,
     host: &str,
+    acao_entrar: &str,
     api_bilhete: &str,
     publicado: bool,
 ) -> Result<Response, ErroApi> {
@@ -1920,9 +2059,9 @@ fn lancador(
     };
     let c = gerar_cabecalhos_seguros(&classe).map_err(erro_c4)?;
     let html = format!(
-        "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Abrindo</title></head><body data-bilhete=\"{}\"><form id=\"f\" method=\"post\" action=\"https://{}/_nucleo/entrar\" enctype=\"application/x-www-form-urlencoded\"><input type=\"hidden\" name=\"bilhete\" value=\"\"></form><p id=\"m\">Abrindo…</p><script>{LANCADOR_JS}</script></body></html>",
+        "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Abrindo</title></head><body data-bilhete=\"{}\"><form id=\"f\" method=\"post\" action=\"{}\" enctype=\"application/x-www-form-urlencoded\"><input type=\"hidden\" name=\"bilhete\" value=\"\"></form><p id=\"m\">Abrindo…</p><script>{LANCADOR_JS}</script></body></html>",
         esc(api_bilhete),
-        esc(host)
+        esc(acao_entrar)
     );
     Ok(aplicar(
         resposta("text/html; charset=utf-8", html.into_bytes()),
@@ -1958,6 +2097,17 @@ async fn lancador_app(
         return Err(nao_encontrado());
     }
     let d = dominios(&srv).await;
+    let api = format!("/api/v1/apps/{app}/bilhete");
+    // : hospedagem por caminho: a troca é em `https://<host>/<app>/_nucleo/entrar`.
+    if let Some(h) = d.caminho.as_deref() {
+        return lancador(
+            &srv,
+            h,
+            &format!("https://{h}/{app}/_nucleo/entrar"),
+            &api,
+            false,
+        );
+    }
     let Some(dom) = d.apps.as_deref() else {
         return Err(ErroApi::novo(
             503,
@@ -1967,7 +2117,13 @@ async fn lancador_app(
         ));
     };
     let host = validar_fqdn_ascii(&format!("{app}.{dom}")).map_err(erro_c4)?;
-    lancador(&srv, &host, &format!("/api/v1/apps/{app}/bilhete"), false)
+    lancador(
+        &srv,
+        &host,
+        &format!("https://{host}/_nucleo/entrar"),
+        &api,
+        false,
+    )
 }
 
 fn dominio_publicados_ausente() -> ErroApi {
@@ -2005,14 +2161,17 @@ async fn lancador_publicado(
         return Err(nao_encontrado());
     };
     let d = dominios(&srv).await;
-    let dom = d
-        .publicados
-        .as_deref()
-        .ok_or_else(dominio_publicados_ausente)?;
-    let host = validar_fqdn_ascii(&crate::c4_estatico::host_destino(&p, dom)).map_err(erro_c4)?;
+    // : no modo caminho o host único faz as vezes do domínio de publicados.
+    let dom = match (d.publicados.as_deref(), d.caminho.as_deref()) {
+        (Some(dom), _) | (None, Some(dom)) => dom,
+        (None, None) => return Err(dominio_publicados_ausente()),
+    };
+    let (host, acao) = crate::c4_estatico::troca_publicado(&p, dom, d.caminho.as_deref());
+    let host = validar_fqdn_ascii(&host).map_err(erro_c4)?;
     lancador(
         &srv,
         &host,
+        &acao,
         &format!("/api/v1/publicados/{slug}/bilhete"),
         true,
     )
@@ -2118,6 +2277,7 @@ mod testes {
             mesmo_site: false,
             gravada: true,
             proprios: vec![("relatorio.cliente.example".to_owned(), "site".to_owned())],
+            caminho: None,
         }
     }
 
@@ -2315,6 +2475,23 @@ mod testes {
                 .as_deref(),
             Some("t")
         );
+    }
+
+    #[test]
+    fn lancador_mostra_o_erro_e_tentar_de_novo() {
+        // Leo: a recusa do bilhete diz o status, o código e o que fazer.
+        for trecho in [
+            "j.erro.codigo",
+            "r.status",
+            "Tentar de novo",
+            "Entrar no CorpPane",
+            "s===401",
+            "s===429||s===503",
+            "addEventListener(\"click\"",
+        ] {
+            assert!(LANCADOR_JS.contains(trecho), "{trecho}");
+        }
+        assert!(!LANCADOR_JS.contains("onclick"));
     }
 
     #[test]

@@ -42,6 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use nucleo_fundacao::confinado::openat2_confinado;
 use nucleo_navegadores::c7::ErroC7;
 use nucleo_navegadores::c7::politica_cdp::{
     ConfigPerfilNavegador, ContextoValidacaoR12, EventoEntradaCdp, FormatoScreencast,
@@ -56,7 +57,7 @@ use nucleo_navegadores::cliente_unico::EventoClienteUnico;
 use nucleo_navegadores::daemon::ClienteDaemonNavegador;
 #[cfg(unix)]
 use rustix::fs::{
-    CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, openat, openat2, renameat, unlinkat,
+    CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, openat, renameat, unlinkat,
 };
 #[cfg(unix)]
 use rustix::io::Errno;
@@ -1083,6 +1084,22 @@ fn gravar_staging_em(
     bytes: &[u8],
     grupo: Option<u32>,
 ) -> Result<PathBuf, ErroApi> {
+    gravar_staging_com(base, aba_id, nome, grupo, |arq| {
+        arq.write_all(bytes)?;
+        arq.sync_data()
+    })
+}
+
+/// Corpo de [`gravar_staging_em`] com a escrita do conteúdo injetável (o teste simula disco
+/// cheio). Se a escrita falha, o arquivo recém-criado é apagado: ele ainda não foi registrado
+/// em `uploads_tmp_por_aba`, e nenhuma limpeza (`limpar_uploads_aba`, `Drop`) o acharia depois.
+fn gravar_staging_com(
+    base: &Path,
+    aba_id: &str,
+    nome: &str,
+    grupo: Option<u32>,
+    escrever: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<PathBuf, ErroApi> {
     garantir_dir_upload(base, grupo)?;
     let dir_aba = base.join(util::sha256_hex(aba_id.as_bytes()));
     garantir_dir_upload(&dir_aba, grupo)?;
@@ -1110,10 +1127,11 @@ fn gravar_staging_em(
             return Err(ErroApi::interno(&format!("grupo do staging upload: {e}")));
         }
     }
-    arq.write_all(bytes)
-        .map_err(|e| ErroApi::interno(&format!("escrever staging upload: {e}")))?;
-    arq.sync_data()
-        .map_err(|e| ErroApi::interno(&format!("sincronizar staging upload: {e}")))?;
+    if let Err(e) = escrever(&mut arq) {
+        drop(arq);
+        let _ = fs::remove_file(&destino);
+        return Err(ErroApi::interno(&format!("escrever staging upload: {e}")));
+    }
     Ok(destino)
 }
 
@@ -1159,7 +1177,7 @@ fn ler_arquivo_area_confinado(raiz: &Path, rel: &str, limite: usize) -> Result<V
         Mode::empty(),
     )
     .map_err(mapear_errno_area)?;
-    let fd = openat2(
+    let fd = openat2_confinado(
         &raiz_fd,
         rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -1223,7 +1241,7 @@ fn salvar_captura_na_area(raiz: &Path, rel: &str, dados: &[u8]) -> Result<(), Er
         None => ("", rel),
     };
     let dir_alvo = if pai_rel.is_empty() { "." } else { pai_rel };
-    let dir_fd = openat2(
+    let dir_fd = openat2_confinado(
         &raiz_fd,
         dir_alvo,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -1235,7 +1253,7 @@ fn salvar_captura_na_area(raiz: &Path, rel: &str, dados: &[u8]) -> Result<(), Er
         .map(|b| util::b64(&b))
         .map_err(|e| ErroApi::interno(&e))?;
     let tmp_nome = format!(".captura-tmp-{nonce}");
-    let tmp_fd = openat2(
+    let tmp_fd = openat2_confinado(
         &dir_fd,
         &tmp_nome,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOCTTY,
@@ -2434,6 +2452,22 @@ mod testes {
         assert!(gravar_staging_em(&base, "aba", "a.txt", b"z", Some(gid)).is_err());
         assert!(gravar_staging_em(&base, "aba", "a.txt", b"z", None).is_err());
         assert_eq!(fs::read_dir(&alvo).unwrap().count(), 0);
+    }
+
+    /// DeepSeek 1214 #7: falha de escrita (disco cheio, cota) não deixa o staging órfão.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn upload_que_falha_ao_escrever_nao_deixa_staging_orfao() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("nav-uploads");
+        let r = gravar_staging_com(&base, "aba-1", "foto.png", None, |arq| {
+            arq.write_all(b"meio")?;
+            Err(std::io::Error::other("disco cheio simulado"))
+        });
+        assert!(r.is_err());
+        let dir_aba = base.join(util::sha256_hex(b"aba-1"));
+        assert_eq!(fs::read_dir(&dir_aba).unwrap().count(), 0);
     }
 
     #[test]

@@ -80,6 +80,11 @@ pub const COTA_BYTES_UPLOAD_PESSOA_PADRAO: u64 = 2_147_483_648; // 2 GiB
 pub const COTA_BYTES_UPLOAD_PESSOA_PARALELO: u64 = 4_294_967_296; // 4 GiB
 pub const TETO_SESSOES_UPLOAD_GLOBAL: usize = 64;
 pub const TETO_OCUPACAO_VOLUME_PCT: u64 = 85;
+/// Faixa aceita para o teto de ocupação configurado pela instalação (Leo): o volume dos
+/// uploads pode ser o disco inteiro da máquina, que vive acima de 85% por outros motivos, e aí
+/// nenhum anexo passaria. Fora da faixa, fica na borda.
+pub const TETO_OCUPACAO_VOLUME_PCT_MIN: u64 = 50;
+pub const TETO_OCUPACAO_VOLUME_PCT_MAX: u64 = 98;
 pub const TETO_RESERVA_LIVRE_VOLUME_PCT: u64 = 10;
 pub const TTL_OCIOSIDADE_UPLOAD_S: i64 = 30 * 60; // 30 min
 pub const TTL_ABSOLUTO_UPLOAD_S: i64 = 24 * 3_600; // 24 h
@@ -2084,6 +2089,35 @@ pub fn iniciar_sessao_upload(
     agora_s: i64,
     aditivas: &RegrasCaminhoAditivas,
 ) -> Result<SessaoUpload, ErroC5> {
+    iniciar_sessao_upload_com_teto(
+        ctx,
+        pedido,
+        volume,
+        cota_pessoa,
+        teto_drive_custom,
+        agora_s,
+        aditivas,
+        TETO_OCUPACAO_VOLUME_PCT,
+    )
+}
+
+/// [`iniciar_sessao_upload`] com o teto de ocupação do volume da instalação (Leo,
+/// `[limites] uploads_ocupacao_max_pct`), limitado a
+/// [`TETO_OCUPACAO_VOLUME_PCT_MIN`]..=[`TETO_OCUPACAO_VOLUME_PCT_MAX`]. O teto de 10% do livre
+/// por reserva não muda.
+#[allow(clippy::too_many_arguments)]
+pub fn iniciar_sessao_upload_com_teto(
+    ctx: &ContextoAutorizacaoC5,
+    pedido: &PedidoInicioUpload,
+    volume: &EstadoVolumeUpload,
+    cota_pessoa: &EstadoCotaPessoaUpload,
+    teto_drive_custom: Option<u64>,
+    agora_s: i64,
+    aditivas: &RegrasCaminhoAditivas,
+    teto_ocupacao_pct: u64,
+) -> Result<SessaoUpload, ErroC5> {
+    let teto_ocupacao_pct =
+        teto_ocupacao_pct.clamp(TETO_OCUPACAO_VOLUME_PCT_MIN, TETO_OCUPACAO_VOLUME_PCT_MAX);
     let exige_area = pedido.destino == DestinoUpload::ArquivoArea;
     validar_autorizacao_c5(ctx, TipoOperacaoC5::Mutacao, exige_area, exige_area)?;
 
@@ -2169,15 +2203,26 @@ pub fn iniciar_sessao_upload(
     let excede_10pct_livre = u128::from(nova_reserva_global).saturating_mul(100)
         > u128::from(livre_atual).saturating_mul(u128::from(TETO_RESERVA_LIVRE_VOLUME_PCT));
     let ocupacao_futura = volume.usado_atual_bytes.saturating_add(nova_reserva_global);
-    let atinge_85pct_ocupacao = u128::from(ocupacao_futura).saturating_mul(100)
-        >= u128::from(volume.capacidade_total_bytes)
-            .saturating_mul(u128::from(TETO_OCUPACAO_VOLUME_PCT));
+    let atinge_teto_ocupacao = u128::from(ocupacao_futura).saturating_mul(100)
+        >= u128::from(volume.capacidade_total_bytes).saturating_mul(u128::from(teto_ocupacao_pct));
 
-    if livre_atual == 0 || excede_10pct_livre || atinge_85pct_ocupacao {
+    if livre_atual == 0 || excede_10pct_livre || atinge_teto_ocupacao {
+        let ocupado_pct = u64::try_from(
+            u128::from(volume.usado_atual_bytes).saturating_mul(100)
+                / u128::from(volume.capacidade_total_bytes),
+        )
+        .unwrap_or(u64::MAX);
         return Err(ErroC5::espaco_insuficiente(
             "armazenamento.espaco_insuficiente",
-            "Reserva viola o teto global de 10% do espaço livre ou o limite de 85% de ocupação do volume.",
-        ));
+            format!(
+                "Reserva viola o teto global de 10% do espaço livre ou o limite de \
+                 {teto_ocupacao_pct}% de ocupação do volume (agora {ocupado_pct}% ocupado)."
+            ),
+        )
+        .com_detalhes(json!({
+            "ocupado_pct": ocupado_pct,
+            "teto_ocupacao_pct": teto_ocupacao_pct,
+        })));
     }
 
     if volume.sessoes_globais_ativas >= TETO_SESSOES_UPLOAD_GLOBAL {

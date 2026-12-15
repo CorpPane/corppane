@@ -12,6 +12,11 @@ import { VistaConversas, VistaPorTi } from '../crates/servico/web/ativos/js/vist
 import { VistaAgenda } from '../crates/servico/web/ativos/js/lazy/orq-agenda.js';
 import { abrirDialogoGastoSessao, abrirDialogoGastoTarefaModal } from '../crates/servico/web/ativos/js/lazy/gasto-dialogo.js';
 import { estado, limparEstado, atualizarSessao, ouvir } from '../crates/servico/web/ativos/js/estado.js';
+import { definirReconexao } from '../crates/servico/web/ativos/js/api.js';
+
+// : aqui não há servidor; a leitura que falha por rede não fica repetindo por 10 min (o
+// timer segurava o processo do teste até o prazo da fila, depois de todos passarem).
+definirReconexao({ prazoMs: 0 });
 
 describe('Formatação de gasto (util.js)', () => {
   test('dolar formata zero, centavos pequenos (4 casas), valores maiores (2 casas) e aproximação ~', () => {
@@ -66,39 +71,96 @@ describe('Conversa: divisor de turno, cabeçalho e diálogo Contexto e gasto', (
     for (const d of document.querySelectorAll('dialog')) d.remove();
   });
 
-  test('textoDivisor mantém retrocompatibilidade de 2 argumentos e enriquece com custo e cache no 3º', () => {
-    assert.equal(textoDivisor('fim', 1200), 'Turno concluído · 1.200 tokens');
+  test('textoDivisor (#5671): tokens arredondados, preço com 2 casas, ~ só estimado, sem cache e % da semana 20x', () => {
+    assert.equal(textoDivisor('fim', 1200), 'Turno concluído · 1,2 mil tokens');
+    assert.equal(textoDivisor('fim', 999), 'Turno concluído · 999 tokens');
     assert.equal(textoDivisor('fim', null), 'Turno concluído');
+    // Com base: o caso pedido pelo Leo.
+    assert.equal(
+      textoDivisor('desconhecido', 45231, {
+        tokens_entrada: 2000, tokens_saida: 3000, tokens_cache_lida: 40231, tokens_cache_gravada: 0,
+        tokens_total: 45231, custo_usd: 0.82, origem_custo: 'informado', pct_semana_20x: 0.41,
+      }),
+      'Fim do turno · 45 mil tokens · US$ 0,82 · 0,4% da semana (20x)',
+    );
+    // Abaixo de 0,1%, e estimado leva ~.
+    assert.equal(
+      textoDivisor('fim', 5000, {
+        tokens_entrada: 4000, tokens_saida: 1000, tokens_total: 5000,
+        custo_usd: 0.0642, origem_custo: 'estimado', pct_semana_20x: 0.032,
+      }),
+      'Turno concluído · 5 mil tokens · ~US$ 0,06 · <0,1% da semana (20x)',
+    );
+    // Sem base (null ou ausente): a parte do % some, nunca "0%"; o cache não aparece mais na linha.
     assert.equal(
       textoDivisor('fim', 20000, {
-        tokens_entrada: 2000,
-        tokens_saida: 2000,
-        tokens_cache_lida: 16000,
-        tokens_cache_gravada: 0,
-        tokens_total: 20000,
-        custo_usd: 0.06,
-        origem_custo: 'informado',
+        tokens_entrada: 2000, tokens_saida: 2000, tokens_cache_lida: 16000, tokens_cache_gravada: 0,
+        tokens_total: 20000, custo_usd: 0.06, origem_custo: 'informado', pct_semana_20x: null,
       }),
-      'Turno concluído · 20.000 tokens · US$ 0,06 · cache 89%',
+      'Turno concluído · 20 mil tokens · US$ 0,06',
     );
     assert.equal(
-      textoDivisor('fim', 5000, {
-        tokens_entrada: 4000,
-        tokens_saida: 1000,
-        tokens_total: 5000,
-        custo_usd: 0.0042,
-        origem_custo: 'estimado',
-      }),
-      'Turno concluído · 5.000 tokens · ~US$ 0,0042',
+      textoDivisor('fim', 20000, { tokens_total: 20000, custo_usd: 0.06, origem_custo: 'informado', pct_semana_20x: 0 }),
+      'Turno concluído · 20 mil tokens · US$ 0,06',
     );
     assert.equal(
-      textoDivisor('fim', 5000, {
-        tokens_total: 5000,
-        custo_usd: 0,
-        origem_custo: 'indisponivel',
-      }),
-      'Turno concluído · 5.000 tokens · sem preço',
+      textoDivisor('fim', 5000, { tokens_total: 5000, custo_usd: 0, origem_custo: 'indisponivel', pct_semana_20x: 1 }),
+      'Turno concluído · 5 mil tokens · sem preço',
     );
+    assert.equal(
+      textoDivisor('fim', 800, { tokens_total: 800, custo_usd: 0.0012, origem_custo: 'informado' }),
+      'Turno concluído · 800 tokens · <US$ 0,01',
+    );
+  });
+
+  test('formatadores do fim de turno (#5671): mil/mi, 2 casas e % da semana', () => {
+    assert.equal(util.tokensResumo(0), '0');
+    assert.equal(util.tokensResumo(999), '999');
+    assert.equal(util.tokensResumo(1000), '1 mil');
+    assert.equal(util.tokensResumo(1234), '1,2 mil');
+    assert.equal(util.tokensResumo(9960), '10 mil');
+    assert.equal(util.tokensResumo(45231), '45 mil');
+    assert.equal(util.tokensResumo(999_499), '999 mil');
+    assert.equal(util.tokensResumo(999_500), '1 mi');
+    assert.equal(util.tokensResumo(1_234_567), '1,2 mi');
+    assert.equal(util.tokensResumo(25_400_000), '25 mi');
+    assert.equal(util.tokensResumo(NaN), '');
+    assert.equal(util.dolarTurno(0.82), 'US$ 0,82');
+    assert.equal(util.dolarTurno(0.0642, { aproximado: true }), '~US$ 0,06');
+    assert.equal(util.dolarTurno(1234.5), 'US$ 1.234,50');
+    assert.equal(util.dolarTurno(0), 'US$ 0,00');
+    assert.equal(util.dolarTurno(0.004), '<US$ 0,01');
+    assert.equal(util.dolarTurno(-1), '');
+    assert.equal(util.pctSemana(0.41), '0,4%');
+    assert.equal(util.pctSemana(0.1), '0,1%');
+    assert.equal(util.pctSemana(0.0999), '<0,1%');
+    assert.equal(util.pctSemana(3), '3%');
+    assert.equal(util.pctSemana(12.6), '13%');
+    assert.equal(util.pctSemana(0), '');
+    assert.equal(util.pctSemana(null), '');
+    assert.equal(util.pctSemana(undefined), '');
+    assert.equal(util.pctSemana(''), '');
+    assert.equal(util.pctSemana(NaN), '');
+  });
+
+  test('diálogo Contexto e gasto mostra o cache % e a base do último turno (#5671)', () => {
+    const dlg = abrirDialogoGastoSessao({
+      info: {
+        agente: 'claude',
+        gasto: {
+          proprio: { tokens_total: 20000, custo_micros: 60000, custo_usd: 0.06, origem_custo: 'informado', turnos: 1 },
+          total: { tokens_total: 20000, custo_micros: 60000, custo_usd: 0.06, origem_custo: 'informado', turnos: 1 },
+          delegados_sessoes: 0, por_modelo: [], filhas: [], tarefas_ids: [],
+          semanal_20x: { usd: 200, fonte: 'config', calibrado_em: null },
+        },
+      },
+      turno: { tokens_entrada: 2000, tokens_cache_lida: 16000, tokens_cache_gravada: 0, custo_usd: 0.06, pct_semana_20x: 0.03 },
+    });
+    assert.ok(dlg.textContent.includes('Último turno'), dlg.textContent);
+    assert.ok(dlg.textContent.includes('89%'), dlg.textContent);
+    assert.ok(dlg.textContent.includes('<0,1%'), dlg.textContent);
+    assert.ok(dlg.textContent.includes('US$ 200,00 (valor fixo da configuração)'), dlg.textContent);
+    dlg.close();
   });
 
   test('cabeçalho exibe gasto mesmo sem contexto, combina contexto + gasto e atualiza ao vivo via sessao', async () => {
@@ -149,7 +211,7 @@ describe('Conversa: divisor de turno, cabeçalho e diálogo Contexto e gasto', (
     conv.renderInicial();
     const div = raiz.querySelector('.divisor-turno');
     assert.ok(div);
-    assert.ok(div.textContent.includes('12.000 tokens'), div.textContent);
+    assert.ok(div.textContent.includes('12 mil tokens'), div.textContent);
     assert.ok(div.textContent.includes('~US$ 0,05'), div.textContent);
 
     // 5) Diálogo "Contexto e gasto" (lazy) exibe total + subchats clicáveis + modelos + tarefas
@@ -422,5 +484,158 @@ describe('Agenda › Tarefas: barra de resumo, chip por tarefa e modal de detalh
     });
     assert.ok(dlgT.textContent.includes('sem preço cadastrado'), dlgT.textContent);
     dlgT.close();
+  });
+});
+
+describe('#5932: % da semana de uma conta 20x por tarefa, conversa e período (mesma régua do fim de turno)', () => {
+  const BASE = { usd: 2100, fonte: 'config', calibrado_em: null };
+  let desinstalar;
+  before(() => {
+    desinstalar = instalarDomFalso();
+  });
+  after(() => desinstalar());
+  beforeEach(() => {
+    limparEstado();
+    estado.eu = { pessoa: 'ana@exemplo.com', nome: 'Ana', papel: 'administrador', escopo_acesso: 'completo', capacidades: {} };
+    estado.areaAtiva = 'trabalho';
+    estado.areas = [{ id: 'trabalho', nome: 'Trabalho', papel: 'dono', arquivada: false }];
+    for (const d of document.querySelectorAll('dialog')) d.remove();
+  });
+
+  test('pctSemanaDe: custo ÷ semanal_20x.usd; <0,1%; some sem base, sem preço ou sem gasto', () => {
+    assert.equal(util.pctSemanaDe({ custo_usd: 8.4, origem_custo: 'informado', turnos: 1, semanal_20x: BASE }), '0,4%');
+    assert.equal(util.pctSemanaDe({ custo_usd: 0.9, origem_custo: 'informado', turnos: 1, semanal_20x: BASE }), '<0,1%');
+    assert.equal(util.pctSemanaDe({ custo_micros: 63_000_000, origem_custo: 'estimado', turnos: 3, semanal_20x: BASE }), '3%');
+    // Lista de conversas: números em `total`, régua no topo do `gasto`.
+    assert.equal(util.pctSemanaDe({ proprio: { custo_usd: 1, turnos: 1 }, total: { custo_usd: 21, turnos: 2 }, delegados_sessoes: 1, semanal_20x: BASE }), '1%');
+    // Régua passada à parte (tabela do Consumo).
+    assert.equal(util.pctSemanaDe({ custo_usd: 21, turnos: 1 }, BASE), '1%');
+    assert.equal(util.pctSemanaDe({ custo_usd: 8.4, origem_custo: 'informado', turnos: 1 }), '', 'sem base, some');
+    assert.equal(util.pctSemanaDe({ custo_usd: 8.4, turnos: 1, semanal_20x: null }), '');
+    assert.equal(util.pctSemanaDe({ custo_usd: 8.4, turnos: 1, semanal_20x: { usd: 0 } }), '');
+    assert.equal(util.pctSemanaDe({ custo_usd: 0, origem_custo: 'indisponivel', tokens_total: 10, turnos: 1, semanal_20x: BASE }), '', 'sem preço não vira 0%');
+    assert.equal(util.pctSemanaDe({ custo_usd: 0, origem_custo: 'vazio', tokens_total: 10, turnos: 1, semanal_20x: BASE }), '', 'custo zero não vira 0%');
+    assert.equal(util.pctSemanaDe(null), '');
+  });
+
+  test('textoGastoCurto e dicaGasto levam o % (equivalente 20x) só com régua', () => {
+    const com = { tokens_total: 42500, custo_usd: 8.4, origem_custo: 'informado', turnos: 3, semanal_20x: BASE };
+    assert.equal(util.textoGastoCurto(com), '43 mil tok · US$ 8,40 · 0,4% da semana (20x)');
+    assert.ok(util.dicaGasto(com).includes('equivale a 0,4% da semana de uma conta 20x'), util.dicaGasto(com));
+    const sem = { tokens_total: 42500, custo_usd: 8.4, origem_custo: 'informado', turnos: 3 };
+    assert.equal(util.textoGastoCurto(sem), '43 mil tok · US$ 8,40');
+    assert.ok(!util.dicaGasto(sem).includes('20x'));
+    const semPreco = { tokens_total: 1500, custo_usd: 0, origem_custo: 'indisponivel', turnos: 1, semanal_20x: BASE };
+    assert.equal(util.textoGastoCurto(semPreco), '1,5 mil tok · sem preço');
+  });
+
+  test('lista de conversas: chip com o % quando o gasto traz a régua (VistaConversas)', () => {
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vc = new VistaConversas(raiz, { aoRecarregar: () => {}, aoNova: () => {} });
+    estado.sessoesSituacao = 'ok';
+    estado.sessoes.set('c-20x', {
+      sessao: 'c-20x', no: 'no-1', agente: 'claude', pasta: '/srv/proj', titulo: 'Com régua', estado: 'livre',
+      ultima_atividade: new Date().toISOString(),
+      gasto: {
+        proprio: { tokens_total: 30000, custo_usd: 4.2, origem_custo: 'informado', turnos: 2 },
+        total: { tokens_total: 30000, custo_usd: 4.2, origem_custo: 'informado', turnos: 2 },
+        delegados_sessoes: 0, semanal_20x: BASE,
+      },
+    });
+    vc.render();
+    const chip = raiz.querySelector('[data-gasto-sessao="c-20x"]');
+    assert.ok(chip, raiz.textContent);
+    assert.equal(chip.textContent, '30 mil tok · US$ 4,20 · 0,2% da semana (20x)');
+    raiz.remove();
+  });
+
+  test('diálogo de gasto: "Total do pedido" e "Gasto acumulado" com a linha da semana 20x; some sem base', () => {
+    const total = { tokens_total: 120000, custo_usd: 10.5, origem_custo: 'informado', turnos: 6 };
+    const proprio = { tokens_total: 40000, custo_usd: 0.84, origem_custo: 'informado', turnos: 2 };
+    const dlg = abrirDialogoGastoSessao({
+      info: { agente: 'claude', gasto: { proprio, total, delegados_sessoes: 2, por_modelo: [], filhas: [{ sessao: 'f-1', titulo: 'Sub', agente: 'codex', tokens_total: 80000, custo_usd: 9.66, origem_custo: 'informado', turnos: 4 }], tarefas_ids: [], semanal_20x: BASE } },
+    });
+    assert.equal(dlg.querySelector('button[data-abrir-sessao="f-1"]').querySelector('span.gasto-chip').textContent, '80 mil tok · US$ 9,66 · 0,5% da semana (20x)', 'subchat usa a régua da mãe');
+    const secoes = Array.from(dlg.querySelectorAll('section.gasto-secao'));
+    const tot = secoes.find((s) => s.textContent.includes('Total do pedido'));
+    const meu = secoes.find((s) => s.textContent.includes('Gasto só desta conversa'));
+    assert.ok(tot && meu, dlg.textContent);
+    assert.ok(tot.textContent.includes('Da semana de uma conta 20x0,5% (equivalente)'), tot.textContent);
+    assert.ok(meu.textContent.includes('Da semana de uma conta 20x<0,1% (equivalente)'), meu.textContent);
+    dlg.close();
+
+    const dlgSem = abrirDialogoGastoSessao({ info: { agente: 'claude', gasto: { proprio, total: proprio, delegados_sessoes: 0, por_modelo: [], filhas: [], tarefas_ids: [] } } });
+    assert.ok(dlgSem.textContent.includes('Gasto acumulado'));
+    assert.ok(!dlgSem.textContent.includes('conta 20x'), dlgSem.textContent);
+    dlgSem.close();
+  });
+
+  test('Agenda › Tarefas: chip da tarefa, resumo e modal com o % da semana 20x', () => {
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const agenda = new VistaAgenda(raiz);
+    agenda.situacao.tarefas = 'ok';
+    agenda.dados.tarefas = {
+      gasto_resumo: {
+        tarefas_com_gasto: 1, sessoes: 2, semanal_20x: BASE,
+        total: { tokens_total: 95000, custo_usd: 21, origem_custo: 'informado', turnos: 5, semanal_20x: BASE },
+      },
+      tarefas: [{ id: 'tar-020', titulo: 'Com régua', status: 'fazendo', gasto: { tokens_total: 70000, custo_usd: 6.3, origem_custo: 'informado', turnos: 4, pedidos: 2, semanal_20x: BASE } }],
+      concluidas: [],
+    };
+    agenda.render();
+    assert.equal(raiz.querySelector('button[data-tarefa-gasto-bt="tar-020"]').textContent, '70 mil tok · US$ 6,30 · 0,3% da semana (20x)');
+    const sem = raiz.querySelector('span[data-semana-20x]');
+    assert.ok(sem, raiz.textContent);
+    assert.equal(sem.textContent, '1% da semana (20x)');
+    raiz.remove();
+
+    const dlg = abrirDialogoGastoTarefaModal({ tarefaId: 'tar-020', titulo: 'Com régua', resumo: { tokens_total: 70000, custo_usd: 6.3, origem_custo: 'informado', turnos: 4, pedidos: 2, semanal_20x: BASE } });
+    assert.ok(dlg.textContent.includes('Da semana de uma conta 20x0,3% (equivalente)'), dlg.textContent);
+    dlg.close();
+    const dlgSem = abrirDialogoGastoTarefaModal({ tarefaId: 'tar-021', titulo: 'Sem régua', resumo: { tokens_total: 70000, custo_usd: 6.3, origem_custo: 'informado', turnos: 4, pedidos: 2 } });
+    assert.ok(!dlgSem.textContent.includes('conta 20x'), dlgSem.textContent);
+    dlgSem.close();
+  });
+
+  test('Consumo: coluna "Semana 20x" por conversa, total da área e do período; sem régua, nada aparece', async () => {
+    const C = await import('../crates/servico/web/ativos/js/lazy/n3b-consumo.js');
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    const gastoArea = {
+      total: { tokens_total: 9_100_000, custo_usd: 14.7, origem_custo: 'estimado', turnos: 410, semanal_20x: BASE },
+      semanal_20x: BASE,
+      por_pedido: [
+        { sessao: '31', titulo: 'Telas', agente: 'claude', modelo: 'opus', gasto: { tokens_total: 3_100_000, custo_usd: 6.3, origem_custo: 'estimado', semanal_20x: BASE } },
+        { sessao: '33', titulo: 'Anúncios', agente: 'codex', modelo: 'gpt-5', gasto: { tokens_total: 420_000, custo_usd: 0.9, origem_custo: 'informado', semanal_20x: BASE } },
+      ],
+    };
+    const el = v.renderConversas(gastoArea);
+    const cab = Array.from(el.querySelectorAll('th')).map((t) => t.textContent);
+    assert.deepEqual(cab, ['Conversa', 'Agente', 'Gasto', 'Semana 20x']);
+    const linha31 = el.querySelector('tr[data-sessao="31"]');
+    assert.equal(linha31.querySelector('td[data-semana-20x]').textContent, '0,3%');
+    assert.ok(!linha31.textContent.includes('da semana (20x)'), 'o texto do gasto não repete o %');
+    assert.equal(el.querySelector('tr[data-sessao="33"]').querySelector('td[data-semana-20x]').textContent, '<0,1%');
+    const totArea = el.querySelector('div[data-semana-20x]');
+    assert.ok(totArea);
+    assert.equal(totArea.querySelector('strong').textContent, '0,7%');
+    assert.ok(totArea.textContent.includes('da semana de uma conta 20x (equivalente)'));
+
+    const semBase = v.renderConversas({ ...gastoArea, semanal_20x: null, total: { ...gastoArea.total, semanal_20x: undefined }, por_pedido: gastoArea.por_pedido.map((p) => ({ ...p, gasto: { ...p.gasto, semanal_20x: undefined } })) });
+    assert.deepEqual(Array.from(semBase.querySelectorAll('th')).map((t) => t.textContent), ['Conversa', 'Agente', 'Gasto']);
+    assert.equal(semBase.querySelector('[data-semana-20x]'), null);
+
+    v.aba = 'tokens';
+    const periodo = { de: '2026-12-08', ate: '2026-12-14', total: { tokens_entrada: 1000, tokens_saida: 500, sessoes: 3 }, custos: [{ moeda: 'USD', custo_micros: 105_000_000 }], linhas: [], semanal_20x: BASE };
+    const elTok = v.renderTokens(periodo);
+    const bloco = elTok.querySelector('[data-semana-20x]');
+    assert.ok(bloco, elTok.textContent);
+    assert.equal(bloco.querySelector('strong').textContent, '5%');
+    assert.equal(v.renderTokens({ ...periodo, semanal_20x: null }).querySelector('[data-semana-20x]'), null);
+    assert.equal(v.renderTokens({ ...periodo, custos: [], semanal_20x: BASE }).querySelector('[data-semana-20x]'), null, 'sem custo em US$, some');
+    raiz.remove();
   });
 });

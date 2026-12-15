@@ -140,6 +140,7 @@ async fn subir() -> Amb {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     let srv = Srv::novo(cfg).unwrap();
@@ -2516,6 +2517,73 @@ async fn conferencia_gravada_antes_do_evento_do_no_avisa_o_fim_e_o_evento_nao_re
 
     // Nada disso regrava o retrato da sessão.
     assert_eq!(retrato_cru(&amb, "s-verif-2").await, retrato_antes);
+}
+
+/// DeepSeek 1214 #17: a conferência que traz plano novo troca `plano_rotulo` e expira as
+/// restrições `credito_aparte` juntos. Se a expiração falha, nada muda e o erro sobe; antes o
+/// plano ficava novo com a restrição do antigo e a função devolvia `Ok`.
+#[tokio::test]
+async fn troca_de_plano_que_falha_no_meio_nao_deixa_plano_e_restricao_divergentes() {
+    let amb = subir_com_conversas_na_conta().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO agentes_modelos_restricoes \
+         (escopo_conta, dono_pessoa, provedor, conta_id, modelo, motivo, medido_em, atualizado_em) \
+         VALUES ('pessoal', ?1, 'antigravity', ?2, 'gemini-ultra', 'credito_aparte', ?3, ?3)",
+    )
+    .bind(ANA)
+    .bind(CONTA_VERIF)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER teste_falha_expirar_restricao BEFORE DELETE ON agentes_modelos_restricoes \
+         BEGIN SELECT RAISE(ABORT, 'falha simulada'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let plano_e_restricoes = || async move {
+        let plano: String =
+            sqlx::query_scalar("SELECT plano_rotulo FROM agentes_contas WHERE conta_id = ?1")
+                .bind(CONTA_VERIF)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agentes_modelos_restricoes \
+              WHERE conta_id = ?1 AND motivo = 'credito_aparte'",
+        )
+        .bind(CONTA_VERIF)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (plano, n)
+    };
+    let resposta = json!({ "autenticado": true, "plano": "Ultra" });
+
+    let r = aplicar_resultado_conferencia_no_banco(
+        &amb.srv,
+        CONTA_VERIF,
+        "no-p1",
+        "antigravity",
+        &resposta,
+    )
+    .await;
+    assert!(r.is_err(), "a falha ao expirar a restrição foi engolida");
+    assert_eq!(plano_e_restricoes().await, (String::new(), 1));
+
+    sqlx::query("DROP TRIGGER teste_falha_expirar_restricao")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        conferir_perfil(&amb, resposta).await,
+        ResultadoConferenciaBanco::Ok
+    );
+    assert_eq!(plano_e_restricoes().await, ("Ultra".to_owned(), 0));
 }
 
 /// A outra ordem da mesma corrida: o evento do nó é projetado ANTES de a resposta ser gravada.

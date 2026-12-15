@@ -122,6 +122,7 @@ async fn subir(com_orq: bool) -> Amb {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     let srv = Srv::novo(cfg).unwrap();
@@ -306,11 +307,11 @@ fn credencial(amb: &Amb, sessao: &str, ajustar: impl FnOnce(&mut Credencial)) ->
     valor
 }
 
-/// `(status, corpo)` de um POST ao `/api/orq/mcp` só com o Bearer (como o motor manda).
-async fn mcp(amb: &Amb, bearer: &str, corpo: &Value) -> (u16, Value) {
+/// `(status, corpo)` de um POST HTTP só com o Bearer.
+async fn post_http(amb: &Amb, caminho: &str, bearer: &str, corpo: &Value) -> (u16, Value) {
     let dados = corpo.to_string();
     let cab = format!(
-        "POST /api/orq/mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\
+        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {bearer}\r\n\r\n",
         amb.porta,
         dados.len()
@@ -344,6 +345,11 @@ async fn mcp(amb: &Amb, bearer: &str, corpo: &Value) -> (u16, Value) {
         status,
         serde_json::from_slice(&resto).unwrap_or(Value::Null),
     )
+}
+
+/// `(status, corpo)` de um POST ao `/api/orq/mcp` só com o Bearer (como o motor manda).
+async fn mcp(amb: &Amb, bearer: &str, corpo: &Value) -> (u16, Value) {
+    post_http(amb, "/api/orq/mcp", bearer, corpo).await
 }
 
 fn desfazer_chunked(mut r: &[u8]) -> Vec<u8> {
@@ -471,4 +477,207 @@ async fn credencial_de_sessao_abre_o_mcp_e_recusa_a_invalida() {
         st != 200 || v["result"]["isError"] == json!(true) || v.get("error").is_some(),
         "{v}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_ou_outro_no() {
+    use std::sync::atomic::AtomicBool;
+
+    let amb = subir(true).await;
+    let _ = conversa_da_sessao(&amb, "s-ana-1").await;
+    let reg = json!({
+        "no": "no-ana",
+        "chave_publica": "kpub-teste-rwire",
+        "impressao_digital": util::sha256_hex(b"no-ana"),
+        "dono": ANA,
+        "autorizados": [],
+        "estado": "ativo",
+        "maquina": "maq-no-ana",
+        "usuario": "leo",
+        "criado_em": util::agora(),
+    });
+    amb.srv.banco.gravar(NOS, "no-ana", &reg).unwrap();
+    servico::agentes_contas::garantir_no_em_nos_usuarios_so(&amb.srv, "no-ana")
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (ftx, frx) = watch::channel(false);
+    let con = Arc::new(Conexao {
+        no: "no-ana".to_owned(),
+        geracao: 1,
+        saida: tx,
+        pendentes: Default::default(),
+        fechada: frx,
+        compativel: true,
+    });
+    travar(&amb.srv.conexoes).insert("no-ana".to_owned(), con.clone());
+
+    let ultima_emissao: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let recusar_envio = Arc::new(AtomicBool::new(false));
+    let srv_no = amb.srv.clone();
+    let emissao_no = ultima_emissao.clone();
+    let recusar_no = recusar_envio.clone();
+    let seq = AtomicUsize::new(0);
+    tokio::spawn(async move {
+        let _manter = ftx;
+        while let Some(msg) = rx.recv().await {
+            let Saida::Texto(txt) = msg else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            let id = v["id"].as_str().unwrap_or_default().to_owned();
+            let env = match v["nome"].as_str().unwrap_or_default() {
+                "sessao.abrir" => {
+                    let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"sessao": format!("s-ana-{n}")}})
+                }
+                "sessao.enviar" => {
+                    if recusar_no.load(Ordering::SeqCst) {
+                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": false, "erro": {"codigo": "no.falha", "mensagem": "falha simulada", "pode_repetir": false}})
+                    } else {
+                        let sess = v["dados"]["sessao"].as_str().unwrap_or_default();
+                        let r_cred = servico::ferramentas::emitir(
+                            &srv_no,
+                            "no-ana",
+                            &json!({
+                                "v": 1,
+                                "tipo": "pedido",
+                                "id": "p-cred-retomar",
+                                "nome": "credencial.emitir",
+                                "dados": {
+                                    "sessao": sess,
+                                    "servidor_ferramentas": "orquestrador",
+                                    "url": URL_ORQ,
+                                    "ferramentas": ["orq_conversas", "orq_mandar"]
+                                }
+                            }),
+                        );
+                        *emissao_no.lock().unwrap() = Some(r_cred);
+                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"situacao": "enviado"}})
+                    }
+                }
+                _ => json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {}}),
+            };
+            if let Some(p) = travar(&con.pendentes).remove(&id) {
+                let _ = p.resposta.send(env);
+            }
+        }
+    });
+
+    amb.desp
+        .abrir_conversa(pedido_abrir(&amb))
+        .await
+        .expect("abre a conversa");
+
+    // Simula a sessão caindo em `estado = "erro"`.
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("erro");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+
+    let emitir_antes = servico::ferramentas::emitir(
+        &amb.srv,
+        "no-ana",
+        &json!({
+            "v": 1, "tipo": "pedido", "id": "p-antes", "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "s-ana-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": ["orq_conversas"]
+            }
+        }),
+    );
+    assert_eq!(
+        emitir_antes["ok"], false,
+        "em erro antes do envio: {emitir_antes}"
+    );
+
+    // Reenvia mensagem para retomar a sessão em `erro`.
+    let (st, resp) = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/enviar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({"texto": "retomar", "origem": "pessoa"}),
+    )
+    .await;
+    assert_eq!(st, 200, "enviar_na_sessao em erro: {resp}");
+
+    let r_cred = ultima_emissao
+        .lock()
+        .unwrap()
+        .take()
+        .expect("nó pediu credencial");
+    assert_eq!(
+        r_cred["ok"], true,
+        "credencial emitida na retomada: {r_cred}"
+    );
+    let cred_nova = r_cred["resultado"]["credencial"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A nova credencial autentica no `/api/orq/mcp`.
+    let (st, v) = mcp(&amb, &cred_nova, &chamada("orq_conversas")).await;
+    assert_eq!(st, 200, "{v}");
+    assert_ne!(v["result"]["isError"], json!(true), "{v}");
+
+    // Não abre brecha para outro nó.
+    let outro_no = servico::ferramentas::emitir(
+        &amb.srv,
+        "no-outro",
+        &json!({
+            "v": 1, "tipo": "pedido", "id": "p-outro", "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "s-ana-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": ["orq_conversas"]
+            }
+        }),
+    );
+    assert_eq!(
+        outro_no["ok"], false,
+        "outro nó não pode emitir: {outro_no}"
+    );
+
+    // Não abre brecha para sessão `fechada`.
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("fechada");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+    *ultima_emissao.lock().unwrap() = None;
+    let _ = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/enviar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({"texto": "tentar fechada", "origem": "pessoa"}),
+    )
+    .await;
+    let s_apos: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    assert_eq!(s_apos["estado"], "fechada", "fechada não pode virar livre");
+    let r_fechada = ultima_emissao
+        .lock()
+        .unwrap()
+        .take()
+        .expect("nó tentou emitir");
+    assert_eq!(
+        r_fechada["ok"], false,
+        "sessão fechada não emite: {r_fechada}"
+    );
+
+    // Se o envio ao nó falhar, `estado = "erro"` é restaurado.
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("erro");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+    recusar_envio.store(true, Ordering::SeqCst);
+    let (st, resp) = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/enviar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({"texto": "falha no", "origem": "pessoa"}),
+    )
+    .await;
+    assert_ne!(st, 200, "falha simulada no nó: {resp}");
+    let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    assert_eq!(s_falha["estado"], "erro", "falha no envio restaura erro");
 }

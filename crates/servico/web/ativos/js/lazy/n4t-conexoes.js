@@ -476,7 +476,10 @@ export class PainelNavegadores {
     const sessoes = lista(ext.sessoes).filter((s) => s.estado !== 'revogado');
     return [
       cabSecao('Navegador local (extensão)', 'Cookies e senhas ficam no teu navegador. A extensão só executa o que os agentes pedem aqui.',
-        souPessoa() ? botao('Parear extensão', { classe: 'pequeno', icone: 'novo', 'data-acao': 'parear-extensao' }, () => this.parear()) : null),
+        ...(souPessoa() ? [
+          botao('Baixar extensão', { classe: 'pequeno', icone: 'baixar', 'data-acao': 'baixar-extensao' }, () => this.baixarExtensao()),
+          botao('Parear extensão', { classe: 'pequeno', icone: 'novo', 'data-acao': 'parear-extensao' }, () => this.parear()),
+        ] : [])),
       ext.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as extensões: ', textoErro(ext.erro))
         : sessoes.length ? h('div.n4t-grade', sessoes.map((s) => this.cartaoExtensao(s)))
           : h('p.apoio', 'Nenhuma extensão pareada. Cookies e senhas do teu navegador ficam sempre na tua máquina.'),
@@ -519,6 +522,25 @@ export class PainelNavegadores {
     }
   }
 
+  /**
+   * `GET …/extensao/pacote.zip` (Leo): o.zip limpo da extensão, pelo login da sessão (Bearer em
+   * memória ou cookie), sem token na URL. `404` = o servidor não tem `[cadernos.c7_extensao] pasta_extensao`.
+   */
+  async baixarExtensao() {
+    try {
+      const r = await fetch(`${BASE_EXTENSAO}/pacote.zip`, { headers: cabecalhosAuth({}), credentials: 'same-origin', cache: 'no-store' });
+      if (r.status === 404) { avisar('Este servidor ainda não tem a pasta da extensão configurada.', true); return; }
+      if (!r.ok) { avisar(`Não deu para baixar a extensão (HTTP ${r.status}).`, true); return; }
+      const nome = /filename="?([^";]+)"?/.exec(r.headers.get('content-disposition') || '')?.[1] || 'corppane-chrome.zip';
+      const url = URL.createObjectURL(await r.blob());
+      const a = h('a', { href: url, download: nome, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (e) { avisar(textoErro(e), true); }
+  }
+
   /** `POST …/extensao/pareamentos` (`CorpoPareamento`): o código `CHR-XXXX-XXXX` só volta nesta resposta. */
   async parear() {
     let dados;
@@ -530,6 +552,7 @@ export class PainelNavegadores {
       rotuloOk: 'Pronto',
       corpo: [
         h('p', 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
+        h('p.apoio', 'Ainda sem a extensão? Use Baixar extensão, descompacte o .zip e, em chrome://extensions com o Modo do desenvolvedor ligado, clique em Carregar sem compactação.'),
         h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '' }, codigo),
         h('p.apoio', 'Vale até ', quando(dados.expira_em), '.'),
         botao('Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(codigo)),

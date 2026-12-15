@@ -4,7 +4,7 @@
 // A tela só chama a API: papel, 2FA e Nível 3 se conferem no servidor; aqui só se esconde o que não cabe.
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, souAdmin, ehSoApps } from '../estado.js';
+import { estado, souAdmin, ehSoApps, rotuloNo } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
@@ -1132,8 +1132,9 @@ export class PainelTrabalho {
     const min = Number(l.min) || 1;
     const max = Number(l.max) || 16;
     const valor = h('output.num.n4t-valor', { 'aria-live': 'polite' }, String(l.max_sessoes));
-    const menos = botao('−', { classe: 'pequeno', rotuloAria: `Menos uma conversa em ${txt(l.maquina, l.no_id)}`, 'data-acao': 'limite-menos', disabled: travado || l.max_sessoes <= min ? true : undefined });
-    const mais = botao('+', { classe: 'pequeno', rotuloAria: `Mais uma conversa em ${txt(l.maquina, l.no_id)}`, 'data-acao': 'limite-mais', disabled: travado || l.max_sessoes >= max ? true : undefined });
+    const nomeMaq = rotuloNo(estado.nos.find((n) => n && n.no === l.no_id)) || l.maquina; // Leo
+    const menos = botao('−', { classe: 'pequeno', rotuloAria: `Menos uma conversa em ${txt(nomeMaq, l.no_id)}`, 'data-acao': 'limite-menos', disabled: travado || l.max_sessoes <= min ? true : undefined });
+    const mais = botao('+', { classe: 'pequeno', rotuloAria: `Mais uma conversa em ${txt(nomeMaq, l.no_id)}`, 'data-acao': 'limite-mais', disabled: travado || l.max_sessoes >= max ? true : undefined });
     const passo = (d) => {
       l.max_sessoes = Math.max(min, Math.min(max, l.max_sessoes + d));
       valor.textContent = String(l.max_sessoes);
@@ -1142,7 +1143,7 @@ export class PainelTrabalho {
     };
     menos.addEventListener('click', () => passo(-1));
     mais.addEventListener('click', () => passo(1));
-    return h('li.n4t-linha', { 'data-limite-no': txt(l.no_id) }, h('span', seguro(l.maquina, l.no_id), h('span.apoio', ` (${min}–${max})`)), h('span.n4t-passo', menos, valor, mais));
+    return h('li.n4t-linha', { 'data-limite-no': txt(l.no_id) }, h('span', seguro(nomeMaq, l.no_id), h('span.apoio', ` (${min}–${max})`)), h('span.n4t-passo', menos, valor, mais));
   }
 }
 

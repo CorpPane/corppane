@@ -1,4 +1,5 @@
-//! E1: publicado estático no modo `foto` (`C4-27.2`, `C4-29`, `C4-30`, `C4-32`, `TC4-31`).
+//! E1: publicado estático nos modos `foto` e `aovivo` (`C4-27.2`, `C4-27.3`, `C4-29`, `C4-30`, `C4-32`,
+//! `TC4-31`).
 //!
 //! Duas metades, nenhuma rota nova em `/api/v1`:
 //!
@@ -29,6 +30,15 @@
 //!   (`8`) e globais (`64`). `Content-Type` por lista fixa de extensões (o resto vai como
 //!   `application/octet-stream` + `attachment`), `.md` vira HTML seguro (texto escapado).
 //!
+//! - **Ao vivo** (`aovivo`, `C4-27.3`): o mesmo servidor, sem cópia. `origem_rel` é a pasta
+//!   da área e `/` é o `index.html` dela; o alcance vem de `arquivos_permitidos` (`["*"]` = pasta
+//!   inteira; senão cada entrada vale por prefixo de segmento, [`aovivo_permite`]), conferido antes
+//!   do disco, com oculto, trancado e os dois manifestos (o do núcleo e o da Ratoeira) sempre fora. A área
+//!   (não arquivada) é lida a cada pedido; pasta e arquivo saem por `openat2` confinado a partir da
+//!   raiz dela (sem link em nenhum componente), com a queda para `openat` em `ENOSYS`. Pasta sem
+//!   barra: `308` relativo para `<nome>/`. Sem leitura para o processo: `403 publicado.sem_leitura`
+//!   (`chmod g+r`). Sem teto de tamanho (vídeo sai por `Range`).
+//!
 //! Nenhum segredo vai para registro nem para URL: o cookie é lido só pelo nome exato do publicado
 //! e passado ao repositório (que guarda e compara apenas `SHA-256`); a senha nunca passa aqui.
 
@@ -53,14 +63,18 @@ use std::sync::{Mutex, OnceLock};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use nucleo_subir::c4::dominios_e_proxy::contem_parametro_proibido_query;
+use nucleo_fundacao::confinado::openat2_confinado;
+use nucleo_subir::c4::dominios_e_proxy::{
+    contem_parametro_proibido_query, nome_cookie_sessao_caminho,
+};
 use nucleo_subir::c4::mcp_e_range::{
     CSP_PREVIA_ISOLADA, PERMISSIONS_POLICY_PREVIA_ISOLADA, RANGE_MAX_STREAMS_GLOBAIS,
     RANGE_MAX_STREAMS_SESSAO_OU_IP, caminho_previa_confinado_valido,
 };
 use nucleo_subir::c4::publicados::{
     EXTENSOES_PRINCIPAL_FOTO, ItemSnapshotFoto, MAX_ITENS_FOTO, MAX_TAMANHO_FOTO_BYTES,
-    ResultadoExposicaoPublicado, VisibilidadePublicado, cabecalho_robots_publicado,
+    PRINCIPAL_AOVIVO, ResultadoExposicaoPublicado, VisibilidadePublicado, aovivo_permite,
+    cabecalho_robots_publicado,
 };
 use nucleo_subir::c4::repositorio::PublicadoLinha;
 use nucleo_subir::c4::{
@@ -71,7 +85,7 @@ use nucleo_subir::c4::{
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fstat, fsync, mkdirat, openat,
-    openat2, renameat, statat, unlinkat,
+    renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
@@ -182,7 +196,7 @@ fn pasta_em(dir: &OwnedFd, nome: &str, criar: bool) -> Result<OwnedFd, Errno> {
             Err(e) => return Err(e),
         }
     }
-    let fd = openat2(
+    let fd = openat2_confinado(
         dir,
         nome,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -332,11 +346,29 @@ fn dominio_proprio_servido(
     }
 }
 
-/// Host exato do publicado para bilhete e lançador (`C4-03`, `C4-31.2`): o domínio próprio se
-/// ele está servindo, senão `<slug>.<dominio_publicados>`.
-pub(crate) fn host_destino(p: &PublicadoLinha, dominio_publicados: &str) -> String {
-    dominio_proprio_servido(p, &exposicao(p))
-        .unwrap_or_else(|| format!("{}.{dominio_publicados}", p.slug))
+/// Host e URL da troca (`POST …/_nucleo/entrar`) do publicado: o domínio próprio liberado com TLS
+/// ativo (`C4-31.2`); senão, na hospedagem por caminho, o host único com
+/// `/<slug>/_nucleo/entrar`; senão `<slug>.<dominio_publicados>`.
+pub(crate) fn troca_publicado(
+    p: &PublicadoLinha,
+    dominio_publicados: &str,
+    host_caminho: Option<&str>,
+) -> (String, String) {
+    if let Some(d) = dominio_proprio_servido(p, &exposicao(p)) {
+        let url = format!("https://{d}/_nucleo/entrar");
+        return (d, url);
+    }
+    match host_caminho {
+        Some(h) => (
+            h.to_owned(),
+            format!("https://{h}/{}/_nucleo/entrar", p.slug),
+        ),
+        None => {
+            let h = format!("{}.{dominio_publicados}", p.slug);
+            let url = format!("https://{h}/_nucleo/entrar");
+            (h, url)
+        }
+    }
 }
 
 // ------------------------------------------------------------ cópia (POST /publicados, foto)
@@ -536,7 +568,7 @@ fn copiar_arquivo(c: &mut Coleta, origem: &OwnedFd, rel: &str, tam: u64) -> Resu
         ));
     }
     criar_pastas_maes(c, rel)?;
-    let destino = openat2(
+    let destino = openat2_confinado(
         &c.preparo,
         rel,
         OFlags::WRONLY
@@ -603,7 +635,7 @@ fn copiar_item(
         c.ignorados += 1;
         return Ok(());
     }
-    let fd = match openat2(base, rel, ABRIR_LEITURA, Mode::empty(), RESOLVE_CONFINADO) {
+    let fd = match openat2_confinado(base, rel, ABRIR_LEITURA, Mode::empty(), RESOLVE_CONFINADO) {
         Ok(fd) => fd,
         Err(e) if explicito => {
             return Err(match e {
@@ -691,7 +723,7 @@ fn copiar_para_preparo(
     )
     .map_err(|_| origem_invalida("A pasta da área não está disponível."))?;
     let (pasta_rel, nome) = origem_rel.rsplit_once('/').unwrap_or(("", origem_rel));
-    let base = openat2(
+    let base = openat2_confinado(
         &raiz_fd,
         if pasta_rel.is_empty() { "." } else { pasta_rel },
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -711,12 +743,11 @@ fn copiar_para_preparo(
         copiados: HashSet::new(),
     };
     // O principal tem de ser arquivo regular (nunca pasta inteira sem arquivo de entrada).
-    let fd = openat2(&base, nome, ABRIR_LEITURA, Mode::empty(), RESOLVE_CONFINADO).map_err(
-        |e| match e {
+    let fd = openat2_confinado(&base, nome, ABRIR_LEITURA, Mode::empty(), RESOLVE_CONFINADO)
+        .map_err(|e| match e {
             Errno::LOOP | Errno::XDEV => caminho_proibido("O arquivo principal é link simbólico."),
             _ => origem_invalida("O arquivo principal não existe nesta área."),
-        },
-    )?;
+        })?;
     let st = fstat(&fd).map_err(|e| erro_io("fstat", e))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(origem_invalida(
@@ -741,7 +772,7 @@ fn copiar_para_preparo(
 fn copia_confere(dir: &OwnedFd, itens: &[(String, u64, String)]) -> bool {
     let mut buf = vec![0u8; BLOCO_COPIA];
     itens.iter().all(|(rel, tam, sha)| {
-        let Ok(fd) = openat2(
+        let Ok(fd) = openat2_confinado(
             dir,
             rel.as_str(),
             ABRIR_LEITURA,
@@ -1055,6 +1086,12 @@ impl Moldura {
     };
 }
 
+/// : moldura fechada (sem cookie, sem CORS, `no-store`, `noindex`) para as respostas do host
+/// por caminho que não são conteúdo de publicado (`302`, `308`, `404`, `501`).
+pub(crate) fn emoldurar_fechada(srv: &Srv, r: Response) -> Response {
+    emoldurar(srv, r, &Moldura::FECHADA)
+}
+
 fn emoldurar(srv: &Srv, mut r: Response, m: &Moldura) -> Response {
     let h = r.headers_mut();
     let cors: Vec<header::HeaderName> = h
@@ -1198,7 +1235,12 @@ async fn conferir_acesso(
             )),
         }
     };
-    let Some(sid) = crate::c4_ponte::cookie(cab, &format!("__Host-pub_{}", p.slug)) else {
+    let nome_cookie = if alvo.por_caminho {
+        nome_cookie_sessao_caminho(true, &p.slug)
+    } else {
+        format!("__Host-pub_{}", p.slug)
+    };
+    let Some(sid) = crate::c4_ponte::cookie(cab, &nome_cookie) else {
         return sem_sessao();
     };
     let epoca = srv
@@ -1293,8 +1335,14 @@ async fn servir_interno(
         Err(e) if e.status >= 500 => return Err(indisponivel()),
         Err(_) => return Err(nao_encontrado()),
     };
-    // Só a cópia `foto` ativa é servida aqui (aovivo, docker e porta não são desta fatia).
-    if p.modo != "foto" || p.estado != "ativo" {
+    // Página ativa: a cópia (`foto`) ou a pasta da área lida a cada pedido (`aovivo`). `docker` e
+    // `porta` têm processo e não passam por aqui.
+    let ao_vivo = match p.modo.as_str() {
+        "foto" => false,
+        "aovivo" => true,
+        _ => return Err(nao_encontrado()),
+    };
+    if p.estado != "ativo" {
         return Err(nao_encontrado());
     }
     let cabeca = *metodo == Method::HEAD;
@@ -1316,8 +1364,24 @@ async fn servir_interno(
         ));
     }
     let exp = exposicao(&p);
-    let nome_principal = p.origem_rel.rsplit('/').next().unwrap_or_default();
+    // Foto: o principal é o arquivo de `origem_rel`. Ao vivo: `origem_rel` é a pasta e o
+    // principal é o `index.html` dela (`PRINCIPAL_AOVIVO`).
+    let nome_principal = if ao_vivo {
+        PRINCIPAL_AOVIVO
+    } else {
+        p.origem_rel.rsplit('/').next().unwrap_or_default()
+    };
     let rel = caminho_pedido(uri.path(), nome_principal).ok_or_else(nao_encontrado)?;
+    // Alcance do ao vivo (`C4-27.3`): fora de `arquivos_permitidos` (ou oculto, trancado,
+    // manifesto) é o mesmo `404` de quem não existe, antes de olhar o disco.
+    let permitidos: Vec<String> = if ao_vivo {
+        serde_json::from_str(&p.arquivos_permitidos_json).map_err(|_| nao_encontrado())?
+    } else {
+        Vec::new()
+    };
+    if ao_vivo && !aovivo_permite(&rel, &permitidos) {
+        return Err(nao_encontrado());
+    }
     match dominio_proprio_servido(&p, &exp) {
         // Host padrão de publicado com domínio próprio servindo: `308` para ele (`C4-31.2`),
         // só com o caminho já validado e sem a query.
@@ -1337,6 +1401,16 @@ async fn servir_interno(
         None => {}
     }
     let vis = exp.visibilidade_efetiva;
+    // : pelo host por caminho a sessão é `__Secure-pub_<slug>` (`Path=/<slug>/`), vinda do
+    // lançador do portal; a página de senha (`/_nucleo/pub-senha`) ainda não existe nesse modo.
+    if alvo.por_caminho && vis == VisibilidadePublicado::Senha {
+        return Err(ErroApi::novo(
+            501,
+            "hospedagem.caminho_sessao_pendente",
+            "Publicado com senha ainda não é servido pela hospedagem por caminho.",
+            false,
+        ));
+    }
     if let Acesso::Recusado(r) = conferir_acesso(srv, n, alvo, &p, vis, cab).await? {
         return Ok((r, Moldura::FECHADA));
     }
@@ -1344,9 +1418,33 @@ async fn servir_interno(
     let robots = cabecalho_robots_publicado(&exp);
     let cache = if publico { "no-cache" } else { "no-store" };
 
-    let (fd, st) = abrir_na_foto(srv, &p, &rel).ok_or_else(nao_encontrado)?;
+    let (fd, st) = if ao_vivo {
+        // Área lida a cada pedido: arquivada (ou apagada) tira a página do ar na hora.
+        let area = match n.areas_srv.obter_area(&p.area_id).await {
+            Ok(Some(a)) if !a.arquivada => a,
+            Ok(_) => return Err(nao_encontrado()),
+            Err(_) => return Err(indisponivel()),
+        };
+        match abrir_ao_vivo(&area.caminho, &p, &rel) {
+            AoVivo::Arquivo(fd, st) => (fd, st),
+            // Pasta pedida sem a barra: vai para `<nome>/` (que pede o `index.html` dela). Relativo
+            // ao último segmento, vale no host do publicado e no host por caminho.
+            AoVivo::Pasta => {
+                let ultimo = uri.path().rsplit('/').next().unwrap_or_default();
+                return Ok((
+                    redirecionar(StatusCode::PERMANENT_REDIRECT, &format!("{ultimo}/")),
+                    Moldura::FECHADA,
+                ));
+            }
+            AoVivo::SemLeitura => return Err(sem_leitura()),
+            AoVivo::Nada => return Err(nao_encontrado()),
+        }
+    } else {
+        abrir_na_foto(srv, &p, &rel).ok_or_else(nao_encontrado)?
+    };
     let total = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-    if total > MAX_TAMANHO_FOTO_BYTES {
+    // A cópia tem teto (`C4-27.2`); o ao vivo serve vídeo de GB em streaming, sem teto.
+    if !ao_vivo && total > MAX_TAMANHO_FOTO_BYTES {
         return Err(nao_encontrado());
     }
     let etag = etag_forte(&st);
@@ -1368,7 +1466,12 @@ async fn servir_interno(
             return Ok((r, moldura));
         }
         let bruto = ler_tudo(&fd, total).ok_or_else(nao_encontrado)?;
-        let html = markdown_para_html(&String::from_utf8_lossy(&bruto), nome_principal);
+        let titulo = if ao_vivo {
+            p.titulo.as_str()
+        } else {
+            nome_principal
+        };
+        let html = markdown_para_html(&String::from_utf8_lossy(&bruto), titulo);
         let tam = html.len();
         let mut r = Response::new(if cabeca {
             Body::empty()
@@ -1492,7 +1595,7 @@ fn abrir_na_foto(srv: &Srv, p: &PublicadoLinha, rel: &str) -> Option<(OwnedFd, r
     }
     let raiz = raiz_fotos_fd(&srv.cfg.pasta_dados, false).ok()?;
     let caminho = format!("{}/{}/{rel}", p.slug, p.origem_sha256);
-    let fd = openat2(
+    let fd = openat2_confinado(
         &raiz,
         caminho.as_str(),
         ABRIR_LEITURA,
@@ -1502,6 +1605,69 @@ fn abrir_na_foto(srv: &Srv, p: &PublicadoLinha, rel: &str) -> Option<(OwnedFd, r
     .ok()?;
     let st = fstat(&fd).ok()?;
     (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile).then_some((fd, st))
+}
+
+/// O que abrir um caminho do ao vivo deu.
+enum AoVivo {
+    Arquivo(OwnedFd, rustix::fs::Stat),
+    /// O caminho é uma pasta (pedida sem a barra final).
+    Pasta,
+    /// Existe, mas o processo do núcleo não lê (`EACCES`): `403` com o conserto.
+    SemLeitura,
+    /// Não existe, é link, atravessa montagem ou não é arquivo nem pasta: `404`.
+    Nada,
+}
+
+/// `403` de arquivo que o núcleo não lê (como a Ratoeira, reporte 306): sem isso o leitor
+/// falharia no meio do corpo e a conexão cairia sem explicação.
+fn sem_leitura() -> ErroApi {
+    ErroApi::novo(
+        403,
+        "publicado.sem_leitura",
+        "O núcleo não consegue ler este arquivo (só o dono lê). Quem publicou pode liberar a \
+         leitura pro grupo: chmod g+r no arquivo.",
+        false,
+    )
+}
+
+/// Abre `rel` (já dentro do alcance, `aovivo_permite`) na pasta de origem de um publicado
+/// `aovivo`, a cada pedido: raiz da área sem seguir link no último componente; pasta de origem e
+/// `rel` por `openat2` confinado (`RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV`,
+/// `C5-06`), com `O_NOFOLLOW`; o `openat2_confinado` cai para `openat` componente a componente com
+/// `O_NOFOLLOW` se o kernel der `ENOSYS` (`RestrictSUIDSGID`). Pasta, arquivo regular ou nada.
+fn abrir_ao_vivo(raiz_area: &str, p: &PublicadoLinha, rel: &str) -> AoVivo {
+    let Ok(raiz) = openat(
+        CWD,
+        raiz_area,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) else {
+        return AoVivo::Nada;
+    };
+    let pasta = match openat2_confinado(
+        &raiz,
+        p.origem_rel.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        RESOLVE_CONFINADO,
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ACCESS) => return AoVivo::SemLeitura,
+        Err(_) => return AoVivo::Nada,
+    };
+    let fd = match openat2_confinado(&pasta, rel, ABRIR_LEITURA, Mode::empty(), RESOLVE_CONFINADO) {
+        Ok(fd) => fd,
+        Err(Errno::ACCESS | Errno::PERM) => return AoVivo::SemLeitura,
+        Err(_) => return AoVivo::Nada,
+    };
+    let Ok(st) = fstat(&fd) else {
+        return AoVivo::Nada;
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => AoVivo::Arquivo(fd, st),
+        FileType::Directory => AoVivo::Pasta,
+        _ => AoVivo::Nada,
+    }
 }
 
 fn ler_tudo(fd: &OwnedFd, tam: u64) -> Option<Vec<u8>> {

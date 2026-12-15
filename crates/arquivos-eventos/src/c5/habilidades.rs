@@ -640,6 +640,15 @@ pub fn validar_caminho_entrada_pacote(caminho: &str) -> Result<String, ErroC5> {
 /// `.nucleo-habilidade.json` e sequências percent-encoded de escape (`%2e%2e`, `%2f`, `%5c`, `%00`).
 pub fn validar_caminho_item_pacote(caminho: &str) -> Result<String, ErroC5> {
     let norm = validar_caminho_entrada_pacote(caminho)?;
+    // C5-05, falha fechada: os escapes proibidos são recusados já no texto cru, antes de
+    // decodificar. Um nome literal com `%2f` (`a%2fb`) também é recusado.
+    let cru = norm.to_ascii_lowercase();
+    if cru.contains("%2e%2e") || cru.contains("%2f") || cru.contains("%5c") || cru.contains("%00") {
+        return Err(ErroC5::invalido(
+            "habilidade.item_rel_invalido",
+            "Caminho de item no pacote contém escape percent-encoded proibido (C5-05).",
+        ));
+    }
     if norm.contains('%') {
         let decodificado = decodificar_percent_unico_estrito(&norm)?;
         let _ = validar_caminho_entrada_pacote(&decodificado)?;

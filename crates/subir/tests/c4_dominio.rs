@@ -2450,3 +2450,70 @@ fn mesmo_site_aceito_so_irmaos() -> Res {
     assert!(validar_dominios_hospedagem_com(&irma, &["loja.cliente.com".to_owned()], true).is_ok());
     Ok(())
 }
+
+/// : cookie de sessão da hospedagem por caminho: `__Secure-{app,pub}_<slug>` com
+/// `Path=/<slug>/`, sem `Domain`; embutido, prévia, slug ou sid inválidos recusam.
+#[test]
+fn cookie_de_sessao_por_caminho() -> Res {
+    use nucleo_subir::c4::dominios_e_proxy::{
+        formatar_set_cookie_sessao_caminho, nome_cookie_sessao_caminho,
+    };
+    let app = formatar_set_cookie_sessao_caminho(
+        &AlvoCookieSessao::AppTopo {
+            slug: "achados".to_owned(),
+        },
+        "abc_DEF-123",
+    )?;
+    assert_eq!(
+        app,
+        "__Secure-app_achados=abc_DEF-123; HttpOnly; Secure; SameSite=Lax; Path=/achados/"
+    );
+    let publ = formatar_set_cookie_sessao_caminho(
+        &AlvoCookieSessao::Publicado {
+            slug: "relatorio".to_owned(),
+            max_age_s: Some(60),
+        },
+        "sid",
+    )?;
+    assert_eq!(
+        publ,
+        "__Secure-pub_relatorio=sid; HttpOnly; Secure; SameSite=Lax; Path=/relatorio/; Max-Age=60"
+    );
+    assert!(!publ.to_ascii_lowercase().contains("domain="));
+    assert_eq!(nome_cookie_sessao_caminho(true, "x"), "__Secure-pub_x");
+    assert_eq!(nome_cookie_sessao_caminho(false, "x"), "__Secure-app_x");
+    for alvo in [
+        AlvoCookieSessao::AppEmbutido {
+            slug: "achados".to_owned(),
+        },
+        AlvoCookieSessao::PreviaIsolada {
+            id: "pvabc".to_owned(),
+            max_age_s: None,
+        },
+        AlvoCookieSessao::AppTopo {
+            slug: "Achados".to_owned(),
+        },
+        AlvoCookieSessao::AppTopo {
+            slug: "a/b".to_owned(),
+        },
+        AlvoCookieSessao::Publicado {
+            slug: "relatorio".to_owned(),
+            max_age_s: Some(0),
+        },
+    ] {
+        assert!(
+            formatar_set_cookie_sessao_caminho(&alvo, "sid").is_err(),
+            "{alvo:?}"
+        );
+    }
+    assert!(
+        formatar_set_cookie_sessao_caminho(
+            &AlvoCookieSessao::AppTopo {
+                slug: "achados".to_owned()
+            },
+            "a;b"
+        )
+        .is_err()
+    );
+    Ok(())
+}

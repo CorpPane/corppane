@@ -63,6 +63,7 @@ async fn ambiente() -> Res<Ambiente> {
             etag: "cfg-z12b".to_owned(),
             ator_pessoa: ADMIN.to_owned(),
             mesmo_site_aceito: false,
+            host_hospedagem: None,
         },
         AGORA,
     )

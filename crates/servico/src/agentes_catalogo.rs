@@ -353,6 +353,15 @@ impl CatalogoAgentes {
             .is_some_and(|e| e.desligada.is_none() && e.capacidades.rotinas_suportadas)
     }
 
+    /// : provedores que rodam item de rotina (o roteador não escolhe os outros).
+    pub fn provedores_com_rotinas(&self) -> Vec<String> {
+        self.entradas
+            .keys()
+            .filter(|p| self.rotinas_suportadas(p))
+            .cloned()
+            .collect()
+    }
+
     pub fn verificacao_exige_sonda_turno(&self, provedor: &str) -> bool {
         self.entradas
             .get(provedor)
@@ -418,6 +427,30 @@ mod testes {
                 .map(String::as_str),
             Some("GEMINI_API_KEY")
         );
+        // Leo: variante `lyber` (LYBER_API_KEY) e grupo de cota próprio.
+        assert_eq!(
+            oc.credenciais
+                .chave_api_variaveis_por_variante
+                .get("lyber")
+                .map(String::as_str),
+            Some("LYBER_API_KEY")
+        );
+        assert!(
+            oc.credenciais
+                .provedores_chave_api
+                .iter()
+                .any(|p| p == "lyber")
+        );
+        assert_eq!(
+            cat.resolver_grupo_cota(
+                "opencode",
+                Some("lyber/deepseek-v4.1-flash-1214-abliterated")
+            ),
+            "lyber"
+        );
+        assert!(cat.grupos_cota("opencode").iter().any(|g| g == "lyber"));
+        // Sem destino de repasse: conta Lyber não vai por concessão (F8, §2.9).
+        assert!(cat.destino_repasse("opencode").is_none());
         assert_eq!(
             cat.resolver_grupo_cota("opencode", Some("google-ai-plan/gemini-4-carbon")),
             "google_ai_plan"

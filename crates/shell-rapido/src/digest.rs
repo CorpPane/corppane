@@ -63,7 +63,13 @@ pub fn detectar_tipo(content_type: &str, texto: &str) -> TipoDocumento {
     {
         return TipoDocumento::Json;
     }
-    let head = &trim[..trim.len().min(512)].to_ascii_lowercase();
+    // Os primeiros 512 bytes, recuando até a fronteira de caractere: fatiar no meio de um
+    // caractere de vários bytes entra em pânico.
+    let mut fim = trim.len().min(512);
+    while !trim.is_char_boundary(fim) {
+        fim -= 1;
+    }
+    let head = &trim[..fim].to_ascii_lowercase();
     if head.contains("<!doctype html") || head.contains("<html") || head.contains("<body") {
         return TipoDocumento::Html;
     }
@@ -639,6 +645,15 @@ pub fn cercar_conteudo_web(url: &str, corpo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detectar_tipo_nao_entra_em_panico_com_caractere_no_byte_512() {
+        // 511 bytes ASCII e um "é" (2 bytes) que cruza o byte 512.
+        let texto = format!("{}é<html> depois", "a".repeat(511));
+        assert_eq!(detectar_tipo("text/plain", &texto), TipoDocumento::Texto);
+        let html = format!("<html>{}é", "a".repeat(505));
+        assert_eq!(detectar_tipo("text/plain", &html), TipoDocumento::Html);
+    }
 
     #[test]
     fn html_destilado_remove_chrome_e_suporta_section_e_query() {

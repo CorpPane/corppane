@@ -359,8 +359,9 @@ fn raiz_e_relativo(politica: &PoliticaShell, caminho: &Path) -> Result<(PathBuf,
 mod beneath {
     use std::path::Path;
 
+    use nucleo_fundacao::confinado::openat2_confinado;
     use rustix::fd::OwnedFd;
-    use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+    use rustix::fs::{Mode, OFlags, ResolveFlags, open};
 
     pub(super) const RESOLVE_CONFINADO: ResolveFlags = ResolveFlags::BENEATH
         .union(ResolveFlags::NO_SYMLINKS)
@@ -385,7 +386,7 @@ mod beneath {
         } else {
             rel
         };
-        openat2(
+        openat2_confinado(
             &raiz_fd,
             alvo,
             flags | OFlags::CLOEXEC,

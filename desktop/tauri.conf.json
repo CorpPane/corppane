@@ -3,15 +3,16 @@
   "version": "0.1.0",
   "identifier": "com.orquestrador.desktop",
   "build": {
-    "frontendDist": "../crates/servico/web"
+    "frontendDist": "tela-local"
   },
   "app": {
     "withGlobalTauri": false,
     "windows": [
       {
         "label": "principal",
+        "create": false,
         "title": "CorpPane",
-        "url": "index.html",
+        "url": "configurar.html",
         "visible": false,
         "width": 1280,
         "height": 840,
@@ -21,7 +22,7 @@
         "resizable": true,
         "decorations": true,
         "devtools": false,
-        "dragDropEnabled": true,
+        "dragDropEnabled": false,
         "useHttpsScheme": false
       }
     ],
@@ -53,7 +54,19 @@
     "windows": {
       "webviewInstallMode": {
         "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "PortugueseBR"
+        ]
       }
-    }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
   }
 }

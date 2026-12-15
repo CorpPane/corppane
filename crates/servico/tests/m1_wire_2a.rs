@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
-use i2_comum::{Ambiente, ORIGEM_PORTAL, TOK_ANA, TOK_BOB, subir};
+use i2_comum::{Ambiente, ORIGEM_PORTAL, TOK_ANA, TOK_BOB, subir, subir_com};
 use nucleo_clientes_nativos::pareamento::{
     CredencialPareamento, ParametrosSasPareamento, calcular_compromisso_hex,
     calcular_hash_credencial_pareamento, derivar_sas_4_digitos, montar_mensagem_prova_posse,
@@ -1125,4 +1125,33 @@ async fn teto_de_inscricoes_descarta_a_mais_antiga() {
     assert_eq!(existe(ids[0].clone()).await, 0, "a mais antiga ficou");
     assert_eq!(existe(ids[1].clone()).await, 1);
     assert_eq!(existe(nova).await, 1, "a nova foi recusada");
+}
+
+/// Leo: a rajada de leituras da tela (o Por ti marca de uma vez dezenas de dúvidas,
+/// entregas e permissões) vai num balde próprio e não gasta as escritas da pessoa; o teto geral
+/// continua valendo para as escritas, com a espera no `Retry-After`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leituras_tem_balde_proprio_e_nao_gastam_as_escritas_5834() {
+    let amb = subir_com(|c| c.limites.escritas_por_minuto = 2).await;
+    let ruim = json!({"recurso_tipo": "sessao", "recurso_id": "s_teste_1", "lido_ate": "5"});
+    for i in 0..12 {
+        let r = com_token(&amb, TOK_ANA, "POST", "/api/v1/leituras", Some(&ruim)).await;
+        assert_eq!(r.status, 400, "leitura {i}: {}", r.texto());
+    }
+    let area = json!({});
+    for i in 0..2 {
+        let r = com_token(&amb, TOK_ANA, "POST", "/api/v1/areas", Some(&area)).await;
+        assert_ne!(r.status, 429, "escrita {i}: {}", r.texto());
+    }
+    let r = com_token(&amb, TOK_ANA, "POST", "/api/v1/areas", Some(&area)).await;
+    assert_eq!(r.status, 429, "{}", r.texto());
+    assert_eq!(r.codigo(), "acesso.taxa_excedida");
+    assert!(
+        r.cabeca.to_ascii_lowercase().contains("retry-after:"),
+        "{}",
+        r.cabeca
+    );
+    // A leitura segue passando com o balde geral cheio.
+    let r = com_token(&amb, TOK_ANA, "POST", "/api/v1/leituras", Some(&ruim)).await;
+    assert_eq!(r.status, 400, "{}", r.texto());
 }

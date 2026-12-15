@@ -67,12 +67,9 @@ export function validarSplit(v) {
 const RE_LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])$/;
 
 /**
- * PS-C5 (fail-closed, B-04): o app só abre em <iframe> numa aba do palco se a origem dele
- * está na lista fechada que o servidor mandou, é `https:` e não é a do portal. Lista vazia
- * ou ausente, host com ponto final, credencial na URL ou qualquer outra origem → `null`,
- * e o app abre na aba própria do navegador (W-62).
- * Única folga: `http:` em loopback quando o próprio portal está em loopback `http:`
- * (simulador e testes locais); em `https://nucleo…` isso nunca passa.
+ * PS-C5 (fail-closed): `<iframe>` só para origem `https:` da lista do servidor, fora a do
+ * portal; o resto (lista vazia, credencial na URL…) → `null` e aba própria (W-62). Folga:
+ * `http:` em loopback com o portal em loopback (testes).
  */
 export function validarOrigemAppIsolado(urlBruta, origensPermitidas = estado.origensAppsPermitidas, origemPortal = typeof location !== 'undefined' ? location.origin : '') {
   if (typeof urlBruta !== 'string' || !urlBruta.trim()) return null;

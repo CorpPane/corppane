@@ -275,25 +275,25 @@ impl LivroGastoJev {
             return Ok(());
         }
         let dia = dia_utc_de(agora);
-        let copia = {
-            let Ok(mut g) = self.estado.lock() else {
-                return Err(Recusa::nova(500, "Livro de gasto do JEV indisponível."));
-            };
-            if g.dia != dia {
-                *g = RegistroGastoJev {
-                    dia,
-                    gasto_usd: 0.0,
-                    chamadas: 0,
-                };
-            }
-            if let Some(c) = custo.filter(|c| c.is_finite() && *c >= 0.0) {
-                g.gasto_usd += c;
-            }
-            g.chamadas = g.chamadas.saturating_add(1);
-            g.clone()
+        let Ok(mut g) = self.estado.lock() else {
+            return Err(Recusa::nova(500, "Livro de gasto do JEV indisponível."));
         };
+        if g.dia != dia {
+            *g = RegistroGastoJev {
+                dia,
+                gasto_usd: 0.0,
+                chamadas: 0,
+            };
+        }
+        if let Some(c) = custo.filter(|c| c.is_finite() && *c >= 0.0) {
+            g.gasto_usd += c;
+        }
+        g.chamadas = g.chamadas.saturating_add(1);
+        // Grava ainda com a trava: o temporário tem nome só por PID, e duas gravações
+        // concorrentes truncavam o arquivo uma da outra (livro vazio, ilegível na volta) ou
+        // deixavam no disco a cópia mais velha.
         match self.arquivo {
-            Some(ref arq) => gravar_livro_atomico(arq, &copia),
+            Some(ref arq) => gravar_livro_atomico(arq, &g),
             None => Ok(()),
         }
     }
@@ -2727,6 +2727,31 @@ mod testes_openrouter {
         assert!((reaberto.gasto_do_dia(MEIO_DIA) - 0.75).abs() < 1e-12);
         assert!(reaberto.conferir_teto(0.75, MEIO_DIA).is_err());
         assert_eq!(reaberto.gasto_do_dia(MEIO_DIA + DIA_MS), 0.0);
+        Ok(())
+    }
+
+    /// Lyber 1214 #19: somas concorrentes não perdem nem corrompem o livro no disco.
+    #[test]
+    fn livro_com_somas_concorrentes_grava_o_total_no_disco() -> Res {
+        let dir = tempfile::tempdir()?;
+        let arq = dir.path().join(ARQUIVO_LIVRO_JEV);
+        let livro = LivroGastoJev::abrir(arq.clone());
+        let falhas = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        if livro.somar(Some(0.01), MEIO_DIA).is_err() {
+                            falhas.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(falhas.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let gravado: RegistroGastoJev = serde_json::from_slice(&std::fs::read(&arq)?)?;
+        assert_eq!(gravado.chamadas, 200, "o disco tem de ter a última soma");
+        assert!((gravado.gasto_usd - 2.0).abs() < 1e-9);
         Ok(())
     }
 

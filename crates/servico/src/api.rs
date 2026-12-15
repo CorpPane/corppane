@@ -139,6 +139,31 @@ fn ok(v: Value) -> R {
     Ok((StatusCode::OK, axum::Json(v)).into_response())
 }
 
+/// Linha do journal de um bilhete recusado (Leo): só o tipo, o slug limpo, o
+/// status e o código; nada de bilhete, sessão ou pessoa.
+pub(crate) fn texto_recusa_bilhete(tipo: &str, slug: &str, e: &ErroApi) -> String {
+    let slug: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .take(64)
+        .collect();
+    let codigo: String = e
+        .codigo
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .take(64)
+        .collect();
+    format!(
+        "bilhete de {tipo} recusado: slug={slug} status={} codigo={codigo}",
+        e.status
+    )
+}
+
+/// Registra a recusa de um bilhete (app ou publicado) para a próxima falha ter rastro.
+pub(crate) fn registrar_recusa_bilhete(tipo: &str, slug: &str, e: &ErroApi) {
+    util::registrar(&texto_recusa_bilhete(tipo, slug, e));
+}
+
 // ------------------------------------------------------------ rotas
 
 pub fn rotas(srv: Arc<Srv>) -> Router {
@@ -998,6 +1023,7 @@ pub(crate) async fn confirmar_pareamento(
         autorizados: Vec::new(),
         estado: "ativo".into(),
         maquina: t.maquina.clone(),
+        nome: None,
         usuario: t.usuario.clone(),
         motor: Some(t.motor.clone()),
         ultimo_seq: 0,
@@ -1080,7 +1106,7 @@ pub(crate) async fn listar_nos(
         } else {
             "desconectado"
         };
-        let mut v = json!({"no": n.no, "dono": n.dono, "maquina": n.maquina, "usuario": n.usuario, "estado": n.estado,
+        let mut v = json!({"no": n.no, "dono": n.dono, "maquina": n.maquina, "nome": n.nome, "usuario": n.usuario, "estado": n.estado,
             "estado_conexao": estado_conexao, "versao_incompativel": n.versao_incompativel, "impressao_digital": n.impressao_digital,
             "motor": n.motor, "sinal_de_vida": n.sinal_de_vida});
         if usa {
@@ -1156,6 +1182,100 @@ pub(crate) async fn revogar_no(
         let _ = tokio::time::timeout(Duration::from_secs(5), f.wait_for(|x| *x)).await;
     }
     ok(json!({"ok": true, "no": no, "estado": "revogado", "conexao_derrubada": derrubada}))
+}
+
+/// Leo: teto do nome de exibição da máquina, em caracteres.
+pub(crate) const TETO_NOME_NO: usize = 40;
+
+/// Leo: `nome` do corpo de `PATCH /api/v1/nos/{no}`. `null` ou texto vazio limpam (a tela
+/// volta ao hostname); o resto tem de ser texto de `1..=40` caracteres depois do `trim`, sem
+/// controle nem marca invisível (M-73).
+pub(crate) fn nome_no_do_corpo(d: &Value) -> Result<Option<String>, ErroApi> {
+    let invalido = || {
+        ErroApi::invalido(&format!(
+            "nome: texto de 1 a {TETO_NOME_NO} caracteres, sem caractere de controle nem invisível, ou null para voltar ao hostname."
+        ))
+    };
+    match d.get("nome") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if s.chars().count() > TETO_NOME_NO
+                || s.chars().any(char::is_control)
+                || crate::agentes_url::contem_char_proibido_m73(s)
+            {
+                return Err(invalido());
+            }
+            Ok(Some(s.to_owned()))
+        }
+        _ => Err(invalido()),
+    }
+}
+
+/// Leo: só pessoa, e só o dono do nó ou administrador, muda o nome de exibição.
+pub(crate) async fn renomear_no(
+    State(srv): State<Arc<Srv>>,
+    _c: HeaderMap,
+    _uri: Uri,
+    Extension(ident): Extension<Identidade>,
+    Path(no): Path<String>,
+    b: Bytes,
+) -> R {
+    let a = ident.ator()?;
+    if !a.humano() {
+        return Err(ErroApi::proibido("Só pessoa renomeia máquina."));
+    }
+    let nome = nome_no_do_corpo(&corpo(&b)?)?;
+    let n = ler_no(&srv, &no)?;
+    if n.dono != a.pessoa && !a.admin() {
+        return Err(ErroApi::proibido(
+            "Só o dono da máquina ou administrador muda o nome dela.",
+        ));
+    }
+    ok(efetivar_renomear_no(
+        &srv, &no, nome, &a.pessoa, None, false,
+    )?)
+}
+
+/// Miolo de `PATCH /api/v1/nos/{no}` depois de conferir quem pede (Leo), também usado por
+/// `servico operar no renomear`, com `origem` na auditoria. `ensaiar` só lê e diz o que
+/// mudaria.
+pub(crate) fn efetivar_renomear_no(
+    srv: &Srv,
+    no: &str,
+    nome: Option<String>,
+    por: &str,
+    origem: Option<&str>,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let n = ler_no(srv, no)?;
+    if ensaiar {
+        return Ok(json!({
+            "ok": true, "ensaio": true, "no": no, "antes": n.nome, "nome": nome,
+            "maquina": n.maquina,
+        }));
+    }
+    let no_tx = no.to_owned();
+    let por_tx = por.to_owned();
+    let nome_tx = nome.clone();
+    let origem_tx = origem.map(str::to_owned);
+    srv.banco
+        .transacao(move |tx| {
+            let mut n: No = banco::ler(tx, NOS, &no_tx)?.ok_or("nó sumiu")?;
+            let antes = n.nome.take();
+            n.nome = nome_tx.clone();
+            banco::gravar(tx, NOS, &no_tx, &n)?;
+            let mut reg = json!({"tipo": "no.renomeado", "no": no_tx, "por": por_tx, "antes": antes, "nome": nome_tx});
+            if let Some(o) = &origem_tx {
+                reg["origem"] = Value::String(o.clone());
+            }
+            banco::auditar(tx, &reg)
+        })
+        .map_err(|e| ErroApi::interno(&e))?;
+    Ok(json!({"ok": true, "no": no, "nome": nome, "maquina": n.maquina}))
 }
 
 /// S-21: só o dono ou administrador muda `autorizados`.
@@ -1621,7 +1741,7 @@ pub(crate) async fn abrir_sessao_com(
         },
     };
     // S-22: o administrador também precisa estar em `autorizados`.
-    no_utilizavel(&srv, &a, &no)?;
+    let no_reg = no_utilizavel(&srv, &a, &no)?;
     // Vínculo multi-agente (opcional, só projeção do serviço — nunca vai ao motor).
     let sessao_mae_info = match d.get("sessao_mae").filter(|x| !x.is_null()) {
         Some(v) => {
@@ -1692,6 +1812,7 @@ pub(crate) async fn abrir_sessao_com(
     // descarte de P-22 transitório) e garantindo `/modo` válido enviado ao motor.
     let mut modo_herdado_de: Option<crate::nucleo::despachante::ModoHerdadoDe> = None;
     let mut filha_origem_bloqueada = false;
+    let mut modo_rebaixado_filha: Option<Value> = None;
     if let Some((ref mae_id, ref mae_sess)) = sessao_mae_info {
         use crate::nucleo::despachante::{
             EntradaModoFilha, MotivoRecusaModo, classe_do_modo_valor,
@@ -1765,6 +1886,20 @@ pub(crate) async fn abrir_sessao_com(
         })?;
         filha_origem_bloqueada =
             res_modo.bloqueado_por == Some("origem_aplicativo") || origem_bloqueada_bruta;
+        // : aviso de rebaixamento quando a filha (ou a troca de agente) caiu de classe só
+        // porque o agente não tem a classe herdada ou pedida.
+        let base_mae = match (modo_mae_antes_p22, modo_mae) {
+            (Some(b), Some(m)) => Some(b.min(m)),
+            (b, m) => b.or(m),
+        };
+        let original = if pediu_herdar {
+            base_mae.or(modo_pedido)
+        } else {
+            modo_pedido
+        };
+        modo_rebaixado_filha = original.and_then(|p| {
+            crate::nucleo::despachante::registro_rebaixamento(p, res_modo.classe, &agente_filha)
+        });
         if res_modo.bloqueado_por.is_some()
             || modo_pedido.is_none()
             || modo_pedido != Some(res_modo.classe)
@@ -1776,6 +1911,23 @@ pub(crate) async fn abrir_sessao_com(
         if res_modo.herdado {
             modo_herdado_de = Some(montar_modo_herdado_de(&srv, mae_id, mae_sess).await);
         }
+    }
+    // : a classe pedida (da pessoa, da área, herdada ou da troca de agente) cai para a
+    // maior classe que o agente oferece abaixo dela, antes de ir ao motor (que segue recusando
+    // classe fora da tabela, como defesa). Sem nenhuma compatível, recusa legível aqui.
+    let modo_rebaixado = encaixar_modo_de_dados(&mut dados)?.or(modo_rebaixado_filha);
+    // : a classe efetiva tem de estar liberada na política do nó (retrato), senão a
+    // recusa sai aqui com nó, classe e o que liberar, em vez da frase genérica do motor.
+    if let Some(estado_no) = &no_reg.ultimo_no_estado
+        && let Err((codigo, msg)) = crate::nucleo::despachante::conferir_modo_na_politica_do_no(
+            &dados["modo"],
+            dados["agente"].as_str().unwrap_or_default(),
+            estado_no,
+            &no,
+            modo_rebaixado.as_ref(),
+        )
+    {
+        return Err(ErroApi::novo(403, codigo, &msg, false));
     }
     // M-5 (C-B3): a pasta presa à área pelo caminho, antes de resolver conta, de gravar
     // qualquer coisa e de tocar no nó; sem `pasta`, a raiz da área (entra no resumo C-25).
@@ -2099,6 +2251,11 @@ pub(crate) async fn abrir_sessao_com(
             if let Some(m) = v["resultado"].get_mut("modo") {
                 crate::nucleo::despachante::normalizar_modo_valor(m, &agente_req);
             }
+            if let Some(mr) = &modo_rebaixado
+                && v["resultado"].is_object()
+            {
+                v["resultado"]["modo_rebaixado"] = mr.clone();
+            }
             let sessao = v["resultado"]["sessao"]
                 .as_str()
                 .unwrap_or_default()
@@ -2116,6 +2273,7 @@ pub(crate) async fn abrir_sessao_com(
                 let modo_res_tx = v["resultado"].get("modo").cloned();
                 let modo_herdado_de_tx = modo_herdado_de.clone();
                 let filha_origem_bloqueada_tx = filha_origem_bloqueada;
+                let modo_rebaixado_tx = modo_rebaixado.clone();
                 let res = srv.banco.transacao(move |tx| {
                     let mut s: Value = banco::ler(tx, SESSOES, &sessao_tx)?.unwrap_or_else(|| {
                         projecao::sessao_nova(&sessao_tx, &no_tx, Some(&pessoa), &dados_tx)
@@ -2173,6 +2331,7 @@ pub(crate) async fn abrir_sessao_com(
                     if filha_origem_bloqueada_tx {
                         s["origem_bloqueada"] = json!(true);
                     }
+                    gravar_modo_rebaixado(&mut s, modo_rebaixado_tx.as_ref());
                     banco::gravar(tx, SESSOES, &sessao_tx, &s)
                 });
                 if let Err(e) = res {
@@ -2454,8 +2613,11 @@ pub(crate) async fn comando_sessao(
         }
     }
     let mudou_modo = nome == "sessao.definir" && dados.get("modo").is_some_and(|v| !v.is_null());
+    let mut modo_rebaixado = None;
     if mudou_modo {
         validar_troca_modo_sessao_filha(&srv, &a, &sess, &dados["modo"], None).await?;
+        let agente_s = sess["agente"].as_str().unwrap_or_default().to_owned();
+        modo_rebaixado = encaixar_modo_no_agente(&mut dados, &agente_s)?;
     }
     let modo_enviado = mudou_modo.then(|| dados["modo"].clone());
     match executar_com_visto_ate(&srv, &a, nome, &c, &no, nome, dados, Some(&d)).await {
@@ -2468,6 +2630,7 @@ pub(crate) async fn comando_sessao(
                     &sess,
                     &mut v["resultado"],
                     modo_enviado.as_ref(),
+                    modo_rebaixado.as_ref(),
                 );
             }
             if nome == "sessao.fechar" {
@@ -2550,6 +2713,12 @@ pub(crate) async fn enviar_na_sessao(
         .await
         .map_err(caixa)?;
     }
+    let modo_rebaixado = if mudou_modo {
+        let agente_s = sess["agente"].as_str().unwrap_or_default().to_owned();
+        encaixar_modo_no_agente(&mut dados, &agente_s).map_err(caixa)?
+    } else {
+        None
+    };
     let modo_enviado = mudou_modo.then(|| dados["modo"].clone());
     // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa `origem == "rotina"`
     // também em `sessao.enviar` (além de `sessao.abrir`).
@@ -2621,6 +2790,35 @@ pub(crate) async fn enviar_na_sessao(
         util::agora_unix().saturating_mul(1000),
     )
     .await;
+    // Retomada de sessão em `erro`: ao reenviar mensagem para uma sessão existente
+    // com `estado = "erro"`, o nó acorda o agente e pede `credencial.emitir` antes
+    // de emitir `sessao.estado = "ocupada"`. Sem limpar `"erro"` antes do envio,
+    // `ferramentas::emitir` recusa com `sem abertura em voo` (`ferramentas.credencial_indisponivel`).
+    // Não altera `"fechada"`.
+    let retomada_de_erro = if sess["estado"].as_str() == Some("erro") {
+        let s_tx = s.to_owned();
+        let no_tx = no.clone();
+        let dono_tx = sess["dono_sessao"].as_str().map(str::to_owned);
+        srv.banco
+            .transacao(move |tx| {
+                let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                    return Ok(None);
+                };
+                if cur["no"] != no_tx.as_str()
+                    || cur["dono_sessao"].as_str() != dono_tx.as_deref()
+                    || cur["estado"].as_str() != Some("erro")
+                {
+                    return Ok(None);
+                }
+                let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
+                cur["estado"] = json!("livre");
+                banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+                Ok(Some(ultimo_evento_antes))
+            })
+            .map_err(|e| caixa(ErroApi::interno(&e)))?
+    } else {
+        None
+    };
     let mut v = match executar_com_visto_ate(
         srv,
         a,
@@ -2635,6 +2833,25 @@ pub(crate) async fn enviar_na_sessao(
     {
         Ok(v) => v,
         Err(r) => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro
+                && r.status() != StatusCode::ACCEPTED
+            {
+                let s_tx = s.to_owned();
+                let no_tx = no.clone();
+                let _ = srv.banco.transacao(move |tx| {
+                    let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                        return Ok(());
+                    };
+                    if cur["no"] == no_tx.as_str()
+                        && cur["estado"].as_str() == Some("livre")
+                        && cur.get("ultimo_evento_id") == ultimo_evento_antes.as_ref()
+                    {
+                        cur["estado"] = json!("erro");
+                        banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+                    }
+                    Ok(())
+                });
+            }
             // Recusa definitiva depois da entrega (`visto_ate`, conflito, recusa do nó): o que
             // este pedido gravou no nó some. Em `202` e `5xx` o nó ainda pode ter aceitado o
             // pedido, então o arquivo fica.
@@ -2652,6 +2869,7 @@ pub(crate) async fn enviar_na_sessao(
             &sess,
             &mut v["resultado"],
             modo_enviado.as_ref(),
+            modo_rebaixado.as_ref(),
         );
     }
     // M12 (revisão R1) / C6-21.4 / TC6-26: só cancela espera ativa após o nó aceitar o envio humano!
@@ -3980,6 +4198,7 @@ fn registrar_troca_modo_efetivada(
     sess: &Value,
     resultado: &mut Value,
     modo_enviado: Option<&Value>,
+    modo_rebaixado: Option<&Value>,
 ) {
     let agente_s = sess["agente"].as_str().unwrap_or_default();
     if let Some(m) = resultado.get_mut("modo") {
@@ -3987,6 +4206,12 @@ fn registrar_troca_modo_efetivada(
     }
     let modo_res = resultado.get("modo").filter(|x| x.is_object()).cloned();
     let modo_env = modo_enviado.filter(|x| x.is_object()).cloned();
+    let rebaixado_tx = modo_rebaixado.cloned();
+    if let Some(r) = &rebaixado_tx
+        && resultado.is_object()
+    {
+        resultado["modo_rebaixado"] = r.clone();
+    }
     let s_tx = s.to_owned();
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? {
@@ -4002,6 +4227,7 @@ fn registrar_troca_modo_efetivada(
                 }
             }
             normalizar_modo_sessao(&mut cur);
+            gravar_modo_rebaixado(&mut cur, rebaixado_tx.as_ref());
             cur["modo_herdado"] = json!(false);
             if let Some(o) = cur.as_object_mut() {
                 o.remove("modo_herdado_de");
@@ -4012,6 +4238,40 @@ fn registrar_troca_modo_efetivada(
     });
     if sess.get("sessao_mae").and_then(Value::as_str).is_some() {
         crate::equipe::notificar_atualizacao(srv, &a.pessoa, s);
+    }
+}
+
+/// : encaixa `dados["modo"]` nas classes do agente de `dados["agente"]` (sem agente, o
+/// motor escolhe e valida). Devolve o registro `modo_rebaixado` quando caiu de classe.
+fn encaixar_modo_de_dados(dados: &mut Value) -> Result<Option<Value>, ErroApi> {
+    let agente = dados["agente"].as_str().unwrap_or_default().to_owned();
+    encaixar_modo_no_agente(dados, &agente)
+}
+
+/// : como [`encaixar_modo_de_dados`], com o agente dado (o da sessão, em `definir`/`enviar`).
+fn encaixar_modo_no_agente(dados: &mut Value, agente: &str) -> Result<Option<Value>, ErroApi> {
+    use crate::nucleo::despachante::{EncaixeModoValor, encaixar_modo_valor_no_agente};
+    let Some(m) = dados.get_mut("modo").filter(|m| !m.is_null()) else {
+        return Ok(None);
+    };
+    match encaixar_modo_valor_no_agente(m, agente) {
+        EncaixeModoValor::SemMudanca => Ok(None),
+        EncaixeModoValor::Rebaixado(r) => Ok(Some(r)),
+        EncaixeModoValor::Recusa(msg) => {
+            Err(ErroApi::novo(422, "agente.modo_indisponivel", &msg, false))
+        }
+    }
+}
+
+/// : grava (ou limpa) `modo_rebaixado` na sessão: a tela mostra o aviso discreto.
+fn gravar_modo_rebaixado(s: &mut Value, rebaixado: Option<&Value>) {
+    match rebaixado {
+        Some(r) => s["modo_rebaixado"] = r.clone(),
+        None => {
+            if let Some(o) = s.as_object_mut() {
+                o.remove("modo_rebaixado");
+            }
+        }
     }
 }
 
@@ -4203,4 +4463,26 @@ async fn limpeza(State(srv): State<Arc<Srv>>, Extension(ident): Extension<Identi
     srv.banco
         .auditar(json!({"tipo": "limpeza.pedida", "por": a.pessoa}));
     ok(json!({"ok": true, "limpeza": r}))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn recusa_de_bilhete_no_journal_sem_sobra() {
+        let e = ErroApi::novo(404, "publicado.nao_encontrado", "x", false);
+        assert_eq!(
+            texto_recusa_bilhete("publicado", "rea-seo-pelando", &e),
+            "bilhete de publicado recusado: slug=rea-seo-pelando status=404 codigo=publicado.nao_encontrado"
+        );
+        // Slug do caminho é entrada: quebra de linha, espaço e controle saem; corta em 64.
+        let sujo = format!("a\nb c\u{1b}[31m{}", "z".repeat(80));
+        let t = texto_recusa_bilhete("app", &sujo, &e);
+        assert!(!t.contains('\n') && !t.contains('\u{1b}') && !t.contains("b c"));
+        assert!(
+            t.contains(&format!("slug=abc31m{} ", "z".repeat(58))),
+            "{t}"
+        );
+    }
 }

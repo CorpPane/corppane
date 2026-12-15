@@ -805,8 +805,9 @@ fn abrir_pasta_plugin(
     pai: &rustix::fd::OwnedFd,
     rel: &str,
 ) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
-    use rustix::fs::{Mode, OFlags, openat2};
-    openat2(
+    use nucleo_fundacao::confinado::openat2_confinado;
+    use rustix::fs::{Mode, OFlags};
+    openat2_confinado(
         pai,
         rel,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,

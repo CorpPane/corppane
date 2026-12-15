@@ -631,6 +631,50 @@ async fn wiki_busca_hibrida_fts5_2hop_backlinks_cascata_e_reconstrucao_busca() -
 }
 
 #[tokio::test]
+async fn revarredura_nao_apaga_pagina_salva_com_muitos_bytes_por_caractere() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let wiki = ServicoWiki::novo(
+        tmp.path(),
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        PonteWiki::default(),
+    )?;
+    let p = pessoa_padrao();
+    let t0 = 1_795_874_700_000i64;
+    wiki.listar_projetos(&p, t0).await?;
+
+    // 250.000 caracteres cabem no limite de gravação (300.000), mas com 3 bytes cada
+    // passam dos 600.000 bytes que a coleta da revarredura lia.
+    let conteudo = format!("# Grande\n\n{}\n", "€".repeat(250_000));
+    assert!(conteudo.len() > 600_000);
+    wiki.salvar_pagina(
+        &p,
+        Some("principal"),
+        "wiki/concepts/grande.md",
+        &conteudo,
+        "página grande",
+        t0 + 100,
+    )
+    .await?;
+
+    let rev = wiki
+        .revarrer_projeto(&p, Some("principal"), t0 + 200)
+        .await?;
+    assert_eq!(rev.removidas, 0, "a página continua no disco");
+    let no_banco: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wiki_paginas WHERE caminho = 'wiki/concepts/grande.md'",
+    )
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+    assert_eq!(no_banco, 1);
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn wiki_lint_revisoes_sino_revarredura_obsidian_zip_e_resumo() -> Res {
     let tmp = tempfile::tempdir()?;
     let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;

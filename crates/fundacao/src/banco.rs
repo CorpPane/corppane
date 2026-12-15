@@ -2864,6 +2864,67 @@ enum DecisaoForma {
 /// alteradas). Qualquer divergência, inclusive forma mista (parte alterada, parte não), aborta
 /// antes do snapshot e antes de qualquer escrita. Vale também para upgrade de mais de um passo e
 /// para `user_version = 0`: só banco sem nenhum objeto de usuário pula a guarda.
+/// Assinatura do esquema com todas as migrações de `todas` aplicadas (a forma final oficial).
+async fn forma_final_oficial(
+    todas: &[MigracaoSql<'_>],
+    alvo: &MigracaoSql<'_>,
+) -> Result<BTreeMap<String, String>, Recusa> {
+    let limite = todas
+        .iter()
+        .map(|m| m.versao)
+        .max()
+        .unwrap_or(alvo.versao)
+        .saturating_add(1);
+    let mut rascunho = rascunho_ate(todas, limite).await?;
+    let assinatura = assinatura_esquema(&mut rascunho).await;
+    let _ = rascunho.close().await;
+    assinatura
+}
+
+/// `true` se `forma` é a forma oficial de `chave` em alguma versão de `atual + 1` até a anterior à
+/// `alvo` (aplicando, num rascunho só, as migrações entre elas uma a uma).
+async fn forma_oficial_entre(
+    todas: &[MigracaoSql<'_>],
+    atual: u32,
+    alvo: &MigracaoSql<'_>,
+    chave: &str,
+    forma: &str,
+) -> Result<bool, Recusa> {
+    let mut rascunho = rascunho_ate(todas, atual.saturating_add(1)).await?;
+    let mut seguintes: Vec<&MigracaoSql<'_>> = todas
+        .iter()
+        .filter(|m| m.versao > atual && m.versao < alvo.versao)
+        .collect();
+    seguintes.sort_by_key(|m| m.versao);
+    let tem_049 = todas.iter().any(|m| m.versao == VERSAO_MIGRACAO_049);
+    let mut achou = false;
+    for m in seguintes {
+        let assinatura = match assinatura_esquema(&mut rascunho).await {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = rascunho.close().await;
+                return Err(e);
+            }
+        };
+        if assinatura.get(chave).map(String::as_str) == Some(forma) {
+            achou = true;
+            break;
+        }
+        if tem_049 && m.versao == VERSAO_MIGRACAO_049 - 1 {
+            continue;
+        }
+        if let Err(e) = sqlx::Executor::execute(&mut rascunho, sqlx::raw_sql(m.sql)).await {
+            let _ = rascunho.close().await;
+            return Err(Recusa::erro_interno(format!(
+                "migração {} falhou no banco rascunho: {e}",
+                m.nome
+            )));
+        }
+    }
+    let _ = rascunho.close().await;
+    Ok(achou)
+}
+
 async fn guardar_forma_migracao(
     conn: &mut SqliteConnection,
     todas: &[MigracaoSql<'_>],
@@ -2904,16 +2965,7 @@ async fn guardar_forma_migracao(
                 // final oficial conta como "já alterado", e a regra da forma mista abaixo só
                 // adota se o resto da alvo também já estiver lá. Qualquer outra forma diverge.
                 if final_oficial.is_none() {
-                    let limite = todas
-                        .iter()
-                        .map(|m| m.versao)
-                        .max()
-                        .unwrap_or(alvo.versao)
-                        .saturating_add(1);
-                    let mut rascunho = rascunho_ate(todas, limite).await?;
-                    let assinatura = assinatura_esquema(&mut rascunho).await;
-                    let _ = rascunho.close().await;
-                    final_oficial = Some(assinatura?);
+                    final_oficial = Some(forma_final_oficial(todas, alvo).await?);
                 }
                 if final_oficial.as_ref().and_then(|m| m.get(chave)) == Some(existente) {
                     ja_alteradas.push(chave.as_str());
@@ -2938,6 +2990,33 @@ async fn guardar_forma_migracao(
             Some(mapa) => mapa.get(chave),
         };
         let intermediarias_tocam = esperado != Some(antes);
+        // Tabela que esta migração altera e uma posterior altera de novo (a 105 e a 106 somam
+        // colunas a `hospedagem_config`): o banco de `user_version` rebaixado que já está na
+        // forma final oficial não bate com o "antes" nem com o "depois" desta, e conta como já
+        // alterado. A regra da forma mista abaixo segue recusando se faltar outro objeto.
+        // A guarda de todas as pendentes olha o banco antes de qualquer uma rodar (`atual` é a
+        // versão de partida): a forma final oficial, inclusive igual ao "depois" desta quando uma
+        // intermediária também altera a tabela, conta como já alterada; e uma forma oficial de uma
+        // versão entre `atual` e esta (a 051 em `user_version=50` diante da 106, com a 105 no meio)
+        // é a que as intermediárias levam ao "antes" desta: ainda tem de alterar.
+        if let Some(existente) = real.get(chave)
+            && existente != antes
+            && esperado != Some(existente)
+        {
+            if final_oficial.is_none() {
+                final_oficial = Some(forma_final_oficial(todas, alvo).await?);
+            }
+            if final_oficial.as_ref().and_then(|m| m.get(chave)) == Some(existente) {
+                ja_alteradas.push(chave.as_str());
+                continue;
+            }
+            if existente != depois
+                && forma_oficial_entre(todas, atual, alvo, chave, existente).await?
+            {
+                por_alterar.push(chave.as_str());
+                continue;
+            }
+        }
         match (real.get(chave), esperado) {
             (Some(existente), Some(forma)) if existente == forma => {
                 por_alterar.push(chave.as_str())

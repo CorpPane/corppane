@@ -32,6 +32,10 @@ hmac = "0.13.0"
 # (`arquivos_mini.rs`), nunca no processo do servico. A crate já vinha na árvore pelo `hayro`.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 http-body-util = "0.1.5"
+# Proxy reverso do app na hospedagem por caminho (etapa 3): cliente HTTP/1.1 ao app no
+# laço local. As mesmas versões que `nucleo-clientes-nativos` já usa (nenhuma crate nova na árvore).
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 icu_normalizer = "2.4.0"
 libc = "0.2.191"
 motor-contrato = { path = "../motor-contrato" }

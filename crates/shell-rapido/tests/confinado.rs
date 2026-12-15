@@ -938,6 +938,64 @@ async fn sessao_tem_teto_de_cpu_e_de_vida() {
     }
 }
 
+/// Lyber 1214 #26: o `start` com id já usado por outro titular é recusado depois de o processo
+/// subir. Ele tem de morrer na hora, e não ficar rodando sem dono até o teto de vida.
+#[tokio::test]
+async fn start_com_id_de_outro_titular_nao_deixa_processo_orfao() {
+    let c = cenario();
+    let pol = politica_a(&c, true, false);
+    let ger = GerenciadorSessoes::novo();
+    ger.executar(
+        "alice@corp.test:1",
+        &pol,
+        &pedido_sessao(
+            AcaoSessao::Start,
+            Some("echo PRONTO; exec /bin/sleep 30"),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let arq_pid = c.area_a.join("bob.pid");
+    let mut p = pedido_sessao(
+        AcaoSessao::Start,
+        Some(&format!(
+            "echo $$ > {}; echo PRONTO; exec /bin/sleep 30",
+            arq_pid.display()
+        )),
+        None,
+    );
+    p.wait_for = None;
+    let r = ger.executar("bob@corp.test:2", &pol, &p).await;
+    assert!(r.as_ref().is_err_and(|e| e.contains("em uso")), "{r:?}");
+
+    // Se o shell chegou a gravar o pid, o processo tem de sumir logo.
+    let inicio = Instant::now();
+    while !arq_pid.exists() && inicio.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Ok(txt) = fs::read_to_string(&arq_pid) {
+        let proc_pid = PathBuf::from(format!("/proc/{}", txt.trim()));
+        let inicio = Instant::now();
+        while proc_pid.exists() {
+            assert!(
+                inicio.elapsed() < Duration::from_secs(5),
+                "o processo de bob segue vivo sem sessão"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let _ = ger
+        .executar(
+            "alice@corp.test:1",
+            &pol,
+            &pedido_sessao(AcaoSessao::Kill, None, None),
+        )
+        .await;
+}
+
 /// Ajuste do parecer: `wait_for: "port:<N>"` é recusado (o `servico` não testa porta).
 #[tokio::test]
 async fn sessao_recusa_wait_for_de_porta() {

@@ -52,9 +52,10 @@ use crate::c4::ciclo_vida_e_ponte::{
 use crate::c4::dominios_e_proxy::{
     AlvoCookieSessao, ConfiguracaoDominiosHospedagem, DominiosHospedagemValidados,
     MAX_AGE_COOKIE_PREVIA_S, MAX_AGE_COOKIE_PUBLICADO_S, TipoAlvoBilhete,
-    exigir_dominio_publicados, formatar_set_cookie_sessao, gerar_bilhete_troca,
-    validar_caminho_relativo, validar_dominios_hospedagem_com, validar_emissao_bilhete_embutido,
-    validar_fqdn_ascii, validar_ttl_bilhete,
+    exigir_dominio_publicados, formatar_set_cookie_sessao, formatar_set_cookie_sessao_caminho,
+    gerar_bilhete_troca, validar_caminho_relativo, validar_dominios_hospedagem_com,
+    validar_emissao_bilhete_embutido, validar_fqdn_ascii, validar_hospedagem_por_caminho,
+    validar_ttl_bilhete,
 };
 use crate::c4::manifesto_e_acesso::{
     AcessoPadraoApp, ContaAcessoApp, EscopoAcesso, EscopoAparelho, EstadoConta,
@@ -84,14 +85,14 @@ use crate::c4::{
     ERRO_ACESSO_NAO_AUTENTICADO, ERRO_ACESSO_SOMENTE_APPS, ERRO_APP_ACESSO_NEGADO,
     ERRO_APP_MANIFESTO_INVALIDO, ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
     ERRO_HOSPEDAGEM_CAMINHO_INVALIDO, ERRO_HOSPEDAGEM_COLISAO_DOMINIO_PUBLICADO,
-    ERRO_HOSPEDAGEM_COLISAO_SLUG_OU_PORTA, ERRO_HOSPEDAGEM_DOMINIO_PUBLICADOS_AUSENTE,
-    ERRO_HOSPEDAGEM_ENTROPIA_INDISPONIVEL, ERRO_PUBLICADO_COLISAO_PORTA,
-    ERRO_PUBLICADO_CONFIRMACAO_SERVICO_OBRIGATORIA, ERRO_PUBLICADO_DOMINIO_EM_USO,
-    ERRO_PUBLICADO_DOMINIO_RESERVADO, ERRO_PUBLICADO_ESTADO_INVALIDO,
-    ERRO_PUBLICADO_HASH_DIVERGENTE, ERRO_PUBLICADO_MODO_EXIGE_AJUDANTE,
-    ERRO_PUBLICADO_NAO_ENCONTRADO, ERRO_PUBLICADO_REPUBLICAR_SO_FOTO,
-    ERRO_PUBLICADO_SENHA_INVALIDA, ERRO_PUBLICADO_SLUG_INVALIDO, ErroC4,
-    codificar_base64url_sem_padding, codificar_hex, decodificar_base64url_sem_padding,
+    ERRO_HOSPEDAGEM_COLISAO_SLUG_OU_PORTA, ERRO_HOSPEDAGEM_DOMINIO_INVALIDO,
+    ERRO_HOSPEDAGEM_DOMINIO_PUBLICADOS_AUSENTE, ERRO_HOSPEDAGEM_ENTROPIA_INDISPONIVEL,
+    ERRO_PUBLICADO_COLISAO_PORTA, ERRO_PUBLICADO_CONFIRMACAO_SERVICO_OBRIGATORIA,
+    ERRO_PUBLICADO_DOMINIO_EM_USO, ERRO_PUBLICADO_DOMINIO_RESERVADO,
+    ERRO_PUBLICADO_ESTADO_INVALIDO, ERRO_PUBLICADO_HASH_DIVERGENTE,
+    ERRO_PUBLICADO_MODO_EXIGE_AJUDANTE, ERRO_PUBLICADO_NAO_ENCONTRADO,
+    ERRO_PUBLICADO_REPUBLICAR_SO_FOTO, ERRO_PUBLICADO_SENHA_INVALIDA, ERRO_PUBLICADO_SLUG_INVALIDO,
+    ErroC4, codificar_base64url_sem_padding, codificar_hex, decodificar_base64url_sem_padding,
     detectar_sinais_m73_completo, eh_hex_minusculo_exato, hmac_sha256, igual_tempo_constante,
     igual_tempo_constante_32, remover_invisiveis_m73_extras, sha256_hex, tem_controle_ou_m73,
     validar_slug_com_max,
@@ -264,6 +265,7 @@ CREATE TABLE IF NOT EXISTS hospedagem_config (
     etag                        TEXT NOT NULL DEFAULT '',
     atualizado_em               INTEGER NOT NULL,
     mesmo_site_aceito           INTEGER NOT NULL DEFAULT 0 CHECK (mesmo_site_aceito IN (0, 1)),
+    host_hospedagem             TEXT CHECK (host_hospedagem IS NULL OR (length(host_hospedagem) BETWEEN 3 AND 253 AND host_hospedagem = lower(host_hospedagem) AND host_hospedagem != dominio_portal)),
     CHECK (dominio_apps = '' OR (
         dominio_apps != dominio_portal
         AND dominio_apps NOT LIKE '%.' || dominio_portal
@@ -1340,6 +1342,8 @@ pub async fn verificar_integridade_sqlite(pool: &SqlitePool) -> Result<(), ErroC
 
 type FutTxErro<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
 type FutTx<'c, T> = FutTxErro<'c, T, ErroC4>;
+/// `email, nome, papel, usuario_so, uid_so` de `auth_contas` para a identidade do app.
+type LinhaContaIdentidade = (String, String, String, Option<String>, Option<i64>);
 
 fn em_transacao_imediata_erro<'a, T, E, F, M>(
     pool: &'a SqlitePool,
@@ -1497,6 +1501,8 @@ pub struct HospedagemConfigLinha {
     /// Opção explícita `mesmo_site_aceito` (migração 105): 1 aceita portal, apps e
     /// publicados irmãos no mesmo eTLD+1.
     pub mesmo_site_aceito: i64,
+    /// Host da hospedagem por caminho (migração 106); `None` é o modo subdomínio.
+    pub host_hospedagem: Option<String>,
 }
 impl_from_row_sqlite!(HospedagemConfigLinha {
     id,
@@ -1511,6 +1517,7 @@ impl_from_row_sqlite!(HospedagemConfigLinha {
     etag,
     atualizado_em,
     mesmo_site_aceito,
+    host_hospedagem,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1534,6 +1541,10 @@ pub struct EntradaHospedagemConfig {
     /// Opção explícita `mesmo_site_aceito`; desligada por padrão.
     #[serde(default)]
     pub mesmo_site_aceito: bool,
+    /// Hospedagem por caminho: `Some(host)` serve apps e publicados em
+    /// `https://<host>/<nome>/` e exige `dominio_apps` e `dominio_publicados` vazios.
+    #[serde(default)]
+    pub host_hospedagem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1828,6 +1839,18 @@ impl fmt::Debug for EntradaConsumirBilhete {
             .field("ttl_sessao_s", &self.ttl_sessao_s)
             .finish()
     }
+}
+
+/// Conta vista pelo proxy para assinar a identidade que vai ao app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContaIdentidadeApp {
+    pub email: String,
+    pub nome: String,
+    pub papel: PapelConta,
+    /// Conta Linux da pessoa neste host (`auth_contas.usuario_so`), quando tem ambiente próprio.
+    pub usuario_so: Option<String>,
+    /// `auth_contas.uid_so` gravado, para conferir contra o `uid` do host.
+    pub uid_so: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2448,7 +2471,7 @@ impl RepositorioC4 {
         sqlx::query_as::<_, HospedagemConfigLinha>(
             "SELECT id, dominio_portal, dominio_apps, dominio_publicados, modo_dev_loopback, \
              bilhete_ttl_s, previa_isolada_habilitada, previa_estado_habilitado, \
-             previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito \
+             previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito, host_hospedagem \
              FROM hospedagem_config WHERE id = 1",
         )
         .fetch_optional(&self.nucleo)
@@ -2492,6 +2515,36 @@ impl RepositorioC4 {
             .com_regra("C4-33.1"));
         }
 
+        let host_caminho = entrada
+            .host_hospedagem
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned);
+        if host_caminho.is_some() {
+            // : no modo caminho apps e publicados moram no host único; os domínios separados
+            // e a prévia isolada (que exige o domínio de publicados) ficam desligados.
+            if !entrada.dominio_apps.trim().is_empty()
+                || entrada
+                    .dominio_publicados
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty())
+            {
+                return Err(ErroC4::entrada_invalida(
+                    ERRO_HOSPEDAGEM_DOMINIO_INVALIDO,
+                    "No modo caminho, dominio_apps e dominio_publicados ficam vazios (host_hospedagem serve os dois).",
+                )
+                .com_regra("C4-02.4"));
+            }
+            if entrada.previa_isolada_habilitada {
+                return Err(ErroC4::entrada_invalida(
+                    ERRO_HOSPEDAGEM_DOMINIO_PUBLICADOS_AUSENTE,
+                    "Prévia isolada exige domínio de publicados separado; não existe no modo caminho.",
+                )
+                .com_regra("C4-33.1"));
+            }
+        }
+
         let entrada_clone = entrada.clone();
         let linha = em_transacao_imediata(&self.nucleo, move |conn| {
             Box::pin(async move {
@@ -2502,17 +2555,34 @@ impl RepositorioC4 {
                 .await
                 .map_err(mapear_erro_sqlx)?;
 
-                let validados = validar_dominios_hospedagem_com(
-                    &ConfiguracaoDominiosHospedagem {
-                        dominio_portal: entrada_clone.dominio_portal,
-                        dominio_apps: entrada_clone.dominio_apps,
-                        dominio_publicados: entrada_clone.dominio_publicados,
-                    },
-                    &dominios_pub,
-                    entrada_clone.mesmo_site_aceito,
-                )?;
-
-                let dom_pub = validados.dominio_publicados.unwrap_or_default();
+                // No modo caminho, no banco `dominio_apps` e `dominio_publicados` ficam vazios.
+                let (validados, dom_apps, dom_pub) = match host_caminho.as_deref() {
+                    Some(host) => (
+                        validar_hospedagem_por_caminho(
+                            &entrada_clone.dominio_portal,
+                            host,
+                            entrada_clone.mesmo_site_aceito,
+                            &[],
+                            &dominios_pub,
+                        )?,
+                        String::new(),
+                        String::new(),
+                    ),
+                    None => {
+                        let v = validar_dominios_hospedagem_com(
+                            &ConfiguracaoDominiosHospedagem {
+                                dominio_portal: entrada_clone.dominio_portal,
+                                dominio_apps: entrada_clone.dominio_apps,
+                                dominio_publicados: entrada_clone.dominio_publicados,
+                            },
+                            &dominios_pub,
+                            entrada_clone.mesmo_site_aceito,
+                        )?;
+                        let apps = v.dominio_apps.clone();
+                        let publ = v.dominio_publicados.clone().unwrap_or_default();
+                        (v, apps, publ)
+                    }
+                };
                 let modo_dev = i64::from(entrada_clone.modo_dev_loopback);
                 let prev_iso = i64::from(entrada_clone.previa_isolada_habilitada);
                 let prev_est = i64::from(entrada_clone.previa_estado_habilitado);
@@ -2522,8 +2592,8 @@ impl RepositorioC4 {
                     "INSERT INTO hospedagem_config ( \
                          id, dominio_portal, dominio_apps, dominio_publicados, modo_dev_loopback, \
                          bilhete_ttl_s, previa_isolada_habilitada, previa_estado_habilitado, \
-                         previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito \
-                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito, host_hospedagem \
+                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                      ON CONFLICT(id) DO UPDATE SET \
                          dominio_portal = excluded.dominio_portal, \
                          dominio_apps = excluded.dominio_apps, \
@@ -2535,10 +2605,11 @@ impl RepositorioC4 {
                          previa_segredo_enc = excluded.previa_segredo_enc, \
                          etag = excluded.etag, \
                          atualizado_em = excluded.atualizado_em, \
-                         mesmo_site_aceito = excluded.mesmo_site_aceito",
+                         mesmo_site_aceito = excluded.mesmo_site_aceito, \
+                         host_hospedagem = excluded.host_hospedagem",
                 )
                 .bind(&validados.dominio_portal)
-                .bind(&validados.dominio_apps)
+                .bind(&dom_apps)
                 .bind(&dom_pub)
                 .bind(modo_dev)
                 .bind(i64::from(ttl))
@@ -2548,6 +2619,7 @@ impl RepositorioC4 {
                 .bind(&entrada_clone.etag)
                 .bind(agora_unix_s)
                 .bind(mesmo_site)
+                .bind(&validados.host_caminho)
                 .execute(&mut *conn)
                 .await
                 .map_err(mapear_erro_sqlx)?;
@@ -2555,7 +2627,7 @@ impl RepositorioC4 {
                 sqlx::query_as::<_, HospedagemConfigLinha>(
                     "SELECT id, dominio_portal, dominio_apps, dominio_publicados, modo_dev_loopback, \
                      bilhete_ttl_s, previa_isolada_habilitada, previa_estado_habilitado, \
-                     previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito \
+                     previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito, host_hospedagem \
                      FROM hospedagem_config WHERE id = 1",
                 )
                 .fetch_one(&mut *conn)
@@ -2568,12 +2640,13 @@ impl RepositorioC4 {
         // Quem gravou (e, com isso, quem ligou ou desligou `mesmo_site_aceito`) é o ator
         // desta auditoria; o detalhe leva o valor gravado.
         let detalhe = format!(
-            "portal={} apps={} publicados={} ttl_s={} mesmo_site_aceito={}",
+            "portal={} apps={} publicados={} ttl_s={} mesmo_site_aceito={} host_hospedagem={}",
             linha.dominio_portal,
             linha.dominio_apps,
             linha.dominio_publicados,
             linha.bilhete_ttl_s,
-            linha.mesmo_site_aceito
+            linha.mesmo_site_aceito,
+            linha.host_hospedagem.as_deref().unwrap_or("")
         );
         self.registrar_auditoria(
             &entrada.ator_pessoa,
@@ -2823,6 +2896,15 @@ impl RepositorioC4 {
                     )
                     .com_regra("C4-15"));
                 };
+                //  (caça DeepSeek 1214, achado 2): o serviço confere o estado antes do Nível 3,
+                // fora desta transação; uma exclusão nesse meio tempo não pode voltar ao ar aqui.
+                if app.estado == "arquivado" {
+                    return Err(ErroC4::conflito(
+                        ERRO_APP_PUBLICACAO_TRANSICAO_INVALIDA,
+                        "Não é possível publicar app arquivado/excluído.",
+                    )
+                    .com_regra("C4-16.2"));
+                }
 
                 let em_curso: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM apps_publicacoes \
@@ -3852,6 +3934,33 @@ impl RepositorioC4 {
         Ok(revogacao)
     }
 
+    /// E-mail, nome e papel da conta para a identidade assinada que o proxy manda ao app
+    /// (`C4-11.2` e o `x-ratoeira-identidade` da compatibilidade). `None` quando a conta não
+    /// existe ou não está `ativa`.
+    pub async fn conta_para_identidade(
+        &self,
+        pessoa: &str,
+    ) -> Result<Option<ContaIdentidadeApp>, ErroC4> {
+        let linha: Option<LinhaContaIdentidade> = sqlx::query_as(
+            "SELECT email, nome, papel, usuario_so, uid_so FROM auth_contas \
+             WHERE pessoa = ?1 AND estado = 'ativa'",
+        )
+        .bind(pessoa)
+        .fetch_optional(&self.nucleo)
+        .await
+        .map_err(mapear_erro_sqlx)?;
+        match linha {
+            Some((email, nome, papel, usuario_so, uid_so)) => Ok(Some(ContaIdentidadeApp {
+                email,
+                nome,
+                papel: parsear_papel_conta(&papel)?,
+                usuario_so,
+                uid_so,
+            })),
+            None => Ok(None),
+        }
+    }
+
     /// Resolve o `papel_app` efetivo de uma pessoa num app usando o motor determinístico puro
     /// [`resolver_papel_app`] sobre o estado real em `nucleo.db` (`C4-12.2`).
     pub async fn resolver_acesso_app_efetivo(
@@ -4359,6 +4468,9 @@ impl RepositorioC4 {
                 }
 
                 let area_id = app_atual.area_id;
+                // O UPDATE abaixo não zera `versao_ativa`: o evento leva a da linha, como
+                // `parar_app` e `concluir_publicacao_app` (DeepSeek 1214 #39).
+                let versao_ativa = app_atual.versao_ativa;
 
                 // Revoga sessões, bilhetes e vínculos MCP do app e arquiva registro operacional.
                 sqlx::query(
@@ -4418,7 +4530,7 @@ impl RepositorioC4 {
                     area_id.as_deref().unwrap_or(""),
                     &ator,
                     "arquivado",
-                    0,
+                    versao_ativa,
                     None,
                     None,
                     agora_unix_s,
@@ -4736,6 +4848,31 @@ impl RepositorioC4 {
         req: &EntradaConsumirBilhete,
         agora_unix_s: i64,
     ) -> Result<SessaoIsoladaEmitida, ErroC4> {
+        self.consumir_bilhete_interno(req, None, agora_unix_s).await
+    }
+
+    /// : a mesma troca em `POST /<nome>/_nucleo/entrar` da hospedagem por caminho. Além de
+    /// tudo o que [`Self::consumir_bilhete_e_emitir_sessao`] confere, o bilhete tem de ser de app
+    /// ou publicado com `alvo_slug == nome` e não embutido; a sessão sai em
+    /// `__Secure-{app,pub}_<nome>` com `Path=/<nome>/`
+    /// ([`formatar_set_cookie_sessao_caminho`]). O `caminho_relativo` devolvido é o do bilhete,
+    /// relativo ao prefixo (quem responde o `303` põe o `/<nome>` na frente).
+    pub async fn consumir_bilhete_e_emitir_sessao_por_caminho(
+        &self,
+        req: &EntradaConsumirBilhete,
+        nome: &str,
+        agora_unix_s: i64,
+    ) -> Result<SessaoIsoladaEmitida, ErroC4> {
+        self.consumir_bilhete_interno(req, Some(nome.to_owned()), agora_unix_s)
+            .await
+    }
+
+    async fn consumir_bilhete_interno(
+        &self,
+        req: &EntradaConsumirBilhete,
+        caminho: Option<String>,
+        agora_unix_s: i64,
+    ) -> Result<SessaoIsoladaEmitida, ErroC4> {
         let erro_401 = || {
             ErroC4::nao_autenticado(
                 ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
@@ -4794,6 +4931,14 @@ impl RepositorioC4 {
                     || b.host_exato_destino != host_norm
                     || modo_emb_row != modo_emb_esp
                     || b.epoca_seguranca_global != epoca_global
+                {
+                    return Err(erro_401());
+                }
+                // : no caminho, o bilhete é do nome do prefixo, de app ou publicado, de topo.
+                if let Some(nome) = caminho.as_deref()
+                    && (b.alvo_slug != nome
+                        || modo_emb_row
+                        || !matches!(b.tipo_alvo.as_str(), "app" | "publicado"))
                 {
                     return Err(erro_401());
                 }
@@ -4942,7 +5087,11 @@ impl RepositorioC4 {
                     _ => return Err(erro_401()),
                 };
 
-                let set_cookie = formatar_set_cookie_sessao(&alvo_cookie, &sid_para_cookie)?;
+                let set_cookie = if caminho.is_some() {
+                    formatar_set_cookie_sessao_caminho(&alvo_cookie, &sid_para_cookie)?
+                } else {
+                    formatar_set_cookie_sessao(&alvo_cookie, &sid_para_cookie)?
+                };
                 let sess_expira_em = agora_unix_s.saturating_add(i64::from(ttl_s));
 
                 sqlx::query(
@@ -8770,7 +8919,7 @@ async fn carregar_dominios_validados_conn(
     let Some(cfg) = sqlx::query_as::<_, HospedagemConfigLinha>(
         "SELECT id, dominio_portal, dominio_apps, dominio_publicados, modo_dev_loopback, \
          bilhete_ttl_s, previa_isolada_habilitada, previa_estado_habilitado, \
-         previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito \
+         previa_segredo_enc, etag, atualizado_em, mesmo_site_aceito, host_hospedagem \
          FROM hospedagem_config WHERE id = 1",
     )
     .fetch_optional(&mut *conn)
@@ -8784,6 +8933,16 @@ async fn carregar_dominios_validados_conn(
         .com_regra("C4-02.4"));
     };
 
+    // Modo caminho: o host único faz as vezes de apps e publicados.
+    if let Some(host) = cfg.host_hospedagem.as_deref() {
+        return validar_hospedagem_por_caminho(
+            &cfg.dominio_portal,
+            host,
+            cfg.mesmo_site_aceito == 1,
+            &[],
+            &[],
+        );
+    }
     // Reavalia com a opção gravada: sem ela, uma hospedagem aceita como irmã no mesmo
     // eTLD+1 seria recusada aqui e travaria publicar e prévia.
     validar_dominios_hospedagem_com(

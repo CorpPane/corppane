@@ -1,0 +1,18 @@
+[package]
+name = "nucleo-recusa"
+description = "Tipo Recusa (status HTTP + mensagem segura) do núcleo, portável para Linux e Windows; reexportado por nucleo-fundacao"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[lib]
+name = "nucleo_recusa"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.219", features = ["derive"] }
+
+[lints]
+workspace = true

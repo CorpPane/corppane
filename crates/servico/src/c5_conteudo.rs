@@ -890,6 +890,7 @@ async fn iniciar_upload(
         teto_drive_custom: None,
         nome_arquivo: nome.clone(),
         arquivo_local_id: None,
+        teto_ocupacao_volume_pct: Some(srv.cfg.limites.uploads_ocupacao_max_pct),
     };
     let sessao = q
         .nucleo

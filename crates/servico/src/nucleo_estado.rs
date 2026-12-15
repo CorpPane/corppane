@@ -592,6 +592,9 @@ impl FonteRegras {
                 opcoes_conta_json: None,
             },
             None,
+        )
+        .com_harness_rotinas(
+            crate::agentes_catalogo::CatalogoAgentes::global().provedores_com_rotinas(),
         ))
     }
 
@@ -1231,12 +1234,17 @@ impl NucleoDominio {
                 c6: Arc::clone(&c6),
                 areas: Arc::clone(&areas_srv),
             });
-        let regras = Arc::new(ServicoRegras::novo(
-            pool_nucleo.clone(),
-            pool_eventos.clone(),
-            regras_cfg,
-            Some(sino_conclusao),
-        ));
+        let regras = Arc::new(
+            ServicoRegras::novo(
+                pool_nucleo.clone(),
+                pool_eventos.clone(),
+                regras_cfg,
+                Some(sino_conclusao),
+            )
+            .com_harness_rotinas(
+                crate::agentes_catalogo::CatalogoAgentes::global().provedores_com_rotinas(),
+            ),
+        );
         let situacao = Arc::new(crate::nucleo::situacao::EmissorSituacao::novo(
             pool_nucleo.clone(),
             Arc::clone(&avisos_tx),
@@ -1574,6 +1582,8 @@ impl NucleoDominio {
                 pasta_agente: cfg.pasta_agente,
                 exigir_validador_conversa: true,
                 catalogo: cfg.catalogo_mcp,
+                // Leo: as regras do agente vêm embutidas pela `orq_regras`.
+                regras_embutidas: true,
                 ..ConfigMcp::default()
             },
             ServicosMcp {
@@ -1720,7 +1730,14 @@ impl NucleoDominio {
             );
         }
         let tem_jev = self.cliente_jev.is_some();
-        let tem_llm = self.roteador_llm.is_some();
+        // Reserva: o CLI configurado de propósito ou, sem ele, o opus numa conta do agente no nó
+        // (`RoteadorNo`), que existe sempre que o núcleo está ligado aos servidores.
+        let tem_llm = self.roteador_llm.is_some()
+            || self
+                .vinculo_servidores
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some();
         let teto_jev = tem_jev
             && self.disjuntor_jev.bloqueado(
                 1,
@@ -2533,8 +2550,8 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                         .filter(|p| !p.trim().is_empty());
                     //  C7 / item 5: por ação. `ler`, `buscar` e `escrever` vão pelo
                     // domínio na área da conversa, com a cerca e a auditoria
-                    // (`nucleo_wiki_agente.rs`); `ingerir` e `revisar` seguem recusando
-                    // explícito em vez de devolver outra coisa.
+                    // (`nucleo_wiki_agente.rs`).: a ingestão em 2 passos e a fila de
+                    // Revisão também (`salvar_pagina` é o `escrever`; `revisar` lê a fila).
                     let wa = crate::nucleo::wiki_agente::Contexto {
                         wiki: &self.wiki,
                         ac: &ac,
@@ -2550,7 +2567,15 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                     {
                         "ler" => wa.ler(ctx.conversa_id).await,
                         "buscar" => wa.buscar(ctx.conversa_id).await,
-                        "escrever" => wa.escrever(&self.equipe, &self.vinculo_srv, ctx).await,
+                        "escrever" | "salvar_pagina" => {
+                            wa.escrever(&self.equipe, &self.vinculo_srv, ctx).await
+                        }
+                        "revisoes" | "revisar" => wa.revisoes().await,
+                        acao @ ("ingerir" | "ingestao_atualizar" | "revarrer"
+                        | "adicionar_fonte" | "capturar_url" | "apagar_pagina"
+                        | "criar_revisao" | "resolver_revisao") => {
+                            wa.gravar(acao, &self.equipe, &self.vinculo_srv, ctx).await
+                        }
                         "projetos" => {
                             let r = self.wiki.listar_projetos_na_area(&ac, &pw, t).await?;
                             Ok(serde_json::to_string(&r).unwrap_or_else(|_| "[]".to_owned()))
@@ -2568,13 +2593,7 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .await?;
                             Ok(json!({ "projeto": projeto, "grafo": grafo }).to_string())
                         }
-                        "lint" => {
-                            let r = self
-                                .wiki
-                                .rodar_lint_na_area(&ac, &pw, projeto, false, false, t)
-                                .await?;
-                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
-                        }
+                        "lint" => wa.lint(&self.equipe, &self.vinculo_srv, ctx).await,
                         outra => Err(ferramenta_nao_ligada(&format!("wiki/{outra}"))),
                     }
                 }

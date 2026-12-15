@@ -75,6 +75,61 @@ Entrada adicionada junto da 1.19.6 em `dados/agentes.toml` (faixa `[2.5.1, 2.6.0
  - grava exclusivamente em `XDG_DATA_HOME/opencode/opencode.db` (zero arquivos em `HOME`/`XDG_CONFIG_HOME`, zero uso de cofre do SO);
  - cota mensal única (`grupo_cota = "google_ai_plan"` para `google-ai-plan/*`, separada de `google_api` e `opencode`); erros `invalid_grant` / `invalid_dpop_proof` (reauth de 7 dias / DPoP vinculado à máquina) emitem `conta.estado` (`falta_login: true`), e HTTP `402` (esgotamento mensal) emite `limite` (`fonte: "erro_turno"`), ignorando rajadas curtas 429 (`Retrying shortly`).
 
+## OpenCode com chave do Lyber (variante `lyber`, Leo)
+
+Para funcionário no modelo `deepseek-v4.1-flash-1214-abliterated` do Lyber (API compatível com
+OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a OpenRouter do
+.
+
+- **Variável:** conta `chave_api` do `opencode` com `variante = "lyber"` põe a chave em
+ `LYBER_API_KEY` (`chave_api_variaveis_por_variante` nas duas entradas). Variante vazia ou
+ `opencode` segue em `OPENCODE_API_KEY`; com `lyber`, `OPENCODE_API_KEY` não vai ao agente.
+- **Ambiente de fora:** `LYBER_API_KEY` está em `[agente.ambiente] remover` das duas entradas, e a
+ tabela recusa variável de variante fora do `remover` (`src/agentes.rs`). O ambiente da sessão
+ tira todas as variáveis do mapa antes de pôr a do perfil (`AmbienteAgente::montar_de_ambiente`).
+ `OPENROUTER_API_KEY` continua no `remover` como já estava: tirar abriria a passagem da chave
+ de fora para o provedor `openrouter` do catálogo do opencode.
+- **Provedor (1.19.6, medido 15/12/2026):** o opencode não conhece o Lyber. O provedor entra em
+ `OPENCODE_CONFIG_CONTENT`, junto da política:
+ `provider.lyber = { npm: "@ai-sdk/openai-compatible", options: { baseURL:
+ "https://api.lyber.ai/v1", apiKey: "{env:LYBER_API_KEY}" }, models: {
+ "deepseek-v4.1-flash-1214-abliterated": { reasoning, tool_call, limit: { context: 1048576,
+ output: 40000 }, options: { reasoningEffort: "high", thinking_token_budget: 24000 } } } }`.
+ Medido em pastas isoladas, com chave falsa e servidor falso em `127.0.0.1`:
+ - `{env:LYBER_API_KEY}` é trocado também em `OPENCODE_CONFIG_CONTENT` (sem a variável, vira
+ texto vazio); a configuração resolvida mostra a política igual (`*: ask`, `task: deny`);
+ - a opção `model` do `opencode acp` anuncia `lyber/deepseek-v4.1-flash-1214-abliterated` (é o id
+ que o motor fixa e que a tela e o roteador gravam no funcionário);
+ - o pedido vai a `POST /v1/chat/completions` com `Authorization: Bearer <LYBER_API_KEY>`, `stream`,
+ `tools`, `tool_choice: "auto"`, `max_tokens`, `thinking_token_budget` e `reasoning_effort`.
+- **Sempre na configuração, não só com a variante:** o motor só fixa variáveis por entrada
+ (`[agente.ambiente.fixar]`), sem nada por variante; pôr o provedor só com a variante exigiria
+ montar o JSON da política no código, a cada sessão. Sempre presente, o risco é pequeno: sem a
+ variante, a chave fica vazia (nenhuma outra variável é lida) e o Lyber recusa o pedido; o
+ modelo aparece na lista de toda conta do opencode e falha no turno se a conta não for Lyber.
+- **Saída e raciocínio:** com raciocínio alto o modelo gasta ~20 mil tokens pensando; sem
+ orçamento, a resposta saía vazia no teto de saída. O opencode manda `max_tokens =
+ min(limit.output, 32000)`: medido 32000 mesmo com `limit.output = 40000`. Por isso
+ `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX = "40000"` no `fixar` (medido: passa a 40000; os outros
+ modelos seguem limitados pelo próprio `limit.output`). Orçamento de raciocínio 24000 dentro de
+ 40000, como a mediu com sucesso. `reasoningEffort: "high"` (camelCase) vira
+ `reasoning_effort`; o nome com sublinhado não passa.
+- **V2 (2.5.1): falta o provedor.** A documentação atual (formato V2) usa `providers` (plural),
+ `package`, `settings` (`baseURL`, `apiKey: "{env:...}"`), `env`, `body`, `limit` e
+ `compatibility.maxTokensField`, e não diz se `{env:}` vale em `OPENCODE_CONFIG_CONTENT`. Sem
+ binário 2.5.1 para medir, a entrada V2 ganhou só a variante, o `remover` e o grupo de cota
+ `lyber`: na V2 o modelo não aparece e o motor recusa com `agente.opcao_indisponivel`.
+ Proposta para medir com `OPENCODE_V2_BIN`: `providers.lyber = { package:
+ "@ai-sdk/openai-compatible", env: ["LYBER_API_KEY"], settings: { baseURL:
+ "https://api.lyber.ai/v1", apiKey: "{env:LYBER_API_KEY}" }, models: {
+ "deepseek-v4.1-flash-1214-abliterated": { modelID: "deepseek-v4.1-flash-1214-abliterated",
+ limit: { context: 1048576, output: 40000 }, body: { thinking_token_budget: 24000 }, settings: {
+ reasoningEffort: "high" }, compatibility: { maxTokensField: "max_tokens" } } } }`.
+- **Conta compartilhada:** sem repasse (F8). Ver `docs/contas-compartilhadas.md` §2.9.
+- **Não medido:** o turno contra o Lyber de verdade (só servidor falso); a V2; o preço do modelo no
+ gasto (US$ 0,30 / US$ 1,20 por milhão, fora de `crates/servico/src/gasto.rs`: sem preço, o
+ gasto fica sem valor, nunca 0).
+
 ## Grok 1.0.92 (`grok agent --no-leader stdio`): desligado até medir
 
 - **Medido:**

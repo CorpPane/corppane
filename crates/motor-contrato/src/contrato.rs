@@ -860,6 +860,7 @@ codigos! {
     CAMPO_INVALIDO = "contrato.campo_invalido", false;
     CHAVE_AUSENTE = "contrato.chave_ausente", false;
     CONFLITO_IDEMPOTENCIA = "contrato.conflito_idempotencia", false;
+    COMANDO_INTERROMPIDO = "comando.interrompido", false;
     IDENTIDADE_SERVIDOR_INVALIDA = "conexao.identidade_servidor_invalida", true;
     DESAFIO_INVALIDO = "conexao.desafio_invalido", true;
     IDENTIDADE_RECUSADA = "conexao.identidade_recusada", false;

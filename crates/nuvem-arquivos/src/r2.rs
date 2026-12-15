@@ -603,10 +603,12 @@ impl<'a> ClienteR2<'a> {
                     return Err(e);
                 }
             };
-            let etag = resp
-                .cabecalho("etag")
-                .map(str::to_owned)
-                .ok_or_else(|| Recusa::indisponivel("R2 UploadPart sem ETag."))?;
+            // Toda saída com erro depois do CreateMultipartUpload aborta o upload: sem isso as
+            // partes já enviadas ficam guardadas (e cobradas) no R2.
+            let Some(etag) = resp.cabecalho("etag").map(str::to_owned) else {
+                let _ = self.abortar_multipart(chave, &upload_id).await;
+                return Err(Recusa::indisponivel("R2 UploadPart sem ETag."));
+            };
             partes.push((num, etag));
         }
 
@@ -618,7 +620,7 @@ impl<'a> ClienteR2<'a> {
         }
         body_xml.push_str("</CompleteMultipartUpload>");
         let q_fim = format!("uploadId={}", sigv4_uri_encode(&upload_id));
-        let fim = self
+        let fim = match self
             .executar(
                 "POST",
                 self.url_objeto(chave, Some(&q_fim)),
@@ -626,7 +628,14 @@ impl<'a> ClienteR2<'a> {
                 body_xml.into_bytes(),
                 128 * 1024,
             )
-            .await?;
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.abortar_multipart(chave, &upload_id).await;
+                return Err(e);
+            }
+        };
         if !(200..300).contains(&fim.status) {
             let _ = self.abortar_multipart(chave, &upload_id).await;
             return Err(Recusa::indisponivel(format!(

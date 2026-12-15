@@ -797,6 +797,8 @@ export function conferirAnexos(atuais, novos) {
 export const TENTATIVAS_UPLOAD = 5;
 const MSG_UPLOAD = {
   'upload.disco_cheio': 'O servidor está sem espaço em disco agora. Tente de novo mais tarde.',
+  // : o volume dos uploads passou do teto de ocupação ([limites] uploads_ocupacao_max_pct)
+  'armazenamento.espaco_insuficiente': 'O disco do servidor está cheio demais para receber anexos. Quem administra precisa liberar espaço ou subir o teto de ocupação dos uploads.',
   'upload.nao_encontrado': 'O envio foi encerrado no servidor (a área saiu ou o envio venceu). Anexe de novo.',
   'upload.tamanho_obrigatorio': 'O navegador mandou a fatia sem tamanho. Tente de novo.',
   'upload.tamanho_divergente': 'A fatia chegou com tamanho diferente do declarado. Tente de novo.',

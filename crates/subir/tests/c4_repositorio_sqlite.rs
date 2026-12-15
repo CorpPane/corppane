@@ -204,6 +204,7 @@ async fn configurar_hospedagem_padrao(repo: &RepositorioC4, previa_estado: bool)
             etag: "cfg-v1".to_owned(),
             ator_pessoa: "admin@exemplo.invalid".to_owned(),
             mesmo_site_aceito: false,
+            host_hospedagem: None,
         },
         AGORA,
     )
@@ -2242,6 +2243,7 @@ async fn r2_achado_1_cancelamento_drop_begin_immediate_nao_vaza_tx() -> Res {
             etag: format!("drop-{passos}"),
             ator_pessoa: "admin@exemplo.invalid".to_owned(),
             mesmo_site_aceito: false,
+            host_hospedagem: None,
         };
         let notify = Arc::new(tokio::sync::Notify::new());
         let waker = Waker::from(Arc::new(DespertadorTeste(Arc::clone(&notify))));
@@ -2281,6 +2283,7 @@ async fn r2_achado_1_cancelamento_drop_begin_immediate_nao_vaza_tx() -> Res {
                     etag: format!("ok-apos-drop-{passos}"),
                     ator_pessoa: "admin@exemplo.invalid".to_owned(),
                     mesmo_site_aceito: false,
+                    host_hospedagem: None,
                 },
                 AGORA + 100 + i64::try_from(passos).unwrap_or(0),
             )
@@ -2719,6 +2722,7 @@ async fn r2_achado_3_idor_areas_previa_isolada_caminhos_flag_e_somente_admins() 
                 etag: "cfg-off".to_owned(),
                 ator_pessoa: "admin@exemplo.invalid".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             AGORA + 1,
         )
@@ -3765,6 +3769,18 @@ async fn r3_corrida_publicar_contra_parar_excluir_e_rollback_arquivado() -> Res 
         .await?
         .ok_or("app deve existir")?;
     assert_eq!(app_arq.estado, "arquivado");
+    // DeepSeek 1214 #39: o `app.estado` do arquivamento leva a `versao_ativa` da linha (a v1 que
+    // continua gravada), não `0`.
+    assert_eq!(app_arq.versao_ativa, 1);
+    let env_arq: String = sqlx::query_scalar(
+        "SELECT envelope_json FROM eventos_outbox WHERE nome = 'app.estado' \
+          ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_one(amb.repo.nucleo())
+    .await?;
+    let env_arq: serde_json::Value = serde_json::from_str(&env_arq)?;
+    assert_eq!(env_arq["estado"], "arquivado");
+    assert_eq!(env_arq["versao_ativa"], 1);
 
     // (A2) Rollback manual sobre app `arquivado` é recusado (`409`) e não ressuscita o app.
     let err_rb_arq = esperar_erro(
@@ -3796,6 +3812,39 @@ async fn r3_corrida_publicar_contra_parar_excluir_e_rollback_arquivado() -> Res 
             .await,
     )?;
     assert_eq!(err_parar_arq.status, 409);
+
+    //  (caça DeepSeek 1214, achado 2): publicar app `arquivado` direto no repositório (a
+    // exclusão caiu entre a conferência do serviço e a publicação) também é recusado e não grava.
+    let err_pub_arq = esperar_erro(
+        amb.repo
+            .iniciar_publicacao_app(
+                &EntradaIniciarPublicacaoApp {
+                    id: "pub-r3-arquivado".to_owned(),
+                    app_slug: "app-r3-corrida".to_owned(),
+                    manifesto: manifesto_padrao("app-r3-corrida", 18601, false),
+                    chaves_faltantes: vec![],
+                    ajudante_op_id: None,
+                    iniciado_por: "admin@exemplo.invalid".to_owned(),
+                },
+                AGORA + 18,
+            )
+            .await,
+    )?;
+    assert_eq!(err_pub_arq.status, 409);
+    assert_eq!(err_pub_arq.codigo, "app.publicacao_transicao_invalida");
+    let pub_arq: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM apps_publicacoes WHERE id = 'pub-r3-arquivado'")
+            .fetch_one(amb.repo.nucleo())
+            .await?;
+    assert_eq!(pub_arq, 0);
+    assert_eq!(
+        amb.repo
+            .obter_app("app-r3-corrida")
+            .await?
+            .ok_or("app deve existir")?
+            .estado,
+        "arquivado"
+    );
 
     // Defesa em profundidade (CAS em `reverter_publicacao_app`):
     // Insere uma linha `publicando` órfã sobre o app já `arquivado` -> `reverter_publicacao_app`

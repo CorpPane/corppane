@@ -5004,7 +5004,7 @@ impl ServicoWiki {
         let mut paginas_encontradas: Vec<(String, String, String)> = Vec::new();
         for meta in ["purpose.md", "schema.md"] {
             let abs = base.join(meta);
-            if let Ok(buf) = ler_arquivo_limitado(&abs, "página wiki", MAX_PAGINA_CHARS * 2) {
+            if let Ok(buf) = ler_arquivo_limitado(&abs, "página wiki", MAX_PAGINA_BYTES) {
                 let txt = cortar_chars(&String::from_utf8_lossy(&buf), MAX_PAGINA_CHARS, false);
                 let sha = sha256_hex(txt.as_bytes());
                 paginas_encontradas.push((meta.to_owned(), txt, sha));
@@ -5441,9 +5441,9 @@ fn coletar_paginas_disco(
             coletar_paginas_disco(&abs, &rel, prof + 1, out);
         } else if st.is_file()
             && nome.to_ascii_lowercase().ends_with(".md")
-            && st.len() <= (MAX_PAGINA_CHARS * 2) as u64
+            && st.len() <= MAX_PAGINA_BYTES as u64
             && let Some(seg) = caminho_seguro(&rel, 400)
-            && let Ok(buf) = ler_arquivo_limitado(&abs, "página wiki", MAX_PAGINA_CHARS * 2)
+            && let Ok(buf) = ler_arquivo_limitado(&abs, "página wiki", MAX_PAGINA_BYTES)
         {
             let txt = cortar_chars(&String::from_utf8_lossy(&buf), MAX_PAGINA_CHARS, false);
             let sha = sha256_hex(txt.as_bytes());

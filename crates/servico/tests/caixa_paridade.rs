@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -438,6 +438,7 @@ async fn subir_com(
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
@@ -1253,7 +1254,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
 
     // 4. JEV é sempre a 1ª camada (M9); quando JEV fica indeciso/teto/erro, cai na escada
     //    `PortaRoteadorLlm` começando pelo modelo configurado (`codex/gpt-5.4` + `high`), e se
-    //    este responder `Adiado`, segue para a reserva (`claude-sonnet-4-6`).
+    //    este responder `Adiado`, segue para a reserva (`opus`).
     let chamadas_jev_antes = jev.total_chamadas();
     jev.definir(|_st, _q| Err(Recusa::nova(502, "JEV temporariamente fora do ar")));
     llm.definir(|ped| {
@@ -1265,7 +1266,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
                     "destino": "nova",
                     "area": "so-infra/dev-infra",
                     "titulo": "Decidido pela escada reserva",
-                    "motivo": "Codex adiado, Sonnet assumiu",
+                    "motivo": "Codex adiado, opus assumiu",
                     "funcionarioSlug": "dev-infra",
                     "especialidade": "arquitetura"
                 }
@@ -1301,18 +1302,20 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
     assert_eq!(
         llm.total(),
         2,
-        "esperava 2 degraus da escada (codex -> sonnet)"
+        "esperava 2 degraus da escada (codex -> opus)"
     );
     let ped_llm = llm.ultimo_pedido().unwrap();
-    assert_eq!(ped_llm.modelo, "claude-sonnet-4-6");
+    assert_eq!(ped_llm.modelo, "opus");
     assert_eq!(ped_llm.esforco, "high");
-    let (dec4, conv4_opt): (String, Option<i64>) =
-        sqlx::query_as("SELECT estado, conversa_id FROM itens WHERE id = ?1")
+    let (dec4, conv4_opt, motivo4): (String, Option<i64>, String) =
+        sqlx::query_as("SELECT estado, conversa_id, motivo FROM itens WHERE id = ?1")
             .bind(item4)
             .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(dec4, "decidido");
+    // Sem envelope com `quem` (o falso responde como a CLI), o motivo leva o modelo do degrau.
+    assert_eq!(motivo4, "opus: Codex adiado, opus assumiu");
     let conv4 = conv4_opt.expect("conversa criada para item4");
 
     // B12 (achado 12 da R1): "Rotear de novo" só vale para item sem destino (`erro` ou
@@ -1410,72 +1413,50 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
         .unwrap();
     assert_eq!(est_conv4_final, "arquivada");
 
-    // 5. Erro definitivo no roteador -> `estado = 'erro'`, SSE `item.erro`, e `destinar` com `{rotear:true}` re-roteia.
-    let (mut sse_ana, mut buf_ana) = abrir_fluxo(pilha.porta, TOK_ANA, "trabalho").await;
+    // 5. Nenhum degrau serve (erro definitivo em todos) e o JEV está fora, sem palpite: o item
+    //    não fica em `erro` nem pendente; vira conversa nova direta com o motivo "sem modelo"
+    //    (: nunca continuar conversa existente sem certeza).
     llm.definir(|_| {
         Err(ErroRoteadorLlm::Permanente(
             "chave do modelo revogada".to_owned(),
         ))
     });
+    let total_antes5 = llm.total();
     let r5 = pedir(
         pilha.porta,
         "POST",
         "/api/orq/itens",
         TOK_ANA,
-        Some(r#"{"texto":"Item que falha no roteador"}"#),
+        Some(r#"{"texto":"Item que nenhum modelo roteia"}"#),
     )
     .await;
     let item5 = r5.json()["id"].as_i64().unwrap();
     let rel5 = executar_passo_com_entrega(&pilha.nucleo, agora + 5_000, None).await;
-    assert_eq!(rel5.caixa_erros, 1);
-    let st5: String = sqlx::query_scalar("SELECT estado FROM itens WHERE id = ?1")
-        .bind(item5)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(st5, "erro");
-    assert!(
-        ler_fluxo(
-            &mut sse_ana,
-            &mut buf_ana,
-            "item.erro",
-            Duration::from_secs(3)
-        )
-        .await,
-        "SSE não trouxe item.erro: {buf_ana}"
+    assert_eq!(rel5.caixa_erros, 0, "erros={:?}", rel5.erros);
+    assert_eq!(rel5.caixa_roteados, 1, "erros={:?}", rel5.erros);
+    assert_eq!(
+        llm.total(),
+        total_antes5 + 2,
+        "os dois degraus (codex, opus) são tentados antes de desistir"
     );
-
-    // Restaura LLM e pede re-roteamento via POST /api/orq/itens/{id}/destinar { rotear: true }.
-    llm.definir(|_| {
-        Ok(json!({
-            "structured_output": {
-                "destino": "nova",
-                "area": "so-infra/dev-infra",
-                "titulo": "Recuperado após destinar",
-                "motivo": "OK na segunda tentativa",
-                "funcionarioSlug": "dev-infra",
-                "especialidade": "arquitetura"
-            }
-        })
-        .to_string())
-    });
-    let r_retry = pedir(
-        pilha.porta,
-        "POST",
-        &format!("/api/orq/itens/{item5}/destinar"),
-        TOK_ANA,
-        Some(r#"{"rotear":true}"#),
-    )
-    .await;
-    assert_eq!(r_retry.status, 200);
-    let rel5b = executar_passo_com_entrega(&pilha.nucleo, agora + 6_000, None).await;
-    assert_eq!(rel5b.caixa_roteados, 1);
-    let st5b: String = sqlx::query_scalar("SELECT estado FROM itens WHERE id = ?1")
-        .bind(item5)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(st5b, "decidido");
+    let (st5, cid5, motivo5, area5): (String, Option<i64>, String, String) =
+        sqlx::query_as("SELECT estado, conversa_id, motivo, area FROM itens WHERE id = ?1")
+            .bind(item5)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(st5, "decidido");
+    assert_eq!(
+        motivo5,
+        "sem modelo: conversa nova direta (nenhum modelo da escada serviu)."
+    );
+    assert_eq!(area5, "geral/manual");
+    let cid5 = cid5.expect("conversa nova para o item sem modelo");
+    let cids_antigas = [conv4, conv4b];
+    assert!(
+        !cids_antigas.contains(&cid5),
+        "sem modelo nunca reaproveita conversa existente"
+    );
 }
 
 #[tokio::test]
@@ -2543,7 +2524,7 @@ printf '%s\n' '{{"structured_output":{{"destino":"nova","area":"so-infra/dev-inf
         .collect();
     assert_eq!(chamadas.len(), 2, "{log}");
     assert!(chamadas[0].contains("ARG=claude-opus-9-9\n"), "{log}");
-    assert!(chamadas[1].contains("ARG=claude-sonnet-4-6\n"), "{log}");
+    assert!(chamadas[1].contains("ARG=opus\n"), "{log}");
     let pasta_vazia = std::fs::canonicalize(pasta_cli.join("vazia")).unwrap();
     for c in &chamadas {
         assert!(
@@ -2596,8 +2577,11 @@ async fn criar_item(porta: u16, tok: &str, texto: &str) -> i64 {
     r.json()["id"].as_i64().unwrap()
 }
 
+/// Resposta de um degrau no falso do roteador (casos da t08).
+type FnDegrau = fn(&PedidoRoteadorLlm) -> Result<String, ErroRoteadorLlm>;
+
 #[tokio::test]
-async fn t08_escada_desce_em_erro_e_adiado_espera_cada_vez_mais() {
+async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
     // R2, médio 5: erro de vez no 1º degrau (modelo sem acesso, saída fora do formato)
     // desce para a reserva em vez de mandar o pedido para `erro`.
     let llm = RoteadorLlmMock::com(|ped| {
@@ -2641,7 +2625,7 @@ async fn t08_escada_desce_em_erro_e_adiado_espera_cada_vez_mais() {
         2,
         "erro de vez no 1º degrau desce para a reserva"
     );
-    assert_eq!(llm.ultimo_pedido().unwrap().modelo, "claude-sonnet-4-6");
+    assert_eq!(llm.ultimo_pedido().unwrap().modelo, "opus");
     assert_eq!(estado_do_item(pool, item1).await, "decidido");
 
     llm.definir(|ped| {
@@ -2657,61 +2641,66 @@ async fn t08_escada_desce_em_erro_e_adiado_espera_cada_vez_mais() {
     assert_eq!(llm.total(), 4);
     assert_eq!(estado_do_item(pool, item2).await, "decidido");
 
-    // Médio 3: todos os degraus no limite -> fica `pendente`, e a nova tentativa espera cada vez
-    // mais (60 s, 120 s, 5 min, 10 min) em vez de chamar o CLI a cada minuto.
-    llm.definir(|_| Err(ErroRoteadorLlm::Adiado("usage limit reached".to_owned())));
-    let item3 = criar_item(pilha.porta, TOK_ANA, "Pedido com a conta no limite").await;
-    let t0 = agora + 10_000;
-    let rel3 = executar_passo_com_entrega(&pilha.nucleo, t0, None).await;
-    assert_eq!(rel3.caixa_erros, 0);
-    assert_eq!(llm.total(), 7, "os três degraus são tentados");
-    assert_eq!(estado_do_item(pool, item3).await, "pendente");
-    let _ = executar_passo_com_entrega(&pilha.nucleo, t0 + 30_000, None).await;
-    assert_eq!(llm.total(), 7, "dentro dos 60 s não tenta de novo");
-    let _ = executar_passo_com_entrega(&pilha.nucleo, t0 + 61_000, None).await;
-    assert_eq!(llm.total(), 10, "passados 60 s, tenta de novo");
-    let _ = executar_passo_com_entrega(&pilha.nucleo, t0 + 61_000 + 61_000, None).await;
-    assert_eq!(llm.total(), 10, "a 2ª espera é de 120 s, não de 60 s");
-    let _ = executar_passo_com_entrega(&pilha.nucleo, t0 + 61_000 + 121_000, None).await;
-    assert_eq!(llm.total(), 13, "passados 120 s, tenta de novo");
-    assert_eq!(estado_do_item(pool, item3).await, "pendente");
-
-    // Limite num degrau e erro de vez nos outros: esperar ainda resolve, fica `pendente`.
-    llm.definir(|ped| {
-        if ped.modelo == "codex/gpt-5.4" {
-            Err(ErroRoteadorLlm::Adiado("rate limit".to_owned()))
-        } else {
+    // : nenhum degrau serve (limite, erro de vez ou os dois) e não há JEV nem palpite: o
+    // pedido não fica pendente nem vai para `erro`; vira conversa nova direta, "sem modelo".
+    let casos: [(&str, FnDegrau); 3] = [
+        ("Pedido com a conta no limite", |_| {
+            Err(ErroRoteadorLlm::Adiado("usage limit reached".to_owned()))
+        }),
+        ("Pedido com limite e erro", |ped| {
+            if ped.modelo == "codex/gpt-5.4" {
+                Err(ErroRoteadorLlm::Adiado("rate limit".to_owned()))
+            } else {
+                Err(ErroRoteadorLlm::Permanente("erro inesperado".to_owned()))
+            }
+        }),
+        ("Pedido que nenhum modelo decide", |_| {
             Err(ErroRoteadorLlm::Permanente("erro inesperado".to_owned()))
-        }
-    });
-    let item4 = criar_item(pilha.porta, TOK_ANA, "Pedido com limite e erro").await;
-    let t1 = t0 + 200_000;
-    let rel4 = executar_passo_com_entrega(&pilha.nucleo, t1, None).await;
-    assert_eq!(rel4.caixa_erros, 0, "erros={:?}", rel4.erros);
-    assert_eq!(
-        llm.total(),
-        16,
-        "só o pedido novo é tentado; o outro ainda espera"
-    );
-    assert_eq!(estado_do_item(pool, item4).await, "pendente");
-
-    // Todos os degraus com erro de vez: `erro`, com o botão de rotear de novo.
-    llm.definir(|_| Err(ErroRoteadorLlm::Permanente("erro inesperado".to_owned())));
-    let item5 = criar_item(pilha.porta, TOK_ANA, "Pedido que nenhum modelo decide").await;
-    let rel5 = executar_passo_com_entrega(&pilha.nucleo, t1 + 1_000, None).await;
-    assert_eq!(rel5.caixa_erros, 1, "erros={:?}", rel5.erros);
-    assert_eq!(estado_do_item(pool, item5).await, "erro");
+        }),
+    ];
+    let t1 = agora + 10_000;
+    let mut convs: Vec<i64> = Vec::new();
+    for (n, (texto, f)) in casos.into_iter().enumerate() {
+        llm.definir(f);
+        let total_antes = llm.total();
+        let item = criar_item(pilha.porta, TOK_ANA, texto).await;
+        let t = t1 + i64::try_from(n).unwrap() * 1_000;
+        let rel = executar_passo_com_entrega(&pilha.nucleo, t, None).await;
+        assert_eq!(rel.caixa_erros, 0, "{texto}: erros={:?}", rel.erros);
+        assert_eq!(rel.caixa_roteados, 1, "{texto}: erros={:?}", rel.erros);
+        assert_eq!(llm.total(), total_antes + 2, "{texto}: os dois degraus");
+        let (estado, motivo, cid): (String, String, Option<i64>) =
+            sqlx::query_as("SELECT estado, motivo, conversa_id FROM itens WHERE id = ?1")
+                .bind(item)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(estado, "decidido", "{texto}");
+        assert_eq!(
+            motivo, "sem modelo: conversa nova direta (nenhum modelo da escada serviu).",
+            "{texto}"
+        );
+        let cid = cid.expect("conversa nova");
+        assert!(
+            !convs.contains(&cid),
+            "{texto}: conversa nova a cada pedido"
+        );
+        convs.push(cid);
+        // Não volta para a fila: o passo seguinte não chama a escada de novo.
+        let _ = executar_passo_com_entrega(&pilha.nucleo, t + 61_000, None).await;
+        assert_eq!(llm.total(), total_antes + 2, "{texto}: não tenta de novo");
+    }
 
     // Baixo 8: pendente de e-mail sem linha em `pessoas` vai para `erro` com registro.
     let orfao: i64 = sqlx::query_scalar(
         "INSERT INTO itens (email, area_trabalho, texto, estado, origem, autoridade, criado_em) \
          VALUES ('sem-cadastro@exemplo.com', 'trabalho', 'Pedido sem cadastro', 'pendente', 'manual', 'pessoa', ?1) RETURNING id",
     )
-    .bind(t1)
+    .bind(t1 + 100_000)
     .fetch_one(pool)
     .await
     .unwrap();
-    let rel6 = executar_passo_com_entrega(&pilha.nucleo, t1 + 2_000, None).await;
+    let rel6 = executar_passo_com_entrega(&pilha.nucleo, t1 + 101_000, None).await;
     assert_eq!(rel6.caixa_erros, 1, "erros={:?}", rel6.erros);
     assert_eq!(estado_do_item(pool, orfao).await, "erro");
     let regs: i64 = sqlx::query_scalar(
@@ -2962,4 +2951,183 @@ async fn t12_roteador_llm_cli_contra_o_claude_real() {
             .next()
             .is_none()
     );
+}
+
+/// : a resposta que a pessoa dá na tela a uma dúvida de conversa chega à sessão do agente
+/// pelo passo do servidor (antes só o motor antigo e o Desktop levavam; no servidor ela ficava
+/// `respondida` para sempre). Envio que falha guarda a reserva de 2 min, sem reenviar nem repetir
+/// o aviso a cada passo; resposta de horas atrás ainda é entregue (a janela é de um dia).
+#[tokio::test]
+async fn t13_resposta_de_duvida_chega_a_sessao_pelo_servidor() {
+    let pilha = subir_com(None, None, None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    let _ = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/configurar",
+        TOK_ANA,
+        Some(r#"{"entrega_servidor":true}"#),
+    )
+    .await;
+    let falhar_envio = Arc::new(AtomicBool::new(false));
+    let f_c = falhar_envio.clone();
+    let h = ligar_no_falso(&pilha.srv, NO_ANA, ANA, &[], move |nome, _| match nome {
+        "sessao.abrir" => json!({
+            "v": 1, "tipo": "resposta", "ok": true,
+            "resultado": {
+                "sessao": "s-ana-duvida",
+                "agente": "claude",
+                "primeiro_pedido": {"situacao": "entregue_agora", "item": "p-abre"}
+            }
+        }),
+        "sessao.enviar" if f_c.load(Ordering::SeqCst) => json!({
+            "v": 1, "tipo": "resposta", "ok": false,
+            "erro": {"codigo": "sessao.ocupada", "mensagem": "turno em curso", "pode_repetir": true}
+        }),
+        "sessao.enviar" => json!({
+            "v": 1, "tipo": "resposta", "ok": true,
+            "resultado": {"situacao": "entregue_agora", "item": "p-duvida"}
+        }),
+        _ => json!({"v": 1, "tipo": "resposta", "ok": true, "resultado": {}}),
+    })
+    .await;
+    let envios = || {
+        h.pedidos()
+            .into_iter()
+            .filter(|v| v["nome"] == "sessao.enviar")
+            .collect::<Vec<_>>()
+    };
+
+    // A conversa nasce com sessão real pela Caixa.
+    let r_item = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(r#"{"texto":"Conversa que vai perguntar"}"#),
+    )
+    .await;
+    assert_eq!(r_item.status, 201);
+    let item = r_item.json()["id"].as_i64().unwrap();
+    let rel_abre = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+    assert_eq!(rel_abre.caixa_entregues, 1, "erros={:?}", rel_abre.erros);
+    let conv: i64 = sqlx::query_scalar("SELECT conversa_id FROM itens WHERE id = ?1")
+        .bind(item)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+    // O agente pergunta e espera; a pessoa responde na tela.
+    let duv: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, criado_em) \
+         VALUES (?1, ?2, 'Cadastro em inglês entra?', '[\"Só português\",\"Inglês pode\"]', ?3) \
+         RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv)
+    .bind(agora + 2_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE conversas SET situacao = 'esperando', espera = 'dúvida' WHERE id = ?1")
+        .bind(conv)
+        .execute(pool)
+        .await
+        .unwrap();
+    let r_resp = pedir(
+        pilha.porta,
+        "POST",
+        &format!("/api/orq/duvidas/{duv}/responder"),
+        TOK_ANA,
+        Some(r#"{"resposta":"Só português, com checagem de idioma"}"#),
+    )
+    .await;
+    assert_eq!(r_resp.status, 200, "{}", r_resp.json());
+    let t_resp = servico::nucleo::agora_ms();
+
+    // 1º passo: a sessão recusa (turno em curso). Fica `respondida`, com aviso.
+    falhar_envio.store(true, Ordering::SeqCst);
+    let rel1 = executar_passo_com_entrega(&pilha.nucleo, t_resp + 1_000, None).await;
+    assert_eq!(rel1.caixa_duvidas_entregues, 0, "erros={:?}", rel1.erros);
+    assert!(
+        rel1.erros
+            .iter()
+            .any(|e| e.contains(&format!("dúvida {duv}"))),
+        "a falha da entrega tem de aparecer no aviso do passo: {:?}",
+        rel1.erros
+    );
+    let envios_1 = envios().len();
+    assert!(envios_1 >= 1, "o passo tinha de tentar mandar a resposta");
+    let est1: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(est1, "respondida");
+
+    // Dentro dos 2 min da reserva o passo não reenvia nem repete o aviso.
+    falhar_envio.store(false, Ordering::SeqCst);
+    let rel2 = executar_passo_com_entrega(&pilha.nucleo, t_resp + 60_000, None).await;
+    assert_eq!(rel2.caixa_duvidas_entregues, 0);
+    assert_eq!(envios().len(), envios_1, "reenviou dentro da reserva");
+    assert!(
+        !rel2
+            .erros
+            .iter()
+            .any(|e| e.contains(&format!("dúvida {duv}"))),
+        "aviso repetido dentro da reserva: {:?}",
+        rel2.erros
+    );
+
+    // Passada a reserva, a resposta chega à sessão e a conversa volta a trabalhar.
+    let rel3 = executar_passo_com_entrega(&pilha.nucleo, t_resp + 180_000, None).await;
+    assert_eq!(rel3.caixa_duvidas_entregues, 1, "erros={:?}", rel3.erros);
+    let ultimo = envios().last().cloned().unwrap().to_string();
+    assert!(
+        ultimo.contains("s-ana-duvida"),
+        "foi para outra sessão: {ultimo}"
+    );
+    assert!(
+        ultimo.contains("Só português, com checagem de idioma"),
+        "a resposta da pessoa não foi no texto: {ultimo}"
+    );
+    assert!(ultimo.contains(&format!("dúvida #{duv}")), "{ultimo}");
+    let (est3, entregue_em): (String, Option<i64>) =
+        sqlx::query_as("SELECT estado, entregue_em FROM duvidas WHERE id = ?1")
+            .bind(duv)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(est3, "entregue");
+    assert!(entregue_em.is_some());
+    let sit: String = sqlx::query_scalar("SELECT situacao FROM conversas WHERE id = ?1")
+        .bind(conv)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(sit, "trabalhando");
+
+    // Resposta de 2 h atrás (fora dos 15 min dos pedidos) ainda é entregue.
+    let antiga: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, estado, resposta, resposta_via, \
+                              respondida_em, criado_em) \
+         VALUES (?1, ?2, 'Pergunta de antes do reinício', 'respondida', 'Pode seguir', 'tela', ?3, ?3) \
+         RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv)
+    .bind(t_resp + 180_000 - 2 * 3_600_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let rel4 = executar_passo_com_entrega(&pilha.nucleo, t_resp + 181_000, None).await;
+    assert_eq!(rel4.caixa_duvidas_entregues, 1, "erros={:?}", rel4.erros);
+    let est4: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(antiga)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(est4, "entregue");
+    assert!(envios().last().unwrap().to_string().contains("Pode seguir"));
 }

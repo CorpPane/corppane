@@ -758,6 +758,17 @@ fn rota_upload_navegador(m: &Method, caminho: &str) -> bool {
     )
 }
 
+/// Leo: teto por minuto de `POST /api/v1/leituras`, em balde próprio. A tela marca como
+/// vistos, de uma vez, os itens que mostra (o Por ti com dezenas de dúvidas, entregas e
+/// permissões); no balde geral (`120/min`) essa rajada gastava as escritas da pessoa e o clique
+/// seguinte voltava `429`. Nunca fica abaixo do teto geral configurado.
+pub const LEITURAS_POR_MINUTO: usize = 600;
+
+/// Leo: a marca de lido da tela (ver [`LEITURAS_POR_MINUTO`]).
+fn rota_leitura(m: &Method, caminho: &str) -> bool {
+    *m == Method::POST && caminho == "/api/v1/leituras"
+}
+
 /// Onda 3 (`PS-N3`): rotas de entrada interativa (mouse/teclado do navegador e stdin do terminal)
 /// com teto próprio de `1.200/min` separado do teto geral de escritas (`120/min`).
 fn rota_entrada_interativa(m: &Method, caminho: &str) -> bool {
@@ -990,7 +1001,8 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
             }
         }
         // S-45 / PS-N3: escritas por pessoa; entrada interativa de navegador/terminal usa
-        // balde dedicado (`1.200/min`) sem estourar o balde geral (`120/min`).
+        // balde dedicado (`1.200/min`) sem estourar o balde geral (`120/min`), e a marca de
+        // lido da tela também (Leo, [`LEITURAS_POR_MINUTO`]).
         if let Ok(a) = &id
             && mutacao(&partes.method)
         {
@@ -1005,6 +1017,14 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
                         "Entrada interativa de navegador/terminal por minuto acima do limite.",
                         espera,
                     ));
+                }
+            } else if rota_leitura(&partes.method, &caminho) {
+                if let Err(espera) = srv.taxa.contar_com_espera(
+                    &a.pessoa,
+                    "leitura",
+                    LEITURAS_POR_MINUTO.max(l.escritas_por_minuto),
+                ) {
+                    return Err(muitos_em("Leituras por minuto acima do limite.", espera));
                 }
             } else {
                 if rota_de_abertura(&partes.method, &caminho)
@@ -1352,6 +1372,33 @@ pub async fn filtro(
             Ok(w) => w,
             Err(r) => return *r,
         };
+    // : host da hospedagem por caminho. Tudo nele é o roteamento por caminho
+    // (`c4_caminho`), antes de autenticar e sem ler cookie: nada do portal (HTML, API, `/saude`,
+    // WS, `/_nucleo/*`) responde nele.
+    if let Some(alvo) = crate::c4_ponte::alvo_caminho(&srv, req.headers()).await {
+        return match resolver_ip_cliente(&srv, &par, req.headers()) {
+            Ok(ip) => {
+                if let Err(e) = srv.filtro_l7.decidir(ip) {
+                    return crate::c4_estatico::emoldurar_fechada(&srv, e.into_response());
+                }
+                let r = crate::c4_caminho::atender(&srv, ip, alvo, req).await;
+                srv.filtro_l7.registrar_resposta(
+                    &srv,
+                    ip,
+                    false,
+                    r.status().as_u16(),
+                    crate::util::agora_unix(),
+                );
+                r
+            }
+            Err(e) => crate::c4_estatico::emoldurar_fechada(&srv, e.into_response()),
+        };
+    }
+    // : `/_ratoeira/*` fora do host por caminho é só o aviso dos apps no contrato da
+    // Ratoeira, e só no laço local (`c4_ponte_ratoeira::atender_laco`); o resto, `404`.
+    if caminho == "/_ratoeira" || caminho.starts_with("/_ratoeira/") {
+        return crate::c4_ponte_ratoeira::atender_laco(&srv, &par, req).await;
+    }
     // F1 da frente de plugins: `plugins.<dominio_apps>` serve só as vistas de plugin
     // (`c4_plugins::servir_vista`), antes de autenticar e sem ler cookie nenhum.
     if !rota_do_host_isolado(&caminho)
@@ -2167,6 +2214,15 @@ mod testes {
             &Method::POST,
             "/api/v1/areas/trabalho/navegador/abas/aba-1/upload"
         ));
+    }
+
+    #[test]
+    fn leitura_tem_balde_proprio_5834() {
+        assert!(rota_leitura(&Method::POST, "/api/v1/leituras"));
+        assert!(!rota_leitura(&Method::GET, "/api/v1/leituras"));
+        assert!(!rota_leitura(&Method::POST, "/api/v1/leituras/x"));
+        assert!(!rota_leitura(&Method::POST, "/api/v1/sincronizar/delta"));
+        assert!(!rota_entrada_interativa(&Method::POST, "/api/v1/leituras"));
     }
 
     #[test]

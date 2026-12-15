@@ -239,6 +239,7 @@ async fn hospedagem(amb: &Ambiente, previa: bool) {
                 etag: "hc-i2e-1".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -248,8 +249,17 @@ async fn hospedagem(amb: &Ambiente, previa: bool) {
 
 /// App `achados` no ar, com palco liberado e acesso de Ana.
 async fn app_achados(amb: &Ambiente) {
+    app_achados_com(
+        amb,
+        manifesto_achados(),
+        "v2:segredo-hmac-app-teste-i2e-0123456789abcdef".to_owned(),
+    )
+    .await;
+}
+
+/// `achados` publicado (`no_ar`) com o manifesto e o segredo dados; `ana` entra como operadora.
+async fn app_achados_com(amb: &Ambiente, man: ManifestoApp, segredo_hmac_enc: String) {
     let agora = servico::util::agora_unix();
-    let man = manifesto_achados();
     amb.nucleo
         .c4
         .registrar_ou_atualizar_app(
@@ -258,7 +268,7 @@ async fn app_achados(amb: &Ambiente) {
                 area_id: Some("trabalho".to_owned()),
                 pasta_rel: "apps/achados".to_owned(),
                 palco_liberado: true,
-                segredo_hmac_enc: "v2:segredo-hmac-app-teste-i2e-0123456789abcdef".to_owned(),
+                segredo_hmac_enc,
                 etag: "app-ach-i2e".to_owned(),
             },
             agora,
@@ -1095,6 +1105,7 @@ async fn hospedagem_mesmo_site(amb: &Ambiente) {
                 etag: "hc-i2e-ms".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: true,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -1194,6 +1205,7 @@ async fn h_sem_a_opcao_o_laco_local_segue_com_motor_web() {
                 etag: "hc-i2e-ms-sem".to_owned(),
                 ator_pessoa: "adm".to_owned(),
                 mesmo_site_aceito: false,
+                host_hospedagem: None,
             },
             servico::util::agora_unix(),
         )
@@ -1820,4 +1832,1260 @@ async fn h_host_de_webhook_so_atende_as_rotas_de_webhook() {
     assert_eq!(r.status, 200, "{}", texto(&r));
     let r = pedir(amb.porta, "GET", "/saude", &[], None).await;
     assert_eq!(r.status, 200, "{}", texto(&r));
+}
+
+// ------------------------------------------------------------: hospedagem por caminho
+
+/// Host por caminho irmão do portal (`portal.exemplo.invalid`), como `app.exemplo.com` e
+/// `corppane.exemplo.com` em produção.
+const HOST_CAMINHO: &str = "app.exemplo.invalid";
+const ORIGEM_CAMINHO: &str = "https://app.exemplo.invalid";
+
+async fn hospedagem_por_caminho(amb: &Ambiente) {
+    amb.nucleo
+        .c4
+        .salvar_hospedagem_config(
+            &EntradaHospedagemConfig {
+                dominio_portal: "portal.exemplo.invalid".to_owned(),
+                dominio_apps: String::new(),
+                dominio_publicados: None,
+                modo_dev_loopback: false,
+                bilhete_ttl_s: 45,
+                previa_isolada_habilitada: false,
+                previa_estado_habilitado: false,
+                previa_segredo_enc: None,
+                etag: "hc-i2e-caminho".to_owned(),
+                ator_pessoa: "adm".to_owned(),
+                mesmo_site_aceito: true,
+                host_hospedagem: Some(HOST_CAMINHO.to_owned()),
+            },
+            servico::util::agora_unix(),
+        )
+        .await
+        .expect("salvar hospedagem por caminho");
+    servico::c4_ponte::invalidar_dominios();
+}
+
+/// : a validação da hospedagem por caminho no repositório: irmão só com a opção, nunca o
+/// portal nem pai ou filho dele, sem misturar com os domínios separados nem com prévia isolada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_caminho_validado_no_repositorio() {
+    let amb = subir().await;
+    let base = |host: &str, mesmo_site: bool| EntradaHospedagemConfig {
+        dominio_portal: "portal.exemplo.invalid".to_owned(),
+        dominio_apps: String::new(),
+        dominio_publicados: None,
+        modo_dev_loopback: false,
+        bilhete_ttl_s: 45,
+        previa_isolada_habilitada: false,
+        previa_estado_habilitado: false,
+        previa_segredo_enc: None,
+        etag: "hc-k".to_owned(),
+        ator_pessoa: "adm".to_owned(),
+        mesmo_site_aceito: mesmo_site,
+        host_hospedagem: Some(host.to_owned()),
+    };
+    let agora = servico::util::agora_unix();
+    for (host, mesmo_site) in [
+        (HOST_CAMINHO, false),
+        ("portal.exemplo.invalid", true),
+        ("exemplo.invalid", true),
+        ("x.portal.exemplo.invalid", true),
+        ("app.exemplo.invalid.", true),
+    ] {
+        let e = amb
+            .nucleo
+            .c4
+            .salvar_hospedagem_config(&base(host, mesmo_site), agora)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 400, "{host}: {e:?}");
+    }
+    let mut misto = base(HOST_CAMINHO, true);
+    misto.dominio_apps = DOMINIO_APPS.to_owned();
+    assert!(
+        amb.nucleo
+            .c4
+            .salvar_hospedagem_config(&misto, agora)
+            .await
+            .is_err()
+    );
+    let mut previa = base(HOST_CAMINHO, true);
+    previa.previa_isolada_habilitada = true;
+    previa.previa_segredo_enc = Some("v2:x".to_owned());
+    assert!(
+        amb.nucleo
+            .c4
+            .salvar_hospedagem_config(&previa, agora)
+            .await
+            .is_err()
+    );
+    // Domínio de outro registrável: sem a opção.
+    let l = amb
+        .nucleo
+        .c4
+        .salvar_hospedagem_config(&base("app.exemplo-app.invalid", false), agora)
+        .await
+        .expect("host de outro registrável");
+    assert_eq!(
+        l.host_hospedagem.as_deref(),
+        Some("app.exemplo-app.invalid")
+    );
+    assert_eq!(
+        (l.dominio_apps.as_str(), l.dominio_publicados.as_str()),
+        ("", "")
+    );
+    // Irmão com a opção.
+    let l = amb
+        .nucleo
+        .c4
+        .salvar_hospedagem_config(&base(HOST_CAMINHO, true), agora)
+        .await
+        .expect("irmão com a opção");
+    assert_eq!(l.host_hospedagem.as_deref(), Some(HOST_CAMINHO));
+}
+
+/// : app pelo caminho: `/achados` → `308`; `/achados/…` sem sessão → `303` ao lançador (ou
+/// `403` na mutação sem a origem do host), com lançador, bilhete e troca por caminho
+/// (`__Secure-app_achados`, `Path=/achados/`); os hosts de subdomínio de app deixam de ser
+/// atendidos.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_app_pelo_caminho_redireciona_e_troca() {
+    let amb = subir().await;
+    hospedagem(&amb, false).await;
+    app_achados(&amb).await;
+    hospedagem_por_caminho(&amb).await;
+
+    let r = pedir_host(amb.porta, "GET", "/achados", HOST_CAMINHO, &[], None, "").await;
+    assert_eq!(r.status, 308, "{}", texto(&r));
+    assert_eq!(r.h("location"), Some("/achados/"));
+    for (m, caminho) in [
+        ("GET", "/achados/"),
+        ("GET", "/achados/tela/x?y=1"),
+        ("POST", "/achados/api/coisa"),
+    ] {
+        let r = pedir_host(
+            amb.porta,
+            m,
+            caminho,
+            HOST_CAMINHO,
+            &[bearer(TOK_ANA)],
+            Some(JSON),
+            if m == "POST" { "{}" } else { "" },
+        )
+        .await;
+        // Etapa 3: sem sessão do app, navegação vai ao lançador do portal; mutação sem a origem
+        // do host único para na trava `C4-05.1`. O `Bearer` do portal não vale aqui.
+        if m == "GET" {
+            assert_eq!(r.status, 303, "{m} {caminho}: {}", texto(&r));
+            assert_eq!(
+                r.h("location"),
+                Some(format!("{ORIGEM_PORTAL}/apps/achados/abrir").as_str())
+            );
+        } else {
+            assert_eq!(r.status, 403, "{m} {caminho}: {}", texto(&r));
+        }
+        assert!(r.h("set-cookie").is_none());
+        assert!(sem_portal(&r), "{caminho}: {}", texto(&r));
+    }
+    // O host de subdomínio do app (do `[apps]` da config, inclusive) não é mais atendido.
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/_nucleo/tema.css",
+        HOST_APP,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 421, "{}", texto(&r));
+    // Etapa 2: lançador, bilhete e troca por caminho.
+    let r = pedir(amb.porta, "GET", "/apps/achados/abrir", &[], None).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        texto(&r).contains("action=\"https://app.exemplo.invalid/achados/_nucleo/entrar\""),
+        "{}",
+        texto(&r)
+    );
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/apps/achados/bilhete",
+        &[bearer(TOK_ANA), origem(), acao()],
+        Some(r#"{"modo_embutido":true}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", texto(&r));
+    assert_eq!(r.codigo(), "hospedagem.embutido_indisponivel");
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/apps/achados/bilhete",
+        &[bearer(TOK_ANA), origem(), acao()],
+        Some(r#"{"caminho_relativo":"/tela"}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let j = r.json();
+    assert_eq!(j["host_destino"], HOST_CAMINHO, "{j}");
+    assert_eq!(j["origem_app"], ORIGEM_CAMINHO, "{j}");
+    assert_eq!(
+        j["destino_url"], "https://app.exemplo.invalid/achados/tela",
+        "{j}"
+    );
+    assert_eq!(
+        j["url_troca"], "https://app.exemplo.invalid/achados/_nucleo/entrar",
+        "{j}"
+    );
+    let b = j["bilhete"].as_str().unwrap().to_owned();
+    let t = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/_nucleo/entrar",
+        HOST_CAMINHO,
+        &[par("Origin", ORIGEM_PORTAL)],
+        Some(FORM),
+        &format!("bilhete={b}"),
+    )
+    .await;
+    assert_eq!(t.status, 303, "{}", texto(&t));
+    assert_eq!(t.h("location"), Some("/achados/tela"));
+    let set = t.h("set-cookie").unwrap_or_default().to_owned();
+    assert!(set.starts_with("__Secure-app_achados="), "{set}");
+    for parte in [
+        "; HttpOnly",
+        "; Secure",
+        "; SameSite=Lax",
+        "; Path=/achados/",
+    ] {
+        assert!(set.contains(parte), "{parte}: {set}");
+    }
+    assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+    // O cookie do app nunca é sessão do portal.
+    let valor = set
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("__Secure-app_achados=")
+        .to_owned();
+    for nome in ["__Secure-app_achados", "__Host-motor_web"] {
+        let r = atual_com(&amb, &format!("{nome}={valor}")).await;
+        assert_eq!(r.status, 401, "{nome}: {}", texto(&r));
+    }
+    // A lista de apps do portal aponta o endereço por caminho.
+    let r = pedir(amb.porta, "GET", "/api/v1/apps", &[bearer(TOK_ANA)], None).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let apps = r.json()["apps"].as_array().cloned().unwrap_or_default();
+    let a = apps
+        .iter()
+        .find(|a| a["slug"] == "achados")
+        .expect("achados na lista");
+    assert_eq!(a["url"], "https://app.exemplo.invalid/achados/", "{a}");
+    assert_eq!(a["origem_app"], ORIGEM_CAMINHO, "{a}");
+}
+
+/// Sessão `__Secure-app_achados` pelo caminho (bilhete de `ana` + troca); devolve `nome=valor`.
+async fn sessao_app_caminho(amb: &Ambiente) -> String {
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/apps/achados/bilhete",
+        &[bearer(TOK_ANA), origem(), acao()],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let b = r.json()["bilhete"].as_str().unwrap().to_owned();
+    let t = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/_nucleo/entrar",
+        HOST_CAMINHO,
+        &[par("Origin", ORIGEM_PORTAL)],
+        Some(FORM),
+        &format!("bilhete={b}"),
+    )
+    .await;
+    assert_eq!(t.status, 303, "{}", texto(&t));
+    biscoito(&t, "__Secure-app_achados=").expect("cookie da sessão do app")
+}
+
+/// App falso no laço local: guarda a cabeça de cada pedido e responde `ok` com cookies, cache e
+/// CSP que o proxy tem de filtrar.
+async fn app_falso() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let ouvinte = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let porta = ouvinte.local_addr().unwrap().port();
+    let vistos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let v = vistos.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = ouvinte.accept().await else {
+                return;
+            };
+            let v = v.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut pedaco = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut pedaco).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&pedaco[..n]),
+                    }
+                }
+                let i = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let cabeca = String::from_utf8_lossy(&buf[..i]).into_owned();
+                let tamanho: usize = cabeca
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, x)| x.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut corpo = buf[i + 4..].to_vec();
+                while corpo.len() < tamanho {
+                    match s.read(&mut pedaco).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => corpo.extend_from_slice(&pedaco[..n]),
+                    }
+                }
+                v.lock().unwrap().push(format!(
+                    "{cabeca}\r\n\r\n{}",
+                    String::from_utf8_lossy(&corpo)
+                ));
+                let resposta = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+                    Set-Cookie: tema=escuro; Path=/\r\n\
+                    Set-Cookie: __Host-x=1; Path=/; Secure\r\n\
+                    Set-Cookie: d=1; Domain=exemplo.invalid\r\n\
+                    Set-Cookie: __Secure-app_outro=z; Path=/outro/\r\n\
+                    Cache-Control: public, max-age=600\r\n\
+                    Content-Security-Policy: default-src 'self'\r\n\
+                    X-Segredo: s\r\nConnection: close, x-segredo\r\n\r\nok";
+                let _ = s.write_all(resposta.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (porta, vistos)
+}
+
+/// Conferência do `x-ratoeira-identidade` copiada do `APPS.md` da Ratoeira ("Identidade: quem é a
+/// pessoa"), como os apps fazem: `payload.assinatura` em base64url sem `=`, HMAC-SHA256 do texto
+/// `payload` com o segredo do app, comparação em tempo constante, `exp` não vencido, `app` igual
+/// ao do app e papel da lista dele. Devolve o JSON do payload.
+fn conferir_identidade_ratoeira(
+    cabecalho: &str,
+    segredo: &str,
+    app: &str,
+    papeis: &[String],
+) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    use hmac::{KeyInit, Mac};
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (payload, assinatura) = cabecalho.split_once('.')?;
+    if payload.contains('=') || assinatura.contains('=') || assinatura.contains('.') {
+        return None;
+    }
+    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(segredo.as_bytes()).ok()?;
+    m.update(payload.as_bytes());
+    m.verify_slice(&b64.decode(assinatura).ok()?).ok()?;
+    let d: serde_json::Value = serde_json::from_slice(&b64.decode(payload).ok()?).ok()?;
+    let agora = servico::util::agora_unix();
+    let exp = d["exp"].as_i64()?;
+    if exp < agora || exp > agora + 60 {
+        return None;
+    }
+    if d["app"] != app || !d["email"].as_str()?.contains('@') {
+        return None;
+    }
+    if !papeis.iter().any(|p| d["papel"] == p.as_str()) {
+        return None;
+    }
+    Some(d)
+}
+
+/// Valor do cabeçalho `nome` (minúsculo) numa cabeça de pedido guardada pelo app falso.
+fn cab_pedido(cabeca: &str, nome: &str) -> Vec<String> {
+    cabeca
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(nome))
+        .map(|(_, v)| v.trim().to_owned())
+        .collect()
+}
+
+/// , etapa 3: proxy reverso do app pelo caminho. O app recebe a URI com o prefixo, a
+/// identidade assinada com o segredo dele, só os cookies próprios e nada que o cliente forje; a
+/// resposta sai com os cookies presos a `/achados/`, sem salto a salto e com os cabeçalhos do
+/// núcleo. Rota pública vai sem sessão, sem identidade e sem cookie; WebSocket fica `501`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_proxy_do_app_pelo_caminho() {
+    use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
+    use nucleo_subir::c4::dominios_e_proxy::TipoRotaPublicaProxy;
+    use nucleo_subir::c4::manifesto_e_acesso::RotaPublicaApp;
+    const SEGREDO: &str = "segredo-do-app-achados-com-mais-de-32-bytes-0123456789";
+
+    let amb = subir().await;
+    hospedagem(&amb, false).await;
+    let (porta, vistos) = app_falso().await;
+    let mut man = manifesto_achados();
+    man.transporte.porta = Some(porta);
+    man.cookies_proprios = vec!["tema".to_owned()];
+    man.rotas_publicas = vec![RotaPublicaApp {
+        prefixo: "/p/".to_owned(),
+        metodos: vec!["GET".to_owned()],
+        tipo: TipoRotaPublicaProxy::LeituraPublica,
+        taxa_max_ip_min: None,
+    }];
+    let segredo_enc = amb
+        .nucleo
+        .cofre
+        .cifrar_no_escopo(&escopo_cofre_app("achados").unwrap(), SEGREDO)
+        .expect("cifrar segredo do app");
+    app_achados_com(&amb, man, segredo_enc).await;
+    hospedagem_por_caminho(&amb).await;
+
+    // Sem sessão: nada chega ao app.
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/tela",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 303, "{}", texto(&r));
+    let r = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/api",
+        HOST_CAMINHO,
+        &[par("Origin", ORIGEM_CAMINHO)],
+        Some(JSON),
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+    assert!(vistos.lock().unwrap().is_empty());
+
+    let sessao = sessao_app_caminho(&amb).await;
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/tela?x=1",
+        HOST_CAMINHO,
+        &[
+            par(
+                "Cookie",
+                &format!("{sessao}; tema=claro; __Host-csrf=1; alheio=2; __Host-motor_web=p"),
+            ),
+            par("X-Forwarded-For", "6.6.6.6"),
+            par("X-Nucleo-Identidade", "forjada.forjada"),
+            par("X-Ratoeira-Identidade", "forjada.forjada"),
+            par("X-Ratoeira-Mensagem", "forjada"),
+            par("Authorization", "Bearer forjado"),
+        ],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(texto(&r), "ok");
+    assert_eq!(
+        r.cab.get("set-cookie").cloned().unwrap_or_default(),
+        vec!["tema=escuro; Path=/achados/".to_owned()]
+    );
+    assert_eq!(r.h("cache-control"), Some("private, no-cache"));
+    let csp = r
+        .cab
+        .get("content-security-policy")
+        .cloned()
+        .unwrap_or_default();
+    assert!(csp.iter().any(|c| c == "default-src 'self'"), "{csp:?}");
+    assert!(
+        csp.iter().any(|c| c.contains("frame-ancestors 'none'")),
+        "{csp:?}"
+    );
+    assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
+    assert!(r.h("x-segredo").is_none());
+
+    let pedido = vistos.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        pedido.starts_with("GET /achados/tela?x=1 HTTP/1.1\r\n"),
+        "{pedido}"
+    );
+    assert_eq!(cab_pedido(&pedido, "cookie"), vec!["tema=claro".to_owned()]);
+    assert!(!pedido.contains("6.6.6.6"), "{pedido}");
+    assert!(!pedido.contains("forjad"), "{pedido}");
+    assert!(cab_pedido(&pedido, "authorization").is_empty(), "{pedido}");
+    assert_eq!(
+        cab_pedido(&pedido, "x-forwarded-prefix"),
+        vec!["/achados".to_owned()]
+    );
+    assert_eq!(
+        cab_pedido(&pedido, "x-forwarded-host"),
+        vec![HOST_CAMINHO.to_owned()]
+    );
+    assert_eq!(
+        cab_pedido(&pedido, "x-nucleo-ip-cliente").len(),
+        1,
+        "{pedido}"
+    );
+    // Etapa 4: só o cabeçalho da Ratoeira; o do núcleo junto dá 401 em parte dos apps.
+    assert!(
+        cab_pedido(&pedido, "x-nucleo-identidade").is_empty(),
+        "{pedido}"
+    );
+    // Etapa 4: a identidade da Ratoeira, conferida com o algoritmo do `APPS.md`, como o app faz.
+    let rat = cab_pedido(&pedido, "x-ratoeira-identidade");
+    assert_eq!(rat.len(), 1, "{pedido}");
+    let d = conferir_identidade_ratoeira(&rat[0], SEGREDO, "/achados", &manifesto_achados().papeis)
+        .expect("x-ratoeira-identidade válida pelo APPS.md");
+    assert_eq!(d["email"], "ana@exemplo.invalid", "{d}");
+    assert_eq!(d["nome"], "Ana", "{d}");
+    assert_eq!(d["papel"], "operador", "{d}");
+    assert!(
+        cab_pedido(&pedido, "x-ratoeira-mensagem").is_empty(),
+        "{pedido}"
+    );
+    // Assinada com outro segredo, a mesma identidade não passa (o teste confere de verdade).
+    assert!(
+        conferir_identidade_ratoeira(
+            &rat[0],
+            "outro-segredo-com-mais-de-32-bytes-000000",
+            "/achados",
+            &manifesto_achados().papeis
+        )
+        .is_none()
+    );
+
+    // Mutação da mesma origem passa, com corpo.
+    let r = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/api/coisa",
+        HOST_CAMINHO,
+        &[
+            par("Cookie", &sessao),
+            par("Origin", ORIGEM_CAMINHO),
+            par("Sec-Fetch-Site", "same-origin"),
+        ],
+        Some(JSON),
+        r#"{"a":1}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let pedido = vistos.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        pedido.starts_with("POST /achados/api/coisa HTTP/1.1\r\n"),
+        "{pedido}"
+    );
+    assert!(pedido.ends_with(r#"{"a":1}"#), "{pedido}");
+
+    // Rota pública: sem sessão, sem identidade e sem cookie nenhum.
+    let antes = vistos.lock().unwrap().len();
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/p/proposta",
+        HOST_CAMINHO,
+        &[par("Cookie", &format!("{sessao}; tema=claro"))],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(r.h("cache-control"), Some("public, max-age=600"));
+    let pedido = vistos.lock().unwrap()[antes].clone();
+    assert!(cab_pedido(&pedido, "cookie").is_empty(), "{pedido}");
+    assert!(
+        cab_pedido(&pedido, "x-nucleo-identidade").is_empty(),
+        "{pedido}"
+    );
+
+    // A sessão do app vale só no host único: no portal ela não é nada.
+    let r = atual_com(&amb, &sessao).await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+
+    // WebSocket de app sem `websocket` no manifesto: `403`, nada chega ao app.
+    let antes = vistos.lock().unwrap().len();
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/ws",
+        HOST_CAMINHO,
+        &[
+            par("Cookie", &sessao),
+            par("Upgrade", "websocket"),
+            par("Origin", ORIGEM_CAMINHO),
+        ],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", texto(&r));
+    assert_eq!(r.codigo(), "app.websocket_desabilitado");
+    assert_eq!(vistos.lock().unwrap().len(), antes);
+}
+
+/// App falso de WebSocket no laço local: guarda os cabeçalhos do handshake e devolve cada
+/// mensagem de texto com `eco:` na frente.
+async fn app_ws_falso() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    let ouvinte = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let porta = ouvinte.local_addr().unwrap().port();
+    let vistos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let v = vistos.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = ouvinte.accept().await else {
+                return;
+            };
+            let v = v.clone();
+            tokio::spawn(async move {
+                // A assinatura é a do `Callback` do tungstenite; o `Err` grande não é nosso.
+                #[allow(clippy::result_large_err)]
+                let guardar = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                    let mut g = v.lock().unwrap();
+                    g.push(("_caminho".to_owned(), req.uri().to_string()));
+                    for (k, val) in req.headers() {
+                        g.push((k.as_str().to_owned(), val.to_str().unwrap_or("").to_owned()));
+                    }
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(s, guardar).await else {
+                    return;
+                };
+                while let Some(Ok(m)) = ws.next().await {
+                    if let Message::Text(t) = m {
+                        let _ = ws.send(Message::text(format!("eco:{}", t.as_str()))).await;
+                    }
+                }
+            });
+        }
+    });
+    (porta, vistos)
+}
+
+/// , etapa 4: a ponte `/_ratoeira/app.js` no host único (com a origem do portal, sem
+/// sessão), as rotas da Ratoeira que dependem do portal dela em `501`, e WebSocket ida e volta
+/// pelo proxy com a trava de origem, a sessão do app e as duas identidades no handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
+    use futures_util::{SinkExt, StreamExt};
+    use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    const SEGREDO: &str = "segredo-do-app-achados-com-mais-de-32-bytes-0123456789";
+
+    let amb = subir().await;
+    hospedagem(&amb, false).await;
+    let (porta, vistos) = app_ws_falso().await;
+    let mut man = manifesto_achados();
+    man.transporte.porta = Some(porta);
+    man.websocket = true;
+    let segredo_enc = amb
+        .nucleo
+        .cofre
+        .cifrar_no_escopo(&escopo_cofre_app("achados").unwrap(), SEGREDO)
+        .expect("cifrar segredo do app");
+    app_achados_com(&amb, man, segredo_enc).await;
+    hospedagem_por_caminho(&amb).await;
+
+    // A ponte dos apps da Ratoeira.
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/_ratoeira/app.js",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        r.h("content-type")
+            .unwrap_or_default()
+            .starts_with("text/javascript")
+    );
+    assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
+    assert!(r.h("set-cookie").is_none());
+    let js = texto(&r);
+    assert!(
+        js.contains(&format!("var PORTAL=\"{ORIGEM_PORTAL}\";")),
+        "{js}"
+    );
+    assert!(js.contains("window.ratoeira="), "{js}");
+    let r = pedir_host(
+        amb.porta,
+        "POST",
+        "/_ratoeira/aviso",
+        HOST_CAMINHO,
+        &[],
+        Some(JSON),
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 501, "{}", texto(&r));
+    assert_eq!(r.codigo(), "hospedagem.ponte_ratoeira_indisponivel");
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/_ratoeira/outra",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+    assert!(sem_portal(&r), "{}", texto(&r));
+
+    let sessao = sessao_app_caminho(&amb).await;
+    let pedido_ws = |origem: Option<&str>, cookie: Option<&str>| {
+        let mut req = format!("ws://{HOST_CAMINHO}/achados/ws?canal=1")
+            .into_client_request()
+            .unwrap();
+        if let Some(o) = origem {
+            req.headers_mut().insert("origin", o.parse().unwrap());
+        }
+        if let Some(c) = cookie {
+            req.headers_mut().insert("cookie", c.parse().unwrap());
+        }
+        req.headers_mut()
+            .insert("x-ratoeira-identidade", "forjada.forjada".parse().unwrap());
+        req
+    };
+    // Origem de outro host, ou sem sessão: recusado antes do app.
+    for (origem, cookie, status) in [
+        (Some(ORIGEM_PORTAL), Some(sessao.as_str()), 403),
+        (None, Some(sessao.as_str()), 403),
+        (Some(ORIGEM_CAMINHO), None, 401),
+    ] {
+        let s = TcpStream::connect(("127.0.0.1", amb.porta)).await.unwrap();
+        match tokio_tungstenite::client_async(pedido_ws(origem, cookie), s).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status().as_u16(), status, "{origem:?} {cookie:?}");
+            }
+            outro => panic!(
+                "esperava recusa {status}: {:?}",
+                outro.map(|(_, r)| r.status())
+            ),
+        }
+    }
+    assert!(vistos.lock().unwrap().is_empty());
+
+    let s = TcpStream::connect(("127.0.0.1", amb.porta)).await.unwrap();
+    let (mut ws, resp) =
+        tokio_tungstenite::client_async(pedido_ws(Some(ORIGEM_CAMINHO), Some(&sessao)), s)
+            .await
+            .expect("WebSocket pelo caminho");
+    assert_eq!(resp.status().as_u16(), 101);
+    ws.send(Message::text("oi")).await.unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("eco em 10 s")
+        .expect("mensagem")
+        .expect("quadro");
+    assert_eq!(m, Message::text("eco:oi"));
+    ws.send(Message::text("de novo")).await.unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m, Message::text("eco:de novo"));
+    let _ = ws.close(None).await;
+
+    let h = vistos.lock().unwrap().clone();
+    let valor = |k: &str| -> Vec<String> {
+        h.iter()
+            .filter(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    assert_eq!(valor("_caminho"), vec!["/achados/ws?canal=1".to_owned()]);
+    assert!(valor("cookie").is_empty(), "{h:?}");
+    let rat = valor("x-ratoeira-identidade");
+    assert_eq!(rat.len(), 1, "{h:?}");
+    assert!(
+        conferir_identidade_ratoeira(&rat[0], SEGREDO, "/achados", &manifesto_achados().papeis)
+            .is_some(),
+        "{h:?}"
+    );
+    assert!(valor("x-nucleo-identidade").is_empty(), "{h:?}");
+    assert_eq!(valor("x-forwarded-prefix"), vec!["/achados".to_owned()]);
+}
+
+/// Assina um aviso no contrato da Ratoeira (`APPS.md`, "Avisar no sino"): base64url sem `=` do
+/// HMAC-SHA256 do corpo cru.
+fn assinar_aviso_ratoeira(segredo: &str, corpo: &str) -> String {
+    use base64::Engine as _;
+    use hmac::{KeyInit, Mac};
+    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(segredo.as_bytes()).unwrap();
+    m.update(corpo.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(m.finalize().into_bytes())
+}
+
+/// Uma conta de pessoa do `/etc/passwd` desta máquina (`uid` 1000..65534), para conferir o `uid`.
+fn conta_linux_do_host() -> Option<(String, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|l| {
+        let mut c = l.split(':');
+        let nome = c.next()?;
+        let uid: u32 = c.nth(1)?.parse().ok()?;
+        let ok = (1000..65534).contains(&uid)
+            && nome.len() >= 2
+            && nome.len() <= 32
+            && nome
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            && nome.as_bytes()[0].is_ascii_lowercase();
+        ok.then(|| (nome.to_owned(), uid))
+    })
+}
+
+/// WebSocket em `/achados/ws` pelo host por caminho, pedindo `permessage-deflate` (o túnel não
+/// negocia extensão: a resposta não a traz).
+async fn ws_pelo_caminho(
+    porta: u16,
+    sessao: &str,
+) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{HOST_CAMINHO}/achados/ws")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("origin", ORIGEM_CAMINHO.parse().unwrap());
+    req.headers_mut().insert("cookie", sessao.parse().unwrap());
+    req.headers_mut().insert(
+        "sec-websocket-extensions",
+        "permessage-deflate".parse().unwrap(),
+    );
+    let s = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+    let (ws, resp) = tokio_tungstenite::client_async(req, s)
+        .await
+        .expect("WebSocket pelo caminho");
+    assert!(resp.headers().get("sec-websocket-extensions").is_none());
+    ws
+}
+
+/// `POST /_ratoeira/aviso` pelo laço local (`Host: 127.0.0.1:<porta>`), assinado como o app.
+async fn aviso_pelo_laco(
+    porta: u16,
+    corpo: String,
+    assinatura: String,
+    extra: Vec<(&'static str, String)>,
+) -> Resp {
+    let mut cab = vec![
+        par("x-ratoeira-app", "achados"),
+        par("x-ratoeira-assinatura", &assinatura),
+    ];
+    cab.extend(extra);
+    pedir_host(
+        porta,
+        "POST",
+        "/_ratoeira/aviso",
+        &format!("127.0.0.1:{porta}"),
+        &cab,
+        Some(JSON),
+        &corpo,
+    )
+    .await
+}
+
+/// , etapa 5: `usuario`/`uid` na identidade da Ratoeira, `POST /_ratoeira/aviso` no laço
+/// (e só nele), teto de quadro WebSocket e túnel que cai na saída do portal, na hora.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
+    use futures_util::{SinkExt, StreamExt};
+    use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
+    use tokio_tungstenite::tungstenite::Message;
+    const SEGREDO: &str = "segredo-do-app-achados-com-mais-de-32-bytes-0123456789";
+
+    let amb = subir().await;
+    hospedagem(&amb, false).await;
+    let (porta_ws, vistos) = app_ws_falso().await;
+    let mut man = manifesto_achados();
+    man.transporte.porta = Some(porta_ws);
+    man.websocket = true;
+    let segredo_enc = amb
+        .nucleo
+        .cofre
+        .cifrar_no_escopo(&escopo_cofre_app("achados").unwrap(), SEGREDO)
+        .expect("cifrar segredo do app");
+    app_achados_com(&amb, man, segredo_enc).await;
+    hospedagem_por_caminho(&amb).await;
+
+    // 1) `usuario` (e `uid`, se a conta existe no host) na identidade da Ratoeira.
+    let conta = conta_linux_do_host();
+    let (usuario, uid) = match &conta {
+        Some((n, u)) => (n.clone(), Some(*u)),
+        None => ("ana_sem_conta".to_owned(), None),
+    };
+    sqlx::query("UPDATE auth_contas SET usuario_so = ?1, uid_so = ?2 WHERE pessoa = 'ana'")
+        .bind(&usuario)
+        .bind(uid.map(i64::from))
+        .execute(amb.nucleo.c4.nucleo())
+        .await
+        .unwrap();
+
+    // Sessão do app aberta a partir da sessão web do portal (a saída do portal a derruba).
+    let set = entrar_ana_portal(&amb).await;
+    let web = set.split(';').next().unwrap().to_owned();
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/apps/achados/bilhete",
+        &[par("Cookie", &web), origem(), acao()],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let b = r.json()["bilhete"].as_str().unwrap().to_owned();
+    let t = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/_nucleo/entrar",
+        HOST_CAMINHO,
+        &[par("Origin", ORIGEM_PORTAL)],
+        Some(FORM),
+        &format!("bilhete={b}"),
+    )
+    .await;
+    assert_eq!(t.status, 303, "{}", texto(&t));
+    let sessao = biscoito(&t, "__Secure-app_achados=").expect("cookie da sessão do app");
+
+    let mut ws = ws_pelo_caminho(amb.porta, &sessao).await;
+    ws.send(Message::text("oi")).await.unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m, Message::text("eco:oi"));
+    {
+        let h = vistos.lock().unwrap().clone();
+        let valor = |k: &str| -> Vec<String> {
+            h.iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert!(valor("sec-websocket-extensions").is_empty(), "{h:?}");
+        let rat = valor("x-ratoeira-identidade");
+        let d = conferir_identidade_ratoeira(
+            rat.last().unwrap(),
+            SEGREDO,
+            "/achados",
+            &manifesto_achados().papeis,
+        )
+        .expect("identidade válida");
+        assert_eq!(d["usuario"], usuario.as_str(), "{d}");
+        match uid {
+            Some(u) => assert_eq!(d["uid"], u, "{d}"),
+            None => assert!(d.get("uid").is_none(), "{d}"),
+        }
+    }
+
+    // 3a) Quadro acima de 1 MiB derruba o túnel; o app não o recebe.
+    ws.send(Message::binary(vec![7u8; 1024 * 1024 + 1]))
+        .await
+        .unwrap();
+    let fim = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(_))) => panic!("o eco não podia voltar"),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(fim.is_ok(), "o túnel devia cair com o quadro grande");
+
+    // 3b) A saída do portal derruba o túnel na hora (não espera os 30 s da reconferência).
+    let mut ws = ws_pelo_caminho(amb.porta, &sessao).await;
+    ws.send(Message::text("ainda")).await.unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m, Message::text("eco:ainda"));
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/sessao-web/sair",
+        &[par("Cookie", &web), origem(), acao()],
+        Some("{}"),
+    )
+    .await;
+    assert!(r.status < 300, "sair: {} {}", r.status, texto(&r));
+    let caiu = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        caiu.is_ok(),
+        "o túnel devia cair em até 5 s depois da saída"
+    );
+
+    // 2) Aviso no contrato da Ratoeira, pelo laço local.
+    let laco = format!("127.0.0.1:{}", amb.porta);
+    let avisar = |corpo: String, assinatura: String, extra: Vec<(&'static str, String)>| {
+        aviso_pelo_laco(amb.porta, corpo, assinatura, extra)
+    };
+    let agora = servico::util::agora_unix();
+    let corpo = format!(
+        r#"{{"para":["ana@exemplo.invalid","ninguem@exemplo.invalid"],"texto":"Nota 153 recusada","detalhe":"CNPJ inválido","grave":true,"caminho":"/notas/153","chave":"nota-153","em":{agora}}}"#
+    );
+    let ass = assinar_aviso_ratoeira(SEGREDO, &corpo);
+    let r = avisar(corpo.clone(), ass.clone(), vec![]).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(
+        r.json(),
+        serde_json::json!({"avisados": ["ana@exemplo.invalid"], "ignorados": ["ninguem@exemplo.invalid"]})
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central WHERE destinatario = 'ana' AND origem_tipo = 'app' AND origem_id = 'achados'",
+    )
+    .fetch_one(amb.nucleo.c4.nucleo())
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    // O mesmo corpo não passa duas vezes.
+    let r = avisar(corpo.clone(), ass.clone(), vec![]).await;
+    assert_eq!(r.status, 409, "{}", texto(&r));
+    // Por papel.
+    let corpo_papel =
+        format!(r#"{{"para":{{"papel":"operador"}},"texto":"Robô parou","em":{agora}}}"#);
+    let r = avisar(
+        corpo_papel.clone(),
+        assinar_aviso_ratoeira(SEGREDO, &corpo_papel),
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        r.json()["avisados"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "ana@exemplo.invalid"),
+        "{}",
+        texto(&r)
+    );
+    // Assinatura de outro segredo, `em` velho e campo desconhecido.
+    let outro = format!(r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{agora}}}"#);
+    let r = avisar(
+        outro.clone(),
+        assinar_aviso_ratoeira("outro-segredo-com-mais-de-32-bytes-000000", &outro),
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+    let velho = format!(
+        r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{}}}"#,
+        agora - 600
+    );
+    let r = avisar(
+        velho.clone(),
+        assinar_aviso_ratoeira(SEGREDO, &velho),
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", texto(&r));
+    let torto = format!(r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{agora},"x":1}}"#);
+    let r = avisar(
+        torto.clone(),
+        assinar_aviso_ratoeira(SEGREDO, &torto),
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", texto(&r));
+    // Fora do laço: com cabeçalho de proxy, pelo soquete da borda, pelo portal: 404. No host
+    // por caminho: 501.
+    let novo = format!(r#"{{"para":"ana@exemplo.invalid","texto":"y","em":{agora}}}"#);
+    let ass_novo = assinar_aviso_ratoeira(SEGREDO, &novo);
+    let r = avisar(
+        novo.clone(),
+        ass_novo.clone(),
+        vec![par("cf-connecting-ip", "203.0.113.9")],
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+    let cab_aviso = [
+        par("x-ratoeira-app", "achados"),
+        par("x-ratoeira-assinatura", &ass_novo),
+    ];
+    let r = pedir_host_proxy(
+        &amb,
+        "POST",
+        "/_ratoeira/aviso",
+        &laco,
+        &cab_aviso,
+        Some(JSON),
+        &novo,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+    let r = pedir_host(
+        amb.porta,
+        "POST",
+        "/_ratoeira/aviso",
+        HOST_CAMINHO,
+        &cab_aviso,
+        Some(JSON),
+        &novo,
+    )
+    .await;
+    assert_eq!(r.status, 501, "{}", texto(&r));
+    // Nada disso gastou o corpo: pelo laço ele ainda passa.
+    let r = avisar(novo, ass_novo, vec![]).await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+}
+
+/// : o portal nunca sai no host por caminho (também pelo soquete do proxy da borda), e o
+/// portal segue no host dele e no loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_portal_nunca_no_host_por_caminho() {
+    let amb = subir().await;
+    hospedagem_por_caminho(&amb).await;
+    for (m, caminho) in [
+        ("GET", "/saude"),
+        ("GET", "/api/v1/apps"),
+        ("GET", "/api/orq/estado"),
+        ("GET", "/api/orq/webhooks/fontes"),
+        ("POST", "/api/v1/auth/entrar"),
+        ("GET", "/_nucleo/tema.css"),
+        ("GET", "/v1/fluxo"),
+        ("GET", "/index.html"),
+    ] {
+        let r = pedir_host(
+            amb.porta,
+            m,
+            caminho,
+            HOST_CAMINHO,
+            &[par("Accept", "text/html"), bearer(TOK_ANA)],
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 404, "{m} {caminho}: {}", texto(&r));
+        assert!(sem_portal(&r), "{caminho}: {}", texto(&r));
+        assert!(r.h("set-cookie").is_none(), "{caminho}");
+    }
+    let r = pedir_host(amb.porta, "GET", "/", HOST_CAMINHO, &[], None, "").await;
+    assert_eq!(r.status, 302, "{}", texto(&r));
+    assert_eq!(r.h("location"), Some("https://portal.exemplo.invalid/"));
+    assert!(sem_portal(&r), "{}", texto(&r));
+    // Pelo soquete do proxy da borda, o mesmo.
+    for caminho in ["/saude", "/api/v1/apps", "/api/orq/estado"] {
+        let r = pedir_host_proxy(
+            &amb,
+            "GET",
+            caminho,
+            HOST_CAMINHO,
+            &[par("X-Forwarded-For", "203.0.113.9")],
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 404, "proxy {caminho}: {}", texto(&r));
+        assert!(sem_portal(&r), "proxy {caminho}: {}", texto(&r));
+    }
+    // O portal segue no host dele e no loopback; outro host continua 421.
+    for host in ["portal.exemplo.invalid", "localhost", "127.0.0.1"] {
+        let r = pedir_host(amb.porta, "GET", "/saude", host, &[], None, "").await;
+        assert_eq!(r.status, 200, "{host}: {}", texto(&r));
+    }
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/saude",
+        "outro.exemplo.invalid",
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 421, "{}", texto(&r));
+}
+
+/// : com o host por caminho irmão (`mesmo_site_aceito`), o cookie do portal é só
+/// `__Host-motor_web` (sem `Domain`, nunca vai ao host por caminho) e não vale lá; mutação no
+/// portal com `Origin` do host por caminho (e `same-site`) dá `403` antes do handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_caminho_e_portal_nao_se_cruzam() {
+    let amb = subir().await;
+    hospedagem_por_caminho(&amb).await;
+    let set = entrar_ana_portal(&amb).await;
+    assert!(set.starts_with("__Host-motor_web="), "{set}");
+    assert!(set.contains("; Secure"), "{set}");
+    assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+    let ck = set.split(';').next().unwrap().to_owned();
+    assert_eq!(atual_com(&amb, &ck).await.status, 200);
+
+    // Portal → host por caminho: o cookie do portal não autentica nada lá.
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/api/v1/sessao-web/atual",
+        HOST_CAMINHO,
+        &[par("Cookie", &ck)],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+    assert!(r.h("set-cookie").is_none());
+
+    // Host por caminho → portal: mutação com `Origin` dele é recusada.
+    for cab in [
+        irmao(ORIGEM_CAMINHO),
+        vec![par("Origin", ORIGEM_CAMINHO), acao()],
+        irmao(ORIGEM_PORTAL),
+    ] {
+        let mut cab = cab;
+        cab.push(("Cookie", ck.clone()));
+        let r = pedir(
+            amb.porta,
+            "POST",
+            "/api/v1/sessao-web/sair",
+            &cab,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{cab:?}: {}", texto(&r));
+        assert_eq!(r.codigo(), "acesso.origem_proibida");
+    }
+    assert_eq!(
+        atual_com(&amb, &ck).await.status,
+        200,
+        "a sessão segue viva"
+    );
+    // Cookie com nome de app ou publicado por caminho nunca é sessão do portal.
+    let valor = ck.trim_start_matches("__Host-motor_web=");
+    for nome in ["__Secure-app_achados", "__Secure-pub_site", "motor_web"] {
+        let r = atual_com(&amb, &format!("{nome}={valor}")).await;
+        assert_eq!(r.status, 401, "{nome}: {}", texto(&r));
+    }
 }

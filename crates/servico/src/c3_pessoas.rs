@@ -296,6 +296,16 @@ pub struct ConfigC3Pessoas {
     /// verificador recusa toda atestação Android e o método `aparelho` fica em `atestacao_ausente`.
     #[serde(default)]
     pub atestacao_android: ConfigAtestacaoAndroid,
+    /// Ações de Nível 3 administrativo que confirmam só com a sessão já logada, sem Passkey
+    /// (decisão do Leo na, detalhada na): o `GET` do desafio
+    /// anuncia `sessao` em `metodos_aceitos` e o `/confirmar` aceita `{"metodo":"sessao"}` só
+    /// quando o `acao_codigo` do desafio casa esta lista. Item terminado em `.` vale como prefixo
+    /// (`"agenda."`); os outros são exatos. Só `[a-z0-9_.-]`, sem item vazio nem `.` sozinho.
+    /// Vazia por padrão: instalação nova continua exigindo a Passkey. Não vale para
+    /// `titular_reauth`. A trilha grava `nivel3_confirmado` com `metodo:
+    /// sessao_sem_passkey_config`.
+    #[serde(default)]
+    pub nivel3_sem_passkey: Vec<String>,
 }
 
 /// `[cadernos.c3_pessoas.atestacao_android]`: o que o verificador de produção do Android aceita.
@@ -404,17 +414,63 @@ impl Default for ConfigC3Pessoas {
             limite_convites_por_ip_15min: LIMITE_CONVITES_POR_IP_PADRAO,
             nivel3_por_aparelho: false,
             atestacao_android: ConfigAtestacaoAndroid::default(),
+            nivel3_sem_passkey: Vec::new(),
         }
     }
 }
 
+/// Teto de itens em `nivel3_sem_passkey` (a lista é curta: uma por ação liberada).
+const NIVEL3_SEM_PASSKEY_MAX: usize = 64;
+
 impl ConfigC3Pessoas {
+    /// A ação `acao_codigo` de um desafio `admin_nivel3` confirma só com a sessão
+    /// (`nivel3_sem_passkey`): item exato, ou prefixo quando o item termina em `.`.
+    pub fn nivel3_sem_passkey_aceita(&self, acao_codigo: &str) -> bool {
+        let acao = acao_codigo.trim();
+        !acao.is_empty()
+            && self.nivel3_sem_passkey.iter().any(|item| {
+                if item.ends_with('.') {
+                    acao.len() > item.len() && acao.starts_with(item.as_str())
+                } else {
+                    acao == item
+                }
+            })
+    }
+
+    fn conferir_nivel3_sem_passkey(&self) -> Result<(), String> {
+        if self.nivel3_sem_passkey.len() > NIVEL3_SEM_PASSKEY_MAX {
+            return Err(format!(
+                "nivel3_sem_passkey: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
+            ));
+        }
+        for item in &self.nivel3_sem_passkey {
+            let valido = !item.is_empty()
+                && item != "."
+                && item.len() <= 64
+                && item.bytes().all(|c| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || c == b'_'
+                        || c == b'.'
+                        || c == b'-'
+                });
+            if !valido {
+                return Err(format!(
+                    "nivel3_sem_passkey: item {item:?} inválido (só [a-z0-9_.-], até 64, sem item \
+                     vazio nem \".\" sozinho; terminado em \".\" vale como prefixo)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Conferência na subida (`Config::conferir`).
     pub fn conferir(&self) -> Result<(), String> {
         if !(1..=10_000).contains(&self.limite_convites_por_ip_15min) {
             return Err("limite_convites_por_ip_15min deve ficar entre 1 e 10000".to_owned());
         }
         self.atestacao_android.conferir()?;
+        self.conferir_nivel3_sem_passkey()?;
         // N3 (parecer R1 da atestação): ligado sem política, o método `aparelho` seria anunciado
         // e nenhum aparelho conseguiria atestar (cada Nível 3 no Android geraria uma chave à toa
         // antes de cair na Passkey). A subida recusa.
@@ -462,8 +518,10 @@ const ACAO_EMAIL_LER: &str = "email_envio.ler";
 const TTL_DESAFIO_S: i64 = 120;
 /// Teto de desafios `admin_nivel3` + `titular_reauth` abertos e no prazo por pessoa.
 const MAX_DESAFIOS_ABERTOS: i64 = 16;
-/// Teto do resumo canônico de um desafio (bytes).
-const RESUMO_MAX: usize = 8 * 1024;
+/// Teto do resumo canônico de um desafio (bytes). 32 KiB cabem o `alvo` de
+/// `POST /api/v1/agenda/aprovar-lote` no teto (100 itens com id de 64, ~17,6 KiB); com
+/// `MAX_DESAFIOS_ABERTOS`, o pior caso por pessoa fica em 512 KiB.
+const RESUMO_MAX: usize = 32 * 1024;
 /// Validade do link de redefinição de senha (o teto da tabela é 1 h).
 const VALIDADE_LINK_S: i64 = 3_600;
 
@@ -2407,14 +2465,15 @@ async fn ler_desafio(
         "acao_hash_sha256": acao_hash,
         "resumo_canonico": resumo,
         "expira_em": expira_em,
-        "metodos_aceitos": metodos_aceitos(srv, tipo),
+        "metodos_aceitos": metodos_aceitos(srv, tipo, acao.as_deref().unwrap_or_default()),
     })))
 }
 
 /// Métodos que o `/confirmar` aceita para o tipo (a Passkey sempre; `aparelho` só com
 /// `[cadernos.c3_pessoas] nivel3_por_aparelho = true`; `senha_totp` só no titular, e mesmo assim
-/// só no navegador e em conta sem Passkey).
-fn metodos_aceitos(srv: &Srv, tipo: TipoDesafioConfirmacao) -> Vec<&'static str> {
+/// só no navegador e em conta sem Passkey; `sessao` só no Nível 3 e só quando a ação do desafio
+/// casa `[cadernos.c3_pessoas] nivel3_sem_passkey`).
+fn metodos_aceitos(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> Vec<&'static str> {
     let mut m = vec!["passkey"];
     if srv.cfg.cadernos.c3_pessoas.nivel3_por_aparelho {
         m.push("aparelho");
@@ -2422,7 +2481,30 @@ fn metodos_aceitos(srv: &Srv, tipo: TipoDesafioConfirmacao) -> Vec<&'static str>
     if tipo == TipoDesafioConfirmacao::TitularReauth {
         m.push("senha_totp");
     }
+    if sessao_aceita(srv, tipo, acao) {
+        m.push("sessao");
+    }
     m
+}
+
+/// Método `sessao`: só `admin_nivel3` e só ação liberada na configuração.
+fn sessao_aceita(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> bool {
+    tipo == TipoDesafioConfirmacao::AdminNivel3
+        && srv.cfg.cadernos.c3_pessoas.nivel3_sem_passkey_aceita(acao)
+}
+
+/// Valor de `metodo` na trilha `nivel3_confirmado` da confirmação só pela sessão.
+pub const METODO_TRILHA_SESSAO_SEM_PASSKEY: &str = "sessao_sem_passkey_config";
+
+/// Método `sessao` fora da lista `nivel3_sem_passkey` (ou no titular): recusa antes de qualquer
+/// efeito.
+fn recusa_metodo_sessao() -> ErroApi {
+    ErroApi::novo(
+        403,
+        "auth.metodo_nao_aceito",
+        "Esta ação exige a Passkey; a confirmação só pela sessão não vale para ela.",
+        false,
+    )
 }
 
 /// Método `aparelho` com a flag desligada: recusa antes de qualquer efeito.
@@ -2558,7 +2640,7 @@ async fn ler_desafio_titular(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoConfirmar {
-    /// `passkey`, `aparelho` ou `senha_totp`.
+    /// `passkey`, `aparelho`, `senha_totp` ou `sessao` (só ação em `nivel3_sem_passkey`).
     metodo: String,
     #[serde(default)]
     resposta_webauthn: Option<passkey::RespostaAutenticacaoPasskey>,
@@ -2824,6 +2906,8 @@ async fn confirmar_desafio(
     let mut passkey_a_consumir = None;
     // M1-WIRE-1b-a: aparelho que assinou (método `aparelho`), para a trilha depois do CAS.
     let mut aparelho_confirmador: Option<String> = None;
+    // Dúvida: confirmado só pela sessão (`sessao`), para a trilha depois do CAS.
+    let mut so_pela_sessao = false;
     let metodo = match pedido.metodo.as_str() {
         "passkey" => {
             let (nativo, _c3cfg) = crate::c3_conta::rp_webauthn(srv)?;
@@ -3060,7 +3144,21 @@ async fn confirmar_desafio(
                 conta_tem_passkey: false,
             }
         }
-        _ => return Err(invalido("metodo deve ser passkey, aparelho ou senha_totp.")),
+        "sessao" => {
+            // As travas de quem pede (passo 1: administradora, acesso completo, aparelho
+            // `admin`) já valeram; aqui só a lista da instalação, contra a ação gravada no
+            // desafio (nunca contra o que o corpo diz). O CAS do C3 reconfere a política.
+            if !sessao_aceita(srv, tipo, &acao) {
+                return Err(recusa_metodo_sessao());
+            }
+            so_pela_sessao = true;
+            MetodoConfirmacao::SessaoSemPasskeyConfig
+        }
+        _ => {
+            return Err(invalido(
+                "metodo deve ser passkey, aparelho, senha_totp ou sessao.",
+            ));
+        }
     };
 
     // 4. CAS do C3 (reconfere a política com o estado real da conta) e a guarda central.
@@ -3122,6 +3220,29 @@ async fn confirmar_desafio(
                 referencia_id: &d.id,
                 codigo_resultado: "ok",
                 detalhe: &json!({ "tipo": rotulo_tipo(tipo), "metodo": "aparelho" }),
+                agora_s: util::agora_unix(),
+            },
+        )
+        .await
+        .map_err(crate::m1_aparelhos::erro)?;
+    }
+    if so_pela_sessao {
+        // Mesma regra do `aparelho`: falha na trilha não guarda a prova (o desafio já foi gasto).
+        let ap_id = aparelho.map(|a| a.0.aparelho_id.as_str()).unwrap_or("");
+        registrar_evento_seguranca(
+            srv.banco.pool_eventos(),
+            EventoSegurancaAparelho {
+                evento_tipo: "nivel3_confirmado",
+                pessoa: &pessoa,
+                aparelho_id: ap_id,
+                familia_id: "",
+                referencia_id: &d.id,
+                codigo_resultado: "ok",
+                detalhe: &json!({
+                    "tipo": rotulo_tipo(tipo),
+                    "metodo": METODO_TRILHA_SESSAO_SEM_PASSKEY,
+                    "acao": acao,
+                }),
                 agora_s: util::agora_unix(),
             },
         )

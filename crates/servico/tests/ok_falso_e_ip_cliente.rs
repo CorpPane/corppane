@@ -143,6 +143,7 @@ async fn subir(ip_cfg: ConfigIpCliente) -> Amb {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
     };
     cfg.cadernos.ip_cliente = ip_cfg;

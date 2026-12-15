@@ -39,6 +39,10 @@ pub const DECLARANDO_MS: i64 = 15 * 60_000;
 pub const PEDIR_DE_NOVO_MS: i64 = 60_000;
 pub const RESERVA_DUVIDA_MS: i64 = 2 * 60_000;
 pub const RECENTE_MS: i64 = 15 * 60_000;
+/// : a resposta da pessoa a uma dúvida de conversa vale até o agente receber. O servidor
+/// tenta entregá-la por um dia (não pelos 15 min de [`RECENTE_MS`] dos pedidos), para que uma
+/// sessão parada, uma máquina fora ou um reinício não a percam calada.
+pub const RECENTE_DUVIDA_MS: i64 = 86_400_000;
 pub const REABRIR_MS: i64 = 2 * 3_600_000;
 pub const TRAVADO_MS: i64 = 20 * 60_000;
 pub const FOLGA_SEGUIU_MS: i64 = 60_000;

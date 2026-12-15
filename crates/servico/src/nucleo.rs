@@ -434,16 +434,16 @@ async fn autenticar_ator_casca(
         }
     };
 
+    // : a espera vai no `Retry-After`, como no filtro de `/api/v1` (a tela repete sozinha
+    // a escrita com chave quando a espera é curta).
     if eh_mutacao(metodo)
-        && !srv
-            .taxa
-            .contar(&ator.pessoa, "escrita", srv.cfg.limites.escritas_por_minuto)
+        && let Err(espera) =
+            srv.taxa
+                .contar_com_espera(&ator.pessoa, "escrita", srv.cfg.limites.escritas_por_minuto)
     {
-        return Err(ErroApi::novo(
-            429,
-            "acesso.taxa_excedida",
+        return Err(crate::seguranca::muitos_em(
             "Escritas por minuto acima do limite.",
-            true,
+            espera,
         ));
     }
 

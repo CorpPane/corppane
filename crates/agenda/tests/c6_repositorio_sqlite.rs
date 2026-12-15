@@ -6237,3 +6237,121 @@ async fn r4_achado_8_e_9_reimportacao_script_aprovado_e_etag_todos_campos_mesmo_
     }
     Ok(())
 }
+
+// DeepSeek 1214 #9 e #10: reimportar com só `nome` (agendado) ou `nome`, `fuso` e `teto_min`
+// (script) mudados na origem aplica a mudança. Antes, o hash de origem não tinha esses campos:
+// a entrada caía em `inalterados` e o item ficava com os valores antigos sem erro nenhum.
+#[tokio::test]
+async fn reimportacao_aplica_nome_fuso_e_teto_mudados_na_origem() -> Res {
+    let amb = abrir_standalone().await?;
+    let pool = amb.repo.pool_nucleo();
+    let redator = RedatorSegredos::novo();
+    inserir_conta(
+        pool,
+        "admin",
+        "administrador",
+        "completo",
+        Some("admin"),
+        Some(1000),
+    )
+    .await?;
+    inserir_area(pool, "infra", "admin").await?;
+
+    let script = EntradaImportacaoScript {
+        origem_chave: "cron:limpa-cache".to_owned(),
+        pessoa: "admin".to_owned(),
+        area_id: Some("infra".to_owned()),
+        slug: "limpa-cache".to_owned(),
+        nome: "Limpa Cache".to_owned(),
+        cron_expr: "0 3 * * *".to_owned(),
+        fuso: "UTC".to_owned(),
+        ligada: true,
+        modo_exec: ModoExecScript::Argv,
+        executavel: "/usr/bin/env".to_owned(),
+        args: vec!["true".to_owned()],
+        comando_shell: String::new(),
+        cwd_rel: "infra".to_owned(),
+        env_nao_secreto: BTreeMap::new(),
+        chaves_refs: Vec::new(),
+        teto_min: Some(10),
+        lote_virada: Some(1),
+    };
+    let agendado = EntradaImportacaoAgendado {
+        origem_chave: "ag:lembrete-1".to_owned(),
+        pessoa: "admin".to_owned(),
+        area_id: Some("infra".to_owned()),
+        conversa_id: Some("conv-ag".to_owned()),
+        agendado_id: None,
+        slug: "lembrete-1".to_owned(),
+        nome: "Lembrete 1".to_owned(),
+        quando: QuandoAgenda::Pontual {
+            quando_epoch_s: T0 + 7200,
+        },
+        fuso: "UTC".to_owned(),
+        de_agente: false,
+        ligada: true,
+        lote_virada: Some(1),
+    };
+    let lote = LoteImportacaoAgenda {
+        rotinas_so: Vec::new(),
+        rotinas_md: Vec::new(),
+        scripts_crontab: vec![script.clone()],
+        agendados: vec![agendado.clone()],
+        chaves_refs: Vec::new(),
+    };
+    let imp1 = amb
+        .repo
+        .importar_lote_agenda(&lote, false, T0 + 10, &redator)
+        .await?;
+    assert_eq!(imp1.importados, 2);
+
+    let lote_mudado = LoteImportacaoAgenda {
+        scripts_crontab: vec![EntradaImportacaoScript {
+            nome: "Limpa Cache Noturno".to_owned(),
+            fuso: "America/Sao_Paulo".to_owned(),
+            teto_min: Some(20),
+            ..script
+        }],
+        agendados: vec![EntradaImportacaoAgendado {
+            nome: "Lembrete de fechamento".to_owned(),
+            ..agendado
+        }],
+        ..lote
+    };
+    let ensaio = amb
+        .repo
+        .importar_lote_agenda(&lote_mudado, true, T0 + 20, &redator)
+        .await?;
+    assert_eq!((ensaio.atualizados, ensaio.inalterados), (2, 0));
+    let imp2 = amb
+        .repo
+        .importar_lote_agenda(&lote_mudado, false, T0 + 30, &redator)
+        .await?;
+    assert_eq!((imp2.atualizados, imp2.inalterados), (2, 0));
+
+    let (nome_s, fuso_s, teto_s): (String, String, i64) = sqlx::query_as(
+        "SELECT nome, fuso, teto_min FROM agenda_itens \
+          WHERE pessoa = 'admin' AND tipo = 'script' AND slug = 'limpa-cache'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        (nome_s.as_str(), fuso_s.as_str(), teto_s),
+        ("Limpa Cache Noturno", "America/Sao_Paulo", 20)
+    );
+    let nome_a: String = sqlx::query_scalar(
+        "SELECT nome FROM agenda_itens \
+          WHERE pessoa = 'admin' AND tipo = 'agendado' AND slug = 'lembrete-1'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(nome_a, "Lembrete de fechamento");
+
+    // E a mesma origem de novo volta a ser `inalterados`.
+    let imp3 = amb
+        .repo
+        .importar_lote_agenda(&lote_mudado, false, T0 + 40, &redator)
+        .await?;
+    assert_eq!((imp3.atualizados, imp3.inalterados), (0, 2));
+    Ok(())
+}

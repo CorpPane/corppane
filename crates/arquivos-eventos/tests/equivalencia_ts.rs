@@ -635,6 +635,101 @@ fn oraculos_ts_tarefas() -> Res {
 }
 
 #[tokio::test]
+async fn recibo_com_registro_que_falha_ainda_cria_o_item_na_caixa() -> Res {
+    let dir = TempDir::new()?;
+    let bancos = abrir_conjunto_bancos(dir.path()).await?;
+    let ger = GerenciadorTarefas::novo(
+        dir.path(),
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        OndeTarefa::Vps,
+    )?;
+    let p = pessoa_padrao();
+    let area = area_padrao();
+    let agora = 1_764_300_000_000i64;
+    ger.importar_retrato(
+        retrato_exemplo(
+            vec![tarefa_exemplo(
+                "base-20261128",
+                "Base",
+                StatusTarefa::Prontas,
+            )],
+            agora,
+        ),
+        Some(&area.id),
+        "ana",
+        agora,
+    )?;
+    let (ped_id, _id) = ger
+        .criar(
+            &p,
+            &area,
+            EntradaCriarTarefa {
+                titulo: "Com caixa".to_owned(),
+                objetivo: "Criar e mandar fazer".to_owned(),
+                proxima: None,
+                escopo: None,
+                autorizacao: None,
+                prioridade: None,
+                id: None,
+                fazer: true,
+                texto: None,
+            },
+            agora + 10,
+        )
+        .await?;
+
+    // O INSERT no registro do eventos.db passa a falhar.
+    sqlx::query(
+        "CREATE TRIGGER registro_falha BEFORE INSERT ON registro BEGIN SELECT RAISE(ABORT, 'eventos.db fora'); END",
+    )
+    .execute(&bancos.eventos.pool)
+    .await?;
+    let recibo = ReciboTarefa {
+        tipo: "recibo-tarefa".to_owned(),
+        pedido: ped_id.clone(),
+        ok: true,
+        status: Some("prontas".to_owned()),
+        erro: None,
+        aviso: None,
+    };
+    let chamadas = AtomicUsize::new(0);
+    let primeiro = ger
+        .aplicar_recibo(&recibo, agora + 20, |_e, _a, _t, _c| {
+            chamadas.fetch_add(1, Ordering::SeqCst);
+            async { Ok(77) }
+        })
+        .await;
+    assert_eq!(primeiro.err().map(|e| e.status), Some(500));
+
+    // O executor reenvia o recibo com o eventos.db de volta.
+    sqlx::query("DROP TRIGGER registro_falha")
+        .execute(&bancos.eventos.pool)
+        .await?;
+    let reenvio = ger
+        .aplicar_recibo(&recibo, agora + 30, |_e, _a, _t, _c| {
+            chamadas.fetch_add(1, Ordering::SeqCst);
+            async { Ok(78) }
+        })
+        .await?;
+    assert!(!reenvio, "o reenvio de um recibo já aplicado é no-op");
+    assert_eq!(
+        chamadas.load(Ordering::SeqCst),
+        1,
+        "o item da Caixa tem que ser criado uma vez"
+    );
+    let lista = ger.lista(&p, &area, agora + 40).await?;
+    let ped = lista
+        .pedidos
+        .iter()
+        .find(|x| x.id == ped_id)
+        .ok_or("pedido ausente")?;
+    assert_eq!(ped.estado, "feito");
+    assert_eq!(ped.item, Some(77));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tarefas_ciclo_retrato_criar_recibo_fazer_anotar_desbloquear_cancelar_e_teto() -> Res {
     let dir = TempDir::new()?;
     let bancos = abrir_conjunto_bancos(dir.path()).await?;

@@ -7,6 +7,9 @@
 // devolve só o `desafio_id` confirmado. Senha e código são lidos no envio e zerados.
 // WIRE-1b-a (main 4a3afef): o GET do desafio devolve `metodos_aceitos` (passkey sempre; senha_totp só
 // no titular; aparelho só com a flag da instalação) e o diálogo oferece só o que vier nessa lista.
+// Dúvida: `sessao` vem só no Nível 3 e só para ação que a instalação liberou em
+// `[cadernos.c3_pessoas] nivel3_sem_passkey`; aí o diálogo mostra só um botão comum (Aprovar, Virar
+// ou Confirmar) que manda `{metodo:"sessao"}`. Sem `sessao`, nada muda.
 
 import { h, botao } from '../dom.js';
 import { chamar, novaChave } from '../api.js';
@@ -74,6 +77,19 @@ export function metodosDoDesafio(tipo, aceitos) {
   return { passkey: tem('passkey'), senha: titular && tem('senha_totp'), aparelho: tem('aparelho') };
 }
 
+/** O servidor liberou confirmar só com a sessão (Nível 3, ação em `nivel3_sem_passkey`). */
+export function sessaoAceita(tipo, aceitos) {
+  return tipo === 'admin_nivel3' && Array.isArray(aceitos) && aceitos.includes('sessao');
+}
+
+/** Rótulo do botão de confirmar só com a sessão, pela ação do desafio. */
+export function rotuloSessao(acaoCodigo) {
+  const a = String(acaoCodigo || '');
+  if (a === 'agenda.dono_lote') return 'Virar';
+  if (a.endsWith('.aprovar') || a.endsWith('.aprovar_lote') || a === 'aprovar_lote') return 'Aprovar';
+  return 'Confirmar';
+}
+
 /** Mensagens claras para os erros do /confirmar. */
 export function textoErroDesafio(e) {
   if (e && e.codigo === 'auth.metodo_aparelho_desligado') return 'A confirmação pelo aparelho está desligada nesta instalação. Use a Passkey.';
@@ -122,6 +138,8 @@ export async function obterDesafio(tipo, acao) {
   let lido = {};
   try { lido = obj((await chamar(`${rota}/${enc(id)}`)).dados); } catch { lido = {}; }
   const metodos = metodosDoDesafio(tipo, lido.metodos_aceitos);
+  const soSessao = sessaoAceita(tipo, lido.metodos_aceitos);
+  const acaoCodigo = String(lido.acao_codigo || d.acao_codigo || obj(acao).acao_codigo || '');
   const resumo = lido.resumo_canonico !== undefined ? lido.resumo_canonico : d.resumo_canonico;
   const expiraEm = lido.expira_em || d.expira_em;
   const temSenha = metodos.senha;
@@ -140,7 +158,14 @@ export async function obterDesafio(tipo, acao) {
     const enviar = (corpo) => chamar(urlConfirmar, { metodo: 'POST', corpo, chave: novaChave() });
     const concluir = () => { feito = id; dlg.close(); };
 
-    const btPasskey = !metodos.passkey ? null : botao('Confirmar com Passkey', { classe: 'primario', 'data-acao': 'desafio-passkey' }, async () => {
+    // Ação liberada sem Passkey: só o botão comum, que manda {metodo:"sessao"}.
+    const btSessao = soSessao ? botao(rotuloSessao(acaoCodigo), { classe: 'primario', 'data-acao': 'desafio-sessao' }, async () => {
+      erro.hidden = true;
+      btSessao.disabled = true;
+      try { await enviar({ metodo: 'sessao' }); concluir(); } catch (e) { mostrarErro(e); } finally { btSessao.disabled = false; }
+    }) : null;
+
+    const btPasskey = soSessao || !metodos.passkey ? null : botao('Confirmar com Passkey', { classe: 'primario', 'data-acao': 'desafio-passkey' }, async () => {
       erro.hidden = true;
       btPasskey.disabled = true;
       try {
@@ -170,21 +195,24 @@ export async function obterDesafio(tipo, acao) {
       titulo: tipo === 'admin_nivel3' ? 'Confirmar ação de administrador' : 'Confirmar que é você',
       classe: 'n4t-dlg',
       corpo: [
-        h('p.apoio', tipo === 'admin_nivel3'
+        h('p.apoio', soSessao
+          ? 'Confira o resumo do que vai acontecer e confirme.'
+          : tipo === 'admin_nivel3'
           ? 'Ação de Nível 3: confira o resumo que o servidor montou e confirme com a tua Passkey. Código do autenticador sozinho não vale aqui.'
           : temSenha ? 'Confira o resumo e confirme com a tua Passkey ou, se ainda não tem uma, com a senha atual e o código do autenticador.'
             : 'Confira o resumo e confirme com a tua Passkey.'),
         blocoResumo(resumo),
-        metodos.aparelho ? h('p.apoio', { 'data-metodo': 'aparelho' }, 'Também dá para confirmar no aparelho pareado, pelo app.') : null,
-        !metodos.passkey && !temSenha ? h('p.alerta', 'Nenhum método de confirmação disponível neste navegador.') : null,
+        metodos.aparelho && !soSessao ? h('p.apoio', { 'data-metodo': 'aparelho' }, 'Também dá para confirmar no aparelho pareado, pelo app.') : null,
+        !soSessao && !metodos.passkey && !temSenha ? h('p.alerta', 'Nenhum método de confirmação disponível neste navegador.') : null,
         expiraEm ? h('p.apoio', 'Vale por mais ', contagem(expiraEm, () => { erro.hidden = false; erro.textContent = 'O desafio venceu. Feche e tente de novo.'; }), '.') : null,
         temSenha ? h('div.form-grade', h('label.rotulo', 'Senha atual', senha), h('label.rotulo', 'Código do autenticador', totp)) : null,
         erro,
       ],
-      rodape: [botao('Cancelar', { 'data-acao': 'desafio-cancelar' }, () => dlg.close()), btSenha, btPasskey].filter(Boolean),
+      rodape: [botao('Cancelar', { 'data-acao': 'desafio-cancelar' }, () => dlg.close()), btSenha, btPasskey, btSessao].filter(Boolean),
       aoFechar: () => resolver(feito),
     });
     // Métodos oferecidos, para o teste e para quem inspeciona a tela.
-    dlg.setAttribute('data-metodos', [metodos.passkey && 'passkey', temSenha && 'senha_totp', metodos.aparelho && 'aparelho'].filter(Boolean).join(' '));
+    dlg.setAttribute('data-metodos', soSessao ? 'sessao'
+      : [metodos.passkey && 'passkey', temSenha && 'senha_totp', metodos.aparelho && 'aparelho'].filter(Boolean).join(' '));
   });
 }

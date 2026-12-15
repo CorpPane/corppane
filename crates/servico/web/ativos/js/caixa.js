@@ -9,12 +9,12 @@ import {
 } from './multiAgente.js';
 import {
   estado, ouvir, emitir, souDonoOuAutorizado, atualizarSessao, pendentesDaSessao, sessaoParada,
-  sessaoFixada, sessaoNaoLida, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever,
+  sessaoFixada, sessaoNaoLida, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever, nomeMaquina, rotuloNo,
 } from './estado.js';
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from './api.js';
 import { avisar } from './dialogos.js';
 import { blocoErro, sincronizarPonteComp } from './conversa.js';
-import { esqueleto, textoBusca, ordenarSessoes, mesmosFilhos } from './vistas.js';
+import { esqueleto, textoBusca, ordenarSessoes, mesmosFilhos, rotularAgente } from './vistas.js';
 import {
   ROTULO_ESTADO, ROTULO_CONEXAO, ROTULO_CLASSE_MODO, txt, tempoRelativo, resumoPasta, bytesUtf8, LIMITE_TEXTO,
   textoGastoCurto, dicaGasto,
@@ -30,12 +30,6 @@ const SUBVISTAS_CAIXA = [
   ['parou', 'Parou ou erro', (s) => sessaoParada(s)],
   ['concluidos', 'Concluídos', (s) => s.estado === 'fechada'],
 ];
-
-function nomeMaquina(noId) {
-  if (!noId) return '';
-  const n = estado.nos.find((x) => x && x.no === noId);
-  return (n && txt(n.maquina)) || txt(noId);
-}
 
 function chaveAgente(s) {
   return txt(s && s.agente) || txt(s && s.sessao) || 'agente';
@@ -345,7 +339,7 @@ export class VistaCaixa {
     const atual = this.selNo.value;
     limpar(this.selNo,
       nos.length
-        ? nos.map((n) => h('option', { value: n.no }, `${txt(n.maquina) || n.no} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`))
+        ? nos.map((n) => h('option', { value: n.no }, `${rotuloNo(n) || n.no} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`))
         : h('option', { value: '' }, 'Sem máquina'),
     );
     const esc = nos.find((n) => n.no === atual) || nos.find((n) => n.estado_conexao === 'conectado') || nos[0];
@@ -716,7 +710,7 @@ export class VistaCaixa {
     const st = s.estado || 'livre';
     const animar = st !== 'fechada';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
-    c.agNome.textContent = [txt(s.agente, 'Agente'), txt(s.modelo)].filter(Boolean).join(' · ');
+    rotularAgente(c.agNome, s);
     c.hora.textContent = tempoRelativo(s.ultima_atividade);
     if (s.ultima_atividade) c.hora.setAttribute('datetime', s.ultima_atividade);
     c.led.className = `led estado-${st}`;

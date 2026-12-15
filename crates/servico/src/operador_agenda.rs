@@ -14,15 +14,21 @@
 //!   especificação na transação e recusa se divergir do gravado. Qualquer outro é recusado com
 //!   `script.mudou_desde_importacao` (o motivo vai em `detalhes`). `--ensaiar` lista item, slug e
 //!   sha256 de cada um, com o que faria.
-//! - `lote virar --lote N`: vira do motor antigo para o novo os itens do lote ainda no antigo, em
-//!   blocos de até 200 (o teto da rota), cada bloco com a sua prova.
+//! - `lote virar --lote N [--item <id>[,<id>…]]`: vira do motor antigo para o novo os itens do
+//!   lote ainda no antigo, em blocos de até 200 (o teto da rota), cada bloco com a sua prova. Com
+//!   `--item` (Leo), só os ids dados: id fora do lote ou que não está no antigo
+//!   recusa tudo antes de qualquer prova; a prova cobre só esses ids.
 
 use std::sync::Arc;
 
-use nucleo_agenda::c6::execucao::{EstadoAprovacaoScript, validar_chave_env_nao_secreto};
+use nucleo_agenda::c6::execucao::{
+    EstadoAprovacaoScript, validar_chave_env_nao_secreto, validar_env_nao_secreto,
+};
 use nucleo_agenda::c6::fontes_e_bastidores::{DonoMotor, FonteAgenda};
 use nucleo_agenda::c6::redacao::RedatorSegredos;
-use nucleo_agenda::c6::repositorio::{ItemImportadoC6, NovoScriptC6};
+use nucleo_agenda::c6::repositorio::{
+    ItemAgendaRegistro, ItemImportadoC6, NovoScriptC6, ScriptAgendaRegistro,
+};
 use serde_json::{Value, json};
 
 use crate::Srv;
@@ -320,57 +326,9 @@ pub(crate) async fn scripts_chaves(
     ensaiar: bool,
 ) -> Result<Value, ErroApi> {
     let nucleo = nucleo_de(srv)?;
-    let item_id = dados["item"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/item"))?;
     let nomes = nomes_de_chaves(dados)?;
-    let item = nucleo
-        .c6
-        .obter_item(item_id)
-        .await
-        .map_err(erro_c6)?
-        .ok_or_else(|| ErroApi::novo(404, "recurso.nao_encontrado", "Item inexistente.", false))?;
-    let (acao_editar, acao_aprovacao) = match item.tipo {
-        FonteAgenda::Script => (ACAO_EDITAR_SCRIPT, ACAO_APROVAR_SCRIPT),
-        FonteAgenda::RotinaAgente => (ACAO_EDITAR_GATE_ROTINA, ACAO_APROVAR_ROTINA),
-        _ => {
-            return Err(ErroApi::novo(
-                409,
-                "script.tipo_sem_chaves_pelo_operador",
-                "Só script ou rotina com gate_cmd recebe chaves pelo operador.",
-                false,
-            ));
-        }
-    };
-    if !item.pessoa.trim().eq_ignore_ascii_case(pessoa.trim()) {
-        return Err(ErroApi::proibido(
-            "O item é de outra pessoa; as chaves saem do cofre do dono.",
-        ));
-    }
-    let atual = nucleo
-        .c6
-        .obter_script(&item.id)
-        .await
-        .map_err(erro_c6)?
-        .ok_or_else(|| {
-            if item.tipo == FonteAgenda::RotinaAgente {
-                ErroApi::novo(
-                    409,
-                    "rotina.sem_gate_cmd",
-                    "Rotina sem gate_cmd: não há comando que receba chaves.",
-                    false,
-                )
-            } else {
-                ErroApi::novo(
-                    409,
-                    "script.sem_especificacao",
-                    "Item sem script gravado.",
-                    false,
-                )
-            }
-        })?;
+    let alvo = alvo_do_operador(&nucleo, pessoa, dados, "chaves").await?;
+    let AlvoScript { item, atual, .. } = &alvo;
     let ausentes = chaves_ausentes(&nucleo, &item.pessoa, &nomes).await?;
     if !ausentes.is_empty() {
         return Err(ErroApi::novo(
@@ -397,45 +355,9 @@ pub(crate) async fn scripts_chaves(
             "muda": !ja_feito,
         }));
     }
-    let spec = NovoScriptC6 {
-        item_id: item.id.clone(),
-        modo_exec: atual.modo_exec,
-        executavel: atual.executavel.clone(),
-        args: atual.args.clone(),
-        comando_shell: atual.comando_shell.clone(),
-        cwd_rel: atual.cwd_rel.clone(),
-        env_nao_secreto: atual.env_nao_secreto.clone(),
-        chaves_refs: nomes.clone(),
-        codigo_vazia: atual.codigo_vazia,
-    };
-    // Mesmo `alvo` do `PATCH /agenda/scripts/{id}` (na rotina, com a ação de edição do gate).
-    let alvo_editar = json!({
-        "item_id": item.id,
-        "etag_base": item.etag,
-        "script": {
-            "modo_exec": spec.modo_exec.as_str(),
-            "executavel": spec.executavel,
-            "args": spec.args,
-            "comando_shell": spec.comando_shell,
-            "cwd_rel": spec.cwd_rel,
-            "env_nao_secreto": spec.env_nao_secreto,
-            "chaves_refs": spec.chaves_refs,
-            "codigo_vazia": spec.codigo_vazia,
-        },
-    });
-    crate::c3_pessoas::prova_nivel3_operador_local(srv, &nucleo, pessoa, acao_editar, &alvo_editar)
-        .await?;
-    let proposta = nucleo
-        .c6
-        .salvar_proposta_script(&spec, crate::util::agora_unix())
-        .await
-        .map_err(erro_c6)?;
-    let hash = proposta.hash_exec_sha256.to_ascii_lowercase();
-    let alvo = json!({ "item_id": item.id, "hash_exec_sha256": hash });
-    let prova =
-        crate::c3_pessoas::prova_nivel3_operador_local(srv, &nucleo, pessoa, acao_aprovacao, &alvo)
-            .await?;
-    let script = aprovar_script_com_prova(srv, &nucleo, &item.id, pessoa, &prova, &hash).await?;
+    let mut spec = alvo.spec_atual();
+    spec.chaves_refs = nomes;
+    let (hash, script) = regravar_e_reaprovar(srv, &nucleo, pessoa, &alvo, &spec).await?;
     Ok(json!({
         "ok": true,
         "item_id": item.id,
@@ -450,7 +372,382 @@ pub(crate) async fn scripts_chaves(
     }))
 }
 
-/// `lote virar --lote N [--ensaiar]`: do motor antigo para o novo.
+/// Item do C6 com a especificação gravada e as ações do Nível 3 que a editam e aprovam.
+struct AlvoScript {
+    item: ItemAgendaRegistro,
+    atual: ScriptAgendaRegistro,
+    acao_editar: &'static str,
+    acao_aprovacao: &'static str,
+}
+
+impl AlvoScript {
+    /// A especificação gravada, como ponto de partida da edição.
+    fn spec_atual(&self) -> NovoScriptC6 {
+        let a = &self.atual;
+        NovoScriptC6 {
+            item_id: self.item.id.clone(),
+            modo_exec: a.modo_exec,
+            executavel: a.executavel.clone(),
+            args: a.args.clone(),
+            comando_shell: a.comando_shell.clone(),
+            cwd_rel: a.cwd_rel.clone(),
+            env_nao_secreto: a.env_nao_secreto.clone(),
+            chaves_refs: a.chaves_refs.clone(),
+            codigo_vazia: a.codigo_vazia,
+        }
+    }
+}
+
+/// `--item` de `scripts chaves|env`: script, ou rotina de agente com `gate_cmd`, da própria
+/// pessoa do operador (as chaves saem do cofre do dono; o env segue a mesma regra), com a
+/// especificação gravada. `oque` entra só no código e na mensagem da recusa de tipo.
+async fn alvo_do_operador(
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    dados: &Value,
+    oque: &str,
+) -> Result<AlvoScript, ErroApi> {
+    let item_id = dados["item"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/item"))?;
+    let item = nucleo
+        .c6
+        .obter_item(item_id)
+        .await
+        .map_err(erro_c6)?
+        .ok_or_else(|| ErroApi::novo(404, "recurso.nao_encontrado", "Item inexistente.", false))?;
+    let (acao_editar, acao_aprovacao) = match item.tipo {
+        FonteAgenda::Script => (ACAO_EDITAR_SCRIPT, ACAO_APROVAR_SCRIPT),
+        FonteAgenda::RotinaAgente => (ACAO_EDITAR_GATE_ROTINA, ACAO_APROVAR_ROTINA),
+        _ => {
+            return Err(ErroApi::novo(
+                409,
+                &format!("script.tipo_sem_{oque}_pelo_operador"),
+                &format!("Só script ou rotina com gate_cmd recebe {oque} pelo operador."),
+                false,
+            ));
+        }
+    };
+    if !item.pessoa.trim().eq_ignore_ascii_case(pessoa.trim()) {
+        return Err(ErroApi::proibido(
+            "O item é de outra pessoa; o operador só mexe em item da própria pessoa (as chaves saem do cofre do dono).",
+        ));
+    }
+    let atual = nucleo
+        .c6
+        .obter_script(&item.id)
+        .await
+        .map_err(erro_c6)?
+        .ok_or_else(|| {
+            if item.tipo == FonteAgenda::RotinaAgente {
+                ErroApi::novo(
+                    409,
+                    "rotina.sem_gate_cmd",
+                    &format!("Rotina sem gate_cmd: não há comando que receba {oque}."),
+                    false,
+                )
+            } else {
+                ErroApi::novo(
+                    409,
+                    "script.sem_especificacao",
+                    "Item sem script gravado.",
+                    false,
+                )
+            }
+        })?;
+    Ok(AlvoScript {
+        item,
+        atual,
+        acao_editar,
+        acao_aprovacao,
+    })
+}
+
+/// Grava `spec` e reaprova pela regra da, sem Passkey: a edição passa pela prova Nível 3
+/// do operador sobre o mesmo `alvo` do `PATCH /agenda/scripts/{id}` (na rotina, a ação de edição
+/// do gate), o C6 grava a proposta (zera o selo, recalcula o hash) e a aprovação passa pela prova
+/// de aprovação sobre `{ item_id, hash_exec_sha256 }`. Devolve o hash novo e o script aprovado.
+async fn regravar_e_reaprovar(
+    srv: &Arc<Srv>,
+    nucleo: &Arc<NucleoDominio>,
+    pessoa: &str,
+    alvo: &AlvoScript,
+    spec: &NovoScriptC6,
+) -> Result<(String, ScriptAgendaRegistro), ErroApi> {
+    let item = &alvo.item;
+    let alvo_editar = json!({
+        "item_id": item.id,
+        "etag_base": item.etag,
+        "script": {
+            "modo_exec": spec.modo_exec.as_str(),
+            "executavel": spec.executavel,
+            "args": spec.args,
+            "comando_shell": spec.comando_shell,
+            "cwd_rel": spec.cwd_rel,
+            "env_nao_secreto": spec.env_nao_secreto,
+            "chaves_refs": spec.chaves_refs,
+            "codigo_vazia": spec.codigo_vazia,
+        },
+    });
+    crate::c3_pessoas::prova_nivel3_operador_local(
+        srv,
+        nucleo,
+        pessoa,
+        alvo.acao_editar,
+        &alvo_editar,
+    )
+    .await?;
+    let proposta = nucleo
+        .c6
+        .salvar_proposta_script(spec, crate::util::agora_unix())
+        .await
+        .map_err(erro_c6)?;
+    let hash = proposta.hash_exec_sha256.to_ascii_lowercase();
+    let alvo_aprovar = json!({ "item_id": item.id, "hash_exec_sha256": hash });
+    let prova = crate::c3_pessoas::prova_nivel3_operador_local(
+        srv,
+        nucleo,
+        pessoa,
+        alvo.acao_aprovacao,
+        &alvo_aprovar,
+    )
+    .await?;
+    let script = aprovar_script_com_prova(srv, nucleo, &item.id, pessoa, &prova, &hash).await?;
+    Ok((hash, script))
+}
+
+/// Código de recusa de variável que parece segredo (pelo nome ou pelo valor).
+pub const ENV_PARECE_SEGREDO: &str = "script.env_parece_segredo";
+/// Teto de entradas em `--env` e em `--remover` num pedido (o total do mapa segue o teto do C6,
+/// `MAX_ENV_ENTRADAS`, conferido por `validar_env_nao_secreto` no mapa final).
+const MAX_ENV_POR_PEDIDO: usize = 32;
+/// Pedaços de nome que dizem segredo: esses vão por `scripts chaves`, do cofre.
+const NOME_DE_SEGREDO: &[&str] = &[
+    "TOKEN",
+    "KEY",
+    "SECRET",
+    "SEGREDO",
+    "PASS",
+    "SENHA",
+    "COOKIE",
+    "AUTH",
+    "CRED",
+    "PRIVAT",
+    "SESSION",
+    "SESSAO",
+    "BEARER",
+    "JWT",
+    "SIGNATURE",
+    "ASSINATURA",
+];
+
+fn erro_parece_segredo(item: &str, chave: &str, pelo: &str) -> ErroApi {
+    ErroApi::novo(
+        409,
+        ENV_PARECE_SEGREDO,
+        &format!(
+            "A variável {chave} parece segredo (pelo {pelo}); nada foi gravado. Guarde no cofre e use scripts chaves."
+        ),
+        false,
+    )
+    .com_detalhes(json!({ "item_id": item, "chave": chave, "pelo": pelo }))
+}
+
+/// Nome de variável que o executor aceitaria em `env_nao_secreto` (formato, protegidas,
+/// `NUCLEO_*` e `ORQ_RUNTIME`). O motivo vai sem o valor.
+fn nome_env_valido(n: &str) -> Result<(), ErroApi> {
+    if let Err(e) = validar_chave_env_nao_secreto(n) {
+        return Err(ErroApi::invalido(&e.mensagem));
+    }
+    if n == "ORQ_RUNTIME" {
+        return Err(ErroApi::invalido(&format!(
+            "Sobrescrita da variável protegida '{n}' é proibida."
+        )));
+    }
+    Ok(())
+}
+
+/// `--env K=V[,K2=V2]`: a vírgula separa entradas só quando vem antes de `NOME=`; fora disso
+/// ela é parte do valor (`LISTA=a,b,c` vale). Nome repetido é recusado.
+fn entradas_env(bruto: &str) -> Result<Vec<(String, String)>, ErroApi> {
+    let mut entradas: Vec<(String, String)> = Vec::new();
+    for pedaco in bruto.split(',') {
+        let par = pedaco.split_once('=').filter(|(k, _)| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+        if let Some((k, v)) = par {
+            entradas.push((k.to_owned(), v.to_owned()));
+            continue;
+        }
+        match entradas.last_mut() {
+            Some((_, v)) => {
+                v.push(',');
+                v.push_str(pedaco);
+            }
+            None => {
+                return Err(ErroApi::invalido(
+                    "--env leva NOME=valor[,OUTRO=valor] (nome em ^[A-Z0-9_]{1,64}$).",
+                ));
+            }
+        }
+    }
+    for (i, (k, _)) in entradas.iter().enumerate() {
+        if entradas[..i].iter().any(|(x, _)| x == k) {
+            return Err(ErroApi::invalido(&format!("--env repete {k}.")));
+        }
+    }
+    Ok(entradas)
+}
+
+/// `scripts env --item <id> --env K=V[,K2=V2] [--remover K[,K2]] [--ensaiar]`: grava
+/// `env_nao_secreto` do script (ou do `gate_cmd` da rotina) e reaprova pelo mesmo caminho do
+/// `scripts chaves` (edição `agenda.script.editar` ou `agenda.rotina.gate.editar`, depois a
+/// aprovação). Só valor que não é segredo: nome com cara de segredo (`TOKEN`, `KEY`, `SECRET`,
+/// `PASS`, `SENHA`, `COOKIE`, `AUTH`, `CRED`…) ou valor que o redator do C6 mascara (PEM, URL com
+/// credencial, Bearer, JWT, prefixo de chave conhecido) dá `409 script.env_parece_segredo`, sem
+/// gravar e sem repetir o valor na resposta. `--env` sobrescreve o nome, `--remover` tira; o mapa
+/// final passa por `validar_env_nao_secreto` (até 64 entradas, 8 KiB por valor, 64 KiB no total).
+/// Repetir o mesmo mapa num item aprovado não grava de novo (`muda: false`).
+pub(crate) async fn scripts_env(
+    srv: &Arc<Srv>,
+    pessoa: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let nucleo = nucleo_de(srv)?;
+    let texto = |nome: &str| {
+        dados[nome]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let novas = match texto("env") {
+        Some(b) => entradas_env(b)?,
+        None => Vec::new(),
+    };
+    let remover: Vec<String> = texto("remover")
+        .map(|b| {
+            b.split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if novas.is_empty() && remover.is_empty() {
+        return Err(ErroApi::invalido(
+            "Use --env NOME=valor[,OUTRO=valor] e/ou --remover NOME[,OUTRO].",
+        ));
+    }
+    if novas.len() > MAX_ENV_POR_PEDIDO || remover.len() > MAX_ENV_POR_PEDIDO {
+        return Err(ErroApi::invalido(&format!(
+            "--env e --remover levam até {MAX_ENV_POR_PEDIDO} nomes cada."
+        )));
+    }
+    let item_id = texto("item").unwrap_or("");
+    for n in remover.iter().chain(novas.iter().map(|(k, _)| k)) {
+        nome_env_valido(n)?;
+    }
+    for (k, _) in &novas {
+        if remover.contains(k) {
+            return Err(ErroApi::invalido(&format!(
+                "{k} está em --env e em --remover."
+            )));
+        }
+        if NOME_DE_SEGREDO.iter().any(|p| k.contains(p)) {
+            return Err(erro_parece_segredo(item_id, k, "nome"));
+        }
+    }
+    let redator = RedatorSegredos::novo();
+    for (k, v) in &novas {
+        if redator.redigir(v).segredos_redigidos_qtd > 0 {
+            return Err(erro_parece_segredo(item_id, k, "valor"));
+        }
+    }
+    let alvo = alvo_do_operador(&nucleo, pessoa, dados, "env").await?;
+    let atual = &alvo.atual;
+    let mut env = atual.env_nao_secreto.clone();
+    for n in &remover {
+        env.remove(n);
+    }
+    for (k, v) in novas {
+        env.insert(k, v);
+    }
+    if let Err(e) = validar_env_nao_secreto(&env) {
+        return Err(ErroApi::invalido(&e.mensagem));
+    }
+    let nomes = |m: &std::collections::BTreeMap<String, String>| -> Vec<String> {
+        m.keys().cloned().collect()
+    };
+    let ja_feito =
+        atual.env_nao_secreto == env && atual.estado_aprovacao == EstadoAprovacaoScript::Aprovado;
+    let item = &alvo.item;
+    if ensaiar || ja_feito {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": ensaiar,
+            "item_id": item.id,
+            "slug": item.slug,
+            "tipo": item.tipo.as_str(),
+            "env_antes": nomes(&atual.env_nao_secreto),
+            "env_depois": nomes(&env),
+            "estado_aprovacao": atual.estado_aprovacao.as_str(),
+            "sha256": atual.hash_exec_sha256,
+            "muda": !ja_feito,
+        }));
+    }
+    let mut spec = alvo.spec_atual();
+    spec.env_nao_secreto = env;
+    let (hash, script) = regravar_e_reaprovar(srv, &nucleo, pessoa, &alvo, &spec).await?;
+    Ok(json!({
+        "ok": true,
+        "item_id": item.id,
+        "slug": item.slug,
+        "tipo": item.tipo.as_str(),
+        "env_antes": nomes(&atual.env_nao_secreto),
+        "env_depois": nomes(&script.env_nao_secreto),
+        "sha256_antes": atual.hash_exec_sha256,
+        "sha256": hash,
+        "muda": true,
+        "script": visao_script_publica(&script),
+    }))
+}
+
+/// `--item <id>[,<id>…]` do `lote virar`: ids sem repetição, na ordem dada; `None` sem
+/// o campo. Campo presente sem nenhum id, ou id fora de `[A-Za-z0-9_-]{1,128}`, recusa.
+fn itens_escolhidos(dados: &Value) -> Result<Option<Vec<String>>, ErroApi> {
+    let bruto = match dados.get("item") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| ErroApi::invalido("--item leva ids separados por vírgula."))?,
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in bruto.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let valido = id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valido {
+            return Err(ErroApi::invalido(
+                "--item leva ids de item da agenda separados por vírgula.",
+            ));
+        }
+        if !ids.iter().any(|x| x == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Err(ErroApi::invalido("--item sem nenhum id."));
+    }
+    Ok(Some(ids))
+}
+
+/// `lote virar --lote N [--item <id>[,<id>…]] [--ensaiar]`: do motor antigo para o novo.
 pub(crate) async fn lote_virar(
     srv: &Arc<Srv>,
     pessoa: &str,
@@ -459,16 +756,57 @@ pub(crate) async fn lote_virar(
 ) -> Result<Value, ErroApi> {
     let nucleo = nucleo_de(srv)?;
     let lote = lote_de(dados)?.ok_or_else(|| ErroApi::invalido("--lote N é obrigatório."))?;
+    let escolhidos = itens_escolhidos(dados)?;
     let (de, para) = (DonoMotor::Antigo, DonoMotor::Novo);
     let itens = nucleo
         .c6
         .listar_itens_importados(Some(lote), None)
         .await
         .map_err(erro_c6)?;
-    let no_antigo: Vec<&ItemImportadoC6> = itens
+    let mut no_antigo: Vec<&ItemImportadoC6> = itens
         .iter()
         .filter(|it| it.dono_motor == de.as_str())
         .collect();
+    if let Some(ids) = &escolhidos {
+        // Tudo ou nada: um id fora do lote, ou que não está no motor antigo, recusa o pedido
+        // inteiro antes de qualquer prova (nada vira pela metade).
+        let fora_do_lote: Vec<&str> = ids
+            .iter()
+            .filter(|id| !itens.iter().any(|it| &it.item_id == *id))
+            .map(String::as_str)
+            .collect();
+        if !fora_do_lote.is_empty() {
+            return Err(ErroApi::novo(
+                400,
+                "agenda.item_fora_do_lote",
+                "Há --item que não é deste lote.",
+                false,
+            )
+            .com_detalhes(json!({ "lote": lote, "item_ids": fora_do_lote })));
+        }
+        let fora_do_antigo: Vec<Value> = ids
+            .iter()
+            .filter(|id| !no_antigo.iter().any(|it| &it.item_id == *id))
+            .map(|id| {
+                let dono = itens
+                    .iter()
+                    .find(|it| &it.item_id == id)
+                    .map(|it| it.dono_motor.as_str())
+                    .unwrap_or_default();
+                json!({ "item_id": id, "dono_motor": dono })
+            })
+            .collect();
+        if !fora_do_antigo.is_empty() {
+            return Err(ErroApi::novo(
+                409,
+                "agenda.item_fora_do_antigo",
+                "Há --item que já não está no motor antigo.",
+                false,
+            )
+            .com_detalhes(json!({ "lote": lote, "itens": fora_do_antigo })));
+        }
+        no_antigo.retain(|it| ids.contains(&it.item_id));
+    }
     let pendentes: Vec<Value> = no_antigo
         .iter()
         .filter(|it| {
@@ -495,6 +833,7 @@ pub(crate) async fn lote_virar(
                 }))
                 .collect::<Vec<_>>(),
             "ja_no_novo": itens.iter().filter(|it| it.dono_motor == para.as_str()).count(),
+            "so_itens": escolhidos,
             "scripts_sem_aprovacao": pendentes,
             "agendador_ligado": srv.cfg.cadernos.c6_agenda.agendador_ligado,
         }));
@@ -524,6 +863,7 @@ pub(crate) async fn lote_virar(
         "lote": lote,
         "de": de.as_str(),
         "para": para.as_str(),
+        "so_itens": escolhidos,
         "trocados": trocados,
     }))
 }

@@ -39,6 +39,40 @@ export const ALLOWLIST_HIGIENE = Object.freeze({
 });
 
 /**
+ * Exceção P14 da camada de compatibilidade com os apps e páginas da Ratoeira (Leo,
+ * 14/12/2026, opção A: os 10 apps T5 e as 31 páginas rodam no CorpPane sem reescrita).
+ * Vale só nestes arquivos, só nas regras listadas e só para os nomes do contrato:
+ * `/_ratoeira/`, `X-Ratoeira-*`, `window.ratoeira`, `ratoeira-play.json` e os nomes que
+ * o mesmo contrato usa (`data-ratoeira-tema`, separador `ratoeira-aviso` do HMAC,
+ * `ratoeira-segredo`). P10 e os demais P14 (`/opt/ratoeira`, porta 6768, `curl | sh`...)
+ * seguem barrados nesses arquivos.
+ */
+export const EXCECAO_P14_COMPAT = Object.freeze({
+  arquivos: Object.freeze({
+    "crates/servico/src/c4_apps.rs": "Importa e serve os apps T5 descritos por ratoeira-play.json",
+    "crates/servico/src/c4_caminho.rs": "Roteia /_ratoeira/* para a ponte dos apps",
+    "crates/servico/src/c4_ponte_ratoeira.rs": "Ponte do contrato dos apps (app.js, window.ratoeira, X-Ratoeira-*)",
+    "crates/servico/src/c4_proxy_caminho.rs": "Proxy por caminho dos apps T5 com os cabeçalhos do contrato",
+    "crates/servico/src/operador_local.rs": "publicado criar --de-ratoeira lê o ratoeira-play.json",
+    "crates/servico/src/seguranca.rs": "Aviso de /_ratoeira/* fora do host por caminho",
+    "crates/subir/src/c4/publicados.rs": "Página ao vivo recusa servir o ratoeira-play.json da pasta (#6352)",
+    "crates/subir/src/c4/repositorio.rs": "Identidade x-ratoeira-identidade da compatibilidade (#6166)",
+  }),
+  regras: Object.freeze(new Set(["p14_rota_ratoeira", "p14_header_ratoeira", "p14_window_ratoeira", "p14_artefato_ratoeira"])),
+  encontrado:
+    /^(?:\/_ratoeira|window\.ratoeira|x-ratoeira-(?:[a-z-]*)|ratoeira-(?:play(?:\.json\.?)?|app|assinatura|identidade|aviso|segredo|tema))$/i,
+});
+
+/** A violação cai na exceção P14 de compatibilidade (arquivo, regra e nome do contrato)? */
+export function cobertaPelaExcecaoP14Compat(rel, regraId, encontrado) {
+  return (
+    Object.prototype.hasOwnProperty.call(EXCECAO_P14_COMPAT.arquivos, rel) &&
+    EXCECAO_P14_COMPAT.regras.has(regraId) &&
+    EXCECAO_P14_COMPAT.encontrado.test(encontrado)
+  );
+}
+
+/**
  * Regras de higiene (P10) e desacoplamento runtime (P14).
  * Calibrado a (uso interno): NÃO barra paleta/cores do tema interno.
  */
@@ -118,6 +152,15 @@ export const BASELINE_RUST_8AC1380 = Object.freeze({
   "crates/shell-rapido/src/confinado.rs": Object.freeze({
     unsafe: 7,
     nota: "Exceção #1821: só o módulo confinado::cru do executor confinado do shell rápido (7 blocos)",
+  }),
+  // Exceção nova, aprovada pelo Leo (14/12/2026, repassada pela coordenação),
+  // como a: FFI Win32
+  // da casca desktop, isolado em `crates/desktop-win32/src/ffi.rs`, cada bloco com `// SAFETY:`
+  // (clippy `undocumented_unsafe_blocks` e `multiple_unsafe_ops_per_block` em deny). `lib.rs`
+  // do mesmo crate segue em zero.
+  "crates/desktop-win32/src/ffi.rs": Object.freeze({
+    unsafe: 26,
+    nota: "Exceção #6183 (Leo #5637, 14/12/2026): só o módulo ffi do crate desktop-win32 (26 blocos, um por chamada Win32)",
   }),
   "src/agentes.rs": Object.freeze({
     expect: 1,
@@ -960,6 +1003,7 @@ export function verificarHigiene(raiz) {
   const arquivos = coletarArquivosHigiene(raiz);
   const violacoes = [];
   const ignoradosAllowlist = [];
+  const excecaoP14Compat = [];
 
   for (const cheio of arquivos) {
     const rel = normalizarRel(raiz, cheio);
@@ -986,7 +1030,9 @@ export function verificarHigiene(raiz) {
       for (let idx = 0; idx < linhasAlvo.length; idx++) {
         const linha = linhasAlvo[idx];
         const m = regra.re.exec(linha);
-        if (m) {
+        if (m && cobertaPelaExcecaoP14Compat(rel, regra.id, m[0])) {
+          excecaoP14Compat.push({ arquivo: rel, linha: idx + 1, regra: regra.id, encontrado: m[0] });
+        } else if (m) {
           violacoes.push({
             regra: regra.id,
             grupo: regra.grupo,
@@ -1009,6 +1055,7 @@ export function verificarHigiene(raiz) {
       paleta_interna_permitida: true,
     },
     allowlist_aplicada: ignoradosAllowlist,
+    excecao_p14_compat: excecaoP14Compat,
     violacoes,
   };
 }
@@ -2281,7 +2328,7 @@ function imprimirRelatorioTexto(rel) {
   const s = (ok) => (ok ? "PASSOU" : "FALHOU");
 
   console.log(`Gate P10/P14 (${rel.root}) -> ${s(rel.ok)}`);
-  console.log(`  1. Higiene #805/P14: ${s(hig.ok)} (${hig.arquivos_verificados} arquivos, ${hig.violacoes.length} violações, ${hig.allowlist_aplicada.length} na allowlist)`);
+  console.log(`  1. Higiene #805/P14: ${s(hig.ok)} (${hig.arquivos_verificados} arquivos, ${hig.violacoes.length} violações, ${hig.allowlist_aplicada.length} na allowlist, ${hig.excecao_p14_compat.length} na exceção P14 de compatibilidade #5654)`);
   for (const v of hig.violacoes) {
     console.log(`     - [${v.grupo}/${v.regra}] ${v.arquivo}:${v.linha} (${v.encontrado}) -> ${v.trecho}`);
   }

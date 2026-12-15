@@ -245,6 +245,44 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
     });
   });
 
+  test("3b. Exceção P14 de compatibilidade (#5654): só nos arquivos listados, só nos nomes do contrato", () => {
+    comTempDir("gate-p10-compat-", (dir) => {
+      montarFixtureLimpo(dir);
+      // Coberto: arquivo da lista + nomes do contrato.
+      escrever(
+        dir,
+        "crates/servico/src/c4_ponte_ratoeira.rs",
+        [
+          'pub const ROTA: &str = "/_ratoeira/app.js";',
+          'pub const CAB: &str = "x-ratoeira-assinatura";',
+          'pub const JANELA: &str = "window.ratoeira";',
+          'pub const DESCRITOR: &str = "ratoeira-play.json";',
+          "",
+        ].join("\n"),
+      );
+      const ok = rodarGate(["--root", dir, "--json"]);
+      assert.equal(ok.status, 0, `esperado exit 0:\n${ok.stdout}\n${ok.stderr}`);
+      const hig = ok.json.secoes.higiene_p10_p14;
+      assert.equal(hig.violacoes.length, 0);
+      assert.ok(hig.excecao_p14_compat.length >= 4, "os 4 nomes do contrato vão para a exceção, não somem");
+
+      // Não coberto: outro P14 no mesmo arquivo, P10 no mesmo arquivo e o mesmo nome fora da lista.
+      escrever(
+        dir,
+        "crates/servico/src/c4_ponte_ratoeira.rs",
+        ['pub const ROTA: &str = "/_ratoeira/app.js";', 'pub const LEGADO: &str = "/opt/ratoeira/bin/motor";', 'pub const X: &str = "agentes.chat";', ""].join("\n"),
+      );
+      escrever(dir, "crates/servico/src/outro.rs", ['pub const ROTA: &str = "/_ratoeira/app.js";', ""].join("\n"));
+      const r = rodarGate(["--root", dir, "--json"]);
+      assert.equal(r.status, 1, `esperado exit 1:\n${r.stdout}`);
+      const v = r.json.secoes.higiene_p10_p14.violacoes;
+      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.regra === "p14_opt_ratoeira"), "/opt/ratoeira segue barrado no arquivo da exceção");
+      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.grupo === "P10"), "P10 segue barrado no arquivo da exceção");
+      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/outro.rs" && x.regra === "p14_rota_ratoeira"), "/_ratoeira fora da lista segue barrado");
+      assert.ok(!v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.regra === "p14_rota_ratoeira"));
+    });
+  });
+
   test("3. Caso negativo (a): strings e acoplamento proibidos P10/P14 em produção retornam exit 1", () => {
     comTempDir("gate-p10-higiene-", (dir) => {
       montarFixtureLimpo(dir);
@@ -505,6 +543,26 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
         rBin.json.secoes.rust_e_csp.violacoes[0].arquivo,
         "crates/shell-rapido/src/bin/shell-rapido-worker.rs",
       );
+    });
+
+    // Exceção: só `crates/desktop-win32/src/ffi.rs` tem teto de unsafe (26); o `lib.rs`
+    // do mesmo crate (a API segura) continua em zero.
+    comTempDir("gate-p10-desktop-win32-unsafe-", (dir) => {
+      montarFixtureLimpo(dir);
+      const bloco = "    unsafe { f(); }\n";
+      const fonte = (n) => `pub fn g() {\n${bloco.repeat(n)}}\n`;
+      escrever(dir, "crates/desktop-win32/src/ffi.rs", fonte(26));
+      const rNoTeto = rodarGate(["--root", dir, "--json"]);
+      assert.equal(rNoTeto.status, 0, "26 blocos no ffi.rs ficam no teto da exceção #6183");
+
+      escrever(dir, "crates/desktop-win32/src/ffi.rs", fonte(27));
+      assert.equal(rodarGate(["--root", dir, "--json"]).status, 1, "o 27º bloco passa do teto");
+
+      escrever(dir, "crates/desktop-win32/src/ffi.rs", fonte(26));
+      escrever(dir, "crates/desktop-win32/src/lib.rs", fonte(1));
+      const rLib = rodarGate(["--root", dir, "--json"]);
+      assert.equal(rLib.status, 1, "unsafe na API segura não está coberto pela exceção");
+      assert.equal(rLib.json.secoes.rust_e_csp.violacoes[0].arquivo, "crates/desktop-win32/src/lib.rs");
     });
   });
 

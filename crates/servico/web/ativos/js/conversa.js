@@ -11,14 +11,14 @@ import { api, chamar, Intencao, ErroApi, mensagemAmigavel, enc, resultadoDe, ret
 import { Fluxo } from './sse.js';
 import {
   estado, emitir, ouvir, registrarPermissao, permissaoDeEvento, encerrarPermissao, pendentesDaSessao, atualizarSessao,
-  podeEscrever,
+  podeEscrever, nomeMaquina,
 } from './estado.js';
 import { criarCartaoPermissao } from './permissao.js';
 import { renderFerramenta } from './ferramenta.js';
 import { confirmar, avisar, abrirDialogo } from './dialogos.js';
 import {
   ROTULO_ESTADO, ROTULO_FIM, ROTULO_CLASSE_MODO, txt, horaCurta, dataHora, milhar, tokensCurto, bytesUtf8,
-  LIMITE_TEXTO, LIMITE_CORPO, resumoPasta, dolar, custoAproximado, gastoEfetivo, textoGastoCurto, dicaGasto,
+  LIMITE_TEXTO, LIMITE_CORPO, resumoPasta, dolar, dolarTurno, tokensResumo, pctSemana, custoAproximado, gastoEfetivo, textoGastoCurto, dicaGasto,
 } from './util.js';
 
 export const LOTE_RENDER = 24;
@@ -34,33 +34,29 @@ const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame 
 export const PAUSA_AVATARES_ROLAGEM_MS = 180;
 export const FLUXO_RESERVA_MS = 500;
 
+/** Linha do fim de turno: "Fim do turno · 45 mil tokens · US$ 0,82 · 0,4% da semana (20x)". */
 export function textoDivisor(motivo, tokens, custoTurno = null) {
   const rotulo = (typeof motivo === 'string' && Object.hasOwn(ROTULO_FIM, motivo) && ROTULO_FIM[motivo]) || 'Fim do turno';
   const partes = [rotulo];
+  const ct = custoTurno && typeof custoTurno === 'object' ? custoTurno : null;
   if (Number.isFinite(tokens)) {
-    partes.push(`${milhar(tokens)} tokens`);
-  } else if (custoTurno && Number.isFinite(Number(custoTurno.tokens_total)) && Number(custoTurno.tokens_total) > 0) {
-    partes.push(`${milhar(Number(custoTurno.tokens_total))} tokens`);
+    partes.push(`${tokensResumo(tokens)} tokens`);
+  } else if (ct && Number.isFinite(Number(ct.tokens_total)) && Number(ct.tokens_total) > 0) {
+    partes.push(`${tokensResumo(Number(ct.tokens_total))} tokens`);
   }
-  if (custoTurno && typeof custoTurno === 'object') {
-    const orig = txt(custoTurno.origem_custo);
-    const usd = Number.isFinite(Number(custoTurno.custo_usd))
-      ? Number(custoTurno.custo_usd)
-      : Number.isFinite(Number(custoTurno.custo_micros))
-        ? Number(custoTurno.custo_micros) / 1e6
+  if (ct) {
+    const orig = txt(ct.origem_custo);
+    const usd = Number.isFinite(Number(ct.custo_usd))
+      ? Number(ct.custo_usd)
+      : Number.isFinite(Number(ct.custo_micros))
+        ? Number(ct.custo_micros) / 1e6
         : NaN;
     if (orig === 'indisponivel') {
       partes.push('sem preço');
     } else if (Number.isFinite(usd) && (usd > 0 || orig === 'informado' || orig === 'estimado' || orig === 'misto' || orig === 'parcial')) {
-      partes.push(dolar(usd, { aproximado: custoAproximado(orig) }));
-    }
-    const cl = Number(custoTurno.tokens_cache_lida) || 0;
-    if (cl > 0) {
-      const base = (Number(custoTurno.tokens_entrada) || 0) + cl + (Number(custoTurno.tokens_cache_gravada) || 0);
-      if (base > 0) {
-        const pct = Math.round((cl / base) * 100);
-        if (pct > 0) partes.push(`cache ${pct}%`);
-      }
+      partes.push(dolarTurno(usd, { aproximado: custoAproximado(orig) }));
+      const pct = pctSemana(ct.pct_semana_20x);
+      if (pct) partes.push(`${pct} da semana (20x)`);
     }
   }
   return partes.join(' · ');
@@ -285,8 +281,7 @@ export class Conversa {
     this.elTitulo.textContent = this.tituloTexto();
     this.elLed.className = `led estado-${st}`;
     this.elEstado.textContent = ROTULO_ESTADO[st] || txt(st);
-    const noInfo = estado.nos.find((x) => x && x.no === this.info.no);
-    const maqNome = (noInfo && txt(noInfo.maquina)) || txt(this.info.no);
+    const maqNome = nomeMaquina(this.info.no);
     const meta = [txt(this.info.agente), resumoPasta(this.info.pasta), maqNome].filter(Boolean).join(' · ');
     this.elMeta.textContent = meta;
     definirEstadoAvatar(this.avatar, st, { animar: st !== 'fechada' });
@@ -484,7 +479,18 @@ export class Conversa {
 
   async dialogoContexto() {
     const { abrirDialogoGastoSessao } = await import('./lazy/gasto-dialogo.js');
-    return abrirDialogoGastoSessao({ info: this.info, uso: this.uso || {}, origem: this.btUso });
+    return abrirDialogoGastoSessao({ info: this.info, uso: this.uso || {}, origem: this.btUso, turno: this.ultimoTurnoComGasto() });
+  }
+
+  /** Último turno com gasto do servidor (para o cache % e o % da semana no diálogo). */
+  ultimoTurnoComGasto() {
+    const mapa = this.info.gasto && this.info.gasto.por_turno;
+    if (!mapa || typeof mapa !== 'object') return null;
+    for (let i = this.itens.length - 1; i >= 0; i--) {
+      const it = this.itens[i];
+      if (it && it.tipo === 'divisor' && it.turno && Object.hasOwn(mapa, it.turno)) return mapa[it.turno];
+    }
+    return null;
   }
 
   async encerrarSessao() {
@@ -1013,6 +1019,8 @@ export class Conversa {
         const tipo = d.de === 'raciocinio' ? 'raciocinio' : 'prosa';
         const ultimo = this.itens[this.itens.length - 1];
         const mesmaMsg = ultimo && ultimo.tipo === tipo && ultimo.turno === turno && (!d.mensagem || !ultimo.mensagem || ultimo.mensagem === d.mensagem);
+        // : raciocínio vazio (bloco só com assinatura) não abre "Raciocínio" sem nada dentro
+        if (!mesmaMsg && tipo === 'raciocinio' && !txt(d.texto).trim()) break;
         if (mesmaMsg) {
           ultimo.texto += txt(d.texto);
           if (d.mensagem) ultimo.mensagem = d.mensagem;

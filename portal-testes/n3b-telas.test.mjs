@@ -288,6 +288,28 @@ describe('Consumo, Máquinas e Busca', () => {
     raiz.remove();
   });
 
+  test('Leo #5828: Consumo › Conversas mostra o modelo curto ao lado do símbolo, com o id inteiro na dica', async () => {
+    const C = await import(js('lazy/n3b-consumo.js'));
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/gasto': { por_pedido: [
+        { sessao: 's-ag', titulo: 'Catálogo', agente: 'antigravity', modelo: 'antigravity/gemini-4-hydrogen', gasto: { tokens_total: 9000 } },
+        { sessao: 's-cl', titulo: 'Revisão', agente: 'claude', modelo: 'claude-opus-5-5', gasto: { tokens_total: 5000 } },
+      ] },
+    });
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    v.definirSubvista('conversas');
+    await assentar();
+    const celulas = [...raiz.querySelectorAll('td.n3b-col-autor')];
+    assert.equal(celulas.length, 2);
+    const rot = celulas.map((c) => c.querySelector('span[title]'));
+    assert.deepEqual(rot.map((x) => x && x.textContent), ['hydrogen', 'Opus 5.5']);
+    assert.equal(rot[0].getAttribute('title'), 'antigravity · antigravity/gemini-4-hydrogen');
+    assert.equal(celulas[0].querySelector('[data-sim-agente]').getAttribute('data-sim-agente'), 'antigravity');
+    raiz.remove();
+  });
+
   test('Máquinas: pontos de 7 dias viram séries SVG', async () => {
     const M = await import(js('lazy/n3b-maquinas.js'));
     const pts = M.pontosDe({ pontos: [{ em: '2026-12-05T02:00:00Z', cpu_pct: 50, ram_pct: 70, disco_pct: 30, rede_rx_bps: 10, rede_tx_bps: 5 }, { em: '2026-12-05T01:00:00Z', cpu_pct: 90, ram_pct: 60, disco_pct: 30, rede_rx_bps: 0, rede_tx_bps: 0 }] });

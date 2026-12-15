@@ -16,11 +16,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::sistema::ponte::{Atual as Local, PonteLocal};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::armazenamento::agora_ms;
@@ -28,9 +29,101 @@ use crate::caminhos::{self, Pastas};
 use crate::http;
 use crate::nucleo::Motor;
 
+struct EntradaPronta {
+    tx: watch::Sender<Option<Instant>>,
+    // Mantém ao menos um receptor vivo para que `tx.send(None | Some(_))` sempre atualize
+    // o estado compartilhado mesmo antes de `aguardar_ferramentas_prontas` assinar o canal.
+    _rx: watch::Receiver<Option<Instant>>,
+}
+
+type MapaProntas = HashMap<(String, String), EntradaPronta>;
+
 fn tarefas() -> &'static Mutex<HashMap<String, Vec<AbortHandle>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<AbortHandle>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prontas() -> &'static Mutex<MapaProntas> {
+    static P: OnceLock<Mutex<MapaProntas>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Zera o sinal de `tools/list` ao reiniciar ou trocar o perfil do agente.
+pub fn reiniciar_prontidao(sessao: &str) {
+    let g = prontas().lock().expect("prontas");
+    for ((s, _), entrada) in g.iter() {
+        if s == sessao {
+            let _ = entrada.tx.send(None);
+        }
+    }
+}
+
+fn limpar_prontidao(sessao: &str) {
+    prontas()
+        .lock()
+        .expect("prontas")
+        .retain(|(s, _), _| s != sessao);
+}
+
+/// Aguarda `tools/list` nas pontes MCP ativas da sessão, mais curta folga local para
+/// o cliente ACP registrar as ferramentas antes do primeiro `session/prompt`.
+pub async fn aguardar_ferramentas_prontas(
+    sessao: &str,
+    servidores: &[String],
+    limite: Duration,
+) -> bool {
+    aguardar_ferramentas_prontas_com_folga(sessao, servidores, limite, Duration::from_millis(150))
+        .await
+}
+
+async fn aguardar_ferramentas_prontas_com_folga(
+    sessao: &str,
+    servidores: &[String],
+    limite: Duration,
+    folga: Duration,
+) -> bool {
+    let mut rx_lista: Vec<watch::Receiver<Option<Instant>>> = {
+        let g = prontas().lock().expect("prontas");
+        servidores
+            .iter()
+            .filter_map(|srv| {
+                g.get(&(sessao.to_owned(), srv.clone()))
+                    .map(|entrada| entrada.tx.subscribe())
+            })
+            .collect()
+    };
+    if rx_lista.is_empty() {
+        return true;
+    }
+    let esperar_todos = async {
+        let mut ultimo_t: Option<Instant> = None;
+        for rx in &mut rx_lista {
+            match rx.wait_for(Option::is_some).await {
+                Ok(guard) => {
+                    if let Some(t) = *guard {
+                        ultimo_t = Some(match ultimo_t {
+                            Some(prev) => prev.max(t),
+                            None => t,
+                        });
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(ultimo_t)
+    };
+    match tokio::time::timeout(limite, esperar_todos).await {
+        Ok(Some(ultimo_t)) => {
+            if let Some(t) = ultimo_t {
+                let restante = folga.saturating_sub(t.elapsed());
+                if !restante.is_zero() {
+                    tokio::time::sleep(restante).await;
+                }
+            }
+            true
+        }
+        Ok(None) | Err(_) => false,
+    }
 }
 
 pub fn caminho_soquete(pastas: &Pastas, sessao: &str, servidor: &str) -> PathBuf {
@@ -46,6 +139,14 @@ pub fn iniciar(m: Arc<Motor>, sessao: &str, servidor: &str) -> std::io::Result<(
     let p = caminho_soquete(&m.pastas, sessao, servidor);
     let ouvinte = Local::ouvir(&p)?;
     let chave = (sessao.to_owned(), servidor.to_owned());
+    let (tx_pronta, rx_pronta) = watch::channel(None);
+    prontas().lock().expect("prontas").insert(
+        chave.clone(),
+        EntradaPronta {
+            tx: tx_pronta,
+            _rx: rx_pronta,
+        },
+    );
     let m2 = m.clone();
     let c2 = chave.clone();
     let aceitar = tokio::spawn(async move {
@@ -83,6 +184,7 @@ pub fn guardar_tarefa(sessao: &str, t: AbortHandle) {
 
 /// Desliga as pontes da sessão e apaga os soquetes.
 pub fn parar(m: &Motor, sessao: &str) {
+    limpar_prontidao(sessao);
     if let Some(v) = tarefas().lock().expect("tarefas").remove(sessao) {
         for t in v {
             t.abort();
@@ -158,6 +260,7 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
         let Ok(msg) = serde_json::from_str::<Value>(&linha) else {
             continue;
         };
+        let eh_tools_list = msg.get("method").and_then(Value::as_str) == Some("tools/list");
         let id = msg.get("id").cloned();
         let cred = m
             .credenciais
@@ -240,9 +343,23 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
                 }
             }
         };
+        let tools_list_ok = eh_tools_list
+            && !respostas.is_empty()
+            && respostas.iter().all(|r| r.get("error").is_none());
         for v in respostas {
             if w.write_all(format!("{v}\n").as_bytes()).await.is_err() {
                 return;
+            }
+        }
+        let _ = w.flush().await;
+        if tools_list_ok {
+            let tx = prontas()
+                .lock()
+                .expect("prontas")
+                .get(&chave)
+                .map(|e| e.tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx.send(Some(Instant::now()));
             }
         }
     }
@@ -274,4 +391,111 @@ fn mensagens_da_resposta(r: &http::Resposta) -> Vec<Value> {
 /// `motor ponte-mcp --sessao S --servidor N`: copia stdio ↔ ponto local.
 pub fn rodar_cliente(pastas: &Pastas, sessao: &str, servidor: &str) -> std::io::Result<()> {
     Local::rodar_cliente(&caminho_soquete(pastas, sessao, servidor))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn registrar_teste(sessao: &str, servidor: &str) -> watch::Sender<Option<Instant>> {
+        let (tx, rx) = watch::channel(None);
+        prontas().lock().expect("prontas").insert(
+            (sessao.to_owned(), servidor.to_owned()),
+            EntradaPronta {
+                tx: tx.clone(),
+                _rx: rx,
+            },
+        );
+        tx
+    }
+
+    #[tokio::test]
+    async fn aguardar_prontas_sinaliza_rapido_e_respeita_reinicio() {
+        let sessao = "teste-pronta-ok";
+        let tx = registrar_teste(sessao, "orquestrador");
+        let srvs = vec!["orquestrador".to_owned()];
+
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx_bg.send(Some(Instant::now()));
+        });
+
+        let ok = aguardar_ferramentas_prontas_com_folga(
+            sessao,
+            &srvs,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert!(ok, "deveria retornar true após tools/list sinalizado");
+
+        // Ao reiniciar a prontidão, precisa voltar a aguardar nova emissão.
+        reiniciar_prontidao(sessao);
+        let timeout_pos_reinicio = aguardar_ferramentas_prontas_com_folga(
+            sessao,
+            &srvs,
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            !timeout_pos_reinicio,
+            "após reiniciar_prontidao deve aguardar novo sinal"
+        );
+
+        limpar_prontidao(sessao);
+    }
+
+    #[tokio::test]
+    async fn aguardar_prontas_respeita_timeout_sem_sinal() {
+        let sessao = "teste-pronta-timeout";
+        let _tx = registrar_teste(sessao, "orquestrador");
+        let srvs = vec!["orquestrador".to_owned()];
+        let t0 = Instant::now();
+
+        let ok = aguardar_ferramentas_prontas_com_folga(
+            sessao,
+            &srvs,
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+        )
+        .await;
+        let decorrido = t0.elapsed();
+
+        assert!(!ok, "sem sinal deve retornar false por timeout");
+        assert!(
+            decorrido >= Duration::from_millis(50) && decorrido < Duration::from_secs(1),
+            "decorrido={decorrido:?}"
+        );
+
+        limpar_prontidao(sessao);
+    }
+
+    #[tokio::test]
+    async fn limpar_prontidao_remove_sem_vazamento() {
+        let sessao = "teste-pronta-limpar";
+        let outro = "teste-pronta-outro";
+        let _tx1 = registrar_teste(sessao, "orquestrador");
+        let _tx2 = registrar_teste(outro, "orquestrador");
+
+        limpar_prontidao(sessao);
+        {
+            let g = prontas().lock().expect("prontas");
+            assert!(!g.contains_key(&(sessao.to_owned(), "orquestrador".to_owned())));
+            assert!(g.contains_key(&(outro.to_owned(), "orquestrador".to_owned())));
+        }
+
+        // Sem entradas na tabela de prontidão, não bloqueia abertura (fail-open).
+        let ok = aguardar_ferramentas_prontas_com_folga(
+            sessao,
+            &["orquestrador".to_owned()],
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert!(ok);
+
+        limpar_prontidao(outro);
+    }
 }

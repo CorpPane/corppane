@@ -28,12 +28,22 @@
 //! | `conta pausar`, `conta ligar` | `--conta` | `agentes_rotas::efetivar_pausa_conta` (o `PATCH .../contas/{id}` com só `pausada`) |
 //! | `conta remover` | `--conta` | `agentes_rotas::efetivar_remocao_conta` (o `DELETE .../contas/{id}`, sem reautenticação) |
 //! | `perfil remover` | `--no --perfil c10-ct_<id>` | `agentes_rotas_extra::remover_perfil_no_no`, só perfil órfão da importação |
-//! | `hospedagem configurar` | `--portal --apps --publicados [--mesmo-site-aceito]` | `c4_apps::configurar_hospedagem_pelo_operador`: `validar_dominios_hospedagem_com` + `salvar_hospedagem_config` (mantém TTL, prévia e modo dev gravados; `--mesmo-site-aceito` aceita os três irmãos no mesmo eTLD+1, sem ela grava desligado) |
-//! | `publicado criar` | `--area` + (`--slug --titulo --modo foto\|porta --origem-rel [--entrada] [--porta]` ou `--de-ratoeira <ratoeira-play.json>`) `--visibilidade time` | `c4_apps::criar_publicado_pelo_operador` → `efeito_criar_publicado` da rota; só `time`; porta responde `501` como a rota |
+//! | `hospedagem configurar` | `--portal (--apps --publicados \| --modo caminho --host) [--mesmo-site-aceito]` | `c4_apps::configurar_hospedagem_pelo_operador`: `validar_dominios_hospedagem_com` (ou, no modo caminho, `validar_hospedagem_por_caminho` contra portal, hosts de webhook e domínios próprios) + `salvar_hospedagem_config` (mantém TTL e modo dev gravados; a prévia isolada só no modo subdomínio; `--mesmo-site-aceito` aceita irmãos no mesmo eTLD+1, sem ela grava desligado) |
+//! | `publicado criar` | `--area` + (`--slug --titulo --modo foto\|aovivo\|porta --origem-rel [--entrada] [--junto] [--porta]` ou `--de-ratoeira <ratoeira-play.json>`) `--visibilidade time` | `c4_apps::criar_publicado_pelo_operador` → `efeito_criar_publicado` da rota; só `time`; `aovivo` aponta para a pasta com `arquivos_permitidos` `["*"]` (pasta inteira, padrão e manifesto sem `modo`) ou o `--junto`/`junto`; porta responde `501` como a rota |
 //! | `app publicar` | `--app --manifesto <arquivo> [--area] [--pasta]` | `c4_apps::publicar_pelo_operador`: o miolo de `POST /apps/{app}/publicar` (mesmo Nível 3 `apps.publicar`), com o manifesto lido do arquivo pelo cliente |
 //! | `rotina webhook` | `--slug` | `operador_agenda::rotina_webhook`: `rotacionar_token_rotina` do C6; o token sai só na resposta e gira a cada chamada |
 //! | `conversa arquivar` | `--conversa <id>` | `ServicoRegras::arquivar_conversa_nascendo`: só conversa `nascendo` sem sessão com todo item em `erro`/`cancelado` |
-//! | `legado sincronizar` | `--origem <snapshot.db> [--incluir-vivos]` | `legado_sincronizar::sincronizar` (histórico do Orquestrador antigo) |
+//! | `legado sincronizar` | `--origem <snapshot.db> [--midia <pasta>] [--transcricoes <pasta>] [--incluir-vivos]` | `legado_sincronizar::sincronizar` (histórico do Orquestrador antigo) |
+//! | `scripts env` | `--item --env K=V[,K2=V2] [--remover K[,K2]]` | `operador_agenda::scripts_env`: grava `env_nao_secreto` e reaprova pelo caminho do `scripts chaves`; nome ou valor com cara de segredo dá `409 script.env_parece_segredo` |
+//! | `cofre gravar` | `--nome --escopo pessoal\|time [--substituir]`, valor **só pela entrada padrão** | `c5_cofres::gravar_pelo_operador`: `salvar_chave_cofre` / `rotacionar_valor_chave` da tela; a saída e a auditoria nunca levam o valor |
+//! | `cofre gravar --escopo app:<app>` | `--nome [--manifesto] [--substituir]` | o mesmo, no cofre do app: chave declarada no manifesto ou o segredo de identidade (`c4_apps::NOME_CHAVE_IDENTIDADE_APP`), que a publicação adota |
+//! | `no renomear` | `--no (--nome <nome> \| --limpar)` | `api::efetivar_renomear_no`: o miolo de `PATCH /api/v1/nos/{no}` (Leo), sem sessão de tela; `--limpar` volta ao hostname |
+//! | `app tarefas ligar\|desligar` | `--app [--tarefa]` | `c4_apps::tarefas_pelo_operador`: os `app_timer` pelo pausar/ligar da tela; `app publicar --tarefas desligadas` os cria desligados |
+//! | `app parar` | `--app` | `c4_apps::parar_pelo_operador` → `efetivar_parar_app`, o miolo de `POST /apps/{app}/parar` (Nível 3 `apps.parar` gerado pelo operador, como no `app publicar`); religar é `app publicar` de novo |
+//! | `app acessos` | `--app --pessoas p=papel[:custom][,…]` | `c4_apps::acessos_pelo_operador` → `efetivar_acessos_app`, o miolo de `PUT /apps/{app}/acessos` (Nível 3 `apps.acessos` gerado pelo operador, mesmo `alvo`); `--acesso-padrao` e `--palco-liberado` dão `501` como a rota |
+//! | `publicado ligar\|desligar` | `--slug` | `c4_apps::ligar_publicado_pelo_operador` → `conferir_ligar` + `efetivar_ligar_publicado` de `POST /publicados/{slug}/ligar`, `etag` lido na hora; religar o que fica exposto (senha, público ou domínio próprio) é `409 operador.exposicao_pela_tela` |
+//! | `publicado republicar` | `--slug` | `c4_apps::republicar_pelo_operador` → `conferir_republicar` + `efetivar_republicar_publicado` de `POST /publicados/{slug}/republicar`, `etag` lido na hora |
+//! | `rotina rodar`, `scripts rodar` | `--slug` ou `--item` (rotina), `--item` (script) | `c6_agenda::rodar_pelo_operador` → `efetivar_rodar_item`, o miolo de `POST /agenda/{rotinas,scripts}/{id}/rodar` (disparo manual A6, chave `manual:operador-…`) |
 //!
 //! `servico agentes importar …` continua valendo como apelido de `servico operar conta importar …`.
 //!
@@ -52,6 +62,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
@@ -74,12 +85,17 @@ const PRAZO_LEITURA: Duration = Duration::from_secs(10);
 const PRAZO_ACAO: Duration = Duration::from_secs(180);
 /// Prazo de `legado sincronizar`: lê o snapshot inteiro do antigo e grava numa transação só.
 const PRAZO_LEGADO: Duration = Duration::from_secs(900);
+/// Prazo de `legado sincronizar` com arquivos (`--midia`, `--transcricoes`): a primeira rodada
+/// copia dezenas de GB antes de abrir a transação.
+const PRAZO_LEGADO_ARQUIVOS: Duration = Duration::from_secs(4 * 3600);
 
 fn prazo_do_pedido(pedido: &Value) -> Duration {
-    if pedido["grupo"] == "legado" {
-        PRAZO_LEGADO
-    } else {
+    if pedido["grupo"] != "legado" {
         PRAZO_ACAO
+    } else if pedido["dados"]["midia"].is_string() || pedido["dados"]["transcricoes"].is_string() {
+        PRAZO_LEGADO_ARQUIVOS
+    } else {
+        PRAZO_LEGADO
     }
 }
 
@@ -91,18 +107,47 @@ pub const USO_OPERAR: &str = "uso:
   servico operar conta adotar --no <no_id> --perfil <perfil> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
   servico operar scripts aprovar (--item <item_id> | --lote <0-3>)
   servico operar scripts chaves --item <item_id> --chaves NOME[,OUTRO]   (script ou gate_cmd de rotina: grava chaves_refs e reaprova)
-  servico operar lote virar --lote <0-3>
+  servico operar scripts env --item <item_id> --env NOME=valor[,OUTRO=valor] [--remover NOME[,OUTRO]]
+      (env_nao_secreto do script ou gate_cmd, e reaprova; segredo vai por cofre gravar + scripts chaves)
+  servico operar cofre gravar --nome <NOME> --escopo pessoal|time [--substituir] < arquivo-com-o-valor
+      (o valor vem só pela entrada padrão, nunca como argumento; a saída não o mostra)
+  servico operar cofre gravar --nome <NOME> --escopo app:<app> [--manifesto <nucleo-app.json>] [--substituir] < arquivo
+      (chave declarada no manifesto do app, ou NUCLEO_IDENTIDADE_APP: o segredo com que o app já
+       valida a identidade, que a publicação adota; app não registrado exige --manifesto)
+  servico operar lote virar --lote <0-3> [--item <id>[,<id>…]]
   servico operar conta pausar|ligar|remover --conta <conta_id>
   servico operar provedor provar --provedor <id> --no <no_id>
   servico operar perfil remover --no <no_id> --perfil c10-ct_<id>   (perfil órfão da importação)
   servico operar hospedagem configurar --portal <fqdn> --apps <fqdn> --publicados <fqdn> [--mesmo-site-aceito]
-  servico operar publicado criar --area <id> (--slug <s> --titulo <t> --modo foto|porta --origem-rel <pasta> [--entrada index.html] [--porta N] | --de-ratoeira <playground/x/ratoeira-play.json>) --visibilidade time
-  servico operar app publicar --app <slug> --manifesto <nucleo-app.json> [--area <id>] [--pasta <rel>]
+  servico operar hospedagem configurar --modo caminho --portal <fqdn> --host <fqdn> [--mesmo-site-aceito]
+      (apps e publicados em https://<host>/<nome>/; o portal fica no host dele)
+  servico operar publicado criar --area <id> (--slug <s> --titulo <t> --modo foto|aovivo|porta --origem-rel <pasta> [--entrada index.html] [--junto a,b,pasta] [--porta N] | --de-ratoeira <playground/x/ratoeira-play.json>) --visibilidade time
+      (aovivo lê a pasta a cada pedido: sem --junto, a pasta inteira; com ele, o index.html e os
+       nomes dados. --de-ratoeira: página sem modo vira aovivo da pasta inteira, modo aovivo leva
+       o junto, modo foto copia)
+  servico operar app publicar --app <slug> --manifesto <nucleo-app.json> [--area <id>] [--pasta <rel>] [--tarefas ligadas|desligadas]
+  servico operar app tarefas ligar|desligar --app <slug> [--tarefa <id>]
+      (app_timer do app; publicar com --tarefas desligadas e ligar no corte)
+  servico operar app parar --app <slug>   (para o app; religar é app publicar de novo)
+  servico operar app acessos --app <slug> --pessoas <pessoa>=<papel>[:<papel_custom>][,…]
+      (papel: administrador, operador, leitura ou sem_acesso; --acesso-padrao e --palco-liberado
+       ainda não ligados, como na tela)
+  servico operar publicado ligar|desligar --slug <slug>
+      (ligar só publicado de visibilidade time sem domínio próprio; o resto é pela tela)
+  servico operar publicado republicar --slug <slug>   (nova cópia da pasta de origem)
+  servico operar rotina rodar (--slug <slug> | --item <item_id>)
+  servico operar scripts rodar --item <item_id>
+  servico operar no renomear --no <no_id> (--nome <nome> | --limpar)   (nome de exibição; --limpar volta ao hostname)
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
-  servico operar legado sincronizar --origem <snapshot .db> [--incluir-vivos]
-      (histórico do Orquestrador antigo: conversas, itens, entregas, trocas, dúvidas, agendados e
-       retomadas; idempotente; --ensaiar faz tudo numa transação e desfaz)
+  servico operar legado sincronizar --origem <snapshot .db> [--midia <pasta> [--dados-antigo <pasta>]] [--transcricoes <pasta>] [--incluir-vivos]
+      (histórico do Orquestrador antigo: conversas, itens, entregas, trocas, dúvidas, agendados,
+       retomadas, equipe, memórias, wiki, drive, envios, lotes, eventos, registro, rotinas
+       executadas, configuração, benchmarks, PC e Chrome; --midia é a cópia da pasta de dados do
+       antigo (anexos, ponte-arquivos, drive, wiki, chrome), --dados-antigo a pasta de dados como
+       o antigo a via (reescreve o caminho dos anexos de itens e dúvidas) e --transcricoes a cópia
+       das transcrições dos agentes, legíveis pelo serviço; idempotente; --ensaiar faz tudo,
+       desfaz e não copia)
   servico agentes importar …  (o mesmo que operar conta importar)
 
 Fala com o servidor rodando pelo soquete <pasta_dados>/operador.sock (só o usuário do serviço).
@@ -200,7 +245,8 @@ async fn atender(srv: Arc<Srv>, s: UnixStream) {
     let lido = tokio::time::timeout(PRAZO_LEITURA, leitor.read_line(&mut linha)).await;
     let resposta = match lido {
         Ok(Ok(n)) if n > 0 && n <= PEDIDO_MAX => match serde_json::from_str::<Value>(&linha) {
-            Ok(pedido) => {
+            Ok(mut pedido) => {
+                linha.zeroize();
                 let r = match tokio::time::timeout(prazo_do_pedido(&pedido), tratar(&srv, &pedido))
                     .await
                 {
@@ -212,6 +258,7 @@ async fn atender(srv: Arc<Srv>, s: UnixStream) {
                         true,
                     )),
                 };
+                apagar_valor(&mut pedido);
                 auditar(&srv, &pedido, r.as_ref()).await;
                 match r {
                     Ok(v) => json!({ "ok": true, "resultado": v }),
@@ -222,10 +269,35 @@ async fn atender(srv: Arc<Srv>, s: UnixStream) {
         },
         _ => resposta_erro(&invalido("Pedido ausente ou grande demais.")),
     };
+    linha.zeroize();
     let mut saida = resposta.to_string();
     saida.push('\n');
     let _ = escrita.write_all(saida.as_bytes()).await;
     let _ = escrita.shutdown().await;
+}
+
+/// Zera e troca por `<omitido>` o segredo do pedido (`cofre gravar`) depois da ação: nada
+/// adiante (auditoria, resposta) o vê.
+fn apagar_valor(pedido: &mut Value) {
+    if let Some(Value::String(v)) = pedido.get_mut("dados").and_then(|d| d.get_mut("valor")) {
+        v.zeroize();
+        *v = "<omitido>".to_owned();
+    }
+}
+
+/// Só os nomes de `--env K=V,…` (a auditoria não guarda valor: o pedido recusado por parecer
+/// segredo também passa por aqui).
+fn nomes_do_env(bruto: &str) -> Vec<String> {
+    bruto
+        .split(',')
+        .filter_map(|p| p.split_once('=').map(|(k, _)| k.trim()))
+        .filter(|k| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Uma linha em `registro` por pedido: quem, o quê, ensaio ou não, e como terminou. Os campos
@@ -237,6 +309,17 @@ async fn auditar(srv: &Arc<Srv>, pedido: &Value, r: Result<&Value, &ErroApi>) {
         && o.contains_key("caminho")
     {
         o.insert("caminho".to_owned(), json!("<omitido>"));
+    }
+    if let Some(o) = dados.as_object_mut()
+        && o.contains_key("valor")
+    {
+        o.insert("valor".to_owned(), json!("<omitido>"));
+    }
+    if let Some(o) = dados.as_object_mut()
+        && let Some(e) = o.get("env").and_then(Value::as_str)
+    {
+        let nomes = nomes_do_env(e);
+        o.insert("env".to_owned(), json!(nomes));
     }
     if let Some(o) = dados.as_object_mut()
         && let Some(m) = o.get("manifesto").and_then(Value::as_str)
@@ -356,20 +439,22 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         .to_ascii_lowercase();
     let conhecida = matches!(
         (grupo, acao),
-        ("rotina", "pausar" | "ligar" | "webhook")
-            | ("app", "publicar")
+        ("rotina", "pausar" | "ligar" | "webhook" | "rodar")
+            | ("app", "publicar" | "tarefas" | "parar" | "acessos")
             | ("hospedagem", "configurar")
-            | ("publicado", "criar")
+            | ("publicado", "criar" | "ligar" | "desligar" | "republicar")
             | (
                 "conta",
                 "importar" | "adotar" | "pausar" | "ligar" | "remover"
             )
-            | ("scripts", "aprovar" | "chaves")
+            | ("scripts", "aprovar" | "chaves" | "env" | "rodar")
+            | ("cofre", "gravar")
             | ("lote", "virar")
             | ("provedor", "provar")
             | ("perfil", "remover")
             | ("conversa", "arquivar")
             | ("legado", "sincronizar")
+            | ("no", "renomear")
     );
     if !conhecida {
         return Err(ErroApi::novo(
@@ -384,20 +469,94 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         ("rotina", "webhook") => {
             crate::operador_agenda::rotina_webhook(srv, &p.pessoa, dados, ensaiar).await
         }
-        ("app", _) => app_publicar(srv, &p, dados, ensaiar).await,
-        ("hospedagem", _) => {
+        ("app", "tarefas") => app_tarefas(srv, &p, dados, ensaiar).await,
+        ("app", "parar") => {
             let (st, _ch) = chamador_operador(srv, &p)?;
-            crate::c4_apps::configurar_hospedagem_pelo_operador(
+            crate::c4_apps::parar_pelo_operador(
+                srv,
                 &st.nucleo,
                 &p.pessoa,
-                campo(dados, "portal")?,
-                campo(dados, "apps")?,
-                campo(dados, "publicados")?,
-                dados["mesmo_site_aceito"].as_bool().unwrap_or(false),
+                campo(dados, "app")?,
                 ensaiar,
             )
             .await
         }
+        ("app", "acessos") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::c4_apps::acessos_pelo_operador(
+                srv,
+                &st.nucleo,
+                &p.pessoa,
+                campo(dados, "app")?,
+                dados,
+                ensaiar,
+            )
+            .await
+        }
+        ("app", _) => app_publicar(srv, &p, dados, ensaiar).await,
+        ("hospedagem", _) => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            use crate::c4_apps::ModoHospedagemOperador;
+            // : `--modo subdominio` (padrão) leva `--apps --publicados`; `--modo caminho`
+            // leva só `--host`. Campo do outro modo recusa, para não gravar meia configuração.
+            let presente = |n: &str| dados.get(n).is_some_and(|v| !v.is_null());
+            let modo = match dados["modo"].as_str().map(str::trim) {
+                None | Some("subdominio") => {
+                    if presente("host") {
+                        return Err(invalido("--host é do --modo caminho."));
+                    }
+                    ModoHospedagemOperador::Subdominio {
+                        apps: campo(dados, "apps")?,
+                        publicados: campo(dados, "publicados")?,
+                    }
+                }
+                Some("caminho") => {
+                    if presente("apps") || presente("publicados") {
+                        return Err(invalido(
+                            "--modo caminho não leva --apps nem --publicados (o --host serve os dois).",
+                        ));
+                    }
+                    ModoHospedagemOperador::Caminho {
+                        host: campo(dados, "host")?,
+                    }
+                }
+                Some(_) => return Err(invalido("--modo é subdominio ou caminho.")),
+            };
+            crate::c4_apps::configurar_hospedagem_pelo_operador(
+                &st.nucleo,
+                &p.pessoa,
+                campo(dados, "portal")?,
+                modo,
+                dados["mesmo_site_aceito"].as_bool().unwrap_or(false),
+                &srv.cfg.cadernos.borda.hosts_webhook_normalizados(),
+                ensaiar,
+            )
+            .await
+        }
+        ("publicado", a @ ("ligar" | "desligar")) => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::c4_apps::ligar_publicado_pelo_operador(
+                srv,
+                &st.nucleo,
+                &ator_operador(&p),
+                campo(dados, "slug")?,
+                a == "ligar",
+                ensaiar,
+            )
+            .await
+        }
+        ("publicado", "republicar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::c4_apps::republicar_pelo_operador(
+                srv,
+                &st.nucleo,
+                &ator_operador(&p),
+                campo(dados, "slug")?,
+                ensaiar,
+            )
+            .await
+        }
+        ("rotina" | "scripts", "rodar") => rodar_item(srv, &p, grupo, dados, ensaiar).await,
         ("publicado", _) => {
             let (st, _ch) = chamador_operador(srv, &p)?;
             crate::c4_apps::criar_publicado_pelo_operador(
@@ -432,8 +591,20 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             crate::agentes_importar_cli::perfil_remover(srv, &p.pessoa, dados, ensaiar).await
         }
         ("conversa", _) => conversa_arquivar(srv, &p, dados, ensaiar).await,
+        ("no", _) => no_renomear(srv, &p, dados, ensaiar),
         ("scripts", "chaves") => {
             crate::operador_agenda::scripts_chaves(srv, &p.pessoa, dados, ensaiar).await
+        }
+        ("scripts", "env") => {
+            crate::operador_agenda::scripts_env(srv, &p.pessoa, dados, ensaiar).await
+        }
+        ("cofre", _) => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            let valor = Zeroizing::new(dados["valor"].as_str().unwrap_or("").to_owned());
+            crate::c5_cofres::gravar_pelo_operador(
+                srv, &st.nucleo, &p.pessoa, dados, valor, ensaiar,
+            )
+            .await
         }
         ("scripts", _) => {
             crate::operador_agenda::scripts_aprovar(srv, &p.pessoa, dados, ensaiar).await
@@ -456,6 +627,12 @@ async fn app_publicar(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/manifesto"))?;
+    // : `--tarefas desligadas` publica os `app_timer` desligados (fase dupla).
+    let tarefas_ligadas = match dados["tarefas"].as_str().map(str::trim) {
+        None | Some("ligadas") => true,
+        Some("desligadas") => false,
+        Some(_) => return Err(invalido("--tarefas é ligadas ou desligadas.")),
+    };
     let (st, _ch) = chamador_operador(srv, p)?;
     crate::c4_apps::publicar_pelo_operador(
         srv,
@@ -466,10 +643,64 @@ async fn app_publicar(
             manifesto: manifesto.as_bytes(),
             area: dados["area"].as_str(),
             pasta: dados["pasta"].as_str(),
+            tarefas_ligadas,
         },
         ensaiar,
     )
     .await
+}
+
+/// `app tarefas ligar|desligar --app <slug> [--tarefa <id>]`: os `app_timer` do app
+/// pelo pausar/ligar da tela (`c4_apps::tarefas_pelo_operador`).
+async fn app_tarefas(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let ligar = match dados["operacao"].as_str() {
+        Some("ligar") => true,
+        Some("desligar") => false,
+        _ => return Err(invalido("app tarefas: ligar ou desligar.")),
+    };
+    let app = campo(dados, "app")?;
+    let (st, _ch) = chamador_operador(srv, p)?;
+    crate::c4_apps::tarefas_pelo_operador(
+        &st.nucleo,
+        &p.pessoa,
+        app,
+        dados["tarefa"].as_str(),
+        ligar,
+        ensaiar,
+    )
+    .await
+}
+
+/// `no renomear --no <no_id> (--nome <nome> | --limpar)` (Leo): o nome de
+/// exibição do nó pelo mesmo miolo do `PATCH /api/v1/nos/{no}`. A pessoa do operador já é
+/// administradora, que a rota também aceita sem ser dona; o nome passa pela mesma conferência.
+fn no_renomear(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let no = campo(dados, "no")?;
+    let limpar = dados["limpar"].as_bool().unwrap_or(false);
+    let nome = match (dados.get("nome"), limpar) {
+        (Some(_), true) => return Err(invalido("Use --nome ou --limpar, não os dois.")),
+        (None, false) => return Err(invalido("Falta --nome <nome> (ou --limpar).")),
+        (None, true) => None,
+        (Some(v), false) => {
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(invalido(
+                    "--nome vazio: para voltar ao hostname, use --limpar.",
+                ));
+            }
+            crate::api::nome_no_do_corpo(&json!({ "nome": v }))?
+        }
+    };
+    crate::api::efetivar_renomear_no(srv, no, nome, &p.pessoa, Some(ORIGEM), ensaiar)
 }
 
 /// `conversa arquivar --conversa <id>`: limpa conversa que não nasceu. Só conversa da
@@ -542,6 +773,47 @@ async fn conversa_arquivar(
         v["ensaio"] = json!(true);
     }
     Ok(v)
+}
+
+/// `rotina rodar (--slug | --item)` e `scripts rodar --item`: o disparo manual de
+/// `POST /api/v1/agenda/{rotinas,scripts}/{id}/rodar` pelo mesmo miolo
+/// (`c6_agenda::rodar_pelo_operador`). A rotina se acha pelo slug da pessoa do operador ou pelo
+/// id do item (que a rota aceita de qualquer pessoa quando quem pede administra).
+async fn rodar_item(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    grupo: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    use crate::c6_agenda::AlvoRodarOperador as A;
+    let presente = |n: &str| dados.get(n).is_some_and(|v| !v.is_null());
+    let (tipo, alvo) = if grupo == "rotina" {
+        match (presente("slug"), presente("item")) {
+            (true, false) => (
+                FonteAgenda::RotinaAgente,
+                A::SlugDaPessoa(campo(dados, "slug")?),
+            ),
+            (false, true) => (FonteAgenda::RotinaAgente, A::Id(campo(dados, "item")?)),
+            _ => {
+                return Err(invalido(
+                    "rotina rodar: --slug <slug> ou --item <id> (um dos dois).",
+                ));
+            }
+        }
+    } else {
+        (FonteAgenda::Script, A::Id(campo(dados, "item")?))
+    };
+    let (st, _ch) = chamador_operador(srv, p)?;
+    crate::c6_agenda::rodar_pelo_operador(
+        srv,
+        st.nucleo.clone(),
+        &ator_operador(p),
+        tipo,
+        alvo,
+        ensaiar,
+    )
+    .await
 }
 
 /// `rotina pausar|ligar`. Item do motor novo (`agenda_itens.dono_motor = 'novo'`): o mesmo miolo
@@ -651,12 +923,26 @@ async fn legado_sincronizar(
     ensaiar: bool,
 ) -> Result<Value, ErroApi> {
     let origem = campo(dados, "origem")?;
-    let op = crate::legado_sincronizar::OpcoesSincronizar {
-        origem: PathBuf::from(origem),
-        ensaiar,
-        incluir_vivos: dados["incluir_vivos"].as_bool().unwrap_or(false),
-        pessoa: p.pessoa.clone(),
-    };
+    let mut op =
+        crate::legado_sincronizar::OpcoesSincronizar::nova(PathBuf::from(origem), &p.pessoa);
+    op.ensaiar = ensaiar;
+    op.incluir_vivos = dados["incluir_vivos"].as_bool().unwrap_or(false);
+    op.eventos = Some(srv.banco.pool_eventos().clone());
+    if let Some(n) = srv.nucleo() {
+        op.busca = Some(n.bancos.busca.pool.clone());
+        op.pasta_dados = Some(n.pasta_dados.clone());
+    }
+    op.midia = dados["midia"].as_str().map(PathBuf::from);
+    op.transcricoes = dados["transcricoes"].as_str().map(PathBuf::from);
+    op.dados_antigo = dados["dados_antigo"].as_str().map(str::to_owned);
+    if (op.midia.is_some() || op.transcricoes.is_some()) && op.pasta_dados.is_none() {
+        return Err(ErroApi::novo(
+            422,
+            "legado.sem_pasta_de_dados",
+            "--midia e --transcricoes precisam do núcleo ligado (pasta de dados do núcleo)",
+            false,
+        ));
+    }
     crate::legado_sincronizar::sincronizar(srv.banco.pool_nucleo(), &op, crate::nucleo::agora_ms())
         .await
         .map_err(|e| ErroApi::novo(422, "legado.sincronizar_falhou", &e, false))
@@ -681,7 +967,63 @@ pub struct OpcoesOperar {
 }
 
 /// Chaves booleanas aceitas como campo (sem valor).
-const CAMPOS_BOOLEANOS: &[&str] = &["risco-aceito", "incluir-vivos", "mesmo-site-aceito"];
+const CAMPOS_BOOLEANOS: &[&str] = &[
+    "risco-aceito",
+    "incluir-vivos",
+    "mesmo-site-aceito",
+    "substituir",
+    "limpar",
+    "palco-liberado",
+];
+
+/// Teto do valor lido da entrada padrão em `cofre gravar` (o C5 aceita até 8 KiB numa linha).
+const VALOR_COFRE_MAX: u64 = 8 * 1024;
+
+/// O valor de `cofre gravar`, da entrada padrão: até 8 KiB, UTF-8, sem a quebra de linha final.
+/// Num terminal, o eco fica desligado durante a leitura. Nunca entra em mensagem de erro.
+pub fn ler_valor_da_entrada(entrada: &mut dyn std::io::Read) -> Result<Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let mut bytes = Zeroizing::new(Vec::new());
+    entrada
+        .take(VALOR_COFRE_MAX + 3)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("ler o valor da entrada padrão: {}", e.kind()))?;
+    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        if let Some(b) = bytes.last_mut() {
+            *b = 0;
+        }
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Err(
+            "cofre gravar: o valor vem pela entrada padrão (ex.: < arquivo) e veio vazio."
+                .to_owned(),
+        );
+    }
+    if bytes.len() as u64 > VALOR_COFRE_MAX {
+        return Err("cofre gravar: valor maior que 8 KiB.".to_owned());
+    }
+    let texto =
+        std::str::from_utf8(&bytes).map_err(|_| "cofre gravar: o valor não é UTF-8.".to_owned())?;
+    Ok(Zeroizing::new(texto.to_owned()))
+}
+
+/// Lê o valor do terminal sem eco (a pessoa digita e dá Enter).
+fn ler_valor_do_terminal() -> Result<Zeroizing<String>, String> {
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+    let fd = std::io::stdin();
+    let antes = tcgetattr(&fd).map_err(|e| format!("terminal: {e}"))?;
+    let mut sem_eco = antes.clone();
+    sem_eco.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(&fd, OptionalActions::Now, &sem_eco).map_err(|e| format!("terminal: {e}"))?;
+    eprint!("valor (não aparece na tela): ");
+    let mut linha = Zeroizing::new(String::new());
+    let r = std::io::stdin().read_line(&mut linha);
+    let _ = tcsetattr(&fd, OptionalActions::Now, &antes);
+    eprintln!();
+    r.map_err(|e| format!("ler o valor do terminal: {}", e.kind()))?;
+    ler_valor_da_entrada(&mut linha.as_bytes())
+}
 
 /// Lê o arquivo de `--manifesto` (até 64 KiB, UTF-8) para ir no pedido.
 fn ler_manifesto(caminho: &str) -> Result<String, String> {
@@ -709,6 +1051,17 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
     op.grupo = grupo.clone();
     op.acao = acao.clone();
     let mut i = 2usize;
+    // : `app tarefas ligar|desligar` tem uma terceira palavra.
+    if grupo == "app" && acao == "tarefas" {
+        match args.get(2).map(String::as_str) {
+            Some(o @ ("ligar" | "desligar")) => {
+                op.dados
+                    .insert("operacao".to_owned(), Value::String(o.to_owned()));
+                i = 3;
+            }
+            _ => return Err(format!("app tarefas: ligar ou desligar.\n{USO_OPERAR}")),
+        }
+    }
     while i < args.len() {
         let flag = args[i].as_str();
         let Some(nome) = flag.strip_prefix("--") else {
@@ -729,6 +1082,11 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
                     return Err(format!("{flag} exige um valor.\n{USO_OPERAR}"));
                 };
                 match n {
+                    "valor" => {
+                        return Err(format!(
+                            "--valor não existe: o segredo vem só pela entrada padrão (ex.: < arquivo).\n{USO_OPERAR}"
+                        ));
+                    }
                     "config" => op.config = Some(PathBuf::from(valor)),
                     "soquete" => op.soquete = Some(PathBuf::from(valor)),
                     "pessoa" => op.pessoa = valor.clone(),
@@ -793,12 +1151,13 @@ pub async fn pedir(soquete: &Path, pedido: &Value) -> Result<Value, String> {
         ));
     }
     let (leitura, mut escrita) = s.into_split();
-    let mut linha = pedido.to_string();
+    let mut linha = Zeroizing::new(pedido.to_string());
     linha.push('\n');
     escrita
         .write_all(linha.as_bytes())
         .await
         .map_err(|e| format!("soquete do operador: {e}"))?;
+    drop(linha);
     let mut leitor = BufReader::new(leitura.take(4 * 1024 * 1024));
     let mut resposta = String::new();
     tokio::time::timeout(
@@ -825,7 +1184,30 @@ fn resumo_texto(op: &OpcoesOperar, r: &Value) -> String {
 }
 
 /// Entrada do `main.rs` para `servico operar …`: devolve o texto a imprimir e se deu certo.
+/// `cofre gravar` lê o valor da entrada padrão (num terminal, sem eco).
 pub fn cli_operar(args: &[String]) -> Result<(String, bool), String> {
+    use std::io::IsTerminal as _;
+    if args.first().map(String::as_str) == Some("cofre")
+        && args.get(1).map(String::as_str) == Some("gravar")
+        && std::io::stdin().is_terminal()
+    {
+        return cli_operar_com_valor(args, ler_valor_do_terminal);
+    }
+    cli_operar_com_entrada(args, &mut std::io::stdin().lock())
+}
+
+/// [`cli_operar`] com a entrada padrão trocável (os testes passam o valor por aqui).
+pub fn cli_operar_com_entrada(
+    args: &[String],
+    entrada: &mut dyn std::io::Read,
+) -> Result<(String, bool), String> {
+    cli_operar_com_valor(args, || ler_valor_da_entrada(entrada))
+}
+
+fn cli_operar_com_valor(
+    args: &[String],
+    ler_valor: impl FnOnce() -> Result<Zeroizing<String>, String>,
+) -> Result<(String, bool), String> {
     let op = parsear_args(args)?;
     let soquete = match (&op.soquete, &op.config) {
         (Some(s), _) => s.clone(),
@@ -836,7 +1218,14 @@ pub fn cli_operar(args: &[String]) -> Result<(String, bool), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("criar runtime: {e}"))?;
-    let r = rt.block_on(pedir(&soquete, &montar_pedido(&op)))?;
+    let mut pedido = montar_pedido(&op);
+    if op.grupo == "cofre" && op.acao == "gravar" {
+        let valor = ler_valor()?;
+        pedido["dados"]["valor"] = Value::String(valor.as_str().to_owned());
+    }
+    let r = rt.block_on(pedir(&soquete, &pedido));
+    apagar_valor(&mut pedido);
+    let r = r?;
     let ok = r["ok"] == true;
     let texto = if op.json {
         serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?

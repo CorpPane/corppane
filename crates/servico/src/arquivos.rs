@@ -46,10 +46,11 @@ use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use nucleo_arquivos_eventos::c5::repositorio::ResultadoIdempotenciaHttp;
+use nucleo_fundacao::confinado::openat2_confinado;
 use rustix::fs::{
     AtFlags, CWD, FileType, Gid, Mode, OFlags, RawDir, RenameFlags, ResolveFlags, SeekFrom, Stat,
-    StatVfsMountFlags, fchmod, fchown, fstat, fstatvfs, mkdirat, openat, openat2, readlinkat,
-    renameat, renameat_with, seek, statat, unlinkat,
+    StatVfsMountFlags, fchmod, fchown, fstat, fstatvfs, mkdirat, openat, readlinkat, renameat,
+    renameat_with, seek, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::Deserialize;
@@ -796,7 +797,7 @@ fn abrir_pasta_confinada(
     srv: &Srv,
 ) -> Result<rustix::fd::OwnedFd, ErroApi> {
     let alvo = if rel.is_empty() { "." } else { rel };
-    openat2(
+    openat2_confinado(
         raiz_fd,
         alvo,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -813,7 +814,7 @@ fn abrir_arquivo_regular(
     ctx: &CtxArea,
     srv: &Srv,
 ) -> Result<(rustix::fd::OwnedFd, Stat), ErroApi> {
-    let fd = openat2(
+    let fd = openat2_confinado(
         raiz_fd,
         rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -1639,7 +1640,7 @@ fn preencher_filhos(
         if validar_caminho_relativo(&it.caminho, false).is_err() {
             continue;
         }
-        let Ok(sub_fd) = openat2(
+        let Ok(sub_fd) = openat2_confinado(
             raiz_fd,
             &it.caminho,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -2178,7 +2179,7 @@ async fn buscar_interno(
             } else {
                 pai_rel.as_str()
             };
-            let Ok(dir_fd) = openat2(
+            let Ok(dir_fd) = openat2_confinado(
                 &raiz_fd,
                 alvo,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -3724,7 +3725,7 @@ fn colocar_bloqueante(
     }
     let rnd = util::aleatorio::<8>().map_err(|_| Errno::IO)?;
     let tmp_nome = format!(".nucleo-upload-{}", util::b64(&rnd));
-    let tmp_fd = openat2(
+    let tmp_fd = openat2_confinado(
         pai_fd,
         &tmp_nome,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -4216,7 +4217,7 @@ async fn conteudo_put_interno(
     // Escrita atômica via dirfd + O_CREAT|O_EXCL + fchmod(modo_final) + fchown + sync_data + renameat.
     let rnd = util::aleatorio::<8>().map_err(|e| ErroApi::interno(&e))?;
     let tmp_nome = format!(".nucleo-tmp-{}", util::b64(&rnd));
-    let tmp_fd = openat2(
+    let tmp_fd = openat2_confinado(
         &pai_fd,
         &tmp_nome,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -4364,7 +4365,7 @@ async fn criar_interno(
     let (st_novo, tipo_str): (Stat, &'static str) = if ent.tipo == "pasta" {
         mkdirat(&pai_fd, nome, Mode::from_raw_mode(0o770))
             .map_err(|e| mapear_errno_escrita(e, &ctx, srv, &cam))?;
-        let dir_novo = openat2(
+        let dir_novo = openat2_confinado(
             &pai_fd,
             nome,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -4388,7 +4389,7 @@ async fn criar_interno(
                 false,
             ));
         }
-        let fd = openat2(
+        let fd = openat2_confinado(
             &pai_fd,
             nome,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -4534,7 +4535,7 @@ fn conferir_subarvore_renomeavel(
                 "Profundidade máxima excedida ao renomear pasta.",
             ));
         }
-        let dir_fd = openat2(
+        let dir_fd = openat2_confinado(
             raiz_fd,
             &dir_rel,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -4792,7 +4793,7 @@ fn conferir_subarvore_apagavel(
         let st = statat(dir_fd, nome_cstr, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| mapear_errno_escrita(e, ctx, srv, &rel))?;
         if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-            let sub_fd = openat2(
+            let sub_fd = openat2_confinado(
                 dir_fd,
                 nome_cstr,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -4836,7 +4837,7 @@ fn apagar_recursivo_fd(dir_fd: &rustix::fd::OwnedFd, profundidade: usize) -> Res
     }
     for (nome, eh_dir) in nomes {
         if eh_dir {
-            let sub_fd = openat2(
+            let sub_fd = openat2_confinado(
                 dir_fd,
                 &nome,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -4918,7 +4919,7 @@ async fn apagar_interno(
                     "Exclusão recursiva de pasta exige confirmacao: true no corpo.",
                 ));
             }
-            let dir_alvo = openat2(
+            let dir_alvo = openat2_confinado(
                 &pai_fd,
                 nome,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5028,7 +5029,7 @@ fn validar_repo_git_confinado(
             "Repositório git da área deve ser diretório real (gitfile/symlink recusado).",
         ));
     }
-    let git_fd = openat2(
+    let git_fd = openat2_confinado(
         raiz_fd,
         ".git",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5065,7 +5066,7 @@ fn validar_repo_git_confinado(
     }
 
     // Valida `.git/objects` e recusa `.git/objects/info/alternates` / `http-alternates`.
-    match openat2(
+    match openat2_confinado(
         &git_fd,
         "objects",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5089,7 +5090,7 @@ fn validar_repo_git_confinado(
                     "Repositório git com link simbólico em .git/objects recusado.",
                 ));
             }
-            match openat2(
+            match openat2_confinado(
                 &obj_fd,
                 "info",
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5124,7 +5125,7 @@ fn validar_repo_git_confinado(
     }
 
     // Valida `.git/refs` contra symlink / escape.
-    match openat2(
+    match openat2_confinado(
         &git_fd,
         "refs",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5242,7 +5243,7 @@ fn validar_repo_git_no_worker(raiz_canon: &Path) -> Result<(), String> {
     if FileType::from_raw_mode(st_git.st_mode) != FileType::Directory {
         return Err(".git não é diretório real".to_owned());
     }
-    let git_fd = openat2(
+    let git_fd = openat2_confinado(
         &raiz_fd,
         ".git",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5259,7 +5260,7 @@ fn validar_repo_git_no_worker(raiz_canon: &Path) -> Result<(), String> {
     if dir_tem_symlink_imediato(&git_fd).unwrap_or(true) {
         return Err("symlink interno em .git proibido".to_owned());
     }
-    if let Ok(obj_fd) = openat2(
+    if let Ok(obj_fd) = openat2_confinado(
         &git_fd,
         "objects",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -5269,7 +5270,7 @@ fn validar_repo_git_no_worker(raiz_canon: &Path) -> Result<(), String> {
         if dir_tem_symlink_imediato(&obj_fd).unwrap_or(true) {
             return Err("symlink em .git/objects proibido".to_owned());
         }
-        if let Ok(info_fd) = openat2(
+        if let Ok(info_fd) = openat2_confinado(
             &obj_fd,
             "info",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -6066,7 +6067,7 @@ pub fn ler_regular_confinado(raiz: &Path, rel: &str, limite: usize) -> Result<Ve
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let fd = openat2(
+    let fd = openat2_confinado(
         &raiz_fd,
         rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,

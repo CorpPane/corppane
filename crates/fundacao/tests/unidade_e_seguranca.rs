@@ -426,8 +426,9 @@ async fn esquema_criacao_zero_idempotencia_busca_e_permissoes() -> Res {
     // `borda_mudancas` = 239 (contado em `sqlite3` sobre 046..101).
     // A v102 soma as 3 das reservas de modelo da equipe (`equipe_aplicacoes`,
     // `funcionarios_reserva`, `conversas_troca_limite`) = 242. A v104 soma as 2 da sincronização do
-    // legado (`legado_mapa`, `legado_sincronizacoes`) = 244.
-    assert_eq!(n_nucleo, 244);
+    // legado (`legado_mapa`, `legado_sincronizacoes`) = 244. A v107 soma os 2
+    // satélites do legado (`legado_envios`, `legado_anexos`) = 246.
+    assert_eq!(n_nucleo, 246);
     assert_eq!(n_eventos, 25);
     assert_eq!(n_busca, 3);
     assert_eq!(n_desc, 2);
@@ -465,8 +466,9 @@ async fn esquema_criacao_zero_idempotencia_busca_e_permissoes() -> Res {
     // (`itens_opcoes`) + 14 dos plugins (5 da v98, 3 da v99 e 6 da v100) + 2 da borda da v101
     // + 3 das reservas de modelo da equipe da v102 (`equipe_aplicacoes`, `funcionarios_reserva`,
     // `conversas_troca_limite`; a v102 cria também 2 índices e nenhum gatilho) + 2 da v104
-    // (`legado_mapa`, `legado_sincronizacoes`; mais 1 índice, nenhum gatilho).
-    assert_eq!(tabelas_nucleo.len(), 244);
+    // (`legado_mapa`, `legado_sincronizacoes`; mais 1 índice, nenhum gatilho) + 2 da v107
+    // (`legado_envios`, `legado_anexos`; mais 2 índices, nenhum gatilho).
+    assert_eq!(tabelas_nucleo.len(), 246);
     let inventario_nucleo: std::collections::BTreeSet<&str> = INVENTARIO_TABELAS
         .iter()
         .filter(|r| r.destino == DestinoBanco::Nucleo)

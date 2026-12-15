@@ -156,6 +156,7 @@ nó       → { v:1, tipo:"resposta", id, ok:true,  resultado, repetida? }
 - **Idempotência (M-15):** o nó lembra cada chave, com o resumo do conteúdo e o resultado, por **7 dias**.
   - Mesma chave, mesmo conteúdo: o nó não repete o efeito. Devolve o resultado guardado com `repetida: true`. Se a primeira execução ainda não terminou, responde `recebido` de novo e a `resposta` única quando terminar.
   - Mesma chave, conteúdo diferente: erro `contrato.conflito_idempotencia`.
+  - Mesma chave, mesmo conteúdo, e a primeira execução parou sem resposta (o motor reiniciou no meio, ou a gravação da resposta falhou) e não está mais em andamento: erro `comando.interrompido`, na hora. O nó não repete o comando, porque o efeito pode ter ficado pela metade, e guarda esse erro como a resposta da chave. Pra tentar de novo, o servidor confere o estado e usa chave nova.
   - "Mesmo conteúdo" = mesmo `nome` e mesmo `dados` como valor JSON. A ordem das chaves e os espaços não contam.
   - O erro também fica guardado: repetir um comando que deu erro devolve o mesmo erro, sem tentar de novo. Pra tentar de novo, o servidor usa chave nova.
 - Caiu a conexão antes da `resposta`: o servidor reenvia o mesmo comando com a mesma chave. Comando que só lê não tem chave e pode ser reenviado à vontade.
@@ -566,6 +567,7 @@ O código é estável: não muda de sentido e não some dentro de uma versão do
 | `contrato.campo_invalido` | não | campo ausente ou inválido (`detalhes.campo`) |
 | `contrato.chave_ausente` | não | comando que muda estado sem chave (M-15) |
 | `contrato.conflito_idempotencia` | não | chave repetida com outro conteúdo (M-15) |
+| `comando.interrompido` | não | chave repetida cuja primeira execução parou sem resposta e não está mais em andamento (M-15) |
 | `conexao.identidade_servidor_invalida` | sim | servidor não provou ser o do pareamento (M-6, M-67); só local |
 | `conexao.desafio_invalido` | sim | desafio ou prova mal formados |
 | `conexao.identidade_recusada` | não | servidor não reconhece o nó (M-68) |

@@ -3224,6 +3224,8 @@ pub async fn obter_consumo(
         },
         "custos": custos,
         "linhas": linhas,
+        // : régua do `%` da semana de uma conta 20x (some sem base).
+        "semanal_20x": crate::gasto_semanal::base_guardada(&srv),
     });
     srv.agentes
         .gravar_cache_consumo(cache_key, resp_val.clone());

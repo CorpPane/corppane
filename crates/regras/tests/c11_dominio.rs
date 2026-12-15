@@ -3203,6 +3203,85 @@ fn r2_achado_4_fronteira_soberana_ajudante() {
     assert!(exig.exige_duas_fases && exig.exige_prova_ssh);
 }
 
+///  (DeepSeek 1214 #6): com `emergencia_origens` restrita, `portas_manter` e `rede_portas`
+/// não reabrem a porta de emergência para `qualquer` nem para origem fora dela.
+#[test]
+fn deepseek6_abertura_da_porta_de_emergencia_fica_dentro_de_emergencia_origens() {
+    let mut ctx = ctx_ajudante_base();
+    ctx.portas_emergencia_descobertas = vec![2222];
+
+    // `rede_portas` (portas do documento), gestão ufw.
+    let mut doc = doc_politica_base();
+    doc.porta_emergencia = 2222;
+    doc.emergencia_origens = vec!["10.0.0.0/8".to_owned()];
+    let abrir = |origens: &[&str]| RegraPortaDocumento {
+        id: "abrir_ssh_alt_01".to_owned(),
+        acao: AcaoPorta::Abrir,
+        gancho: GanchoPorta::Entrada,
+        proto: ProtocoloPorta::Tcp,
+        porta_inicio: 2220,
+        porta_fim: 2230,
+        origens: origens.iter().map(|o| (*o).to_owned()).collect(),
+        comentario: "ssh alternativo".to_owned(),
+    };
+    for ruim in [
+        &["qualquer"][..],
+        &["192.0.2.0/24"],
+        &["10.1.0.0/16", "192.0.2.0/24"],
+    ] {
+        doc.portas = vec![abrir(ruim)];
+        assert_eq!(
+            validar_documento_politica_ajudante(&doc, &ctx, 1_000)
+                .unwrap_err()
+                .codigo,
+            ERRO_ORIGEM_INVALIDA,
+            "rede_portas com {ruim:?} reabre a emergência"
+        );
+    }
+    doc.portas = vec![abrir(&["10.1.2.0/24"])];
+    assert!(validar_documento_politica_ajudante(&doc, &ctx, 1_000).is_ok());
+    // Com `emergencia_origens = ["qualquer"]` nada muda.
+    doc.emergencia_origens = vec!["qualquer".to_owned()];
+    doc.portas = vec![abrir(&["qualquer"])];
+    assert!(validar_documento_politica_ajudante(&doc, &ctx, 1_000).is_ok());
+
+    // `ufw_base.portas_manter` (receita firewall_base).
+    let mut ctx_nenhum = ctx.clone();
+    ctx_nenhum.gestor_detectado = GestorFirewallDetectado::Nenhum;
+    let mut doc_ufw = doc_politica_base();
+    doc_ufw.motivo = MotivoPolitica::ReceitaFirewall;
+    doc_ufw.porta_emergencia = 2222;
+    doc_ufw.emergencia_origens = vec!["10.0.0.0/8".to_owned()];
+    let manter = |origens: &[&str]| UfwBaseSpec {
+        habilitar_ufw: true,
+        politica_entrada: PoliticaPadraoUfw::Negar,
+        politica_saida: PoliticaPadraoUfw::Liberar,
+        politica_roteamento: PoliticaPadraoUfw::Negar,
+        porta_emergencia: 2222,
+        emergencia_origens: vec!["10.0.0.0/8".to_owned()],
+        portas_manter: vec![PortaManterUfw {
+            id: "ssh_alt_01".to_owned(),
+            proto: ProtocoloPorta::Tcp,
+            porta_inicio: 2222,
+            porta_fim: None,
+            origens: origens.iter().map(|o| (*o).to_owned()).collect(),
+            comentario: Some("ssh alternativo".to_owned()),
+        }],
+    };
+    for ruim in [&["qualquer"][..], &["192.0.2.0/24"]] {
+        doc_ufw.ufw_base = Some(manter(ruim));
+        assert_eq!(
+            validar_documento_politica_ajudante(&doc_ufw, &ctx_nenhum, 1_000)
+                .unwrap_err()
+                .codigo,
+            ERRO_ORIGEM_INVALIDA,
+            "portas_manter com {ruim:?} reabre a emergência"
+        );
+    }
+    doc_ufw.ufw_base = Some(manter(&["10.1.2.0/24"]));
+    assert!(validar_documento_politica_ajudante(&doc_ufw, &ctx_nenhum, 1_000).is_ok());
+}
+
 #[test]
 fn r2_achado_5_bloqueio_delta_remover_e_lote_rel_estrito() {
     // Remoção de prefixo amplo recusada mesmo para `Nivel3Direto`

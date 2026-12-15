@@ -44,6 +44,10 @@
 //!   `NucleoDominio::chave_aprovacao`. Hash diferente do gravado: `409 script.hash_divergente`
 //!   antes da prova; se mudar entre a conferência e a transação, o C6 dá o mesmo `409` e só a
 //!   prova foi gasta.
+//! - `POST /agenda/aprovar-lote`: os mesmos aprovar, para até
+//!   `APROVACAO_LOTE_MAX_ITENS` itens com **um** desafio (ação `agenda.aprovar_lote`, `alvo
+//!   { itens: [{ tipo, id, hash_exec_sha256 }] }` em ordem de `id`), gravados numa transação só
+//!   por `aprovar_scripts_nivel3_lote_com_prova`. Tudo ou nada.
 //! - `POST /agenda/rotinas/{id}/token` (W-50): `rotacionar_token_rotina` sobre `alvo { item_id }`
 //!   (ação `agenda.rotina.token`). O token sai só na resposta (`no-store`) e nunca entra na
 //!   idempotência; repetir a chave dá `409 agenda.token_ja_rotacionado`.
@@ -116,6 +120,7 @@
 //! | GET | `/api/v1/agenda/eventos` | login | C6-04 (administrador + Nível 3 para webhook_saida/rotação de segredo), Idempotency-Key | Gestão das fontes, chaves externo.*, regras fan-out (047) e trilha de eventos recentes (W-50/EM-T7). | C6:185 |
 //! | GET | `/api/v1/areas/{area}/agenda/externas` | login | C6-04 (membro da área) | Leitura segura (openat2) do mapa de automações externas da área (AUT-16, M-73). | C6:188 |
 //! | POST | `/api/v1/agenda/dono-lote` | login | administrador + tipo_ator == pessoa + aparelho admin + Nível 3 (CM-27), Idempotency-Key | { item_ids: [...], de: "antigo"/"novo"/"pausado", para: "novo"/"antigo"/"pausado" } — troca atômica de dono na virada N6 (409 se algum item rodando). | C6:189 |
+//! | POST | `/api/v1/agenda/aprovar-lote` | login | administrador + tipo_ator == pessoa + aparelho admin + Nível 3 (CM-27), Idempotency-Key | { itens: [{ tipo: "script"/"rotina", id, hash_exec_sha256 }] } (1..=100) — aprova todos com um desafio só, cujo resumo lista cada item e o seu hash; qualquer divergência recusa o lote inteiro. 200, 400, 403, 404, 409. | C6-09.3 |
 //! | POST | `/api/v1/agenda/esperas/no` | login | C6-04 + S-22/A7 (so_apps → 403; nó de outro usuário OS → 403 no.isolamento_usuario_so), Idempotency-Key | POST { no_id, sessao_id? / item_id?, motivo, prazo_horas?: 12..72 } → 201 { ok, espera_id, expira_em } ou 200 { ok, ja_conectado: true }. 400, 403, 429. | C6:323 |
 //! | POST | `/api/v1/agenda/esperas/no/{id}/cancelar` | login | C6-04 (dono ou administrador, escopo >= operacao), Idempotency-Key | Encerra espera por nó ou manda conversa prosseguir sem ele. 200, 403, 404, 409. | C6:324 |
 //! | POST | `/api/v1/agenda/esperas/no/{id}/seguir-sem-no` | login | C6-04 (dono ou administrador, escopo >= operacao), Idempotency-Key | Encerra espera por nó ou manda conversa prosseguir sem ele. 200, 403, 404, 409. | C6:324 |
@@ -166,8 +171,9 @@ use nucleo_agenda::c6::execucao::ModoExecScript;
 use nucleo_agenda::c6::fontes_e_bastidores::{DonoMotor, FonteAgenda, validar_app_slug};
 use nucleo_agenda::c6::redacao::RedatorSegredos;
 use nucleo_agenda::c6::repositorio::{
-    ItemAgendaRegistro, NovoScriptC6, OpcoesTrocaDonoLote, ResultadoEsperaNoSqlite,
-    ScriptAgendaRegistro, TokenRotinaRotacionado,
+    ACAO_APROVACAO_LOTE_N3, APROVACAO_LOTE_MAX_ITENS, ItemAgendaRegistro, ItemAprovacaoLoteC6,
+    NovoScriptC6, OpcoesTrocaDonoLote, ResultadoEsperaNoSqlite, ScriptAgendaRegistro,
+    TokenRotinaRotacionado,
 };
 use nucleo_agenda::gatilhos::{
     EntradaCriarChaveEvento, EntradaCriarFonteWebhook, EntradaCriarRegraGatilho,
@@ -212,6 +218,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/agenda/eventos"),
     ("GET", "/api/v1/areas/{area}/agenda/externas"),
     ("POST", "/api/v1/agenda/dono-lote"),
+    ("POST", "/api/v1/agenda/aprovar-lote"),
     ("POST", "/api/v1/agenda/esperas/no"),
     ("POST", "/api/v1/agenda/esperas/no/{id}/cancelar"),
     ("POST", "/api/v1/agenda/esperas/no/{id}/seguir-sem-no"),
@@ -228,6 +235,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PATCH", "/api/v1/agenda/gatilhos/regras/{id}"),
     ("DELETE", "/api/v1/agenda/gatilhos/regras/{id}"),
     ("POST", "/api/v1/webhooks/{slug}"),
+    ("POST", "/api/v1/script/texto"),
     ("GET", "/api/v1/apps/{app}/tarefas"),
     ("GET", "/api/v1/agenda/agendados"),
     ("POST", "/api/v1/agenda/agendados"),
@@ -237,7 +245,11 @@ pub const ROTAS: &[(&str, &str)] = &[
 ];
 
 /// Subconjunto de [`ROTAS`] em que o filtro não exige login (a fatia autentica por conta própria).
-pub const ROTAS_PUBLICAS: &[(&str, &str)] = &[("POST", "/api/v1/webhooks/{slug}")];
+pub const ROTAS_PUBLICAS: &[(&str, &str)] = &[
+    ("POST", "/api/v1/webhooks/{slug}"),
+    // : autentica pelo token da execução do script (`script_texto`).
+    ("POST", "/api/v1/script/texto"),
+];
 
 /// Sub-roteador da fatia, juntado em `api_v1::rotas()`.
 pub(crate) fn rotas() -> Router<Arc<Srv>> {
@@ -286,6 +298,8 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/areas/{area}/agenda/externas", get(nao_ligado))
         // Z9 (N4): administrador + Nível 3.
         .route("/api/v1/agenda/dono-lote", post(dono_lote))
+        // Uma prova de Nível 3 para N scripts/rotinas (`aprovar_scripts_nivel3_lote_com_prova`).
+        .route("/api/v1/agenda/aprovar-lote", post(aprovar_lote))
         .route("/api/v1/agenda/esperas/no", post(criar_espera_no))
         .route(
             "/api/v1/agenda/esperas/no/{id}/cancelar",
@@ -321,6 +335,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             patch(editar_regra).delete(apagar_regra),
         )
         .route("/api/v1/webhooks/{slug}", post(webhook_publico))
+        .route(
+            crate::script_texto::ROTA,
+            post(crate::script_texto::pedir_texto),
+        )
         .route("/api/v1/apps/{app}/tarefas", get(tarefas_do_app))
         .route(
             "/api/v1/agenda/agendados",
@@ -353,6 +371,9 @@ pub struct ConfigC6Agenda {
     pub gate_teto_padrao_min: u16,
     /// Arquivo opcional contendo o token de leitura exposto em `NUCLEO_TOKEN_ARQUIVO`.
     pub token_arquivo: Option<std::path::PathBuf>,
+    /// Teto de memória de cada script ou timer de app, em MB (`256..=65536`, padrão `4096`;
+    ///  ). Vale com o cgroup delegado (`teto_script`); sem ele, vale o da unidade.
+    pub memoria_script_mb: u64,
 }
 
 impl Default for ConfigC6Agenda {
@@ -364,6 +385,7 @@ impl Default for ConfigC6Agenda {
             max_concorrentes: 8,
             gate_teto_padrao_min: 5,
             token_arquivo: None,
+            memoria_script_mb: crate::teto_script::MEMORIA_SCRIPT_MB_PADRAO,
         }
     }
 }
@@ -383,6 +405,11 @@ impl ConfigC6Agenda {
         }
         if !(1..=64).contains(&self.max_concorrentes) {
             return Err("cadernos.c6_agenda.max_concorrentes deve estar entre 1 e 64.".to_owned());
+        }
+        if !(256..=65536).contains(&self.memoria_script_mb) {
+            return Err(
+                "cadernos.c6_agenda.memoria_script_mb deve estar entre 256 e 65536 MB.".to_owned(),
+            );
         }
         if !(1..=60).contains(&self.gate_teto_padrao_min) {
             return Err(
@@ -913,10 +940,7 @@ async fn rodar_item_a6(
     rota: String,
 ) -> Res {
     if !srv.cfg.cadernos.c6_agenda.agendador_ligado {
-        return nao_ligado_com_motivo(
-            &ident,
-            "O executor A6 está desligado em [cadernos.c6_agenda] (agendador_ligado = false).",
-        );
+        return nao_ligado_com_motivo(&ident, MOTIVO_AGENDADOR_DESLIGADO);
     }
     exigir_acao(&headers)?;
     let chave = exigir_chave_idempotencia(&headers)?;
@@ -941,13 +965,122 @@ async fn rodar_item_a6(
         &chave,
         &resumo,
         || async move {
-            let item = item_visivel(&nucleo_cl, ator_r, &id, tipo).await?;
-            let resp =
-                crate::c6_executor::disparar_manual_a6(srv_cl, nucleo_cl, item, &chave_cl).await?;
+            let resp = efetivar_rodar_item(srv_cl, nucleo_cl, ator_r, &id, tipo, &chave_cl).await?;
             Ok(resposta(StatusCode::ACCEPTED, resp))
         },
     )
     .await
+}
+
+/// Motivo do `501` de `rodar` com o executor A6 desligado.
+const MOTIVO_AGENDADOR_DESLIGADO: &str =
+    "O executor A6 está desligado em [cadernos.c6_agenda] (agendador_ligado = false).";
+
+/// Miolo de `POST /api/v1/agenda/{rotinas,scripts}/{id}/rodar`, depois de quem pede e da chave
+/// : o item visível daquele tipo (dono ou administrador) e o disparo manual sob a cerca
+/// A6 (`chave_disparo = manual:<chave>`). A rota e o operador local chamam este.
+pub(crate) async fn efetivar_rodar_item(
+    srv: Arc<Srv>,
+    nucleo: Arc<NucleoDominio>,
+    ator: &Ator,
+    id: &str,
+    tipo: FonteAgenda,
+    chave: &str,
+) -> Result<Value, ErroApi> {
+    let item = item_visivel(&nucleo, ator, id, tipo).await?;
+    crate::c6_executor::disparar_manual_a6(srv, nucleo, item, chave).await
+}
+
+/// Qual item `rotina rodar` / `scripts rodar` do operador dispara.
+pub(crate) enum AlvoRodarOperador<'a> {
+    /// `--item <id>` (o `{id}` da rota).
+    Id(&'a str),
+    /// `rotina rodar --slug <slug>`: a rotina de agente da pessoa do operador com esse slug.
+    SlugDaPessoa(&'a str),
+}
+
+/// `servico operar rotina rodar` / `scripts rodar`: o mesmo
+/// [`efetivar_rodar_item`] da rota, com a chave de disparo gerada aqui (`manual:operador-…`).
+/// Recusa igual à rota com o executor A6 desligado (`501`). `ensaiar` acha o item e diz se o
+/// disparo passaria nas conferências do executor (motor novo, ligado e sem suspensão, sem nó
+/// remoto, script aprovado), sem disparar nem gravar.
+pub(crate) async fn rodar_pelo_operador(
+    srv: &Arc<Srv>,
+    nucleo: Arc<NucleoDominio>,
+    ator: &Ator,
+    tipo: FonteAgenda,
+    alvo: AlvoRodarOperador<'_>,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    if !srv.cfg.cadernos.c6_agenda.agendador_ligado {
+        return Err(erro_nao_ligado().com_detalhes(json!({ "motivo": MOTIVO_AGENDADOR_DESLIGADO })));
+    }
+    let id = match alvo {
+        AlvoRodarOperador::Id(bruto) => id_c6(bruto.trim())?.to_owned(),
+        AlvoRodarOperador::SlugDaPessoa(slug) => nucleo
+            .c6
+            .obter_item_por_slug(&ator.pessoa, tipo, slug.trim())
+            .await
+            .map_err(erro_c6)?
+            .map(|i| i.id)
+            .ok_or_else(|| {
+                ErroApi::novo(
+                    404,
+                    "agenda.item_nao_encontrado",
+                    "Item da agenda não encontrado.",
+                    false,
+                )
+            })?,
+    };
+    if ensaiar {
+        let item = item_visivel(&nucleo, ator, &id, tipo).await?;
+        let script = nucleo.c6.obter_script(&item.id).await.map_err(erro_c6)?;
+        let mut motivos: Vec<&str> = Vec::new();
+        if item.no_id.is_some() {
+            motivos.push("item de nó remoto (no_id): não roda na VPS");
+        }
+        if item.dono_motor != DonoMotor::Novo {
+            motivos.push("o item não é do motor novo (dono_motor)");
+        }
+        if !item.ligada
+            || item.suspensa_por
+                != nucleo_agenda::c6::fontes_e_bastidores::MotivoSuspensaoItem::Nenhum
+        {
+            motivos.push("item desligado ou suspenso");
+        }
+        let aprovado = script.as_ref().map(|s| {
+            s.estado_aprovacao == nucleo_agenda::c6::execucao::EstadoAprovacaoScript::Aprovado
+        });
+        if (matches!(item.tipo, FonteAgenda::Script | FonteAgenda::AppTimer) || script.is_some())
+            && aprovado != Some(true)
+        {
+            motivos.push(
+                "script sem aprovação: o disparo seria bloqueado (126), o item desligado e os administradores avisados",
+            );
+        }
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "item": {
+                "id": item.id,
+                "slug": item.slug,
+                "tipo": item.tipo.as_str(),
+                "pessoa": item.pessoa,
+                "dono_motor": item.dono_motor.as_str(),
+                "ligada": item.ligada,
+                "suspensa_por": item.suspensa_por.as_str_sql(),
+                "no_id": item.no_id,
+            },
+            "aprovacao": script.as_ref().map(|s| s.estado_aprovacao.as_str()),
+            "rodaria": motivos.is_empty(),
+            "motivos": motivos,
+        }));
+    }
+    let chave = crate::util::novo_id("operador").map_err(|e| ErroApi::interno(&e))?;
+    let mut r = efetivar_rodar_item(srv.clone(), nucleo, ator, &id, tipo, &chave).await?;
+    r["item_id"] = json!(id);
+    r["chave_disparo"] = json!(format!("manual:{chave}"));
+    Ok(r)
 }
 
 async fn rodar_script(
@@ -1212,6 +1345,186 @@ async fn aprovar_rotina(
         FonteAgenda::RotinaAgente,
         ACAO_APROVAR_ROTINA,
         rota,
+    )
+    .await
+}
+
+/// Tipo de item em `POST /agenda/aprovar-lote`: o mesmo par de rotas individuais.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TipoItemLote {
+    Script,
+    Rotina,
+}
+
+impl TipoItemLote {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Script => "script",
+            Self::Rotina => "rotina",
+        }
+    }
+
+    fn fonte(self) -> FonteAgenda {
+        match self {
+            Self::Script => FonteAgenda::Script,
+            Self::Rotina => FonteAgenda::RotinaAgente,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemCorpoAprovarLote {
+    tipo: TipoItemLote,
+    id: String,
+    hash_exec_sha256: String,
+}
+
+/// Corpo de `POST /agenda/aprovar-lote`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoAprovarLote {
+    itens: Vec<ItemCorpoAprovarLote>,
+    #[serde(default)]
+    desafio_id: Option<String>,
+}
+
+/// `alvo` do desafio de `POST /agenda/aprovar-lote`: cada item com tipo, id e o hash que a pessoa
+/// viu, em ordem de `id` (bytes). É o que o resumo canônico mostra antes da Passkey.
+fn alvo_aprovar_lote(itens: &[(TipoItemLote, String, String)]) -> Value {
+    let lista: Vec<Value> = itens
+        .iter()
+        .map(
+            |(tipo, id, hash)| json!({ "tipo": tipo.as_str(), "id": id, "hash_exec_sha256": hash }),
+        )
+        .collect();
+    json!({ "itens": lista })
+}
+
+/// Normaliza o corpo de `aprovar-lote`: teto, id e hash no formato, sem item repetido, em ordem
+/// de `id`. Recusa (`400`) antes de qualquer leitura.
+fn itens_aprovar_lote(
+    brutos: &[ItemCorpoAprovarLote],
+) -> Result<Vec<(TipoItemLote, String, String)>, ErroApi> {
+    if brutos.is_empty() || brutos.len() > APROVACAO_LOTE_MAX_ITENS {
+        return Err(ErroApi::invalido(&format!(
+            "itens deve ter de 1 a {APROVACAO_LOTE_MAX_ITENS} itens."
+        )));
+    }
+    let mut itens = Vec::with_capacity(brutos.len());
+    for b in brutos {
+        let id = id_c6(b.id.trim())?.to_owned();
+        let hash = b.hash_exec_sha256.trim().to_ascii_lowercase();
+        if !hash_hex_64(&hash) {
+            return Err(ErroApi::invalido(
+                "hash_exec_sha256 tem de ser o SHA-256 (64 hex) mostrado no resumo.",
+            ));
+        }
+        itens.push((b.tipo, id, hash));
+    }
+    itens.sort_by(|a, b| a.1.cmp(&b.1));
+    if itens.windows(2).any(|w| w[0].1 == w[1].1) {
+        return Err(ErroApi::invalido("Item repetido no lote."));
+    }
+    Ok(itens)
+}
+
+/// `POST /api/v1/agenda/aprovar-lote`: os `aprovar` de script e de rotina para N itens com
+/// **um** desafio de Nível 3, com as mesmas exigências (administrador, pessoa, aparelho admin,
+/// Nível 3, `Idempotency-Key`). Antes da prova (não a gastam): corpo e teto, cada item visível do
+/// tipo pedido (`404` com `detalhes.item_id`), especificação existente e hash igual ao gravado
+/// (`409 script.hash_divergente` com `detalhes.item_id`). Depois,
+/// `aprovar_scripts_nivel3_lote_com_prova` refaz as conferências e grava todos os selos numa
+/// transação só: qualquer divergência ali recusa o lote inteiro e nada é gravado.
+async fn aprovar_lote(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> Res {
+    exigir_acao(&headers)?;
+    let chave = exigir_chave_idempotencia(&headers)?;
+    let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+    let c: CorpoAprovarLote = json_corpo(&corpo)?;
+    let itens = itens_aprovar_lote(&c.itens)?;
+    let resumo = crate::util::sha256_hex(&corpo[..]);
+    let (srv_r, ator_r, cred_r): (&Srv, &Ator, &Credencial) = (&*srv, &ator, &cred);
+    com_idempotencia(
+        &srv,
+        &ator.pessoa,
+        "POST",
+        "/api/v1/agenda/aprovar-lote",
+        &chave,
+        &resumo,
+        || async move {
+            for (tipo, id, hash) in &itens {
+                let com_item = |e: ErroApi| e.com_detalhes(json!({ "item_id": id }));
+                let item = item_de_admin(nucleo, ator_r, id, tipo.fonte())
+                    .await
+                    .map_err(com_item)?;
+                let script = nucleo
+                    .c6
+                    .obter_script(&item.id)
+                    .await
+                    .map_err(erro_c6)?
+                    .ok_or_else(|| {
+                        com_item(ErroApi::novo(
+                            404,
+                            "script.nao_encontrado",
+                            "Especificação de script não encontrada para este item.",
+                            false,
+                        ))
+                    })?;
+                if !iguais_ct(&script.hash_exec_sha256.to_ascii_lowercase(), hash) {
+                    return Err(com_item(hash_divergente()));
+                }
+            }
+            let alvo = alvo_aprovar_lote(&itens);
+            let prova = exigir_nivel3(
+                srv_r,
+                nucleo,
+                ator_r,
+                cred_r,
+                ACAO_APROVACAO_LOTE_N3,
+                &alvo,
+                c.desafio_id.as_deref(),
+            )
+            .await?;
+            let pedido: Vec<ItemAprovacaoLoteC6> = itens
+                .iter()
+                .map(|(_, id, hash)| ItemAprovacaoLoteC6 {
+                    item_id: id.clone(),
+                    hash_exec_esperado: hash.clone(),
+                })
+                .collect();
+            let aprovados = nucleo
+                .c6
+                .aprovar_scripts_nivel3_lote_com_prova(
+                    &pedido,
+                    &ator_r.pessoa,
+                    &prova.desafio_id,
+                    &prova.acao_hash,
+                    &nucleo.chave_aprovacao,
+                    agora_ms() / 1000,
+                    &RedatorSegredos::novo(),
+                )
+                .await
+                .map_err(erro_c6)?;
+            crate::i2_manutencao::cutucar_dreno(srv_r);
+            let saida: Vec<Value> = itens
+                .iter()
+                .zip(aprovados.iter())
+                .map(|((tipo, id, _), s)| {
+                    json!({ "tipo": tipo.as_str(), "id": id, "script": visao_script(s) })
+                })
+                .collect();
+            Ok(resposta(
+                StatusCode::OK,
+                json!({ "ok": true, "aprovados": saida.len(), "itens": saida }),
+            ))
+        },
     )
     .await
 }

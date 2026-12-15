@@ -891,6 +891,8 @@ describe('WIRE-2 · simulado confere as mutações contra o api-v1.schema.json',
       assert.deepEqual(await recusadosDesde(n0), [], 'nada da tela recusado pelo contrato');
       await falhas({ patch: ['disco_cheio'] });
       await assert.rejects(subirArquivo(new File([Buffer.from('xyz')], 'p.txt', { type: 'text/plain' })), (e) => e.status === 507 && /sem espaço em disco/.test(mensagemUpload(e)));
+      // : volume acima do teto de ocupação dos uploads diz o que fazer, com o código
+      assert.match(mensagemUpload({ status: 507, codigo: 'armazenamento.espaco_insuficiente' }), /cheio demais para receber anexos.*teto de ocupação.*\(armazenamento\.espaco_insuficiente\)$/);
       estado.areaAtiva = 'area-que-sai';
       await falhas({ patch: ['saiu_da_area'] });
       await assert.rejects(subirArquivo(arq), (e) => e.status === 404 && e.codigo === 'upload.nao_encontrado' && /Anexe de novo/.test(mensagemUpload(e)));

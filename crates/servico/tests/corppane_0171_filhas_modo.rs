@@ -13,8 +13,8 @@
 //!    - Mãe `claude` em `sem_permissao` -> filha `claude` (serviço `robo`, sem `modo` no corpo)
 //!      herda `sem_permissao` no motor real, grava `modo_herdado_de` e projeta `modo_classe` +
 //!      `modo_herdado` em `DelegadoSessao` e `modo.classe` + `modo_herdado_de` no SSE `sessao.estado`.
-//!    - Rebaixamento seguro entre agentes no motor real (`claude` `sem_permissao` -> `antigravity`
-//!      `automatico`, `opencode` `pergunta_sempre`).
+//!    - Rebaixamento seguro entre agentes no motor real (`falso` `sem_permissao` -> `falso-outro`
+//!      `pergunta_sempre`; desde o Leo todo agente do catálogo tem `sem_permissao`).
 //!    - Hibernar (`dormindo`) -> acordar (`enviar`) no motor real mantendo o modo herdado.
 //!    - Testes negativos das 4 travas de segurança:
 //!      (1) monotonicidade / escalada por serviço -> `403`;
@@ -166,6 +166,7 @@ async fn frente_b_p0_filha_esperando_ok_orq_e_travada_protegida() {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
@@ -612,8 +613,8 @@ async fn frente_b_p0_filha_esperando_ok_orq_e_travada_protegida() {
 
 /// Parte 2 (P0, motor real): herança de modo no motor real (`sem_permissao`), rebaixamento
 /// seguro em agente diferente (`falso` -> `falso-outro` `pergunta_sempre`; catálogo real de
-/// `dados/agentes.toml` `claude` -> `antigravity`/`opencode` também coberto em
-/// `fatia_r_despachante`), hibernar -> acordar preservando o modo herdado, SSE `sessao.estado`
+/// `dados/agentes.toml`, `automatico` -> `grok`/`opencode`, coberto em `fatia_r_despachante`),
+/// hibernar -> acordar preservando o modo herdado, SSE `sessao.estado`
 /// com `modo.classe` e `modo_herdado_de`, e todos os testes negativos das 4 travas de segurança
 /// (escalada, outra área, outra pessoa, origem `aplicativo`, e P-22 `permitir_sempre`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1689,6 +1690,7 @@ async fn r2_rust_fail_closed_mae_ausente_area_origem_e_desconhecido() {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),

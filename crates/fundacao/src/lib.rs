@@ -6,6 +6,8 @@
 pub mod banco;
 pub mod chave_mestra;
 pub mod cofre;
+#[cfg(target_os = "linux")]
+pub mod confinado;
 pub mod cron;
 pub mod deps;
 pub mod esquema;
@@ -40,10 +42,12 @@ pub use ssrf::{
     validar_url_sintaxe,
 };
 pub use topicos::{
-    DestinoInstrucao, TETO_NUCLEO, TETO_TOPICO, TOPICO_DA_FERRAMENTA, TOPICOS, Topico,
-    caminho_do_nucleo, caminho_do_topico, carregar_nucleo, carregar_topico, com_topico,
-    com_topico_com_prefixo, como_agir, leia_o_nucleo, linha_do_pedido, onde_ficam,
-    resolver_arquivo_topico, sufixo_da_ferramenta, sufixo_da_ferramenta_com_prefixo,
-    topico_da_ferramenta, topico_da_ferramenta_com_prefixo,
+    DestinoInstrucao, FERRAMENTA_REGRAS, NUCLEO_EMBUTIDO, TETO_NUCLEO, TETO_TOPICO,
+    TOPICO_DA_FERRAMENTA, TOPICOS, Topico, caminho_do_nucleo, caminho_do_topico, carregar_nucleo,
+    carregar_topico, com_topico, com_topico_com_prefixo, como_agir, como_agir_embutido,
+    leia_o_nucleo, leia_o_nucleo_embutido, linha_do_pedido, linha_do_pedido_embutida, onde_ficam,
+    regras_embutidas, resolver_arquivo_topico, sufixo_da_ferramenta,
+    sufixo_da_ferramenta_com_prefixo, topico_da_ferramenta, topico_da_ferramenta_com_prefixo,
+    topico_embutido,
 };
 pub use zip::{EntradaZip, crc32, criar_zip};

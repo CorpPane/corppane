@@ -6,9 +6,13 @@
 //!   `/bin/bash --noprofile --norc -o pipefail -c`), de `gate_cmd` antes de `rotina_agente` e de
 //!   `app_timer` (`argv` estrito, sem shell implícito, sob ambiente isolado do app);
 //! - Ambiente por lista branca (`env_clear()`):
-//!   - para `script`/`gate_cmd`: `ORQ_RUNTIME=nucleo`, `NUCLEO_DADOS_DIR`, `NUCLEO_TOKEN_ARQUIVO`,
-//!     `NUCLEO_AREA`, `NUCLEO_ITEM_ID`, `NUCLEO_EXECUCAO_ID`, `NUCLEO_FENCING_TOKEN`,
-//!     `env_nao_secreto` validado e segredos de `chaves_refs` resolvidos via `C5`;
+//!   - para `script`/`gate_cmd`: `ORQ_RUNTIME=nucleo`, `NUCLEO_DADOS_DIR` (a pasta de dados do
+//!     domínio, `NucleoDominio::pasta_dados`, a mesma que o `ServicoWiki` recebe, em produção
+//!     `<pasta_dados>/nucleo-n2`), `NUCLEO_DB` e `NUCLEO_EVENTOS_DB` (os bancos em
+//!     `<Config::pasta_dados>/bancos`), `NUCLEO_TOKEN_ARQUIVO`, `NUCLEO_AREA`, `NUCLEO_ITEM_ID`,
+//!     `NUCLEO_EMAIL` (e-mail da pessoa dona do item, só com a conta ativa),
+//!     `NUCLEO_EXECUCAO_ID`, `NUCLEO_FENCING_TOKEN`, `env_nao_secreto` validado e segredos de
+//!     `chaves_refs` resolvidos via `C5`;
 //!   - para `app_timer`: `ORQ_RUNTIME=nucleo`, `NUCLEO_APP_SLUG`, `NUCLEO_APP_DADOS_DIR`,
 //!     `NUCLEO_APP_CODIGO_DIR`, `NUCLEO_APP_PORTA`/`NUCLEO_APP_SOCKET`, `NUCLEO_AREA`,
 //!     `NUCLEO_ITEM_ID`, `NUCLEO_EXECUCAO_ID`, `NUCLEO_FENCING_TOKEN`, `env_publico` selado em
@@ -62,6 +66,7 @@ use nucleo_agenda::c6::repositorio::{
 };
 use nucleo_arquivos_eventos::c5::PapelConta;
 use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
+use nucleo_fundacao::confinado::openat2_confinado;
 use nucleo_fundacao::cron::{FusoCron, intervalo_estimado_min};
 use nucleo_regras::regras::EntradaCriarItem;
 use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
@@ -70,7 +75,7 @@ use nucleo_subir::c4::repositorio::AppHospedadoLinha;
 #[cfg(unix)]
 use rustix::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat, openat2};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat};
 #[cfg(unix)]
 use rustix::io::Errno;
 #[cfg(unix)]
@@ -132,7 +137,8 @@ pub enum MotivoCancelamento {
 pub struct OpcoesExecutorA6 {
     pub detentor_id: String,
     /// Diretório que contém `nucleo.db` e `eventos.db` (`<pasta_dados>/bancos`), exposto em
-    /// `NUCLEO_DADOS_DIR`.
+    /// `NUCLEO_DB` e `NUCLEO_EVENTOS_DB` (quem lia o banco por `NUCLEO_DADOS_DIR/nucleo.db`
+    /// segue achando pelos dois, que têm precedência nesses leitores).
     pub dados_bancos_dir: PathBuf,
     /// Diretório raiz de dados privados dos apps hospedados (`<dados_apps_dir>/<slug>`),
     /// exposto em `NUCLEO_APP_DADOS_DIR` para `FonteAgenda::AppTimer`.
@@ -149,6 +155,8 @@ pub struct OpcoesExecutorA6 {
     pub max_concorrentes: usize,
     /// Teto padrão de tempo de `gate_cmd` em minutos (`C6-11.1`, padrão `5`).
     pub gate_teto_padrao_min: u16,
+    /// Teto de memória de cada script ou timer de app, em MB (`teto_script`).
+    pub memoria_script_mb: u64,
     /// Sobrescrita de timeout (exclusivo para testes determinísticos de estouro de teto).
     pub teto_override: Option<Duration>,
     /// Sobrescrita da graça `SIGTERM -> SIGKILL` (exclusivo para testes).
@@ -187,6 +195,7 @@ impl OpcoesExecutorA6 {
             lease_ttl_s: c6.lease_ttl_s,
             max_concorrentes: c6.max_concorrentes,
             gate_teto_padrao_min: c6.gate_teto_padrao_min,
+            memoria_script_mb: c6.memoria_script_mb,
             teto_override: None,
             graca_termino_override: None,
         }
@@ -1460,10 +1469,13 @@ async fn executar_item_script_com_contexto(
         DesfechoProcesso::Sinal(sig) => ResultadoExecucaoInterna {
             estado: EstadoExecucaoC6::Falhou,
             codigo_saida: sig.map(|s| 128 + s),
-            resumo_bruto: resumir_saida_ou(
-                &exec.saida,
-                &format!("Script encerrado por sinal ({sig:?})."),
-            ),
+            resumo_bruto: match exec.teto_memoria_estourado_mb {
+                Some(mb) => morto_por_memoria("Script", mb, &exec.saida),
+                None => resumir_saida_ou(
+                    &exec.saida,
+                    &format!("Script encerrado por sinal ({sig:?})."),
+                ),
+            },
             saida_capturada: Some(exec.saida),
             fencing_perdido: false,
         },
@@ -1583,10 +1595,13 @@ async fn executar_item_app_timer(
         DesfechoProcesso::Sinal(sig) => ResultadoExecucaoInterna {
             estado: EstadoExecucaoC6::Falhou,
             codigo_saida: sig.map(|s| 128 + s),
-            resumo_bruto: resumir_saida_ou(
-                &exec.saida,
-                &format!("Timer de app encerrado por sinal ({sig:?})."),
-            ),
+            resumo_bruto: match exec.teto_memoria_estourado_mb {
+                Some(mb) => morto_por_memoria("Timer de app", mb, &exec.saida),
+                None => resumir_saida_ou(
+                    &exec.saida,
+                    &format!("Timer de app encerrado por sinal ({sig:?})."),
+                ),
+            },
             saida_capturada: Some(exec.saida),
             fencing_perdido: false,
         },
@@ -1849,6 +1864,8 @@ struct ResultadoProcessoIsolado {
     /// `true` só quando o `spawn` aconteceu: separa "nunca rodou" (preparação recusada ou
     /// cancelamento antes do `spawn`) de "rodou e terminou de algum jeito" (`C6-26.1`).
     lancado: bool,
+    /// O teto (MB) do grupo do script, quando o kernel matou algum processo dele por memória.
+    teto_memoria_estourado_mb: Option<u64>,
 }
 
 impl ResultadoProcessoIsolado {
@@ -1865,6 +1882,7 @@ impl ResultadoProcessoIsolado {
             },
             stdout_gate_bruto: Vec::new(),
             lancado: false,
+            teto_memoria_estourado_mb: None,
         }
     }
 
@@ -1881,6 +1899,7 @@ impl ResultadoProcessoIsolado {
             },
             stdout_gate_bruto: Vec::new(),
             lancado: false,
+            teto_memoria_estourado_mb: None,
         }
     }
 }
@@ -1898,6 +1917,27 @@ async fn app_esta_publicando(nucleo: &NucleoDominio, item: &ItemAgendaRegistro) 
         nucleo.c4.obter_app(slug).await,
         Ok(Some(ref app)) if app.estado == "publicando"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// : e-mail da pessoa dona do item (`agenda_itens.pessoa`, que é o id da pessoa ou o
+/// próprio e-mail), só se a conta está `ativa`. Conta inativa ou ausente: `None`, e o script fica
+/// sem `NUCLEO_EMAIL` (não age em nome de ninguém).
+async fn email_do_dono_ativo(nucleo: &NucleoDominio, pessoa: &str) -> Option<String> {
+    let pessoa = pessoa.trim().to_ascii_lowercase();
+    if pessoa.is_empty() {
+        return None;
+    }
+    let email: Option<String> = sqlx::query_scalar(
+        "SELECT email FROM auth_contas WHERE (lower(pessoa) = ?1 OR lower(email) = ?1) \
+         AND estado = 'ativa' ORDER BY lower(pessoa) = ?1 DESC LIMIT 1",
+    )
+    .bind(&pessoa)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .ok()
+    .flatten();
+    email.filter(|e| e.contains('@') && !e.contains('\0'))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1944,6 +1984,10 @@ async fn executar_script_isolado(
         Err(msg) => return ResultadoProcessoIsolado::erro_preparacao(msg),
     };
 
+    // : o script roda como o usuário do serviço, que não tem conta; quem precisa agir em
+    // nome do dono do item (ex.: abrir dúvida no `nucleo.db`) lê o e-mail dele aqui.
+    let email_dono = email_do_dono_ativo(nucleo, &item.pessoa).await;
+
     // 2. Resolução de segredos em `chaves_refs` via cofre C5 + registro no redator ANTES do spawn.
     let segredos_env = match resolver_chaves_script(nucleo, item, &spec.chaves_refs, redator).await
     {
@@ -1963,15 +2007,19 @@ async fn executar_script_isolado(
         }
     }
 
-    // 3. Montagem do comando com `env_clear()` e lista branca (`C6-09.1/.2/.4` + Fase B).
+    // 3. Montagem do comando com `env_clear()` e lista branca (`C6-09.1/.2/.4` + Fase B), pelo
+    // invólucro do teto de memória (: `oom_score_adj` 1000 e grupo próprio).
+    let grupo =
+        crate::teto_script::GrupoItem::criar(&disparo.execucao_id, opcoes.memoria_script_mb);
+    let caminho_grupo = grupo.as_ref().map(|g| g.caminho().to_path_buf());
     let mut cmd = match spec.modo_exec {
         ModoExecScript::Argv => {
-            let mut c = Command::new(&spec.executavel);
+            let mut c = crate::teto_script::comando(&spec.executavel, caminho_grupo.as_deref());
             c.args(&spec.args);
             c
         }
         ModoExecScript::Shell => {
-            let mut c = Command::new("/bin/bash");
+            let mut c = crate::teto_script::comando("/bin/bash", caminho_grupo.as_deref());
             c.arg("--noprofile")
                 .arg("--norc")
                 .arg("-o")
@@ -2016,6 +2064,17 @@ async fn executar_script_isolado(
     cmd.env("LANG", "C.UTF-8");
     cmd.env("LC_ALL", "C.UTF-8");
     cmd.env("PATH", PATH_LIMPO);
+    // Pasta de dados do núcleo e os bancos, no ambiente base: entram antes do que o item
+    // declara. `env_nao_secreto` e `chaves_refs` recusam o prefixo `NUCLEO_`
+    // (`validar_chave_env_nao_secreto`), então hoje nenhum item as troca; se um dia a regra abrir,
+    // o valor do item vale, como pede a.
+    // A pasta do próprio domínio (a que o `ServicoWiki` recebeu), sem refazer o caminho aqui.
+    cmd.env("NUCLEO_DADOS_DIR", &nucleo.pasta_dados);
+    cmd.env("NUCLEO_DB", opcoes.dados_bancos_dir.join("nucleo.db"));
+    cmd.env(
+        "NUCLEO_EVENTOS_DB",
+        opcoes.dados_bancos_dir.join("eventos.db"),
+    );
 
     // Variáveis não-secretas validadas (nunca sobrescrevem protegidas nem `NUCLEO_*`/`ORQ_RUNTIME`).
     for (k, v) in &spec.env_nao_secreto {
@@ -2042,7 +2101,6 @@ async fn executar_script_isolado(
     // Contrato normativo C6-09.4 + Fase B (sempre aplicados por último para jamais serem sobrescritos).
     let area_efetiva = item.area_id.as_deref().unwrap_or(&nucleo.area_casa);
     cmd.env("ORQ_RUNTIME", "nucleo");
-    cmd.env("NUCLEO_DADOS_DIR", &opcoes.dados_bancos_dir);
     if let Some(ref token_arq) = opcoes.token_arquivo {
         cmd.env("NUCLEO_TOKEN_ARQUIVO", token_arq);
     }
@@ -2051,10 +2109,25 @@ async fn executar_script_isolado(
     }
     cmd.env("NUCLEO_AREA", area_efetiva);
     cmd.env("NUCLEO_ITEM_ID", &item.id);
+    if let Some(email) = &email_dono {
+        cmd.env("NUCLEO_EMAIL", email);
+    }
     cmd.env("NUCLEO_EXECUCAO_ID", &disparo.execucao_id);
     cmd.env("NUCLEO_FENCING_TOKEN", disparo.fencing_token.to_string());
+    // : token de texto sem ferramenta (`POST /api/v1/script/texto`), só desta execução e
+    // só enquanto o processo vive; registrado no redator antes do spawn.
+    let licenca_texto = crate::script_texto::emitir(
+        &nucleo.pasta_dados,
+        &disparo.execucao_id,
+        &item.id,
+        &item.pessoa,
+    );
+    if let Some(l) = &licenca_texto {
+        redator.registrar(crate::script_texto::VARIAVEL, l.token());
+        cmd.env(crate::script_texto::VARIAVEL, l.token());
+    }
 
-    executar_comando_confinado_e_capturar(
+    let resultado = executar_comando_confinado_e_capturar(
         cmd,
         cwd_aberto,
         segredos_env,
@@ -2064,8 +2137,11 @@ async fn executar_script_isolado(
         redator,
         cancelar_rx,
         "script",
+        grupo,
     )
-    .await
+    .await;
+    drop(licenca_texto);
+    resultado
 }
 
 /// Executa um `FonteAgenda::AppTimer` sob ambiente estritamente isolado do app (`C4-17`, `C4-18`):
@@ -2217,7 +2293,12 @@ async fn executar_app_timer_isolado(
     // 5. Monta processo estritamente `argv` sob `env_clear()` isolado do app.
     // `spec.env_nao_secreto` carrega o `env_publico` selado no `aprov_selo_hmac` (nunca lê
     // `apps_publicacoes.manifesto_json` não selado em runtime).
-    let mut cmd = Command::new(&spec.executavel);
+    let grupo =
+        crate::teto_script::GrupoItem::criar(&disparo.execucao_id, opcoes.memoria_script_mb);
+    let mut cmd = crate::teto_script::comando(
+        &spec.executavel,
+        grupo.as_ref().map(crate::teto_script::GrupoItem::caminho),
+    );
     cmd.args(&spec.args);
     cmd.current_dir(&cwd_aberto.caminho_spawn);
     cmd.stdin(Stdio::null());
@@ -2273,6 +2354,7 @@ async fn executar_app_timer_isolado(
         redator,
         cancelar_rx,
         "timer de app",
+        grupo,
     )
     .await
 }
@@ -2373,12 +2455,18 @@ async fn executar_comando_confinado_e_capturar(
     redator: &RedatorSegredos,
     mut cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
     rotulo_erro: &str,
+    grupo: Option<crate::teto_script::GrupoItem>,
 ) -> ResultadoProcessoIsolado {
-    // Evita janela TOCTOU de cancelamento já sinalizado antes do `spawn`.
-    if let Some(motivo) = *cancelar_rx.borrow() {
+    // Evita janela TOCTOU de cancelamento já sinalizado antes do `spawn`. A cópia solta o
+    // `borrow()` antes do `await` do grupo (o guarda do watch não é `Send`).
+    let ja_cancelado = *cancelar_rx.borrow();
+    if let Some(motivo) = ja_cancelado {
         drop(cmd);
         drop(cwd_aberto);
         drop(segredos_env);
+        if let Some(g) = grupo {
+            g.encerrar().await;
+        }
         return ResultadoProcessoIsolado::cancelado(motivo);
     }
     let mut filho = match cmd.spawn() {
@@ -2387,6 +2475,9 @@ async fn executar_comando_confinado_e_capturar(
             drop(cmd);
             drop(cwd_aberto);
             drop(segredos_env);
+            if let Some(g) = grupo {
+                g.encerrar().await;
+            }
             return ResultadoProcessoIsolado::erro_preparacao(format!(
                 "Falha ao iniciar processo do {rotulo_erro}: {e}"
             ));
@@ -2498,12 +2589,33 @@ async fn executar_comando_confinado_e_capturar(
         .unwrap_or_else(|e| e.into_inner())
         .finalizar_redigido(redator);
     let gate_bruto = std::mem::take(&mut *stdout_gate.lock().unwrap_or_else(|e| e.into_inner()));
+    // O grupo do teto de memória: mata o que sobrou (netos fora do grupo de processos) e diz se
+    // o kernel matou algo por memória.
+    let teto_memoria_estourado_mb = match grupo {
+        Some(g) => g.encerrar().await,
+        None => None,
+    };
 
     ResultadoProcessoIsolado {
         desfecho,
         saida: saida_red,
         stdout_gate_bruto: gate_bruto,
         lancado: true,
+        teto_memoria_estourado_mb,
+    }
+}
+
+///  : o resumo de quem o kernel matou por passar do teto de memória do grupo.
+fn morto_por_memoria(quem: &str, teto_mb: u64, saida: &SaidaCapturadaRedigida) -> String {
+    let aviso = format!(
+        "{quem} passou do teto de memória de {teto_mb} MB e o kernel o encerrou \
+         (cadernos.c6_agenda.memoria_script_mb)."
+    );
+    let resto = resumir_saida(saida);
+    if resto.trim().is_empty() {
+        aviso
+    } else {
+        format!("{aviso} {resto}")
     }
 }
 
@@ -2688,7 +2800,7 @@ fn abrir_cwd_confinado(raiz_area: &Path, cwd_rel: &str) -> Result<CwdConfinadoAb
         let alvo_fd = if cwd_rel.is_empty() {
             raiz_fd
         } else {
-            openat2(
+            openat2_confinado(
                 &raiz_fd,
                 cwd_rel,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -2777,7 +2889,7 @@ fn abrir_dir_dados_app_confinado(
             Mode::empty(),
         )
         .map_err(|e| format!("abrir raiz de dados dos apps: {e}"))?;
-        let alvo_fd = openat2(
+        let alvo_fd = openat2_confinado(
             &raiz_fd,
             slug,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -2855,7 +2967,7 @@ fn ler_arquivo_confinado(raiz_area: &Path, rel: &str, max_bytes: usize) -> Resul
             Mode::empty(),
         )
         .map_err(|e| format!("abrir raiz da área: {e}"))?;
-        let fd = openat2(
+        let fd = openat2_confinado(
             &raiz_fd,
             rel,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,

@@ -3,13 +3,13 @@
 import { h, botao, limpar } from './dom.js';
 import { criarAvatar, definirEstadoAvatar } from './avatar.js';
 import { normalizarEquipe, temEquipe, assinaturaEquipe, criarFaixaConversaCard, substituirPreservandoFoco } from './multiAgente.js';
-import { estado, ouvir, emitir, pendente, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, horaIso } from './estado.js';
+import { estado, ouvir, emitir, pendente, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, horaIso, duvidaAberta, nomeMaquina, rotuloNo } from './estado.js';
 import { api, mensagemAmigavel } from './api.js';
 import { criarCartaoPermissao } from './permissao.js';
 import { blocoErro } from './conversa.js';
 import { avisar } from './dialogos.js';
 import { revelarEm } from './revelar.js';
-import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto } from './util.js';
+import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, rotuloAgenteModelo } from './util.js';
 
 export function esqueleto(n = 3, alto = false) {
   return h('div.esqueleto', { 'aria-busy': 'true', 'aria-label': 'Carregando' },
@@ -28,6 +28,8 @@ export function camposConta() {
     senha: h('input.campo', { name: 'senha', type: 'password', autocomplete: 'current-password', required: true, minlength: String(L.senhaMin), maxlength: String(L.senhaMax) }),
   };
 }
+
+let duvMod = null; //
 
 /**
  * Opções de uma dúvida: no N2 vêm como texto JSON (`DuvidaDados.opcoes`, regras/fluxo.rs);
@@ -88,12 +90,6 @@ export function ordenarSessoes(lista) {
   });
 }
 
-function nomeMaquina(noId) {
-  if (!noId) return '';
-  const n = estado.nos.find((x) => x && x.no === noId);
-  return (n && txt(n.maquina)) || txt(noId);
-}
-
 /** Os filhos de `pai` são exatamente `nos`, mesma identidade e ordem? */
 export function mesmosFilhos(pai, nos) {
   const atuais = pai.childNodes;
@@ -118,6 +114,13 @@ export function cartaoDaOrigem(origem, raiz = document) {
     if (!reserva) reserva = c;
   }
   return reserva;
+}
+
+// Leo: `.agente-nome` com o modelo curto e o id inteiro na dica.
+export function rotularAgente(el, s) {
+  const r = rotuloAgenteModelo(s.agente, s.modelo);
+  el.textContent = r.texto;
+  for (const a of ['title', 'aria-label']) if (r.dica) el.setAttribute(a, r.dica); else el.removeAttribute(a);
 }
 
 export class VistaConversas {
@@ -227,7 +230,7 @@ export class VistaConversas {
     const noAtual = this.no;
     limpar(this.selNo, h('option', { value: '' }, 'Onde: todas as máquinas'), [...nos].sort().map((n) => {
       const info = estado.nos.find((x) => x.no === n);
-      return h('option', { value: n }, info && info.maquina ? `${txt(info.maquina)} (${n})` : n);
+      return h('option', { value: n }, rotuloNo(info) ? `${rotuloNo(info)} (${n})` : n);
     }));
     this.selNo.value = nos.has(noAtual) ? noAtual : '';
 
@@ -301,7 +304,7 @@ export class VistaConversas {
     c.led.className = `led estado-${st}`;
     c.est.textContent = ROTULO_ESTADO[st] || txt(st);
     c.no.textContent = s.no ? nomeMaquina(s.no) : '';
-    c.ag.textContent = [txt(s.agente), txt(s.modelo)].filter(Boolean).join(' · ');
+    rotularAgente(c.ag, s);
     c.pasta.textContent = txt(s.pasta);
     const gastoTxt = textoGastoCurto(s.gasto);
     c.gasto.hidden = !gastoTxt;
@@ -435,23 +438,10 @@ export class VistaPorTi {
     if (this.enriquecerDuvida) this.enriquecerDuvida(pergunta, textoPerg);
     else revelarEm(pergunta, textoPerg);
     const campo = h('input.campo', { type: 'text', placeholder: 'Responder diretamente…', 'aria-label': `Resposta para dúvida #${id}` });
-    const enviar = async (textoResp) => {
-      const resp = String(textoResp ?? campo.value).trim();
-      if (!resp) return;
-      try {
-        await api.orqResponderDuvida(id, { resposta: resp });
-        d.respondida = true;
-        d.estado = 'respondida';
-        avisar('Dúvida respondida.');
-        emitir('orq-estado');
-        emitir('contador');
-        this.render();
-      } catch (e) {
-        avisar(mensagemAmigavel(e), 'erro');
-      }
-    };
+    const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then((m) => (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render()));
     const ops = opcoesDaDuvida(d.opcoes);
-    const escreve = podeEscrever();
+    const eco = duvMod && duvMod.ecoRespostaDuvida(d);
+    const escreve = podeEscrever() && !eco;
     return h('li.porti-item', h('article.cartao.permissao.duvida', { 'data-duvida': String(id) },
       h('div.perm-cab',
         criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm'),
@@ -465,10 +455,11 @@ export class VistaPorTi {
         ),
       ),
       pergunta,
+      eco,
       escreve && ops.length
         ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
         : null,
-      escreve ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
+      escreve || eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
       escreve ? h('div.acoes.duv-acoes',
         campo,
         botao('Responder', { classe: 'primario pequeno' }, () => enviar()),
@@ -533,7 +524,7 @@ export class VistaPorTi {
     const soPendentes = perms.filter(pendente);
     const paradas = ordenarSessoes([...estado.sessoes.values()].filter(sessaoParada));
     const duvidas = (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
-      .filter((d) => d && !d.respondida && d.estado !== 'respondida' && d.estado !== 'descartada');
+      .filter(duvidaAberta);
     const avisos = Array.isArray(estado.orqAvisos) ? estado.orqAvisos : [];
     const respondidas = perms.filter((r) => !pendente(r)).sort((a, b) => (Date.parse(b.decididaEm) || 0) - (Date.parse(a.decididaEm) || 0));
 

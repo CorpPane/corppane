@@ -6065,20 +6065,21 @@ impl ServicoEquipe {
         .map(linha_memoria)
         .collect::<Result<Vec<_>, _>>()?;
 
+        // A memória com que a disputa conflita pode ter ficado fora das 120 do SELECT nos dois
+        // modos (com mais de 120 ativas, a antiga sai do topo): busca as que faltam, senão a
+        // disputa aparece sem `antiga` (DeepSeek 1214 #15).
         let mut mem_map: HashMap<i64, Memoria> = mems.iter().map(|m| (m.id, m.clone())).collect();
-        if sem_memorias {
-            for m in &mems {
-                if let Some(cid) = m.conflita_com
-                    && !mem_map.contains_key(&cid)
-                    && let Some(row) = sqlx::query("SELECT * FROM memorias WHERE id = ?")
-                        .bind(cid)
-                        .fetch_optional(&self.pool_nucleo)
-                        .await
-                        .map_err(|e| Recusa::erro_interno(e.to_string()))?
-                {
-                    let ant = linha_memoria(&row)?;
-                    mem_map.insert(ant.id, ant);
-                }
+        for m in &mems {
+            if let Some(cid) = m.conflita_com
+                && !mem_map.contains_key(&cid)
+                && let Some(row) = sqlx::query("SELECT * FROM memorias WHERE id = ?")
+                    .bind(cid)
+                    .fetch_optional(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?
+            {
+                let ant = linha_memoria(&row)?;
+                mem_map.insert(ant.id, ant);
             }
         }
 

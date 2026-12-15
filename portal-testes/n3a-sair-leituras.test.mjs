@@ -105,3 +105,63 @@ test('main: sair para as leituras antes de fechar a conversa e antes do POST de 
   const s = m.slice(m.indexOf('async function sair()'));
   assert.ok(s.indexOf('encerrarSessaoNaTela()') < s.indexOf('api.sair()'), 'encerrar antes do POST de sair');
 });
+
+// Leo: o Por ti marca de uma vez dezenas de itens vistos; leitura que leva 429 não volta a cada
+// desenho (manteria o balde cheio), e a escrita com chave que leva 429 com espera curta repete sozinha.
+function resposta429(espera) {
+  return new Response(JSON.stringify({ ok: false, erro: { codigo: 'acesso.taxa_excedida', mensagem: 'Escritas por minuto acima do limite.', pode_repetir: true } }), {
+    status: 429,
+    headers: { 'Content-Type': 'application/json', 'Retry-After': String(espera) },
+  });
+}
+const ok200 = () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+test('#5834: leitura com 429 não se repete no próximo desenho; outra falha libera a repetição', async () => {
+  const fetchOrig = globalThis.fetch;
+  const urls = [];
+  let proxima = () => resposta429(40);
+  globalThis.fetch = async (u) => { urls.push(String(u)); return proxima(); };
+  try {
+    lei.esquecerLeituras();
+    estado.eu = { pessoa: 'ana', tipo_ator: 'pessoa' };
+    assert.equal(await lei.marcarLeitura('duvida', '7', 'g1:5', { soUmaVez: true }), false);
+    assert.equal(await lei.marcarLeitura('duvida', '7', 'g1:5', { soUmaVez: true }), false);
+    assert.equal(urls.length, 1, 'o 429 segura o item até recarregar');
+    proxima = () => new Response('{}', { status: 503 });
+    assert.equal(await lei.marcarLeitura('duvida', '8', 'g1:5', { soUmaVez: true }), false);
+    proxima = ok200;
+    assert.equal(await lei.marcarLeitura('duvida', '8', 'g1:5', { soUmaVez: true }), true);
+    assert.equal(urls.length, 3, 'falha passageira libera a repetição');
+  } finally {
+    globalThis.fetch = fetchOrig;
+    estado.eu = null;
+  }
+});
+
+test('#5834: escrita com chave e 429 de espera curta repete uma vez com a mesma chave; longa ou sem chave, não', async () => {
+  const fetchOrig = globalThis.fetch;
+  const pedidos = [];
+  let fila = [];
+  globalThis.fetch = async (u, o = {}) => { pedidos.push({ url: String(u), chave: o.headers && o.headers['Idempotency-Key'] }); return fila.shift()(); };
+  try {
+    fila = [() => resposta429(1), ok200];
+    const t0 = Date.now();
+    const r = await api.chamar('/api/orq/duvidas/5/responder', { metodo: 'POST', corpo: { resposta: 'sim' }, chave: 'w-0123456789abcdef0123' });
+    assert.equal(r.status, 200);
+    assert.ok(Date.now() - t0 >= 900, 'esperou o Retry-After');
+    assert.equal(pedidos.length, 2);
+    assert.equal(pedidos[0].chave, pedidos[1].chave, 'mesma chave de idempotência');
+
+    pedidos.length = 0;
+    fila = [() => resposta429(30), ok200];
+    await assert.rejects(api.chamar('/api/v1/areas', { metodo: 'POST', corpo: {}, chave: 'w-0123456789abcdef0124' }), (e) => e.status === 429 && e.esperarS === 30);
+    assert.equal(pedidos.length, 1, 'espera longa vai para a pessoa');
+
+    pedidos.length = 0;
+    fila = [() => resposta429(1), ok200];
+    await assert.rejects(api.chamar('/api/orq/area', { metodo: 'POST', corpo: { area: 'x' } }), (e) => e.status === 429);
+    assert.equal(pedidos.length, 1, 'sem chave não repete');
+  } finally {
+    globalThis.fetch = fetchOrig;
+  }
+});

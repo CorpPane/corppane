@@ -379,9 +379,30 @@ fn tem_segmento_oculto(rel: &str) -> bool {
     rel.split('/').any(|seg| seg.starts_with('.'))
 }
 
+/// Entrada principal de um publicado `aovivo`: o `index.html` da pasta de origem (a pasta pede
+/// `index.html`, como na Ratoeira). Sempre servida, esteja ou não em `arquivos_permitidos`.
+pub const PRINCIPAL_AOVIVO: &str = "index.html";
+
+/// Marca de "pasta inteira" em `arquivos_permitidos` do modo `aovivo` (`C4-27.3`): só vale
+/// sozinha (`["*"]`). Ver [`aovivo_permite`].
+pub const AOVIVO_PASTA_INTEIRA: &str = "*";
+
+/// Nome que nunca sai de um publicado, em qualquer segmento: o manifesto da Ratoeira (o do núcleo,
+/// `nucleo-play.json`, já está em [`eh_caminho_proibido_publicado`]).
+pub const MANIFESTO_RATOEIRA: &str = "ratoeira-play.json";
+
+fn eh_manifesto_ratoeira(rel: &str) -> bool {
+    rel.split('/')
+        .any(|s| s.eq_ignore_ascii_case(MANIFESTO_RATOEIRA))
+}
+
 /// Valida `origem_rel` e `arquivos_permitidos` do modo `aovivo` (`C4-27.3`, `PUB-05`, `PUB-18`):
 /// - `origem_rel` exige subpasta real (`instr(origem_rel, '/') > 0`), proibindo `./`, `../`,
-///   `/./`, `/.`, `..`, `\`, segmentos ocultos iniciados por `.`, trancados e `nucleo-play.json`.
+///   `/./`, `/.`, `..`, `\`, segmentos ocultos iniciados por `.`, trancados e `nucleo-play.json`;
+/// - `arquivos_permitidos` é `["*"]` (pasta inteira) ou uma lista de caminhos relativos à pasta
+///   de origem, cada um valendo por prefixo de segmento ([`aovivo_permite`]); `"*"` misturado com
+///   outros nomes é recusado (a intenção seria ambígua e o hash `PUB-15` teria duas formas para a
+///   mesma configuração).
 pub fn validar_origem_aovivo(
     origem_rel: &str,
     arquivos_permitidos: &[String],
@@ -398,7 +419,7 @@ pub fn validar_origem_aovivo(
         )
         .com_regra("C4-27.3"));
     }
-    if eh_caminho_proibido_publicado(origem_rel) {
+    if eh_caminho_proibido_publicado(origem_rel) || eh_manifesto_ratoeira(origem_rel) {
         return Err(ErroC4::proibido(
             ERRO_PUBLICADO_CAMINHO_PROIBIDO,
             format!("origem_rel proibido no modo aovivo: \"{origem_rel}\"."),
@@ -406,6 +427,19 @@ pub fn validar_origem_aovivo(
         .com_regra("C4-27.3"));
     }
 
+    if arquivos_permitidos
+        .iter()
+        .any(|a| a == AOVIVO_PASTA_INTEIRA)
+    {
+        if arquivos_permitidos.len() == 1 {
+            return Ok(());
+        }
+        return Err(ErroC4::entrada_invalida(
+            ERRO_PUBLICADO_ORIGEM_INVALIDA,
+            "Em arquivos_permitidos, \"*\" (pasta inteira) vale sozinho.",
+        )
+        .com_regra("C4-27.3"));
+    }
     for arq in arquivos_permitidos {
         if !sintaxe_caminho_relativo_basica_valida(arq) || tem_segmento_oculto(arq) {
             return Err(ErroC4::entrada_invalida(
@@ -414,7 +448,7 @@ pub fn validar_origem_aovivo(
             )
             .com_regra("C4-27.3"));
         }
-        if eh_caminho_proibido_publicado(arq) {
+        if eh_caminho_proibido_publicado(arq) || eh_manifesto_ratoeira(arq) {
             return Err(ErroC4::proibido(
                 ERRO_PUBLICADO_CAMINHO_PROIBIDO,
                 format!("Entrada proibida em arquivos_permitidos: \"{arq}\"."),
@@ -426,19 +460,61 @@ pub fn validar_origem_aovivo(
     Ok(())
 }
 
+/// Alcance de um publicado `aovivo` (`C4-27.3`): `rel` (relativo à pasta de origem, já
+/// validado como caminho) pode sair?
+///
+/// **Decisão (C4-27.3, 15/12/2026):** `arquivos_permitidos` guarda **regras**, não a lista de
+/// arquivos.
+/// - `["*"]` = **pasta inteira**: tudo que está abaixo da pasta de origem, lido a cada pedido
+///   (o que a Ratoeira faz com manifesto sem `modo`).
+/// - qualquer outra lista = **por segmento**: cada entrada `e` libera `rel == e` e tudo abaixo de
+///   `e/` (arquivo ou pasta). Um nome de um segmento (o `junto` da Ratoeira) libera aquele nome
+///   da pasta, inteiro se for pasta; `a/b.css` libera só aquele caminho (e o que há abaixo dele).
+/// - o principal ([`PRINCIPAL_AOVIVO`]) sai sempre.
+///
+/// Por quê: listar arquivo por arquivo (o `meta-ads` tem 828) congelaria a página no dia da
+/// criação (arquivo novo na pasta daria `404`, ao contrário de "ao vivo"), incharia o JSON que
+/// entra no `config_hash_sha256` e faria toda mudança de conteúdo pedir nova liberação `PUB-15`.
+/// Com regras, o hash muda só quando muda o **alcance** (que é o que o administrador aprova), e
+/// as travas que não dependem da lista continuam por cima, em qualquer regra: oculto, `.git`,
+/// trancados (`C5-07.3`), `nucleo-play.json` e [`MANIFESTO_RATOEIRA`] dão `404` mesmo com `"*"`,
+/// a origem segue proibida na raiz da área (`PUB-05`) e a abertura é por `openat2` confinado
+/// sem seguir link (`C5-06`). O caderno diz "exclusivamente o arquivo principal e os subcaminhos
+/// contidos em `arquivos_permitidos_json`": `"*"` é a regra que contém todos os subcaminhos da
+/// pasta dedicada, e só ela.
+pub fn aovivo_permite(rel: &str, arquivos_permitidos: &[String]) -> bool {
+    if !sintaxe_caminho_relativo_basica_valida(rel)
+        || tem_segmento_oculto(rel)
+        || eh_caminho_proibido_publicado(rel)
+        || eh_manifesto_ratoeira(rel)
+    {
+        return false;
+    }
+    if rel == PRINCIPAL_AOVIVO {
+        return true;
+    }
+    if matches!(arquivos_permitidos, [unico] if unico == AOVIVO_PASTA_INTEIRA) {
+        return true;
+    }
+    arquivos_permitidos.iter().any(|e| {
+        e != AOVIVO_PASTA_INTEIRA
+            && (rel == e
+                || rel
+                    .strip_prefix(e.as_str())
+                    .is_some_and(|resto| resto.starts_with('/')))
+    })
+}
+
 /// Valida o caminho relativo pedido em tempo de execução num publicado `aovivo`, devolvendo
-/// sempre `404` uniforme sem oráculo para ocultos, travessias, trancados, `nucleo-play.json`
-/// ou itens fora de `arquivos_permitidos` (`C4-27.3`).
+/// sempre `404` uniforme sem oráculo para ocultos, travessias, trancados, `nucleo-play.json`,
+/// [`MANIFESTO_RATOEIRA`] ou itens fora do alcance de `arquivos_permitidos` ([`aovivo_permite`],
+/// `C4-27.3`).
 pub fn validar_requisicao_aovivo(
     caminho_rel: &str,
     arquivos_permitidos: &[String],
 ) -> Result<(), ErroC4> {
     let limpo = caminho_rel.strip_prefix('/').unwrap_or(caminho_rel);
-    if !sintaxe_caminho_relativo_basica_valida(limpo)
-        || tem_segmento_oculto(limpo)
-        || eh_caminho_proibido_publicado(limpo)
-        || !arquivos_permitidos.iter().any(|p| p == limpo)
-    {
+    if !aovivo_permite(limpo, arquivos_permitidos) {
         return Err(ErroC4::nao_encontrado(
             ERRO_PUBLICADO_NAO_ENCONTRADO,
             "Recurso não encontrado.",
@@ -1241,4 +1317,90 @@ pub fn validar_dominio_proprio_publicado(
     )?;
     validar_ips_dominio_proprio(ips_resolvidos)?;
     Ok(normalizado)
+}
+
+#[cfg(test)]
+mod testes_aovivo {
+    use super::*;
+
+    fn v(x: &[&str]) -> Vec<String> {
+        x.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn aovivo_pasta_inteira_serve_tudo_menos_o_trancado() {
+        let tudo = v(&["*"]);
+        for ok in [
+            "index.html",
+            "a.mp4",
+            "img/x.png",
+            "media/sub/y.jpg",
+            "leia.md",
+        ] {
+            assert!(aovivo_permite(ok, &tudo), "{ok}");
+        }
+        let manifesto_maiusculo = format!("sub/{}", MANIFESTO_RATOEIRA.to_uppercase());
+        for nao in [
+            ".env",
+            "img/.oculto",
+            ".git/config",
+            "nucleo-play.json",
+            MANIFESTO_RATOEIRA,
+            manifesto_maiusculo.as_str(),
+            "chave.key",
+            "a/../b",
+            "",
+            "/abs",
+            "a//b",
+        ] {
+            assert!(!aovivo_permite(nao, &tudo), "{nao}");
+        }
+    }
+
+    #[test]
+    fn aovivo_por_segmento_vale_arquivo_e_pasta() {
+        let junto = v(&["nunito.ttf", "midia", "css/app.css"]);
+        let manifesto_em_midia = format!("midia/{MANIFESTO_RATOEIRA}");
+        for ok in [
+            "index.html",
+            "nunito.ttf",
+            "midia/a.mp4",
+            "midia/sub/b.jpg",
+            "midia",
+            "css/app.css",
+        ] {
+            assert!(aovivo_permite(ok, &junto), "{ok}");
+        }
+        for nao in [
+            "outro.html",
+            "midiax/a.mp4",
+            "nunito.ttf.bak",
+            "css/outro.css",
+            "css",
+            "midia/.oculto",
+            manifesto_em_midia.as_str(),
+        ] {
+            assert!(!aovivo_permite(nao, &junto), "{nao}");
+        }
+        // Só o principal quando a lista é vazia.
+        assert!(aovivo_permite("index.html", &[]));
+        assert!(!aovivo_permite("a.css", &[]));
+        // `*` só vale sozinho: misturado não abre a pasta (e a validação recusa).
+        assert!(!aovivo_permite("a.css", &v(&["*", "b.css"])));
+    }
+
+    #[test]
+    fn aovivo_valida_a_lista() {
+        assert!(validar_origem_aovivo("conteudo/pagina", &v(&["*"])).is_ok());
+        assert!(validar_origem_aovivo("conteudo/pagina", &v(&["a.mp4", "img"])).is_ok());
+        assert!(validar_origem_aovivo("conteudo/pagina", &[]).is_ok());
+        let e = validar_origem_aovivo("conteudo/pagina", &v(&["*", "a.mp4"]));
+        assert!(e.is_err_and(|e| e.status == 400));
+        let e = validar_origem_aovivo("conteudo/pagina", &v(&[MANIFESTO_RATOEIRA]));
+        assert!(e.is_err_and(|e| e.status == 403));
+        let e = validar_origem_aovivo("conteudo/pagina", &v(&[".env"]));
+        assert!(e.is_err_and(|e| e.status == 400));
+        let e = validar_origem_aovivo("pagina", &v(&["*"]));
+        assert!(e.is_err_and(|e| e.status == 400));
+    }
 }

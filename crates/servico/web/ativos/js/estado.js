@@ -49,6 +49,7 @@ const CHAVES_EXATAS = new Set([
   'nucleo.rail',
   'nucleo.lat',
   'nucleo.latW',
+  'portal.vistaConversa',
 ]);
 const RE_CHAVE_ABAS = /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 // W-95 / PS-C2: pasta lembrada por pessoa e área, nunca global.
@@ -475,8 +476,17 @@ export function pendente(reg) {
   return reg.situacao === 'pendente' || reg.situacao === 'enviando' || reg.situacao === 'divergente' || reg.situacao === 'aguardando';
 }
 
+// Leo: só `aberta` (ou sem estado) espera a pessoa; `entregue` não.
+export const respostaDuvida = new Map();
+export function duvidaAberta(d) {
+  if (!d || d.respondida) return false;
+  const r = respostaDuvida.get(String(d.id));
+  if (r && r.ok && Date.now() - r.em < 6e4) return false;
+  return d.estado === undefined || d.estado === null || d.estado === '' || d.estado === 'aberta';
+}
+
 export function contarDuvidasAbertas() {
-  return estado.orqDuvidas.filter((d) => d && !d.respondida && d.estado !== 'respondida' && d.estado !== 'descartada').length;
+  return estado.orqDuvidas.filter(duvidaAberta).length;
 }
 
 export function contarPendentes() {
@@ -515,6 +525,10 @@ export function contarAtencaoCaixa() {
   }
   return n;
 }
+
+/** Leo: o nome que a pessoa deu à máquina; sem ele, o hostname. */
+export const rotuloNo = (n) => (n && [n.nome, n.maquina].find((v) => typeof v === 'string' && v)) || '';
+export const nomeMaquina = (id) => (id && rotuloNo(estado.nos.find((x) => x && x.no === id))) || (typeof id === 'string' ? id : '');
 
 export function souDonoOuAutorizado(no) {
   const eu = estado.eu && estado.eu.pessoa;

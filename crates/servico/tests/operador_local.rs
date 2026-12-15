@@ -50,6 +50,19 @@ async fn ambiente_com(agendador_ligado: bool) -> Ambiente {
 
 /// `area_real`: a área `trabalho` aponta para essa pasta (só leitura nos ensaios).
 async fn ambiente_cfg(agendador_ligado: bool, area_real: Option<std::path::PathBuf>) -> Ambiente {
+    ambiente_montar(agendador_ligado, area_real, &[]).await
+}
+
+/// : com `[cadernos.borda] hosts_webhook`.
+async fn ambiente_hooks(hosts_webhook: &[&str]) -> Ambiente {
+    ambiente_montar(false, None, hosts_webhook).await
+}
+
+async fn ambiente_montar(
+    agendador_ligado: bool,
+    area_real: Option<std::path::PathBuf>,
+    hosts_webhook: &[&str],
+) -> Ambiente {
     let dir = tempfile::tempdir().unwrap();
     let pasta_srv = dir.path().join("srv");
     std::fs::create_dir_all(&pasta_srv).unwrap();
@@ -110,11 +123,13 @@ async fn ambiente_cfg(agendador_ligado: bool, area_real: Option<std::path::PathB
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
     };
     cfg.cadernos.c6_agenda.agendador_ligado = agendador_ligado;
+    cfg.cadernos.borda.hosts_webhook = hosts_webhook.iter().map(|h| (*h).to_owned()).collect();
     let srv = Srv::novo(cfg).unwrap();
     let pool = srv.banco.pool_nucleo();
     let agora = util::agora_unix();
@@ -1463,6 +1478,454 @@ async fn scripts_chaves_rotina_com_gate_grava_e_sem_gate_recusa() {
     assert_eq!(provas_do_operador(&amb).await, 2);
 }
 
+async fn env_gravado(amb: &Ambiente, id: &str) -> (String, String, String) {
+    sqlx::query_as(
+        "SELECT env_nao_secreto_json, estado_aprovacao, hash_exec_sha256 \
+           FROM agenda_scripts WHERE item_id = ?1",
+    )
+    .bind(id)
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap()
+}
+
+/// `scripts env`: grava `env_nao_secreto` e reaprova pelo caminho do `scripts chaves`;
+/// nome ou valor com cara de segredo dá `409 script.env_parece_segredo` sem gravar e sem o valor
+/// na resposta nem na auditoria; nome reservado, repetido ou acima do teto é recusado; `--remover`
+/// tira; repetir não grava de novo.
+#[tokio::test]
+async fn scripts_env_grava_reaprova_e_recusa_segredo() {
+    let amb = ambiente().await;
+    let depois = util::agora_unix() + 10;
+    let id = "script-op-env01";
+    let h0 = semear_importado(&amb, id, "script", 0, true, Some(depois)).await;
+    let antes = env_gravado(&amb, id).await;
+    assert_eq!(antes.0, "{}");
+    let env = |extra: &[&str]| {
+        let mut v = vec!["--item", id];
+        v.extend_from_slice(extra);
+        opcoes(&amb, &["scripts", "env"], ADM, &v)
+    };
+
+    // Ensaio: diz o que faria (só nomes), sem gravar nem gerar prova.
+    let r = operar(&amb, &env(&["--env", "MODO=leitura", "--ensaiar"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["ensaio"], true, "{r}");
+    assert_eq!(r["resultado"]["muda"], true, "{r}");
+    assert_eq!(r["resultado"]["env_depois"], json!(["MODO"]), "{r}");
+    assert_eq!(env_gravado(&amb, id).await, antes);
+    assert_eq!(provas_do_operador(&amb).await, 0);
+
+    // Cara de segredo, pelo nome ou pelo valor (o redator do C6): 409, nada grava, sem o valor.
+    let valor_chave = "sk-proj-abcdefghijklmnopqrstuv6231";
+    let valor_url = "https://usuario:senha6231xyz@exemplo.com/caminho";
+    for (lista, pelo, valor) in [
+        ("GH_TOKEN=abc".to_owned(), "nome", "abc"),
+        ("API_KEY=qualquer".to_owned(), "nome", "qualquer"),
+        ("DB_PASSWORD=x1".to_owned(), "nome", "x1"),
+        ("SENHA_PAINEL=y2".to_owned(), "nome", "y2"),
+        (
+            format!("MODO=ok,CONFIG_X={valor_chave}"),
+            "valor",
+            valor_chave,
+        ),
+        (format!("ORIGEM={valor_url}"), "valor", valor_url),
+    ] {
+        for ensaio in [false, true] {
+            let mut extra = vec!["--env", lista.as_str()];
+            if ensaio {
+                extra.push("--ensaiar");
+            }
+            let r = operar(&amb, &env(&extra)).await;
+            assert_eq!(r["ok"], false, "{lista}: {r}");
+            assert_eq!(r["status"], 409, "{r}");
+            assert_eq!(r["erro"]["codigo"], "script.env_parece_segredo", "{r}");
+            assert_eq!(r["erro"]["detalhes"]["pelo"], pelo, "{r}");
+            assert!(
+                r["erro"]["mensagem"]
+                    .as_str()
+                    .unwrap()
+                    .contains("scripts chaves"),
+                "{r}"
+            );
+            if pelo == "valor" {
+                assert!(!r.to_string().contains(valor), "valor na resposta: {r}");
+            }
+        }
+    }
+    // Nome reservado, inválido, repetido, nos dois lados, ou sem nada: 400.
+    for extra in [
+        &["--env", "NUCLEO_DADOS_DIR=/tmp"][..],
+        &["--env", "ORQ_RUNTIME=ratoeira"][..],
+        &["--env", "PATH=/bin"][..],
+        &["--env", "minusculo=1"][..],
+        &["--env", "A=1,A=2"][..],
+        &["--env", "A=1", "--remover", "A"][..],
+        &["--remover", "nao valido"][..],
+        &[][..],
+    ] {
+        let r = operar(&amb, &env(extra)).await;
+        assert_eq!(r["ok"], false, "{extra:?}: {r}");
+        assert_eq!(r["status"], 400, "{extra:?}: {r}");
+    }
+    // Teto de entradas por pedido (32) e de tamanho do valor (8 KiB, o do C6).
+    let muitas = (0..33)
+        .map(|i| format!("V{i}=1"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let r = operar(&amb, &env(&["--env", &muitas])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    let grande = format!("GRANDE={}", "a".repeat(8 * 1024 + 1));
+    let r = operar(&amb, &env(&["--env", &grande])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    assert_eq!(env_gravado(&amb, id).await, antes);
+    assert_eq!(provas_do_operador(&amb).await, 0);
+
+    // Grava: a vírgula sem `NOME=` depois fica no valor; reaprova com selo novo.
+    let r = operar(&amb, &env(&["--env", "MODO=leitura,LISTA=a,b,c"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let res = &r["resultado"];
+    assert_eq!(res["muda"], true, "{r}");
+    assert_eq!(res["env_antes"], json!([]), "{r}");
+    assert_eq!(res["env_depois"], json!(["LISTA", "MODO"]), "{r}");
+    assert_eq!(res["sha256_antes"], h0.as_str(), "{r}");
+    let h1 = res["sha256"].as_str().unwrap().to_owned();
+    assert_ne!(h1, h0, "env_nao_secreto entra no hash");
+    let g1 = env_gravado(&amb, id).await;
+    let mapa: Value = serde_json::from_str(&g1.0).unwrap();
+    assert_eq!(mapa, json!({ "LISTA": "a,b,c", "MODO": "leitura" }));
+    assert_eq!(g1.1, "aprovado");
+    assert_eq!(g1.2, h1);
+    assert_eq!(provas_do_operador(&amb).await, 2);
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    assert!(
+        nucleo
+            .c6
+            .verificar_script_para_execucao(id, &nucleo.chave_aprovacao)
+            .await
+            .is_ok(),
+        "selo do script reaprovado"
+    );
+
+    // Repetir o mesmo mapa não grava nem gera prova.
+    let r = operar(&amb, &env(&["--env", "MODO=leitura"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["muda"], false, "{r}");
+    assert_eq!(env_gravado(&amb, id).await, g1);
+    assert_eq!(provas_do_operador(&amb).await, 2);
+
+    // `--remover` tira (e troca junto); reaprova de novo.
+    let r = operar(&amb, &env(&["--remover", "LISTA", "--env", "MODO=escrita"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["env_depois"], json!(["MODO"]), "{r}");
+    let g2 = env_gravado(&amb, id).await;
+    let mapa: Value = serde_json::from_str(&g2.0).unwrap();
+    assert_eq!(mapa, json!({ "MODO": "escrita" }));
+    assert_eq!(g2.1, "aprovado");
+    assert_eq!(provas_do_operador(&amb).await, 4);
+
+    // Rotina sem gate_cmd: recusa própria; item de outra pessoa: 403.
+    let sem_gate = "rotina-op-env02";
+    semear_importado(&amb, sem_gate, "rotina_agente", 0, false, Some(depois)).await;
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "env"],
+            ADM,
+            &["--item", sem_gate, "--env", "MODO=1"],
+        ),
+    )
+    .await;
+    assert_eq!(r["erro"]["codigo"], "rotina.sem_gate_cmd", "{r}");
+    let alheio = "script-op-env03";
+    semear_importado(&amb, alheio, "script", 0, true, Some(depois)).await;
+    sqlx::query("UPDATE agenda_itens SET pessoa = 'ana@exemplo.com' WHERE id = ?1")
+        .bind(alheio)
+        .execute(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "env"],
+            ADM,
+            &["--item", alheio, "--env", "MODO=1"],
+        ),
+    )
+    .await;
+    assert_eq!(r["status"], 403, "{r}");
+
+    // A auditoria do operador guarda só os nomes do `--env`, nunca valor (nem o recusado).
+    let regs = serde_json::to_string(&registros_operador(&amb.srv).await).unwrap();
+    assert!(regs.contains("\"acao\":\"env\""), "{regs}");
+    for v in [valor_chave, valor_url, "leitura", "escrita"] {
+        assert!(!regs.contains(v), "{v} na auditoria");
+    }
+}
+
+/// Cofre local (`local_hkdf`) do escopo, como a tela cria.
+async fn cofre_local(amb: &Ambiente, dono: &str, escopo_time: bool) -> String {
+    use nucleo_arquivos_eventos::c5::arquivos_e_previas::ContextoAutorizacaoC5;
+    use nucleo_arquivos_eventos::c5::repositorio::{
+        EscopoCofreC5, PedidoCriarCofre, ProvedorCofre,
+    };
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    nucleo
+        .c5
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            dono,
+            true,
+            &nucleo.cofre,
+            &PedidoCriarCofre {
+                nome: if escopo_time {
+                    "time-local"
+                } else {
+                    "pessoal-local"
+                }
+                .to_owned(),
+                provedor: ProvedorCofre::LocalHkdf,
+                escopo: if escopo_time {
+                    EscopoCofreC5::Time
+                } else {
+                    EscopoCofreC5::Pessoal
+                },
+                prioridade: 10,
+                credencial: None,
+                cofres_visiveis: Vec::new(),
+                lista_acesso: Vec::new(),
+            },
+            None,
+            util::agora_unix(),
+        )
+        .await
+        .expect("criar cofre local")
+        .id
+}
+
+/// O `servico operar cofre gravar` inteiro, como roda no terminal: argumentos, valor pela
+/// entrada padrão e o texto que iria para stdout (`Ok`) ou stderr (`Err`). Roda numa thread
+/// própria porque o cliente sobe o seu runtime.
+fn cofre_cli(amb: &Ambiente, campos: &[&str], entrada: &str) -> Result<(String, bool), String> {
+    let s = amb.soquete.to_str().unwrap().to_owned();
+    let mut a: Vec<String> = [
+        "cofre",
+        "gravar",
+        "--soquete",
+        &s,
+        "--pessoa",
+        ADM,
+        "--json",
+    ]
+    .iter()
+    .map(|x| (*x).to_owned())
+    .collect();
+    a.extend(campos.iter().map(|x| (*x).to_owned()));
+    let entrada = entrada.as_bytes().to_vec();
+    std::thread::spawn(move || cli::cli_operar_com_entrada(&a, &mut std::io::Cursor::new(entrada)))
+        .join()
+        .unwrap()
+}
+
+async fn valor_resolvido(amb: &Ambiente, dono: &str, nome: &str) -> Option<String> {
+    use nucleo_arquivos_eventos::c5::PapelConta;
+    use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    nucleo
+        .c5
+        .resolver_chave_por_nome(
+            dono,
+            PapelConta::Administrador,
+            EscopoAcessoConta::Completo,
+            &nucleo.cofre,
+            nome,
+            util::agora_unix(),
+        )
+        .await
+        .ok()
+        .map(|r| r.valor_aberto.to_string())
+}
+
+/// `cofre gravar`: o valor só entra pela entrada padrão (`--valor` é recusado no
+/// cliente); grava no cofre local do escopo pelo repositório da tela, com prova Nível 3 do
+/// operador; sem `--substituir`, nome existente dá 409; com ela, troca o valor e a versão; a
+/// saída leva só nome, escopo e versão; o valor não aparece no stdout, no stderr, em nenhuma
+/// tabela dos dois bancos, em nenhum arquivo da pasta de dados, no log nem na auditoria.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cofre_gravar_valor_so_pela_entrada_e_em_lugar_nenhum() {
+    let amb = ambiente().await;
+    let v1 = "valor-do-cofre-6231-primeiro-Q7x";
+    let v2 = "valor-do-cofre-6231-segundo-Z9k";
+    let v3 = "valor-do-cofre-6231-time-W4m";
+
+    // `--valor` não existe: o segredo nunca vai em argumento.
+    let e = cli::parsear_args(&args(&[
+        "cofre",
+        "gravar",
+        "--soquete",
+        "/x",
+        "--pessoa",
+        ADM,
+        "--nome",
+        "X_Y",
+        "--escopo",
+        "pessoal",
+        "--valor",
+        v1,
+    ]))
+    .unwrap_err();
+    assert!(e.contains("entrada padrão"), "{e}");
+    assert!(!e.contains(v1));
+
+    // Entrada vazia: recusa no cliente, sem falar com o servidor.
+    let e = cofre_cli(&amb, &["--nome", "PAINEL_X", "--escopo", "pessoal"], "\n").unwrap_err();
+    assert!(e.contains("entrada padrão"), "{e}");
+
+    // Sem cofre local do escopo: 409 próprio, nada gravado.
+    let (saida, ok) = cofre_cli(&amb, &["--nome", "PAINEL_X", "--escopo", "pessoal"], v1).unwrap();
+    assert!(!ok, "{saida}");
+    assert!(saida.contains("cofre.sem_cofre_local"), "{saida}");
+    assert!(!saida.contains(v1));
+    let cofre_pessoal = cofre_local(&amb, ADM, false).await;
+    let cofre_time = cofre_local(&amb, ADM, true).await;
+
+    // Nome fora do padrão do C5 e escopo fora de pessoal|time: 400.
+    for campos in [
+        &["--nome", "minusculo", "--escopo", "pessoal"][..],
+        &["--nome", "PAINEL_X", "--escopo", "restrito"][..],
+    ] {
+        let (saida, ok) = cofre_cli(&amb, campos, v1).unwrap();
+        assert!(!ok, "{saida}");
+        assert!(saida.contains("\"status\": 400"), "{saida}");
+        assert!(!saida.contains(v1));
+    }
+
+    // Ensaio: diz o que faria, sem gravar nem gerar prova.
+    let (saida, ok) = cofre_cli(
+        &amb,
+        &["--nome", "PAINEL_X", "--escopo", "pessoal", "--ensaiar"],
+        v1,
+    )
+    .unwrap();
+    assert!(ok, "{saida}");
+    assert!(saida.contains("criaria"), "{saida}");
+    assert!(!saida.contains(v1));
+    assert_eq!(provas_do_operador(&amb).await, 0);
+    assert_eq!(valor_resolvido(&amb, ADM, "PAINEL_X").await, None);
+
+    // Grava (com quebra de linha final, como `echo` manda): saída só nome, escopo e versão.
+    let (saida, ok) = cofre_cli(
+        &amb,
+        &["--nome", "PAINEL_X", "--escopo", "pessoal"],
+        &format!("{v1}\n"),
+    )
+    .unwrap();
+    assert!(ok, "{saida}");
+    assert!(!saida.contains(v1), "valor no stdout: {saida}");
+    let r: Value = serde_json::from_str(&saida).unwrap();
+    let res = &r["resultado"];
+    let mut campos: Vec<&str> = res
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    campos.sort_unstable();
+    assert_eq!(campos, ["acao", "escopo", "nome", "ok", "versao"], "{r}");
+    assert_eq!(res["nome"], "PAINEL_X");
+    assert_eq!(res["escopo"], "pessoal");
+    assert_eq!(res["acao"], "criada");
+    let versao1 = res["versao"].as_str().unwrap().to_owned();
+    assert_eq!(
+        valor_resolvido(&amb, ADM, "PAINEL_X").await.as_deref(),
+        Some(v1)
+    );
+    assert_eq!(provas_do_operador(&amb).await, 1);
+    let (cofre_gravado,): (String,) = sqlx::query_as(
+        "SELECT cofre_id FROM chaves_cofre WHERE nome = 'PAINEL_X' AND escopo = 'pessoal'",
+    )
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(cofre_gravado, cofre_pessoal);
+
+    // De novo sem `--substituir`: 409, o valor antigo fica.
+    let (saida, ok) = cofre_cli(&amb, &["--nome", "PAINEL_X", "--escopo", "pessoal"], v2).unwrap();
+    assert!(!ok, "{saida}");
+    assert!(saida.contains("chave.ja_existe"), "{saida}");
+    assert!(!saida.contains(v2));
+    assert_eq!(
+        valor_resolvido(&amb, ADM, "PAINEL_X").await.as_deref(),
+        Some(v1)
+    );
+
+    // Com `--substituir`: troca o valor e a versão.
+    let (saida, ok) = cofre_cli(
+        &amb,
+        &["--nome", "PAINEL_X", "--escopo", "pessoal", "--substituir"],
+        v2,
+    )
+    .unwrap();
+    assert!(ok, "{saida}");
+    assert!(!saida.contains(v2));
+    let r: Value = serde_json::from_str(&saida).unwrap();
+    assert_eq!(r["resultado"]["acao"], "substituida", "{r}");
+    assert_ne!(r["resultado"]["versao"], versao1.as_str(), "{r}");
+    assert_eq!(
+        valor_resolvido(&amb, ADM, "PAINEL_X").await.as_deref(),
+        Some(v2)
+    );
+    assert_eq!(provas_do_operador(&amb).await, 2);
+
+    // Escopo time: vai para o cofre do time.
+    let (saida, ok) = cofre_cli(&amb, &["--nome", "TIME_X", "--escopo", "time"], v3).unwrap();
+    assert!(ok, "{saida}");
+    assert!(!saida.contains(v3));
+    let (cofre_gravado, dono): (String, String) =
+        sqlx::query_as("SELECT cofre_id, dono_ou_app_id FROM chaves_cofre WHERE nome = 'TIME_X'")
+            .fetch_one(amb.srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!(
+        (cofre_gravado.as_str(), dono.as_str()),
+        (cofre_time.as_str(), "_")
+    );
+    assert_eq!(
+        valor_resolvido(&amb, ADM, "TIME_X").await.as_deref(),
+        Some(v3)
+    );
+
+    // Em lugar nenhum: tabelas dos dois bancos (cifrado não casa), arquivos da pasta de dados,
+    // log capturado e auditoria do operador. Controle positivo: a varredura acha o nome.
+    let regs = serde_json::to_string(&registros_operador(&amb.srv).await).unwrap();
+    assert!(regs.contains("\"acao\":\"gravar\""), "{regs}");
+    assert!(regs.contains("<omitido>"), "{regs}");
+    for v in [v1, v2, v3] {
+        assert_eq!(
+            achar_em_todas_as_tabelas(amb.srv.banco.pool_nucleo(), v).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            achar_em_todas_as_tabelas(amb.srv.banco.pool_eventos(), v).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            achar_em_arquivos(amb._dir.path(), v.as_bytes()),
+            Vec::<String>::new()
+        );
+        let log = serde_json::to_string(&*amb.log.lock().unwrap()).unwrap();
+        assert!(!log.contains(v));
+        assert!(!regs.contains(v));
+    }
+    assert!(
+        !achar_em_todas_as_tabelas(amb.srv.banco.pool_nucleo(), "PAINEL_X")
+            .await
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn lote_virar_pelo_mesmo_caminho_do_botao() {
     let amb = ambiente_com(true).await;
@@ -1554,6 +2017,110 @@ async fn lote_virar_pelo_mesmo_caminho_do_botao() {
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["erro"]["codigo"], "operador.pessoa_nao_administradora");
     assert_eq!(dono_motor(&amb, "rotina-op-0103").await, "antigo");
+}
+
+///  (Leo): `lote virar --item` vira só os ids dados, com a prova só sobre eles; id fora
+/// do lote ou que já não está no antigo recusa o pedido inteiro, sem virar nada nem gerar prova.
+#[tokio::test]
+async fn lote_virar_so_os_itens_dados_6373() {
+    let amb = ambiente_com(true).await;
+    let depois = util::agora_unix() + 10;
+    for id in ["rotina-op-0301", "rotina-op-0302", "rotina-op-0303"] {
+        semear_importado(&amb, id, "rotina_agente", 3, false, Some(depois)).await;
+    }
+    semear_importado(
+        &amb,
+        "rotina-op-0201",
+        "rotina_agente",
+        2,
+        false,
+        Some(depois),
+    )
+    .await;
+    let virar = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut a = vec!["--lote", "3"];
+        a.extend_from_slice(extra);
+        a
+    };
+
+    // Id de outro lote: recusa tudo, nada vira e nenhuma prova é gerada.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["lote", "virar"],
+            ADM,
+            &virar(&["--item", "rotina-op-0301,rotina-op-0201"]),
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["erro"]["codigo"], "agenda.item_fora_do_lote", "{r}");
+    assert_eq!(dono_motor(&amb, "rotina-op-0301").await, "antigo");
+    assert_eq!(provas_do_operador(&amb).await, 0);
+
+    // Lista vazia ou id fora do formato: recusa na entrada.
+    for ruim in [",", "rotina op"] {
+        let r = operar(
+            &amb,
+            &opcoes(&amb, &["lote", "virar"], ADM, &virar(&["--item", ruim])),
+        )
+        .await;
+        assert_eq!(r["ok"], false, "{ruim}: {r}");
+    }
+
+    // Ensaio: só o escolhido, repetido conta uma vez.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["lote", "virar"],
+            ADM,
+            &virar(&["--item", "rotina-op-0302, rotina-op-0302", "--ensaiar"]),
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let res = &r["resultado"];
+    assert_eq!(res["itens"].as_array().map(Vec::len), Some(1), "{res}");
+    assert_eq!(res["itens"][0]["item_id"], "rotina-op-0302");
+    assert_eq!(res["so_itens"][0], "rotina-op-0302");
+    assert_eq!(dono_motor(&amb, "rotina-op-0302").await, "antigo");
+
+    // Vira os dois dados; o terceiro do lote fica no antigo. Uma prova só, sobre os dois.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["lote", "virar"],
+            ADM,
+            &virar(&["--item", "rotina-op-0301,rotina-op-0302"]),
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["trocados"], 2, "{r}");
+    assert_eq!(dono_motor(&amb, "rotina-op-0301").await, "novo");
+    assert_eq!(dono_motor(&amb, "rotina-op-0302").await, "novo");
+    assert_eq!(dono_motor(&amb, "rotina-op-0303").await, "antigo");
+    assert_eq!(dono_motor(&amb, "rotina-op-0201").await, "antigo");
+    assert_eq!(provas_do_operador(&amb).await, 1);
+
+    // Já no novo: recusa com o dono atual, sem nova prova; o do lote que sobrou segue no antigo.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["lote", "virar"],
+            ADM,
+            &virar(&["--item", "rotina-op-0301,rotina-op-0303"]),
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["erro"]["codigo"], "agenda.item_fora_do_antigo", "{r}");
+    assert_eq!(dono_motor(&amb, "rotina-op-0303").await, "antigo");
+    assert_eq!(provas_do_operador(&amb).await, 1);
 }
 
 async fn linha_provedor(amb: &Ambiente) -> Option<(String, Option<i64>)> {
@@ -3159,6 +3726,16 @@ fn play(nome: &str, tipo: &str, extra: &str) -> String {
     )
 }
 
+async fn permitidos(amb: &Ambiente, slug: &str) -> Value {
+    let j: String =
+        sqlx::query_scalar("SELECT arquivos_permitidos_json FROM publicados WHERE slug = ?1")
+            .bind(slug)
+            .fetch_one(amb.srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    serde_json::from_str(&j).unwrap()
+}
+
 async fn publicado(amb: &Ambiente, slug: &str) -> Option<(String, String, String)> {
     sqlx::query_as("SELECT modo, visibilidade, origem_rel FROM publicados WHERE slug = ?1")
         .bind(slug)
@@ -3168,8 +3745,10 @@ async fn publicado(amb: &Ambiente, slug: &str) -> Option<(String, String, String
 }
 
 /// `publicado criar`: `--de-ratoeira` (esquema estrito, confinado à área, sem link) e pelas
-/// opções; ensaio não grava nem copia; a foto leva o principal e a pasta dele; só `time`;
-/// `programa` vira porta e responde `501` como a rota.
+/// opções; ensaio não grava nem copia; a foto (`modo: "foto"`) leva o principal e a pasta dele;
+/// página sem `modo` vira `aovivo` da pasta inteira (`["*"]`) e `modo: "aovivo"` leva o `junto`;
+/// `--modo aovivo` pelas opções (pasta inteira ou `--junto`); só `time`; `programa` vira porta e
+/// responde `501` como a rota.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     let amb = ambiente().await;
@@ -3194,7 +3773,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
         &play(
             "pag-a",
             "pagina",
-            ",\"entrada\":\"index.html\",\"publicado_em\":\"2026-12-05T15:10:00Z\"",
+            ",\"modo\":\"foto\",\"entrada\":\"index.html\",\"publicado_em\":\"2026-12-05T15:10:00Z\"",
         ),
     );
     // Página com pasta em outro lugar da área.
@@ -3206,6 +3785,34 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
             "pag-b",
             "pagina",
             ",\"pasta\":\"conteudo/pag-b-pagina\",\"junto\":[]",
+        ),
+    );
+    // Ao vivo com `junto` (cada nome vale pelo primeiro segmento) e com entrada que não é o
+    // `index.html` (recusada: o ao vivo abre o `index.html` da pasta).
+    escrever(&area.join("conteudo/pag-e/index.html"), "<h1>e</h1>");
+    escrever(&area.join("conteudo/pag-e/midia/v.mp4"), "mp4");
+    escrever(
+        &area.join("playground/pag-e/ratoeira-play.json"),
+        &play(
+            "pag-e",
+            "pagina",
+            ",\"modo\":\"aovivo\",\"pasta\":\"conteudo/pag-e\",\"junto\":[\"midia\",\"nunito.ttf\"]",
+        ),
+    );
+    escrever(
+        &area.join("playground/pag-f/ratoeira-play.json"),
+        &play(
+            "pag-f",
+            "pagina",
+            ",\"pasta\":\"conteudo/pag-e\",\"entrada\":\"outra.html\"",
+        ),
+    );
+    escrever(
+        &area.join("playground/pag-g/ratoeira-play.json"),
+        &play(
+            "pag-g",
+            "pagina",
+            ",\"modo\":\"aovivo\",\"pasta\":\"conteudo/pag-e\",\"junto\":[\".env\"]",
         ),
     );
     // Programa, campo desconhecido, acesso público e link simbólico.
@@ -3290,7 +3897,24 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     .await;
     assert_eq!(r["ok"], false, "{r}");
 
-    // Pasta fora do playground (campo pasta).
+    // Pasta fora do playground (campo pasta), sem `modo`: ao vivo da pasta inteira. O ensaio
+    // diz o modo e o alcance; a linha aponta para a pasta.
+    let r = operar(
+        &amb,
+        &rodar(s(&[
+            "--de-ratoeira",
+            "playground/pag-b/ratoeira-play.json",
+            "--ensaiar",
+        ])),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["modo"], "aovivo", "{r}");
+    assert_eq!(e["origem_rel"], "conteudo/pag-b-pagina", "{r}");
+    assert_eq!(e["arquivos_permitidos"], json!(["*"]), "{r}");
+    assert_eq!(e["itens"], 2, "{r}");
+    assert_eq!(e["criaria"], true, "{r}");
     let r = operar(
         &amb,
         &rodar(s(&["--de-ratoeira", "playground/pag-b/ratoeira-play.json"])),
@@ -3298,8 +3922,72 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     .await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(
-        publicado(&amb, "pag-b").await.unwrap().2,
-        "conteudo/pag-b-pagina/index.html"
+        publicado(&amb, "pag-b").await,
+        Some((
+            "aovivo".to_owned(),
+            "time".to_owned(),
+            "conteudo/pag-b-pagina".to_owned()
+        ))
+    );
+    assert_eq!(permitidos(&amb, "pag-b").await, json!(["*"]));
+
+    // `modo: "aovivo"` com `junto`: a entrada mais os nomes dados.
+    let r = operar(
+        &amb,
+        &rodar(s(&["--de-ratoeira", "playground/pag-e/ratoeira-play.json"])),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(publicado(&amb, "pag-e").await.unwrap().0, "aovivo");
+    assert_eq!(
+        permitidos(&amb, "pag-e").await,
+        json!(["midia", "nunito.ttf"])
+    );
+
+    // Pelas opções, ao vivo: sem `--junto` a pasta inteira, com ele os nomes.
+    let r = operar(
+        &amb,
+        &rodar(s(&[
+            "--slug",
+            "viva-toda",
+            "--titulo",
+            "Viva",
+            "--modo",
+            "aovivo",
+            "--origem-rel",
+            "conteudo/pag-e",
+            "--visibilidade",
+            "time",
+        ])),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        publicado(&amb, "viva-toda").await.unwrap().2,
+        "conteudo/pag-e"
+    );
+    assert_eq!(permitidos(&amb, "viva-toda").await, json!(["*"]));
+    let r = operar(
+        &amb,
+        &rodar(s(&[
+            "--slug",
+            "viva-junto",
+            "--titulo",
+            "Viva",
+            "--modo",
+            "aovivo",
+            "--origem-rel",
+            "conteudo/pag-e",
+            "--junto",
+            "midia, a.css",
+        ])),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    // O alcance é gravado em ordem (hash único por configuração, PUB-15).
+    assert_eq!(
+        permitidos(&amb, "viva-junto").await,
+        json!(["a.css", "midia"])
     );
 
     // Pelas opções.
@@ -3387,6 +4075,53 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
             ]),
             "publicado.origem_invalida",
         ),
+        (
+            s(&["--de-ratoeira", "playground/pag-f/ratoeira-play.json"]),
+            "publicado.origem_invalida",
+        ),
+        (
+            s(&["--de-ratoeira", "playground/pag-g/ratoeira-play.json"]),
+            "publicado.origem_invalida",
+        ),
+        (
+            s(&[
+                "--de-ratoeira",
+                "playground/pag-e/ratoeira-play.json",
+                "--junto",
+                "x",
+            ]),
+            "pedido.invalido",
+        ),
+        (
+            s(&[
+                "--slug",
+                "pag-h",
+                "--titulo",
+                "H",
+                "--modo",
+                "foto",
+                "--origem-rel",
+                "conteudo/pag-e",
+                "--junto",
+                "midia",
+            ]),
+            "pedido.invalido",
+        ),
+        (
+            s(&[
+                "--slug",
+                "pag-i",
+                "--titulo",
+                "I",
+                "--modo",
+                "aovivo",
+                "--origem-rel",
+                "conteudo/pag-e",
+                "--junto",
+                "*,midia",
+            ]),
+            "publicado.origem_invalida",
+        ),
     ];
     for (campos, esperado) in casos {
         let r = operar(&amb, &rodar(campos.clone())).await;
@@ -3464,4 +4199,1466 @@ async fn ensaio_dos_play_da_ratoeira() {
     }
     println!("PLAY total={} criaria={criaria} nao={nao}", nomes.len());
     assert!(!nomes.is_empty());
+}
+
+// =========================================================================
+// : hospedagem por caminho
+// =========================================================================
+
+/// Os hosts de produção (dúvidas -): portal, host por caminho e host de webhook.
+const PORTAL_PROD: &str = "corppane.exemplo.com";
+const CAMINHO_PROD: &str = "app.exemplo.com";
+const HOOKS_PROD: &str = "nucleo-hooks.exemplo.com";
+
+async fn caminho_gravado(amb: &Ambiente) -> Option<(String, String, String, Option<String>, i64)> {
+    sqlx::query_as(
+        "SELECT dominio_portal, dominio_apps, dominio_publicados, host_hospedagem, mesmo_site_aceito \
+           FROM hospedagem_config WHERE id = 1",
+    )
+    .fetch_optional(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap()
+}
+
+/// `hospedagem configurar --modo caminho` com os hosts de produção: irmão do portal só com
+/// `--mesmo-site-aceito`; nunca igual, pai ou filho do portal ou do host de webhook; não mistura
+/// com `--apps`/`--publicados`; ensaio não grava; gravado, sai `modo: caminho` com apps e
+/// publicados vazios, auditado; voltar a `subdominio` zera o host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hospedagem_por_caminho_ensaio_e_gravacao() {
+    let amb = ambiente_hooks(&[HOOKS_PROD]).await;
+    let caminho = |host: &'static str, extra: &[&'static str]| {
+        let mut c = vec!["--modo", "caminho", "--portal", PORTAL_PROD, "--host", host];
+        c.extend_from_slice(extra);
+        c
+    };
+
+    // Sem `--mesmo-site-aceito`, o irmão no mesmo eTLD+1 é recusado.
+    let r = configurar(&amb, &caminho(CAMINHO_PROD, &["--ensaiar"])).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(
+        r["erro"]["codigo"], "hospedagem.dominios_nao_distintos",
+        "{r}"
+    );
+
+    // Igual, pai ou filho do portal, ou do host de webhook: recusado mesmo com a opção.
+    for ruim in [
+        PORTAL_PROD,
+        "exemplo.com",
+        "x.corppane.exemplo.com",
+        HOOKS_PROD,
+        "a.nucleo-hooks.exemplo.com",
+    ] {
+        let r = configurar(&amb, &caminho(ruim, &["--mesmo-site-aceito", "--ensaiar"])).await;
+        assert_eq!(r["ok"], false, "{ruim}: {r}");
+        assert_eq!(
+            r["erro"]["codigo"], "hospedagem.dominios_nao_distintos",
+            "{ruim}: {r}"
+        );
+    }
+    // Não mistura os modos.
+    let mut c = caminho(CAMINHO_PROD, &["--mesmo-site-aceito", "--ensaiar"]);
+    c.extend(["--apps", "corppane.app"]);
+    let r = configurar(&amb, &c).await;
+    assert_eq!(r["ok"], false, "{r}");
+    let r = configurar(
+        &amb,
+        &[
+            "--portal",
+            PORTAL_PROD,
+            "--apps",
+            "corppane.app",
+            "--publicados",
+            "corppane.dev",
+            "--host",
+            CAMINHO_PROD,
+            "--ensaiar",
+        ],
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    let r = configurar(
+        &amb,
+        &[
+            "--modo",
+            "outro",
+            "--portal",
+            PORTAL_PROD,
+            "--host",
+            CAMINHO_PROD,
+            "--ensaiar",
+        ],
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(caminho_gravado(&amb).await.is_none());
+
+    // Ensaio com a opção: passa, mostra o diff, não grava.
+    let r = configurar(
+        &amb,
+        &caminho(CAMINHO_PROD, &["--mesmo-site-aceito", "--ensaiar"]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["ensaio"], true, "{r}");
+    assert_eq!(e["ficaria"]["modo"], "caminho", "{r}");
+    assert_eq!(e["ficaria"]["host_hospedagem"], CAMINHO_PROD, "{r}");
+    assert_eq!(e["ficaria"]["dominio_apps"], "", "{r}");
+    assert_eq!(e["ficaria"]["dominio_publicados"], "", "{r}");
+    assert_eq!(e["diff"]["host_hospedagem"]["depois"], CAMINHO_PROD, "{r}");
+    assert!(caminho_gravado(&amb).await.is_none(), "ensaio não grava");
+
+    // De verdade.
+    let r = configurar(&amb, &caminho(CAMINHO_PROD, &["--mesmo-site-aceito"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["gravado"]["modo"], "caminho", "{r}");
+    assert_eq!(
+        caminho_gravado(&amb).await,
+        Some((
+            PORTAL_PROD.to_owned(),
+            String::new(),
+            String::new(),
+            Some(CAMINHO_PROD.to_owned()),
+            1
+        ))
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM registro WHERE acao = 'hospedagem.config.salvar' \
+          AND email = 'adm@exemplo.com' AND detalhe LIKE '%host_hospedagem=app.exemplo.com%'",
+    )
+    .fetch_one(amb.srv.banco.pool_eventos())
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "auditoria");
+    // De novo igual: sem diff.
+    let r = configurar(
+        &amb,
+        &caminho(CAMINHO_PROD, &["--mesmo-site-aceito", "--ensaiar"]),
+    )
+    .await;
+    assert_eq!(r["resultado"]["muda"], false, "{r}");
+
+    // Voltar ao modo subdomínio zera o host.
+    let r = configurar(&amb, HOSPEDAGEM).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["diff"]["modo"]["antes"], "caminho", "{r}");
+    assert_eq!(
+        caminho_gravado(&amb).await,
+        Some((
+            PORTAL_PROD.to_owned(),
+            "corppane.app".to_owned(),
+            "corppane.dev".to_owned(),
+            None,
+            0
+        ))
+    );
+}
+
+/// `publicado criar --de-ratoeira` no modo caminho: o ensaio não acusa falta de domínio de
+/// publicados, e o criado (ao vivo: o manifesto não traz `modo`) sai com `endereco` em
+/// `https://app.exemplo.com/<slug>/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publicado_criar_de_ratoeira_no_modo_caminho() {
+    let amb = ambiente_hooks(&[HOOKS_PROD]).await;
+    let r = configurar(
+        &amb,
+        &[
+            "--modo",
+            "caminho",
+            "--portal",
+            PORTAL_PROD,
+            "--host",
+            CAMINHO_PROD,
+            "--mesmo-site-aceito",
+        ],
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
+    escrever(&area.join("playground/pag-c/index.html"), "<h1>c</h1>");
+    escrever(
+        &area.join("playground/pag-c/ratoeira-play.json"),
+        &play("pag-c", "pagina", ",\"entrada\":\"index.html\""),
+    );
+    let campos = [
+        "--area",
+        "trabalho",
+        "--de-ratoeira",
+        "playground/pag-c/ratoeira-play.json",
+    ];
+    let mut ensaio = campos.to_vec();
+    ensaio.push("--ensaiar");
+    let r = operar(
+        &amb,
+        &opcoes(&amb, &["publicado", "criar"], "adm@exemplo.com", &ensaio),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["criaria"], true, "{r}");
+    assert_eq!(
+        r["resultado"]["endereco"], "https://app.exemplo.com/pag-c/",
+        "{r}"
+    );
+    assert!(publicado(&amb, "pag-c").await.is_none(), "ensaio não grava");
+
+    let r = operar(
+        &amb,
+        &opcoes(&amb, &["publicado", "criar"], "adm@exemplo.com", &campos),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        r["resultado"]["endereco"], "https://app.exemplo.com/pag-c/",
+        "{r}"
+    );
+    // Página sem `modo`: ao vivo da pasta (o que a Ratoeira serve hoje).
+    let (modo, vis, origem) = publicado(&amb, "pag-c").await.expect("criado");
+    assert_eq!(
+        (modo.as_str(), vis.as_str(), origem.as_str()),
+        ("aovivo", "time", "playground/pag-c")
+    );
+}
+
+// =========================================================================
+// : apps T5 na fase dupla (segredo e chaves pelo operador, timers desligados)
+// =========================================================================
+
+/// Manifesto de app com as duas chaves obrigatórias que o `achados` pede.
+fn manifesto_com_chaves(nome: &str, porta: u16) -> Value {
+    let mut m = manifesto_app(nome, porta, true);
+    m["chaves"] = json!([
+        { "nome": "HP_DATABASE_URL", "obrigatoria": true, "descricao": "Banco" },
+        { "nome": "BOT_API_KEY", "obrigatoria": true, "descricao": "Bot" },
+    ]);
+    m
+}
+
+async fn publicar_app_t(amb: &Ambiente, app: &str, manifesto: &str, extra: &[&str]) -> Value {
+    let mut campos = vec!["--app", app, "--manifesto", manifesto];
+    campos.extend_from_slice(extra);
+    operar(amb, &opcoes(amb, &["app", "publicar"], "adm", &campos)).await
+}
+
+/// `(enc da chave de identidade, enc em apps_hospedados)`.
+async fn encs_identidade(amb: &Ambiente, app: &str) -> (Option<String>, Option<String>) {
+    let pool = amb.srv.banco.pool_nucleo();
+    let chave: Option<String> = sqlx::query_scalar(
+        "SELECT valor_enc FROM chaves_cofre \
+          WHERE escopo = 'app' AND dono_ou_app_id = ?1 AND nome = 'NUCLEO_IDENTIDADE_APP'",
+    )
+    .bind(app)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let app_enc: Option<String> =
+        sqlx::query_scalar("SELECT segredo_hmac_enc FROM apps_hospedados WHERE slug = ?1")
+            .bind(app)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    (chave, app_enc)
+}
+
+/// O segredo com que o proxy e a ponte assinam a identidade para o app (o mesmo caminho do
+/// `c4_proxy_caminho`: `segredo_hmac_enc` aberto no escopo `app:<slug>`).
+async fn segredo_de_assinatura(amb: &Ambiente, app: &str) -> String {
+    use nucleo_fundacao::cofre::EscopoCofre;
+    let (_, enc) = encs_identidade(amb, app).await;
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    nucleo
+        .cofre
+        .abrir_no_escopo(
+            &EscopoCofre::Personalizado {
+                escopo: "app".to_owned(),
+                id: app.to_owned(),
+            },
+            &enc.unwrap(),
+        )
+        .unwrap()
+}
+
+/// `cofre gravar --escopo app:<app>`: o app tem de existir (registrado ou com
+/// `--manifesto` dele); só chave declarada ou o segredo de identidade reservado; mesmas recusas
+/// do escopo pessoal/time; depois de gravar o segredo e as chaves que faltavam, o ensaio do
+/// `app publicar` dá `publicaria: true`, a publicação adota o segredo importado (o proxy assina
+/// com ele) e a troca com `--substituir` já vale para o app registrado. O valor não vaza.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cofre_gravar_app_segredo_e_chaves_ate_publicaria() {
+    let amb = ambiente().await;
+    let raiz_area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
+    std::fs::create_dir_all(raiz_area.join("apps/achados-t")).unwrap();
+    let man = arquivo_manifesto(
+        &amb,
+        "achados.json",
+        &manifesto_com_chaves("achados-t", 18901),
+    );
+    let outro = arquivo_manifesto(&amb, "outro.json", &manifesto_com_chaves("outro-t", 18902));
+    let seg1 = "segredo-identidade-6250-primeiro-0123456789abcdef";
+    let seg2 = "segredo-identidade-6250-segundo-fedcba9876543210";
+    let banco = "postgres://u:senha-6250-banco@h/db";
+    let bot = "bot-6250-chave-Kq8";
+    let app = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut v = vec!["--escopo", "app:achados-t"];
+        v.extend_from_slice(extra);
+        v
+    };
+
+    // Ensaio antes: as duas chaves faltam e o segredo seria novo.
+    let r = publicar_app_t(&amb, "achados-t", &man, &["--ensaiar"]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["publicaria"], false, "{r}");
+    assert_eq!(
+        r["resultado"]["chaves_faltantes"],
+        json!(["HP_DATABASE_URL", "BOT_API_KEY"]),
+        "{r}"
+    );
+    assert_eq!(r["resultado"]["segredo_identidade"], "novo", "{r}");
+
+    // App não registrado e sem manifesto: 404.
+    let (saida, ok) = cofre_cli(&amb, &app(&["--nome", "BOT_API_KEY"]), bot).unwrap();
+    assert!(!ok, "{saida}");
+    assert!(saida.contains("app.nao_encontrado"), "{saida}");
+    assert!(!saida.contains(bot));
+
+    // Sem cofre local do time: 409 próprio.
+    let (saida, ok) = cofre_cli(
+        &amb,
+        &[
+            "--escopo",
+            "app:achados-t",
+            "--nome",
+            "BOT_API_KEY",
+            "--manifesto",
+            &man,
+        ],
+        bot,
+    )
+    .unwrap();
+    assert!(!ok, "{saida}");
+    assert!(saida.contains("cofre.sem_cofre_local"), "{saida}");
+    let cofre_time = cofre_local(&amb, ADM, true).await;
+
+    // Manifesto de outro app, chave não declarada, nome reservado e segredo curto: recusa.
+    for (campos, entrada, codigo) in [
+        (
+            vec!["--nome", "BOT_API_KEY", "--manifesto", outro.as_str()],
+            bot,
+            "app.manifesto_invalido",
+        ),
+        (
+            vec!["--nome", "NAO_DECLARADA", "--manifesto", man.as_str()],
+            bot,
+            "app.chave_nao_declarada",
+        ),
+        (
+            vec!["--nome", "NUCLEO_OUTRA", "--manifesto", man.as_str()],
+            bot,
+            "\"status\": 400",
+        ),
+        (
+            vec![
+                "--nome",
+                "NUCLEO_IDENTIDADE_APP",
+                "--manifesto",
+                man.as_str(),
+            ],
+            "curto-demais",
+            "\"status\": 400",
+        ),
+    ] {
+        let mut c = vec!["--escopo", "app:achados-t"];
+        c.extend(campos);
+        let (saida, ok) = cofre_cli(&amb, &c, entrada).unwrap();
+        assert!(!ok, "{saida}");
+        assert!(saida.contains(codigo), "{codigo}: {saida}");
+        assert!(!saida.contains(entrada));
+    }
+
+    // Ensaio do segredo: diz que criaria e que o app ainda não está registrado; nada gravado.
+    let ident = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = [
+            "--escopo",
+            "app:achados-t",
+            "--nome",
+            "NUCLEO_IDENTIDADE_APP",
+            "--manifesto",
+            man.as_str(),
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        v
+    };
+    let c = ident(&["--ensaiar"]);
+    let c: Vec<&str> = c.iter().map(String::as_str).collect();
+    let (saida, ok) = cofre_cli(&amb, &c, seg1).unwrap();
+    assert!(ok, "{saida}");
+    let r: Value = serde_json::from_str(&saida).unwrap();
+    assert_eq!(r["resultado"]["acao"], "criaria", "{r}");
+    assert_eq!(r["resultado"]["adotaria_no_app"], false, "{r}");
+    assert_eq!(encs_identidade(&amb, "achados-t").await, (None, None));
+    assert_eq!(provas_do_operador(&amb).await, 0);
+
+    // Grava o segredo e as duas chaves.
+    let c = ident(&[]);
+    let c: Vec<&str> = c.iter().map(String::as_str).collect();
+    let (saida, ok) = cofre_cli(&amb, &c, &format!("{seg1}\n")).unwrap();
+    assert!(ok, "{saida}");
+    assert!(!saida.contains(seg1));
+    let r: Value = serde_json::from_str(&saida).unwrap();
+    assert_eq!(r["resultado"]["acao"], "criada", "{r}");
+    assert_eq!(r["resultado"]["escopo"], "app:achados-t", "{r}");
+    assert_eq!(r["resultado"]["adotado_no_app"], false, "{r}");
+    for (nome, valor) in [("HP_DATABASE_URL", banco), ("BOT_API_KEY", bot)] {
+        let (saida, ok) = cofre_cli(
+            &amb,
+            &[
+                "--escopo",
+                "app:achados-t",
+                "--nome",
+                nome,
+                "--manifesto",
+                &man,
+            ],
+            valor,
+        )
+        .unwrap();
+        assert!(ok, "{saida}");
+        assert!(!saida.contains(valor));
+    }
+    let (cofre_gravado, n): (String, i64) = sqlx::query_as(
+        "SELECT MIN(cofre_id), COUNT(*) FROM chaves_cofre \
+          WHERE escopo = 'app' AND dono_ou_app_id = 'achados-t'",
+    )
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!((cofre_gravado.as_str(), n), (cofre_time.as_str(), 3));
+
+    // De novo sem --substituir: 409.
+    let (saida, ok) = cofre_cli(&amb, &c, seg2).unwrap();
+    assert!(!ok, "{saida}");
+    assert!(saida.contains("chave.ja_existe"), "{saida}");
+
+    // Ensaio do publicar: agora publicaria, com o segredo importado e as tarefas desligadas.
+    let r = publicar_app_t(
+        &amb,
+        "achados-t",
+        &man,
+        &["--tarefas", "desligadas", "--ensaiar"],
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["publicaria"], true, "{r}");
+    assert_eq!(e["chaves_faltantes"], json!([]), "{r}");
+    assert_eq!(e["segredo_identidade"], "importado", "{r}");
+    assert_eq!(e["tarefas"], "desligadas", "{r}");
+
+    // Publica: o app assina com o segredo importado.
+    let r = publicar_app_t(&amb, "achados-t", &man, &["--tarefas", "desligadas"]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let (chave, app_enc) = encs_identidade(&amb, "achados-t").await;
+    assert_eq!(chave, app_enc);
+    assert_eq!(segredo_de_assinatura(&amb, "achados-t").await, seg1);
+
+    // Troca com --substituir e app registrado: vale na hora, sem republicar.
+    let c = ident(&["--substituir"]);
+    let c: Vec<&str> = c.iter().map(String::as_str).collect();
+    let (saida, ok) = cofre_cli(&amb, &c, seg2).unwrap();
+    assert!(ok, "{saida}");
+    let r: Value = serde_json::from_str(&saida).unwrap();
+    assert_eq!(r["resultado"]["acao"], "substituida", "{r}");
+    assert_eq!(r["resultado"]["adotado_no_app"], true, "{r}");
+    assert_eq!(segredo_de_assinatura(&amb, "achados-t").await, seg2);
+
+    // Registrado, a chave declarada grava sem --manifesto.
+    let (saida, ok) = cofre_cli(
+        &amb,
+        &[
+            "--escopo",
+            "app:achados-t",
+            "--nome",
+            "BOT_API_KEY",
+            "--substituir",
+        ],
+        "bot-6250-chave-nova-Zp3",
+    )
+    .unwrap();
+    assert!(ok, "{saida}");
+
+    // Republicar preserva o segredo importado.
+    let r = publicar_app_t(&amb, "achados-t", &man, &["--tarefas", "desligadas"]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(segredo_de_assinatura(&amb, "achados-t").await, seg2);
+
+    // Nenhum valor em auditoria, log, outras tabelas ou arquivos.
+    let regs = serde_json::to_string(&registros_operador(&amb.srv).await).unwrap();
+    assert!(regs.contains("app:achados-t"), "{regs}");
+    for v in [seg1, seg2, banco, bot] {
+        assert!(!regs.contains(v), "{v} na auditoria");
+        assert_eq!(
+            achar_em_todas_as_tabelas(amb.srv.banco.pool_nucleo(), v).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            achar_em_arquivos(amb._dir.path(), v.as_bytes()),
+            Vec::<String>::new()
+        );
+        let log = serde_json::to_string(&*amb.log.lock().unwrap()).unwrap();
+        assert!(!log.contains(v));
+    }
+}
+
+async fn timers_estado(amb: &Ambiente, app: &str) -> Vec<(String, i64, String)> {
+    sqlx::query_as(
+        "SELECT id, ligada, suspensa_por FROM agenda_itens \
+          WHERE tipo = 'app_timer' AND app_slug = ?1 ORDER BY id",
+    )
+    .bind(app)
+    .fetch_all(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap()
+}
+
+/// Ids de `app_timer` do app que o motor novo dispararia até `ate_s`.
+async fn disparariam(amb: &Ambiente, app: &str, ate_s: i64) -> Vec<String> {
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    let mut ids: Vec<String> = nucleo
+        .c6
+        .listar_itens_elegiveis(ate_s, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.app_slug.as_deref() == Some(app))
+        .map(|i| i.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// `app publicar --tarefas desligadas` cria os `app_timer` selados mas desligados (nenhum é
+/// elegível ao disparo); `app tarefas ligar` recusa enquanto o núcleo não roda o processo do app
+/// , e ligados pelo C6 eles disparam; `desligar` para, `--tarefa` mexe em um só, e o
+/// ensaio diz o que mudaria sem mudar. Sem a opção, publicar liga como sempre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_tarefas_desligadas_nao_disparam_e_ligar_dispara() {
+    let amb = ambiente().await;
+    let raiz_area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
+    std::fs::create_dir_all(raiz_area.join("apps/fila-t")).unwrap();
+    let man = arquivo_manifesto(&amb, "fila.json", &manifesto_app("fila-t", 18911, true));
+    let daqui_2_dias = util::agora_unix() + 2 * 86_400;
+    let todos = vec![
+        "app_timer:fila-t:backup".to_owned(),
+        "app_timer:fila-t:sincronizar".to_owned(),
+    ];
+
+    // Parser: terceira palavra obrigatória.
+    let s = amb.soquete.to_str().unwrap().to_owned();
+    let e = cli::parsear_args(&args(&[
+        "app",
+        "tarefas",
+        "--soquete",
+        &s,
+        "--pessoa",
+        "adm",
+        "--app",
+        "fila-t",
+    ]))
+    .unwrap_err();
+    assert!(e.contains("ligar ou desligar"), "{e}");
+    let op = cli::parsear_args(&args(&[
+        "app",
+        "tarefas",
+        "ligar",
+        "--soquete",
+        &s,
+        "--pessoa",
+        "adm",
+        "--app",
+        "fila-t",
+    ]))
+    .unwrap();
+    assert_eq!(op.dados["operacao"], "ligar");
+
+    // `--tarefas` com valor desconhecido: 400.
+    let r = publicar_app_t(&amb, "fila-t", &man, &["--tarefas", "talvez", "--ensaiar"]).await;
+    assert_eq!(r["status"], 400, "{r}");
+
+    // Sem tarefas publicadas: 404.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "tarefas", "ligar"],
+            "adm",
+            &["--app", "fila-t"],
+        ),
+    )
+    .await;
+    assert_eq!(r["erro"]["codigo"], "app.sem_tarefas", "{r}");
+
+    let r = publicar_app_t(&amb, "fila-t", &man, &["--tarefas", "desligadas"]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        timers_estado(&amb, "fila-t").await,
+        vec![
+            (todos[0].clone(), 0, "manual".to_owned()),
+            (todos[1].clone(), 0, "manual".to_owned()),
+        ]
+    );
+    assert!(disparariam(&amb, "fila-t", daqui_2_dias).await.is_empty());
+    let selados = contar(
+        &amb.srv,
+        "SELECT COUNT(*) FROM agenda_scripts WHERE item_id LIKE 'app_timer:fila-t:%' \
+          AND estado_aprovacao = 'aprovado'",
+    )
+    .await;
+    assert_eq!(selados, 2, "selados e aprovados, só desligados");
+
+    // Ligar (e o ensaio dele) recusa enquanto o núcleo não roda o processo do app.
+    for extra in [
+        &["--app", "fila-t", "--ensaiar"][..],
+        &["--app", "fila-t"][..],
+    ] {
+        let r = operar(
+            &amb,
+            &opcoes(&amb, &["app", "tarefas", "ligar"], "adm", extra),
+        )
+        .await;
+        assert_eq!(r["status"], 409, "{r}");
+        assert_eq!(r["erro"]["codigo"], "app.sem_processo_no_nucleo", "{r}");
+    }
+    assert!(disparariam(&amb, "fila-t", daqui_2_dias).await.is_empty());
+
+    // O que o runtime de apps fará ao ligar (o pausar/ligar do C6): os selos valem e disparam.
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    for id in &todos {
+        let item = nucleo.c6.obter_item(id).await.unwrap().unwrap();
+        nucleo
+            .c6
+            .pausar_ou_ligar_item(
+                &item.id,
+                &item.etag,
+                true,
+                "adm",
+                "teste",
+                "teste",
+                util::agora_unix(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(disparariam(&amb, "fila-t", daqui_2_dias).await, todos);
+
+    // Ensaio do desligar: diz que os dois mudariam, sem mudar.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "tarefas", "desligar"],
+            "adm",
+            &["--app", "fila-t", "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["mudariam"], 2, "{r}");
+    assert_eq!(disparariam(&amb, "fila-t", daqui_2_dias).await, todos);
+
+    // Desligar só o backup; tarefa inexistente dá 404.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "tarefas", "desligar"],
+            "adm",
+            &["--app", "fila-t", "--tarefa", "backup"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        disparariam(&amb, "fila-t", daqui_2_dias).await,
+        vec![todos[1].clone()]
+    );
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "tarefas", "desligar"],
+            "adm",
+            &["--app", "fila-t", "--tarefa", "nao-ha"],
+        ),
+    )
+    .await;
+    assert_eq!(r["erro"]["codigo"], "app.tarefa_nao_encontrada", "{r}");
+
+    // Republicar com --tarefas desligadas desliga de novo; sem a opção, liga como sempre.
+    let r = publicar_app_t(&amb, "fila-t", &man, &["--tarefas", "desligadas"]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(disparariam(&amb, "fila-t", daqui_2_dias).await.is_empty());
+    let r = publicar_app_t(&amb, "fila-t", &man, &[]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(timers_ligados(&amb, "fila-t").await, todos);
+
+    // A auditoria do operador registra o tarefas.
+    let regs = serde_json::to_string(&registros_operador(&amb.srv).await).unwrap();
+    assert!(regs.contains("\"acao\":\"tarefas\""), "{regs}");
+}
+
+fn nome_do_no(amb: &Ambiente) -> Value {
+    amb.srv
+        .banco
+        .ler::<Value>(NOS, "no-adm")
+        .unwrap()
+        .unwrap()
+        .get("nome")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+///  (Leo): o nome de exibição do nó sem sessão de tela, pelo miolo do
+/// `PATCH /api/v1/nos/{no}`: ensaio não grava, grava com `origem` na auditoria, `--limpar` volta
+/// ao hostname e o nome passa pela mesma conferência da rota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_renomear_pelo_operador_5941() {
+    let amb = ambiente().await;
+    let renomear = |campos: &[&str]| opcoes(&amb, &["no", "renomear"], "adm@exemplo.com", campos);
+
+    let r = operar(
+        &amb,
+        &renomear(&["--no", "no-adm", "--nome", "kvm-1", "--ensaiar"]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["ensaio"], true, "{r}");
+    assert_eq!(r["resultado"]["nome"], "kvm-1", "{r}");
+    assert!(r["resultado"]["antes"].is_null(), "{r}");
+    assert_eq!(r["resultado"]["maquina"], "maq-no-adm", "{r}");
+    assert!(nome_do_no(&amb).is_null(), "ensaio gravou");
+
+    let r = operar(&amb, &renomear(&["--no", "no-adm", "--nome", "  kvm-1 "])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["resultado"]["ensaio"].is_null(), "{r}");
+    assert_eq!(r["resultado"]["nome"], "kvm-1", "{r}");
+    assert_eq!(nome_do_no(&amb), "kvm-1");
+    let s2 = amb.srv.clone();
+    let aud: Vec<Value> = tokio::task::spawn_blocking(move || s2.banco.auditoria().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r["tipo"] == "no.renomeado")
+        .collect();
+    assert_eq!(aud.len(), 1, "{aud:?}");
+    assert_eq!(aud[0]["origem"], "operador_local");
+    assert_eq!(aud[0]["por"], "adm@exemplo.com");
+    assert_eq!(aud[0]["nome"], "kvm-1");
+    assert!(
+        registros_operador(&amb.srv)
+            .await
+            .iter()
+            .any(|r| r.to_string().contains("renomear")),
+        "o pedido do operador não foi auditado"
+    );
+
+    // Recusas: nenhuma muda o nome. Nome fora da regra da rota sai com o código da rota
+    // (`pedido.invalido`); combinação de opções errada, com o do operador.
+    let longo = "x".repeat(41);
+    for (campos, codigo) in [
+        (
+            vec!["--no", "no-adm", "--nome", "kvm\u{7}2"],
+            "pedido.invalido",
+        ),
+        (
+            vec!["--no", "no-adm", "--nome", longo.as_str()],
+            "pedido.invalido",
+        ),
+        (vec!["--no", "no-adm", "--nome", " "], "requisicao.invalida"),
+        (
+            vec!["--no", "no-adm", "--nome", "kvm-2", "--limpar"],
+            "requisicao.invalida",
+        ),
+        (vec!["--no", "no-adm"], "requisicao.invalida"),
+    ] {
+        let r = operar(&amb, &renomear(&campos)).await;
+        assert_eq!(r["ok"], false, "{campos:?}: {r}");
+        assert_eq!(r["status"], 400, "{campos:?}: {r}");
+        assert_eq!(r["erro"]["codigo"], codigo, "{campos:?}: {r}");
+    }
+    let r = operar(&amb, &renomear(&["--no", "no-sumido", "--nome", "kvm-2"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["no", "renomear"],
+            "ana@exemplo.com",
+            &["--no", "no-adm", "--nome", "kvm-2"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+    assert_eq!(nome_do_no(&amb), "kvm-1");
+
+    // `--limpar` volta ao hostname.
+    let r = operar(&amb, &renomear(&["--no", "no-adm", "--limpar"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["resultado"]["nome"].is_null(), "{r}");
+    assert!(nome_do_no(&amb).is_null());
+}
+
+// ------------------------------------------------------------: o que só a tela fazia
+
+/// Desafios Nível 3 `admin_nivel3` da pessoa `adm` para uma ação.
+async fn provas_n3(amb: &Ambiente, acao: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM auth_desafios WHERE pessoa = 'adm' AND tipo = 'admin_nivel3' \
+          AND acao_codigo = ?1",
+    )
+    .bind(acao)
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap()
+}
+
+/// Detalhes de `registro` (auditoria do C4, em `eventos.db`) de uma ação num alvo.
+async fn registro_c4(amb: &Ambiente, acao: &str, alvo: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT detalhe FROM registro WHERE acao = ?1 AND alvo = ?2 ORDER BY id")
+        .bind(acao)
+        .bind(alvo)
+        .fetch_all(amb.srv.banco.pool_eventos())
+        .await
+        .unwrap()
+}
+
+async fn estado_app(amb: &Ambiente, app: &str) -> String {
+    sqlx::query_scalar("SELECT estado FROM apps_hospedados WHERE slug = ?1")
+        .bind(app)
+        .fetch_one(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap()
+}
+
+/// App `app` publicado pelo operador (manifesto com os dois timers), pasta criada na área.
+async fn app_no_ar(amb: &Ambiente, app: &str, porta: u16) -> String {
+    let raiz_area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
+    std::fs::create_dir_all(raiz_area.join(format!("apps/{app}"))).unwrap();
+    let m = arquivo_manifesto(
+        amb,
+        &format!("{app}.json"),
+        &manifesto_app(app, porta, true),
+    );
+    let r = publicar_app_t(amb, app, &m, &[]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_app(amb, app).await, "no_ar");
+    m
+}
+
+///  `app parar`: ensaio diz o estado e o que cairia sem prova nem gravação; parar grava
+/// `parado`, desliga os `app_timer` e gasta uma prova `apps.parar` gerada pelo operador, pelo
+/// miolo da rota (auditoria `app.parar` do C4); religar é `app publicar`; recusas de app
+/// inexistente e de quem não administra.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_parar_pelo_operador_5941() {
+    let amb = ambiente().await;
+    let m = app_no_ar(&amb, "parar-t", 18901).await;
+    let parar = |campos: &[&str]| opcoes(&amb, &["app", "parar"], "adm", campos);
+
+    let r = operar(&amb, &parar(&["--app", "parar-t", "--ensaiar"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["ensaio"], true, "{r}");
+    assert_eq!(e["estado_atual"], "no_ar", "{r}");
+    assert_eq!(e["timers_ligados"], 2, "{r}");
+    assert_eq!(e["pararia"], true, "{r}");
+    assert_eq!(estado_app(&amb, "parar-t").await, "no_ar", "ensaio gravou");
+    assert_eq!(timers_ligados(&amb, "parar-t").await.len(), 2);
+    assert_eq!(
+        provas_n3(&amb, "apps.parar").await,
+        0,
+        "ensaio gastou prova"
+    );
+
+    let r = operar(&amb, &parar(&["--app", "parar-t"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["estado"], "parado", "{r}");
+    assert_eq!(r["resultado"]["timers_suspensos"], 2, "{r}");
+    assert_eq!(r["resultado"]["unidade"], "sem_ajudante", "{r}");
+    assert_eq!(estado_app(&amb, "parar-t").await, "parado");
+    assert!(timers_ligados(&amb, "parar-t").await.is_empty());
+    assert_eq!(provas_n3(&amb, "apps.parar").await, 1);
+    assert_eq!(registro_c4(&amb, "app.parar", "parar-t").await.len(), 1);
+    assert!(
+        registros_operador(&amb.srv)
+            .await
+            .iter()
+            .any(|r| r["grupo"] == "app" && r["acao"] == "parar" && r["resultado"] == "ok"),
+        "o pedido do operador não foi auditado"
+    );
+
+    // Recusas: nenhuma gasta prova.
+    let r = operar(&amb, &parar(&["--app", "nao-existe"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(&amb, &parar(&["--app", "Inválido!"])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "parar"],
+            "ana@exemplo.com",
+            &["--app", "parar-t"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+    assert_eq!(provas_n3(&amb, "apps.parar").await, 1);
+
+    // Religar é publicar de novo.
+    let r = publicar_app_t(&amb, "parar-t", &m, &[]).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_app(&amb, "parar-t").await, "no_ar");
+}
+
+async fn acesso_gravado(amb: &Ambiente, app: &str, pessoa: &str) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT papel_app, concedido_por FROM pessoas_apps_acesso \
+          WHERE app_slug = ?1 AND pessoa = ?2",
+    )
+    .bind(app)
+    .bind(pessoa)
+    .fetch_optional(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap()
+}
+
+///  `app acessos`: `--pessoas` vira o corpo da rota; ensaio mostra o novo acesso e o que o
+/// C4 recusaria sem gravar; gravar passa pela prova `apps.acessos` do operador e pelo miolo da
+/// rota (auditoria `app.acesso.definir`); `--palco-liberado` dá `501` como a rota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_acessos_pelo_operador_5941() {
+    let amb = ambiente().await;
+    app_no_ar(&amb, "acesso-t", 18902).await;
+    let acessos = |campos: &[&str]| opcoes(&amb, &["app", "acessos"], "adm", campos);
+
+    let r = operar(
+        &amb,
+        &acessos(&[
+            "--app",
+            "acesso-t",
+            "--pessoas",
+            "ana@exemplo.com=leitura",
+            "--ensaiar",
+        ]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["ensaio"], true, "{r}");
+    assert_eq!(e["gravaria"], true, "{r}");
+    assert_eq!(e["pessoas"][0]["pessoa"], "ana@exemplo.com", "{r}");
+    assert_eq!(e["pessoas"][0]["novo"]["papel_app"], "leitura", "{r}");
+    assert!(
+        acesso_gravado(&amb, "acesso-t", "ana@exemplo.com")
+            .await
+            .is_none_or(|(p, _)| p != "leitura"),
+        "ensaio gravou"
+    );
+    assert_eq!(provas_n3(&amb, "apps.acessos").await, 0);
+
+    let r = operar(
+        &amb,
+        &acessos(&["--app", "acesso-t", "--pessoas", "ana@exemplo.com=leitura"]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["pessoas"][0]["papel_app"], "leitura", "{r}");
+    assert_eq!(
+        acesso_gravado(&amb, "acesso-t", "ana@exemplo.com").await,
+        Some(("leitura".to_owned(), "adm".to_owned()))
+    );
+    assert_eq!(provas_n3(&amb, "apps.acessos").await, 1);
+    assert_eq!(
+        registro_c4(&amb, "app.acesso.definir", "acesso-t")
+            .await
+            .len(),
+        1
+    );
+
+    // Papel customizado fora do manifesto: o ensaio já diz que o C4 recusa.
+    let r = operar(
+        &amb,
+        &acessos(&[
+            "--app",
+            "acesso-t",
+            "--pessoas",
+            "ana@exemplo.com=leitura:revisor",
+            "--ensaiar",
+        ]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["gravaria"], false, "{r}");
+    assert!(r["resultado"]["pessoas"][0]["recusa"].is_string(), "{r}");
+
+    // Recusas antes de qualquer prova.
+    for campos in [
+        vec!["--app", "acesso-t", "--pessoas", "ana@exemplo.com=dono"],
+        vec!["--app", "acesso-t", "--pessoas", "ana@exemplo.com"],
+        vec![
+            "--app",
+            "acesso-t",
+            "--pessoas",
+            "ana@exemplo.com=leitura,ana@exemplo.com=operador",
+        ],
+        vec!["--app", "acesso-t"],
+    ] {
+        let r = operar(&amb, &acessos(&campos)).await;
+        assert_eq!(r["status"], 400, "{campos:?}: {r}");
+    }
+    let r = operar(
+        &amb,
+        &acessos(&[
+            "--app",
+            "acesso-t",
+            "--pessoas",
+            "ana@exemplo.com=leitura",
+            "--palco-liberado",
+        ]),
+    )
+    .await;
+    assert_eq!(r["status"], 501, "{r}");
+    assert_eq!(r["erro"]["codigo"], "servidor.nao_ligado", "{r}");
+    let r = operar(
+        &amb,
+        &acessos(&[
+            "--app",
+            "nao-existe",
+            "--pessoas",
+            "ana@exemplo.com=leitura",
+        ]),
+    )
+    .await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["app", "acessos"],
+            "ana@exemplo.com",
+            &[
+                "--app",
+                "acesso-t",
+                "--pessoas",
+                "ana@exemplo.com=administrador",
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+    assert_eq!(provas_n3(&amb, "apps.acessos").await, 1);
+    assert_eq!(
+        acesso_gravado(&amb, "acesso-t", "ana@exemplo.com")
+            .await
+            .map(|(p, _)| p),
+        Some("leitura".to_owned())
+    );
+}
+
+/// Hospedagem configurada e um publicado `foto` de visibilidade `time` criado pelo operador a
+/// partir de `conteudo/<slug>/index.html`.
+async fn publicado_time(amb: &Ambiente, slug: &str, html: &str) -> std::path::PathBuf {
+    let r = operar(
+        amb,
+        &opcoes(
+            amb,
+            &["hospedagem", "configurar"],
+            "adm@exemplo.com",
+            HOSPEDAGEM,
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
+    let principal = area.join(format!("conteudo/{slug}/index.html"));
+    escrever(&principal, html);
+    let pasta = format!("conteudo/{slug}");
+    let r = operar(
+        amb,
+        &opcoes(
+            amb,
+            &["publicado", "criar"],
+            "adm@exemplo.com",
+            &[
+                "--area",
+                "trabalho",
+                "--slug",
+                slug,
+                "--titulo",
+                "Página do operador",
+                "--modo",
+                "foto",
+                "--origem-rel",
+                &pasta,
+                "--visibilidade",
+                "time",
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    principal
+}
+
+async fn estado_publicado(amb: &Ambiente, slug: &str) -> (String, String, String) {
+    sqlx::query_as("SELECT estado, etag, origem_sha256 FROM publicados WHERE slug = ?1")
+        .bind(slug)
+        .fetch_one(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap()
+}
+
+async fn sql_com_id(amb: &Ambiente, sql: &str, id: &str) {
+    sqlx::query(sql)
+        .bind(id)
+        .execute(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+}
+
+///  `publicado ligar|desligar`: o `etag` é lido na hora; ensaio não grava; desligar e
+/// religar gravam pelo miolo da rota com `origem=operador_local` na auditoria; religar o que
+/// volta a ficar exposto (público ou domínio próprio) é `409 operador.exposicao_pela_tela`, e
+/// desligar segue valendo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publicado_ligar_desligar_pelo_operador_5941() {
+    let amb = ambiente().await;
+    publicado_time(&amb, "pag-liga", "<h1>liga</h1>").await;
+    let alternar = |acao: &'static str, campos: &[&str]| {
+        opcoes(&amb, &["publicado", acao], "adm@exemplo.com", campos)
+    };
+    let (estado0, etag0, _) = estado_publicado(&amb, "pag-liga").await;
+    assert_eq!(estado0, "ativo");
+
+    let r = operar(
+        &amb,
+        &alternar("desligar", &["--slug", "pag-liga", "--ensaiar"]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["ensaio"], true, "{r}");
+    assert_eq!(r["resultado"]["muda"], true, "{r}");
+    assert_eq!(r["resultado"]["ficaria"], "desligado", "{r}");
+    let (estado, etag, _) = estado_publicado(&amb, "pag-liga").await;
+    assert_eq!((estado, etag), (estado0, etag0.clone()), "ensaio gravou");
+
+    let r = operar(&amb, &alternar("desligar", &["--slug", "pag-liga"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["mudou"], true, "{r}");
+    let (estado, etag1, _) = estado_publicado(&amb, "pag-liga").await;
+    assert_eq!(estado, "desligado");
+    assert_ne!(etag1, etag0, "o CAS troca o etag");
+    let aud = registro_c4(&amb, "publicado.desligar", "pag-liga").await;
+    assert_eq!(aud.len(), 1, "{aud:?}");
+    assert!(aud[0].contains("origem=operador_local"), "{aud:?}");
+
+    let r = operar(&amb, &alternar("ligar", &["--slug", "pag-liga"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_publicado(&amb, "pag-liga").await.0, "ativo");
+    let aud = registro_c4(&amb, "publicado.ligar", "pag-liga").await;
+    assert!(
+        aud.iter().all(|d| d.contains("origem=operador_local")),
+        "{aud:?}"
+    );
+    assert_eq!(aud.len(), 1, "{aud:?}");
+    // Pedir o estado em que já está: `mudou: false`, sem auditoria nova.
+    let r = operar(&amb, &alternar("ligar", &["--slug", "pag-liga"])).await;
+    assert_eq!(r["resultado"]["mudou"], false, "{r}");
+    assert_eq!(
+        registro_c4(&amb, "publicado.ligar", "pag-liga").await.len(),
+        1
+    );
+
+    // Exposto na internet: desligar vale; religar fica para a tela.
+    let r = operar(&amb, &alternar("desligar", &["--slug", "pag-liga"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    for (sql, desfaz) in [
+        (
+            "UPDATE publicados SET visibilidade = 'publico' WHERE slug = ?1",
+            "UPDATE publicados SET visibilidade = 'time' WHERE slug = ?1",
+        ),
+        (
+            "UPDATE publicados SET dominio_proprio = 'pag-liga.exemplo.com' WHERE slug = ?1",
+            "UPDATE publicados SET dominio_proprio = NULL WHERE slug = ?1",
+        ),
+    ] {
+        sql_com_id(&amb, sql, "pag-liga").await;
+        for ensaiar in [true, false] {
+            let mut campos = vec!["--slug", "pag-liga"];
+            if ensaiar {
+                campos.push("--ensaiar");
+            }
+            let r = operar(&amb, &alternar("ligar", &campos)).await;
+            assert_eq!(r["status"], 409, "{sql}: {r}");
+            assert_eq!(r["erro"]["codigo"], "operador.exposicao_pela_tela", "{r}");
+        }
+        assert_eq!(estado_publicado(&amb, "pag-liga").await.0, "desligado");
+        let r = operar(&amb, &alternar("desligar", &["--slug", "pag-liga"])).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["resultado"]["mudou"], false, "{r}");
+        sql_com_id(&amb, desfaz, "pag-liga").await;
+    }
+
+    let r = operar(&amb, &alternar("ligar", &["--slug", "nao-existe"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["publicado", "ligar"],
+            "ana@exemplo.com",
+            &["--slug", "pag-liga"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+    assert_eq!(estado_publicado(&amb, "pag-liga").await.0, "desligado");
+}
+
+///  `publicado republicar`: ensaio mede a cópia sem trocar; republicar troca a cópia
+/// pelo miolo da rota (`origem_sha256` novo, auditoria `publicado.republicado` com
+/// `origem=operador_local`); sem o principal, o ensaio diz e a gravação recusa.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publicado_republicar_pelo_operador_5941() {
+    let amb = ambiente().await;
+    let principal = publicado_time(&amb, "pag-rep", "<h1>um</h1>").await;
+    let republicar = |campos: &[&str]| {
+        opcoes(
+            &amb,
+            &["publicado", "republicar"],
+            "adm@exemplo.com",
+            campos,
+        )
+    };
+    let (_, etag0, sha0) = estado_publicado(&amb, "pag-rep").await;
+    let novo = "<h1>dois, maior que o primeiro</h1>";
+    escrever(&principal, novo);
+
+    let r = operar(&amb, &republicar(&["--slug", "pag-rep", "--ensaiar"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["ensaio"], true, "{r}");
+    assert_eq!(e["republicaria"], true, "{r}");
+    assert_eq!(e["itens"], 1, "{r}");
+    assert_eq!(e["tamanho_bytes"], novo.len(), "{r}");
+    let (_, etag, sha) = estado_publicado(&amb, "pag-rep").await;
+    assert_eq!((etag, sha), (etag0.clone(), sha0.clone()), "ensaio gravou");
+
+    let r = operar(&amb, &republicar(&["--slug", "pag-rep"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["foto"]["itens"], 1, "{r}");
+    let (_, etag, sha) = estado_publicado(&amb, "pag-rep").await;
+    assert_ne!(etag, etag0);
+    assert_ne!(sha, sha0, "a cópia nova tem outro sha");
+    let aud = registro_c4(&amb, "publicado.republicado", "pag-rep").await;
+    assert_eq!(aud.len(), 1, "{aud:?}");
+    assert!(aud[0].contains("origem=operador_local"), "{aud:?}");
+
+    // Sem o principal: o ensaio aponta, a gravação recusa e nada muda.
+    std::fs::remove_file(&principal).unwrap();
+    let r = operar(&amb, &republicar(&["--slug", "pag-rep", "--ensaiar"])).await;
+    assert_eq!(r["resultado"]["republicaria"], false, "{r}");
+    let r = operar(&amb, &republicar(&["--slug", "pag-rep"])).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(estado_publicado(&amb, "pag-rep").await.2, sha);
+
+    let r = operar(&amb, &republicar(&["--slug", "nao-existe"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["publicado", "republicar"],
+            "ana@exemplo.com",
+            &["--slug", "pag-rep"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+}
+
+async fn execucoes(amb: &Ambiente, item: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT estado FROM agenda_execucoes_hist WHERE item_id = ?1 ORDER BY id")
+        .bind(item)
+        .fetch_all(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap()
+}
+
+///  `rotina rodar`: pelo slug da pessoa ou pelo id do item; ensaio diz se o executor
+/// aceitaria, sem disparar; o disparo é o da rota (rotina do motor antigo recusada pelo C6 com
+/// `agenda.dono_motor_nao_novo`); executor desligado é `501` como na rota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotina_rodar_pelo_operador_5941() {
+    let amb = ambiente_com(true).await;
+    semear_rotina_c6(&amb, "rot-rodar").await;
+    let item: String = sqlx::query_scalar(
+        "SELECT id FROM agenda_itens WHERE slug = 'rot-rodar' AND pessoa = 'adm'",
+    )
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    let rodar = |campos: &[&str]| opcoes(&amb, &["rotina", "rodar"], "adm", campos);
+
+    for campos in [
+        vec!["--slug", "rot-rodar", "--ensaiar"],
+        vec!["--item", item.as_str(), "--ensaiar"],
+    ] {
+        let r = operar(&amb, &rodar(&campos)).await;
+        assert_eq!(r["ok"], true, "{campos:?}: {r}");
+        let e = &r["resultado"];
+        assert_eq!(e["ensaio"], true, "{r}");
+        assert_eq!(e["item"]["id"], item.as_str(), "{r}");
+        assert_eq!(e["item"]["dono_motor"], "antigo", "{r}");
+        assert_eq!(e["rodaria"], false, "{r}");
+    }
+    assert!(execucoes(&amb, &item).await.is_empty(), "ensaio disparou");
+
+    let r = operar(&amb, &rodar(&["--slug", "rot-rodar"])).await;
+    assert_eq!(r["status"], 409, "{r}");
+    assert_eq!(r["erro"]["codigo"], "agenda.dono_motor_nao_novo", "{r}");
+    assert!(execucoes(&amb, &item).await.is_empty());
+
+    let r = operar(&amb, &rodar(&["--slug", "nao-existe"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(&amb, &rodar(&["--slug", "rot-rodar", "--item", &item])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    let r = operar(&amb, &rodar(&[])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["rotina", "rodar"],
+            "ana@exemplo.com",
+            &["--item", &item],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
+
+    let desligado = ambiente().await;
+    let r = operar(
+        &desligado,
+        &opcoes(
+            &desligado,
+            &["rotina", "rodar"],
+            "adm",
+            &["--slug", "rot-rodar", "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r["status"], 501, "{r}");
+    assert_eq!(r["erro"]["codigo"], "servidor.nao_ligado", "{r}");
+}
+
+///  `scripts rodar`: ensaio aponta motor e aprovação sem disparar; o disparo é o da rota:
+/// motor antigo recusado pelo C6 e, no motor novo, script sem aprovação bloqueado com
+/// `409 script.sem_aprovacao` (execução `126` gravada e item desligado, como pela tela).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scripts_rodar_pelo_operador_5941() {
+    let amb = ambiente_com(true).await;
+    semear_importado(
+        &amb,
+        "scr-rodar",
+        "script",
+        1,
+        true,
+        Some(util::agora_unix()),
+    )
+    .await;
+    let rodar = |campos: &[&str]| opcoes(&amb, &["scripts", "rodar"], "adm@exemplo.com", campos);
+
+    let r = operar(&amb, &rodar(&["--item", "scr-rodar", "--ensaiar"])).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["resultado"];
+    assert_eq!(e["ensaio"], true, "{r}");
+    assert_eq!(e["item"]["tipo"], "script", "{r}");
+    assert_eq!(e["aprovacao"], "pendente_n3", "{r}");
+    assert_eq!(e["rodaria"], false, "{r}");
+    assert_eq!(e["motivos"].as_array().unwrap().len(), 2, "{r}");
+    assert!(
+        execucoes(&amb, "scr-rodar").await.is_empty(),
+        "ensaio disparou"
+    );
+
+    let r = operar(&amb, &rodar(&["--item", "scr-rodar"])).await;
+    assert_eq!(r["status"], 409, "{r}");
+    assert_eq!(r["erro"]["codigo"], "agenda.dono_motor_nao_novo", "{r}");
+    assert!(execucoes(&amb, "scr-rodar").await.is_empty());
+
+    sql_com_id(
+        &amb,
+        "UPDATE agenda_itens SET dono_motor = 'novo' WHERE id = ?1",
+        "scr-rodar",
+    )
+    .await;
+    let r = operar(&amb, &rodar(&["--item", "scr-rodar", "--ensaiar"])).await;
+    assert_eq!(
+        r["resultado"]["motivos"].as_array().unwrap().len(),
+        1,
+        "{r}"
+    );
+    let r = operar(&amb, &rodar(&["--item", "scr-rodar"])).await;
+    assert_eq!(r["status"], 409, "{r}");
+    assert_eq!(r["erro"]["codigo"], "script.sem_aprovacao", "{r}");
+    assert_eq!(
+        execucoes(&amb, "scr-rodar").await,
+        vec!["sem_aprovacao".to_owned()]
+    );
+    let ligada: i64 = sqlx::query_scalar("SELECT ligada FROM agenda_itens WHERE id = 'scr-rodar'")
+        .fetch_one(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(ligada, 0, "o bloqueio 126 desliga o item, como pela tela");
+
+    let r = operar(&amb, &rodar(&["--item", "nao-existe"])).await;
+    assert_eq!(r["status"], 404, "{r}");
+    let r = operar(&amb, &rodar(&["--slug", "scr-rodar"])).await;
+    assert_eq!(r["status"], 400, "{r}");
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "rodar"],
+            "ana@exemplo.com",
+            &["--item", "scr-rodar"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        r["erro"]["codigo"], "operador.pessoa_nao_administradora",
+        "{r}"
+    );
 }

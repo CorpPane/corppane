@@ -1169,28 +1169,6 @@ impl GerenciadorTarefas {
         let snapshot_ped = pedidos[idx].clone();
         self.salvar_pedidos(&area_id, pedidos)?;
 
-        let detalhe = if rec.ok {
-            match rec.status.as_deref() {
-                Some(st) if !st.is_empty() => format!("{} → {st}", snapshot_ped.acao),
-                _ => snapshot_ped.acao.clone(),
-            }
-        } else {
-            rec.erro.clone().unwrap_or_default()
-        };
-        self.anotar_registro(
-            &snapshot_ped.email,
-            "executor",
-            if rec.ok {
-                "tarefa-feito"
-            } else {
-                "tarefa-erro"
-            },
-            &snapshot_ped.tarefa,
-            &detalhe,
-            agora_ms,
-        )
-        .await?;
-
         if rec.ok
             && snapshot_ped.acao == "criar"
             && let Some(ref fazer) = snapshot_ped.fazer
@@ -1225,6 +1203,29 @@ impl GerenciadorTarefas {
                 self.salvar_pedidos(&area_id, pedidos2)?;
             }
         }
+        // O registro vai por último: o estado "feito" já está gravado, e um reenvio do recibo
+        // vira no-op. Se o registro falhasse antes, o item da Caixa nunca seria criado.
+        let detalhe = if rec.ok {
+            match rec.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("{} → {st}", snapshot_ped.acao),
+                _ => snapshot_ped.acao.clone(),
+            }
+        } else {
+            rec.erro.clone().unwrap_or_default()
+        };
+        self.anotar_registro(
+            &snapshot_ped.email,
+            "executor",
+            if rec.ok {
+                "tarefa-feito"
+            } else {
+                "tarefa-erro"
+            },
+            &snapshot_ped.tarefa,
+            &detalhe,
+            agora_ms,
+        )
+        .await?;
         Ok(true)
     }
 

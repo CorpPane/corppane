@@ -373,6 +373,24 @@ sessão → conversa → concessão viva. Não existe token para vazar.
 | gemini | `generativelanguage.googleapis.com` | `/v1beta/models/*`, consulta só `alt` |
 | opencode, antigravity | nenhum | sem destino até haver definição: `repasse.destino_proibido` |
 
+**OpenCode com a variante `lyber` (Leo, `api.lyber.ai`): segue sem destino.** A conta Lyber
+(`chave_api`, variante `lyber`) é pessoal ou do time, nunca concessão pessoa a pessoa:
+- a lista de destinos é por provedor (`repasse_destinos.<provedor>`). Uma linha `opencode` valeria
+ para as variantes `opencode`, `google` e `lyber` de uma vez, e o servidor confere o destino pelo
+ provedor da conta, sem a variante;
+- `aplicar_repasse` põe a chave fictícia só em `chave_api_variavel` (`OPENCODE_API_KEY`), não na
+ variável da variante, e precisa de `[agente.repasse] base_url_variavel`;
+- o endereço do Lyber está fixo em `OPENCODE_CONFIG_CONTENT` (`options.baseURL`), sem variável de
+ endereço base que o ouvinte local possa trocar.
+
+Se um dia o desenho ganhar destino por (provedor, variante), a chave fictícia na variável da
+variante e `baseURL` por `{env:…}`, o destino mínimo seria `api.lyber.ai`, caminho
+`/v1/chat/completions` (o único que o opencode chamou na medição), sem consulta, cabeçalhos
+`content-type` e `accept`, `auth_cabecalho = "authorization"`, `auth_prefixo = "Bearer "`. Não entra
+agora. Até lá, a concessão de conta Lyber falha fechada (`conta.compartilhamento_indisponivel`,
+`motivo: "provedor_sem_repasse"`). A conta do time não passa pelo repasse: o perfil com a chave
+nasce no nó de quem tem alcance (§3.1, `risco-1`).
+
 **O que o servidor registra por chamada.** Uma linha em `agentes_contas_auditoria`, ação
 `conta_usada_por_concessao`, que já está na eventos 012.
 - Entra: pessoa, conta, provedor, nó, resultado, código de erro e, em `detalhe`, `id_repasse`,

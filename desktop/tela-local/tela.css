@@ -1,0 +1,57 @@
+/* Tela local da casca (1ª abertura e "Trocar endereço do portal"). Sem script: CSP do app. */
+:root {
+  color-scheme: light dark;
+  --fundo: #efece7;
+  --texto: #1d1a16;
+  --suave: #5c564d;
+  --borda: #b9b2a6;
+  --acento: #1d1a16;
+  --acento-texto: #efece7;
+  --erro-texto: #8a0314;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fundo: #100e0b;
+    --texto: #ece7df;
+    --suave: #a39c90;
+    --borda: #4a453d;
+    --acento: #ece7df;
+    --acento-texto: #100e0b;
+    --erro-texto: #fea09d;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid;
+  place-items: center;
+  background: var(--fundo);
+  color: var(--texto);
+  font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+}
+main { width: min(420px, 100% - 48px); }
+h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+p { margin: 0 0 16px; color: var(--suave); }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+input {
+  width: 100%;
+  font: inherit;
+  padding: 8px 10px;
+  border: 1px solid var(--borda);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--texto);
+}
+input:focus-visible, button:focus-visible { outline: 2px solid var(--acento); outline-offset: 2px; }
+button {
+  margin-top: 12px;
+  font: inherit;
+  font-weight: 600;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--acento);
+  color: var(--acento-texto);
+  cursor: pointer;
+}
+.erro { color: var(--erro-texto); margin: 8px 0 0; }

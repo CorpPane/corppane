@@ -4767,3 +4767,130 @@ async fn m1_10_segredo_opaco_trigger_update_dpop_alg_invalido_e_preferencias_pus
 
     Ok(())
 }
+
+// DeepSeek 1214 #11: chunk que falha no meio da escrita (disco cheio) não deixa o staging maior
+// que o `offset_bytes` do banco; o reenvio com o mesmo offset passa e o upload conclui.
+#[tokio::test]
+async fn upload_chunk_que_falha_no_meio_volta_ao_offset_e_o_reenvio_passa() -> Res {
+    struct ArmazemEscritaParcial {
+        interno: ArmazemUploadMemoria,
+        falhar: Mutex<bool>,
+    }
+    impl ArmazemUpload for ArmazemEscritaParcial {
+        fn criar_staging(&self, upload_id: &str) -> Result<(), ErroClienteNativo> {
+            self.interno.criar_staging(upload_id)
+        }
+        fn gravar_chunk(
+            &self,
+            upload_id: &str,
+            offset: u64,
+            dados: &[u8],
+        ) -> Result<(), ErroClienteNativo> {
+            let falhar = self.falhar.lock().map(|mut f| std::mem::take(&mut *f));
+            if falhar.unwrap_or(false) {
+                // Metade do chunk chega ao disco e o resto falha, como num disco cheio.
+                self.interno
+                    .gravar_chunk(upload_id, offset, &dados[..dados.len() / 2])?;
+                return Err(ErroClienteNativo::erro_interno(
+                    "upload_staging_gravar",
+                    "disco cheio simulado",
+                ));
+            }
+            self.interno.gravar_chunk(upload_id, offset, dados)
+        }
+        fn truncar_staging(&self, upload_id: &str, tamanho: u64) -> Result<(), ErroClienteNativo> {
+            self.interno.truncar_staging(upload_id, tamanho)
+        }
+        fn calcular_sha256_completo(
+            &self,
+            upload_id: &str,
+            tamanho_esperado: u64,
+        ) -> Result<String, ErroClienteNativo> {
+            self.interno
+                .calcular_sha256_completo(upload_id, tamanho_esperado)
+        }
+        fn remover_staging(&self, upload_id: &str) -> Result<bool, ErroClienteNativo> {
+            self.interno.remover_staging(upload_id)
+        }
+    }
+
+    let bancos = abrir_bancos_teste().await?;
+    inserir_conta(
+        &bancos.nucleo,
+        "leo",
+        "leo@exemplo.test",
+        "administrador",
+        "completo",
+        "ativa",
+    )
+    .await?;
+    let armazem = ArmazemEscritaParcial {
+        interno: ArmazemUploadMemoria::novo(),
+        falhar: Mutex::new(false),
+    };
+    let cfg = ConfigUpload::default();
+    let parte1 = b"cabecalho-de-midia-";
+    let parte2 = b"corpo-completo-verificado-1234567890";
+    let mut completo = Vec::new();
+    completo.extend_from_slice(parte1);
+    completo.extend_from_slice(parte2);
+    let sess = criar_sessao_upload(
+        &bancos.nucleo,
+        &armazem,
+        &cfg,
+        PedidoCriarUpload {
+            pessoa: "leo".to_owned(),
+            aparelho_id: Some("ap_1".to_owned()),
+            destino: DestinoUpload::Anexo,
+            area_id: None,
+            caminho_rel: None,
+            nome: Some("doc.pdf".to_owned()),
+            mime: "application/pdf".to_owned(),
+            tamanho_bytes: u64::try_from(completo.len())?,
+            sha256_cliente: Some(calcular_sha256_hex(&completo)),
+            politica_conflito: PoliticaConflitoUpload::Falhar,
+            agora_s: AGORA_BASE,
+        },
+    )
+    .await?;
+    let upload_id = sess.upload_id.as_str();
+    let pedido =
+        |offset_informado: u64, chunk: &'static [u8], agora_s: i64| PedidoGravarChunkUpload {
+            pessoa: "leo",
+            aparelho_id: Some("ap_1"),
+            upload_id,
+            offset_informado,
+            chunk,
+            agora_s,
+        };
+
+    let off1 =
+        gravar_chunk_upload(&bancos.nucleo, &armazem, pedido(0, parte1, AGORA_BASE + 1)).await?;
+
+    if let Ok(mut f) = armazem.falhar.lock() {
+        *f = true;
+    }
+    let err = gravar_chunk_upload(
+        &bancos.nucleo,
+        &armazem,
+        pedido(off1, parte2, AGORA_BASE + 2),
+    )
+    .await
+    .err()
+    .ok_or("a escrita parcial deve falhar")?;
+    assert_eq!(err.codigo, "upload_staging_gravar");
+
+    // Reenvio com o mesmo offset: antes, 409 `upload_offset_conflito` até expirar.
+    let off2 = gravar_chunk_upload(
+        &bancos.nucleo,
+        &armazem,
+        pedido(off1, parte2, AGORA_BASE + 3),
+    )
+    .await?;
+    assert_eq!(off2, u64::try_from(completo.len())?);
+    assert_eq!(
+        armazem.interno.calcular_sha256_completo(upload_id, off2)?,
+        calcular_sha256_hex(&completo)
+    );
+    Ok(())
+}

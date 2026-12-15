@@ -84,6 +84,7 @@
     "contrato.campo_invalido":               { "pode_repetir": false, "frase": "Um campo do comando está ausente ou inválido." },
     "contrato.chave_ausente":                { "pode_repetir": false, "frase": "Comando que muda estado sem chave de idempotência." },
     "contrato.conflito_idempotencia":        { "pode_repetir": false, "frase": "A mesma chave de idempotência já foi usada com outro conteúdo." },
+    "comando.interrompido":                  { "pode_repetir": false, "frase": "A execução deste comando parou antes da resposta; o efeito pode ter ficado pela metade." },
     "conexao.identidade_servidor_invalida":  { "pode_repetir": true,  "frase": "O servidor não provou ser o do pareamento." },
     "conexao.desafio_invalido":              { "pode_repetir": true,  "frase": "O desafio de identidade não é válido." },
     "conexao.identidade_recusada":           { "pode_repetir": false, "frase": "O servidor não reconhece este nó. É preciso parear de novo." },

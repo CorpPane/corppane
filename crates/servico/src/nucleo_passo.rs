@@ -42,6 +42,8 @@ const MAX_AGENDADOS_POR_PASSO: i64 = 50;
 const MAX_PESSOAS_ROTEAR_POR_PASSO: i64 = 50;
 const MAX_PENDENTES_POR_PESSOA_PASSO: usize = 4;
 const MAX_ENTREGAS_POR_PESSOA_PASSO: usize = 4;
+/// : respostas de dúvida levadas por pessoa em um passo.
+const MAX_DUVIDAS_POR_PESSOA_PASSO: usize = 8;
 const RECUPERAR_ENTREGANDO_MS: i64 = 5 * 60 * 1000;
 const RECENTE_CAIXA_MS: i64 = 15 * 60 * 1000;
 const PRAZO_ROTEADOR_LLM: Duration = Duration::from_secs(30);
@@ -184,6 +186,17 @@ pub enum PedidoEntregaItemCaixa {
         forcado: bool,
         opcoes: OpcoesExecucaoItem,
     },
+}
+
+/// : a resposta que a pessoa deu na tela a uma dúvida de conversa, pronta para ir à sessão
+/// que perguntou (`ServicoRegras::entregar_duvida` já reservou a entrega e montou o texto).
+#[derive(Debug, Clone)]
+pub struct PedidoEntregaDuvidaCaixa {
+    pub duvida_id: i64,
+    pub email: String,
+    pub sessao: String,
+    pub texto: String,
+    pub como_pessoa: bool,
 }
 
 /// Resultado do despacho de um item da Caixa para o motor de sessões ou PC pareado.
@@ -762,35 +775,19 @@ impl RoteadorLlmCli {
     }
 }
 
-fn achar_executavel(env_override: &str, nome: &str) -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var(env_override) {
-        let p = PathBuf::from(raw.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(nome);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        for rel in [".local/bin", ".npm-global/bin"] {
-            let cand = PathBuf::from(&home).join(rel).join(nome);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+/// Executável do roteador só quando a variável aponta para ele: o `claude`/`codex` do
+/// `PATH` e do `HOME` do servico não decidem mais nada sozinhos. A reserva de produção é a conta
+/// do agente no nó ([`RoteadorNo`]).
+fn executavel_explicito(variavel: &str) -> Option<PathBuf> {
+    let raw = std::env::var(variavel).ok()?;
+    let p = PathBuf::from(raw.trim());
+    p.is_file().then_some(p)
 }
 
-/// Carrega a implementação de produção de [`PortaRoteadorLlm`] a partir dos executáveis presentes
-/// no servidor (`ORQ_ROTEADOR_CLAUDE_BIN`/`claude` e `ORQ_ROTEADOR_CODEX_BIN`/`codex`). A pasta
-/// de trabalho do CLI fica em `<pasta_dados>/roteador-llm`.
+/// Carrega o [`RoteadorLlmCli`] só com `ORQ_ROTEADOR_CLAUDE_BIN` ou `ORQ_ROTEADOR_CODEX_BIN`
+/// apontando para o executável. Sem nenhuma das duas, `None`: a reserva do roteador é a
+/// conta do agente no nó ([`RoteadorNo`]). A pasta de trabalho do CLI fica em
+/// `<pasta_dados>/roteador-llm`.
 pub fn carregar_roteador_llm_ambiente(pasta_dados: &Path) -> Option<Arc<dyn PortaRoteadorLlm>> {
     if std::env::var("ORQ_ROTEADOR_LLM_DESATIVADO")
         .ok()
@@ -798,8 +795,8 @@ pub fn carregar_roteador_llm_ambiente(pasta_dados: &Path) -> Option<Arc<dyn Port
     {
         return None;
     }
-    let claude = achar_executavel("ORQ_ROTEADOR_CLAUDE_BIN", "claude");
-    let codex = achar_executavel("ORQ_ROTEADOR_CODEX_BIN", "codex");
+    let claude = executavel_explicito("ORQ_ROTEADOR_CLAUDE_BIN");
+    let codex = executavel_explicito("ORQ_ROTEADOR_CODEX_BIN");
     if claude.is_none() && codex.is_none() {
         return None;
     }
@@ -847,6 +844,205 @@ impl PortaRoteadorLlm for RoteadorLlmCli {
     }
 }
 
+// ── Reserva do roteador pela conta do agente no nó ────────────────────────────────
+
+/// Prazo da pergunta no nó: termina antes do [`PRAZO_ROTEADOR_LLM`] do degrau.
+const PRAZO_ROTEADOR_NO_S: u64 = 25;
+
+/// Agente e modelo de um degrau: `agente/modelo`, ou só o modelo (do Claude).
+pub fn agente_e_modelo_do_degrau(degrau: &str) -> (String, String) {
+    match degrau.split_once('/') {
+        Some((ag, m)) => (ag.trim().to_ascii_lowercase(), m.trim().to_owned()),
+        None => ("claude".to_owned(), degrau.trim().to_owned()),
+    }
+}
+
+/// Quem decidiu, para o motivo gravado: `opus (conta Fulano)`. Só o apelido da conta, nunca
+/// segredo; sem apelido, o id da conta.
+pub fn rotulo_quem_decidiu(modelo: &str, apelido_conta: &str) -> String {
+    let conta = apelido_conta.trim();
+    if conta.is_empty() {
+        modelo.to_owned()
+    } else {
+        format!("{modelo} (conta {})", corta_espacos(conta, 40))
+    }
+}
+
+/// Texto fechado da pergunta ao nó: o sistema do roteador, o pedido montado e o esquema. O nó
+/// roda a CLI sem ferramenta, sem configuração e sem sessão (`revisor.perguntar`).
+fn texto_pergunta_roteador(pedido: &PedidoRoteadorLlm) -> String {
+    format!(
+        "{}\n\n{}\n\nResponda só com um objeto JSON que siga este esquema, sem texto antes nem depois:\n{}",
+        pedido.sistema, pedido.prompt, pedido.esquema
+    )
+}
+
+/// Envelope que [`ler_decisao`] entende, com `quem` para o motivo.
+pub fn envelope_resposta_no(texto: &str, quem: &str) -> String {
+    json!({ "type": "result", "is_error": false, "result": texto, "quem": quem }).to_string()
+}
+
+/// `quem` do envelope (o [`RoteadorNo`] põe a conta); sem ele, o próprio modelo do degrau.
+pub fn quem_decidiu_saida(saida: &str, modelo_degrau: &str) -> String {
+    serde_json::from_str::<Value>(saida)
+        .ok()
+        .and_then(|v| v.get("quem").and_then(Value::as_str).map(str::to_owned))
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or_else(|| agente_e_modelo_do_degrau(modelo_degrau).1)
+}
+
+/// Lê o erro de `revisor.perguntar` (nunca traz o pedido nem a resposta): o degrau falha e a
+/// escada segue; sem cota, login ou nó fora é passageiro, o resto falha de vez.
+pub fn erro_do_no_para_roteador(erro: &Value, modelo: &str) -> ErroRoteadorLlm {
+    let d = &erro["detalhes"];
+    let motivo = d["motivo"].as_str().unwrap_or_default();
+    let codigo = erro["codigo"].as_str().unwrap_or_default();
+    if motivo == "revisor_sem_modo_seguro" {
+        let versao = d["versao"].as_str().map(str::to_owned);
+        return ErroRoteadorLlm::Permanente(match versao {
+            Some(v) => format!("{modelo}: a CLI {v} do nó não passou na prova de modo seguro"),
+            None => format!("{modelo}: o agente não tem modo seguro no nó"),
+        });
+    }
+    let texto = format!(
+        "{modelo}: {}",
+        if motivo.is_empty() { codigo } else { motivo }
+    );
+    if codigo.starts_with("perfil.")
+        || matches!(motivo, "erro_da_cli" | "saiu_com_erro" | "prazo")
+        || codigo == "no_desconectado"
+    {
+        ErroRoteadorLlm::Adiado(texto)
+    } else {
+        ErroRoteadorLlm::Permanente(texto)
+    }
+}
+
+/// Reserva do roteador pela conta do agente no nó: a mesma escolha de conta das
+/// conversas ([`crate::agentes_contas::resolver_conta_automatica`]: regra, fila, cota do grupo,
+/// verificação, login e perfil pronto) e a pergunta sem ferramenta `revisor.perguntar` (modo
+/// seguro provado por versão da CLI; fora da lista o nó recusa e o degrau falha fechado).
+/// Nada do pedido vai para log; a conta não é marcada sem cota por erro desta pergunta.
+pub struct RoteadorNo {
+    srv: Arc<Srv>,
+    pool: sqlx::SqlitePool,
+}
+
+impl RoteadorNo {
+    pub fn novo(srv: Arc<Srv>, pool: sqlx::SqlitePool) -> Self {
+        Self { srv, pool }
+    }
+
+    /// Nós conectados em que alguma conta do provedor tem perfil pronto, em ordem estável.
+    async fn nos_do_provedor(&self, provedor: &str) -> Vec<String> {
+        let nos: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT p.no_id FROM agentes_contas_perfis p \
+               JOIN agentes_contas c ON c.conta_id = p.conta_id \
+              WHERE c.provedor = ?1 AND p.estado_local = 'pronto' \
+              ORDER BY p.no_id",
+        )
+        .bind(provedor)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        nos.into_iter().filter(|n| self.srv.conectado(n)).collect()
+    }
+
+    async fn apelido(&self, conta_id: &str) -> String {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT apelido FROM agentes_contas WHERE conta_id = ?1",
+        )
+        .bind(conta_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| conta_id.to_owned())
+    }
+}
+
+impl PortaRoteadorLlm for RoteadorNo {
+    fn decidir<'a>(&'a self, pedido: &'a PedidoRoteadorLlm) -> FutRoteadorLlm<'a> {
+        Box::pin(async move {
+            let (agente, modelo) = agente_e_modelo_do_degrau(&pedido.modelo);
+            let Some(n) = self.srv.nucleo() else {
+                return Err(ErroRoteadorLlm::Adiado("Núcleo desligado.".to_owned()));
+            };
+            let pessoa = match n.areas_srv.resolver_identidade_sync(&pedido.email) {
+                Ok(id) => id.pessoa_casca,
+                Err(e) => return Err(ErroRoteadorLlm::Permanente(e.mensagem)),
+            };
+            let mut ultimo = ErroRoteadorLlm::Adiado(format!(
+                "{modelo}: nenhuma conta de {agente} com perfil pronto num nó conectado"
+            ));
+            for no in self.nos_do_provedor(&agente).await {
+                let conta = match crate::agentes_contas::resolver_conta_automatica(
+                    &self.pool,
+                    &pessoa,
+                    &no,
+                    &agente,
+                    Some(&modelo),
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        ultimo = ErroRoteadorLlm::Adiado(format!(
+                            "{modelo}: nenhuma conta de {agente} serve agora (cota, login ou verificação)"
+                        ));
+                        continue;
+                    }
+                };
+                let r = crate::agentes_contas::encaminhar_no(
+                    &self.srv,
+                    &no,
+                    "revisor.perguntar",
+                    json!({
+                        "perfil": conta.perfil_nome,
+                        "modelo": modelo,
+                        "texto": texto_pergunta_roteador(pedido),
+                        "prazo_s": PRAZO_ROTEADOR_NO_S,
+                    }),
+                    Duration::from_secs(PRAZO_ROTEADOR_NO_S + 3),
+                )
+                .await;
+                match r {
+                    Ok(crate::comandos::Resultado::Resposta(v)) if v["ok"] == true => {
+                        let Some(texto) = v["resultado"]["texto"].as_str() else {
+                            return Err(ErroRoteadorLlm::Permanente(format!(
+                                "{modelo}: o nó respondeu sem texto"
+                            )));
+                        };
+                        let apelido = self.apelido(&conta.conta_id).await;
+                        return Ok(envelope_resposta_no(
+                            texto,
+                            &rotulo_quem_decidiu(&modelo, &apelido),
+                        ));
+                    }
+                    Ok(crate::comandos::Resultado::Resposta(v)) => {
+                        ultimo = erro_do_no_para_roteador(&v["erro"], &modelo);
+                        // Sem modo seguro vale para o agente inteiro: outro nó dá o mesmo.
+                        if matches!(ultimo, ErroRoteadorLlm::Permanente(_)) {
+                            return Err(ultimo);
+                        }
+                    }
+                    Ok(crate::comandos::Resultado::EmAndamento { .. }) => {
+                        ultimo = ErroRoteadorLlm::Adiado(format!(
+                            "{modelo}: o nó não respondeu a tempo"
+                        ));
+                    }
+                    Err(e) => {
+                        ultimo = ErroRoteadorLlm::Adiado(format!("{modelo}: {}", e.codigo));
+                    }
+                }
+            }
+            Err(ultimo)
+        })
+    }
+}
+
 pub type FutEntregaCaixa<'a> = Pin<Box<dyn Future<Output = ResultadoDespachoCaixa> + Send + 'a>>;
 
 /// Porta de entrega automática de itens da Caixa (`EntregadorCaixaSrv` em produção; mock em testes).
@@ -856,6 +1052,21 @@ pub trait EntregadorItemCaixa: Send + Sync {
         pedido: &'a PedidoEntregaItemCaixa,
         agora: i64,
     ) -> FutEntregaCaixa<'a>;
+
+    /// : manda a resposta de uma dúvida à sessão da conversa. O padrão não entrega (a
+    /// dúvida segue `respondida` e o passo tenta de novo depois da reserva de 2 min).
+    fn entregar_duvida<'a>(
+        &'a self,
+        pedido: &'a PedidoEntregaDuvidaCaixa,
+        agora: i64,
+    ) -> FutEntregaCaixa<'a> {
+        let _ = (pedido, agora);
+        Box::pin(async {
+            ResultadoDespachoCaixa::Passageiro(
+                "Este entregador não leva resposta de dúvida.".to_owned(),
+            )
+        })
+    }
 }
 
 /// Relatório resumido de uma rodada do `passo()` cooperativo.
@@ -900,6 +1111,8 @@ pub struct RelatorioPasso {
     pub caixa_roteados: usize,
     /// Paridade da Caixa: itens `decidido` entregues neste passo.
     pub caixa_entregues: usize,
+    /// : respostas de dúvida de conversa levadas à sessão neste passo.
+    pub caixa_duvidas_entregues: usize,
     /// Paridade da Caixa: itens da Caixa que entraram em `erro` neste passo.
     pub caixa_erros: usize,
     /// Paridade da Caixa: itens órfãos em `entregando` devolvidos para `decidido`.
@@ -1575,18 +1788,66 @@ fn escada_entra_apos_jev(modo_palpite: bool, estado_jev: &str) -> bool {
     !(modo_palpite && matches!(estado_jev, "indeciso" | "palpite"))
 }
 
+/// Decisão do JEV (inclusive o palpite) no formato das regras.
+fn payload_da_decisao_jev(dec: nucleo_mcp::jev_orq::DecisaoJev) -> DecisaoRoteadorPayload {
+    DecisaoRoteadorPayload {
+        destino: dec.destino,
+        conversa: dec.conversa,
+        area: dec.area,
+        titulo: dec.titulo,
+        motivo: dec.motivo,
+        funcionario_slug: dec.funcionario_slug,
+        especialidade: Some(dec.especialidade),
+        colega_secundario: dec.colegas.first().cloned(),
+    }
+}
+
+/// Motivo gravado com quem decidiu na frente: `opus (conta X): …`, `sem modelo: …`. O do JEV já
+/// começa por `JEV (NN%)` ou `JEV, palpite (…)`.
+pub fn motivo_com_quem(quem: &str, motivo: &str) -> String {
+    let m = motivo.trim();
+    if m.is_empty() {
+        format!("{quem}.")
+    } else {
+        format!("{quem}: {m}")
+    }
+}
+
+/// Por que a conversa nova foi direta (sem modelo), sem detalhe de conta nem de erro.
+fn motivo_sem_modelo(estado_jev: &str, tem_porta: bool, falhas: usize) -> &'static str {
+    match (estado_jev, tem_porta, falhas) {
+        (_, true, n) if n > 0 => "nenhum modelo da escada serviu",
+        ("teto", _, _) => "JEV no teto do dia e sem modelo reserva",
+        ("erro", _, _) => "JEV fora e sem modelo reserva",
+        ("indeciso", _, _) => "JEV indeciso e sem modelo reserva",
+        _ => "sem JEV nem modelo reserva configurado",
+    }
+}
+
+/// Degraus de reserva depois do modelo da pessoa: o opus numa conta Claude do time.
+/// O `antigravity/gemini-4-hydrogen-*` entra aqui quando o Antigravity tiver modo sem
+/// ferramenta provado (laudo de 14/12/2026: a CLI 1.5.25 não tem; `search_web` não se desliga).
+pub const DEGRAUS_RESERVA_ROTEADOR: &[&str] = &["opus"];
+
+/// A escada: o modelo da pessoa (`agente/modelo` ou modelo do Claude) como 1º degrau, depois a
+/// reserva. `jev` nunca é degrau; repetido (mesmo agente e modelo) entra uma vez.
 fn escada_modelos_roteador(modelo_pessoa: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut vistos: HashSet<String> = HashSet::new();
+    let mut vistos: HashSet<(String, String)> = HashSet::new();
     let mut add = |m: &str| {
         let s = m.trim();
-        if !s.is_empty() && s != "jev" && vistos.insert(s.to_ascii_lowercase()) {
+        if s.is_empty() || s == "jev" {
+            return;
+        }
+        let (ag, modelo) = agente_e_modelo_do_degrau(s);
+        if vistos.insert((ag, modelo.to_ascii_lowercase())) {
             out.push(s.to_owned());
         }
     };
     add(modelo_pessoa);
-    add("claude-sonnet-4-6");
-    add("claude-haiku-4-5");
+    for d in DEGRAUS_RESERVA_ROTEADOR {
+        add(d);
+    }
     out
 }
 
@@ -1984,189 +2245,151 @@ async fn rotear_um_pendente(
         fixo: fixo_slug.clone(),
         agora: Some(agora),
         usar_disjuntor: true,
-        palpite: modo_palpite,
+        // O palpite é sempre pedido: no modo `jev` ele decide a dúvida; com outro modelo ele só
+        // vale se nenhum degrau da escada servir.
+        palpite: true,
     };
-    let res_jev = rotear_com_jev(
+    let mut res_jev = rotear_com_jev(
         &ent_jev,
         nucleo.cliente_jev.as_deref(),
         &nucleo.disjuntor_jev,
     )
     .await;
 
-    let entrada_dec = if let Some(dec) = res_jev.decisao {
-        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
-        EntradaDecisao {
-            item: item_id,
-            ok: true,
-            adiado: false,
-            volta: None,
-            erro: None,
-            duracao_ms: dur,
-            decisao: Some(DecisaoRoteadorPayload {
-                destino: dec.destino,
-                conversa: dec.conversa,
-                area: dec.area,
-                titulo: dec.titulo,
-                motivo: dec.motivo,
-                funcionario_slug: dec.funcionario_slug,
-                especialidade: Some(dec.especialidade),
-                colega_secundario: dec.colegas.first().cloned(),
-            }),
-        }
-    } else if let Some(ref llm) = nucleo.roteador_llm
-        && escada_entra_apos_jev(modo_palpite, &res_jev.estado)
-    {
-        let prompt_txt = montar_pedido(&EntradaMontarPedido {
-            texto: item.texto.clone(),
-            candidatas: cand_prompt,
-            anexos: anexos_prompt,
-            funcionarios: funcs_prompt.clone(),
-            agora,
-        });
-        let esquema = esquema_decisao();
-        let escada = escada_modelos_roteador(&pes.modelo);
-        // A escada desce em qualquer falha do degrau (R2): modelo sem acesso,
-        // esforço recusado, erro inesperado e prazo não param no primeiro modelo. Se
-        // nenhum degrau decidir, o pedido fica `pendente` quando algum falhou por limite,
-        // login ou saldo (esperar resolve), e vai para `erro` quando todos falharam de vez.
-        let mut decidido_llm: Option<EntradaDecisao> = None;
-        let mut ultimo_adiado: Option<String> = None;
-        let mut ultimo_erro_perm: Option<String> = None;
+    let palpite_jev = if res_jev.estado == "palpite" {
+        res_jev.decisao.take()
+    } else {
+        None
+    };
+    // A porta da escada: o CLI só quando configurado de propósito (`ORQ_ROTEADOR_*_BIN`, ou o
+    // falso dos testes); senão a conta do agente no nó.
+    let porta_no = if nucleo.roteador_llm.is_none() {
+        nucleo
+            .vinculo_servidores
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|srv| RoteadorNo::novo(srv, nucleo.pool_nucleo().clone()))
+    } else {
+        None
+    };
+    let porta: Option<&dyn PortaRoteadorLlm> = match (&nucleo.roteador_llm, &porta_no) {
+        (Some(llm), _) => Some(llm.as_ref()),
+        (None, Some(no)) => Some(no),
+        (None, None) => None,
+    };
+    let decidido = |dec: DecisaoRoteadorPayload| EntradaDecisao {
+        item: item_id,
+        ok: true,
+        adiado: false,
+        volta: None,
+        erro: None,
+        duracao_ms: i64::try_from(inicio_t.elapsed().as_millis()).ok(),
+        decisao: Some(dec),
+    };
 
-        for modelo_llm in escada {
-            let pedido_llm = PedidoRoteadorLlm {
-                sistema: SISTEMA_ROTEADOR.to_owned(),
-                prompt: prompt_txt.clone(),
-                esquema: esquema.clone(),
-                modelo: modelo_llm,
-                esforco: pes.esforco.clone(),
-                email: email.clone(),
-                area_trabalho: area_ef.clone(),
-            };
-            let res_llm = tokio::time::timeout(PRAZO_ROTEADOR_LLM, llm.decidir(&pedido_llm)).await;
-            let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
-            match res_llm {
-                Ok(Ok(saida)) => match ler_decisao(&saida) {
-                    Ok(dec) => {
-                        decidido_llm = Some(EntradaDecisao {
-                            item: item_id,
-                            ok: true,
-                            adiado: false,
-                            volta: None,
-                            erro: None,
-                            duracao_ms: dur,
-                            decisao: Some(DecisaoRoteadorPayload {
+    let entrada_dec = if let Some(dec) = res_jev.decisao {
+        decidido(payload_da_decisao_jev(dec))
+    } else if modo_palpite && let Some(pal) = palpite_jev.clone() {
+        decidido(payload_da_decisao_jev(pal))
+    } else {
+        // A escada: o modelo da pessoa e a reserva (opus numa conta do time). Qualquer falha do
+        // degrau desce para o próximo; se nenhum servir, o melhor palpite do JEV ou a conversa
+        // nova direta, nunca uma continuação sem certeza.
+        let mut decidido_llm: Option<DecisaoRoteadorPayload> = None;
+        let mut falhas: Vec<String> = Vec::new();
+        if let Some(llm) = porta
+            && escada_entra_apos_jev(modo_palpite, &res_jev.estado)
+        {
+            let prompt_txt = montar_pedido(&EntradaMontarPedido {
+                texto: item.texto.clone(),
+                candidatas: cand_prompt,
+                anexos: anexos_prompt,
+                funcionarios: funcs_prompt.clone(),
+                agora,
+            });
+            let esquema = esquema_decisao();
+            for modelo_llm in escada_modelos_roteador(&pes.modelo) {
+                let pedido_llm = PedidoRoteadorLlm {
+                    sistema: SISTEMA_ROTEADOR.to_owned(),
+                    prompt: prompt_txt.clone(),
+                    esquema: esquema.clone(),
+                    modelo: modelo_llm.clone(),
+                    esforco: pes.esforco.clone(),
+                    email: email.clone(),
+                    area_trabalho: area_ef.clone(),
+                };
+                let res_llm =
+                    tokio::time::timeout(PRAZO_ROTEADOR_LLM, llm.decidir(&pedido_llm)).await;
+                match res_llm {
+                    Ok(Ok(saida)) => match ler_decisao(&saida) {
+                        Ok(dec) => {
+                            let quem = quem_decidiu_saida(&saida, &modelo_llm);
+                            decidido_llm = Some(DecisaoRoteadorPayload {
                                 destino: dec.destino,
                                 conversa: dec.conversa,
                                 area: dec.area,
                                 titulo: dec.titulo,
-                                motivo: dec.motivo,
+                                motivo: motivo_com_quem(&quem, &dec.motivo),
                                 funcionario_slug: dec.funcionario_slug,
                                 especialidade: dec.especialidade,
                                 colega_secundario: None,
-                            }),
-                        });
-                        break;
+                            });
+                            break;
+                        }
+                        Err(e) => falhas.push(format!("{modelo_llm}: {}", e.mensagem)),
+                    },
+                    Ok(Err(ErroRoteadorLlm::Adiado(m) | ErroRoteadorLlm::Permanente(m))) => {
+                        falhas.push(m);
                     }
-                    Err(e) => {
-                        ultimo_erro_perm = Some(e.mensagem);
-                    }
-                },
-                Ok(Err(ErroRoteadorLlm::Adiado(m))) => {
-                    ultimo_adiado = Some(m);
-                }
-                Ok(Err(ErroRoteadorLlm::Permanente(m))) => {
-                    ultimo_erro_perm = Some(m);
-                }
-                Err(_) => {
-                    ultimo_erro_perm = Some(format!(
-                        "O modelo roteador não respondeu em {} s.",
+                    Err(_) => falhas.push(format!(
+                        "{modelo_llm}: não respondeu em {} s",
                         PRAZO_ROTEADOR_LLM.as_secs()
-                    ));
+                    )),
                 }
             }
         }
-
-        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
+        if !falhas.is_empty() {
+            // Só o degrau e o motivo (nunca o pedido): quem administra vê por que a reserva
+            // não serviu (ex.: versão da CLI fora da prova, conta sem cota).
+            util::registrar(&corta_espacos(
+                &format!("roteador: item {item_id}: {}", falhas.join("; ")),
+                400,
+            ));
+        }
         if let Some(d) = decidido_llm {
-            d
-        } else if let Some(msg) = ultimo_adiado {
-            let volta_em = nucleo.adiar_pendente(item_id, agora);
-            EntradaDecisao {
-                item: item_id,
-                ok: false,
-                adiado: true,
-                volta: Some(volta_em),
-                erro: Some(msg),
-                duracao_ms: dur,
-                decisao: None,
-            }
+            decidido(d)
+        } else if let Some(pal) = palpite_jev {
+            decidido(payload_da_decisao_jev(pal))
         } else {
-            EntradaDecisao {
-                item: item_id,
-                ok: false,
-                adiado: false,
-                volta: None,
-                erro: Some(ultimo_erro_perm.unwrap_or_else(|| {
-                    "Nenhum modelo do roteador decidiu este pedido.".to_owned()
-                })),
-                duracao_ms: dur,
-                decisao: None,
-            }
-        }
-    } else if res_jev.estado == "teto" || res_jev.estado == "erro" {
-        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
-        let volta_em = nucleo.adiar_pendente(item_id, agora);
-        EntradaDecisao {
-            item: item_id,
-            ok: false,
-            adiado: true,
-            volta: Some(volta_em),
-            erro: Some(res_jev.erro.unwrap_or_else(|| {
-                if res_jev.estado == "teto" {
-                    "JEV no teto do dia; tentando novamente depois.".to_owned()
-                } else {
-                    "Falha temporária ao consultar o JEV; tentando novamente.".to_owned()
-                }
-            })),
-            duracao_ms: dur,
-            decisao: None,
-        }
-    } else {
-        // Sem JEV/LLM configurado ou JEV indeciso sem modelo reserva: abre conversa nova limpa.
-        let dur = i64::try_from(inicio_t.elapsed().as_millis()).ok();
-        let motivo = if modo_palpite && res_jev.estado == "indeciso" {
-            "JEV, palpite (sem palpite claro): na dúvida, conversa nova.".to_owned()
-        } else if res_jev.estado == "indeciso" {
-            "Conversa nova (JEV indeciso e sem modelo reserva configurado).".to_owned()
-        } else {
-            "Conversa nova (roteamento local direto, sem JEV/LLM externo configurado).".to_owned()
-        };
-        let area_dest = if let Some(ref sl) = fixo_slug {
-            let st = funcs_jev
-                .iter()
-                .find(|f| f.slug == *sl)
-                .and_then(|f| f.startup_slug.as_deref())
-                .unwrap_or("empresa");
-            format!("{st}/{sl}")
-        } else if item.origem == "rotina" {
-            "rotina/geral".to_owned()
-        } else {
-            "geral/manual".to_owned()
-        };
-        let titulo_dest = if let Some(ref sl) = fixo_slug {
-            format!("@{sl} · {}", corta_espacos(&item.texto, 48))
-        } else {
-            corta_espacos(&item.texto, 58)
-        };
-        EntradaDecisao {
-            item: item_id,
-            ok: true,
-            adiado: false,
-            volta: None,
-            erro: None,
-            duracao_ms: dur,
-            decisao: Some(DecisaoRoteadorPayload {
+            let motivo = if modo_palpite && res_jev.estado == "indeciso" {
+                "JEV, palpite (sem palpite claro): na dúvida, conversa nova.".to_owned()
+            } else {
+                motivo_com_quem(
+                    "sem modelo",
+                    &format!(
+                        "conversa nova direta ({}).",
+                        motivo_sem_modelo(&res_jev.estado, porta.is_some(), falhas.len())
+                    ),
+                )
+            };
+            let area_dest = if let Some(ref sl) = fixo_slug {
+                let st = funcs_jev
+                    .iter()
+                    .find(|f| f.slug == *sl)
+                    .and_then(|f| f.startup_slug.as_deref())
+                    .unwrap_or("empresa");
+                format!("{st}/{sl}")
+            } else if item.origem == "rotina" {
+                "rotina/geral".to_owned()
+            } else {
+                "geral/manual".to_owned()
+            };
+            let titulo_dest = if let Some(ref sl) = fixo_slug {
+                format!("@{sl} · {}", corta_espacos(&item.texto, 48))
+            } else {
+                corta_espacos(&item.texto, 58)
+            };
+            decidido(DecisaoRoteadorPayload {
                 destino: "nova".to_owned(),
                 conversa: None,
                 area: area_dest,
@@ -2175,7 +2398,7 @@ async fn rotear_um_pendente(
                 funcionario_slug: fixo_slug,
                 especialidade: None,
                 colega_secundario: None,
-            }),
+            })
         }
     };
 
@@ -2470,7 +2693,7 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
         if inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
             break;
         }
-        if fp.itens.is_empty() {
+        if fp.itens.is_empty() && fp.duvidas.is_empty() {
             continue;
         }
         let email = fp.email;
@@ -2493,6 +2716,9 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             usuario,
             eh_ponte: false,
         };
+
+        // : as respostas de dúvida vão antes dos pedidos (são curtas e destravam a conversa).
+        entregar_duvidas_respondidas(&regras, entregador, &pessoa, &fp.duvidas, agora, rel).await;
 
         let mut tentados_pessoa = 0usize;
         for item_id in fp.itens {
@@ -2542,6 +2768,63 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
                 rel,
             ))
             .await;
+        }
+    }
+}
+
+/// : leva à sessão da conversa as respostas de dúvida que a pessoa deu na tela. Antes deste
+/// ramo só o motor antigo (`orquestrador-respostas.mjs`) e o Desktop entregavam; no servidor a
+/// dúvida ficava `respondida` para sempre e o agente nunca recebia a resposta.
+///
+/// A reserva de `ServicoRegras::entregar_duvida` (`mandando_em`) é a trava: falhou o envio, ela
+/// não é solta, então o passo só tenta de novo depois de `RESERVA_DUVIDA_MS` (2 min), sem repetir
+/// o aviso a cada passo. Conversa sem sessão nem entra na fila do servidor.
+async fn entregar_duvidas_respondidas(
+    regras: &nucleo_regras::regras::ServicoRegras,
+    entregador: &dyn EntregadorItemCaixa,
+    pessoa: &PessoaAgenda,
+    ids: &[i64],
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    for &duvida_id in ids.iter().take(MAX_DUVIDAS_POR_PESSOA_PASSO) {
+        let ordem = match regras
+            .entregar_duvida(pessoa, duvida_id, false, agora)
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                rel.erros
+                    .push(format!("caixa dúvida {duvida_id}: {}", e.mensagem));
+                continue;
+            }
+        };
+        let pedido = PedidoEntregaDuvidaCaixa {
+            duvida_id,
+            email: pessoa.email.clone(),
+            sessao: ordem.sessao,
+            texto: ordem.texto,
+            como_pessoa: ordem.como_pessoa,
+        };
+        match entregador.entregar_duvida(&pedido, agora).await {
+            ResultadoDespachoCaixa::Entregue { .. } => {
+                match regras.duvida_entregue(pessoa, duvida_id, agora).await {
+                    Ok(()) => rel.caixa_duvidas_entregues += 1,
+                    Err(e) => rel.erros.push(format!(
+                        "caixa dúvida {duvida_id} entregue na sessão, mas não fechou: {}",
+                        e.mensagem
+                    )),
+                }
+            }
+            ResultadoDespachoCaixa::SessaoAbertaSemPedido { erro: m, .. }
+            | ResultadoDespachoCaixa::SessaoSumida(m)
+            | ResultadoDespachoCaixa::Passageiro(m)
+            | ResultadoDespachoCaixa::Permanente(m) => {
+                rel.erros.push(format!(
+                    "caixa dúvida {duvida_id} não chegou à sessão {} (tenta de novo em 2 min): {m}",
+                    pedido.sessao
+                ));
+            }
         }
     }
 }
@@ -2896,6 +3179,49 @@ impl EntregadorItemCaixa for EntregadorCaixaSrv {
             }
         })
     }
+
+    fn entregar_duvida<'a>(
+        &'a self,
+        pedido: &'a PedidoEntregaDuvidaCaixa,
+        _agora: i64,
+    ) -> FutEntregaCaixa<'a> {
+        let prazo = Duration::from_secs(self.srv.cfg.prazo_comando_s / 2)
+            .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+        Box::pin(async move {
+            let Some(n) = self.srv.nucleo() else {
+                return ResultadoDespachoCaixa::Passageiro("Núcleo desligado.".to_owned());
+            };
+            let corpo = json!({
+                "texto": pedido.texto,
+                "origem": if pedido.como_pessoa { "pessoa" } else { "aplicativo" },
+            });
+            // A resposta entra na chave: dúvida reaberta e respondida de novo é outro envio.
+            let chave = format!(
+                "caixa-duvida-enviar-{}-{}",
+                pedido.duvida_id,
+                &util::sha256_hex(pedido.texto.as_bytes())[..16]
+            );
+            match tokio::time::timeout(
+                prazo,
+                mandar_na_sessao_existente(
+                    &self.srv,
+                    n,
+                    &pedido.email,
+                    &pedido.sessao,
+                    &corpo,
+                    &chave,
+                    pedido.como_pessoa,
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => ResultadoDespachoCaixa::Passageiro(
+                    "A entrega da resposta passou do prazo; tentando novamente.".to_owned(),
+                ),
+            }
+        })
+    }
 }
 
 fn cabecalho_idempotencia(chave: &str) -> HeaderMap {
@@ -3012,6 +3338,40 @@ async fn entregar_abrir_pelo_srv(
     else {
         return R::Permanente("Pedido de entrega fora do ramo de sessão existente.".to_owned());
     };
+    let origem_str = if *como_pessoa {
+        "pessoa"
+    } else if origem_item == "rotina" {
+        "rotina"
+    } else {
+        "aplicativo"
+    };
+    let mut corpo = json!({
+        "texto": texto,
+        "origem": origem_str,
+    });
+    if *como_pessoa && !opcoes.anexos_ids.is_empty() {
+        corpo["anexos_ids"] = json!(opcoes.anexos_ids);
+    }
+    if let Some(ref m) = opcoes.modo {
+        corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], *como_pessoa, origem_item);
+    }
+    let chave = format!("caixa-item-enviar-{item_id}");
+    mandar_na_sessao_existente(srv, n, email, sessao, &corpo, &chave, *como_pessoa).await
+}
+
+/// Manda um texto numa sessão que já existe neste servidor, com a chave de idempotência dada.
+/// É o miolo do ramo `Abrir` dos pedidos e da entrega de resposta de dúvida: confere a
+/// sessão e a máquina, monta o ator (pessoa ou serviço) e classifica o erro do envio.
+async fn mandar_na_sessao_existente(
+    srv: &Arc<Srv>,
+    n: &NucleoDominio,
+    email: &str,
+    sessao: &str,
+    corpo: &Value,
+    chave: &str,
+    como_pessoa: bool,
+) -> ResultadoDespachoCaixa {
+    use ResultadoDespachoCaixa as R;
     if !util::id_valido(sessao) {
         return R::SessaoSumida(
             "A conversa possui identificador de sessão inválido neste servidor.".to_owned(),
@@ -3041,35 +3401,17 @@ async fn entregar_abrir_pelo_srv(
         pessoa: ident.pessoa_casca,
         nome: String::new(),
         papel: Papel::Usuario,
-        tipo_ator: if *como_pessoa {
+        tipo_ator: if como_pessoa {
             TipoAtor::Pessoa
         } else {
             TipoAtor::Servico
         },
         escopos: Vec::new(),
     };
-    let origem_str = if *como_pessoa {
-        "pessoa"
-    } else if origem_item == "rotina" {
-        "rotina"
-    } else {
-        "aplicativo"
-    };
-    let mut corpo = json!({
-        "texto": texto,
-        "origem": origem_str,
-    });
-    if *como_pessoa && !opcoes.anexos_ids.is_empty() {
-        corpo["anexos_ids"] = json!(opcoes.anexos_ids);
-    }
-    if let Some(ref m) = opcoes.modo {
-        corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], *como_pessoa, origem_item);
-    }
-    let chave = format!("caixa-item-enviar-{item_id}");
-    let headers = cabecalho_idempotencia(&chave);
-    match api::enviar_na_sessao(srv, &ator, sessao, &corpo, &headers).await {
+    let headers = cabecalho_idempotencia(chave);
+    match api::enviar_na_sessao(srv, &ator, sessao, corpo, &headers).await {
         Ok(_) => R::Entregue {
-            sessao: sessao.clone(),
+            sessao: sessao.to_owned(),
             agente: None,
             cwd: None,
             aviso: None,
@@ -3538,5 +3880,168 @@ mod testes_palpite {
             !escada_modelos_roteador("jev").iter().any(|m| m == "jev"),
             "jev nunca é degrau da escada"
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_reserva_no {
+    //! Reserva do roteador pela conta do agente no nó: degraus, rótulo de quem decidiu,
+    //! envelope da resposta e leitura dos erros de `revisor.perguntar`.
+    use super::*;
+
+    #[test]
+    fn escada_poe_o_modelo_da_pessoa_na_frente_e_o_opus_de_reserva() {
+        assert_eq!(escada_modelos_roteador("opus"), vec!["opus"]);
+        assert_eq!(escada_modelos_roteador("claude/opus"), vec!["claude/opus"]);
+        assert_eq!(
+            escada_modelos_roteador(" claude/OPUS "),
+            vec!["claude/OPUS"]
+        );
+        assert_eq!(
+            escada_modelos_roteador("codex/gpt-5.4"),
+            vec!["codex/gpt-5.4", "opus"]
+        );
+        assert_eq!(
+            escada_modelos_roteador("claude-sonnet-4-6"),
+            vec!["claude-sonnet-4-6", "opus"]
+        );
+        assert_eq!(escada_modelos_roteador("jev"), vec!["opus"]);
+        assert_eq!(escada_modelos_roteador(""), vec!["opus"]);
+        assert!(
+            !DEGRAUS_RESERVA_ROTEADOR
+                .iter()
+                .any(|d| d.starts_with("antigravity/")),
+            "o Antigravity só entra com modo sem ferramenta provado"
+        );
+    }
+
+    #[test]
+    fn agente_e_modelo_e_rotulo_de_quem_decidiu() {
+        assert_eq!(
+            agente_e_modelo_do_degrau("opus"),
+            ("claude".to_owned(), "opus".to_owned())
+        );
+        assert_eq!(
+            agente_e_modelo_do_degrau("Codex/gpt-5.4"),
+            ("codex".to_owned(), "gpt-5.4".to_owned())
+        );
+        assert_eq!(rotulo_quem_decidiu("opus", "Leo 2"), "opus (conta Leo 2)");
+        assert_eq!(rotulo_quem_decidiu("opus", "  "), "opus");
+        assert_eq!(
+            motivo_com_quem("opus (conta Leo 2)", " Pedido de infra. "),
+            "opus (conta Leo 2): Pedido de infra."
+        );
+        assert_eq!(motivo_com_quem("sem modelo", ""), "sem modelo.");
+    }
+
+    #[test]
+    fn envelope_do_no_e_lido_como_a_saida_da_cli_e_traz_quem() {
+        let decisao = json!({
+            "destino": "nova",
+            "area": "so-infra/dev-infra",
+            "titulo": "Migrar fila",
+            "motivo": "É de infra",
+            "funcionarioSlug": "dev-infra",
+            "especialidade": "arquitetura"
+        })
+        .to_string();
+        let env = envelope_resposta_no(&decisao, "opus (conta Leo 2)");
+        let lido = ler_decisao(&env);
+        assert!(lido.is_ok(), "envelope ilegível: {:?}", lido.err());
+        let Ok(dec) = lido else { return };
+        assert_eq!(dec.destino, "nova");
+        assert_eq!(dec.area, "so-infra/dev-infra");
+        assert_eq!(dec.motivo, "É de infra");
+        assert_eq!(quem_decidiu_saida(&env, "opus"), "opus (conta Leo 2)");
+        // Saída da CLI (sem `quem`): o modelo do degrau, sem o agente.
+        assert_eq!(
+            quem_decidiu_saida(r#"{"structured_output":{}}"#, "codex/gpt-5.4"),
+            "gpt-5.4"
+        );
+        assert_eq!(quem_decidiu_saida("texto solto", "opus"), "opus");
+    }
+
+    #[test]
+    fn pergunta_ao_no_leva_sistema_pedido_e_esquema() {
+        let p = PedidoRoteadorLlm {
+            sistema: "SISTEMA".to_owned(),
+            prompt: "PEDIDO".to_owned(),
+            esquema: json!({"type": "object"}),
+            modelo: "opus".to_owned(),
+            esforco: "high".to_owned(),
+            email: "a@b.c".to_owned(),
+            area_trabalho: "trabalho".to_owned(),
+        };
+        let t = texto_pergunta_roteador(&p);
+        assert!(t.starts_with("SISTEMA\n\nPEDIDO\n\n"), "{t}");
+        assert!(t.ends_with("{\"type\":\"object\"}"), "{t}");
+        assert!(!t.contains("a@b.c"), "o e-mail não vai na pergunta");
+    }
+
+    #[test]
+    fn erros_do_no_descem_a_escada_sem_marcar_a_conta() {
+        let sem_prova = json!({"codigo": "invalido", "detalhes": {"motivo": "revisor_sem_modo_seguro", "versao": "2.1.400"}});
+        assert_eq!(
+            erro_do_no_para_roteador(&sem_prova, "opus"),
+            ErroRoteadorLlm::Permanente(
+                "opus: a CLI 2.1.400 do nó não passou na prova de modo seguro".to_owned()
+            )
+        );
+        let sem_marca = json!({"detalhes": {"motivo": "revisor_sem_modo_seguro"}});
+        assert_eq!(
+            erro_do_no_para_roteador(&sem_marca, "gemini"),
+            ErroRoteadorLlm::Permanente("gemini: o agente não tem modo seguro no nó".to_owned())
+        );
+        for motivo in ["erro_da_cli", "saiu_com_erro", "prazo"] {
+            let e = json!({"codigo": "falhou", "detalhes": {"motivo": motivo}});
+            assert_eq!(
+                erro_do_no_para_roteador(&e, "opus"),
+                ErroRoteadorLlm::Adiado(format!("opus: {motivo}")),
+                "{motivo}"
+            );
+        }
+        for codigo in ["perfil.sem_login", "no_desconectado"] {
+            let e = json!({"codigo": codigo});
+            assert_eq!(
+                erro_do_no_para_roteador(&e, "opus"),
+                ErroRoteadorLlm::Adiado(format!("opus: {codigo}")),
+                "{codigo}"
+            );
+        }
+        let grande = json!({"codigo": "falhou", "detalhes": {"motivo": "saida_grande"}});
+        assert_eq!(
+            erro_do_no_para_roteador(&grande, "opus"),
+            ErroRoteadorLlm::Permanente("opus: saida_grande".to_owned())
+        );
+    }
+
+    #[test]
+    fn motivo_sem_modelo_diz_por_que_foi_direto() {
+        assert_eq!(
+            motivo_sem_modelo("erro", true, 2),
+            "nenhum modelo da escada serviu"
+        );
+        assert_eq!(
+            motivo_sem_modelo("teto", false, 0),
+            "JEV no teto do dia e sem modelo reserva"
+        );
+        assert_eq!(
+            motivo_sem_modelo("erro", false, 0),
+            "JEV fora e sem modelo reserva"
+        );
+        assert_eq!(
+            motivo_sem_modelo("indeciso", true, 0),
+            "JEV indeciso e sem modelo reserva"
+        );
+        assert_eq!(
+            motivo_sem_modelo("sem_chave", false, 0),
+            "sem JEV nem modelo reserva configurado"
+        );
+    }
+
+    #[test]
+    fn cli_do_roteador_so_com_caminho_explicito() {
+        // Sem a variável não há CLI: nada de procurar `claude` no PATH.
+        assert!(executavel_explicito("ORQ_ROTEADOR_TESTE_BIN_QUE_NAO_EXISTE").is_none());
     }
 }

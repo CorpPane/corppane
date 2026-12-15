@@ -1,0 +1,750 @@
+//! Leo: login das CLIs que os agentes usam (GitHub primeiro), conferido no nó.
+//!
+//! Os agentes rodam com o usuário e o ambiente do motor (`HOME`, `XDG_CONFIG_HOME`). Em produção o
+//! `gh` estava logado, mas o git não usava o login (faltava o credential helper) e a rotina parou
+//! com "could not read Username". Aqui o motor confere, como ele mesmo, o que o agente vai achar:
+//!
+//! - `gh auth status` (pelo `--json hosts` quando o `gh` tem; senão o texto e o código de saída):
+//!   há login ativo, e o token tem o escopo `repo` quando o `gh` lista escopos;
+//! - `git config --get-all credential.https://github.com.helper` (ou o `credential.helper` geral):
+//!   o git tem como pegar a credencial.
+//!
+//! Nada de token sai daqui: o retrato leva só estado, motivo (`sem_login`, `sem_escopo_repo`,
+//! `git_sem_credencial`), a conta (o login público) e desde quando. A saída dos comandos não é
+//! guardada nem registrada.
+//!
+//! A checagem roda num fio próprio, de 10 em 10 min, e antes disso quando a saída de um comando
+//! do agente bate num erro de login (`could not read Username`, `gh auth login`, `authentication
+//! required`), com no máximo uma checagem por minuto. O `no.estado` só lê o último retrato
+//! (`logins_cli`), inclusive no sinal de vida de 30 s: o servidor vê a mudança em seguida.
+//!
+//! O desenho serve a outras CLIs (wrangler e afins): cada uma é uma linha de [`CLIS`] com a sua
+//! função de leitura, e o servidor trata o mesmo `estado`/`motivo` de qualquer uma.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+/// Intervalo da checagem periódica.
+pub const INTERVALO: Duration = Duration::from_secs(600);
+/// Menor intervalo entre duas checagens (a pedida por erro respeita este piso).
+pub const PISO_ENTRE_CHECAGENS: Duration = Duration::from_secs(60);
+/// Prazo de cada comando (`gh`, `git`): passou, mata e conta como indeterminado.
+const PRAZO_COMANDO: Duration = Duration::from_secs(15);
+/// Teto lido da saída de cada comando.
+const TETO_SAIDA: u64 = 64 * 1024;
+/// Variável que desliga a checagem (`0`, `nao`, `desligado`).
+pub const VAR_DESLIGAR: &str = "MOTOR_LOGINS_CLI";
+
+/// Estado de uma CLI no nó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Estado {
+    /// Pronta para o agente usar.
+    Ok,
+    /// Falta algo que a pessoa resolve (ver [`Motivo`]).
+    Pendente(Motivo),
+    /// A CLI não está instalada: nada a avisar.
+    NaoInstalada,
+    /// Não deu para saber (rede fora, prazo estourado): não avisa nem retira aviso.
+    Indeterminado,
+}
+
+/// Por que o login está pendente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motivo {
+    SemLogin,
+    SemEscopoRepo,
+    GitSemCredencial,
+}
+
+impl Motivo {
+    pub const fn como_str(self) -> &'static str {
+        match self {
+            Motivo::SemLogin => "sem_login",
+            Motivo::SemEscopoRepo => "sem_escopo_repo",
+            Motivo::GitSemCredencial => "git_sem_credencial",
+        }
+    }
+}
+
+impl Estado {
+    pub const fn como_str(self) -> &'static str {
+        match self {
+            Estado::Ok => "ok",
+            Estado::Pendente(_) => "pendente",
+            Estado::NaoInstalada => "nao_instalada",
+            Estado::Indeterminado => "indeterminado",
+        }
+    }
+    pub const fn motivo(self) -> Option<Motivo> {
+        match self {
+            Estado::Pendente(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// O que um comando devolveu. `None` em [`Rodar`] quer dizer que o executável não existe.
+#[derive(Debug, Clone, Default)]
+pub struct Saida {
+    /// Código de saída; `None` quando o processo foi morto (prazo) ou por sinal.
+    pub codigo: Option<i32>,
+    /// Saída padrão e de erro juntas (o `gh` antigo escreve o estado na de erro).
+    pub texto: String,
+}
+
+/// Roda um programa com argumentos. `None`: não achou o executável.
+pub type Rodar<'a> = dyn Fn(&str, &[&str]) -> Option<Saida> + 'a;
+
+/// Leitura de uma CLI: estado e, quando há, a conta (login público, nunca segredo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leitura {
+    pub estado: Estado,
+    pub conta: Option<String>,
+}
+
+/// Função que lê o estado de uma CLI.
+pub type Ler = fn(&Rodar<'_>) -> Leitura;
+
+/// As CLIs conferidas: nome no retrato e função de leitura.
+pub const CLIS: &[(&str, Ler)] = &[("github", ler_github)];
+
+// ---------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------
+
+/// Confere o `gh` e o git do GitHub.
+pub fn ler_github(rodar: &Rodar<'_>) -> Leitura {
+    let Some(json_saida) = rodar("gh", &["auth", "status", "--json", "hosts"]) else {
+        return Leitura {
+            estado: Estado::NaoInstalada,
+            conta: None,
+        };
+    };
+    let gh = match interpretar_gh_json(&json_saida) {
+        Some(l) => l,
+        // `gh` sem `--json` (anterior a 2.6x): lê o texto.
+        None => match rodar("gh", &["auth", "status", "--hostname", "github.com"]) {
+            Some(s) => interpretar_gh_texto(&s),
+            None => Leitura {
+                estado: Estado::NaoInstalada,
+                conta: None,
+            },
+        },
+    };
+    if gh.estado != Estado::Ok {
+        return gh;
+    }
+    match git_tem_credencial(rodar) {
+        Some(true) => gh,
+        Some(false) => Leitura {
+            estado: Estado::Pendente(Motivo::GitSemCredencial),
+            conta: gh.conta,
+        },
+        None => Leitura {
+            estado: Estado::Indeterminado,
+            conta: gh.conta,
+        },
+    }
+}
+
+/// `gh auth status --json hosts`. `None`: o `gh` não entende `--json` (cai no texto).
+pub fn interpretar_gh_json(s: &Saida) -> Option<Leitura> {
+    let v: Value =
+        serde_json::from_str(s.texto.lines().find(|l| l.trim_start().starts_with('{'))?).ok()?;
+    let hosts = v.get("hosts")?.as_object()?;
+    let contas = hosts.get("github.com").and_then(Value::as_array);
+    let Some(contas) = contas.filter(|c| !c.is_empty()) else {
+        return Some(Leitura {
+            estado: Estado::Pendente(Motivo::SemLogin),
+            conta: None,
+        });
+    };
+    let ativa = contas
+        .iter()
+        .find(|c| c["active"].as_bool() == Some(true))
+        .unwrap_or(&contas[0]);
+    let conta = ativa["login"]
+        .as_str()
+        .map(login_limpo)
+        .filter(|l| !l.is_empty());
+    let estado = match ativa["state"].as_str().unwrap_or_default() {
+        "success" => escopo_para_estado(ativa["scopes"].as_str()),
+        "timeout" => Estado::Indeterminado,
+        _ => Estado::Pendente(Motivo::SemLogin),
+    };
+    Some(Leitura { estado, conta })
+}
+
+/// Texto de `gh auth status` (versões sem `--json`).
+pub fn interpretar_gh_texto(s: &Saida) -> Leitura {
+    let t = &s.texto;
+    let tem = |agulha: &str| contem_sem_caixa(t, agulha);
+    if tem("timeout") || tem("could not connect") || tem("dial tcp") {
+        return Leitura {
+            estado: Estado::Indeterminado,
+            conta: None,
+        };
+    }
+    let conta = t.lines().find_map(|l| {
+        let i = l.find(" account ").map(|i| i + " account ".len())?;
+        let resto = &l[i..];
+        let fim = resto.find([' ', '(']).unwrap_or(resto.len());
+        Some(login_limpo(&resto[..fim])).filter(|c| !c.is_empty())
+    });
+    if s.codigo != Some(0) || !(tem("logged in to") || tem("logged in as")) {
+        return Leitura {
+            estado: Estado::Pendente(Motivo::SemLogin),
+            conta: None,
+        };
+    }
+    let escopos = t.lines().find_map(|l| {
+        let i = l.find("Token scopes:")?;
+        Some(l[i + "Token scopes:".len()..].to_owned())
+    });
+    Leitura {
+        estado: escopo_para_estado(escopos.as_deref()),
+        conta,
+    }
+}
+
+/// `repo` entre os escopos listados. Sem lista (token de granularidade fina, `GH_TOKEN`), o `gh`
+/// não diz os escopos: não dá pra afirmar que falta, então fica ok.
+pub fn escopo_para_estado(escopos: Option<&str>) -> Estado {
+    let Some(lista) = escopos
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "none")
+    else {
+        return Estado::Ok;
+    };
+    let tem_repo = lista
+        .split(',')
+        .map(|e| e.trim().trim_matches(['\'', '"']))
+        .any(|e| e == "repo");
+    if tem_repo {
+        Estado::Ok
+    } else {
+        Estado::Pendente(Motivo::SemEscopoRepo)
+    }
+}
+
+/// O git tem credential helper para o GitHub (o específico ou o geral). `None`: git ausente ou
+/// falha inesperada.
+pub fn git_tem_credencial(rodar: &Rodar<'_>) -> Option<bool> {
+    for chave in ["credential.https://github.com.helper", "credential.helper"] {
+        let s = rodar("git", &["config", "--get-all", chave])?;
+        match s.codigo {
+            // `--get-all` devolve as linhas; `gh auth setup-git` grava uma vazia antes da dele.
+            Some(0) if s.texto.lines().any(|l| !l.trim().is_empty()) => return Some(true),
+            Some(0) | Some(1) => {}
+            _ => return None,
+        }
+    }
+    Some(false)
+}
+
+/// Login público do GitHub: só letras, números e `-` (nada que pareça outra coisa).
+fn login_limpo(l: &str) -> String {
+    l.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(39)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Erro visto na saída de um comando do agente
+// ---------------------------------------------------------------------------
+
+/// Trechos de erro de login de CLI na saída de um comando.
+pub const ERROS_DE_LOGIN: &[&str] = &[
+    "could not read username",
+    "gh auth login",
+    "authentication required",
+    "authentication failed for 'https://github.com",
+    "terminal prompts disabled",
+];
+
+/// A saída tem cara de login de CLI faltando.
+pub fn parece_erro_de_login(texto: &str) -> bool {
+    ERROS_DE_LOGIN.iter().any(|a| contem_sem_caixa(texto, a))
+}
+
+/// Chamado com cada pedaço de saída de comando do agente: se parece erro de login, pede uma
+/// checagem (o fio respeita o piso de 1 min).
+pub fn ao_ver_saida(texto: &str) {
+    if parece_erro_de_login(texto) {
+        pedir_checagem();
+    }
+}
+
+fn contem_sem_caixa(palheiro: &str, agulha: &str) -> bool {
+    let (p, a) = (palheiro.as_bytes(), agulha.as_bytes());
+    !a.is_empty() && p.windows(a.len()).any(|j| j.eq_ignore_ascii_case(a))
+}
+
+// ---------------------------------------------------------------------------
+// Retrato e fio de checagem
+// ---------------------------------------------------------------------------
+
+/// Último estado guardado de uma CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EstadoGuardado {
+    pub cli: &'static str,
+    pub leitura: Leitura,
+    /// Desde quando (unix s) o par estado/motivo vale.
+    pub desde: u64,
+}
+
+/// Junta a leitura nova à guardada: `desde` só muda quando estado ou motivo mudam (o servidor usa
+/// `desde` para não repetir o aviso do mesmo episódio).
+pub fn juntar(
+    anterior: Option<&EstadoGuardado>,
+    cli: &'static str,
+    nova: Leitura,
+    agora: u64,
+) -> EstadoGuardado {
+    match anterior {
+        Some(a) if a.leitura.estado == nova.estado => EstadoGuardado {
+            cli,
+            leitura: Leitura {
+                estado: nova.estado,
+                conta: nova.conta.or_else(|| a.leitura.conta.clone()),
+            },
+            desde: a.desde,
+        },
+        _ => EstadoGuardado {
+            cli,
+            leitura: nova,
+            desde: agora,
+        },
+    }
+}
+
+/// Bloco `logins_cli` do `no.estado`.
+pub fn para_no_estado(conferido_em: Option<u64>, estados: &[EstadoGuardado]) -> Value {
+    let clis: Vec<Value> = estados
+        .iter()
+        .map(|e| {
+            let mut v =
+                json!({"cli": e.cli, "estado": e.leitura.estado.como_str(), "desde": e.desde});
+            if let Some(m) = e.leitura.estado.motivo() {
+                v["motivo"] = json!(m.como_str());
+            }
+            if let Some(c) = &e.leitura.conta {
+                v["conta"] = json!(c);
+            }
+            v
+        })
+        .collect();
+    json!({"conferido_em": conferido_em, "clis": clis})
+}
+
+#[derive(Default)]
+struct Interno {
+    estados: Vec<EstadoGuardado>,
+    conferido_em: Option<u64>,
+    pedido: bool,
+}
+
+struct Gestor {
+    interno: Mutex<Interno>,
+    acordar: Condvar,
+}
+
+static GESTOR: OnceLock<Gestor> = OnceLock::new();
+
+fn desligado() -> bool {
+    std::env::var(VAR_DESLIGAR)
+        .map(|v| matches!(v.trim(), "0" | "nao" | "não" | "desligado"))
+        .unwrap_or(false)
+}
+
+fn gestor() -> &'static Gestor {
+    GESTOR.get_or_init(|| {
+        let g = Gestor {
+            interno: Mutex::new(Interno {
+                pedido: true,
+                ..Interno::default()
+            }),
+            acordar: Condvar::new(),
+        };
+        if !desligado() {
+            let _ = std::thread::Builder::new()
+                .name("logins-cli".into())
+                .spawn(laco);
+        }
+        g
+    })
+}
+
+fn agora_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Pede uma checagem fora do intervalo (erro de login visto num turno).
+pub fn pedir_checagem() {
+    let g = gestor();
+    let mut i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
+    i.pedido = true;
+    g.acordar.notify_one();
+}
+
+/// Último retrato (`no.estado.logins_cli`). A primeira chamada liga o fio de checagem.
+pub fn retrato() -> Value {
+    let g = gestor();
+    let i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
+    para_no_estado(i.conferido_em, &i.estados)
+}
+
+fn laco() {
+    let Some(g) = GESTOR.get() else { return };
+    let mut ultima: Option<Instant> = None;
+    loop {
+        {
+            let mut i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let desde_ultima = ultima.map(|u| u.elapsed());
+                let venceu = desde_ultima.is_none_or(|d| d >= INTERVALO);
+                let pode_pedida = desde_ultima.is_none_or(|d| d >= PISO_ENTRE_CHECAGENS);
+                if venceu || (i.pedido && pode_pedida) {
+                    i.pedido = false;
+                    break;
+                }
+                let espera = if i.pedido {
+                    PISO_ENTRE_CHECAGENS.saturating_sub(desde_ultima.unwrap_or_default())
+                } else {
+                    INTERVALO.saturating_sub(desde_ultima.unwrap_or_default())
+                };
+                i = g
+                    .acordar
+                    .wait_timeout(i, espera.max(Duration::from_secs(1)))
+                    .map(|(i, _)| i)
+                    .unwrap_or_else(|e| e.into_inner().0);
+            }
+        }
+        ultima = Some(Instant::now());
+        let leituras: Vec<(&'static str, Leitura)> = CLIS
+            .iter()
+            .map(|(nome, ler)| (*nome, ler(&rodar_de_verdade)))
+            .collect();
+        let agora = agora_s();
+        let mut i = g.interno.lock().unwrap_or_else(|e| e.into_inner());
+        let novos: Vec<EstadoGuardado> = leituras
+            .into_iter()
+            .map(|(cli, l)| {
+                let ant = i.estados.iter().find(|e| e.cli == cli);
+                juntar(ant, cli, l, agora)
+            })
+            .collect();
+        i.estados = novos;
+        i.conferido_em = Some(agora);
+    }
+}
+
+/// Roda de verdade, como o motor, sem terminal e sem pergunta, com prazo.
+fn rodar_de_verdade(programa: &str, args: &[&str]) -> Option<Saida> {
+    let exe = crate::processo::achar_executavel(programa)?;
+    let mut filho = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("NO_COLOR", "1")
+        .env("LC_ALL", "C")
+        .spawn()
+        .ok()?;
+    let ler = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(r) = r {
+                let _ = r.take(TETO_SAIDA).read_to_string(&mut s);
+            }
+            s
+        })
+    };
+    let fio_saida = ler(filho
+        .stdout
+        .take()
+        .map(|o| Box::new(o) as Box<dyn Read + Send>));
+    let fio_erro = ler(filho
+        .stderr
+        .take()
+        .map(|o| Box::new(o) as Box<dyn Read + Send>));
+    let inicio = Instant::now();
+    let codigo = loop {
+        match filho.try_wait() {
+            Ok(Some(st)) => break st.code(),
+            Ok(None) if inicio.elapsed() < PRAZO_COMANDO => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = filho.kill();
+                let _ = filho.wait();
+                break None;
+            }
+        }
+    };
+    let mut texto = fio_saida.join().unwrap_or_default();
+    let erro = fio_erro.join().unwrap_or_default();
+    if !erro.is_empty() {
+        texto.push('\n');
+        texto.push_str(&erro);
+    }
+    Some(Saida { codigo, texto })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn saida(codigo: i32, texto: &str) -> Option<Saida> {
+        Some(Saida {
+            codigo: Some(codigo),
+            texto: texto.to_owned(),
+        })
+    }
+
+    /// Roda falso: responde pelo primeiro argumento que casar (programa + args juntos).
+    fn falso(
+        mapa: HashMap<&'static str, Option<Saida>>,
+    ) -> impl Fn(&str, &[&str]) -> Option<Saida> {
+        move |p, a| {
+            let k = format!("{p} {}", a.join(" "));
+            mapa.get(k.as_str()).cloned().unwrap_or(None)
+        }
+    }
+
+    const JSON_OK: &str = r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"robo-time","tokenSource":"/x/hosts.yml","scopes":"gist, read:org, repo","gitProtocol":"https"}]}}"#;
+    const JSON_SEM_REPO: &str = r#"{"hosts":{"github.com":[{"state":"success","active":true,"login":"robo","scopes":"gist, read:org, public_repo"}]}}"#;
+    const JSON_VAZIO: &str = r#"{"hosts":{}}"#;
+    const JSON_INVALIDO: &str = r#"{"hosts":{"github.com":[{"state":"error","active":true,"login":"robo","error":"token inválido"}]}}"#;
+    const HELPER: &str = "\n!/usr/bin/gh auth git-credential\n";
+
+    #[test]
+    fn github_tudo_certo_e_conta_publica() {
+        let r = falso(HashMap::from([
+            ("gh auth status --json hosts", saida(0, JSON_OK)),
+            (
+                "git config --get-all credential.https://github.com.helper",
+                saida(0, HELPER),
+            ),
+        ]));
+        let l = ler_github(&r);
+        assert_eq!(l.estado, Estado::Ok);
+        assert_eq!(l.conta.as_deref(), Some("robo-time"));
+    }
+
+    #[test]
+    fn github_sem_helper_e_git_sem_credencial() {
+        // O caso de produção: gh logado, git sem helper.
+        let r = falso(HashMap::from([
+            ("gh auth status --json hosts", saida(0, JSON_OK)),
+            (
+                "git config --get-all credential.https://github.com.helper",
+                saida(1, ""),
+            ),
+            ("git config --get-all credential.helper", saida(1, "")),
+        ]));
+        assert_eq!(
+            ler_github(&r).estado,
+            Estado::Pendente(Motivo::GitSemCredencial)
+        );
+    }
+
+    #[test]
+    fn helper_geral_tambem_serve() {
+        let r = falso(HashMap::from([
+            (
+                "git config --get-all credential.https://github.com.helper",
+                saida(1, ""),
+            ),
+            (
+                "git config --get-all credential.helper",
+                saida(0, "store\n"),
+            ),
+        ]));
+        assert_eq!(git_tem_credencial(&r), Some(true));
+    }
+
+    #[test]
+    fn helper_so_com_linha_vazia_nao_conta() {
+        let r = falso(HashMap::from([
+            (
+                "git config --get-all credential.https://github.com.helper",
+                saida(0, "\n"),
+            ),
+            ("git config --get-all credential.helper", saida(1, "")),
+        ]));
+        assert_eq!(git_tem_credencial(&r), Some(false));
+    }
+
+    #[test]
+    fn git_ausente_e_indeterminado() {
+        let r = falso(HashMap::from([(
+            "gh auth status --json hosts",
+            saida(0, JSON_OK),
+        )]));
+        assert_eq!(ler_github(&r).estado, Estado::Indeterminado);
+    }
+
+    #[test]
+    fn github_sem_login_vazio_e_token_invalido() {
+        for j in [JSON_VAZIO, JSON_INVALIDO] {
+            let r = falso(HashMap::from([(
+                "gh auth status --json hosts",
+                saida(0, j),
+            )]));
+            assert_eq!(
+                ler_github(&r).estado,
+                Estado::Pendente(Motivo::SemLogin),
+                "{j}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_sem_escopo_repo() {
+        let r = falso(HashMap::from([(
+            "gh auth status --json hosts",
+            saida(0, JSON_SEM_REPO),
+        )]));
+        assert_eq!(
+            ler_github(&r).estado,
+            Estado::Pendente(Motivo::SemEscopoRepo)
+        );
+    }
+
+    #[test]
+    fn gh_ausente_nao_avisa() {
+        let r = falso(HashMap::new());
+        assert_eq!(ler_github(&r).estado, Estado::NaoInstalada);
+    }
+
+    #[test]
+    fn json_timeout_e_indeterminado() {
+        let j = r#"{"hosts":{"github.com":[{"state":"timeout","active":true,"login":"robo"}]}}"#;
+        let r = falso(HashMap::from([(
+            "gh auth status --json hosts",
+            saida(0, j),
+        )]));
+        assert_eq!(ler_github(&r).estado, Estado::Indeterminado);
+    }
+
+    #[test]
+    fn gh_antigo_cai_no_texto() {
+        let texto = "github.com\n  ✓ Logged in to github.com account robo (/x/hosts.yml)\n  - Active account: true\n  - Token: gho_************\n  - Token scopes: 'gist', 'read:org', 'repo'\n";
+        let r = falso(HashMap::from([
+            (
+                "gh auth status --json hosts",
+                saida(1, "unknown flag: --json\n"),
+            ),
+            ("gh auth status --hostname github.com", saida(0, texto)),
+            (
+                "git config --get-all credential.https://github.com.helper",
+                saida(0, HELPER),
+            ),
+        ]));
+        let l = ler_github(&r);
+        assert_eq!(l.estado, Estado::Ok);
+        assert_eq!(l.conta.as_deref(), Some("robo"));
+    }
+
+    #[test]
+    fn texto_sem_login_e_sem_repo() {
+        let sem = Saida {
+            codigo: Some(1),
+            texto: "You are not logged into any GitHub hosts. To log in, run: gh auth login".into(),
+        };
+        assert_eq!(
+            interpretar_gh_texto(&sem).estado,
+            Estado::Pendente(Motivo::SemLogin)
+        );
+        let sem_repo = Saida {
+            codigo: Some(0),
+            texto: "  ✓ Logged in to github.com as robo (oauth_token)\n  ✓ Token scopes: gist, read:org\n".into(),
+        };
+        assert_eq!(
+            interpretar_gh_texto(&sem_repo).estado,
+            Estado::Pendente(Motivo::SemEscopoRepo)
+        );
+    }
+
+    #[test]
+    fn escopo_ausente_nao_acusa() {
+        assert_eq!(escopo_para_estado(None), Estado::Ok);
+        assert_eq!(escopo_para_estado(Some("")), Estado::Ok);
+        assert_eq!(escopo_para_estado(Some("'repo'")), Estado::Ok);
+        assert_eq!(
+            escopo_para_estado(Some("public_repo, repo:status")),
+            Estado::Pendente(Motivo::SemEscopoRepo)
+        );
+    }
+
+    #[test]
+    fn retrato_nao_leva_token_nem_saida() {
+        let texto =
+            "Logged in to github.com account robo\nToken: gho_SEGREDO123\nToken scopes: 'repo'";
+        let l = interpretar_gh_texto(&Saida {
+            codigo: Some(0),
+            texto: texto.into(),
+        });
+        let e = juntar(None, "github", l, 10);
+        let v = para_no_estado(Some(10), &[e]).to_string();
+        assert!(!v.contains("gho_"), "{v}");
+        assert!(!v.contains("SEGREDO"), "{v}");
+    }
+
+    #[test]
+    fn login_limpo_corta_o_que_nao_e_login() {
+        assert_eq!(login_limpo("robo-1\"><x"), "robo-1x");
+    }
+
+    #[test]
+    fn desde_so_muda_quando_o_estado_muda() {
+        let pend = Leitura {
+            estado: Estado::Pendente(Motivo::GitSemCredencial),
+            conta: Some("robo".into()),
+        };
+        let a = juntar(None, "github", pend.clone(), 100);
+        let b = juntar(Some(&a), "github", pend, 200);
+        assert_eq!(b.desde, 100);
+        let c = juntar(
+            Some(&b),
+            "github",
+            Leitura {
+                estado: Estado::Ok,
+                conta: None,
+            },
+            300,
+        );
+        assert_eq!(c.desde, 300);
+        let v = para_no_estado(Some(300), &[b]);
+        assert_eq!(v["clis"][0]["estado"], "pendente");
+        assert_eq!(v["clis"][0]["motivo"], "git_sem_credencial");
+        assert_eq!(v["clis"][0]["desde"], 100);
+    }
+
+    #[test]
+    fn erros_de_login_na_saida() {
+        assert!(parece_erro_de_login(
+            "fatal: could not read Username for 'https://github.com': No such device or address"
+        ));
+        assert!(parece_erro_de_login(
+            "To get started with GitHub CLI, please run:  gh auth login"
+        ));
+        assert!(parece_erro_de_login("remote: Authentication required."));
+        assert!(!parece_erro_de_login("Everything up-to-date"));
+        assert!(!parece_erro_de_login(""));
+    }
+}

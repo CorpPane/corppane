@@ -190,7 +190,29 @@ impl AmbienteAgente {
         pasta_sessao: Option<&Path>,
         marca_sessao: &str,
     ) -> Self {
-        let mut vars: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        Self::montar_de_ambiente(
+            e,
+            std::env::vars_os(),
+            chave,
+            variante,
+            pasta_config,
+            pasta_sessao,
+            marca_sessao,
+        )
+    }
+
+    /// O mesmo que `montar_com_variante`, partindo do ambiente `de` em vez do ambiente do
+    /// motor (Leo: o teste prova que a chave que vem de fora não passa ao agente).
+    pub fn montar_de_ambiente(
+        e: &Entrada,
+        de: impl IntoIterator<Item = (OsString, OsString)>,
+        chave: Option<&Segredo>,
+        variante: Option<&str>,
+        pasta_config: &Path,
+        pasta_sessao: Option<&Path>,
+        marca_sessao: &str,
+    ) -> Self {
+        let mut vars: BTreeMap<OsString, OsString> = de.into_iter().collect();
         vars.retain(|k, _| !e.ambiente.remover.iter().any(|r| casa_remocao_env(k, r)));
         // Variáveis do próprio motor que não são do agente.
         vars.retain(|k, _| !k.to_string_lossy().starts_with("MOTOR_"));

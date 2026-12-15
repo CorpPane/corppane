@@ -1452,6 +1452,136 @@ async fn t18_cancelamento_antes_da_religada_encerra_a_arvore_no_prazo() {
     a.sequencia_sem_buraco();
 }
 
+/// 19. Religada do motor que apaga a pasta de execução (`RuntimeDirectory` sem
+/// `RuntimeDirectoryPreserve`, em 15/12): o soquete some e nenhum motor
+/// volta a se anexar. Com permissão pendente ou turno rodando, o prazo de órfão
+/// nunca começava e o anfitrião ficava vivo por horas, travando a sessão em
+/// "anfitrião vivo inacessível". Agora ele encerra a árvore e sai em segundos, e
+/// não apaga o que outro pôs no caminho do soquete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t19_anfitriao_sem_soquete_e_sem_motor_encerra_mesmo_com_turno_aberto() {
+    let mut a = Ambiente::novo("anf-t19").await;
+    a.config_local(&config_anfitriao("prazo_orfao_anfitriao_s = 120\n"));
+    a.roteiro(
+        r#"
+[[passo]]
+quando = "pede-licenca"
+acoes = [
+  { tipo = "editar_arquivo", caminho = "t19.txt", conteudo = "nunca", pedir = true },
+  { tipo = "texto", texto = "nao-chega" }
+]
+
+[[passo]]
+quando = "demorado"
+acoes = [
+  { tipo = "texto", texto = "comecou" },
+  { tipo = "esperar", ms = 60000 }
+]
+"#,
+    );
+
+    // Parte A: permissão pendente, motor fora e soquete apagado.
+    a.subir().await;
+    let s1 = a.abrir(json!({})).await;
+    let desc1 = a.descritor_anfitriao(&s1).expect("descritor s1");
+    let turno1 = a.enviar(&s1, "pede-licenca").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.evento(10 * S, "permissao.pedida", |e| {
+        e["nome"] == "permissao.pedida" && e["sessao"] == s1 && e["turno"] == turno1
+    })
+    .await;
+    a.parar_motor_gracioso().await;
+    // Com o soquete no lugar, a permissão aberta segura o anfitrião (prazo de 120 s).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(motor::anfitriao::e_anfitriao_da_sessao(
+        desc1.pid_anfitriao,
+        &s1
+    ));
+    std::fs::remove_file(a.pastas().soquete_anfitriao(&s1)).expect("apagar soquete");
+    a.esperar(
+        25 * S,
+        "anfitrião sem soquete encerra com a permissão aberta",
+        || {
+            !motor::anfitriao::e_anfitriao_da_sessao(desc1.pid_anfitriao, &s1)
+                && !motor::processo::e_da_sessao(desc1.pid_agente, &s1)
+        },
+    )
+    .await;
+    assert!(!a.pastas().descritor_anfitriao(&s1).exists());
+    assert!(!a.pastas().diario_anfitriao(&s1).exists());
+
+    // Parte B: turno rodando e outro arquivo no caminho do soquete. O anfitrião
+    // sai, apaga o descritor e o diário dele e deixa o arquivo alheio.
+    a.subir().await;
+    let s2 = a.abrir(json!({})).await;
+    let desc2 = a.descritor_anfitriao(&s2).expect("descritor s2");
+    let turno2 = a.enviar(&s2, "demorado").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    esperar_pedaco(&a, &s2, &turno2, "comecou").await;
+    a.parar_motor_gracioso().await;
+    let sock2 = a.pastas().soquete_anfitriao(&s2);
+    std::fs::remove_file(&sock2).expect("apagar soquete s2");
+    std::fs::write(&sock2, b"de outro").expect("arquivo alheio");
+    a.esperar(
+        25 * S,
+        "anfitrião com o soquete trocado encerra no turno",
+        || {
+            !motor::anfitriao::e_anfitriao_da_sessao(desc2.pid_anfitriao, &s2)
+                && !motor::processo::e_da_sessao(desc2.pid_agente, &s2)
+        },
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&sock2).expect("arquivo alheio fica"),
+        b"de outro"
+    );
+    assert!(!a.pastas().descritor_anfitriao(&s2).exists());
+    assert!(!a.pastas().diario_anfitriao(&s2).exists());
+}
+
+/// 20. (Leo): a adoção acha o soquete sumido e o anfitrião da sessão ainda vivo (o
+/// de uma versão que não sai sozinho, ou antes de ele perceber). Antes, a sessão ia a erro com
+/// "anfitrião vivo inacessível" e a conversa recusava subir até alguém matar o processo à mão.
+/// Agora a adoção encerra o órfão (marca da sessão conferida) e devolve `Morto` na hora.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t20_adocao_sem_soquete_encerra_o_orfao_e_libera_a_sessao() {
+    let mut a = Ambiente::novo("anf-t20").await;
+    a.config_local(&config_anfitriao(""));
+    a.roteiro(
+        "[[passo]]\nquando = \"qualquer\"\nacoes = [ { tipo = \"texto\", texto = \"ok\" } ]\n",
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let desc = a.descritor_anfitriao(&s).expect("descritor");
+    a.matar_motor().await;
+
+    std::fs::remove_file(a.pastas().soquete_anfitriao(&s)).expect("apagar soquete");
+    assert!(motor::anfitriao::e_anfitriao_da_sessao(
+        desc.pid_anfitriao,
+        &s
+    ));
+    let inicio = Instant::now();
+    let r = motor::anfitriao::adotar(&a.pastas(), &desc.dono, Some(desc.host_ns.as_str()), 0).await;
+    assert!(
+        matches!(r, motor::anfitriao::ResultadoAdocao::Morto),
+        "a adoção não liberou a sessão"
+    );
+    // Com o prazo de órfão padrão (600 s), o anfitrião só desiste sozinho depois de duas
+    // conferências do tick, 2,5 s no mínimo: aqui quem encerra é a adoção.
+    assert!(inicio.elapsed() < 2 * S, "{:?}", inicio.elapsed());
+    a.esperar(5 * S, "órfão e agente encerrados", || {
+        !motor::anfitriao::e_anfitriao_da_sessao(desc.pid_anfitriao, &s)
+            && !motor::processo::e_da_sessao(desc.pid_agente, &s)
+    })
+    .await;
+    assert!(!a.pastas().descritor_anfitriao(&s).exists());
+    assert!(!a.pastas().diario_anfitriao(&s).exists());
+}
+
 // ---- auxiliares dos testes da rodada 2 ----
 
 /// Roteiro em que o turno "fim-cheio" escreve um pedaço e fecha ~2,5 s depois.

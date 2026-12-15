@@ -219,11 +219,11 @@ async function principal() {
     instalacao_restaurar: 'Restaurar depende do serviço de cópias, que não está ligado neste servidor.',
     instalacao_exportar: 'Em breve.', instalacao_apagar: 'Em breve.', chave_revogar_agente: 'Em breve.',
     cofre_sincronizar: 'Em breve.', cofre_proton_pass: 'Em breve.', cofre_onepassword: 'Em breve.',
-    publicado_abrir: 'A página ao vivo ainda não é servida por este servidor.',
+    // Página (cópia e ao vivo) abre de verdade; o Abrir link desligado que sobra é o de programa/serviço.
+    publicado_abrir: 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.',
     rede_fechar_exposicao: 'Depende do ajudante do sistema, que não está ligado neste servidor.',
     instalacao_copia_agora: 'A cópia na hora depende do serviço de cópias, que não está ligado neste servidor.',
-    publicado_ligar: 'Ligar, desligar e republicar dependem do ajudante do sistema, que não está ligado neste servidor.',
-    publicado_republicar: 'Ligar, desligar e republicar dependem do ajudante do sistema, que não está ligado neste servidor.',
+    publicado_republicar: 'A página ao vivo acompanha a pasta: não há cópia para republicar.',
     publicado_programa: 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.',
     publicado_apagar_processo: 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.',
     publicado_titulo_porta: 'Serviço exposto: trocar o título pede confirmar a exposição, que esta tela ainda não faz.',
@@ -334,7 +334,27 @@ async function principal() {
     v.ok(pt && Object.keys(pt.corpo).sort().join() === 'descricao,etag_base,titulo' && pt.corpo.titulo === 'Proposta 2027' && pt.corpo.descricao === 'Versão revisada', 'PATCH de título e descrição aparados, com etag_base');
     await prop.locator('strong').filter({ hasText: 'Proposta 2027' }).waitFor({ timeout: 8000 });
     v.ok(await prop.locator('.orq-card-texto').filter({ hasText: 'Versão revisada' }).count() === 1, 'cartão relido com o título e a descrição');
-    for (const n of ['publicado_abrir', 'publicado_ligar', 'publicado_republicar']) await foraDeOnda(v, page, obs, n, prop);
+    // Ao vivo (proposta): abrir link e ligar/desligar de verdade; republicar segue 422 (acompanha a pasta).
+    await foraDeOnda(v, page, obs, 'publicado_republicar', prop);
+    v.ok(await prop.locator('a[data-acao="abrir-publicado"][href="/publicados/proposta/abrir"]').count() === 1, 'ao vivo: Abrir link vai ao lançador');
+    v.ok(await prop.locator('[data-fora-de-onda="publicado_abrir"], [data-fora-de-onda="publicado_ligar"]').count() === 0, 'ao vivo: abrir e ligar não estão fora de onda');
+    const etagAntes = mundo.publicados.find((p) => p.slug === 'proposta').etag;
+    await prop.locator('[data-acao="ligar-publicado"]:not([disabled])').filter({ hasText: 'Desligar' }).click();
+    await page.locator('dialog[open] [data-confirmar]').click();
+    await esperar(400);
+    const dl = ultimo(obs, /\/api\/v1\/publicados\/proposta\/ligar$/, 'POST');
+    v.ok(dl && JSON.stringify(dl.corpo) === JSON.stringify({ ligado: false, etag_base: etagAntes }), 'desligar ao vivo: POST {ligado:false, etag_base}');
+    v.ok(mundo.publicados.find((p) => p.slug === 'proposta').estado === 'desligado', 'ao vivo desligado no mundo');
+    await prop.locator('[data-acao="ligar-publicado"]').filter({ hasText: 'Ligar' }).waitFor({ timeout: 8000 });
+    const abDesl = prop.locator('[data-fora-de-onda="publicado_abrir"]');
+    v.ok(await abDesl.count() === 1 && await abDesl.isDisabled(), 'ao vivo desligado: Abrir link desligado ("Só abre publicado ligado.")');
+    await prop.locator('[data-acao="ligar-publicado"]').filter({ hasText: 'Ligar' }).click();
+    await esperar(400);
+    const lg = ultimo(obs, /\/api\/v1\/publicados\/proposta\/ligar$/, 'POST');
+    v.ok(lg && lg.corpo.ligado === true && lg.corpo.etag_base !== etagAntes && !('desafio_id' in lg.corpo), 'religar ao vivo (time): sem prova, etag novo');
+    v.ok(mundo.publicados.find((p) => p.slug === 'proposta').estado === 'ativo', 'ao vivo ligado de novo');
+    await prop.locator('a[data-acao="abrir-publicado"]').waitFor({ timeout: 8000 });
+    await foraDeOnda(v, page, obs, 'publicado_abrir', page.locator('[data-publicado="metabase"]'));
     await foraDeOnda(v, page, obs, 'publicado_apagar_processo', page.locator('[data-publicado="metabase"]'));
     v.ok(await page.locator('[data-publicado="metabase"] [data-acao="apagar-publicado"]:not([disabled])').count() === 0, 'apagar porta desligado');
     // : porta com visibilidade gravada senha/publico — o PATCH só de título daria 422 no C4.
@@ -381,7 +401,7 @@ async function principal() {
     await dlg.locator('[data-acao="dialogo-ok"]').click();
     await esperar(400);
     const np = ultimo(obs, /\/api\/v1\/publicados$/, 'POST');
-    v.ok(np && JSON.stringify(np.corpo) === JSON.stringify({ slug: 'relatorio-q4', titulo: 'Relatório Q4', modo: 'aovivo', area_id: area, origem_rel: 'docs/relatorio', visibilidade: 'senha', senha }), 'POST com o CorpoCriarPublicado');
+    v.ok(np && JSON.stringify(np.corpo) === JSON.stringify({ slug: 'relatorio-q4', titulo: 'Relatório Q4', modo: 'aovivo', area_id: area, origem_rel: 'docs/relatorio', arquivos_permitidos: ['*'], visibilidade: 'senha', senha }), 'POST com o CorpoCriarPublicado (pasta inteira)');
     v.ok(!(await vazamentoDom(page, senha)), 'senha não fica no DOM nem no armazenamento');
     const rel4 = page.locator('[data-publicado="relatorio-q4"]');
     await rel4.locator('[data-pendente-liberacao] [data-acao="liberar-publicado"]').waitFor({ timeout: 8000 });

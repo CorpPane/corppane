@@ -14,7 +14,7 @@ import { confirmar, avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { esqueleto, estadoVazio } from '../vistas.js';
 import {
-  txt, tempoRelativo, dolar, milhar, tokensCurto, custoAproximado, gastoEfetivo, textoGastoCurto, dicaGasto,
+  txt, tempoRelativo, dolar, milhar, tokensCurto, custoAproximado, gastoEfetivo, textoGastoCurto, dicaGasto, pctSemanaDe,
 } from '../util.js';
 import { abrirDialogoGastoTarefaModal } from './gasto-dialogo.js';
 import * as N3 from './n3b-agenda.js';
@@ -702,6 +702,7 @@ export class VistaAgenda {
     const concluidas = listaDe(this.dados.tarefas, 'concluidas');
     const resumo = this.dados.tarefas && this.dados.tarefas.gasto_resumo;
     const totResumo = resumo && gastoEfetivo(resumo.total);
+    const semTarefas = totResumo ? pctSemanaDe(resumo.total, resumo.semanal_20x || resumo.total.semanal_20x) : '';
     const barraGasto = totResumo ? h('section.cartao.gasto-resumo-barra', { 'aria-label': 'Resumo de gasto das tarefas' },
       h('div.gasto-resumo-tit', h('strong', 'Gasto nas tarefas'), h('span.apoio', `${milhar(Number(resumo.tarefas_com_gasto) || 0)} com consumo · ${milhar(Number(resumo.sessoes) || 0)} sessões`)),
       h('div.gasto-resumo-vals',
@@ -710,6 +711,7 @@ export class VistaAgenda {
           totResumo.origem_custo === 'indisponivel'
             ? 'sem preço'
             : dolar(Number(totResumo.custo_usd), { aproximado: custoAproximado(totResumo.origem_custo) }) || 'US$ 0,00'),
+        semTarefas ? h('span.gasto-chip.mono.num', { 'data-semana-20x': '1', title: `Equivale a ${semTarefas} da semana de uma conta Claude Max 20x` }, `${semTarefas} da semana (20x)`) : null,
       ),
     ) : null;
 

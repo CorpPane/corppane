@@ -28,7 +28,9 @@ use nucleo_nuvem_arquivos::motor::{
     CredencialProvedor, PedidoEnvioLocal, apagar_no_remoto, avaliar_politica_area,
     enviar_ou_descarregar, indexar_remoto, ler_faixa_remota, testar_destino, trazer_para_disco,
 };
-use nucleo_nuvem_arquivos::r2::{CredenciaisR2, assinar_sigv4, sigv4_canonical_uri};
+use nucleo_nuvem_arquivos::r2::{
+    ClienteR2, CredenciaisR2, LIMIAR_MULTIPART, assinar_sigv4, sigv4_canonical_uri,
+};
 use nucleo_nuvem_arquivos::repositorio::{
     EntradaDestinoNuvem, EntradaPoliticaNuvem, EntradaTrabalhoNuvem, RepositorioNuvem,
 };
@@ -116,6 +118,70 @@ async fn preparar_banco(dir: &std::path::Path) -> Res<RepositorioNuvem> {
     .execute(&conj.nucleo.pool)
     .await?;
     Ok(RepositorioNuvem::novo(conj.nucleo.pool))
+}
+
+/// Lyber 1214 #23: multipart que falha depois do CreateMultipartUpload (parte sem ETag, ou
+/// Complete com erro de transporte) aborta o upload no R2, como os outros erros.
+#[tokio::test]
+async fn r2_multipart_com_falha_no_meio_aborta_o_upload() -> Res {
+    let cfg = ConfigDestinoR2 {
+        account_id: "acc123".into(),
+        bucket: "so-conteudo".into(),
+        prefixo: "arq".into(),
+        endpoint: None,
+        regiao: "auto".into(),
+    };
+    let cred = CredenciaisR2 {
+        access_key_id: "id123".into(),
+        secret_access_key: "sec123".into(),
+    };
+    let dados = vec![7u8; LIMIAR_MULTIPART + 1];
+    let sha = sha256_hex(&dados);
+    let ini = TransporteFalso::ok_resp(
+        200,
+        &[],
+        b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>",
+    );
+    let com_etag = || TransporteFalso::ok_resp(200, &[("etag", "\"e\"")], b"");
+
+    // (a) Parte sem ETag.
+    let t = TransporteFalso::com_respostas(vec![
+        ini.clone(),
+        TransporteFalso::ok_resp(200, &[], b""),
+        TransporteFalso::ok_resp(204, &[], b""),
+    ]);
+    let r = ClienteR2::novo(&cfg, &cred, &t)
+        .enviar_bytes("x/grande.bin", &dados, "application/octet-stream", &sha)
+        .await;
+    assert!(r.is_err(), "parte sem ETag tem de falhar");
+    let metodos: Vec<String> = t
+        .recebidas
+        .lock()
+        .map_err(|_| "trava")?
+        .iter()
+        .map(|(m, _, _)| m.clone())
+        .collect();
+    assert_eq!(metodos, ["POST", "PUT", "DELETE"], "sem ETag: aborta");
+
+    // (b) Complete com erro de transporte (a fila do mock acaba no Complete).
+    let t = TransporteFalso::com_respostas(vec![ini, com_etag(), com_etag()]);
+    let r = ClienteR2::novo(&cfg, &cred, &t)
+        .enviar_bytes("x/grande.bin", &dados, "application/octet-stream", &sha)
+        .await;
+    assert!(r.is_err(), "Complete sem resposta tem de falhar");
+    let metodos: Vec<String> = t
+        .recebidas
+        .lock()
+        .map_err(|_| "trava")?
+        .iter()
+        .map(|(m, _, _)| m.clone())
+        .collect();
+    assert_eq!(
+        metodos,
+        ["POST", "PUT", "PUT", "POST", "DELETE"],
+        "Complete com erro de transporte: aborta"
+    );
+    Ok(())
 }
 
 #[test]

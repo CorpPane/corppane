@@ -139,8 +139,13 @@ pub fn limpar_ansi(entrada: &str) -> String {
                 }
                 continue;
             }
-            // Outro escape de 2 bytes
-            i = (i + 2).min(bytes.len());
+            // Outro escape de 2 bytes: ESC e o caractere seguinte inteiro, que pode ter vários
+            // bytes (caça Lyber 1214: `i += 2` caía no meio dele e o fatiamento entrava em
+            // pânico).
+            i += 1;
+            if let Some(ch) = entrada[i..].chars().next() {
+                i += ch.len_utf8();
+            }
             continue;
         }
         let Some(ch) = entrada[i..].chars().next() else {
@@ -483,6 +488,15 @@ pub fn aplicar_orcamento_saida(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_antes_de_caractere_de_varios_bytes_6339() {
+        assert_eq!(limpar_ansi("x\u{1b}é"), "x");
+        assert_eq!(limpar_ansi("x\u{1b}éa"), "xa");
+        assert_eq!(limpar_ansi("a\u{1b}"), "a");
+        assert_eq!(limpar_ansi("\u{1b}[31mvermelho\u{1b}[0m\r\n"), "vermelho\n");
+        assert_eq!(limpar_ansi("\u{1b}]0;título\u{7}ok"), "ok");
+    }
 
     #[test]
     fn corta_utf8_fechando_cerca_de_codigo_dentro_do_teto() {

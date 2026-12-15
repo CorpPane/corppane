@@ -17,9 +17,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use nucleo_fundacao::Recusa;
+use nucleo_fundacao::confinado::openat2_confinado;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat, openat2, renameat,
-    statat, unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat, renameat, statat,
+    unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -173,7 +174,7 @@ fn abrir_arquivo_leitura_confinado(
     raiz_fd: &rustix::fd::OwnedFd,
     caminho_rel: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata), Recusa> {
-    let fd = openat2(
+    let fd = openat2_confinado(
         raiz_fd,
         caminho_rel,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -201,7 +202,7 @@ fn garantir_pasta_pai_confinada(
     let Some(nome) = partes.pop() else {
         return Err(Recusa::entrada_invalida("Caminho relativo vazio."));
     };
-    let mut dir_atual = openat2(
+    let mut dir_atual = openat2_confinado(
         raiz_fd,
         ".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -218,7 +219,7 @@ fn garantir_pasta_pai_confinada(
             Ok(()) | Err(Errno::EXIST) => {}
             Err(e) => return Err(mapear_errno_confinado(e, "mkdirat confinado")),
         }
-        dir_atual = openat2(
+        dir_atual = openat2_confinado(
             &dir_atual,
             seg,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -482,7 +483,7 @@ pub async fn enviar_ou_descarregar(
                 Some((p, n)) => (p, n),
                 None => (".", caminho_rel.as_str()),
             };
-            let pai_fd = openat2(
+            let pai_fd = openat2_confinado(
                 &raiz_fd,
                 pai_rel,
                 OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -612,7 +613,7 @@ pub async fn trazer_para_disco(
     }
 
     let tmp_nome = format!(".{}.{}", nome_final, gerar_id_opaco("tmp")?);
-    let tmp_fd = openat2(
+    let tmp_fd = openat2_confinado(
         &pai_fd,
         &tmp_nome,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -1094,7 +1095,7 @@ pub async fn avaliar_politica_area(
         let norm = validar_caminho_relativo(prefixo, true)?;
         // Confina a abertura do prefixo com openat2 (RESOLVE_BENEATH | NO_SYMLINKS) para nunca
         // caminhar fora da raiz da área caso o prefixo contenha um link simbólico.
-        match openat2(
+        match openat2_confinado(
             &raiz_fd,
             &norm,
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,

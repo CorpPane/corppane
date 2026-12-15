@@ -1,0 +1,459 @@
+#![forbid(unsafe_code)]
+//! Texto por modelo, sem ferramenta, para script da agenda (item 2).
+//!
+//! `POST /api/v1/script/texto`, sem login no filtro (está em `c6_agenda::ROTAS_PUBLICAS` e fora
+//! de `/api/v1/agenda/`, que o filtro autentica antes pelos tokens da configuração): quem
+//! autentica é o token desta execução. O executor A6 cria o token antes de rodar o script, passa
+//! em [`VARIAVEL`] (registrado no redator, então não sai em log) e o apaga quando o processo
+//! termina. Só vale por TCP de loopback (nunca pelo soquete da borda), enquanto o script roda,
+//! até [`MAX_PEDIDOS_POR_EXECUCAO`] pedidos e um por vez.
+//!
+//! O texto roda no executor do revisor de plugins (`revisor.perguntar` no nó): a CLI sem
+//! ferramenta, sem configuração, MCP, memória nem pasta da pessoa. A conta é uma das que a pessoa
+//! dona do item pode usar, pela mesma regra das sessões: as pessoais dela primeiro, depois as de
+//! time ao alcance (`quem_usa = 'todos'`, administrador ou na lista de acesso), por prioridade; vale
+//! a primeira que o motor diz que serve agora. Sem conta que sirva (nenhuma, nó fora, versão da
+//! CLI não provada), `503 texto.sem_conta` com o motivo de cada conta. O pedido e a resposta não
+//! vão para log nem evento; o log leva execução, item, conta e tokens.
+//!
+//! Corpo: `{"pedido": "...", "prazo_s": 300}`. Resposta: `{texto, agente, conta, modelo,
+//! tokens_entrada, tokens_saida, duracao_ms}`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Extension, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::Srv;
+use crate::api::ErroApi;
+use crate::c4_plugins::revisao::{FalhaMotorRevisor, PedidoMotorRevisor};
+use crate::seguranca::{IpCliente, Par, ViaPar};
+use crate::util;
+
+/// A rota (em `c6_agenda::ROTAS` e `ROTAS_PUBLICAS`).
+pub const ROTA: &str = "/api/v1/script/texto";
+/// Variável do token no ambiente do script.
+pub const VARIAVEL: &str = "NUCLEO_TEXTO_TOKEN";
+/// Teto do pedido (o motor aceita até 4 MiB; script de agenda não precisa disso).
+pub const MAX_PEDIDO_BYTES: usize = 512 * 1024;
+/// Pedidos por execução do script.
+pub const MAX_PEDIDOS_POR_EXECUCAO: u32 = 30;
+/// Tetos de tokens por pedido (passou: `422 texto.teto_custo`).
+pub const TETO_TOKENS_ENTRADA: u64 = 200_000;
+pub const TETO_TOKENS_SAIDA: u64 = 32_000;
+/// Prazo de um pedido, padrão e faixa.
+pub const PRAZO_PADRAO_S: u64 = 300;
+pub const PRAZO_MINIMO_S: u64 = 10;
+pub const PRAZO_MAXIMO_S: u64 = 600;
+const PREFIXO_TOKEN: &str = "ntx_";
+/// Contas conferidas por pedido.
+const MAX_CONTAS: i64 = 16;
+
+struct Vaga {
+    pasta_dados: PathBuf,
+    execucao_id: String,
+    item_id: String,
+    /// Dono do item: decide as contas ao alcance.
+    pessoa: String,
+    usados: u32,
+    ocupada: bool,
+}
+
+/// Vagas das execuções vivas, pelo resumo SHA-256 do token.
+static VAGAS: LazyLock<Mutex<HashMap<[u8; 32], Vaga>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// O token de uma execução. Ao cair (o script terminou), a vaga some e o token deixa de valer.
+pub struct Licenca {
+    resumo: [u8; 32],
+    token: Zeroizing<String>,
+}
+
+impl Licenca {
+    pub fn token(&self) -> &str {
+        self.token.as_str()
+    }
+}
+
+impl Drop for Licenca {
+    fn drop(&mut self) {
+        if let Ok(mut v) = VAGAS.lock() {
+            v.remove(&self.resumo);
+        }
+    }
+}
+
+fn resumo(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+/// Cria o token da execução. `None` só se faltar aleatoriedade ou a trava estiver envenenada:
+/// aí o script roda sem a variável e a rota recusa.
+pub fn emitir(
+    pasta_dados: &Path,
+    execucao_id: &str,
+    item_id: &str,
+    pessoa: &str,
+) -> Option<Licenca> {
+    let bytes = util::aleatorio::<32>().ok()?;
+    let token = Zeroizing::new(format!("{PREFIXO_TOKEN}{}", util::b64(&bytes)));
+    let r = resumo(&token);
+    let mut v = VAGAS.lock().ok()?;
+    v.insert(
+        r,
+        Vaga {
+            pasta_dados: pasta_dados.to_path_buf(),
+            execucao_id: execucao_id.to_owned(),
+            item_id: item_id.to_owned(),
+            pessoa: pessoa.to_owned(),
+            usados: 0,
+            ocupada: false,
+        },
+    );
+    Some(Licenca { resumo: r, token })
+}
+
+/// A vaga presa durante um pedido; ao cair, libera para o próximo.
+struct Reserva {
+    resumo: [u8; 32],
+}
+
+impl Drop for Reserva {
+    fn drop(&mut self) {
+        if let Ok(mut v) = VAGAS.lock()
+            && let Some(x) = v.get_mut(&self.resumo)
+        {
+            x.ocupada = false;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Recusa {
+    Token,
+    Ocupada,
+    Esgotada,
+}
+
+/// O que a rota precisa da vaga presa.
+struct DaVaga {
+    execucao_id: String,
+    item_id: String,
+    pessoa: String,
+}
+
+/// Confere o token (comparação em tempo constante contra todas as vagas) e prende a vaga.
+fn reservar(token: &str, pasta_dados: &Path) -> Result<(Reserva, DaVaga), Recusa> {
+    if !token.starts_with(PREFIXO_TOKEN) || token.len() > 128 {
+        return Err(Recusa::Token);
+    }
+    let r = resumo(token);
+    let Ok(mut v) = VAGAS.lock() else {
+        return Err(Recusa::Token);
+    };
+    let mut achada: Option<[u8; 32]> = None;
+    for k in v.keys() {
+        if util::iguais(k, &r) {
+            achada = Some(*k);
+        }
+    }
+    let Some(k) = achada else {
+        return Err(Recusa::Token);
+    };
+    let Some(vaga) = v.get_mut(&k) else {
+        return Err(Recusa::Token);
+    };
+    if vaga.pasta_dados != pasta_dados {
+        return Err(Recusa::Token);
+    }
+    if vaga.ocupada {
+        return Err(Recusa::Ocupada);
+    }
+    if vaga.usados >= MAX_PEDIDOS_POR_EXECUCAO {
+        return Err(Recusa::Esgotada);
+    }
+    vaga.ocupada = true;
+    vaga.usados += 1;
+    Ok((
+        Reserva { resumo: k },
+        DaVaga {
+            execucao_id: vaga.execucao_id.clone(),
+            item_id: vaga.item_id.clone(),
+            pessoa: vaga.pessoa.clone(),
+        },
+    ))
+}
+
+/// Contas ao alcance da pessoa (a regra de `agentes_contas::conferir_alcance`), na ordem de uso:
+/// `(agente, conta_id, apelido)`.
+async fn contas_ao_alcance(
+    pool: &sqlx::SqlitePool,
+    pessoa: &str,
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.provedor, c.conta_id, c.apelido FROM agentes_contas c \
+          WHERE c.ciclo = 'vigente' AND c.estado_conta = 'ativa' \
+            AND c.tipo IN ('login_assinatura', 'token_longo', 'chave_api') \
+            AND ((c.escopo_conta = 'pessoal' AND c.dono_pessoa = ?1) \
+              OR (c.escopo_conta = 'time' AND (c.quem_usa = 'todos' \
+                OR EXISTS (SELECT 1 FROM auth_contas p WHERE p.pessoa = ?1 \
+                            AND p.papel = 'administrador' AND p.estado = 'ativa') \
+                OR EXISTS (SELECT 1 FROM agentes_contas_acessos a \
+                            WHERE a.conta_id = c.conta_id AND a.pessoa = ?1)))) \
+          ORDER BY CASE c.escopo_conta WHEN 'pessoal' THEN 0 ELSE 1 END, c.prioridade, c.conta_id \
+          LIMIT ?2",
+    )
+    .bind(pessoa)
+    .bind(MAX_CONTAS)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Corpo {
+    pedido: String,
+    #[serde(default)]
+    prazo_s: Option<u64>,
+}
+
+fn nao_autenticado() -> ErroApi {
+    ErroApi::novo(
+        401,
+        "acesso.nao_autenticado",
+        "Token de execução de script ausente, vencido ou inválido.",
+        false,
+    )
+}
+
+/// `POST /api/v1/script/texto`.
+pub(crate) async fn pedir_texto(
+    State(srv): State<Arc<Srv>>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Extension(IpCliente(ip)): Extension<IpCliente>,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    if crate::autenticacao::parametro_proibido(uri.query()) {
+        return Err(ErroApi::novo(
+            401,
+            "acesso.nao_autenticado",
+            crate::autenticacao::TOKEN_NA_URL,
+            false,
+        ));
+    }
+    // Só o script da própria máquina: TCP de loopback. Pelo soquete da borda, não (o par de lá
+    // também é `::1`, e o cliente é de fora).
+    if par.1 != ViaPar::Tcp || !par.0.ip().is_loopback() || !ip.is_loopback() {
+        return Err(nao_autenticado());
+    }
+    let Some(token) = crate::autenticacao::token_do_pedido(&headers) else {
+        return Err(nao_autenticado());
+    };
+    let token = Zeroizing::new(token);
+    let Some(nucleo) = srv.nucleo() else {
+        return Err(ErroApi::novo(
+            503,
+            "servidor.indisponivel",
+            "Domínio do núcleo indisponível.",
+            true,
+        ));
+    };
+    let (_reserva, vaga) = match reservar(&token, &nucleo.pasta_dados) {
+        Ok(x) => x,
+        Err(Recusa::Token) => return Err(nao_autenticado()),
+        Err(Recusa::Ocupada) => {
+            return Err(ErroApi::novo(
+                429,
+                "texto.ocupado",
+                "Esta execução já tem um pedido de texto em andamento; é um por vez.",
+                true,
+            ));
+        }
+        Err(Recusa::Esgotada) => {
+            return Err(ErroApi::novo(
+                429,
+                "texto.limite",
+                &format!("Esta execução já fez {MAX_PEDIDOS_POR_EXECUCAO} pedidos de texto."),
+                false,
+            ));
+        }
+    };
+    let c: Corpo = crate::i2_comum::json_corpo(&corpo)?;
+    if c.pedido.trim().is_empty() || c.pedido.len() > MAX_PEDIDO_BYTES || c.pedido.contains('\0') {
+        return Err(ErroApi::invalido(&format!(
+            "pedido deve ter texto, até {MAX_PEDIDO_BYTES} bytes, sem byte NUL."
+        )));
+    }
+    let prazo = c.prazo_s.unwrap_or(PRAZO_PADRAO_S);
+    if !(PRAZO_MINIMO_S..=PRAZO_MAXIMO_S).contains(&prazo) {
+        return Err(ErroApi::invalido(&format!(
+            "prazo_s deve ficar entre {PRAZO_MINIMO_S} e {PRAZO_MAXIMO_S}."
+        )));
+    }
+    let sem_conta = |contas: Vec<serde_json::Value>| {
+        ErroApi::novo(
+            503,
+            "texto.sem_conta",
+            "Nenhuma conta serve agora para texto sem ferramenta.",
+            true,
+        )
+        .com_detalhes(json!({ "contas": contas }))
+    };
+    let Some(motor) = crate::c4_plugins::revisao::motor_de(nucleo) else {
+        return Err(sem_conta(Vec::new()));
+    };
+    let contas = contas_ao_alcance(nucleo.pool_nucleo(), &vaga.pessoa)
+        .await
+        .map_err(|e| ErroApi::interno(&e.to_string()))?;
+    let mut motivos = Vec::new();
+    let mut escolhida = None;
+    for (agente, conta, apelido) in contas {
+        motor.atualizar(&agente, &conta).await;
+        match motor.descrever(&agente, &conta) {
+            Some(d) => {
+                escolhida = Some((agente, conta, d));
+                break;
+            }
+            None => motivos.push(json!({
+                "agente": agente,
+                "conta": apelido,
+                "motivo": motor.motivo_indisponivel(&agente, &conta).unwrap_or("indisponivel"),
+            })),
+        }
+    }
+    let Some((agente, conta, descricao)) = escolhida else {
+        return Err(sem_conta(motivos));
+    };
+    let inicio = Instant::now();
+    let pedido = PedidoMotorRevisor {
+        agente: agente.clone(),
+        conta: conta.clone(),
+        modelo: descricao.modelo.clone(),
+        texto: c.pedido,
+        teto_tokens_entrada: TETO_TOKENS_ENTRADA,
+        teto_tokens_saida: TETO_TOKENS_SAIDA,
+    };
+    let r = tokio::time::timeout(Duration::from_secs(prazo), motor.revisar(pedido)).await;
+    let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match r {
+        Err(_) => Err(ErroApi::novo(
+            504,
+            "texto.prazo",
+            &format!("O modelo não respondeu em {prazo} s."),
+            true,
+        )),
+        Ok(Err(FalhaMotorRevisor::TetoCusto)) => Err(ErroApi::novo(
+            422,
+            "texto.teto_custo",
+            &format!(
+                "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
+                 {TETO_TOKENS_SAIDA} de saída)."
+            ),
+            false,
+        )),
+        Ok(Err(FalhaMotorRevisor::Indisponivel)) => Err(ErroApi::novo(
+            502,
+            "texto.falhou",
+            "A conta escolhida não respondeu; tente de novo.",
+            true,
+        )),
+        Ok(Ok(resp)) => {
+            util::registrar(&format!(
+                "texto para script da agenda: execução {}, item {}, {agente} / {conta}, \
+                 {} tokens de entrada, {} de saída, {duracao_ms} ms",
+                vaga.execucao_id, vaga.item_id, resp.tokens_entrada, resp.tokens_saida
+            ));
+            Ok((
+                StatusCode::OK,
+                axum::Json(json!({
+                    "texto": resp.texto,
+                    "agente": agente,
+                    "conta": descricao.rotulo,
+                    "modelo": descricao.modelo,
+                    "tokens_entrada": resp.tokens_entrada,
+                    "tokens_saida": resp.tokens_saida,
+                    "duracao_ms": duracao_ms,
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn pasta(n: &str) -> PathBuf {
+        PathBuf::from(format!("/tmp/nucleo-teste-script-texto-{n}"))
+    }
+
+    #[test]
+    fn token_vale_so_com_a_licenca_viva_e_na_mesma_pasta() {
+        let l = emitir(&pasta("a"), "exec-a", "item-a", "ana");
+        assert!(l.is_some());
+        let Some(l) = l else { return };
+        let token = l.token().to_owned();
+        assert!(token.starts_with(PREFIXO_TOKEN));
+        assert_eq!(
+            reservar(&token, &pasta("outra")).err(),
+            Some(Recusa::Token),
+            "outro núcleo não aceita"
+        );
+        let r = reservar(&token, &pasta("a"));
+        assert!(r.is_ok());
+        let Ok((reserva, v)) = r else { return };
+        assert_eq!(
+            (
+                v.execucao_id.as_str(),
+                v.item_id.as_str(),
+                v.pessoa.as_str()
+            ),
+            ("exec-a", "item-a", "ana")
+        );
+        assert_eq!(
+            reservar(&token, &pasta("a")).err(),
+            Some(Recusa::Ocupada),
+            "um pedido por vez"
+        );
+        drop(reserva);
+        assert!(reservar(&token, &pasta("a")).is_ok(), "liberou ao cair");
+        drop(l);
+        assert_eq!(
+            reservar(&token, &pasta("a")).err(),
+            Some(Recusa::Token),
+            "o script terminou"
+        );
+    }
+
+    #[test]
+    fn limite_por_execucao_e_token_mal_formado() {
+        let l = emitir(&pasta("b"), "exec-b", "item-b", "ana");
+        assert!(l.is_some());
+        let Some(l) = l else { return };
+        for _ in 0..MAX_PEDIDOS_POR_EXECUCAO {
+            assert!(reservar(l.token(), &pasta("b")).is_ok());
+        }
+        assert_eq!(
+            reservar(l.token(), &pasta("b")).err(),
+            Some(Recusa::Esgotada)
+        );
+        assert_eq!(
+            reservar("mst_outro", &pasta("b")).err(),
+            Some(Recusa::Token)
+        );
+        let longo = format!("{PREFIXO_TOKEN}{}", "a".repeat(200));
+        assert_eq!(reservar(&longo, &pasta("b")).err(), Some(Recusa::Token));
+    }
+}

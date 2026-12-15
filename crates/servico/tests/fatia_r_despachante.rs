@@ -124,6 +124,7 @@ async fn subir() -> Amb {
         apps: Default::default(),
         origens_apps_permitidas: Vec::new(),
         instalacao: Default::default(),
+        gasto: Default::default(),
         distribuicao: Default::default(),
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
@@ -883,25 +884,32 @@ fn resolver_modo_filha_rebaixamento_catalogo_e_quatro_travas() {
     assert!(r.herdado);
     assert!(!r.rebaixado);
 
-    // Claude `sem_permissao` -> Antigravity `automatico` (rebaixamento seguro pelo catálogo).
-    let r_ag = resolver_modo_filha(&EntradaModoFilha {
-        agente_destino: "antigravity",
-        ..base()
-    })
-    .unwrap();
-    assert_eq!(r_ag.classe, ClasseModo::Automatico);
-    assert!(r_ag.herdado);
-    assert!(r_ag.rebaixado);
+    // Leo: Antigravity e OpenCode têm `sem_permissao` (aprovado pelo motor), então a
+    // filha herda a classe inteira, sem rebaixar.
+    for destino in ["antigravity", "opencode"] {
+        let r = resolver_modo_filha(&EntradaModoFilha {
+            agente_destino: destino,
+            ..base()
+        })
+        .unwrap();
+        assert_eq!(r.classe, ClasseModo::SemPermissao, "destino={destino}");
+        assert!(r.herdado, "destino={destino}");
+        assert!(!r.rebaixado, "destino={destino}");
+    }
 
-    // Claude `sem_permissao` -> OpenCode `pergunta_sempre`.
-    let r_oc = resolver_modo_filha(&EntradaModoFilha {
-        agente_destino: "opencode",
-        ..base()
-    })
-    .unwrap();
-    assert_eq!(r_oc.classe, ClasseModo::PerguntaSempre);
-    assert!(r_oc.herdado);
-    assert!(r_oc.rebaixado);
+    // O rebaixamento pelo catálogo segue valendo: `automatico` não existe no grok nem no
+    // opencode e cai para `pergunta_sempre`.
+    for destino in ["grok", "opencode"] {
+        let r = resolver_modo_filha(&EntradaModoFilha {
+            modo_mae: Some(ClasseModo::Automatico),
+            agente_destino: destino,
+            ..base()
+        })
+        .unwrap();
+        assert_eq!(r.classe, ClasseModo::PerguntaSempre, "destino={destino}");
+        assert!(r.herdado, "destino={destino}");
+        assert!(r.rebaixado, "destino={destino}");
+    }
 
     // Claude `pergunta_sempre` -> Antigravity `planejamento` (nunca escala para `automatico`).
     let r_ag_ask = resolver_modo_filha(&EntradaModoFilha {
@@ -1095,14 +1103,14 @@ async fn despachante_abrir_e_subchat_herdam_modo_e_rebaixam_por_agente() {
         .unwrap();
     assert_eq!(f_claude.sessao, "s-filha-1");
 
-    // 2) Filha `antigravity`: rebaixa com segurança para `automatico`.
+    // 2) Filha `antigravity`: Leo, tem `sem_permissao` pelo motor e herda inteiro.
     let mut p_ag = pedido_abrir(&amb, "Tarefa AG", Some(mae_id));
     p_ag.agente = "antigravity".to_owned();
     p_ag.titulo = "Filha AG".to_owned();
     let f_ag = amb.desp.abrir_conversa(p_ag).await.unwrap();
     assert_eq!(f_ag.sessao, "s-filha-2");
 
-    // 3) Filha `opencode`: rebaixa com segurança para `pergunta_sempre`.
+    // 3) Filha `opencode`: também herda `sem_permissao` (Leo).
     let mut p_oc = pedido_abrir(&amb, "Tarefa OC", Some(mae_id));
     p_oc.agente = "opencode".to_owned();
     p_oc.titulo = "Filha OC".to_owned();
@@ -1127,8 +1135,8 @@ async fn despachante_abrir_e_subchat_herdam_modo_e_rebaixam_por_agente() {
     let aberturas = comandos(&log, "sessao.abrir");
     assert_eq!(aberturas.len(), 4);
     assert_eq!(aberturas[0]["dados"]["modo"]["classe"], "sem_permissao");
-    assert_eq!(aberturas[1]["dados"]["modo"]["classe"], "automatico");
-    assert_eq!(aberturas[2]["dados"]["modo"]["classe"], "pergunta_sempre");
+    assert_eq!(aberturas[1]["dados"]["modo"]["classe"], "sem_permissao");
+    assert_eq!(aberturas[2]["dados"]["modo"]["classe"], "sem_permissao");
     assert_eq!(aberturas[3]["dados"]["modo"]["classe"], "sem_permissao");
     // Nenhum campo interno de herança vaza para o comando do motor.
     for ab in &aberturas {
@@ -1145,7 +1153,316 @@ async fn despachante_abrir_e_subchat_herdam_modo_e_rebaixam_por_agente() {
     assert_eq!(s1["modo_herdado_de"]["agente"], "claude");
 
     let s2: Value = amb.srv.banco.ler(SESSOES, "s-filha-2").unwrap().unwrap();
-    assert_eq!(s2["modo"]["classe"], "automatico");
+    assert_eq!(s2["modo"]["classe"], "sem_permissao");
     assert_eq!(s2["modo_herdado"], true);
     assert_eq!(s2["modo_herdado_de"]["sessao"], mae_sess);
+    // Leo: nada rebaixa (o rebaixamento por agente segue em `modo_5704_*`).
+    assert!(s1.get("modo_rebaixado").is_none(), "{s1}");
+    assert!(s2.get("modo_rebaixado").is_none(), "{s2}");
+    let s3: Value = amb.srv.banco.ler(SESSOES, "s-filha-3").unwrap().unwrap();
+    assert_eq!(s3["modo"]["classe"], "sem_permissao", "{s3}");
+    assert!(s3.get("modo_rebaixado").is_none(), "{s3}");
+}
+
+/// POST/PATCH cru na rota HTTP do `app` (com `Bearer`), devolvendo status e corpo JSON.
+async fn http_json(
+    porta: u16,
+    metodo: &str,
+    caminho: &str,
+    tok: &str,
+    corpo: &Value,
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", porta))
+        .await
+        .unwrap();
+    let dados = corpo.to_string();
+    let req = format!(
+        "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dados}",
+        dados.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let txt = String::from_utf8_lossy(&buf).into_owned();
+    let (cab, resto) = txt.split_once("\r\n\r\n").unwrap_or((txt.as_str(), ""));
+    let st: u16 = cab
+        .split(' ')
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    let corpo = if cab
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut out = String::new();
+        let mut r = resto;
+        while let Some((tam, tail)) = r.split_once("\r\n") {
+            let n = usize::from_str_radix(tam.trim(), 16).unwrap_or(0);
+            if n == 0 || tail.len() < n {
+                break;
+            }
+            out.push_str(&tail[..n]);
+            r = tail[n..].strip_prefix("\r\n").unwrap_or(&tail[n..]);
+        }
+        out
+    } else {
+        resto.to_owned()
+    };
+    (st, serde_json::from_str(&corpo).unwrap_or(Value::Null))
+}
+
+///  (Leo): pessoa abrindo conversa em agente sem a classe pedida. O servidor cai para a
+/// maior classe do agente abaixo da pedida antes do motor, grava a classe efetiva e o
+/// `modo_rebaixado` na sessão; sem classe compatível, recusa legível (422) sem tocar no nó. A
+/// troca de modo (`PATCH`, `sessao.definir`) segue a mesma regra. Leo: o bypass
+/// (`sem_permissao`) não cai em agente nenhum do catálogo; quem cai é o `automatico`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modo_5704_abertura_rebaixa_para_a_classe_do_agente() {
+    let amb = subir().await;
+    let log = ligar_no(&amb, "no-5704", ANA, "s-5704").await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let porta = l.local_addr().unwrap().port();
+    let ouvinte = servico::ouvinte::Ouvinte::claro(l).unwrap();
+    let app = amb._app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            ouvinte,
+            app.into_make_service_with_connect_info::<servico::seguranca::Par>(),
+        )
+        .await;
+    });
+    let tok = "tok-rwire-ana-0123456789abcdef";
+    let abrir = |agente: &str, classe: &str| {
+        json!({
+            "no": "no-5704",
+            "agente": agente,
+            "pasta": amb.pasta,
+            "modo": { "classe": classe },
+        })
+    };
+
+    let casos = [
+        ("antigravity", "automatico", "automatico", false),
+        ("grok", "automatico", "pergunta_sempre", true),
+        ("opencode", "automatico", "pergunta_sempre", true),
+        ("claude", "automatico", "automatico", false),
+        ("antigravity", "sem_permissao", "sem_permissao", false),
+        ("grok", "sem_permissao", "sem_permissao", false),
+        ("opencode", "sem_permissao", "sem_permissao", false),
+        ("claude", "sem_permissao", "sem_permissao", false),
+    ];
+    for (i, (agente, pedida, esperada, rebaixa)) in casos.iter().enumerate() {
+        let (st, v) = http_json(
+            porta,
+            "POST",
+            "/api/v1/sessoes",
+            tok,
+            &abrir(agente, pedida),
+        )
+        .await;
+        assert_eq!(st, 200, "{agente}: {v}");
+        let sid = format!("s-5704-{}", i + 1);
+        let aberturas = comandos(&log, "sessao.abrir");
+        assert_eq!(aberturas.len(), i + 1, "{agente}");
+        assert_eq!(aberturas[i]["dados"]["agente"], *agente);
+        assert_eq!(
+            aberturas[i]["dados"]["modo"]["classe"], *esperada,
+            "{agente}"
+        );
+        let sess: Value = amb.srv.banco.ler(SESSOES, &sid).unwrap().unwrap();
+        assert_eq!(sess["modo"]["classe"], *esperada, "{agente}: {sess}");
+        if *rebaixa {
+            assert_eq!(sess["modo_rebaixado"]["pedida"], *pedida, "{sess}");
+            assert_eq!(sess["modo_rebaixado"]["efetiva"], *esperada, "{sess}");
+            assert!(
+                sess["modo_rebaixado"]["aviso"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("não tem 'automático'")),
+                "{sess}"
+            );
+        } else {
+            assert!(sess.get("modo_rebaixado").is_none(), "{sess}");
+        }
+    }
+
+    // Sem classe igual ou abaixo da pedida: 422 claro, sem `sessao.abrir` no nó.
+    let (st, v) = http_json(
+        porta,
+        "POST",
+        "/api/v1/sessoes",
+        tok,
+        &abrir("grok", "planejamento"),
+    )
+    .await;
+    assert_eq!(st, 422, "{v}");
+    assert_eq!(v["erro"]["codigo"], "agente.modo_indisponivel", "{v}");
+    let msg = v["erro"]["mensagem"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("grok") && msg.contains("pergunta_sempre"),
+        "{msg}"
+    );
+    assert_eq!(comandos(&log, "sessao.abrir").len(), casos.len());
+
+    // Troca de modo numa sessão grok rebaixada: `automatico` com o id do claude vira
+    // `pergunta_sempre` no `sessao.definir` e o registro fica.
+    let (st, v) = http_json(
+        porta,
+        "PATCH",
+        "/api/v1/sessoes/s-5704-2",
+        tok,
+        &json!({ "modo": { "classe": "automatico", "id": "auto" } }),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let definir = comandos(&log, "sessao.definir");
+    assert_eq!(definir.len(), 1, "{definir:?}");
+    assert_eq!(
+        definir[0]["dados"]["modo"],
+        json!({ "classe": "pergunta_sempre" })
+    );
+    let sess: Value = amb.srv.banco.ler(SESSOES, "s-5704-2").unwrap().unwrap();
+    assert_eq!(sess["modo"]["classe"], "pergunta_sempre", "{sess}");
+    assert_eq!(
+        sess["modo_rebaixado"]["efetiva"], "pergunta_sempre",
+        "{sess}"
+    );
+    // Leo: a pessoa pede o bypass na mesma sessão: vai inteiro e o registro sai.
+    let (st, v) = http_json(
+        porta,
+        "PATCH",
+        "/api/v1/sessoes/s-5704-2",
+        tok,
+        &json!({ "modo": { "classe": "sem_permissao", "id": "bypassPermissions" } }),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let definir = comandos(&log, "sessao.definir");
+    assert_eq!(definir.len(), 2, "{definir:?}");
+    assert_eq!(
+        definir[1]["dados"]["modo"],
+        json!({ "classe": "sem_permissao" })
+    );
+    let sess: Value = amb.srv.banco.ler(SESSOES, "s-5704-2").unwrap().unwrap();
+    assert_eq!(sess["modo"]["classe"], "sem_permissao", "{sess}");
+    assert!(sess.get("modo_rebaixado").is_none(), "{sess}");
+}
+
+/// Leo: sessão aberta antes de o agente ganhar `sem_permissao` (rebaixada pelo)
+/// volta sozinha à classe que a pessoa pediu: o servidor manda `sessao.definir` ao nó e limpa o
+/// registro. A rebaixada de verdade (grok sem `automatico`), a fechada e a de nó cuja política
+/// não libera o bypass ficam como estão.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modo_5814_sessao_rebaixada_volta_a_classe_pedida_sem_clique() {
+    let amb = subir().await;
+    let log = ligar_no(&amb, "no-5814", ANA, "s-5814").await;
+    let _log_trancado = ligar_no(&amb, "no-5814-b", ANA, "s-5814-b").await;
+    // O nó `b` não libera o bypass na política.
+    let mut nob: Value = amb.srv.banco.ler(NOS, "no-5814-b").unwrap().unwrap();
+    nob["ultimo_no_estado"] =
+        json!({ "politica": { "valida": true, "modos_permitidos": ["automatico"] } });
+    amb.srv.banco.gravar(NOS, "no-5814-b", &nob).unwrap();
+    let semear = |sid: &str, no: &str, agente: &str, estado: &str, classe: &str, pedida: &str| {
+        amb.srv
+            .banco
+            .gravar(
+                SESSOES,
+                sid,
+                &json!({
+                    "sessao": sid,
+                    "no": no,
+                    "dono_sessao": ANA,
+                    "area": "trabalho",
+                    "agente": agente,
+                    "pasta": amb.pasta,
+                    "estado": estado,
+                    "modo": { "classe": classe },
+                    "modo_rebaixado": {
+                        "agente": agente,
+                        "pedida": pedida,
+                        "efetiva": classe,
+                        "aviso": "x",
+                    },
+                    "criada_em": util::agora(),
+                    "ultima_atividade": util::agora(),
+                }),
+            )
+            .unwrap();
+    };
+    semear(
+        "ag-espera",
+        "no-5814",
+        "antigravity",
+        "esperando_permissao",
+        "automatico",
+        "sem_permissao",
+    );
+    semear(
+        "grok-livre",
+        "no-5814",
+        "grok",
+        "livre",
+        "pergunta_sempre",
+        "sem_permissao",
+    );
+    semear(
+        "grok-auto",
+        "no-5814",
+        "grok",
+        "livre",
+        "pergunta_sempre",
+        "automatico",
+    );
+    semear(
+        "ag-fechada",
+        "no-5814",
+        "antigravity",
+        "fechada",
+        "automatico",
+        "sem_permissao",
+    );
+    semear(
+        "ag-trancado",
+        "no-5814-b",
+        "antigravity",
+        "livre",
+        "automatico",
+        "sem_permissao",
+    );
+
+    let mut falhas = std::collections::HashMap::new();
+    servico::modo_reconciliar::rodada(&amb.srv, &mut falhas).await;
+
+    let definir = comandos(&log, "sessao.definir");
+    let mut alvos: Vec<&str> = definir
+        .iter()
+        .map(|c| c["dados"]["sessao"].as_str().unwrap_or_default())
+        .collect();
+    alvos.sort_unstable();
+    assert_eq!(alvos, ["ag-espera", "grok-livre"], "{definir:?}");
+    for c in &definir {
+        assert_eq!(
+            c["dados"]["modo"],
+            json!({ "classe": "sem_permissao" }),
+            "{c}"
+        );
+    }
+    for sid in ["ag-espera", "grok-livre"] {
+        let s: Value = amb.srv.banco.ler(SESSOES, sid).unwrap().unwrap();
+        assert_eq!(s["modo"]["classe"], "sem_permissao", "{s}");
+        assert!(s.get("modo_rebaixado").is_none(), "{s}");
+    }
+    for (sid, classe) in [
+        ("grok-auto", "pergunta_sempre"),
+        ("ag-fechada", "automatico"),
+        ("ag-trancado", "automatico"),
+    ] {
+        let s: Value = amb.srv.banco.ler(SESSOES, sid).unwrap().unwrap();
+        assert_eq!(s["modo"]["classe"], classe, "{s}");
+        assert!(s.get("modo_rebaixado").is_some(), "{s}");
+    }
+    // A recusa da política entra na espera: a rodada seguinte não insiste.
+    assert!(falhas.contains_key("ag-trancado"), "{falhas:?}");
+    servico::modo_reconciliar::rodada(&amb.srv, &mut falhas).await;
+    assert_eq!(comandos(&log, "sessao.definir").len(), 2);
 }

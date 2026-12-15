@@ -101,10 +101,14 @@ const LIMITES = {
   esperas_ativas_qtd: 1,
 };
 
+// : régua do % da semana 20x como vem do servidor ([gasto] semanal_20x_usd de produção).
+const SEMANAL_20X = { usd: 2100, fonte: 'config', calibrado_em: null };
+
 const CONSUMO = (u) => ({
   de: '2026-11-29', ate: '2026-12-05', agrupar: u.searchParams.get('agrupar') || 'modelo',
   total: { turnos: 410, sessoes: 38, tokens_entrada: 8200000, tokens_saida: 610000, tokens_cache_lida: 52000000, tokens_cache_gravada: 900000 },
   custos: [{ moeda: 'USD', custo_micros: 14200000 }],
+  semanal_20x: SEMANAL_20X,
   linhas: [
     { chave: 'opus', turnos: 210, sessoes: 20, tokens_entrada: 5000000, tokens_saida: 400000, participacao_pct: 61.3 },
     { chave: 'sonnet', turnos: 150, sessoes: 14, tokens_entrada: 2800000, tokens_saida: 180000, participacao_pct: 33.8 },
@@ -113,11 +117,12 @@ const CONSUMO = (u) => ({
 });
 
 const GASTO = {
-  total: { tokens_total: 9100000, custo_usd: 14.2, origem_custo: 'estimado', turnos: 410 },
+  total: { tokens_total: 9100000, custo_usd: 14.2, origem_custo: 'estimado', turnos: 410, semanal_20x: SEMANAL_20X },
+  semanal_20x: SEMANAL_20X,
   por_modelo: [{ modelo: 'opus', tokens_total: 5400000, custo_usd: 11.1, origem_custo: 'estimado' }, { modelo: 'sonnet', tokens_total: 2980000, custo_usd: 2.9, origem_custo: 'estimado' }],
   por_pedido: [
-    { sessao: '31', titulo: 'Telas N3-B', agente: 'claude', modelo: 'opus', gasto: { tokens_total: 3100000, custo_usd: 6.4, origem_custo: 'estimado' } },
-    { sessao: '33', titulo: 'Anúncios da semana', agente: 'codex', modelo: 'gpt-5', gasto: { tokens_total: 420000, custo_usd: 0.9, origem_custo: 'informado' } },
+    { sessao: '31', titulo: 'Telas N3-B', agente: 'claude', modelo: 'opus', gasto: { tokens_total: 3100000, custo_usd: 6.4, origem_custo: 'estimado', semanal_20x: SEMANAL_20X } },
+    { sessao: '33', titulo: 'Anúncios da semana', agente: 'codex', modelo: 'gpt-5', gasto: { tokens_total: 420000, custo_usd: 0.9, origem_custo: 'informado', semanal_20x: SEMANAL_20X } },
   ],
 };
 

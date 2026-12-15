@@ -3,7 +3,7 @@
 // voltar versão, versões por máquina) e Ajuda (guia, atalhos, sugestões, licenças, sobre, relato revisável).
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, ouvir } from '../estado.js';
+import { estado, ouvir, rotuloNo } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
@@ -16,6 +16,9 @@ import {
   PALETAS, MATIZES_NOMEADAS, APARENCIA_PADRAO, matizValida, ligarPaleta,
   normalizarAparenciaEmpresa, aplicarPadraoEmpresaSeSemPreferencia,
 } from './config.js';
+
+/** Leo: o nome que a pessoa deu à máquina; sem ele, o hostname que veio na lista. */
+const nomeDoNo = (id, reserva) => rotuloNo(estado.nos.find((n) => n && n.no === id)) || reserva;
 
 const MATIZ_PADRAO = APARENCIA_PADRAO.matiz;
 
@@ -369,7 +372,7 @@ export class PainelAtualizacoes {
         lista(d.maquinas).length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
           h('h2', 'Versões por máquina'),
           tabela('Versões por máquina', ['Máquina', 'Versão', ''], lista(d.maquinas).map((m) => h('tr', { 'data-versao-no': txt(m.no_id) },
-            h('td', seguro(m.maquina, m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', m.sincronizada ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')))))) : null,
+            h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', m.sincronizada ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')))))) : null,
       ];
     });
   }

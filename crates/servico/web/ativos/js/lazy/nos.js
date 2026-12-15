@@ -1,8 +1,8 @@
 // Vista Conexões › Máquinas e pareamento (W-25, W-26, W-39, C-18, S-12..S-15, S-19, S-21, S-22).
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, ouvir, emitir, souDonoOuAutorizado, souAdmin, sinalAreaAtual, geracaoValida, logado } from '../estado.js';
-import { api, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from '../api.js';
+import { estado, ouvir, emitir, souDonoOuAutorizado, souAdmin, sinalAreaAtual, geracaoValida, logado, rotuloNo } from '../estado.js';
+import { api, chamar, enc, novaChave, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from '../api.js';
 import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
 import { blocoErro } from '../conversa.js';
 import { esqueleto, estadoVazio } from '../vistas.js';
@@ -21,6 +21,19 @@ export function textoErroAutorizados(e) {
 }
 
 const SUBVISTAS_CONEXOES = [['maquinas', 'Máquinas']];
+
+/** Leo: até 40 caracteres, sem controle nem marca invisível de direção ou largura zero. */
+export const TETO_NOME_NO = 40;
+// eslint-disable-next-line no-control-regex
+const RE_NOME_PROIBIDO = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u;
+/** Texto de erro do nome da máquina, ou '' se vale (vazio volta ao hostname). */
+export function erroNomeNo(v) {
+  const s = String(v || '').trim();
+  if ([...s].length > TETO_NOME_NO) return `Use até ${TETO_NOME_NO} caracteres.`;
+  if (RE_NOME_PROIBIDO.test(s)) return 'O nome não pode ter caractere de controle nem invisível.';
+  return '';
+}
+const nomeDoNo = (no) => rotuloNo(no) || txt(no.no);
 
 
 export async function carregarNos() {
@@ -263,11 +276,12 @@ export class VistaNos {
     const st = txt(no.estado_conexao, 'desconectado');
     const partes = [
       h('div.no-cab',
-        h('h2', txt(no.maquina) || txt(no.no)),
+        h('h2', nomeDoNo(no)),
         h('span.cs-estado', h('span', { classe: `led estado-${st}`, 'aria-hidden': 'true' }), ' ', ROTULO_CONEXAO[st] || st),
         rotuloRelacao(no)),
       h('div.no-meta',
         h('span.mono', txt(no.no)),
+        no.nome && no.maquina ? h('span', { 'data-hostname': '' }, `hostname ${txt(no.maquina)}`) : null,
         no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
         no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
         h('span', `dono: ${txt(no.dono, '—')}`),
@@ -297,11 +311,12 @@ export class VistaNos {
     }
     if (podeGerir) {
       partes.push(h('div.acoes',
+        botao('Renomear', { classe: 'pequeno', 'data-acao': 'renomear' }, () => this.dialogoRenomear(no)),
         botao('Autorizar usuário', { classe: 'pequeno', 'data-acao': 'autorizados' }, () => this.dialogoAutorizados(no)),
         st !== 'revogado' ? botao('Revogar máquina', { classe: 'perigo pequeno', 'data-acao': 'revogar' }, () => this.revogar(no)) : null,
       ));
     }
-    return h('article.cartao.cartao-no.cx-maq', { 'data-no': no.no, 'aria-label': `Máquina ${txt(no.maquina) || txt(no.no)}` }, ...partes);
+    return h('article.cartao.cartao-no.cx-maq', { 'data-no': no.no, 'aria-label': `Máquina ${nomeDoNo(no)}` }, ...partes);
   }
 
   async sondar(no, agente, bt) {
@@ -362,7 +377,7 @@ export class VistaNos {
       }
     });
     const dlg = abrirDialogo({
-      titulo: `Autorizados em ${txt(no.maquina) || txt(no.no)}`,
+      titulo: `Autorizados em ${nomeDoNo(no)}`,
       corpo: [h('p.apoio', 'Pessoas autorizadas podem ver o estado da máquina, sondar agentes e abrir conversas nela.'), ul, h('div.comp-linha', campo, botao('Adicionar', {}, adicionar)), erro],
       rodape: [
         botao('Cancelar', {}, () => dlg.close()),
@@ -381,10 +396,47 @@ export class VistaNos {
     });
   }
 
+  /** Leo: nome de exibição da máquina (dono ou administrador); vazio volta ao hostname. */
+  dialogoRenomear(no) {
+    const erro = h('div.alerta', { role: 'alert', hidden: true });
+    const campo = h('input.campo', { type: 'text', maxlength: String(TETO_NOME_NO), 'aria-label': 'Nome da máquina', placeholder: txt(no.maquina, 'nome da máquina'), autocomplete: 'off', value: txt(no.nome) });
+    const salvar = async () => {
+      const v = campo.value.trim();
+      const msg = erroNomeNo(v);
+      if (msg) {
+        erro.hidden = false;
+        erro.textContent = msg;
+        return;
+      }
+      try {
+        await chamar(`/api/v1/nos/${enc(no.no)}`, { metodo: 'PATCH', corpo: { nome: v || null }, chave: novaChave() });
+        dlg.close();
+        avisar(v ? `Máquina renomeada para ${v}.` : 'A máquina voltou a aparecer pelo hostname.');
+        carregarNos();
+      } catch (e) {
+        if (e instanceof ErroApi && e.status === 401) return;
+        erro.hidden = false;
+        erro.textContent = `${mensagemAmigavel(e)} (${e && e.codigo})`;
+      }
+    };
+    campo.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        salvar();
+      }
+    });
+    const dlg = abrirDialogo({
+      titulo: `Renomear ${nomeDoNo(no)}`,
+      corpo: [h('p.apoio', `O nome aparece no lugar do hostname em todas as telas${no.maquina ? ` (hostname: ${txt(no.maquina)})` : ''}. Deixe vazio para voltar ao hostname.`), campo, erro],
+      rodape: [botao('Cancelar', {}, () => dlg.close()), botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-nome' }, salvar)],
+    });
+    campo.focus();
+  }
+
   async revogar(no) {
     const ok = await confirmar({
       titulo: 'Revogar esta máquina?',
-      texto: `A conexão de ${txt(no.maquina) || txt(no.no)} cai na hora e a máquina volta ao estado desparelhado. Para usá-la de novo será preciso parear outra vez.`,
+      texto: `A conexão de ${nomeDoNo(no)} cai na hora e a máquina volta ao estado desparelhado. Para usá-la de novo será preciso parear outra vez.`,
       rotuloOk: 'Revogar máquina',
       perigo: true,
     });

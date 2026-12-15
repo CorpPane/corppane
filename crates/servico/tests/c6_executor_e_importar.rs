@@ -330,9 +330,11 @@ async fn script_argv_e_shell_sucesso_ambiente_lista_branca_e_redacao() {
             executavel: String::new(),
             args: Vec::new(),
             comando_shell:
-                "printf 'RT=%s|DIR=%s|TOK=%s|AREA=%s|EXTRA=%s|PWD=%s|SEC=%s|CARGO=%s\\n' \
-                \"$ORQ_RUNTIME\" \"$NUCLEO_DADOS_DIR\" \"$NUCLEO_TOKEN_ARQUIVO\" \"$NUCLEO_AREA\" \
-                \"$MODO_EXTRA\" \"$PWD\" \"$API_SEGREDO_A6\" \"${CARGO_PKG_NAME:-ausente}\""
+                "printf 'RT=%s|DIR=%s|DB=%s|EVDB=%s|TOK=%s|AREA=%s|EXTRA=%s|PWD=%s|SEC=%s|CARGO=%s|EMAIL=%s\\n' \
+                \"$ORQ_RUNTIME\" \"$NUCLEO_DADOS_DIR\" \"$NUCLEO_DB\" \"$NUCLEO_EVENTOS_DB\" \
+                \"$NUCLEO_TOKEN_ARQUIVO\" \"$NUCLEO_AREA\" \
+                \"$MODO_EXTRA\" \"$PWD\" \"$API_SEGREDO_A6\" \"${CARGO_PKG_NAME:-ausente}\" \
+                \"${NUCLEO_EMAIL:-sem-email}\""
                     .to_owned(),
             cwd_rel: "docs".to_owned(),
             env_nao_secreto: env_extra,
@@ -370,6 +372,18 @@ async fn script_argv_e_shell_sucesso_ambiente_lista_branca_e_redacao() {
     )
     .await;
 
+    // : conta ativa do dono `adm`, para o `NUCLEO_EMAIL`.
+    sqlx::query(
+        "INSERT INTO auth_contas \
+         (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, senha_hash, criado_em, atualizado_em) \
+         VALUES ('adm', 'adm@exemplo.com', 'adm', 'administrador', 'completo', 'local', 'ativa', '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1) \
+         ON CONFLICT(pessoa) DO UPDATE SET email = excluded.email, estado = 'ativa'",
+    )
+    .bind(t)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .expect("semear auth_contas do adm");
+
     let mut opcoes = OpcoesExecutorA6::de_srv(&amb.srv);
     opcoes.token_arquivo = Some(token_arq.clone());
     let estado = Arc::new(EstadoExecutorA6::novo(4));
@@ -406,11 +420,26 @@ async fn script_argv_e_shell_sucesso_ambiente_lista_branca_e_redacao() {
         .obter_log_execucao(&execs[0].id, "adm", true)
         .await
         .expect("ler log de execução");
-    let bancos_str = amb.srv.cfg.pasta_dados.join("bancos");
+    // : `NUCLEO_DADOS_DIR` é a raiz que o `ServicoWiki` usa (a pasta de dados do
+    // domínio, pai de `<raiz>/wiki`), lida do serviço vivo e não montada aqui; os bancos vão em
+    // `NUCLEO_DB` e `NUCLEO_EVENTOS_DB`, em `<Config::pasta_dados>/bancos`.
+    let wiki_raiz = amb.nucleo.wiki.raiz();
+    assert_eq!(wiki_raiz.file_name().and_then(|n| n.to_str()), Some("wiki"));
+    let pasta_dados = wiki_raiz.parent().expect("pai da raiz da wiki");
+    assert_ne!(
+        pasta_dados,
+        amb.srv.cfg.pasta_dados.as_path(),
+        "a pasta do domínio não é a da configuração"
+    );
+    let bancos = amb.srv.cfg.pasta_dados.join("bancos");
     assert!(log.stdout_stderr_redigido.contains("RT=nucleo|"));
     assert!(
-        log.stdout_stderr_redigido
-            .contains(&format!("DIR={}|", bancos_str.display())),
+        log.stdout_stderr_redigido.contains(&format!(
+            "DIR={}|DB={}|EVDB={}|",
+            pasta_dados.display(),
+            bancos.join("nucleo.db").display(),
+            bancos.join("eventos.db").display()
+        )),
         "log={}",
         log.stdout_stderr_redigido
     );
@@ -424,7 +453,13 @@ async fn script_argv_e_shell_sucesso_ambiente_lista_branca_e_redacao() {
             .contains("EXTRA=somente_leitura|")
     );
     assert!(log.stdout_stderr_redigido.contains("/docs|"));
-    assert!(log.stdout_stderr_redigido.contains("CARGO=ausente"));
+    assert!(log.stdout_stderr_redigido.contains("CARGO=ausente|"));
+    // : o dono `adm` tem conta ativa (semeada abaixo, antes do passo): o e-mail vem dela.
+    assert!(
+        log.stdout_stderr_redigido.contains("EMAIL=adm@exemplo.com"),
+        "log={}",
+        log.stdout_stderr_redigido
+    );
     assert!(
         !log.stdout_stderr_redigido.contains(segredo_valor),
         "segredo vazou no log!"

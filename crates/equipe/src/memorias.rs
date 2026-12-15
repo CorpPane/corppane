@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nucleo_arquivos_eventos::drive::{
     AreasLegiveis, ChamadorArea, area_padrao_pool, areas_legiveis_pool, autorizar_area_pool,
@@ -359,6 +360,30 @@ pub struct ServicoMemorias {
     pool_nucleo: SqlitePool,
     pool_busca: SqlitePool,
     sino: Option<CallbackSinoMemoria>,
+    /// Falhas do índice FTS (`busca.db`) que a busca da tela engoliu (Lyber 1214 #18).
+    falhas_fts_busca: AtomicU64,
+}
+
+/// Falha de [`ServicoMemorias::ids_fts_recortados`]: o índice derivado (`busca.db`) separado
+/// do banco principal, para a busca da tela degradar só no primeiro caso.
+enum FalhaIdsFts {
+    Indice(String),
+    Recusa(Recusa),
+}
+
+impl From<Recusa> for FalhaIdsFts {
+    fn from(r: Recusa) -> Self {
+        Self::Recusa(r)
+    }
+}
+
+impl From<FalhaIdsFts> for Recusa {
+    fn from(f: FalhaIdsFts) -> Self {
+        match f {
+            FalhaIdsFts::Indice(e) => Recusa::erro_interno(format!("índice FTS de memórias: {e}")),
+            FalhaIdsFts::Recusa(r) => r,
+        }
+    }
 }
 
 impl ServicoMemorias {
@@ -371,7 +396,13 @@ impl ServicoMemorias {
             pool_nucleo,
             pool_busca,
             sino,
+            falhas_fts_busca: AtomicU64::new(0),
         }
+    }
+
+    /// Quantas vezes a busca da tela seguiu sem o índice FTS porque ele falhou.
+    pub fn falhas_fts_busca(&self) -> u64 {
+        self.falhas_fts_busca.load(Ordering::Relaxed)
     }
 
     /// PONTO DE LIGAÇÃO (A-3b): sem área (vê tudo; usado pelo contexto de funcionário e pelas rotas
@@ -417,7 +448,7 @@ impl ServicoMemorias {
         consulta: &str,
         r: &RecorteFts<'_>,
         limite: usize,
-    ) -> Result<Vec<i64>, Recusa> {
+    ) -> Result<Vec<i64>, FalhaIdsFts> {
         let expr = montar_consulta_fts_memoria(consulta);
         if expr.is_empty() {
             return Ok(Vec::new());
@@ -442,7 +473,7 @@ impl ServicoMemorias {
             .bind(varridas)
             .fetch_all(&self.pool_busca)
             .await
-            .unwrap_or_default();
+            .map_err(|e| FalhaIdsFts::Indice(e.to_string()))?;
             let n = pagina.len() as i64;
             varridas += n;
             if n > 0 {
@@ -505,7 +536,7 @@ impl ServicoMemorias {
             .bind(lim as i64)
             .fetch_all(&self.pool_busca)
             .await
-            .unwrap_or_default();
+            .map_err(|e| FalhaIdsFts::Indice(e.to_string()))?;
             melhores.extend(achadas.into_iter().map(|(id, nota)| (nota, id)));
             melhores.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             melhores.dedup_by_key(|x| x.1);
@@ -541,8 +572,20 @@ impl ServicoMemorias {
                 ids_json: &recorte.ids_json,
                 area_exata: None,
             };
-            self.ids_fts_recortados(q, &r, limite.saturating_mul(2))
-                .await?
+            // Índice FTS quebrado não vira 500 na tela: segue sem ele (o filtro por texto
+            // abaixo) e registra; decisão da coordenação no Lyber 1214 #18.
+            match self
+                .ids_fts_recortados(q, &r, limite.saturating_mul(2))
+                .await
+            {
+                Ok(ids) => ids,
+                Err(FalhaIdsFts::Indice(e)) => {
+                    self.falhas_fts_busca.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("memorias: busca seguiu sem o índice FTS: {e}");
+                    Vec::new()
+                }
+                Err(FalhaIdsFts::Recusa(r)) => return Err(r),
+            }
         };
 
         let mut linhas: Vec<Memoria> = if !ids_fts.is_empty() {
@@ -741,9 +784,12 @@ impl ServicoMemorias {
             ids_json: "[]",
             area_exata: Some(area),
         };
+        // Sem o índice não dá para achar as vizinhas: recusar em vez de nascer duplicata
+        // (Lyber 1214 #18).
         let ids_fts = self
             .ids_fts_recortados(&format!("{titulo} {conteudo}"), &r, 6)
-            .await?;
+            .await
+            .map_err(Recusa::from)?;
 
         let mut tx = self
             .pool_nucleo

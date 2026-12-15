@@ -93,8 +93,9 @@ export async function marcarLeitura(tipo, id, lidoAte, { soUmaVez = false, cru =
   } catch (e) {
     // abortada pelo sair: não é erro nem 401 (a sessão já está saindo)
     if (abortado(e)) return false;
-    // cursor adiantado/inválido: a leitura é só uma dica, nada a mostrar; outra falha libera a repetição
-    if (!(e && (e.codigo === 'leitura.cursor_adiantado' || e.codigo === 'leitura.cursor_invalido'))) enviados.delete(chave);
+    // cursor adiantado/inválido: a leitura é só uma dica, nada a mostrar; outra falha libera a repetição,
+    // menos o teto por minuto: repetir a cada desenho do Por ti manteria o balde cheio
+    if (!(e && (e.status === 429 || e.codigo === 'leitura.cursor_adiantado' || e.codigo === 'leitura.cursor_invalido'))) enviados.delete(chave);
     if (e && e.status === 401) throw e;
     return false;
   }

@@ -303,6 +303,76 @@ pub fn remover_artefatos(pastas: &Pastas, sessao: &str) {
     let _ = std::fs::remove_file(pastas.soquete_anfitriao(sessao));
 }
 
+/// Dispositivo e inode do que está no caminho, sem seguir link: diz se o caminho
+/// ainda é o arquivo que este anfitrião criou.
+#[cfg(unix)]
+fn identidade_no_caminho(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn identidade_no_caminho(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Dispositivo e inode de um arquivo aberto.
+#[cfg(unix)]
+fn identidade_aberta(f: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn identidade_aberta(_: &File) -> Option<(u64, u64)> {
+    None
+}
+
+/// O caminho do soquete gravado no descritor não existe mais (nem como link)?
+fn soquete_sumiu(caminho: &str) -> bool {
+    !caminho.is_empty()
+        && std::fs::symlink_metadata(caminho)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// O soquete que este anfitrião criou sumiu do caminho, ou outro tomou o lugar
+/// dele? Sem identidade conhecida (sistema sem inode), nunca.
+fn soquete_perdido(caminho: &Path, criado: Option<(u64, u64)>) -> bool {
+    criado.is_some() && identidade_no_caminho(caminho) != criado
+}
+
+/// Limpeza no fim do próprio anfitrião: só apaga o que ainda é dele. Quando o
+/// soquete sumiu (a religada do motor apagou a pasta de execução), outro
+/// anfitrião da mesma sessão pode já ter posto soquete, diário e descritor nos
+/// mesmos caminhos. Sem identidade conhecida, apaga como `remover_artefatos`.
+fn remover_artefatos_proprios(
+    pastas: &Pastas,
+    sessao: &str,
+    soquete: Option<(u64, u64)>,
+    diario: Option<(u64, u64)>,
+    pid_anfitriao: i32,
+) {
+    let caminho = pastas.soquete_anfitriao(sessao);
+    if soquete.is_none() || identidade_no_caminho(&caminho) == soquete {
+        let _ = std::fs::remove_file(&caminho);
+    }
+    let caminho = pastas.diario_anfitriao(sessao);
+    if diario.is_none() || identidade_no_caminho(&caminho) == diario {
+        let _ = std::fs::remove_file(&caminho);
+    }
+    // Descritor de outro anfitrião vivo fica; ilegível ou nosso sai, como antes
+    // (um descritor ilegível largado faria a adoção falhar fechada para sempre).
+    let de_outro = matches!(
+        ler_descritor(pastas, sessao),
+        Ok(Some(d)) if d.pid_anfitriao != pid_anfitriao
+    );
+    if !de_outro {
+        let _ = std::fs::remove_file(pastas.descritor_anfitriao(sessao));
+    }
+}
+
 /// Lê o descritor `0600` conferindo dono e permissões (`M-69`).
 pub fn ler_descritor(pastas: &Pastas, sessao: &str) -> Result<Option<DescritorAnfitriao>, String> {
     let arq = pastas.descritor_anfitriao(sessao);
@@ -884,6 +954,10 @@ pub fn rodar_anfitriao(
             }
         };
 
+        // Identidade do soquete recém-criado: se o caminho deixar de ser ele, ninguém
+        // mais consegue se anexar a este anfitrião.
+        let soquete_criado = identidade_no_caminho(&soquete_path);
+
         let diario_path = pastas.diario_anfitriao(&sessao);
         let _ = std::fs::remove_file(&diario_path);
         let diario_arq = match caminhos::abrir_privado(&diario_path) {
@@ -1055,6 +1129,8 @@ pub fn rodar_anfitriao(
         // hora, sempre: sem desligar o ramo, o `select!` (em ordem) giraria nele
         // sem chegar ao `tick`, e nenhum prazo do anfitrião seria conferido.
         let mut stderr_aberto = true;
+        // Desde quando o soquete sumiu (ou foi trocado) com ninguém anexado.
+        let mut soquete_perdido_desde: Option<Instant> = None;
 
         loop {
             if est.encerrar {
@@ -1137,6 +1213,25 @@ pub fn rodar_anfitriao(
                         processo::matar_arvore(est.pid_agente);
                     }
                     est.atualizar_relogio_orfao();
+                    // Sem o soquete (a religada do motor apagou a pasta de execução) e
+                    // sem controlador, nenhum motor volta a se anexar: o turno ou a
+                    // permissão aberta não têm mais quem os leia, e o anfitrião vivo
+                    // só faria a sessão recusar subir de novo ("anfitrião vivo
+                    // inacessível"). Na segunda conferência seguida, encerra (metade do
+                    // intervalo, porque o tick seguinte pode chegar um pouco antes dele).
+                    if est.controlador.is_none()
+                        && soquete_perdido(&soquete_path, soquete_criado)
+                    {
+                        if soquete_perdido_desde
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= intervalo_tick / 2
+                        {
+                            break;
+                        }
+                    } else {
+                        soquete_perdido_desde = None;
+                    }
                     let prazo_morto = GRACA_AGENTE_MORTO.min(est.prazo_orfao);
                     if est.controlador.is_none()
                         && ((!est.agente_vivo
@@ -1165,7 +1260,13 @@ pub fn rodar_anfitriao(
             processo::matar_arvore(est.pid_agente);
             let _ = tokio::time::timeout(Duration::from_secs(2), filho.wait()).await;
         }
-        remover_artefatos(&pastas, &sessao);
+        remover_artefatos_proprios(
+            &pastas,
+            &sessao,
+            soquete_criado,
+            identidade_aberta(&est.diario_arq),
+            pid_anfitriao,
+        );
         Ok::<(), String>(())
     })
 }
@@ -2239,6 +2340,20 @@ pub async fn adotar(
             }
             Err(ErroAnexar::Transporte(m)) => {
                 if e_anfitriao_da_sessao(desc.pid_anfitriao, &dono.sessao) {
+                    // Soquete sumido do caminho (a religada do motor apagou a pasta de
+                    // execução): ninguém volta a se anexar a este anfitrião, e com
+                    // turno ou permissão aberta ele ficava vivo por horas travando a sessão
+                    // em "inacessível". O de agora sai sozinho em segundos; o de uma versão
+                    // anterior não sabe. Encerra o órfão (marca da sessão conferida) e segue
+                    // como morto, para o caminho M-58 subir um novo.
+                    if soquete_sumiu(&desc.soquete) {
+                        if processo::e_da_sessao(desc.pid_agente, &dono.sessao) {
+                            processo::matar_arvore(desc.pid_agente);
+                        }
+                        processo::matar_arvore(desc.pid_anfitriao);
+                        remover_artefatos(pastas, &dono.sessao);
+                        return ResultadoAdocao::Morto;
+                    }
                     // O anfitrião ainda pode estar fechando a conexão antiga; tenta mais um pouco.
                     if Instant::now() < limite {
                         tokio::time::sleep(Duration::from_millis(50)).await;

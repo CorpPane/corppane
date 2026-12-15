@@ -111,9 +111,14 @@ pub fn interpretar(bruto: &[u8]) -> Result<Resposta, String> {
         .cabecalho("transfer-encoding")
         .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
     {
+        //  (caça Lyber 1214): pedaço sem o CRLF final ou tamanho que estoura `usize` não
+        // podem levar o índice além do corpo (pânico no fatiamento); param a leitura.
         let mut c = Vec::new();
-        let mut i = 0;
-        while let Some(p) = resto[i..].windows(2).position(|w| w == b"\r\n") {
+        let mut i = 0usize;
+        while i < resto.len() {
+            let Some(p) = resto[i..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
             let tam = usize::from_str_radix(
                 std::str::from_utf8(&resto[i..i + p])
                     .unwrap_or("0")
@@ -125,11 +130,14 @@ pub fn interpretar(bruto: &[u8]) -> Result<Resposta, String> {
             )
             .map_err(|_| "pedaço inválido")?;
             i += p + 2;
-            if tam == 0 || i + tam > resto.len() {
+            let Some(fim) = i.checked_add(tam).filter(|&f| f <= resto.len()) else {
+                break;
+            };
+            if tam == 0 {
                 break;
             }
-            c.extend_from_slice(&resto[i..i + tam]);
-            i += tam + 2;
+            c.extend_from_slice(&resto[i..fim]);
+            i = fim.saturating_add(2);
         }
         c
     } else if let Some(n) = r
@@ -153,5 +161,28 @@ mod testes {
         assert_eq!(r.corpo, b"abcde");
         let r = interpretar(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nnoXX").unwrap();
         assert_eq!((r.status, r.corpo.as_slice()), (401, b"no".as_slice()));
+    }
+
+    #[test]
+    fn chunked_malformado_nao_entra_em_panico_6339() {
+        // Último pedaço sem o CRLF final: vale o que chegou.
+        let r =
+            interpretar(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc").unwrap();
+        assert_eq!(r.corpo, b"abc");
+        let r = interpretar(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r")
+            .unwrap();
+        assert_eq!(r.corpo, b"abc");
+        // Tamanho que estoura `i + tam`.
+        let r = interpretar(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n",
+        )
+        .unwrap();
+        assert!(r.corpo.is_empty());
+        // Tamanho maior que o corpo: para sem copiar.
+        let r = interpretar(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nff\r\nxy",
+        )
+        .unwrap();
+        assert_eq!(r.corpo, b"ab");
     }
 }

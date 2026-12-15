@@ -262,6 +262,8 @@ struct LancadorChromeFalso {
     instancias: Arc<Mutex<Vec<Arc<InstanciaChromeFalsa>>>>,
     prox_pid: AtomicU64,
     texto_selecao_padrao: Arc<Mutex<String>>,
+    /// `Target.createBrowserContext` responde sem `browserContextId`.
+    sem_contexto: Arc<AtomicBool>,
 }
 
 impl LancadorChromeFalso {
@@ -272,6 +274,7 @@ impl LancadorChromeFalso {
             texto_selecao_padrao: Arc::new(Mutex::new(
                 "texto selecionado no mundo isolado".to_owned(),
             )),
+            sem_contexto: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -305,6 +308,7 @@ impl LancadorChromePipe for LancadorChromeFalso {
             let comandos_loop = Arc::clone(&comandos);
             let escrita_loop = Arc::clone(&escrita_chrome);
             let texto_loop = Arc::clone(&texto_sel);
+            let sem_contexto = self.sem_contexto.load(Ordering::SeqCst);
             let mut leitura_chrome = lado_chrome.leitura;
 
             tokio::spawn(async move {
@@ -351,6 +355,9 @@ impl LancadorChromePipe for LancadorChromeFalso {
                                             });
 
                                             let result = match method.as_str() {
+                                                "Target.createBrowserContext" if sem_contexto => {
+                                                    json!({})
+                                                }
                                                 "Target.createBrowserContext" => {
                                                     let c = format!("ctx-{prox_ctx}");
                                                     prox_ctx += 1;
@@ -815,6 +822,50 @@ fn cfg_perfil_efemero() -> ConfigPerfilNavegador {
         max_ligados: Some(2),
         max_abas: Some(8),
         semente_fp_sha256: None,
+    }
+}
+
+/// Lyber 1214 #21: `Target.createBrowserContext` sem `browserContextId` falha a subida com o
+/// mesmo teardown dos outros erros: o Chrome é encerrado e a pasta efêmera sai.
+#[tokio::test]
+async fn perfil_efemero_sem_browser_context_id_encerra_chrome_e_limpa_pasta() {
+    let tmp = TempDir::new().unwrap();
+    let pasta_perfis = tmp.path().join("perfis");
+    let lancador = LancadorChromeFalso::novo();
+    lancador.sem_contexto.store(true, Ordering::SeqCst);
+    let gerenciador = GerenciadorCdpPipe::com_relogio(
+        ConfigMotorCdp::padrao(pasta_perfis.clone()),
+        Arc::clone(&lancador) as Arc<dyn LancadorChromePipe>,
+        RelogioManual::novo(10_000) as Arc<dyn RelogioCdp>,
+    );
+    let Err(err) = gerenciador
+        .abrir_perfil("p-sem-ctx", &cfg_perfil_efemero())
+        .await
+    else {
+        panic!("subida sem browserContextId tem de falhar");
+    };
+    assert_eq!(err.status, 502, "{err:?}");
+
+    let chrome = lancador.instancia("p-sem-ctx").await;
+    assert!(
+        chrome.encerrado.load(Ordering::SeqCst),
+        "o Chrome tem de ser encerrado"
+    );
+    let mut pendentes = vec![pasta_perfis];
+    while let Some(dir) = pendentes.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            assert!(
+                !ent.file_name().to_string_lossy().contains("p-sem-ctx"),
+                "pasta efêmera ficou: {}",
+                ent.path().display()
+            );
+            if ent.path().is_dir() {
+                pendentes.push(ent.path());
+            }
+        }
     }
 }
 

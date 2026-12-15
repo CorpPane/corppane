@@ -195,6 +195,54 @@ for (const f of fontesWeb.fontes) out.push(`| ${f.nome} | \`${f.pacote}\` | \`cr
 for (const f of fontesWeb.fontes) {
   out.push("", `### ${f.nome} (\`${f.pacote}\`, \`ativos/fontes/${f.pasta}/OFL.txt\`)`, "", "```text", (f.ofl ?? "").replace(/\s+$/, ""), "```");
 }
+// Leo: símbolos dos agentes no portal (SVG mono de @lobehub/icons-static-svg, MIT).
+const SIMBOLOS_AGENTES = [
+  {
+    "id": "claude",
+    "nome": "Claude",
+    "sha": "365a70a7eb3956d9b9a96086058ebe04e1dbd8e291a756ad964e8a283fbd6d38"
+  },
+  {
+    "id": "codex",
+    "nome": "Codex",
+    "sha": "d08b4e824cd6727e89617f59e4737273ff53e44c1da849d016dd64dfd08b33e1"
+  },
+  {
+    "id": "grok",
+    "nome": "Grok",
+    "sha": "9175fc90c22655160231976c849f25a03b888d7cc0e04c5f1b987b659bb07c95"
+  },
+  {
+    "id": "opencode",
+    "nome": "opencode",
+    "sha": "7cfa6e9d6726f7c9fa26c7d9aef0dfec52d20a137380454340f30f12ccbfd302"
+  },
+  {
+    "id": "antigravity",
+    "nome": "Antigravity",
+    "sha": "43f551fd125c17fb54c8c74eb461924fb97f32bb64ac89f73bb73852753a6461"
+  },
+  {
+    "id": "gemini",
+    "nome": "Gemini",
+    "sha": "87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3"
+  },
+  {
+    "id": "deepseek",
+    "nome": "DeepSeek",
+    "sha": "8f9443e351b6dacce71871790201b799d92e8bf96a45ef79aeb5e9bf4db423e2"
+  }
+];
+const LICENCA_LOBEHUB = "MIT License\n\nCopyright (c) 2023 LobeHub\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.";
+out.push("");
+out.push("## Símbolos dos agentes no portal web (MIT)");
+out.push("");
+out.push("Leo #5827 (15/12/2026): o portal embutido no executável `servico` mostra o símbolo de cada agente ao lado do nome. O `d` de cada SVG mono de `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub; tarball conferido pelo `integrity` do registro npm) foi copiado sem modificação para `crates/servico/web/ativos/js/lazy/simbolos-agentes.js` (`OFICIAIS`). A licença MIT cobre os arquivos; as marcas continuam dos donos e só identificam qual agente roda.");
+out.push("");
+out.push("| Agente | Pacote (versão) | Arquivo de origem | SHA-256 do `.svg` |");
+out.push("|---|---|---|---|");
+for (const s of SIMBOLOS_AGENTES) out.push(`| ${s.nome} | \`@lobehub/icons-static-svg@1.107.0\` | \`icons/${s.id}.svg\` | \`${s.sha}\` |`);
+out.push("", "### `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub)", "", "```text", LICENCA_LOBEHUB, "```");
 out.push("");
 out.push("## Avisos (NOTICE)");
 out.push("");

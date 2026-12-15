@@ -21,6 +21,10 @@ const ORIGENS_TAURI_INTERNAS_CSP = new Set([
   "http://orq-midia.localhost",
 ]);
 
+// Só a tela: a janela principal abre a pagina local configurar.html e o endereco do
+// portal vem do portal.json que a pessoa grava na 1a abertura. Nenhuma URL remota no conf; a
+// excecao estreita da fatia 1 saiu junto com a URL embutida.
+
 const PERMISSOES_PROIBIDAS = [
   /^fs:/i,
   /^shell:/i,

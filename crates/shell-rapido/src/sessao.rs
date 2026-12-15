@@ -373,13 +373,17 @@ impl GerenciadorSessoes {
         });
 
         {
-            let mut g = self
-                .sessoes
-                .lock()
-                .map_err(|_| "Falha ao registrar sessão.".to_owned())?;
+            // O processo já subiu: recusar o registro sem avisar a tarefa que o vigia o deixaria
+            // rodando, sem dono, até o teto de vida. `notify_one` guarda a permissão mesmo se a
+            // tarefa ainda não chegou ao `notified()`.
+            let Ok(mut g) = self.sessoes.lock() else {
+                sessao.cancelar.notify_one();
+                return Err("Falha ao registrar sessão.".to_owned());
+            };
             if let Some(antiga) = g.get(&id)
                 && antiga.titular != titular
             {
+                sessao.cancelar.notify_one();
                 return Err(format!("ID de sessão '{id}' já está em uso."));
             }
             if let Some(antiga) = g.insert(id.clone(), Arc::clone(&sessao)) {

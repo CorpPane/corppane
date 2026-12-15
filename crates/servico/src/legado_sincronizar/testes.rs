@@ -2,6 +2,7 @@
 //! `orquestrador.db` antigo, em `ddl_antigo_teste.sql`) contra um núcleo no esquema oficial:
 //! 1ª rodada (ensaio que não grava, depois a de verdade), 2ª sem mudança (nenhuma escrita) e
 //! 3ª com delta e conflito; depois a do corte com `--incluir-vivos`.
+#![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ struct Amb {
     _dir: tempfile::TempDir,
     origem: PathBuf,
     nucleo: SqlitePool,
+    eventos: SqlitePool,
+    busca: SqlitePool,
+    raiz: PathBuf,
 }
 
 async fn executar_na_origem(origem: &Path, sqls: &[&str]) {
@@ -104,20 +108,22 @@ async fn ambiente() -> Amb {
         ],
     )
     .await;
+    let raiz = dir.path().to_path_buf();
     Amb {
         _dir: dir,
         origem,
         nucleo,
+        eventos: conj.eventos.pool.clone(),
+        busca: conj.busca.pool.clone(),
+        raiz,
     }
 }
 
 fn opcoes(amb: &Amb, ensaiar: bool, incluir_vivos: bool) -> OpcoesSincronizar {
-    OpcoesSincronizar {
-        origem: amb.origem.clone(),
-        ensaiar,
-        incluir_vivos,
-        pessoa: "leo@x".to_owned(),
-    }
+    let mut op = OpcoesSincronizar::nova(amb.origem.clone(), "leo@x");
+    op.ensaiar = ensaiar;
+    op.incluir_vivos = incluir_vivos;
+    op
 }
 
 async fn rodar(amb: &Amb, ensaiar: bool, incluir_vivos: bool) -> Value {
@@ -150,7 +156,9 @@ async fn foto(p: &SqlitePool) -> Vec<String> {
         "legado_sincronizacoes",
     ] {
         let cols = super::colunas(&mut c, t).await.unwrap();
-        let linhas = super::ler_linhas(&mut c, t, &cols, None).await.unwrap();
+        let linhas = super::ler_linhas(&mut c, t, "id", &cols, None)
+            .await
+            .unwrap();
         let mut linhas: Vec<(i64, String)> = linhas.into_iter().collect();
         linhas.sort();
         v.push(format!("{t}:{linhas:?}"));
@@ -421,4 +429,331 @@ async fn origem_viva_ou_link_e_recusada() {
     op.origem = link;
     let e = sincronizar(&amb.nucleo, &op, 1).await.unwrap_err();
     assert!(e.contains("não link"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fatias 2 e 3: equipe, memórias, configuração, drive (com os arquivos), envios, registro no
+// eventos.db, nó do PC (só leitura) e transcrições.
+// ---------------------------------------------------------------------------------------------
+
+fn escrever(p: &Path, conteudo: &[u8]) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, conteudo).unwrap();
+}
+
+/// O 10/12 (iguais nos dois lados) e o que cada lado fez depois, nas tabelas das fatias 2 e 3.
+async fn ambiente_fatias_2_3() -> (Amb, PathBuf, PathBuf, PathBuf) {
+    let amb = ambiente().await;
+    executar_na_origem(
+        &amb.origem,
+        &[
+            // 10/12.
+            "INSERT INTO funcionarios (id, slug, nome, criado_em, atualizado_em) VALUES (1, 'dev', 'Dev', 10, 10)",
+            "INSERT INTO memorias (id, titulo, conteudo, criado_em, atualizado_em) VALUES (1, 'm1', 'c1', 10, 10)",
+            "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('a', '1', 10)",
+            "INSERT INTO drive_arquivos (id, caminho, criado_em, atualizado_em) VALUES (1, 'x.txt', 10, 10)",
+            "INSERT INTO registro (id, email, via, acao, em) VALUES (1, 'leo@x', 'tela', 'abrir', 10)",
+            "INSERT INTO desktop_nos (id, email, slug, nome, token_hash, criado_em, atualizado_em) \
+             VALUES (1, 'leo@x', 'pc1', 'PC 1', 'h1', 10, 10)",
+            // Depois, só no antigo.
+            "INSERT INTO funcionarios (id, slug, nome, criado_em, atualizado_em) VALUES (2, 'qa', 'QA', 900, 900)",
+            "INSERT INTO memorias (id, titulo, conteudo, fonte_conversa_id, criado_em, atualizado_em) \
+             VALUES (2, 'm2', 'c2', 3, 900, 900)",
+            "UPDATE empresa_config SET valor = '2', atualizado_em = 900 WHERE chave = 'a'",
+            "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('b', 'x', 900)",
+            "INSERT INTO drive_arquivos (id, caminho, criado_em, atualizado_em) VALUES (2, 'y.txt', 900, 900)",
+            "INSERT INTO drive_versoes (id, arquivo_id, n, sha, tamanho, criado_em) VALUES (1, 2, 1, 'abc', 3, 900)",
+            "INSERT INTO envios (id, email, conversa_id, tipo, ref, marca, agente, sessao, texto, mandado_em, criado_em) \
+             VALUES (1, 'leo@x', 3, 'item', 2, 'm', 'claude', 's-3', 't', 905, 905)",
+            "INSERT INTO registro (id, email, via, acao, em) VALUES (2, 'leo@x', 'tela', 'fechar', 900)",
+            // O antigo trocou o token do PC 1 e pareou o PC 2.
+            "UPDATE desktop_nos SET token_hash = 'h9', nome = 'PC um', atualizado_em = 900 WHERE id = 1",
+            "INSERT INTO desktop_nos (id, email, slug, nome, token_hash, criado_em, atualizado_em) \
+             VALUES (2, 'leo@x', 'pc2', 'PC 2', 'h2', 900, 900)",
+            "INSERT INTO desktop_tarefas (id, no_id, email, titulo, pedido, estado, criado_em) VALUES \
+             (1, 2, 'leo@x', 'viva', 'p', 'pendente', 910), \
+             (2, 2, 'leo@x', 'feita', 'p', 'concluida', 911)",
+            "INSERT INTO rotinas_so (id, email, slug, nome, cron, criado_em, atualizado_em) \
+             VALUES (1, 'leo@x', 'r', 'R', '* * * * *', 1, 1)",
+            "INSERT INTO itens (id, email, texto, estado, conversa_id, anexos, criado_em, entregue_em) VALUES \
+             (4, 'leo@x', 'com anexo', 'entregue', 3, \
+              '[{\"nome\":\"a.png\",\"caminho\":\"/velho/anexos/leo/a.png\"}]', 990, 995)",
+        ],
+    )
+    .await;
+    executar_no_nucleo(
+        &amb.nucleo,
+        &[
+            "INSERT INTO funcionarios (id, slug, nome, criado_em, atualizado_em) VALUES (1, 'dev', 'Dev', 10, 10)",
+            "INSERT INTO memorias (id, titulo, conteudo, criado_em, atualizado_em) VALUES (1, 'm1', 'c1', 10, 10)",
+            "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('a', '1', 10), ('c', 'do corppane', 500)",
+            "INSERT INTO drive_arquivos (id, caminho, criado_em, atualizado_em) VALUES (1, 'x.txt', 10, 10)",
+            "INSERT INTO desktop_nos (id, email, slug, nome, token_hash, criado_em, atualizado_em) \
+             VALUES (1, 'leo@x', 'pc1', 'PC 1', 'h1', 10, 10)",
+            // As próprias do CorpPane, com números que o antigo também usou.
+            "INSERT INTO funcionarios (id, slug, nome, criado_em, atualizado_em) VALUES (2, 'ops', 'Ops', 600, 600)",
+            "INSERT INTO drive_arquivos (id, caminho, criado_em, atualizado_em) VALUES (2, 'z.txt', 600, 600)",
+        ],
+    )
+    .await;
+    executar_no_nucleo(
+        &amb.eventos,
+        &[
+            "INSERT INTO registro (id, email, via, acao, em) VALUES (1, 'leo@x', 'tela', 'abrir', 10)",
+            "INSERT INTO registro (id, email, via, acao, em) VALUES (2, 'ana@x', 'servidor', 'outra', 600)",
+        ],
+    )
+    .await;
+    // Arquivos: a cópia da pasta do antigo e das transcrições.
+    let midia = amb.raiz.join("midia");
+    let trans = amb.raiz.join("trans");
+    let dados = amb.raiz.join("nucleo-n2");
+    escrever(&midia.join("anexos/leo/a.png"), b"png do antigo");
+    escrever(&midia.join("anexos/.cache-mp3/x.mp3"), b"cache");
+    // Um arquivo que o serviço não lê na cópia do antigo.
+    let trancado = midia.join("anexos/leo/trancado.bin");
+    escrever(&trancado, b"segredo");
+    std::fs::set_permissions(
+        &trancado,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    escrever(&midia.join("drive/atual/x.txt"), b"x");
+    escrever(&midia.join("drive/atual/y.txt"), b"y");
+    escrever(&midia.join("drive/versoes/2/1-abc"), b"y v1");
+    escrever(&midia.join("wiki/principal/wiki/p.md"), b"# p");
+    escrever(&dados.join("drive/atual/x.txt"), b"x");
+    escrever(&trans.join("claude/proj/s-3.jsonl"), b"{\"a\":1}\n");
+    escrever(&trans.join("claude/proj/outra-sessao.jsonl"), b"{}\n");
+    escrever(&trans.join("claude/proj/s-3.txt"), b"nao");
+    (amb, midia, trans, dados)
+}
+
+fn opcoes_completas(amb: &Amb, midia: &Path, trans: &Path, dados: &Path) -> OpcoesSincronizar {
+    let mut op = opcoes(amb, false, false);
+    op.eventos = Some(amb.eventos.clone());
+    op.busca = Some(amb.busca.clone());
+    op.pasta_dados = Some(dados.to_path_buf());
+    op.midia = Some(midia.to_path_buf());
+    op.transcricoes = Some(trans.to_path_buf());
+    op.dados_antigo = Some("/velho".to_owned());
+    op
+}
+
+#[tokio::test]
+async fn fatias_2_e_3_tabelas_arquivos_e_transcricoes() {
+    let (amb, midia, trans, dados) = ambiente_fatias_2_3().await;
+    let mut op = opcoes_completas(&amb, &midia, &trans, &dados);
+
+    // Ensaio: relatório inteiro, nada gravado nem copiado.
+    op.ensaiar = true;
+    let r = sincronizar(&amb.nucleo, &op, 77).await.unwrap();
+    assert_eq!(r["confere"], true, "{r:#}");
+    assert_eq!(r["arquivos"]["tipos"]["anexos"]["importada"], 1, "{r:#}");
+    assert!(!dados.join("anexos/leo/a.png").exists());
+    assert_eq!(
+        um::<i64>(&amb.nucleo, "SELECT COUNT(*) FROM legado_anexos").await,
+        0
+    );
+
+    op.ensaiar = false;
+    let r = sincronizar(&amb.nucleo, &op, 78).await.unwrap();
+    assert_eq!(r["confere"], true, "{r:#}");
+
+    // Funcionário novo do antigo: o 2 é do CorpPane, ele vai para 2 + D.
+    let f = tab(&r, "funcionarios");
+    assert_eq!(
+        (f["adotada"].as_i64(), f["importada"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(f["ids_deslocados"], serde_json::json!([[2, 2 + D]]));
+    let qa: String = um(
+        &amb.nucleo,
+        &format!("SELECT slug FROM funcionarios WHERE id = {}", 2 + D),
+    )
+    .await;
+    assert_eq!(qa, "qa");
+    // Memória nova, com a conversa de origem no número novo.
+    let fonte: i64 = um(
+        &amb.nucleo,
+        "SELECT fonte_conversa_id FROM memorias WHERE id = 2",
+    )
+    .await;
+    assert_eq!(fonte, 3 + D);
+    // Configuração: chave natural; 'a' adotada e atualizada (o antigo mexeu por último), 'b' nova,
+    // 'c' do CorpPane intocada.
+    let c = tab(&r, "empresa_config");
+    assert_eq!(
+        (c["adotada"].as_i64(), c["importada"].as_i64()),
+        (Some(1), Some(1))
+    );
+    let a: String = um(
+        &amb.nucleo,
+        "SELECT valor FROM empresa_config WHERE chave = 'a'",
+    )
+    .await;
+    assert_eq!(a, "2");
+    let cc: String = um(
+        &amb.nucleo,
+        "SELECT valor FROM empresa_config WHERE chave = 'c'",
+    )
+    .await;
+    assert_eq!(cc, "do corppane");
+    // Drive: o arquivo 2 do antigo foi para 2 + D, e a versão e a pasta dela também.
+    let dv: i64 = um(
+        &amb.nucleo,
+        "SELECT arquivo_id FROM drive_versoes WHERE id = 1",
+    )
+    .await;
+    assert_eq!(dv, 2 + D);
+    assert_eq!(
+        std::fs::read(dados.join(format!("drive/versoes/{}/1-abc", 2 + D))).unwrap(),
+        b"y v1"
+    );
+    // Envios: satélite só leitura, com a conversa no número novo.
+    let ec: i64 = um(
+        &amb.nucleo,
+        "SELECT conversa_id FROM legado_envios WHERE id = 1",
+    )
+    .await;
+    assert_eq!(ec, 3 + D);
+    // Registro no eventos.db: o 1 adotado, o 2 do antigo deslocado (o 2 é de outra linha).
+    let g = tab(&r, "registro");
+    assert_eq!(
+        (g["adotada"].as_i64(), g["importada"].as_i64()),
+        (Some(1), Some(1))
+    );
+    let acao: String = um(
+        &amb.eventos,
+        &format!("SELECT acao FROM registro WHERE id = {}", 2 + D),
+    )
+    .await;
+    assert_eq!(acao, "fechar");
+    // PC 1: o nome vem, o token não; PC 2 entra revogado e sem token que autentique.
+    let (nome, token): (String, String) =
+        sqlx::query_as("SELECT nome, token_hash FROM desktop_nos WHERE id = 1")
+            .fetch_one(&amb.nucleo)
+            .await
+            .unwrap();
+    assert_eq!((nome.as_str(), token.as_str()), ("PC um", "h1"));
+    let (estado, token2): (String, String) =
+        sqlx::query_as("SELECT estado, token_hash FROM desktop_nos WHERE id = 2")
+            .fetch_one(&amb.nucleo)
+            .await
+            .unwrap();
+    assert_eq!(estado, "revogado");
+    assert_eq!(token2, "legado-revogado-desktop_nos-2");
+    // Tarefa do PC pendente no antigo não entra (o CorpPane a mandaria ao PC).
+    let t = tab(&r, "desktop_tarefas");
+    assert_eq!(t["motivos"]["vivo_no_antigo"], 1);
+    assert_eq!(t["importada"], 1);
+    // Tabelas fora, com motivo.
+    assert_eq!(r["fora"]["rotinas_so"]["linhas"], 1);
+    assert!(
+        r["fora"]["nuvem_chaves"]["motivo"]
+            .as_str()
+            .unwrap()
+            .contains("segredo")
+    );
+
+    // Arquivos: copiados, o do 10/12 adotado, o cache fora; o caminho do anexo reescrito.
+    assert_eq!(
+        std::fs::read(dados.join("anexos/leo/a.png")).unwrap(),
+        b"png do antigo"
+    );
+    assert!(!dados.join("anexos/.cache-mp3/x.mp3").exists());
+    assert_eq!(
+        r["arquivos"]["tipos"]["anexos"]["motivos"]["ilegivel_na_origem"], 1,
+        "{r:#}"
+    );
+    assert_eq!(
+        std::fs::read(dados.join("wiki/principal/wiki/p.md")).unwrap(),
+        b"# p"
+    );
+    let dr = &r["arquivos"]["tipos"]["drive"];
+    assert_eq!(
+        (dr["adotada"].as_i64(), dr["importada"].as_i64()),
+        (Some(1), Some(2))
+    );
+    let anexos: String = um(&amb.nucleo, "SELECT anexos FROM itens WHERE id = 4").await;
+    assert!(
+        anexos.contains(&format!("{}/anexos/leo/a.png", dados.display())),
+        "{anexos}"
+    );
+    // Transcrição: da conversa 3 (3 + D no CorpPane), a de outra sessão e o .txt fora.
+    let tr = &r["arquivos"]["tipos"]["transcricao"];
+    assert_eq!(
+        (tr["importada"].as_i64(), tr["pulada"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(r["arquivos"]["transcricoes_outra_extensao"], 1);
+    let caminho: String = um(
+        &amb.nucleo,
+        "SELECT caminho FROM legado_anexos WHERE tipo = 'transcricao'",
+    )
+    .await;
+    assert_eq!(
+        caminho,
+        format!("legado/transcricoes/{}/claude/proj/s-3.jsonl", 3 + D)
+    );
+    assert!(dados.join(&caminho).is_file());
+    let conv: i64 = um(
+        &amb.nucleo,
+        "SELECT conversa_id FROM legado_anexos WHERE tipo = 'transcricao'",
+    )
+    .await;
+    assert_eq!(conv, 3 + D);
+    // A busca se reconstruiu com as memórias novas.
+    assert_eq!(r["busca"]["ok"], true, "{r:#}");
+
+    // 2ª rodada sem mudança: nenhuma escrita, nada muda.
+    let antes = foto(&amb.nucleo).await;
+    let r = sincronizar(&amb.nucleo, &op, 79).await.unwrap();
+    assert_eq!(r["confere"], true, "{r:#}");
+    assert_eq!(r["escritas"], 0, "{r:#}");
+    assert_eq!(foto(&amb.nucleo).await, antes);
+
+    // Delta de arquivo: o antigo mudou o anexo (o CorpPane não): recopia. O antigo e o CorpPane
+    // mudaram a página da wiki: fica a do CorpPane.
+    escrever(&midia.join("anexos/leo/a.png"), b"png novo do antigo");
+    escrever(&midia.join("wiki/principal/wiki/p.md"), b"# p do antigo");
+    escrever(&dados.join("wiki/principal/wiki/p.md"), b"# p do corppane");
+    let r = sincronizar(&amb.nucleo, &op, 80).await.unwrap();
+    assert_eq!(r["confere"], true, "{r:#}");
+    assert_eq!(r["arquivos"]["tipos"]["anexos"]["atualizada"], 1, "{r:#}");
+    assert_eq!(
+        std::fs::read(dados.join("anexos/leo/a.png")).unwrap(),
+        b"png novo do antigo"
+    );
+    assert_eq!(r["arquivos"]["tipos"]["wiki"]["conflitos"], 1, "{r:#}");
+    assert_eq!(
+        std::fs::read(dados.join("wiki/principal/wiki/p.md")).unwrap(),
+        b"# p do corppane"
+    );
+    // E de novo: o conflito não volta e nada é escrito.
+    let r = sincronizar(&amb.nucleo, &op, 81).await.unwrap();
+    assert_eq!(r["escritas"], 0, "{r:#}");
+    assert_eq!(r["arquivos"]["tipos"]["wiki"]["conflitos"], 0, "{r:#}");
+}
+
+#[tokio::test]
+async fn rodada_que_caiu_entre_os_dois_bancos_readota_o_registro() {
+    let (amb, midia, trans, dados) = ambiente_fatias_2_3().await;
+    let op = opcoes_completas(&amb, &midia, &trans, &dados);
+    sincronizar(&amb.nucleo, &op, 78).await.unwrap();
+    // Simula a queda: o eventos.db confirmou, o mapa do núcleo não.
+    executar_no_nucleo(
+        &amb.nucleo,
+        &["DELETE FROM legado_mapa WHERE tabela = 'registro'"],
+    )
+    .await;
+    let r = sincronizar(&amb.nucleo, &op, 79).await.unwrap();
+    let g = tab(&r, "registro");
+    assert_eq!(
+        (g["adotada"].as_i64(), g["importada"].as_i64()),
+        (Some(2), Some(0)),
+        "{r:#}"
+    );
+    let n: i64 = um(&amb.eventos, "SELECT COUNT(*) FROM registro").await;
+    assert_eq!(n, 3);
 }

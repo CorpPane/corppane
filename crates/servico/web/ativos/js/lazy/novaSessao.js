@@ -4,7 +4,7 @@
 
 import { h, botao, limpar } from '../dom.js';
 import {
-  estado, souDonoOuAutorizado, atualizarSessao, emitir, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever,
+  estado, souDonoOuAutorizado, atualizarSessao, emitir, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever, rotuloNo,
 } from '../estado.js';
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
@@ -59,7 +59,7 @@ export function abrirNovaSessao(noPreferido) {
     alerta.textContent = 'Nenhuma máquina em que você seja dono ou autorizado. Pareie uma máquina primeiro.';
     btAbrir.disabled = true;
   }
-  limpar(selNo, nos.map((n) => h('option', { value: n.no }, `${txt(n.maquina) || n.no} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`)));
+  limpar(selNo, nos.map((n) => h('option', { value: n.no }, `${rotuloNo(n) || n.no} · ${ROTULO_CONEXAO[n.estado_conexao] || txt(n.estado_conexao)}`)));
   const inicial = nos.find((n) => n.no === noPreferido) || nos.find((n) => n.estado_conexao === 'conectado') || nos[0];
   if (inicial) selNo.value = inicial.no;
 

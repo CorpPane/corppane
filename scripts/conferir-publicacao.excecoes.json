@@ -16,7 +16,8 @@
     "maria_dev",
     "x",
     "user",
-    "runner"
+    "runner",
+    "anabela"
   ],
   "excecoes": [
     {
@@ -428,6 +429,16 @@
       "regra": "segredo_openai",
       "arquivo": "src/mascara.rs",
       "motivo": "Valor falso de teste: teste da máscara."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/desktop-core/tests/endereco_portal.rs",
+      "motivo": "Valor falso de teste: valida rejeicao de URL com usuario e senha em desktop_core."
+    },
+    {
+      "regra": "segredo_url_com_credencial",
+      "arquivo": "crates/servico/tests/operador_local.rs",
+      "motivo": "Valor falso de teste: confere redacao de credencial em URL e string de banco."
     }
   ]
 }

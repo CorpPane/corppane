@@ -1,0 +1,100 @@
+// Leo: a dúvida aberta da conversa aparece na própria conversa, logo acima do campo de
+// mensagem, com as opções para responder ali. Antes a sessão ficava "Esperando ok" sem nada
+// para responder nela (a dúvida só aparecia em Por ti › Dúvidas).
+// Carregado sob demanda por n3a-topo-conversa.js (0 B na Faixa 1).
+// CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero estilo inline.
+
+import { h, botao, limpar } from '../dom.js';
+import { revelarEm } from '../revelar.js';
+import { estado, duvidaAberta, podeEscrever, respostaDuvida, emitir } from '../estado.js';
+import { opcoesDaDuvida } from '../vistas.js';
+import { api, mensagemAmigavel } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { txt } from '../util.js';
+
+/** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
+export function ecoRespostaDuvida(d) {
+  const r = respostaDuvida.get(String(d.id));
+  return r && !r.ok ? h('p.perm-nota', { role: 'status', 'data-enviando': '1' }, `Resposta enviada: ${r.resp}`) : null;
+}
+
+/**
+ * : responde a dúvida com eco na hora (aqui e em Por ti, que carrega este módulo no clique).
+ * Enquanto a API não volta, o cartão mostra "Resposta enviada" sem botões; com o ok ele some, e com
+ * erro volta como estava. `refazer` redesenha o cartão. Fora da Faixa 1.
+ */
+export async function responderDuvidaNaTela(d, resp, refazer) {
+  const id = String(d.id);
+  const r = respostaDuvida.get(id);
+  if (!resp || (r && !r.ok)) return;
+  respostaDuvida.set(id, { resp, ok: false, em: Date.now() });
+  refazer();
+  try {
+    await api.orqResponderDuvida(d.id, { resposta: resp });
+    respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+    d.respondida = true;
+    d.estado = 'respondida';
+    avisar('Dúvida respondida.');
+    emitir('orq-estado');
+    emitir('contador');
+  } catch (e) {
+    respostaDuvida.delete(id);
+    avisar(mensagemAmigavel(e), 'erro');
+  }
+  refazer();
+}
+
+/** Dúvidas abertas da conversa `conversaId`, da mais antiga para a mais nova. */
+export function duvidasAbertasDaConversa(conversaId, lista = estado.orqDuvidas) {
+  const cid = conversaId === undefined || conversaId === null ? '' : String(conversaId);
+  if (!cid || cid === '0' || !Array.isArray(lista)) return [];
+  return lista
+    .filter((d) => d && duvidaAberta(d) && String(d.conversa_id) === cid)
+    .sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+function cartaoDuvidaConversa(d, aoMudar) {
+  const id = d.id;
+  const pergunta = h('div.duv-pergunta');
+  revelarEm(pergunta, txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição'));
+  // : no clique o cartão vira "Resposta enviada" sem botões; some quando a API confirma.
+  const eco = ecoRespostaDuvida(d);
+  const escreve = podeEscrever() && !eco;
+  const campo = h('input.campo', {
+    type: 'text',
+    placeholder: 'Responder diretamente…',
+    'aria-label': `Resposta para a dúvida #${id}`,
+  });
+  const enviar = (valor) => responderDuvidaNaTela(d, String(valor ?? campo.value).trim(), aoMudar);
+  const ops = opcoesDaDuvida(d.opcoes);
+  return h('article.cartao.permissao.duvida', { 'data-duvida': String(id), 'aria-busy': eco ? 'true' : 'false' },
+    h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),
+    pergunta,
+    eco,
+    escreve && ops.length
+      ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
+      : null,
+    escreve
+      ? h('div.acoes.duv-acoes', campo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
+      : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
+  );
+}
+
+/**
+ * Mostra no `alvo` as dúvidas abertas da conversa `conversaId` (ou o esconde, sem nenhuma).
+ * Só refaz o conteúdo quando a lista muda. Devolve quantas dúvidas mostra.
+ */
+export function atualizarDuvidaConversa(alvo, conversaId) {
+  if (!alvo) return 0;
+  const lista = duvidasAbertasDaConversa(conversaId);
+  const assin = `${conversaId ?? ''}|${lista.map((d) => d.id).join(',')}`;
+  if (alvo.__assinDuvida === assin) return lista.length;
+  alvo.__assinDuvida = assin;
+  alvo.hidden = lista.length === 0;
+  const refazer = () => {
+    alvo.__assinDuvida = '';
+    atualizarDuvidaConversa(alvo, conversaId);
+  };
+  limpar(alvo, ...lista.map((d) => cartaoDuvidaConversa(d, refazer)));
+  return lista.length;
+}

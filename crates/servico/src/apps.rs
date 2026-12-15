@@ -137,6 +137,10 @@ fn exigir_humano_e_nucleo<'a>(
 /// Resolve o domínio base de apps (`hospedagem_config.dominio_apps` → `cfg.apps.dominio_apps`).
 async fn dominio_apps_efetivo(srv: &Srv, nucleo: &NucleoDominio) -> Option<String> {
     if let Ok(Some(hc)) = nucleo.c4.obter_hospedagem_config().await {
+        // Modo caminho: não há subdomínio de app, nem o do `[apps]` da configuração.
+        if hc.host_hospedagem.is_some() {
+            return None;
+        }
         let d = hc.dominio_apps.trim().to_ascii_lowercase();
         if !d.is_empty() {
             return Some(d);
@@ -148,6 +152,27 @@ async fn dominio_apps_efetivo(srv: &Srv, nucleo: &NucleoDominio) -> Option<Strin
         .as_deref()
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty())
+}
+
+/// : host da hospedagem por caminho gravada (`None` no modo subdomínio).
+async fn host_caminho(nucleo: &NucleoDominio) -> Option<String> {
+    nucleo
+        .c4
+        .obter_hospedagem_config()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|hc| hc.host_hospedagem)
+}
+
+/// : no modo caminho, o app abre em `https://<host>/<slug>/` (origem `https://<host>`).
+fn endereco_no_caminho(v: &mut Value, host: &str) {
+    if let Some(slug) = v["slug"].as_str().map(str::to_owned) {
+        let url = format!("https://{host}/{slug}/");
+        v["url"] = json!(url);
+        v["url_isolada"] = json!(url);
+        v["origem_app"] = json!(format!("https://{host}"));
+    }
 }
 
 /// Extrai o host (sem porta) de uma origem `http(s)://host[:porta]`.
@@ -368,6 +393,11 @@ async fn listar_apps(
         }
     }
 
+    if let Some(host) = host_caminho(nucleo).await {
+        for v in &mut apps {
+            endereco_no_caminho(v, &host);
+        }
+    }
     let origens_permitidas = origens_permitidas_resposta(&srv, dominio_apps.as_deref(), &slugs);
 
     Ok((
@@ -496,6 +526,22 @@ struct CorpoEmitirBilhete {
 }
 
 async fn emitir_bilhete(
+    srv: State<Arc<Srv>>,
+    ident: Extension<Identidade>,
+    cred: Extension<Credencial>,
+    app_slug: AxumPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let alvo = app_slug.0.clone();
+    let r = emitir_bilhete_dentro(srv, ident, cred, app_slug, cab, corpo).await;
+    if let Err(e) = &r {
+        crate::api::registrar_recusa_bilhete("app", &alvo, e);
+    }
+    r
+}
+
+async fn emitir_bilhete_dentro(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
@@ -509,12 +555,31 @@ async fn emitir_bilhete(
     let req: CorpoEmitirBilhete = parsear_json_corpo(&corpo)?;
 
     let slug = app_slug.trim().to_ascii_lowercase();
+    // : no modo caminho o destino é `https://<host>/<app>/` e a troca é em
+    // `/<app>/_nucleo/entrar`; app embutido (CHIPS) não existe nesse modo.
+    let caminho = host_caminho(nucleo).await;
+    if caminho.is_some() && req.modo_embutido {
+        return Err(ErroApi::novo(
+            400,
+            "hospedagem.embutido_indisponivel",
+            "App embutido não existe na hospedagem por caminho.",
+            false,
+        ));
+    }
     let dominio_apps = dominio_apps_efetivo(&srv, nucleo).await;
-    let Some((host_fqdn, origem_app, base_url)) = resolver_destino_app(
-        &slug,
-        dominio_apps.as_deref(),
-        &srv.cfg.origens_apps_permitidas,
-    ) else {
+    let destino = match caminho.as_deref() {
+        Some(h) => Some((
+            h.to_owned(),
+            format!("https://{h}"),
+            format!("https://{h}/{slug}/"),
+        )),
+        None => resolver_destino_app(
+            &slug,
+            dominio_apps.as_deref(),
+            &srv.cfg.origens_apps_permitidas,
+        ),
+    };
+    let Some((host_fqdn, origem_app, base_url)) = destino else {
         return Err(ErroApi::novo(
             503,
             "hospedagem.dominio_apps_ausente",
@@ -535,7 +600,7 @@ async fn emitir_bilhete(
 
     let entrada = EntradaEmitirBilhete {
         tipo_alvo: TipoAlvoBilhete::App,
-        alvo_slug: slug,
+        alvo_slug: slug.clone(),
         host_exato_destino: host_fqdn,
         caminho_relativo,
         pessoa: ator.pessoa.clone(),
@@ -555,6 +620,10 @@ async fn emitir_bilhete(
         .await
         .map_err(erro_c4_para_api)?;
 
+    let url_troca = match caminho.as_deref() {
+        Some(h) => format!("https://{h}/{slug}/_nucleo/entrar"),
+        None => format!("https://{}/_nucleo/entrar", emitido.host_destino),
+    };
     let destino_url = if emitido.caminho_relativo == "/" {
         base_url
     } else {
@@ -571,6 +640,7 @@ async fn emitir_bilhete(
             "ok": true,
             "bilhete": emitido.bilhete_claro.expor(),
             "destino_url": destino_url,
+            "url_troca": url_troca,
             "origem_app": origem_app,
             "host_destino": emitido.host_destino,
             "caminho_relativo": emitido.caminho_relativo,

@@ -201,6 +201,7 @@ fn opcoes_upload_folga() -> OpcoesReservaUploadRepo {
         teto_drive_custom: None,
         nome_arquivo: Some("relatorio.txt".to_owned()),
         arquivo_local_id: None,
+        teto_ocupacao_volume_pct: None,
     }
 }
 
@@ -753,6 +754,7 @@ async fn uploads_fluxo_completo_seguranca_expiracao_e_teto_global_disco() -> Res
         teto_drive_custom: None,
         nome_arquivo: Some("grande.bin".to_owned()),
         arquivo_local_id: None,
+        teto_ocupacao_volume_pct: None,
     };
     let pedido_grande = pedido_upload_drive("ana", Some("dev-1"), "docs/grande.bin", 1024 * 1024);
     let err_507 = repo
@@ -764,7 +766,58 @@ async fn uploads_fluxo_completo_seguranca_expiracao_e_teto_global_disco() -> Res
             &aditivas,
         )
         .await;
-    assert_eq!(err_507.err().map(|e| e.status), Some(507));
+    let err_507 = err_507
+        .err()
+        .ok_or("disco a 86% recusa com o teto de 85%")?;
+    assert_eq!(err_507.status, 507);
+    assert_eq!(err_507.codigo, "armazenamento.espaco_insuficiente");
+    assert!(err_507.mensagem.contains("85%"), "{}", err_507.mensagem);
+    assert!(
+        err_507.mensagem.contains("86% ocupado"),
+        "{}",
+        err_507.mensagem
+    );
+    let det = err_507.detalhes.as_deref().ok_or("detalhes da ocupação")?;
+    assert_eq!(det["ocupado_pct"], 86);
+    assert_eq!(det["teto_ocupacao_pct"], 85);
+
+    // Leo: a instalação cujo volume é o disco inteiro da máquina sobe o teto; o mesmo
+    // disco a 86% passa com 95%, e o teto acima de 98% fica em 98% (disco a 99% recusa).
+    let mut opcoes_teto_95 = opcoes_disco_cheio.clone();
+    opcoes_teto_95.teto_ocupacao_volume_pct = Some(95);
+    let s_95 = repo
+        .iniciar_upload(
+            &ctx,
+            &pedido_upload_drive("ana", Some("dev-1"), "docs/teto95.bin", 1024 * 1024),
+            &opcoes_teto_95,
+            AGORA_BASE + 11,
+            &aditivas,
+        )
+        .await?;
+    repo.cancelar_upload_cas(&s_95.upload_id, "ana", Some("dev-1"))
+        .await?;
+    let mut opcoes_99 = opcoes_disco_cheio.clone();
+    opcoes_99.usado_atual_bytes = 99 * 1024 * 1024 * 1024 - 1;
+    opcoes_99.teto_ocupacao_volume_pct = Some(100);
+    let err_99 = repo
+        .iniciar_upload(
+            &ctx,
+            &pedido_upload_drive("ana", Some("dev-1"), "docs/teto100.bin", 1024),
+            &opcoes_99,
+            AGORA_BASE + 12,
+            &aditivas,
+        )
+        .await
+        .err()
+        .ok_or("teto acima de 98% fica em 98%")?;
+    assert_eq!(err_99.status, 507);
+    assert_eq!(
+        err_99
+            .detalhes
+            .as_deref()
+            .map(|d| d["teto_ocupacao_pct"].clone()),
+        Some(serde_json::json!(98))
+    );
 
     // Expiração por ociosidade (30 min sem PATCH) e recuo de relógio fail-closed.
     let p_ocioso = pedido_upload_drive("ana", Some("dev-1"), "docs/ocioso.txt", 100);

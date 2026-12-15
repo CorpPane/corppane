@@ -5,7 +5,7 @@ import { revelarEm, segmentar, lerPonteiro, ROTULO_TIPO } from './revelar.js';
 import { criarAvatar } from './avatar.js';
 import {
   estado, ouvir, emitir, registrarPermissao, contarPendentes, pendente,
-  logado, aindaValido, sinalAreaAtual, ehSoApps, podeEscrever, eventoDeOutraArea,
+  logado, aindaValido, sinalAreaAtual, ehSoApps, podeEscrever, eventoDeOutraArea, nomeMaquina,
 } from './estado.js';
 import { Intencao, ErroApi, mensagemAmigavel, enc, api } from './api.js';
 import {
@@ -76,11 +76,6 @@ export function criarCartaoPermissao(reg, contexto = 'conversa') {
 
 function rotuloTipoOpcao(t) {
   return { permitir_uma_vez: 'Permitir uma vez', permitir_sempre: 'Permitir sempre', negar_uma_vez: 'Negar uma vez', negar_sempre: 'Negar sempre' }[t] || '';
-}
-
-function nomeMaquina(noId) {
-  const n = estado.nos.find((x) => x && x.no === noId);
-  return (n && txt(n.maquina)) || txt(noId);
 }
 
 function montar(el, reg) {
@@ -273,11 +268,7 @@ function tratarSemEfeito(reg, motivo, opcao) {
   }
 }
 
-/**
- * C-F2 / M-1: só entra o pendente de sessão da área ativa. O servidor filtra por `?area=`
- * (C-B4) e a tela confere de novo: rótulo de outra área sai sempre; com a lista de sessões
- * carregada, a sessão do pedido tem de estar nela (as de outra área nunca entram).
- */
+/** C-F2 / M-1: só o pendente de sessão da área ativa (o servidor filtra e a tela confere de novo). */
 export function pendenteDaArea(p) {
   if (!p || typeof p.pedido !== 'string' || typeof p.sessao !== 'string' || !p.sessao) return false;
   if (eventoDeOutraArea(p.sessao, p)) return false;

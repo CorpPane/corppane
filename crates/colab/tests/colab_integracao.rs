@@ -178,7 +178,12 @@ async function main() {{
   if (cmd === 'download') {{
     const rem = rest[rest.length - 2] || '';
     const localDest = rest[rest.length - 1];
-    if (modo === 'dl_fatiado') {{
+    if (modo === 'dl_fatiado_sem_parte' && rem.endsWith('_0001.bin')) {{
+      // Sai 0 sem gravar a parte: a leitura local da parte falha na remontagem.
+      process.stdout.write('[colab] Downloaded.\n');
+      process.exit(0);
+    }}
+    if (modo === 'dl_fatiado' || modo === 'dl_fatiado_sem_parte') {{
       if (rem.endsWith('_0000.bin')) fs.writeFileSync(localDest, 'parte_um_');
       else if (rem.endsWith('_0001.bin')) fs.writeFileSync(localDest, 'parte_dois\n');
       else fs.writeFileSync(localDest, 'desconhecido');
@@ -198,7 +203,7 @@ async function main() {{
       process.stderr.write('SHA-256 divergente: aaa != bbb\n');
       process.exit(1);
     }}
-    if (modo === 'dl_fatiado') {{
+    if (modo === 'dl_fatiado' || modo === 'dl_fatiado_sem_parte') {{
       const fIdx = rest.indexOf('-f');
       const fPath = fIdx >= 0 ? (rest[fIdx + 1] || '') : '';
       const m = path.basename(fPath).match(/^probe_dl_(.+)\.py$/);
@@ -988,6 +993,43 @@ fn parsers_e_reconciliador_distinguem_corppane_vs_externas() {
     );
 }
 
+/// DeepSeek 1214 #33: registro casado pelo nome com uma sessão viva de endpoint diferente fica só
+/// em `ativas_saudaveis`; antes ia também para `registros_ja_encerrados`, e o reconciliador
+/// marcaria como encerrada uma execução que está rodando.
+#[test]
+fn reconciliacao_registro_casado_pelo_nome_nao_sai_como_ja_encerrado() {
+    let agora = 10_000_000i64;
+    let sessoes = vec![nucleo_colab::SessaoRemotaColab {
+        nome: "cp-1".to_owned(),
+        endpoint: "m-s-novo".to_owned(),
+        hardware: "T4".to_owned(),
+        shape: String::new(),
+        variant: String::new(),
+        status: None,
+        sem_estado_local: false,
+    }];
+    let regs = vec![RegistroSessaoGerenciada {
+        execucao_id: "cex_1".to_owned(),
+        sessao_colab: "cp-1".to_owned(),
+        endpoint_remoto: "m-s-antigo".to_owned(),
+        iniciada_em_ms: agora - 120_000,
+        teto_total_s: 1800,
+        processo_local_vivo: true,
+    }];
+
+    let plano = planejar_reconciliacao_orfas(&sessoes, &regs, agora);
+    assert_eq!(plano.ativas_saudaveis.len(), 1);
+    assert_eq!(
+        plano.ativas_saudaveis[0].execucao_id.as_deref(),
+        Some("cex_1")
+    );
+    assert!(
+        plano.registros_ja_encerrados.is_empty(),
+        "execução viva marcada como encerrada: {:?}",
+        plano.registros_ja_encerrados
+    );
+}
+
 // =========================================================================
 // 4. OAuth LinkCodigoColado (PKCE S256 + SSRF R12 + zero redirects)
 // =========================================================================
@@ -1713,6 +1755,51 @@ async fn executor_upload_fatiado_download_stop_garantido_e_reconciliador() {
         .collect();
     assert_eq!(
         cmds_dl,
+        vec![
+            "new", "exec", "exec", "download", "download", "exec", "stop"
+        ]
+    );
+    // Lyber 1214 #17: parte que não chega ao disco falha a remontagem e limpa como a falha do
+    // download: sem destino parcial e com o `exec` que apaga as partes no Colab.
+    fs::write(&log_path, "").unwrap();
+    fs::write(&mode_path, "dl_fatiado_sem_parte").unwrap();
+    let destino_sem_parte = area.join("out").join("resultado_sem_parte.bin");
+    let mut ped_sem_parte = PedidoExecucaoColab::simples(
+        "principal",
+        AceleradorColab::T4,
+        FonteScriptColab::CodigoInline("print('dl')".to_owned()),
+    );
+    ped_sem_parte.saidas.push(ArquivoDownloadColab {
+        remoto: "/content/grande.bin".to_owned(),
+        local: destino_sem_parte.clone(),
+    });
+    let res_sem_parte = exec
+        .executar(
+            &cred,
+            &ped_sem_parte,
+            &PoliticaSegredosColab::nova(Some(area.clone())),
+            &[],
+            None,
+        )
+        .await;
+    assert!(res_sem_parte.is_err(), "parte ausente tem de falhar");
+    assert!(
+        !destino_sem_parte.exists(),
+        "o destino parcial não pode ficar"
+    );
+    let cmds_sem_parte: Vec<String> = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["cmd"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        cmds_sem_parte,
         vec![
             "new", "exec", "exec", "download", "download", "exec", "stop"
         ]

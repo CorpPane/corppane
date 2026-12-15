@@ -59,34 +59,43 @@ O texto de cada `OFL.txt` está em `THIRD-PARTY-NOTICES.md` (gerado por `scripts
 ## Atestação de chave Android: fontes públicas
 
 - **Raízes de atestação de hardware do Google:** `https://android.googleapis.com/attestation/root`, baixadas em 06/12/2026. O endpoint devolve um JSON com dois PEM, e os dois foram fixados como constantes em `crates/clientes-nativos/src/atestacao_android.rs`. Cada um foi conferido com `openssl verify` (autoassinado) e tem o SHA-256 do DER escrito ao lado:
-  - **RSA-4096**, `serialNumber=f92009e853b6b045`, de 20/03/2022 a 15/03/2042. SHA-256 `cedb1cb6dc896ae5ec797348bce9286753c2b38ee71ce0fbe34a9a1248800dfc`.
-  - **EC P-384**, `CN=Key Attestation CA1, OU=Android, O=Google LLC, C=US`, de 17/07/2025 a 15/07/2035. SHA-256 `6d9db4ce6c5c0b293166d08986e05774a8776ceb525d9e4329520de12ba4bcc0`.
+ - **RSA-4096**, `serialNumber=f92009e853b6b045`, de 20/03/2022 a 15/03/2042. SHA-256 `cedb1cb6dc896ae5ec797348bce9286753c2b38ee71ce0fbe34a9a1248800dfc`.
+ - **EC P-384**, `CN=Key Attestation CA1, OU=Android, O=Google LLC, C=US`, de 17/07/2025 a 15/07/2035. SHA-256 `6d9db4ce6c5c0b293166d08986e05774a8776ceb525d9e4329520de12ba4bcc0`.
 
-  A validade de cada raiz também é constante: fora dela, a raiz não vale. O `portal-testes/nivel3-atestacao.test.mjs` refaz o SHA-256 e a validade a partir do PEM com o `crypto` do Node.
+ A validade de cada raiz também é constante: fora dela, a raiz não vale. O `portal-testes/nivel3-atestacao.test.mjs` refaz o SHA-256 e a validade a partir do PEM com o `crypto` do Node.
 - **Lista de revogação:** `https://android.googleapis.com/attestation/status`, um JSON `{"entries": {"<série em hex minúsculo, sem zeros à esquerda>": {"status", "reason"}}}`, com `cache-control: max-age=86400`. Em 06/12/2026 tinha 1.848 entradas e ~190 KiB.
 - **Formato da `KeyDescription`** (`1.3.6.1.4.1.11129.2.1.17`) e das tags da `AuthorizationList`: documentação pública do Android Key Attestation (KeyMint/Keymaster).
 
 ## Símbolos dos agentes
 
-**Arquivos:** `crates/servico/web/ativos/js/lazy/simbolos-agentes.js`, `crates/servico/web/ativos/css/lazy/simbolos-agentes.css`, `portal-testes/simbolos-agentes.test.mjs`.
+**Arquivos:** `crates/servico/web/ativos/js/lazy/simbolos-agentes.js`, `crates/servico/web/ativos/css/lazy/simbolos-agentes.css`, `portal-testes/simbolos-agentes.test.mjs`, `scripts/avisos-de-terceiros.mjs` e `THIRD-PARTY-NOTICES.md` (seção "Símbolos dos agentes no portal web").
 
-**Opção (A), em uso: glifos próprios.**
+**Opção (A): glifos próprios (padrão até 15/12/2026; hoje reserva).**
 - Desenhados à mão para este repositório (caminhos SVG num quadro de 24 × 24), sem partir de arquivo de terceiro.
 - Nenhum reproduz logotipo:
-  - Claude: "C" com um ponto.
-  - Codex: prompt `>_`.
-  - Grok: "G".
-  - opencode: chaves `{ }`.
-  - Antigravity: disco acima de uma curva.
-  - Gemini: o sinal dos gêmeos (♊), de uso comum.
-  - DeepSeek: lupa com onda.
-  - Desconhecido: rosto de robô genérico.
+ - Claude: "C" com um ponto.
+ - Codex: prompt `>_`.
+ - Grok: "G".
+ - opencode: chaves `{ }`.
+ - Antigravity: disco acima de uma curva.
+ - Gemini: o sinal dos gêmeos (♊), de uso comum.
+ - DeepSeek: lupa com onda.
+ - Desconhecido: rosto de robô genérico.
 - O nome de cada agente aparece só como texto ao lado e no nome acessível. É uso nominativo, para dizer qual agente roda.
 - Licença: a do repositório.
 
-**Opção (B): símbolo oficial. Vazia: nenhum dono tem fonte com licença clara de redistribuição.**
-- Pesquisa feita em 08/12/2026. `OFICIAIS` fica vazio e (B) cai em (A) para todo id.
-- Para incluir um símbolo: registrar aqui a linha `simbolos-agentes <id>: <URL do arquivo> — licença <nome e URL>`. O teste exige essa linha.
+**Opção (B): símbolo oficial. Em uso desde 15/12/2026 (Leo, via: "símbolo antigravity, claude e outros não está correto").**
+- Fonte: as versões mono de `@lobehub/icons-static-svg@1.107.0` (pacote npm, licença MIT, repositório <https://github.com/lobehub/lobe-icons>, "Copyright (c) 2023 LobeHub"). Tarball baixado do registro e conferido pelo `integrity` (sha512) e pelo `shasum` (`898a14d4cb24ddb49a1217e3983d33b536dab38d`) que o registro publica.
+- Copiado: só o atributo `d` do único `<path>` de cada `icons/<id>.svg`, sem modificação, em `OFICIAIS` (viewBox 24, `fill-rule`/`clip-rule` `evenodd`, cor `currentColor`). O Claude leva o tom da marca (`#d97757`, `#e08c70` no tema escuro) pelo CSS, como a Ratoeira.
+- A licença MIT cobre os arquivos do pacote, não a marca. As marcas continuam dos donos (tabela abaixo) e aparecem só para dizer qual agente roda, sempre ao lado do nome em texto. A diretriz da OpenAI e a da Anomaly (opencode) restringem o uso do logotipo (a da opencode proíbe pôr outras palavras ao lado). Isso foi avisado na entrega do; a decisão de usar é do Leo. O texto MIT vai em `THIRD-PARTY-NOTICES.md`.
+- (A) segue de reserva para id sem símbolo oficial e para `<html data-simbolos-agentes="proprio">`.
+- simbolos-agentes claude: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/claude.svg> (sha256 `365a70a7eb3956d9b9a96086058ebe04e1dbd8e291a756ad964e8a283fbd6d38`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes codex: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/codex.svg> (sha256 `d08b4e824cd6727e89617f59e4737273ff53e44c1da849d016dd64dfd08b33e1`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes grok: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/grok.svg> (sha256 `9175fc90c22655160231976c849f25a03b888d7cc0e04c5f1b987b659bb07c95`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes opencode: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/opencode.svg> (sha256 `7cfa6e9d6726f7c9fa26c7d9aef0dfec52d20a137380454340f30f12ccbfd302`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes antigravity: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/antigravity.svg> (sha256 `43f551fd125c17fb54c8c74eb461924fb97f32bb64ac89f73bb73852753a6461`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes gemini: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/gemini.svg> (sha256 `87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
+- simbolos-agentes deepseek: <https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/deepseek.svg> (sha256 `8f9443e351b6dacce71871790201b799d92e8bf96a45ef79aeb5e9bf4db423e2`) — licença MIT <https://github.com/lobehub/lobe-icons/blob/master/LICENSE>
 
 | Dono (agente) | Diretriz de marca | O que diz | Arquivo com licença de redistribuição |
 |---|---|---|---|
@@ -98,10 +107,10 @@ O texto de cada `OFL.txt` está em `THIRD-PARTY-NOTICES.md` (gerado por `scripts
 | Anomaly (opencode) | <https://opencode.ai/brand> | "OpenCode and the OpenCode logo are trademarks of Anomaly." "Do not put other words next to the logo." Só autoriza o selo "Works with"/"Built with". | A licença MIT do código (<https://github.com/sst/opencode>) não cobre a marca. Nosso uso põe o nome ao lado do símbolo, o que a diretriz proíbe. |
 
 - **Simple Icons** (<https://github.com/simple-icons/simple-icons>): tem `claude`, `anthropic`, `googlegemini`, `deepseek` e `opencode`.
-  - A licença CC0 1.0 diz "No trademark or patent rights held by Affirmer are waived".
-  - O DISCLAIMER.md diz "that doesn't mean to imply that all icons within the project are also CC0" e pede ao usuário "seek the correct permissions".
-  - Não serve como fonte para (B).
-- Nada foi copiado de site, de pacote de ícones nem do Orquestrador antigo.
+ - A licença CC0 1.0 diz "No trademark or patent rights held by Affirmer are waived".
+ - O DISCLAIMER.md diz "that doesn't mean to imply that all icons within the project are also CC0" e pede ao usuário "seek the correct permissions".
+ - Não serve como fonte para (B).
+- Até 15/12/2026 nada foi copiado de site, de pacote de ícones nem do Orquestrador antigo. Desde então, só os SVG da opção (B) acima.
 
 ## Componentes
 
@@ -112,10 +121,13 @@ Pacote raiz do espaço de trabalho: `motor` (`src/`, `tests/`). Demais membros:
 - `crates/ajudante`
 - `crates/ajudante-fio`
 - `crates/arquivos-eventos`
+- `crates/atualizacao`
 - `crates/clientes-nativos`
 - `crates/codemode`
 - `crates/colab`
 - `crates/conectores`
+- `crates/desktop-core`
+- `crates/desktop-win32`
 - `crates/equipe`
 - `crates/falha-disco`
 - `crates/fundacao`
@@ -127,6 +139,7 @@ Pacote raiz do espaço de trabalho: `motor` (`src/`, `tests/`). Demais membros:
 - `crates/navegadores`
 - `crates/nucleo-redesenho`
 - `crates/nuvem-arquivos`
+- `crates/recusa`
 - `crates/regras`
 - `crates/segredo`
 - `crates/servico`

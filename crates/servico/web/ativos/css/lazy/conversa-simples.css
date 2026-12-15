@@ -1,0 +1,110 @@
+/* Leo · Vista Simplificada da conversa (lazy; vem com o topo da conversa).
+   A trilha e o raciocínio saem do fluxo; cada turno tem uma faixa compacta de altura fixa
+   (não empurra o texto quando a ação atual muda). Tokens do tema, zero estilo inline,
+   textos >= 13px, alvo de toque >= 40px no celular. */
+
+/* botão da vista no topo: texto só com espaço no painel (o painel pode ter 350 px num monitor largo) */
+.n3a-vista-txt { display: none; }
+@container conversa (min-width: 621px) {
+  .n3a-vista-txt { display: inline; }
+}
+
+.linha-tempo.cs-simples > .cs-oculto { display: none; }
+
+.cs-faixa { display: flex; min-width: 0; }
+
+.cs-faixa-bt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  color: var(--texto-2);
+  font-family: inherit;
+  font-size: var(--t-apoio);
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+.cs-faixa-bt:hover { border-color: var(--linha-botao); color: var(--texto); }
+.cs-faixa.cs-expandida .cs-faixa-bt { border-color: var(--linha-botao); color: var(--texto); }
+
+.cs-ico { display: inline-flex; flex: none; color: var(--apagado); }
+.cs-ico .icone-svg { width: 14px; height: 14px; }
+
+.cs-spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--linha-botao);
+  border-top-color: var(--marca);
+  animation: csGirar 0.9s linear infinite;
+}
+@keyframes csGirar { to { transform: rotate(360deg); } }
+
+.cs-acoes {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.cs-acao {
+  flex: 0 1 auto;
+  min-width: 4ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* a mais nova (a da direita) encolhe por último */
+.cs-acao:last-child { flex-shrink: 0.25; }
+.cs-acao + .cs-acao::before { content: '·'; padding: 0 7px; color: var(--apagado); }
+.cs-faixa.cs-rodando .cs-acao { color: var(--texto); }
+.cs-cod {
+  font-family: var(--f-mono);
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  background: none;
+  padding: 0;
+}
+
+.cs-mais {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--painel);
+  border: 1px solid var(--linha);
+  color: var(--texto-2);
+  font-variant-numeric: tabular-nums;
+}
+.cs-ver { flex: none; color: var(--marca-texto); font-weight: 600; }
+.cs-mais.cs-estreito { display: none; }
+
+/* trilha aberta pela faixa: um recuo e um traço para ler como parte do mesmo turno */
+.linha-tempo.cs-simples > .cs-aberto:not(.cs-faixa) {
+  margin-left: 14px;
+  box-shadow: -8px 0 0 -6px var(--linha-botao);
+}
+
+@container conversa (max-width: 620px) {
+  .cs-faixa-bt { height: 40px; }
+  .cs-ver { display: none; }
+  /* no celular, só a ação mais nova; o "+N" estreito conta as outras */
+  .cs-acao:not(:last-child) { display: none; }
+  .cs-acao + .cs-acao::before { content: none; }
+  .cs-mais.cs-largo { display: none; }
+  .cs-mais.cs-estreito { display: inline; }
+  .linha-tempo.cs-simples > .cs-aberto:not(.cs-faixa) { margin-left: 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-spin { animation: none; border-top-color: var(--marca); }
+  .cs-faixa-bt { transition: none; }
+}

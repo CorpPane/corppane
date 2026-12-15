@@ -817,7 +817,7 @@ export class MundoN4 {
     }
     if (c === '/api/v1/config/agentes/consumo') {
       const porModelo = /agrupar=modelo/.test(busca);
-      return ok({ de: '01/12', ate: '05/12', total: { turnos: 120, sessoes: 14 }, linhas: porModelo
+      return ok({ de: '01/12', ate: '05/12', total: { turnos: 120, sessoes: 14 }, custos: [{ moeda: 'USD', custo_micros: 8400000 }], semanal_20x: { usd: 2100, fonte: 'config', calibrado_em: null }, linhas: porModelo
         ? [{ chave: 'claude-opus-5-5', turnos: 80, sessoes: 9, tokens_entrada: 900000, tokens_saida: 120000, participacao_pct: 66.7 }, { chave: 'gemini-3', turnos: 40, sessoes: 5, tokens_entrada: 300000, tokens_saida: 40000, participacao_pct: 33.3 }]
         : [{ chave: '@dev', turnos: 70, sessoes: 8, tokens_entrada: 700000, tokens_saida: 90000, participacao_pct: 58.3 }, { chave: '@front-ui', turnos: 50, sessoes: 6, tokens_entrada: 500000, tokens_saida: 70000, participacao_pct: 41.7 }] });
     }
@@ -1169,18 +1169,25 @@ export class MundoN4 {
     if (c === '/api/v1/config/roteador' && metodo === 'PUT') return ok({});
     if (c === '/api/v1/config/ditado' && metodo === 'GET') return ok({ motor: 'local', idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', etag: 'di1' });
     if (c === '/api/v1/config/ditado' && metodo === 'PUT') return ok({});
-    if (c === '/api/v1/publico/aparencia' && metodo === 'GET') return ok(this.aparenciaEmpresa || { paleta: 'grade', matiz: 268, versao: 1 });
-    if (c === '/api/v1/config/aparencia' && metodo === 'GET') {
-      if (!this.ehAdmin()) return erro(403, 'acesso.admin', 'Apenas administradores.');
-      return ok(this.aparenciaEmpresa || { paleta: 'grade', matiz: 268, versao: 1 });
-    }
+    // c3_aparencia.rs: `versao` texto (16 hex), pública só ok/paleta/matiz/versao, GET da config para
+    // qualquer pessoa logada, PUT só admin e matiz só na grade.
+    const apAtual = () => {
+      const a = this.aparenciaEmpresa || { paleta: 'grade', matiz: 268, atualizado_em: 0 };
+      const versao = createHash('sha256').update(`${a.paleta}:${a.matiz === null ? 'None' : `Some(${a.matiz})`}:${a.atualizado_em}`).digest('hex').slice(0, 16);
+      return { paleta: a.paleta, matiz: a.matiz, atualizado_em: a.atualizado_em, versao };
+    };
+    if (c === '/api/v1/publico/aparencia' && metodo === 'GET') { const { paleta, matiz, versao } = apAtual(); return ok({ paleta, matiz, versao }); }
+    if (c === '/api/v1/config/aparencia' && metodo === 'GET') return ok(apAtual());
     if (c === '/api/v1/config/aparencia' && metodo === 'PUT') {
-      if (!this.ehAdmin()) return erro(403, 'acesso.admin', 'Apenas administradores.');
-      const paleta = String(b.paleta || 'grade');
-      const matiz = paleta === 'grade' && Number.isInteger(Number(b.matiz)) ? Number(b.matiz) : null;
-      const v = ((this.aparenciaEmpresa && this.aparenciaEmpresa.versao) || 1) + 1;
-      this.aparenciaEmpresa = { paleta, matiz, versao: v };
-      return ok(this.aparenciaEmpresa);
+      if (!this.ehAdmin()) return erro(403, 'acesso.proibido', 'Apenas administradores.');
+      const paleta = String(b.paleta || '').trim();
+      if (!['grade', 'oldschool', 'matrix', 'ambar', 'contraste', 'neutro', 'noturno', 'solar', 'sepia', 'lavanda'].includes(paleta)) return erro(400, 'contrato.campo_invalido', 'Paleta inválida.');
+      const temMatiz = b.matiz !== undefined && b.matiz !== null;
+      if (temMatiz && paleta !== 'grade') return erro(400, 'contrato.campo_invalido', 'Matiz só se aplica à paleta "grade".');
+      if (temMatiz && !(Number.isInteger(b.matiz) && b.matiz >= 0 && b.matiz <= 355 && (b.matiz % 5 === 0 || b.matiz === 268))) return erro(400, 'contrato.campo_invalido', 'Matiz inválida.');
+      const antes = (this.aparenciaEmpresa && this.aparenciaEmpresa.atualizado_em) || 0;
+      this.aparenciaEmpresa = { paleta, matiz: temMatiz ? b.matiz : null, atualizado_em: Math.max(Date.now(), antes + 1) };
+      return ok(apAtual());
     }
     if (c === '/api/v1/config/empresa' && metodo === 'GET') return ok({ nome: 'Nerd Teste', fuso: 'America/Sao_Paulo', idioma: 'pt-BR', primeiro_dia: 'domingo', projetos: [{ id: 'trabalho', nome: 'Trabalho', integrantes: 2, pasta: 'trabalho' }], primeiros_passos: { feitos: ['empresa', 'agentes'] }, etag: 'em1' });
     if (c === '/api/v1/config/empresa' && metodo === 'PUT') return ok({});
@@ -1200,7 +1207,7 @@ export class MundoN4 {
     // ------------------------------------------------------------------- Apps, Publicados, Habilidades
     // Publicados como c4_apps.rs (C4-27..C4-34): tudo por slug; publicado_json sem senha_hash nem a
     // aprovação; quem vê = admin, quem criou ou membro da área (os outros dão 404, sem oráculo); só
-    // quem criou ou administra muda; ligar/republicar são `nao_ligado` (501).
+    // quem criou ou administra muda; ligar na página (`foto` e `aovivo`), republicar só na cópia, como abaixo.
     if (c === '/api/v1/publicados' && metodo === 'GET') return ok({ publicados: this.publicados.filter((p) => this.podeVerPub(p)).map(pubJson) });
     if (c === '/api/v1/publicados' && metodo === 'POST') {
       // criar_publicado: só `aovivo` ligado; foto/docker/porta 501; área com escrita; origem é pasta da área.
@@ -1220,13 +1227,58 @@ export class MundoN4 {
       if (vis !== 'senha' && b.senha !== undefined) return erro(400, 'pedido.invalido', 'senha só vale com visibilidade senha.');
       if (b.senha !== undefined && !senhaPubValida(b.senha)) return erro(400, 'publicado.senha_invalida', 'A senha precisa ter de 8 a 256 caracteres, sem controle.');
       if (this.publicados.some((x) => x.slug === slug)) return erro(409, 'publicado.colisao_slug', 'Slug já em uso.');
-      const p = novoPub({ slug, titulo: String(b.titulo).trim(), descricao: b.descricao || '', area_id: b.area_id, origem_rel: origem, visibilidade: vis, criado_por: this.eu.pessoa, etag: `p${this.seq++}`, n: this.seq++ });
+      // validar_origem_aovivo (C4-27.3): `["*"]` é a pasta inteira e vale sozinho; o resto, nomes relativos
+      // sem oculto, `..` nem manifesto.
+      const perm = b.arquivos_permitidos === undefined ? [] : b.arquivos_permitidos;
+      if (!Array.isArray(perm) || perm.some((x) => typeof x !== 'string')) return erro(400, 'pedido.invalido', 'arquivos_permitidos é uma lista de textos.');
+      if (perm.includes('*') && perm.length > 1) return erro(400, 'publicado.origem_invalida', 'Em arquivos_permitidos, "*" (pasta inteira) vale sozinho.');
+      if (perm.some((x) => x !== '*' && (!x || x.startsWith('/') || x.split('/').some((y) => !y || y === '..' || y.startsWith('.'))))) return erro(400, 'publicado.origem_invalida', 'Entrada inválida ou oculta em arquivos_permitidos.');
+      const p = novoPub({ slug, titulo: String(b.titulo).trim(), descricao: b.descricao || '', area_id: b.area_id, origem_rel: origem, arquivos_permitidos: [...perm], visibilidade: vis, criado_por: this.eu.pessoa, etag: `p${this.seq++}`, n: this.seq++ });
       p._senha = b.senha !== undefined;
       this.publicados.unshift(p);
       this.criadosPub.push(b);
       return ok({ publicado: pubJson(p), pendente_liberacao: p.pendente_liberacao }, 201);
     }
-    if ((m = /^\/api\/v1\/publicados\/([^/]+)\/(ligar|republicar)$/.exec(c)) && metodo === 'POST') return erro(501, 'servidor.nao_ligado', 'Rota ainda não ligada no núcleo.');
+    // ligar_publicado / republicar_publicado (c4_apps.rs, C4-34/C4:469): ligar na página (`foto` e
+    // `aovivo`); republicar só na cópia (`aovivo` dá 422 republicar_so_foto); docker/porta 501
+    // modo_exige_ajudante, tudo antes da prova. Ordem: quem pode mudar, modo, etag_base, escrita na área
+    // (ligar: só quem não administra; republicar: sempre), Nível 3 `publicados.ligar` ao religar o que
+    // fica exposto. Pedir o estado em que já está: 200 `mudou: false`, sem trocar o etag.
+    if ((m = /^\/api\/v1\/publicados\/([^/]+)\/(ligar|republicar)$/.exec(c)) && metodo === 'POST') {
+      const slug = decodeURIComponent(m[1]);
+      const ligar = m[2] === 'ligar';
+      const p = this.pubMutavel(slug); if (p.erro) return p.erro;
+      if (p.modo === 'aovivo' && !ligar) return erro(422, 'publicado.republicar_so_foto', 'Página ao vivo acompanha a pasta; não há cópia para republicar.');
+      if (p.modo !== 'foto' && p.modo !== 'aovivo') {
+        return erro(501, 'servidor.nao_ligado', `${ligar ? 'Ligar ou desligar' : 'Republicar'} programa ou serviço ainda não está ligado no núcleo.`, { motivo: 'publicado.modo_exige_ajudante', explicacao: 'Programa e serviço têm processo; isto depende do ajudante do sistema, que o núcleo ainda não tem.' });
+      }
+      if (b.etag_base !== p.etag) return erro(409, 'publicado.etag_conflito', 'O publicado mudou desde a última leitura; leia de novo.', { etag_atual: p.etag });
+      if (!ligar || (b.ligado && !this.ehAdmin())) {
+        const area = this.areasMembros.get(p.area_id);
+        const papel = area && (area.membros.find((x) => x.pessoa === this.eu.pessoa) || {}).papel_area;
+        if (!area || !papel) return erro(403, 'acesso.proibido', 'Sem acesso a esta área.');
+        if (papel === 'somente_leitura') return erro(403, 'acesso.proibido', 'Acesso somente leitura nesta área.');
+      }
+      if (!ligar) {
+        p.origem_alterada = false;
+        p._fotoN = (p._fotoN || 0) + 1;
+        p.etag = `p${this.seq++}`;
+        p.atualizado_em = new Date().toISOString();
+        this.republicadosPub = [...(this.republicadosPub || []), { slug, corpo: { ...b } }];
+        return ok({ publicado: pubJson(p), pendente_liberacao: p.pendente_liberacao, foto: { itens: 3, tamanho_bytes: 4096, ignorados: 0 } });
+      }
+      const expoe = p.visibilidade === 'publico' || !!p.dominio_proprio;
+      if (b.ligado && ['desligado', 'hibernado'].includes(p.estado) && expoe) {
+        const e = this.exigirDesafio(b, { acao: 'publicados.ligar', alvo: { publicado: slug }, tipo: 'nivel3' }); if (e) return e;
+      }
+      this.ligadosPub = [...(this.ligadosPub || []), { slug, corpo: { ...b } }];
+      if ((p.estado === 'ativo' && b.ligado) || (p.estado === 'desligado' && !b.ligado)) return ok({ publicado: pubJson(p), mudou: false, pendente_liberacao: p.pendente_liberacao });
+      if (!['ativo', 'desligado', 'hibernado'].includes(p.estado)) return erro(409, 'publicado.estado_invalido', 'Publicado neste estado não liga nem desliga por aqui.');
+      p.estado = b.ligado ? 'ativo' : 'desligado';
+      p.etag = `p${this.seq++}`;
+      p.atualizado_em = new Date().toISOString();
+      return ok({ publicado: pubJson(p), mudou: true, pendente_liberacao: p.pendente_liberacao });
+    }
     // liberar_publicado (c4_apps.rs, C4-30/PUB-15): admin pessoa; CorpoLiberar (deny_unknown_fields);
     // hash de 64 hex; 404; Nível 3 `publicados.liberar` { publicado, config_hash_sha256 }; 409
     // publicado.hash_divergente se a configuração mudou depois da leitura.

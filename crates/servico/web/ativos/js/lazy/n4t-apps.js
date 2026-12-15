@@ -262,9 +262,14 @@ export function origemPub(s) {
   if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/')) return null;
   return o.split('/').every((x) => x && x !== '..' && !x.startsWith('.')) ? o : null;
 }
-/** Corpo de `POST /api/v1/publicados` (CorpoCriarPublicado): só o modo `aovivo` está ligado no Rust. */
+/** Alcance `["*"]`: a pasta inteira, lida a cada pedido (C4-27.3; menos oculto, trancado e manifesto). */
+export const AOVIVO_PASTA_INTEIRA = '*';
+/**
+ * Corpo de `POST /api/v1/publicados` (CorpoCriarPublicado): página ao vivo da pasta inteira, como a
+ * Ratoeira serve uma pasta publicada (sem o alcance, só o `index.html` sairia e a página abriria quebrada).
+ */
 export function corpoNovoPublicado({ titulo, slug, area_id, origem_rel, visibilidade, senha }) {
-  const c = { slug, titulo, modo: 'aovivo', area_id, origem_rel, visibilidade };
+  const c = { slug, titulo, modo: 'aovivo', area_id, origem_rel, arquivos_permitidos: [AOVIVO_PASTA_INTEIRA], visibilidade };
   if (visibilidade === 'senha') c.senha = senha;
   return c;
 }
@@ -290,12 +295,18 @@ function conferirSenhaPub(a, b) {
 }
 const ROT_MODO = { aovivo: 'página ao vivo', foto: 'cópia', docker: 'programa', porta: 'serviço' };
 const ROT_TLS = { pendente_dns: 'esperando o DNS', ativo: 'ativo', erro: 'com erro' };
-const MOTIVO_LIGAR = 'Ligar, desligar e republicar dependem do ajudante do sistema, que não está ligado neste servidor.';
-// c4_estatico.rs serve só o modo `foto` (ativo); c4_ponte.rs `lancador_publicado` abre `ativo`/`hibernado`.
-const MOTIVO_ABRIR = 'A página ao vivo ainda não é servida por este servidor.';
+// ligar_publicado (c4_apps.rs): página (`foto` e `aovivo`) liga e desliga; programa e serviço dão 501.
+/** Estados que `alternar_ligado_publicado` aceita: `ativo` desliga; `desligado`/`hibernado` ligam. */
+// republicar_publicado: `aovivo` dá 422 republicar_so_foto (acompanha a pasta, não há cópia).
+const MOTIVO_REPUBLICAR = 'A página ao vivo acompanha a pasta: não há cópia para republicar.';
+const ESTADOS_LIGAVEIS = ['ativo', 'desligado', 'hibernado'];
+// c4_estatico.rs serve página (`foto`: a cópia; `aovivo`: a pasta) ativa; c4_ponte.rs `lancador_publicado`
+// abre `ativo`/`hibernado`.
 const MOTIVO_ABRIR_DESLIGADO = 'Só abre publicado ligado.';
-/** `foto` em `ativo`/`hibernado`: o lançador emite o bilhete e o servidor de conteúdo serve a cópia. */
-export const abreLink = (p) => p.modo === 'foto' && ['ativo', 'hibernado'].includes(txt(p.estado, 'ativo'));
+/** Página do núcleo: a cópia (`foto`) e a pasta ao vivo (`aovivo`). Programa e serviço dependem do ajudante. */
+export const ehPagina = (p) => p.modo === 'foto' || p.modo === 'aovivo';
+/** Página em `ativo`/`hibernado`: o lançador emite o bilhete e o servidor de conteúdo serve a página. */
+export const abreLink = (p) => ehPagina(p) && ['ativo', 'hibernado'].includes(txt(p.estado, 'ativo'));
 const MOTIVO_PROGRAMA = 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.';
 const MOTIVO_TITULO_PORTA = 'Serviço exposto: trocar o título pede confirmar a exposição, que esta tela ainda não faz.';
 /**
@@ -305,8 +316,9 @@ const MOTIVO_TITULO_PORTA = 'Serviço exposto: trocar o título pede confirmar a
 export const tituloPedeConfirmacao = (p) => obj(p).modo === 'porta' && ['publico', 'senha'].includes(visibilidadeDe(p));
 
 export class PainelPublicados {
-  constructor({ aoMudar, aoAbrirPasta }) {
+  constructor({ aoMudar, aoAbrirPasta, obter }) {
     carregarCssN4();
+    this.obter = obter || obterDesafio;
     this.aoMudar = aoMudar || (() => {});
     this.aoAbrirPasta = aoAbrirPasta || null;
     this.rec = new Recurso((s) => ler('/api/v1/publicados', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
@@ -367,16 +379,22 @@ export class PainelPublicados {
         dom ? [h('span.mono', seguro(dom)), ' ', h('span.selo', { 'data-tls': txt(p.dominio_tls_estado) }, ROT_TLS[p.dominio_tls_estado] || txt(p.dominio_tls_estado, '—'))] : h('span.apoio', 'nenhum'),
       ),
       h('div.acoes',
-        // Lançador GET /publicados/{slug}/abrir (c4_ponte.rs `lancador_publicado`) ligado; o conteúdo só é
-        // servido no modo foto (c4_estatico.rs). Ao vivo, programa e serviço: desligado com o motivo.
+        // Lançador GET /publicados/{slug}/abrir (c4_ponte.rs `lancador_publicado`); o conteúdo de página
+        // (cópia e ao vivo) sai do c4_estatico.rs. Desligada ou programa/serviço: desligado com o motivo.
         abreLink(p)
           ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir link ↗')
-          : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: p.modo === 'foto' ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_ABRIR }),
+          : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }),
         dom ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(`https://${dom}/`, avisar)) : null,
         p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
-        // ligar e republicar: `nao_ligado` (501) no c4_apps.rs.
-        pode ? botaoForaDeOnda(p.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-publicado', nome: 'publicado_ligar', motivo: MOTIVO_LIGAR }) : null,
-        pode ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar', motivo: MOTIVO_LIGAR }) : null,
+        // ligar (c4_apps.rs): de verdade na página (cópia e ao vivo). Republicar: só a cópia; o ao vivo
+        // acompanha a pasta (422 republicar_so_foto). Programa e serviço dependem do ajudante (501).
+        pode && ehPagina(p) && ESTADOS_LIGAVEIS.includes(txt(p.estado, 'ativo'))
+          ? botao(txt(p.estado, 'ativo') === 'ativo' ? 'Desligar' : 'Ligar', { classe: 'pequeno', 'data-acao': 'ligar-publicado' }, () => this.ligar(p, txt(p.estado, 'ativo') !== 'ativo'))
+          : null,
+        pode && p.modo === 'foto' ? botao('Republicar', { classe: 'pequeno', 'data-acao': 'republicar' }, () => this.republicar(p)) : null,
+        pode && p.modo === 'aovivo' ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar', motivo: MOTIVO_REPUBLICAR }) : null,
+        pode && processo ? botaoForaDeOnda(p.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-publicado', nome: 'publicado_ligar_processo', motivo: MOTIVO_PROGRAMA }) : null,
+        pode && processo ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar_processo', motivo: MOTIVO_PROGRAMA }) : null,
         pode && !tituloPedeConfirmacao(p) ? botao('Editar título', { classe: 'pequeno', icone: 'editar', 'data-acao': 'editar-publicado' }, () => this.editarTextos(p)) : null,
         pode && tituloPedeConfirmacao(p) ? botaoForaDeOnda('Editar título', { acao: 'editar-publicado', nome: 'publicado_titulo_porta', motivo: MOTIVO_TITULO_PORTA }) : null,
         pode && vis === 'senha' ? botao('Trocar senha', { classe: 'pequeno', 'data-acao': 'trocar-senha-pub' }, () => this.senha(p)) : null,
@@ -441,7 +459,7 @@ export class PainelPublicados {
     try {
       if (!RE_HASH_CONFIG.test(hash)) throw 'Sem o resumo da configuração: recarregue a página.';
       const r = await comNivel3('publicados.liberar', { publicado: slug, config_hash_sha256: hash },
-        (d) => mudar('POST', `/api/v1/publicados/${enc(slug)}/liberar`, { config_hash_sha256: hash, desafio_id: d }).then((x) => x.dados));
+        (d) => mudar('POST', `/api/v1/publicados/${enc(slug)}/liberar`, { config_hash_sha256: hash, desafio_id: d }).then((x) => x.dados), this.obter);
       avisar(r ? 'Liberado: o link abre para fora.' : 'Ficou esperando a liberação.');
     } catch (e) {
       const msg = e && e.codigo === 'publicado.hash_divergente' ? 'A configuração mudou depois da leitura. Confira e libere de novo.' : typeof e === 'string' ? e : textoErro(e);
@@ -527,7 +545,7 @@ export class PainelPublicados {
         if (!/^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(dominio)) throw 'Domínio inválido.';
         const r = await this.comEtagNovo(ref, (atual) => {
           const fazer = (d) => mudar('PUT', `/api/v1/publicados/${enc(slug)}/dominio`, { dominio, etag_base: txt(atual.etag), ...(d ? { desafio_id: d } : {}) }).then((x) => x.dados);
-          return souAdminPessoa() ? comNivel3('publicados.dominio.definir', { publicado: slug, dominio }, fazer) : fazer(null);
+          return souAdminPessoa() ? comNivel3('publicados.dominio.definir', { publicado: slug, dominio }, fazer, this.obter) : fazer(null);
         });
         if (!r) return false;
         avisar(r.pendente_liberacao ? 'Domínio vinculado. Abre para fora quando um administrador liberar.' : 'Domínio vinculado.');
@@ -543,7 +561,7 @@ export class PainelPublicados {
     if (!ok) return;
     try {
       const fazer = (d) => mudar('DELETE', `/api/v1/publicados/${enc(slug)}/dominio`, { etag_base: txt(p.etag), ...(d ? { desafio_id: d } : {}) });
-      const r = souAdminPessoa() ? await comNivel3('publicados.dominio.remover', { publicado: slug }, fazer) : await fazer(null);
+      const r = souAdminPessoa() ? await comNivel3('publicados.dominio.remover', { publicado: slug }, fazer, this.obter) : await fazer(null);
       if (r) avisar('Domínio removido.');
     } catch (e) { avisar(textoErro(e), true); }
     this.rec.carregar(true);
@@ -575,7 +593,7 @@ export class PainelPublicados {
         h('label.rotulo', 'Pasta de origem', pasta),
         h('label.rotulo', 'Quem vê', segmentos('Quem vê', VIS_PUB.filter(([v]) => v !== 'publico'), vis, (v) => { vis = v; caixaSenha.hidden = v !== 'senha'; }, 'quem-ve-novo')),
         caixaSenha,
-        h('p.apoio', 'A página acompanha a pasta ao vivo. Abrir ao público é escolha depois, com a liberação de um administrador.'),
+        h('p.apoio', 'A página acompanha a pasta ao vivo: o index.html abre o link e o resto da pasta vai junto (menos ocultos e arquivos de segredo). Abrir ao público é escolha depois, com a liberação de um administrador.'),
         h('div.acoes', botaoForaDeOnda('Programa em contêiner', { acao: 'novo-programa', nome: 'publicado_programa', motivo: MOTIVO_PROGRAMA })),
       ],
       enviar: async () => {
@@ -595,6 +613,43 @@ export class PainelPublicados {
   }
 
   /**
+   * `POST /api/v1/publicados/{slug}/ligar` `{ ligado, etag_base, desafio_id? }` (C4-34). Religar o que fica
+   * exposto (público ou com domínio próprio) pede Nível 3 `publicados.ligar` `{ publicado }`; desligar não.
+   */
+  async ligar(p, ligado) {
+    const slug = txt(p.slug);
+    if (!ligado) {
+      const guarda = p.modo === 'aovivo' ? 'A pasta fica como está para ligar de novo.' : 'A cópia fica guardada para ligar de novo.';
+      const ok = await confirmarDestrutivo({ titulo: `Desligar ${txt(p.titulo || slug)}?`, texto: `O link para de abrir na hora, e quem está com a página aberta perde o acesso. ${guarda}`, rotuloOk: 'Desligar' });
+      if (!ok) return;
+    }
+    const fazer = (d) => mudar('POST', `/api/v1/publicados/${enc(slug)}/ligar`, { ligado, etag_base: txt(p.etag), ...(d ? { desafio_id: d } : {}) }).then((x) => x.dados);
+    try {
+      const n3 = ligado && txt(p.estado, 'ativo') !== 'ativo' && (visibilidadeDe(p) === 'publico' || !!txt(p.dominio_proprio));
+      const r = n3 ? await comNivel3('publicados.ligar', { publicado: slug }, fazer, this.obter) : await fazer(null);
+      if (r) avisar(ligado ? 'Publicado ligado.' : 'Publicado desligado.');
+    } catch (e) {
+      avisar(e && e.codigo === 'publicado.etag_conflito' ? 'O publicado mudou em outra tela. Confira e tente de novo.' : textoErro(e), true);
+    }
+    this.rec.carregar(true);
+  }
+
+  /** `POST /api/v1/publicados/{slug}/republicar` `{ etag_base }` (C4:469): troca a cópia pelo que está hoje na pasta. */
+  async republicar(p) {
+    const slug = txt(p.slug);
+    const ok = await confirmarDestrutivo({ titulo: `Republicar ${txt(p.titulo || slug)}?`, texto: 'A cópia no ar passa a ser o que está hoje na pasta de origem. Quem vê, a senha e a liberação continuam como estão.', rotuloOk: 'Republicar' });
+    if (!ok) return;
+    try {
+      const { dados } = await mudar('POST', `/api/v1/publicados/${enc(slug)}/republicar`, { etag_base: txt(p.etag) });
+      const f = obj(obj(dados).foto);
+      avisar(`Republicado: ${num(f.itens)} arquivos${f.ignorados ? `, ${num(f.ignorados)} ignorados` : ''}.`);
+    } catch (e) {
+      avisar(e && e.codigo === 'publicado.etag_conflito' ? 'O publicado mudou em outra tela. Confira e tente de novo.' : textoErro(e), true);
+    }
+    this.rec.carregar(true);
+  }
+
+  /**
    * `DELETE /api/v1/publicados/{slug}` `{ confirmar_slug, desafio_id? }` (C4-34): Nível 3
    * `publicados.remover` `{ publicado }` só quando está público ou tem domínio próprio.
    */
@@ -605,7 +660,7 @@ export class PainelPublicados {
     const fazer = (d) => mudar('DELETE', `/api/v1/publicados/${enc(slug)}`, { confirmar_slug: slug, ...(d ? { desafio_id: d } : {}) });
     try {
       const n3 = visibilidadeDe(p) === 'publico' || !!txt(p.dominio_proprio);
-      const r = n3 ? await comNivel3('publicados.remover', { publicado: slug }, fazer) : await fazer(null);
+      const r = n3 ? await comNivel3('publicados.remover', { publicado: slug }, fazer, this.obter) : await fazer(null);
       if (r) avisar('Publicado apagado.');
     } catch (e) { avisar(textoErro(e), true); }
     this.rec.carregar(true);

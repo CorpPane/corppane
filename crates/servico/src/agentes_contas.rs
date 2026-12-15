@@ -6595,30 +6595,36 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .map_err(|e| traduzir_erro_sql(&e))?;
     }
 
+    // DeepSeek 1214 #17: o plano anterior não pode virar "" por erro de leitura (o DELETE das
+    // restrições `credito_aparte` rodaria sem troca de plano), e plano e restrições mudam juntos
+    // numa transação: falha no meio não deixa o plano novo com a restrição do antigo.
     if let Some(plano) = plano_opt {
         let plano_ant: String =
             sqlx::query_scalar("SELECT plano_rotulo FROM agentes_contas WHERE conta_id = ?1")
                 .bind(conta_id)
                 .fetch_optional(pool)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|e| traduzir_erro_sql(&e))?
                 .unwrap_or_default();
         if plano != plano_ant {
-            let _ = sqlx::query(
+            let mut tx = pool.begin().await.map_err(|e| traduzir_erro_sql(&e))?;
+            sqlx::query(
                 "UPDATE agentes_contas SET plano_rotulo = ?1, atualizada_em = ?2 WHERE conta_id = ?3",
             )
             .bind(plano)
             .bind(agora)
             .bind(conta_id)
-            .execute(pool)
-            .await;
-            let _ = sqlx::query(
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| traduzir_erro_sql(&e))?;
+            sqlx::query(
                 "DELETE FROM agentes_modelos_restricoes WHERE conta_id = ?1 AND motivo = 'credito_aparte'",
             )
             .bind(conta_id)
-            .execute(pool)
-            .await;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| traduzir_erro_sql(&e))?;
+            tx.commit().await.map_err(|e| traduzir_erro_sql(&e))?;
         }
     }
 

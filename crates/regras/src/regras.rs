@@ -20,7 +20,9 @@ use nucleo_equipe::benchmarks::{
     ler_limitados, ler_opcoes_agentes, normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
-use nucleo_fundacao::topicos::{Topico, como_agir, leia_o_nucleo, linha_do_pedido};
+use nucleo_fundacao::topicos::{
+    Topico, como_agir_embutido, leia_o_nucleo_embutido, linha_do_pedido_embutida,
+};
 use nucleo_mcp::pedido::resolver_colega_secundario;
 use nucleo_mcp::prompt::esforco_ok;
 use nucleo_subir::release::{
@@ -916,12 +918,36 @@ pub enum RecusaArquivarNascendo {
 
 // ── ServicoRegras ──────────────────────────────────────────────────────────────────────────
 
+/// : item de rotina não pode cair em agente que não roda rotina (o serviço recusa com
+/// "Este provedor não suporta execução automática em rotinas"). Marca como esgotado todo
+/// agente do ranking, do padrão e do fallback do funcionário que não está em `com_rotinas`.
+pub fn bloquear_harness_sem_rotinas(
+    limitados: &mut HashSet<String>,
+    com_rotinas: &[String],
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+) {
+    let candidatos = rankings
+        .values()
+        .flatten()
+        .map(|e| e.harness.as_str())
+        .chain([func.harness.as_str(), func.fallback_harness.as_str()]);
+    for h in candidatos {
+        if !h.is_empty() && !com_rotinas.iter().any(|c| c == h) {
+            limitados.insert(h.to_owned());
+        }
+    }
+}
+
 pub struct ServicoRegras {
     nucleo: SqlitePool,
     eventos: SqlitePool,
     cfg: ConfigRegras,
     sino: Arc<dyn PortaSino>,
     modo_fora: Mutex<HashMap<String, ModoForaInfo>>,
+    /// : agentes que rodam item de rotina (`rotinas_suportadas` da tabela de agentes, que
+    /// mora no serviço). `None`: sem filtro (testes e quem não ligou).
+    harness_com_rotinas: Option<Vec<String>>,
 }
 
 impl ServicoRegras {
@@ -937,7 +963,17 @@ impl ServicoRegras {
             cfg,
             sino: sino.unwrap_or_else(|| Arc::new(SinoNulo)),
             modo_fora: Mutex::new(HashMap::new()),
+            harness_com_rotinas: None,
         }
+    }
+
+    /// : liga o filtro de agentes para itens de rotina. Na escolha do modelo pelo
+    /// funcionário (ranking ou fallback), agente fora da lista conta como esgotado; se nada
+    /// sobrar, fica o padrão do funcionário (`resolver_modelo`).
+    #[must_use]
+    pub fn com_harness_rotinas(mut self, lista: Vec<String>) -> Self {
+        self.harness_com_rotinas = Some(lista);
+        self
     }
 
     pub fn area_efetiva<'a>(&'a self, area_trabalho: &'a str) -> &'a str {
@@ -2540,7 +2576,8 @@ impl ServicoRegras {
             }
         }
 
-        let linha_regra = linha_do_pedido(&self.cfg.pasta_agente, &item.texto);
+        // Leo: as regras vêm da ferramenta `orq_regras`, nunca de arquivo fora da pasta.
+        let linha_regra = linha_do_pedido_embutida(&item.texto);
         if let Some(ref sessao) = conv.sessao
             && !sessao.is_empty()
         {
@@ -2657,7 +2694,12 @@ impl ServicoRegras {
             } else {
                 PerfilBenchmark::Desempenho
             };
-            let limitados = ler_limitados(self.cfg.opcoes_conta_json.as_deref(), t);
+            let mut limitados = ler_limitados(self.cfg.opcoes_conta_json.as_deref(), t);
+            if item.origem == "rotina"
+                && let Some(com_rotinas) = &self.harness_com_rotinas
+            {
+                bloquear_harness_sem_rotinas(&mut limitados, com_rotinas, &func_ref, &rankings);
+            }
             let res = resolver_modelo(
                 &func_ref,
                 &rankings,
@@ -4684,7 +4726,7 @@ impl ServicoRegras {
         let texto = format!(
             "Resposta à dúvida #{id} (\"{perg_curta}\"):\n\n{}\n\n{}\n[orquestrador · dúvida #{id}]",
             duv.resposta,
-            leia_o_nucleo(&self.cfg.pasta_agente)
+            leia_o_nucleo_embutido()
         );
         Ok(OrdemEntregaDuvida {
             agente: conv.agente,
@@ -4901,7 +4943,7 @@ impl ServicoRegras {
             "subir a entrega #{id}: {}, branch {} no commit {sha12}\n\n{sozinha}O ok vale só pra esse commit. No fim, diga como terminou usando a ferramenta de subida.\n\n{}\n[orquestrador · entrega #{id}]",
             e.produto,
             e.branch,
-            como_agir(&self.cfg.pasta_agente, Topico::Subir)
+            como_agir_embutido(Topico::Subir)
         );
         Ok(OrdemMandarSubida {
             agente: conv.agente,
@@ -5388,13 +5430,15 @@ impl ServicoRegras {
             }
 
             let duv_rows = sqlx::query(
-                "SELECT id FROM duvidas \
-                 WHERE email = ? AND estado = 'respondida' AND conversa_id != 0 \
-                   AND respondida_em >= ? AND (mandando_em IS NULL OR mandando_em < ?) \
-                 ORDER BY id ASC LIMIT 20",
+                "SELECT d.id FROM duvidas d \
+                 WHERE d.email = ? AND d.estado = 'respondida' AND d.conversa_id != 0 \
+                   AND d.respondida_em >= ? AND (d.mandando_em IS NULL OR d.mandando_em < ?) \
+                   AND EXISTS (SELECT 1 FROM conversas c WHERE c.id = d.conversa_id \
+                               AND c.email = d.email AND COALESCE(c.sessao, '') != '') \
+                 ORDER BY d.id ASC LIMIT 20",
             )
             .bind(&pes.email)
-            .bind(t - RECENTE_MS)
+            .bind(t - RECENTE_DUVIDA_MS)
             .bind(t - RESERVA_DUVIDA_MS)
             .fetch_all(&self.nucleo)
             .await
@@ -5807,11 +5851,17 @@ impl ServicoRegras {
             }
         }
 
-        // Dúvidas (até 60)
-        let duv_rows = sqlx::query("SELECT * FROM duvidas ORDER BY id DESC LIMIT 300")
-            .fetch_all(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
+        // Dúvidas (até 60). Leo: a aberta ou respondida sempre entra, mesmo antiga; as já
+        // entregues ou descartadas só completam o resto, para não empurrarem para fora da tela a
+        // dúvida que ainda espera a pessoa (a sessão ficava "esperando ok" sem nada para responder).
+        let duv_rows = sqlx::query(
+            "SELECT * FROM duvidas \
+             ORDER BY CASE WHEN estado IN ('aberta', 'respondida') THEN 0 ELSE 1 END, id DESC \
+             LIMIT 300",
+        )
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
         let mut duvs = Vec::new();
         for r in duv_rows {
             let d = mapear_duvida(&r)?;
@@ -5830,6 +5880,8 @@ impl ServicoRegras {
                 }
             }
         }
+        // A ordem de sempre na saída: da mais nova para a mais antiga.
+        duvs.sort_by_key(|d| std::cmp::Reverse(d.id));
 
         // Com pendência (itens decidido/entregando, dúvidas aberta/respondida, agendados abertos)
         let mut com_pendencia: HashSet<i64> = HashSet::new();
@@ -6642,5 +6694,155 @@ mod testes_revisao_sem_grok {
 
         bancos.fechar().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod testes_rotina_sem_harness_de_rotina {
+    use super::*;
+    use nucleo_fundacao::esquema::abrir_conjunto_bancos;
+
+    /// : o @dev-infra (benchmark, com o antigravity em 1º no ranking) recebia item de
+    /// rotina no antigravity, que não roda rotina, e o item morria em erro. Com o filtro ligado,
+    /// o item de rotina vai ao claude; item que não é de rotina segue o ranking.
+    #[tokio::test]
+    async fn item_de_rotina_pula_agente_que_nao_roda_rotina()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(tmp.path()).await?;
+        let t0 = 1_800_000_000_000i64;
+        let ana = PessoaAgenda {
+            email: "ana@exemplo.com".to_owned(),
+            nome: "Ana".to_owned(),
+            usuario: "ana".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        let base = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigRegras::default(),
+            None,
+        );
+        base.tocar_pessoa(&ana, t0).await?;
+        let ranking = json!([
+            {"harness":"antigravity","modelo":"gemini-4-hydrogen","esforco":"high","nome":"Gemini 4 Hydrogen","score":70.0,"motivo":"Hydrogen"},
+            {"harness":"claude","modelo":"fable","esforco":"high","nome":"Claude Fable","score":65.0,"motivo":"Fable"}
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES ('arquitetura', 'artificial_analysis_v2', ?, '', ?)",
+        )
+        .bind(&ranking)
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        let func_id: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios (slug, nome, papel, especialidade, modo_modelo, harness, modelo, \
+             esforco, fallback_harness, fallback_modelo, criado_em, atualizado_em) \
+             VALUES ('dev-infra', 'Infra', 'executor', 'arquitetura', 'benchmark', 'claude', \
+             'fable', 'high', 'antigravity', 'gemini-4-hydrogen', ?, ?) RETURNING id",
+        )
+        .bind(t0)
+        .bind(t0)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+
+        // Um item por caso, cada um com a conversa nova dele (sem sessão: vira `Nova`).
+        let novo_item = async |origem: &str, n: i64| -> Result<i64, Box<dyn std::error::Error>> {
+            let conv_id: i64 = sqlx::query_scalar(
+                "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, cwd, \
+                 estado, situacao, funcionario_id, criado_em, atualizado_em) \
+                 VALUES (?, 'claude', NULL, 'Saúde', 'infra/dev-infra', 'trabalho', \
+                 '/srv/trabalho', 'ativa', 'trabalhando', ?, ?, ?) RETURNING id",
+            )
+            .bind(&ana.email)
+            .bind(func_id)
+            .bind(t0 + n)
+            .bind(t0 + n)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+            let item_id: i64 = sqlx::query_scalar(
+                "INSERT INTO itens (email, texto, area_trabalho, estado, conversa_id, funcionario_id, \
+                 origem, criado_em, decidido_em) \
+                 VALUES (?, 'Investigar a saúde', 'trabalho', 'decidido', ?, ?, ?, ?, ?) RETURNING id",
+            )
+            .bind(&ana.email)
+            .bind(conv_id)
+            .bind(func_id)
+            .bind(origem)
+            .bind(t0 + n)
+            .bind(t0 + n)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+            sqlx::query("UPDATE conversas SET item_origem = ? WHERE id = ?")
+                .bind(item_id)
+                .bind(conv_id)
+                .execute(&bancos.nucleo.pool)
+                .await?;
+            Ok(item_id)
+        };
+        let agente_de = |r: ResultadoEntregaItem| match r {
+            ResultadoEntregaItem::Nova { agente, .. } => agente,
+            outro => format!("inesperado: {outro:?}"),
+        };
+
+        // Sem o filtro (como antes): o ranking manda o item de rotina ao antigravity.
+        let i1 = novo_item("rotina", 1).await?;
+        let r = base
+            .entregar(&ana, i1, false, false, None, t0 + 1_000)
+            .await?;
+        assert_eq!(agente_de(r), "antigravity");
+
+        let filtrado = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigRegras::default(),
+            None,
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "opencode".to_owned()]);
+        // Com o filtro: o item de rotina pula o antigravity e cai no claude.
+        let i2 = novo_item("rotina", 2).await?;
+        let r = filtrado
+            .entregar(&ana, i2, false, false, None, t0 + 2_000)
+            .await?;
+        assert_eq!(agente_de(r), "claude");
+        // Item que não é de rotina segue o ranking.
+        let i3 = novo_item("pessoa", 3).await?;
+        let r = filtrado
+            .entregar(&ana, i3, false, false, None, t0 + 3_000)
+            .await?;
+        assert_eq!(agente_de(r), "antigravity");
+
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    /// O filtro só marca agentes conhecidos pelo ranking, pelo padrão ou pelo fallback.
+    #[test]
+    fn bloquear_marca_so_quem_nao_roda_rotina() {
+        let func = FuncionarioModeloRef {
+            modo_modelo: "benchmark".to_owned(),
+            especialidade: "arquitetura".to_owned(),
+            papel: "executor".to_owned(),
+            harness: "claude".to_owned(),
+            modelo: "fable".to_owned(),
+            esforco: "high".to_owned(),
+            conta: String::new(),
+            fallback_harness: "grok".to_owned(),
+            fallback_modelo: "grok-5".to_owned(),
+        };
+        let rk: Vec<EntradaRanking> = serde_json::from_value(json!([
+            {"harness":"antigravity","modelo":"g","esforco":"","nome":"G","score":1.0,"motivo":""},
+            {"harness":"claude","modelo":"opus","esforco":"","nome":"O","score":1.0,"motivo":""}
+        ]))
+        .unwrap_or_default();
+        let rankings = HashMap::from([("arquitetura".to_owned(), rk)]);
+        let mut lim = HashSet::from(["claude:fable".to_owned()]);
+        bloquear_harness_sem_rotinas(&mut lim, &["claude".to_owned()], &func, &rankings);
+        let mut v: Vec<_> = lim.into_iter().collect();
+        v.sort();
+        assert_eq!(v, ["antigravity", "claude:fable", "grok"]);
     }
 }

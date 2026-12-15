@@ -558,3 +558,62 @@ async fn vizinhas_da_deduplicacao_saem_so_da_mesma_area() -> Res {
     assert_eq!(area_de(&c.nucleo, r.id).await?.as_deref(), Some("trabalho"));
     Ok(())
 }
+
+/// Lyber 1214 #18: com o índice FTS quebrado, o `salvar` recusa em vez de
+/// nascer sem olhar as vizinhas (duplicata), e a busca da tela segue sem 500, pelo filtro de
+/// texto, registrando a falha.
+#[tokio::test]
+async fn fts_quebrado_faz_o_salvar_recusar_e_a_busca_da_tela_seguir_registrando() -> Res {
+    let dir = TempDir::new()?;
+    let bancos = abrir_conjunto_bancos(&dir.path().join("bancos")).await?;
+    semear_areas(&bancos.nucleo.pool).await?;
+    let mem = ServicoMemorias::novo(bancos.nucleo.pool.clone(), bancos.busca.pool.clone(), None);
+    let bia = conta("bia");
+    let antes = mem
+        .salvar_na_area(
+            &bia,
+            "trabalho",
+            &email("bia"),
+            "tela",
+            &memoria("Plano trimestral", "Revisar o plano toda segunda."),
+            None,
+            T0,
+        )
+        .await?;
+    assert_eq!(mem.falhas_fts_busca(), 0);
+
+    sqlx::query("DROP TABLE memorias_fts")
+        .execute(&bancos.busca.pool)
+        .await?;
+
+    let total = |p: SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memorias")
+            .fetch_one(&p)
+            .await
+    };
+    let n_antes = total(bancos.nucleo.pool.clone()).await?;
+    let r = mem
+        .salvar_na_area(
+            &bia,
+            "trabalho",
+            &email("bia"),
+            "tela",
+            &memoria("Plano trimestral", "Revisar o plano toda segunda."),
+            None,
+            T0 + 10,
+        )
+        .await;
+    assert_eq!(status(r, "salvar com FTS quebrado")?, 500);
+    assert_eq!(
+        total(bancos.nucleo.pool.clone()).await?,
+        n_antes,
+        "nada gravado"
+    );
+
+    let achadas = mem
+        .buscar_na_area(&bia, None, &filtro("trimestral"))
+        .await?;
+    assert_eq!(ids(&achadas), vec![antes.id], "segue pelo filtro de texto");
+    assert_eq!(mem.falhas_fts_busca(), 1, "a falha fica registrada");
+    Ok(())
+}

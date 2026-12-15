@@ -1161,19 +1161,32 @@ else:\n\
                     return other;
                 }
             };
-            let bytes = fs::read(&loc_parte).map_err(|e| {
-                ErroColab::novo(
-                    CodigoErroColab::Interno,
-                    format!("Falha ao ler parte baixada do Colab: {e}"),
-                )
-            })?;
-            hasher.update(&bytes);
-            arq_final.write_all(&bytes).map_err(|e| {
-                ErroColab::novo(
-                    CodigoErroColab::Interno,
-                    format!("Falha ao gravar parte no destino local: {e}"),
-                )
-            })?;
+            // Erro de E/S na remontagem limpa como a falha do download acima: sem isso ficavam
+            // o destino parcial, as partes locais e as partes em `/content` no Colab.
+            let remontar = fs::read(&loc_parte)
+                .map_err(|e| {
+                    ErroColab::novo(
+                        CodigoErroColab::Interno,
+                        format!("Falha ao ler parte baixada do Colab: {e}"),
+                    )
+                })
+                .and_then(|bytes| {
+                    hasher.update(&bytes);
+                    arq_final.write_all(&bytes).map_err(|e| {
+                        ErroColab::novo(
+                            CodigoErroColab::Interno,
+                            format!("Falha ao gravar parte no destino local: {e}"),
+                        )
+                    })
+                });
+            if let Err(e) = remontar {
+                drop(arq_final);
+                let _ = fs::remove_dir_all(&dir_partes);
+                let _ = fs::remove_file(&download.local);
+                self.limpar_partes_remotas(guarda, &partes, &lote_id, restante, redator)
+                    .await;
+                return Err(e);
+            }
             let _ = fs::remove_file(&loc_parte);
             ultimo_ok = r;
         }

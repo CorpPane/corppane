@@ -6340,119 +6340,142 @@ pub async fn conferir_conta(
     drop(_guarda);
     drop(_guarda_perfil);
 
-    if let comandos::Resultado::Resposta(v) = r {
-        if v["ok"] != true {
-            return Err(crate::api::ErroApi::do_no_pub(&v["erro"]));
-        }
-        let res_banco = aplicar_resultado_conferencia_no_banco(
+    // Lyber 1214 #13 (irmão do em `verificacao_concluida`): o nó confirmou o recebimento
+    // e não respondeu no prazo. A conferência não chegou ao banco: auditoria `falhou`, 503 que
+    // pode repetir e nada de 202 na idempotência.
+    let comandos::Resultado::Resposta(v) = r else {
+        auditar_agentes(
             &srv,
+            &ctx.pessoa,
+            "pessoa",
+            "perfil_conferido",
             &conta_id,
-            &no_alvo,
             &provedor,
-            &v["resultado"],
+            &no_alvo,
+            "",
+            "falhou",
+            "no.indisponivel",
+            "sem_resposta_no_prazo (conferencia manual)",
         )
-        .await?;
-        // R5 (B1 / H4) + R6 (BAIXO / C10-07.9) + Follow-up (BAIXO 2):
-        // isolamento reprovado ou identidade divergente (nova ou já bloqueada pós-religamento)
-        // devolvem 422 com auditoria não-`ok` e sem gravar `202` na idempotência.
-        match res_banco {
-            ResultadoConferenciaBanco::IsolamentoReprovado => {
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "perfil_conferido",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "falhou",
-                    "conta.isolamento_reprovado",
-                    "isolamento_reprovado (conferencia manual)",
-                )
-                .await;
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.isolamento_reprovado",
-                    "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
-                let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "perfil_conferido",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "falhou",
-                    "conta.isolamento_reprovado",
-                    "bloqueio_existente_requer_reautenticar",
-                )
-                .await;
-                let msg = if prov_desl {
-                    "Este perfil segue bloqueado por isolamento reprovado; prove e religue o provedor neste nó e reautentique a conta para reativar."
-                } else {
-                    "Este perfil segue bloqueado por isolamento reprovado; reautentique a conta para reativar."
-                };
-                return Err(ErroApi::novo(422, "conta.isolamento_reprovado", msg, false));
-            }
-            ResultadoConferenciaBanco::IdentidadeDivergente => {
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "perfil_conferido",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "negado",
-                    "conta.identidade_divergente",
-                    "identidade_divergente (conferencia manual)",
-                )
-                .await;
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.identidade_divergente",
-                    "A conferência acusou identidade divergente; perfil bloqueado e provedor desligado neste nó.",
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
-                let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "perfil_conferido",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "negado",
-                    "conta.identidade_divergente",
-                    "bloqueio_existente_requer_reautenticar",
-                )
-                .await;
-                let msg = if prov_desl {
-                    "Este perfil segue bloqueado por identidade divergente; religue o provedor neste nó e reautentique a conta com a identidade correta para reativar."
-                } else {
-                    "Este perfil segue bloqueado por identidade divergente; reautentique a conta com a identidade correta para reativar."
-                };
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.identidade_divergente",
-                    msg,
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::Ok => {}
+        .await;
+        return Err(ErroApi::novo(
+            503,
+            "no.indisponivel",
+            "A conferência da conta não concluiu a tempo; tente de novo.",
+            true,
+        ));
+    };
+    if v["ok"] != true {
+        return Err(crate::api::ErroApi::do_no_pub(&v["erro"]));
+    }
+    let res_banco = aplicar_resultado_conferencia_no_banco(
+        &srv,
+        &conta_id,
+        &no_alvo,
+        &provedor,
+        &v["resultado"],
+    )
+    .await?;
+    // R5 (B1 / H4) + R6 (BAIXO / C10-07.9) + Follow-up (BAIXO 2):
+    // isolamento reprovado ou identidade divergente (nova ou já bloqueada pós-religamento)
+    // devolvem 422 com auditoria não-`ok` e sem gravar `202` na idempotência.
+    match res_banco {
+        ResultadoConferenciaBanco::IsolamentoReprovado => {
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "perfil_conferido",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "falhou",
+                "conta.isolamento_reprovado",
+                "isolamento_reprovado (conferencia manual)",
+            )
+            .await;
+            return Err(ErroApi::novo(
+                422,
+                "conta.isolamento_reprovado",
+                "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
+                false,
+            ));
         }
+        ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
+            let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "perfil_conferido",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "falhou",
+                "conta.isolamento_reprovado",
+                "bloqueio_existente_requer_reautenticar",
+            )
+            .await;
+            let msg = if prov_desl {
+                "Este perfil segue bloqueado por isolamento reprovado; prove e religue o provedor neste nó e reautentique a conta para reativar."
+            } else {
+                "Este perfil segue bloqueado por isolamento reprovado; reautentique a conta para reativar."
+            };
+            return Err(ErroApi::novo(422, "conta.isolamento_reprovado", msg, false));
+        }
+        ResultadoConferenciaBanco::IdentidadeDivergente => {
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "perfil_conferido",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "negado",
+                "conta.identidade_divergente",
+                "identidade_divergente (conferencia manual)",
+            )
+            .await;
+            return Err(ErroApi::novo(
+                422,
+                "conta.identidade_divergente",
+                "A conferência acusou identidade divergente; perfil bloqueado e provedor desligado neste nó.",
+                false,
+            ));
+        }
+        ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
+            let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "perfil_conferido",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "negado",
+                "conta.identidade_divergente",
+                "bloqueio_existente_requer_reautenticar",
+            )
+            .await;
+            let msg = if prov_desl {
+                "Este perfil segue bloqueado por identidade divergente; religue o provedor neste nó e reautentique a conta com a identidade correta para reativar."
+            } else {
+                "Este perfil segue bloqueado por identidade divergente; reautentique a conta com a identidade correta para reativar."
+            };
+            return Err(ErroApi::novo(
+                422,
+                "conta.identidade_divergente",
+                msg,
+                false,
+            ));
+        }
+        ResultadoConferenciaBanco::Ok => {}
     }
 
     auditar_agentes(
@@ -6994,119 +7017,142 @@ pub async fn verificacao_concluida(
     .await?;
     drop(_guarda);
     drop(_guarda_perfil);
-    if let comandos::Resultado::Resposta(v) = r {
-        if v["ok"] != true {
-            return Err(crate::api::ErroApi::do_no_pub(&v["erro"]));
-        }
-        let res_banco = aplicar_resultado_conferencia_no_banco(
+    //  (caça DeepSeek 1214, achado 1): o nó confirmou o recebimento e não respondeu no prazo.
+    // A conferência não chegou ao banco: auditoria `falhou`, 503 que pode repetir e nada de 202
+    // na idempotência (a sondagem do endereço de verificação faz o mesmo).
+    let comandos::Resultado::Resposta(v) = r else {
+        auditar_agentes(
             &srv,
+            &ctx.pessoa,
+            "pessoa",
+            "verificacao_declarada",
             &conta_id,
-            &no_alvo,
             &provedor,
-            &v["resultado"],
+            &no_alvo,
+            "",
+            "falhou",
+            "no.indisponivel",
+            &format!("sem_resposta_no_prazo (confirmar_desbloqueio={exige_sonda})"),
         )
-        .await?;
-        // R5 (B1 / H4) + R6 (BAIXO / C10-07.9) + Follow-up (BAIXO 2):
-        // isolamento reprovado ou identidade divergente (nova ou já bloqueada pós-religamento)
-        // devolvem 422 com auditoria não-`ok` e sem gravar `202` na idempotência.
-        match res_banco {
-            ResultadoConferenciaBanco::IsolamentoReprovado => {
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "verificacao_declarada",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "falhou",
-                    "conta.isolamento_reprovado",
-                    &format!("isolamento_reprovado (confirmar_desbloqueio={exige_sonda})"),
-                )
-                .await;
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.isolamento_reprovado",
-                    "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
-                let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "verificacao_declarada",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "falhou",
-                    "conta.isolamento_reprovado",
-                    "bloqueio_existente_requer_reautenticar",
-                )
-                .await;
-                let msg = if prov_desl {
-                    "Este perfil segue bloqueado por isolamento reprovado; prove e religue o provedor neste nó e reautentique a conta para reativar."
-                } else {
-                    "Este perfil segue bloqueado por isolamento reprovado; reautentique a conta para reativar."
-                };
-                return Err(ErroApi::novo(422, "conta.isolamento_reprovado", msg, false));
-            }
-            ResultadoConferenciaBanco::IdentidadeDivergente => {
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "verificacao_declarada",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "negado",
-                    "conta.identidade_divergente",
-                    &format!("identidade_divergente (confirmar_desbloqueio={exige_sonda})"),
-                )
-                .await;
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.identidade_divergente",
-                    "A conferência acusou identidade divergente; perfil bloqueado e provedor desligado neste nó.",
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
-                let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
-                auditar_agentes(
-                    &srv,
-                    &ctx.pessoa,
-                    "pessoa",
-                    "verificacao_declarada",
-                    &conta_id,
-                    &provedor,
-                    &no_alvo,
-                    "",
-                    "negado",
-                    "conta.identidade_divergente",
-                    "bloqueio_existente_requer_reautenticar",
-                )
-                .await;
-                let msg = if prov_desl {
-                    "Este perfil segue bloqueado por identidade divergente; religue o provedor neste nó e reautentique a conta com a identidade correta para reativar."
-                } else {
-                    "Este perfil segue bloqueado por identidade divergente; reautentique a conta com a identidade correta para reativar."
-                };
-                return Err(ErroApi::novo(
-                    422,
-                    "conta.identidade_divergente",
-                    msg,
-                    false,
-                ));
-            }
-            ResultadoConferenciaBanco::Ok => {}
+        .await;
+        return Err(ErroApi::novo(
+            503,
+            "no.indisponivel",
+            "A conferência da conta não concluiu a tempo; tente de novo.",
+            true,
+        ));
+    };
+    if v["ok"] != true {
+        return Err(crate::api::ErroApi::do_no_pub(&v["erro"]));
+    }
+    let res_banco = aplicar_resultado_conferencia_no_banco(
+        &srv,
+        &conta_id,
+        &no_alvo,
+        &provedor,
+        &v["resultado"],
+    )
+    .await?;
+    // R5 (B1 / H4) + R6 (BAIXO / C10-07.9) + Follow-up (BAIXO 2):
+    // isolamento reprovado ou identidade divergente (nova ou já bloqueada pós-religamento)
+    // devolvem 422 com auditoria não-`ok` e sem gravar `202` na idempotência.
+    match res_banco {
+        ResultadoConferenciaBanco::IsolamentoReprovado => {
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "verificacao_declarada",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "falhou",
+                "conta.isolamento_reprovado",
+                &format!("isolamento_reprovado (confirmar_desbloqueio={exige_sonda})"),
+            )
+            .await;
+            return Err(ErroApi::novo(
+                422,
+                "conta.isolamento_reprovado",
+                "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
+                false,
+            ));
         }
+        ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
+            let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "verificacao_declarada",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "falhou",
+                "conta.isolamento_reprovado",
+                "bloqueio_existente_requer_reautenticar",
+            )
+            .await;
+            let msg = if prov_desl {
+                "Este perfil segue bloqueado por isolamento reprovado; prove e religue o provedor neste nó e reautentique a conta para reativar."
+            } else {
+                "Este perfil segue bloqueado por isolamento reprovado; reautentique a conta para reativar."
+            };
+            return Err(ErroApi::novo(422, "conta.isolamento_reprovado", msg, false));
+        }
+        ResultadoConferenciaBanco::IdentidadeDivergente => {
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "verificacao_declarada",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "negado",
+                "conta.identidade_divergente",
+                &format!("identidade_divergente (confirmar_desbloqueio={exige_sonda})"),
+            )
+            .await;
+            return Err(ErroApi::novo(
+                422,
+                "conta.identidade_divergente",
+                "A conferência acusou identidade divergente; perfil bloqueado e provedor desligado neste nó.",
+                false,
+            ));
+        }
+        ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
+            let (prov_desl, _, _) = estado_provedor_no_no(pool, &no_alvo, &provedor).await?;
+            auditar_agentes(
+                &srv,
+                &ctx.pessoa,
+                "pessoa",
+                "verificacao_declarada",
+                &conta_id,
+                &provedor,
+                &no_alvo,
+                "",
+                "negado",
+                "conta.identidade_divergente",
+                "bloqueio_existente_requer_reautenticar",
+            )
+            .await;
+            let msg = if prov_desl {
+                "Este perfil segue bloqueado por identidade divergente; religue o provedor neste nó e reautentique a conta com a identidade correta para reativar."
+            } else {
+                "Este perfil segue bloqueado por identidade divergente; reautentique a conta com a identidade correta para reativar."
+            };
+            return Err(ErroApi::novo(
+                422,
+                "conta.identidade_divergente",
+                msg,
+                false,
+            ));
+        }
+        ResultadoConferenciaBanco::Ok => {}
     }
 
     auditar_agentes(

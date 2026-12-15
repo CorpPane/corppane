@@ -2,13 +2,81 @@
 // Carregado sob demanda via n3a-conversa.js (0 B na Faixa 1).
 // CSP C-8 / Trusted Types: só h(), createElementNS, textContent e revelarEm; zero estilo inline.
 
-import { h, limpar, icone } from '../dom.js';
+import { h, limpar, icone, botao } from '../dom.js';
 import { normalizarEquipe } from '../multiAgente.js';
 import { revelarEm } from '../revelar.js';
-import { estado, emitir } from '../estado.js';
+import { estado, emitir, ouvir, lerPref, salvarPref } from '../estado.js';
 import { txt, resumoPasta } from '../util.js';
+import { atualizarDuvidaConversa } from './n3a-duvida-conversa.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// ---------- Leo: vista da conversa (Simplificada ou Detalhada) ----------
+/** Vista de quem nunca escolheu. Ponto único: troque aqui para mudar o padrão. */
+export const VISTA_PADRAO = 'simples';
+const CHAVE_VISTA = 'portal.vistaConversa';
+const ROTULO_VISTA = { simples: 'Simplificada', detalhada: 'Detalhada' };
+
+/** Vista escolhida neste navegador (`simples` | `detalhada`), ou o padrão. */
+export function lerVistaConversa() {
+  const v = lerPref(CHAVE_VISTA);
+  return v === 'simples' || v === 'detalhada' ? v : VISTA_PADRAO;
+}
+
+/** Grava a vista (vale para todas as conversas abertas) e avisa as outras. */
+export function gravarVistaConversa(v) {
+  const vista = v === 'detalhada' ? 'detalhada' : 'simples';
+  salvarPref(CHAVE_VISTA, vista);
+  emitir('vista-conversa', vista);
+  return vista;
+}
+
+function desenharBotaoVista(bt, vista) {
+  const outra = vista === 'simples' ? 'detalhada' : 'simples';
+  bt.setAttribute('data-vista', vista);
+  bt.setAttribute('aria-label', `Vista ${ROTULO_VISTA[vista]}. Trocar para ${ROTULO_VISTA[outra]}`);
+  bt.setAttribute('title', vista === 'simples'
+    ? 'Vista Simplificada: foco na resposta. Clique para ver tudo o que a IA fez (Detalhada).'
+    : 'Vista Detalhada: tudo o que a IA fez. Clique para focar na resposta (Simplificada).');
+  limpar(bt, icone('camadas'), h('span.n3a-vista-txt', ROTULO_VISTA[vista]));
+}
+
+/** Aplica a vista guardada na conversa: liga ou desliga o módulo da Simplificada. */
+export function aplicarVistaConversa(c) {
+  if (!c || c.destruida) return Promise.resolve(false);
+  const vista = lerVistaConversa();
+  if (c.n3aTopo && c.n3aTopo.btVista) desenharBotaoVista(c.n3aTopo.btVista, vista);
+  if (vista === 'detalhada') {
+    if (c.csMod) c.csMod.desligarSimples(c);
+    return Promise.resolve(true);
+  }
+  return import('./conversa-simples.js').then((m) => {
+    c.csMod = m;
+    if (!c.destruida && lerVistaConversa() === 'simples') m.ligarSimples(c);
+    return true;
+  }).catch(() => false);
+}
+
+function ligarVista(c, header) {
+  // o CSS da vista é pequeno e lazy: vem nas duas vistas porque também desenha este botão
+  // (mesmo id do garantirCssSimples de conversa-simples.js: nunca entra duas vezes)
+  if (typeof document !== 'undefined' && !document.getElementById('css-lazy-conversa-simples') && /^https?:/.test(import.meta.url) && document.head) {
+    document.head.append(h('link', { id: 'css-lazy-conversa-simples', rel: 'stylesheet', href: new URL('../../css/lazy/conversa-simples.css', import.meta.url).href }));
+  }
+  const bt = botao('', { classe: 'fantasma pequeno n3a-vista-bt', 'data-acao': 'vista-conversa' }, () => {
+    gravarVistaConversa(lerVistaConversa() === 'simples' ? 'detalhada' : 'simples');
+  });
+  const acoes = header.querySelector('.conv-acoes');
+  if (acoes && c.btMenu && c.btMenu.parentNode === acoes && typeof c.btMenu.before === 'function') c.btMenu.before(bt);
+  else (acoes || header).append(bt);
+  c.n3aTopo.btVista = bt;
+  const sair = ouvir('vista-conversa', () => {
+    if (c.destruida) { sair(); return; }
+    aplicarVistaConversa(c);
+  });
+  if (Array.isArray(c.desligar)) c.desligar.push(sair);
+  aplicarVistaConversa(c);
+}
 
 const ROTULO_TIPO_ORIGEM = {
   conversa: 'conversa',
@@ -207,9 +275,25 @@ export function ligarTopoConversa(c) {
   } else {
     header.append(bar, mobAcesso);
   }
-  c.n3aTopo = { bar, mobAcesso, assin: '' };
+  // Leo: a dúvida aberta da conversa, com as opções, logo acima do campo de mensagem.
+  const duvida = h('div.n3a-duvida-conv', { hidden: true, 'data-n3a-duvida': '1', 'aria-label': 'Dúvida esperando tua resposta' });
+  const antesDe = (c.elFila && c.elFila.parentNode) ? c.elFila : c.compositor;
+  if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
+  c.n3aTopo = { bar, mobAcesso, duvida, assin: '' };
+  ligarVista(c, header);
+  const sair = ouvir('orq-estado', () => {
+    if (c.destruida) { sair(); return; }
+    atualizarDuvidaConversa(duvida, conversaIdDe(c));
+  });
   atualizarTopoConversa(c);
   return true;
+}
+
+/** Id da conversa do orquestrador ligada à sessão aberta em `c` (ou ''). */
+function conversaIdDe(c) {
+  const s = estado.sessoes.get(c.sessao) || null;
+  const o = { ...(s && s.orq ? s.orq : {}), ...(c.info && c.info.orq ? c.info.orq : {}) };
+  return o.conversa_id ?? '';
 }
 
 /** Atualiza o topo compacto numa linha (desktop) + selo de acesso total herdado (desktop + mobile). */
@@ -233,9 +317,15 @@ export function atualizarTopoConversa(c) {
   const nArqs = contarArquivosTocados(c);
   const acessoClasse = (info.modo && info.modo.classe) || '';
   const herdado = info.modo_herdado_de || null;
+  // : o agente não tem a classe pedida e a sessão caiu para a maior abaixo dela.
+  const rebaixado = info.modo_rebaixado && info.modo_rebaixado.efetiva === acessoClasse
+    ? txt(info.modo_rebaixado.aviso).trim()
+    : '';
+
+  if (c.n3aTopo.duvida) atualizarDuvidaConversa(c.n3aTopo.duvida, info.orq.conversa_id ?? '');
 
   const assin = JSON.stringify([
-    origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado,
+    origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado, rebaixado,
   ]);
   if (assin === c.n3aTopo.assin) return false;
   c.n3aTopo.assin = assin;
@@ -284,6 +374,14 @@ export function atualizarTopoConversa(c) {
 
   const seloDesk = emFolha ? null : criarSeloAcessoTotal({ modo: info.modo, modoHerdadoDe: herdado });
   if (seloDesk) esq.push(seloDesk);
+  if (rebaixado) {
+    const spReb = h('span.n3a-topo-chip-txt');
+    revelarEm(spReb, rebaixado);
+    esq.push(h('span.n3a-topo-chip.n3a-topo-modo-rebaixado', {
+      'data-modo-rebaixado': acessoClasse,
+      title: rebaixado,
+    }, spReb));
+  }
 
   const dir = [];
   if (nLigadas > 0) {

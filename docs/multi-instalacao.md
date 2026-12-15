@@ -124,7 +124,7 @@ O instalador precisa de administrador **uma vez**: para criar o usuário de sist
 | Papel | Usuário do sistema | Unidade | Pastas |
 |---|---|---|---|
 | mestre | `corppane-<inst>` | `corppane-servico@<inst>.service` (sistema, `User=`) | `/etc/corppane/<inst>/servico.toml` (root:corppane-<inst> 0640), `/var/lib/corppane/<inst>/` (0700) |
-| nó | `corppane-no-<inst>` | `corppane-motor@<inst>.service` (sistema, `User=`, `Delegate=yes`, `DelegateSubgroup=motor`, `KillMode=process`, iguais a `dist/systemd/motor.service`) | `XDG_*` apontados para `/var/lib/corppane-no/<inst>/{config,dados}` e `/run/corppane-no/<inst>` |
+| nó | `corppane-no-<inst>` | `corppane-motor@<inst>.service` (sistema, `User=`, `Delegate=yes`, `DelegateSubgroup=motor`, `KillMode=process`, iguais a `dist/systemd/motor.service`; `RuntimeDirectory=corppane-no-<inst>` **com `RuntimeDirectoryPreserve=restart`**: sem ela, a religada apaga os soquetes `motor/h/*.sock` e, com o `KillMode=process`, o anfitrião vivo fica sem soquete e a sessão vai a erro na adoção —, provado numa unidade descartável) | `XDG_*` apontados para `/var/lib/corppane-no/<inst>/{config,dados}` e `/run/corppane-no/<inst>` |
 | ajudante (opcional) | root, lista fechada | `corppane-ajudante@<inst>.service` | `/etc/corppane/<inst>/ajudante.toml`, `/run/corppane-ajudante/<inst>/` |
 
 - **Unidade de sistema com `User=` para nó em servidor**, em vez da unidade de usuário com `enable-linger`: o servidor não tem login de pessoa, e o `Delegate=` vale do mesmo jeito em unidade de sistema. A unidade de usuário de hoje continua para o nó no computador pessoal (pergunta 4).

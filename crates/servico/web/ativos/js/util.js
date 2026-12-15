@@ -72,6 +72,24 @@ export function txt(v, padrao = '') {
   return padrao;
 }
 
+// Leo: modelo curto na tela (o símbolo diz o agente), id inteiro na dica.
+const NOMES_AG = { claude: 'Claude', codex: 'Codex', grok: 'Grok', opencode: 'opencode', antigravity: 'Antigravity', gemini: 'Gemini', deepseek: 'DeepSeek' };
+export const nomeAgente = (a) => { const s = txt(a).trim(); return NOMES_AG[s.toLowerCase()] || s || 'Agente'; };
+export function modeloCurto(a, mod) {
+  const ag = txt(a).trim().toLowerCase();
+  let m = txt(mod).trim();
+  if (ag && '/.:'.includes(m.charAt(ag.length) || '_') && m.toLowerCase().startsWith(ag)) m = m.slice(ag.length + 1);
+  m = m.split('/').pop();
+  const l = m.toLowerCase();
+  let r = l.match(/^(?:claude-)?(opus|sonnet|haiku|fable)(?:-(\d\d?(?:[-.]\d\d?)*))?(?:-\d{8})?(?:\[1m\])?$/);
+  if (r) return r[1][0].toUpperCase() + r[1].slice(1) + (r[2] ? ` ${r[2].replace(/-/g, '.')}` : '');
+  r = l.match(/^gemini-([\d.]+)-(.+)$/);
+  if (!r) return m;
+  const p = r[2].split('-');
+  return p.every((x) => /^(flash|pro|lite|ultra|nano|mini|max|thinking|preview|exp)$/.test(x)) ? `${r[1]} ${p.join(' ')}` : p.join(' ');
+}
+export const rotuloAgenteModelo = (a, m) => ({ texto: modeloCurto(a, m) || nomeAgente(a), dica: [txt(a).trim(), txt(m).trim()].filter(Boolean).join(' · ') });
+
 // TW-15 (rodada 005): formatadores Intl criados uma única vez no módulo.
 // Os toLocale*String('pt-BR', …) montavam um formatador novo a cada chamada
 // (centenas na abertura de uma sessão longa). A saída é idêntica.
@@ -150,6 +168,38 @@ export function tokensCurto(n) {
   return `${(n / 1e6).toFixed(1).replace('.', ',')} mi`;
 }
 
+function casaDecimal(v) {
+  return (v < 10 ? (Math.round(v * 10) / 10).toFixed(1) : String(Math.round(v))).replace('.', ',').replace(/,0$/, '');
+}
+
+/** Tokens do fim de turno: até 999 em número; depois "45 mil", "1,2 mil", "1,2 mi". */
+export function tokensResumo(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  const r = Math.round(n);
+  // Uma chamada a FMT_NUMERO por divisor (TW-15 conta as formatações do lote montado).
+  if (r < 1000) return FMT_NUMERO.format(r);
+  const curto = (v) => (v < 10 ? Math.round(v * 10) / 10 : Math.round(v));
+  const mil = curto(r / 1000);
+  if (mil < 1000) return `${FMT_NUMERO.format(mil)} mil`;
+  return `${FMT_NUMERO.format(curto(r / 1e6))} mi`;
+}
+
+/** Preço do fim de turno: sempre 2 casas; abaixo de 1 centavo, "<US$ 0,01". */
+export function dolarTurno(usd, opcoes = {}) {
+  const v = typeof usd === 'number' ? usd : Number(usd);
+  if (!Number.isFinite(v) || v < 0) return '';
+  if (v > 0 && v < 0.005) return '<US$ 0,01';
+  return `${opcoes && opcoes.aproximado ? '~' : ''}US$ ${FMT_USD_2.format(v)}`;
+}
+
+/** `%` do semanal 20x: "<0,1%" abaixo de 0,1; vazio sem base (nunca "0%"). */
+export function pctSemana(p) {
+  const v = typeof p === 'number' ? p : (p === null || p === undefined || p === '' ? NaN : Number(p));
+  if (!Number.isFinite(v) || v <= 0) return '';
+  if (v < 0.1) return '<0,1%';
+  return `${casaDecimal(v)}%`;
+}
+
 /** Formata valor em dólar (US$) no padrão pt-BR, com `~` quando estimado/parcial. */
 export function dolar(usd, opcoes = {}) {
   const v = typeof usd === 'number' ? usd : Number(usd);
@@ -187,6 +237,14 @@ export function gastoEfetivo(gasto) {
   return n;
 }
 
+/** `%` da semana de uma conta 20x: custo ÷ `semanal_20x.usd` que o servidor manda no `gasto`; vazio sem base. */
+export function pctSemanaDe(gasto, base = gasto && gasto.semanal_20x) {
+  const n = gastoEfetivo(gasto);
+  const b = base && Number(base.usd);
+  if (!n || !(b > 0) || n.origem_custo === 'indisponivel') return '';
+  return pctSemana((Number.isFinite(Number(n.custo_usd)) ? Number(n.custo_usd) : (Number(n.custo_micros) || 0) / 1e6) / b * 100);
+}
+
 /** Resumo compacto para chips e cabeçalhos: `42,5 mil tok · US$ 0,18` (ou `~US$` / `sem preço`). */
 export function textoGastoCurto(gasto, opcoes = {}) {
   const n = gastoEfetivo(gasto);
@@ -205,6 +263,8 @@ export function textoGastoCurto(gasto, opcoes = {}) {
   } else if (Number.isFinite(usd) && (usd > 0 || orig === 'informado' || orig === 'estimado' || orig === 'misto' || orig === 'parcial')) {
     partes.push(dolar(usd, { aproximado: custoAproximado(orig) }));
   }
+  const p = pctSemanaDe(gasto);
+  if (p) partes.push(`${p} da semana (20x)`);
   if (!partes.length && opcoes && opcoes.mostrarZero) return '0 tok · US$ 0,00';
   return partes.join(' · ');
 }
@@ -232,6 +292,8 @@ export function dicaGasto(gasto) {
     const rot = rotuloOrigemCusto(orig);
     if (rot) partes.push(rot);
   }
+  const p = pctSemanaDe(gasto);
+  if (p) partes.push(`equivale a ${p} da semana de uma conta 20x`);
   const deleg = gasto && Number.isFinite(Number(gasto.delegados_sessoes)) ? Number(gasto.delegados_sessoes) : 0;
   if (deleg > 0) partes.push(`inclui ${deleg} ${deleg === 1 ? 'subchat' : 'subchats'}`);
   return partes.join(' · ');

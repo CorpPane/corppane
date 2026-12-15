@@ -340,6 +340,12 @@ pub struct DominiosHospedagemValidados {
     /// aceitos: ligada, portal, apps e publicados podem dividir o eTLD+1 se forem irmãos.
     #[serde(default)]
     pub mesmo_site_aceito: bool,
+    /// Hospedagem por caminho (`hospedagem_config.host_hospedagem`): apps e publicados
+    /// moram em `https://<host>/<nome>/`. Neste modo `dominio_apps` e `dominio_publicados`
+    /// valem o próprio host, para que as checagens de colisão (domínio próprio de publicado,
+    /// atalho externo) o tratem como interno; no banco eles ficam vazios.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_caminho: Option<String>,
 }
 
 fn eh_rotulo_fqdn_valido(rotulo: &str) -> bool {
@@ -684,6 +690,88 @@ pub fn validar_dominios_hospedagem_com(
         dominio_publicados: publicados,
         etld1_publicados,
         mesmo_site_aceito,
+        host_caminho: None,
+    })
+}
+
+/// Hospedagem por caminho (dúvidas -): um host só (`app.exemplo.com`) serve
+/// todo app e publicado em `/<nome>/`, e o portal fica no host dele.
+/// - o host é FQDN válido e distinto do portal; nunca pai nem filho do portal nem de um host de
+///   webhook (`hosts_proibidos`, a lista `[borda].hosts_webhook`, conferida por quem tem a
+///   configuração do serviço);
+/// - no mesmo eTLD+1 do portal, só irmão e só com `mesmo_site_aceito`
+///   (`400 hospedagem.dominios_nao_distintos`);
+/// - domínio próprio de publicado no mesmo eTLD+1 ou na hierarquia do host recusa
+///   (`409 hospedagem.colisao_dominio_publicado`).
+pub fn validar_hospedagem_por_caminho(
+    dominio_portal: &str,
+    host: &str,
+    mesmo_site_aceito: bool,
+    hosts_proibidos: &[String],
+    dominios_proprios_publicados: &[String],
+) -> Result<DominiosHospedagemValidados, ErroC4> {
+    let portal = validar_fqdn_ascii(dominio_portal)?;
+    let etld1_portal = extrair_etld_mais_um(&portal)?;
+    let host = validar_fqdn_ascii(host)?;
+    let etld1_host = extrair_etld_mais_um(&host)?;
+    if !par_interno_aceito(
+        &portal,
+        &etld1_portal,
+        &host,
+        &etld1_host,
+        mesmo_site_aceito,
+    ) {
+        return Err(erro_par_nao_distinto(
+            "dominio_portal",
+            &portal,
+            &etld1_portal,
+            "host_hospedagem",
+            &host,
+            &etld1_host,
+            mesmo_site_aceito,
+        ));
+    }
+    for cru in hosts_proibidos {
+        let proibido = cru.trim().to_ascii_lowercase();
+        if !proibido.is_empty() && eh_igual_ou_subdominio_bidirecional(&host, &proibido) {
+            return Err(ErroC4::entrada_invalida(
+                ERRO_HOSPEDAGEM_DOMINIOS_NAO_DISTINTOS,
+                format!(
+                    "host_hospedagem (\"{host}\") não pode ser igual, pai nem filho do host de webhook \"{proibido}\"."
+                ),
+            )
+            .com_regra("C4-02.4"));
+        }
+    }
+    for cru in dominios_proprios_publicados {
+        let existente = cru.trim().to_ascii_lowercase();
+        if existente.is_empty() {
+            continue;
+        }
+        let etld_existente = extrair_etld_mais_um(&existente).ok();
+        for (interno, etld) in [(&portal, &etld1_portal), (&host, &etld1_host)] {
+            if eh_igual_ou_subdominio_bidirecional(interno, &existente)
+                || etld_existente.as_deref() == Some(etld.as_str())
+            {
+                return Err(ErroC4::conflito(
+                    ERRO_HOSPEDAGEM_COLISAO_DOMINIO_PUBLICADO,
+                    format!(
+                        "Domínio interno \"{interno}\" colide com domínio próprio de publicado \"{existente}\"."
+                    ),
+                )
+                .com_regra("C4-02.4"));
+            }
+        }
+    }
+    Ok(DominiosHospedagemValidados {
+        dominio_portal: portal,
+        etld1_portal,
+        dominio_apps: host.clone(),
+        etld1_apps: etld1_host.clone(),
+        dominio_publicados: Some(host.clone()),
+        etld1_publicados: Some(etld1_host),
+        mesmo_site_aceito,
+        host_caminho: Some(host),
     })
 }
 
@@ -1279,6 +1367,78 @@ pub fn formatar_set_cookie_sessao(alvo: &AlvoCookieSessao, sid: &str) -> Result<
                     "__Host-previa_{id}={sid}; HttpOnly; Secure; SameSite=Lax; Path=/"
                 )),
             }
+        }
+    }
+}
+
+/// Nome do cookie de sessão na hospedagem por caminho: `__Secure-app_<slug>` ou
+/// `__Secure-pub_<slug>`. Todos os nomes dividem um host só; o `Path=/<slug>/` é que separa.
+pub fn nome_cookie_sessao_caminho(publicado: bool, slug: &str) -> String {
+    if publicado {
+        format!("__Secure-pub_{slug}")
+    } else {
+        format!("__Secure-app_{slug}")
+    }
+}
+
+/// `Set-Cookie` da sessão na hospedagem por caminho: `__Secure-{app,pub}_<slug>`,
+/// `HttpOnly; Secure; SameSite=Lax; Path=/<slug>/`, sem `Domain` (fica só no host por caminho e
+/// só sob o prefixo do nome). App embutido (CHIPS) e prévia isolada não existem nesse modo.
+pub fn formatar_set_cookie_sessao_caminho(
+    alvo: &AlvoCookieSessao,
+    sid: &str,
+) -> Result<String, ErroC4> {
+    if !valor_cookie_seguro(sid) {
+        return Err(ErroC4::entrada_invalida(
+            ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
+            "Identificador de sessão inválido para Set-Cookie.",
+        )
+        .com_regra("C4-04.4"));
+    }
+    let slug_invalido = || {
+        ErroC4::entrada_invalida(
+            ERRO_HOSPEDAGEM_DOMINIO_INVALIDO,
+            "Slug inválido para cookie de sessão por caminho.",
+        )
+        .com_regra("C4-04.4")
+    };
+    match alvo {
+        AlvoCookieSessao::AppTopo { slug } => {
+            if !validar_slug_com_max(slug, 32) {
+                return Err(slug_invalido());
+            }
+            Ok(format!(
+                "{}={sid}; HttpOnly; Secure; SameSite=Lax; Path=/{slug}/",
+                nome_cookie_sessao_caminho(false, slug)
+            ))
+        }
+        AlvoCookieSessao::Publicado { slug, max_age_s } => {
+            if !validar_slug_com_max(slug, 41) {
+                return Err(slug_invalido());
+            }
+            let nome = nome_cookie_sessao_caminho(true, slug);
+            match max_age_s {
+                Some(age) if *age == 0 || *age > MAX_AGE_COOKIE_PUBLICADO_S => {
+                    Err(ErroC4::entrada_invalida(
+                        ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
+                        "Max-Age de publicado excede 14 dias.",
+                    )
+                    .com_regra("C4-04.4"))
+                }
+                Some(age) => Ok(format!(
+                    "{nome}={sid}; HttpOnly; Secure; SameSite=Lax; Path=/{slug}/; Max-Age={age}"
+                )),
+                None => Ok(format!(
+                    "{nome}={sid}; HttpOnly; Secure; SameSite=Lax; Path=/{slug}/"
+                )),
+            }
+        }
+        AlvoCookieSessao::AppEmbutido { .. } | AlvoCookieSessao::PreviaIsolada { .. } => {
+            Err(ErroC4::entrada_invalida(
+                ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
+                "App embutido e prévia isolada não existem na hospedagem por caminho.",
+            )
+            .com_regra("C4-04.4"))
         }
     }
 }
