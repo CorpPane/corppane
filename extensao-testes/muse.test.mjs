@@ -697,3 +697,62 @@ test('muse: operaçoes e persistência de log/cota (aprovar_todos e armazenament
   assert.equal(logLimpo.recentes.length, 0);
   assert.equal(logLimpo.hoje, 0);
 });
+
+test('muse: pastas coloridas, gatilhos /, backup estilo Muse PRO e paleta grade padrão', async () => {
+  const { criarArmazenamento, CORES_PASTA_MUSE } = await import('../extensao/lib/armazenamento.js');
+  const local = {};
+  const arm = criarArmazenamento({
+    storage: {
+      local: {
+        async get(k) {
+          const out = {};
+          for (const chave of Array.isArray(k) ? k : [k]) {
+            if (chave in local) out[chave] = structuredClone(local[chave]);
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(local, structuredClone(obj));
+        },
+      },
+    },
+  });
+
+  const cfgInicial = await arm.lerConfig();
+  assert.equal(cfgInicial.paleta, 'grade');
+  assert.equal(cfgInicial.muse_interface_ativa, true);
+  assert.equal(cfgInicial.muse_mostrar_horarios, true);
+  assert.equal(cfgInicial.muse_canais_no_final, true);
+  assert.equal(cfgInicial.muse_som_concluir, true);
+  assert.equal(cfgInicial.muse_som_aprovar, true);
+
+  // Importação direta no formato de backup do Muse PRO (`groups` + `assignments` + hex)
+  const pastasSalvas = await arm.salvarPastasMuse({
+    groups: [
+      { id: 'g1', name: 'Campanhas', color: '#3F5FD9' },
+      { id: 'g2', name: 'Suporte', color: '#10B981' },
+    ],
+    assignments: {
+      '11111111-1111-4111-8111-111111111111': 'g1',
+      'invalido-sem-grupo': 'nao-existe',
+    },
+  });
+  assert.equal(pastasSalvas.grupos.length, 2);
+  assert.ok(CORES_PASTA_MUSE.includes(pastasSalvas.grupos[0].cor));
+  assert.equal(pastasSalvas.grupos[0].cor, 'ultramar');
+  assert.equal(pastasSalvas.grupos[1].cor, 'verde');
+  assert.deepEqual(pastasSalvas.atribuicoes, { '11111111-1111-4111-8111-111111111111': 'g1' });
+
+  const gatilhosSalvos = await arm.salvarGatilhosMuse([
+    { trigger: 'resumo', hotkey: 'Alt+1', text: 'Resuma em 3 tópicos.' },
+    { trigger: '/sem-texto', text: '   ' },
+  ]);
+  assert.equal(gatilhosSalvos.length, 1);
+  assert.equal(gatilhosSalvos[0].gatilho, '/resumo');
+  assert.equal(gatilhosSalvos[0].atalho, 'Alt+1');
+
+  const gatilhosLidos = await arm.lerGatilhosMuse();
+  const pastasLidas = await arm.lerPastasMuse();
+  assert.equal(gatilhosLidos.length, 1);
+  assert.equal(pastasLidas.grupos.length, 2);
+});

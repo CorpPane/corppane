@@ -114,6 +114,7 @@
 
       <nav class="abas-nav" role="tablist" aria-label="Seções da extensão">
         <button id="aba-btn-painel" class="aba-item" type="button" role="tab" aria-selected="true" aria-controls="aba-painel">Painel</button>
+        <button id="aba-btn-muse" class="aba-item" type="button" role="tab" aria-selected="false" aria-controls="aba-muse">Muse</button>
         <button id="aba-btn-caixa" class="aba-item" type="button" role="tab" aria-selected="false" aria-controls="aba-caixa">Caixa</button>
         <button id="aba-btn-ajustes" class="aba-item" type="button" role="tab" aria-selected="false" aria-controls="aba-ajustes">Ajustes</button>
       </nav>
@@ -171,6 +172,146 @@
             <span id="sessao-detalhe" class="apoio mono"></span>
           </div>
           <button id="btn-desconectar" class="botao pequeno" type="button">Desconectar</button>
+        </div>
+      </section>
+
+      <section id="aba-muse" class="superficie" role="tabpanel" aria-labelledby="aba-btn-muse" hidden>
+        <div class="bloco-secao">
+          <div class="muse-cabeca">
+            <h2 class="sec-titulo">Meta Muse AI</h2>
+            <span id="muse-aba-estado" class="apoio mono">Aba fechada</span>
+          </div>
+          <progress id="muse-cota-barra" class="muse-progresso" max="100" value="0"></progress>
+          <div id="muse-cota-detalhe" class="apoio mono">Abra muse.ai para sincronizar a cota</div>
+          <div class="muse-acoes">
+            <button id="btn-abrir-muse-aba" class="botao pequeno" type="button">Abrir Muse AI</button>
+          </div>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Auto-aprovar e sons</h2>
+          <p class="apoio">Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
+          <label class="campo-rotulo">
+            <span>Aprovação de cartões na Muse AI</span>
+            <select id="sel-muse-aprovacao" class="campo">
+              <option value="perguntar">Perguntar aqui sempre (padrão)</option>
+              <option value="somente_leitura">Auto-aprovar somente leitura</option>
+              <option value="tudo_exceto_pagamento">Auto-aprovar tudo exceto pagamentos (inclui Análise pendente)</option>
+            </select>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-auto-aprovar" type="checkbox">
+            <span>Auto-aprovar em segundo plano na aba Muse</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-expandir-pendentes" type="checkbox">
+            <span>Expandir fila "Análise pendente" automaticamente</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-sempre-permitir" type="checkbox">
+            <span>Preferir "Sempre permitir" quando disponível no cartão</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-som-concluir" type="checkbox">
+            <span>Som suave quando uma resposta terminar</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-som-aprovar" type="checkbox">
+            <span>Som suave ao auto-aprovar solicitação</span>
+          </label>
+          <div class="muse-log-cabeca">
+            <span id="muse-log-resumo" class="apoio num">0 hoje · 0 registradas</span>
+            <div class="muse-acoes">
+              <button id="btn-testar-som-muse" class="botao pequeno" type="button">Testar som</button>
+              <button id="btn-limpar-log-muse" class="botao pequeno" type="button">Limpar log</button>
+            </div>
+          </div>
+          <ul id="lista-muse-aprovacoes" class="lista-historico"></ul>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Pastas e interface no Muse AI</h2>
+          <label class="check-linha">
+            <input id="chk-muse-interface" type="checkbox">
+            <span>Organizador de pastas coloridas na barra lateral</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-horarios" type="checkbox">
+            <span>Mostrar horário em todas as conversas</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-canais-final" type="checkbox">
+            <span>Mover seção Canais (WhatsApp) para o final</span>
+          </label>
+          <form id="form-muse-pasta" class="linha-adicionar" novalidate>
+            <input
+              id="inp-muse-pasta-nome"
+              class="campo"
+              type="text"
+              autocomplete="off"
+              maxlength="60"
+              placeholder="Nova pasta (ex.: Campanhas)"
+              aria-label="Nome da nova pasta do Muse AI"
+            >
+            <select id="sel-muse-pasta-cor" class="campo" aria-label="Cor da pasta">
+              <option value="ultramar">Ultramar</option>
+              <option value="roxo">Roxo</option>
+              <option value="verde">Verde</option>
+              <option value="ciano">Ciano</option>
+              <option value="ambar">Âmbar</option>
+              <option value="rosa">Rosa</option>
+              <option value="cinza">Cinza</option>
+            </select>
+            <button id="btn-add-muse-pasta" class="botao" type="submit">Criar</button>
+          </form>
+          <ul id="lista-muse-pastas" class="lista-dominios"></ul>
+          <div class="muse-acoes">
+            <button id="btn-exportar-pastas-muse" class="botao pequeno" type="button">Exportar JSON</button>
+            <button id="btn-importar-pastas-muse" class="botao pequeno" type="button">Importar JSON</button>
+            <input id="inp-importar-pastas-muse" type="file" accept="application/json" hidden>
+          </div>
+        </div>
+
+        <hr class="divisor">
+
+        <div class="bloco-secao">
+          <h2 class="sec-titulo">Gatilhos / e atalhos</h2>
+          <form id="form-muse-gatilho" class="pilha-curta" novalidate>
+            <div class="muse-grid-2">
+              <input
+                id="inp-muse-gatilho-cmd"
+                class="campo mono"
+                type="text"
+                autocomplete="off"
+                maxlength="32"
+                placeholder="/resumo"
+                aria-label="Comando do gatilho"
+              >
+              <input
+                id="inp-muse-gatilho-atalho"
+                class="campo mono"
+                type="text"
+                autocomplete="off"
+                maxlength="32"
+                placeholder="Alt+1 (opcional)"
+                aria-label="Atalho de teclado opcional"
+              >
+            </div>
+            <textarea
+              id="inp-muse-gatilho-texto"
+              class="campo area-texto"
+              rows="2"
+              maxlength="4000"
+              placeholder="Texto inserido ao digitar /comando no Muse AI..."
+              aria-label="Texto do gatilho"
+            ></textarea>
+            <button id="btn-add-muse-gatilho" class="botao" type="submit">Salvar gatilho</button>
+          </form>
+          <ul id="lista-muse-gatilhos" class="lista-dominios"></ul>
         </div>
       </section>
 
@@ -337,33 +478,14 @@
         <hr class="divisor">
 
         <div class="bloco-secao">
-          <h2 class="sec-titulo">Meta Muse AI (muse.ai)</h2>
-          <p class="apoio">Define como os agentes e a extensão lidam com cartões de aprovação na Muse AI. Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
+          <h2 class="sec-titulo">Aparência do painel</h2>
           <label class="campo-rotulo">
-            <span>Aprovação de cartões na Muse AI</span>
-            <select id="sel-muse-aprovacao" class="campo">
-              <option value="perguntar">Perguntar aqui sempre (padrão)</option>
-              <option value="somente_leitura">Auto-aprovar somente leitura</option>
-              <option value="tudo_exceto_pagamento">Auto-aprovar tudo exceto pagamentos (inclui Análise pendente)</option>
+            <span>Paleta de cores</span>
+            <select id="sel-paleta" class="campo">
+              <option value="grade">Grade Ultramar (padrão)</option>
+              <option value="oldschool">Old School (grafite e amarelo)</option>
             </select>
           </label>
-          <label class="check-linha">
-            <input id="chk-muse-auto-aprovar" type="checkbox">
-            <span>Auto-aprovar automaticamente na aba Muse (em segundo plano)</span>
-          </label>
-          <label class="check-linha">
-            <input id="chk-muse-expandir-pendentes" type="checkbox">
-            <span>Expandir e drenar fila "Análise pendente" automaticamente</span>
-          </label>
-          <label class="check-linha">
-            <input id="chk-muse-sempre-permitir" type="checkbox">
-            <span>Preferir "Sempre permitir" quando disponível no cartão</span>
-          </label>
-          <div class="muse-log-cabeca">
-            <span id="muse-log-resumo" class="apoio num">Aprovadas hoje: 0</span>
-            <button id="btn-limpar-log-muse" class="botao pequeno" type="button">Limpar log</button>
-          </div>
-          <ul id="lista-muse-aprovacoes" class="lista-historico"></ul>
         </div>
       </section>
     </main>

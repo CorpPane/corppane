@@ -4737,16 +4737,16 @@ mod tests {
             extensao_dir.display()
         );
 
-        // Confere integridade do diretório real: 28 arquivos (lib/produto.js com o nome CorpPane, content-citar.js/lib/citar.js, convite.js e bridge Muse), 0 symlinks, 0 dotfiles, sem extensao-testes/
+        // Confere integridade do diretório real: 29 arquivos (lib/produto.js com o nome CorpPane, content-citar.js/lib/citar.js, convite.js e bridge/UI Muse), 0 symlinks, 0 dotfiles, sem extensao-testes/
         let mut total_disco = 0usize;
         inspecionar_pasta_sem_symlink_nem_dotfile(&extensao_dir, &mut total_disco);
-        assert_eq!(total_disco, 28);
+        assert_eq!(total_disco, 29);
 
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.4.4"));
+        assert_eq!(manifest["version"], json!("0.4.5"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -4761,22 +4761,23 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.4.4");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.4.zip");
+        assert_eq!(pacote.versao, "0.4.5");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.5.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 
-        // Segunda chamada usa cache da versão 0.4.4 com bytes idênticos
+        // Segunda chamada usa cache da versão 0.4.5 com bytes idênticos
         let pacote_cache = srv.pacote_extensao().unwrap();
         assert_eq!(pacote.bytes, pacote_cache.bytes);
 
         let entradas = ler_entradas_zip(&pacote.bytes);
-        assert_eq!(entradas.len(), 28);
+        assert_eq!(entradas.len(), 29);
         assert!(entradas.len() <= MAX_ARQS_EXTENSAO);
         for esperado in [
             "orquestrador-chrome/lib/muse.js",
             "orquestrador-chrome/lib/convite.js",
             "orquestrador-chrome/content-muse.js",
+            "orquestrador-chrome/content-muse.css",
             "orquestrador-chrome/content-muse-main.js",
         ] {
             assert!(

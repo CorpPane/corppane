@@ -1,9 +1,10 @@
-// Content script ISOLATED exclusivo de https://muse.ai/* (CorpPane Chrome v0.4.4).
+// Content script ISOLATED exclusivo de https://muse.ai/* (CorpPane Chrome v0.4.5).
 // - Persiste cota semanal capturada pela ponte MAIN em chrome.storage.local (`muse_cota_cache`).
 // - Motor de auto-aprovação opt-in em segundo plano (`muse_auto_aprovar`), respeitando
 //   bloqueio duro de pagamentos/compras/exclusão de conta, política (`somente_leitura` |
 //   `tudo_exceto_pagamento`), drenagem opcional de "Análise pendente" e "Sempre permitir".
-// - Regras C7-29.4: zero sinks DOM, zero estilos inline, zero eval, zero mensagens de aba para SW.
+// - Pastas coloridas, horários em chats, Canais no final, alertas sonoros e gatilhos `/`.
+// - Regras C7-29.4: zero sinks DOM, zero acesso a estilo inline, zero eval, zero mensagens de aba para SW.
 
 (() => {
   'use strict';
@@ -12,6 +13,8 @@
 
   const CHAVE_COTA = 'muse_cota_cache';
   const CHAVE_LOG = 'muse_aprovacoes_log';
+  const CHAVE_GATILHOS = 'muse_gatilhos';
+  const CHAVE_PASTAS = 'muse_pastas';
   const CHAVES_CONFIG = [
     'pausada',
     'dominios_bloqueados',
@@ -19,6 +22,11 @@
     'muse_auto_aprovar',
     'muse_expandir_pendentes',
     'muse_preferir_sempre_permitir',
+    'muse_interface_ativa',
+    'muse_mostrar_horarios',
+    'muse_canais_no_final',
+    'muse_som_concluir',
+    'muse_som_aprovar',
   ];
 
   const SELETOR_CARTAO =
@@ -41,13 +49,55 @@
     autoAprovar: false,
     expandirPendentes: false,
     preferirSemprePermitir: false,
+    interfaceAtiva: true,
+    mostrarHorarios: true,
+    canaisNoFinal: true,
+    somConcluir: true,
+    somAprovar: true,
   };
+
+  let gatilhosMuse = [];
+  let pastasMuse = { grupos: [], atribuicoes: {} };
+  let filtroPastaAtivo = '';
+  let gerandoAntes = false;
+  let audioCtx = null;
+  let menuGatilhosEl = null;
+  let itensMenuAtuais = [];
+  let indiceMenuAtivo = 0;
 
   const cartoesTratados = new WeakSet();
   const pendentesTentados = new WeakMap();
   let escaneando = false;
   let timerDebounce = null;
   let filaEscritaLog = Promise.resolve();
+
+  function tocarSomSuave(tipo) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      const agora = audioCtx.currentTime;
+      const notas = tipo === 'aprovar' ? [659.25, 880] : [587.33, 880];
+      notas.forEach((freq, idx) => {
+        const osc = audioCtx.createOscillator();
+        const ganho = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, agora + idx * 0.08);
+        ganho.gain.setValueAtTime(0.0001, agora + idx * 0.08);
+        ganho.gain.exponentialRampToValueAtTime(0.07, agora + idx * 0.08 + 0.015);
+        ganho.gain.exponentialRampToValueAtTime(0.0001, agora + idx * 0.08 + 0.16);
+        osc.connect(ganho);
+        ganho.connect(audioCtx.destination);
+        osc.start(agora + idx * 0.08);
+        osc.stop(agora + idx * 0.08 + 0.18);
+      });
+    } catch {
+      // ignora restrição de autoplay ou ambiente sem Web Audio
+    }
+  }
 
   function contextoValido() {
     try {
@@ -131,7 +181,7 @@
   async function carregarPreferencias() {
     if (!contextoValido()) return;
     try {
-      const st = await chrome.storage.local.get(CHAVES_CONFIG);
+      const st = await chrome.storage.local.get([...CHAVES_CONFIG, CHAVE_GATILHOS, CHAVE_PASTAS]);
       const bloqueados = Array.isArray(st.dominios_bloqueados) ? st.dominios_bloqueados : [];
       const museBloq = bloqueados.some((d) => {
         const dom = String(d || '').trim().toLowerCase();
@@ -148,7 +198,24 @@
         autoAprovar: Boolean(st.muse_auto_aprovar),
         expandirPendentes: Boolean(st.muse_expandir_pendentes),
         preferirSemprePermitir: Boolean(st.muse_preferir_sempre_permitir),
+        interfaceAtiva: st.muse_interface_ativa !== false,
+        mostrarHorarios: st.muse_mostrar_horarios !== false,
+        canaisNoFinal: st.muse_canais_no_final !== false,
+        somConcluir: st.muse_som_concluir !== false,
+        somAprovar: st.muse_som_aprovar !== false,
       };
+      gatilhosMuse = Array.isArray(st[CHAVE_GATILHOS]) ? st[CHAVE_GATILHOS] : [];
+      const rawPastas = st[CHAVE_PASTAS];
+      pastasMuse =
+        rawPastas && typeof rawPastas === 'object'
+          ? {
+              grupos: Array.isArray(rawPastas.grupos) ? rawPastas.grupos : [],
+              atribuicoes:
+                rawPastas.atribuicoes && typeof rawPastas.atribuicoes === 'object'
+                  ? rawPastas.atribuicoes
+                  : {},
+            }
+          : { grupos: [], atribuicoes: {} };
     } catch {
       // ignora erro de leitura transitório
     }
@@ -202,6 +269,7 @@
               const rotuloSempre = String(itemSempre.textContent || 'Sempre permitir').trim();
               itemSempre.click();
               await registrarAprovacaoNoStorage(titulo, rotuloSempre, classificacao);
+              if (prefs.somAprovar) tocarSomSuave('aprovar');
               agiu = true;
               continue;
             }
@@ -214,6 +282,7 @@
           const rotulo = String(primario.textContent || 'Permitir').trim();
           primario.click();
           await registrarAprovacaoNoStorage(titulo, rotulo, classificacao);
+          if (prefs.somAprovar) tocarSomSuave('aprovar');
           agiu = true;
           await new Promise((r) => setTimeout(r, 240));
         }
@@ -255,7 +324,300 @@
     }
   }
 
+  function obterChaveThread(row) {
+    if (!row) return '';
+    const tid = String(row.dataset?.museThreadId || '').trim();
+    if (tid) return tid;
+    const span = row.querySelector('span[title]');
+    const tit = String(span?.getAttribute('title') || span?.textContent || '').trim();
+    return tit ? `t:${tit.slice(0, 80)}` : '';
+  }
+
+  function encontrarBarraLateral() {
+    const primeira = document.querySelector('[data-testid="hatch-thread-row"]');
+    if (!primeira) return null;
+    let p = primeira.parentElement;
+    while (p && p !== document.body) {
+      if (p.querySelectorAll('[data-testid="hatch-thread-row"]').length >= 1) {
+        return p;
+      }
+      p = p.parentElement;
+    }
+    return primeira.parentElement;
+  }
+
+  function aplicarInterfaceMuse() {
+    const root = document.documentElement;
+    if (!root) return;
+    const ativa = prefs.interfaceAtiva && !prefs.bloqueada && !window.__museGroupsLoaded;
+    root.classList.toggle('cp-muse-ativa', ativa);
+    root.classList.toggle('cp-muse-horarios', Boolean(ativa && prefs.mostrarHorarios));
+    root.classList.toggle('cp-muse-canais-final', Boolean(ativa && prefs.canaisNoFinal));
+
+    // Marcar seção Canais (WhatsApp) sem alterar a estrutura React
+    for (const sec of document.querySelectorAll('section, div')) {
+      const h3 = sec.querySelector(':scope > h3, :scope > button > h3, :scope > div > h3');
+      if (h3 && /^\s*canais\s*$/i.test(String(h3.textContent || ''))) {
+        sec.classList.toggle('cp-muse-secao-canais', Boolean(ativa && prefs.canaisNoFinal));
+      }
+    }
+
+    const barraExistente = document.getElementById('cp-muse-barra-pastas');
+    if (!ativa || !pastasMuse.grupos.length) {
+      if (barraExistente) barraExistente.remove();
+      for (const row of document.querySelectorAll('[data-testid="hatch-thread-row"]')) {
+        row.classList.remove('cp-muse-oculta', 'cp-muse-thread-com-pasta');
+        row.removeAttribute('data-cor');
+        row.querySelector('.cp-muse-btn-atribuir')?.remove();
+      }
+      return;
+    }
+
+    const cont = encontrarBarraLateral();
+    if (cont) {
+      let barra = barraExistente;
+      if (!barra) {
+        barra = document.createElement('div');
+        barra.id = 'cp-muse-barra-pastas';
+        barra.className = 'cp-muse-barra-pastas';
+        cont.prepend(barra);
+      }
+      barra.textContent = '';
+
+      const criarChip = (id, rotulo, cor) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cp-muse-pasta-chip';
+        if (filtroPastaAtivo === id) btn.classList.add('ativa');
+        if (cor) btn.dataset.cor = cor;
+        if (cor) {
+          const dot = document.createElement('span');
+          dot.className = 'cp-muse-pasta-ponto';
+          btn.appendChild(dot);
+        }
+        const txt = document.createElement('span');
+        txt.textContent = rotulo;
+        btn.appendChild(txt);
+        btn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          filtroPastaAtivo = filtroPastaAtivo === id ? '' : id;
+          aplicarInterfaceMuse();
+        });
+        return btn;
+      };
+
+      barra.appendChild(criarChip('', 'Todas', ''));
+      for (const g of pastasMuse.grupos) {
+        barra.appendChild(criarChip(g.id, g.nome, g.cor));
+      }
+    }
+
+    const mapaGrupos = new Map(pastasMuse.grupos.map((g) => [g.id, g]));
+    for (const row of document.querySelectorAll('[data-testid="hatch-thread-row"]')) {
+      const chave = obterChaveThread(row);
+      const grupoId = chave ? pastasMuse.atribuicoes[chave] || '' : '';
+      const grupo = grupoId ? mapaGrupos.get(grupoId) : null;
+
+      if (grupo) {
+        row.classList.add('cp-muse-thread-com-pasta');
+        row.dataset.cor = grupo.cor;
+      } else {
+        row.classList.remove('cp-muse-thread-com-pasta');
+        row.removeAttribute('data-cor');
+      }
+      row.classList.toggle('cp-muse-oculta', Boolean(filtroPastaAtivo && grupoId !== filtroPastaAtivo));
+
+      if (!chave) continue;
+      let btn = row.querySelector('.cp-muse-btn-atribuir');
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cp-muse-btn-atribuir';
+        btn.title = 'Mover para pasta CorpPane';
+        btn.addEventListener('click', async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!contextoValido() || !pastasMuse.grupos.length) return;
+          const ordem = ['', ...pastasMuse.grupos.map((g) => g.id)];
+          const atual = pastasMuse.atribuicoes[chave] || '';
+          const prox = ordem[(ordem.indexOf(atual) + 1) % ordem.length];
+          const novasAtr = { ...pastasMuse.atribuicoes };
+          if (prox) novasAtr[chave] = prox;
+          else delete novasAtr[chave];
+          pastasMuse = { ...pastasMuse, atribuicoes: novasAtr };
+          await chrome.storage.local.set({ [CHAVE_PASTAS]: pastasMuse }).catch(() => {});
+          aplicarInterfaceMuse();
+        });
+        row.appendChild(btn);
+      }
+      if (grupo) {
+        btn.classList.add('tem-pasta');
+        btn.dataset.cor = grupo.cor;
+        btn.textContent = grupo.nome.slice(0, 1).toUpperCase();
+      } else {
+        btn.classList.remove('tem-pasta');
+        btn.removeAttribute('data-cor');
+        btn.textContent = '+';
+      }
+    }
+  }
+
+  function monitorarSomConclusao() {
+    const stopBtn = document.querySelector(
+      'button[aria-label*="Stop" i], button[aria-label*="Parar" i], [data-testid*="stop" i]',
+    );
+    const gerandoAgora = Boolean(stopBtn && visivel(stopBtn));
+    if (gerandoAntes && !gerandoAgora && prefs.somConcluir && !prefs.bloqueada && !prefs.pausada) {
+      tocarSomSuave('concluir');
+    }
+    gerandoAntes = gerandoAgora;
+  }
+
+  function obterComposer() {
+    return document.querySelector(
+      'form textarea, [contenteditable="true"][role="textbox"], div[contenteditable="true"]',
+    );
+  }
+
+  function fecharMenuGatilhos() {
+    if (menuGatilhosEl) {
+      menuGatilhosEl.remove();
+      menuGatilhosEl = null;
+    }
+    itensMenuAtuais = [];
+    indiceMenuAtivo = 0;
+  }
+
+  function inserirTextoComposer(composer, texto, substituirBarra) {
+    if (!composer || !texto) return;
+    composer.focus();
+    if ('value' in composer) {
+      const val = String(composer.value || '');
+      const novo = substituirBarra ? val.replace(/\/[^\s]*$/, texto) : `${val}${val ? ' ' : ''}${texto}`;
+      composer.value = novo;
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    const atual = String(composer.textContent || '');
+    const novo = substituirBarra ? atual.replace(/\/[^\s]*$/, texto) : `${atual}${atual ? ' ' : ''}${texto}`;
+    composer.textContent = novo;
+    composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: texto }));
+  }
+
+  function renderizarMenuGatilhos(composer, termo) {
+    const q = termo.toLowerCase();
+    const filtrados = gatilhosMuse.filter(
+      (g) => g.gatilho && g.gatilho.toLowerCase().startsWith(q),
+    );
+    if (!filtrados.length) {
+      fecharMenuGatilhos();
+      return;
+    }
+    itensMenuAtuais = filtrados;
+    if (indiceMenuAtivo >= filtrados.length) indiceMenuAtivo = 0;
+
+    if (!menuGatilhosEl) {
+      menuGatilhosEl = document.createElement('div');
+      menuGatilhosEl.id = 'cp-muse-menu-gatilhos';
+      menuGatilhosEl.className = 'cp-muse-menu-gatilhos';
+      document.body.appendChild(menuGatilhosEl);
+    }
+    menuGatilhosEl.textContent = '';
+    filtrados.forEach((g, idx) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'cp-muse-gatilho-item';
+      if (idx === indiceMenuAtivo) item.classList.add('ativo');
+      const cmd = document.createElement('span');
+      cmd.className = 'cp-muse-gatilho-cmd';
+      cmd.textContent = g.gatilho;
+      const prev = document.createElement('span');
+      prev.className = 'cp-muse-gatilho-prev';
+      prev.textContent = g.texto;
+      item.append(cmd, prev);
+      item.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        inserirTextoComposer(composer, g.texto, true);
+        fecharMenuGatilhos();
+      });
+      menuGatilhosEl.appendChild(item);
+    });
+  }
+
+  function formatarComboAtalho(ev) {
+    const partes = [];
+    if (ev.ctrlKey) partes.push('Ctrl');
+    if (ev.altKey) partes.push('Alt');
+    if (ev.shiftKey) partes.push('Shift');
+    const tecla = String(ev.key || '').length === 1 ? ev.key.toUpperCase() : ev.key;
+    if (!['Control', 'Alt', 'Shift', 'Meta'].includes(ev.key)) partes.push(tecla);
+    return partes.join('+');
+  }
+
+  document.addEventListener('input', (ev) => {
+    if (prefs.bloqueada || !gatilhosMuse.length) return;
+    const composer = obterComposer();
+    if (!composer || (ev.target !== composer && !composer.contains(ev.target))) {
+      fecharMenuGatilhos();
+      return;
+    }
+    const texto = 'value' in composer ? String(composer.value || '') : String(composer.textContent || '');
+    const m = /(?:^|\s)(\/[^\s]{0,30})$/.exec(texto);
+    if (!m) {
+      fecharMenuGatilhos();
+      return;
+    }
+    renderizarMenuGatilhos(composer, m[1]);
+  }, true);
+
+  document.addEventListener('keydown', (ev) => {
+    if (prefs.bloqueada || !gatilhosMuse.length) return;
+    if (menuGatilhosEl && itensMenuAtuais.length) {
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        indiceMenuAtivo = (indiceMenuAtivo + 1) % itensMenuAtuais.length;
+        const c = obterComposer();
+        if (c) renderizarMenuGatilhos(c, '/');
+        return;
+      }
+      if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        indiceMenuAtivo = (indiceMenuAtivo - 1 + itensMenuAtuais.length) % itensMenuAtuais.length;
+        const c = obterComposer();
+        if (c) renderizarMenuGatilhos(c, '/');
+        return;
+      }
+      if (ev.key === 'Enter' || ev.key === 'Tab') {
+        ev.preventDefault();
+        const escolhido = itensMenuAtuais[indiceMenuAtivo];
+        const c = obterComposer();
+        if (escolhido && c) inserirTextoComposer(c, escolhido.texto, true);
+        fecharMenuGatilhos();
+        return;
+      }
+      if (ev.key === 'Escape') {
+        fecharMenuGatilhos();
+        return;
+      }
+    }
+
+    if ((ev.altKey || ev.ctrlKey) && !['Control', 'Alt', 'Shift', 'Meta'].includes(ev.key)) {
+      const combo = formatarComboAtalho(ev).toLowerCase();
+      const achado = gatilhosMuse.find((g) => g.atalho && g.atalho.toLowerCase() === combo);
+      if (achado) {
+        const c = obterComposer();
+        if (c) {
+          ev.preventDefault();
+          inserirTextoComposer(c, achado.texto, false);
+        }
+      }
+    }
+  }, true);
+
   function agendarEscaneamento() {
+    aplicarInterfaceMuse();
+    monitorarSomConclusao();
     if (!autoAprovacaoAtiva()) return;
     if (timerDebounce) clearTimeout(timerDebounce);
     timerDebounce = setTimeout(() => {
@@ -280,7 +642,11 @@
   if (contextoValido()) {
     chrome.storage.onChanged.addListener((alteracoes, area) => {
       if (area !== 'local') return;
-      if (CHAVES_CONFIG.some((k) => Boolean(alteracoes[k]))) {
+      if (
+        CHAVES_CONFIG.some((k) => Boolean(alteracoes[k])) ||
+        Boolean(alteracoes[CHAVE_GATILHOS]) ||
+        Boolean(alteracoes[CHAVE_PASTAS])
+      ) {
         carregarPreferencias().then(() => agendarEscaneamento());
       }
     });

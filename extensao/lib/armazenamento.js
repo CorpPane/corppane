@@ -6,6 +6,16 @@ import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from '.
 import { normalizarPoliticaAprovacaoMuse } from './muse.js';
 
 export const MODOS_OPERACAO = Object.freeze(['todas', 'grupo', 'aprovar']);
+export const PALETAS_PAINEL = Object.freeze(['grade', 'oldschool']);
+export const CORES_PASTA_MUSE = Object.freeze([
+  'ultramar',
+  'roxo',
+  'verde',
+  'ciano',
+  'ambar',
+  'rosa',
+  'cinza',
+]);
 
 export const MENSAGEIROS_PROTEGIDOS_PADRAO = Object.freeze([
   'web.whatsapp.com',
@@ -24,12 +34,20 @@ export const CHAVES_CONFIG_PAINEL = Object.freeze([
   'muse_auto_aprovar',
   'muse_expandir_pendentes',
   'muse_preferir_sempre_permitir',
+  'muse_interface_ativa',
+  'muse_mostrar_horarios',
+  'muse_canais_no_final',
+  'muse_som_concluir',
+  'muse_som_aprovar',
+  'paleta',
   'tema',
   'usar_debugger',
 ]);
 
 export const CHAVE_MUSE_COTA_CACHE = 'muse_cota_cache';
 export const CHAVE_MUSE_APROVACOES_LOG = 'muse_aprovacoes_log';
+export const CHAVE_MUSE_GATILHOS = 'muse_gatilhos';
+export const CHAVE_MUSE_PASTAS = 'muse_pastas';
 
 const SET_CHAVES_PAINEL = new Set(CHAVES_CONFIG_PAINEL);
 
@@ -49,6 +67,12 @@ export const CONFIG_PADRAO = Object.freeze({
   muse_auto_aprovar: false,
   muse_expandir_pendentes: false,
   muse_preferir_sempre_permitir: false,
+  muse_interface_ativa: true,
+  muse_mostrar_horarios: true,
+  muse_canais_no_final: true,
+  muse_som_concluir: true,
+  muse_som_aprovar: true,
+  paleta: 'grade', // 'grade' | 'oldschool'
   tema: 'sistema', // 'sistema' | 'claro' | 'escuro'
   usar_debugger: true,
 });
@@ -114,13 +138,114 @@ export function configParaPainel(cfg) {
     muse_auto_aprovar: s.muse_auto_aprovar,
     muse_expandir_pendentes: s.muse_expandir_pendentes,
     muse_preferir_sempre_permitir: s.muse_preferir_sempre_permitir,
+    muse_interface_ativa: s.muse_interface_ativa,
+    muse_mostrar_horarios: s.muse_mostrar_horarios,
+    muse_canais_no_final: s.muse_canais_no_final,
+    muse_som_concluir: s.muse_som_concluir,
+    muse_som_aprovar: s.muse_som_aprovar,
+    paleta: s.paleta,
     tema: s.tema,
     usar_debugger: s.usar_debugger,
   };
 }
 
+const HEX_PARA_COR_MUSE = Object.freeze([
+  ['ultramar', [0x3f, 0x5f, 0xd9]],
+  ['roxo', [0xa8, 0x55, 0xf7]],
+  ['verde', [0x10, 0xb9, 0x81]],
+  ['ciano', [0x06, 0xb6, 0xd4]],
+  ['ambar', [0xea, 0xb3, 0x08]],
+  ['rosa', [0xec, 0x48, 0x99]],
+  ['cinza', [0x94, 0xa3, 0xb8]],
+]);
+
+export function normalizarCorPastaMuse(corCru) {
+  const s = String(corCru || '').trim().toLowerCase();
+  if (CORES_PASTA_MUSE.includes(s)) return s;
+  const m = /^#?([0-9a-f]{6})$/.exec(s);
+  if (!m) return 'ultramar';
+  const r = Number.parseInt(m[1].slice(0, 2), 16);
+  const g = Number.parseInt(m[1].slice(2, 4), 16);
+  const b = Number.parseInt(m[1].slice(4, 6), 16);
+  let melhor = 'ultramar';
+  let menorDist = Infinity;
+  for (const [id, [rr, gg, bb]] of HEX_PARA_COR_MUSE) {
+    const dist = (r - rr) ** 2 + (g - gg) ** 2 + (b - bb) ** 2;
+    if (dist < menorDist) {
+      menorDist = dist;
+      melhor = id;
+    }
+  }
+  return melhor;
+}
+
+export function sanitizarGatilhosMuse(lista) {
+  if (!Array.isArray(lista)) return [];
+  const out = [];
+  const vistos = new Set();
+  for (const raw of lista) {
+    if (!raw || typeof raw !== 'object') continue;
+    let gatilho = String(raw.gatilho ?? raw.trigger ?? '')
+      .trim()
+      .replace(/\s+/g, '');
+    if (gatilho && !gatilho.startsWith('/')) gatilho = `/${gatilho}`;
+    gatilho = gatilho.slice(0, 32);
+    const texto = String(raw.texto ?? raw.text ?? '').trim().slice(0, 4000);
+    const atalho = String(raw.atalho ?? raw.hotkey ?? '').trim().slice(0, 32);
+    if (!texto || (!gatilho && !atalho)) continue;
+    const id = String(raw.id || `${gatilho || atalho}_${out.length + 1}`).slice(0, 64);
+    if (vistos.has(id)) continue;
+    vistos.add(id);
+    out.push({ id, gatilho, atalho, texto });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+export function sanitizarPastasMuse(bruto) {
+  const obj = bruto && typeof bruto === 'object' && !Array.isArray(bruto) ? bruto : {};
+  const gruposFonte = Array.isArray(obj.grupos)
+    ? obj.grupos
+    : Array.isArray(obj.groups)
+      ? obj.groups
+      : [];
+  const grupos = [];
+  const idsValidos = new Set();
+  for (const g of gruposFonte) {
+    if (!g || typeof g !== 'object') continue;
+    const id = String(g.id || '').trim().slice(0, 80);
+    const nome = String(g.nome ?? g.name ?? '').trim().slice(0, 60);
+    if (!id || !nome || idsValidos.has(id)) continue;
+    idsValidos.add(id);
+    grupos.push({
+      id,
+      nome,
+      cor: normalizarCorPastaMuse(g.cor ?? g.color),
+      recolhido: Boolean(g.recolhido ?? g.collapsed),
+    });
+    if (grupos.length >= 40) break;
+  }
+  const atrFonte =
+    obj.atribuicoes && typeof obj.atribuicoes === 'object' && !Array.isArray(obj.atribuicoes)
+      ? obj.atribuicoes
+      : obj.assignments && typeof obj.assignments === 'object' && !Array.isArray(obj.assignments)
+        ? obj.assignments
+        : {};
+  const atribuicoes = {};
+  for (const [k, v] of Object.entries(atrFonte)) {
+    const chave = String(k || '').trim().slice(0, 120);
+    const grupoId = String(v || '').trim().slice(0, 80);
+    if (chave && idsValidos.has(grupoId)) {
+      atribuicoes[chave] = grupoId;
+      if (Object.keys(atribuicoes).length >= 500) break;
+    }
+  }
+  return { grupos, atribuicoes };
+}
+
 export function sanitizarConfig(cru = {}) {
   const modo = MODOS_OPERACAO.includes(cru.modo) ? cru.modo : CONFIG_PADRAO.modo;
+  const paleta = PALETAS_PAINEL.includes(cru.paleta) ? cru.paleta : CONFIG_PADRAO.paleta;
   const tema = ['sistema', 'claro', 'escuro'].includes(cru.tema) ? cru.tema : CONFIG_PADRAO.tema;
 
   let urlBase = '';
@@ -167,6 +292,27 @@ export function sanitizarConfig(cru = {}) {
     muse_auto_aprovar: Boolean(cru.muse_auto_aprovar),
     muse_expandir_pendentes: Boolean(cru.muse_expandir_pendentes),
     muse_preferir_sempre_permitir: Boolean(cru.muse_preferir_sempre_permitir),
+    muse_interface_ativa:
+      typeof cru.muse_interface_ativa === 'boolean'
+        ? cru.muse_interface_ativa
+        : CONFIG_PADRAO.muse_interface_ativa,
+    muse_mostrar_horarios:
+      typeof cru.muse_mostrar_horarios === 'boolean'
+        ? cru.muse_mostrar_horarios
+        : CONFIG_PADRAO.muse_mostrar_horarios,
+    muse_canais_no_final:
+      typeof cru.muse_canais_no_final === 'boolean'
+        ? cru.muse_canais_no_final
+        : CONFIG_PADRAO.muse_canais_no_final,
+    muse_som_concluir:
+      typeof cru.muse_som_concluir === 'boolean'
+        ? cru.muse_som_concluir
+        : CONFIG_PADRAO.muse_som_concluir,
+    muse_som_aprovar:
+      typeof cru.muse_som_aprovar === 'boolean'
+        ? cru.muse_som_aprovar
+        : CONFIG_PADRAO.muse_som_aprovar,
+    paleta,
     tema,
     usar_debugger: typeof cru.usar_debugger === 'boolean' ? cru.usar_debugger : true,
   };
@@ -316,6 +462,28 @@ export function criarArmazenamento(storageApi) {
       const vazio = { data_dia: diaHoje, hoje: 0, recentes: [] };
       await localStore.set({ [CHAVE_MUSE_APROVACOES_LOG]: vazio });
       return vazio;
+    },
+
+    async lerGatilhosMuse() {
+      const bruto = await localStore.get([CHAVE_MUSE_GATILHOS]);
+      return sanitizarGatilhosMuse(bruto?.[CHAVE_MUSE_GATILHOS]);
+    },
+
+    async salvarGatilhosMuse(lista) {
+      const limpo = sanitizarGatilhosMuse(lista);
+      await localStore.set({ [CHAVE_MUSE_GATILHOS]: limpo });
+      return limpo;
+    },
+
+    async lerPastasMuse() {
+      const bruto = await localStore.get([CHAVE_MUSE_PASTAS]);
+      return sanitizarPastasMuse(bruto?.[CHAVE_MUSE_PASTAS]);
+    },
+
+    async salvarPastasMuse(dados) {
+      const limpo = sanitizarPastasMuse(dados);
+      await localStore.set({ [CHAVE_MUSE_PASTAS]: limpo });
+      return limpo;
     },
   };
 }

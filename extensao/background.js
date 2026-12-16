@@ -4,6 +4,10 @@
 // e ponte Side Panel com validação estrita de remetente (sender).
 
 import {
+  CHAVE_MUSE_APROVACOES_LOG,
+  CHAVE_MUSE_COTA_CACHE,
+  CHAVE_MUSE_GATILHOS,
+  CHAVE_MUSE_PASTAS,
   configParaPainel,
   criarArmazenamento,
   filtrarPreferenciasPainel,
@@ -988,6 +992,8 @@ export function criarControladorExtensao({
     const runtime = await armazenamento.lerEstadoSessao();
     const cotaMuse = (await armazenamento.lerCotaMuseCache?.()) || null;
     const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
+    const gatilhosMuse = (await armazenamento.lerGatilhosMuse?.()) || [];
+    const pastasMuse = (await armazenamento.lerPastasMuse?.()) || { grupos: [], atribuicoes: {} };
     let abaAtiva = null;
     let abaMuse = null;
     let abasGrupo = 0;
@@ -1022,6 +1028,8 @@ export function criarControladorExtensao({
         cota: cotaMuse,
         aprovacoes_hoje: logMuse.hoje || 0,
         ultimas_aprovacoes: Array.isArray(logMuse.recentes) ? logMuse.recentes.slice(0, 10) : [],
+        gatilhos: gatilhosMuse,
+        pastas: pastasMuse,
       },
     };
   }
@@ -1086,6 +1094,16 @@ export function criarControladorExtensao({
         return abrirMuse();
       case 'ORQ_LIMPAR_LOG_MUSE':
         return limparLogMuse();
+      case 'ORQ_SALVAR_GATILHOS_MUSE': {
+        const gatilhos = await armazenamento.salvarGatilhosMuse(msg.gatilhos);
+        notificarPainel();
+        return { ok: true, gatilhos };
+      }
+      case 'ORQ_SALVAR_PASTAS_MUSE': {
+        const pastas = await armazenamento.salvarPastasMuse(msg.pastas);
+        notificarPainel();
+        return { ok: true, pastas };
+      }
       case 'ORQ_CITACAO_RESULTADO':
       case 'ORQ_CITACAO_CANCELADA':
         if (aut.origem !== 'aba') {
@@ -1142,7 +1160,13 @@ export function criarControladorExtensao({
     });
 
     chromeApi.storage?.onChanged?.addListener?.((alteracoes, area) => {
-      if (area === 'local' && (alteracoes?.muse_aprovacoes_log || alteracoes?.muse_cota_cache)) {
+      if (
+        area === 'local' &&
+        (alteracoes?.[CHAVE_MUSE_APROVACOES_LOG] ||
+          alteracoes?.[CHAVE_MUSE_COTA_CACHE] ||
+          alteracoes?.[CHAVE_MUSE_GATILHOS] ||
+          alteracoes?.[CHAVE_MUSE_PASTAS])
+      ) {
         notificarPainel();
       }
     });

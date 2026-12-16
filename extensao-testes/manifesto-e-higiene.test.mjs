@@ -33,12 +33,12 @@ function caminharExtensao(dir, saida = []) {
   return saida;
 }
 
-test('manifest.json MV3 v0.4.4: estrutura, permissões, content scripts muse.ai, ícones PNG e CSP estrita', () => {
+test('manifest.json MV3 v0.4.5: estrutura, permissões, content scripts muse.ai, ícones PNG e CSP estrita', () => {
   const bruto = readFileSync(join(DIR_EXTENSAO, 'manifest.json'), 'utf8');
   const m = JSON.parse(bruto);
 
   assert.equal(m.manifest_version, 3);
-  assert.equal(m.version, '0.4.4');
+  assert.equal(m.version, '0.4.5');
   assert.equal(m.side_panel?.default_path, 'sidepanel.html');
   assert.equal(m.background?.service_worker, 'background.js');
   assert.equal(m.background?.type, 'module');
@@ -51,6 +51,7 @@ test('manifest.json MV3 v0.4.4: estrutura, permissões, content scripts muse.ai,
   assert.equal(m.content_scripts[0].world, 'MAIN');
   assert.equal(m.content_scripts[0].run_at, 'document_start');
   assert.deepEqual(m.content_scripts[1].js, ['content-muse.js']);
+  assert.deepEqual(m.content_scripts[1].css, ['content-muse.css']);
   assert.equal(m.content_scripts[1].world, 'ISOLATED');
   assert.equal(m.content_scripts[1].run_at, 'document_idle');
 

@@ -71,6 +71,43 @@
   color-scheme: dark;
 }
 
+/* Paleta Grade Ultramar (H=268) opcional sobre Old School */
+:root[data-paleta="grade"] {
+  --fundo: #f5f6fa;
+  --painel: #ffffff;
+  --campo: #eceef5;
+  --realce: #e3e6f0;
+  --linha: #dce0ea;
+  --linha-botao: #c5cbe0;
+  --linha-campo: #6c738a;
+  --texto: #161926;
+  --texto-2: #3d4358;
+  --apagado: #596075;
+  --marca: #2d49c9;
+  --marca-forte: #2237af;
+  --marca-sobre: #ffffff;
+  --foco: #2d49c9;
+  --sombra-cartao: 0 0 0 1px rgba(20, 22, 34, 0.05), 0 1px 2px rgba(20, 22, 34, 0.07);
+}
+
+:root[data-paleta="grade"][data-tema="escuro"] {
+  --fundo: #080a0e;
+  --painel: #14171e;
+  --campo: #10131a;
+  --realce: #1e2330;
+  --linha: #2a2f3d;
+  --linha-botao: #394052;
+  --linha-campo: #7d859c;
+  --texto: #edeef3;
+  --texto-2: #cacdd8;
+  --apagado: #9ea4b8;
+  --marca: #3f5fd9;
+  --marca-forte: #5371e3;
+  --marca-sobre: #ffffff;
+  --foco: #96b4ff;
+  --sombra-cartao: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.34);
+}
+
 /* Fontes SIL OFL-1.1 locais */
 @font-face {
   font-family: "Bricolage Grotesque";
@@ -521,10 +558,10 @@ button, input, select, textarea {
   gap: 6px;
 }
 
-/* Navegação em 3 abas conectadas */
+/* Navegação em 4 abas conectadas */
 .abas-nav {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   border-radius: var(--raio-1);
@@ -534,14 +571,18 @@ button, input, select, textarea {
 
 .aba-item {
   min-height: var(--alt);
-  padding: 0 8px;
+  min-width: 0;
+  padding: 0 4px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
   color: var(--texto-2);
-  font-size: var(--t-corpo);
+  font-size: var(--t-apoio);
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background-color var(--dur) var(--curva), color var(--dur) var(--curva), border-color var(--dur) var(--curva);
 }
 
@@ -892,6 +933,64 @@ button, input, select, textarea {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.muse-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.muse-progresso {
+  width: 100%;
+  height: 10px;
+  border: 1px solid var(--linha);
+  border-radius: 999px;
+  background: var(--campo);
+  accent-color: var(--marca);
+  overflow: hidden;
+}
+
+#form-muse-pasta {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 108px) auto;
+}
+
+.muse-pasta-ponto {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--marca);
+}
+
+.muse-pasta-ponto[data-cor="ultramar"] { background: #3f5fd9; }
+.muse-pasta-ponto[data-cor="roxo"] { background: #a855f7; }
+.muse-pasta-ponto[data-cor="verde"] { background: #10b981; }
+.muse-pasta-ponto[data-cor="ciano"] { background: #06b6d4; }
+.muse-pasta-ponto[data-cor="ambar"] { background: #eab308; }
+.muse-pasta-ponto[data-cor="rosa"] { background: #ec4899; }
+.muse-pasta-ponto[data-cor="cinza"] { background: #94a3b8; }
+
+.muse-pasta-info,
+.muse-gatilho-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.muse-gatilho-info {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.muse-gatilho-cabeca {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 430px) {
