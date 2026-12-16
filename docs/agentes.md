@@ -82,8 +82,16 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
 .
 
 - **Variável:** conta `chave_api` do `opencode` com `variante = "lyber"` põe a chave em
- `LYBER_API_KEY` (`chave_api_variaveis_por_variante` nas duas entradas). Variante vazia ou
- `opencode` segue em `OPENCODE_API_KEY`; com `lyber`, `OPENCODE_API_KEY` não vai ao agente.
+  `LYBER_API_KEY` (`chave_api_variaveis_por_variante` nas duas entradas). Variante vazia ou
+  `opencode` segue em `OPENCODE_API_KEY`; com `lyber`, `OPENCODE_API_KEY` não vai ao agente.
+- **Conta escolhida sozinha (Leo #104667, dúvida #102308):** chave de API não entra na escolha
+  automática, fora o modelo que só roda na variante dela. Com modelo `lyber/…` (grupo de cota
+  `lyber`), a abertura sem conta escolhida usa só conta `chave_api` de variante `lyber` ao
+  alcance da pessoa; as outras contas do opencode (login, `sem_conta`, chave `opencode`) são
+  puladas com o motivo `fora_da_variante_lyber`, porque o turno falharia sem a chave. Sem
+  conta Lyber ao alcance, a abertura recusa com `conta.nenhuma_elegivel` em vez de abrir e
+  falhar no turno. O grupo `opencode` não entra nessa regra (`variante_de_chave_do_grupo` em
+  `crates/servico/src/agentes_contas.rs`).
 - **Ambiente de fora:** `LYBER_API_KEY` está em `[agente.ambiente] remover` das duas entradas, e a
  tabela recusa variável de variante fora do `remover` (`src/agentes.rs`). O ambiente da sessão
  tira todas as variáveis do mapa antes de pôr a do perfil (`AmbienteAgente::montar_de_ambiente`).

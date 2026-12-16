@@ -2804,8 +2804,25 @@ pub async fn validar_conta_para_item(
     Ok(())
 }
 
+/// Variante de chave de API que o grupo de cota `grupo` exige no agente `provedor`: o grupo tem o
+/// nome de uma variante de `chave_api_variaveis_por_variante` e não é o grupo genérico do próprio
+/// agente. Hoje só `lyber` no opencode (modelos `lyber/…`, LYBER_API_KEY, Leo #5852); o grupo
+/// `opencode` (OPENCODE_API_KEY) fica de fora de propósito: cobriria todo modelo `opencode/…`.
+pub(crate) fn variante_de_chave_do_grupo(provedor: &str, grupo: &str) -> Option<&'static str> {
+    if grupo.is_empty() || grupo == provedor {
+        return None;
+    }
+    CatalogoAgentes::global()
+        .entrada(provedor)?
+        .credenciais
+        .chave_api_variaveis_por_variante
+        .get_key_value(grupo)
+        .map(|(k, _)| k.as_str())
+}
+
 /// Resolução automática determinística (`C10-21.3`, `C10-21.4`, `TC10-07`, `TC10-21`, `M3` revisão R1).
-/// Nunca seleciona `chave_api` na resolução automática; respeita estritamente a regra
+/// Não seleciona `chave_api` na resolução automática, fora o modelo que só roda na variante da
+/// chave (`variante_de_chave_do_grupo`, Leo #104667): aí só ela entra. Respeita estritamente a regra
 /// (`so_propria`, `sempre_time`, `propria_senao_time`), o padrão (`agentes_contas_padrao`)
 /// dentro da precedência da regra, e desempate por `criada_em ASC` ("mais antiga") em pessoais
 /// e `(prioridade ASC, criada_em ASC)` em contas do time.
@@ -2827,12 +2844,17 @@ pub async fn resolver_conta_automatica(
     .unwrap_or_else(|| "so_propria".to_owned());
 
     let grupo_alvo = CatalogoAgentes::global().resolver_grupo_cota(provedor, modelo_opt);
+    // Leo #104667 (dúvida #102308): modelo de um grupo que só roda com a chave de uma variante
+    // (hoje `lyber/…` no opencode, com LYBER_API_KEY) abre sozinho só com conta `chave_api`
+    // dessa variante; as outras contas do agente não têm a chave e o turno falharia.
+    let variante_exigida = variante_de_chave_do_grupo(provedor, &grupo_alvo);
     let agora = util::agora_unix();
 
-    // Carrega todas as contas ao alcance (excluindo chave_api) ordenadas por (prioridade, criada_em, conta_id).
+    // Carrega todas as contas ao alcance ordenadas por (prioridade, criada_em, conta_id); `chave_api`
+    // só passa do laço abaixo na variante exigida pelo modelo.
     let candidatas = sqlx::query(
-        "SELECT c.conta_id, c.escopo_conta, c.tipo, c.estado_conta, c.prioridade, c.criada_em, \
-                f.perfil_nome, f.estado_local \
+        "SELECT c.conta_id, c.escopo_conta, c.tipo, c.variante, c.estado_conta, c.prioridade, \
+                c.criada_em, f.perfil_nome, f.estado_local \
            FROM agentes_contas_alcance v \
            JOIN agentes_contas c ON c.conta_id = v.conta_id \
            LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
@@ -2923,6 +2945,9 @@ pub async fn resolver_conta_automatica(
         let tipo: String = r
             .try_get("tipo")
             .map_err(|e| ErroApi::interno(&e.to_string()))?;
+        let variante: String = r
+            .try_get("variante")
+            .map_err(|e| ErroApi::interno(&e.to_string()))?;
         let estado_conta: String = r
             .try_get("estado_conta")
             .map_err(|e| ErroApi::interno(&e.to_string()))?;
@@ -2933,8 +2958,15 @@ pub async fn resolver_conta_automatica(
             .try_get("estado_local")
             .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-        // Chave de API nunca entra na resolução automática (TC10-07 / C10-10.3).
-        if tipo == "chave_api" {
+        if let Some(var) = variante_exigida {
+            // Leo #104667: modelo da variante só abre com a chave dela (ver `variante_exigida`).
+            if tipo != "chave_api" || variante != var {
+                motivos.push(format!("{conta_id}:fora_da_variante_{var}"));
+                continue;
+            }
+        } else if tipo == "chave_api" {
+            // Chave de API nunca entra na resolução automática (TC10-07 / C10-10.3), fora o
+            // modelo que só existe na variante dela (acima).
             motivos.push(format!("{conta_id}:chave_api_somente_explicita"));
             continue;
         }
@@ -6985,5 +7017,31 @@ mod testes_origem_consumo {
             ),
             "subchat"
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_variante_de_chave {
+    use super::variante_de_chave_do_grupo;
+    use crate::agentes_catalogo::CatalogoAgentes;
+
+    /// Leo #104667: modelo `lyber/…` exige a conta `chave_api` da variante `lyber`; nenhum outro
+    /// grupo de cota muda a regra de que chave de API só entra escolhida na mão.
+    #[test]
+    fn so_o_grupo_lyber_do_opencode_exige_variante() {
+        let cat = CatalogoAgentes::global();
+        let grupo = cat.resolver_grupo_cota(
+            "opencode",
+            Some("lyber/deepseek-v4.1-flash-1214-abliterated"),
+        );
+        assert_eq!(variante_de_chave_do_grupo("opencode", &grupo), Some("lyber"));
+
+        let generico = cat.resolver_grupo_cota("opencode", Some("opencode/big-pickle"));
+        assert_eq!(variante_de_chave_do_grupo("opencode", &generico), None);
+        assert_eq!(variante_de_chave_do_grupo("opencode", "google_api"), None);
+        assert_eq!(variante_de_chave_do_grupo("opencode", "google_ai_plan"), None);
+        assert_eq!(variante_de_chave_do_grupo("opencode", ""), None);
+        assert_eq!(variante_de_chave_do_grupo("antigravity", "gemini"), None);
+        assert_eq!(variante_de_chave_do_grupo("claude", "lyber"), None);
     }
 }
