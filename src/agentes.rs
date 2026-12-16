@@ -735,8 +735,8 @@ impl Tabela {
                     }
                 }
             }
-            if let Some(ref f) = e.sessao.flag_pasta_adicional {
-                if !f.starts_with('-')
+            if let Some(ref f) = e.sessao.flag_pasta_adicional
+                && (!f.starts_with('-')
                     || f.len() < 2
                     || f.chars().any(char::is_whitespace)
                     || matches!(
@@ -745,10 +745,9 @@ impl Tabela {
                             | "--allow-dangerously-skip-permissions"
                             | "--yolo"
                             | "--trust"
-                    )
-                {
-                    return errado(format!("{}: flag_pasta_adicional inválida ({f:?})", e.id));
-                }
+                    ))
+            {
+                return errado(format!("{}: flag_pasta_adicional inválida ({f:?})", e.id));
             }
             if let Some(ref f) = e.sessao.flag_sem_permissao {
                 if !f.starts_with('-') || f.len() < 2 || f.chars().any(char::is_whitespace) {

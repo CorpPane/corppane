@@ -1005,7 +1005,7 @@ pub fn montar_argumentos_extras_sessao(
     if let Some(ref flag_dir) = entrada.sessao.flag_pasta_adicional {
         let mut vistas: Vec<&Path> = Vec::new();
         for p in pastas_permitidas {
-            if p.as_path() == pasta_sessao || vistas.iter().any(|v| *v == p.as_path()) {
+            if p.as_path() == pasta_sessao || vistas.contains(&p.as_path()) {
                 continue;
             }
             vistas.push(p.as_path());
