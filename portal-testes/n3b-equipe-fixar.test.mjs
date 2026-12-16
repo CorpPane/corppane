@@ -111,6 +111,7 @@ function abrirDialogoDe(raiz, esp) {
     id: campo('input', 'id-modelo'),
     confirmar: dlg.querySelector('button[data-acao="confirmar-fixar-modelo"]'),
     aviso: dlg.querySelector('div[data-aviso="sem-agente"]'),
+    avisoConta: dlg.querySelector('div[data-aviso="conta"]'),
     opcoes: (sel) => sel.querySelectorAll('option').map((o) => o.value),
     escolher: (sel, valor) => { sel.value = valor; sel.dispatch('change'); },
   };
@@ -312,6 +313,92 @@ describe('Equipe › Modelos: fixar outro modelo', () => {
     assert.equal(d.aviso.hidden, true);
     d.dlg.close();
     raiz.remove();
+  });
+
+  test('contaDoMotor: sem conta, só chave de API, ou nada a dizer', async () => {
+    const F = await import(js('lazy/n3b-equipe-fixar.js'));
+    assert.equal(F.contaDoMotor('codex', null), '', 'lista que não deu pra ler não afirma nada');
+    assert.equal(F.contaDoMotor('codex', undefined), '');
+    assert.equal(F.contaDoMotor('codex', []), 'sem_conta');
+    assert.equal(F.contaDoMotor('codex', [{ provedor: 'claude', tipo: 'login_assinatura' }]), 'sem_conta');
+    assert.equal(F.contaDoMotor('opencode', [{ provedor: 'opencode', tipo: 'sem_conta' }]), 'sem_conta', 'o "uso sem conta" não é conta');
+    assert.equal(F.contaDoMotor('opencode', [{ provedor: 'opencode', tipo: 'chave_api' }, { provedor: 'opencode', tipo: 'sem_conta' }]), 'so_chave');
+    assert.equal(F.contaDoMotor('opencode', [{ provedor: 'opencode', tipo: 'chave_api' }, { provedor: 'opencode', tipo: 'login_assinatura' }]), '');
+    assert.equal(F.contaDoMotor('claude', [{ provedor: 'claude', tipo: 'token_longo' }]), '');
+    assert.equal(F.contaDoMotor('claude', [{ provedor: 'claude' }]), '', 'conta sem o tipo conta como conta');
+  });
+
+  test('aviso de conta: agente sem conta, agente só com chave de API, e silêncio quando a lista não veio', async () => {
+    const contas = { contas: [
+      { conta_id: 'c-cl', provedor: 'claude', tipo: 'login_assinatura' },
+      { conta_id: 'c-oc', provedor: 'opencode', tipo: 'chave_api', variante: 'lyber' },
+      { conta_id: 'ct_sem_conta_opencode', provedor: 'opencode', tipo: 'sem_conta' },
+    ] };
+    let soltarContas;
+    const contasLentas = new Promise((ok) => { soltarContas = ok; });
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/equipe': equipeDados(),
+      'GET /api/v1/config/agentes/contas': () => contasLentas,
+      'GET /api/v1/config/agentes/contas/c-oc/modelos': MODELOS_OC,
+    });
+    const raiz = await abrirModelos();
+    const d = abrirDialogoDe(raiz, 'arquitetura');
+    assert.equal(d.motor.value, 'claude');
+    d.escolher(d.motor, 'codex');
+    await assentar();
+    assert.equal(d.avisoConta.hidden, true, 'antes de a lista chegar não afirma nada');
+    assert.equal(d.avisoConta.textContent, '');
+
+    soltarContas(contas);
+    await assentar();
+    assert.equal(d.avisoConta.hidden, false, 'a lista chegou com o agente já escolhido');
+    assert.equal(d.avisoConta.getAttribute('data-conta'), 'sem_conta');
+    assert.match(d.avisoConta.textContent, /Nenhuma conta deste agente ao teu alcance/);
+
+    d.escolher(d.motor, 'opencode');
+    await assentar();
+    assert.equal(d.avisoConta.hidden, false);
+    assert.equal(d.avisoConta.getAttribute('data-conta'), 'so_chave');
+    assert.match(d.avisoConta.textContent, /só há conta por chave de API/);
+    assert.ok(d.opcoes(d.modelo).includes(ID_1214), 'o aviso não tira o modelo da lista');
+
+    d.escolher(d.motor, 'claude');
+    assert.equal(d.avisoConta.hidden, true, 'agente com conta que entra sozinha');
+    assert.equal(d.avisoConta.textContent, '');
+    assert.equal(d.aviso.hidden, true);
+    d.dlg.close();
+    raiz.remove();
+
+    // agente que nenhuma máquina tem: fica só o aviso do agente, a conta nem chega a importar
+    logar();
+    E.estado.nos = [{ no: 'n1', ultimo_estado: { agentes: [{ agente: 'claude' }, { agente: 'opencode' }] } }];
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/equipe': equipeDados(), 'GET /api/v1/config/agentes/contas': contas });
+    const raiz2 = await abrirModelos();
+    const d2 = abrirDialogoDe(raiz2, 'arquitetura');
+    await assentar();
+    d2.escolher(d2.motor, 'codex');
+    await assentar();
+    assert.equal(d2.aviso.hidden, false);
+    assert.equal(d2.avisoConta.hidden, true);
+    d2.escolher(d2.motor, 'opencode');
+    await assentar();
+    assert.equal(d2.aviso.hidden, true);
+    assert.equal(d2.avisoConta.getAttribute('data-conta'), 'so_chave');
+    d2.dlg.close();
+    raiz2.remove();
+
+    // lista das contas fora do ar: nenhum aviso de conta, em agente nenhum
+    logar();
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/equipe': equipeDados() });
+    const raiz3 = await abrirModelos();
+    const d3 = abrirDialogoDe(raiz3, 'arquitetura');
+    for (const m of ['codex', 'opencode', 'claude']) {
+      d3.escolher(d3.motor, m);
+      await assentar();
+      assert.equal(d3.avisoConta.hidden, true, m);
+    }
+    d3.dlg.close();
+    raiz3.remove();
   });
 
   test('a área Equipe com o módulo novo segue abaixo de 60 KiB gzip', () => {

@@ -4,6 +4,8 @@
 // a tela só oferecia "Pôr em 1º" nas linhas que já estavam listadas. A lista do diálogo junta o
 // que a instalação conhece: modelos medidos nas contas do agente escolhido, catálogo, rankings e
 // os que a equipe já usa. Modelo fora dessas fontes entra pelo id, como o agente anuncia.
+// O diálogo avisa quando o agente escolhido não está em nenhuma máquina à vista, ou quando as
+// contas da pessoa não têm uma dele que a conversa aberta pela equipe consiga usar.
 
 import { estado } from '../estado.js';
 import { abrirDialogo } from '../dialogos.js';
@@ -69,9 +71,28 @@ export function agentesNasMaquinas(nos = estado.nos) {
   return s;
 }
 
+/**
+ * O que as contas ao alcance de quem está na tela (as dela e as do time) dizem do agente `motor`
+ * para a conversa que a equipe abre sozinha: 'sem_conta' (nenhuma conta dele, fora o "uso sem
+ * conta"), 'so_chave' (só conta por chave de API, que o servidor nunca escolhe sozinho:
+ * resolver_conta_automatica em crates/servico/src/agentes_contas.rs) ou '' (tem conta que entra
+ * sozinha, ou a lista não foi lida).
+ */
+export function contaDoMotor(motor, contas) {
+  if (!Array.isArray(contas)) return '';
+  const dele = contas.filter((c) => txt(ler(c, 'provedor')) === motor && txt(ler(c, 'tipo')) !== 'sem_conta');
+  if (!dele.length) return 'sem_conta';
+  return dele.every((c) => txt(ler(c, 'tipo')) === 'chave_api') ? 'so_chave' : '';
+}
+const AVISOS_CONTA = Object.freeze({
+  sem_conta: 'Nenhuma conta deste agente ao teu alcance (tuas ou do time). Sem conta conectada, as conversas desta especialidade podem não abrir nele.',
+  so_chave: 'Deste agente só há conta por chave de API ao teu alcance. Chave de API só entra quando a pessoa escolhe a conta na conversa: a que a equipe abre sozinha pode nascer nele sem a chave.',
+});
+
 // As duas leituras abaixo nunca recusam: conta fora do alcance, rota ausente ou rede caída só
-// deixam a lista mais curta, e a pessoa segue com as outras fontes ou com o id digitado.
-const contasDaPessoa = (sinal) => pegar('/api/v1/config/agentes/contas', sinal).then((r) => listaDe(r.dados, 'contas'), () => []);
+// deixam a lista mais curta, e a pessoa segue com as outras fontes ou com o id digitado. Contas
+// que não deu pra ler voltam `null`: sem a lista, o diálogo não afirma nada sobre conta.
+const contasDaPessoa = (sinal) => pegar('/api/v1/config/agentes/contas', sinal).then((r) => listaDe(r.dados, 'contas'), () => null);
 
 /** Modelos que o agente `motor` anunciou nas contas dele (GET /config/agentes/contas/{id}/modelos). */
 export async function medidosDoMotor(motor, contas, sinal) {
@@ -96,7 +117,8 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
   const medidos = new Map(); // motor → modelos anunciados nas contas dele
   const buscando = new Set();
   const ctl = new AbortController();
-  let contas = null;
+  let contas = null; // a leitura das contas (promessa), feita uma vez
+  let listaContas = null; // o que ela trouxe; null enquanto não chega ou se falhou
   let fechado = false;
 
   const selMotor = seletor(MOTORES.map((m) => [m, `${nomeDoAgente(m)}${semAgente(m) ? ' (sem agente nas máquinas)' : ''}`]), inicial, { 'data-campo': 'motor' });
@@ -106,12 +128,19 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
   const buscandoLista = h('p.apoio', { role: 'status', hidden: true }, 'Buscando os modelos medidos nas contas deste agente…');
   const avisoAgente = h('div.n3b-faixa.vez', { role: 'status', hidden: true, 'data-aviso': 'sem-agente' },
     h('span', 'Nenhuma máquina à vista tem este agente instalado. Com ele em 1º, as conversas desta especialidade podem não abrir.'));
+  const textoConta = h('span');
+  const avisoConta = h('div.n3b-faixa.vez', { role: 'status', hidden: true, 'data-aviso': 'conta' }, textoConta);
 
   const pintarCampos = () => {
     const motor = selMotor.value;
     linhaId.hidden = selModelo.value !== OUTRO;
     buscandoLista.hidden = !buscando.has(motor);
     avisoAgente.hidden = !semAgente(motor);
+    // sem o agente na máquina, a conta nem chega a importar: um aviso só
+    const conta = semAgente(motor) ? '' : contaDoMotor(motor, listaContas);
+    avisoConta.hidden = !conta;
+    avisoConta.setAttribute('data-conta', conta);
+    textoConta.textContent = conta ? AVISOS_CONTA[conta] : '';
   };
   // "Digitar o id" só continua marcado se foi a pessoa que marcou ou se ela já digitou algo: enquanto
   // a lista do agente não chega ele é a única opção, e ficar nele esconderia os modelos que chegam.
@@ -129,7 +158,10 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
     if (medidos.has(motor) || buscando.has(motor)) return;
     buscando.add(motor);
     contas = contas || contasDaPessoa(ctl.signal);
-    contas.then((lista) => medidosDoMotor(motor, lista, ctl.signal)).then((lista) => {
+    contas.then((lista) => {
+      listaContas = lista;
+      return medidosDoMotor(motor, lista || [], ctl.signal);
+    }).then((lista) => {
       buscando.delete(motor);
       medidos.set(motor, lista);
       if (fechado) return;
@@ -155,6 +187,7 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
     linhaId,
     buscandoLista,
     avisoAgente,
+    avisoConta,
   );
   const btFixar = botao('Fixar em 1º', { classe: 'primario', 'data-acao': 'confirmar-fixar-modelo' });
   const dlg = abrirDialogo({

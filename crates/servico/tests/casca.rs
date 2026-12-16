@@ -3379,7 +3379,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-equipe-fixar.js",
-        "9f685bd06bb47b7ae610fbfa7c10b92b1af343687baf845c8db90223a3607b52",
+        "fc4fe66963d2c940fb729c23bb94a8f269f880bf29d2d9ba8959f8912403afa4",
     ),
     (
         "ativos/js/lazy/n3b-equipe-mais.js",
