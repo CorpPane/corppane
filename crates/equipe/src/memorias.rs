@@ -1200,10 +1200,11 @@ impl ServicoMemorias {
         let m = linha_memoria(&row)?;
         let antiga_id = m.conflita_com;
 
+        let mut substituiu_antiga = false;
         match acao {
             "aceitar_nova" => {
                 if let Some(aid) = antiga_id {
-                    sqlx::query(
+                    let res = sqlx::query(
                         "UPDATE memorias SET estado = 'substituida', atualizado_em = ? \
                          WHERE id = ? AND area_id IS ?",
                     )
@@ -1213,6 +1214,7 @@ impl ServicoMemorias {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    substituiu_antiga = res.rows_affected() > 0;
                 }
                 sqlx::query(
                     "UPDATE memorias SET estado = 'ativa', confianca = 'verificada', \
@@ -1257,9 +1259,7 @@ impl ServicoMemorias {
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
-        if acao == "aceitar_nova"
-            && let Some(aid) = antiga_id
-        {
+        if substituiu_antiga && let Some(aid) = antiga_id {
             remover_fts_memoria(&self.pool_busca, aid).await?;
         }
         sincronizar_fts_memoria(&self.pool_busca, &atualizada).await?;

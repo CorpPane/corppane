@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nucleo_arquivos_eventos::drive::caminho_seguro;
+use nucleo_arquivos_eventos::drive::{
+    AreasLegiveis, ChamadorArea, areas_legiveis_pool, caminho_seguro,
+};
 use nucleo_arquivos_eventos::escopo::{
     Escopo, ModoColisao, OndeEscopo, escopo_vazio, ler_escopo, ler_escopo_de_entrada, ler_padroes,
     normalizar_padrao,
@@ -2054,6 +2056,21 @@ impl ServicoEquipe {
 
     // ── Memórias (fachada com registro e eventos) ───────────────────────────────────────────
 
+    async fn recorte_area_sql(&self, ch: &ChamadorArea) -> Result<(bool, String), Recusa> {
+        if matches!(ch, ChamadorArea::Sistema) {
+            return Ok((true, "[]".to_owned()));
+        }
+        match areas_legiveis_pool(&self.pool_nucleo, ch).await? {
+            AreasLegiveis::Todas => Ok((true, "[]".to_owned())),
+            AreasLegiveis::Lista(ids) => {
+                let v: Vec<String> = ids.into_iter().collect();
+                let json =
+                    serde_json::to_string(&v).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok((false, json))
+            }
+        }
+    }
+
     pub async fn salvar_memoria(
         &self,
         p: &PessoaEquipe,
@@ -2065,6 +2082,45 @@ impl ServicoEquipe {
             .memorias
             .salvar(&p.email, &p.via, entrada, fonte_conversa_id, agora_ms)
             .await?;
+        self.registrar_efeitos_salvar_memoria(p, entrada, &res, fonte_conversa_id, agora_ms)
+            .await?;
+        Ok(res)
+    }
+
+    pub async fn salvar_memoria_na_area(
+        &self,
+        ch: &ChamadorArea,
+        area_id: &str,
+        p: &PessoaEquipe,
+        entrada: &EntradaSalvarMemoria,
+        fonte_conversa_id: Option<i64>,
+        agora_ms: i64,
+    ) -> Result<ResultadoSalvarMemoria, Recusa> {
+        let res = self
+            .memorias
+            .salvar_na_area(
+                ch,
+                area_id,
+                &p.email,
+                &p.via,
+                entrada,
+                fonte_conversa_id,
+                agora_ms,
+            )
+            .await?;
+        self.registrar_efeitos_salvar_memoria(p, entrada, &res, fonte_conversa_id, agora_ms)
+            .await?;
+        Ok(res)
+    }
+
+    async fn registrar_efeitos_salvar_memoria(
+        &self,
+        p: &PessoaEquipe,
+        entrada: &EntradaSalvarMemoria,
+        res: &ResultadoSalvarMemoria,
+        fonte_conversa_id: Option<i64>,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
         let acao = if res.estado == "em_disputa" {
             "memoria-disputa"
         } else if res.atualizada {
@@ -2099,7 +2155,7 @@ impl ServicoEquipe {
                 )
                 .await;
         }
-        Ok(res)
+        Ok(())
     }
 
     pub async fn buscar_memorias(
@@ -2109,8 +2165,25 @@ impl ServicoEquipe {
         self.memorias.buscar(filtro).await
     }
 
+    pub async fn buscar_memorias_na_area(
+        &self,
+        ch: &ChamadorArea,
+        area: Option<&str>,
+        filtro: &FiltroBuscaMemoria,
+    ) -> Result<Vec<Memoria>, Recusa> {
+        self.memorias.buscar_na_area(ch, area, filtro).await
+    }
+
     pub async fn abrir_memoria(&self, id: i64) -> Result<Memoria, Recusa> {
         self.memorias.abrir(id).await
+    }
+
+    pub async fn abrir_memoria_na_area(
+        &self,
+        ch: &ChamadorArea,
+        id: i64,
+    ) -> Result<Memoria, Recusa> {
+        self.memorias.abrir_na_area(ch, id).await
     }
 
     /// A-3b: resolve a disputa só em memória de área que o chamador grava (fora dela, 404 como
@@ -2173,8 +2246,49 @@ impl ServicoEquipe {
             .await
     }
 
+    pub async fn montar_instrucoes_funcionario_na_area(
+        &self,
+        ch: &ChamadorArea,
+        func: &Funcionario,
+        startup: Option<&Startup>,
+        setor: Option<&Setor>,
+    ) -> Result<String, Recusa> {
+        self.montar_instrucoes_funcionario_com_contexto_na_area(ch, func, startup, setor, "")
+            .await
+    }
+
     pub async fn montar_instrucoes_funcionario_com_contexto(
         &self,
+        func: &Funcionario,
+        startup: Option<&Startup>,
+        setor: Option<&Setor>,
+        contexto_pedido: &str,
+    ) -> Result<String, Recusa> {
+        self.montar_instrucoes_funcionario_interno(
+            &ChamadorArea::Sistema,
+            func,
+            startup,
+            setor,
+            contexto_pedido,
+        )
+        .await
+    }
+
+    pub async fn montar_instrucoes_funcionario_com_contexto_na_area(
+        &self,
+        ch: &ChamadorArea,
+        func: &Funcionario,
+        startup: Option<&Startup>,
+        setor: Option<&Setor>,
+        contexto_pedido: &str,
+    ) -> Result<String, Recusa> {
+        self.montar_instrucoes_funcionario_interno(ch, func, startup, setor, contexto_pedido)
+            .await
+    }
+
+    async fn montar_instrucoes_funcionario_interno(
+        &self,
+        ch: &ChamadorArea,
         func: &Funcionario,
         startup: Option<&Startup>,
         setor: Option<&Setor>,
@@ -2224,17 +2338,21 @@ impl ServicoEquipe {
         let bloco_topo = linhas.join("\n");
 
         // 1) Regras verificadas (global + startup + funcionário): SEMPRE entram no topo, nunca expulsas por aprendidas recentes
+        let (todas_areas, areas_json) = self.recorte_area_sql(ch).await?;
         let st_slug = startup.map(|s| s.slug.as_str()).unwrap_or("");
         let verif_rows = sqlx::query(
             "SELECT * FROM memorias WHERE estado = 'ativa' AND confianca = 'verificada' AND (\
                escopo = 'global' \
                OR (? != '' AND escopo = 'startup' AND escopo_id = ?) \
                OR (escopo = 'funcionario' AND escopo_id = ?)\
-             ) ORDER BY CASE escopo WHEN 'global' THEN 0 WHEN 'startup' THEN 1 ELSE 2 END, atualizado_em DESC LIMIT 10",
+             ) AND (? = 1 OR area_id IN (SELECT value FROM json_each(?))) \
+             ORDER BY CASE escopo WHEN 'global' THEN 0 WHEN 'startup' THEN 1 ELSE 2 END, atualizado_em DESC LIMIT 10",
         )
         .bind(st_slug)
         .bind(st_slug)
         .bind(&func.slug)
+        .bind(todas_areas)
+        .bind(&areas_json)
         .fetch_all(&self.pool_nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -2249,11 +2367,14 @@ impl ServicoEquipe {
             "SELECT * FROM memorias WHERE estado = 'ativa' AND confianca != 'verificada' AND (\
                (? != '' AND escopo = 'startup' AND escopo_id = ?) \
                OR (escopo = 'funcionario' AND escopo_id = ?)\
-             ) ORDER BY atualizado_em DESC LIMIT 20",
+             ) AND (? = 1 OR area_id IN (SELECT value FROM json_each(?))) \
+             ORDER BY atualizado_em DESC LIMIT 20",
         )
         .bind(st_slug)
         .bind(st_slug)
         .bind(&func.slug)
+        .bind(todas_areas)
+        .bind(&areas_json)
         .fetch_all(&self.pool_nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -2267,15 +2388,29 @@ impl ServicoEquipe {
         let mut rank_fts: HashMap<i64, usize> = HashMap::new();
         let consulta_limpa = contexto_pedido.trim();
         if !consulta_limpa.is_empty() {
-            let achadas = self
-                .memorias
-                .buscar(&FiltroBuscaMemoria {
-                    consulta: consulta_limpa.to_owned(),
-                    limite: 20,
-                    ..FiltroBuscaMemoria::default()
-                })
-                .await
-                .unwrap_or_default();
+            let achadas = if matches!(ch, ChamadorArea::Sistema) {
+                self.memorias
+                    .buscar(&FiltroBuscaMemoria {
+                        consulta: consulta_limpa.to_owned(),
+                        limite: 20,
+                        ..FiltroBuscaMemoria::default()
+                    })
+                    .await
+                    .unwrap_or_default()
+            } else {
+                self.memorias
+                    .buscar_na_area(
+                        ch,
+                        None,
+                        &FiltroBuscaMemoria {
+                            consulta: consulta_limpa.to_owned(),
+                            limite: 20,
+                            ..FiltroBuscaMemoria::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_default()
+            };
             for (pos, m) in achadas.into_iter().enumerate() {
                 if m.confianca == "verificada" {
                     continue;
@@ -2314,11 +2449,15 @@ impl ServicoEquipe {
             }
         }
 
-        // Até 4 projetos Wiki ativos
+        // Até 4 projetos Wiki ativos da área do chamador
         let wiki_rows = sqlx::query(
             "SELECT slug, nome, total_paginas, total_fontes, total_revisoes_abertas \
-             FROM wiki_projetos ORDER BY id ASC LIMIT 4",
+             FROM wiki_projetos \
+             WHERE (? = 1 OR area_id IN (SELECT value FROM json_each(?))) \
+             ORDER BY id ASC LIMIT 4",
         )
+        .bind(todas_areas)
+        .bind(&areas_json)
         .fetch_all(&self.pool_nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -5967,8 +6106,28 @@ impl ServicoEquipe {
         email: &str,
         agora_ms: i64,
     ) -> Result<ResumoEmpresa, Recusa> {
+        self.resumo_empresa_interno(&ChamadorArea::Sistema, email, agora_ms)
+            .await
+    }
+
+    pub async fn resumo_empresa_na_area(
+        &self,
+        ch: &ChamadorArea,
+        email: &str,
+        agora_ms: i64,
+    ) -> Result<ResumoEmpresa, Recusa> {
+        self.resumo_empresa_interno(ch, email, agora_ms).await
+    }
+
+    async fn resumo_empresa_interno(
+        &self,
+        ch: &ChamadorArea,
+        email: &str,
+        agora_ms: i64,
+    ) -> Result<ResumoEmpresa, Recusa> {
         garantir_benchmarks(&self.pool_nucleo, agora_ms).await?;
         let cfg = self.ler_config().await?;
+        let (todas_areas, areas_json) = self.recorte_area_sql(ch).await?;
         let n_startups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM startups")
             .fetch_one(&self.pool_nucleo)
             .await
@@ -5986,11 +6145,15 @@ impl ServicoEquipe {
                 .fetch_one(&self.pool_nucleo)
                 .await
                 .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let n_disputas: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM memorias WHERE estado = 'em_disputa'")
-                .fetch_one(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let n_disputas: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memorias WHERE estado = 'em_disputa' \
+             AND (? = 1 OR area_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(todas_areas)
+        .bind(&areas_json)
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         let n_trocas: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM trocas WHERE email = ? AND estado IN ('aberta', 'enfileirada', 'entregue')",
         )
@@ -6017,6 +6180,37 @@ impl ServicoEquipe {
         sem_memorias: bool,
         agora_ms: i64,
     ) -> Result<EstadoEmpresa, Recusa> {
+        self.estado_empresa_interno(
+            &ChamadorArea::Sistema,
+            email,
+            opcoes_conta,
+            sem_memorias,
+            agora_ms,
+        )
+        .await
+    }
+
+    pub async fn estado_empresa_na_area(
+        &self,
+        ch: &ChamadorArea,
+        email: &str,
+        opcoes_conta: &OpcoesAgentes,
+        sem_memorias: bool,
+        agora_ms: i64,
+    ) -> Result<EstadoEmpresa, Recusa> {
+        self.estado_empresa_interno(ch, email, opcoes_conta, sem_memorias, agora_ms)
+            .await
+    }
+
+    async fn estado_empresa_interno(
+        &self,
+        ch: &ChamadorArea,
+        email: &str,
+        opcoes_conta: &OpcoesAgentes,
+        sem_memorias: bool,
+        agora_ms: i64,
+    ) -> Result<EstadoEmpresa, Recusa> {
+        let (todas_areas, areas_json) = self.recorte_area_sql(ch).await?;
         let cfg = self.ler_config().await?;
         let benchs: Vec<BenchmarkLinha> = listar_benchmarks(&self.pool_nucleo, agora_ms).await?;
         let rankings: HashMap<String, Vec<EntradaRanking>> = benchs
@@ -6049,14 +6243,24 @@ impl ServicoEquipe {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mems: Vec<Memoria> = if sem_memorias {
-            sqlx::query("SELECT * FROM memorias WHERE estado = 'em_disputa' ORDER BY atualizado_em DESC LIMIT 120")
-                .fetch_all(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+            sqlx::query(
+                "SELECT * FROM memorias WHERE estado = 'em_disputa' \
+                 AND (? = 1 OR area_id IN (SELECT value FROM json_each(?))) \
+                 ORDER BY atualizado_em DESC LIMIT 120",
+            )
+            .bind(todas_areas)
+            .bind(&areas_json)
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
         } else {
             sqlx::query(
-                "SELECT * FROM memorias WHERE estado IN ('ativa', 'em_disputa') ORDER BY atualizado_em DESC LIMIT 120",
+                "SELECT * FROM memorias WHERE estado IN ('ativa', 'em_disputa') \
+                 AND (? = 1 OR area_id IN (SELECT value FROM json_each(?))) \
+                 ORDER BY atualizado_em DESC LIMIT 120",
             )
+            .bind(todas_areas)
+            .bind(&areas_json)
             .fetch_all(&self.pool_nucleo)
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?
@@ -6072,11 +6276,16 @@ impl ServicoEquipe {
         for m in &mems {
             if let Some(cid) = m.conflita_com
                 && !mem_map.contains_key(&cid)
-                && let Some(row) = sqlx::query("SELECT * FROM memorias WHERE id = ?")
-                    .bind(cid)
-                    .fetch_optional(&self.pool_nucleo)
-                    .await
-                    .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                && let Some(row) = sqlx::query(
+                    "SELECT * FROM memorias WHERE id = ? \
+                     AND (? = 1 OR area_id IN (SELECT value FROM json_each(?)))",
+                )
+                .bind(cid)
+                .bind(todas_areas)
+                .bind(&areas_json)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
             {
                 let ant = linha_memoria(&row)?;
                 mem_map.insert(ant.id, ant);
