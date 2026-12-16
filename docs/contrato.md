@@ -864,7 +864,7 @@ Respostas de `012-nona-entrega.md`. Nenhuma muda o fio: a revisão segue a 4. Os
 
 Mudanças exclusivamente aditivas dentro da versão 1:
 
-- **Prioridade em `sessao.enviar` (`CONV-16, 17`):** campo opcional `prioridade` (`normal` padrão, `furar_fila` ou `entrar_ja` com fallback limpo para `furar_fila`). Respeita teto de fila (`fila.cheia`) e anti-starvation.
+- **Prioridade em `sessao.enviar` (`CONV-16, 17`):** campo opcional `prioridade` (`normal` padrão, `furar_fila` ou `entrar_ja` com fallback limpo para `furar_fila`). Quando `entrar_ja` injeta no turno ativo após confirmação do transporte, `situacao` segue no conjunto fechado (`entregue_agora`), com `turno`, `prioridade: "entrar_ja"` e `injetado: true`. Respeita teto de fila (`fila.cheia`) e anti-starvation.
 - **Pergunta estruturada (`CONV-50`):** eventos `pergunta.pedida` e `pergunta.respondida` + comando `pergunta.responder` (escolha única, múltipla ou texto livre, distinta de `permissao.pedida`, com ID único anti-replay e erros `pergunta.nao_encontrada` e `pergunta.invalida`).
 - **Troca de perfil em sessão aberta (`CONV-30`):** comando `sessao.trocar_perfil` e evento `sessao.perfil_trocado` — reinicia apenas o processo filho do agente com o novo perfil, preservando histórico local e sem vazar credenciais.
 - **Trabalho em 2º plano e atividade espontânea (`CONV-88, 90`):** comando `sessao.segundo_plano` e evento `sessao.segundo_plano`, com teto duro de 6 horas (`21.600 s`, erro `sessao.segundo_plano_teto`), bloqueando ociosidade e reinício gracioso automático enquanto ativo.

@@ -503,7 +503,6 @@ struct EstadoHost {
     geracao_ctrl: u64,
     controlador: Option<ControladorAtivo>,
     pendentes_rpc: HashMap<u64, RpcPendenteHost>,
-    injetados: HashSet<u64>,
     turno_ativo: Option<TurnoAtivoHost>,
     trabalho_ativo: Option<TrabalhoAtivoResumo>,
     interacoes: Vec<InteracaoHost>,
@@ -1096,7 +1095,6 @@ pub fn rodar_anfitriao(
             geracao_ctrl: 0,
             controlador: None,
             pendentes_rpc: HashMap::new(),
-            injetados: HashSet::new(),
             turno_ativo: None,
             trabalho_ativo: None,
             interacoes: Vec::new(),
@@ -1528,7 +1526,15 @@ async fn tratar_cmd_ctrl(
                     let id_fio = est.proximo_id_fio;
                     est.proximo_id_fio = est.proximo_id_fio.saturating_add(1);
                     if injetado {
-                        est.injetados.insert(id_fio);
+                        est.pendentes_rpc.insert(
+                            id_fio,
+                            RpcPendenteHost {
+                                req_id,
+                                metodo: "session/prompt".into(),
+                                sessao_id_pedido: None,
+                                geracao_ctrl: geracao,
+                            },
+                        );
                     } else {
                         est.turno_ativo = Some(TurnoAtivoHost {
                             turno_id,
@@ -1545,7 +1551,7 @@ async fn tratar_cmd_ctrl(
                     .to_string();
                     if tx_ag_in.send(linha).is_err() {
                         if injetado {
-                            est.injetados.remove(&id_fio);
+                            est.pendentes_rpc.remove(&id_fio);
                         } else {
                             est.turno_ativo = None;
                         }
@@ -1555,7 +1561,7 @@ async fn tratar_cmd_ctrl(
                             "ok": false,
                             "erro": {"codigo": ErroRpc::CONEXAO_ENCERRADA, "mensagem": "entrada do agente fechada"}
                         }));
-                    } else {
+                    } else if !injetado {
                         est.enviar_ao_controlador(&json!({
                             "tipo": "rpc_resp",
                             "req_id": req_id,
@@ -1722,8 +1728,6 @@ fn tratar_linha_agente_no_host(
                     };
                     est.enviar_ao_controlador(&msg);
                 }
-            } else {
-                est.injetados.remove(&id);
             }
         }
         LinhaAcpTraduzida::Atualizacao { atualizacao, .. } => {
@@ -1794,6 +1798,18 @@ pub struct ClienteAnfitriao {
 }
 
 impl ClienteAnfitriao {
+    #[cfg(test)]
+    pub(crate) fn de_teste() -> (Self, mpsc::UnboundedReceiver<String>, PendentesCliente) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pendentes = Arc::new(Mutex::new(HashMap::new()));
+        let cli = Self {
+            escrita: tx,
+            pendentes: pendentes.clone(),
+            proximo: Arc::new(AtomicU64::new(1)),
+        };
+        (cli, rx, pendentes)
+    }
+
     fn pedir_bruto(&self, mut msg: Value) -> oneshot::Receiver<Result<Value, ErroRpc>> {
         let req_id = self.proximo.fetch_add(1, Ordering::Relaxed);
         msg["req_id"] = json!(req_id);
@@ -2564,5 +2580,125 @@ mod testes {
         let sock = p.soquete_anfitriao("0196f8e2-9c31-7b4d-8e52-abcdef012345");
         assert!(sock.to_string_lossy().len() < 100);
         assert!(sock.to_string_lossy().ends_with(".sock"));
+    }
+
+    #[tokio::test]
+    async fn bf12_prompt_injetado_aguarda_resposta_e_propaga_erro_do_agente() {
+        let raiz = std::env::temp_dir().join(format!("motor-host-bf12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        let diario_path = raiz.join("diario.jsonl");
+        let diario_arq = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&diario_path)
+            .unwrap();
+        let (tx_ctrl, mut rx_ctrl) = mpsc::unbounded_channel::<String>();
+        let (tx_ag_in, mut rx_ag_in) = mpsc::unbounded_channel::<String>();
+        let (_term_tx, term_rx) = oneshot::channel();
+        let mut est = EstadoHost {
+            pastas: p,
+            sessao: "s-bf12".into(),
+            host_ns: "0123456789abcdef0123456789abcdef".into(),
+            segredo: "seg".into(),
+            pid_anfitriao: 100,
+            pid_agente: 101,
+            agente_vivo: true,
+            agente_saiu: false,
+            agente_morto_desde: None,
+            prazo_orfao: Duration::from_secs(60),
+            ocioso_sem_controlador_desde: None,
+            teto_diario: 1 << 20,
+            bytes_nao_confirmados: 0,
+            bytes_arquivo_diario: 0,
+            diario_estourou_ev: None,
+            diario_arq,
+            diario_mem: VecDeque::new(),
+            ultimo_ev_id: 0,
+            ev_ack: 0,
+            proximo_id_fio: 10,
+            proxima_interacao: 0,
+            geracao_ctrl: 1,
+            controlador: Some(ControladorAtivo {
+                geracao: 1,
+                tx: tx_ctrl,
+                terminou: term_rx,
+            }),
+            pendentes_rpc: HashMap::new(),
+            turno_ativo: Some(TurnoAtivoHost {
+                turno_id: "t-1".into(),
+                id_fio: 1,
+                resultado_ev_id: None,
+            }),
+            trabalho_ativo: None,
+            interacoes: Vec::new(),
+            anuncio: None,
+            sessao_acp: Some("acp-1".into()),
+            sessao_resultado: None,
+            modo_atual: None,
+            opcoes_config: Value::Null,
+            stderr_retido: VecDeque::new(),
+            encerrar: false,
+        };
+        let mut filho = tokio::process::Command::new("cmd")
+            .arg("/c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap_or_else(|_| {
+                tokio::process::Command::new("true")
+                    .spawn()
+                    .expect("spawn dummy")
+            });
+
+        // Envia prompt injetado: não deve responder `rpc_resp` antes do agente responder.
+        tratar_cmd_ctrl(
+            &mut est,
+            &tx_ag_in,
+            CmdCtrl::Linha {
+                geracao: 1,
+                msg: json!({
+                    "tipo": "prompt",
+                    "req_id": 77,
+                    "turno_id": "t-1",
+                    "injetado": true,
+                    "params": {"sessionId": "acp-1", "prompt": []}
+                }),
+            },
+            &mut filho,
+        )
+        .await;
+        let linha_ag = rx_ag_in.try_recv().expect("enviou ao agente");
+        let v_ag: Value = serde_json::from_str(&linha_ag).unwrap();
+        let id_fio = v_ag["id"].as_u64().unwrap();
+        assert!(
+            rx_ctrl.try_recv().is_err(),
+            "não pode responder sucesso ao controlador antes da resposta do agente"
+        );
+
+        // Agente recusa o prompt injetado -> anfitrião propaga `ok: false` para req_id=77.
+        tratar_linha_agente_no_host(
+            &mut est,
+            &tx_ag_in,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_fio,
+                "error": {"code": -32002, "message": "ocupado"}
+            })
+            .to_string(),
+        );
+        let resp_txt = rx_ctrl.try_recv().expect("recebeu rpc_resp");
+        let resp: Value = serde_json::from_str(&resp_txt).unwrap();
+        assert_eq!(resp["req_id"], 77);
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["erro"]["codigo"], -32002);
+
+        let _ = filho.wait().await;
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }
