@@ -45295,6 +45295,80 @@
         }
       }
     },
+    "/api/v1/conexoes/navegadores/extensao/equipe": {
+      "get": {
+        "summary": "Lista especialistas ativos para o seletor do Side Panel da extensão Chrome",
+        "description": "Público, com Bearer orqchrome: da sessão da extensão. Retorna os funcionários ativos ordenados por nome e slug.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Lista de funcionários ativos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "funcionarios": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "nome": {
+                            "type": "string"
+                          },
+                          "papel": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "slug",
+                          "nome",
+                          "papel"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "funcionarios"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "S-44: acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conexoes/navegadores/extensao/comandos": {
       "post": {
         "summary": "Z10 (c7_extensao)",

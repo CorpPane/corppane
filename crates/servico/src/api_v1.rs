@@ -576,6 +576,7 @@ pub const ROTAS: &[(&str, &str)] = &[
         "/api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar",
     ),
     ("POST", "/api/v1/conexoes/navegadores/extensao/caixa"),
+    ("GET", "/api/v1/conexoes/navegadores/extensao/equipe"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/comandos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/pareamentos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/parear"),

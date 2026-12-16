@@ -782,6 +782,10 @@
       "dono": "c7_extensao"
     },
     {
+      "op": "GET /api/v1/conexoes/navegadores/extensao/equipe",
+      "dono": "c7_extensao"
+    },
+    {
       "op": "GET /api/v1/conexoes/navegadores/extensao/pacote.zip",
       "dono": "c7_extensao"
     },
@@ -1086,34 +1090,6 @@
       "dono": "mcp_externo"
     },
     {
-      "op": "GET /api/v1/conexoes/proxies",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "PATCH /api/v1/conexoes/proxies/{id}",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "DELETE /api/v1/conexoes/proxies/{id}",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies/{id}/testar",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies/testar-todos",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "DELETE /api/v1/conexoes/proxies/tuneis/{tunel_id}",
-      "dono": "proxies_rotas"
-    },
-    {
       "op": "GET /api/v1/por-ti/duvidas",
       "dono": "n3a_por_ti"
     },
@@ -1180,6 +1156,34 @@
     {
       "op": "POST /api/v1/nuvem/destinos/{id}/testar",
       "dono": "nuvem_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/proxies/{id}",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/proxies/tuneis/{tunel_id}",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "GET /api/v1/conexoes/proxies",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "PATCH /api/v1/conexoes/proxies/{id}",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/{id}/testar",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/testar-todos",
+      "dono": "proxies_rotas"
     },
     {
       "op": "DELETE /api/v1/servidores/{id}",

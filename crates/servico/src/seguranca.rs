@@ -2153,7 +2153,7 @@ fn rota_da_extensao_chrome(caminho: &str) -> bool {
             "conexoes",
             "navegadores",
             "extensao",
-            "parear" | "poll" | "caixa"
+            "parear" | "poll" | "caixa" | "equipe"
         ] | [
             "",
             "api",
@@ -2762,6 +2762,7 @@ mod testes {
             poll,
             "/api/v1/conexoes/navegadores/extensao/parear",
             "/api/v1/conexoes/navegadores/extensao/caixa",
+            "/api/v1/conexoes/navegadores/extensao/equipe",
             "/api/v1/conexoes/navegadores/extensao/comandos/c1/responder",
         ] {
             assert!(origem_da_extensao_aceita(&cfg, r, &vazio, &o), "{r}");

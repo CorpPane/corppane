@@ -395,8 +395,11 @@ fn ao_menu<R: Runtime>(app: &AppHandle<R>, evento: MenuEvent) {
         ITEM_ABRIR => mostrar(app),
         ITEM_NAVEGADOR => {
             // Reserva soberana (D-26): se a WebView2 quebrar, o portal segue no navegador.
+            // Antes da 1ª configuração (sem portal.json), abre a tela de endereço.
             if let Some(url) = url_portal(app) {
                 abrir_no_navegador(app, &url);
+            } else {
+                trocar_endereco(app);
             }
         }
         ITEM_ENDERECO => trocar_endereco(app),
