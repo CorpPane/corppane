@@ -524,7 +524,8 @@ sessao_exige_login = false
 # Medido 10/12/2026 (Linux x86_64): grava exclusivamente em XDG_DATA_HOME/opencode/opencode.db;
 # zero arquivos em HOME/XDG_CONFIG_HOME e zero uso do cofre do SO (DBUS desabilitado).
 isolamento_por_pasta = true
-teto_pessoais = 20
+# Leo #104672: sem `teto_pessoais` próprio (era 20): conta conectada não tem limite no CorpPane;
+# vale o configurado em `[limites] contas_pessoais_por_provedor` (padrão: o teto do banco).
 chave_api_variavel = "OPENCODE_API_KEY"
 # Variante `gemini`/`google` injeta GEMINI_API_KEY (Paid Terms / créditos Ultra);
 # `lyber` injeta LYBER_API_KEY (Leo), mas o provedor `lyber` ainda NÃO está na

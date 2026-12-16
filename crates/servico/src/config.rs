@@ -1227,6 +1227,8 @@ mod testes_tetos_contas {
         assert_eq!(cat.teto_pessoais("antigravity", 7), 7);
         // Provedor desconhecido: o configurado, dentro do banco.
         assert_eq!(cat.teto_pessoais("nao-existe", 0), 1);
+        // Leo #104672: OpenCode sem teto próprio (era 20), vale o configurado.
+        assert_eq!(cat.teto_pessoais("opencode", 50), 50);
     }
 }
 

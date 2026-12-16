@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::agentes_catalogo::{CatalogoAgentes, provedor_valido};
 use crate::agentes_url::{
-    SegredoVolatil, UrlVolatil, extrair_host_seguro, impressao_identidade, mascarar_identificacao,
-    parece_email, redigir_detalhe_auditoria, validar_url_login,
+    SegredoVolatil, UrlVolatil, extrair_host_seguro, identificacao_guardavel, impressao_identidade,
+    mascarar_identificacao, parece_email, redigir_detalhe_auditoria, validar_url_login,
 };
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
@@ -5691,6 +5691,7 @@ async fn processar_perfil_login(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                     motivo_estado = '', conectada_em = COALESCE(conectada_em, ?1), \
                     impressao_identidade = COALESCE(impressao_identidade, ?3), \
                     identificacao_mascarada = CASE WHEN identificacao_mascarada = '' AND ?4 != '' THEN ?4 ELSE identificacao_mascarada END, \
+                    identificacao = COALESCE(?6, identificacao), \
                     plano_rotulo = CASE WHEN ?5 != '' THEN ?5 ELSE plano_rotulo END, \
                     atualizada_em = ?1 \
               WHERE conta_id = ?2 AND ciclo != 'removendo'",
@@ -5700,6 +5701,7 @@ async fn processar_perfil_login(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         .bind(imp_srv_opt.as_deref())
         .bind(&mascarada_nova)
         .bind(plano_novo)
+        .bind(rotulo_opt.as_deref().and_then(identificacao_guardavel))
         .execute(pool)
         .await;
         let _ = sqlx::query(
@@ -6796,6 +6798,7 @@ pub async fn aplicar_resultado_conferencia_no_banco(
             "UPDATE agentes_contas \
                 SET identificacao_mascarada = CASE WHEN identificacao_mascarada = '' THEN ?1 ELSE identificacao_mascarada END, \
                     impressao_identidade = COALESCE(impressao_identidade, ?2), \
+                    identificacao = COALESCE(?5, identificacao), \
                     atualizada_em = ?3 \
               WHERE conta_id = ?4",
         )
@@ -6803,6 +6806,7 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .bind(imp)
         .bind(agora)
         .bind(conta_id)
+        .bind(identificacao_guardavel(rot))
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;

@@ -924,6 +924,7 @@ async fn tc10_06_e_34_conta_do_time_alcance_e_perda_de_alcance() {
         .unwrap();
     assert!(ct_visto.get("acessos").is_none());
     assert_eq!(ct_visto["identificacao_mascarada"], "");
+    assert_eq!(ct_visto["identificacao"], "", "#104672: membro não vê o e-mail da conta do time");
     assert_eq!(ct_visto["perfis"].as_array().unwrap().len(), 0);
 
     // 4. Ana pede materialização no próprio nó -> nasce `aguardando_administrador`;
@@ -4301,6 +4302,33 @@ async fn r3_c1_c2_a1_a2_m3_m4_b2_b4_r23_regressao_c1() {
         est_pos_conf1, "pronto",
         "R2-1: conferência após login não pode gerar falso identidade_divergente"
     );
+    // Leo #104672: o rótulo da conferência fica inteiro em `identificacao` e a projeção da conta
+    // devolve para o dono, ao lado da máscara.
+    let ident_lg1: Option<String> =
+        sqlx::query_scalar("SELECT identificacao FROM agentes_contas WHERE conta_id = ?1")
+            .bind(&ct_lg1)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(ident_lg1.as_deref(), Some("login_real@empresa.invalid"));
+    let r_ver = req(
+        amb.porta,
+        "GET",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_ver.status, 200, "{}", r_ver.texto());
+    let ct_ver = r_ver.json()["contas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conta_id"] == ct_lg1.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(ct_ver["identificacao"], "login_real@empresa.invalid");
+    assert_eq!(ct_ver["identificacao_mascarada"], "l•••@e•••");
 
     // 2º login com o MESMO `rotulo` (colisão C10-16.6) -> `estado = 'falhou'` (NÃO `'concluido'`),
     // `motivo_fim = 'conta_ja_conectada'`, envia `perfil.remover` e limpa a conta duplicada.

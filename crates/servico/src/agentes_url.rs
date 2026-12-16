@@ -294,6 +294,17 @@ pub fn mascarar_identificacao(rotulo: &str) -> String {
     out.chars().take(64).collect()
 }
 
+/// Leo #104672: o rótulo da conta (o e-mail no fornecedor) como fica guardado em
+/// `agentes_contas.identificacao`: aparado, sem caractere proibido (M-73) e com até 254
+/// caracteres. Fora disso, `None`, e a coluna fica como está.
+pub fn identificacao_guardavel(rotulo: &str) -> Option<&str> {
+    let limpo = rotulo.trim();
+    if limpo.is_empty() || limpo.chars().count() > 254 || contem_char_proibido_m73(limpo) {
+        return None;
+    }
+    Some(limpo)
+}
+
 /// Calcula impressão estável (64 hex) da identidade da conta no fornecedor usando a chave do servidor.
 pub fn impressao_identidade(chave_servidor: &[u8], provedor: &str, rotulo: &str) -> String {
     let norm = rotulo.trim().to_lowercase();
