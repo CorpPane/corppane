@@ -541,21 +541,33 @@ export class PainelNavegadores {
     } catch (e) { avisar(textoErro(e), true); }
   }
 
-  /** `POST …/extensao/pareamentos` (`CorpoPareamento`): o código `CHR-XXXX-XXXX` só volta nesta resposta. */
+  /** `POST …/extensao/pareamentos` (`CorpoPareamento`): link/chave criptográfica (ou código legado) só volta nesta resposta. */
   async parear() {
     let dados;
     try { ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {})); } catch (e) { avisar(textoErro(e), true); return; }
-    const codigo = txt(obj(dados).codigo);
-    if (!codigo) { avisar('O servidor não devolveu o código.', true); return; }
+    const d = obj(dados);
+    const codigo = txt(d.codigo);
+    const convite = txt(d.convite);
+    const link = txt(d.link_conexao);
+    const principal = link || convite || codigo;
+    const chaveSrv = txt(d.chave_servidor);
+    if (!principal) { avisar('O servidor não devolveu o código.', true); return; }
+    const ehCripto = Boolean(link || convite);
     dialogoForm({
       titulo: 'Parear a extensão do Chrome',
       rotuloOk: 'Pronto',
       corpo: [
-        h('p', 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
+        h('p', ehCripto
+          ? 'Na extensão CorpPane Chrome, cole o link ou chave de conexão abaixo. Já inclui endereço do servidor, segredo de 256 bits e assinatura Ed25519. Uso único.'
+          : 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
         h('p.apoio', 'Ainda sem a extensão? Use Baixar extensão, descompacte o .zip e, em chrome://extensions com o Modo do desenvolvedor ligado, clique em Carregar sem compactação.'),
-        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '' }, codigo),
-        h('p.apoio', 'Vale até ', quando(dados.expira_em), '.'),
-        botao('Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(codigo)),
+        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
+        chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
+        h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
+        h('div.acoes',
+          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal)),
+          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite)) : null,
+        ),
       ],
       enviar: async () => { this.rec.carregar(true); return true; },
     });

@@ -146,6 +146,7 @@ pub const OPERACOES_MUSE: &[&str] = &[
     "esperar",
     "expandir_pendente",
     "aprovar",
+    "aprovar_todos",
     "recusar",
     "parar",
     "cota",
@@ -158,6 +159,7 @@ pub const OPERACOES_MUSE_ESCRITA: &[&str] = &[
     "nova_conversa",
     "enviar",
     "aprovar",
+    "aprovar_todos",
     "recusar",
     "parar",
 ];
@@ -1551,7 +1553,22 @@ fn gerar_token_sessao() -> Result<(Zeroizing<String>, String, String), Recusa> {
 }
 
 fn normalizar_codigo_pareamento(cru: &str) -> Option<String> {
-    let limpo = cru.trim().to_ascii_uppercase();
+    let trim = cru.trim();
+    if trim.len() == 47
+        && trim
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("CPC-"))
+    {
+        let corpo = &trim[4..];
+        if corpo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(format!("CPC-{corpo}"));
+        }
+        return None;
+    }
+    let limpo = trim.to_ascii_uppercase();
     if limpo.len() < 8 || limpo.len() > 24 {
         return None;
     }
@@ -3352,6 +3369,24 @@ impl ServicoChrome {
                     "indice deve ser um inteiro entre 0 e 64.",
                 ));
             }
+            if op == "aprovar_todos" {
+                if let Some(lim) = parametros.get("limite")
+                    && lim.as_i64().is_none_or(|n| !(1..=20).contains(&n))
+                {
+                    return Err(Recusa::entrada_invalida(
+                        "limite em aprovar_todos deve ser um inteiro entre 1 e 20.",
+                    ));
+                }
+                timeout_efetivo_ms = timeout_efetivo_ms.max(TIMEOUT_MIN_MUSE_ESPERAR_MS);
+            }
+            if matches!(op, "aprovar" | "aprovar_todos")
+                && let Some(sp) = parametros.get("sempre_permitir")
+                && !sp.is_boolean()
+            {
+                return Err(Recusa::entrada_invalida(
+                    "sempre_permitir deve ser booleano.",
+                ));
+            }
             if op == "esperar" {
                 timeout_efetivo_ms = timeout_efetivo_ms.max(TIMEOUT_MIN_MUSE_ESPERAR_MS);
             }
@@ -4702,16 +4737,16 @@ mod tests {
             extensao_dir.display()
         );
 
-        // Confere integridade do diretório real: 24 arquivos (lib/produto.js entrou com o nome CorpPane,; content-citar.js e lib/citar.js com a citação de trecho), 0 symlinks, 0 dotfiles, sem extensao-testes/
+        // Confere integridade do diretório real: 28 arquivos (lib/produto.js com o nome CorpPane, content-citar.js/lib/citar.js, convite.js e bridge Muse), 0 symlinks, 0 dotfiles, sem extensao-testes/
         let mut total_disco = 0usize;
         inspecionar_pasta_sem_symlink_nem_dotfile(&extensao_dir, &mut total_disco);
-        assert_eq!(total_disco, 25);
+        assert_eq!(total_disco, 28);
 
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.4.3"));
+        assert_eq!(manifest["version"], json!("0.4.4"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -4726,24 +4761,29 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.4.3");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.3.zip");
+        assert_eq!(pacote.versao, "0.4.4");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.4.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 
-        // Segunda chamada usa cache da versão 0.4.2 com bytes idênticos
+        // Segunda chamada usa cache da versão 0.4.4 com bytes idênticos
         let pacote_cache = srv.pacote_extensao().unwrap();
         assert_eq!(pacote.bytes, pacote_cache.bytes);
 
         let entradas = ler_entradas_zip(&pacote.bytes);
-        assert_eq!(entradas.len(), 25);
+        assert_eq!(entradas.len(), 28);
         assert!(entradas.len() <= MAX_ARQS_EXTENSAO);
-        assert!(
-            entradas
-                .iter()
-                .any(|(nome, _)| nome == "orquestrador-chrome/lib/muse.js"),
-            "lib/muse.js deve entrar no ZIP da extensão"
-        );
+        for esperado in [
+            "orquestrador-chrome/lib/muse.js",
+            "orquestrador-chrome/lib/convite.js",
+            "orquestrador-chrome/content-muse.js",
+            "orquestrador-chrome/content-muse-main.js",
+        ] {
+            assert!(
+                entradas.iter().any(|(nome, _)| nome == esperado),
+                "{esperado} deve entrar no ZIP da extensão"
+            );
+        }
 
         let mut tem_manifest = false;
         let mut tem_background = false;
@@ -5746,6 +5786,32 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_idx.status, 400);
+
+        // aprovar_todos com limite fora de 1..=20 ou sempre_permitir não booleano -> 400
+        let err_lim = srv
+            .chamar_acao(
+                &ana,
+                "muse",
+                json!({ "operacao": "aprovar_todos", "limite": 99 }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_lim.status, 400);
+        let err_sp = srv
+            .chamar_acao(
+                &ana,
+                "muse",
+                json!({ "operacao": "aprovar_todos", "sempre_permitir": "sim" }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sp.status, 400);
 
         // Fluxo real de despacho + resposta cercada em <resultado-do-chrome> (anti prompt-injection)
         let srv_poll = Arc::clone(&srv);

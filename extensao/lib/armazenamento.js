@@ -21,15 +21,22 @@ export const CHAVES_CONFIG_PAINEL = Object.freeze([
   'dominios_autorizados',
   'mensageiros_protegidos',
   'muse_aprovacao',
+  'muse_auto_aprovar',
+  'muse_expandir_pendentes',
+  'muse_preferir_sempre_permitir',
   'tema',
   'usar_debugger',
 ]);
+
+export const CHAVE_MUSE_COTA_CACHE = 'muse_cota_cache';
+export const CHAVE_MUSE_APROVACOES_LOG = 'muse_aprovacoes_log';
 
 const SET_CHAVES_PAINEL = new Set(CHAVES_CONFIG_PAINEL);
 
 export const CONFIG_PADRAO = Object.freeze({
   url_base: '',
   token: '',
+  chave_servidor: '',
   sessao: null,
   modo: 'todas',
   pausada: false,
@@ -38,7 +45,10 @@ export const CONFIG_PADRAO = Object.freeze({
   dominios_bloqueados: [],
   dominios_autorizados: [],
   mensageiros_protegidos: MENSAGEIROS_PROTEGIDOS_PADRAO,
-  muse_aprovacao: 'perguntar', // 'perguntar' | 'somente_leitura'
+  muse_aprovacao: 'perguntar', // 'perguntar' | 'somente_leitura' | 'tudo_exceto_pagamento'
+  muse_auto_aprovar: false,
+  muse_expandir_pendentes: false,
+  muse_preferir_sempre_permitir: false,
   tema: 'sistema', // 'sistema' | 'claro' | 'escuro'
   usar_debugger: true,
 });
@@ -91,6 +101,7 @@ export function configParaPainel(cfg) {
   return {
     url_base: s.url_base,
     conectado: Boolean(s.token),
+    chave_servidor: s.chave_servidor,
     sessao: s.sessao,
     modo: s.modo,
     pausada: s.pausada,
@@ -100,6 +111,9 @@ export function configParaPainel(cfg) {
     dominios_autorizados: [...s.dominios_autorizados],
     mensageiros_protegidos: [...s.mensageiros_protegidos],
     muse_aprovacao: s.muse_aprovacao,
+    muse_auto_aprovar: s.muse_auto_aprovar,
+    muse_expandir_pendentes: s.muse_expandir_pendentes,
+    muse_preferir_sempre_permitir: s.muse_preferir_sempre_permitir,
     tema: s.tema,
     usar_debugger: s.usar_debugger,
   };
@@ -123,9 +137,18 @@ export function sanitizarConfig(cru = {}) {
     }
   }
 
+  let chaveServidor = '';
+  if (typeof cru.chave_servidor === 'string') {
+    const cs = cru.chave_servidor.trim();
+    if (/^[A-Za-z0-9_-]{43}$/.test(cs)) {
+      chaveServidor = cs;
+    }
+  }
+
   return {
     url_base: urlBase,
     token,
+    chave_servidor: chaveServidor,
     sessao: cru.sessao && typeof cru.sessao === 'object' ? { ...cru.sessao } : null,
     modo,
     pausada: Boolean(cru.pausada),
@@ -141,6 +164,9 @@ export function sanitizarConfig(cru = {}) {
         ? [...MENSAGEIROS_PROTEGIDOS_PADRAO]
         : limparLista(cru.mensageiros_protegidos, normalizarDominio),
     muse_aprovacao: normalizarPoliticaAprovacaoMuse(cru.muse_aprovacao),
+    muse_auto_aprovar: Boolean(cru.muse_auto_aprovar),
+    muse_expandir_pendentes: Boolean(cru.muse_expandir_pendentes),
+    muse_preferir_sempre_permitir: Boolean(cru.muse_preferir_sempre_permitir),
     tema,
     usar_debugger: typeof cru.usar_debugger === 'boolean' ? cru.usar_debugger : true,
   };
@@ -195,6 +221,7 @@ export function criarArmazenamento(storageApi) {
     async limparSessao(motivoEstado = 'desconectado', mensagemErro = '') {
       const cfg = await this.salvarConfig({
         token: '',
+        chave_servidor: '',
         sessao: null,
         pausada: false,
       });
@@ -240,6 +267,55 @@ export function criarArmazenamento(storageApi) {
       };
       const historico = [item, ...atual.historico].slice(0, 20);
       return this.salvarEstadoSessao({ historico });
+    },
+
+    async lerCotaMuseCache() {
+      const bruto = await localStore.get([CHAVE_MUSE_COTA_CACHE]);
+      const cota = bruto?.[CHAVE_MUSE_COTA_CACHE];
+      return cota && typeof cota === 'object' ? cota : null;
+    },
+
+    async salvarCotaMuseCache(cota) {
+      if (!cota || typeof cota !== 'object') return null;
+      await localStore.set({ [CHAVE_MUSE_COTA_CACHE]: cota });
+      return cota;
+    },
+
+    async lerLogAprovacoesMuse() {
+      const diaHoje = new Date().toISOString().slice(0, 10);
+      const bruto = await localStore.get([CHAVE_MUSE_APROVACOES_LOG]);
+      const log = bruto?.[CHAVE_MUSE_APROVACOES_LOG];
+      if (!log || typeof log !== 'object') {
+        return { data_dia: diaHoje, hoje: 0, recentes: [] };
+      }
+      const recentes = Array.isArray(log.recentes) ? log.recentes.slice(0, 30) : [];
+      const hoje = log.data_dia === diaHoje && Number.isFinite(Number(log.hoje)) ? Number(log.hoje) : 0;
+      return { data_dia: diaHoje, hoje, recentes };
+    },
+
+    async registrarAprovacaoMuse(entrada = {}) {
+      const atual = await this.lerLogAprovacoesMuse();
+      const item = {
+        em: Date.now(),
+        titulo: String(entrada.titulo || 'Solicitação na Meta Muse AI').slice(0, 96),
+        acao: String(entrada.acao || 'Permitir').slice(0, 40),
+        classificacao: String(entrada.classificacao || 'leitura').slice(0, 32),
+        origem: String(entrada.origem || 'agente').slice(0, 24),
+      };
+      const proximo = {
+        data_dia: atual.data_dia,
+        hoje: atual.hoje + 1,
+        recentes: [item, ...atual.recentes].slice(0, 30),
+      };
+      await localStore.set({ [CHAVE_MUSE_APROVACOES_LOG]: proximo });
+      return proximo;
+    },
+
+    async limparLogAprovacoesMuse() {
+      const diaHoje = new Date().toISOString().slice(0, 10);
+      const vazio = { data_dia: diaHoje, hoje: 0, recentes: [] };
+      await localStore.set({ [CHAVE_MUSE_APROVACOES_LOG]: vazio });
+      return vazio;
     },
   };
 }

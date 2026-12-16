@@ -1773,6 +1773,7 @@ mod tests_muse {
             "nova_conversa",
             "enviar",
             "aprovar",
+            "aprovar_todos",
             "recusar",
             "parar",
             "",

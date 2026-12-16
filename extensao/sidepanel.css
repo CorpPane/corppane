@@ -873,6 +873,27 @@ button, input, select, textarea {
   color: var(--texto);
 }
 
+/* Pareamento por link criptográfico e bloco Muse AI */
+.parear-manual-bloco {
+  margin-top: 8px;
+}
+
+.muse-cabeca,
+.muse-resumo-linha,
+.muse-log-cabeca {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.muse-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 @media (max-width: 430px) {
   input.campo,
   select.campo,

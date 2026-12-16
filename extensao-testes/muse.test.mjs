@@ -82,7 +82,7 @@ test('funções puras muse.js: origem estrita, classificação de cartões, pol�
   assert.equal(ilimitada.unlimited, true);
   assert.equal(ilimitada.percent_used, 0);
   assert.equal(extrairCotaDeTextoMuse('texto comum sem cota'), null);
-  assert.equal(OPERACOES_MUSE.length, 13);
+  assert.equal(OPERACOES_MUSE.length, 14);
 });
 
 function criarChromeMockMuse(abasIniciais, handlersScript) {
@@ -482,6 +482,8 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
 
   const msgs = await rodarInjetada(fnMuseLerMensagens, [10, 2000, 10000]);
   assert.equal(msgs.total, 2);
+  assert.equal(msgs.mensagens_total, 2);
+  assert.match(msgs.ultima_mensagem_resumo, /Resumo pronto/);
   assert.equal(msgs.mensagens[1].autor, 'assistant');
 
   // 4) MutationObserver em fnMuseEsperarEvento dispara imediatamente ao concluir geração
@@ -600,6 +602,7 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
   });
 
   const estFila = await rodarInjetada(fnMuseLerEstado, []);
+  assert.equal(estFila.precisa_login, false);
   assert.equal(estFila.pendentes_recolhidos.length, 1);
   assert.equal(estFila.aprovacoes_pendentes.length, 1);
   assert.equal(classificarCartaoAprovacaoMuse(estFila.aprovacoes_pendentes[0].texto_acao), 'escrita');
@@ -608,7 +611,89 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
   assert.equal(expRes.ok, true);
   assert.equal(expRes.expandido, true);
 
+  // 7) Opt-in tentarSemprePermitir aciona opção "Sempre permitir" quando disponível no menu
+  await page.evaluate(() => {
+    const zona = document.getElementById('zona-aprovacao');
+    const cardMenu = document.createElement('div');
+    cardMenu.setAttribute('data-testid', 'hatch-inline-approval-card');
+    const hdr = document.createElement('h3');
+    hdr.textContent = 'Ler arquivos do projeto';
+    const btnOk = document.createElement('button');
+    btnOk.setAttribute('data-hatch-approval-primary-action', 'true');
+    btnOk.textContent = 'Permitir';
+    const btnMenu = document.createElement('button');
+    btnMenu.setAttribute('aria-haspopup', 'menu');
+    btnMenu.textContent = 'Opções';
+    btnMenu.addEventListener('click', () => {
+      const menu = document.createElement('div');
+      menu.setAttribute('role', 'menu');
+      const item = document.createElement('div');
+      item.setAttribute('role', 'menuitem');
+      item.textContent = 'Sempre permitir nesta conversa';
+      item.addEventListener('click', () => window.__eventosTeste.push('sempre-permitir-acionado'));
+      menu.appendChild(item);
+      document.body.appendChild(menu);
+    });
+    cardMenu.append(hdr, btnOk, btnMenu);
+    zona.append(cardMenu);
+  });
+  const estComMenu = await rodarInjetada(fnMuseLerEstado, []);
+  const ultimoIdx = estComMenu.aprovacoes_pendentes.length - 1;
+  const inspMenu = await rodarInjetada(fnMuseInspecionarCartaoAprovacao, [ultimoIdx]);
+  const resSempre = await rodarInjetada(fnMuseClicarAprovacao, [ultimoIdx, 'aprovar', inspMenu.texto, true]);
+  assert.equal(resSempre.ok, true);
+  assert.equal(resSempre.acao_cartao, 'aprovado_sempre');
+
   const evFinais = await page.evaluate(() => window.__eventosTeste);
   assert.ok(evFinais.includes('expandiu-pendente-0'));
+  assert.ok(evFinais.includes('sempre-permitir-acionado'));
   assert.equal(evFinais.includes('clicou-historico-proibido'), false);
+});
+
+test('muse: operaçoes e persistência de log/cota (aprovar_todos e armazenamento)', async () => {
+  const { OPERACOES_MUSE, OPERACOES_MUSE_ESCRITA } = await import('../extensao/lib/muse.js');
+  assert.ok(OPERACOES_MUSE.includes('aprovar_todos'));
+  assert.ok(OPERACOES_MUSE_ESCRITA.has('aprovar_todos'));
+
+  const { criarArmazenamento } = await import('../extensao/lib/armazenamento.js');
+  const local = {};
+  const arm = criarArmazenamento({
+    storage: {
+      local: {
+        async get(k) {
+          const out = {};
+          for (const chave of Array.isArray(k) ? k : [k]) {
+            if (chave in local) out[chave] = structuredClone(local[chave]);
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(local, structuredClone(obj));
+        },
+      },
+    },
+  });
+
+  await arm.salvarConfig({
+    muse_auto_aprovar: true,
+    muse_expandir_pendentes: true,
+    muse_preferir_sempre_permitir: true,
+  });
+  const cfg = await arm.lerConfig();
+  assert.equal(cfg.muse_auto_aprovar, true);
+  assert.equal(cfg.muse_expandir_pendentes, true);
+  assert.equal(cfg.muse_preferir_sempre_permitir, true);
+
+  await arm.registrarAprovacaoMuse({ titulo: 'Ler agenda', acao: 'Permitir', classificacao: 'leitura', origem: 'agente' });
+  await arm.salvarCotaMuseCache({ restante_pct: 75, plano: 'Pro' });
+  const cotaLida = await arm.lerCotaMuseCache();
+  const logLido = await arm.lerLogAprovacoesMuse();
+  assert.equal(logLido.hoje, 1);
+  assert.equal(logLido.recentes.length, 1);
+  assert.equal(cotaLida.restante_pct, 75);
+
+  await arm.limparLogAprovacoesMuse();
+  const logLimpo = await arm.lerLogAprovacoesMuse();
+  assert.equal(logLimpo.recentes.length, 0);
+  assert.equal(logLimpo.hoje, 0);
 });

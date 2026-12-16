@@ -11,6 +11,8 @@ import {
 import { criarClienteProtocolo, VERSAO_EXTENSAO } from './lib/protocolo.js';
 import { PRODUTO } from './lib/produto.js';
 import { criarExecutorAcoes } from './lib/acoes.js';
+import { gerarNonceExtensao, pareceConviteCripto, parsearEVerificarConvite } from './lib/convite.js';
+import { ehUrlMuse, URL_MUSE_INICIAL } from './lib/muse.js';
 import {
   citacaoParaPainel,
   formatarCitacaoParaEnvio,
@@ -598,13 +600,42 @@ export function criarControladorExtensao({
     }
   }
 
-  async function parear({ urlBase, codigo, nome }) {
+  async function parear({ convite = '', urlBase = '', codigo = '', nome = '' }) {
+    let urlFinal = String(urlBase || '').trim();
+    let codFinal = String(codigo || '').trim();
+    let nomeFinal = String(nome || '').trim();
+    let chaveServ = '';
+
+    const brutoConvite =
+      typeof convite === 'string' && convite.trim()
+        ? convite.trim()
+        : pareceConviteCripto(codFinal)
+          ? codFinal
+          : '';
+    if (brutoConvite) {
+      const verif = await parsearEVerificarConvite(brutoConvite);
+      if (!verif.ok) {
+        return {
+          ok: false,
+          revogado: false,
+          erro: { status: 400, codigo: verif.codigo, mensagem: verif.erro },
+        };
+      }
+      urlFinal = verif.urlBase;
+      codFinal = verif.codigo;
+      chaveServ = verif.chaveServidorB64;
+      if (!nomeFinal && verif.nomeSugerido) nomeFinal = verif.nomeSugerido;
+    }
+
+    const nonceExtensao = gerarNonceExtensao();
     const res = await protocolo.parear({
-      urlBase,
-      codigo,
-      nome,
+      urlBase: urlFinal,
+      codigo: codFinal,
+      nome: nomeFinal,
       versao: VERSAO_EXTENSAO,
       navegador: detectarNavegador(),
+      nonceExtensao,
+      chaveServidor: chaveServ || null,
     });
     if (!res.ok) {
       // Em /parear, 401 significa código inválido/expirado (revogado === false).
@@ -617,8 +648,9 @@ export function criarControladorExtensao({
     interromperPoll();
     const modoInicial = ['todas', 'grupo', 'aprovar'].includes(res.sessao?.modo) ? res.sessao.modo : 'todas';
     await armazenamento.salvarConfig({
-      url_base: urlBase.trim().replace(/\/+$/, ''),
+      url_base: urlFinal.replace(/\/+$/, ''),
       token: res.token,
+      chave_servidor: res.chave_servidor || chaveServ || '',
       sessao: res.sessao,
       modo: modoInicial,
       pausada: false,
@@ -633,6 +665,31 @@ export function criarControladorExtensao({
     if (autoPoll) iniciarLoopPoll().catch(() => {});
     // Nunca devolve o token cru nas respostas para o Side Panel.
     return { ok: true, sessao: res.sessao, reutilizou: res.reutilizou };
+  }
+
+  async function abrirMuse() {
+    try {
+      const abas = (await chromeApi.tabs.query({})) || [];
+      const existente = abas.find((t) => ehUrlMuse(t.url || ''));
+      if (existente?.id) {
+        await chromeApi.tabs.update(existente.id, { active: true });
+        if (typeof existente.windowId === 'number' && chromeApi.windows?.update) {
+          await chromeApi.windows.update(existente.windowId, { focused: true }).catch(() => {});
+        }
+        return { ok: true, tab_id: existente.id, reutilizada: true };
+      }
+      const nova = await chromeApi.tabs.create({ url: URL_MUSE_INICIAL, active: true });
+      await executor.garantirGrupoRoxo(nova.id);
+      return { ok: true, tab_id: nova.id, reutilizada: false };
+    } catch (err) {
+      return { ok: false, erro: { mensagem: String(err?.message || err || 'Não foi possível abrir a Muse AI.') } };
+    }
+  }
+
+  async function limparLogMuse() {
+    await armazenamento.limparLogAprovacoesMuse?.();
+    notificarPainel();
+    return { ok: true };
   }
 
   async function pausar() {
@@ -929,7 +986,10 @@ export function criarControladorExtensao({
   async function obterEstadoCompleto() {
     const cfg = await armazenamento.lerConfig();
     const runtime = await armazenamento.lerEstadoSessao();
+    const cotaMuse = (await armazenamento.lerCotaMuseCache?.()) || null;
+    const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
     let abaAtiva = null;
+    let abaMuse = null;
     let abasGrupo = 0;
     try {
       const abas = (await chromeApi.tabs.query({})) || [];
@@ -937,6 +997,7 @@ export function criarControladorExtensao({
       if (ativa) {
         abaAtiva = { id: ativa.id, titulo: ativa.title || '', url: ativa.url || '' };
       }
+      abaMuse = abas.find((a) => ehUrlMuse(a.url || '')) || null;
       if (typeof runtime.grupo_id === 'number') {
         abasGrupo = abas.filter((a) => a.groupId === runtime.grupo_id).length;
       }
@@ -949,7 +1010,20 @@ export function criarControladorExtensao({
       citacao_selecionando: runtime.citacao_selecionando?.tab_id ? { tab_id: runtime.citacao_selecionando.tab_id } : null,
       citacao_pendente: citacaoParaPainel(runtime.citacao_pendente),
     };
-    return { cfg: configParaPainel(cfg), runtime: runtimePainel, abaAtiva, abasGrupo, versao: VERSAO_EXTENSAO };
+    return {
+      cfg: configParaPainel(cfg),
+      runtime: runtimePainel,
+      abaAtiva,
+      abasGrupo,
+      versao: VERSAO_EXTENSAO,
+      muse: {
+        aba_aberta: Boolean(abaMuse),
+        tab_id: abaMuse?.id ?? null,
+        cota: cotaMuse,
+        aprovacoes_hoje: logMuse.hoje || 0,
+        ultimas_aprovacoes: Array.isArray(logMuse.recentes) ? logMuse.recentes.slice(0, 10) : [],
+      },
+    };
   }
 
   async function tratarMensagem(msg, sender) {
@@ -1008,6 +1082,10 @@ export function criarControladorExtensao({
         return comandarCitacao(String(msg.comando || ''));
       case 'ORQ_CITAR_DESCARTAR':
         return descartarCitacao();
+      case 'ORQ_ABRIR_MUSE':
+        return abrirMuse();
+      case 'ORQ_LIMPAR_LOG_MUSE':
+        return limparLogMuse();
       case 'ORQ_CITACAO_RESULTADO':
       case 'ORQ_CITACAO_CANCELADA':
         if (aut.origem !== 'aba') {
@@ -1061,6 +1139,12 @@ export function criarControladorExtensao({
           }
         })
         .catch(() => {});
+    });
+
+    chromeApi.storage?.onChanged?.addListener?.((alteracoes, area) => {
+      if (area === 'local' && (alteracoes?.muse_aprovacoes_log || alteracoes?.muse_cota_cache)) {
+        notificarPainel();
+      }
     });
 
     chromeApi.alarms?.create?.(ALARME_PULSO, { periodInMinutes: 1 });

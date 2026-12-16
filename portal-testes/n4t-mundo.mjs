@@ -1586,7 +1586,7 @@ export class MundoN4 {
     return ok({ sessao: { ...s } });
   }
 
-  /** c7_extensao.rs `criar_pareamento`: 201 `{ok, codigo, expira_em (ms), sessao_id}`; o código só volta aqui. */
+  /** c7_extensao.rs `criar_pareamento`: 201 `{ok, codigo, convite, link_conexao, chave_servidor, expira_em (ms), sessao_id}`. */
   criarPareamentoExtensao(b) {
     if (b.nome_sugerido !== undefined && (typeof b.nome_sugerido !== 'string' || b.nome_sugerido.trim().length > 80)) return erro(400, 'contrato.campo_invalido', 'nome_sugerido inválido (até 80 caracteres).');
     if (b.sessao_id !== undefined) {
@@ -1595,10 +1595,13 @@ export class MundoN4 {
       if (s.estado === 'revogado') return erro(409, 'extensao.sessao_revogada', 'Sessão da extensão revogada.');
     }
     const n = this.pareamentosExtensao.length + 1;
-    const codigo = `CHR-${String(4000 + n).padStart(4, '0')}-${String(7000 + n).padStart(4, '0')}`;
+    const codigo = `CPC-${String(n).padStart(43, 'A')}`;
+    const convite = `corppane-chrome:1.payload_${n}.sig_${n}`;
+    const link_conexao = `https://portal.exemplo/#${convite}`;
+    const chave_servidor = 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc';
     const expira_em = Date.now() + 600000;
-    this.pareamentosExtensao.push({ codigo, expira_em, sessao_id: b.sessao_id ?? null });
-    return ok({ codigo, expira_em, sessao_id: b.sessao_id ?? null }, 201);
+    this.pareamentosExtensao.push({ codigo, convite, link_conexao, chave_servidor, expira_em, sessao_id: b.sessao_id ?? null });
+    return ok({ codigo, convite, link_conexao, chave_servidor, expira_em, sessao_id: b.sessao_id ?? null }, 201);
   }
 
   /** c7_conexoes.rs `abrir_sessao` (:1171) com `CorpoSessao` (:1146, deny_unknown_fields). */

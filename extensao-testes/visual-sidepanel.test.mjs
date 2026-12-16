@@ -73,13 +73,14 @@ async function iniciarServidorEstatico() {
 function criarEstadoInicialMock({ conectado, tema }) {
   return {
     ok: true,
-    versao: '0.4.3',
+    versao: '0.4.4',
     cfg: {
       url_base: conectado ? 'https://orquestrador.exemplo.com' : '',
       conectado,
       sessao: conectado
         ? { id: 1, slug: 'chrome-trabalho', nome: 'Chrome do trabalho', tokenDica: '…a1b2c3', modo: 'todas', estado: 'ativo' }
         : null,
+      chave_servidor: conectado ? 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE' : null,
       modo: 'grupo',
       pausada: false,
       perguntar_dominio_novo: true,
@@ -87,6 +88,9 @@ function criarEstadoInicialMock({ conectado, tema }) {
       dominios_bloqueados: ['banco.exemplo.com'],
       mensageiros_protegidos: ['web.whatsapp.com', 'web.telegram.org'],
       muse_aprovacao: 'perguntar',
+      muse_auto_aprovar: false,
+      muse_expandir_pendentes: false,
+      muse_preferir_sempre_permitir: false,
       tema,
       usar_debugger: true,
     },
@@ -113,6 +117,15 @@ function criarEstadoInicialMock({ conectado, tema }) {
     },
     abaAtiva: { id: 10, titulo: 'Relatório mensal de vendas', url: 'https://loja.exemplo.com/relatorios/mensal' },
     abasGrupo: 3,
+    muse: {
+      aba_aberta: conectado,
+      tab_id: conectado ? 42 : null,
+      cota: conectado ? { restante_pct: 82, usado_pct: 18, plano: 'Muse Pro' } : null,
+      aprovacoes_hoje: conectado ? 2 : 0,
+      ultimas_aprovacoes: conectado
+        ? [{ status: 'aprovado', tipo: 'leitura', ferramenta: 'Ler calendário', ts: Date.now() - 30_000 }]
+        : [],
+    },
   };
 }
 
@@ -272,6 +285,8 @@ test('Playwright: Side Panel em 360px e 430px (claro e escuro), 0 overflow, alvo
       await auditarViewport(pageCon, { largura, tema, tela: 'ajustes' });
       const valMuse = await pageCon.locator('#sel-muse-aprovacao').inputValue();
       assert.equal(valMuse, 'perguntar', 'Política padrão da Meta Muse AI deve iniciar em perguntar');
+      assert.equal(await pageCon.locator('#chk-muse-auto-aprovar').isChecked(), false);
+      assert.equal(await pageCon.locator('#inp-convite').count(), 1);
 
       const cspCon = await pageCon.evaluate(() => window.__ORQ_VIOLACOES_CSP__);
       assert.deepEqual(errosCon, [], `Erros console (${largura}px ${tema} conectado): ${errosCon.join('; ')}`);

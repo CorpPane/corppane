@@ -22,7 +22,7 @@ import {
   TIMEOUT_APROVACAO_TRANSFER_MS,
 } from '../extensao/background.js';
 import { ACOES_CHROME } from '../extensao/lib/acoes.js';
-import { MAX_PRINT_BYTES, validarUrlRascunho } from '../extensao/lib/protocolo.js';
+import { MAX_PRINT_BYTES, normalizarCodigoPareamento, validarUrlRascunho } from '../extensao/lib/protocolo.js';
 
 const EXT_ID = 'ext-orq-v03-teste';
 const URL_PAINEL = `chrome-extension://${EXT_ID}/sidepanel.html`;
@@ -360,7 +360,7 @@ async function iniciarServidorMock() {
           erro: { codigo: 'extensao.sessao_revogada', mensagem: 'Sessão revogada de forma irreversível.', pode_repetir: false },
         });
       }
-      if (body?.codigo !== estado.codigoValido && body?.codigo !== 'ORQ-7777-8888') {
+      if (body?.codigo !== estado.codigoValido && body?.codigo !== 'ORQ-7777-8888' && !/^CPC-[A-Za-z0-9_-]{43}$/.test(String(body?.codigo || ''))) {
         return responderJson(401, {
           ok: false,
           erro: { codigo: 'extensao.codigo_invalido', mensagem: 'Código inválido ou expirado.', pode_repetir: false },
@@ -371,7 +371,7 @@ async function iniciarServidorMock() {
           id: 7,
           slug: 'chrome-teste',
           nome: body?.nome || 'Chrome Teste',
-          versao: body?.versao || '0.4.3',
+          versao: body?.versao || '0.4.4',
           modo: 'todas',
           estado: 'ativo',
           tokenDica: '…f60718',
@@ -522,6 +522,11 @@ test('protocolo HTTP: parear (Achado 6: 401 não marca revogado), Authorization 
   assert.equal(resRev.erro.status, 409);
   assert.equal(resRev.erro.codigo, 'extensao.sessao_revogada');
   assert.equal((await ctrl.armazenamento.lerEstadoSessao()).estado_conexao, 'revogado');
+
+  // Código CPC- de 256 bits preserva maiúsculas/minúsculas (case-sensitive no payload)
+  const codigoCpc = 'CPC-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE';
+  assert.equal(normalizarCodigoPareamento(` cpc-${codigoCpc.slice(4)} `), codigoCpc);
+  assert.equal(normalizarCodigoPareamento('cpc-curto'), null);
 
   // Pareamento válido (CHR-) — nunca devolve o token cru no retorno
   const resOk = await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Chrome Trabalho' });
@@ -943,7 +948,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.3');
+  assert.equal(rEstado.dados.versao, '0.4.4');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
