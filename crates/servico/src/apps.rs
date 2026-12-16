@@ -165,13 +165,16 @@ async fn host_caminho(nucleo: &NucleoDominio) -> Option<String> {
         .and_then(|hc| hc.host_hospedagem)
 }
 
-/// : no modo caminho, o app abre em `https://<host>/<slug>/` (origem `https://<host>`).
+/// : no modo caminho, o app abre em `https://<host>/<slug>/` (origem `https://<host>`),
+/// com palco embutido indisponível (BF-26).
 fn endereco_no_caminho(v: &mut Value, host: &str) {
     if let Some(slug) = v["slug"].as_str().map(str::to_owned) {
         let url = format!("https://{host}/{slug}/");
         v["url"] = json!(url);
         v["url_isolada"] = json!(url);
         v["origem_app"] = json!(format!("https://{host}"));
+        v["palco_liberado"] = json!(false);
+        v["modo_abertura"] = json!("janela_externa");
     }
 }
 
@@ -251,6 +254,7 @@ async fn carregar_app_manual(
 fn origens_permitidas_resposta(
     srv: &Srv,
     dominio_apps: Option<&str>,
+    host_caminho: Option<&str>,
     slugs: &[String],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -258,6 +262,12 @@ fn origens_permitidas_resposta(
         let limpa = o.trim_end_matches('/').to_owned();
         if !limpa.is_empty() && !out.contains(&limpa) {
             out.push(limpa);
+        }
+    }
+    if let Some(host) = host_caminho.map(str::trim).filter(|s| !s.is_empty()) {
+        let orig = format!("https://{}", host.to_ascii_lowercase());
+        if !out.contains(&orig) {
+            out.push(orig);
         }
     }
     if let Some(dom) = dominio_apps {
@@ -393,12 +403,14 @@ async fn listar_apps(
         }
     }
 
-    if let Some(host) = host_caminho(nucleo).await {
+    let host_cam = host_caminho(nucleo).await;
+    if let Some(ref host) = host_cam {
         for v in &mut apps {
-            endereco_no_caminho(v, &host);
+            endereco_no_caminho(v, host);
         }
     }
-    let origens_permitidas = origens_permitidas_resposta(&srv, dominio_apps.as_deref(), &slugs);
+    let origens_permitidas =
+        origens_permitidas_resposta(&srv, dominio_apps.as_deref(), host_cam.as_deref(), &slugs);
 
     Ok((
         StatusCode::OK,
@@ -721,15 +733,21 @@ async fn abrir_rascunho(
     let req: CorpoAbrirRascunho = parsear_json_corpo(&corpo)?;
 
     let dominio_apps = dominio_apps_efetivo(&srv, nucleo).await;
+    let host_cam = host_caminho(nucleo).await;
+    let mut origens_eff = srv.cfg.origens_apps_permitidas.clone();
+    if let Some(ref host) = host_cam {
+        let orig = format!("https://{}", host.trim().to_ascii_lowercase());
+        if !origens_eff.contains(&orig) {
+            origens_eff.push(orig);
+        }
+    }
     let origem_pedida = req
         .origem_iframe_app
         .as_deref()
         .or(req.origem_app.as_deref());
-    let Ok(origem_slug) = resolver_origem_rascunho(
-        origem_pedida,
-        dominio_apps.as_deref(),
-        &srv.cfg.origens_apps_permitidas,
-    ) else {
+    let Ok(origem_slug) =
+        resolver_origem_rascunho(origem_pedida, dominio_apps.as_deref(), &origens_eff)
+    else {
         return Err(erro_rascunho_sem_oraculo());
     };
 
@@ -846,5 +864,28 @@ mod testes {
             Some("127.0.0.1".to_owned())
         );
         assert_eq!(host_de_origem("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn bf26_modo_caminho_desabilita_palco_e_aceita_origem_host_hospedagem() {
+        let mut item = json!({
+            "slug": "achados",
+            "palco_liberado": true,
+            "modo_abertura": "aba_isolada",
+            "url": "https://achados.apps.exemplo",
+            "url_isolada": "https://achados.apps.exemplo",
+            "origem_app": "https://achados.apps.exemplo",
+        });
+        endereco_no_caminho(&mut item, "app.exemplo.invalid");
+        assert_eq!(item["palco_liberado"], json!(false));
+        assert_eq!(item["modo_abertura"], json!("janela_externa"));
+        assert_eq!(item["origem_app"], json!("https://app.exemplo.invalid"));
+        assert_eq!(item["url"], json!("https://app.exemplo.invalid/achados/"));
+
+        let perm = vec!["https://app.exemplo.invalid".to_owned()];
+        assert_eq!(
+            resolver_origem_rascunho(Some("https://app.exemplo.invalid"), None, &perm),
+            Ok(None)
+        );
     }
 }

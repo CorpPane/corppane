@@ -605,12 +605,17 @@ pub async fn executar_importar_redb(cfg: &Config) -> Result<Value, String> {
             for (k, v) in &dados.contas {
                 let pessoa_bruta = v["pessoa"].as_str().filter(|s| !s.is_empty()).unwrap_or(k);
                 let pessoa = pessoa_bruta.trim().to_lowercase();
-                let email_existente: Option<String> =
-                    sqlx::query_scalar("SELECT email FROM auth_contas WHERE pessoa = ?1")
-                        .bind(&pessoa)
-                        .fetch_optional(&mut *conn_n)
-                        .await
-                        .map_err(|e| format!("consultar email auth_contas {pessoa}: {e}"))?;
+                let existente: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+                    "SELECT email, senha_hash, desativado_em FROM auth_contas WHERE pessoa = ?1",
+                )
+                .bind(&pessoa)
+                .fetch_optional(&mut *conn_n)
+                .await
+                .map_err(|e| format!("consultar email auth_contas {pessoa}: {e}"))?;
+                let (email_existente, senha_existente, desativado_existente) = match existente {
+                    Some((em, sh, des)) => (Some(em), sh, des),
+                    None => (None, None, None),
+                };
                 let email = match email_existente {
                     Some(e) => e,
                     None => {
@@ -644,18 +649,19 @@ pub async fn executar_importar_redb(cfg: &Config) -> Result<Value, String> {
                 let senha_hash = v["senha_hash"]
                     .as_str()
                     .filter(|s| s.starts_with("$argon2id$v=19$"));
-                let estado = if senha_hash.is_some() {
-                    "ativa"
-                } else {
-                    "convite_pendente"
-                };
                 let atualizado = unix_de_rfc3339_ou(v["atualizada_em"].as_str(), agora);
-                // C3-40.5(h): preserva o `email` já gravado na conta provisória e avança `versao_seguranca`.
+                let (estado, desativado_em) = resolver_estado_e_desativado_conta(
+                    v,
+                    senha_hash.is_some() || senha_existente.is_some(),
+                    desativado_existente,
+                    atualizado,
+                );
+                // C3-40.5(h) + BF-11: preserva `email` e `desativado_em` e respeita `v["estado"]`.
                 sqlx::query(
                     "INSERT INTO auth_contas \
                      (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, senha_hash, \
                       versao_seguranca, epoca_aparelhos, criado_em, atualizado_em, desativado_em) \
-                     VALUES (?1, ?2, ?3, ?4, 'completo', ?5, 'local', ?6, 1, 1, ?7, ?7, NULL) \
+                     VALUES (?1, ?2, ?3, ?4, 'completo', ?5, 'local', ?6, 1, 1, ?7, ?7, ?8) \
                      ON CONFLICT(pessoa) DO UPDATE SET \
                          nome = excluded.nome, \
                          papel = excluded.papel, \
@@ -663,7 +669,11 @@ pub async fn executar_importar_redb(cfg: &Config) -> Result<Value, String> {
                          senha_hash = COALESCE(excluded.senha_hash, auth_contas.senha_hash), \
                          versao_seguranca = auth_contas.versao_seguranca + 1, \
                          atualizado_em = excluded.atualizado_em, \
-                         desativado_em = NULL",
+                         desativado_em = CASE \
+                             WHEN excluded.estado = 'suspensa' \
+                                 THEN COALESCE(auth_contas.desativado_em, excluded.desativado_em) \
+                             ELSE NULL \
+                         END",
                 )
                 .bind(&pessoa)
                 .bind(&email)
@@ -672,6 +682,7 @@ pub async fn executar_importar_redb(cfg: &Config) -> Result<Value, String> {
                 .bind(estado)
                 .bind(senha_hash)
                 .bind(atualizado)
+                .bind(desativado_em)
                 .execute(&mut *conn_n)
                 .await
                 .map_err(|e| format!("importar auth_contas {pessoa}: {e}"))?;
@@ -1206,4 +1217,91 @@ pub fn cli_importar_redb(args: &[String]) -> Result<String, String> {
         .map_err(|e| format!("runtime importar-redb: {e}"))?;
     let resumo = rt.block_on(executar_importar_redb(&cfg))?;
     serde_json::to_string_pretty(&resumo).map_err(|e| e.to_string())
+}
+
+fn resolver_estado_e_desativado_conta(
+    v: &Value,
+    tem_senha_efetiva: bool,
+    desativado_existente: Option<i64>,
+    atualizado: i64,
+) -> (&'static str, Option<i64>) {
+    let estado = match v["estado"].as_str().map(str::trim) {
+        Some("convite_pendente") => "convite_pendente",
+        Some("suspensa") if tem_senha_efetiva => "suspensa",
+        Some("ativa") if tem_senha_efetiva => "ativa",
+        Some("suspensa" | "ativa") => "convite_pendente",
+        _ if tem_senha_efetiva => "ativa",
+        _ => "convite_pendente",
+    };
+    if estado != "suspensa" {
+        return (estado, None);
+    }
+    let desativado_json = v["desativado_em"].as_i64().filter(|t| *t > 0).or_else(|| {
+        v["desativado_em"]
+            .as_str()
+            .map(|s| unix_de_rfc3339_ou(Some(s), 0))
+            .filter(|t| *t > 0)
+    });
+    (
+        "suspensa",
+        desativado_existente
+            .or(desativado_json)
+            .or(Some(atualizado)),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn bf11_mapeia_estado_e_preserva_desativado_em() {
+        assert_eq!(
+            resolver_estado_e_desativado_conta(
+                &json!({ "estado": "convite_pendente" }),
+                true,
+                Some(1_600_000_000),
+                1_700_000_000,
+            ),
+            ("convite_pendente", None)
+        );
+        assert_eq!(
+            resolver_estado_e_desativado_conta(
+                &json!({ "estado": "suspensa", "desativado_em": 1_650_000_000 }),
+                true,
+                Some(1_600_000_000),
+                1_700_000_000,
+            ),
+            ("suspensa", Some(1_600_000_000))
+        );
+        assert_eq!(
+            resolver_estado_e_desativado_conta(
+                &json!({ "estado": "suspensa" }),
+                true,
+                None,
+                1_700_000_000,
+            ),
+            ("suspensa", Some(1_700_000_000))
+        );
+        assert_eq!(
+            resolver_estado_e_desativado_conta(
+                &json!({ "estado": "ativa" }),
+                true,
+                Some(1_600_000_000),
+                1_700_000_000,
+            ),
+            ("ativa", None)
+        );
+        // Sem senha efetiva, `suspensa`/`ativa` cai para `convite_pendente` respeitando CHECK do banco.
+        assert_eq!(
+            resolver_estado_e_desativado_conta(
+                &json!({ "estado": "suspensa" }),
+                false,
+                None,
+                1_700_000_000
+            ),
+            ("convite_pendente", None)
+        );
+    }
 }

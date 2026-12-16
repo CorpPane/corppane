@@ -3489,6 +3489,26 @@ async fn iniciar_execucao_interna(
     .unwrap_or_else(|_| "[]".to_owned());
     let agora = util::agora_unix();
 
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| erro_sql_colab(&e))?;
+    let ativas: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM colab_execucoes \
+          WHERE conta_id = ?1 AND estado IN ('alocando', 'rodando', 'encerrando')",
+    )
+    .bind(&conta.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| erro_sql_colab(&e))?;
+    if ativas >= i64::from(conta.max_sessoes_simultaneas) {
+        return Err(ErroApi::novo(
+            429,
+            "colab.limite_sessoes",
+            "Limite de sessões simultâneas desta conta atingido.",
+            true,
+        ));
+    }
     sqlx::query(
         "INSERT INTO colab_execucoes \
          (id, conta_id, dono_pessoa, area_id, conversa_id, rotina_id, origem, sessao_colab, \
@@ -3515,9 +3535,10 @@ async fn iniciar_execucao_interna(
     .bind(&saidas_json)
     .bind(i64::from(u8::from(params.contaminada_a4)))
     .bind(agora)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| erro_sql_colab(&e))?;
+    tx.commit().await.map_err(|e| erro_sql_colab(&e))?;
 
     let execucao_inicial = obter_execucao_dono(pool, &conta.dono_pessoa, &exec_id).await?;
     emitir_sse_execucao(srv, &conta.dono_pessoa, &execucao_inicial);
@@ -3979,22 +4000,28 @@ async fn cancelar_execucao_interna(
         .execute(pool)
         .await;
     } else {
-        // Sem processo local vivo (ex.: após reinício): tenta stop remoto explícito.
-        if let Ok(conta) = obter_conta_dono(pool, dono, &ex.conta_id).await
-            && let Ok(cred) = abrir_credencial_cofre(srv, &conta).await
+        // Sem processo local vivo (ex.: após reinício): só grava `'cancelada'` se o stop
+        // remoto explícito em `encerrar_sessao` retornar `Ok(())` (BF-08).
+        let conta = obter_conta_dono(pool, dono, &ex.conta_id).await?;
+        let cred = abrir_credencial_cofre(srv, &conta).await?;
+        let alvo = if !ex.endpoint_remoto.is_empty() {
+            ex.endpoint_remoto.as_str()
+        } else {
+            ex.sessao_colab.as_str()
+        };
+        if let Err(e) = est
+            .executor
+            .encerrar_sessao(&cred, conta.usar_public_api, alvo)
+            .await
         {
-            let alvo = if !ex.endpoint_remoto.is_empty() {
-                ex.endpoint_remoto.as_str()
-            } else {
-                ex.sessao_colab.as_str()
-            };
-            let _ = est
-                .executor
-                .encerrar_sessao(&cred, conta.usar_public_api, alvo)
-                .await;
+            if e.codigo == CodigoErroColab::LoginVencido {
+                let _ = marcar_login_vencido(srv, &conta, "invalid_grant", ex.rotina_id.as_deref())
+                    .await;
+            }
+            return Err(erro_colab_para_api(e));
         }
         let agora = util::agora_unix();
-        let _ = sqlx::query(
+        sqlx::query(
             "UPDATE colab_execucoes \
                 SET estado = 'cancelada', encerrada_em = ?1, atualizado_em = ?1 \
               WHERE id = ?2",
@@ -4002,7 +4029,8 @@ async fn cancelar_execucao_interna(
         .bind(agora)
         .bind(exec_id)
         .execute(pool)
-        .await;
+        .await
+        .map_err(|e| erro_sql_colab(&e))?;
     }
 
     let atualizada = obter_execucao_dono(pool, dono, exec_id).await?;
@@ -4758,55 +4786,9 @@ async fn despachar_agente(
                 }
             };
 
-            let args_vec: Vec<String> = args
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let entradas: Vec<ArquivoUploadColab> = args
-                .get("entradas")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                        .map(|rel| {
-                            let local = resolver_caminho_area(raiz_area.as_deref(), rel);
-                            let nome = local
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("entrada");
-                            let remoto = format!("/content/{nome}");
-                            ArquivoUploadColab { local, remoto }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let saidas: Vec<ArquivoDownloadColab> = args
-                .get("saidas")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| {
-                            let o = v.as_object()?;
-                            let rem = o.get("remoto")?.as_str()?.trim();
-                            let loc = o.get("local")?.as_str()?.trim();
-                            if rem.is_empty() || loc.is_empty() {
-                                return None;
-                            }
-                            Some(ArquivoDownloadColab {
-                                remoto: rem.to_owned(),
-                                local: resolver_caminho_area(raiz_area.as_deref(), loc),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let args_vec = parsear_args_colab(args.get("args"))?;
+            let entradas = parsear_entradas_colab(args.get("entradas"), raiz_area.as_deref())?;
+            let saidas = parsear_saidas_colab(args.get("saidas"), raiz_area.as_deref())?;
 
             let rotina_id = rotina_da_conversa(pool, actx.conversa_id).await;
             let origem = if rotina_id.is_some() {
@@ -5151,5 +5133,142 @@ impl nucleo_codemode::codemode::DespachanteCodeMode for DespachanteColabCodeMode
             }
             Ok(valor)
         })
+    }
+}
+
+fn parsear_args_colab(valor: Option<&Value>) -> Result<Vec<String>, ErroApi> {
+    let Some(v) = valor.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(ErroApi::invalido("args deve ser uma lista de textos."));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(ErroApi::invalido(
+                "args: cada elemento deve ser um texto válido.",
+            ));
+        };
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parsear_entradas_colab(
+    valor: Option<&Value>,
+    raiz_area: Option<&Path>,
+) -> Result<Vec<ArquivoUploadColab>, ErroApi> {
+    let Some(v) = valor.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(ErroApi::invalido(
+            "entradas deve ser uma lista de caminhos.",
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ErroApi::invalido(
+                "entradas: cada elemento deve ser um caminho de texto não vazio.",
+            ));
+        };
+        let local = resolver_caminho_area(raiz_area, rel);
+        let nome = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("entrada");
+        let remoto = format!("/content/{nome}");
+        out.push(ArquivoUploadColab { local, remoto });
+    }
+    Ok(out)
+}
+
+fn parsear_saidas_colab(
+    valor: Option<&Value>,
+    raiz_area: Option<&Path>,
+) -> Result<Vec<ArquivoDownloadColab>, ErroApi> {
+    let Some(v) = valor.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(ErroApi::invalido("saidas deve ser uma lista de objetos."));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(o) = item.as_object() else {
+            return Err(ErroApi::invalido(
+                "saidas: cada elemento deve ser um objeto { remoto, local }.",
+            ));
+        };
+        let Some(rem) = o
+            .get("remoto")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ErroApi::invalido(
+                "saidas: 'remoto' deve ser texto não vazio.",
+            ));
+        };
+        let Some(loc) = o
+            .get("local")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ErroApi::invalido(
+                "saidas: 'local' deve ser texto não vazio.",
+            ));
+        };
+        out.push(ArquivoDownloadColab {
+            remoto: rem.to_owned(),
+            local: resolver_caminho_area(raiz_area, loc),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn bf18_validacao_estrita_args_entradas_saidas() {
+        assert_eq!(parsear_args_colab(None).unwrap().len(), 0);
+        assert_eq!(
+            parsear_args_colab(Some(&json!(["--flag", "1"]))).unwrap(),
+            vec!["--flag", "1"]
+        );
+        for invalido in [json!(["ok", 42]), json!("texto"), json!([null])] {
+            assert_eq!(
+                parsear_args_colab(Some(&invalido)).unwrap_err().status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        for invalido in [json!(["", "a"]), json!([123]), json!({"a": 1})] {
+            assert_eq!(
+                parsear_entradas_colab(Some(&invalido), None)
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        for invalido in [
+            json!([{"remoto": "/content/a.csv"}]),
+            json!([{"remoto": "", "local": "out.csv"}]),
+            json!(["invalido"]),
+        ] {
+            assert_eq!(
+                parsear_saidas_colab(Some(&invalido), None)
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
 }

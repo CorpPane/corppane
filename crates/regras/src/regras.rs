@@ -5873,13 +5873,41 @@ impl ServicoRegras {
             }
         }
 
+        let mut emails_ordenados: Vec<&str> =
+            emails_permitidos.iter().map(String::as_str).collect();
+        emails_ordenados.sort_unstable();
+        let in_emails = |base_idx: usize| -> String {
+            (0..emails_ordenados.len())
+                .map(|i| format!("?{}", base_idx + i))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let n_emails = emails_ordenados.len();
+
+        // BF-25: filtrar pessoa/área no SQL ANTES do LIMIT em conversas, itens, dúvidas e agendados.
         // Conversas da área (janela 400)
-        let conv_rows = sqlx::query(
-            "SELECT * FROM conversas ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 800",
-        )
-        .fetch_all(&self.nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar conversas: {e}")))?;
+        let sql_convs = format!(
+            "SELECT * FROM conversas \
+              WHERE email IN ({}) \
+                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
+                AND (email = ?{} OR (orquestrada != 0 AND estado != 'arquivada')) \
+              ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 400",
+            in_emails(1),
+            n_emails + 1,
+            n_emails + 2,
+            n_emails + 3,
+        );
+        let mut q_convs = sqlx::query(&sql_convs);
+        for em in &emails_ordenados {
+            q_convs = q_convs.bind(*em);
+        }
+        let conv_rows = q_convs
+            .bind(&self.cfg.area_casa)
+            .bind(&area)
+            .bind(&email)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar conversas: {e}")))?;
         let mut convs = Vec::new();
         let mut por_id: HashMap<i64, ConversaDados> = HashMap::new();
         // Fatia R: de qual conversa cada uma recebeu o bastão (`ultimo_checkpoint`).
@@ -5911,11 +5939,26 @@ impl ServicoRegras {
         }
 
         // Itens manuais (até 200)
-        let it_rows =
-            sqlx::query("SELECT * FROM itens WHERE origem != 'rotina' ORDER BY id DESC LIMIT 200")
-                .fetch_all(&self.nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar itens: {e}")))?;
+        let sql_itens = format!(
+            "SELECT * FROM itens \
+              WHERE origem != 'rotina' \
+                AND email IN ({}) \
+                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
+              ORDER BY id DESC LIMIT 200",
+            in_emails(1),
+            n_emails + 1,
+            n_emails + 2,
+        );
+        let mut q_itens = sqlx::query(&sql_itens);
+        for em in &emails_ordenados {
+            q_itens = q_itens.bind(*em);
+        }
+        let it_rows = q_itens
+            .bind(&self.cfg.area_casa)
+            .bind(&area)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar itens: {e}")))?;
         let mut its = Vec::new();
         for r in it_rows {
             let i = mapear_item(&r)?;
@@ -5955,14 +5998,37 @@ impl ServicoRegras {
         // Dúvidas (até 60). Leo: a aberta ou respondida sempre entra, mesmo antiga; as já
         // entregues ou descartadas só completam o resto, para não empurrarem para fora da tela a
         // dúvida que ainda espera a pessoa (a sessão ficava "esperando ok" sem nada para responder).
-        let duv_rows = sqlx::query(
-            "SELECT * FROM duvidas \
-             ORDER BY CASE WHEN estado IN ('aberta', 'respondida') THEN 0 ELSE 1 END, id DESC \
-             LIMIT 300",
-        )
-        .fetch_all(&self.nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
+        let sql_duv = format!(
+            "SELECT d.* FROM duvidas d \
+              WHERE d.email IN ({emails}) \
+                AND ( \
+                    (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN ?{casa} ELSE d.area_trabalho END) = ?{area}) \
+                    OR (d.origem = '' AND EXISTS ( \
+                        SELECT 1 FROM conversas c \
+                         WHERE c.id = d.conversa_id \
+                           AND c.email IN ({emails}) \
+                           AND (CASE WHEN c.area_trabalho = '' THEN ?{casa} ELSE c.area_trabalho END) = ?{area} \
+                           AND (c.email = ?{eu} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+                    )) \
+                ) \
+              ORDER BY CASE WHEN d.estado IN ('aberta', 'respondida') THEN 0 ELSE 1 END, d.id DESC \
+              LIMIT 300",
+            emails = in_emails(1),
+            casa = n_emails + 1,
+            area = n_emails + 2,
+            eu = n_emails + 3,
+        );
+        let mut q_duv = sqlx::query(&sql_duv);
+        for em in &emails_ordenados {
+            q_duv = q_duv.bind(*em);
+        }
+        let duv_rows = q_duv
+            .bind(&self.cfg.area_casa)
+            .bind(&area)
+            .bind(&email)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
         let mut duvs = Vec::new();
         for r in duv_rows {
             let d = mapear_duvida(&r)?;
@@ -5998,13 +6064,27 @@ impl ServicoRegras {
                 com_pendencia.insert(d.conversa_id);
             }
         }
-        let ag_rows = sqlx::query(
+        let sql_ag = format!(
             "SELECT id, email, conversa_id, estado, atualizado_em, area_trabalho \
-             FROM agendados WHERE estado != 'mandado' ORDER BY quando ASC LIMIT 200",
-        )
-        .fetch_all(&self.nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar agendados: {e}")))?;
+               FROM agendados \
+              WHERE estado != 'mandado' \
+                AND email IN ({}) \
+                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
+              ORDER BY quando ASC LIMIT 200",
+            in_emails(1),
+            n_emails + 1,
+            n_emails + 2,
+        );
+        let mut q_ag = sqlx::query(&sql_ag);
+        for em in &emails_ordenados {
+            q_ag = q_ag.bind(*em);
+        }
+        let ag_rows = q_ag
+            .bind(&self.cfg.area_casa)
+            .bind(&area)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar agendados: {e}")))?;
         let mut agendada_convs: HashSet<i64> = HashSet::new();
         let mut agds_espera_count = 0usize;
         let mut agendados_chama = false;
@@ -6963,5 +7043,145 @@ mod testes_rotina_sem_harness_de_rotina {
         let mut v: Vec<_> = lim.into_iter().collect();
         v.sort();
         assert_eq!(v, ["antigravity", "claude:fable", "grok"]);
+    }
+
+    #[tokio::test]
+    async fn bf25_estado_filtra_pessoa_e_area_no_sql_antes_do_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(dir.path()).await?;
+        let t0 = 1_700_000_000_000i64;
+        sqlx::query(
+            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, \
+                senha_hash, criado_em, atualizado_em) \
+             VALUES ('alvo', 'alvo@ex.com', 'Alvo', 'usuario', 'completo', 'ativa', 'local', \
+                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1), \
+                    ('outro', 'outro@ex.com', 'Outro', 'usuario', 'completo', 'ativa', 'local', \
+                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1)",
+        )
+        .bind(t0 / 1000)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+
+        let cfg = ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/srv/trabalho".to_owned(),
+                membros: vec!["alvo".to_owned()],
+            }],
+            ..ConfigRegras::default()
+        };
+        let svc = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            cfg,
+            None,
+        );
+        let alvo = PessoaAgenda {
+            email: "alvo@ex.com".to_owned(),
+            nome: "Alvo".to_owned(),
+            usuario: "alvo".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        let outro = PessoaAgenda {
+            email: "outro@ex.com".to_owned(),
+            nome: "Outro".to_owned(),
+            usuario: "outro".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        svc.tocar_pessoa(&alvo, t0).await?;
+        svc.tocar_pessoa(&outro, t0).await?;
+
+        // Registra conversa, item, dúvida (origem não vazia) e agendado do 'alvo' (antigos / id baixo).
+        sqlx::query(
+            "INSERT INTO conversas (id, email, agente, sessao, titulo, area, area_trabalho, cwd, \
+             estado, situacao, criado_em, atualizado_em, ultima_atividade) \
+             VALUES (1, 'alvo@ex.com', 'claude', NULL, 'Minha Conv', 'geral', 'trabalho', '/srv/trabalho', \
+                     'parada', 'parada', ?1, ?1, ?1)",
+        )
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO itens (id, email, texto, area_trabalho, estado, origem, criado_em, decidido_em) \
+             VALUES (1, 'alvo@ex.com', 'Meu Item', 'trabalho', 'decidido', 'pessoa', ?1, ?1)",
+        )
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, area_trabalho, origem, criado_em) \
+             VALUES (1, 'alvo@ex.com', 1, 'Minha Duvida?', 'aberta', 'trabalho', 'rotina', ?1)",
+        )
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO agendados (id, email, texto, quando, repetir, origem, estado, area_trabalho, criado_em, atualizado_em) \
+             VALUES (1, 'alvo@ex.com', 'Meu Agendado', ?1, 0, 'pessoa', 'agendado', 'trabalho', ?1, ?1)",
+        )
+        .bind(t0 + 9_999_999)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+
+        // Satura acima do LIMIT (850 conversas, 220 itens, 320 dúvidas, 220 agendados) em outra pessoa/área.
+        let mut tx = bancos.nucleo.pool.begin().await?;
+        for idx in 10..=860i64 {
+            sqlx::query(
+                "INSERT INTO conversas (id, email, agente, sessao, titulo, area, area_trabalho, cwd, \
+                 estado, situacao, criado_em, atualizado_em, ultima_atividade) \
+                 VALUES (?1, 'outro@ex.com', 'claude', NULL, 'Ruido', 'geral', 'outra', '/srv/outra', \
+                         'parada', 'parada', ?2, ?2, ?2)",
+            )
+            .bind(idx)
+            .bind(t0 + idx)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for idx in 10..=230i64 {
+            sqlx::query(
+                "INSERT INTO itens (id, email, texto, area_trabalho, estado, origem, criado_em, decidido_em) \
+                 VALUES (?1, 'outro@ex.com', 'Item Ruido', 'outra', 'decidido', 'pessoa', ?2, ?2)",
+            )
+            .bind(idx)
+            .bind(t0 + idx)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO agendados (id, email, texto, quando, repetir, origem, estado, area_trabalho, criado_em, atualizado_em) \
+                 VALUES (?1, 'outro@ex.com', 'Ag Ruido', ?2, 0, 'pessoa', 'agendado', 'outra', ?3, ?3)",
+            )
+            .bind(idx)
+            .bind(t0 + idx)
+            .bind(t0)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for idx in 10..=330i64 {
+            sqlx::query(
+                "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, area_trabalho, origem, criado_em) \
+                 VALUES (?1, 'outro@ex.com', 10, 'Ruido?', 'aberta', 'outra', 'rotina', ?2)",
+            )
+            .bind(idx)
+            .bind(t0 + idx)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        let res = svc
+            .estado(&alvo, &OpcoesEstado::default(), t0 + 1_000)
+            .await?;
+
+        assert_eq!(res.conversas.len(), 1);
+        assert_eq!(res.itens.len(), 1);
+        assert_eq!(res.duvidas.len(), 1);
+        assert_eq!(res.contagens.agendados_espera, 1);
+        bancos.fechar().await;
+        Ok(())
     }
 }

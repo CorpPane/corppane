@@ -77,7 +77,7 @@ async fn z5_r4_remover_item_cascateia_e_audita() {
 
     // Caminho feliz.
     assert!(
-        repo.remover_item("item-z5-0001", "ana", T0 + 5)
+        repo.remover_item("item-z5-0001", None, "ana", T0 + 5)
             .await
             .unwrap()
     );
@@ -124,20 +124,29 @@ async fn z5_r4_remover_item_cascateia_e_audita() {
     // Segunda vez (e inexistente): `false`, sem erro.
     assert!(
         !repo
-            .remover_item("item-z5-0001", "ana", T0 + 6)
+            .remover_item("item-z5-0001", None, "ana", T0 + 6)
             .await
             .unwrap()
     );
+    // CAS condicional por etag (BF-16): etag divergente devolve 409 sem apagar.
+    let err_etag = repo
+        .remover_item("item-z5-0002", Some("etag-desatualizada"), "ana", T0 + 6)
+        .await
+        .unwrap_err();
+    assert_eq!(err_etag.status_http, 409);
+    assert_eq!(err_etag.codigo, "agenda.etag_divergente");
+    assert!(repo.obter_item("item-z5-0002").await.unwrap().is_some());
+
     // Entrada inválida.
     assert_eq!(
-        repo.remover_item("curto", "ana", T0 + 6)
+        repo.remover_item("curto", None, "ana", T0 + 6)
             .await
             .unwrap_err()
             .status_http,
         400
     );
     assert_eq!(
-        repo.remover_item("item-z5-0002", "ana", -1)
+        repo.remover_item("item-z5-0002", None, "ana", -1)
             .await
             .unwrap_err()
             .status_http,
@@ -145,7 +154,7 @@ async fn z5_r4_remover_item_cascateia_e_audita() {
     );
     assert!(repo.obter_item("item-z5-0002").await.unwrap().is_some());
 
-    // Auditoria: uma entrada, com a execução que estava rodando contada.
+    // Auditoria: uma entrada, com a execução que estava rodando contada e timestamp em ms (BF-10).
     let aud = repo.listar_auditoria(50).await.unwrap();
     let removidos: Vec<_> = aud
         .iter()
@@ -154,5 +163,6 @@ async fn z5_r4_remover_item_cascateia_e_audita() {
     assert_eq!(removidos.len(), 1);
     assert_eq!(removidos[0].email, "ana");
     assert_eq!(removidos[0].alvo, "item-z5-0001");
+    assert_eq!(removidos[0].em, (T0 + 5) * 1_000);
     assert!(removidos[0].detalhe.contains("\"execucoes_rodando\":1"));
 }

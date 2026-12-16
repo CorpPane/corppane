@@ -65,10 +65,11 @@ pub fn ferramenta_do_modulo(
             "drive"
         }
         ("wiki", m) => {
-            // `salvarPagina` / `escrever` do script: a ação de escrita da `orq_wiki` (
-            // item 5) é `escrever` (`caminho`, `conteudo`, `nota?`, `projeto?`).
+            // `salvarPagina` / `escrever` -> `escrever`; `listar` -> `projetos` (BF-21).
             if matches!(m, "salvar_pagina" | "escrever") {
                 args.insert("acao".to_owned(), Value::String("escrever".to_owned()));
+            } else if m == "listar" {
+                args.insert("acao".to_owned(), Value::String("projetos".to_owned()));
             }
             args = com_acao(args);
             "wiki"
@@ -348,5 +349,12 @@ mod testes {
         assert_eq!(avisos.len(), 1);
         assert_eq!(avisos[0].chave, "conector-pedido-1");
         assert_eq!(avisos[0].email, "ana@exemplo.invalid");
+    }
+
+    #[test]
+    fn bf21_ferramenta_wiki_listar_mapeia_para_projetos() {
+        let (ferr, args) = ferramenta_do_modulo("wiki", "listar", Map::new()).unwrap();
+        assert_eq!(ferr, "wiki");
+        assert_eq!(args.get("acao").and_then(Value::as_str), Some("projetos"));
     }
 }

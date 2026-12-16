@@ -422,6 +422,7 @@ pub async fn executar_agenda_importar(
     let mut ignorados_por_destino: BTreeMap<String, usize> = BTreeMap::new();
     let mut caminhos_para_reescrever: Vec<CaminhoParaReescrever> = Vec::new();
     let mut erros_coleta: Vec<ErroEntradaImportacao> = Vec::new();
+    let mut ancoras_agendados: BTreeMap<String, i64> = BTreeMap::new();
 
     // 1. Manifesto JSON opcional (`LoteImportacaoAgenda` direto).
     if let Some(ref man_path) = fontes.manifesto_json {
@@ -442,6 +443,7 @@ pub async fn executar_agenda_importar(
     }
 
     // 2. Banco SQLite legado (`rotinas_so` e `agendados`), sempre somente leitura.
+    let agora_s = agora_unix();
     if let Some(ref db_path) = fontes.db_origem {
         coletar_de_banco_legado(
             db_path,
@@ -453,6 +455,8 @@ pub async fn executar_agenda_importar(
             &mut ignorados_por_destino,
             &mut caminhos_para_reescrever,
             &mut erros_coleta,
+            &mut ancoras_agendados,
+            agora_s,
             &redator,
         )
         .await?;
@@ -487,8 +491,6 @@ pub async fn executar_agenda_importar(
             &redator,
         )?;
     }
-
-    let agora_s = agora_unix();
 
     // 5. Quando NÃO for ensaio, pré-valida o lote em memória para só espelhar/vincular
     //    `rotinas_so` de entradas aceitas (sem segredos em claro, erros ou colisões).
@@ -526,6 +528,28 @@ pub async fn executar_agenda_importar(
         .importar_lote_agenda(&lote, opcoes.ensaiar, agora_s, &redator)
         .await
         .map_err(|e| format!("importar agenda: {}", e.mensagem))?;
+
+    if !opcoes.ensaiar && !ancoras_agendados.is_empty() {
+        for (origem_chave, proxima_em) in &ancoras_agendados {
+            sqlx::query(
+                "UPDATE agenda_itens \
+                    SET proxima_em = ?1 \
+                  WHERE id IN ( \
+                      SELECT me.item_id FROM agenda_migracao_estado me \
+                       WHERE me.origem_tipo = 'agendado' AND me.origem_chave = ?2 \
+                  ) \
+                    AND dono_motor = 'antigo' \
+                    AND ligada = 1 \
+                    AND atualizado_em = ?3",
+            )
+            .bind(*proxima_em)
+            .bind(origem_chave)
+            .bind(agora_s)
+            .execute(&pool_nucleo)
+            .await
+            .map_err(|e| format!("preservar âncora de agendado {origem_chave}: {e}"))?;
+        }
+    }
 
     let mut erros_finais = erros_coleta;
     erros_finais.extend(rel.erros);
@@ -927,11 +951,37 @@ impl<'r> FromRow<'r, SqliteRow> for RotinaSoOrigemRow {
     }
 }
 
-type LinhaAgendadoOrigem = (i64, String, String, i64, i64, String, String, String);
+struct LinhaAgendadoOrigem {
+    id: i64,
+    email: String,
+    texto: String,
+    quando: i64,
+    repetir: i64,
+    origem: String,
+    area_bruta: String,
+    evento: String,
+    dias_semana: String,
+    evento_filtro: String,
+}
 
-/// Descobre dinamicamente qual coluna de área existe na tabela de origem (`rotinas_so` ou
-/// `agendados`) sem acoplar a nomes de plataforma legada (`P14`).
-async fn descobrir_coluna_area(pool: &SqlitePool, tabela: &str) -> Result<Option<String>, String> {
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for LinhaAgendadoOrigem {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            email: row.try_get("email")?,
+            texto: row.try_get("texto")?,
+            quando: row.try_get("quando")?,
+            repetir: row.try_get("repetir")?,
+            origem: row.try_get("origem")?,
+            area_bruta: row.try_get("area_bruta")?,
+            evento: row.try_get("evento")?,
+            dias_semana: row.try_get("dias_semana")?,
+            evento_filtro: row.try_get("evento_filtro")?,
+        })
+    }
+}
+
+async fn colunas_tabela(pool: &SqlitePool, tabela: &str) -> Result<BTreeSet<String>, String> {
     if !matches!(tabela, "rotinas_so" | "agendados") {
         return Err(format!(
             "tabela não permitida para introspecção: '{tabela}'"
@@ -942,19 +992,26 @@ async fn descobrir_coluna_area(pool: &SqlitePool, tabela: &str) -> Result<Option
         .fetch_all(pool)
         .await
         .map_err(|e| format!("inspecionar colunas de {tabela}: {e}"))?;
-    let mut nomes: Vec<String> = Vec::with_capacity(linhas.len());
+    let mut nomes = BTreeSet::new();
     for l in linhas {
         if let Ok(nome) = l.try_get::<String, _>("name")
             && !nome.is_empty()
             && nome.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            nomes.push(nome);
+            nomes.insert(nome);
         }
     }
-    if nomes.iter().any(|n| n == "area_trabalho") {
+    Ok(nomes)
+}
+
+/// Descobre dinamicamente qual coluna de área existe na tabela de origem (`rotinas_so` ou
+/// `agendados`) sem acoplar a nomes de plataforma legada (`P14`).
+async fn descobrir_coluna_area(pool: &SqlitePool, tabela: &str) -> Result<Option<String>, String> {
+    let nomes = colunas_tabela(pool, tabela).await?;
+    if nomes.contains("area_trabalho") {
         return Ok(Some("area_trabalho".to_owned()));
     }
-    if nomes.iter().any(|n| n == "area_id") {
+    if nomes.contains("area_id") {
         return Ok(Some("area_id".to_owned()));
     }
     Ok(nomes.into_iter().find(|n| n.starts_with("area_")))
@@ -971,6 +1028,8 @@ async fn coletar_de_banco_legado(
     ignorados: &mut BTreeMap<String, usize>,
     caminhos_reescrever: &mut Vec<CaminhoParaReescrever>,
     erros: &mut Vec<ErroEntradaImportacao>,
+    ancoras_agendados: &mut BTreeMap<String, i64>,
+    agora_s: i64,
     redator: &RedatorSegredos,
 ) -> Result<(), String> {
     let pool_orig = abrir_sqlite_somente_leitura(db_path).await?;
@@ -1194,13 +1253,34 @@ async fn coletar_de_banco_legado(
                 usize::try_from(zumbis).unwrap_or(0);
         }
 
-        let col_area_ag = descobrir_coluna_area(&pool_orig, "agendados").await?;
-        let expr_area_ag = match col_area_ag.as_deref() {
+        let cols_ag = colunas_tabela(&pool_orig, "agendados").await?;
+        let col_area_ag = if cols_ag.contains("area_trabalho") {
+            Some("area_trabalho")
+        } else if cols_ag.contains("area_id") {
+            Some("area_id")
+        } else {
+            cols_ag
+                .iter()
+                .find(|n| n.starts_with("area_"))
+                .map(String::as_str)
+        };
+        let expr_area_ag = match col_area_ag {
             Some(c) => format!("COALESCE({c}, '')"),
             None => "''".to_owned(),
         };
+        let expr_dias_semana = if cols_ag.contains("dias_semana") {
+            "COALESCE(dias_semana, '')"
+        } else {
+            "''"
+        };
+        let expr_evento_filtro = if cols_ag.contains("evento_filtro") {
+            "COALESCE(evento_filtro, '{}')"
+        } else {
+            "'{}'"
+        };
         let sql_ag = format!(
-            "SELECT id, email, texto, quando, repetir, origem, {expr_area_ag}, evento \
+            "SELECT id, email, texto, quando, repetir, origem, {expr_area_ag} AS area_bruta, \
+                    evento, {expr_dias_semana} AS dias_semana, {expr_evento_filtro} AS evento_filtro \
                FROM agendados \
               WHERE estado IN ('agendado', 'armado') \
               ORDER BY id ASC"
@@ -1210,7 +1290,18 @@ async fn coletar_de_banco_legado(
             .await
             .map_err(|e| format!("ler agendados da origem: {e}"))?;
 
-        for (id_ag, email, texto, quando_raw, repetir, origem, area_bruta, evento) in linhas_ag {
+        for row in linhas_ag {
+            let id_ag = row.id;
+            let email = row.email;
+            let texto = row.texto;
+            let quando_raw = row.quando;
+            let repetir = row.repetir;
+            let origem = row.origem;
+            let area_bruta = row.area_bruta;
+            let evento = row.evento;
+            let dias_semana = row.dias_semana;
+            let evento_filtro = row.evento_filtro;
+
             let origem_chave = id_ag.to_string();
             let mut lote_virada: Option<u8> = None;
             if !decidir_inclusao_lote(
@@ -1242,8 +1333,15 @@ async fn coletar_de_banco_legado(
                 }
             };
 
-            let quando = match converter_quando_agendado(quando_raw, repetir, &evento) {
-                Ok(q) => q,
+            let (quando, ancora_proxima) = match converter_quando_agendado(
+                quando_raw,
+                repetir,
+                &evento,
+                &dias_semana,
+                &evento_filtro,
+                agora_s,
+            ) {
+                Ok(par) => par,
                 Err(msg) => {
                     erros.push(ErroEntradaImportacao {
                         origem_tipo: OrigemImportacao::Agendado,
@@ -1254,6 +1352,9 @@ async fn coletar_de_banco_legado(
                     continue;
                 }
             };
+            if let Some(prox) = ancora_proxima {
+                ancoras_agendados.insert(origem_chave.clone(), prox);
+            }
 
             let area_id = ctx.resolver_area(&area_bruta, opcoes.area_padrao.as_deref());
             let slug = format!("agendado-{id_ag}");
@@ -1285,42 +1386,199 @@ async fn coletar_de_banco_legado(
     Ok(())
 }
 
+fn normalizar_epoch_s(raw: i64) -> i64 {
+    if raw >= 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
+fn calcular_ancora_recorrente_s(ancora_s: i64, repetir_min: u32, agora_s: i64) -> Option<i64> {
+    if ancora_s <= 0 {
+        return None;
+    }
+    if ancora_s > agora_s {
+        return Some(ancora_s);
+    }
+    let passo = i64::from(repetir_min).checked_mul(60)?;
+    if passo <= 0 {
+        return None;
+    }
+    let saltos = (agora_s - ancora_s).div_euclid(passo).checked_add(1)?;
+    ancora_s.checked_add(saltos.checked_mul(passo)?)
+}
+
+fn converter_dias_semana_cron(dias_semana: &str) -> Result<String, String> {
+    let limpo = dias_semana.trim();
+    let mut digitos: BTreeSet<u8> = BTreeSet::new();
+    for b in limpo.bytes() {
+        if !(b'0'..=b'6').contains(&b) {
+            return Err(format!(
+                "dias_semana inválido ('{dias_semana}'): esperado apenas dígitos de 0 a 6."
+            ));
+        }
+        digitos.insert(b - b'0');
+    }
+    if digitos.is_empty() {
+        return Err("dias_semana vazio.".to_owned());
+    }
+    Ok(digitos
+        .into_iter()
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+fn evento_filtro_nao_vazio(evento_filtro: &str) -> Result<bool, String> {
+    let t = evento_filtro.trim();
+    if t.is_empty() || t == "{}" {
+        return Ok(false);
+    }
+    match serde_json::from_str::<Value>(t) {
+        Ok(Value::Object(m)) => Ok(!m.is_empty()),
+        Ok(Value::Null) => Ok(false),
+        _ => Ok(true),
+    }
+}
+
 fn converter_quando_agendado(
     quando_raw: i64,
     repetir: i64,
     evento: &str,
-) -> Result<QuandoAgenda, String> {
+    dias_semana: &str,
+    evento_filtro: &str,
+    agora_s: i64,
+) -> Result<(QuandoAgenda, Option<i64>), String> {
+    let dias_limpo = dias_semana.trim();
     if !evento.is_empty() {
         validar_padrao_evento_agenda(evento, "evento").map_err(|e| e.mensagem)?;
-        return Ok(QuandoAgenda::Evento {
-            nome_evento: evento.to_owned(),
-        });
+        if evento_filtro_nao_vazio(evento_filtro)? {
+            return Err(format!(
+                "agendado por evento com 'evento_filtro' ({evento_filtro}) não é suportado sem perda de filtro."
+            ));
+        }
+        if !dias_limpo.is_empty() {
+            return Err(format!(
+                "agendado por evento com 'dias_semana' ('{dias_limpo}') não é suportado."
+            ));
+        }
+        return Ok((
+            QuandoAgenda::Evento {
+                nome_evento: evento.to_owned(),
+            },
+            None,
+        ));
     }
+
+    let anchor_s = normalizar_epoch_s(quando_raw);
     if repetir > 0 {
-        let min_u32 = u32::try_from(repetir).unwrap_or(INTERVALO_MAX_AGENDADO);
-        if (INTERVALO_MIN_AGENDADO..=INTERVALO_MAX_AGENDADO).contains(&min_u32) {
-            return Ok(QuandoAgenda::IntervaloMin { minutos: min_u32 });
+        let Ok(min_u32) = u32::try_from(repetir) else {
+            return Err(format!(
+                "intervalo 'repetir' ({repetir}) excede o teto máximo de {INTERVALO_MAX_AGENDADO} minutos."
+            ));
+        };
+        if min_u32 > INTERVALO_MAX_AGENDADO {
+            return Err(format!(
+                "intervalo 'repetir' ({min_u32} min) excede o teto máximo de {INTERVALO_MAX_AGENDADO} minutos."
+            ));
         }
-        if (1..INTERVALO_MIN_AGENDADO).contains(&min_u32) {
-            return Ok(QuandoAgenda::Cron {
-                expressao: format!("*/{min_u32} * * * *"),
-            });
+        let dow_campo = if dias_limpo.is_empty() {
+            "*".to_owned()
+        } else {
+            converter_dias_semana_cron(dias_limpo)?
+        };
+        // Horário local de America/Sao_Paulo (-03:00 fixo no Brasil desde 2019).
+        const BRT_OFFSET_S: i64 = -3 * 3600;
+        let (local_hora, local_min) = if anchor_s > 0 {
+            let local_s = anchor_s.saturating_add(BRT_OFFSET_S);
+            let seg_dia = local_s.rem_euclid(86_400);
+            let hora = u32::try_from(seg_dia / 3600).unwrap_or(0);
+            let min = u32::try_from((seg_dia % 3600) / 60).unwrap_or(0);
+            (hora, min)
+        } else {
+            (0, 0)
+        };
+
+        if min_u32 < INTERVALO_MIN_AGENDADO {
+            if !60u32.is_multiple_of(min_u32) {
+                return Err(format!(
+                    "intervalo de {min_u32} min não divide 60 e fica abaixo do mínimo ({INTERVALO_MIN_AGENDADO} min) para IntervaloMin."
+                ));
+            }
+            let phase = local_min % min_u32;
+            let campo_min = if phase == 0 {
+                format!("*/{min_u32}")
+            } else {
+                (phase..60)
+                    .step_by(min_u32 as usize)
+                    .map(|m| m.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            return Ok((
+                QuandoAgenda::Cron {
+                    expressao: format!("{campo_min} * * * {dow_campo}"),
+                },
+                None,
+            ));
         }
-        return Ok(QuandoAgenda::IntervaloMin {
-            minutos: INTERVALO_MAX_AGENDADO,
-        });
+
+        if !dias_limpo.is_empty() {
+            if min_u32 == 1_440 && anchor_s > 0 {
+                return Ok((
+                    QuandoAgenda::Cron {
+                        expressao: format!("{local_min} {local_hora} * * {dow_campo}"),
+                    },
+                    None,
+                ));
+            }
+            if min_u32 == 60 {
+                return Ok((
+                    QuandoAgenda::Cron {
+                        expressao: format!("{local_min} * * * {dow_campo}"),
+                    },
+                    None,
+                ));
+            }
+            if min_u32.is_multiple_of(60) && 1_440u32.is_multiple_of(min_u32) && anchor_s > 0 {
+                let passo_h = min_u32 / 60;
+                let phase_h = local_hora % passo_h;
+                let campo_hora = (phase_h..24)
+                    .step_by(passo_h as usize)
+                    .map(|h| h.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok((
+                    QuandoAgenda::Cron {
+                        expressao: format!("{local_min} {campo_hora} * * {dow_campo}"),
+                    },
+                    None,
+                ));
+            }
+            return Err(format!(
+                "agendado recorrente ({min_u32} min) com 'dias_semana' ('{dias_limpo}') não pode ser convertido em cron exato."
+            ));
+        }
+
+        let ancora_prox = calcular_ancora_recorrente_s(anchor_s, min_u32, agora_s);
+        return Ok((QuandoAgenda::IntervaloMin { minutos: min_u32 }, ancora_prox));
     }
-    let epoch_s = if quando_raw >= 100_000_000_000 {
-        quando_raw / 1000
-    } else {
-        quando_raw
-    };
-    if epoch_s <= 0 {
+
+    if !dias_limpo.is_empty() {
+        return Err(format!(
+            "agendado pontual com 'dias_semana' ('{dias_limpo}') não é suportado."
+        ));
+    }
+    if anchor_s <= 0 {
         return Err(format!("timestamp 'quando' inválido ({quando_raw})."));
     }
-    Ok(QuandoAgenda::Pontual {
-        quando_epoch_s: epoch_s,
-    })
+    Ok((
+        QuandoAgenda::Pontual {
+            quando_epoch_s: anchor_s,
+        },
+        None,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1990,4 +2248,61 @@ fn sanitizar_descricao(bruto: &str) -> String {
 /// Utilitário para testes: extrai resumo JSON de um relatório.
 pub fn relatorio_como_valor(rel: &RelatorioCliImportar) -> Result<Value, String> {
     serde_json::to_value(rel).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn bf09_conversao_recorrente_preserva_ancora_rejeita_aproximacao_e_trata_extras() {
+        let agora = 1_700_000_000i64;
+        // 1. Não aproxima intervalo < 60 que não divide 60 (ex.: 7 min)
+        assert!(converter_quando_agendado(agora + 300, 7, "", "", "{}", agora).is_err());
+
+        // 2. Divisor exato de 60 (ex.: 15 min) com fase diferente de :00 preserva fase
+        let (q_15, _) =
+            converter_quando_agendado((agora + 300) * 1000, 15, "", "", "{}", agora).unwrap();
+        assert!(matches!(q_15, QuandoAgenda::Cron { .. }));
+
+        // 3. Não trunca acima do teto em silêncio
+        assert!(
+            converter_quando_agendado(
+                agora + 300,
+                i64::from(INTERVALO_MAX_AGENDADO) + 1,
+                "",
+                "",
+                "{}",
+                agora
+            )
+            .is_err()
+        );
+        assert!(converter_quando_agendado(agora + 300, i64::MAX, "", "", "{}", agora).is_err());
+
+        // 4. Preserva âncora futura e fase passada de IntervaloMin
+        let futuro = agora + 7_200;
+        let (q_int, anc_fut) = converter_quando_agendado(futuro, 120, "", "", "{}", agora).unwrap();
+        assert_eq!(q_int, QuandoAgenda::IntervaloMin { minutos: 120 });
+        assert_eq!(anc_fut, Some(futuro));
+
+        let passado = agora - 3_000;
+        let (_, anc_pas) = converter_quando_agendado(passado, 120, "", "", "{}", agora).unwrap();
+        assert_eq!(anc_pas, Some(passado + 7_200));
+
+        // 5. evento_filtro não vazio é recusado explicitamente
+        assert!(
+            converter_quando_agendado(0, 0, "entrega.no_ar", "", r#"{"no_id":"n1"}"#, agora)
+                .is_err()
+        );
+        assert!(converter_quando_agendado(0, 0, "entrega.no_ar", "", "{}", agora).is_ok());
+
+        // 6. dias_semana em diário converte para cron; em intervalo não representável recusa
+        let (q_dias, _) =
+            converter_quando_agendado(agora + 3600, 1440, "", "12345", "{}", agora).unwrap();
+        assert!(
+            matches!(q_dias, QuandoAgenda::Cron { ref expressao } if expressao.ends_with("1,2,3,4,5"))
+        );
+        assert!(converter_quando_agendado(agora + 3600, 90, "", "12345", "{}", agora).is_err());
+    }
 }

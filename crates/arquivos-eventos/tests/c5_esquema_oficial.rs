@@ -187,3 +187,146 @@ async fn ddl_embutido_recusa_banco_oficial_com_user_version_zerado() -> Res {
     assert_eq!(mestre(&ev).await?, antes_e);
     Ok(())
 }
+
+#[tokio::test]
+async fn bf19_escopo_time_respeita_cofres_acessos_em_listagem_e_resolucao() -> Res {
+    use nucleo_arquivos_eventos::c5::arquivos_e_previas::{
+        ContextoAutorizacaoC5, EscopoAcessoConta, EscopoAparelho, FetchSite, PapelArea,
+    };
+    use nucleo_arquivos_eventos::c5::repositorio::{
+        EscopoChaveC5, EscopoCofreC5, PedidoCriarCofre, PedidoSalvarChave, ProvedorCofre,
+    };
+    use nucleo_arquivos_eventos::c5::{PapelConta, TipoAtor};
+    use nucleo_fundacao::cofre::Cofre;
+
+    let dir = TempDir::new()?;
+    let conj = abrir_conjunto_bancos(dir.path()).await?;
+    let repo = RepositorioC5::abrir_sobre_esquema_oficial(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+    )
+    .await?;
+    let cofre_hkdf = Cofre::novo("chave-mestra-bf19-teste-32-bytes");
+    let agora = 1_700_000_000i64;
+    for (p, papel) in [
+        ("adm", "administrador"),
+        ("ana", "usuario"),
+        ("bia", "usuario"),
+    ] {
+        sqlx::query(
+            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, \
+                senha_hash, criado_em, atualizado_em) \
+             VALUES (?1, ?2, ?1, ?3, 'completo', 'ativa', 'local', \
+                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?4, ?4)",
+        )
+        .bind(p)
+        .bind(format!("{p}@exemplo.invalid"))
+        .bind(papel)
+        .bind(agora)
+        .execute(&conj.nucleo.pool)
+        .await?;
+    }
+
+    let mk_ctx = |papel_conta: PapelConta, escopo_aparelho: EscopoAparelho, nivel3: bool| {
+        ContextoAutorizacaoC5 {
+            autenticado: true,
+            cookie_legado_ou_auxiliar: false,
+            parametro_proibido_na_query: false,
+            autenticado_por_cookie: false,
+            origem_nativa_com_cookie: false,
+            origem_valida: true,
+            fetch_site: FetchSite::SameOrigin,
+            tipo_ator: TipoAtor::Pessoa,
+            papel_conta,
+            escopo_acesso: EscopoAcessoConta::Completo,
+            escopo_aparelho,
+            nivel3_confirmado: nivel3,
+            papel_area: Some(PapelArea::Operador),
+            area_arquivada: false,
+            autorizado_no_s22: true,
+        }
+    };
+    let ctx_adm = mk_ctx(PapelConta::Administrador, EscopoAparelho::Admin, true);
+    let ctx_ana = mk_ctx(PapelConta::Membro, EscopoAparelho::Operacao, false);
+    let ctx_bia = mk_ctx(PapelConta::Membro, EscopoAparelho::Operacao, false);
+
+    let cofre_time = repo
+        .criar_cofre(
+            &ctx_adm,
+            "adm",
+            true,
+            &cofre_hkdf,
+            &PedidoCriarCofre {
+                nome: "Time Restrito".to_owned(),
+                provedor: ProvedorCofre::LocalHkdf,
+                escopo: EscopoCofreC5::Time,
+                prioridade: 1,
+                credencial: None,
+                cofres_visiveis: Vec::new(),
+                lista_acesso: vec!["ana".to_owned()],
+            },
+            None,
+            agora,
+        )
+        .await?;
+
+    repo.salvar_chave_cofre(
+        &ctx_adm,
+        "adm",
+        true,
+        &cofre_hkdf,
+        &PedidoSalvarChave {
+            nome: "CHAVE_TIME_BF19".to_owned(),
+            escopo: EscopoChaveC5::Time,
+            dono_ou_app_id: None,
+            cofre_id: cofre_time.id.clone(),
+            valor: "segredo-time-bf19".to_owned(),
+            servico: "api".to_owned(),
+            finalidade: "teste".to_owned(),
+            expira_em: None,
+        },
+        agora + 1,
+    )
+    .await?;
+
+    // Ana está em `cofres_acessos` -> vê o cofre, vê a chave e resolve.
+    assert_eq!(repo.listar_cofres_visiveis(&ctx_ana, "ana").await?.len(), 1);
+    assert_eq!(repo.listar_chaves_visiveis(&ctx_ana, "ana").await?.len(), 1);
+    let ok = repo
+        .resolver_chave_por_nome(
+            "ana",
+            PapelConta::Membro,
+            EscopoAcessoConta::Completo,
+            &cofre_hkdf,
+            "CHAVE_TIME_BF19",
+            agora + 2,
+        )
+        .await?;
+    assert_eq!(ok.valor_aberto, "segredo-time-bf19");
+
+    // Bia NÃO está em `cofres_acessos` -> não vê o cofre, não vê a chave e falha fechado (403).
+    assert!(
+        repo.listar_cofres_visiveis(&ctx_bia, "bia")
+            .await?
+            .is_empty()
+    );
+    assert!(
+        repo.listar_chaves_visiveis(&ctx_bia, "bia")
+            .await?
+            .is_empty()
+    );
+    let err = repo
+        .resolver_chave_por_nome(
+            "bia",
+            PapelConta::Membro,
+            EscopoAcessoConta::Completo,
+            &cofre_hkdf,
+            "CHAVE_TIME_BF19",
+            agora + 2,
+        )
+        .await
+        .err()
+        .ok_or("bia não deveria resolver chave de cofre time restrito")?;
+    assert_eq!(err.status, 403);
+    Ok(())
+}

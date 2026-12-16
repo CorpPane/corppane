@@ -2521,6 +2521,11 @@ async fn enfileirar_auditoria_outbox_conn(
     let acao_s = truncar_utf8_bytes(acao, 128);
     let alvo_s = truncar_utf8_bytes(alvo, 160);
     let detalhe_s = truncar_utf8_bytes(detalhe, 300);
+    let em_ms = if em_s < 100_000_000_000 {
+        em_s.saturating_mul(1_000)
+    } else {
+        em_s
+    };
     let row = sqlx::query(
         "INSERT INTO servico_auditoria_outbox (email, via, acao, alvo, detalhe, em) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -2531,7 +2536,7 @@ async fn enfileirar_auditoria_outbox_conn(
     .bind(&acao_s)
     .bind(&alvo_s)
     .bind(&detalhe_s)
-    .bind(em_s)
+    .bind(em_ms)
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| mapear_erro_sqlite("enfileirar_auditoria_outbox", e))?;
@@ -3317,6 +3322,11 @@ impl RepositorioC11 {
         let acao_s = truncar_utf8_bytes(acao, 128);
         let alvo_s = truncar_utf8_bytes(alvo, 160);
         let detalhe_s = truncar_utf8_bytes(detalhe, 300);
+        let em_ms = if em_s < 100_000_000_000 {
+            em_s.saturating_mul(1_000)
+        } else {
+            em_s
+        };
 
         let res = sqlx::query(
             "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
@@ -3327,7 +3337,7 @@ impl RepositorioC11 {
         .bind(&acao_s)
         .bind(&alvo_s)
         .bind(&detalhe_s)
-        .bind(em_s)
+        .bind(em_ms)
         .execute(&self.pool_eventos)
         .await
         .map_err(|e| mapear_erro_sqlite("registrar_auditoria", e))?;
@@ -3467,6 +3477,11 @@ impl RepositorioC11 {
                 if *id <= ultimo_ja_copiado {
                     continue;
                 }
+                let em_ms = if *em < 100_000_000_000 {
+                    em.saturating_mul(1_000)
+                } else {
+                    *em
+                };
                 sqlx::query(
                     "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -3476,7 +3491,7 @@ impl RepositorioC11 {
                 .bind(acao)
                 .bind(alvo)
                 .bind(detalhe)
-                .bind(*em)
+                .bind(em_ms)
                 .execute(&mut *conn_ev)
                 .await
                 .map_err(|e| mapear_erro_sqlite("drenar_auditoria_outbox.inserir_registro", e))?;
@@ -6562,7 +6577,7 @@ impl RepositorioC11 {
             "SELECT COUNT(*) AS qtd FROM registro \
               WHERE via = 'rede.escudo' AND acao = 'escudo_observar' AND em >= ?1",
         )
-        .bind(desde_24h)
+        .bind(desde_24h.saturating_mul(1_000))
         .fetch_one(&self.pool_eventos)
         .await
         .map_err(|e| mapear_erro_sqlite("resumo_escudos.eventos_24h", e))?;

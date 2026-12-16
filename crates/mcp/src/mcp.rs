@@ -2133,6 +2133,19 @@ fn verificar_chaves_bloqueadas(
     profundidade: usize,
     nos_visitados: &mut usize,
 ) -> Result<(), Recusa> {
+    verificar_estrutura_payload(val, profundidade, nos_visitados, true, None)
+}
+
+/// Verifica limites de profundidade/nós em todo o payload e, quando `checar_chaves == true`,
+/// bloqueia chaves privilegiadas do envelope MCP (tratando `chave_opaca_raiz` no nível 0, como
+/// `usar.argumentos`, como payload opaco de conector; BF-20).
+fn verificar_estrutura_payload(
+    val: &Value,
+    profundidade: usize,
+    nos_visitados: &mut usize,
+    checar_chaves: bool,
+    chave_opaca_raiz: Option<&str>,
+) -> Result<(), Recusa> {
     if profundidade > 16 {
         return Err(Recusa::entrada_invalida(
             "Argumentos aninhados além do limite permitido.",
@@ -2148,18 +2161,32 @@ fn verificar_chaves_bloqueadas(
         Value::Object(obj) => {
             for (k, v) in obj {
                 let kl = k.to_ascii_lowercase();
-                if CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str()) {
+                if checar_chaves && CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str()) {
                     return Err(Recusa::proibido(
                         "Parâmetro privilegiado não permitido no payload da ferramenta MCP.",
                     ));
                 }
-                verificar_chaves_bloqueadas(v, profundidade + 1, nos_visitados)?;
+                let checar_filho =
+                    checar_chaves && !(profundidade == 0 && chave_opaca_raiz == Some(kl.as_str()));
+                verificar_estrutura_payload(
+                    v,
+                    profundidade + 1,
+                    nos_visitados,
+                    checar_filho,
+                    None,
+                )?;
             }
             Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                verificar_chaves_bloqueadas(item, profundidade + 1, nos_visitados)?;
+                verificar_estrutura_payload(
+                    item,
+                    profundidade + 1,
+                    nos_visitados,
+                    checar_chaves,
+                    None,
+                )?;
             }
             Ok(())
         }
@@ -2573,8 +2600,25 @@ impl ServidorMcp {
         args: Value,
     ) -> Result<String, Recusa> {
         ctx.validar()?;
+        let eh_conector_direto = nome_req.starts_with(PREFIXO_CONECTOR_DIRETO)
+            && self.servicos.conectores_diretos.is_some();
+        let nome_canonico_opt = if eh_conector_direto {
+            None
+        } else if self.cfg.prefixo_ferramenta.is_empty() {
+            Some(nome_req)
+        } else {
+            nome_req.strip_prefix(&self.cfg.prefixo_ferramenta)
+        };
         let mut nos_visitados = 0usize;
-        verificar_chaves_bloqueadas(&args, 0, &mut nos_visitados)?;
+        if eh_conector_direto {
+            // BF-20: payload de conector direto (`c_<slug>_*`) é opaco para chaves de conector como `email`/`via`.
+            verificar_estrutura_payload(&args, 0, &mut nos_visitados, false, None)?;
+        } else if nome_canonico_opt == Some("usar") {
+            // BF-20: valida envelope de `usar`, mantendo `argumentos` opaco para o conector alvo.
+            verificar_estrutura_payload(&args, 0, &mut nos_visitados, true, Some("argumentos"))?;
+        } else {
+            verificar_chaves_bloqueadas(&args, 0, &mut nos_visitados)?;
+        }
 
         // Autorização por escopo granular quando o chamador é um token MCP externo (`cp_mcp_...`).
         let requer_conversa = if let Some(ref ext) = ctx.externo {
@@ -3458,6 +3502,7 @@ async fn despachar_nuvem_concreto(
 }
 
 #[cfg(test)]
+<<<<<<< HEAD
 mod testes_mcp_externo {
     use super::*;
 
@@ -3679,5 +3724,43 @@ mod testes_mcp_externo {
             externo: None,
         };
         assert!(ctx_interno_sem_conv.validar().is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests_bf20 {
+    use super::*;
+
+    #[test]
+    fn bf20_envelope_validado_e_payload_conector_opaco() {
+        let mut n = 0;
+        let payload_conector = json!({ "email": "destino@exemplo.com", "via": "smtp" });
+        // Em ferramenta normal, `email`/`via` é bloqueado.
+        assert!(verificar_chaves_bloqueadas(&payload_conector, 0, &mut n).is_err());
+
+        // Em conector direto (`c_<slug>_*`), `checar_chaves = false` trata payload como opaco.
+        n = 0;
+        assert!(verificar_estrutura_payload(&payload_conector, 0, &mut n, false, None).is_ok());
+
+        // Em `usar`, `argumentos` é opaco mas chaves bloqueadas no envelope continuam recusadas.
+        n = 0;
+        let usar_ok = json!({
+            "conector": "gmail",
+            "ferramenta": "enviar",
+            "argumentos": { "email": "destino@exemplo.com", "via": "smtp" }
+        });
+        assert!(verificar_estrutura_payload(&usar_ok, 0, &mut n, true, Some("argumentos")).is_ok());
+
+        n = 0;
+        let usar_spoof = json!({
+            "conector": "gmail",
+            "ferramenta": "enviar",
+            "via": "ponte",
+            "argumentos": { "email": "destino@exemplo.com" }
+        });
+        assert!(
+            verificar_estrutura_payload(&usar_spoof, 0, &mut n, true, Some("argumentos")).is_err()
+        );
     }
 }

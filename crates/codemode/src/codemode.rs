@@ -53,7 +53,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.drive.ler(caminho: string, versao?: number): Promise<{ caminho: string; noDisco: string | null; texto: string | null; aviso?: string }>\n",
     "orq.drive.versoes(caminho: string): Promise<unknown>\n",
     "orq.drive.salvar(caminho: string, texto: string, nota?: string): Promise<unknown>\n",
-    "orq.wiki.projetos() | orq.wiki.criarProjeto(args) | orq.wiki.listar(projeto?, opcoes?) | orq.wiki.ler(caminho, projeto?) | orq.wiki.buscar(consulta, opcoes?)\n",
+    "orq.wiki.projetos() | orq.wiki.listar(opcoes?) | orq.wiki.ler(caminho, projeto?) | orq.wiki.buscar(consulta, opcoes?)\n",
     "orq.wiki.grafo(opcoes?) | orq.wiki.adicionarFonte(args) | orq.wiki.capturarUrl(url, opcoes?) | orq.wiki.salvarPagina(caminho, conteudo, opcoes?) | orq.wiki.escrever(caminho, conteudo, opcoes?) | orq.wiki.apagarPagina(caminho, projeto?)\n",
     "orq.wiki.ingerir(caminhoOuOpcoes?, opcoes?) | orq.wiki.ingestaoAtualizar(idOuArgs, opcoes?) | orq.wiki.revisoes(opcoes?) | orq.wiki.criarRevisao(args) | orq.wiki.resolverRevisao(id, opcoes?) | orq.wiki.lint(opcoes?) | orq.wiki.revarrer(projeto?)\n",
     "orq.rotinas.listar(filtro?: string): Promise<string>\n",
@@ -188,8 +188,7 @@ globalThis.orq = Object.freeze({{
   }}),
   wiki: Object.freeze({{
     projetos: () => __pedir('wiki', 'projetos', {{}}),
-    criarProjeto: (args) => __pedir('wiki', 'criar_projeto', args ?? {{}}),
-    listar: (projeto, opcoes = {{}}) => __pedir('wiki', 'listar', typeof projeto === 'string' ? {{ ...(opcoes ?? {{}}), projeto }} : (projeto ?? {{}})),
+    listar: (projeto, opcoes = {{}}) => __pedir('wiki', 'projetos', typeof projeto === 'string' ? {{ ...(opcoes ?? {{}}), projeto }} : (projeto ?? {{}})),
     ler: (caminho, projeto) => __pedir('wiki', 'ler', typeof caminho === 'string' ? {{ caminho, ...(projeto ? {{ projeto }} : {{}}) }} : (caminho ?? {{}})),
     buscar: (consulta, opcoes = {{}}) => __pedir('wiki', 'buscar', typeof consulta === 'string' ? {{ ...(opcoes ?? {{}}), consulta }} : (consulta ?? {{}})),
     grafo: (opcoes = {{}}) => __pedir('wiki', 'grafo', opcoes ?? {{}}),
@@ -1794,5 +1793,13 @@ mod tests_muse {
                 "muse:{op_escrita} deve exigir ausência de contaminação (fail-closed)"
             );
         }
+    }
+
+    #[test]
+    fn bf21_wiki_sdk_nao_anuncia_criar_projeto_e_mapeia_listar_para_projetos() {
+        let sdk = construir_preludio_sdk();
+        assert!(!sdk.contains("criarProjeto"));
+        assert!(!sdk.contains("criar_projeto"));
+        assert!(sdk.contains("listar: (projeto, opcoes = {}) => __pedir('wiki', 'projetos'"));
     }
 }
