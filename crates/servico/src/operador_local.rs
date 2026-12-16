@@ -139,6 +139,9 @@ pub const USO_OPERAR: &str = "uso:
   servico operar publicado republicar --slug <slug>   (nova cópia da pasta de origem)
   servico operar rotina rodar (--slug <slug> | --item <item_id>)
   servico operar scripts rodar --item <item_id>
+  servico operar mcp-token criar --nome <nome> --escopos <lista> [--area <area_id>] [--expira-em <ms>]
+  servico operar mcp-token listar
+  servico operar mcp-token revogar --id <token_id>
   servico operar no renomear --no <no_id> (--nome <nome> | --limpar)   (nome de exibição; --limpar volta ao hostname)
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
@@ -459,6 +462,7 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             | ("legado", "sincronizar")
             | ("consumo", "importar")
             | ("no", "renomear")
+            | ("mcp-token", "criar" | "listar" | "revogar")
     );
     if !conhecida {
         return Err(ErroApi::novo(
@@ -615,6 +619,24 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         }
         ("legado", _) => legado_sincronizar(srv, &p, dados, ensaiar).await,
         ("consumo", _) => consumo_importar(srv, &p, dados, ensaiar).await,
+        ("mcp-token", "criar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::mcp_externo::criar_token_pelo_operador(
+                srv, &st.nucleo, &p.pessoa, dados, ensaiar,
+            )
+            .await
+        }
+        ("mcp-token", "listar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::mcp_externo::listar_tokens_pelo_operador(&st.nucleo, &p.pessoa).await
+        }
+        ("mcp-token", "revogar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::mcp_externo::revogar_token_pelo_operador(
+                srv, &st.nucleo, &p.pessoa, dados, ensaiar,
+            )
+            .await
+        }
         _ => crate::operador_agenda::lote_virar(srv, &p.pessoa, dados, ensaiar).await,
     }
 }

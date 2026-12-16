@@ -120,6 +120,7 @@ pub mod m1_delta;
 pub mod m1_midias;
 pub mod m1_primeira_entrada;
 pub mod m1_push;
+pub mod mcp_externo;
 pub mod modo_reconciliar;
 pub mod n3a_por_ti;
 pub mod navegador;
@@ -840,7 +841,9 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
     let base = api::rotas(srv.clone());
     let porta = srv.clone();
     let app = match dominio {
-        Some(n) => base.merge(nucleo::rotas(srv, n)),
+        Some(n) => base
+            .merge(nucleo::rotas(srv.clone(), Arc::clone(&n)))
+            .merge(nucleo::rotas_mcp_raiz(srv, n)),
         None => base,
     };
     // : `/api/orq/*` é mesclado depois do `seguranca::filtro` e não passa por ele; a porta

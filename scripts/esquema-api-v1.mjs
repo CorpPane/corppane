@@ -52,6 +52,13 @@ const paths = {
   '/api/v1/permissoes': { get: { summary: 'C-24: pendentes de dono_sessao, vencimento mais próximo primeiro', responses: { 200: ok(obj({ ok: { const: true }, permissoes: { type: 'array', items: ref('Permissao') } }, ['ok', 'permissoes'])), ...erros(401) } } },
   '/api/v1/permissoes/{pedido}/responder': { post: comando('C-24, S-24: responder', obj({ sessao: str, turno: str, resumo: str, opcao: str }, ['sessao', 'turno', 'resumo', 'opcao']), { parameters: [p('pedido')], r: ref('RespostaPermissao') }) },
   '/api/v1/fluxo': { get: { summary: 'C-21: fluxo SSE global (estado das sessões, permissões, nós; pareamento só ao criador ou administrador)', parameters: [q('desde_evento', int), { name: 'Last-Event-ID', in: 'header', required: false, schema: int }], responses: { 200: sse, ...erros(400, 401, 403, 429) } } },
+  '/api/v1/mcp/tokens': {
+    get: { summary: 'Lista tokens MCP externos do titular', responses: { 200: ok(obj({ ok: { const: true }, endpoint: str, tokens: { type: 'array', items: { type: 'object' } } }, ['ok', 'endpoint', 'tokens'])), ...erros(401, 403, 503) } },
+    post: { summary: 'Cria token MCP externo', parameters: [{ name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], requestBody: corpo(obj({ nome: str, area_id: str, escopos: { type: 'array', items: str }, expira_em: int, desafio_id: str }, ['nome', 'escopos'])), responses: { 201: ok(obj({ ok: { const: true }, token: str, registro: { type: 'object' } }, ['ok', 'token', 'registro'])), ...erros(400, 401, 403, 404, 409, 503) } },
+  },
+  '/api/v1/mcp/tokens/{id}/revogar': {
+    post: { summary: 'Revoga token MCP externo', parameters: [p('id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, id: str, revogado_em: int, ja_revogado: bool }, ['ok', 'id', 'revogado_em'])), ...erros(400, 401, 403, 404, 503) } },
+  },
 };
 const schemas = {
   Erro: obj({ ok: { const: false }, erro: obj({ codigo: str, mensagem: str, pode_repetir: bool, regra: any, detalhes: any }, ['codigo', 'mensagem', 'pode_repetir']) }, ['ok', 'erro']),

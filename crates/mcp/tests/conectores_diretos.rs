@@ -90,6 +90,7 @@ fn ctx(email: &str) -> ContextoChamadaMcp {
         usuario: "x".to_owned(),
         conversa_id: 10,
         funcionario_id: 2,
+        externo: None,
     }
 }
 

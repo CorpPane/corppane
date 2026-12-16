@@ -115,6 +115,7 @@ const JANELA_RATE_NO_MS: i64 = 60_000;
 const MAX_PEDIDOS_NO_MIN: usize = 1_200;
 const MAX_PEDIDOS_IP_NO_MIN: usize = 300;
 pub const MAX_PEDIDOS_IP_MCP_MIN: usize = 300;
+pub const MAX_PEDIDOS_TOKEN_MCP_MIN: usize = 300;
 pub const TTL_PADRAO_TOKEN_MCP_MS: i64 = 12 * 3_600 * 1_000;
 const MAX_CHAVES_RATE_NO: usize = 4_096;
 const MAX_TOKENS_MCP: usize = 4_096;
@@ -718,6 +719,7 @@ pub struct NucleoDominio {
     rate_no: Mutex<RateLimitNo>,
     rate_ip: Mutex<RateLimitNo>,
     rate_mcp_ip: Mutex<RateLimitNo>,
+    rate_mcp_token: Mutex<RateLimitNo>,
     /// Contexto opt-in de telas de apps (`C4-21.4`, TTL 30 min, chave `(pessoa_norm, app_slug)`).
     apps_telas: Mutex<HashMap<(String, String), ContextoTelaApp>>,
     /// Roteador e entregador automático da Caixa.
@@ -1684,6 +1686,7 @@ impl NucleoDominio {
             rate_no: Mutex::new(RateLimitNo::default()),
             rate_ip: Mutex::new(RateLimitNo::default()),
             rate_mcp_ip: Mutex::new(RateLimitNo::default()),
+            rate_mcp_token: Mutex::new(RateLimitNo::default()),
             apps_telas: Mutex::new(HashMap::new()),
             cliente_jev,
             disjuntor_jev,
@@ -1997,7 +2000,7 @@ impl NucleoDominio {
         &self.bancos.eventos.pool
     }
 
-    /// Aplica rate limit por IP nas chamadas a `/api/orq/mcp`.
+    /// Aplica rate limit por IP nas chamadas a `/api/orq/mcp` e `/mcp`.
     pub fn permitir_requisicao_mcp(&self, ip: &str, t_agora: i64) -> Result<(), Recusa> {
         let mut rl = self
             .rate_mcp_ip
@@ -2007,6 +2010,25 @@ impl NucleoDominio {
             return Err(Recusa::nova(
                 429,
                 "Muitos pedidos MCP deste IP no último minuto. Aguarde alguns segundos.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Aplica rate limit por `token_id` nas chamadas com token MCP externo (`cp_mcp_...`).
+    pub fn permitir_requisicao_mcp_token(
+        &self,
+        token_id: &str,
+        t_agora: i64,
+    ) -> Result<(), Recusa> {
+        let mut rl = self
+            .rate_mcp_token
+            .lock()
+            .map_err(|_| Recusa::erro_interno("Trava de rate-limit MCP por token indisponível."))?;
+        if !rl.permitir(token_id, t_agora, MAX_PEDIDOS_TOKEN_MCP_MIN) {
+            return Err(Recusa::nova(
+                429,
+                "Muitos pedidos MCP para este token no último minuto. Aguarde alguns segundos.",
             ));
         }
         Ok(())

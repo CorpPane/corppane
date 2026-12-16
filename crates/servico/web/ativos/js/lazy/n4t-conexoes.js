@@ -14,6 +14,7 @@ import {
   botaoForaDeOnda, botaoDoisCliques, MOTIVO_EM_BREVE,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
+import { PainelMcpExterno } from './mcp-externo.js';
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 /** c5_cofres.rs MOTIVO_COFRE_EXTERNO: a troca é no provedor (501). */
@@ -241,25 +242,32 @@ export class PainelIntegracoes {
     carregarCssN4();
     this.aoIrChaves = aoIrChaves || (() => {});
     this.rec = new Recurso((s) => ler('/api/v1/conexoes/integracoes', s).then((r) => r.dados), { aoMudar });
+    this.mcpExterno = new PainelMcpExterno({ aoMudar });
   }
 
-  zerar() { this.rec.zerar(); }
+  zerar() {
+    this.rec.zerar();
+    this.mcpExterno.zerar();
+  }
 
   render() {
     this.rec.carregar();
-    return this.rec.render((d) => {
-      const todas = lista(d.integracoes);
-      const equipe = todas.filter((i) => i.escopo === 'equipe');
-      const pessoais = todas.filter((i) => i.escopo !== 'equipe');
-      return [
-        cabSecao('Integrações', 'Servidores de ferramentas por endereço HTTPS ou por comando local. Segredo entra só pelo cofre.',
-          botaoForaDeOnda('Adicionar integração', { classe: 'primario', icone: 'novo', acao: 'adicionar-integracao', nome: 'integracao_adicionar', motivo: MOTIVO_SEM_ROTA })),
-        h('section', { 'aria-label': 'Integrações da equipe' }, h('h2.n4t-sub', 'Da equipe'),
-          equipe.length ? h('div.n4t-grade', equipe.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração da equipe.')),
-        h('section', { 'aria-label': 'Integrações pessoais' }, h('h2.n4t-sub', 'Pessoais'),
-          pessoais.length ? h('div.n4t-grade', pessoais.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração pessoal.')),
-      ];
-    });
+    return [
+      this.rec.render((d) => {
+        const todas = lista(d.integracoes);
+        const equipe = todas.filter((i) => i.escopo === 'equipe');
+        const pessoais = todas.filter((i) => i.escopo !== 'equipe');
+        return [
+          cabSecao('Integrações', 'Servidores de ferramentas por endereço HTTPS ou por comando local. Segredo entra só pelo cofre.',
+            botaoForaDeOnda('Adicionar integração', { classe: 'primario', icone: 'novo', acao: 'adicionar-integracao', nome: 'integracao_adicionar', motivo: MOTIVO_SEM_ROTA })),
+          h('section', { 'aria-label': 'Integrações da equipe' }, h('h2.n4t-sub', 'Da equipe'),
+            equipe.length ? h('div.n4t-grade', equipe.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração da equipe.')),
+          h('section', { 'aria-label': 'Integrações pessoais' }, h('h2.n4t-sub', 'Pessoais'),
+            pessoais.length ? h('div.n4t-grade', pessoais.map((i) => this.cartao(i))) : h('p.apoio', 'Nenhuma integração pessoal.')),
+        ];
+      }),
+      this.mcpExterno.render(),
+    ];
   }
 
   cartao(i) {

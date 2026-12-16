@@ -70776,6 +70776,142 @@
           }
         }
       }
+    },
+    "/api/v1/mcp/tokens": {
+      "get": {
+        "summary": "Lista metadados dos tokens MCP externos do titular (nunca expõe hash ou segredo)",
+        "responses": {
+          "200": {
+            "description": "Lista de tokens MCP externos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "const": true },
+                    "endpoint": { "type": "string" },
+                    "tokens": { "type": "array", "items": { "type": "object" } }
+                  },
+                  "required": ["ok", "endpoint", "tokens"]
+                }
+              }
+            }
+          },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      },
+      "post": {
+        "summary": "Cria token MCP externo (cp_mcp_...) com escopos granulares; escopo execucao exige Nível 3",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "const": "1" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nome": { "type": "string", "minLength": 1, "maxLength": 80 },
+                  "area_id": { "type": "string" },
+                  "escopos": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": ["leitura", "conversas", "conhecimento", "entregas", "agenda", "execucao"]
+                    }
+                  },
+                  "expira_em": { "type": "integer" },
+                  "desafio_id": { "type": "string" }
+                },
+                "required": ["nome", "escopos"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Token criado (segredo retornado uma única vez)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "const": true },
+                    "token": { "type": "string" },
+                    "registro": { "type": "object" }
+                  },
+                  "required": ["ok", "token", "registro"]
+                }
+              }
+            }
+          },
+          "400": { "description": "pedido.invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido / auth.nivel3_obrigatorio", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "recurso.conflito", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/mcp/tokens/{id}/revogar": {
+      "post": {
+        "summary": "Revoga permanentemente um token MCP externo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "const": "1" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "additionalProperties": false }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Token revogado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "const": true },
+                    "id": { "type": "string" },
+                    "revogado_em": { "type": "integer" },
+                    "ja_revogado": { "type": "boolean" }
+                  },
+                  "required": ["ok", "id", "revogado_em"]
+                }
+              }
+            }
+          },
+          "400": { "description": "pedido.invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
     }
   }
 }

@@ -1746,6 +1746,77 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
 
 // ── Contexto de autorização e portas de despacho ────────────────────────────────────────────
 
+/// Escopos granulares de autorização para tokens de MCP externo (`cp_mcp_...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscopoMcpExterno {
+    Leitura,
+    Conversas,
+    Conhecimento,
+    Entregas,
+    Agenda,
+    Execucao,
+}
+
+impl EscopoMcpExterno {
+    pub const TODOS: [Self; 6] = [
+        Self::Leitura,
+        Self::Conversas,
+        Self::Conhecimento,
+        Self::Entregas,
+        Self::Agenda,
+        Self::Execucao,
+    ];
+
+    pub const fn como_str(self) -> &'static str {
+        match self {
+            Self::Leitura => "leitura",
+            Self::Conversas => "conversas",
+            Self::Conhecimento => "conhecimento",
+            Self::Entregas => "entregas",
+            Self::Agenda => "agenda",
+            Self::Execucao => "execucao",
+        }
+    }
+
+    pub fn parse(texto: &str) -> Result<Self, Recusa> {
+        match texto.trim().to_ascii_lowercase().as_str() {
+            "leitura" => Ok(Self::Leitura),
+            "conversas" => Ok(Self::Conversas),
+            "conhecimento" => Ok(Self::Conhecimento),
+            "entregas" => Ok(Self::Entregas),
+            "agenda" => Ok(Self::Agenda),
+            "execucao" => Ok(Self::Execucao),
+            outro => Err(Recusa::entrada_invalida(format!(
+                "Escopo MCP externo inválido: \"{outro}\"."
+            ))),
+        }
+    }
+
+    pub const fn exige_nivel3(self) -> bool {
+        matches!(self, Self::Execucao)
+    }
+
+    pub const fn eh_escrita(self) -> bool {
+        !matches!(self, Self::Leitura)
+    }
+}
+
+/// Contexto de autorização de um token externo (`cp_mcp_...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextoExternoMcp {
+    pub token_id: String,
+    pub nome_token: String,
+    pub area_id: String,
+    pub escopos: Vec<EscopoMcpExterno>,
+}
+
+impl ContextoExternoMcp {
+    pub fn tem_escopo(&self, escopo: EscopoMcpExterno) -> bool {
+        self.escopos.contains(&escopo)
+    }
+}
+
 /// Identidade autenticada pelo gateway/servidor para esta chamada MCP.
 /// Nunca vem do payload JSON da ferramenta; `pessoa_chat()` força `via = "chat"` e
 /// `eh_ponte = false` (`tela_com_login() == false`).
@@ -1756,6 +1827,7 @@ pub struct ContextoChamadaMcp {
     pub usuario: String,
     pub conversa_id: i64,
     pub funcionario_id: i64,
+    pub externo: Option<ContextoExternoMcp>,
 }
 
 impl ContextoChamadaMcp {
@@ -1763,7 +1835,7 @@ impl ContextoChamadaMcp {
         if self.email.trim().is_empty() {
             return Err(Recusa::nao_autenticado("Titular da chamada MCP ausente."));
         }
-        if self.conversa_id <= 0 {
+        if self.externo.is_none() && self.conversa_id <= 0 {
             return Err(Recusa::entrada_invalida(
                 "Conversa chamadora obrigatória para chamadas de ferramenta MCP.",
             ));
@@ -2147,7 +2219,11 @@ impl ServidorMcp {
         Self { cfg, servicos }
     }
 
-    pub fn ferramentas(&self) -> Vec<DefinicaoFerramentaMcp> {
+    pub fn config_prefixo(&self) -> &str {
+        &self.cfg.prefixo_ferramenta
+    }
+
+    fn ferramentas_catalogo_bruto(&self) -> Vec<DefinicaoFerramentaMcp> {
         let mut v = catalogo_26_ferramentas(&self.cfg.prefixo_ferramenta);
         if self.servicos.servidores.is_some() {
             v.extend(catalogo_ferramentas_servidores(
@@ -2168,6 +2244,11 @@ impl ServidorMcp {
         if self.cfg.regras_embutidas {
             v.extend(catalogo_ferramentas_regras(&self.cfg.prefixo_ferramenta));
         }
+        v
+    }
+
+    pub fn ferramentas(&self) -> Vec<DefinicaoFerramentaMcp> {
+        let mut v = self.ferramentas_catalogo_bruto();
         if self.cfg.catalogo == CatalogoMcp::Indice {
             v.retain(|f| !self.so_no_codigo(&f.name));
         }
@@ -2176,10 +2257,45 @@ impl ServidorMcp {
 
     /// `tools/list` desta conversa: o catálogo fixo mais as ferramentas diretas de conector, só
     /// quando o contexto é válido e a conversa é de quem chama (falha = sem as diretas).
+    /// Quando `ctx.externo` está presente, aplica o filtro estrito de escopos.
     pub async fn ferramentas_da_conversa(
         &self,
         ctx: &ContextoChamadaMcp,
     ) -> Vec<DefinicaoFerramentaMcp> {
+        if let Some(ref ext) = ctx.externo {
+            if ctx.validar().is_err() {
+                return Vec::new();
+            }
+            let mut v = self.ferramentas_catalogo_bruto();
+            v.retain(|f| {
+                let canonico = f
+                    .name
+                    .strip_prefix(self.cfg.prefixo_ferramenta.as_str())
+                    .unwrap_or(&f.name);
+                ferramenta_permitida_externo(canonico, ext)
+            });
+            if ext.tem_escopo(EscopoMcpExterno::Execucao)
+                && ctx.conversa_id > 0
+                && let Some(ref porta) = self.servicos.conectores_diretos
+            {
+                let posse_ok = match self.servicos.validador_conversa {
+                    Some(ref validador) => validador
+                        .validar_posse(&ctx.email.trim().to_ascii_lowercase(), ctx.conversa_id)
+                        .await
+                        .is_ok(),
+                    None => !self.cfg.exigir_validador_conversa,
+                };
+                if posse_ok && let Ok(diretas) = porta.listar(ctx).await {
+                    v.extend(
+                        diretas
+                            .into_iter()
+                            .filter(|d| d.name.starts_with(PREFIXO_CONECTOR_DIRETO)),
+                    );
+                }
+            }
+            return v;
+        }
+
         let mut v = self.ferramentas();
         let Some(ref porta) = self.servicos.conectores_diretos else {
             return v;
@@ -2364,7 +2480,7 @@ impl ServidorMcp {
                     }
                 };
 
-                if self.so_no_codigo(nome_req) {
+                if ctx.externo.is_none() && self.so_no_codigo(nome_req) {
                     let canonico = nome_req
                         .strip_prefix(self.cfg.prefixo_ferramenta.as_str())
                         .unwrap_or(nome_req);
@@ -2404,14 +2520,52 @@ impl ServidorMcp {
         let mut nos_visitados = 0usize;
         verificar_chaves_bloqueadas(&args, 0, &mut nos_visitados)?;
 
+        // Autorização por escopo granular quando o chamador é um token MCP externo (`cp_mcp_...`).
+        let requer_conversa = if let Some(ref ext) = ctx.externo {
+            if nome_req.starts_with(PREFIXO_CONECTOR_DIRETO) {
+                if !ext.tem_escopo(EscopoMcpExterno::Execucao) {
+                    return Err(Recusa::proibido(
+                        "Escopo MCP externo insuficiente: conector direto exige o escopo \"execucao\".",
+                    ));
+                }
+                true
+            } else {
+                let canonico = if self.cfg.prefixo_ferramenta.is_empty() {
+                    nome_req
+                } else if let Some(sem_pref) = nome_req.strip_prefix(&self.cfg.prefixo_ferramenta) {
+                    sem_pref
+                } else {
+                    return Err(self.erro_ferramenta_desconhecida_externo(nome_req));
+                };
+                let Some(req_escopo) = escopo_exigido_externo(canonico, &args) else {
+                    return Err(self.erro_ferramenta_desconhecida_externo(nome_req));
+                };
+                if !ext.tem_escopo(req_escopo) {
+                    return Err(Recusa::proibido(format!(
+                        "Escopo MCP externo insuficiente: \"{canonico}\" exige o escopo \"{}\".",
+                        req_escopo.como_str()
+                    )));
+                }
+                ferramenta_requer_conversa_externo(canonico, &args)
+            }
+        } else {
+            true
+        };
+
         // Valida titularidade da conversa chamadora (anti-IDOR 403/404)
-        if let Some(ref validador) = self.servicos.validador_conversa {
-            validador
-                .validar_posse(&ctx.email.trim().to_ascii_lowercase(), ctx.conversa_id)
-                .await?;
-        } else if self.cfg.exigir_validador_conversa {
-            return Err(Recusa::indisponivel(
-                "Validador de posse da conversa não configurado neste servidor MCP.",
+        if ctx.conversa_id > 0 {
+            if let Some(ref validador) = self.servicos.validador_conversa {
+                validador
+                    .validar_posse(&ctx.email.trim().to_ascii_lowercase(), ctx.conversa_id)
+                    .await?;
+            } else if self.cfg.exigir_validador_conversa {
+                return Err(Recusa::indisponivel(
+                    "Validador de posse da conversa não configurado neste servidor MCP.",
+                ));
+            }
+        } else if requer_conversa && self.cfg.exigir_validador_conversa {
+            return Err(Recusa::entrada_invalida(
+                "Conversa âncora obrigatória para esta ferramenta MCP.",
             ));
         }
 
@@ -2432,6 +2586,8 @@ impl ServidorMcp {
             nome_req
         } else if let Some(sem_pref) = nome_req.strip_prefix(&self.cfg.prefixo_ferramenta) {
             sem_pref
+        } else if ctx.externo.is_some() {
+            return Err(self.erro_ferramenta_desconhecida_externo(nome_req));
         } else {
             return Err(self.erro_ferramenta_desconhecida(nome_req));
         };
@@ -2861,6 +3017,109 @@ impl ServidorMcp {
             nomes.join(", ")
         ))
     }
+
+    fn erro_ferramenta_desconhecida_externo(&self, nome_req: &str) -> Recusa {
+        Recusa::nao_encontrado(format!(
+            "Ferramenta \"{}\" não existe ou não está disponível para este token.",
+            cortar_chars(nome_req, 60, false)
+        ))
+    }
+}
+
+/// Diz se a ferramenta canônica pode aparecer em `tools/list` para um token MCP externo.
+pub fn ferramenta_permitida_externo(nome_canonico: &str, ext: &ContextoExternoMcp) -> bool {
+    if nome_canonico.starts_with(PREFIXO_CONECTOR_DIRETO) {
+        return ext.tem_escopo(EscopoMcpExterno::Execucao);
+    }
+    match nome_canonico {
+        "regras" | "equipe" | "conversas" | "ler" | "servidores_listar" | "servidor_sondar"
+        | "conectores" => ext.tem_escopo(EscopoMcpExterno::Leitura),
+        "abrir" | "mandar" | "falar" | "perguntar" | "atualizar" | "parar" | "escopo"
+        | "revisar" => ext.tem_escopo(EscopoMcpExterno::Conversas),
+        "entregar" | "subida" => ext.tem_escopo(EscopoMcpExterno::Entregas),
+        "agendar" => ext.tem_escopo(EscopoMcpExterno::Agenda),
+        "drive" | "wiki" | "memoria" => {
+            ext.tem_escopo(EscopoMcpExterno::Leitura)
+                || ext.tem_escopo(EscopoMcpExterno::Conhecimento)
+        }
+        "rotinas" | "ideias" => {
+            ext.tem_escopo(EscopoMcpExterno::Leitura) || ext.tem_escopo(EscopoMcpExterno::Agenda)
+        }
+        "fiscal_subidas" => {
+            ext.tem_escopo(EscopoMcpExterno::Leitura) || ext.tem_escopo(EscopoMcpExterno::Entregas)
+        }
+        "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
+        | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
+        | "computador" | "nuvem" | "colab" | "codigo" | "usar" => {
+            ext.tem_escopo(EscopoMcpExterno::Execucao)
+        }
+        _ => false,
+    }
+}
+
+/// Escopo exigido por `(ferramenta_canonica, args)` em chamadas de token MCP externo.
+pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<EscopoMcpExterno> {
+    if nome_canonico.starts_with(PREFIXO_CONECTOR_DIRETO) {
+        return Some(EscopoMcpExterno::Execucao);
+    }
+    let acao = args
+        .get("acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match nome_canonico {
+        "regras" | "equipe" | "conversas" | "ler" | "servidores_listar" | "servidor_sondar"
+        | "conectores" => Some(EscopoMcpExterno::Leitura),
+        "abrir" | "mandar" | "falar" | "perguntar" | "atualizar" | "parar" | "escopo"
+        | "revisar" => Some(EscopoMcpExterno::Conversas),
+        "entregar" | "subida" => Some(EscopoMcpExterno::Entregas),
+        "agendar" => Some(EscopoMcpExterno::Agenda),
+        "drive" => match acao {
+            "" | "listar" | "ler" | "versoes" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Conhecimento),
+        },
+        "wiki" => match acao {
+            "" | "projetos" | "ler" | "buscar" | "grafo" | "revisoes" | "revisar" => {
+                Some(EscopoMcpExterno::Leitura)
+            }
+            _ => Some(EscopoMcpExterno::Conhecimento),
+        },
+        "memoria" => match acao {
+            "" | "buscar" | "abrir" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Conhecimento),
+        },
+        "rotinas" => match acao {
+            "" | "listar" | "historico" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Agenda),
+        },
+        "fiscal_subidas" => match acao {
+            "" | "diagnosticar" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Entregas),
+        },
+        "ideias" => match acao {
+            "contexto" | "listar" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Agenda),
+        },
+        "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
+        | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
+        | "computador" | "nuvem" | "colab" | "codigo" | "usar" => Some(EscopoMcpExterno::Execucao),
+        _ => None,
+    }
+}
+
+/// Diz se a chamada de token externo precisa de uma conversa âncora (`conversa_id > 0`).
+pub fn ferramenta_requer_conversa_externo(nome_canonico: &str, args: &Value) -> bool {
+    let acao = args
+        .get("acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match nome_canonico {
+        "regras" | "equipe" | "servidores_listar" | "servidor_sondar" => false,
+        "fiscal_subidas" => !matches!(acao, "" | "diagnosticar"),
+        "ideias" => !matches!(acao, "contexto" | "listar"),
+        _ => true,
+    }
 }
 
 fn produto_mcp_valido(produto: &str) -> bool {
@@ -3115,5 +3374,230 @@ async fn despachar_nuvem_concreto(
             Ok(serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".to_owned()))
         }
         _ => Err(Recusa::entrada_invalida("Ação de nuvem não suportada.")),
+    }
+}
+
+#[cfg(test)]
+mod testes_mcp_externo {
+    use super::*;
+
+    struct PortaOk;
+    impl PortaFerramentaMcp for PortaOk {
+        fn chamar<'a>(
+            &'a self,
+            nome_canonico: &'a str,
+            _ctx: &'a ContextoChamadaMcp,
+            _args: Value,
+        ) -> FutMcp<'a, Result<String, Recusa>> {
+            Box::pin(async move { Ok(format!("ok:{nome_canonico}")) })
+        }
+    }
+
+    struct PortaDiretaOk;
+    impl PortaConectoresDiretosMcp for PortaDiretaOk {
+        fn listar<'a>(
+            &'a self,
+            _ctx: &'a ContextoChamadaMcp,
+        ) -> FutMcp<'a, Result<Vec<DefinicaoFerramentaMcp>, Recusa>> {
+            Box::pin(async move {
+                Ok(vec![def_tool(
+                    "",
+                    "c_slack_postar",
+                    "Posta no Slack",
+                    json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                    false,
+                    false,
+                    false,
+                )])
+            })
+        }
+
+        fn chamar<'a>(
+            &'a self,
+            _ctx: &'a ContextoChamadaMcp,
+            nome: &'a str,
+            _args: Value,
+        ) -> FutMcp<'a, Result<String, Recusa>> {
+            Box::pin(async move { Ok(format!("direta:{nome}")) })
+        }
+    }
+
+    fn servidor_teste(catalogo: CatalogoMcp) -> ServidorMcp {
+        ServidorMcp::novo(
+            ConfigMcp {
+                prefixo_ferramenta: "orq_".to_owned(),
+                exigir_validador_conversa: false,
+                catalogo,
+                regras_embutidas: true,
+                ..ConfigMcp::default()
+            },
+            ServicosMcp {
+                porta_generica: Some(Arc::new(PortaOk)),
+                servidores: Some(Arc::new(PortaOk)),
+                shell_rapido: Some(Arc::new(PortaOk)),
+                colab: Some(Arc::new(PortaOk)),
+                ideias: Some(Arc::new(PortaOk)),
+                conectores_diretos: Some(Arc::new(PortaDiretaOk)),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn ctx_externo(escopos: Vec<EscopoMcpExterno>, conversa_id: i64) -> ContextoChamadaMcp {
+        ContextoChamadaMcp {
+            email: "ana@exemplo.com".to_owned(),
+            nome: "MCP externo · Claude".to_owned(),
+            usuario: "ana".to_owned(),
+            conversa_id,
+            funcionario_id: 0,
+            externo: Some(ContextoExternoMcp {
+                token_id: "mcptok_teste".to_owned(),
+                nome_token: "Claude".to_owned(),
+                area_id: "trabalho".to_owned(),
+                escopos,
+            }),
+        }
+    }
+
+    #[test]
+    fn parse_e_nivel3_dos_escopos() {
+        for esc in EscopoMcpExterno::TODOS {
+            assert_eq!(EscopoMcpExterno::parse(esc.como_str()).ok(), Some(esc));
+        }
+        assert_eq!(
+            EscopoMcpExterno::parse("  LEITURA ").ok(),
+            Some(EscopoMcpExterno::Leitura)
+        );
+        assert!(EscopoMcpExterno::parse("admin").is_err());
+        assert!(EscopoMcpExterno::Execucao.exige_nivel3());
+        assert!(!EscopoMcpExterno::Leitura.exige_nivel3());
+        assert!(!EscopoMcpExterno::Conversas.exige_nivel3());
+    }
+
+    #[tokio::test]
+    async fn tools_list_filtra_por_escopo_e_esconde_execucao() {
+        let srv = servidor_teste(CatalogoMcp::Indice);
+        let ctx_leitura = ctx_externo(vec![EscopoMcpExterno::Leitura], 10);
+        let nomes: Vec<String> = srv
+            .ferramentas_da_conversa(&ctx_leitura)
+            .await
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+
+        assert!(nomes.contains(&"orq_regras".to_owned()));
+        assert!(nomes.contains(&"orq_equipe".to_owned()));
+        assert!(nomes.contains(&"orq_drive".to_owned()));
+        assert!(nomes.contains(&"orq_wiki".to_owned()));
+        assert!(nomes.contains(&"orq_memoria".to_owned()));
+        assert!(nomes.contains(&"orq_ideias".to_owned()));
+        assert!(!nomes.contains(&"orq_mandar".to_owned()));
+        assert!(!nomes.contains(&"orq_entregar".to_owned()));
+        assert!(!nomes.contains(&"orq_agendar".to_owned()));
+        for proibido in [
+            "orq_desktop",
+            "orq_chrome",
+            "orq_shell_executar",
+            "orq_shell_lote",
+            "orq_shell_sessao",
+            "orq_colab",
+            "orq_servidor_executar",
+            "orq_servidor_tarefa",
+            "orq_servidor_arquivos",
+            "orq_servidor_tunel",
+            "orq_codigo",
+            "orq_usar",
+            "c_slack_postar",
+        ] {
+            assert!(
+                !nomes.contains(&proibido.to_owned()),
+                "{proibido} vazou no tools/list sem escopo execucao"
+            );
+        }
+
+        let ctx_exec = ctx_externo(vec![EscopoMcpExterno::Execucao], 10);
+        let nomes_exec: Vec<String> = srv
+            .ferramentas_da_conversa(&ctx_exec)
+            .await
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(nomes_exec.contains(&"orq_shell_executar".to_owned()));
+        assert!(nomes_exec.contains(&"orq_desktop".to_owned()));
+        assert!(nomes_exec.contains(&"c_slack_postar".to_owned()));
+        assert!(!nomes_exec.contains(&"orq_regras".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn despachar_valida_escopo_por_ferramenta_e_acao() {
+        let srv = servidor_teste(CatalogoMcp::Completo);
+        let ctx = ctx_externo(vec![EscopoMcpExterno::Leitura], 10);
+
+        // Leitura permitida
+        let ok = srv
+            .chamar_ferramenta(&ctx, "drive", json!({ "acao": "listar" }))
+            .await;
+        assert_eq!(ok.ok(), Some("ok:drive".to_owned()));
+
+        // Escrita em drive exige conhecimento -> 403
+        let err = srv
+            .chamar_ferramenta(&ctx, "drive", json!({ "acao": "salvar" }))
+            .await
+            .err();
+        assert_eq!(err.as_ref().map(|e| e.status), Some(403));
+
+        // Escrita em wiki/memoria exige conhecimento -> 403
+        assert_eq!(
+            srv.chamar_ferramenta(&ctx, "wiki", json!({ "acao": "escrever" }))
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            srv.chamar_ferramenta(&ctx, "memoria", json!({ "acao": "salvar" }))
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+
+        // Execucao e conector direto -> 403
+        assert_eq!(
+            srv.chamar_ferramenta(&ctx, "shell_executar", json!({ "cmd": "ls" }))
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        let err_dir = srv
+            .atender(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "c_slack_postar", "arguments": {} }
+                }),
+            )
+            .await;
+        assert_eq!(
+            err_dir
+                .corpo
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
+
+        // Contexto interno sem conversa_id continua sendo recusado antes de despachar
+        let ctx_interno_sem_conv = ContextoChamadaMcp {
+            email: "ana@exemplo.com".to_owned(),
+            nome: "Ana".to_owned(),
+            usuario: "ana".to_owned(),
+            conversa_id: 0,
+            funcionario_id: 1,
+            externo: None,
+        };
+        assert!(ctx_interno_sem_conv.validar().is_err());
     }
 }

@@ -1074,6 +1074,18 @@
       "dono": "m1_push"
     },
     {
+      "op": "GET /api/v1/mcp/tokens",
+      "dono": "mcp_externo"
+    },
+    {
+      "op": "POST /api/v1/mcp/tokens",
+      "dono": "mcp_externo"
+    },
+    {
+      "op": "POST /api/v1/mcp/tokens/{id}/revogar",
+      "dono": "mcp_externo"
+    },
+    {
       "op": "GET /api/v1/por-ti/duvidas",
       "dono": "n3a_por_ti"
     },

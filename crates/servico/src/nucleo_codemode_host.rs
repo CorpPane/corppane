@@ -133,6 +133,7 @@ impl DespachanteCodeMode for DespachanteCodeModeMcp {
                 usuario,
                 conversa_id: conversa.id,
                 funcionario_id: conversa.funcionario_id.unwrap_or(0),
+                externo: None,
             };
             let texto = mcp
                 .chamar_ferramenta(&ctx, canonica, Value::Object(args))

@@ -771,6 +771,10 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/colab/execucoes"),
     ("GET", "/api/v1/conexoes/colab/execucoes/{id}"),
     ("POST", "/api/v1/conexoes/colab/execucoes/{id}/cancelar"),
+    // CorpPane MCP Externo — Fase 1 (`mcp_externo.rs`): tokens gerenciáveis `cp_mcp_...`.
+    ("GET", "/api/v1/mcp/tokens"),
+    ("POST", "/api/v1/mcp/tokens"),
+    ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1084,6 +1088,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         // Ideias, Rotinas Prontas e Brainstorming Personalizado.
         .merge(crate::c5_ideias::rotas())
         .merge(crate::nuvem_rotas::rotas())
+        .merge(crate::mcp_externo::rotas_api_v1())
 }
 
 // ------------------------------------------------------------ formato
