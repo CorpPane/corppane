@@ -697,10 +697,10 @@ export class PainelHabilidades {
       h('div.n4t-filtros', this.campoBusca, segmentos('Filtrar habilidades', FILTROS_HAB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-hab')),
     );
     return [barra, this.rec.render((d) => {
-      const todas = lista(d.habilidades);
+      const todas = lista(d.itens).length ? lista(d.itens) : lista(d.habilidades);
       const vis = todas.filter((x) => {
         if (this.filtro === 'ligadas' && x.ligada === false) return false;
-        if (this.filtro === 'instalacao' && x.origem !== 'local') return false;
+        if (this.filtro === 'instalacao' && !['local', 'fabrica'].includes(x.origem)) return false;
         if (this.filtro === 'importadas' && !['arquivo', 'repositorio'].includes(x.origem)) return false;
         if (!this.busca) return true;
         return [x.nome, x.descricao, x.quando_usar].map((v) => txt(v).toLowerCase()).some((v) => v.includes(this.busca));
@@ -713,7 +713,12 @@ export class PainelHabilidades {
 
   cartao(x, admin, politica) {
     const id = enc(x.id || x.nome);
-    const podeMudar = admin || x.escopo === 'pessoal';
+    const camada = txt(x.camada || x.escopo, 'pessoal');
+    const escopoExibir = txt(x.escopo || (camada === 'area' ? 'equipe' : camada), 'pessoal');
+    const pasta = txt(x.pasta || x.pasta_rel);
+    const ehFabrica = camada === 'fabrica' || x.origem === 'fabrica';
+    const podeAlternar = admin || escopoExibir === 'pessoal';
+    const podeEditarOuApagar = !ehFabrica && podeAlternar;
     const patch = async (corpo) => {
       try {
         await mudar('PATCH', `/api/v1/habilidades/${id}`, { ...corpo, etag_base: x.etag || undefined });
@@ -726,18 +731,18 @@ export class PainelHabilidades {
         h('strong', seguro(x.nome)),
         h('span.selo', txt(x.origem, 'local')),
         x.versao ? h('span.selo.mono', `v${txt(x.versao)}`) : null,
-        interruptor(`Ligar ${txt(x.nome)}`, x.ligada !== false, (v) => patch({ ligada: v }), { id: 'ligada-hab', desligado: !podeMudar }),
+        interruptor(`Ligar ${txt(x.nome)}`, x.ligada !== false, (v) => patch({ ligada: v }), { id: 'ligada-hab', desligado: !podeAlternar }),
       ),
       x.descricao ? h('p.orq-card-texto', seguro(x.descricao)) : null,
       x.quando_usar ? h('p.apoio', h('strong', 'Quando usar: '), seguro(x.quando_usar)) : null,
       h('div.orq-card-meta',
-        h('span', `Escopo: ${txt(x.escopo, 'pessoal')}`), x.escopo === 'pasta' && x.pasta ? h('span.mono', seguro(x.pasta)) : null,
+        h('span', `Escopo: ${escopoExibir}`), escopoExibir === 'pasta' && pasta ? h('span.mono', seguro(pasta)) : null,
         pilhaAgentes(x.usada_por)),
       h('div.acoes',
         botao('Ver roteiro', { classe: 'pequeno', icone: 'olho', 'data-acao': 'ver-roteiro' }, () => this.roteiro(x)),
-        podeMudar ? botao('Escopo', { classe: 'pequeno', 'data-acao': 'escopo-hab' }, () => this.escopo(x, admin, politica, patch)) : null,
-        x.pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-hab' }, () => copiarTexto(x.pasta, avisar)) : null,
-        podeMudar ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-hab' }, async () => {
+        podeEditarOuApagar ? botao('Escopo', { classe: 'pequeno', 'data-acao': 'escopo-hab' }, () => this.escopo(x, admin, politica, patch)) : null,
+        pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-hab' }, () => copiarTexto(pasta, avisar)) : null,
+        podeEditarOuApagar ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-hab' }, async () => {
           const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(x.nome)}?`, texto: 'Os agentes deixam de seguir este roteiro. A pasta de origem não é apagada.', rotuloOk: 'Apagar habilidade' });
           if (!ok) return;
           try { await mudar('DELETE', `/api/v1/habilidades/${id}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
@@ -765,8 +770,8 @@ export class PainelHabilidades {
     const caixa = h('div.n4t-roteiro', h('div.esqueleto', { 'aria-busy': 'true' }));
     dialogoForm({ titulo: `Roteiro: ${txt(x.nome)}`, rotuloOk: 'Fechar', classe: 'n4t-dlg-largo', corpo: [caixa], enviar: async () => true });
     try {
-      const { dados } = await ler(`/api/v1/habilidades/${enc(x.id || x.nome)}?roteiro=1`);
-      const md = txt(obj(dados.habilidade).roteiro || dados.roteiro);
+      const { dados } = await ler(`/api/v1/habilidades/${enc(x.id || x.nome)}/roteiro`);
+      const md = txt(dados.skill_md || dados.roteiro || obj(dados.habilidade).roteiro);
       const { renderizarMarkdown } = await import('./markdown-doc.js');
       const r = renderizarMarkdown(md, { maxBytes: 512 * 1024 });
       limpar(caixa, r.ocultos ? h('p.alerta.n4t-aviso-oculto', `Atenção: ${r.ocultos} caractere(s) oculto(s) revelado(s).`) : null, r.el);

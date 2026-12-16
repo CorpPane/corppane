@@ -171,7 +171,7 @@ use nucleo_agenda::c6::execucao::{
     validar_env_nao_secreto, validar_executavel_argv,
 };
 use nucleo_agenda::c6::fontes_e_bastidores::{QuandoAgenda, validar_slug_agenda};
-use nucleo_agenda::c6::redacao::RedatorSegredos;
+use nucleo_agenda::c6::redacao::{RedatorSegredos, detectar_sinais_m73, remover_controles_e_ansi};
 use nucleo_agenda::c6::repositorio::{
     ProvaPublicacaoAppC6, SpecAppTimerPublicacaoC6, calcular_proximo_disparo_cron,
 };
@@ -214,7 +214,6 @@ use crate::autenticacao::Ator;
 use crate::i2_comum::{
     CODIGO_NAO_LIGADO, ComRegra, ProvaUsada, com_idempotencia, erro_c4, erro_c6, exigir_acao,
     exigir_admin_pessoa, exigir_chave_idempotencia, exigir_humano, exigir_nivel3, json_corpo,
-    nao_ligado,
 };
 use crate::nucleo::NucleoDominio;
 use crate::seguranca::{Credencial, Identidade};
@@ -267,7 +266,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         )
         .route("/api/v1/apps/{app}/acessos", put(definir_acessos_app))
         .route("/api/v1/apps/{app}/publicacoes", get(listar_publicacoes))
-        .route("/api/v1/apps/{app}/registros", get(nao_ligado))
+        .route("/api/v1/apps/{app}/registros", get(listar_registros_app))
         .route(
             "/api/v1/apps/{app}/chaves",
             get(listar_chaves_app).post(gravar_chave_app),
@@ -962,6 +961,141 @@ async fn listar_publicacoes(
             "estado": a.estado,
             "versao_ativa": a.versao_ativa,
             "publicacoes": lista.iter().map(publicacao_json).collect::<Vec<_>>(),
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct QueryRegistrosApp {
+    #[serde(default)]
+    linhas: Option<usize>,
+    #[serde(default)]
+    formato: Option<String>,
+}
+
+const TETO_BYTES_LOG_APP: u64 = 64 * 1024;
+
+fn ler_cauda_arquivo_registros(caminho: &Path) -> Vec<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let Ok(meta) = std::fs::symlink_metadata(caminho) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return Vec::new();
+    }
+    let Ok(mut arq) = std::fs::File::open(caminho) else {
+        return Vec::new();
+    };
+    let inicio = meta.len().saturating_sub(TETO_BYTES_LOG_APP);
+    if inicio > 0 && arq.seek(SeekFrom::Start(inicio)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if arq.take(TETO_BYTES_LOG_APP).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let bruto = String::from_utf8_lossy(&buf);
+    let linhas = bruto.lines().map(str::to_owned).collect::<Vec<_>>();
+    if inicio > 0 && linhas.len() > 1 {
+        linhas.into_iter().skip(1).collect()
+    } else {
+        linhas
+    }
+}
+
+async fn listar_registros_app(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    AxumPath(app): AxumPath<String>,
+    Query(q): Query<QueryRegistrosApp>,
+) -> Result<Response, ErroApi> {
+    let (_ator, nucleo) = exigir_admin_pessoa(&srv, &ident)?;
+    let slug = exigir_slug(&app)?;
+    let Some(a) = nucleo.c4.obter_app(&slug).await.map_err(erro_c4)? else {
+        return Err(app_nao_encontrado());
+    };
+    let max_linhas = q.linhas.unwrap_or(200).clamp(1, 2000);
+    let mut brutas: Vec<String> = Vec::new();
+
+    if let Ok(pubs) = nucleo.c4.listar_publicacoes_app(&slug, 20).await {
+        for p in pubs.into_iter().rev() {
+            let ts = unix_para_iso(p.iniciado_em);
+            let mut cab = format!("[{ts}] publicacao v{} ({})", p.versao_num, p.estado);
+            if !p.motivo_sanitizado.trim().is_empty() {
+                cab.push_str(&format!(" — {}", p.motivo_sanitizado.trim()));
+            }
+            brutas.push(cab);
+            for l in p.cauda_log_sanitizada.lines() {
+                let lt = l.trim();
+                if !lt.is_empty() {
+                    brutas.push(lt.to_owned());
+                }
+            }
+        }
+    }
+
+    let filtro_alvo = format!("app:{slug}%");
+    let filtro_det = format!("%{slug}%");
+    if let Ok(evs) = sqlx::query_as::<_, (String, String, String, String, i64)>(
+        "SELECT via, acao, alvo, detalhe, em \
+           FROM registro \
+          WHERE alvo = ?1 OR alvo LIKE ?2 OR detalhe LIKE ?3 \
+          ORDER BY id DESC LIMIT ?4",
+    )
+    .bind(&slug)
+    .bind(&filtro_alvo)
+    .bind(&filtro_det)
+    .bind(max_linhas as i64)
+    .fetch_all(nucleo.pool_eventos())
+    .await
+    {
+        for (via, acao, alvo, det, em) in evs.into_iter().rev() {
+            let mut linha = format!("[{}] {via} {acao} {alvo}", unix_para_iso(em));
+            if !det.trim().is_empty() {
+                linha.push_str(&format!(" — {}", det.trim()));
+            }
+            brutas.push(linha);
+        }
+    }
+
+    let caminho_log = srv
+        .cfg
+        .pasta_dados
+        .join("apps")
+        .join(&a.slug)
+        .join("registros.log");
+    let cauda_arq = tokio::task::spawn_blocking(move || ler_cauda_arquivo_registros(&caminho_log))
+        .await
+        .unwrap_or_default();
+    brutas.extend(cauda_arq);
+
+    let inicio = brutas.len().saturating_sub(max_linhas);
+    let linhas: Vec<String> = brutas[inicio..]
+        .iter()
+        .map(|l| nucleo_segredo::tapar(&remover_controles_e_ansi(l), &[]))
+        .collect();
+    let texto = linhas.join("\n");
+    if q.formato.as_deref() == Some("texto") {
+        return Ok((
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            texto,
+        )
+            .into_response());
+    }
+    let sinais_texto = detectar_sinais_m73(&texto);
+    Ok(json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "slug": a.slug,
+            "linhas": linhas,
+            "texto": texto,
+            "sinais_texto": sinais_texto,
         }),
     ))
 }

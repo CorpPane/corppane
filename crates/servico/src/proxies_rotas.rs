@@ -1697,6 +1697,57 @@ async fn executar_sonda_proxy(
     }
 }
 
+/// Sonda direta para um endpoint SOCKS5h loopback local (como o WARP configurado no nó).
+pub(crate) async fn sondar_socks5h_local(host: &str, porta: u16, url_sonda: &str) -> Value {
+    let url = if url_sonda.trim().is_empty() {
+        URL_SONDA_PADRAO
+    } else {
+        url_sonda.trim()
+    };
+    let spec = SpecProxyDial {
+        protocolo: ProtocoloProxy::Socks5h,
+        host: host.to_owned(),
+        porta,
+        auth: None,
+    };
+    let inicio = Instant::now();
+    let res = requisitar_via_proxy(
+        &spec,
+        PedidoProxy {
+            url_inicial: url,
+            metodo: "GET",
+            cabecalhos: &[(
+                "Accept".to_owned(),
+                "application/json, text/plain".to_owned(),
+            )],
+            corpo: None,
+            max_bytes: MAX_BYTES_SONDA,
+            timeout: Duration::from_secs(5),
+            permitir_loopback_teste: false,
+        },
+    )
+    .await;
+    let latencia_ms = i64::try_from(inicio.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let (ok, ip_saida, erro_opt) = match res {
+        Ok(r) if (200..300).contains(&r.status) => (true, extrair_ip_saida(&r.corpo), None),
+        Ok(r) => (
+            false,
+            None,
+            Some(format!("Sonda WARP retornou HTTP {}.", r.status)),
+        ),
+        Err(e) => (false, None, Some(e)),
+    };
+    json!({
+        "ok": ok,
+        "conectado": ok,
+        "bind_host": host,
+        "bind_porta": porta,
+        "ip_saida": ip_saida,
+        "latencia_ms": latencia_ms,
+        "erro": erro_opt,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn registrar_uso_hist(
     pool: &SqlitePool,

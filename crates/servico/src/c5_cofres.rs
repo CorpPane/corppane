@@ -137,7 +137,7 @@ use crate::autenticacao::Ator;
 use crate::config::Papel;
 use crate::i2_comum::{
     agora_ms, com_idempotencia, erro_c5, erro_nao_ligado, exigir_acao, exigir_chave_idempotencia,
-    exigir_humano, exigir_nivel3, exigir_titular, nao_ligado, resumo_corpo_idempotencia,
+    exigir_humano, exigir_nivel3, exigir_titular, resumo_corpo_idempotencia,
 };
 use crate::i2_manutencao::cutucar_dreno;
 use crate::nucleo::NucleoDominio;
@@ -214,9 +214,11 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/conexoes/chaves/pedidos/{id}/dispensar",
             post(dispensar_pedido),
         )
-        // INT-02 sem fonte no C5 (o estado real dos conectores é do `ServicoConectores` legado):
-        // fica no esqueleto até a Z/I-3 decidir a fonte.
-        .route("/api/v1/conexoes/integracoes/estado", get(nao_ligado))
+        // INT-02: resumo dos cofres, chaves e proxies conectados neste núcleo.
+        .route(
+            "/api/v1/conexoes/integracoes/estado",
+            get(estado_integracoes),
+        )
         .route("/api/v1/areas/{area}/chaves/soltas", get(chaves_soltas))
         .route(
             "/api/v1/areas/{area}/integracoes/descoberta",
@@ -2450,6 +2452,63 @@ fn locais_json(locais: &[(String, usize)]) -> Vec<Value> {
         .iter()
         .map(|(c, l)| json!({ "caminho": c, "linha": l }))
         .collect()
+}
+
+/// `GET /api/v1/conexoes/integracoes/estado`: resumo dos cofres, chaves e proxies visíveis.
+async fn estado_integracoes(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let (q, _) = quem(&srv, &ident, &cred, &cab, None).await?;
+    conferir(&q.ctx, TipoOperacaoC5::Leitura, false)?;
+    let cofres = q
+        .nucleo
+        .c5
+        .listar_cofres_visiveis(&q.ctx, &q.ator.pessoa)
+        .await
+        .map_err(erro_c5)?;
+    let chaves = q
+        .nucleo
+        .c5
+        .listar_chaves_visiveis(&q.ctx, &q.ator.pessoa)
+        .await
+        .map_err(erro_c5)?;
+    let proxies_ativos: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM proxies_conectados WHERE habilitado = 1")
+            .fetch_one(q.nucleo.pool_nucleo())
+            .await
+            .unwrap_or(0);
+    let res = json!({
+        "ok": true,
+        "cofres_qtd": cofres.len(),
+        "chaves_qtd": chaves.len(),
+        "proxies_ativos_qtd": proxies_ativos,
+        "integracoes": [
+            {
+                "id": "cofre_local",
+                "nome": "Cofre de segredos",
+                "estado": "ativo",
+                "total": cofres.len(),
+            },
+            {
+                "id": "chaves_servico",
+                "nome": "Chaves cadastradas",
+                "estado": if chaves.is_empty() { "vazio" } else { "ativo" },
+                "total": chaves.len(),
+            },
+            {
+                "id": "proxies",
+                "nome": "Proxies conectados",
+                "estado": if proxies_ativos > 0 { "ativo" } else { "sem_proxies" },
+                "total": proxies_ativos,
+            },
+        ],
+        "atualizado_em": agora_s(),
+    });
+    Ok(resposta(StatusCode::OK, res))
 }
 
 /// Área (C5-04 passo 6: membro sem área → 403 sem oráculo) e a varredura dela.

@@ -181,6 +181,147 @@ pub fn chave_item(e: &Escuta) -> String {
     }
 }
 
+/// Linha devolvida em `GET /api/v1/rede/conexoes`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConexaoRedeProc {
+    pub proto: &'static str,
+    pub local: String,
+    pub remoto: String,
+    pub estado: &'static str,
+    pub processo: Option<String>,
+}
+
+/// Mascara IP remoto em `/24` (IPv4) ou `/48` (IPv6).
+pub fn mascarar_ip_remoto(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, c, _] = v4.octets();
+                return format!("{a}.{b}.{c}.0/24");
+            }
+            let [g0, g1, g2, ..] = v6.segments();
+            format!("{g0:x}:{g1:x}:{g2:x}::/48")
+        }
+    }
+}
+
+/// Formata `ip:porta` ou `[ip]:porta` para exibição.
+pub fn formatar_ip_porta(ip: IpAddr, porta: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}:{porta}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{porta}"),
+    }
+}
+
+fn traduzir_estado_proc(proto: &str, st: &str) -> &'static str {
+    if proto == "udp" {
+        return match st {
+            "01" => "ESTAB",
+            "07" => "UNCONN",
+            _ => "OUTRO",
+        };
+    }
+    match st {
+        "01" => "ESTAB",
+        "02" => "SYN_SENT",
+        "03" => "SYN_RECV",
+        "04" => "FIN_WAIT1",
+        "05" => "FIN_WAIT2",
+        "06" => "TIME_WAIT",
+        "07" => "CLOSE",
+        "08" => "CLOSE_WAIT",
+        "09" => "LAST_ACK",
+        "0A" => "LISTEN",
+        "0B" => "CLOSING",
+        _ => "OUTRO",
+    }
+}
+
+/// Lê conexões de um texto no formato `/proc/net/{tcp,tcp6,udp,udp6}`.
+pub fn ler_conexoes_texto(
+    texto: &str,
+    proto: &'static str,
+    v6: bool,
+    completo: bool,
+    max: usize,
+) -> (Vec<ConexaoRedeProc>, bool) {
+    let mut out = Vec::new();
+    let mut truncado = false;
+    for l in texto.lines().skip(1) {
+        let mut cols = l.split_whitespace();
+        let _sl = cols.next();
+        let (Some(loc), Some(rem), Some(st)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let (Some((ip_l, p_l)), Some((ip_r, p_r))) =
+            (endereco_do_proc(loc, v6), endereco_do_proc(rem, v6))
+        else {
+            continue;
+        };
+        if out.len() >= max {
+            truncado = true;
+            break;
+        }
+        let remoto = if ip_r.is_unspecified() && p_r == 0 {
+            "—".to_owned()
+        } else if completo {
+            formatar_ip_porta(ip_r, p_r)
+        } else {
+            mascarar_ip_remoto(ip_r)
+        };
+        out.push(ConexaoRedeProc {
+            proto,
+            local: formatar_ip_porta(ip_l, p_l),
+            remoto,
+            estado: traduzir_estado_proc(proto, st),
+            processo: None,
+        });
+    }
+    (out, truncado)
+}
+
+/// Lê as conexões ativas diretamente de `/proc/net/{tcp,tcp6,udp,udp6}` sob `raiz_proc(srv)`.
+pub async fn ler_conexoes_proc(
+    srv: &Srv,
+    completo: bool,
+) -> Result<(Vec<ConexaoRedeProc>, bool), String> {
+    let lidos = ler_varios(
+        raiz_proc(srv),
+        &["net/tcp", "net/tcp6", "net/udp", "net/udp6"],
+    )
+    .await;
+    if lidos.iter().all(Option::is_none) {
+        return Err("rede.proc_ilegivel".to_owned());
+    }
+    let fontes = [
+        ("tcp", false, lidos.first().and_then(Option::as_deref)),
+        ("tcp6", true, lidos.get(1).and_then(Option::as_deref)),
+        ("udp", false, lidos.get(2).and_then(Option::as_deref)),
+        ("udp6", true, lidos.get(3).and_then(Option::as_deref)),
+    ];
+    let mut todas = Vec::new();
+    let mut truncado = false;
+    for (proto, v6, txt_opt) in fontes {
+        let Some(txt) = txt_opt else { continue };
+        let falta = MAX_ITENS.saturating_sub(todas.len());
+        if falta == 0 {
+            truncado = true;
+            break;
+        }
+        let (itens, cortou) = ler_conexoes_texto(txt, proto, v6, completo, falta);
+        todas.extend(itens);
+        if cortou {
+            truncado = true;
+            break;
+        }
+    }
+    Ok((todas, truncado))
+}
+
 /// Desfaz [`chave_item`]: `(proto, endereço, porta)`.
 pub fn partes_da_chave(chave: &str) -> Option<(&str, &str, u16)> {
     let (proto, resto) = chave.split_once('/')?;
@@ -613,5 +754,23 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert_eq!(partes_da_chave("udp/[::]:53"), Some(("udp", "::", 53)));
         assert_eq!(partes_da_chave("lixo"), None);
         assert_eq!(faixa_efemera("lixo"), (32_768, 60_999));
+    }
+
+    #[test]
+    fn ler_conexoes_mascara_remoto_e_suporta_completo() {
+        let (mascarado, trunc_m) = ler_conexoes_texto(TCP, "tcp", false, false, 100);
+        assert!(!trunc_m);
+        assert_eq!(mascarado.len(), 3);
+        assert_eq!(mascarado[0].estado, "LISTEN");
+        assert_eq!(mascarado[0].remoto, "—");
+        assert_eq!(mascarado[2].local, "10.0.0.5:443");
+        assert_eq!(mascarado[2].remoto, "10.0.0.0/24");
+        assert_eq!(mascarado[2].estado, "ESTAB");
+
+        let (completo, _) = ler_conexoes_texto(TCP, "tcp", false, true, 100);
+        assert_eq!(completo[2].remoto, "10.0.0.1:50000");
+
+        let mask_v6 = mascarar_ip_remoto("2001:db8:abcd:1234::1".parse::<IpAddr>().unwrap());
+        assert_eq!(mask_v6, "2001:db8:abcd::/48");
     }
 }

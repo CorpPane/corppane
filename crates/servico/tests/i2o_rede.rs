@@ -27,11 +27,9 @@ use tokio::net::TcpStream;
 /// Rotas que seguem em `501 servidor.nao_ligado` para o administrador (Nível 3 ou ajudante),
 /// com o corpo mínimo que passa da validação anterior ao `501`.
 const AINDA_501: &[(&str, &str, Option<&str>)] = &[
-    ("GET", "/api/v1/rede/conexoes", None),
     ("POST", "/api/v1/config/rede/portas", None),
     ("DELETE", "/api/v1/config/rede/portas/{id}", None),
     ("PUT", "/api/v1/config/rede/banda/classes", None),
-    ("GET", "/api/v1/config/rede/unidades", None),
     ("PUT", "/api/v1/config/rede/unidades", None),
 ];
 
@@ -461,6 +459,21 @@ async fn rotas_ainda_501_para_o_administrador() {
         assert_eq!(r.status, 501, "{m} {c}: {:?}", r.json());
         assert_eq!(r.codigo(), "servidor.nao_ligado", "{m} {c}");
     }
+
+    // `GET /api/v1/rede/conexoes` e `GET /api/v1/config/rede/unidades` agora respondem 200.
+    let rc = ler(&a, TOK_ADM, "/api/v1/rede/conexoes").await;
+    assert_eq!(rc.status, 200, "{:?}", rc.json());
+    assert_eq!(rc.json()["ok"], true);
+    assert!(rc.json()["conexoes"].is_array());
+
+    let ru = ler(&a, TOK_ADM, "/api/v1/config/rede/unidades").await;
+    assert_eq!(ru.status, 200, "{:?}", ru.json());
+    assert_eq!(ru.json()["ok"], true);
+    assert!(
+        ru.json()["unidades"]
+            .as_array()
+            .is_some_and(|u| !u.is_empty())
+    );
 }
 
 // ------------------------------------------------------------ alterações em duas fases

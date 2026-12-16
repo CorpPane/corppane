@@ -1408,7 +1408,7 @@ async fn chaves_soltas_e_descoberta_devolvem_so_nomes() {
     let r = pedir(p, "GET", soltas, &[], None).await;
     assert_eq!(r.status, 401);
 
-    // INT-02 continua no esqueleto.
+    // INT-02 retorna resumo vivo de cofres, chaves e proxies.
     let r = pedir(
         p,
         "GET",
@@ -1417,6 +1417,10 @@ async fn chaves_soltas_e_descoberta_devolvem_so_nomes() {
         None,
     )
     .await;
-    assert_eq!(r.status, 501);
-    assert_eq!(r.codigo(), "servidor.nao_ligado");
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let vj = r.json();
+    assert_eq!(vj["ok"], true);
+    assert!(vj["cofres_qtd"].is_u64());
+    assert!(vj["chaves_qtd"].is_u64());
+    assert!(vj["integracoes"].is_array());
 }

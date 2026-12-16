@@ -1029,7 +1029,10 @@ async fn i2n_warp_operacoes_nao_executam_e_param_em_501() {
         None,
     )
     .await;
-    assert_eq!(r.status, 501);
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    let wt = r.json();
+    assert!(wt["conectado"].is_boolean());
+    assert_eq!(wt["bind_porta"], 40100);
     let r = pedir(
         amb.porta,
         "PUT",

@@ -21,11 +21,8 @@ use servico::config::AreaConfig;
 
 const DOMINIO_PUB: &str = "pub.exemplo-pub.invalid";
 
-/// Rotas que seguem em `501 servidor.nao_ligado` (ajudante, snapshot). Z7: as de Nível 3 e o
-/// `DELETE /publicados/{slug}` saíram daqui (cobertas em `z7_c4.rs`); `POST /publicados/{slug}/ligar`
-/// e `POST /publicados/{slug}/republicar` saíram nas fatias da cópia (cobertas em
-/// `c4_ligar_republicar.rs`).
-const AINDA_501: &[(&str, &str)] = &[("GET", "/api/v1/apps/{app}/registros")];
+/// Rotas que seguem em `501 servidor.nao_ligado` (ajudante, snapshot).
+const AINDA_501: &[(&str, &str)] = &[];
 
 fn idem(n: &str) -> (&'static str, String) {
     ("Idempotency-Key", format!("i2d-{n}-0123456789"))
@@ -247,6 +244,35 @@ async fn i2d_publicacoes_e_chaves_so_nomes_para_quem_administra() {
             .await
             .status,
         404
+    );
+
+    assert_eq!(
+        ler(&a, TOK_ANA, "/api/v1/apps/demo/registros").await.status,
+        403
+    );
+    assert_eq!(
+        ler(&a, TOK_SVC, "/api/v1/apps/demo/registros").await.status,
+        403
+    );
+    assert_eq!(
+        ler(&a, TOK_ADM, "/api/v1/apps/nao-existe/registros")
+            .await
+            .status,
+        404
+    );
+    let r = ler(&a, TOK_ADM, "/api/v1/apps/demo/registros?linhas=50").await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let vj = r.json();
+    assert_eq!(vj["ok"], true);
+    assert_eq!(vj["slug"], "demo");
+    assert!(vj["linhas"].is_array());
+    assert!(vj["texto"].is_string());
+    let r = ler(&a, TOK_ADM, "/api/v1/apps/demo/registros?formato=texto").await;
+    assert_eq!(r.status, 200);
+    let ct = r.h("content-type").unwrap_or_default();
+    assert!(
+        ct.starts_with("text/plain"),
+        "esperava text/plain, veio {ct}"
     );
 
     assert_eq!(

@@ -2195,8 +2195,8 @@ async fn warp_config(
     .await
 }
 
-/// `POST …/proxy/warp/testar`: administrador + pessoa. A sonda sai pela rede da máquina
-/// (`socks5h://127.0.0.1:<porta>`): esta rota não a executa e para em `501`.
+/// `POST …/proxy/warp/testar`: administrador + pessoa. Executa sonda real via SOCKS5h
+/// loopback configurado (`127.0.0.1:<porta>`), retornando `200` com `{ ok, conectado, ... }`.
 async fn warp_testar(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -2207,7 +2207,15 @@ async fn warp_testar(
     let q = quem_mutacao(&srv, &ident, &cred, &cab).await?;
     q.exigir_admin()?;
     exigir_corpo_vazio(&corpo)?;
-    Err(erro_nao_ligado())
+    let cfg = match q.rep().obter_config_warp_admin(&q.a7).await {
+        Ok(c) => c,
+        Err(e) if e.status == 404 => q.rep().garantir_config_warp(agora_s()).await.map_err(e7)?,
+        Err(e) => return Err(e7(e)),
+    };
+    let res =
+        crate::proxies_rotas::sondar_socks5h_local(&cfg.bind_host, cfg.bind_porta, &cfg.url_sonda)
+            .await;
+    Ok(resposta(StatusCode::OK, res))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
