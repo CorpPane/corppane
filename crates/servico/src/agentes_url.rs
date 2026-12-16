@@ -350,7 +350,7 @@ pub fn validar_formato_chave_api(
                 return Err("prefixo_xai_invalido");
             }
         }
-        ("opencode", "gemini" | "google") => {
+        ("gemini", "" | "google" | "gemini") | ("opencode", "gemini" | "google") => {
             if !valor.starts_with("AIza") || valor.len() < 20 {
                 return Err("prefixo_gemini_invalido");
             }

@@ -105,7 +105,7 @@ pub const USO_OPERAR: &str = "uso:
   servico operar <grupo> <ação> (--config <arquivo.toml> | --soquete <caminho>) --pessoa <id> [campos] [--ensaiar] [--json]
 
   servico operar rotina pausar|ligar --slug <slug>
-  servico operar conta importar --provedor <claude|antigravity> --no <no_id> --caminho <pasta> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
+  servico operar conta importar --provedor <claude|antigravity|codex|grok|gemini|opencode> --no <no_id> --caminho <pasta> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
   servico operar conta adotar --no <no_id> --perfil <perfil> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
   servico operar scripts aprovar (--item <item_id> | --lote <0-3>)
   servico operar scripts chaves --item <item_id> --chaves NOME[,OUTRO]   (script ou gate_cmd de rotina: grava chaves_refs e reaprova)

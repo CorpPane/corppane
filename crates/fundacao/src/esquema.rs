@@ -838,7 +838,21 @@ pub const SQL_NUCLEO_MCP_EXTERNO: &str = include_str!(concat!(
     arquivo_migracao_mcp_externo_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO;
+// Habilita contas Gemini removendo o gatilho legado da 050.
+macro_rules! arquivo_migracao_habilitar_gemini_nucleo {
+    () => {
+        "111-habilitar-gemini-contas.sql"
+    };
+}
+/// Versão (`user_version`) após remover `trg_ag_contas_gemini_desligado` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO: u32 = 111;
+pub const NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO: &str = arquivo_migracao_habilitar_gemini_nucleo!();
+pub const SQL_NUCLEO_HABILITAR_GEMINI: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_habilitar_gemini_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -892,6 +906,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO,
     NOME_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO,
     NOME_MIGRACAO_MCP_EXTERNO_NUCLEO,
+    NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1138,6 +1153,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO,
         nome: NOME_MIGRACAO_MCP_EXTERNO_NUCLEO,
         sql: SQL_NUCLEO_MCP_EXTERNO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
+        nome: NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
+        sql: SQL_NUCLEO_HABILITAR_GEMINI,
     },
 ];
 

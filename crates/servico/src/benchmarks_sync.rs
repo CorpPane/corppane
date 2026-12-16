@@ -30,7 +30,7 @@ use nucleo_fundacao::ssrf::{
 use crate::api::ErroApi;
 use crate::nucleo::{NucleoDominio, estado::ConectorTlsPinado, recusa_para_erro};
 
-const TAMANHO_LOTE_KAGGLE: usize = 4;
+const TAMANHO_LOTE_KAGGLE: usize = 6;
 const TIMEOUT_BENCHMARK_MS: u64 = 12_000;
 const MAX_CORPO_BENCHMARK_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT_BENCHMARK: &str = "CorpPane-Benchmarks/1.0";

@@ -896,22 +896,21 @@ pub async fn listar_contas(
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-        let (ligado, motivo_desligado, tipos_aceitos, forma_login) = if prov == "gemini" {
-            (false, Some("desligado_por_decisao"), vec![], None)
-        } else if let Some(e) = cat.entrada(prov) {
-            if e.desligada.is_some() {
-                (
-                    false,
-                    Some("entrada_desligada"),
-                    e.tipos_c10(),
-                    e.forma_login(),
-                )
+        let (ligado, motivo_desligado, tipos_aceitos, forma_login) =
+            if let Some(e) = cat.entrada(prov) {
+                if e.desligada.is_some() {
+                    (
+                        false,
+                        Some("entrada_desligada"),
+                        e.tipos_c10(),
+                        e.forma_login(),
+                    )
+                } else {
+                    (true, None, e.tipos_c10(), e.forma_login())
+                }
             } else {
-                (true, None, e.tipos_c10(), e.forma_login())
-            }
-        } else {
-            (false, Some("sem_entrada"), vec![], None)
-        };
+                (false, Some("sem_entrada"), vec![], None)
+            };
 
         // M9 (revisão R1) / C10-22.4: exatamente os 6 valores fechados:
         // `nao_instalado`, `conectado_propria`, `conectado_time`, `login_vencido`,

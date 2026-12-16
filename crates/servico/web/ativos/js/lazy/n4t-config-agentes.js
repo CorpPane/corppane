@@ -17,7 +17,7 @@ import {
   tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
-import { comSimbolo } from './simbolos-agentes.js';
+import { comSimbolo, nomeDoAgente } from './simbolos-agentes.js';
 import { blocoGithub } from './login-cli.js';
 
 const ROTA = '/api/v1/config/agentes';
@@ -31,12 +31,21 @@ const ESTRATEGIAS_FILA = [
 ];
 const ROT_GRUPO = {
   padrao: 'cota única',
+  codex: 'Codex',
+  grok: 'Grok',
   gemini: 'Gemini',
   claude_gpt: 'Claude/GPT',
   google_ai_plan: 'Google AI Ultra (piloto)',
   google_api: 'Gemini API',
   opencode: 'OpenCode',
   lyber: 'Lyber',
+};
+const DICA_CHAVE_API = {
+  claude: 'Formato esperado: chave Anthropic começando com sk-ant-…',
+  codex: 'Formato esperado: chave OpenAI começando com sk-…',
+  grok: 'Formato esperado: chave xAI começando com xai-…',
+  gemini: 'Formato esperado: chave Google AI / Gemini começando com AIza…',
+  opencode: 'Chave da variante selecionada (Gemini começa com AIza…).',
 };
 const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
@@ -336,11 +345,17 @@ export class PainelAgentes {
     const admin = souAdminPessoa();
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
+    const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
+    const semProvaSet = new Set(lista(d.provedores_sem_prova_no_no).map((x) => `${txt(x.provedor)}:${txt(x.no_id)}`));
     let provedor = txt(ligados[0].provedor);
     let tipo = 'login_assinatura';
     let escopo = 'pessoal';
     const nos = nosDaPessoa(null, d);
-    const selProv = seletor('Agente', ligados.map((a) => [txt(a.provedor), txt(a.provedor)]), provedor);
+    const selProv = seletor('Agente', ligados.map((a) => {
+      const p = txt(a.provedor);
+      const nome = nomeDoAgente(p);
+      return [p, nome === p ? p : `${nome} (${p})`];
+    }), provedor);
     const selNo = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
     const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
     const selVariante = seletor('Provedor da chave', [
@@ -350,31 +365,57 @@ export class PainelAgentes {
     ], 'gemini');
     const blocoVariante = h('label.rotulo', { hidden: true, 'data-bloco': 'variante' }, 'Provedor da chave', selVariante);
     const seg = campoSegredo('Chave de API');
+    const dicaChave = h('p.apoio', { hidden: true, 'data-bloco': 'dica-chave' });
     const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
-    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, avisoCobranca(ciente));
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, dicaChave, avisoCobranca(ciente));
+    const blocoSemProva = h('p.apoio', { hidden: true, 'data-bloco': 'aviso-prova' },
+      'Assinatura neste agente pede "Rodar prova de isolamento" na máquina escolhida antes de conectar. Com chave de API já entra direto.');
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
     const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
+    const segTipo = segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta');
     const atualizarVisibilidade = () => {
+      const info = porProv.get(provedor) || {};
+      const aceitos = lista(info.tipos_aceitos);
+      const aceitaAssinatura = !aceitos.length || aceitos.includes('login_assinatura');
+      const aceitaChave = !aceitos.length || aceitos.includes('chave_api');
+      const btAssin = segTipo.querySelector('[data-valor="login_assinatura"]');
+      const btChave = segTipo.querySelector('[data-valor="chave_api"]');
+      if (btAssin) btAssin.hidden = !aceitaAssinatura;
+      if (btChave) btChave.hidden = !aceitaChave;
+      if (tipo === 'chave_api' && !aceitaChave && aceitaAssinatura) {
+        tipo = 'login_assinatura';
+        if (btAssin) btAssin.setAttribute('aria-checked', 'true');
+        if (btChave) btChave.setAttribute('aria-checked', 'false');
+      } else if (tipo === 'login_assinatura' && !aceitaAssinatura && aceitaChave) {
+        tipo = 'chave_api';
+        if (btAssin) btAssin.setAttribute('aria-checked', 'false');
+        if (btChave) btChave.setAttribute('aria-checked', 'true');
+      }
       blocoChave.hidden = tipo !== 'chave_api';
       blocoVariante.hidden = !(tipo === 'chave_api' && provedor === 'opencode');
+      const dica = DICA_CHAVE_API[provedor] || '';
+      dicaChave.textContent = dica;
+      dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
+      blocoSemProva.hidden = !(tipo === 'login_assinatura' && semProvaSet.has(`${provedor}:${selNo.value}`));
     };
     selProv.addEventListener('change', () => { provedor = selProv.value; atualizarVisibilidade(); });
+    selNo.addEventListener('change', () => atualizarVisibilidade());
     atualizarVisibilidade();
     dialogoForm({
       titulo: 'Adicionar conta',
       rotuloOk: 'Conectar',
       corpo: [
         h('label.rotulo', 'Agente', selProv),
-        h('label.rotulo', 'Forma', segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta')),
+        h('label.rotulo', 'Forma', segTipo),
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
         h('label.rotulo', 'Apelido', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
-        blocoPiloto, blocoChave, blocoRisco,
+        blocoSemProva, blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
         if (!apelido.value.trim()) throw 'Informe um apelido.';
