@@ -3659,6 +3659,10 @@ impl ServicoEquipe {
     ///  C6: o agente de `origem` só alcança conversa da mesma área efetiva (a que o
     /// funcionário dele alcança nesta conversa); com `so_descendente`, só sub chat que ela
     /// abriu (direto ou por um sub chat dela). A pessoa, pela tela, não passa por aqui.
+    ///
+    /// `so_descendente` é do `parar`, que interrompe o turno de lá. O `mandar` e o `ler` ficam
+    /// na área: o `ler` não muda nada no alvo, e o `mandar` com `espera_resposta` já traz a
+    /// resposta de qualquer conversa da área.
     pub async fn exigir_alcance(
         &self,
         origem: &ConversaResumo,
@@ -3674,7 +3678,7 @@ impl ServicoEquipe {
         }
         if so_descendente && !self.descende_de(&alvo.email, alvo.id, origem.id).await? {
             return Err(Recusa::proibido(
-                "Só dá pra ler ou parar sub chat que esta conversa abriu (direto ou por um sub chat dela). As outras, só a pessoa, na tela.",
+                "Só dá pra parar sub chat que esta conversa abriu (direto ou por um sub chat dela). As outras, só a pessoa para, na tela.",
             ));
         }
         Ok(())
