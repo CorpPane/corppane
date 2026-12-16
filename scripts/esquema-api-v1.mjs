@@ -59,6 +59,23 @@ const paths = {
   '/api/v1/mcp/tokens/{id}/revogar': {
     post: { summary: 'Revoga token MCP externo', parameters: [p('id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, id: str, revogado_em: int, ja_revogado: bool }, ['ok', 'id', 'revogado_em'])), ...erros(400, 401, 403, 404, 503) } },
   },
+  '/api/v1/conexoes/proxies': {
+    get: { summary: 'Lista proxies conectados, resumo, saídas nativas e túneis ativos', responses: { 200: ok(obj({ ok: { const: true }, proxies: { type: 'array', items: { type: 'object' } }, resumo: { type: 'object' }, warp: { type: 'object' }, nos_proxy: { type: 'array' }, tuneis_ativos: { type: 'array' }, usos_recentes: { type: 'array' } }, ['ok', 'proxies', 'resumo'])), ...erros(401, 403, 503) } },
+    post: { summary: 'Adiciona um proxy conectado', parameters: [{ name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }, { name: 'Idempotency-Key', in: 'header', required: true, schema: str }], requestBody: corpo(obj({ nome: str, slug: str, protocolo: str, host: str, porta: int, url_atalho: str, usuario: str, senha: str, origem: str, regiao: str, pais: str, notas: str, habilitado: bool, permitir_agentes: bool, padrao: bool, testar_agora: bool }, ['nome'])), responses: { 201: ok(obj({ ok: { const: true }, proxy: { type: 'object' }, sonda: any }, ['ok', 'proxy'])), ...erros(400, 401, 403, 409, 503) } },
+  },
+  '/api/v1/conexoes/proxies/testar-todos': {
+    post: { summary: 'Executa sonda em todos os proxies habilitados', parameters: [{ name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, resultados: { type: 'array' }, resumo: { type: 'object' } }, ['ok', 'resultados', 'resumo'])), ...erros(400, 401, 403, 503) } },
+  },
+  '/api/v1/conexoes/proxies/{id}': {
+    patch: { summary: 'Atualiza configuração ou estado de um proxy', parameters: [p('id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], requestBody: corpo(obj({ nome: str, protocolo: str, host: str, porta: int, usuario: str, senha: str, limpar_senha: bool, origem: str, regiao: str, pais: str, notas: str, habilitado: bool, permitir_agentes: bool, padrao: bool }, [])), responses: { 200: ok(obj({ ok: { const: true }, proxy: { type: 'object' } }, ['ok', 'proxy'])), ...erros(400, 401, 403, 404, 503) } },
+    delete: { summary: 'Remove proxy conectado', parameters: [p('id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, id: str }, ['ok', 'id'])), ...erros(400, 401, 403, 404, 503) } },
+  },
+  '/api/v1/conexoes/proxies/{id}/testar': {
+    post: { summary: 'Executa sonda de saúde e IP de saída em um proxy', parameters: [p('id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, resultado: { type: 'object' }, proxy: { type: 'object' } }, ['ok', 'resultado', 'proxy'])), ...erros(400, 401, 403, 404, 503) } },
+  },
+  '/api/v1/conexoes/proxies/tuneis/{tunel_id}': {
+    delete: { summary: 'Encerra túnel loopback ativo de proxy', parameters: [p('tunel_id'), { name: 'X-Nucleo-Acao', in: 'header', required: true, schema: { type: 'string', const: '1' } }], responses: { 200: ok(obj({ ok: { const: true }, tunel_id: str }, ['ok', 'tunel_id'])), ...erros(400, 401, 403, 404, 503) } },
+  },
 };
 const schemas = {
   Erro: obj({ ok: { const: false }, erro: obj({ codigo: str, mensagem: str, pode_repetir: bool, regra: any, detalhes: any }, ['codigo', 'mensagem', 'pode_repetir']) }, ['ok', 'erro']),

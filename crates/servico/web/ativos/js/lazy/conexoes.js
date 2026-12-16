@@ -16,6 +16,7 @@ export const SUBVISTAS_CONEXOES = [
   ['servidores', 'Servidores'],
   ['computadores', 'Computadores'],
   ['navegadores', 'Navegadores'],
+  ['proxies', 'Proxies'],
   ['conectores', 'Conectores'],
   ['integracoes', 'Integrações'],
   ['nuvem', 'Nuvem'],
@@ -61,9 +62,12 @@ export class VistaConexoes {
     this.boxExtra = h('div.lista.n4t-corpo', { hidden: true });
     this.boxServidores = h('div', { hidden: true });
     this.boxComputadores = h('div.n4t-corpo', { hidden: true });
+    this.boxProxies = h('div.n4t-corpo', { hidden: true });
     this.boxColab = h('div', { hidden: true });
     this.painelComp = null;
     this.compInst = null;
+    this.painelProxies = null;
+    this.proxiesInst = null;
     this.painelColab = null;
     this.colabInst = null;
     this.contadorColab = 0;
@@ -92,6 +96,7 @@ export class VistaConexoes {
       this.boxMaquinas,
       this.boxServidores,
       this.boxComputadores,
+      this.boxProxies,
       this.boxColab,
       this.boxExtra,
     );
@@ -104,6 +109,7 @@ export class VistaConexoes {
       limpar(this.boxExtra);
       this.limparServidores();
       this.limparComputadores();
+      this.limparProxies();
       this.limparColab();
       if (this.subvista !== 'parear' && vistaVisivel(this.raiz)) this.renderExtra();
     });
@@ -113,6 +119,7 @@ export class VistaConexoes {
       limpar(this.boxExtra);
       this.limparServidores();
       this.limparComputadores();
+      this.limparProxies();
       this.limparColab();
     });
     ouvir('n4t-evento', (ev) => {
@@ -185,15 +192,17 @@ export class VistaConexoes {
     const ehMaq = id === 'parear';
     const ehSrv = id === 'servidores';
     const ehComp = id === 'computadores';
+    const ehProxies = id === 'proxies';
     const ehColab = id === 'colab';
     this.btParear.hidden = !ehMaq && !ehSrv;
     this.boxMaquinas.hidden = !ehMaq;
     this.boxRedeAtalho.hidden = !ehMaq;
     this.boxServidores.hidden = !ehSrv;
     this.boxComputadores.hidden = !ehComp;
+    this.boxProxies.hidden = !ehProxies;
     this.boxColab.hidden = !ehColab;
     if (!ehSrv) this.pararServidores();
-    this.boxExtra.hidden = ehMaq || ehSrv || ehComp || ehColab;
+    this.boxExtra.hidden = ehMaq || ehSrv || ehComp || ehProxies || ehColab;
     if (!vistaVisivel(this.raiz)) return;
     this.carregarContadores();
     if (ehMaq) {
@@ -304,6 +313,28 @@ export class VistaConexoes {
     limpar(this.boxComputadores);
   }
 
+  /** Sub-vista Proxies: só baixa `proxies-painel.js` (e `proxies.css`) no 1º uso. */
+  abrirProxies() {
+    if (this.painelProxies) return this.painelProxies.then((p) => p && p.recarregar());
+    const prom = import('./proxies-painel.js').then(({ montarPainelProxies }) => {
+      if (this.painelProxies !== prom) return null;
+      const inst = montarPainelProxies(this.boxProxies);
+      this.proxiesInst = inst;
+      return inst;
+    });
+    this.painelProxies = prom;
+    prom.catch(() => { if (this.painelProxies === prom) this.painelProxies = null; });
+    return prom;
+  }
+
+  limparProxies() {
+    this.proxiesInst = null;
+    const p = this.painelProxies;
+    this.painelProxies = null;
+    if (p) p.then((x) => x && x.destruir(), () => {});
+    limpar(this.boxProxies);
+  }
+
   /** CONTRATO.md §8.4: a aba Colab só baixa `colab-painel.js` (e `colab.css`) no 1º uso. */
   abrirColab() {
     if (this.painelColab) return this.painelColab.then((p) => p && p.recarregar());
@@ -334,6 +365,7 @@ export class VistaConexoes {
     if (!vistaVisivel(this.raiz)) return;
     if (this.subvista === 'servidores') { this.abrirServidores(); return; }
     if (this.subvista === 'computadores') { this.abrirComputadores(); return; }
+    if (this.subvista === 'proxies') { this.abrirProxies(); return; }
     if (this.subvista === 'colab') { this.abrirColab(); return; }
     if (this.subvista === 'rede') {
       if (!this.rede) this.rede = new PainelUsoRede({ aoMudar: () => { if (vistaVisivel(this.raiz)) this.renderExtra(); }, no: this.noRede });

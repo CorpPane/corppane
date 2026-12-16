@@ -707,6 +707,8 @@ pub struct NucleoDominio {
     pub vinculo_servidores: crate::servidores_rotas::VinculoSrv,
     /// Google Colab GPU/TPU: vínculo tardio ao `Srv` de `orq_colab` e `orq.colab.*`.
     pub vinculo_colab: crate::colab_rotas::VinculoSrv,
+    /// Proxies conectados: vínculo tardio ao `Srv` de `orq_proxies` e `orq.proxies.*`.
+    pub vinculo_proxies: crate::proxies_rotas::VinculoSrv,
     visibilidade_nos: Arc<VisibilidadeNoReal>,
     /// Ponte N2 → SSE (`orq.atualizado` por área, PS-C1), ligada por `conectar_avisos`.
     avisos_tx: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
@@ -1200,6 +1202,7 @@ impl NucleoDominio {
         let vinculo_servidores: crate::servidores_rotas::VinculoSrv =
             Arc::new(std::sync::OnceLock::new());
         let vinculo_colab: crate::colab_rotas::VinculoSrv = Arc::new(std::sync::OnceLock::new());
+        let vinculo_proxies: crate::proxies_rotas::VinculoSrv = Arc::new(std::sync::OnceLock::new());
         // F3: `orq.*` dentro do script vai às mesmas ferramentas do MCP; o `ServidorMcp` nasce
         // mais abaixo e é ligado aqui depois (vínculo fraco, sem ciclo).
         let vinculo_mcp: crate::nucleo::codemode_host::VinculoMcp =
@@ -1626,6 +1629,9 @@ impl NucleoDominio {
                     area_casa: cfg.area_casa.clone(),
                     avisos_tx: Arc::clone(&avisos_tx),
                 })),
+                proxies: Some(Arc::new(crate::proxies_rotas::PortaProxiesMcp {
+                    vinculo: Arc::clone(&vinculo_proxies),
+                })),
                 conectores_diretos: Some(porta_diretos_mcp),
             },
         ));
@@ -1677,6 +1683,7 @@ impl NucleoDominio {
             shell_rapido,
             vinculo_servidores,
             vinculo_colab,
+            vinculo_proxies,
             visibilidade_nos,
             avisos_tx,
             situacao,

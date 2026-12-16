@@ -73,7 +73,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.executar(args: { servidor: string; comando: string; cwd?: string; timeout_s?: number; descricao?: string }): Promise<unknown> // escrita depois de dado externo volta { pendente: true, pedido_permissao }\n",
     "orq.servidor.tarefa(args: { servidor: string; acao: \"iniciar\"|\"ver\"|\"parar\"|\"listar\"; comando?: string; tarefa_id?: string; estado?: string; cursor?: string }): Promise<unknown>\n",
     "orq.servidor.arquivos(args: { servidor: string; acao: \"listar\"|\"stat\"|\"ler\"|\"escrever\"|\"baixar\"|\"enviar\"; caminho: string; conteudo?: string; sobrescrever?: boolean; limite_bytes?: number }): Promise<unknown>\n",
-    "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>"
+    "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>\n",
+    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id)"
 );
 
 fn construir_preludio_sdk() -> String {
@@ -160,6 +161,15 @@ globalThis.orq = Object.freeze({{
     estado: (idOuArgs) => __pedir('colab', 'estado', typeof idOuArgs === 'string' ? {{ execucao_id: idOuArgs }} : (idOuArgs ?? {{}})),
     parar: (args) => __pedir('colab', 'parar', typeof args === 'string' ? {{ execucao_id: args }} : (args ?? {{}})),
     baixar: (args) => __pedir('colab', 'baixar', args ?? {{}}),
+  }}),
+  proxies: Object.freeze({{
+    listar: (filtros = {{}}) => __pedir('proxies', 'listar', filtros ?? {{}}),
+    status: (proxy) => __pedir('proxies', 'status', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
+    testar: (proxy) => __pedir('proxies', 'testar', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
+    requisitar: (args) => __pedir('proxies', 'requisitar', typeof args === 'string' ? {{ url: args }} : (args ?? {{}})),
+    abrir_tunel: (args = {{}}) => __pedir('proxies', 'abrir_tunel', typeof args === 'string' ? {{ proxy: args }} : (args ?? {{}})),
+    listar_tuneis: () => __pedir('proxies', 'listar_tuneis', {{}}),
+    fechar_tunel: (tunelId) => __pedir('proxies', 'fechar_tunel', typeof tunelId === 'string' ? {{ tunel_id: tunelId }} : (tunelId ?? {{}})),
   }}),
   memoria: Object.freeze({{
     buscar: (c, escopo, escopo_id) => __pedir('memoria', 'buscar', typeof c === 'string' ? {{ consulta: c, ...(escopo ? {{ escopo }} : {{}}), ...(escopo_id ? {{ escopo_id }} : {{}}) }} : (c ?? {{}})),

@@ -63,5 +63,6 @@ Também não: entregar pedido da caixa por conta própria (`orq_mandar`, `orq_ab
 - `agendar`: `orq_agendar`, rotina por horário e por evento. `tarefas`: tarefas e tarefa do PC.
 - `equipe`: funcionários, modelo e limite, `orq_equipe`, `orq_falar`, `orq_memoria`. `revisao`: `orq_revisar`.
 - `subchats`: `orq_abrir`, `orq_mandar`, `orq_conversas`, `orq_ler`, `orq_parar`. `escopo`: `orq_escopo`.
-- `drive`, `wiki`, `conectores` (`orq_usar`), `codigo`, `computador`, `nuvem`, `chrome`, `desktop`.
+- `codigo`, `drive`, `wiki`, `conectores` (`orq_usar`), `computador`, `nuvem`, `chrome`, `desktop`.
+- `orq_proxies` (e `orq.proxies` no script): lista status/IP de saída dos proxies conectados (`listar`/`status`), faz requisição HTTP/HTTPS (`requisitar`), testa (`testar`) ou abre túnel loopback local temporário (`abrir_tunel` -> passe `HTTP_PROXY`/`HTTPS_PROXY` pro processo; sem expor senha). Só use quando precisar sair por outro IP ou região.
 - `dados`: pastas, áreas e cuidados. `tela`: menu, "Por ti", Concluídas, aba Subir.

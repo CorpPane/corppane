@@ -65859,8 +65859,8 @@
               }
             }
           },
-          "503": {
-            "description": "S-44: servidor.indisponivel",
+          "429": {
+            "description": "plugin.inspecao_limite (10 por pessoa em 10 min) { retry_after_s }, plugin.estagio_limite (3 estágios vivos por pessoa) { maximo }",
             "content": {
               "application/json": {
                 "schema": {
@@ -65869,8 +65869,8 @@
               }
             }
           },
-          "429": {
-            "description": "plugin.inspecao_limite (10 por pessoa em 10 min) { retry_after_s }, plugin.estagio_limite (3 estágios vivos por pessoa) { maximo }",
+          "503": {
+            "description": "S-44: servidor.indisponivel",
             "content": {
               "application/json": {
                 "schema": {
@@ -66531,8 +66531,8 @@
               }
             }
           },
-          "409": {
-            "description": "pedido em voo com a mesma Idempotency-Key",
+          "404": {
+            "description": "plugin.concessao_inexistente",
             "content": {
               "application/json": {
                 "schema": {
@@ -66541,8 +66541,8 @@
               }
             }
           },
-          "404": {
-            "description": "plugin.concessao_inexistente",
+          "409": {
+            "description": "pedido em voo com a mesma Idempotency-Key",
             "content": {
               "application/json": {
                 "schema": {
@@ -66797,6 +66797,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "plugin.sem_acesso, plugin.desligado, plugin.desligado_na_instalacao { nivel }, serviço, acesso.somente_apps, fora da área",
             "content": {
@@ -66819,16 +66829,6 @@
           },
           "429": {
             "description": "plugin.bilhete_limite { retry_after_s }",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -66892,8 +66892,8 @@
               }
             }
           },
-          "403": {
-            "description": "serviço, acesso.somente_apps, fora da área",
+          "401": {
+            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -66902,8 +66902,8 @@
               }
             }
           },
-          "401": {
-            "description": "sem credencial",
+          "403": {
+            "description": "serviço, acesso.somente_apps, fora da área",
             "content": {
               "application/json": {
                 "schema": {
@@ -66957,6 +66957,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "serviço, acesso.somente_apps, fora da área",
             "content": {
@@ -66969,16 +66979,6 @@
           },
           "404": {
             "description": "plugin.rascunho_inexistente (inexistente ou de outra pessoa, mesma resposta)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67215,6 +67215,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "serviço, acesso.somente_apps",
             "content": {
@@ -67237,16 +67247,6 @@
           },
           "409": {
             "description": "plugin.rascunho_resolvido { estado }",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67290,8 +67290,8 @@
               }
             }
           },
-          "403": {
-            "description": "não é administrador, serviço, acesso.somente_apps",
+          "401": {
+            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67300,8 +67300,8 @@
               }
             }
           },
-          "401": {
-            "description": "sem credencial",
+          "403": {
+            "description": "não é administrador, serviço, acesso.somente_apps",
             "content": {
               "application/json": {
                 "schema": {
@@ -70792,18 +70792,58 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "ok": { "const": true },
-                    "endpoint": { "type": "string" },
-                    "tokens": { "type": "array", "items": { "type": "object" } }
+                    "ok": {
+                      "const": true
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "tokens": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
                   },
-                  "required": ["ok", "endpoint", "tokens"]
+                  "required": [
+                    "ok",
+                    "endpoint",
+                    "tokens"
+                  ]
                 }
               }
             }
           },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       },
       "post": {
@@ -70813,7 +70853,10 @@
             "name": "X-Nucleo-Acao",
             "in": "header",
             "required": true,
-            "schema": { "type": "string", "const": "1" }
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
           }
         ],
         "requestBody": {
@@ -70823,19 +70866,39 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "nome": { "type": "string", "minLength": 1, "maxLength": 80 },
-                  "area_id": { "type": "string" },
+                  "nome": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "area_id": {
+                    "type": "string"
+                  },
                   "escopos": {
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "enum": ["leitura", "conversas", "conhecimento", "entregas", "agenda", "execucao"]
+                      "enum": [
+                        "leitura",
+                        "conversas",
+                        "conhecimento",
+                        "entregas",
+                        "agenda",
+                        "execucao"
+                      ]
                     }
                   },
-                  "expira_em": { "type": "integer" },
-                  "desafio_id": { "type": "string" }
+                  "expira_em": {
+                    "type": "integer"
+                  },
+                  "desafio_id": {
+                    "type": "string"
+                  }
                 },
-                "required": ["nome", "escopos"]
+                "required": [
+                  "nome",
+                  "escopos"
+                ]
               }
             }
           }
@@ -70848,21 +70911,85 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "ok": { "const": true },
-                    "token": { "type": "string" },
-                    "registro": { "type": "object" }
+                    "ok": {
+                      "const": true
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "registro": {
+                      "type": "object"
+                    }
                   },
-                  "required": ["ok", "token", "registro"]
+                  "required": [
+                    "ok",
+                    "token",
+                    "registro"
+                  ]
                 }
               }
             }
           },
-          "400": { "description": "pedido.invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido / auth.nivel3_obrigatorio", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "recurso.conflito", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "400": {
+            "description": "pedido.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido / auth.nivel3_obrigatorio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "recurso.conflito",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -70874,20 +71001,28 @@
             "name": "id",
             "in": "path",
             "required": true,
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "X-Nucleo-Acao",
             "in": "header",
             "required": true,
-            "schema": { "type": "string", "const": "1" }
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
           }
         ],
         "requestBody": {
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "additionalProperties": false }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false
+              }
             }
           }
         },
@@ -70899,21 +71034,898 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "ok": { "const": true },
-                    "id": { "type": "string" },
-                    "revogado_em": { "type": "integer" },
-                    "ja_revogado": { "type": "boolean" }
+                    "ok": {
+                      "const": true
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "revogado_em": {
+                      "type": "integer"
+                    },
+                    "ja_revogado": {
+                      "type": "boolean"
+                    }
                   },
-                  "required": ["ok", "id", "revogado_em"]
+                  "required": [
+                    "ok",
+                    "id",
+                    "revogado_em"
+                  ]
                 }
               }
             }
           },
-          "400": { "description": "pedido.invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "400": {
+            "description": "pedido.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies": {
+      "get": {
+        "summary": "Lista proxies conectados, resumo, saídas nativas e túneis ativos",
+        "responses": {
+          "200": {
+            "description": "Proxies conectados",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "proxies": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "resumo": {
+                      "type": "object"
+                    },
+                    "warp": {
+                      "type": "object"
+                    },
+                    "nos_proxy": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "tuneis_ativos": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "usos_recentes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "proxies",
+                    "resumo"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Cadastra um proxy conectado com senha cifrada no cofre",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "url_atalho": {
+                    "type": "string"
+                  },
+                  "slug": {
+                    "type": "string"
+                  },
+                  "nome": {
+                    "type": "string"
+                  },
+                  "protocolo": {
+                    "type": "string",
+                    "enum": [
+                      "socks5h",
+                      "socks5",
+                      "http",
+                      "https"
+                    ]
+                  },
+                  "host": {
+                    "type": "string"
+                  },
+                  "porta": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "usuario": {
+                    "type": "string"
+                  },
+                  "senha": {
+                    "type": "string"
+                  },
+                  "origem": {
+                    "type": "string",
+                    "enum": [
+                      "manual",
+                      "vps",
+                      "warp",
+                      "no_pc",
+                      "provedor"
+                    ]
+                  },
+                  "regiao": {
+                    "type": "string"
+                  },
+                  "pais": {
+                    "type": "string"
+                  },
+                  "notas": {
+                    "type": "string"
+                  },
+                  "habilitado": {
+                    "type": "boolean"
+                  },
+                  "permitir_agentes": {
+                    "type": "boolean"
+                  },
+                  "padrao": {
+                    "type": "boolean"
+                  },
+                  "testar_agora": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "nome"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Proxy conectado criado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "proxy": {
+                      "type": "object"
+                    },
+                    "sonda": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "proxy"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "proxy.slug_em_uso",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/testar-todos": {
+      "post": {
+        "summary": "Executa sonda em todos os proxies habilitados",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resultado das sondas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultados": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "resumo": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "resultados",
+                    "resumo"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/{id}": {
+      "patch": {
+        "summary": "Atualiza proxy conectado",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nome": {
+                    "type": "string"
+                  },
+                  "protocolo": {
+                    "type": "string",
+                    "enum": [
+                      "socks5h",
+                      "socks5",
+                      "http",
+                      "https"
+                    ]
+                  },
+                  "host": {
+                    "type": "string"
+                  },
+                  "porta": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "usuario": {
+                    "type": "string"
+                  },
+                  "senha": {
+                    "type": "string"
+                  },
+                  "limpar_senha": {
+                    "type": "boolean"
+                  },
+                  "origem": {
+                    "type": "string",
+                    "enum": [
+                      "manual",
+                      "vps",
+                      "warp",
+                      "no_pc",
+                      "provedor"
+                    ]
+                  },
+                  "regiao": {
+                    "type": "string"
+                  },
+                  "pais": {
+                    "type": "string"
+                  },
+                  "notas": {
+                    "type": "string"
+                  },
+                  "habilitado": {
+                    "type": "boolean"
+                  },
+                  "permitir_agentes": {
+                    "type": "boolean"
+                  },
+                  "padrao": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proxy atualizado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "proxy": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "proxy"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove proxy conectado",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proxy removido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "id"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/{id}/testar": {
+      "post": {
+        "summary": "Executa sonda de saúde e IP de saída em um proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resultado da sonda",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultado": {
+                      "type": "object"
+                    },
+                    "proxy": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "resultado",
+                    "proxy"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/tuneis/{tunel_id}": {
+      "delete": {
+        "summary": "Encerra túnel loopback ativo de proxy",
+        "parameters": [
+          {
+            "name": "tunel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Túnel encerrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "tunel_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "tunel_id"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     }

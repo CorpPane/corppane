@@ -88,6 +88,10 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "colab"
         }
+        ("proxies", _) => {
+            args = com_acao(args);
+            "proxies"
+        }
         _ => return None,
     };
     Some((canonica, args))

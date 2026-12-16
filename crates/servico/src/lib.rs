@@ -132,6 +132,7 @@ pub(crate) mod operador_agenda;
 pub mod operador_local;
 pub mod ouvinte;
 pub mod projecao;
+pub mod proxies_rotas;
 pub mod rede_aplicacao;
 pub mod rede_coletor;
 pub mod rede_filtro_l7;
@@ -834,9 +835,12 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
     // Google Colab GPU/TPU efêmera: executor headless, reconciliador anti-órfão e
     // vínculo tardio das portas MCP (`orq_colab`) e Code Mode (`orq.colab.*`).
     colab_rotas::iniciar(&srv);
+    // Proxies conectados, sondas e túneis loopback para os agentes.
+    proxies_rotas::iniciar(&srv);
     if let Some(ref n) = dominio {
         let _ = n.vinculo_servidores.set(Arc::downgrade(&srv));
         let _ = n.vinculo_colab.set(Arc::downgrade(&srv));
+        let _ = n.vinculo_proxies.set(Arc::downgrade(&srv));
     }
     let base = api::rotas(srv.clone());
     let porta = srv.clone();

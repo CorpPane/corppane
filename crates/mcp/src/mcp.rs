@@ -753,6 +753,55 @@ pub fn catalogo_ferramentas_shell_rapido(prefixo: &str) -> Vec<DefinicaoFerramen
 /// está ligado, permanecendo visível em `tools/list` também sob `CatalogoMcp::Indice`.
 pub const FERRAMENTAS_IDEIAS: [&str; 1] = ["ideias"];
 
+/// Nomes canônicos das ferramentas de proxies conectados (`orq_proxies`), fora das 26 e fora
+/// de `FERRAMENTAS_SO_NO_CODIGO`: aparece em `tools/list` quando `ServicosMcp::proxies` está ligado.
+pub const FERRAMENTAS_PROXIES: [&str; 1] = ["proxies"];
+
+/// Ações permitidas em `orq_proxies`.
+pub const ACOES_PROXIES_MCP: [&str; 7] = [
+    "listar",
+    "status",
+    "testar",
+    "requisitar",
+    "abrir_tunel",
+    "listar_tuneis",
+    "fechar_tunel",
+];
+
+/// Catálogo estrito da ferramenta `proxies` (`orq_proxies`), esquema plano sem `anyOf`/`oneOf`.
+pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    vec![def_tool(
+        prefixo,
+        "proxies",
+        "Proxies conectados do CorpPane (listar, status, testar, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel). Credenciais nunca são expostas ao agente.",
+        json!({
+            "type": "object",
+            "properties": {
+                "acao": { "type": "string", "enum": ACOES_PROXIES_MCP },
+                "proxy": { "type": "string", "minLength": 1, "maxLength": 64, "description": "slug ou id do proxy (opcional: escolhe automático/padrão)" },
+                "pais": { "type": "string", "minLength": 2, "maxLength": 2, "description": "código ISO-2 opcional (ex.: BR, US)" },
+                "incluir_indisponiveis": { "type": "boolean" },
+                "url": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "URL http:// ou https:// para acao=\"requisitar\"" },
+                "metodo": { "type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+                "cabecalhos": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "maxLength": 4096 }
+                },
+                "corpo": { "type": "string", "maxLength": 131072 },
+                "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000 },
+                "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144 },
+                "ttl_s": { "type": "integer", "minimum": 60, "maximum": 1800, "description": "TTL em segundos para acao=\"abrir_tunel\" (padrão 300)" },
+                "tunel_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+            },
+            "required": ["acao"],
+            "additionalProperties": false
+        }),
+        false,
+        false,
+        false,
+    )]
+}
+
 /// As 4 ações permitidas em `orq_ideias`.
 pub const ACOES_IDEIAS_MCP: [&str; 4] = ["contexto", "listar", "propor", "atualizar"];
 
@@ -1968,7 +2017,7 @@ pub fn chamada_no_codigo(canonico: &str) -> String {
     match canonico {
         "usar" => "conectores.<slug>.<ferramenta>({...})".to_owned(),
         "fiscal_subidas" => "orq.fiscal.<acao>({...})".to_owned(),
-        "memoria" | "drive" | "wiki" | "rotinas" | "desktop" | "colab" => {
+        "memoria" | "drive" | "wiki" | "rotinas" | "desktop" | "colab" | "proxies" => {
             format!("orq.{canonico}.<acao>({{...}})")
         }
         outro => format!("orq.{outro}({{...}})"),
@@ -2026,6 +2075,8 @@ pub struct ServicosMcp {
     /// Ideias, Rotinas Prontas e Brainstorming Personalizado: a ferramenta
     /// `ideias` (`orq_ideias`) só entra no catálogo e no despacho quando esta porta está ligada.
     pub ideias: Option<Arc<dyn PortaFerramentaMcp>>,
+    /// Proxies conectados: `proxies` (`orq_proxies`) só entra no catálogo e no despacho quando esta porta está ligada.
+    pub proxies: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Conectores no modo direto (ver [`PortaConectoresDiretosMcp`]).
     pub conectores_diretos: Option<Arc<dyn PortaConectoresDiretosMcp>>,
 }
@@ -2240,6 +2291,9 @@ impl ServidorMcp {
         }
         if self.servicos.ideias.is_some() {
             v.extend(catalogo_ferramentas_ideias(&self.cfg.prefixo_ferramenta));
+        }
+        if self.servicos.proxies.is_some() {
+            v.extend(catalogo_ferramentas_proxies(&self.cfg.prefixo_ferramenta));
         }
         if self.cfg.regras_embutidas {
             v.extend(catalogo_ferramentas_regras(&self.cfg.prefixo_ferramenta));
@@ -2668,6 +2722,19 @@ impl ServidorMcp {
             return Ok(mascarar_segredos_mcp(&saida));
         }
 
+        if FERRAMENTAS_PROXIES.contains(&nome_canonico) {
+            let Some(ref porta) = self.servicos.proxies else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            if !args.is_object() {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            }
+            let saida = porta.chamar(nome_canonico, ctx, args).await?;
+            return Ok(mascarar_segredos_mcp(&saida));
+        }
+
         if !TOPICO_DA_FERRAMENTA
             .iter()
             .any(|&(n, _)| n == nome_canonico)
@@ -3045,6 +3112,9 @@ pub fn ferramenta_permitida_externo(nome_canonico: &str, ext: &ContextoExternoMc
         "rotinas" | "ideias" => {
             ext.tem_escopo(EscopoMcpExterno::Leitura) || ext.tem_escopo(EscopoMcpExterno::Agenda)
         }
+        "proxies" => {
+            ext.tem_escopo(EscopoMcpExterno::Leitura) || ext.tem_escopo(EscopoMcpExterno::Execucao)
+        }
         "fiscal_subidas" => {
             ext.tem_escopo(EscopoMcpExterno::Leitura) || ext.tem_escopo(EscopoMcpExterno::Entregas)
         }
@@ -3100,6 +3170,13 @@ pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<Escop
             "contexto" | "listar" => Some(EscopoMcpExterno::Leitura),
             _ => Some(EscopoMcpExterno::Agenda),
         },
+        "proxies" => match acao {
+            "" | "listar" | "status" | "listar_tuneis" => Some(EscopoMcpExterno::Leitura),
+            "testar" | "requisitar" | "abrir_tunel" | "fechar_tunel" => {
+                Some(EscopoMcpExterno::Execucao)
+            }
+            _ => None,
+        },
         "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
         | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
         | "computador" | "nuvem" | "colab" | "codigo" | "usar" => Some(EscopoMcpExterno::Execucao),
@@ -3118,6 +3195,7 @@ pub fn ferramenta_requer_conversa_externo(nome_canonico: &str, args: &Value) -> 
         "regras" | "equipe" | "servidores_listar" | "servidor_sondar" => false,
         "fiscal_subidas" => !matches!(acao, "" | "diagnosticar"),
         "ideias" => !matches!(acao, "contexto" | "listar"),
+        "proxies" => !matches!(acao, "" | "listar" | "status" | "listar_tuneis"),
         _ => true,
     }
 }

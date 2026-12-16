@@ -775,6 +775,14 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
+    // Proxies conectados (`proxies_rotas.rs`): listagem, CRUD, sondas e túneis para agentes.
+    ("GET", "/api/v1/conexoes/proxies"),
+    ("POST", "/api/v1/conexoes/proxies"),
+    ("PATCH", "/api/v1/conexoes/proxies/{id}"),
+    ("DELETE", "/api/v1/conexoes/proxies/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
+    ("POST", "/api/v1/conexoes/proxies/testar-todos"),
+    ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1089,6 +1097,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::c5_ideias::rotas())
         .merge(crate::nuvem_rotas::rotas())
         .merge(crate::mcp_externo::rotas_api_v1())
+        .merge(crate::proxies_rotas::rotas())
 }
 
 // ------------------------------------------------------------ formato

@@ -1086,6 +1086,34 @@
       "dono": "mcp_externo"
     },
     {
+      "op": "GET /api/v1/conexoes/proxies",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "PATCH /api/v1/conexoes/proxies/{id}",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/proxies/{id}",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/{id}/testar",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/testar-todos",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "DELETE /api/v1/conexoes/proxies/tuneis/{tunel_id}",
+      "dono": "proxies_rotas"
+    },
+    {
       "op": "GET /api/v1/por-ti/duvidas",
       "dono": "n3a_por_ti"
     },

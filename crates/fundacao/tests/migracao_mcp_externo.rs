@@ -17,7 +17,9 @@ const SHA_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 
 #[tokio::test]
 async fn migracao_110_cria_tabela_indices_e_gatilho() -> Res {
-    assert_eq!(VERSAO_ESQUEMA_NUCLEO, 110);
+    const {
+        assert!(VERSAO_ESQUEMA_NUCLEO >= VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO);
+    }
     assert_eq!(VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO, 110);
 
     let m = MIGRACOES_NUCLEO
@@ -198,6 +200,6 @@ async fn migracao_110_sobe_de_109_para_110() -> Res {
     let versao: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&b_110.pool)
         .await?;
-    assert_eq!(versao, 110);
+    assert_eq!(versao, i64::from(VERSAO_ESQUEMA_NUCLEO));
     Ok(())
 }
