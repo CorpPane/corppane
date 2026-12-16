@@ -560,6 +560,8 @@ impl MaquinaTurnoReal {
     pub fn restaurar_persistido(
         &mut self,
         est: &EstadoPersistidoTurno,
+        permissoes_pendentes: usize,
+        perguntas_pendentes: usize,
         agora: Instant,
         agora_utc: OffsetDateTime,
     ) {
@@ -567,6 +569,8 @@ impl MaquinaTurnoReal {
         self.turno_espontaneo = est.turno_espontaneo;
         self.prompt_rpc_concluido = est.prompt_rpc_concluido;
         self.pedido_rpc_aberto = matches!(est.fase_turno_real, FaseTurnoReal::RpcAtivo);
+        self.permissoes_pendentes = permissoes_pendentes;
+        self.perguntas_pendentes = perguntas_pendentes;
         self.ferramentas_abertas.clear();
         for f in &est.ferramentas_abertas {
             let decorrido = calcular_decorrido_seguro(&f.aberta_em_utc, agora_utc);
@@ -600,7 +604,11 @@ impl MaquinaTurnoReal {
         self.passo_modelo_ativo = false;
         self.ultima_atividade_modelo = None;
         self.sossego_desde = match self.fase {
-            FaseTurnoReal::JanelaSossego => Some(agora),
+            FaseTurnoReal::JanelaSossego if !self.permissao_ou_pergunta_pendente() => Some(agora),
+            FaseTurnoReal::JanelaSossego => {
+                self.fase = FaseTurnoReal::AguardandoPassos;
+                None
+            }
             FaseTurnoReal::AguardandoPassos
                 if self.ferramentas_abertas.is_empty()
                     && !self.permissao_ou_pergunta_pendente() =>
@@ -1500,5 +1508,57 @@ mod testes {
             m.ao_pedaco_modelo(t),
             EfeitoEvento::TetoEspontaneosAtingido { teto: 3 }
         );
+    }
+
+    #[test]
+    fn bf01_restaurar_persistido_com_interacao_pendente_impede_janela_sossego() {
+        let t0 = Instant::now();
+        let agora_utc = OffsetDateTime::now_utc();
+
+        // Caso 1: adotado em AguardandoPassos sem ferramentas, mas com permissão pendente -> não entra em JanelaSossego.
+        let est_ag = EstadoPersistidoTurno {
+            fase_turno_real: FaseTurnoReal::AguardandoPassos,
+            ferramentas_abertas: Vec::new(),
+            ferramentas_em_segundo_plano: Vec::new(),
+            turno_espontaneo: false,
+            prompt_rpc_concluido: true,
+        };
+        let mut m1 = MaquinaTurnoReal::nova(cfg_curta());
+        m1.restaurar_persistido(&est_ag, 1, 0, t0, agora_utc);
+        assert_eq!(m1.fase(), FaseTurnoReal::AguardandoPassos);
+        assert!(m1.permissao_ou_pergunta_pendente());
+        assert!(
+            m1.avancar_tempo(t0 + Duration::from_secs(5), "2026-12-01T00:00:05Z")
+                .is_empty()
+        );
+        assert_eq!(m1.fase(), FaseTurnoReal::AguardandoPassos);
+
+        // Quando a permissão fecha, arma JanelaSossego e conclui depois do prazo.
+        let t1 = t0 + Duration::from_secs(5);
+        m1.ao_interacao_encerrada(false, t1);
+        assert_eq!(m1.fase(), FaseTurnoReal::JanelaSossego);
+        let evs = m1.avancar_tempo(t1 + Duration::from_millis(500), "2026-12-01T00:00:06Z");
+        assert!(matches!(
+            evs.as_slice(),
+            [EventoTemporizador::FecharTurnoFim { .. }]
+        ));
+
+        // Caso 2: estado salvo era JanelaSossego, mas há pergunta pendente restaurada -> sai para AguardandoPassos.
+        let est_js = EstadoPersistidoTurno {
+            fase_turno_real: FaseTurnoReal::JanelaSossego,
+            ferramentas_abertas: Vec::new(),
+            ferramentas_em_segundo_plano: Vec::new(),
+            turno_espontaneo: false,
+            prompt_rpc_concluido: true,
+        };
+        let mut m2 = MaquinaTurnoReal::nova(cfg_curta());
+        m2.restaurar_persistido(&est_js, 0, 1, t0, agora_utc);
+        assert_eq!(m2.fase(), FaseTurnoReal::AguardandoPassos);
+        assert!(
+            m2.avancar_tempo(t0 + Duration::from_secs(5), "2026-12-01T00:00:05Z")
+                .is_empty()
+        );
+        m2.ao_interacao_encerrada(true, t1);
+        assert_eq!(m2.fase(), FaseTurnoReal::JanelaSossego);
     }
 }

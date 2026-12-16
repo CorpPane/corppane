@@ -43,6 +43,13 @@ fn tarefas() -> &'static Mutex<HashMap<String, Vec<AbortHandle>>> {
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn travar_tarefas() -> std::sync::MutexGuard<'static, HashMap<String, Vec<AbortHandle>>> {
+    match tarefas().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 fn prontas() -> &'static Mutex<MapaProntas> {
     static P: OnceLock<Mutex<MapaProntas>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
@@ -167,9 +174,7 @@ pub fn iniciar(m: Arc<Motor>, sessao: &str, servidor: &str) -> std::io::Result<(
     });
     let m3 = m.clone();
     let renovar = tokio::spawn(renovar(m3, chave));
-    tarefas()
-        .lock()
-        .expect("tarefas")
+    travar_tarefas()
         .entry(sessao.to_owned())
         .or_default()
         .extend([aceitar.abort_handle(), renovar.abort_handle()]);
@@ -178,9 +183,7 @@ pub fn iniciar(m: Arc<Motor>, sessao: &str, servidor: &str) -> std::io::Result<(
 
 /// Guarda uma tarefa da sessão para cair junto com as pontes (`parar`).
 pub fn guardar_tarefa(sessao: &str, t: AbortHandle) {
-    tarefas()
-        .lock()
-        .expect("tarefas")
+    travar_tarefas()
         .entry(sessao.to_owned())
         .or_default()
         .push(t);
@@ -189,7 +192,7 @@ pub fn guardar_tarefa(sessao: &str, t: AbortHandle) {
 /// Desliga as pontes da sessão e apaga os soquetes.
 pub fn parar(m: &Motor, sessao: &str) {
     limpar_prontidao(sessao);
-    if let Some(v) = tarefas().lock().expect("tarefas").remove(sessao) {
+    if let Some(v) = travar_tarefas().remove(sessao) {
         for t in v {
             t.abort();
         }
@@ -200,7 +203,13 @@ pub fn parar(m: &Motor, sessao: &str) {
 /// M-80: renova na metade da validade e revoga a anterior.
 async fn renovar(m: Arc<Motor>, chave: (String, String)) {
     loop {
-        let Some(c) = m.credenciais.lock().expect("cred").get(&chave).cloned() else {
+        let cred = m
+            .credenciais
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chave)
+            .cloned();
+        let Some(c) = cred else {
             return;
         };
         let agora = agora_ms();
@@ -231,7 +240,7 @@ async fn renovar(m: Arc<Motor>, chave: (String, String)) {
                     .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64)
                     .unwrap_or(agora_ms() + 600_000);
                 {
-                    let mut g = m.credenciais.lock().expect("cred");
+                    let mut g = m.credenciais.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(atual) = g.get_mut(&chave) else {
                         return;
                     };
@@ -481,7 +490,7 @@ mod testes {
 
         limpar_prontidao(sessao);
         {
-            let g = prontas().lock().expect("prontas");
+            let g = travar_prontas();
             assert!(!g.contains_key(&(sessao.to_owned(), "orquestrador".to_owned())));
             assert!(g.contains_key(&(outro.to_owned(), "orquestrador".to_owned())));
         }

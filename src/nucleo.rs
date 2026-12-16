@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::Digest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::agentes::{ClasseModo, Entrada, Tabela, TipoCredencial};
 use crate::armazenamento::{
@@ -73,14 +73,16 @@ pub struct Motor {
     pub isolamento: Box<dyn Isolamento>,
     pub exe_motor: PathBuf,
     sessoes: Mutex<HashMap<String, mpsc::UnboundedSender<Msg>>>,
-    /// Sessões com o processo do agente de pé (M-54).
-    vivas: Mutex<HashSet<String>>,
+    /// Sessões com o processo do agente de pé e reservas em voo (M-54, BF-04).
+    vivas: Mutex<EstadoVivas>,
     /// Mapa sessão acordada -> nome do perfil (EP10-01: `no.estado.perfis[].sessoes_acordadas`).
     vivas_por_perfil: Mutex<HashMap<String, String>>,
     /// C10-08.2: fila serializada de partida por perfil (1 permissão por perfil).
     partidas_perfil: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
-    /// C10-08.2: perfis em manutenção exclusiva (login, importação ou remoção em andamento).
-    perfis_em_manutencao: Mutex<HashSet<String>>,
+    /// C10-08.2 + BF-29: perfis em manutenção exclusiva e aberturas em voo antes do registro em `sessoes`.
+    perfis_em_manutencao: Mutex<EstadoManutencaoPerfis>,
+    /// Acorda `entrar_manutencao_perfil` quando uma abertura em voo conclui/desiste (BF-29).
+    manutencao_notify: Notify,
     /// Sessões com trabalho em 2º plano ativo (CONV-88): bloqueiam reinício gracioso.
     segundo_plano_ativas: Mutex<HashSet<String>>,
     /// Sessões esperando vaga para acordar (M-25).
@@ -190,6 +192,93 @@ fn resumo_conteudo(nome: &str, dados: &Value) -> String {
         .collect()
 }
 
+#[derive(Default)]
+struct EstadoVivas {
+    vivas: HashSet<String>,
+    reservas: HashMap<String, usize>,
+}
+
+impl EstadoVivas {
+    fn ocupadas(&self) -> usize {
+        self.vivas.len()
+            + self
+                .reservas
+                .keys()
+                .filter(|id| !self.vivas.contains(*id))
+                .count()
+    }
+}
+
+#[derive(Default)]
+struct EstadoManutencaoPerfis {
+    em_manutencao: HashSet<String>,
+    aberturas_em_voo: HashMap<String, usize>,
+}
+
+/// Guarda RAII que reserva uma vaga no teto de sessões acordadas enquanto uma
+/// sessão abre ou acorda (BF-04). Ao cair sem confirmação, devolve a vaga e
+/// acorda sessões que esperavam vaga.
+pub struct GuardaVagaSessao {
+    motor: Arc<Motor>,
+    id: String,
+    ativa: bool,
+}
+
+impl Drop for GuardaVagaSessao {
+    fn drop(&mut self) {
+        if !self.ativa {
+            return;
+        }
+        let abriu = {
+            let mut st = self.motor.vivas.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = st.reservas.get_mut(&self.id) {
+                if *n <= 1 {
+                    st.reservas.remove(&self.id);
+                } else {
+                    *n -= 1;
+                }
+            }
+            !st.vivas.contains(&self.id) && !st.reservas.contains_key(&self.id)
+        };
+        if abriu {
+            self.motor.notificar_vaga_aberta();
+        }
+    }
+}
+
+/// Guarda RAII que mantém a abertura/troca de perfil visível para `entrar_manutencao_perfil`
+/// até o registro da sessão em `self.sessoes` (BF-29).
+pub struct GuardaAberturaPerfil {
+    motor: Arc<Motor>,
+    perfil: String,
+}
+
+impl Drop for GuardaAberturaPerfil {
+    fn drop(&mut self) {
+        let zerou = {
+            let mut st = self
+                .motor
+                .perfis_em_manutencao
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = st.aberturas_em_voo.get_mut(&self.perfil) {
+                if *n <= 1 {
+                    st.aberturas_em_voo.remove(&self.perfil);
+                    true
+                } else {
+                    *n -= 1;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if zerou {
+            self.motor.manutencao_notify.notify_waiters();
+        }
+    }
+}
+
 /// Guarda RAII de manutenção exclusiva de um perfil (C10-08.2). Ao sair de
 /// escopo, retira o perfil de `perfis_em_manutencao` mesmo em erro ou cancelamento.
 pub struct GuardaManutencaoPerfil {
@@ -203,6 +292,7 @@ impl Drop for GuardaManutencaoPerfil {
             .perfis_em_manutencao
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .em_manutencao
             .remove(&self.perfil);
     }
 }
@@ -234,10 +324,11 @@ impl Motor {
             isolamento,
             exe_motor: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("motor")),
             sessoes: Mutex::new(HashMap::new()),
-            vivas: Mutex::new(HashSet::new()),
+            vivas: Mutex::new(EstadoVivas::default()),
             vivas_por_perfil: Mutex::new(HashMap::new()),
             partidas_perfil: Mutex::new(HashMap::new()),
-            perfis_em_manutencao: Mutex::new(HashSet::new()),
+            perfis_em_manutencao: Mutex::new(EstadoManutencaoPerfis::default()),
+            manutencao_notify: Notify::new(),
             segundo_plano_ativas: Mutex::new(HashSet::new()),
             esperando_vaga: Mutex::new(Vec::new()),
             carga: crate::carga::LeitorCarga::default(),
@@ -596,6 +687,20 @@ impl Motor {
         self.saindo.load(Ordering::SeqCst)
     }
 
+    fn notificar_vaga_aberta(&self) {
+        let esperando: Vec<String> = std::mem::take(
+            &mut *self
+                .esperando_vaga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for s in esperando {
+            if let Some(tx) = self.sessao_tx(&s) {
+                let _ = tx.send(Msg::Acordar);
+            }
+        }
+    }
+
     pub fn marcar_viva(&self, id: &str, viva: bool) {
         self.marcar_viva_perfil(id, viva.then_some(""));
     }
@@ -619,20 +724,42 @@ impl Motor {
                 _ => {}
             }
         }
-        let mut v = self.vivas.lock().expect("vivas");
-        if viva {
-            v.insert(id.to_owned());
-        } else if v.remove(id) {
-            drop(v);
+        let abriu = {
+            let mut st = self.vivas.lock().unwrap_or_else(|e| e.into_inner());
+            if viva {
+                st.vivas.insert(id.to_owned());
+                false
+            } else {
+                st.vivas.remove(id) && !st.reservas.contains_key(id)
+            }
+        };
+        if abriu {
             // Abriu vaga: quem esperava tenta acordar (M-25).
-            let esperando: Vec<String> =
-                std::mem::take(&mut *self.esperando_vaga.lock().expect("esperando"));
-            for s in esperando {
-                if let Some(tx) = self.sessao_tx(&s) {
-                    let _ = tx.send(Msg::Acordar);
-                }
+            self.notificar_vaga_aberta();
+        }
+    }
+
+    /// Promove atomicamente uma reserva em voo (`GuardaVagaSessao`) para sessão
+    /// acordada em `vivas` e `vivas_por_perfil` sem janela vazia entre os dois (BF-04).
+    pub fn confirmar_vaga_perfil(&self, mut guarda: GuardaVagaSessao, perfil: Option<&str>) {
+        guarda.ativa = false;
+        if let Some(p) = perfil
+            && !p.is_empty()
+        {
+            self.vivas_por_perfil
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(guarda.id.clone(), p.to_owned());
+        }
+        let mut st = self.vivas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = st.reservas.get_mut(&guarda.id) {
+            if *n <= 1 {
+                st.reservas.remove(&guarda.id);
+            } else {
+                *n -= 1;
             }
         }
+        st.vivas.insert(guarda.id.clone());
     }
 
     /// T3 (ping de conta): o perfil tem alguma sessão com o processo do agente de pé, que já
@@ -649,7 +776,30 @@ impl Motor {
         self.perfis_em_manutencao
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .em_manutencao
             .contains(perfil)
+    }
+
+    /// Reserva atomicamente uma abertura/troca em voo neste perfil caso não esteja em manutenção (BF-29).
+    pub fn reservar_abertura_perfil(
+        self: &Arc<Self>,
+        perfil: &str,
+    ) -> Result<GuardaAberturaPerfil, Erro> {
+        let mut st = self
+            .perfis_em_manutencao
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.em_manutencao.contains(perfil) {
+            return Err(Erro::novo(
+                contrato::PERFIL_EM_MANUTENCAO,
+                "O perfil está em manutenção (login, importação ou remoção em andamento).",
+            ));
+        }
+        *st.aberturas_em_voo.entry(perfil.to_owned()).or_insert(0) += 1;
+        Ok(GuardaAberturaPerfil {
+            motor: self.clone(),
+            perfil: perfil.to_owned(),
+        })
     }
 
     fn semaforo_partida(&self, perfil: &str) -> Arc<tokio::sync::Semaphore> {
@@ -719,7 +869,7 @@ impl Motor {
                 .perfis_em_manutencao
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !m.insert(perfil.to_owned()) {
+            if !m.em_manutencao.insert(perfil.to_owned()) {
                 return Err(Erro::novo(
                     contrato::PERFIL_EM_MANUTENCAO,
                     "Já há uma manutenção em andamento neste perfil.",
@@ -730,6 +880,34 @@ impl Motor {
             motor: self.clone(),
             perfil: perfil.to_owned(),
         };
+        // BF-29: aguarda qualquer abertura/troca de perfil já em andamento concluir
+        // (inclusive registro em `self.sessoes`) antes de inspecionar as sessões.
+        let prazo_abertura = tokio::time::Instant::now() + self.cfg.prazo_partida_perfil;
+        loop {
+            let notified = self.manutencao_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pendentes = self
+                .perfis_em_manutencao
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .aberturas_em_voo
+                .get(perfil)
+                .copied()
+                .unwrap_or(0);
+            if pendentes == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(prazo_abertura, notified)
+                .await
+                .is_err()
+            {
+                return Err(Erro::novo(
+                    contrato::PERFIL_PARTIDA_OCUPADA,
+                    "O perfil tem uma abertura em andamento que não terminou no prazo.",
+                ));
+            }
+        }
         // Aguarda eventual partida em voo neste perfil encerrar antes de inspecionar sessões.
         let sem = self.semaforo_partida(perfil);
         let _partida =
@@ -826,7 +1004,11 @@ impl Motor {
     }
 
     pub fn vivas(&self) -> usize {
-        self.vivas.lock().expect("vivas").len()
+        self.vivas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vivas
+            .len()
     }
 
     /// CONV-88: registra se a sessão está com trabalho em 2º plano ativo.
@@ -855,10 +1037,28 @@ impl Motor {
         self.segundo_plano_ativos() == 0
     }
 
-    /// M-54, P-16: há vaga para mais uma sessão acordada?
+    /// M-54, P-16, BF-04: há vaga para mais uma sessão acordada (contando reservas em voo)?
     pub fn ha_vaga(&self, id: &str) -> bool {
-        let v = self.vivas.lock().expect("vivas");
-        v.contains(id) || (v.len() as u32) < self.politica().regras.teto_sessoes_acordadas
+        let teto = self.politica().regras.teto_sessoes_acordadas;
+        let st = self.vivas.lock().unwrap_or_else(|e| e.into_inner());
+        st.vivas.contains(id) || st.reservas.contains_key(id) || (st.ocupadas() as u32) < teto
+    }
+
+    /// BF-04: reserva atomicamente a vaga no mesmo mutex de `vivas`, contando reservas em voo.
+    pub fn reservar_vaga(self: &Arc<Self>, id: &str) -> Option<GuardaVagaSessao> {
+        let teto = self.politica().regras.teto_sessoes_acordadas;
+        let mut st = self.vivas.lock().unwrap_or_else(|e| e.into_inner());
+        let ja_ocupa = st.vivas.contains(id) || st.reservas.contains_key(id);
+        if ja_ocupa || (st.ocupadas() as u32) < teto {
+            *st.reservas.entry(id.to_owned()).or_insert(0) += 1;
+            Some(GuardaVagaSessao {
+                motor: self.clone(),
+                id: id.to_owned(),
+                ativa: true,
+            })
+        } else {
+            None
+        }
     }
 
     pub fn esperar_vaga(&self, id: &str) {
@@ -1629,6 +1829,7 @@ impl Motor {
                 .perfis_em_manutencao
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .em_manutencao
                 .clone();
             let mut acordadas_por_perfil: HashMap<String, usize> = HashMap::new();
             for p in self
@@ -1873,6 +2074,86 @@ mod testes {
         assert_eq!(r2["repetida"], true);
 
         m.ligar_saida(None);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bf04_reserva_atomica_de_vaga_conta_em_voo_e_libera_ao_cair() {
+        let (raiz, m) = motor_de_teste("bf04");
+        std::fs::create_dir_all(&m.pastas.config).unwrap();
+        std::fs::write(m.pastas.politica(), "teto_sessoes_acordadas = 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(m.pastas.politica(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let g1 = m.reservar_vaga("s1").expect("1a vaga");
+        assert!(m.ha_vaga("s2"));
+        let g2 = m.reservar_vaga("s2").expect("2a vaga");
+        // Com 2 reservas em voo, teto=2 deve negar 3a sessão (tanto ha_vaga quanto reservar_vaga).
+        assert!(!m.ha_vaga("s3"));
+        assert!(m.reservar_vaga("s3").is_none());
+
+        // Cancelamento/erro da reserva g1 devolve a vaga automaticamente via RAII.
+        drop(g1);
+        assert!(m.ha_vaga("s3"));
+        let g3 = m.reservar_vaga("s3").expect("vaga liberada por Drop");
+        assert!(!m.ha_vaga("s4"));
+
+        // Promover g2 para viva mantém ocupação=2 sem contar duas vezes.
+        m.confirmar_vaga_perfil(g2, Some("p1"));
+        assert_eq!(m.vivas(), 1);
+        assert!(!m.ha_vaga("s4"));
+
+        drop(g3);
+        assert!(m.ha_vaga("s4"));
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bf29_manutencao_espera_abertura_em_voo_registrar_sessao() {
+        let (raiz, m) = motor_de_teste("bf29");
+        let guarda_abertura = m
+            .reservar_abertura_perfil("p1")
+            .expect("abertura em voo antes da manutencao");
+
+        // Manutenção entra e deve esperar até que a abertura registre em `sessoes` e solte a guarda.
+        let m_bg = m.clone();
+        let h_manut = tokio::spawn(async move { m_bg.entrar_manutencao_perfil("p1").await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !h_manut.is_finished(),
+            "manutencao nao pode prosseguir antes de registrar sessao em voo"
+        );
+        // Enquanto espera, novas aberturas para o mesmo perfil já são recusadas.
+        assert!(m.reservar_abertura_perfil("p1").is_err());
+
+        // Simula registro da sessão em `self.sessoes` com turno em uso, depois libera guarda.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.registrar_sessao("s-em-voo", tx);
+        let responder = tokio::spawn(async move {
+            if let Some(Msg::InspecionarManutencao { r }) = rx.recv().await {
+                let _ = r.send(sessao::InfoManutencaoSessao {
+                    perfil: "p1".into(),
+                    fechada: false,
+                    acordada: true,
+                    suporta_retomada: true,
+                    em_turno: true,
+                });
+            }
+        });
+        drop(guarda_abertura);
+
+        let err = tokio::time::timeout(Duration::from_secs(3), h_manut)
+            .await
+            .expect("termina apos liberar guarda")
+            .unwrap()
+            .err()
+            .expect("deve enxergar a sessao registrada e recusar com PERFIL_EM_USO");
+        assert_eq!(err.codigo, contrato::PERFIL_EM_USO.codigo);
+        let _ = responder.await;
         let _ = std::fs::remove_dir_all(raiz);
     }
 }

@@ -41,6 +41,7 @@ struct Transferencia {
     destino: PathBuf,
     nome_final: String,
     tamanho: u64,
+    reservado: u64,
     sha256: String,
     recebido: u64,
     resumo: Sha256,
@@ -73,7 +74,7 @@ impl Estado {
     /// Mata a transferência viva da sessão: apaga o parcial e devolve a reserva.
     fn soltar(&mut self, sessao: &str) {
         if let Some(t) = self.vivas.remove(sessao) {
-            self.devolver(sessao, t.tamanho);
+            self.devolver(sessao, t.reservado);
             descartar(t);
         }
     }
@@ -99,9 +100,9 @@ impl Estado {
 
     /// Bytes reservados que ainda não foram para o disco.
     fn por_gravar(&self) -> u64 {
-        self.vivas
-            .values()
-            .fold(0, |a, t| a.saturating_add(t.tamanho - t.recebido))
+        self.vivas.values().fold(0, |a, t| {
+            a.saturating_add(t.reservado.saturating_sub(t.recebido))
+        })
     }
 }
 
@@ -354,41 +355,47 @@ fn inicio(
     // `fim`, o teto do nó é conta de memória.
     let na_sessao = usado(&dir);
     est.ocupado.insert(sessao.to_owned(), na_sessao);
-    if na_sessao.saturating_add(tamanho) > contrato::ANEXO_MAX_SESSAO_BYTES {
-        return Err(erro(
-            contrato::ANEXO_SEM_ESPACO,
-            "Sem espaço para o anexo: teto da sessão.",
-            json!({"motivo": "teto_da_sessao", "teto": contrato::ANEXO_MAX_SESSAO_BYTES}),
-        ));
-    }
-    if est.total().saturating_add(tamanho) > lim.no {
-        return Err(erro(
-            contrato::ANEXO_SEM_ESPACO,
-            "Sem espaço para o anexo: teto de anexos deste computador.",
-            json!({"motivo": "teto_do_no", "teto": lim.no}),
-        ));
-    }
-    // Reserva de disco livre: o que as outras transferências ainda vão gravar já está
-    // prometido. Sem leitura do disco (sistema que não informa), esta trava não vale.
-    if let Some(livre) = (lim.livre)(&dir)
-        && livre.saturating_sub(est.por_gravar()) < tamanho.saturating_add(lim.reserva_livre)
-    {
-        return Err(erro(
-            contrato::ANEXO_SEM_ESPACO,
-            "Sem espaço para o anexo: o disco ficaria abaixo da reserva.",
-            json!({"motivo": "disco_quase_cheio", "reserva": lim.reserva_livre}),
-        ));
+    let nome_final = format!("{}-{nome}", &sha256[..8]);
+    let destino = dir.join(&nome_final);
+    // BF-30: se o anexo idêntico (mesmo nome final, tamanho e sha256) já existe em disco,
+    // ele já está contado em `na_sessao` e não ocupa espaço adicional nem deve estourar tetos.
+    let ja_existe = mesmo_conteudo(&destino, tamanho, sha256);
+    let reservado = if ja_existe { 0 } else { tamanho };
+    if !ja_existe {
+        if na_sessao.saturating_add(tamanho) > contrato::ANEXO_MAX_SESSAO_BYTES {
+            return Err(erro(
+                contrato::ANEXO_SEM_ESPACO,
+                "Sem espaço para o anexo: teto da sessão.",
+                json!({"motivo": "teto_da_sessao", "teto": contrato::ANEXO_MAX_SESSAO_BYTES}),
+            ));
+        }
+        if est.total().saturating_add(tamanho) > lim.no {
+            return Err(erro(
+                contrato::ANEXO_SEM_ESPACO,
+                "Sem espaço para o anexo: teto de anexos deste computador.",
+                json!({"motivo": "teto_do_no", "teto": lim.no}),
+            ));
+        }
+        // Reserva de disco livre: o que as outras transferências ainda vão gravar já está
+        // prometido. Sem leitura do disco (sistema que não informa), esta trava não vale.
+        if let Some(livre) = (lim.livre)(&dir)
+            && livre.saturating_sub(est.por_gravar()) < tamanho.saturating_add(lim.reserva_livre)
+        {
+            return Err(erro(
+                contrato::ANEXO_SEM_ESPACO,
+                "Sem espaço para o anexo: o disco ficaria abaixo da reserva.",
+                json!({"motivo": "disco_quase_cheio", "reserva": lim.reserva_livre}),
+            ));
+        }
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
     // O prefixo vem do resumo do conteúdo: mandar de novo o mesmo arquivo dá o mesmo caminho,
     // e o pedido repetido com a mesma chave continua igual ao primeiro. O parcial leva o id da
     // transferência, então nunca tropeça em resto de outra.
-    let nome_final = format!("{}-{nome}", &sha256[..8]);
     let parcial = dir.join(format!("{nome_final}.{}{SUFIXO_PARCIAL}", &id[..8]));
-    let destino = dir.join(&nome_final);
     let arquivo = criar_exclusivo(&parcial).map_err(|e| erro_de_disco(&e))?;
     // A reserva entra junto com a transferência, sob a mesma trava: quem começar depois já a vê.
-    *est.ocupado.entry(sessao.to_owned()).or_default() += tamanho;
+    *est.ocupado.entry(sessao.to_owned()).or_default() += reservado;
     est.vivas.insert(
         sessao.to_owned(),
         Transferencia {
@@ -397,6 +404,7 @@ fn inicio(
             destino,
             nome_final,
             tamanho,
+            reservado,
             sha256: sha256.to_owned(),
             recebido: 0,
             resumo: Sha256::new(),
@@ -518,6 +526,7 @@ fn fim(est: &mut Estado, sessao: &str, d: &Value) -> Result<Value, Erro> {
         destino,
         nome_final,
         tamanho,
+        reservado,
         sha256,
         recebido,
         resumo,
@@ -527,7 +536,7 @@ fn fim(est: &mut Estado, sessao: &str, d: &Value) -> Result<Value, Erro> {
     let calculado = resumo.finalize();
     if recebido != tamanho || em_hexa(&calculado[..]) != sha256 {
         drop(arquivo);
-        est.devolver(sessao, tamanho);
+        est.devolver(sessao, reservado);
         let _ = fs::remove_file(&parcial);
         return Err(erro(
             contrato::ANEXO_RESUMO_NAO_CONFERE,
@@ -538,7 +547,7 @@ fn fim(est: &mut Estado, sessao: &str, d: &Value) -> Result<Value, Erro> {
     let gravado = arquivo.sync_all();
     drop(arquivo);
     if let Err(e) = gravado {
-        est.devolver(sessao, tamanho);
+        est.devolver(sessao, reservado);
         let _ = fs::remove_file(&parcial);
         return Err(erro_de_disco(&e));
     }
@@ -569,7 +578,7 @@ fn fim(est: &mut Estado, sessao: &str, d: &Value) -> Result<Value, Erro> {
     let novo = match publicado {
         Ok(novo) => novo,
         Err(e) => {
-            est.devolver(sessao, tamanho);
+            est.devolver(sessao, reservado);
             let _ = fs::remove_file(&parcial);
             return Err(if e.kind() == ErrorKind::AlreadyExists {
                 indisponivel("nome_em_uso")
@@ -579,8 +588,11 @@ fn fim(est: &mut Estado, sessao: &str, d: &Value) -> Result<Value, Erro> {
         }
     };
     if !novo {
-        // O arquivo já estava lá e já estava contado: a reserva volta.
-        est.devolver(sessao, tamanho);
+        // O arquivo já estava lá e já estava contado: a reserva (se houve) volta.
+        est.devolver(sessao, reservado);
+    } else if reservado == 0 {
+        // Existia no `inicio`, mas sumiu antes do `fim` e acabou de ser recriado.
+        *est.ocupado.entry(sessao.to_owned()).or_default() += tamanho;
     }
     let Some(caminho) = destino.to_str() else {
         if novo {
@@ -1613,5 +1625,62 @@ mod testes {
             linhas[2],
             "- 1b2c3d4e-b.csv: /w/p/.orq-anexos/s1/1b2c3d4e-b.csv"
         );
+    }
+
+    #[test]
+    fn bf30_repetir_anexo_identico_nao_falha_por_teto_nem_reserva_duplicado() {
+        let pasta = pasta_temp("bf30");
+        let mut est = Estado::default();
+        let dados = b"0123456789"; // 10 bytes == teto do nó abaixo
+        let lim = limites(10, 0, |_| Some(10));
+        let s = "bf30-s";
+        let r1 = passo(&mut est, &lim, &pasta, s, inicio_de("dup.bin", dados)).unwrap();
+        let a1 = r1["anexo"].as_str().unwrap().to_owned();
+        passo(
+            &mut est,
+            &lim,
+            &pasta,
+            s,
+            json!({"passo": "fatia", "anexo": a1, "deslocamento": 0, "dados_b64": b64(dados)}),
+        )
+        .unwrap();
+        let f1 = passo(
+            &mut est,
+            &lim,
+            &pasta,
+            s,
+            json!({"passo": "fim", "anexo": a1}),
+        )
+        .unwrap();
+        assert_eq!(f1["novo"], true);
+        assert_eq!(est.total(), 10);
+
+        // Mesmo arquivo repetido com teto do nó já no limite (10/10): não deve falhar nem somar 20.
+        let r2 = passo(&mut est, &lim, &pasta, s, inicio_de("dup.bin", dados)).unwrap();
+        assert_eq!(est.total(), 10);
+        let a2 = r2["anexo"].as_str().unwrap().to_owned();
+        passo(
+            &mut est,
+            &lim,
+            &pasta,
+            s,
+            json!({"passo": "fatia", "anexo": a2, "deslocamento": 0, "dados_b64": b64(dados)}),
+        )
+        .unwrap();
+        let f2 = passo(
+            &mut est,
+            &lim,
+            &pasta,
+            s,
+            json!({"passo": "fim", "anexo": a2}),
+        )
+        .unwrap();
+        assert_eq!(f2["novo"], false);
+        assert_eq!(est.total(), 10);
+
+        // Arquivo diferente ainda deve ser recusado pelo teto.
+        let err = passo(&mut est, &lim, &pasta, s, inicio_de("outro.bin", dados)).unwrap_err();
+        assert_eq!(err.codigo, contrato::ANEXO_SEM_ESPACO.codigo);
+        let _ = fs::remove_dir_all(&pasta);
     }
 }
