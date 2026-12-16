@@ -248,6 +248,7 @@ export class VistaConexoes {
       if (this.painelSrv !== prom) return null; // sair ou troca de área durante o import: não monta
       return montarPainelServidores(this.boxServidores, {
         ...ab.depsAbasServidores(this.depsSrv),
+        embutido: true,
         aoAbrirModal: (tipo, alvo, opc) => import('./servidores-modais.js').then((m) => m.abrirModalServidor(tipo, alvo, { ...opc, aoIrParear: () => this.parear() })),
         aoAbrirRede: (it) => this.definirSubvista(`rede:${txt(it && (it.no || it.id))}`, true),
         aoDetalheNo: (it) => this.detalheNo(txt(it && (it.no || it.id))),

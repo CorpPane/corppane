@@ -165,9 +165,12 @@
 .n4t-relato { display: grid; gap: 10px; min-width: 0; }
 
 /* ---------- Diálogos ---------- */
-dialog.n4t-dlg .dlg { width: min(560px, calc(100vw - 24px)); }
-dialog.n4t-dlg-largo .dlg { width: min(860px, calc(100vw - 24px)); }
-dialog.n4t-dlg .form-grade { min-width: 0; }
+dialog.n4t-dlg .dlg { width: 100%; grid-template-columns: minmax(0, 1fr); }
+dialog.n4t-dlg-largo { width: min(860px, calc(100vw - 24px)); }
+dialog.n4t-dlg-largo .dlg { width: 100%; grid-template-columns: minmax(0, 1fr); }
+dialog.n4t-dlg .form-grade { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+dialog.n4t-dlg .acoes { flex-wrap: wrap; }
+.n4t-secao, [data-mcp-externo] { min-width: 0; max-width: 100%; }
 
 /* ---------- Contadores nas sub-abas ---------- */
 .n4t-cont { margin-left: 6px; display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--vez); color: var(--vez-sobre); font-size: 13px; font-weight: 700; }
@@ -190,12 +193,12 @@ dialog.n4t-dlg .form-grade { min-width: 0; }
   .n4t-faixa-rede .botao { flex: 1 1 140px; }
 }
 @media (max-width: 720px), (pointer: coarse) {
-  .n4t-seg-op, .n4t-switch, .cfg-passo { min-height: 40px; }
-  .n4t-check { min-height: 40px; align-items: center; }
+  .n4t-seg-op, .n4t-switch, .cfg-passo, .n4t-faixa-rede .botao, .n4t-faixa-cota .botao, .n4t-faixa-login-cli .botao { min-height: 44px; }
+  .n4t-check { min-height: 44px; align-items: center; }
   .n4t-check input { margin-top: 0; }
-  /* Mobile item 2 / W-4: todo alvo das vistas N4 com 40×40 no mínimo. */
-  :is(#vista-apps, #vista-conexoes, #vista-config) :is(button, select, [role="switch"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"])) { min-height: 40px; min-width: 40px; }
-  :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; }
+  /* Mobile: todo alvo das vistas N4 com 44×44 no mínimo. */
+  :is(#vista-apps, #vista-conexoes, #vista-config) :is(button, select, [role="switch"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"])) { min-height: 44px; min-width: 44px; }
+  :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .n4t-switch-trilho, .n4t-switch-bola { transition: none; }

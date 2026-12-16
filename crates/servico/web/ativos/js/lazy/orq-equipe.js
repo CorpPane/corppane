@@ -352,7 +352,7 @@ export class VistaEquipe {
     const trab = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'rodando').length;
     const porTi = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'esperando_permissao').length;
 
-    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Buscar por nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
+    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
     busca.addEventListener('input', () => { this.filtros.busca = busca.value; this.refazerGrade(); });
     const selSetor = seletor([['', 'Todos os setores'], ...eq.setores.map((s) => [String(s.id), s.nome])], this.filtros.setor, { 'aria-label': 'Filtrar por setor' });
     selSetor.addEventListener('change', () => { this.filtros.setor = selSetor.value; this.render(); });

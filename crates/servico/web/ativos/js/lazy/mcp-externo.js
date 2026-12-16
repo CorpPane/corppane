@@ -109,7 +109,7 @@ export class PainelMcpExterno {
       );
     });
 
-    return h('section', { 'aria-label': 'MCP para agentes externos', 'data-mcp-externo': '1' },
+    return h('section.n4t-secao', { 'aria-label': 'MCP para agentes externos', 'data-mcp-externo': '1' },
       cab,
       cartaoEndpoint,
       corpo,
@@ -236,6 +236,7 @@ export class PainelMcpExterno {
     dialogoForm({
       titulo: `Token criado: ${txt(registro.nome)}`,
       rotuloOk: 'Concluir',
+      mostrarCancelar: false,
       corpo: [
         h('p.nota.n4t-faixa-segura', { role: 'note' }, 'Copie este token agora: ele nunca mais será exibido pelo servidor.'),
         h('p.n4t-quebra', h('code.n4t-codigo', { 'data-token-criado': '' }, token)),

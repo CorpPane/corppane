@@ -342,14 +342,14 @@ export function seletor(rotulo, opcoes, atual, attrs = {}) {
  * Diálogo com formulário. `campos` são nós; `enviar()` devolve true para fechar.
  * Erros S-44 aparecem no próprio diálogo, sem perder o que foi digitado.
  */
-export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false, enviar, classe = '' }) {
+export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false, enviar, classe = '', mostrarCancelar = true }) {
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const btOk = botao(rotuloOk, { classe: perigo ? 'perigo' : 'primario', 'data-acao': 'dialogo-ok' });
   const dlg = abrirDialogo({
     titulo,
     classe: `n4t-dlg${classe ? ' ' + classe : ''}`.replace(/ /g, '.'),
     corpo: [h('div.form-grade', ...[].concat(corpo), erro)],
-    rodape: [botao('Cancelar', { 'data-acao': 'dialogo-cancelar' }, () => dlg.close()), btOk],
+    rodape: mostrarCancelar ? [botao('Cancelar', { 'data-acao': 'dialogo-cancelar' }, () => dlg.close()), btOk] : [btOk],
   });
   btOk.addEventListener('click', async () => {
     btOk.disabled = true;
@@ -504,6 +504,8 @@ const ROTULO_ESTADO_N4 = {
   verificacao_pendente: 'verificação pendente', indisponivel: 'indisponível', ao_vivo: 'ao vivo', aguardando_ajuda: 'aguardando ajuda',
   logado: 'logado', reentrar: 'entrar de novo', conectando: 'conectando', exposto: 'exposto', exposto_por_conteiner: 'exposto por contêiner',
   filtrado: 'filtrado', so_laco: 'só no laço local', ativo: 'ativa', pausado: 'pausada', rodando: 'rodando', encerrada: 'encerrada',
+  revogado: 'revogado', desligado_por_decisao: 'desligado por decisão', sem_entrada: 'sem entrada', entrada_desligada: 'entrada desligada',
+  nao_instalada: 'não instalada', nao_conectado: 'não conectado', nao_conferido: 'não conferido', nao_autenticado: 'não autenticado',
 };
 export function seloEstado(valor) {
   const v = txt(valor);

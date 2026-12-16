@@ -243,6 +243,17 @@ export async function aplicarPadraoEmpresaSeSemPreferencia({ forcar = false, doc
   return promAparenciaPublica;
 }
 
+export function piscarSemTransicao(doc = typeof document !== 'undefined' ? document : null) {
+  if (!doc || !doc.documentElement) return;
+  const r = doc.documentElement;
+  r.setAttribute('data-trocando-tema', '1');
+  if (typeof globalThis.requestAnimationFrame === 'function') {
+    globalThis.requestAnimationFrame(() => globalThis.requestAnimationFrame(() => r.removeAttribute('data-trocando-tema')));
+  } else {
+    r.removeAttribute('data-trocando-tema');
+  }
+}
+
 /** Remove preferência pessoal de paleta/matiz/cantos/texto (preservando textoChat) e aplica padrão da empresa. */
 export function seguirPadraoEmpresa(doc = typeof document !== 'undefined' ? document : null) {
   const textoChat = lerTextoChatGuardado();
@@ -252,6 +263,7 @@ export function seguirPadraoEmpresa(doc = typeof document !== 'undefined' ? docu
     ? { ...APARENCIA_PADRAO, paleta: estado.aparenciaEmpresa.paleta, matiz: estado.aparenciaEmpresa.matiz }
     : { ...APARENCIA_PADRAO };
   if (doc && doc.documentElement) {
+    piscarSemTransicao(doc);
     ligarPaleta(alvo.paleta, doc);
     doc.documentElement.setAttribute('data-paleta', alvo.paleta);
     if (alvo.paleta === 'grade') doc.documentElement.setAttribute('data-matiz', String(alvo.matiz));
@@ -275,6 +287,7 @@ function guardarAparencia(ap) {
     salvarPref('portal.aparencia', JSON.stringify(salvo));
   }
   if (typeof document !== 'undefined' && document.documentElement) {
+    piscarSemTransicao();
     ligarPaleta(ap.paleta);
     for (const [k, v] of Object.entries(atributosAparencia(ap))) document.documentElement.setAttribute(k, v);
   }
@@ -719,6 +732,7 @@ export class VistaConfig {
           'aria-pressed': atual === id ? 'true' : 'false',
           'data-tema-config': id,
         }, () => {
+          piscarSemTransicao();
           if (this.aoMudarTema) this.aoMudarTema(id);
           this.render();
         })),

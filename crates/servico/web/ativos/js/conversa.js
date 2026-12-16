@@ -663,7 +663,10 @@ export class Conversa {
   atualizarAjustes() {
     const an = this.info.anuncio || {};
     const modos = Array.isArray(an.modos) ? an.modos.filter((m) => m && typeof m.id === 'string') : [];
-    preencherSelect(this.selModo, modos.map((m) => ({ valor: m.id, nome: `${txt(m.nome) || m.id}${m.classe ? ` · ${ROTULO_CLASSE_MODO[m.classe] || m.classe}` : ''}` })),
+    preencherSelect(this.selModo, modos.map((m) => {
+      const n = txt(m.nome) || m.id, c = ROTULO_CLASSE_MODO[m.classe] || txt(m.classe);
+      return { valor: m.id, nome: c && c !== n ? `${n} · ${c}` : n };
+    }),
       this.info.modo && this.info.modo.id, 'Modo');
     const opcoes = Array.isArray(an.opcoes) ? an.opcoes : [];
     const op = (cat) => opcoes.find((o) => o && o.categoria === cat && Array.isArray(o.valores));
@@ -1112,7 +1115,7 @@ export class Conversa {
         break;
       }
       case 'aviso':
-        this.novoItem({ tipo: 'faixa', classe: '', titulo: `Aviso${d.tipo ? ` (${txt(d.tipo)})` : ''}`, texto: `${txt(d.texto)}${Number.isInteger(d.posicao) ? ` · posição ${d.posicao}` : ''}`, revelar: true }, aoVivo);
+        this.novoItem({ tipo: 'faixa', classe: '', titulo: `Aviso${d.tipo ? ` (${txt(d.tipo).replace(/_/g, ' ')})` : ''}`, texto: `${txt(d.texto)}${Number.isInteger(d.posicao) ? ` · posição ${d.posicao}` : ''}`, revelar: true }, aoVivo);
         break;
       case 'lacuna':
         this.novoItem({ tipo: 'lacuna', texto: `Intervalo omitido: ${milhar(Number(d.pedacos) || 0)} pedaços de texto (${milhar(Number(d.bytes) || 0)} bytes) entre ${horaCurta(d.de_hora)} e ${horaCurta(d.ate_hora)}${d.motivo === 'disco_cheio' ? ' · disco cheio no nó' : ''}.` }, aoVivo);
