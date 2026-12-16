@@ -36,12 +36,12 @@ export const reconectando = () => esperando > 0;
 export const ehFalhaPassageira = (e) => e instanceof ErroApi
   && (e.rede || e.status === 502 || e.status === 504 || (e.status === 503 && (!e.doServidor || e.codigo === 'servico.iniciando')));
 
+const abortado = () => new DOMException('Aborted', 'AbortError');
 const esperarMs = (ms, sinal) => new Promise((ok, falha) => {
-  const t = setTimeout(ok, ms);
-  sinal?.addEventListener('abort', () => {
-    clearTimeout(t);
-    falha(new DOMException('Aborted', 'AbortError'));
-  }, { once: true });
+  if (sinal?.aborted) return falha(abortado());
+  const sair = () => { clearTimeout(t); falha(abortado()); };
+  const t = setTimeout(() => { sinal?.removeEventListener('abort', sair); ok(); }, ms);
+  sinal?.addEventListener('abort', sair, { once: true });
 });
 
 export function cabecalhosAuth(extra = {}) {
@@ -110,7 +110,7 @@ export async function chamar(caminho, opcoes = {}) {
         falhas = proximaEm = 0;
         return r;
       } catch (e) {
-        if (!ehFalhaPassageira(e) || Date.now() - inicio >= rec.prazoMs) throw e;
+        if (opcoes.sinal?.aborted || !ehFalhaPassageira(e) || Date.now() - inicio >= rec.prazoMs) throw e;
         if (!avisou) {
           avisou = true;
           if (++esperando === 1) aoRec(true);
@@ -265,10 +265,9 @@ export const api = {
   eventos: (s, desde, limite, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=${desde}&limite=${limite}`, { sinal }),
   saidaDe: (s, chamada, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=0&limite=1&saida_de=${enc(chamada)}`, { sinal }),
   fila: (s, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/fila`, { sinal }),
-  // C-F2 / C-B4: pendentes só das sessões da área ativa (o servidor filtra e a tela confere de novo).
   permissoes: (area, sinal) => chamar(`/api/v1/permissoes${qs({ area })}`, { sinal }),
 
-  // Arquivos VPS canônico (PS-A9 / PS-C1, Onda 2) & Apps
+  // Arquivos VPS & Apps
   arquivosArvore: (a, caminho = '', o = {}, s) => {
     const ehOpc = o && typeof o === 'object' && !('aborted' in o);
     const q = { caminho, profundidade: (ehOpc && o.profundidade) || 1 };
@@ -299,7 +298,7 @@ export const api = {
   apps: (area, sinal) => chamar(`/api/v1/apps${qs({ area })}`, { sinal }),
   appsFixados: (fixados) => chamar('/api/v1/apps/fixados', { metodo: 'PUT', corpo: { fixados }, chave: novaChave() }),
 
-  // Orquestração dedicada (/api/orq/* — N2 Lote 2 + Onda 1 Backend)
+  // Orquestração (/api/orq/*)
   orqEstado: (area, aba = '', busca = '', sinal) => chamar(`/api/orq/estado${qs({ area, aba, busca })}`, { sinal }),
   orqDefinirArea: (area, sinal) => chamar('/api/orq/area', { metodo: 'POST', corpo: { area }, sinal }),
   orqCriarItem: (corpo) => chamar('/api/orq/itens', { metodo: 'POST', corpo, chave: novaChave() }),
@@ -311,7 +310,6 @@ export const api = {
   orqVoltarLote: (id) => chamar(`/api/orq/subidas/lotes/${enc(id)}/voltar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   orqFiscal: (sinal) => chamar('/api/orq/subidas/fiscal', { sinal }),
   orqEquipe: (sinal) => chamar('/api/orq/equipe', { sinal }),
-  // M-4: o backend lê `?consulta=` (nucleo_rotas_api.rs, get_memorias).
   orqMemorias: (consulta = '', sinal) => chamar(`/api/orq/memorias${qs({ consulta })}`, { sinal }),
   orqSalvarMemoria: (corpo) => chamar('/api/orq/memorias', { metodo: 'POST', corpo, chave: novaChave() }),
   orqTarefas: (area, sinal) => chamar(`/api/orq/tarefas${qs({ area })}`, { sinal }),

@@ -103,7 +103,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | digest | 0.10.7 | MIT OR Apache-2.0 | binário | ok |
 | digest | 0.11.3 | MIT OR Apache-2.0 | binário | ok |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 | só compilação | ok |
-| dragonbox_ecma | 0.1.12 | Apache-2.0 WITH LLVM-exception OR BSL-1.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Apache-2.0 WITH LLVM-exception OR BSL-1.0, transitiva permissiva do oxc |
+| dragonbox_ecma | 0.1.12 | Apache-2.0 WITH LLVM-exception OR BSL-1.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Apache-2.0 WITH LLVM-exception OR BSL-1.0, transitiva permissiva do oxc |
 | ecdsa | 0.16.9 | Apache-2.0 OR MIT | binário | ok |
 | ecdsa | 0.17.0 | Apache-2.0 OR MIT | binário | ok |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | binário | ok |
@@ -185,17 +185,17 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | binário | ok |
 | hyper | 1.13.0 | MIT | binário | ok |
 | hyper-util | 0.1.21 | MIT | binário | ok |
-| icu_collections | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_locale_core | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_locale_fallback | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_locale_fallback_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_normalizer | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_normalizer_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_properties | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_properties_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_provider | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_segmenter | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| icu_segmenter_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_collections | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_locale_core | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_locale_fallback | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_locale_fallback_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_normalizer | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_normalizer_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_properties | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_properties_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_provider | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_segmenter | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| icu_segmenter_data | 2.4.0 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | ident_case | 1.0.1 | MIT/Apache-2.0 | só compilação | ok |
 | idna | 1.1.0 | MIT OR Apache-2.0 | binário | ok |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | binário | ok |
@@ -216,7 +216,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | libsqlite3-sys | 0.30.1 | MIT | binário | ok |
 | linebender_resource_handle | 0.1.1 | Apache-2.0 OR MIT | binário | ok |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | binário | ok |
-| litemap | 0.8.3 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| litemap | 0.8.3 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | binário | ok |
 | log | 0.4.35 | MIT OR Apache-2.0 | binário | ok |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | binário | ok |
@@ -290,7 +290,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | polyval | 0.6.2 | Apache-2.0 OR MIT | binário | ok |
 | polyval | 0.7.3 | Apache-2.0 OR MIT | binário | ok |
 | postcard | 1.2.0 | MIT OR Apache-2.0 | binário | ok |
-| potential_utf | 0.1.6 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| potential_utf | 0.1.6 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | binário | ok |
 | primefield | 0.14.0 | Apache-2.0 OR MIT | binário | ok |
 | primeorder | 0.13.6 | Apache-2.0 OR MIT | binário | ok |
@@ -389,7 +389,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | time | 0.3.55 | MIT OR Apache-2.0 | binário | ok |
 | time-core | 0.1.9 | MIT OR Apache-2.0 | binário | ok |
 | time-macros | 0.2.32 | MIT OR Apache-2.0 | só compilação | ok |
-| tinystr | 0.8.5 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| tinystr | 0.8.5 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | tokio | 1.54.1 | MIT | binário | ok |
 | tokio-macros | 2.7.2 | MIT | só compilação | ok |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | binário | ok |
@@ -409,7 +409,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | try-lock | 0.2.5 | MIT | binário | ok |
 | tungstenite | 0.30.0 | MIT OR Apache-2.0 | binário | ok |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | binário | ok |
-| unicode-id-start | 1.5.0 | (MIT OR Apache-2.0) AND Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): (MIT OR Apache-2.0) AND Unicode-3.0, transitiva permissiva do oxc |
+| unicode-id-start | 1.5.0 | (MIT OR Apache-2.0) AND Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): (MIT OR Apache-2.0) AND Unicode-3.0, transitiva permissiva do oxc |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | só compilação | aprovada em 25/11/2026 (P-1): Unicode-3.0, só em compilação (macros do serde) |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | binário | ok |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 | binário | ok |
@@ -430,18 +430,18 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | winnow | 1.0.5 | MIT | binário | ok |
 | wnaf | 0.14.1 | Apache-2.0 OR MIT | binário | ok |
 | write16 | 1.0.0 | Apache-2.0 OR MIT | binário | ok |
-| writeable | 0.6.4 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| yoke | 0.8.4 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| yoke-derive | 0.8.4 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| writeable | 0.6.4 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| yoke | 0.8.4 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| yoke-derive | 0.8.4 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | binário | ok |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | só compilação | ok |
-| zerofrom | 0.1.8 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| zerofrom-derive | 0.1.8 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| zerofrom | 0.1.8 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| zerofrom-derive | 0.1.8 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | zeroize | 1.9.2 | Apache-2.0 OR MIT | binário | ok |
 | zeroize_derive | 1.5.0 | Apache-2.0 OR MIT | só compilação | ok |
-| zerotrie | 0.2.5 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| zerovec | 0.11.9 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
-| zerovec-derive | 0.11.7 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9): Unicode-3.0, transitiva permissiva do url/idna |
+| zerotrie | 0.2.5 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| zerovec | 0.11.9 | Unicode-3.0 | binário | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
+| zerovec-derive | 0.11.7 | Unicode-3.0 | só compilação | aprovada em 29/11/2026 (N2 Ondas 0-9 #1119): Unicode-3.0, transitiva permissiva do url/idna |
 | zlib-rs | 0.6.9 | Zlib | binário | aprovada em 02/12/2026 (Onda 2, PS-A12): Zlib, transitiva permissiva de descompressão do hayro/png/flate2 |
 | zmij | 1.0.23 | MIT | binário | ok |
 | zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib | binário | ok |
@@ -467,6 +467,94 @@ Entrega 5: o motor compila para o Windows como esqueleto que recusa tudo. Estas 
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 | binário | ok |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | binário | ok |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 | binário | ok |
+
+## Outros alvos e dependências de desenvolvimento (Cargo.lock)
+
+Dependências presentes no Cargo.lock para outros alvos (macOS, wasm, Android, alvos alternativos) ou apenas em testes/desenvolvimento (fora dos binários finais de produção Linux/Windows).
+
+| Crate | Versão | Licença | Uso | Situação |
+|---|---|---|---|---|
+| android_system_properties | 0.1.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| bs58 | 0.5.1 | MIT/Apache-2.0 | outro alvo / dev | ok |
+| bstr | 1.14.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| bumpalo | 3.20.4 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| chrono | 0.4.45 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| core-foundation | 0.10.1 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| crunchy | 0.2.4 | MIT | outro alvo / dev | ok |
+| des | 0.9.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| dotenvy | 0.15.7 | MIT | outro alvo / dev | ok |
+| dyn-clone | 1.0.20 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| embedded-io | 0.4.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| embedded-io | 0.6.1 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | outro alvo / dev | ok |
+| glifo | 0.4.0 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| gloo-timers | 0.4.1 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| hashbrown | 0.12.3 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| indexmap | 1.9.3 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| jiff | 0.2.46 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-core | 0.1.8 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-static | 0.2.46 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-static | 1.0.3 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-tzdb | 0.1.10 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-tzdb | 1.0.0 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-tzdb-platform | 0.1.3 | Unlicense OR MIT | outro alvo / dev | ok |
+| jiff-tzdb-platform | 1.0.0 | Unlicense OR MIT | outro alvo / dev | ok |
+| js-sys | 0.3.107 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| ml-dsa | 0.1.2 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| password-hash | 0.6.1 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| pem | 3.0.6 | MIT | outro alvo / dev | ok |
+| phc | 0.6.1 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| portable-atomic | 1.15.0 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| portable-atomic-util | 0.2.8 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | outro alvo / dev | ok |
+| r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | outro alvo / dev | ok |
+| rcgen | 0.13.2 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| read-fonts | 0.41.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| redox_syscall | 0.5.18 | MIT | outro alvo / dev | ok |
+| ref-cast | 1.0.27 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| ref-cast-impl | 1.0.27 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| relative-path | 2.0.4 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| schemars | 0.9.0 | MIT | outro alvo / dev | ok |
+| schemars | 1.2.3 | MIT | outro alvo / dev | ok |
+| security-framework | 3.7.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| security-framework-sys | 2.17.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| serdect | 0.4.3 | Apache-2.0 OR MIT | outro alvo / dev | ok |
+| skrifa | 0.44.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| sqlx-macros | 0.8.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| sqlx-macros-core | 0.8.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | outro alvo / dev | ok |
+| wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | outro alvo / dev | ok |
+| wasip2 | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | outro alvo / dev | ok |
+| wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| wasm-bindgen-futures | 0.4.80 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| web-time | 1.1.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_i686_gnu | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_i686_gnullvm | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_i686_msvc | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows-sys | 0.52.0 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| windows-targets | 0.52.6 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+| wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | outro alvo / dev | ok |
+| yasna | 0.5.2 | MIT OR Apache-2.0 | outro alvo / dev | ok |
+
+## Ferramentas externas opcionais (CLIs oficiais pinadas, CADERNO-8 C8-20)
+
+Ferramentas de linha de comando opcionais invocadas como subprocessos externos inalterados (não embutidas nem linkadas no binário Rust):
+
+| Ferramenta | Versão | Licença | Uso | Situação |
+|---|---|---|---|---|
+| google-colab-cli | 0.8.1 | Apache-2.0 | CLI externa opcional (Python/uv, não embutida no binário Rust) | ok |
 
 ## Fontes do portal web (SIL Open Font License, Version 1.1)
 
@@ -772,17 +860,9 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## Ferramentas externas opcionais (CLIs oficiais pinadas, `CADERNO-8` `C8-20`)
-
-Ferramentas de linha de comando opcionais invocadas como subprocessos externos inalterados (não embutidas nem linkadas no binário Rust):
-
-| Ferramenta | Versão | Licença | Uso | Situação |
-|---|---|---|---|---|
-| google-colab-cli | 0.8.1 | Apache-2.0 | CLI externa opcional (Python/uv, não embutida no binário Rust) | ok |
-
 ## Símbolos dos agentes no portal web (MIT)
 
-Leo (15/12/2026): o portal embutido no executável `servico` mostra o símbolo de cada agente ao lado do nome. O `d` de cada SVG mono de `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub; tarball conferido pelo `integrity` do registro npm) foi copiado sem modificação para `crates/servico/web/ativos/js/lazy/simbolos-agentes.js` (`OFICIAIS`). A licença MIT cobre os arquivos; as marcas continuam dos donos e só identificam qual agente roda.
+Leo #5827 (15/12/2026): o portal embutido no executável `servico` mostra o símbolo de cada agente ao lado do nome. O `d` de cada SVG mono de `@lobehub/icons-static-svg@1.107.0` (MIT, LobeHub; tarball conferido pelo `integrity` do registro npm) foi copiado sem modificação para `crates/servico/web/ativos/js/lazy/simbolos-agentes.js` (`OFICIAIS`). A licença MIT cobre os arquivos; as marcas continuam dos donos e só identificam qual agente roda.
 
 | Agente | Pacote (versão) | Arquivo de origem | SHA-256 do `.svg` |
 |---|---|---|---|
@@ -831,25 +911,25 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
 
 [`tectonic_cfg_support::target_cfg!`]: https://github.com/tectonic-typesetting/tectonic/blob/f2439b936470ad27bdf92882064bc4702ee01899/cfg_support/src/lib.rs#L166
 
- tectonic_cfg_support is licensed under the MIT License.
+    tectonic_cfg_support is licensed under the MIT License.
 
- Permission is hereby granted, free of charge, to any person obtaining a copy
- of this software and associated documentation files (the “Software”), to deal
- in the Software without restriction, including without limitation the rights
- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- copies of the Software, and to permit persons to whom the Software is
- furnished to do so, subject to the following conditions:
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the “Software”), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
 
- The above copyright notice and this permission notice shall be included in all
- copies or substantial portions of the Software.
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
 
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- SOFTWARE.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
 ---
 ```
 

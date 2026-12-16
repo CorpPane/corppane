@@ -352,8 +352,7 @@ export function contarPendenciasOutrasAreas() {
   return n;
 }
 
-/** PS-C2: aborta requisições em voo, limpa caches em memória e incrementa geração. */
-export function iniciarTrocaArea(novaArea) {
+function zerarArea() {
   estado.geracaoArea += 1;
   if (estado.controladorArea) {
     try {
@@ -364,7 +363,6 @@ export function iniciarTrocaArea(novaArea) {
   }
   estado.controladorArea = novoControlador();
   revogarBlobs();
-  if (typeof novaArea === 'string' && novaArea.trim()) estado.areaAtiva = novaArea.trim();
   estado.sessoes.clear();
   estado.sessoesSituacao = 'carregando';
   estado.sessoesErro = null;
@@ -374,54 +372,39 @@ export function iniciarTrocaArea(novaArea) {
   estado.orqEstado = null;
   estado.orqDuvidas = [];
   estado.orqAvisos = [];
+  respostaDuvida.clear();
   estado.equipesPendentes.clear();
   estado.conversasFixadas.clear();
   estado.conversasNaoLidas.clear();
   estado.telasApp.clear();
+}
+
+/** PS-C2: aborta requisições em voo, limpa caches em memória e incrementa geração. */
+export function iniciarTrocaArea(novaArea) {
+  zerarArea();
+  if (typeof novaArea === 'string' && novaArea.trim()) estado.areaAtiva = novaArea.trim();
   emitir('area-trocada', { area: estado.areaAtiva, geracao: estado.geracaoArea });
   return estado.geracaoArea;
 }
 
 export function limparEstado() {
-  estado.geracaoArea += 1;
-  if (estado.controladorArea) {
-    try {
-      estado.controladorArea.abort();
-    } catch {
-      // ignora
-    }
-  }
-  estado.controladorArea = novoControlador();
-  revogarBlobs();
+  zerarArea();
   estado.eu = null;
   estado.areaAtiva = 'trabalho';
   estado.areas = [];
-  estado.sessoes.clear();
-  estado.sessoesSituacao = 'carregando';
-  estado.sessoesErro = null;
-  estado.permissoes.clear();
-  estado.permissoesSituacao = 'carregando';
-  estado.permissoesErro = null;
   estado.nos = [];
   estado.nosSituacao = 'carregando';
   estado.nosErro = null;
   estado.pareamentos = [];
   estado.codigoPareamento = null;
   estado.sessaoAberta = null;
-  estado.orqEstado = null;
   estado.orqDisponivel = true;
-  estado.orqDuvidas = [];
-  estado.orqAvisos = [];
   estado.apps = [];
   estado.appsFixados = [];
   estado.origensAppsPermitidas = [];
-  estado.telasApp.clear();
   estado.maiorEventoGlobal = 0;
   estado.cursorGlobal = '';
-  estado.equipesPendentes.clear();
   estado.modoEquipeSessao.clear();
-  estado.conversasFixadas.clear();
-  estado.conversasNaoLidas.clear();
   // W-95 (sair / 401): as vistas sob demanda zeram o que guardam em memória, sem buscar nada de novo.
   emitir('estado-limpo', { geracao: estado.geracaoArea });
 }

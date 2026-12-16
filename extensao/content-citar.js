@@ -558,7 +558,7 @@
     barra.append(textoBarra, btnCancelar);
 
     shadow.append(estilo, camada, svg, barra);
-    return { host, camada, barra, rect, fundo, etiqueta };
+    return { host, shadow, camada, barra, btnCancelar, rect, fundo, etiqueta };
   }
 
   /**
@@ -609,7 +609,7 @@
         if (ev.key === 'Escape') cancelar('cancelado');
         else if (ev.key === 'ArrowUp') subir();
         else if (ev.key === 'ArrowDown') descer();
-        else if (ev.key === 'Enter') confirmar();
+        else if (ev.key === 'Enter' && m.shadow.activeElement !== m.btnCancelar) confirmar();
         else feito = false;
         if (feito) {
           ev.preventDefault();
