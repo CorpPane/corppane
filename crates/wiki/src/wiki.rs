@@ -3945,23 +3945,25 @@ impl ServicoWiki {
         };
         if entrada.estado == "concluida" {
             sqlx::query(
-                "UPDATE wiki_fontes SET estado = ?, ingerida_em = ?, ultimo_erro = '', atualizado_em = ? WHERE id = ?",
+                "UPDATE wiki_fontes SET estado = ?, ingerida_em = ?, ultimo_erro = '', atualizado_em = ? WHERE id = ? AND projeto_id = ?",
             )
             .bind(estado_fonte)
             .bind(agora_ms)
             .bind(agora_ms)
             .bind(ing.fonte_id)
+            .bind(projeto.id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         } else {
             sqlx::query(
-                "UPDATE wiki_fontes SET estado = ?, ultimo_erro = ?, atualizado_em = ? WHERE id = ?",
+                "UPDATE wiki_fontes SET estado = ?, ultimo_erro = ?, atualizado_em = ? WHERE id = ? AND projeto_id = ?",
             )
             .bind(estado_fonte)
             .bind(&erro_txt)
             .bind(agora_ms)
             .bind(ing.fonte_id)
+            .bind(projeto.id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -4724,13 +4726,14 @@ impl ServicoWiki {
             p.email.as_str()
         };
         sqlx::query(
-            "UPDATE wiki_revisoes SET estado = ?, resolucao = ?, resolvido_em = ?, resolvido_por = ? WHERE id = ?",
+            "UPDATE wiki_revisoes SET estado = ?, resolucao = ?, resolvido_em = ?, resolvido_por = ? WHERE id = ? AND projeto_id = ?",
         )
         .bind(estado)
         .bind(cortar_chars(resolucao.trim(), 600, false))
         .bind(res_em)
         .bind(res_por)
         .bind(id)
+        .bind(projeto.id)
         .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;

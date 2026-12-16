@@ -285,7 +285,6 @@ fn remover_pasta_segura(p: &Path) -> std::io::Result<()> {
 mod testes {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn permissoes_offset_clamp_64k_teto_e_truncamento_em_ocioso() {
@@ -294,18 +293,22 @@ mod testes {
         std::fs::create_dir_all(&tmp).unwrap();
 
         let mut log = GerenciadorLogSessao::preparar(&tmp, "s-1", true).unwrap();
-        assert_eq!(
-            std::fs::metadata(log.pasta()).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            std::fs::metadata(log.caminho())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(log.pasta()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(log.caminho())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
 
         // Turno 1 grava um evento antigo.
         std::fs::write(log.caminho(), "VALIDATION_REQUIRED turno1\n").unwrap();

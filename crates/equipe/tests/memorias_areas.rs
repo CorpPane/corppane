@@ -4,6 +4,8 @@
 
 use nucleo_arquivos_eventos::c5::PapelConta;
 use nucleo_arquivos_eventos::drive::{ChamadorArea, adotar_dados_sem_area};
+use nucleo_equipe::benchmarks::OpcoesAgentes;
+use nucleo_equipe::empresa::{EntradaFuncionario, PessoaEquipe, ServicoEquipe};
 use nucleo_equipe::memorias::{EntradaSalvarMemoria, FiltroBuscaMemoria, ServicoMemorias};
 use nucleo_fundacao::esquema::abrir_conjunto_bancos;
 use nucleo_fundacao::recusa::Recusa;
@@ -615,5 +617,262 @@ async fn fts_quebrado_faz_o_salvar_recusar_e_a_busca_da_tela_seguir_registrando(
         .await?;
     assert_eq!(ids(&achadas), vec![antes.id], "segue pelo filtro de texto");
     assert_eq!(mem.falhas_fts_busca(), 1, "a falha fica registrada");
+    Ok(())
+}
+
+#[tokio::test]
+async fn agente_de_conversa_memorias_fica_preso_a_area_dela_mesmo_com_dono_admin() -> Res {
+    let c = cenario().await?;
+    let adm_em_trab = ChamadorArea::Conversa {
+        pessoa: "adm".to_owned(),
+        papel_conta: PapelConta::Administrador,
+        area_id: "trabalho".to_owned(),
+    };
+
+    assert_eq!(
+        ids(&c
+            .mem
+            .buscar_na_area(&adm_em_trab, None, &filtro(""))
+            .await?),
+        vec![c.id_trab]
+    );
+    assert!(
+        c.mem
+            .buscar_na_area(&adm_em_trab, None, &filtro("SEGREDOMEMFIN"))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        status(
+            c.mem
+                .buscar_na_area(&adm_em_trab, Some("fin"), &filtro(""))
+                .await,
+            "conversa admin buscar fin"
+        )?,
+        403
+    );
+    assert_eq!(
+        status(
+            c.mem.abrir_na_area(&adm_em_trab, c.id_fin).await,
+            "conversa admin abrir fin"
+        )?,
+        404
+    );
+    assert_eq!(
+        status(
+            c.mem
+                .salvar_na_area(
+                    &adm_em_trab,
+                    "fin",
+                    &email("adm"),
+                    "conversa",
+                    &memoria("Invasão", "tentativa na outra área"),
+                    None,
+                    T0 + 60
+                )
+                .await,
+            "conversa admin salvar fin"
+        )?,
+        403
+    );
+    assert_eq!(
+        status(
+            c.mem
+                .resolver_disputa_na_area(&adm_em_trab, c.id_fin, "arquivar", T0 + 61)
+                .await,
+            "conversa admin disputa fin"
+        )?,
+        404
+    );
+
+    let r = c
+        .mem
+        .salvar_na_area(
+            &adm_em_trab,
+            "trabalho",
+            &email("adm"),
+            "conversa",
+            &memoria("Nota da conversa", "Aprendido apenas na área trabalho."),
+            None,
+            T0 + 62,
+        )
+        .await?;
+    assert_eq!(area_de(&c.nucleo, r.id).await?.as_deref(), Some("trabalho"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn servico_equipe_isola_memorias_instrucoes_wiki_e_disputas_entre_areas() -> Res {
+    let dir = TempDir::new()?;
+    let bancos = abrir_conjunto_bancos(&dir.path().join("bancos")).await?;
+    semear_areas(&bancos.nucleo.pool).await?;
+    let svc = ServicoEquipe::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        bancos.busca.pool.clone(),
+        None,
+        None,
+        None,
+        dir.path().to_path_buf(),
+    );
+
+    let pe_adm = PessoaEquipe {
+        email: email("adm"),
+        nome: "Admin".to_owned(),
+        via: "tela".to_owned(),
+    };
+    let func = svc
+        .salvar_funcionario(
+            &pe_adm,
+            &EntradaFuncionario {
+                slug: Some("analista".into()),
+                nome: Some("Analista".into()),
+                cargo: Some("Operações".into()),
+                especialidade: Some("arquitetura".into()),
+                ..EntradaFuncionario::default()
+            },
+            &Default::default(),
+            T0,
+        )
+        .await?;
+
+    // Cria projetos Wiki em `fin` e em `trabalho`.
+    for (slug, area, nome) in [
+        ("wiki-fin", "fin", "Cofre Financeiro"),
+        ("wiki-trab", "trabalho", "Manual Operacional"),
+    ] {
+        sqlx::query(
+            "INSERT INTO wiki_projetos (slug, area_id, nome, descricao, template, idioma, criado_por, criado_em, atualizado_em) \
+             VALUES (?1, ?2, ?3, '', 'negocios', 'pt-BR', 'adm@exemplo.invalid', ?4, ?4)",
+        )
+        .bind(slug)
+        .bind(area)
+        .bind(nome)
+        .bind(T0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+    }
+
+    let ana = conta("ana");
+    let bia = conta("bia");
+    let pe_ana = PessoaEquipe {
+        email: email("ana"),
+        nome: "Ana".to_owned(),
+        via: "tela".to_owned(),
+    };
+    let pe_bia = PessoaEquipe {
+        email: email("bia"),
+        nome: "Bia".to_owned(),
+        via: "tela".to_owned(),
+    };
+
+    // Memória verificada e memória aprendida em `fin`, além de disputa em `fin`.
+    let m_fin = svc
+        .salvar_memoria_na_area(
+            &ana,
+            "fin",
+            &pe_ana,
+            &memoria(
+                "Regra fiscal secreta",
+                "SEGREDOCONTEXTOFIN: chave bancária.",
+            ),
+            None,
+            T0 + 10,
+        )
+        .await?;
+    let pe_ana_conv = PessoaEquipe {
+        via: "conversa".to_owned(),
+        ..pe_ana.clone()
+    };
+    let disp_fin = svc
+        .salvar_memoria_na_area(
+            &ana,
+            "fin",
+            &pe_ana_conv,
+            &memoria("Regra fiscal secreta", "SEGREDODISPUTAFIN alternativa."),
+            None,
+            T0 + 15,
+        )
+        .await?;
+    assert_eq!(disp_fin.estado, "em_disputa");
+    assert_eq!(disp_fin.conflita_com, Some(m_fin.id));
+
+    let m_trab = svc
+        .salvar_memoria_na_area(
+            &bia,
+            "trabalho",
+            &pe_bia,
+            &memoria("Regra do trabalho", "REGRAABERTATRABALHO: usar checklist."),
+            None,
+            T0 + 20,
+        )
+        .await?;
+
+    // Busca e abertura via ServicoEquipe respeitam área.
+    assert_eq!(
+        ids(&svc.buscar_memorias_na_area(&bia, None, &filtro("")).await?),
+        vec![m_trab.id]
+    );
+    assert_eq!(
+        status(
+            svc.abrir_memoria_na_area(&bia, m_fin.id).await,
+            "abrir m_fin"
+        )?,
+        404
+    );
+
+    // Instruções do funcionário em `trabalho` NÃO recebem memórias nem projetos Wiki de `fin`.
+    let inst_trab = svc
+        .montar_instrucoes_funcionario_com_contexto_na_area(
+            &bia,
+            &func,
+            None,
+            None,
+            "SEGREDOCONTEXTOFIN",
+        )
+        .await?;
+    assert!(inst_trab.contains("REGRAABERTATRABALHO"));
+    assert!(inst_trab.contains("wiki-trab"));
+    assert!(!inst_trab.contains("SEGREDOCONTEXTOFIN"));
+    assert!(!inst_trab.contains("wiki-fin"));
+    assert!(!inst_trab.contains("Cofre Financeiro"));
+
+    // Resumo e estado da empresa por área não vazam disputas nem memórias de outra área.
+    let resumo_bia = svc
+        .resumo_empresa_na_area(&bia, &email("bia"), T0 + 30)
+        .await?;
+    assert_eq!(resumo_bia.n_disputas, 0);
+    let resumo_ana = svc
+        .resumo_empresa_na_area(&ana, &email("ana"), T0 + 30)
+        .await?;
+    assert_eq!(resumo_ana.n_disputas, 1);
+
+    let est_bia = svc
+        .estado_empresa_na_area(
+            &bia,
+            &email("bia"),
+            &OpcoesAgentes::default(),
+            false,
+            T0 + 30,
+        )
+        .await?;
+    assert!(est_bia.disputas.is_empty());
+    assert!(est_bia.memorias.iter().all(|m| m.id == m_trab.id));
+
+    let est_ana = svc
+        .estado_empresa_na_area(
+            &ana,
+            &email("ana"),
+            &OpcoesAgentes::default(),
+            true,
+            T0 + 30,
+        )
+        .await?;
+    assert_eq!(est_ana.disputas.len(), 1);
+    assert_eq!(est_ana.disputas[0].memoria.id, disp_fin.id);
+    assert_eq!(
+        est_ana.disputas[0].antiga.as_ref().map(|m| m.id),
+        Some(m_fin.id)
+    );
     Ok(())
 }
