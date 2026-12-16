@@ -2008,6 +2008,9 @@
           "slug": {
             "type": "string"
           },
+          "nome": {
+            "type": "string"
+          },
           "cargo": {
             "type": "string"
           },
@@ -2030,6 +2033,7 @@
         },
         "required": [
           "slug",
+          "nome",
           "cargo",
           "papel",
           "especialidade",

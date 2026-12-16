@@ -349,6 +349,26 @@
   min-width: 0;
 }
 
+.caixa-item-esp {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agora-motor,
+.pedido-motor {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.pedido-topo .agente-chip {
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+
 .caixa-item-texto {
   margin: 0;
   color: var(--texto);

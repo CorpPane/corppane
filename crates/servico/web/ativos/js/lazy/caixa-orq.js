@@ -813,9 +813,18 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
           emitir('navegar', { vista: 'conversas' });
         }));
       }
+      const quemLimpo = txt(it.quem).trim().replace(/^@+/, '').toLowerCase();
+      const funcItem = st.funcionarios.find((f) => f && f.slug && f.slug.toLowerCase() === (txt(it.funcionario_slug).trim().toLowerCase() || quemLimpo)) || null;
+      const espSlug = txt(it.funcionario_slug || (funcItem && funcItem.slug)).trim().replace(/^@+/, '');
+      const espNome = txt(it.funcionario_nome || (funcItem && funcItem.nome)).trim();
+      const espSub = espSlug && espNome && espNome.toLowerCase() !== espSlug.toLowerCase() ? `@${espSlug}` : '';
+      const espChip = (espNome || espSlug)
+        ? h('span.caixa-item-esp', h('span.esp-nome', espNome || `@${espSlug}`), espSub ? h('span.esp-slug.mono', espSub) : null)
+        : null;
       return h('li.cartao.caixa-item-orq', { 'data-orq-item': String(it.id), 'data-estado': est },
         h('div.caixa-item-topo',
           h('span', { classe: `selo ${classeSelo}` }, ROTULO_ITEM_ESTADO[est] || est),
+          espChip,
           it.conversa_titulo ? h('span.apoio', txt(it.conversa_titulo)) : null,
         ),
         h('p.caixa-item-texto', txt(it.texto).slice(0, 280)),

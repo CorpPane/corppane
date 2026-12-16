@@ -162,10 +162,13 @@ export const assinaturaEquipe = (b) => {
 };
 
 export function participantePrincipal(s) {
+  const f = s && s.funcionario;
+  const slug = f ? limparSlug(txt(f.slug || f)) || null : null;
+  const nome = txt(f && f.nome) || (slug ? `@${slug}` : txt(s && s.agente, 'Agente'));
   return {
     troca_id: null, tipo: 'principal', papel: 'principal',
-    sessao: (s && s.sessao) || null, slug: null,
-    nome: txt(s && s.agente, 'Agente'), estado: estadoSessaoParaMulti(s),
+    sessao: (s && s.sessao) || null, slug,
+    nome, estado: estadoSessaoParaMulti(s),
     superada: false, parecer: '', assunto: txt(s && s.titulo),
     modelo: txt(s && s.modelo), agente: txt(s && s.agente), nivel: 0,
   };

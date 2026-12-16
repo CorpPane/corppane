@@ -684,6 +684,7 @@ async fn aparencia_do_funcionario_valida_e_chega_na_sessao() {
     let v = r.json();
     let f = &item(&v, S_ANA)["funcionario"];
     assert_eq!(f["slug"], slug, "{v}");
+    assert_eq!(f["nome"], "Revisora", "{v}");
     assert_eq!(f["cargo"], "Revisão");
     assert!(
         f["papel"].is_string() && f["especialidade"].is_string(),
@@ -696,6 +697,12 @@ async fn aparencia_do_funcionario_valida_e_chega_na_sessao() {
 
     let r = req(p, "GET", &format!("/api/v1/sessoes/{S_ANA}"), TOK_ANA, None).await;
     assert_eq!(r.status, 200, "{}", r.texto());
+    assert_eq!(
+        r.json()["sessao"]["funcionario"]["nome"],
+        "Revisora",
+        "{}",
+        r.texto()
+    );
     assert_eq!(
         r.json()["sessao"]["funcionario"]["aparencia"]["funcao"],
         "revisao",

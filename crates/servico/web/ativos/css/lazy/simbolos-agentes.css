@@ -49,3 +49,7 @@
 @media (forced-colors: active) {
   .sim-ag { color: CanvasText; }
 }
+
+.esp-id { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; max-width: 100%; }
+.esp-nome { font-size: var(--t-apoio); font-weight: 650; color: var(--texto); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.esp-slug { font-size: var(--t-micro); color: var(--apagado); white-space: nowrap; flex: none; }

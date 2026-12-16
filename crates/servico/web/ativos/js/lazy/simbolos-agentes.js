@@ -197,7 +197,7 @@ export function comSimbolo(valor, conteudo, opcoes) {
 // regra por pai. O <select> vai para dentro de um span.sim-ag-campo junto com o símbolo: num rótulo
 // em grade (nova conversa) o símbolo irmão caía numa linha só dele, acima do campo.
 
-const ALVOS = '.cartao-sessao .agente-nome, .porti-parada .agente-nome, .conv-meta, select[name="agente"], .ma-chip .ma-chip-nome';
+const ALVOS = '.cartao-sessao .agente-nome, .agora-cartao .agente-nome, .porti-parada .agente-nome, .conv-meta, select[name="agente"], .ma-chip .ma-chip-nome';
 const MARCA = 'data-sim-de';
 
 function sessaoDe(no) {
@@ -236,13 +236,13 @@ function marcarVao(svg) {
   else if (svg.hasAttribute && svg.hasAttribute('data-sim-vao')) svg.removeAttribute('data-sim-vao');
 }
 
-/** O <select> e o símbolo dividem um span.sim-ag-campo (linha própria, sem depender do pai). */
-function campoDoSelect(alvo) {
+/** O alvo e o símbolo dividem um span próprio (linha própria, sem quebrar no flex-wrap do pai). */
+function envolverCampo(alvo, classe = 'sim-ag-campo') {
   const pai = alvo.parentElement;
-  if (pai && pai.classList && pai.classList.contains('sim-ag-campo')) return pai;
+  if (pai && pai.classList && pai.classList.contains(classe)) return pai;
   if (!pai) return null;
   const campo = document.createElement('span');
-  campo.className = 'sim-ag-campo';
+  campo.className = classe;
   alvo.before(campo);
   campo.append(alvo);
   return campo;
@@ -251,7 +251,9 @@ function campoDoSelect(alvo) {
 /** Põe, troca ou tira o símbolo antes de um alvo. Texto solto só ganha símbolo se for id conhecido. */
 export function decorarAlvo(alvo, sessoes) {
   // O campo nasce já na 1ª passada, mesmo sem símbolo: mover o <select> depois tiraria o foco dele.
-  if (alvo.tagName === 'SELECT') campoDoSelect(alvo);
+  if (alvo.tagName === 'SELECT') envolverCampo(alvo, 'sim-ag-campo');
+  else if (alvo.matches && alvo.matches('.pedido .agente-nome')) envolverCampo(alvo, 'pedido-motor');
+  if (alvo.matches && alvo.matches('.cs-meta .agente-nome')) decorarEspecialistaMeta(alvo, sessoes);
   const { valor, certo } = agenteDoAlvo(alvo, sessoes);
   const id = idDoAgente(valor);
   const mostrar = id && (certo || id !== GENERICO);
@@ -267,6 +269,42 @@ export function decorarAlvo(alvo, sessoes) {
   else alvo.before(svg);
   marcarVao(svg);
   return svg;
+}
+
+/** Em /conversas (.cs-meta), insere .esp-id antes do símbolo/nome do motor sem pesar na Faixa 1. */
+function decorarEspecialistaMeta(alvo, sessoes) {
+  const meta = alvo.parentElement;
+  if (!meta) return;
+  const s = sessaoDe(alvo);
+  const info = s && sessoes && typeof sessoes.get === 'function' ? sessoes.get(s) : null;
+  const f = info && info.funcionario;
+  const sl = String(f && typeof f === 'object' ? (f.slug || '') : (f || '')).trim().replace(/^@+/, '');
+  const nm = String(f && typeof f === 'object' ? (f.nome || '') : '').trim();
+  const rotulo = nm || (sl ? `@${sl}` : '');
+  const ant = meta.querySelector('.esp-id[data-sim-esp="1"]');
+  if (!rotulo) { if (ant) ant.remove(); return; }
+  const sub = sl && nm && nm.toLowerCase() !== sl.toLowerCase() ? `@${sl}` : '';
+  const cargo = f && typeof f === 'object' ? String(f.cargo || '').trim() : '';
+  const dica = cargo ? `${rotulo} · ${cargo}` : sub ? `${rotulo} (${sub})` : rotulo;
+  if (ant && ant.getAttribute('title') === dica) return;
+  const span = document.createElement('span');
+  span.className = 'esp-id';
+  span.setAttribute('data-sim-esp', '1');
+  span.setAttribute('title', dica);
+  const nEl = document.createElement('span');
+  nEl.className = 'esp-nome';
+  nEl.textContent = rotulo;
+  span.append(nEl);
+  if (sub) {
+    const sEl = document.createElement('span');
+    sEl.className = 'esp-slug mono';
+    sEl.textContent = sub;
+    span.append(sEl);
+  }
+  const ref = alvo.previousSibling && alvo.previousSibling.getAttribute && alvo.previousSibling.getAttribute(MARCA) === '1'
+    ? alvo.previousSibling : alvo;
+  if (ant) ant.replaceWith(span);
+  else ref.before(span);
 }
 
 /** Relê o vão do pai de todo símbolo decorado (a largura da janela pode mudar o gap). */
@@ -319,7 +357,7 @@ export function ligarSimbolos(sessoes) {
       if (!t || (t.getAttribute && t.getAttribute(MARCA) === '1')) continue;
       const alvo = t.closest && t.closest(ALVOS);
       if (alvo) pend.add(alvo);
-      for (const a of m.addedNodes || []) if (a.nodeType === 1 && !(a.getAttribute && a.getAttribute(MARCA) === '1')) pend.add(a);
+      for (const a of m.addedNodes || []) if (a.nodeType === 1 && !(a.getAttribute && (a.getAttribute(MARCA) === '1' || a.getAttribute('data-sim-esp') === '1'))) pend.add(a);
     }
     if (pend.size && !agendado) { agendado = true; queueMicrotask(rodar); }
   });

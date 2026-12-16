@@ -860,6 +860,10 @@ pub struct ItemEstadoSaida {
     pub area: String,
     pub motivo: String,
     pub quem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funcionario_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funcionario_nome: Option<String>,
     pub modelo_tarefa: String,
     pub esforco_tarefa: String,
     pub erro: String,
@@ -6516,24 +6520,42 @@ impl ServicoRegras {
                     || aba == "desktop"
                     || matches!(i.estado.as_str(), "pendente" | "decidido" | "entregando")
             })
-            .map(|i| ItemEstadoSaida {
-                id: i.id,
-                origem: i.origem.clone(),
-                texto: i.texto.clone(),
-                estado: i.estado.clone(),
-                destino: i.destino.clone(),
-                conversa_id: i.conversa_id,
-                conversa_titulo: i
-                    .conversa_id
-                    .and_then(|cid| conv_do_pedido.get(&cid))
-                    .map(|c| c.titulo.clone()),
-                area: i.area.clone(),
-                motivo: i.motivo.clone(),
-                quem: i.quem.clone(),
-                modelo_tarefa: i.modelo_tarefa.clone(),
-                esforco_tarefa: i.esforco_tarefa.clone(),
-                erro: i.erro.clone(),
-                fluxo: montar_fluxo_item(i, &ctx_fluxo),
+            .map(|i| {
+                let func = i
+                    .funcionario_id
+                    .or_else(|| {
+                        i.conversa_id
+                            .and_then(|cid| conv_do_pedido.get(&cid))
+                            .and_then(|c| c.funcionario_id)
+                    })
+                    .and_then(|fid| func_por_id.get(&fid));
+                ItemEstadoSaida {
+                    id: i.id,
+                    origem: i.origem.clone(),
+                    texto: i.texto.clone(),
+                    estado: i.estado.clone(),
+                    destino: i.destino.clone(),
+                    conversa_id: i.conversa_id,
+                    conversa_titulo: i
+                        .conversa_id
+                        .and_then(|cid| conv_do_pedido.get(&cid))
+                        .map(|c| c.titulo.clone()),
+                    area: i.area.clone(),
+                    motivo: i.motivo.clone(),
+                    quem: i.quem.clone(),
+                    funcionario_slug: func
+                        .map(|f| f.slug.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    funcionario_nome: func
+                        .map(|f| f.nome.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    modelo_tarefa: i.modelo_tarefa.clone(),
+                    esforco_tarefa: i.esforco_tarefa.clone(),
+                    erro: i.erro.clone(),
+                    fluxo: montar_fluxo_item(i, &ctx_fluxo),
+                }
             })
             .collect();
 

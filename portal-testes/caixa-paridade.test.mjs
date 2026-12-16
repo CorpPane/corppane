@@ -11,6 +11,8 @@ import { instalarDomFalso } from './dom-falso.mjs';
 import { WEB } from './medir.mjs';
 import { estado, limparEstado, emitir } from '../crates/servico/web/ativos/js/estado.js';
 import { VistaCaixa } from '../crates/servico/web/ativos/js/caixa.js';
+import { textoBusca } from '../crates/servico/web/ativos/js/vistas.js';
+import { participantePrincipal } from '../crates/servico/web/ativos/js/multiAgente.js';
 import { envolverCaixa } from '../crates/servico/web/ativos/js/lazy/n3a-caixa.js';
 import { Paleta, criarControlesQuando, paraCampoLocal, formatarHoraAgendada, proximoDiaCivil, fusoPadrao } from '../crates/servico/web/ativos/js/lazy/n3a-compositor.js';
 
@@ -902,6 +904,143 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       assert.deepEqual(descartados, [101, 102, 104]);
       assert.equal(lista.querySelectorAll('[data-acao="descartar-item"]').length, 0);
       assert.equal(btLote.hidden, true);
+
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+
+  test('Cards de tarefa em /caixa e itens roteados exibem nome + @slug do especialista e mantêm motor visível', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    try {
+      limparEstado();
+      const agora = new Date().toISOString();
+      const sMarina = {
+        sessao: 's-marina',
+        titulo: 'Implementar API',
+        agente: 'claude',
+        modelo: 'claude-opus-4-7',
+        no: 'no-leo',
+        pasta: '/srv/trabalho',
+        estado: 'rodando',
+        ultima_atividade: agora,
+        funcionario: { slug: 'backend', nome: 'Marina Costa', cargo: 'Engenheira Backend', especialidade: 'codigo' },
+      };
+      const sChefe = {
+        sessao: 's-chefe',
+        titulo: 'Coordenar frente',
+        agente: 'codex',
+        modelo: 'codex/gpt-5.4',
+        no: 'no-leo',
+        pasta: '/srv/trabalho',
+        estado: 'rodando',
+        ultima_atividade: agora,
+        funcionario: { slug: 'chefe', nome: 'Chefe', cargo: 'Coordenador geral' },
+      };
+      const sSem = {
+        sessao: 's-sem',
+        titulo: 'Conversa direta',
+        agente: 'claude',
+        modelo: 'claude-sonnet-4-6',
+        no: 'no-leo',
+        pasta: '/srv/trabalho',
+        estado: 'rodando',
+        ultima_atividade: agora,
+        funcionario: null,
+      };
+      const sMulti = {
+        sessao: 's-multi',
+        titulo: 'Frente com revisor',
+        agente: 'claude',
+        modelo: 'claude-opus-4-7',
+        no: 'no-leo',
+        pasta: '/srv/trabalho',
+        estado: 'rodando',
+        ultima_atividade: agora,
+        funcionario: { slug: 'backend', nome: 'Marina Costa' },
+        equipe: { delegados: [{ slug: 'qa', nome: 'QA', estado: 'trabalhando', papel: 'revisor', nivel: 1 }] },
+      };
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', somente_leitura: false, arquivada: false }];
+      estado.nos = [{
+        no: 'no-leo', maquina: 'vps-leo', dono: 'leo', estado_conexao: 'conectado', autorizados: [],
+        ultimo_estado: { agentes: [{ agente: 'claude', instalado: true }], perfis: [], politica: { valida: true, pastas_permitidas: ['/srv/trabalho'] } },
+      }];
+      estado.sessoesSituacao = 'ok';
+      estado.sessoes.set('s-marina', sMarina);
+      estado.sessoes.set('s-chefe', sChefe);
+      estado.sessoes.set('s-sem', sSem);
+      estado.sessoes.set('s-multi', sMulti);
+
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        const mk = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u === '/api/orq/equipe') return mk({ funcionarios: [{ id: 1, slug: 'backend', nome: 'Marina Costa', ativo: true }, { id: 2, slug: 'chefe', nome: 'Chefe', ativo: true }] });
+        if (u.startsWith('/api/orq/estado')) {
+          return mk({
+            eu: { modelo: 'jev', esforco: 'low', permissao: 'auto' },
+            roteador: { ligado: true },
+            itens: [
+              { id: 201, estado: 'erro', texto: 'Erro backend', erro: 'Timeout', quem: '@backend', funcionario_slug: 'backend', funcionario_nome: 'Marina Costa' },
+              { id: 202, estado: 'erro', texto: 'Erro chefe', erro: 'Sem conta', quem: '@chefe', funcionario_slug: 'chefe', funcionario_nome: 'Chefe' },
+            ],
+          });
+        }
+        if (u === '/api/orq/desktop/resumo' || u === '/api/v1/config/empresa') return mk({});
+        if (u === '/api/v1/config/agentes/contas') return mk({ contas: [] });
+        return mk({});
+      };
+
+      envolverCaixa();
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.render();
+      await vc.n3aP;
+      await new Promise((r) => setTimeout(r, 25));
+
+      const cardMarina = vc.agoraFaixa.querySelector('.agora-cartao[data-sessao="s-marina"]');
+      assert.equal(cardMarina.querySelector('.agora-topo').querySelector('.esp-nome').textContent, 'Marina Costa');
+      assert.equal(cardMarina.querySelector('.agora-topo').querySelector('.esp-slug').textContent, '@backend');
+      assert.equal(cardMarina.querySelector('.agora-meta').querySelector('.agente-nome').textContent, 'Opus 4.7');
+
+      const cardChefe = vc.agoraFaixa.querySelector('.agora-cartao[data-sessao="s-chefe"]');
+      assert.equal(cardChefe.querySelector('.agora-topo').querySelector('.esp-nome').textContent, 'Chefe');
+      assert.equal(cardChefe.querySelector('.agora-topo').querySelector('.esp-slug'), null, 'nome == slug não duplica @slug');
+
+      const cardSem = vc.agoraFaixa.querySelector('.agora-cartao[data-sessao="s-sem"]');
+      assert.equal(cardSem.querySelector('.agora-topo').querySelector('.esp-id'), null);
+      assert.equal(cardSem.querySelector('.agora-topo').querySelector('.agente-nome').textContent, 'Sonnet 4.6');
+
+      const cardMulti = vc.agoraFaixa.querySelector('.agora-cartao.agora-multi[data-sessao="s-multi"]');
+      assert.equal(cardMulti.querySelector('.agora-meta').querySelector('.esp-nome').textContent, 'Marina Costa');
+      const princ = participantePrincipal(sMulti);
+      assert.equal(princ.slug, 'backend');
+      assert.equal(princ.nome, 'Marina Costa');
+
+      const pedMarina = vc.lista.querySelector('.pedido[data-sessao="s-marina"]');
+      assert.equal(pedMarina.querySelector('.esp-id').hidden, false);
+      assert.equal(pedMarina.querySelector('.esp-nome').textContent, 'Marina Costa');
+      assert.equal(pedMarina.querySelector('.esp-slug').textContent, '@backend');
+      assert.equal(pedMarina.querySelector('.agente-nome').textContent, 'Opus 4.7');
+
+      const pedSem = vc.lista.querySelector('.pedido[data-sessao="s-sem"]');
+      assert.equal(pedSem.querySelector('.esp-id').hidden, true);
+
+      assert.ok(textoBusca(sMarina).includes('marina costa'));
+      assert.ok(textoBusca(sMarina).includes('backend'));
+
+      const item201 = vc.caixaOrq.elementos.listaItens.querySelector('[data-orq-item="201"]');
+      assert.equal(item201.querySelector('.caixa-item-esp').querySelector('.esp-nome').textContent, 'Marina Costa');
+      assert.equal(item201.querySelector('.caixa-item-esp').querySelector('.esp-slug').textContent, '@backend');
+      const item202 = vc.caixaOrq.elementos.listaItens.querySelector('[data-orq-item="202"]');
+      assert.equal(item202.querySelector('.caixa-item-esp').querySelector('.esp-nome').textContent, 'Chefe');
+      assert.equal(item202.querySelector('.caixa-item-esp').querySelector('.esp-slug'), null);
 
       raiz.remove();
     } finally {
