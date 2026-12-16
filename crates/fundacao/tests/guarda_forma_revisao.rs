@@ -277,11 +277,13 @@ async fn versao_zero_com_objeto_de_caderno_divergente_aborta_sem_gravar() -> Res
 async fn versao_zero_com_objeto_de_caderno_na_forma_oficial_e_adotado() -> Res {
     let tmp = tempfile::tempdir()?;
     let nova = abrir_conjunto_bancos(&tmp.path().join("nova")).await?;
+    let cons = nucleo_na_versao(&tmp.path().join("cons"), VERSAO_MIGRACAO_CADERNOS_NUCLEO).await?;
     let ddl: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hospedagem_config'",
     )
-    .fetch_one(&nova.nucleo.pool)
+    .fetch_one(&cons)
     .await?;
+    cons.close().await;
     let dir = tmp.path().join("dados");
     let pool = nucleo_vazio(&dir).await?;
     sqlx::raw_sql(&ddl).execute(&pool).await?;

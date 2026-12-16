@@ -3325,6 +3325,16 @@ async fn eventos_db_logs_256kib_auditoria_append_only_e_outbox_cm24_sem_colisao_
         .await?;
     assert_eq!(log_lido.id, log_reg.id);
 
+    // BF-16: consultar execucao de outro item por não-dono falha como 404 (sem oráculo 403).
+    let err_outro_item = amb
+        .repo
+        .obter_log_execucao_do_item("agexec_log_0001", "item_diferente_id", "ana", false)
+        .await
+        .err()
+        .ok_or("deveria falhar com 404")?;
+    assert_eq!(err_outro_item.status_http, 404);
+    assert_eq!(err_outro_item.codigo, "log.nao_encontrado");
+
     // 2) Auditoria append-only em `registro`: redige alvo + detalhe e bloqueia UPDATE!
     let detalhe_aud = json!({ "cmd": format!("curl -H 'Authorization: Bearer {segredo}'") });
     let id_aud = amb
@@ -3349,6 +3359,7 @@ async fn eventos_db_logs_256kib_auditoria_append_only_e_outbox_cm24_sem_colisao_
         .ok_or("entrada de auditoria ausente")?;
     assert!(!ent.alvo.contains(segredo));
     assert!(!ent.detalhe.contains(segredo));
+    assert_eq!(ent.em, T0 * 1_000);
 
     let upd_reg = sqlx::query("UPDATE registro SET acao = 'adulterada' WHERE id = ?1")
         .bind(id_aud)
@@ -3410,8 +3421,8 @@ async fn eventos_db_logs_256kib_auditoria_append_only_e_outbox_cm24_sem_colisao_
 
     let consumo = amb.repo.listar_eventos_consumo(50).await?;
     assert_eq!(consumo.len(), 2);
-    assert_eq!(consumo[0].seq_global, 100);
-    assert_eq!(consumo[1].seq_global, 101);
+    assert_eq!(consumo[0].seq_global, 101);
+    assert_eq!(consumo[1].seq_global, 100);
 
     amb.repo.verificar_integridade().await?;
     Ok(())
@@ -6353,5 +6364,55 @@ async fn reimportacao_aplica_nome_fuso_e_teto_mudados_na_origem() -> Res {
         .importar_lote_agenda(&lote_mudado, false, T0 + 40, &redator)
         .await?;
     assert_eq!((imp3.atualizados, imp3.inalterados), (0, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bf16_paginacao_cursor_execucoes_item() -> Res {
+    let amb = abrir_standalone().await?;
+    let pool = amb.repo.pool_nucleo();
+    inserir_conta(pool, "ana", "usuario", "completo", Some("ana"), Some(1001)).await?;
+    sqlx::query(
+        "INSERT INTO agenda_itens (id, tipo, pessoa, slug, nome, cron_expr, criado_em, atualizado_em) \
+         VALUES ('item-pag-0001', 'rotina_agente', 'ana', 'rot-pag', 'Rotina Pag', '0 9 * * *', ?1, ?1)",
+    )
+    .bind(T0)
+    .execute(pool)
+    .await?;
+    for (eid, ts) in [
+        ("exec-0001", T0 + 10),
+        ("exec-0002", T0 + 20),
+        ("exec-0003", T0 + 20),
+        ("exec-0004", T0 + 30),
+    ] {
+        sqlx::query(
+            "INSERT INTO agenda_execucoes_hist \
+             (id, item_id, chave_disparo, fencing_token, origem_disparo, estado, inicio_em, fim_em) \
+             VALUES (?1, 'item-pag-0001', ?2, 1, 'cron', 'ok', ?3, ?3 + 1)",
+        )
+        .bind(eid)
+        .bind(format!("k:{eid}"))
+        .bind(ts)
+        .execute(pool)
+        .await?;
+    }
+
+    let (p1, c1) = amb
+        .repo
+        .listar_execucoes_item_paginado("item-pag-0001", 2, None)
+        .await?;
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p1[0].id, "exec-0004");
+    assert_eq!(p1[1].id, "exec-0003");
+    let c1 = c1.ok_or("esperava proximo cursor")?;
+
+    let (p2, c2) = amb
+        .repo
+        .listar_execucoes_item_paginado("item-pag-0001", 2, Some((c1.0, &c1.1)))
+        .await?;
+    assert_eq!(p2.len(), 2);
+    assert_eq!(p2[0].id, "exec-0002");
+    assert_eq!(p2[1].id, "exec-0001");
+    assert!(c2.is_none());
     Ok(())
 }

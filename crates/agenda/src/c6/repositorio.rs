@@ -7677,11 +7677,14 @@ impl RepositorioC6 {
     /// Numa transação imediata: queima o desafio Nível 3 consumido de um script aprovado (como
     /// `revogar_script`) e apaga o item; o esquema oficial leva junto, por `ON DELETE CASCADE`,
     /// lease, execuções, script, logs e esperas de limite e de nó (os gatilhos que barram apagar
-    /// essas linhas só valem enquanto o item existe). Devolve `false` se o item não existe.
-    /// Audita `agenda.item_removido` depois do `COMMIT` (falha da auditoria não desfaz a remoção).
+    /// Remove um item de `agenda_itens` (e cascata de `agenda_leases` e `agenda_execucoes_hist`)
+    /// dentro de uma única transação `BEGIN IMMEDIATE`, conferindo opcionalmente `etag_base`
+    /// em CAS condicional (`409 agenda.etag_divergente` se mudou; BF-16). Devolve `false` se o
+    /// item não existe. Audita `agenda.item_removido` depois do `COMMIT`.
     pub async fn remover_item(
         &self,
         id: &str,
+        etag_base: Option<&str>,
         ator: &str,
         agora_s: i64,
     ) -> Result<bool, ErroRepositorioC6> {
@@ -7693,16 +7696,33 @@ impl RepositorioC6 {
                 "Identificador de item inválido.",
             ));
         }
+        let etag_esperada = etag_base.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if let Some(raw) = etag_base
+            && raw.trim().is_empty()
+        {
+            return Err(ErroRepositorioC6::invalido(
+                "agenda.etag_invalida",
+                "etag_base não pode ser vazia.",
+            ));
+        }
         let removido: Option<(String, i64)> = tx_imediata!(&self.nucleo, |conn| {
-            let tipo: Option<String> =
-                sqlx::query_scalar("SELECT tipo FROM agenda_itens WHERE id = ?1")
+            let linha: Option<(String, String)> =
+                sqlx::query_as("SELECT tipo, etag FROM agenda_itens WHERE id = ?1")
                     .bind(id)
                     .fetch_optional(&mut *conn)
                     .await
                     .map_err(mapear_erro_sqlx)?;
-            let Some(tipo) = tipo else {
+            let Some((tipo, etag_atual)) = linha else {
                 return Ok(None);
             };
+            if let Some(esperada) = etag_esperada
+                && etag_atual != esperada
+            {
+                return Err(ErroRepositorioC6::conflito(
+                    "agenda.etag_divergente",
+                    "Item da agenda foi alterado concorrentemente; leia novamente.",
+                ));
+            }
             let execucoes_rodando: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM agenda_execucoes_hist \
                   WHERE item_id = ?1 AND estado = 'rodando'",
@@ -7720,13 +7740,29 @@ impl RepositorioC6 {
             .execute(&mut *conn)
             .await
             .map_err(mapear_erro_sqlx)?;
-            let apagados = sqlx::query("DELETE FROM agenda_itens WHERE id = ?1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await
-                .map_err(mapear_erro_sqlx)?
-                .rows_affected();
+            let apagados = if let Some(esperada) = etag_esperada {
+                sqlx::query("DELETE FROM agenda_itens WHERE id = ?1 AND etag = ?2")
+                    .bind(id)
+                    .bind(esperada)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sqlx)?
+                    .rows_affected()
+            } else {
+                sqlx::query("DELETE FROM agenda_itens WHERE id = ?1")
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sqlx)?
+                    .rows_affected()
+            };
             if apagados != 1 {
+                if etag_esperada.is_some() {
+                    return Err(ErroRepositorioC6::conflito(
+                        "agenda.etag_divergente",
+                        "Item da agenda foi alterado concorrentemente; leia novamente.",
+                    ));
+                }
                 return Ok(None);
             }
             Ok(Some((tipo, execucoes_rodando)))
@@ -9671,24 +9707,68 @@ impl RepositorioC6 {
         item_id: &str,
         limite: u32,
     ) -> Result<Vec<ExecucaoHistRegistro>, ErroRepositorioC6> {
-        let lim = i64::from(limite.clamp(1, 200));
-        let rows: Vec<ExecucaoHistRow> = sqlx::query_as(
-            "SELECT id, item_id, chave_disparo, fencing_token, origem_disparo, autoridade, \
-                    estado, codigo_saida, juntados, sessao_id, no_id, resumo_redigido, \
-                    aviso_emitido, inicio_em, fim_em, duracao_ms \
-               FROM agenda_execucoes_hist \
-              WHERE item_id = ?1 \
-              ORDER BY inicio_em DESC, id DESC \
-              LIMIT ?2",
-        )
-        .bind(item_id)
-        .bind(lim)
-        .fetch_all(&self.nucleo)
-        .await
-        .map_err(mapear_erro_sqlx)?;
-        rows.into_iter()
+        self.listar_execucoes_item_paginado(item_id, limite, None)
+            .await
+            .map(|(v, _)| v)
+    }
+
+    /// Lista execuções recentes de um item (`agenda_execucoes_hist`) com paginação real por
+    /// cursor `(inicio_em, id)` em ordem `inicio_em DESC, id DESC` (BF-16).
+    pub async fn listar_execucoes_item_paginado(
+        &self,
+        item_id: &str,
+        limite: u32,
+        cursor: Option<(i64, &str)>,
+    ) -> Result<(Vec<ExecucaoHistRegistro>, Option<(i64, String)>), ErroRepositorioC6> {
+        let lim = usize::try_from(limite.clamp(1, 200)).unwrap_or(50);
+        let lim_mais_um = i64::try_from(lim + 1).unwrap_or(201);
+        let rows: Vec<ExecucaoHistRow> = if let Some((cur_inicio, cur_id)) = cursor {
+            sqlx::query_as(
+                "SELECT id, item_id, chave_disparo, fencing_token, origem_disparo, autoridade, \
+                        estado, codigo_saida, juntados, sessao_id, no_id, resumo_redigido, \
+                        aviso_emitido, inicio_em, fim_em, duracao_ms \
+                   FROM agenda_execucoes_hist \
+                  WHERE item_id = ?1 \
+                    AND (inicio_em < ?2 OR (inicio_em = ?2 AND id < ?3)) \
+                  ORDER BY inicio_em DESC, id DESC \
+                  LIMIT ?4",
+            )
+            .bind(item_id)
+            .bind(cur_inicio)
+            .bind(cur_id)
+            .bind(lim_mais_um)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(mapear_erro_sqlx)?
+        } else {
+            sqlx::query_as(
+                "SELECT id, item_id, chave_disparo, fencing_token, origem_disparo, autoridade, \
+                        estado, codigo_saida, juntados, sessao_id, no_id, resumo_redigido, \
+                        aviso_emitido, inicio_em, fim_em, duracao_ms \
+                   FROM agenda_execucoes_hist \
+                  WHERE item_id = ?1 \
+                  ORDER BY inicio_em DESC, id DESC \
+                  LIMIT ?2",
+            )
+            .bind(item_id)
+            .bind(lim_mais_um)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(mapear_erro_sqlx)?
+        };
+        let tem_mais = rows.len() > lim;
+        let mut regs: Vec<ExecucaoHistRegistro> = rows
+            .into_iter()
+            .take(lim)
             .map(ExecucaoHistRegistro::try_from)
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let proximo = if tem_mais {
+            regs.last().map(|u| (u.inicio_em, u.id.clone()))
+        } else {
+            None
+        };
+        let _ = &mut regs;
+        Ok((regs, proximo))
     }
 
     /// Despacha envelope UDS `SO_PEERCRED` da CLI `orq-cron` acoplado ao SQLite (`C6-12.1`).
@@ -14736,6 +14816,30 @@ impl RepositorioC6 {
         solicitante: &str,
         eh_admin: bool,
     ) -> Result<LogExecucaoRegistro, ErroRepositorioC6> {
+        self.obter_log_execucao_interno(execucao_id, None, solicitante, eh_admin)
+            .await
+    }
+
+    /// Lê log redigido exigindo que `log.item_id == item_id` ANTES da checagem de titularidade
+    /// (`404` se não pertence ao item, evitando oráculo `403` entre itens; BF-16).
+    pub async fn obter_log_execucao_do_item(
+        &self,
+        execucao_id: &str,
+        item_id: &str,
+        solicitante: &str,
+        eh_admin: bool,
+    ) -> Result<LogExecucaoRegistro, ErroRepositorioC6> {
+        self.obter_log_execucao_interno(execucao_id, Some(item_id), solicitante, eh_admin)
+            .await
+    }
+
+    async fn obter_log_execucao_interno(
+        &self,
+        execucao_id: &str,
+        item_id_esperado: Option<&str>,
+        solicitante: &str,
+        eh_admin: bool,
+    ) -> Result<LogExecucaoRegistro, ErroRepositorioC6> {
         let Some(ref pool_ev) = self.eventos else {
             return Err(ErroRepositorioC6::erro_interno(
                 "eventos.pool_ausente",
@@ -14758,6 +14862,14 @@ impl RepositorioC6 {
                 "Log de execução não encontrado.",
             ));
         };
+        if let Some(esperado) = item_id_esperado
+            && r.item_id != esperado
+        {
+            return Err(ErroRepositorioC6::nao_encontrado(
+                "log.nao_encontrado",
+                "Log de execução não encontrado.",
+            ));
+        }
         if r.pessoa != solicitante && !eh_admin {
             return Err(ErroRepositorioC6::proibido(
                 "log.acesso_negado",
@@ -14862,6 +14974,11 @@ impl RepositorioC6 {
         let detalhe_sanitizado = redigir_valor_json(entrada.detalhe_json, redator);
         let detalhe_str = serializar_json(&detalhe_sanitizado)?;
 
+        let em_ms = if entrada.em_s < 100_000_000_000 {
+            entrada.em_s.saturating_mul(1_000)
+        } else {
+            entrada.em_s
+        };
         let id = tx_imediata!(pool_ev, |conn| {
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
@@ -14872,7 +14989,7 @@ impl RepositorioC6 {
             .bind(entrada.acao)
             .bind(&alvo_red)
             .bind(&detalhe_str)
-            .bind(entrada.em_s)
+            .bind(em_ms)
             .fetch_one(&mut *conn)
             .await
             .map_err(mapear_erro_sqlx)?;
@@ -14982,7 +15099,7 @@ impl RepositorioC6 {
         sqlx::query_as(
             "SELECT seq_global, evento_id, sessao_id, no_id, area_id, pessoa, nome, hora, \
                     envelope_json, tamanho_bytes, criado_em \
-               FROM eventos_consumo ORDER BY seq_global ASC LIMIT ?1",
+               FROM eventos_consumo ORDER BY seq_global DESC LIMIT ?1",
         )
         .bind(lim)
         .fetch_all(pool_ev)

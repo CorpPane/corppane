@@ -1377,12 +1377,23 @@ async fn editar_pessoa(
         conferir_apps(apps)?;
     }
     let nucleo = m.nucleo;
-    let conta = conta_ou_404(nucleo, &pessoa).await?;
     if pedido.areas.is_some() {
         return Err(nao_ligado_parcial(
             "Vínculo de áreas pela ficha ainda não ligado; use PUT /api/v1/areas/{id}/membros.",
         ));
     }
+    let c3 = &nucleo.c3;
+    // BF-05: validar existência, imutabilidade de e-mail, auto-alteração, último admin e
+    // combinação papel/escopo ANTES de exigir/consumir a prova Nível 3 e antes de gravar.
+    let conta = c3
+        .prevalidar_edicao_ficha_pessoa(
+            &m.ator.pessoa,
+            &pessoa,
+            pedido.email.as_deref(),
+            pedido.papel,
+        )
+        .await
+        .map_err(erro_c3)?;
     if pedido
         .escopo_acesso
         .is_some_and(|e| e != conta.escopo_acesso)
@@ -1391,97 +1402,69 @@ async fn editar_pessoa(
             "Troca de escopo_acesso exige o ajudante (C3-18.3), ainda não ligado.",
         ));
     }
-    if pedido.email.is_some()
-        && (conta.estado != EstadoConta::ConvitePendente || conta.senha_hash.is_some())
-    {
-        return Err(ErroApi::novo(
-            409,
-            "conta.email_imutavel",
-            "O e-mail só muda em conta provisória sem senha.",
-            false,
-        ));
-    }
 
     // Z6 (N4): prova de Nível 3 central, uso único.
     m.nivel3(&cred, ACAO_EDITAR, &alvo_com(&m.corpo, "pessoa", &pessoa))
         .await?;
 
     let agora = util::agora_unix();
-    let c3 = &nucleo.c3;
-    if let Some(email) = &pedido.email {
-        c3.editar_email_conta_provisoria(&pessoa, email, agora)
-            .await
-            .map_err(erro_c3)?;
-    }
-    if let Some(n) = &nome {
-        sqlx::query("UPDATE auth_contas SET nome = ?1, atualizado_em = ?2 WHERE pessoa = ?3")
-            .bind(n)
-            .bind(agora)
-            .bind(&pessoa)
-            .execute(c3.pool_nucleo())
-            .await
-            .map_err(|e| ErroApi::interno(&format!("editar nome: {e}")))?;
-    }
-    let mut cascata_papel = Value::Null;
-    if let Some(papel) = pedido.papel.filter(|p| *p != conta.papel) {
-        let sessoes = sessoes_web_ativas(nucleo, &pessoa).await;
-        c3.alterar_papel_ou_estado_conta(&m.ator.pessoa, &pessoa, papel, conta.estado, agora)
-            .await
-            .map_err(erro_c3)?;
-        cascata_papel = cascata(
+    let sessoes_antes = if pedido.papel.is_some_and(|p| p != conta.papel) {
+        sessoes_web_ativas(nucleo, &pessoa).await
+    } else {
+        Vec::new()
+    };
+    let apps_pares: Option<Vec<(String, String)>> = pedido.apps.as_ref().map(|apps| {
+        apps.iter()
+            .map(|a| (a.app_slug.clone(), a.papel_app.clone()))
+            .collect()
+    });
+    let (conta, papel_alterado, apps_revogados) = c3
+        .editar_ficha_pessoa(
+            &m.ator.pessoa,
+            &pessoa,
+            pedido.email.as_deref(),
+            nome.as_deref(),
+            pedido.papel,
+            apps_pares.as_deref(),
+            agora,
+        )
+        .await
+        .map_err(erro_c3)?;
+
+    let cascata_papel = if papel_alterado {
+        cascata(
             &srv,
             nucleo,
             &m.ator.pessoa,
             &pessoa,
-            &sessoes,
+            &sessoes_antes,
             NivelCascata::Leve,
             agora,
         )
-        .await;
-    }
-    if let Some(apps) = &pedido.apps {
-        let atuais = c3.listar_apps_autorizados(&pessoa).await.map_err(erro_c3)?;
-        let novos: HashSet<String> = apps
-            .iter()
-            .filter(|a| a.papel_app.trim() != "sem_acesso")
-            .map(|a| a.app_slug.trim().to_owned())
-            .collect();
-        for a in apps {
-            c3.definir_acesso_app(&pessoa, &a.app_slug, &a.papel_app, &m.ator.pessoa, agora)
-                .await
-                .map_err(erro_c3)?;
-        }
-        for antigo in atuais.iter().filter(|a| !novos.contains(&a.app_slug)) {
-            c3.definir_acesso_app(
-                &pessoa,
-                &antigo.app_slug,
-                "sem_acesso",
+        .await
+    } else {
+        Value::Null
+    };
+    for slug in apps_revogados {
+        if let Err(e) = nucleo
+            .c4
+            .revogar_sessoes_e_bilhetes(
+                &EscopoRevogacaoSessoes::PorAppEPessoa {
+                    app_slug: slug.clone(),
+                    pessoa: pessoa.clone(),
+                },
                 &m.ator.pessoa,
                 agora,
             )
             .await
-            .map_err(erro_c3)?;
-            if let Err(e) = nucleo
-                .c4
-                .revogar_sessoes_e_bilhetes(
-                    &EscopoRevogacaoSessoes::PorAppEPessoa {
-                        app_slug: antigo.app_slug.clone(),
-                        pessoa: pessoa.clone(),
-                    },
-                    &m.ator.pessoa,
-                    agora,
-                )
-                .await
-            {
-                util::registrar(&format!(
-                    "c3_pessoas: revogar app {} de {pessoa}: {}",
-                    antigo.app_slug, e.codigo
-                ));
-            }
+        {
+            util::registrar(&format!(
+                "c3_pessoas: revogar app {slug} de {pessoa}: {}",
+                e.codigo
+            ));
         }
     }
 
-    let conta = conta_ou_404(nucleo, &pessoa).await?;
     let resp = json!({ "ok": true, "pessoa": conta_json(&conta), "cascata": cascata_papel });
     m.concluir(&resp);
     Ok(ok_json(resp))

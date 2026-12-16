@@ -336,6 +336,20 @@ enum Preparo<'a> {
     Seguir(Box<Mutacao<'a>>),
 }
 
+struct ReplayIdempotencia {
+    status: StatusCode,
+    corpo: Value,
+    ator_pessoa: String,
+    chave: String,
+    corpo_sha256: String,
+    pasta_dados: std::path::PathBuf,
+}
+
+enum PreparoRaw<'a> {
+    Repetido(ReplayIdempotencia),
+    Seguir(Box<Mutacao<'a>>),
+}
+
 fn preparar_mutacao<'a>(
     srv: &'a Srv,
     ident: &Identidade,
@@ -344,6 +358,22 @@ fn preparar_mutacao<'a>(
     rota: String,
     corpo: &Bytes,
 ) -> Result<Preparo<'a>, ErroApi> {
+    match preparar_mutacao_raw(srv, ident, cab, metodo, rota, corpo)? {
+        PreparoRaw::Repetido(r) => Ok(Preparo::Repetido(
+            (r.status, axum::Json(r.corpo)).into_response(),
+        )),
+        PreparoRaw::Seguir(m) => Ok(Preparo::Seguir(m)),
+    }
+}
+
+fn preparar_mutacao_raw<'a>(
+    srv: &'a Srv,
+    ident: &Identidade,
+    cab: &HeaderMap,
+    metodo: &'static str,
+    rota: String,
+    corpo: &Bytes,
+) -> Result<PreparoRaw<'a>, ErroApi> {
     let (ator, nucleo) = exigir_admin_pessoa(srv, ident)?;
     exigir_acao(cab)?;
     let chave = exigir_chave_idempotencia(cab)?;
@@ -358,9 +388,16 @@ fn preparar_mutacao<'a>(
     )? {
         let val: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "ok": true }));
         let status = StatusCode::from_u16(st).unwrap_or(StatusCode::OK);
-        return Ok(Preparo::Repetido((status, axum::Json(val)).into_response()));
+        return Ok(PreparoRaw::Repetido(ReplayIdempotencia {
+            status,
+            corpo: val,
+            ator_pessoa: ator.pessoa,
+            chave,
+            corpo_sha256,
+            pasta_dados: nucleo.pasta_dados.clone(),
+        }));
     }
-    Ok(Preparo::Seguir(Box::new(Mutacao {
+    Ok(PreparoRaw::Seguir(Box::new(Mutacao {
         srv,
         nucleo,
         ator,
@@ -1306,6 +1343,72 @@ async fn configurar_backup(
     responder(configurar_backup_interno(&srv, &ident, &cred, &cab, &corpo).await)
 }
 
+const AVISO_CHAVE_MESTRA: &str = "Guarde esta chave fora deste servidor: ela aparece só agora e, sem ela, nenhum \
+backup pode ser restaurado.";
+const TTL_CHAVE_MESTRA_IDEMPOTENCIA_S: i64 = 86_400;
+const MAX_CHAVES_MESTRA_CACHE: usize = 64;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ChaveMestraIdem {
+    pasta_dados: std::path::PathBuf,
+    pessoa: String,
+    metodo: &'static str,
+    rota: String,
+    chave: String,
+    corpo_sha256: String,
+}
+
+struct EntradaChaveMestraIdem {
+    chave_mestra: zeroize::Zeroizing<String>,
+    expira_em: i64,
+}
+
+fn cache_chaves_mestra_idempotencia()
+-> &'static std::sync::Mutex<HashMap<ChaveMestraIdem, EntradaChaveMestraIdem>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<ChaveMestraIdem, EntradaChaveMestraIdem>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn guardar_chave_mestra_idempotencia(
+    chave_idem: ChaveMestraIdem,
+    chave_mestra: zeroize::Zeroizing<String>,
+    agora_s: i64,
+) {
+    let mut g = cache_chaves_mestra_idempotencia()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|_, v| v.expira_em > agora_s);
+    if g.len() >= MAX_CHAVES_MESTRA_CACHE {
+        g.clear();
+    }
+    g.insert(
+        chave_idem,
+        EntradaChaveMestraIdem {
+            chave_mestra,
+            expira_em: agora_s.saturating_add(TTL_CHAVE_MESTRA_IDEMPOTENCIA_S),
+        },
+    );
+}
+
+fn recuperar_chave_mestra_idempotencia(
+    chave_idem: &ChaveMestraIdem,
+    agora_s: i64,
+) -> Option<zeroize::Zeroizing<String>> {
+    let mut g = cache_chaves_mestra_idempotencia()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|_, v| v.expira_em > agora_s);
+    g.get(chave_idem).map(|e| e.chave_mestra.clone())
+}
+
+fn resolver_prefixo_backup(pedido: Option<&str>, anterior: Option<&str>) -> String {
+    pedido
+        .map(str::to_owned)
+        .unwrap_or_else(|| anterior.map_or_else(|| "nucleo/".to_owned(), str::to_owned))
+}
+
 async fn configurar_backup_interno(
     srv: &Srv,
     ident: &Identidade,
@@ -1314,9 +1417,25 @@ async fn configurar_backup_interno(
     corpo: &Bytes,
 ) -> Result<Response, ErroApi> {
     let rota = "/api/v1/config/backup".to_owned();
-    let m = match preparar_mutacao(srv, ident, cab, "PUT", rota, corpo)? {
-        Preparo::Repetido(r) => return Ok(r),
-        Preparo::Seguir(m) => m,
+    let m = match preparar_mutacao_raw(srv, ident, cab, "PUT", rota.clone(), corpo)? {
+        PreparoRaw::Repetido(mut rep) => {
+            let chave_idem = ChaveMestraIdem {
+                pasta_dados: rep.pasta_dados.clone(),
+                pessoa: rep.ator_pessoa.clone(),
+                metodo: "PUT",
+                rota: rota.clone(),
+                chave: rep.chave.clone(),
+                corpo_sha256: rep.corpo_sha256.clone(),
+            };
+            if let Some(t) =
+                recuperar_chave_mestra_idempotencia(&chave_idem, crate::util::agora_unix())
+            {
+                rep.corpo["chave_backup_mestra"] = Value::String(t.as_str().to_owned());
+                rep.corpo["aviso"] = Value::String(AVISO_CHAVE_MESTRA.to_owned());
+            }
+            return Ok((rep.status, axum::Json(rep.corpo)).into_response());
+        }
+        PreparoRaw::Seguir(m) => m,
     };
     let (desafio_id, mapa) = objeto_corpo(corpo)?;
     let pedido: CorpoConfigBackup = tipado(&mapa)?;
@@ -1355,10 +1474,10 @@ async fn configurar_backup_interno(
             |c| c.horario_cron.clone(),
         ),
     };
-    let prefixo = pedido
-        .prefixo
-        .clone()
-        .unwrap_or_else(|| "nucleo/".to_owned());
+    let prefixo = resolver_prefixo_backup(
+        pedido.prefixo.as_deref(),
+        anterior.as_ref().map(|c| c.prefixo.as_str()),
+    );
 
     // O alvo da prova leva só o que não é segredo.
     let _prova = consumir_nivel3(
@@ -1438,8 +1557,9 @@ async fn configurar_backup_interno(
         "horario_cron": horario,
         "chave_backup_mestra_gerada": chave_nova.is_some(),
     });
-    // A repetição pela mesma chave de idempotência devolve a resposta sem a chave mestra: ela
-    // nunca vai para o banco.
+    // A chave mestra nunca vai para o banco (`idempotencia_http` guarda apenas a base), mas
+    // fica em `Zeroizing<String>` na memória ligada à chave de idempotência para o replay (BF-07).
+    let agora_s = crate::util::agora_unix();
     comandos::salvar_idempotencia_http(
         m.srv,
         &m.ator.pessoa,
@@ -1451,13 +1571,21 @@ async fn configurar_backup_interno(
         &base.to_string(),
     );
     let mut resposta = base;
-    if let Some(t) = &chave_nova {
-        resposta["chave_backup_mestra"] = Value::String(t.as_str().to_owned());
-        resposta["aviso"] = Value::String(
-            "Guarde esta chave fora deste servidor: ela aparece só agora e, sem ela, nenhum \
-             backup pode ser restaurado."
-                .to_owned(),
+    if let Some(t) = chave_nova {
+        guardar_chave_mestra_idempotencia(
+            ChaveMestraIdem {
+                pasta_dados: m.nucleo.pasta_dados.clone(),
+                pessoa: m.ator.pessoa.clone(),
+                metodo: m.metodo,
+                rota: m.rota.clone(),
+                chave: m.chave.clone(),
+                corpo_sha256: m.corpo_sha256.clone(),
+            },
+            t.clone(),
+            agora_s,
         );
+        resposta["chave_backup_mestra"] = Value::String(t.as_str().to_owned());
+        resposta["aviso"] = Value::String(AVISO_CHAVE_MESTRA.to_owned());
     }
     Ok((StatusCode::OK, axum::Json(resposta)).into_response())
 }
@@ -1868,4 +1996,44 @@ async fn ajudante_isolamento_interno(
 
     // `isolamento_conferir` roda no ajudante (processo com privilégio).
     Err(ajudante_nao_ligado())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn bf23_resolver_prefixo_herda_anterior_quando_omitido() {
+        assert_eq!(
+            resolver_prefixo_backup(None, Some("equipe-a/")),
+            "equipe-a/"
+        );
+        assert_eq!(
+            resolver_prefixo_backup(Some("novo/"), Some("equipe-a/")),
+            "novo/"
+        );
+        assert_eq!(resolver_prefixo_backup(None, None), "nucleo/");
+    }
+
+    #[test]
+    fn bf07_chave_mestra_zeroizing_replay_e_expiracao() {
+        let pasta = std::path::PathBuf::from("/tmp/bf07-teste");
+        let segredo = zeroize::Zeroizing::new("CHAVE-MESTRA-EXEMPLO".to_owned());
+        let chave = ChaveMestraIdem {
+            pasta_dados: pasta,
+            pessoa: "adm@exemplo.com".to_owned(),
+            metodo: "PUT",
+            rota: "/api/v1/config/backup".to_owned(),
+            chave: "idem-1".to_owned(),
+            corpo_sha256: "sha-1".to_owned(),
+        };
+        guardar_chave_mestra_idempotencia(chave.clone(), segredo, 1_700_000_000);
+        let rec = recuperar_chave_mestra_idempotencia(&chave, 1_700_000_100)
+            .expect("replay dentro do TTL devolve chave");
+        assert_eq!(rec.as_str(), "CHAVE-MESTRA-EXEMPLO");
+
+        let exp = recuperar_chave_mestra_idempotencia(&chave, 1_700_100_000);
+        assert!(exp.is_none());
+    }
 }

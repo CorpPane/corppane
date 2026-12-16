@@ -2430,11 +2430,12 @@ async fn alterar_publicado(
         titulo: c.titulo,
         descricao: c.descricao,
     };
-    let linha = nucleo
+    let mut linha = nucleo
         .c4
         .atualizar_publicado_com_textos(&slug, &alteracao, &textos, agora_s())
         .await
         .map_err(erro_c4)?;
+    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(&srv);
     // A aprovação muda (o C4 a zera): a lista de domínios próprios da ponte também.
     crate::c4_ponte::invalidar_dominios();
@@ -2523,11 +2524,13 @@ async fn emitir_bilhete_publicado_dentro(
         epoca_seguranca_global: srv.banco.epoca_seguranca_global().unwrap_or(1).max(1),
         ttl_s: None,
     };
+    let agora = agora_s();
     let emitido = nucleo
         .c4
-        .emitir_bilhete(&entrada, agora_s())
+        .emitir_bilhete(&entrada, agora)
         .await
         .map_err(erro_c4)?;
+    registrar_acesso_publicado(nucleo, &p.slug, agora).await;
     let mut r = json_resp(
         StatusCode::OK,
         json!({
@@ -4992,11 +4995,12 @@ async fn efeito_liberar(
         desafio_id.as_deref(),
     )
     .await?;
-    let linha = nucleo
+    let mut linha = nucleo
         .c4
         .liberar_publicado_pub15(slug, &config_hash, &ator.pessoa, agora_s())
         .await
         .map_err(erro_c4)?;
+    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(srv);
     // Liberado, o domínio próprio entra na porta de Host da ponte.
     crate::c4_ponte::invalidar_dominios();
@@ -5196,11 +5200,12 @@ async fn efeito_dominio(
         etag_base,
         etag: util::novo_id("et").map_err(|e| ErroApi::interno(&e))?,
     };
-    let linha = nucleo
+    let mut linha = nucleo
         .c4
         .atualizar_publicado(&atual.slug, &alteracao, agora_s())
         .await
         .map_err(erro_c4)?;
+    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(srv);
     // A porta de `Host` da ponte reconhece o domínio próprio pelo cache de domínios (M23/M25).
     crate::c4_ponte::invalidar_dominios();
@@ -5501,7 +5506,7 @@ async fn efetivar_ligar_publicado(
 ) -> Result<Value, ErroApi> {
     let agora = agora_s();
     let etag_novo = util::novo_id("et").map_err(|e| ErroApi::interno(&e))?;
-    let r = nucleo
+    let mut r = nucleo
         .c4
         .alternar_ligado_publicado(
             &atual.slug,
@@ -5513,6 +5518,9 @@ async fn efetivar_ligar_publicado(
         )
         .await
         .map_err(erro_c4)?;
+    if ligado {
+        limpar_erro_publicado(nucleo, &mut r.linha).await;
+    }
     if r.mudou {
         crate::i2_manutencao::cutucar_dreno(srv);
         crate::c4_ponte::invalidar_dominios();
@@ -5709,14 +5717,21 @@ async fn efetivar_republicar_publicado(
 ) -> Result<Value, ErroApi> {
     let vizinhos: Vec<String> =
         serde_json::from_str(&atual.arquivos_permitidos_json).unwrap_or_default();
-    let foto = crate::c4_estatico::preparar_foto(
+    let foto = match crate::c4_estatico::preparar_foto(
         srv,
         Path::new(raiz_area),
         &atual.slug,
         &atual.origem_rel,
         &vizinhos,
     )
-    .await?;
+    .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            gravar_erro_publicado(nucleo, &atual.slug, &e.mensagem).await;
+            return Err(e);
+        }
+    };
     let agora = agora_s();
     let etag_novo = match util::novo_id("et") {
         Ok(e) => e,
@@ -5725,7 +5740,7 @@ async fn efetivar_republicar_publicado(
             return Err(ErroApi::interno(&e));
         }
     };
-    let r = match nucleo
+    let mut r = match nucleo
         .c4
         .substituir_foto_publicado(
             &atual.slug,
@@ -5746,9 +5761,13 @@ async fn efetivar_republicar_publicado(
             } else {
                 crate::c4_estatico::desfazer_foto(foto).await;
             }
+            if e.status != 409 {
+                gravar_erro_publicado(nucleo, &atual.slug, &e.mensagem).await;
+            }
             return Err(erro_c4(e));
         }
     };
+    limpar_erro_publicado(nucleo, &mut r.linha).await;
     crate::c4_estatico::apagar_foto_antiga(&foto, &r.sha_anterior).await;
     let ignorados = foto.ignorados;
     drop(foto);
@@ -5897,6 +5916,50 @@ async fn auditoria_pos_commit(
     }
 }
 
+async fn registrar_acesso_publicado(nucleo: &NucleoDominio, slug: &str, agora: i64) {
+    if let Err(e) = sqlx::query(
+        "UPDATE publicados \
+            SET acessos_total = acessos_total + 1, ultimo_acesso_em = ?1 \
+          WHERE slug = ?2",
+    )
+    .bind(agora)
+    .bind(slug)
+    .execute(nucleo.c4.nucleo())
+    .await
+    {
+        util::registrar(&format!("c4_apps: registrar acesso publicado {slug}: {e}"));
+    }
+}
+
+async fn gravar_erro_publicado(nucleo: &NucleoDominio, slug: &str, bruto: &str) {
+    let sanitizado = nucleo_subir::c4::publicados::sanitizar_erro_publicado(bruto);
+    if let Err(e) = sqlx::query("UPDATE publicados SET erro_sanitizado = ?1 WHERE slug = ?2")
+        .bind(&sanitizado)
+        .bind(slug)
+        .execute(nucleo.c4.nucleo())
+        .await
+    {
+        util::registrar(&format!("c4_apps: gravar erro publicado {slug}: {e}"));
+    }
+}
+
+async fn limpar_erro_publicado(nucleo: &NucleoDominio, linha: &mut PublicadoLinha) {
+    if !linha.erro_sanitizado.is_empty() {
+        if let Err(e) = sqlx::query("UPDATE publicados SET erro_sanitizado = '' WHERE slug = ?1")
+            .bind(&linha.slug)
+            .execute(nucleo.c4.nucleo())
+            .await
+        {
+            util::registrar(&format!(
+                "c4_apps: limpar erro publicado {}: {e}",
+                linha.slug
+            ));
+            return;
+        }
+        linha.erro_sanitizado.clear();
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -5911,5 +5974,64 @@ mod testes {
         assert!(!slug_valido("A"));
         assert!(!slug_valido("a.b"));
         assert!(!slug_valido(&"a".repeat(33)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn bf24_acessos_e_erro_sanitizado_publicado_no_nucleo() {
+        let dir = tempfile::tempdir().unwrap();
+        let bancos = nucleo_fundacao::esquema::abrir_conjunto_bancos(dir.path())
+            .await
+            .unwrap();
+        let agora = 1_700_000_000i64;
+        sqlx::query(
+            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, \
+                senha_hash, criado_em, atualizado_em) \
+             VALUES ('ana', 'ana@exemplo.invalid', 'Ana', 'usuario', 'completo', 'ativa', 'local', \
+                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1)",
+        )
+        .bind(agora)
+        .execute(&bancos.nucleo.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO areas (id, nome, descricao, dono_pessoa, raiz_rel, criado_em, atualizado_em, etag) \
+             VALUES ('area-bf24', 'Area BF24', '', 'ana', 'areas/bf24', ?1, ?1, 'et-area')",
+        )
+        .bind(agora)
+        .execute(&bancos.nucleo.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO publicados (slug, titulo, descricao, modo, area_id, origem_rel, config_hash_sha256, criado_por, criado_em, atualizado_em, etag) \
+             VALUES ('pub-bf24', 'Pub', '', 'foto', 'area-bf24', 'site/index.html', '0000000000000000000000000000000000000000000000000000000000000000', 'ana', ?1, ?1, 'et-1')",
+        )
+        .bind(agora)
+        .execute(&bancos.nucleo.pool)
+        .await
+        .unwrap();
+
+        let sanitizado = nucleo_subir::c4::publicados::sanitizar_erro_publicado(
+            "falha em /srv/dados/segredo\nlinha2",
+        );
+        sqlx::query(
+            "UPDATE publicados SET acessos_total = acessos_total + 1, ultimo_acesso_em = ?1, erro_sanitizado = ?2 WHERE slug = 'pub-bf24'",
+        )
+        .bind(agora + 5)
+        .bind(&sanitizado)
+        .execute(&bancos.nucleo.pool)
+        .await
+        .unwrap();
+
+        let (acessos, ult, erro): (i64, Option<i64>, String) = sqlx::query_as(
+            "SELECT acessos_total, ultimo_acesso_em, erro_sanitizado FROM publicados WHERE slug = 'pub-bf24'",
+        )
+        .fetch_one(&bancos.nucleo.pool)
+        .await
+        .unwrap();
+        assert_eq!(acessos, 1);
+        assert_eq!(ult, Some(agora + 5));
+        assert!(!erro.contains("/srv/"));
+        assert!(erro.contains("[redigido]"));
     }
 }

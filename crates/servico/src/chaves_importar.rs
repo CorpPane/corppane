@@ -1686,6 +1686,7 @@ async fn aplicar_em_transacao(
                     resumo.diferentes += 1;
                     (SituacaoChave::Diferente, AcaoChave::Ignorar)
                 } else {
+                    conferir_chave_sem_dependentes_em_tx(conn, &id_existente, nome).await?;
                     let novo_enc = cofre_hkdf
                         .cifrar_no_escopo(escopo_cifra, valor_novo.as_str())
                         .map_err(|_| format!("falha ao cifrar atualização da chave {nome}"))?;
@@ -1733,6 +1734,55 @@ async fn aplicar_em_transacao(
         resumo,
         itens,
     })
+}
+
+/// BF-22: dentro da mesma transação `BEGIN IMMEDIATE`, impede sobrescrever chave referenciada por
+/// conta de agente (`agentes_contas.chave_cofre_id`) ou servidor SSH (`servidores_ssh.chave_cofre_id`).
+async fn conferir_chave_sem_dependentes_em_tx(
+    conn: &mut sqlx::SqliteConnection,
+    chave_id: &str,
+    nome_chave: &str,
+) -> Result<(), String> {
+    let tem_agentes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agentes_contas'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| format!("verificar tabela agentes_contas: {e}"))?;
+    if tem_agentes > 0 {
+        let qtd_agentes: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agentes_contas WHERE chave_cofre_id = ?1")
+                .bind(chave_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| format!("consultar dependentes de agente para {nome_chave}: {e}"))?;
+        if qtd_agentes > 0 {
+            return Err(format!(
+                "chave {nome_chave} está referenciada por {qtd_agentes} conta(s) de agente dependente(s); atualize pela API de chaves"
+            ));
+        }
+    }
+
+    let tem_ssh: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'servidores_ssh'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| format!("verificar tabela servidores_ssh: {e}"))?;
+    if tem_ssh > 0 {
+        let qtd_ssh: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM servidores_ssh WHERE chave_cofre_id = ?1")
+                .bind(chave_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| format!("consultar dependentes SSH para {nome_chave}: {e}"))?;
+        if qtd_ssh > 0 {
+            return Err(format!(
+                "chave {nome_chave} está referenciada por {qtd_ssh} servidor(es) SSH dependente(s); atualize pela API de chaves"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Ponto de entrada síncrono da CLI `servico chaves importar ...`.
@@ -2063,5 +2113,53 @@ mod testes {
             sufixo_mascarado_seguro("linha1_segredo_falso\nlinha2_fim"),
             "••••••••"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn bf22_conferir_dependentes_agente_e_ssh_na_mesma_tx() {
+        use nucleo_arquivos_eventos::c5::repositorio::{
+            abrir_pool_sqlite_c5, aplicar_esquema_nucleo_c5,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pool = abrir_pool_sqlite_c5(&dir.path().join("bf22.db"), 2)
+            .await
+            .unwrap();
+        aplicar_esquema_nucleo_c5(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE agentes_contas (conta_id TEXT PRIMARY KEY, chave_cofre_id TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE servidores_ssh (id TEXT PRIMARY KEY, chave_cofre_id TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            conferir_chave_sem_dependentes_em_tx(&mut conn, "chv-livre", "CHAVE_LIVRE")
+                .await
+                .is_ok()
+        );
+
+        sqlx::query(
+            "INSERT INTO agentes_contas (conta_id, chave_cofre_id) VALUES ('ag-1', 'chv-ag')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let err_ag = conferir_chave_sem_dependentes_em_tx(&mut conn, "chv-ag", "CHAVE_AG")
+            .await
+            .unwrap_err();
+        assert!(err_ag.contains("agente"));
+
+        sqlx::query("INSERT INTO servidores_ssh (id, chave_cofre_id) VALUES ('srv-1', 'chv-ssh')")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let err_ssh = conferir_chave_sem_dependentes_em_tx(&mut conn, "chv-ssh", "CHAVE_SSH")
+            .await
+            .unwrap_err();
+        assert!(err_ssh.contains("SSH"));
     }
 }
