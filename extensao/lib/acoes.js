@@ -1180,6 +1180,9 @@ export function criarExecutorAcoes({
               allowlist_transfer: [...cfg.allowlist_transfer],
               mensageiros_protegidos: [...(cfg.mensageiros_protegidos || [])],
               muse_aprovacao: normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
+              muse_auto_aprovar: Boolean(cfg.muse_auto_aprovar),
+              muse_expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
+              muse_preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
               perguntar_dominio_novo: cfg.perguntar_dominio_novo,
             },
           };
@@ -1844,7 +1847,7 @@ export function criarExecutorAcoes({
           const operacao = normalizarOperacaoMuse(params.operacao);
           if (!operacao) {
             throw new Error(
-              'Informe operacao válida para muse (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, recusar, parar, cota).',
+              'Informe operacao válida para muse (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).',
             );
           }
 
@@ -1956,6 +1959,12 @@ export function criarExecutorAcoes({
           if (operacao === 'estado') {
             const ponte = await garantirPonteMuseMain(aba.id, Boolean(params.atualizar_cota));
             const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
+            const cotaCache = (await armazenamento.lerCotaMuseCache?.()) || null;
+            const cotaAtual = est?.cota || ponte?.cota || cotaCache || null;
+            if ((est?.cota || ponte?.cota) && armazenamento.salvarCotaMuseCache) {
+              await armazenamento.salvarCotaMuseCache(est?.cota || ponte?.cota);
+            }
+            const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
             const aprovacoes = Array.isArray(est?.aprovacoes_pendentes)
               ? est.aprovacoes_pendentes.map((c) => {
                   const classificacao = classificarCartaoAprovacaoMuse(c.texto_acao || c.texto);
@@ -1981,10 +1990,18 @@ export function criarExecutorAcoes({
               dados: {
                 tab_id: aba.id,
                 ...(est || {}),
-                cota: est?.cota || ponte?.cota || null,
+                cota: cotaAtual,
                 aprovacoes_pendentes: aprovacoes,
                 pendentes_recolhidos: pendentesRecolhidos,
                 politica_aprovacao: politicaMuse,
+                config_muse: {
+                  politica: politicaMuse,
+                  auto_aprovar: Boolean(cfg.muse_auto_aprovar),
+                  expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
+                  preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
+                },
+                aprovacoes_hoje: logMuse.hoje || 0,
+                ultimas_aprovacoes: Array.isArray(logMuse.recentes) ? logMuse.recentes.slice(0, 10) : [],
               },
             };
           }
@@ -1992,11 +2009,16 @@ export function criarExecutorAcoes({
           if (operacao === 'cota') {
             const ponte = await garantirPonteMuseMain(aba.id, true);
             const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
+            const cotaCache = (await armazenamento.lerCotaMuseCache?.()) || null;
+            const cotaAtual = ponte?.cota || est?.cota || cotaCache || null;
+            if ((ponte?.cota || est?.cota) && armazenamento.salvarCotaMuseCache) {
+              await armazenamento.salvarCotaMuseCache(ponte?.cota || est?.cota);
+            }
             return {
               ok: true,
               dados: {
                 tab_id: aba.id,
-                cota: ponte?.cota || est?.cota || null,
+                cota: cotaAtual,
                 politica_aprovacao: politicaMuse,
               },
             };
@@ -2107,10 +2129,14 @@ export function criarExecutorAcoes({
               );
               houveAprovacao = true;
             }
+            const tentarSempre = Boolean(
+              cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false && !exigeHumano,
+            );
             const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
               cartao.indice,
               'aprovar',
               cartao.texto,
+              tentarSempre,
             ]);
             if (!res?.ok) throw new Error(res?.erro || 'Falha ao aprovar cartão na Meta Muse AI.');
             const aprovadoPor = exigeHumano
@@ -2118,6 +2144,12 @@ export function criarExecutorAcoes({
               : politicaMuse === 'tudo_exceto_pagamento'
                 ? 'politica_tudo_exceto_pagamento'
                 : 'politica_somente_leitura';
+            await armazenamento.registrarAprovacaoMuse?.({
+              titulo: cartao.titulo,
+              acao: res.rotulo || 'Permitir',
+              classificacao,
+              origem: exigeHumano ? 'humano' : 'agente',
+            });
             return {
               ok: true,
               dados: {
@@ -2127,6 +2159,111 @@ export function criarExecutorAcoes({
                 expandido_pendente: expandidoAutomaticamente,
                 titulo_cartao: cartao.titulo,
                 ...res,
+              },
+            };
+          }
+
+          if (operacao === 'aprovar_todos') {
+            const limite = Math.min(20, Math.max(1, Number(params.limite) || 10));
+            const expandirPendente =
+              params.expandir_pendente === undefined
+                ? Boolean(cfg.muse_expandir_pendentes)
+                : Boolean(params.expandir_pendente);
+            const tentarSempre = Boolean(cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false);
+            const exigeHumanoPorModo = cfg.modo === 'aprovar' || Boolean(hostEmMensageiroProtegido(HOST_MUSE, cfg));
+
+            const aprovados = [];
+            const bloqueados = [];
+            const aguardandoHumano = [];
+            const erros = [];
+            let cursor = 0;
+            let iteracoes = 0;
+
+            while (aprovados.length < limite && iteracoes < limite + 20) {
+              iteracoes += 1;
+              let cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
+              if (!cartao?.encontrado) {
+                if (expandirPendente) {
+                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [0]);
+                  if (exp?.ok) {
+                    await aguardarMs(260);
+                    cursor = 0;
+                    continue;
+                  }
+                }
+                break;
+              }
+              if (cartao.desabilitado) {
+                erros.push({ indice: cartao.indice, titulo: cartao.titulo, erro: 'Botão de aprovação desabilitado.' });
+                cursor += 1;
+                continue;
+              }
+              const classificacao = classificarCartaoAprovacaoMuse(cartao.texto_acao || cartao.texto);
+              const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
+              if (!decisao.permitido) {
+                bloqueados.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  classificacao,
+                  motivo: decisao.motivo,
+                });
+                cursor += 1;
+                continue;
+              }
+              if (decisao.requerHumano || exigeHumanoPorModo) {
+                aguardandoHumano.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  classificacao,
+                  motivo: exigeHumanoPorModo
+                    ? 'Modo de aprovação humana ativo exige confirmação manual.'
+                    : decisao.motivo,
+                });
+                cursor += 1;
+                continue;
+              }
+
+              const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
+                cartao.indice,
+                'aprovar',
+                cartao.texto,
+                tentarSempre,
+              ]);
+              if (res?.ok) {
+                await armazenamento.registrarAprovacaoMuse?.({
+                  titulo: cartao.titulo,
+                  acao: res.rotulo || 'Permitir',
+                  classificacao,
+                  origem: 'agente',
+                });
+                aprovados.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  classificacao,
+                  acao_cartao: res.acao_cartao,
+                  rotulo: res.rotulo,
+                });
+                await aguardarMs(220);
+              } else {
+                erros.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  erro: res?.erro || 'Falha ao aprovar cartão.',
+                });
+                cursor += 1;
+              }
+            }
+
+            return {
+              ok: true,
+              dados: {
+                tab_id: aba.id,
+                politica_aprovacao: politicaMuse,
+                total_aprovados: aprovados.length,
+                aprovados,
+                bloqueados,
+                aguardando_humano: aguardandoHumano,
+                erros,
               },
             };
           }

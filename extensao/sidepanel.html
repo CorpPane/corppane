@@ -27,36 +27,23 @@
     <main id="visao-parear" class="visao-bloco" hidden>
       <section class="superficie">
         <h2 class="sec-titulo">Conectar este Chrome</h2>
-        <p class="apoio">Informe o endereço do seu CorpPane e o código gerado na aba Conexões.</p>
+        <p class="apoio">Cole o link ou chave criptográfica gerada na aba Conexões. Já traz servidor, chave pública Ed25519 e segredo de 256 bits.</p>
 
         <form id="form-parear" class="pilha" novalidate>
           <label class="campo-rotulo">
-            <span>Endereço do servidor</span>
-            <input
-              id="inp-url"
-              class="campo mono"
-              type="url"
-              inputmode="url"
+            <span>Link ou chave de conexão</span>
+            <textarea
+              id="inp-convite"
+              class="campo area-texto mono"
+              rows="3"
               autocomplete="off"
               spellcheck="false"
-              placeholder="https://servidor.exemplo.com"
-              required
-            >
+              maxlength="4096"
+              placeholder="https://servidor.exemplo.com/#corppane-chrome:1... ou corppane-chrome:1..."
+            ></textarea>
           </label>
 
-          <label class="campo-rotulo">
-            <span>Código de pareamento</span>
-            <input
-              id="inp-codigo"
-              class="campo mono"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              maxlength="24"
-              placeholder="CHR-XXXX-XXXX"
-              required
-            >
-          </label>
+          <div id="convite-status" class="aviso-faixa" role="status" aria-live="polite" hidden></div>
 
           <label class="campo-rotulo">
             <span>Nome deste navegador (opcional)</span>
@@ -69,6 +56,37 @@
               placeholder="Chrome do trabalho"
             >
           </label>
+
+          <details id="detalhes-parear-manual" class="citacao-detalhes">
+            <summary>Conexão manual (servidor + código)</summary>
+            <div class="pilha-curta parear-manual-bloco">
+              <label class="campo-rotulo">
+                <span>Endereço do servidor</span>
+                <input
+                  id="inp-url"
+                  class="campo mono"
+                  type="url"
+                  inputmode="url"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="https://servidor.exemplo.com"
+                >
+              </label>
+
+              <label class="campo-rotulo">
+                <span>Código ou segredo de pareamento</span>
+                <input
+                  id="inp-codigo"
+                  class="campo mono"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  maxlength="64"
+                  placeholder="CPC-... ou CHR-XXXX-XXXX"
+                >
+              </label>
+            </div>
+          </details>
 
           <button id="btn-parear" class="botao primario largura-total" type="submit">
             Conectar Chrome
@@ -118,6 +136,23 @@
             </label>
           </div>
           <p id="descricao-modo" class="apoio"></p>
+        </div>
+
+        <hr class="divisor">
+
+        <div id="bloco-muse-painel" class="bloco-secao">
+          <div class="muse-cabeca">
+            <h2 class="sec-titulo">Meta Muse AI</h2>
+            <span id="muse-painel-estado" class="apoio mono">Aba fechada</span>
+          </div>
+          <div class="muse-resumo-linha">
+            <span id="muse-painel-politica" class="apoio">Política: perguntar sempre</span>
+            <span id="muse-painel-cota" class="apoio mono"></span>
+          </div>
+          <div class="muse-acoes">
+            <button id="btn-abrir-muse" class="botao pequeno" type="button">Abrir Muse AI</button>
+            <button id="btn-ajustar-muse" class="botao pequeno" type="button">Configurar Muse</button>
+          </div>
         </div>
 
         <hr class="divisor">
@@ -303,7 +338,7 @@
 
         <div class="bloco-secao">
           <h2 class="sec-titulo">Meta Muse AI (muse.ai)</h2>
-          <p class="apoio">Define como os agentes lidam com cartões de aprovação dentro da Muse AI. Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
+          <p class="apoio">Define como os agentes e a extensão lidam com cartões de aprovação na Muse AI. Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
           <label class="campo-rotulo">
             <span>Aprovação de cartões na Muse AI</span>
             <select id="sel-muse-aprovacao" class="campo">
@@ -312,6 +347,23 @@
               <option value="tudo_exceto_pagamento">Auto-aprovar tudo exceto pagamentos (inclui Análise pendente)</option>
             </select>
           </label>
+          <label class="check-linha">
+            <input id="chk-muse-auto-aprovar" type="checkbox">
+            <span>Auto-aprovar automaticamente na aba Muse (em segundo plano)</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-expandir-pendentes" type="checkbox">
+            <span>Expandir e drenar fila "Análise pendente" automaticamente</span>
+          </label>
+          <label class="check-linha">
+            <input id="chk-muse-sempre-permitir" type="checkbox">
+            <span>Preferir "Sempre permitir" quando disponível no cartão</span>
+          </label>
+          <div class="muse-log-cabeca">
+            <span id="muse-log-resumo" class="apoio num">Aprovadas hoje: 0</span>
+            <button id="btn-limpar-log-muse" class="botao pequeno" type="button">Limpar log</button>
+          </div>
+          <ul id="lista-muse-aprovacoes" class="lista-historico"></ul>
         </div>
       </section>
     </main>

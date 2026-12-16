@@ -1625,7 +1625,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "chrome",
-            "Opera a extensão Chrome conectada da pessoa (25 ações; cookies apenas metadados, conteúdo cercado como dado). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, recusar, parar, cota), com trava dura contra pagamentos e aprovação humana configurável no Side Panel (incluindo opt-in para fila Análise pendente).",
+            "Opera a extensão Chrome conectada da pessoa (25 ações; cookies apenas metadados, conteúdo cercado como dado). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1651,6 +1651,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                             "esperar",
                             "expandir_pendente",
                             "aprovar",
+                            "aprovar_todos",
                             "recusar",
                             "parar",
                             "cota"
@@ -1664,6 +1665,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     "atualizar_cota": { "type": "boolean" },
                     "observar_nao_lida": { "type": "boolean" },
                     "expandir_pendente": { "type": "boolean" },
+                    "sempre_permitir": { "type": "boolean" },
                     "ativa": { "type": "boolean" }
                 },
                 "required": ["acao"],

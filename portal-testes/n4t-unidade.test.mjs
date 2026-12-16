@@ -2698,7 +2698,10 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.equal(pedir('POST', `${E}/sessoes/41/revogar`, {}).json.repetido, true);
       const pa = pedir('POST', `${E}/pareamentos`, {});
       assert.equal(pa.status, 201);
-      assert.match(pa.json.codigo, /^CHR-\d{4}-\d{4}$/);
+      assert.match(pa.json.codigo, /^CPC-[A-Za-z0-9_-]{43}$/);
+      assert.ok(String(pa.json.convite || '').startsWith('corppane-chrome:1.'));
+      assert.ok(String(pa.json.link_conexao || '').includes('#corppane-chrome:1.'));
+      assert.ok(pa.json.chave_servidor);
       assert.ok(pa.json.expira_em > Date.now(), 'expira_em em ms');
       assert.equal(pedir('POST', `${N}/sessoes`, {}).status, 501, 'abrir na nuvem: ponte');
       assert.equal(pedir('DELETE', `${N}/sessoes/77`).status, 404);
@@ -2766,7 +2769,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.deepEqual(envios.map((x) => [x.metodo, x.caminho, x.corpo]), [['POST', '/api/v1/conexoes/navegadores/extensao/pareamentos', {}]]);
       assert.ok(envios[0].chave, 'Idempotency-Key (obrigatória no Rust)');
       const dlg = document.body.querySelectorAll('dialog[open]').at(-1);
-      assert.equal(dlg.querySelector('[data-codigo-pareamento]').textContent, m.pareamentosExtensao[0].codigo);
+      assert.equal(dlg.querySelector('[data-codigo-pareamento]').textContent, m.pareamentosExtensao[0].link_conexao);
       dlg.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
       await assentar();
 

@@ -2424,14 +2424,31 @@ const fn eh_crockford_b32_maiusculo(b: u8) -> bool {
 
 /// Detecta padrões proibidos em `eventos.db` (`C7-23.3` / `C7-26.2`):
 /// - `orqchrome:` (case-insensitive);
+/// - `corppane-chrome:` (case-insensitive);
+/// - `CPC-<>=32 base64url>` (segredo de 256 bits do pareamento Chrome);
 /// - `localstorage` (case-insensitive);
 /// - `CHR-[0-9A-Z]{4}-[0-9A-Z]{4}` (case-insensitive);
 /// - `ORQ-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}` (Crockford Base32 sensível a caixa,
 ///   preservando 100% dos nomes operacionais legítimos em minúsculas `orq-*`).
 pub fn contem_segredo_chrome_proibido(texto: &str) -> bool {
     let lower = texto.to_ascii_lowercase();
-    if lower.contains("orqchrome:") || lower.contains("localstorage") {
+    if lower.contains("orqchrome:")
+        || lower.contains("corppane-chrome:")
+        || lower.contains("localstorage")
+    {
         return true;
+    }
+
+    let bytes = texto.as_bytes();
+    for (i, w) in bytes.windows(36).enumerate() {
+        if w[..4].eq_ignore_ascii_case(b"CPC-")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && w[4..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+        {
+            return true;
+        }
     }
 
     let upper_bytes = texto.to_ascii_uppercase();
@@ -2488,6 +2505,32 @@ fn sanitizar_segredos_chrome_em_texto(texto: &str, incluir_localstorage: bool) -
                 while i < bytes.len()
                     && !bytes[i].is_ascii_whitespace()
                     && !matches!(bytes[i], b'"' | b'\'' | b',' | b'}' | b']' | b')')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if resto.len() >= 16 && resto[..16].eq_ignore_ascii_case(b"corppane-chrome:") {
+                out.push_str("[redigido]");
+                i += 16;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'"' | b'\'' | b',' | b'}' | b']' | b')')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if resto.len() >= 36
+                && resto[..4].eq_ignore_ascii_case(b"CPC-")
+                && resto[4..36]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+            {
+                out.push_str("[redigido]");
+                i += 4;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
                 {
                     i += 1;
                 }

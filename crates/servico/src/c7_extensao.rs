@@ -1252,38 +1252,96 @@ async fn conversa_e_da_pessoa(srv: &Srv, id: i64, email: &str) -> Result<bool, E
 
 // ------------------------------------------------------------ pareamento
 
-/// Alfabeto do código (sem `0`, `1`, `I`, `O`): 32 símbolos, o resto de `u8 % 32` não vicia.
-const ALFABETO_CODIGO: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-
-/// Novo `CHR-XXXX-XXXX` (8 símbolos, 40 bits).
+/// Novo segredo criptográfico de 256 bits (`CPC-<43 base64url>`).
 fn gerar_codigo() -> Result<String, ErroApi> {
-    let mut b = [0u8; 8];
+    let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|_| ErroApi::interno("c7_extensao: aleatório do sistema"))?;
-    let mut s = String::with_capacity(13);
-    s.push_str("CHR-");
-    for (i, x) in b.iter().enumerate() {
-        if i == 4 {
-            s.push('-');
-        }
-        s.push(char::from(
-            ALFABETO_CODIGO[usize::from(*x) % ALFABETO_CODIGO.len()],
-        ));
-    }
-    Ok(s)
+    Ok(format!("CPC-{}", util::b64(&b)))
 }
 
-/// `CHR-XXXX-XXXX` aparado e em maiúsculas, ou `None`.
+/// Normaliza segredo novo (`CPC-<43 chars base64url>`, preservando a caixa do payload) ou
+/// código legado (`CHR-XXXX-XXXX` em maiúsculas).
 fn normalizar_codigo(cru: &str) -> Option<String> {
-    let t = cru.trim().to_ascii_uppercase();
-    let b = t.as_bytes();
-    let ok = b.len() == 13
-        && t.starts_with("CHR-")
+    let t = cru.trim();
+    if t.len() == 47 && t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("CPC-")) {
+        let corpo = &t[4..];
+        let ok = corpo
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+        return ok.then(|| format!("CPC-{corpo}"));
+    }
+    let upper = t.to_ascii_uppercase();
+    let b = upper.as_bytes();
+    let ok_legado = b.len() == 13
+        && upper.starts_with("CHR-")
         && b[8] == b'-'
         && b.iter()
             .enumerate()
             .filter(|(i, _)| !matches!(*i, 0..=3 | 8))
             .all(|(_, c)| c.is_ascii_uppercase() || c.is_ascii_digit());
-    ok.then_some(t)
+    ok_legado.then_some(upper)
+}
+
+fn normalizar_origem_http_chrome(cru: &str) -> Option<String> {
+    let limpo = cru.trim();
+    if limpo.is_empty() || limpo.len() > 512 || limpo.chars().any(char::is_control) {
+        return None;
+    }
+    let u: Uri = limpo.parse().ok()?;
+    let esquema = u.scheme_str()?;
+    let auth = u.authority()?;
+    if auth.as_str().contains('@') || auth.as_str().contains(char::is_whitespace) {
+        return None;
+    }
+    if u.query().is_some() || !matches!(u.path(), "" | "/") {
+        return None;
+    }
+    let host = auth.host();
+    if host.is_empty() {
+        return None;
+    }
+    match esquema {
+        "https" => Some(format!("https://{auth}")),
+        "http" if host == "127.0.0.1" => Some(format!("http://{auth}")),
+        _ => None,
+    }
+}
+
+fn normalizar_host_para_origem(cru: &str) -> Option<String> {
+    let h = cru.trim();
+    if h.is_empty()
+        || h.len() > 255
+        || h.contains('@')
+        || h.contains('/')
+        || h.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if h == "127.0.0.1" || h.starts_with("127.0.0.1:") {
+        return normalizar_origem_http_chrome(&format!("http://{h}"));
+    }
+    if h.contains('.') {
+        return normalizar_origem_http_chrome(&format!("https://{h}"));
+    }
+    None
+}
+
+async fn resolver_url_servidor_chrome(srv: &Srv, cab: &HeaderMap) -> Option<String> {
+    if let Some(origem) = crate::c4_ponte::origem_portal_atual(srv).await
+        && let Some(norm) = normalizar_origem_http_chrome(&origem)
+    {
+        return Some(norm);
+    }
+    if let Some(origem) = cab
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(normalizar_origem_http_chrome)
+    {
+        return Some(origem);
+    }
+    cab.get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(normalizar_host_para_origem)
 }
 
 /// Resumo guardado na coluna `codigo` (o código em claro nunca vai ao banco).
@@ -1307,11 +1365,12 @@ struct CorpoPareamento {
     sessao_id: Option<i64>,
 }
 
-/// `POST …/extensao/pareamentos` (`Idempotency-Key` obrigatória): código `CHR-XXXX-XXXX` de uso
-/// único, válido por `ttl_pareamento_s`, guardado só por resumo. Com `sessao_id`, reconecta essa
-/// sessão (alheia/inexistente → `404`, revogada → `409`). O código aparece **só** nesta resposta:
-/// a repetição da mesma chave responde `200` com `"repetido": true` e `codigo: null`; a mesma
-/// chave com outro corpo dá `409 contrato.conflito_idempotencia`.
+/// `POST …/extensao/pareamentos` (`Idempotency-Key` obrigatória): gera segredo de 256 bits (`CPC-...`),
+/// convite criptográfico assinado com a chave Ed25519 do servidor (`corppane-chrome:1...`) e link
+/// completo (`link_conexao`). Válido por `ttl_pareamento_s`, guardado no banco só por resumo SHA-256.
+/// Com `sessao_id`, reconecta essa sessão (alheia/inexistente → `404`, revogada → `409`).
+/// O segredo aparece **só** nesta resposta: repetição da mesma chave devolve `200` com
+/// `"repetido": true` e `codigo`/`convite`/`link_conexao` nulos.
 async fn criar_pareamento(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1352,6 +1411,8 @@ async fn criar_pareamento(
             .as_bytes()
         )
     );
+    let url_servidor = resolver_url_servidor_chrome(&srv, &cab).await;
+    let chave_servidor = util::b64(&srv.chave.publica());
     let codigo = gerar_codigo()?;
     let resumo = resumo_codigo(&codigo);
 
@@ -1396,6 +1457,10 @@ async fn criar_pareamento(
                     "ok": true,
                     "repetido": true,
                     "codigo": Value::Null,
+                    "convite": Value::Null,
+                    "link_conexao": Value::Null,
+                    "url_servidor": url_servidor,
+                    "chave_servidor": chave_servidor,
                     "expira_em": exp,
                     "sessao_id": c.sessao_id,
                 }),
@@ -1420,11 +1485,31 @@ async fn criar_pareamento(
     tx.commit()
         .await
         .map_err(|e| ErroApi::interno(&format!("c7_extensao: confirmar pareamento: {e}")))?;
+
+    let (convite, link_conexao) = if let Some(ref u) = url_servidor {
+        let (conv, link) = crate::convite::formatar_chrome(
+            u,
+            &codigo,
+            &srv.chave,
+            expira_em,
+            (!nome.is_empty()).then_some(nome),
+            c.sessao_id,
+        )
+        .map_err(|_| ErroApi::interno("c7_extensao: formatar convite"))?;
+        (Some(conv), Some(link))
+    } else {
+        (None, None)
+    };
+
     Ok(resposta(
         StatusCode::CREATED,
         json!({
             "ok": true,
             "codigo": codigo,
+            "convite": convite,
+            "link_conexao": link_conexao,
+            "url_servidor": url_servidor,
+            "chave_servidor": chave_servidor,
             "expira_em": expira_em,
             "sessao_id": c.sessao_id,
         }),
@@ -1441,6 +1526,8 @@ struct CorpoParear {
     versao: Option<String>,
     #[serde(default)]
     navegador: Option<String>,
+    #[serde(default)]
+    nonce_extensao: Option<String>,
 }
 
 fn muitas_tentativas(espera_s: u64) -> ErroApi {
@@ -1498,6 +1585,17 @@ async fn parear(
     if !curto(&c.nome, 80) || !curto(&c.versao, 32) || !curto(&c.navegador, 64) {
         return Err(campo_invalido("nome, versao ou navegador inválido."));
     }
+    let nonce_extensao = match c.nonce_extensao.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(n)
+            if (16..=64).contains(&n.len())
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+        {
+            Some(n.to_owned())
+        }
+        Some(_) => return Err(campo_invalido("nonce_extensao inválido.")),
+    };
     let Some(codigo) = normalizar_codigo(&c.codigo) else {
         return Err(nao_autenticado("Código de pareamento inválido."));
     };
@@ -1541,6 +1639,10 @@ async fn parear(
         )
         .await
         .map_err(er)?;
+    let chave_servidor = util::b64(&srv.chave.publica());
+    let prova_servidor = nonce_extensao.as_deref().map(|nonce| {
+        crate::convite::assinar_prova_parear_chrome(&srv.chave, &codigo, nonce, r.token.as_str())
+    });
     Ok(resposta(
         StatusCode::OK,
         json!({
@@ -1548,6 +1650,8 @@ async fn parear(
             "sessao": ver_sessao(&r.sessao, None),
             "token": r.token.as_str(),
             "reutilizou": r.reutilizou,
+            "chave_servidor": chave_servidor,
+            "prova_servidor": prova_servidor,
         }),
     ))
 }

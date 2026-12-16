@@ -1095,8 +1095,16 @@ async fn tc7_14_anti_vazamento_orq_crockford_base32_chr_orqchrome_e_preservacao_
     // Alfabeto Crockford Base32: `I`, `L`, `O`, `U` ficam fora de `[0-9A-HJKMNP-TV-Z]`.
     assert!(!contem_segredo_chrome_proibido("ORQ-ILOU-1234"));
 
+    // Novos padrões de convite criptográfico Chrome (`corppane-chrome:` e `CPC-...` 256 bits)
+    assert!(contem_segredo_chrome_proibido(
+        "https://srv.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig"
+    ));
+    assert!(contem_segredo_chrome_proibido(
+        "segredo=CPC-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    ));
+
     // Linha envenenada injetada manualmente no outbox é redigida durante o dreno (Achado #4, sem
-    // travar o dreno global) e nunca vaza `ORQ-` em `registro` nem em `navegador_auditoria_ext`!
+    // travar o dreno global) e nunca vaza `ORQ-`, `CPC-` nem `corppane-chrome:` em `registro`!
     sqlx::query(
         "INSERT INTO servico_auditoria_outbox (email, via, acao, alvo, detalhe, em) \
          VALUES (?1, 'c7:extensao_v3', 'vazamento', 'sessao:9', 'codigo=ORQ-EFGH-5678', 4205000)",
@@ -1105,7 +1113,15 @@ async fn tc7_14_anti_vazamento_orq_crockford_base32_chr_orqchrome_e_preservacao_
     .execute(repo.pool_nucleo())
     .await
     .unwrap();
-    assert_eq!(repo.drenar_auditoria_outbox(50).await.unwrap(), 1);
+    sqlx::query(
+        "INSERT INTO servico_auditoria_outbox (email, via, acao, alvo, detalhe, em) \
+         VALUES (?1, 'c7:extensao_v3', 'vazamento_cpc', 'sessao:9', 'link=https://srv/#corppane-chrome:1.abc.def CPC-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 4205001)",
+    )
+    .bind(MEMBRO_A)
+    .execute(repo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(repo.drenar_auditoria_outbox(50).await.unwrap(), 2);
     let det_reg: String =
         sqlx::query_scalar("SELECT detalhe FROM registro WHERE acao = 'vazamento'")
             .fetch_one(repo.pool_eventos())
@@ -1113,6 +1129,13 @@ async fn tc7_14_anti_vazamento_orq_crockford_base32_chr_orqchrome_e_preservacao_
             .unwrap();
     assert!(!contem_segredo_chrome_proibido(&det_reg));
     assert!(det_reg.contains("[redigido]"));
+    let det_cpc: String =
+        sqlx::query_scalar("SELECT detalhe FROM registro WHERE acao = 'vazamento_cpc'")
+            .fetch_one(repo.pool_eventos())
+            .await
+            .unwrap();
+    assert!(!contem_segredo_chrome_proibido(&det_cpc));
+    assert!(det_cpc.contains("[redigido]"));
 
     // Teto em bytes UTF-8 multibyte (`length(CAST(detalhe AS BLOB)) <= 400`): 201×'é' = 402 bytes!
     let utf8_402_bytes: String = std::iter::repeat_n('é', 201).collect();

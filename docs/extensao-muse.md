@@ -1,50 +1,39 @@
-# Extensão Chrome v0.4.2 — Controle da Meta Muse AI (`muse`) e Agente `@muse`
+# Extensão CorpPane — Muse AI e Pareamento Criptográfico (v0.4.4+)
 
-Integração direta da **Extensão CorpPane Chrome (`v0.4.2`)** com a **Meta Muse AI (`https://muse.ai/*`)** e preset nativo de agente dedicado (`@muse`), mantendo a extensão pública de organização da barra lateral totalmente separada e 100% local.
+## Pareamento criptográfico (link/chave assinada)
 
-## 1. Ação `chrome(acao: "muse", operacao: ...)`
+Em vez de depender apenas de um código curto de 9 dígitos (`CHR-XXXX-XXXX`), a extensão v0.4.4+ aceita um **link ou chave de conexão assinada com Ed25519**:
 
-`muse` integra a lista fechada `ACOES_CHROME` (`25` ações) e `ACOES_COM_DADO_EXTERNO` (`14` ações): toda resposta volta cercada em `<resultado-do-chrome>` com sanitização em ponto fixo.
+- **Chave compacta:** `corppane-chrome:1.<payload_b64url>.<sig_b64url>`
+- **Link direto (fragmento URL):** `https://<servidor>/#corppane-chrome:1.<payload_b64url>.<sig_b64url>`
+- **Segredo de uso único:** `CPC-<43 caracteres base64url>` (256 bits CSPRNG; `CHR-XXXX-XXXX` segue aceito por compatibilidade no modo manual).
+- **Verificação mútua no pareamento:**
+  1. A extensão verifica a assinatura Ed25519 do convite (`corppane-chrome-convite\0v1\0` + `payload_b64url`), expiração, origem do link e HTTPS (exceto `localhost` / `127.0.0.1`) antes de chamar o servidor.
+  2. No `POST /api/extensao-chrome/parear`, a extensão envia `nonce_extensao` e valida `prova_servidor` assinada pelo mesmo servidor (`corppane-chrome-parear\0v1\0` + `codigo` + `\0` + `nonce_extensao` + `\0` + `token`) antes de persistir o token da sessão.
 
-### Sub-operações (`OPERACOES_MUSE`)
+## Integração Meta Muse AI (`https://muse.ai/*`)
 
-| `operacao` | Tipo | Parâmetros principais | O que faz |
-|---|---|---|---|
-| `estado` | Leitura | `tabId?`, `atualizar_cota?` | Instala a ponte `MAIN` sob demanda na aba `muse.ai`, lê thread ativa, `gerando`, `nao_lidas`, cartões pendentes classificados (`leitura`/`escrita`/`bloqueado_pagamento`), cota semanal e política vigente. |
-| `abrir` | Escrita | `ativa?` (padrão `false`) | Reutiliza aba `https://muse.ai/*` visível ou abre em 2º plano no grupo roxo `CorpPane` com emulação de foco (`Emulation.setFocusEmulationEnabled`), respeitando `modo`, `dominios_bloqueados` e `perguntar_dominio_novo`. |
-| `listar_conversas` | Leitura | `tabId?` | Carimba UUIDs via `__reactFiber` (`data-muse-thread-id`) e lista conversas paralelas e canais (`id`, `titulo`, `ativa`, `nao_lida`, `tempo`, `canal`). |
-| `abrir_conversa` | Escrita | `conversa_id?`, `titulo?`, `tabId?` | Abre a conversa da barra lateral por UUID exato ou correspondência de título. |
-| `nova_conversa` | Escrita | `tabId?` | Inicia uma nova conversa paralela (`[data-testid="hatch-chat-compose"]`). |
-| `enviar` | Escrita | `texto` (`1..=16000` chars), `tabId?` | Insere o texto no composer (`textarea` ou `contenteditable`) e envia por botão ou `Enter`. |
-| `ler_mensagens` | Leitura | `limite?` (`1..=60`, padrão `20`), `tabId?` | Extrai as mensagens recentes da conversa aberta, truncadas com segurança, mais `gerando` e contagem de aprovações pendentes. |
-| `esperar` | Leitura | `timeout_ms?` (`1000..=25000`, padrão `15000`), `observar_nao_lida?`, `tabId?` | Usa `MutationObserver` (sem polling em loop) e devolve imediatamente quando a Muse conclui (`concluido`), abre cartão (`aprovacao_pendente`) ou recebe não-lida (`nova_nao_lida`); se seguir gerando no prazo, devolve `em_andamento`. |
-| `aprovar` | Escrita | `indice?` (`0..=64`, padrão `0`), `tabId?` | Inspeciona o cartão `[data-testid="hatch-inline-approval-card"]`, classifica risco, aplica política humana do Side Panel, valida anti-TOCTOU e clica apenas no botão primário de uso único (jamais aciona "Sempre permitir"). |
-| `recusar` | Escrita | `indice?` (`0..=64`, padrão `0`), `tabId?` | Inspeciona com anti-TOCTOU e aciona o botão de recusa/cancelamento do cartão. |
-| `parar` | Escrita | `tabId?` | Aciona o botão `Stop`/`Parar` quando há geração em andamento. |
-| `cota` | Leitura | `tabId?` | Solicita atualização da cota RSC na ponte `MAIN` e devolve `{ percent_used, unlimited, reset_at, plan, topup_balance, status_subtitle, captured_at }`. |
+A integração com o Meta Muse AI roda dentro da mesma extensão CorpPane com dois content scripts restritos a `https://muse.ai/*`:
 
-## 2. Travas de segurança
+- **`content-muse-main.js`** (`world: "MAIN"`, `run_at: "document_start"`): bridge somente para `muse.ai` que inspeciona estado, mensagens, cota e aprovações diretamente na árvore da página e responde ao mundo isolado por eventos privados.
+- **`content-muse.js`** (`world: "ISOLATED"`, `run_at: "document_idle"`): motor em segundo plano que aplica auto-aprovação apenas quando habilitada por opt-in (`muse_auto_aprovar`), expande blocos colapsados de *Análise pendente* (`muse_expandir_pendentes`), publica o cache de cota e registra o log diário de aprovações em `chrome.storage.local`.
 
-1. **Restrição estrita de origem:** `muse` recusa qualquer aba fora de `https://muse.ai/*` (`ehUrlMuse`) e respeita `dominios_bloqueados`, `modo: grupo` e `modo: aprovar`.
-2. **Bloqueio duro de pagamentos e conta:** cartões contendo termos de compra, pagamento, cartão, PIX, cobrança, fatura, assinatura, transferência ou exclusão/encerramento de conta são classificados como `bloqueado_pagamento` e **recusados incondicionalmente** (o agente deve acionar `chrome(acao: "ajuda")` ou `perguntar`).
-3. **Política configurável no Side Panel (`muse_aprovacao`):**
-   - `perguntar` (**padrão fail-closed**): toda aprovação de cartão da Muse AI exibe confirmação dedicada no Side Panel antes do clique.
-   - `somente_leitura`: libera automaticamente apenas cartões classificados como `leitura`; cartões de `escrita` (ou sem texto suficiente) seguem exigindo confirmação no Side Panel.
-4. **Anti-TOCTOU e uso único:** antes de clicar, o script na página revalida se o conteúdo do cartão não mudou desde a inspeção; e nunca abre o menu "Sempre permitir".
-5. **Anti-exfiltração no Code Mode:** em `orq.chrome({ acao: "muse", operacao })`, as operações de escrita (`abrir`, `abrir_conversa`, `nova_conversa`, `enviar`, `aprovar`, `recusar`, `parar`) exigem sessão sem contaminação externa; operações de leitura (`estado`, `listar_conversas`, `ler_mensagens`, `esperar`, `cota`) seguem livres para leitura.
-6. **Convivência na mesma aba:** a ponte `MAIN` é idempotente (`__corppaneMusePonteV1`), não injeta elementos na barra lateral e também escuta passivamente `muse-groups:quota-data` caso a extensão de organização de pastas esteja instalada na mesma aba.
+### Operações da ferramenta `chrome` (`acao: "muse"`)
 
-## 3. Agente dedicado `@muse`
+- **Leitura:**
+  - `estado`: aba ativa do Muse, login necessário (`precisa_login`), fila de aprovações pendentes, modo de política, `auto_aprovar_ativo`, cota e contador diário (`aprovacoes_hoje`).
+  - `ler_mensagens`: histórico da conversa atual, `conversa_ativa`, `mensagens_total` e `ultima_mensagem_resumo`.
+  - `esperar`: aguarda resposta concluir até `timeout_ms` (até 180s).
+  - `cota`: lê uso e renovação de cota no painel do Muse.
+- **Escrita:**
+  - `nova_conversa`: abre nova conversa.
+  - `enviar`: envia `prompt` (e cria nova conversa se `nova_conversa: true`).
+  - `parar`: interrompe geração em andamento.
+  - `aprovar`: aprova a solicitação pendente conforme política e categoria (`decisao`, `politica`, `sempre_permitir`).
+  - `aprovar_todos`: percorre até `limite` (1..20) solicitações pendentes, expandindo *Análise pendente* quando habilitado e respeitando a política ativa.
 
-O preset canônico `"muse"` (`crates/equipe/src/modelos_agente.rs`) define o funcionário dedicado `@muse` (**Operador Meta Muse AI**, papel `executor`, especialidade `triagem`, `nivel_aprovacao: "arriscado"`, `usar_worktree: false`):
+### Segurança e contaminação
 
-- Criação via API de equipe (`POST /equipe/funcionarios`):
-
-```json
-{
-  "modeloAgente": "muse"
-}
-```
-
-- Criação idempotente no serviço (`ServicoEquipe::garantir_agente_dedicado(&pessoa, "muse", ...)`): devolve o `@muse` existente sem sobrescrever customizações ou cria a partir do preset na primeira chamada.
-- Os demais agentes da equipe delegam tarefas para `@muse` via `falar`, garantindo posse única da aba `muse.ai`, threads separadas por assunto e acompanhamento da cota semanal.
+- Políticas disponíveis: `perguntar` (padrão), `somente_leitura` e `tudo_exceto_pagamento`.
+- Ações financeiras (`pagamento`, `checkout`, `PIX`, `cartão`, exclusão de conta ou remoção de cobrança) são **sempre bloqueadas** (`bloqueado_pagamento`) para aprovação automática ou de agentes.
+- Os presets `@muse` (`nucleo-equipe`) e a trava de contaminação do `codemode` distinguem operações de leitura e de escrita, exigindo aprovação do humano para ações mutáveis conforme a configuração da sessão.
