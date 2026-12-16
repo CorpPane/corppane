@@ -50,6 +50,8 @@ const CHAVES_EXATAS = new Set([
   'nucleo.lat',
   'nucleo.latW',
   'portal.vistaConversa',
+  // #104672: "ocultar e-mails" das contas de agente, por navegador (para mostrar a tela a alguém).
+  'portal.ocultarEmails',
 ]);
 const RE_CHAVE_ABAS = /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 // W-95 / PS-C2: pasta lembrada por pessoa e área, nunca global.

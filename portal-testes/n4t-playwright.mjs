@@ -692,6 +692,29 @@ async function principal() {
     v.ok(await page.locator('[data-conta="ct_api1"] [data-acao="tornar-padrao"]').count() === 0, 'chave de API sem Tornar padrão');
   });
 
+  await rel.passo('TW-38.email', 'Config › Agentes (#104672): e-mail inteiro com Ocultar e-mails guardado no navegador, plano e tabela sem a coluna do teto', async (v) => {
+    await ir(page, '/config/agentes', '[data-conta="ct_pessoal1"]');
+    const email = page.locator('[data-conta="ct_pessoal1"] [data-email]');
+    v.ok(await email.getAttribute('data-email') === 'inteiro' && (await email.innerText()).trim() === 'ana@exemplo.com', 'e-mail inteiro para o dono');
+    v.ok((await page.locator('[data-conta="ct_pessoal1"] [data-plano="max"]').innerText()).trim() === 'Max', 'plano max → Max');
+    v.ok(/não informado/.test(await page.locator('[data-conta="ct_time1"] [data-plano=""]').innerText()), 'assinatura sem plano informado diz isso');
+    v.ok(await page.locator('[data-conta="ct_api1"] [data-plano]').count() === 0, 'chave de API sem linha de plano');
+    const cabs = await page.locator('table:has([data-agente]) th').allInnerTexts();
+    v.ok(!cabs.some((t) => /Contas pessoais/.test(t)) && !/\bde 3\b/.test(await page.locator('table:has([data-agente])').innerText()), `tabela de agentes sem quantas/teto: ${cabs.join(' | ')}`);
+    const ocultar = page.locator('[data-acao="ocultar-emails"]');
+    v.ok(await ocultar.getAttribute('aria-pressed') === 'false', 'Ocultar e-mails começa desligado');
+    await ocultar.click();
+    await page.locator('[data-conta="ct_pessoal1"] [data-email="oculto"]').waitFor();
+    v.ok((await page.locator('[data-conta="ct_pessoal1"] [data-email]').innerText()).trim() === 'a***@e***.com', 'oculto mostra a máscara do servidor');
+    v.ok(!(await page.locator('section[aria-label="Minhas contas"]').innerText()).includes('ana@exemplo.com'), 'nenhum e-mail inteiro com o modo ligado');
+    await page.reload();
+    await page.locator('[data-conta="ct_pessoal1"] [data-email]').waitFor();
+    v.ok(await page.locator('[data-conta="ct_pessoal1"] [data-email]').getAttribute('data-email') === 'oculto', 'modo guardado no navegador depois de recarregar');
+    await page.locator('[data-acao="ocultar-emails"][aria-pressed="true"]').click();
+    await page.locator('[data-conta="ct_pessoal1"] [data-email="inteiro"]').waitFor();
+    v.ok(await page.evaluate(() => localStorage.getItem('portal.ocultarEmails')) === null, 'Mostrar e-mails apaga a preferência');
+  });
+
   await rel.passo('TW-38.2', 'Config › Agentes: pausar (N1) e renomear (N2) sem reautenticar; remover pede titular', async (v) => {
     const antes = mundo.desafios.size;
     await page.locator('[data-conta="ct_pessoal1"] [data-acao="pausar-conta"]').click();

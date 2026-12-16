@@ -7,6 +7,8 @@
 .n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; }
 .n4t-cab-txt h2, .n4t-cab h2 { margin: 0; }
 .n4t-sub { font-size: var(--t-corpo); margin: 6px 0 8px; }
+/* #104672: título da seção com ação à direita (Ocultar e-mails em Minhas contas). */
+.n4t-sub-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-width: 0; }
 .n4t-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; min-width: 0; }
 .n4t-grade > * { min-width: 0; }
 .n4t-linha { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }

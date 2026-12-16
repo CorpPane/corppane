@@ -9,7 +9,7 @@
 //   com noopener noreferrer. Nada de token, chave ou e-mail inteiro passa pela tela.
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, souAdmin, ehSoApps } from '../estado.js';
+import { estado, souAdmin, ehSoApps, lerPref, salvarPref, removerPref } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
@@ -72,6 +72,28 @@ function rotuloTipoConta(c) {
   return c.provedor === 'opencode' ? 'Google AI Ultra (piloto)' : 'assinatura';
 }
 
+// #104672: rótulo do plano que o agente informa (`plano_rotulo`, ex.: `max` do `claude auth status`).
+const ROT_PLANO = { max: 'Max', pro: 'Pro', plus: 'Plus', team: 'Team', business: 'Business', enterprise: 'Enterprise', free: 'Grátis', ultra: 'Ultra' };
+export function rotuloPlano(plano) {
+  const p = txt(plano).trim();
+  if (!p) return '';
+  return ROT_PLANO[p.toLowerCase()] || p.charAt(0).toUpperCase() + p.slice(1);
+}
+
+/** #104672: e-mail mascarado na tela (modo "ocultar e-mails"), igual ao `mascarar_identificacao` do servidor. */
+export function mascararEmail(valor) {
+  const v = txt(valor).trim();
+  if (!v) return '';
+  const i = v.indexOf('@');
+  if (i < 0) return `${[...v].slice(0, 3).join('')}•••`;
+  const l = [...v.slice(0, i)][0] || '';
+  const d = [...v.slice(i + 1)][0] || '';
+  return l && d ? `${l}•••@${d}•••` : l ? `${l}•••@•••` : '•••@•••';
+}
+
+/** Preferência deste navegador: e-mails das contas ocultos (para mostrar a tela a alguém). */
+const PREF_OCULTAR_EMAILS = 'portal.ocultarEmails';
+
 export const podeVerAgentes = () => !!estado.eu && !ehSoApps() && estado.eu.tipo_ator === 'pessoa';
 const souAdminPessoa = () => podeVerAgentes() && souAdmin();
 
@@ -90,6 +112,7 @@ export class PainelAgentes {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.porConsumo = 'funcionario';
+    this.ocultarEmails = lerPref(PREF_OCULTAR_EMAILS) === '1';
     this.logins = new Map(); // login_id → { login, ctl }
     this.rec = new Recurso(async (s) => {
       const q = souAdminPessoa() ? '?escopo=instalacao' : '';
@@ -129,7 +152,8 @@ export class PainelAgentes {
         blocoGithub({ aoMudar: this.aoMudar, admin }),
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
-        h('section', { 'aria-label': 'Minhas contas' }, h('h2.n4t-sub', 'Minhas contas'),
+        h('section', { 'aria-label': 'Minhas contas' },
+          h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.some((c) => txt(c.identificacao)) ? this.botaoOcultarEmails() : null),
           pessoais.length ? h('div.n4t-grade', pessoais.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
         h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
           time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
@@ -146,11 +170,11 @@ export class PainelAgentes {
 
   blocoAgentes(agentes) {
     if (!agentes.length) return null;
-    return tabela('Agentes', ['Agente', 'Estado', 'Formas aceitas', 'Contas pessoais', 'Regra'], agentes.map((a) => h('tr', { 'data-agente': txt(a.provedor) },
+    // #104672: sem a coluna "Contas pessoais" (quantas e o teto): conta conectada não tem limite.
+    return tabela('Agentes', ['Agente', 'Estado', 'Formas aceitas', 'Regra'], agentes.map((a) => h('tr', { 'data-agente': txt(a.provedor) },
       h('td', comSimbolo(txt(a.provedor), h('strong', txt(a.provedor)))),
       h('td', a.ligado === false ? [seloEstado('desligado'), ' ', seguro(rotuloMotivo(a.motivo_desligado))] : seloEstado(txt(a.estado_agente, 'ligado'))),
       h('td', lista(a.tipos_aceitos).map((t) => (t === 'chave_api' ? 'chave de API' : t === 'sem_conta' ? 'grátis' : 'assinatura')).join(', ')),
-      h('td.num', `${num(a.pessoais_qtd)} de ${num(a.teto_pessoais)}`),
       h('td', txt((REGRAS.find((r) => r[0] === a.regra) || [])[1], '—')))));
   }
 
@@ -183,8 +207,10 @@ export class PainelAgentes {
         : null,
       c.motivo_estado ? h('p.apoio', 'Motivo: ', seguro(rotuloMotivo(c.motivo_estado))) : null,
       h('dl.n4t-meta',
-        c.identificacao_mascarada ? h('div', h('dt', 'Conta'), h('dd.mono', seguro(c.identificacao_mascarada))) : null,
-        c.plano_rotulo ? h('div', h('dt', 'Plano'), h('dd', seguro(c.plano_rotulo))) : null,
+        this.linhaEmail(c),
+        rotuloPlano(c.plano_rotulo)
+          ? h('div', h('dt', 'Plano'), h('dd', { 'data-plano': txt(c.plano_rotulo) }, seguro(rotuloPlano(c.plano_rotulo))))
+          : c.tipo === 'login_assinatura' ? h('div', h('dt', 'Plano'), h('dd.apoio', { 'data-plano': '' }, 'não informado pelo agente')) : null,
         obj(c.chave).sufixo_mascarado ? h('div', h('dt', 'Chave'), h('dd.mono', txt(c.chave.sufixo_mascarado), ' · trocada em ', quando(c.chave.rotacionada_em))) : null,
         perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span.mono', seguro(p.no_id)), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
         ehTime && c.quem_usa ? h('div', h('dt', 'Quem usa'), h('dd', c.quem_usa === 'todos' ? 'todos' : lista(c.acessos).map((x) => txt(x)).join(', ') || 'ninguém')) : null,
@@ -230,6 +256,32 @@ export class PainelAgentes {
       try { await this.acaoSimples(id, 'conferir', 'Conferindo.'); } finally { b.removeAttribute('aria-busy'); }
     });
     return b;
+  }
+
+  /**
+   * #104672: e-mail da conta. `identificacao` (inteiro) vem só para o dono e, na conta do time, para o
+   * administrador; sem ela fica a `identificacao_mascarada`. O modo "ocultar e-mails" mascara todos.
+   */
+  linhaEmail(c) {
+    const inteiro = txt(c.identificacao).trim();
+    const masc = txt(c.identificacao_mascarada).trim();
+    if (!inteiro && !masc) return null;
+    const oculto = this.ocultarEmails || !inteiro;
+    const valor = oculto ? masc || mascararEmail(inteiro) : inteiro;
+    return h('div', h('dt', 'Conta'), h('dd.n4t-email', { 'data-email': oculto ? 'oculto' : 'inteiro' }, seguro(valor)));
+  }
+
+  botaoOcultarEmails() {
+    const oculto = this.ocultarEmails;
+    return botao(oculto ? 'Mostrar e-mails' : 'Ocultar e-mails', {
+      classe: 'fantasma pequeno', icone: 'olho', 'aria-pressed': oculto ? 'true' : 'false', 'data-acao': 'ocultar-emails',
+      title: oculto ? 'Mostrar o e-mail das contas' : 'Ocultar o e-mail de todas as contas (fica guardado neste navegador)',
+    }, () => {
+      this.ocultarEmails = !this.ocultarEmails;
+      if (this.ocultarEmails) salvarPref(PREF_OCULTAR_EMAILS, '1');
+      else removerPref(PREF_OCULTAR_EMAILS);
+      this.aoMudar();
+    });
   }
 
   // ---------- Mutações ----------
