@@ -3131,3 +3131,77 @@ async fn t13_resposta_de_duvida_chega_a_sessao_pelo_servidor() {
     assert_eq!(est4, "entregue");
     assert!(envios().last().unwrap().to_string().contains("Pode seguir"));
 }
+
+#[tokio::test]
+async fn t07_descartar_item_erro_caixa_e_trava_somente_leitura() {
+    let pilha = subir_com(None, None, None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+
+    let item_err: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, erro, origem, autoridade, criado_em) \
+         VALUES (?1, 'Pedido preso com erro', '', 'erro', 'Nó desconectado', 'manual', 'pessoa', ?2) \
+         RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let item_pend: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, origem, autoridade, criado_em) \
+         VALUES (?1, 'Pedido pendente', '', 'pendente', 'manual', 'pessoa', ?2) \
+         RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    // Pendente não pode ser descartado (409).
+    let r_pend = pedir(
+        pilha.porta,
+        "POST",
+        &format!("/api/orq/itens/{item_pend}/descartar"),
+        TOK_ANA,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r_pend.status, 409, "resp: {:?}", r_pend.json());
+
+    // Outro usuário recebe 404 sem oráculo (anti-IDOR) e token de serviço é bloqueado (403).
+    let r_bia = pedir(
+        pilha.porta,
+        "POST",
+        &format!("/api/orq/itens/{item_err}/descartar"),
+        TOK_BIA,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r_bia.status, 404, "resp: {:?}", r_bia.json());
+
+    let r_svc = pedir(
+        pilha.porta,
+        "POST",
+        &format!("/api/orq/itens/{item_err}/descartar"),
+        TOK_SVC,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r_svc.status, 403, "resp: {:?}", r_svc.json());
+
+    // Descartar item em erro retorna 200 e passa estado para cancelado.
+    let r_ok = pedir(
+        pilha.porta,
+        "POST",
+        &format!("/api/orq/itens/{item_err}/descartar"),
+        TOK_ANA,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "resp: {:?}", r_ok.json());
+    assert_eq!(r_ok.json()["ok"], true);
+    assert_eq!(estado_do_item(pool, item_err).await, "cancelado");
+}

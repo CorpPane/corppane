@@ -46,7 +46,7 @@ cat > ~/.config/motor/politica.toml <<'FIM'
 pastas_permitidas = ["/home/ana/projetos/site"]
 agentes_permitidos = ["claude"]
 modos_permitidos = ["pergunta_sempre", "aceita_edicoes"]
-teto_sessoes_acordadas = 2
+teto_sessoes_acordadas = 0
 abrir_sem_limites_impostos = true
 FIM
 chmod 600 ~/.config/motor/politica.toml

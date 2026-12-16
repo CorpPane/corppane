@@ -824,6 +824,92 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       des();
     }
   });
+
+  test('Itens em erro: botão Descartar por item e Descartar com erro em lote postam para /descartar', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    try {
+      limparEstado();
+      let itens = [
+        { id: 101, estado: 'erro', texto: 'Primeiro erro', erro: 'Falha no nó' },
+        { id: 102, estado: 'erro', texto: 'Segundo erro', erro: 'Sem conta' },
+        { id: 103, estado: 'pendente', texto: 'Na fila' },
+      ];
+      const descartados = [];
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', somente_leitura: false, arquivada: false }];
+      estado.nos = [{
+        no: 'no-leo', maquina: 'vps-leo', dono: 'leo', estado_conexao: 'conectado', autorizados: [],
+        ultimo_estado: { agentes: [{ agente: 'claude', instalado: true }], perfis: [], politica: { valida: true, pastas_permitidas: ['/srv/trabalho'] } },
+      }];
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const mk = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u === '/api/orq/equipe') return mk({ funcionarios: [{ id: 10, slug: 'front-ui', nome: 'Frontend', ativo: true }] });
+        if (u.startsWith('/api/orq/estado')) {
+          return mk({
+            eu: { modelo: 'jev', esforco: 'low', permissao: 'auto' },
+            roteador: { ligado: true },
+            itens,
+          });
+        }
+        if (u === '/api/orq/desktop/resumo' || u === '/api/v1/config/empresa') return mk({});
+        if (u === '/api/v1/config/agentes/contas') return mk({ contas: [] });
+        const mDesc = /^\/api\/orq\/itens\/(\d+)\/descartar$/.exec(u);
+        if (mDesc && (init.method || 'GET').toUpperCase() === 'POST') {
+          const id = Number(mDesc[1]);
+          descartados.push(id);
+          itens = itens.filter((it) => it.id !== id);
+          return mk({ ok: true });
+        }
+        return mk({});
+      };
+
+      envolverCaixa();
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.render();
+      await vc.n3aP;
+      await new Promise((r) => setTimeout(r, 25));
+
+      const lista = vc.caixaOrq.elementos.listaItens;
+      const btLote = vc.caixaOrq.elementos.btDescartarErros;
+      assert.equal(btLote.hidden, false);
+      assert.equal(btLote.textContent, 'Descartar com erro (2)');
+      const item101 = lista.querySelector('[data-orq-item="101"]');
+      const item102 = lista.querySelector('[data-orq-item="102"]');
+      const item103 = lista.querySelector('[data-orq-item="103"]');
+      assert.ok(item101.querySelector('[data-acao="descartar-item"]'));
+      assert.ok(item102.querySelector('[data-acao="descartar-item"]'));
+      assert.equal(item103.querySelector('[data-acao="descartar-item"]'), null, 'pendente não exibe Descartar');
+
+      // Descartar um item individualmente esconde o lote quando resta apenas 1 erro.
+      clicar(item101.querySelector('[data-acao="descartar-item"]'));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(descartados, [101]);
+      assert.equal(lista.querySelector('[data-orq-item="101"]'), null);
+      assert.equal(btLote.hidden, true);
+
+      // Recarregar com 2 erros e usar Descartar com erro (2) em lote.
+      itens.push({ id: 104, estado: 'erro', texto: 'Terceiro erro', erro: 'Timeout' });
+      await vc.caixaOrq.carregarDados(true);
+      assert.equal(btLote.hidden, false);
+      assert.equal(btLote.textContent, 'Descartar com erro (2)');
+      clicar(btLote);
+      await new Promise((r) => setTimeout(r, 35));
+      assert.deepEqual(descartados, [101, 102, 104]);
+      assert.equal(lista.querySelectorAll('[data-acao="descartar-item"]').length, 0);
+      assert.equal(btLote.hidden, true);
+
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
 });
 
 describe('Auditoria estática · caixa-orq (C-8, orçamento lazy, mobile)', () => {

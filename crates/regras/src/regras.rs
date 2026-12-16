@@ -2141,6 +2141,103 @@ impl ServicoRegras {
         Ok(())
     }
 
+    /// Descarta na Caixa um item em estado `erro`: passa para `cancelado` preservando o erro no
+    /// motivo, trava a retomada (`parada`) e arquiva conversa `nascendo` órfã criada por este item.
+    pub async fn descartar_item(
+        &self,
+        p: &PessoaAgenda,
+        item_id: i64,
+        t: i64,
+    ) -> Result<(), Recusa> {
+        if !p.tela_com_login() {
+            return Err(Recusa::proibido("Descartar item exige tela autenticada."));
+        }
+        let pes = self.tocar_pessoa(p, t).await?;
+        let item = self.um_item(&pes.email, item_id).await?;
+        if item.estado == "cancelado" {
+            return Ok(());
+        }
+        if item.estado != "erro" {
+            return Err(Recusa::conflito(
+                "Só dá pra descartar mensagem que está com erro.",
+            ));
+        }
+        let nota = "Descartado na caixa pela pessoa.";
+        let antes = [item.motivo.as_str(), item.erro.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let novo_motivo = if antes.is_empty() {
+            nota.to_owned()
+        } else {
+            corta(&format!("{nota} ({antes})"), 600)
+        };
+        let mut tx = self.nucleo.begin().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao abrir transação de descarte do item: {e}"))
+        })?;
+        let cas = sqlx::query(
+            "UPDATE itens SET estado = 'cancelado', erro = '', motivo = ? \
+             WHERE id = ? AND email = ? AND estado = 'erro'",
+        )
+        .bind(&novo_motivo)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao descartar item: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Err(Recusa::conflito(
+                "Esse item mudou agora há pouco. Recarregue.",
+            ));
+        }
+        sqlx::query(
+            "UPDATE retomadas SET estado = 'parada', ultimo_erro = ?, atualizado_em = ? \
+             WHERE item_id = ? AND email = ?",
+        )
+        .bind(nota)
+        .bind(t)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao parar retomada do item: {e}")))?;
+        if let Some(cid) = item.conversa_id {
+            sqlx::query(
+                "UPDATE conversas SET estado = 'arquivada', aberta = 0, escopo = '', atualizado_em = ? \
+                 WHERE id = ? AND email = ? AND estado = 'nascendo' AND COALESCE(sessao, '') = '' \
+                 AND item_origem = ? \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM itens \
+                     WHERE conversa_id = conversas.id AND email = ? AND estado NOT IN ('cancelado', 'erro') \
+                 )",
+            )
+            .bind(t)
+            .bind(cid)
+            .bind(&pes.email)
+            .bind(item_id)
+            .bind(&pes.email)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao arquivar conversa órfã do item: {e}"))
+            })?;
+        }
+        tx.commit().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao commitar descarte do item: {e}"))
+        })?;
+        self.anotar(
+            &pes.email,
+            &p.via,
+            "item-descartado",
+            &item_id.to_string(),
+            &novo_motivo,
+            t,
+        )
+        .await
+    }
+
     /// Arquiva conversa que não nasceu: da pessoa, `estado = 'nascendo'`, sem `sessao` e
     /// com todo item em `erro` ou `cancelado`. Faz o mesmo arquivamento da reabertura
     /// (`estado = 'arquivada'`, `aberta = 0`, `escopo = ''`), passa os itens em `erro` para
