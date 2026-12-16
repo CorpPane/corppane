@@ -404,6 +404,56 @@ describe('4. P2 · "Desfazer" de 3 s em dúvidas/perguntas de clique único (NUN
     }
   });
 
+  test('Por ti › Dúvidas permite clicar em Abrir conversa tanto em /api/v1 (via conversa_id) quanto em /api/orq', async () => {
+    const des = instalarDomFalso();
+    const aberturas = [];
+    const desligar = ouvir('abrir-sessao', (p) => aberturas.push(p));
+    const restFetch = mockFetch(async () => ({ body: { ok: true, duvidas: [], avisos: [], envios: [] } }));
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa' };
+      estado.permissoesSituacao = 'ok';
+      estado.sessoes.set('sess-uuid-42', { sessao: 'sess-uuid-42', orq: { conversa_id: 42 } });
+      estado.orqDuvidas = [
+        { id: 901, conversa_id: 42, pergunta: 'Subir agora?', estado: 'aberta', opcoes: [] },
+      ];
+
+      const rp = document.createElement('div');
+      document.body.append(rp);
+      const v = new vistasMod.VistaPorTi(rp, { aoRecarregar() {} });
+      portiN3a.ligar(v);
+      await new Promise((r) => setTimeout(r, 20));
+      v.n3a.em = Date.now();
+      v.n3a.dados.duvidas = [
+        { id: 'duv-42', titulo: 'Dúvida núcleo sem sessao direta', conversa_id: 42, sessao: null, opcoes: [] },
+      ];
+      v.n3a.situacao.duvidas = 'ok';
+      v.definirSubvista('duvidas');
+
+      const cardOrq = rp.querySelector('[data-duvida="901"]');
+      assert.ok(cardOrq, 'cartão de dúvida /api/orq renderizado');
+      const btOrq = cardOrq.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
+      assert.ok(btOrq, 'dúvida /api/orq exibe botão Abrir conversa resolvido via conversa_id');
+      btOrq.dispatch('click');
+
+      const cardN3a = rp.querySelector('[data-duvida-n3a="duv-42"]');
+      assert.ok(cardN3a, 'cartão de dúvida /api/v1 renderizado');
+      const btN3a = cardN3a.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
+      assert.ok(btN3a, 'dúvida /api/v1 sem d.sessao exibe botão Abrir conversa resolvido via conversa_id');
+      btN3a.dispatch('click');
+
+      assert.equal(aberturas.length, 2);
+      assert.equal(aberturas[0].sessao, 'sess-uuid-42');
+      assert.equal(aberturas[1].sessao, 'sess-uuid-42');
+      rp.remove();
+    } finally {
+      desligar();
+      restFetch();
+      limparEstado();
+      des();
+    }
+  });
+
   test('SEGURANÇA: cartão de permissão (permissao.js) NUNCA usa Desfazer otimista e envia POST imediatamente', async () => {
     const des = instalarDomFalso();
     const posts = [];

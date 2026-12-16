@@ -3015,7 +3015,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/leitor-md.css",
-        "24c894a7fa6d7290f178b512a5292019e31e12e5af68014c865e6f356b770c99",
+        "f578d662b514d53aedad330aa6d2128bf161081f07c9fa54b0ba3a5a48772aba",
     ),
     (
         "ativos/css/lazy/n3a-conversa-folha.css",
@@ -3291,7 +3291,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "04191a6df69cca4d2d773bf0ea5a5a60a1e81bb9c5d0dcd1d085d4d018873731",
+        "692d9f7f3d1d07552b0930a4d86406e19517e4e462a25fac4c2294f424fe471a",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3335,7 +3335,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "7608827e2ecad58c0c9739976e4165bee6f8a096760edb5a0cd5ed12db4b58cd",
+        "ff055a69dcdb7ac062fddd67c623f0a371f304b331c5096208202aa16b45a923",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",

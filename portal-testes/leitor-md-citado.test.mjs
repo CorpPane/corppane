@@ -328,16 +328,33 @@ describe('2. Arquivos citados no chat (.prosa): links, <code>, resolver, abrir e
       assert.ok(chips[2].textContent.includes('Fora da área'));
       assert.equal(chips[2].querySelector('.n3a-arq-bt-abrir'), null);
 
-      // Download 1-clique direto do chip
-      clicar(chips[0].querySelector('.n3a-arq-bt-baixar'));
+      // Download 1-clique direto do chip e botões em ícone SVG (sem texto "Baixar"/"Copiar")
+      const btBaixarChip = chips[0].querySelector('.n3a-arq-bt-baixar');
+      const btCopiarChip = chips[0].querySelector('.n3a-arq-bt-copiar');
+      const btCopiarFora = chips[2].querySelector('.n3a-arq-bt-copiar');
+      assert.equal(btBaixarChip.textContent.trim(), '', 'botão Baixar do chip usa apenas SVG');
+      assert.ok(btBaixarChip.querySelector('svg.icone-svg'), 'botão Baixar do chip tem ícone SVG');
+      assert.ok(btBaixarChip.getAttribute('aria-label').includes('Baixar'));
+      assert.equal(btCopiarChip.textContent.trim(), '', 'botão Copiar do chip usa apenas SVG');
+      assert.ok(btCopiarChip.querySelector('svg.icone-svg'), 'botão Copiar do chip tem ícone SVG');
+      assert.ok(btCopiarChip.getAttribute('aria-label').includes('Copiar caminho'));
+      assert.equal(btCopiarFora.textContent.trim(), '', 'botão Copiar fora da área usa apenas SVG');
+      assert.ok(btCopiarFora.querySelector('svg.icone-svg'), 'botão Copiar fora da área tem ícone SVG');
+      clicar(btBaixarChip);
       assert.equal(dl.cliques.length, 1);
       assert.equal(dl.cliques[0].download, 'guia.md');
       assert.ok(dl.cliques[0].href.includes('/api/v1/areas/trabalho/arquivos/conteudo'));
 
-      // <code> resolvido tem botão Baixar inline
+      // <code> resolvido tem botões Baixar/Copiar em ícone SVG inline
       const acoesCode = prosa.querySelector('.n3a-arq-acoes');
       assert.ok(acoesCode, 'ações inline adicionadas ao <code> resolvido');
-      clicar(acoesCode.querySelector('.n3a-arq-bt-baixar'));
+      const btBaixarCode = acoesCode.querySelector('.n3a-arq-bt-baixar');
+      const btCopiarCode = acoesCode.querySelector('.n3a-arq-bt-copiar');
+      assert.equal(btBaixarCode.textContent.trim(), '', 'botão Baixar inline usa apenas SVG');
+      assert.ok(btBaixarCode.querySelector('svg.icone-svg'), 'botão Baixar inline tem ícone SVG');
+      assert.equal(btCopiarCode.textContent.trim(), '', 'botão Copiar inline usa apenas SVG');
+      assert.ok(btCopiarCode.querySelector('svg.icone-svg'), 'botão Copiar inline tem ícone SVG');
+      clicar(btBaixarCode);
       assert.equal(dl.cliques.length, 2);
       assert.equal(dl.cliques[1].download, 'main.rs');
     } finally {

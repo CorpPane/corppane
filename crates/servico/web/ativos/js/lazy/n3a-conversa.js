@@ -6,7 +6,7 @@
 // a paleta / e @, anexos por referência, Agendar, Ditar e a interceptação de segredo (CONV-24).
 // CSP C-8 / Trusted Types: só h() e textContent; nenhum estilo inline.
 
-import { h, botao, limpar } from '../dom.js';
+import { h, botao, limpar, icone } from '../dom.js';
 import { api, chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
@@ -1687,13 +1687,13 @@ function criarChipArquivo(info, rotulo) {
       title: `Baixar ${info.nome}`,
       'aria-label': `Baixar ${info.nome}`,
       on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
-    }, 'Baixar');
+    }, icone('baixar'));
     const btCopiar = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
       type: 'button',
       title: `Copiar caminho: ${info.caminhoCompleto}`,
       'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
       on: { click: () => copiarTextoComFeedback(btCopiar, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
-    }, 'Copiar');
+    }, icone('copiar'));
     return h('span.n3a-arq-chip', {
       'data-caminho-completo': info.caminhoCompleto,
       'data-area': info.areaId,
@@ -1706,7 +1706,7 @@ function criarChipArquivo(info, rotulo) {
     title: `Copiar caminho: ${info.caminhoCompleto}`,
     'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
     on: { click: () => copiarTextoComFeedback(btCopiarFora, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
-  }, 'Copiar caminho');
+  }, icone('copiar'));
   return h('span.n3a-arq-chip.fora-area', {
     title: info.caminhoCompleto,
     'data-caminho-completo': info.caminhoCompleto,
@@ -1843,7 +1843,7 @@ export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
     const prox = code.nextElementSibling || (() => {
       const ch = code.parentNode && code.parentNode.children;
       if (!ch) return null;
-      const idx = ch.indexOf(code);
+      const idx = [...ch].indexOf(code);
       return idx >= 0 ? ch[idx + 1] || null : null;
     })();
     const jaTemAcoes = code.hasAttribute('data-arq-resolvido')
@@ -1854,19 +1854,20 @@ export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
         garantirCssLeitorMd();
         code.setAttribute('data-arq-resolvido', '1');
         code.setAttribute('aria-label', `Abrir no leitor: ${completo}`);
+        const btCopiarCode = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
+          type: 'button',
+          title: `Copiar caminho: ${completo}`,
+          'aria-label': `Copiar caminho: ${completo}`,
+          on: { click: () => copiarTextoComFeedback(btCopiarCode, completo, `Caminho copiado: ${curto}`) },
+        }, icone('copiar'));
         const acoes = h('span.n3a-arq-acoes',
           h('button.n3a-arq-bt.n3a-arq-bt-baixar', {
             type: 'button',
             title: `Baixar ${info.nome}`,
             'aria-label': `Baixar ${info.nome}`,
             on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
-          }, 'Baixar'),
-          h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
-            type: 'button',
-            title: `Copiar caminho: ${completo}`,
-            'aria-label': `Copiar caminho: ${completo}`,
-            on: { click: () => copiarTextoComFeedback(code, completo, `Caminho copiado: ${curto}`) },
-          }, 'Copiar'),
+          }, icone('baixar')),
+          btCopiarCode,
         );
         if (typeof code.after === 'function') code.after(acoes);
         else if (code.parentNode) code.parentNode.append(acoes);
