@@ -3378,8 +3378,12 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "77f839aa7bd21d84859069328e5f9513aca69628886ac7d75717dcad156995c5",
     ),
     (
+        "ativos/js/lazy/n3b-equipe-fixar.js",
+        "9f685bd06bb47b7ae610fbfa7c10b92b1af343687baf845c8db90223a3607b52",
+    ),
+    (
         "ativos/js/lazy/n3b-equipe-mais.js",
-        "702bcbe9cd85001ecc7e762ff08c93e746ef6a28b260330a542638780fed5c6a",
+        "18014407c4d1dac2f319a8171b157932d67bf73f883d8b1d3b0eb52eee51c91c",
     ),
     (
         "ativos/js/lazy/n3b-maquinas.js",

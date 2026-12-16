@@ -11,6 +11,7 @@ import {
   seloEstado, irPara, carregando, milhar,
 } from './n3b-base.js';
 import { comSimbolo } from './simbolos-agentes.js';
+import { abrirFixarModelo } from './n3b-equipe-fixar.js';
 
 export function renderSub(v, sv) {
   if (sv === 'modelos') return renderModelos(v);
@@ -316,6 +317,8 @@ function renderModelos(v) {
       blocoLider || h('p.apoio', 'Sem ranking medido.'),
       resto.length ? h('ol.mod-ranking', resto.map(linha)) : null,
       detFontes,
+      // fixar em 1º um modelo que ainda não está na lista (n3b-equipe-fixar.js)
+      admin ? h('div.n3b-barra', botao('Fixar outro modelo', { classe: 'pequeno', icone: 'fixar', 'data-acao': 'fixar-outro-modelo' }, () => abrirFixarModelo(v, { esp, rotulo, ranking }))) : null,
     );
   });
   return h('div.n3b-corpo', topo, campeoes, h('div.n3b-lista', cards));
