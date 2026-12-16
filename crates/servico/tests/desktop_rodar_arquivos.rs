@@ -63,7 +63,8 @@ async fn http_req(
     let mut s = TcpStream::connect(("127.0.0.1", porta))
         .await
         .expect("conectar servidor teste");
-    let mut req = format!("{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
     for (k, v) in cab {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -208,11 +209,7 @@ async fn subir() -> Ambiente {
     let porta = listener.local_addr().unwrap().port();
     let ouvinte = servico::ouvinte::Ouvinte::claro(listener).expect("ouvinte claro");
     tokio::spawn(async move {
-        let _ = axum::serve(
-            ouvinte,
-            app.into_make_service_with_connect_info::<Par>(),
-        )
-        .await;
+        let _ = axum::serve(ouvinte, app.into_make_service_with_connect_info::<Par>()).await;
     });
 
     let agora = servico::nucleo::agora_ms();
@@ -274,6 +271,7 @@ async fn subir() -> Ambiente {
             usuario: "ana".to_owned(),
             conversa_id,
             funcionario_id: 1,
+            externo: None,
         },
         porta,
         no1_id,
@@ -355,7 +353,12 @@ async fn estado_compacto_abaixo_de_16kb_mesmo_com_sessoes_e_tarefas_grandes() {
     );
     assert_eq!(estado["total"], 2);
     assert_eq!(estado["online"], 2);
-    assert!(estado["pastaEntradas"].as_str().unwrap().contains("entradas"));
+    assert!(
+        estado["pastaEntradas"]
+            .as_str()
+            .unwrap()
+            .contains("entradas")
+    );
     assert!(estado["pastaSaidas"].as_str().unwrap().contains("saidas"));
     assert!(estado.get("sessoes").is_none());
 }
@@ -488,10 +491,7 @@ async fn arquivos_ponte_download_range_upload_sha256_e_bloqueios() {
         amb.porta,
         "GET",
         &format!("/api/orq/no/arquivos/{entrada_id}"),
-        &[
-            ("x-orq-desktop-token", TOKEN_NO_1),
-            ("range", "bytes=0-9"),
-        ],
+        &[("x-orq-desktop-token", TOKEN_NO_1), ("range", "bytes=0-9")],
         None,
     )
     .await;

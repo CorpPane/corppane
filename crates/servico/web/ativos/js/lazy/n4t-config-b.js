@@ -8,9 +8,10 @@ import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
   carregarCssN4, seguro, preSeguro, quando, num, bytesCurto, lista, obj, ler, mudar, textoErro, Recurso, interruptor, segmentos,
-  tabela, seletor, dialogoForm, copiarTexto, cabSecao, seloEstado, barraUso,
-  botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR, MOTIVO_COPIA_AGORA,
+  tabela, seletor, dialogoForm, campoSegredo, copiarTexto, cabSecao, seloEstado, barraUso,
+  botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR,
 } from './n4t-comum.js';
+import { obterDesafio } from './n4t-desafio.js';
 import { souAdminPessoaCfg } from './n4t-config-a.js';
 import { githubPronto } from './login-cli.js';
 import {
@@ -270,15 +271,117 @@ export class PainelInstalacao {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.rec = new Recurso(async (s) => {
-      const [i, c] = await Promise.all([ler(`${C}/instalacao`, s), ler(`${C}/instalacao/copias`, s).catch(() => ({ dados: { copias: [] } }))]);
-      return { ...i.dados, copias: lista(c.dados.copias) };
+      const [i, b] = await Promise.all([
+        ler(`${C}/instalacao`, s),
+        ler(`${C}/backup`, s).catch(() => ({ dados: {} })),
+      ]);
+      const d = obj(i.dados);
+      const bk = obj(b.dados);
+      const doms = obj(d.dominios);
+      const ultima = obj(bk.ultima_execucao);
+      const cfgBk = obj(bk.config);
+      const execs = lista(bk.execucoes).map((e) => ({
+        id: e.backup_id,
+        em: e.concluido_em || e.iniciado_em,
+        tamanho: e.tamanho_cifrado_bytes || 0,
+        estado: e.estado === 'concluido' ? 'verificada' : txt(e.estado, 'pendente'),
+      }));
+      const copiaPadrao = {
+        ultima_em: ultima.concluido_em || ultima.iniciado_em || null,
+        ok: ultima.estado ? ultima.estado === 'concluido' || ultima.estado === 'verificada' : undefined,
+        agenda: txt(bk.horario_cron, '04:00 UTC'),
+        retencao_dias: Number(obj(cfgBk.retencao).diario) || 14,
+      };
+      return {
+        ...d,
+        endereco: txt(d.endereco) || (doms.portal ? `https://${txt(doms.portal)}` : ''),
+        tunel: obj(d.tunel).ativo !== undefined ? d.tunel : { ativo: !!doms.portal, tls_ok: true },
+        backupConfigurado: Boolean(bk.configurado),
+        backupConfig: cfgBk,
+        copia: obj(d.copia).agenda || obj(d.copia).ultima_em ? obj(d.copia) : copiaPadrao,
+        copias: execs.length ? execs : lista(d.copias),
+      };
     }, { aoMudar });
     ouvir('n4t-evento', (ev) => {
-      if (ev && typeof ev.nome === 'string' && ev.nome.startsWith('instalacao.')) { this.rec.carregar(true); }
+      if (ev && typeof ev.nome === 'string' && (ev.nome.startsWith('instalacao.') || ev.nome.startsWith('backup.'))) { this.rec.carregar(true); }
     });
   }
 
   zerar() { this.rec.zerar(); }
+
+  async fazerCopiaAgora(d) {
+    if (!d.backupConfigurado) {
+      this.configurarBackup(d);
+      return;
+    }
+    const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.agora', alvo: {} });
+    if (!desafioId) return;
+    try {
+      await mudar('POST', `${C}/backup/agora`, { desafio_id: desafioId });
+      avisar('Cópia de segurança iniciada em segundo plano.');
+      this.rec.carregar(true);
+    } catch (e) { avisar(textoErro(e), true); }
+  }
+
+  configurarBackup(d) {
+    const cfg = obj(d.backupConfig);
+    const endpoint = h('input.campo.mono', { type: 'url', value: txt(cfg.endpoint_url), placeholder: 'conta.r2.cloudflarestorage.com', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Endpoint R2' });
+    const bucket = h('input.campo.mono', { type: 'text', value: txt(cfg.bucket), placeholder: 'corppane-backup', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Bucket R2' });
+    const prefixo = h('input.campo.mono', { type: 'text', value: txt(cfg.prefixo, 'nucleo/'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Prefixo' });
+    const access = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Access Key ID' });
+    const secret = campoSegredo('Secret Access Key', { required: true, autocomplete: 'new-password' });
+    const cron = h('input.campo.mono', { type: 'text', value: txt(obj(d.copia).agenda, '0 4 * * *'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Agenda cron UTC' });
+    dialogoForm({
+      titulo: 'Configurar backup R2',
+      rotuloOk: 'Testar e salvar',
+      corpo: [
+        h('p.apoio', 'O bucket deve ser estritamente privado. Antes de salvar, o servidor testa leitura, escrita e remoção.'),
+        h('label.rotulo', 'Endpoint R2 (https://)', endpoint),
+        h('label.rotulo', 'Bucket', bucket),
+        h('label.rotulo', 'Prefixo', prefixo),
+        h('label.rotulo', 'Access Key ID', access),
+        h('label.rotulo', 'Secret Access Key', secret),
+        h('label.rotulo', 'Agenda cron (UTC)', cron),
+      ],
+      enviar: async () => {
+        const ep = endpoint.value.trim();
+        const bk = bucket.value.trim();
+        const pf = prefixo.value.trim() || 'nucleo/';
+        const ak = access.value.trim();
+        const sk = secret.value.trim();
+        const cr = cron.value.trim() || '0 4 * * *';
+        if (!ep || !bk || !ak || !sk) throw 'Preencha endpoint, bucket e credenciais.';
+        const alvo = { endpoint_url: ep, bucket: bk, prefixo: pf, retencao: null, horario_cron: cr };
+        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.configurar', alvo });
+        if (!desafioId) return false;
+        const { dados } = await mudar('PUT', `${C}/backup`, {
+          endpoint_url: ep,
+          bucket: bk,
+          bucket_privado: true,
+          prefixo: pf,
+          access_key_id: ak,
+          secret_access_key: sk,
+          horario_cron: cr,
+          desafio_id: desafioId,
+        });
+        avisar(dados && dados.chave_backup_mestra ? 'Backup R2 salvo e chave mestra gerada.' : 'Backup R2 configurado.');
+        if (dados && dados.chave_backup_mestra) {
+          dialogoForm({
+            titulo: 'Guarde a chave mestra do backup',
+            rotuloOk: 'Já guardei',
+            corpo: [
+              h('p.apoio', txt(dados.aviso, 'Esta chave aparece só uma vez. Sem ela não é possível restaurar.')),
+              h('pre.n4t-codigo', seguro(dados.chave_backup_mestra)),
+              botao('Copiar chave', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(dados.chave_backup_mestra, avisar)),
+            ],
+            enviar: async () => true,
+          });
+        }
+        this.rec.carregar(true);
+        return true;
+      },
+    });
+  }
 
   render() {
     if (!souAdminPessoaCfg()) return h('div.vazio.cartao', { 'data-estado': 'vazio' }, h('p', 'Só administrador vê onde a instalação roda.'));
@@ -305,11 +408,14 @@ export class PainelInstalacao {
             d.endereco ? botao('Copiar endereço', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(d.endereco, avisar)) : null,
             botaoForaDeOnda('Trocar endereço', { acao: 'trocar-endereco', nome: 'instalacao_endereco' }))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Cópia de segurança' },
-          // c3_admin.rs `backup_agora`: 501 depois das travas (VACUUM INTO e envio ao R2 não rodam).
-          cabSecao('Cópia de segurança', 'Cifrada, todo dia de madrugada.', botaoForaDeOnda('Fazer agora', { acao: 'copia-agora', nome: 'instalacao_copia_agora', motivo: MOTIVO_COPIA_AGORA })),
+          cabSecao('Cópia de segurança', 'Cifrada em R2, todo dia de madrugada.',
+            h('div.acoes',
+              botao('Configurar R2', { classe: 'pequeno', 'data-acao': 'configurar-backup' }, () => this.configurarBackup(d)),
+              botao('Fazer agora', { classe: 'primario pequeno', 'data-acao': 'copia-agora' }, () => this.fazerCopiaAgora(d)))),
           h('dl.n4t-meta',
+            h('div', h('dt', 'Destino R2'), h('dd', d.backupConfigurado ? h('span.selo.ok', 'configurado') : h('span.selo', 'não configurado'))),
             h('div', h('dt', 'Última'), h('dd', quando(copia.ultima_em), ' ', copia.ok === false ? h('span.selo.erro', 'falhou') : copia.ultima_em ? h('span.selo.ok', 'verificada') : null)),
-            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '03:00')} · guarda ${num(copia.retencao_dias || 14)} dias`))),
+            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '04:00 UTC')} · guarda ${num(copia.retencao_dias || 14)} dias`))),
           d.copias.length ? tabela('Cópias', ['Quando', 'Tamanho', 'Estado', ''], d.copias.slice(0, 20).map((c) => h('tr', { 'data-copia': txt(c.id) },
             h('td', quando(c.em)), h('td.num', bytesCurto(c.tamanho)), h('td', seloEstado(txt(c.estado))),
             // c3_admin.rs backup_restaurar_interno: 501 depois das travas (baixar, trocar os bancos e religar não rodam).
@@ -355,19 +461,22 @@ export class PainelAtualizacoes {
     return this.rec.render((d) => {
       const etapas = this.etapas || Object.fromEntries(lista(obj(d.em_curso).etapas).map((e) => [txt(e.id), { estado: txt(e.estado), pct: Number(e.pct) || 0 }]));
       const emCurso = Object.keys(etapas).length > 0;
-      const novo = d.disponivel && d.disponivel !== d.instalada;
+      const instalada = txt(d.instalada || d.versao_binario);
+      const disp = obj(d.disponivel).versao || d.disponivel;
+      const novo = disp && disp !== instalada;
+      const maquinas = lista(d.maquinas).length ? lista(d.maquinas) : lista(d.nos_versoes);
       return [
         cabSecao('Atualizações', 'Toda versão nova é conferida pela assinatura antes de entrar.',
           botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar(d.canal))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Versão' },
           h('dl.n4t-meta',
-            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(d.instalada, '—'))),
-            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(d.disponivel) : 'nenhuma mais nova'))),
+            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instalada, '—'))),
+            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova'))),
           h('label.rotulo', 'Canal', segmentos('Canal de atualização', [['estavel', 'Estável'], ['previa', 'Prévia']], txt(d.canal, 'estavel'), (v) => (admin ? this.verificar(v).then(() => true) : false), 'canal')),
           lista(d.mudancas).length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', lista(d.mudancas).slice(0, 60).map((m) => h('li', seguro(m))))) : null,
           admin ? h('div.acoes',
             // Aplicar e voltar versão (`atualizacao_*`) não têm consumidor no núcleo novo: fora de onda (ROTAS §1).
-            novo && !emCurso ? botaoForaDeOnda(`Atualizar para ${txt(d.disponivel)}`, { classe: 'primario pequeno', acao: 'aplicar-atualizacao', nome: 'atualizacao_aplicar' }) : null,
+            novo && !emCurso ? botaoForaDeOnda(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', acao: 'aplicar-atualizacao', nome: 'atualizacao_aplicar' }) : null,
             d.anterior_integra && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
         emCurso ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualização em andamento' },
           h('h2', 'Atualizando'),
@@ -378,9 +487,9 @@ export class PainelAtualizacoes {
               h('progress.n4t-progresso', { value: String(e.estado === 'ok' ? 100 : Math.max(0, Math.min(100, e.pct))), max: '100', 'aria-label': rot }));
           })),
           h('p.apoio', 'Conversas em andamento são retomadas sozinhas depois.')) : null,
-        lista(d.maquinas).length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
+        maquinas.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
           h('h2', 'Versões por máquina'),
-          tabela('Versões por máquina', ['Máquina', 'Versão', ''], lista(d.maquinas).map((m) => h('tr', { 'data-versao-no': txt(m.no_id) },
+          tabela('Versões por máquina', ['Máquina', 'Versão', ''], maquinas.map((m) => h('tr', { 'data-versao-no': txt(m.no_id) },
             h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', m.sincronizada ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')))))) : null,
       ];
     });

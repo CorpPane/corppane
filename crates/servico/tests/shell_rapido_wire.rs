@@ -112,6 +112,7 @@ fn ctx_conversa(conversa_id: i64) -> ContextoChamadaMcp {
         usuario: "leo".to_owned(),
         conversa_id,
         funcionario_id: 1,
+        externo: None,
     }
 }
 
@@ -364,6 +365,7 @@ async fn raiz_vem_da_conversa_e_outra_area_fica_fora() {
                 usuario: "ana".to_owned(),
                 conversa_id: 77,
                 funcionario_id: 2,
+                externo: None,
             },
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",

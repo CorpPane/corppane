@@ -855,10 +855,9 @@ impl Motor {
         self.segundo_plano_ativos() == 0
     }
 
-    /// M-54, P-16: há vaga para mais uma sessão acordada?
-    pub fn ha_vaga(&self, id: &str) -> bool {
-        let v = self.vivas.lock().expect("vivas");
-        v.contains(id) || (v.len() as u32) < self.politica().regras.teto_sessoes_acordadas
+    /// Sem teto de sessões acordadas: toda sessão pode acordar livremente.
+    pub fn ha_vaga(&self, _id: &str) -> bool {
+        true
     }
 
     pub fn esperar_vaga(&self, id: &str) {
@@ -1661,7 +1660,7 @@ impl Motor {
     fn carga_para_no_estado(&self, acordadas: usize, memoria_bytes: u64) -> Value {
         let regras = self.politica().regras;
         let tetos = crate::carga::Tetos {
-            sessoes_acordadas: regras.teto_sessoes_acordadas,
+            sessoes_acordadas: 0,
             memoria_no_mb: regras.teto_memoria_no_mb,
         };
         let contagens = crate::carga::Contagens {

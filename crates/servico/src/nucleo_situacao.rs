@@ -770,7 +770,7 @@ pub(crate) struct DaConversa {
     /// `{situacao, resumo, espera, situacao_em, situacao_de, esperando_resposta, esperando_ok,
     /// motivo_espera, mae_id, mae_titulo, origem}` (Frente B).
     pub orq: Value,
-    /// `{slug, cargo, papel, especialidade, aparencia}` ou `null` sem funcionário.
+    /// `{slug, nome, cargo, papel, especialidade, aparencia}` ou `null` sem funcionário.
     pub funcionario: Value,
     /// Metadado opcional `{sessao, titulo, slug?, agente?}` quando a sessão herdou modo da mãe.
     pub modo_herdado_de: Option<Value>,
@@ -933,6 +933,7 @@ pub(crate) async fn orq_das_sessoes(
                 };
                 json!({
                     "slug": f_slug,
+                    "nome": f_nome,
                     "cargo": f_cargo,
                     "papel": texto(r, "f_papel"),
                     "especialidade": texto(r, "f_especialidade"),

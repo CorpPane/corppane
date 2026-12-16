@@ -73,7 +73,7 @@ export class Sidebar {
     this.aplicarEstadoRail(this.estadoRail, false);
 
     if (this.btRecolher) {
-      this.btRecolher.addEventListener('click', () => this.alternarRail());
+      this.btRecolher.addEventListener('click', () => (this.gavetaAberta ? this.fecharGaveta(true) : this.alternarRail()));
     }
     if (this.btArea) {
       this.btArea.addEventListener('click', () => this.alternarMenuArea());
@@ -181,6 +181,7 @@ export class Sidebar {
     if (this.rail) this.rail.classList.toggle('gaveta-aberta', abrir);
     if (this.veu) this.veu.hidden = !abrir;
     if (this.btMobMenu) this.btMobMenu.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+    if (this.btRecolher) this.btRecolher.setAttribute('aria-label', abrir ? 'Fechar menu' : 'Recolher menu');
     if (abrir && this.rail) {
       const primeiro = this.rail.querySelector('button:not([hidden]), a:not([hidden])');
       if (primeiro) primeiro.focus();

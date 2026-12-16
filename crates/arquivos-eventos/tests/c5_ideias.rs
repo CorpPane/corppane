@@ -137,8 +137,16 @@ async fn catalogo_fabrica_carrega_40_ideias_com_contadores_e_filtros() -> Res {
     assert_eq!(resp.itens.len(), 40);
     assert!(resp.itens.iter().all(|i| i.id.starts_with("fab_ideia_")));
     assert!(resp.itens.iter().all(|i| !i.editavel && !i.removivel));
-    assert!(resp.itens.iter().all(|i| (1..=4).contains(&i.incluido.len())));
-    assert!(resp.itens.iter().all(|i| !i.como_funciona.trim().is_empty()));
+    assert!(
+        resp.itens
+            .iter()
+            .all(|i| (1..=4).contains(&i.incluido.len()))
+    );
+    assert!(
+        resp.itens
+            .iter()
+            .all(|i| !i.como_funciona.trim().is_empty())
+    );
 
     // Filtro por esfera pessoal
     let so_pessoal = repo
@@ -361,11 +369,10 @@ async fn isolamento_pessoal_empresa_so_apps_e_fabrica_imutavel() -> Res {
     assert_eq!(err.status, 403);
 
     // Auditoria em eventos.db nunca grava `corpo_prompt`
-    let payloads: Vec<String> = sqlx::query_scalar(
-        "SELECT detalhes_json FROM auditoria_c5 WHERE categoria = 'catalogo'",
-    )
-    .fetch_all(&ev)
-    .await?;
+    let payloads: Vec<String> =
+        sqlx::query_scalar("SELECT detalhes_json FROM auditoria_c5 WHERE categoria = 'catalogo'")
+            .fetch_all(&ev)
+            .await?;
     assert!(!payloads.is_empty());
     assert!(
         payloads.iter().all(|p| !p.contains(corpo_secreto)),
@@ -616,8 +623,12 @@ async fn brainstorming_limite_por_hora_e_mcp_propor_atualizar() -> Res {
                 pede_aprovacao: true,
             },
         ],
-        como_funciona: "Lê os gastos diários, compara com o teto e propõe ajustes sem pausar nada sozinho.".to_owned(),
-        corpo_prompt: "Analise o gasto das campanhas ativas e destaque desvios acima de {{limite_pct}}%.".to_owned(),
+        como_funciona:
+            "Lê os gastos diários, compara com o teto e propõe ajustes sem pausar nada sozinho."
+                .to_owned(),
+        corpo_prompt:
+            "Analise o gasto das campanhas ativas e destaque desvios acima de {{limite_pct}}%."
+                .to_owned(),
         variaveis: vec!["limite_pct".to_owned()],
         frequencia_sugerida: Some(FrequenciaSugerida {
             rotulo: "Todos os dias às 8h30".to_owned(),
@@ -626,7 +637,9 @@ async fn brainstorming_limite_por_hora_e_mcp_propor_atualizar() -> Res {
             fuso: Some("America/Sao_Paulo".to_owned()),
         }),
         requisitos: vec!["financeiro".to_owned()],
-        motivo_personalizacao: "Baseado nas campanhas ativas e no teto diário registrado na memória da área.".to_owned(),
+        motivo_personalizacao:
+            "Baseado nas campanhas ativas e no teto diário registrado na memória da área."
+                .to_owned(),
         slug_paleta: None,
     };
 
@@ -721,11 +734,51 @@ async fn regressoes_r1_a1_a2_m1_m3_m5_b4() -> Res {
 
     // ---- A1: apps_hospedados exige estado='no_ar', área explícita (ou todas_areas) e ACL ----
     for (slug, titulo, area_id, vis, acesso, estado, porta) in [
-        ("app-eng-email", "Email Secreto Eng", "eng", "area_origem", "area", "no_ar", 31001i64),
-        ("app-trab-rasc", "CRM Rascunho", "trabalho", "area_origem", "area", "rascunho", 31002),
-        ("app-trab-adm", "Financeiro Admin", "trabalho", "area_origem", "somente_admins", "no_ar", 31003),
-        ("app-trab-neg", "Slack Negado", "trabalho", "area_origem", "area", "no_ar", 31004),
-        ("app-global-cal", "Calendario Global", "eng", "todas_areas", "todos_completos", "no_ar", 31005),
+        (
+            "app-eng-email",
+            "Email Secreto Eng",
+            "eng",
+            "area_origem",
+            "area",
+            "no_ar",
+            31001i64,
+        ),
+        (
+            "app-trab-rasc",
+            "CRM Rascunho",
+            "trabalho",
+            "area_origem",
+            "area",
+            "rascunho",
+            31002,
+        ),
+        (
+            "app-trab-adm",
+            "Financeiro Admin",
+            "trabalho",
+            "area_origem",
+            "somente_admins",
+            "no_ar",
+            31003,
+        ),
+        (
+            "app-trab-neg",
+            "Slack Negado",
+            "trabalho",
+            "area_origem",
+            "area",
+            "no_ar",
+            31004,
+        ),
+        (
+            "app-global-cal",
+            "Calendario Global",
+            "eng",
+            "todas_areas",
+            "todos_completos",
+            "no_ar",
+            31005,
+        ),
     ] {
         sqlx::query(
             "INSERT INTO apps_hospedados \
@@ -1288,7 +1341,10 @@ async fn regressoes_revisao_1784_cota_falhou_slug_paleta_mcp_e_reativar_prompt()
             AGORA + 31,
         )
         .await?;
-    assert!(inst2.instalada, "reinstalar com prompt desligado deve reativar e marcar instalada=true");
+    assert!(
+        inst2.instalada,
+        "reinstalar com prompt desligado deve reativar e marcar instalada=true"
+    );
     assert_eq!(inst2.estado_efetivo, EstadoIdeia::Instalada);
     let prm_id2 = inst2
         .vinculos

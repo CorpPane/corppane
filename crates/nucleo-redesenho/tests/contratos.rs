@@ -1855,7 +1855,7 @@ async fn sincronia_diff_puro_origin_seguro_cache_3min_sync_forcar_e_acoes_web()
     let o1 = normalizar_origin_seguro("https://github.com/EmpresaExemplo/bot-afiliado.git");
     assert_eq!(
         o1.as_ref().map(|x| x.chave.as_str()),
-        Some("exemplo/bot-afiliado")
+        Some("empresaexemplo/bot-afiliado")
     );
     let o2 = normalizar_origin_seguro("git@github.com:EmpresaExemplo/bot-afiliado.git");
     assert_eq!(

@@ -319,6 +319,7 @@
 
 .caixa-itens-cab {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -346,6 +347,26 @@
   align-items: center;
   gap: 6px 8px;
   min-width: 0;
+}
+
+.caixa-item-esp {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agora-motor,
+.pedido-motor {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.pedido-topo .agente-chip {
+  flex-wrap: wrap;
+  gap: 4px 7px;
 }
 
 .caixa-item-texto {

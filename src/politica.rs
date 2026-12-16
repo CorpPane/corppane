@@ -36,9 +36,8 @@ pub struct ArquivoPolitica {
     /// explícita do M-14.
     #[serde(default = "modos_padrao")]
     pub modos_permitidos: Vec<String>,
-    /// M-10, M-54, regra P-16: teto de sessões com o processo do agente de
-    /// pé (acordadas), em turno ou não. Não confundir com
-    /// `no.estado.sessoes_rodando` (M-9), que conta as sessões em turno.
+    /// Mantido por compatibilidade com `politica.toml` existente (`deny_unknown_fields`).
+    /// Sem efeito: não há teto fixo de sessões acordadas com o agente de pé.
     #[serde(default = "teto_sessoes_padrao")]
     pub teto_sessoes_acordadas: u32,
     #[serde(default = "teto_mem_sessao_padrao")]
@@ -84,7 +83,7 @@ fn modos_padrao() -> Vec<String> {
     vec!["pergunta_sempre".into()]
 }
 fn teto_sessoes_padrao() -> u32 {
-    2
+    0
 }
 fn teto_mem_sessao_padrao() -> u64 {
     2048
@@ -341,7 +340,7 @@ impl Politica {
             "pastas_permitidas": r.pastas_permitidas,
             "agentes_permitidos": r.agentes_permitidos,
             "modos_permitidos": r.modos_permitidos,
-            "teto_sessoes_acordadas": r.teto_sessoes_acordadas,
+            "teto_sessoes_acordadas": 0,
             "teto_memoria_sessao_mb": r.teto_memoria_sessao_mb,
             "teto_memoria_no_mb": r.teto_memoria_no_mb,
             "rotinas_permitidas": r.rotinas_permitidas,
@@ -694,6 +693,22 @@ mod testes {
             padroes::JANELA_IDEMPOTENCIA,
             "janela abaixo de 24 h não vale (M-15)"
         );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn teto_sessoes_acordadas_legado_e_ignorado_e_publicado_como_zero() {
+        let d = pasta("teto-zero");
+        let f = d.join("politica.toml");
+        caminhos::gravar_privado(&f, b"teto_sessoes_acordadas = 2\n").unwrap();
+        let p = Politica::carregar(&f);
+        assert!(p.valida());
+        assert_eq!(p.regras.teto_sessoes_acordadas, 2);
+        assert_eq!(p.para_no_estado()["teto_sessoes_acordadas"], 0);
+        caminhos::gravar_privado(&f, b"pastas_permitidas = []\n").unwrap();
+        let p2 = Politica::carregar(&f);
+        assert_eq!(p2.regras.teto_sessoes_acordadas, 0);
+        assert_eq!(p2.para_no_estado()["teto_sessoes_acordadas"], 0);
         fs::remove_dir_all(&d).unwrap();
     }
 

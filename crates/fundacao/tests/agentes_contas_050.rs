@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use nucleo_fundacao::esquema::{
-    MIGRACOES_EVENTOS, MIGRACOES_NUCLEO, SQL_EVENTOS_004, SQL_NUCLEO_050, VERSAO_ESQUEMA_EVENTOS,
-    VERSAO_ESQUEMA_NUCLEO, abrir_conjunto_bancos, conferir_integridade,
+    MIGRACOES_EVENTOS, MIGRACOES_NUCLEO, SQL_EVENTOS_004, SQL_NUCLEO_050,
+    SQL_NUCLEO_HABILITAR_GEMINI, VERSAO_ESQUEMA_EVENTOS, VERSAO_ESQUEMA_NUCLEO,
+    abrir_conjunto_bancos, conferir_integridade,
 };
 use nucleo_fundacao::{MigracaoSql, abrir_banco_com_migracoes};
 use sqlx::{Row, SqlitePool};
@@ -73,6 +74,9 @@ async fn tc10_12_ddl_2x_idempotente_semente_visoes_e_negativos() -> Res {
 
     // Execução 2x direta sobre nucleo.db e eventos.db: idempotente com 0 erro.
     sqlx::raw_sql(SQL_NUCLEO_050)
+        .execute(&conj.nucleo.pool)
+        .await?;
+    sqlx::raw_sql(SQL_NUCLEO_HABILITAR_GEMINI)
         .execute(&conj.nucleo.pool)
         .await?;
     sqlx::raw_sql(SQL_EVENTOS_004)
@@ -152,21 +156,22 @@ async fn tc10_12_ddl_2x_idempotente_semente_visoes_e_negativos() -> Res {
         "conta.tipo_desligado",
     );
 
-    contem_erro(
-        sqlx::query(
-            "INSERT INTO agentes_contas \
-             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
-              estado_tecnico, pausada, estado_conta, ciclo, criada_por, desafio_tipo, \
-              desafio_hash, etag, criada_em, atualizada_em) \
-             VALUES ('ct_gemini_off_1', 'pessoal', 'ana', 'gemini', 'login_assinatura', 'Gem', 'dono', \
-                     'indisponivel', 0, 'indisponivel', 'conectando', 'ana', 'titular_reauth', \
-                     ?1, 'etag-1234', 1700000000, 1700000000)",
-        )
-        .bind(HASH_UM)
+    // Migração 111 habilitou `gemini`: inserção pessoal no esquema é aceita normalmente.
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, ciclo, criada_por, desafio_tipo, \
+          desafio_hash, etag, criada_em, atualizada_em) \
+         VALUES ('ct_gemini_on_1', 'pessoal', 'ana', 'gemini', 'login_assinatura', 'Gem', 'dono', \
+                 'indisponivel', 0, 'indisponivel', 'conectando', 'ana', 'titular_reauth', \
+                 ?1, 'etag-1234', 1700000000, 1700000000)",
+    )
+    .bind(HASH_UM)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM agentes_contas WHERE conta_id = 'ct_gemini_on_1'")
         .execute(pool)
-        .await,
-        "conta.provedor_desligado",
-    );
+        .await?;
 
     contem_erro(
         sqlx::query(

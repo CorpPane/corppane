@@ -1093,7 +1093,10 @@ async fn i2n_warp_operacoes_nao_executam_e_param_em_501() {
         None,
     )
     .await;
-    assert_eq!(r.status, 501);
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    let wt = r.json();
+    assert!(wt["conectado"].is_boolean());
+    assert_eq!(wt["bind_porta"], 40100);
     let r = pedir(
         amb.porta,
         "PUT",
@@ -1159,4 +1162,94 @@ async fn i2n_warp_recadastro_em_cooldown_429() {
     )
     .await;
     assert_eq!(r.status, 501);
+}
+
+#[tokio::test]
+async fn i2n_extensao_equipe_autentica_e_lista_ativos() {
+    let amb = subir().await;
+    // Sem token ou com token na query -> 401.
+    let r = pedir(amb.porta, "GET", &format!("{EXT}/equipe"), &[], None).await;
+    assert_eq!(r.status, 401, "sem token: {}", corpo_txt(&r));
+    assert_eq!(r.codigo(), "acesso.nao_autenticado");
+
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/equipe?token=orqchrome:qualquer"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "token na url: {}", corpo_txt(&r));
+
+    let (sessao_id, token) = parear_extensao(&amb, TOK_ADM, "k-eq-1", "Chrome Equipe").await;
+    let agora = servico::util::agora_unix();
+    sqlx::query(
+        "INSERT INTO funcionarios (slug, nome, cargo, papel, ativo, criado_em, atualizado_em) \
+         VALUES (?1, ?2, '', ?3, ?4, ?5, ?5)",
+    )
+    .bind("ana-ext")
+    .bind("Ana Ext")
+    .bind("executor")
+    .bind(1_i64)
+    .bind(agora)
+    .execute(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO funcionarios (slug, nome, cargo, papel, ativo, criado_em, atualizado_em) \
+         VALUES (?1, ?2, '', ?3, ?4, ?5, ?5)",
+    )
+    .bind("inativo-ext")
+    .bind("Inativo Ext")
+    .bind("executor")
+    .bind(0_i64)
+    .bind(agora)
+    .execute(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/equipe"),
+        &ext(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "equipe: {}", corpo_txt(&r));
+    let v = r.json();
+    assert_eq!(v["ok"], Value::Bool(true));
+    let lista = v["funcionarios"].as_array().unwrap();
+    let ana = lista.iter().find(|f| f["slug"] == "ana-ext");
+    assert!(ana.is_some(), "ana-ext ausente: {v}");
+    let ana = ana.unwrap();
+    assert!(ana["id"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(ana["nome"], "Ana Ext");
+    assert_eq!(ana["papel"], "executor");
+    assert!(
+        !lista.iter().any(|f| f["slug"] == "inativo-ext"),
+        "inativo-ext não deve aparecer: {v}"
+    );
+
+    // Revogar sessão invalida o token para GET .../equipe.
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/sessoes/{sessao_id}/revogar"),
+        &mutacao(TOK_ADM, "k-eq-rev"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "revogar: {}", corpo_txt(&r));
+
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/equipe"),
+        &ext(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "após revogar: {}", corpo_txt(&r));
 }

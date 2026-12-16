@@ -130,27 +130,27 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
  gasto (US$ 0,30 / US$ 1,20 por milhão, fora de `crates/servico/src/gasto.rs`: sem preço, o
  gasto fica sem valor, nunca 0).
 
-## Grok 1.0.92 (`grok agent --no-leader stdio`): desligado até medir
+## Grok 1.0.92 / 1.0.104 (`grok agent --no-leader stdio`): habilitado no catálogo (`chave_api` direto; assinatura sob prova de isolamento)
 
 - **Medido:**
- - aperto de mão: ACP v1, sem `agentInfo` (versão em `_meta.agentVersion`), `loadSession`, `resume`, `close`, `list`, login `grok.com`;
- - sem login, o `session/new` responde `-32000`;
- - com a conta da máquina, o `session/new` não traz `modes` nem opção de modo: só `model` e `reasoning_effort`;
- - o `grok agent` não aceita `--permission-mode` (a ajuda dele não tem a opção).
-- **Por que está desligado:**
- - o modo "ask" (`default`) vem da documentação, não de medição;
- - pela documentação, o modo pode ser trocado por `[ui] permission_mode` em `$GROK_HOME/config.toml` ou `managed_config.toml`, por `defaultMode` ou regras `allow` do `~/.claude/settings.json` do HOME, e por regras de projeto numa pasta confiada;
- - a linha de comando da entrada não fixa nada;
- - a conta da máquina está sem cota (`402`, "Grok Build usage balance exhausted"), então o turno com configuração hostil não pôde ser medido.
-- **O que falta para ligar:**
- - medir um turno com configuração hostil (`[ui] permission_mode` em `$GROK_HOME/config.toml` e `managed_config.toml`, `defaultMode` e regras `allow` no `~/.claude/settings.json`, regra `allow` no `.grok/config.toml` do projeto) e ver o agente perguntar;
- - travar o modo: `ui.permission_mode = "ask"` num `requirements.toml` do perfil (a documentação aceita a chave ali e diz que o padrão do `grok agent` é `ask`, mas a chave não tem a marca `pin`: falta medir se nada a sobrescreve), e o `HOME` e o `GROK_HOME` novos a cada subida (`pastas_novas`), como no OpenCode;
- - repetir a sondagem e escrever as medições aqui.
-- O `GROK_AUTO_PERMISSION_MODE` já sai do ambiente, junto de `GROK_FOLDER_TRUST` e das variáveis de credencial.
+  - aperto de mão: ACP v1, sem `agentInfo` (versão em `_meta.agentVersion`), `loadSession`, `resume`, `close`, `list`, login `grok.com`;
+  - sem login, o `session/new` responde `-32000`;
+  - com a conta da máquina, o `session/new` não traz `modes` nem opção de modo: só `model` e `reasoning_effort`;
+  - CLI `grok 1.0.104` instalada na `ratoeira` expõe `grok login --device-auth` (sem `--oauth`, respeitando C10-06.5).
+- **Como ficou habilitado:**
+  - `desligada` removida em `dados/agentes.toml` (faixa `[1.0.92, 1.2.0)`);
+  - `chave_api` (`XAI_API_KEY`, prefixo `xai-`, com `[repasse_destinos.grok]`) liberada direto;
+  - `login_assinatura` usa `login_forma = "codigo_dispositivo"` e exige **prova de isolamento aprovada na máquina** (`isolamento_por_pasta` ausente até o turno com configuração hostil ser medido em conta com saldo).
 
-## Codex: fora da tabela por ora
+## Codex 0.177.1 (`codex-acp` / `codex login --device-auth`): habilitado no catálogo
 
-O Codex 0.172.0 instalado não fala ACP (tem o protocolo próprio `app-server`). O adaptador público é o `@zed-industries/codex-acp` 0.16.0 (Apache-2.0; autentica por assinatura ChatGPT, `CODEX_API_KEY` ou `OPENAI_API_KEY`; o `codex` guarda tudo em `$CODEX_HOME`). Ele não está instalado nesta máquina, o Codex não tem login na conta padrão e o README não diz os modos. A tabela exige um modo que sempre pergunta (M-11), e sem medir isso a entrada não entra. Pra entrar: instalar o adaptador pelo canal do fornecedor, medir `initialize` e `session/new` (modos e opções), medir o modo com configuração hostil, como no OpenCode, e escrever a entrada com as fontes.
+- `codex-cli 0.177.1` instalado na máquina fala `app-server` nativo; o transporte ACP usa o adaptador público `@zed-industries/codex-acp` (`versao_minima = "0.10.0"`, `versao_maxima_exclusiva = "1.0.0"`), com `$CODEX_HOME` e `[repasse_destinos.codex]` (`OPENAI_API_KEY`).
+- `chave_api` (`OPENAI_API_KEY`, prefixo `sk-`) funciona direto; `login_assinatura` (`codex login --device-auth`, `codigo_dispositivo`, `codex login status` em `codigo_saida`) exige prova de isolamento por máquina e `rotinas_suportadas = false` (H12).
+
+## Gemini CLI 0.71.1 (`@google/gemini-cli --acp`): habilitado no catálogo
+
+- Entrada `[[agente]] id = "gemini"` adicionada em `dados/agentes.toml` com `executavel = "gemini"`, `argumentos = ["--acp", "--approval-mode", "default"]`, `$GEMINI_CLI_HOME` e `[repasse_destinos.gemini]` (`GEMINI_API_KEY`, prefixo `AIza`).
+- `chave_api` entra direto; `login_assinatura` (`terminal_da_pessoa`, `accounts.google.com`) exige prova de isolamento por máquina e `rotinas_suportadas = false` (H12). O bloqueio `#1014` de `agentes_catalogo.rs` foi removido para respeitar a entrada na tabela.
 
 ## Antigravity 1.5.17 (`antigravity acp --stdio --disable-telemetry`, adaptador interno `N2d`)
 

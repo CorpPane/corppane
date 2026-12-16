@@ -1341,7 +1341,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
     assert_eq!(r.status, 422);
     assert_eq!(r.codigo(), "conta.tipo_desligado");
 
-    // 2. gemini -> 422 conta.provedor_desligado (desligado_por_decisao).
+    // 2. gemini sem prova de isolamento no nó -> 422 conta.provedor_desligado (isolamento_nao_provado).
     let r = req(
         amb.porta,
         "POST",
@@ -1357,7 +1357,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
     assert_eq!(r.codigo(), "conta.provedor_desligado");
     assert_eq!(
         r.json()["erro"]["detalhes"]["motivo"],
-        "desligado_por_decisao"
+        "isolamento_nao_provado"
     );
 
     // 3. `claude` sem prova de isolamento no nó -> 422 isolamento_nao_provado.
@@ -9035,4 +9035,117 @@ async fn lyber13_conferir_sem_resposta_do_no_nao_vira_202() {
     .await;
     assert_eq!(r.status, 202, "{}", r.texto());
     assert_eq!(contar("ok").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contas_gemini_grok_e_codex_chave_api_e_assinatura() {
+    let amb = Ambiente::novo().await;
+    amb.registrar_no("no-ana", "ana@exemplo.com", &[], None, handler_ok)
+        .await;
+
+    // 1. GET /contas lista gemini, grok e codex como ligados.
+    let r_list = req(
+        amb.porta,
+        "GET",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_list.status, 200);
+    let ags = r_list.json()["agentes"].as_array().unwrap().clone();
+    for prov in ["gemini", "grok", "codex"] {
+        let ent = ags.iter().find(|x| x["provedor"] == prov).expect(prov);
+        assert_eq!(ent["ligado"], true, "{prov} ligado: {ent}");
+    }
+
+    // 2. Prefixos inválidos são recusados com 422 conta.chave_formato_invalido.
+    for (prov, bad) in [
+        ("gemini", "sk-gemini-ruim-1234567890"),
+        ("grok", "sk-grok-ruim-1234567890"),
+        ("codex", "AIzaCodexRuim1234567890"),
+    ] {
+        let r_bad = req(
+            amb.porta,
+            "POST",
+            "/api/v1/config/agentes/contas",
+            TOK_ANA,
+            Some(&json!({
+                "provedor": prov,
+                "tipo": "chave_api",
+                "escopo_conta": "pessoal",
+                "apelido": format!("Bad {prov}"),
+                "no_id": "no-ana",
+                "chave": { "valor": bad },
+                "cobranca": { "ciente": true, "aviso_versao": servico::agentes_contas::AVISO_COBRANCA_VERSAO }
+            })),
+        )
+        .await;
+        assert_eq!(r_bad.status, 422, "{prov} bad: {}", r_bad.texto());
+        assert_eq!(r_bad.codigo(), "conta.chave_formato_invalido");
+    }
+
+    // 3. Chaves válidas criam contas ativas (201) para os três provedores.
+    for (prov, good) in [
+        ("gemini", "AIzaSyGeminiChaveValida1234567890"),
+        ("grok", "xai-GrokChaveValida1234567890"),
+        ("codex", "sk-proj-CodexChaveValida1234567890"),
+    ] {
+        let r_ok = req(
+            amb.porta,
+            "POST",
+            "/api/v1/config/agentes/contas",
+            TOK_ANA,
+            Some(&json!({
+                "provedor": prov,
+                "tipo": "chave_api",
+                "escopo_conta": "pessoal",
+                "apelido": format!("API {prov}"),
+                "no_id": "no-ana",
+                "chave": { "valor": good },
+                "cobranca": { "ciente": true, "aviso_versao": servico::agentes_contas::AVISO_COBRANCA_VERSAO }
+            })),
+        )
+        .await;
+        assert_eq!(r_ok.status, 201, "{prov} ok: {}", r_ok.texto());
+        assert_eq!(r_ok.json()["conta"]["provedor"], prov);
+        assert_eq!(r_ok.json()["conta"]["estado_conta"], "ativa");
+        assert!(!r_ok.texto().contains(good));
+    }
+
+    // 4. Após aprovar prova de isolamento, assinatura (202) inicia para gemini, grok e codex.
+    for prov in ["gemini", "grok", "codex"] {
+        amb.aprovar_isolamento_no("no-ana", prov).await;
+        let r_sig = req(
+            amb.porta,
+            "POST",
+            "/api/v1/config/agentes/contas",
+            TOK_ANA,
+            Some(&json!({
+                "provedor": prov,
+                "tipo": "login_assinatura",
+                "escopo_conta": "pessoal",
+                "apelido": format!("Assinatura {prov}"),
+                "no_id": "no-ana"
+            })),
+        )
+        .await;
+        assert_eq!(r_sig.status, 202, "{prov} sig: {}", r_sig.texto());
+        assert_eq!(r_sig.json()["ok"], true);
+        assert!(r_sig.json()["conta_id"].as_str().is_some());
+        let lid = r_sig.json()["login"]["login_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(r_sig.json()["login"]["finalidade"], "conectar");
+        let r_canc = req(
+            amb.porta,
+            "POST",
+            &format!("/api/v1/config/agentes/contas/logins/{lid}/cancelar"),
+            TOK_ANA,
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(r_canc.status, 200, "cancelar {prov}: {}", r_canc.texto());
+    }
 }

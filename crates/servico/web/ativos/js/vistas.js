@@ -71,9 +71,23 @@ const SUBVISTAS_PORTI = [
   ['respondidas', 'Respondidas'],
 ];
 
+export function rotularEspecialista(el, s) {
+  const f = s && s.funcionario;
+  const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
+  const nm = f ? txt(f.nome).trim() : '';
+  const r = nm || (sl ? `@${sl}` : '');
+  el.hidden = !r;
+  if (!r) return '';
+  const sub = sl && nm && nm.toLowerCase() !== sl.toLowerCase() ? `@${sl}` : '';
+  limpar(el, h('span.esp-nome', r), sub ? h('span.esp-slug.mono', sub) : null);
+  el.setAttribute('title', f.cargo ? `${r} · ${f.cargo}` : r);
+  return r;
+}
+
 export function textoBusca(s) {
   const eq = s && s.equipe && typeof s.equipe === 'object' ? s.equipe : null;
-  const extras = [];
+  const f = s && s.funcionario;
+  const extras = f ? [f.nome, f.slug, f.cargo] : [];
   if (eq && eq.mae) extras.push(eq.mae.slug, eq.mae.nome);
   if (eq && Array.isArray(eq.delegados)) {
     for (const d of eq.delegados) if (d) extras.push(d.slug, d.nome, d.assunto);
@@ -121,6 +135,7 @@ export function rotularAgente(el, s) {
   const r = rotuloAgenteModelo(s.agente, s.modelo);
   el.textContent = r.texto;
   for (const a of ['title', 'aria-label']) if (r.dica) el.setAttribute(a, r.dica); else el.removeAttribute(a);
+  return el;
 }
 
 export class VistaConversas {
@@ -277,7 +292,7 @@ export class VistaConversas {
   cartao(s) {
     let c = this.cartoes.get(s.sessao);
     if (!c) {
-      const av = criarAvatar(txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado !== 'fechada' });
+      const av = criarAvatar((s.funcionario && s.funcionario.slug) || txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado !== 'fechada' });
       const tit = h('span.cs-titulo');
       const hora = h('time.cs-hora');
       const led = h('span.led', { 'aria-hidden': 'true' });

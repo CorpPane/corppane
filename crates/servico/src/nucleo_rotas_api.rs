@@ -88,6 +88,7 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/area", post(post_definir_area))
         .route("/itens", post(post_criar_item))
         .route("/itens/{id}/destinar", post(post_destinar_item))
+        .route("/itens/{id}/descartar", post(post_descartar_item))
         .route("/itens/{id}/entregar", post(post_entregar_item))
         .route("/itens/{id}/entregue", post(post_marcar_entregue))
         .route("/conversas/conferir-todas", post(post_conferir_todas))
@@ -1072,6 +1073,36 @@ async fn post_destinar_item(
         json!({ "item_id": id }),
     );
     st.nucleo.cutucar_caixa();
+    ok_json(json!({ "ok": true }))
+}
+
+async fn post_descartar_item(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<i64>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    autorizar_objeto(&st, &ch, ObjetoOrq::Item, id, true).await?;
+    let area_item = area_do_objeto(&st, &ch, ObjetoOrq::Item, id)
+        .await?
+        .unwrap_or_else(|| st.nucleo.area_casa.clone());
+    st.nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?
+        .descartar_item(&ch.como_pessoa_agenda(), id, agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    st.nucleo.limpar_backoff_item(id);
+    st.nucleo.emitir_aviso_orq(
+        "item.descartado",
+        &area_item,
+        Some(ch.email.clone()),
+        json!({ "item_id": id }),
+    );
     ok_json(json!({ "ok": true }))
 }
 

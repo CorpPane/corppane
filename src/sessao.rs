@@ -2768,13 +2768,6 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         e.detalhes = Some(json!({"motivo": m.isolamento.motivo()}));
         return Err(e);
     }
-    if !m.ha_vaga("") {
-        return Err(Erro::da_politica(
-            contrato::POLITICA_TETO_SESSOES,
-            "Teto de sessões acordadas (com o agente de pé) ao mesmo tempo.",
-            "teto_sessoes_acordadas",
-        ));
-    }
     let p = m.segredos.perfil(&perfil).ok_or_else(|| {
         erro_ag(
             contrato::PERFIL_NAO_ENCONTRADO,
@@ -4917,9 +4910,6 @@ impl Sessao {
         }
         if self.m.arm.retencao().degrau >= 1 {
             return Some("eventos_retidos");
-        }
-        if self.ag.is_none() && !self.m.ha_vaga(&self.d.sessao) {
-            return Some("teto_sessoes");
         }
         None
     }

@@ -1855,6 +1855,127 @@ async fn ajudante_isolamento_interno(
         ModoIsolamentoPedido::AplicarHidepid => "aplicar_hidepid",
     };
 
+    if matches!(pedido.modo, ModoIsolamentoPedido::Verificar)
+        && let Some(cli) =
+            crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)
+    {
+        let prova = consumir_nivel3(
+            srv,
+            m.nucleo,
+            &m.ator,
+            cred,
+            "ajudante.isolamento",
+            &json!({ "modo": modo }),
+            desafio_id.as_deref(),
+        )
+        .await?;
+
+        let agora = crate::util::agora_unix();
+        let id_op = crate::util::novo_id("iso").map_err(|e| ErroApi::interno(&e))?;
+        let req = nucleo_equipe::c3::ajudante::RequisicaoAjudante {
+            v: nucleo_equipe::c3::ajudante::VERSAO_PROTOCOLO_AJUDANTE,
+            id_operacao: id_op,
+            origem_autorizacao:
+                nucleo_equipe::c3::ajudante::OrigemAutorizacaoAjudante::Nivel3Direto,
+            convite_id: None,
+            solicitante_pessoa: Some(m.ator.pessoa.clone()),
+            desafio_n3_hash: Some(prova.acao_hash.clone()),
+            acao: nucleo_equipe::c3::ajudante::AcaoAjudante::IsolamentoConferir {
+                modo: nucleo_equipe::c3::ajudante::ModoIsolamento::Verificar,
+            },
+        };
+        let ctx = nucleo_equipe::c3::ajudante::ContextoValidacaoAjudante {
+            uid_servico_autorizado: rustix::process::getuid().as_raw(),
+            allowlist_pacotes: vec![],
+            apps_autorizados_pasta: vec![],
+            versao_nucleo_atual: env!("CARGO_PKG_VERSION").to_owned(),
+            versoes_mantidas_rollback: vec![],
+            agora_s: agora,
+            ultimo_warp_reinicio_em: None,
+            ultimo_warp_recadastro_em: None,
+            alteracao_rede_aberta_n3: false,
+            bloqueios_auto_na_hora: 0,
+            total_bloqueios_ativos: 0,
+        };
+        let resp = crate::ajudante_cliente::pedir_com_trilha(
+            &cli,
+            &m.nucleo.c3,
+            &req,
+            &ctx,
+            Some(&prova.desafio_id),
+            agora,
+        )
+        .await
+        .map_err(|e| {
+            use crate::ajudante_cliente::{ErroClienteAjudante, ErroPedidoAjudante};
+            match e {
+                ErroPedidoAjudante::Cliente(
+                    ErroClienteAjudante::Ausente
+                    | ErroClienteAjudante::NaoLigado
+                    | ErroClienteAjudante::Prazo,
+                ) => ErroApi::novo(
+                    503,
+                    "ajudante.indisponivel",
+                    "Ajudante não conectado neste nó.",
+                    true,
+                ),
+                ErroPedidoAjudante::Repetido => ErroApi::novo(
+                    409,
+                    "ajudante.repetido",
+                    "Operação do ajudante repetida.",
+                    false,
+                ),
+                _ => ErroApi::novo(
+                    502,
+                    "ajudante.falha",
+                    "Falha ao executar conferência de isolamento no ajudante.",
+                    true,
+                ),
+            }
+        })?;
+        match resp {
+            nucleo_equipe::c3::ajudante_fio::RespostaAjudante::Concluida {
+                dados: nucleo_equipe::c3::ajudante_fio::DadosOperacao::Isolamento(isolamento),
+                duracao_ms,
+                ..
+            } => {
+                let corpo_ok = json!({
+                    "ok": true,
+                    "modo": modo,
+                    "duracao_ms": duracao_ms,
+                    "isolamento": isolamento,
+                });
+                comandos::salvar_idempotencia_http(
+                    m.srv,
+                    &m.ator.pessoa,
+                    m.metodo,
+                    &m.rota,
+                    &m.chave,
+                    &m.corpo_sha256,
+                    200,
+                    &corpo_ok.to_string(),
+                );
+                return Ok((StatusCode::OK, axum::Json(corpo_ok)).into_response());
+            }
+            nucleo_equipe::c3::ajudante_fio::RespostaAjudante::NaoImplementada { .. } => {
+                return Err(ErroApi::novo(
+                    503,
+                    "ajudante.indisponivel",
+                    "Ajudante ainda não suporta esta conferência.",
+                    true,
+                ));
+            }
+            _ => {
+                return Err(ErroApi::novo(
+                    502,
+                    "ajudante.falha",
+                    "O ajudante recusou ou falhou na conferência de isolamento.",
+                    true,
+                ));
+            }
+        }
+    }
+
     // Z6: sem efeito escrito (501 logo abaixo): só as travas, sem pedir nem queimar a prova.
     travas_sem_efeito(
         m.nucleo,

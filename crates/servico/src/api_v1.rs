@@ -576,6 +576,7 @@ pub const ROTAS: &[(&str, &str)] = &[
         "/api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar",
     ),
     ("POST", "/api/v1/conexoes/navegadores/extensao/caixa"),
+    ("GET", "/api/v1/conexoes/navegadores/extensao/equipe"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/comandos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/pareamentos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/parear"),
@@ -771,6 +772,18 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/colab/execucoes"),
     ("GET", "/api/v1/conexoes/colab/execucoes/{id}"),
     ("POST", "/api/v1/conexoes/colab/execucoes/{id}/cancelar"),
+    // CorpPane MCP Externo — Fase 1 (`mcp_externo.rs`): tokens gerenciáveis `cp_mcp_...`.
+    ("GET", "/api/v1/mcp/tokens"),
+    ("POST", "/api/v1/mcp/tokens"),
+    ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
+    // Proxies conectados (`proxies_rotas.rs`): listagem, CRUD, sondas e túneis para agentes.
+    ("GET", "/api/v1/conexoes/proxies"),
+    ("POST", "/api/v1/conexoes/proxies"),
+    ("PATCH", "/api/v1/conexoes/proxies/{id}"),
+    ("DELETE", "/api/v1/conexoes/proxies/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
+    ("POST", "/api/v1/conexoes/proxies/testar-todos"),
+    ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1084,6 +1097,8 @@ pub fn rotas() -> Router<Arc<Srv>> {
         // Ideias, Rotinas Prontas e Brainstorming Personalizado.
         .merge(crate::c5_ideias::rotas())
         .merge(crate::nuvem_rotas::rotas())
+        .merge(crate::mcp_externo::rotas_api_v1())
+        .merge(crate::proxies_rotas::rotas())
 }
 
 // ------------------------------------------------------------ formato

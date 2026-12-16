@@ -37,7 +37,7 @@ export function estadoDoFuncionario(f, sessoes = estado.sessoes) {
   let conversa = ler(f, 'conversa_atual', 'sessao_atual');
   if (sessoes && typeof sessoes.values === 'function' && slug) {
     for (const s of sessoes.values()) {
-      const dono = txt(s.funcionario || s.funcionario_slug || (s.equipe && s.equipe.mae && s.equipe.mae.slug));
+      const dono = txt((s.funcionario && typeof s.funcionario === 'object' ? (s.funcionario.slug || s.funcionario.identificador) : s.funcionario) || s.funcionario_slug || (s.equipe && s.equipe.mae && s.equipe.mae.slug));
       if (dono.replace(/^@/, '') !== slug) continue;
       if (s.estado === 'esperando_permissao' || (s.estado === 'rodando' && est !== 'esperando_permissao')) {
         est = s.estado;
@@ -352,7 +352,7 @@ export class VistaEquipe {
     const trab = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'rodando').length;
     const porTi = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'esperando_permissao').length;
 
-    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Buscar por nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
+    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
     busca.addEventListener('input', () => { this.filtros.busca = busca.value; this.refazerGrade(); });
     const selSetor = seletor([['', 'Todos os setores'], ...eq.setores.map((s) => [String(s.id), s.nome])], this.filtros.setor, { 'aria-label': 'Filtrar por setor' });
     selSetor.addEventListener('change', () => { this.filtros.setor = selSetor.value; this.render(); });

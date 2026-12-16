@@ -3,6 +3,7 @@
 
 import { test, describe, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { instalarDomFalso } from './dom-falso.mjs';
 import * as util from '../crates/servico/web/ativos/js/util.js';
@@ -637,5 +638,16 @@ describe('#5932: % da semana de uma conta 20x por tarefa, conversa e período (m
     assert.equal(v.renderTokens({ ...periodo, semanal_20x: null }).querySelector('[data-semana-20x]'), null);
     assert.equal(v.renderTokens({ ...periodo, custos: [], semanal_20x: BASE }).querySelector('[data-semana-20x]'), null, 'sem custo em US$, some');
     raiz.remove();
+  });
+
+  test('app.css: .gasto-chip quebra dentro de .agora-cartao sem vazar', () => {
+    const css = readFileSync(new URL('../crates/servico/web/ativos/app.css', import.meta.url), 'utf8');
+    const regCartao = /\.agora-cartao\s*\{([^}]+)\}/.exec(css)?.[1] || '';
+    const regChip = /\.gasto-chip\s*\{([^}]+)\}/.exec(css)?.[1] || '';
+    assert.match(regCartao, /min-width:\s*0/);
+    assert.match(regCartao, /overflow:\s*hidden/);
+    assert.match(regChip, /white-space:\s*normal/);
+    assert.match(regChip, /overflow-wrap:\s*anywhere/);
+    assert.match(regChip, /max-width:\s*100%/);
   });
 });

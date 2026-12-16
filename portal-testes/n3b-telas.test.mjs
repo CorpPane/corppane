@@ -684,7 +684,16 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
       funcionarios: [],
       setores: [],
       startups: [],
-      benchmarks: [{ especialidade: 'arquitetura', rotulo: 'Arquitetura', ranking: [{ harness: 'claude', modelo: 'fable', nome: 'Claude Fable 5.2', score: 65 }] }],
+      benchmarks: [{
+        especialidade: 'arquitetura',
+        rotulo: 'Arquitetura',
+        fonte: 'kaggle+artificial_analysis',
+        fontes: [{ slug: 'scale-ai/swebenchpro-v2-leaderboard', titulo: 'SWE-bench Pro HARD-51', url: 'https://www.kaggle.com/benchmarks/scale-ai/swebenchpro-v2-leaderboard', peso: 0.3, escala: 'razao' }],
+        ranking: [
+          { harness: 'claude', modelo: 'fable', nome: 'Claude Fable 5.2', score: 66.3, eficiencia: 15.1, esforco: 'max', esforcoAtivo: 'max', precoIn: 8, precoOut: 40, motivo: 'SWE-bench Pro HARD-51 · AA: score 66.3.' },
+          { harness: 'antigravity', modelo: 'gemini-4-neon', nome: 'Gemini 4 Neon', score: 61.6, eficiencia: 24.8, esforco: 'xhigh', esforcoAtivo: 'high', precoIn: 3, precoOut: 15, motivo: 'YC-Bench · AA: score 61.6.' },
+        ],
+      }],
       memorias: [],
       disputas: [],
       trocas: [],
@@ -702,6 +711,13 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
     vUser.definirSubvista('modelos');
     await assentar(16);
     assert.equal(raizUser.querySelector('button[data-acao="sincronizar-benchmarks"]'), null);
+    assert.ok(raizUser.querySelector('[data-campeao-esp="arquitetura"]'), 'faixa Melhores agora visível');
+    assert.match(raizUser.querySelector('.mod-lider').textContent, /Melhor em Desempenho/);
+    assert.match(raizUser.querySelector('.mod-lider').textContent, /\$8\/\$40/);
+    assert.match(raizUser.querySelector('.mod-lider').textContent, /SWE-bench Pro HARD-51/);
+    const detFontes = raizUser.querySelector('.mod-fontes');
+    const linkFonte = detFontes && detFontes.querySelector('a');
+    assert.ok(linkFonte && /^https:\/\/www\.kaggle\.com\/benchmarks\//.test(linkFonte.getAttribute('href')), 'link seguro pro placar Kaggle');
     raizUser.remove();
 
     // Admin vê, clica e recebe aviso com os contadores de `dados`

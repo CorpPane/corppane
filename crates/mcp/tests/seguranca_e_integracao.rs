@@ -143,6 +143,7 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         usuario: "ana".to_owned(),
         conversa_id: 15,
         funcionario_id: 2,
+        externo: None,
     };
 
     let chamadas_validas = vec![
@@ -294,6 +295,7 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
+        externo: None,
     };
     let ctx_bob = ContextoChamadaMcp {
         email: "bob@example.com".to_owned(),
@@ -301,6 +303,7 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         usuario: "bob".to_owned(),
         conversa_id: 10,
         funcionario_id: 2,
+        externo: None,
     };
 
     // Payload acima do teto -> 413 / -32600
@@ -647,6 +650,7 @@ async fn bloco1_fail_closed_default_jsonrpc_estrito_e_protocol_version() {
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
+        externo: None,
     };
 
     // Fail-closed por padrão: tools/call sem ValidadorConversaMcp é recusado
@@ -764,6 +768,7 @@ async fn bloco2_anti_spoofing_ampliado_limites_payload_e_validacao_runtime_26_to
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
+        externo: None,
     };
 
     // 1. Novas chaves bloqueadas (inclusive maiúsculas e aninhadas)
@@ -956,6 +961,7 @@ async fn drive_acoes_nuvem_do_schema_chegam_ao_servico() {
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
+        externo: None,
     };
     let acoes = [
         "nuvem_destinos",

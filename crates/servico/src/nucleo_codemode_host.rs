@@ -88,6 +88,10 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "colab"
         }
+        ("proxies", _) => {
+            args = com_acao(args);
+            "proxies"
+        }
         _ => return None,
     };
     Some((canonica, args))
@@ -133,6 +137,7 @@ impl DespachanteCodeMode for DespachanteCodeModeMcp {
                 usuario,
                 conversa_id: conversa.id,
                 funcionario_id: conversa.funcionario_id.unwrap_or(0),
+                externo: None,
             };
             let texto = mcp
                 .chamar_ferramenta(&ctx, canonica, Value::Object(args))

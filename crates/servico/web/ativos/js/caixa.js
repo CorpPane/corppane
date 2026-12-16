@@ -14,7 +14,7 @@ import {
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from './api.js';
 import { avisar } from './dialogos.js';
 import { blocoErro, sincronizarPonteComp } from './conversa.js';
-import { esqueleto, textoBusca, ordenarSessoes, mesmosFilhos, rotularAgente } from './vistas.js';
+import { esqueleto, textoBusca, ordenarSessoes, mesmosFilhos, rotularAgente, rotularEspecialista } from './vistas.js';
 import {
   ROTULO_ESTADO, ROTULO_CONEXAO, ROTULO_CLASSE_MODO, txt, tempoRelativo, resumoPasta, bytesUtf8, LIMITE_TEXTO,
   textoGastoCurto, dicaGasto,
@@ -31,9 +31,7 @@ const SUBVISTAS_CAIXA = [
   ['concluidos', 'Concluídos', (s) => s.estado === 'fechada'],
 ];
 
-function chaveAgente(s) {
-  return txt(s && s.agente) || txt(s && s.sessao) || 'agente';
-}
+const chaveAgente = (s) => txt((s && s.funcionario && s.funcionario.slug) || (s && s.agente)) || txt(s && s.sessao) || 'agente';
 
 export class VistaCaixa {
   constructor(raiz, { aoRecarregar, aoIrMaquinas, aoParear, aoVerConversas }) {
@@ -616,6 +614,9 @@ export class VistaCaixa {
   cartaoAgora(s) {
     const st = s.estado || 'rodando';
     const ag = chaveAgente(s);
+    const espEl = h('span.esp-id');
+    const esp = rotularEspecialista(espEl, s);
+    const agEl = rotularAgente(h('span.agente-nome'), s);
     const rot = st === 'esperando_permissao' ? 'Por ti' : ROTULO_ESTADO[st] || txt(st);
     const eq = normalizarEquipe(s.equipe);
     const gastoTxt = textoGastoCurto(s.gasto);
@@ -627,11 +628,12 @@ export class VistaCaixa {
         classe: st === 'esperando_permissao' ? 'vez' : '',
       },
         h('div.agora-topo',
-          h('span.agente-chip', criarAvatar(ag, st, 'p'), h('span.agente-nome', txt(s.agente, 'Agente'))),
+          h('span.agente-chip', criarAvatar(ag, st, 'p'), esp ? espEl : agEl),
           h('span', { classe: `selo${st === 'esperando_permissao' ? ' vez' : st === 'rodando' ? ' ok' : ''}` }, rot),
         ),
         h('div.agora-titulo', txt(s.titulo) || resumoPasta(s.pasta) || s.sessao),
         h('div.agora-meta',
+          esp ? h('span.agora-motor', agEl) : null,
           s.no ? h('span', nomeMaquina(s.no)) : null,
           s.pasta ? h('span.mono', resumoPasta(s.pasta)) : null,
           chipGasto,
@@ -657,10 +659,11 @@ export class VistaCaixa {
     const corpoBt = h('button.agora-corpo-bt', {
       type: 'button',
       'data-abrir-sessao': s.sessao,
-      'aria-label': `${titTexto} · ${totalAgentes} agentes · ${rot}${gastoTxt ? ` · ${gastoTxt}` : ''}`,
+      'aria-label': `${titTexto}${esp ? ` · ${esp}` : ''} · ${totalAgentes} agentes · ${rot}${gastoTxt ? ` · ${gastoTxt}` : ''}`,
     },
       h('div.agora-titulo', titTexto),
       h('div.agora-meta',
+        esp ? espEl : null,
         h('span.agora-ag-cont', `${totalAgentes} agentes`),
         s.no ? h('span', nomeMaquina(s.no)) : null,
         s.pasta ? h('span.mono', resumoPasta(s.pasta)) : null,
@@ -684,6 +687,7 @@ export class VistaCaixa {
     let c = this.cartoes.get(s.sessao);
     if (!c) {
       const av = criarAvatar(chaveAgente(s), s.estado, 'p', undefined, { animar: s.estado !== 'fechada' });
+      const espEl = h('span.esp-id', { hidden: true });
       const agNome = h('span.agente-nome');
       const tit = h('span.pedido-titulo');
       const hora = h('time.cs-hora');
@@ -695,7 +699,7 @@ export class VistaCaixa {
       const pend = h('span.selo.vez.pedido-pend', { hidden: true });
       const bt = h('button.cartao.cartao-sessao.pedido', { type: 'button', 'data-sessao': s.sessao },
         h('div.pedido-topo',
-          h('span.agente-chip', av, agNome),
+          h('span.agente-chip', av, espEl, agNome),
           h('div.pedido-dir', pend, h('span.pedido-est', led, est), hora),
         ),
         tit,
@@ -704,12 +708,13 @@ export class VistaCaixa {
       bt.addEventListener('click', () => emitir('abrir-sessao', { sessao: s.sessao, origem: bt }));
       const faixaSlot = h('div.pedido-equipe-slot', { hidden: true });
       const li = h('li.pedido-env', bt, faixaSlot);
-      c = { li, env: li, bt, faixaSlot, eqAssin: '', av, agNome, tit, hora, led, est, maq, pasta, gasto, pend };
+      c = { li, env: li, bt, faixaSlot, eqAssin: '', av, espEl, agNome, tit, hora, led, est, maq, pasta, gasto, pend };
       this.cartoes.set(s.sessao, c);
     }
     const st = s.estado || 'livre';
     const animar = st !== 'fechada';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
+    const esp = rotularEspecialista(c.espEl, s);
     rotularAgente(c.agNome, s);
     c.hora.textContent = tempoRelativo(s.ultima_atividade);
     if (s.ultima_atividade) c.hora.setAttribute('datetime', s.ultima_atividade);
@@ -731,7 +736,7 @@ export class VistaCaixa {
     c.bt.classList.toggle('erro', err);
     c.bt.classList.toggle('fixada', sessaoFixada(s.sessao));
     c.bt.classList.toggle('nao-lida', sessaoNaoLida(s.sessao));
-    c.bt.setAttribute('aria-label', `${c.tit.textContent} · ${c.est.textContent}${s.no ? ` · ${nomeMaquina(s.no)}` : ''}${gastoTxt ? ` · ${gastoTxt}` : ''}`);
+    c.bt.setAttribute('aria-label', `${c.tit.textContent}${esp ? ` · ${esp}` : ''} · ${c.est.textContent}${s.no ? ` · ${nomeMaquina(s.no)}` : ''}${gastoTxt ? ` · ${gastoTxt}` : ''}`);
     definirEstadoAvatar(c.av, st, { animar });
 
     const eq = normalizarEquipe(s.equipe);

@@ -1278,3 +1278,141 @@ fn bloco4_sem_marcas_orq_linear_20k_sem_fechamento() {
         dur.as_millis()
     );
 }
+
+#[tokio::test]
+async fn descartar_item_erro_arquiva_conversa_nascendo_para_retomada_e_bloqueia_estados_vivos() {
+    let (_tmp, bancos, svc) = criar_servico().await;
+    let nucleo = &bancos.nucleo.pool;
+    let ana = pessoa_tela("ana@exemplo.com", "Ana");
+    let bia = pessoa_tela("bia@exemplo.com", "Bia");
+    svc.tocar_pessoa(&ana, BASE_T).await.expect("ana");
+    svc.tocar_pessoa(&bia, BASE_T).await.expect("bia");
+
+    let c_nasc: i64 = sqlx::query(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, situacao, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', NULL, 'Falhou ao nascer', 'infra', 'trabalho', 'nascendo', 1, '', ?, ?, ?) \
+         RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("c_nasc")
+    .try_get("id")
+    .expect("id");
+
+    let it_err: i64 = sqlx::query(
+        "INSERT INTO itens (email, texto, area, area_trabalho, estado, destino, conversa_id, erro, motivo, \
+         origem, autoridade, criado_em, decidido_em) \
+         VALUES (?, 'Mensagem quebrada', 'infra', 'trabalho', 'erro', 'nova', ?, 'Erro 500 do nó', 'Tentei antes', 'manual', 'pessoa', ?, ?) \
+         RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(c_nasc)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("it_err")
+    .try_get("id")
+    .expect("id");
+
+    sqlx::query("UPDATE conversas SET item_origem = ? WHERE id = ?")
+        .bind(it_err)
+        .bind(c_nasc)
+        .execute(nucleo)
+        .await
+        .expect("item_origem");
+
+    sqlx::query(
+        "INSERT INTO retomadas (email, conversa_id, item_id, estado, tentativas, ultimo_erro, \
+         criado_em, atualizado_em) \
+         VALUES (?, ?, ?, 'pendente', 2, 'falha anterior', ?, ?)",
+    )
+    .bind(&ana.email)
+    .bind(c_nasc)
+    .bind(it_err)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .execute(nucleo)
+    .await
+    .expect("retomada");
+
+    // 1. Chamador sem tela autenticada e outro usuário não descartam.
+    let ana_ponte = PessoaAgenda {
+        eh_ponte: true,
+        ..ana.clone()
+    };
+    assert_eq!(
+        svc.descartar_item(&ana_ponte, it_err, BASE_T + 1_000)
+            .await
+            .expect_err("sem tela")
+            .status,
+        403
+    );
+    assert_eq!(
+        svc.descartar_item(&bia, it_err, BASE_T + 1_000)
+            .await
+            .expect_err("idor")
+            .status,
+        404
+    );
+
+    // 2. Descarta o item em erro: vai para cancelado, limpa erro, preserva detalhe no motivo,
+    //    para retomadas e arquiva conversa nascendo órfã. Sem erro -> 2ª chamada idempotente.
+    svc.descartar_item(&ana, it_err, BASE_T + 2_000)
+        .await
+        .expect("descartar ok");
+    svc.descartar_item(&ana, it_err, BASE_T + 2_500)
+        .await
+        .expect("idempotente em cancelado");
+
+    let (est, err_txt, mot): (String, String, String) =
+        sqlx::query_as("SELECT estado, erro, motivo FROM itens WHERE id = ?")
+            .bind(it_err)
+            .fetch_one(nucleo)
+            .await
+            .expect("item depois");
+    assert_eq!(est, "cancelado");
+    assert_eq!(err_txt, "");
+    assert!(mot.contains("Descartado na caixa pela pessoa."));
+    assert!(mot.contains("Erro 500 do nó"));
+
+    let est_ret: String = sqlx::query_scalar("SELECT estado FROM retomadas WHERE item_id = ?")
+        .bind(it_err)
+        .fetch_one(nucleo)
+        .await
+        .expect("retomada depois");
+    assert_eq!(est_ret, "parada");
+
+    let est_conv: String = sqlx::query_scalar("SELECT estado FROM conversas WHERE id = ?")
+        .bind(c_nasc)
+        .fetch_one(nucleo)
+        .await
+        .expect("conv depois");
+    assert_eq!(est_conv, "arquivada");
+
+    // 3. Item em pendente ou entregue é recusado com 409.
+    let it_pend: i64 = sqlx::query(
+        "INSERT INTO itens (email, texto, area, area_trabalho, estado, origem, autoridade, criado_em) \
+         VALUES (?, 'Ainda rodando', 'infra', 'trabalho', 'pendente', 'manual', 'pessoa', ?) \
+         RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("it_pend")
+    .try_get("id")
+    .expect("id");
+    assert_eq!(
+        svc.descartar_item(&ana, it_pend, BASE_T + 3_000)
+            .await
+            .expect_err("pendente 409")
+            .status,
+        409
+    );
+}

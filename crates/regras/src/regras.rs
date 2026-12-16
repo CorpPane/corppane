@@ -860,6 +860,10 @@ pub struct ItemEstadoSaida {
     pub area: String,
     pub motivo: String,
     pub quem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funcionario_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funcionario_nome: Option<String>,
     pub modelo_tarefa: String,
     pub esforco_tarefa: String,
     pub erro: String,
@@ -2139,6 +2143,103 @@ impl ServicoRegras {
             Recusa::erro_interno(format!("Falha ao commitar reabertura do item: {e}"))
         })?;
         Ok(())
+    }
+
+    /// Descarta na Caixa um item em estado `erro`: passa para `cancelado` preservando o erro no
+    /// motivo, trava a retomada (`parada`) e arquiva conversa `nascendo` órfã criada por este item.
+    pub async fn descartar_item(
+        &self,
+        p: &PessoaAgenda,
+        item_id: i64,
+        t: i64,
+    ) -> Result<(), Recusa> {
+        if !p.tela_com_login() {
+            return Err(Recusa::proibido("Descartar item exige tela autenticada."));
+        }
+        let pes = self.tocar_pessoa(p, t).await?;
+        let item = self.um_item(&pes.email, item_id).await?;
+        if item.estado == "cancelado" {
+            return Ok(());
+        }
+        if item.estado != "erro" {
+            return Err(Recusa::conflito(
+                "Só dá pra descartar mensagem que está com erro.",
+            ));
+        }
+        let nota = "Descartado na caixa pela pessoa.";
+        let antes = [item.motivo.as_str(), item.erro.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let novo_motivo = if antes.is_empty() {
+            nota.to_owned()
+        } else {
+            corta(&format!("{nota} ({antes})"), 600)
+        };
+        let mut tx = self.nucleo.begin().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao abrir transação de descarte do item: {e}"))
+        })?;
+        let cas = sqlx::query(
+            "UPDATE itens SET estado = 'cancelado', erro = '', motivo = ? \
+             WHERE id = ? AND email = ? AND estado = 'erro'",
+        )
+        .bind(&novo_motivo)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao descartar item: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Err(Recusa::conflito(
+                "Esse item mudou agora há pouco. Recarregue.",
+            ));
+        }
+        sqlx::query(
+            "UPDATE retomadas SET estado = 'parada', ultimo_erro = ?, atualizado_em = ? \
+             WHERE item_id = ? AND email = ?",
+        )
+        .bind(nota)
+        .bind(t)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao parar retomada do item: {e}")))?;
+        if let Some(cid) = item.conversa_id {
+            sqlx::query(
+                "UPDATE conversas SET estado = 'arquivada', aberta = 0, escopo = '', atualizado_em = ? \
+                 WHERE id = ? AND email = ? AND estado = 'nascendo' AND COALESCE(sessao, '') = '' \
+                 AND item_origem = ? \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM itens \
+                     WHERE conversa_id = conversas.id AND email = ? AND estado NOT IN ('cancelado', 'erro') \
+                 )",
+            )
+            .bind(t)
+            .bind(cid)
+            .bind(&pes.email)
+            .bind(item_id)
+            .bind(&pes.email)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao arquivar conversa órfã do item: {e}"))
+            })?;
+        }
+        tx.commit().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao commitar descarte do item: {e}"))
+        })?;
+        self.anotar(
+            &pes.email,
+            &p.via,
+            "item-descartado",
+            &item_id.to_string(),
+            &novo_motivo,
+            t,
+        )
+        .await
     }
 
     /// Arquiva conversa que não nasceu: da pessoa, `estado = 'nascendo'`, sem `sessao` e
@@ -6419,24 +6520,42 @@ impl ServicoRegras {
                     || aba == "desktop"
                     || matches!(i.estado.as_str(), "pendente" | "decidido" | "entregando")
             })
-            .map(|i| ItemEstadoSaida {
-                id: i.id,
-                origem: i.origem.clone(),
-                texto: i.texto.clone(),
-                estado: i.estado.clone(),
-                destino: i.destino.clone(),
-                conversa_id: i.conversa_id,
-                conversa_titulo: i
-                    .conversa_id
-                    .and_then(|cid| conv_do_pedido.get(&cid))
-                    .map(|c| c.titulo.clone()),
-                area: i.area.clone(),
-                motivo: i.motivo.clone(),
-                quem: i.quem.clone(),
-                modelo_tarefa: i.modelo_tarefa.clone(),
-                esforco_tarefa: i.esforco_tarefa.clone(),
-                erro: i.erro.clone(),
-                fluxo: montar_fluxo_item(i, &ctx_fluxo),
+            .map(|i| {
+                let func = i
+                    .funcionario_id
+                    .or_else(|| {
+                        i.conversa_id
+                            .and_then(|cid| conv_do_pedido.get(&cid))
+                            .and_then(|c| c.funcionario_id)
+                    })
+                    .and_then(|fid| func_por_id.get(&fid));
+                ItemEstadoSaida {
+                    id: i.id,
+                    origem: i.origem.clone(),
+                    texto: i.texto.clone(),
+                    estado: i.estado.clone(),
+                    destino: i.destino.clone(),
+                    conversa_id: i.conversa_id,
+                    conversa_titulo: i
+                        .conversa_id
+                        .and_then(|cid| conv_do_pedido.get(&cid))
+                        .map(|c| c.titulo.clone()),
+                    area: i.area.clone(),
+                    motivo: i.motivo.clone(),
+                    quem: i.quem.clone(),
+                    funcionario_slug: func
+                        .map(|f| f.slug.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    funcionario_nome: func
+                        .map(|f| f.nome.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    modelo_tarefa: i.modelo_tarefa.clone(),
+                    esforco_tarefa: i.esforco_tarefa.clone(),
+                    erro: i.erro.clone(),
+                    fluxo: montar_fluxo_item(i, &ctx_fluxo),
+                }
             })
             .collect();
 

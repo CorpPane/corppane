@@ -564,7 +564,7 @@ export function montarPainelServidores(el, deps = {}) {
     const admin = podeGerirServidores();
 
     const cab = h('div.srv-cab',
-      h('h1', 'Servidores'),
+      h(deps.embutido ? 'h2' : 'h1', 'Servidores'),
       h('div.srv-card-acoes',
         admin && deps.aoAbrirModal
           ? botao('Importar do SSH local', { classe: 'fantasma', icone: 'subir' }, () => deps.aoAbrirModal('importar'))

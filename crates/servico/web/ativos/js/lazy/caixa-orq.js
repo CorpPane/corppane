@@ -404,6 +404,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     forcarModelo: false,
     ultimoSlugAvatar: '',
     roteandoIds: new Set(),
+    descartandoIds: new Set(),
+    descartandoLote: false,
   };
 
   // --- Seletores inline da Caixa roteada (sem classe .campo para evitar borda dupla dentro da pílula) ---
@@ -547,9 +549,14 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
 
   // --- Faixa de itens roteados da Caixa ---
   const contItens = h('span.contador-aba', '0');
+  const btDescartarErros = botao('Descartar com erro', {
+    classe: 'fantasma pequeno',
+    hidden: true,
+    'data-acao': 'descartar-erros',
+  }, () => descartarTodosComErro());
   const listaItens = h('ul.caixa-itens-lista', { 'aria-label': 'Pedidos na fila do roteador' });
   const secItens = h('section.caixa-itens-orq', { 'aria-label': 'Fila do roteador', hidden: true },
-    h('div.caixa-itens-cab', h('div.sec-tit', h('h2', 'Fila do roteador'), contItens)),
+    h('div.caixa-itens-cab', h('div.sec-tit', h('h2', 'Fila do roteador'), contItens), btDescartarErros),
     listaItens,
   );
   if (elAgendou.parentNode) {
@@ -762,11 +769,16 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     if (!visiveis.length) {
       secItens.hidden = true;
       contItens.textContent = '0';
+      btDescartarErros.hidden = true;
       listaItens.replaceChildren();
       return;
     }
     secItens.hidden = false;
     contItens.textContent = String(visiveis.length);
+    const erros = visiveis.filter((it) => txt(it.estado) === 'erro');
+    btDescartarErros.hidden = !(podeEscrever() && erros.length >= 2);
+    btDescartarErros.disabled = st.descartandoLote;
+    definirRotuloBotao(btDescartarErros, st.descartandoLote ? 'Descartando…' : `Descartar com erro (${erros.length})`);
     limpar(listaItens, visiveis.map((it) => {
       const est = txt(it.estado, 'pendente');
       const classeSelo = est === 'erro' ? 'erro' : est === 'entregando' || est === 'roteando' ? 'ok' : 'vez';
@@ -778,22 +790,41 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       ].filter(Boolean);
       const acoes = [];
       const emVoo = st.roteandoIds.has(String(it.id));
+      const descartando = st.descartandoIds.has(String(it.id));
+      const travado = emVoo || descartando || st.descartandoLote;
       if (podeEscrever() && (est === 'erro' || est === 'pendente')) {
         acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
           classe: 'pequeno',
-          disabled: emVoo,
+          disabled: travado,
           'data-acao': 'rotear-de-novo',
           'data-item': String(it.id),
         }, () => rotearDeNovo(it.id)));
+      }
+      if (podeEscrever() && est === 'erro') {
+        acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
+          classe: 'fantasma pequeno',
+          disabled: travado,
+          'data-acao': 'descartar-item',
+          'data-item': String(it.id),
+        }, () => descartarItem(it.id)));
       }
       if (it.conversa_id) {
         acoes.push(botao('Ver conversas', { classe: 'fantasma pequeno', 'data-acao': 'item-abrir-conversa' }, () => {
           emitir('navegar', { vista: 'conversas' });
         }));
       }
+      const quemLimpo = txt(it.quem).trim().replace(/^@+/, '').toLowerCase();
+      const funcItem = st.funcionarios.find((f) => f && f.slug && f.slug.toLowerCase() === (txt(it.funcionario_slug).trim().toLowerCase() || quemLimpo)) || null;
+      const espSlug = txt(it.funcionario_slug || (funcItem && funcItem.slug)).trim().replace(/^@+/, '');
+      const espNome = txt(it.funcionario_nome || (funcItem && funcItem.nome)).trim();
+      const espSub = espSlug && espNome && espNome.toLowerCase() !== espSlug.toLowerCase() ? `@${espSlug}` : '';
+      const espChip = (espNome || espSlug)
+        ? h('span.caixa-item-esp', h('span.esp-nome', espNome || `@${espSlug}`), espSub ? h('span.esp-slug.mono', espSub) : null)
+        : null;
       return h('li.cartao.caixa-item-orq', { 'data-orq-item': String(it.id), 'data-estado': est },
         h('div.caixa-item-topo',
           h('span', { classe: `selo ${classeSelo}` }, ROTULO_ITEM_ESTADO[est] || est),
+          espChip,
           it.conversa_titulo ? h('span.apoio', txt(it.conversa_titulo)) : null,
         ),
         h('p.caixa-item-texto', txt(it.texto).slice(0, 280)),
@@ -910,7 +941,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
 
   async function rotearDeNovo(itemId) {
     const chave = String(itemId);
-    if (!podeEscrever() || st.roteandoIds.has(chave)) return;
+    if (!podeEscrever() || st.roteandoIds.has(chave) || st.descartandoIds.has(chave) || st.descartandoLote) return;
     v.erroComp('');
     st.roteandoIds.add(chave);
     atualizarItensRoteados();
@@ -929,6 +960,62 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       }
     } finally {
       st.roteandoIds.delete(chave);
+      if (aindaValido(ger, area)) atualizarItensRoteados();
+    }
+  }
+
+  async function descartarItem(itemId) {
+    const chave = String(itemId);
+    if (!podeEscrever() || st.descartandoIds.has(chave) || st.roteandoIds.has(chave) || st.descartandoLote) return;
+    v.erroComp('');
+    st.descartandoIds.add(chave);
+    atualizarItensRoteados();
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    try {
+      await chamar(`/api/orq/itens/${enc(itemId)}/descartar`, { metodo: 'POST', corpo: {} });
+      if (!aindaValido(ger, area)) return;
+      await recarregarEstadoCaixa();
+    } catch (e) {
+      if (!aindaValido(ger, area)) return;
+      if (!(e instanceof ErroApi && e.status === 401)) {
+        const msg = `Não deu para descartar a mensagem: ${mensagemAmigavel(e)}`;
+        if (v.elCompor && !v.elCompor.hidden) v.erroComp(msg);
+        else avisar(msg, true);
+      }
+    } finally {
+      st.descartandoIds.delete(chave);
+      if (aindaValido(ger, area)) atualizarItensRoteados();
+    }
+  }
+
+  async function descartarTodosComErro() {
+    if (!podeEscrever() || st.descartandoLote) return;
+    const brutos = st.orqEstado && Array.isArray(st.orqEstado.itens) ? st.orqEstado.itens : [];
+    const ids = brutos.filter((it) => it && txt(it.estado) === 'erro').map((it) => it.id);
+    if (!ids.length) return;
+    v.erroComp('');
+    st.descartandoLote = true;
+    atualizarItensRoteados();
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    try {
+      for (const id of ids) {
+        if (!aindaValido(ger, area)) return;
+        await chamar(`/api/orq/itens/${enc(id)}/descartar`, { metodo: 'POST', corpo: {} });
+      }
+      if (!aindaValido(ger, area)) return;
+      await recarregarEstadoCaixa();
+    } catch (e) {
+      if (!aindaValido(ger, area)) return;
+      if (!(e instanceof ErroApi && e.status === 401)) {
+        const msg = `Não deu para descartar as mensagens com erro: ${mensagemAmigavel(e)}`;
+        if (v.elCompor && !v.elCompor.hidden) v.erroComp(msg);
+        else avisar(msg, true);
+      }
+      await recarregarEstadoCaixa();
+    } finally {
+      st.descartandoLote = false;
       if (aindaValido(ger, area)) atualizarItensRoteados();
     }
   }
@@ -1384,6 +1471,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     st.forcarModelo = false;
     st.ultimoSlugAvatar = '';
     st.roteandoIds.clear();
+    st.descartandoIds.clear();
+    st.descartandoLote = false;
     // W-95: limpa incondicionalmente todos os <select>s e textos residuais (sem pular elemento focado).
     for (const sel of [selFunc, selOnde, selModeloTarefa, selEsforcoTarefa, selConta, selRotModelo, selRotEsforco, selPermissao]) {
       limparSelect(sel);
@@ -1406,6 +1495,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     btVerAgendados.hidden = true;
     secItens.hidden = true;
     contItens.textContent = '0';
+    btDescartarErros.hidden = true;
     listaItens.replaceChildren();
     erroAjustes.hidden = true;
     erroAjustes.textContent = '';
@@ -1431,7 +1521,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       elEscolhas, selFunc, selOnde, selModeloTarefa, selEsforcoTarefa, chkForcar, wrapForcar,
       selConta, parConta, campoPastaRoteada, elQuando, titQuando, notaQuandoDireto,
       elAjustes, selRotModelo, selRotEsforco, chkAbertas, chkEntrega, wrapEntrega, rotEntrega, notaEntrega,
-      chkAutoRetomar, chkGancho, selPermissao, notaPermissao, elAgendou, txtAgendou, secItens, listaItens, avFunc,
+      chkAutoRetomar, chkGancho, selPermissao, notaPermissao, elAgendou, txtAgendou, secItens, btDescartarErros, listaItens, avFunc,
     },
   };
 

@@ -794,9 +794,9 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
     //  N13: rotas que o Rust não tem.
     for (const n of ['conector_adicionar', 'conector_testar', 'conector_reconectar', 'integracao_adicionar', 'integracao_reconectar', 'integracao_editar', 'integracao_remover']) assert.equal(motivoDe(n), 'MOTIVO_SEM_ROTA', n);
     assert.equal(motivoDe('rede_fechar_exposicao'), 'MOTIVO_AJUDANTE', '#4550: POST /config/rede/portas {acao:"fechar"} dá 501 sem o ajudante');
-    assert.equal(motivoDe('instalacao_copia_agora'), 'MOTIVO_COPIA_AGORA', '#4550: POST /config/backup/agora dá 501');
+    assert.ok(!fora.has('instalacao_copia_agora'), 'backup agora ligado em /api/v1/config/backup/agora');
     for (const n of ['chave_revogar_agente', 'chave_mover_externa', 'instalacao_endereco', 'instalacao_restaurar',
-      'instalacao_exportar', 'instalacao_apagar', 'atualizacao_aplicar', 'atualizacao_voltar', 'instalacao_copia_agora',
+      'instalacao_exportar', 'instalacao_apagar', 'atualizacao_aplicar', 'atualizacao_voltar',
       'rede_porta_abrir', 'rede_porta_remover', 'rede_fechar_exposicao', 'rede_banda_classes',
       'pessoa_perfil', 'app_publicar', 'app_apagar', 'app_chave_gravar', 'app_chave_remover']) {
       assert.ok(fora.has(n), `${n} fora de onda`);

@@ -66,6 +66,12 @@ function cartaoDuvidaConversa(d, aoMudar) {
     'aria-label': `Resposta para a dúvida #${id}`,
   });
   const enviar = (valor) => responderDuvidaNaTela(d, String(valor ?? campo.value).trim(), aoMudar);
+  campo.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      enviar();
+    }
+  });
   const ops = opcoesDaDuvida(d.opcoes);
   return h('article.cartao.permissao.duvida', { 'data-duvida': String(id), 'aria-busy': eco ? 'true' : 'false' },
     h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),

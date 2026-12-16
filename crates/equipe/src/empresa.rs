@@ -35,10 +35,11 @@ use crate::bastao::{
 };
 use crate::benchmarks::{
     BenchmarkLinha, ContaDaPessoa, ESFORCOS_VALIDOS, ESPECIALIDADES, EntradaBenchmarkManual,
-    EntradaRanking, EntradaRankingEnriquecida, FuncionarioModeloRef, HARNESSES, ItemCatalogoConta,
-    ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo, PerfilBenchmark,
-    ResolucaoModelo, ResultadoSincronizacaoBenchmarks, ResultadoSincronizacaoCompleta,
-    catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
+    EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
+    ItemCatalogoConta, ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo,
+    PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
+    ResultadoSincronizacaoCompleta, catalogo_da_conta, catalogo_modelos_curado,
+    definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
     garantir_benchmarks, listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
     ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario, resolver_modelo,
     resolver_proposta_benchmark, rotulo_especialidade, sincronizar_benchmarks_com_dados,
@@ -528,6 +529,10 @@ pub struct BenchmarkView {
     pub harness: String,
     pub modelo: String,
     pub proposta_modelo: String,
+    #[serde(default)]
+    pub proposta_motivo: String,
+    #[serde(default)]
+    pub fontes: Vec<FonteBenchmarkInfo>,
     pub atualizado_em: i64,
 }
 
@@ -6182,6 +6187,12 @@ impl ServicoEquipe {
                     .as_ref()
                     .map(|pr| format!("{}/{}", pr.sugerido.harness, pr.sugerido.modelo))
                     .unwrap_or_default();
+                let proposta_motivo = b
+                    .proposta
+                    .as_ref()
+                    .map(|pr| pr.motivo.clone())
+                    .unwrap_or_default();
+                let fontes = fontes_benchmarks_especialidade(&b.especialidade);
                 BenchmarkView {
                     rotulo: rotulo_especialidade(&b.especialidade).to_owned(),
                     especialidade: b.especialidade,
@@ -6190,6 +6201,8 @@ impl ServicoEquipe {
                     harness,
                     modelo,
                     proposta_modelo,
+                    proposta_motivo,
+                    fontes,
                     atualizado_em: b.atualizado_em,
                 }
             })

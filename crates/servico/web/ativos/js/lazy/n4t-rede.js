@@ -304,8 +304,11 @@ export class PainelRedeAdmin {
         return { classes: c.dados, limites: lista(l.dados.limites) };
       }),
       exposicao: r(async (s) => {
-        const [e, c] = await Promise.all([ler('/api/v1/rede/exposicao', s), ler('/api/v1/rede/conexoes', s)]);
-        return { exposicao: e.dados, conexoes: lista(c.dados.conexoes) };
+        const [e, c] = await Promise.all([
+          ler('/api/v1/rede/exposicao', s),
+          ler('/api/v1/rede/conexoes', s).catch(() => ({ dados: { conexoes: [], fonte: 'indisponivel' } })),
+        ]);
+        return { exposicao: e.dados, conexoes: lista(c.dados.conexoes), fonteConexoes: txt(c.dados.fonte) };
       }),
       borda: r((s) => ler(ROTA_BORDA, s).then((x) => x.dados)),
       versoes: r((s) => ler('/api/v1/config/rede/politica', s).then((x) => x.dados)),
@@ -590,8 +593,10 @@ export class PainelRedeAdmin {
       h('section.cartao.cfg-bloco', { 'aria-label': 'Conexões' },
         h('h2', 'Conexões agora'),
         h('p.apoio', 'Endereço remoto mascarado em /24 ou /48.'),
-        tabela('Conexões', ['Proto', 'Local', 'Remoto', 'Estado', 'Processo'], conexoes.slice(0, 200).map((c) => h('tr',
-          h('td', txt(c.proto)), h('td.mono', seguro(c.local)), h('td.mono', seguro(c.remoto)), h('td', txt(c.estado)), h('td', seguro(c.processo))))),
+        conexoes.length
+          ? tabela('Conexões', ['Proto', 'Local', 'Remoto', 'Estado', 'Processo'], conexoes.slice(0, 200).map((c) => h('tr',
+            h('td', txt(c.proto)), h('td.mono', seguro(c.local)), h('td.mono', seguro(c.remoto)), h('td', txt(c.estado)), h('td', seguro(c.processo)))))
+          : h('p.apoio', 'Nenhuma conexão ativa encontrada neste host.'),
       ),
     ];
   }

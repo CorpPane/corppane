@@ -122,6 +122,7 @@
 //! | PATCH | `/api/v1/conexoes/navegadores/extensao/sessoes/{id}` | login | C7-04 (tipo_ator == pessoa, dono, escopo >= operacao) | Atualiza estado (ativo/pausado), modo, allowlist_transfer ou perguntar_dominio_novo. Em sessão revogado → 409 extensao.sessao_revogada. | C7:339 |
 //! | POST | `/api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar` | login | C7-04 (tipo_ator == pessoa, dono, escopo >= operacao), Idempotency-Key | Revogação irreversível: rotaciona hash, fecha poll, cancela comandos (409). | C7:340 |
 //! | POST | `/api/v1/conexoes/navegadores/extensao/caixa` | público | Authorization: Bearer orqchrome:... | Grava o pedido do Side Panel com <contexto-aba-chrome> como rascunho de uso único (chrome_rascunhos, TTL 10 min) e devolve rascunho_url; a pessoa abre, revisa e envia no portal. Print ignorado. | C7:344 |
+//! | GET | `/api/v1/conexoes/navegadores/extensao/equipe` | público | Authorization: Bearer orqchrome:... | Lista os especialistas/funcionários ativos `{ id, slug, nome, papel }` para o seletor do Side Panel. | Extensão |
 //! | POST | `/api/v1/conexoes/navegadores/extensao/comandos` | login | C7-04 (dono ou ferramenta de sessão autorizada) | Despacha uma das 25 ações (ACOES_CHROME); cookies força apenasMetadados: true + strip case-insensitive; ACOES_COM_DADO_EXTERNO cercadas em <resultado-do-chrome>. 200, 400, 403, 409, 429, 504. | C7:343 |
 //! | POST | `/api/v1/conexoes/navegadores/extensao/pareamentos` | login | C7-04 (tipo_ator == pessoa, escopo >= operacao), Idempotency-Key | Gera código CHR-XXXX-XXXX (TTL 10 min, opcional sessao_id somente se não revogada; 409 se revogada). | C7:337 |
 //! | POST | `/api/v1/conexoes/navegadores/extensao/parear` | público | Público com rate-limit C01 (12/IP/min, 60/global/min, ip_do_cliente()) | Troca código CAS atômico por { sessao, token: "orqchrome:...", reutilizou }. 200, 401, 409, 429. | C7:338 |
@@ -214,6 +215,7 @@ pub const ROTAS: &[(&str, &str)] = &[
         "/api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar",
     ),
     ("POST", "/api/v1/conexoes/navegadores/extensao/caixa"),
+    ("GET", "/api/v1/conexoes/navegadores/extensao/equipe"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/comandos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/pareamentos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/parear"),
@@ -241,6 +243,7 @@ pub const ROTAS: &[(&str, &str)] = &[
 /// Subconjunto de [`ROTAS`] em que o filtro não exige login (a fatia autentica por conta própria).
 pub const ROTAS_PUBLICAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/navegadores/extensao/caixa"),
+    ("GET", "/api/v1/conexoes/navegadores/extensao/equipe"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/parear"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/poll"),
     (
@@ -273,6 +276,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             post(revogar_sessao),
         )
         .route("/api/v1/conexoes/navegadores/extensao/caixa", post(caixa))
+        .route(
+            "/api/v1/conexoes/navegadores/extensao/equipe",
+            get(listar_equipe),
+        )
         .route(
             "/api/v1/conexoes/navegadores/extensao/comandos",
             post(despachar_comando),
@@ -1861,6 +1868,34 @@ async fn caixa(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byt
     ))
 }
 
+/// `GET …/extensao/equipe` (público, `Bearer orqchrome:`): especialistas ativos para o seletor
+/// da aba Caixa no Side Panel da extensão.
+async fn listar_equipe(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap) -> Res {
+    use sqlx::Row;
+    let _x = extensao(&srv, &uri, &cab).await?;
+    let linhas = sqlx::query(
+        "SELECT id, slug, nome, papel FROM funcionarios WHERE ativo = 1 ORDER BY nome ASC, slug ASC LIMIT 200",
+    )
+    .fetch_all(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("c7_extensao: listar equipe: {e}")))?;
+    let funcionarios: Vec<Value> = linhas
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.try_get::<i64, _>("id").unwrap_or_default(),
+                "slug": l.try_get::<String, _>("slug").unwrap_or_default(),
+                "nome": l.try_get::<String, _>("nome").unwrap_or_default(),
+                "papel": l.try_get::<String, _>("papel").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(resposta(
+        StatusCode::OK,
+        json!({ "ok": true, "funcionarios": funcionarios }),
+    ))
+}
+
 // ------------------------------------------------------------ Obscura
 
 /// `GET …/navegadores/obscura/estado`: tetos do motor e execuções recentes da própria pessoa.
@@ -2299,8 +2334,8 @@ async fn warp_config(
     .await
 }
 
-/// `POST …/proxy/warp/testar`: administrador + pessoa. A sonda sai pela rede da máquina
-/// (`socks5h://127.0.0.1:<porta>`): esta rota não a executa e para em `501`.
+/// `POST …/proxy/warp/testar`: administrador + pessoa. Executa sonda real via SOCKS5h
+/// loopback configurado (`127.0.0.1:<porta>`), retornando `200` com `{ ok, conectado, ... }`.
 async fn warp_testar(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -2311,7 +2346,15 @@ async fn warp_testar(
     let q = quem_mutacao(&srv, &ident, &cred, &cab).await?;
     q.exigir_admin()?;
     exigir_corpo_vazio(&corpo)?;
-    Err(erro_nao_ligado())
+    let cfg = match q.rep().obter_config_warp_admin(&q.a7).await {
+        Ok(c) => c,
+        Err(e) if e.status == 404 => q.rep().garantir_config_warp(agora_s()).await.map_err(e7)?,
+        Err(e) => return Err(e7(e)),
+    };
+    let res =
+        crate::proxies_rotas::sondar_socks5h_local(&cfg.bind_host, cfg.bind_porta, &cfg.url_sonda)
+            .await;
+    Ok(resposta(StatusCode::OK, res))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

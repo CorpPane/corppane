@@ -37,6 +37,61 @@ export function faixaCusto(e) {
   return base < 2 ? '$' : base < 15 ? '$$' : '$$$';
 }
 
+const fmtDolar = (v) => {
+  const n = num(v, NaN);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return n < 1 ? n.toFixed(2).replace(/0$/, '') : Number.isInteger(n) ? String(n) : n.toFixed(1);
+};
+
+function precoCurto(e) {
+  const pin = fmtDolar(ler(e, 'preco_in'));
+  const pout = fmtDolar(ler(e, 'preco_out'));
+  if (pin && pout) return `$${pin}/$${pout}`;
+  return faixaCusto(e);
+}
+
+function precoTitulo(e) {
+  const pin = fmtDolar(ler(e, 'preco_in'));
+  const pout = fmtDolar(ler(e, 'preco_out'));
+  const c = num(ler(e, 'custo'), NaN);
+  if (pin && pout) {
+    const blend = Number.isFinite(c) && c > 0 ? ` · blended $${fmtDolar(c) || c.toFixed(2)}/1M` : '';
+    return `Entrada $${pin} / Saída $${pout} por 1M tokens${blend}`;
+  }
+  return 'Faixa relativa de custo';
+}
+
+function metricaValor(e, perfil) {
+  if (perfil === 'economia') {
+    const ef = num(ler(e, 'eficiencia'), NaN);
+    if (Number.isFinite(ef) && ef > 0) return ef;
+  }
+  return num(ler(e, 'score', 'pontuacao'));
+}
+
+const fmtNota = (v) => {
+  const n = num(v, NaN);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+};
+
+function rotuloFonte(f) {
+  const s = txt(f);
+  if (!s) return 'Medição calibrada';
+  if (s === 'kaggle+artificial_analysis') return 'Kaggle Benchmarks + Artificial Analysis';
+  if (s === 'kaggle_benchmarks') return 'Kaggle Benchmarks';
+  if (s === 'artificial_analysis_v2') return 'Artificial Analysis v2';
+  if (s.startsWith('manual+')) return `Manual + ${rotuloFonte(s.slice(7))}`;
+  if (s.includes('lyber_abliterated')) return 'Catálogo Lyber DSH';
+  if (s.includes('designarena')) return 'DesignArena + Artificial Analysis';
+  return s.replace(/_/g, ' ');
+}
+
+const urlSeguraFonte = (u) => {
+  const s = txt(u);
+  return /^https:\/\/[a-z0-9.-]+\//i.test(s) ? s : '';
+};
+
 function renderModelos(v) {
   if (!v.equipe) return carregando(3, true);
   const cfg = v.equipe.config || {};
@@ -60,60 +115,210 @@ function renderModelos(v) {
       await v.carregarEquipe(true, true);
       const nBoards = num(ler(dados, 'boards_com_sucesso', 'boardsComSucesso'));
       const nProp = num(ler(dados, 'propostas'));
-      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${nProp} proposta${nProp === 1 ? '' : 's'}).`);
+      const nAa = num(ler(dados, 'modelos_aa_lidos', 'modelosAaLidos'));
+      const extraAa = nAa > 0 ? ` · ${nAa} modelos AA` : '';
+      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${nProp} proposta${nProp === 1 ? '' : 's'}${extraAa}).`);
     }));
   }
+
+  const bms = v.equipe.benchmarks;
+  const slugsUnicos = new Set();
+  let maisRecente = 0;
+  for (const b of bms) {
+    for (const f of listaDe(b, 'fontes')) if (txt(ler(f, 'slug'))) slugsUnicos.add(txt(ler(f, 'slug')));
+    const ts = num(ler(b, 'atualizado_em'), 0);
+    if (ts > maisRecente) maisRecente = ts;
+  }
+  const resumoFontes = slugsUnicos.size
+    ? `${slugsUnicos.size} placares Kaggle Benchmarks + Artificial Analysis${maisRecente ? ` · atualizado ${quando(maisRecente)}` : ''}`
+    : (maisRecente ? `Atualizado ${quando(maisRecente)}` : '');
+
   const topo = h('section.cartao.n3b-cartao.mod-topo',
     h('div.n3b-barra', h('strong', 'Perfil'), segPerfil, btSync),
     h('p.apoio', perfil === 'economia'
-      ? 'Economia: escolhe o mais barato entre os modelos acima do patamar mínimo. Os fixados à mão não mudam.'
-      : 'Desempenho: escolhe o de maior pontuação medida em cada especialidade.'),
+      ? 'Economia: destaca o campeão de eficiência (pontuação ÷ custo) em cada especialidade. Fixados à mão continuam no topo.'
+      : 'Desempenho: destaca o #1 em pontuação/Elo medidos nos placares de cada especialidade.'),
+    resumoFontes ? h('p.apoio.mod-meta-fontes', resumoFontes) : null,
     h('label.n3b-check', chk, h('span', 'Reserva automática no limite')),
     h('p.apoio', { id: 'n3b-reserva-ajuda' }, 'Quando a conta principal bate o limite, a conversa segue no próximo modelo da especialidade, com o histórico. Troca no mesmo motor mantém a sessão; troca de motor continua a conversa noutro agente e a tela avisa.'),
     admin ? null : h('p.apoio', 'Só quem administra muda o perfil e os fixados.'),
   );
 
-  const bms = v.equipe.benchmarks;
   if (!bms.length) return h('div.n3b-corpo', topo, vazioN3b('Sem medições ainda', 'Cada especialidade ganha um ranking de modelos quando houver medição.'));
+
+  const campeoes = h('section.mod-campeoes-sec', { 'aria-label': 'Melhores modelos agora' },
+    h('div.mod-campeoes-cab',
+      h('h2', perfil === 'economia' ? 'Melhores agora (Economia)' : 'Melhores agora (Desempenho)'),
+      h('span.apoio', `${bms.length} especialidades · clique para ver o ranking completo`),
+    ),
+    h('div.mod-campeoes', bms.map((b) => {
+      const esp = txt(ler(b, 'especialidade'));
+      const rotulo = txt(ler(b, 'rotulo'), esp);
+      const ranking = listaDe(b, 'ranking');
+      const camp = ranking[0];
+      const harness = camp ? txt(ler(camp, 'harness', 'motor')) : '';
+      const modelo = camp ? txt(ler(camp, 'modelo')) : '';
+      const nomeMod = camp ? txt(ler(camp, 'nome'), modelo) : 'Sem medição';
+      const fixado = !!(camp && ler(camp, 'fixado') === true);
+      const esf = camp ? txt(ler(camp, 'esforco_ativo', 'esforco')) : '';
+      const val = camp ? metricaValor(camp, perfil) : 0;
+      const elo = camp ? num(ler(camp, 'elo'), 0) : 0;
+      const metricStr = camp
+        ? (perfil === 'economia'
+          ? `Efic. ${fmtNota(val)} · Score ${fmtNota(ler(camp, 'score'))}`
+          : (elo > 0 ? `Elo ${Math.round(elo)} · Score ${fmtNota(val)}` : `Score ${fmtNota(val)}`))
+        : '—';
+      const cardBtn = h('button.mod-camp', { type: 'button', 'data-campeao-esp': esp },
+        h('span.mod-camp-esp', T(rotulo)),
+        h('span.mod-camp-mod', camp ? comSimbolo(harness, h('strong', T(nomeMod))) : h('span.apoio', 'Sem medição')),
+        h('span.mod-camp-meta',
+          h('span.num', metricStr),
+          esf ? h('span.selo', esf) : null,
+          fixado ? h('span.selo.marca', 'fixado') : null,
+        ),
+      );
+      cardBtn.addEventListener('click', () => {
+        const alvo = typeof document !== 'undefined' && document.getElementById(`mod-esp-${esp}`);
+        if (alvo && typeof alvo.scrollIntoView === 'function') alvo.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      return cardBtn;
+    })),
+  );
+
+  const acaoFixar = (esp, harness, modelo, fixado) => mandar(
+    'PUT',
+    `/api/v1/equipe/modelos/${enc(esp)}`,
+    fixado ? { soltar: true } : { fixar: { harness, modelo } },
+  );
+
   const cards = bms.map((b) => {
     const esp = txt(ler(b, 'especialidade'));
     const rotulo = txt(ler(b, 'rotulo'), esp);
+    const fonte = txt(ler(b, 'fonte'));
+    const fontes = listaDe(b, 'fontes');
+    const atualizadoEm = ler(b, 'atualizado_em');
     const ranking = listaDe(b, 'ranking');
     const gente = v.equipe.funcionarios.filter((f) => f.especialidade === esp);
     const proposta = txt(ler(b, 'proposta_modelo', 'proposta'));
-    const maxScore = Math.max(100, ...ranking.map((e) => num(ler(e, 'score', 'pontuacao'))));
-    const linha = (e, i) => {
+    const propostaMotivo = txt(ler(b, 'proposta_motivo'));
+    const maxMet = Math.max(100, ...ranking.map((e) => metricaValor(e, perfil)));
+    const lider = ranking[0] || null;
+    const liderMet = lider ? metricaValor(lider, perfil) : 0;
+
+    let blocoLider = null;
+    if (lider) {
+      const fixado = ler(lider, 'fixado') === true;
+      const harness = txt(ler(lider, 'harness', 'motor'));
+      const modelo = txt(ler(lider, 'modelo'));
+      const score = num(ler(lider, 'score', 'pontuacao'));
+      const efic = num(ler(lider, 'eficiencia'));
+      const elo = num(ler(lider, 'elo'), 0);
+      const esf = txt(ler(lider, 'esforco_ativo', 'esforco'));
+      const motivo = txt(ler(lider, 'motivo'));
+      const val = metricaValor(lider, perfil);
+      const btSoltar = admin && fixado ? botao('Soltar', { classe: 'fantasma pequeno', 'data-acao': 'soltar-modelo' }) : null;
+      if (btSoltar) {
+        btSoltar.addEventListener('click', acaoIdem(btSoltar, (k) => mandar('PUT', `/api/v1/equipe/modelos/${enc(esp)}`, { soltar: true }, k).then(() => v.carregarEquipe(true, true)), { ok: 'Modelo solto: volta a seguir a medição.' }));
+      }
+      const rotuloPos = fixado
+        ? '1º · Fixado na mão'
+        : (perfil === 'economia' ? '1º · Melhor em Economia' : '1º · Melhor em Desempenho');
+      blocoLider = h('div.mod-lider', { 'data-modelo': modelo },
+        h('div.mod-lider-cab',
+          h('div.mod-lider-id',
+            h('span.selo.marca', rotuloPos),
+            h('strong.mod-lider-nome', T(ler(lider, 'nome'), modelo)),
+            comSimbolo(harness, h('span.apoio.mono', `${harness} · ${modelo}`)),
+          ),
+          h('div.mod-lider-acoes',
+            esf ? h('span.selo', `esforço ${esf}`) : null,
+            btSoltar,
+          ),
+        ),
+        h('div.mod-lider-nums',
+          h('span.mod-nota',
+            barra(val, maxMet, perfil === 'economia' ? `Eficiência ${fmtNota(val)}` : `Pontuação ${fmtNota(val)}`),
+            h('strong.num', perfil === 'economia' ? `Efic. ${fmtNota(efic || val)}` : `Score ${fmtNota(score)}`),
+          ),
+          perfil === 'economia' ? h('span.apoio.num', `Score ${fmtNota(score)}`) : null,
+          elo > 0 ? h('span.apoio.num', `Elo ${Math.round(elo)}`) : null,
+          h('span.mod-custo.mono', { title: precoTitulo(lider) }, precoCurto(lider)),
+        ),
+        motivo ? h('p.apoio.mod-motivo', T(motivo)) : null,
+      );
+    }
+
+    const resto = ranking.slice(1);
+    const linha = (e, idx) => {
+      const i = idx + 1;
       const fixado = ler(e, 'fixado') === true;
       const harness = txt(ler(e, 'harness', 'motor'));
       const modelo = txt(ler(e, 'modelo'));
       const score = num(ler(e, 'score', 'pontuacao'));
+      const esf = txt(ler(e, 'esforco_ativo', 'esforco'));
+      const val = metricaValor(e, perfil);
+      const diff = liderMet - val;
+      const motivo = txt(ler(e, 'motivo'));
       const bt = admin ? (fixado
         ? botao('Soltar', { classe: 'fantasma pequeno', 'data-acao': 'soltar-modelo' })
-        : i > 0 ? botao('Pôr em 1º', { classe: 'pequeno', 'data-acao': 'fixar-modelo' }) : null) : null;
+        : botao('Pôr em 1º', { classe: 'pequeno', 'data-acao': 'fixar-modelo' })) : null;
       if (bt) {
         bt.addEventListener('click', acaoIdem(bt, (k) => mandar('PUT', `/api/v1/equipe/modelos/${enc(esp)}`, fixado ? { soltar: true } : { fixar: { harness, modelo } }, k).then(() => v.carregarEquipe(true, true)), { ok: fixado ? 'Modelo solto: volta a seguir a medição.' : 'Modelo posto em 1º e fixado.' }));
       }
-      return h('li.mod-linha', { 'data-modelo': modelo },
+      return h('li.mod-linha', { 'data-modelo': modelo, title: motivo || undefined },
         h('span.mod-pos.num', `${i + 1}º`),
-        h('span.mod-nome', h('strong', T(ler(e, 'nome'), modelo)), comSimbolo(harness, h('span.apoio.mono', `${harness} · ${modelo}`))),
-        h('span.mod-custo.mono', { title: 'Faixa relativa de custo' }, faixaCusto(e)),
-        h('span.mod-nota', barra(score, maxScore, `Pontuação ${score}`), h('span.num.apoio', String(Math.round(score)))),
+        h('span.mod-nome',
+          h('strong', T(ler(e, 'nome'), modelo)),
+          comSimbolo(harness, h('span.apoio.mono', `${harness} · ${modelo}${esf ? ` · ${esf}` : ''}`)),
+        ),
+        h('span.mod-custo.mono', { title: precoTitulo(e) }, precoCurto(e)),
+        h('span.mod-nota',
+          barra(val, maxMet, `${perfil === 'economia' ? 'Eficiência' : 'Pontuação'} ${fmtNota(val)}`),
+          h('span.num.apoio', fmtNota(val)),
+          diff > 0.05 ? h('span.mod-dif.num', `−${fmtNota(diff)}`) : null,
+        ),
         fixado ? h('span.selo.marca', 'fixado') : h('span'),
         bt || h('span'),
       );
     };
+
+    const detFontes = fontes.length
+      ? h('details.mod-fontes',
+        h('summary', `${fontes.length} benchmark${fontes.length === 1 ? '' : 's'} · ${rotuloFonte(fonte)}`),
+        h('ul.mod-fontes-lista', fontes.map((f) => {
+          const u = urlSeguraFonte(ler(f, 'url'));
+          const tit = txt(ler(f, 'titulo'), txt(ler(f, 'slug')));
+          const pesoPct = Math.round(num(ler(f, 'peso'), 0) * 100);
+          const esc = txt(ler(f, 'escala'));
+          return h('li.mod-fonte-item',
+            u ? h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, tit) : h('span', tit),
+            h('span.apoio.num', `${pesoPct}%${esc ? ` · ${esc}` : ''}`),
+          );
+        })),
+      )
+      : (fonte ? h('p.apoio.mod-fonte-simples', `Fonte: ${rotuloFonte(fonte)}`) : null);
+
     const decidir = (decisao) => acaoIdem(null, (k) => mandar('POST', `/api/v1/equipe/modelos/${enc(esp)}/proposta`, { decisao }, k).then(() => v.carregarEquipe(true, true)), { ok: decisao === 'aplicar' ? 'Proposta aplicada.' : 'Proposta ignorada.' });
-    return h('article.cartao.n3b-cartao.mod-card', { 'data-especialidade': esp },
-      h('div.n3b-cartao-cab', h('h3', T(rotulo)), h('span.set-pilha', gente.slice(0, 6).map((f) => avatarDe(f.slug, 'livre', 'pp', f.aparencia)))),
+    void acaoFixar;
+    return h('article.cartao.n3b-cartao.mod-card', { id: `mod-esp-${esp}`, 'data-especialidade': esp },
+      h('div.n3b-cartao-cab',
+        h('div.mod-card-tit',
+          h('h3', T(rotulo)),
+          atualizadoEm ? h('span.apoio', quando(atualizadoEm)) : null,
+        ),
+        h('span.set-pilha', gente.slice(0, 6).map((f) => avatarDe(f.slug, 'livre', 'pp', f.aparencia))),
+      ),
       proposta ? h('div.n3b-faixa.vez', { 'data-proposta': esp },
         icone('dif'),
-        h('span', 'Proposta pela medição: pôr ', h('strong', T(proposta)), ' em 1º.'),
+        h('span', 'Proposta pela medição: pôr ', h('strong', T(proposta)), ' em 1º.', propostaMotivo ? [' ', h('span.apoio', T(propostaMotivo))] : null),
         admin ? h('div.acoes', botao('Aplicar', { classe: 'primario pequeno', 'data-acao': 'aplicar-proposta' }, decidir('aplicar')), botao('Ignorar', { classe: 'pequeno', 'data-acao': 'ignorar-proposta' }, decidir('ignorar'))) : null,
       ) : null,
-      ranking.length ? h('ol.mod-ranking', ranking.map(linha)) : h('p.apoio', 'Sem ranking medido.'),
+      blocoLider || h('p.apoio', 'Sem ranking medido.'),
+      resto.length ? h('ol.mod-ranking', resto.map(linha)) : null,
+      detFontes,
     );
   });
-  return h('div.n3b-corpo', topo, h('div.n3b-lista', cards));
+  return h('div.n3b-corpo', topo, campeoes, h('div.n3b-lista', cards));
 }
 
 // ---------- Trocas (W-47) ----------
