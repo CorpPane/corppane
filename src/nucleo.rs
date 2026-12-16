@@ -199,6 +199,7 @@ struct EstadoVivas {
 }
 
 impl EstadoVivas {
+    #[cfg(test)]
     fn ocupadas(&self) -> usize {
         self.vivas.len()
             + self

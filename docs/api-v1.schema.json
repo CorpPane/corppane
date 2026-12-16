@@ -24067,6 +24067,16 @@
               }
             }
           },
+          "502": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "503": {
             "description": "S-44: servidor.indisponivel",
             "content": {
@@ -25130,6 +25140,16 @@
           }
         ],
         "responses": {
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "401": {
             "description": "sem credencial",
             "content": {
@@ -25140,8 +25160,38 @@
               }
             }
           },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -28933,9 +28983,59 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "camada",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "origem",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ligada",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ligadas",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "401": {
             "description": "acesso.nao_autenticado (S-44)",
             "content": {
@@ -28958,6 +29058,16 @@
           },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -29356,9 +29466,38 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
           }
         ],
         "responses": {
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "401": {
             "description": "acesso.nao_autenticado (S-44)",
             "content": {
@@ -29369,8 +29508,38 @@
               }
             }
           },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -29429,6 +29598,16 @@
           },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -29676,6 +29855,16 @@
           }
         ],
         "responses": {
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "401": {
             "description": "acesso.nao_autenticado (S-44)",
             "content": {
@@ -29698,6 +29887,16 @@
           },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -29772,8 +29971,28 @@
               }
             }
           },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -29842,6 +30061,16 @@
           },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: rota prevista, ainda não ligada)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -33266,6 +33495,16 @@
           },
           "501": {
             "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {
@@ -47751,6 +47990,16 @@
       "get": {
         "summary": "Z10 (c11_rede): 501 servidor.nao_ligado",
         "responses": {
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "401": {
             "description": "acesso.nao_autenticado",
             "content": {

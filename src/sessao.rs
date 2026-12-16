@@ -9885,6 +9885,7 @@ mod testes {
             ]),
             modo_inicial: Some("default".into()),
             modo_por_opcao: None,
+            com_flag_sem_permissao: false,
             log_sessao: None,
             _repasse: None,
         };
