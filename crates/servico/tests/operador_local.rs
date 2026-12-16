@@ -5662,3 +5662,330 @@ async fn scripts_rodar_pelo_operador_5941() {
         "{r}"
     );
 }
+
+#[test]
+fn parsear_args_rotina_editar_restrito_a_modelo_e_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let arq = dir.path().join("prompt.md");
+    std::fs::write(&arq, "Revisar indicadores do dia.\n").unwrap();
+    let arq_s = arq.to_string_lossy().into_owned();
+
+    // Sem --modelo nem --prompt-arquivo/--prompt-stdin: recusa.
+    let err = cli::parsear_args(&args(&[
+        "rotina",
+        "editar",
+        "--soquete",
+        "/tmp/op.sock",
+        "--pessoa",
+        "adm@exemplo.com",
+        "--slug",
+        "minha-rotina",
+    ]))
+    .unwrap_err();
+    assert!(err.contains("--modelo"), "{err}");
+
+    // --prompt-arquivo e --prompt-stdin juntos: recusa.
+    let err = cli::parsear_args(&args(&[
+        "rotina",
+        "editar",
+        "--soquete",
+        "/tmp/op.sock",
+        "--pessoa",
+        "adm@exemplo.com",
+        "--slug",
+        "minha-rotina",
+        "--prompt-arquivo",
+        &arq_s,
+        "--prompt-stdin",
+    ]))
+    .unwrap_err();
+    assert!(err.contains("não os dois"), "{err}");
+
+    // Campos proibidos (--comando, --gate-cmd, --cron, --cwd, --prompt): recusa.
+    for (flag, val) in [
+        ("--comando", "echo x"),
+        ("--gate-cmd", "true"),
+        ("--cron", "* * * * *"),
+        ("--cwd", "/tmp"),
+        ("--prompt", "direto"),
+    ] {
+        let err = cli::parsear_args(&args(&[
+            "rotina",
+            "editar",
+            "--soquete",
+            "/tmp/op.sock",
+            "--pessoa",
+            "adm@exemplo.com",
+            "--slug",
+            "minha-rotina",
+            "--modelo",
+            "haiku",
+            flag,
+            val,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("rotina editar"), "{flag}: {err}");
+    }
+
+    // Válido com --modelo + --prompt-arquivo.
+    let op = cli::parsear_args(&args(&[
+        "rotina",
+        "editar",
+        "--soquete",
+        "/tmp/op.sock",
+        "--pessoa",
+        "adm@exemplo.com",
+        "--slug",
+        "minha-rotina",
+        "--modelo",
+        "haiku",
+        "--prompt-arquivo",
+        &arq_s,
+        "--ensaiar",
+    ]))
+    .unwrap();
+    assert_eq!(op.grupo, "rotina");
+    assert_eq!(op.acao, "editar");
+    assert!(op.ensaiar);
+    assert_eq!(op.dados["modelo"], json!("haiku"));
+    assert_eq!(op.dados["prompt"], json!("Revisar indicadores do dia.\n"));
+
+    // Válido com --prompt-stdin.
+    let op_stdin = cli::parsear_args(&args(&[
+        "rotina",
+        "editar",
+        "--soquete",
+        "/tmp/op.sock",
+        "--pessoa",
+        "adm@exemplo.com",
+        "--slug",
+        "minha-rotina",
+        "--prompt-stdin",
+    ]))
+    .unwrap();
+    assert_eq!(op_stdin.dados["prompt_stdin"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotina_editar_modelo_e_prompt_com_ensaiar_stdin_e_travas() {
+    let amb = ambiente().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora_ms = util::agora_unix() * 1000;
+
+    // Rotina de agente do admin, rotina de script do admin, e rotina de outra pessoa.
+    sqlx::query(
+        "INSERT INTO rotinas_so \
+         (email, slug, nome, descricao, modo, cron, ligada, cwd, comando, gate_cmd, prompt, modelo, area_trabalho, criado_em, atualizado_em) \
+         VALUES (?1, 'rot-agente', 'Rotina Agente', 'desc', 'agente', '0 9 * * *', 1, 'sub', '', 'true', 'Prompt original', 'sonnet', 'trabalho', ?2, ?2)",
+    )
+    .bind("adm@exemplo.com")
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rotinas_so \
+         (email, slug, nome, descricao, modo, cron, ligada, cwd, comando, gate_cmd, prompt, modelo, area_trabalho, criado_em, atualizado_em) \
+         VALUES (?1, 'rot-script', 'Rotina Script', 'desc', 'script', '0 9 * * *', 1, '', 'echo ok', '', '', '', 'trabalho', ?2, ?2)",
+    )
+    .bind("adm@exemplo.com")
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rotinas_so \
+         (email, slug, nome, descricao, modo, cron, ligada, prompt, modelo, area_trabalho, criado_em, atualizado_em) \
+         VALUES (?1, 'rot-ana', 'Rotina Ana', 'desc', 'agente', '0 9 * * *', 1, 'Prompt Ana', 'sonnet', 'trabalho', ?2, ?2)",
+    )
+    .bind("ana@exemplo.com")
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let dir_tmp = tempfile::tempdir().unwrap();
+    let arq_prompt = dir_tmp.path().join("novo-prompt.md");
+    std::fs::write(&arq_prompt, "Novo prompt vindo do arquivo.").unwrap();
+    let arq_s = arq_prompt.to_string_lossy().into_owned();
+
+    // 1. --ensaiar: confere sem alterar o banco.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["rotina", "editar"],
+            "adm@exemplo.com",
+            &[
+                "--slug",
+                "rot-agente",
+                "--modelo",
+                "haiku",
+                "--prompt-arquivo",
+                &arq_s,
+                "--ensaiar",
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["ensaio"], true, "{r}");
+    assert_eq!(r["resultado"]["muda"], true, "{r}");
+    assert_eq!(r["resultado"]["modelo_antes"], "sonnet", "{r}");
+    assert_eq!(r["resultado"]["modelo_depois"], "haiku", "{r}");
+    assert_eq!(r["resultado"]["prompt_mudou"], true, "{r}");
+    let (mod_db, prompt_db): (String, String) = sqlx::query_as(
+        "SELECT modelo, prompt FROM rotinas_so WHERE email = 'adm@exemplo.com' AND slug = 'rot-agente'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(mod_db, "sonnet");
+    assert_eq!(prompt_db, "Prompt original");
+
+    // 2. Edição real via --modelo + --prompt-arquivo: grava via ServicoRotinasSo, sela aprovação,
+    // preserva cron/cwd/gate_cmd/comando e grava trilha de auditoria `operador_local`.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["rotina", "editar"],
+            "adm@exemplo.com",
+            &[
+                "--slug",
+                "rot-agente",
+                "--modelo",
+                "haiku",
+                "--prompt-arquivo",
+                &arq_s,
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["modelo"], "haiku", "{r}");
+    assert_eq!(r["resultado"]["muda"], true, "{r}");
+
+    let (mod_db, prompt_db, cron_db, cwd_db, gate_db, selo_db): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT modelo, prompt, cron, cwd, gate_cmd, aprov_selo \
+         FROM rotinas_so WHERE email = 'adm@exemplo.com' AND slug = 'rot-agente'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(mod_db, "haiku");
+    assert_eq!(prompt_db, "Novo prompt vindo do arquivo.");
+    assert_eq!(cron_db, "0 9 * * *");
+    assert_eq!(cwd_db, "sub");
+    assert_eq!(gate_db, "true");
+    assert!(!selo_db.is_empty(), "aprovação do prompt deve ficar selada");
+
+    let vias: Vec<(String, String)> =
+        sqlx::query_as("SELECT acao, via FROM registro WHERE detalhe = 'rot-agente' ORDER BY id")
+            .fetch_all(amb.srv.banco.pool_eventos())
+            .await
+            .unwrap();
+    assert_eq!(
+        vias,
+        vec![("rotina-editar".to_owned(), "operador_local".to_owned())]
+    );
+
+    // 3. Edição via --prompt-stdin usando cli_operar_com_entrada.
+    let soq_s = amb.soquete.to_string_lossy().into_owned();
+    let (texto_stdin, ok_stdin) = tokio::task::spawn_blocking(move || {
+        let a = args(&[
+            "rotina",
+            "editar",
+            "--soquete",
+            &soq_s,
+            "--pessoa",
+            "adm@exemplo.com",
+            "--slug",
+            "rot-agente",
+            "--prompt-stdin",
+            "--json",
+        ]);
+        let mut cursor = std::io::Cursor::new(b"Prompt atualizado pelo stdin.".to_vec());
+        cli::cli_operar_com_entrada(&a, &mut cursor)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(ok_stdin, "{texto_stdin}");
+    let prompt_depois_stdin: String = sqlx::query_scalar(
+        "SELECT prompt FROM rotinas_so WHERE email = 'adm@exemplo.com' AND slug = 'rot-agente'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(prompt_depois_stdin, "Prompt atualizado pelo stdin.");
+
+    // 4. Trava do servidor contra campo proibido no JSON bruto do soquete.
+    let resp_proibido = cli::pedir(
+        &amb.soquete,
+        &json!({
+            "v": 1,
+            "grupo": "rotina",
+            "acao": "editar",
+            "pessoa": "adm@exemplo.com",
+            "ensaiar": false,
+            "dados": {
+                "slug": "rot-agente",
+                "modelo": "sonnet",
+                "comando": "rm -rf /",
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_proibido["ok"], false, "{resp_proibido}");
+    assert_eq!(resp_proibido["status"], 400, "{resp_proibido}");
+
+    // 5. Rotina de modo script é recusada com 409.
+    let r_script = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["rotina", "editar"],
+            "adm@exemplo.com",
+            &["--slug", "rot-script", "--modelo", "haiku"],
+        ),
+    )
+    .await;
+    assert_eq!(r_script["ok"], false, "{r_script}");
+    assert_eq!(r_script["status"], 409, "{r_script}");
+    assert_eq!(
+        r_script["erro"]["codigo"], "rotina.modo_incompativel",
+        "{r_script}"
+    );
+
+    // 6. Rotina de outra pessoa retorna 404 e não muda.
+    let r_outra = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["rotina", "editar"],
+            "adm@exemplo.com",
+            &["--slug", "rot-ana", "--modelo", "haiku"],
+        ),
+    )
+    .await;
+    assert_eq!(r_outra["ok"], false, "{r_outra}");
+    assert_eq!(r_outra["status"], 404, "{r_outra}");
+    let mod_ana: String = sqlx::query_scalar(
+        "SELECT modelo FROM rotinas_so WHERE email = 'ana@exemplo.com' AND slug = 'rot-ana'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(mod_ana, "sonnet");
+}

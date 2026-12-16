@@ -804,6 +804,10 @@ permitir_sempre_persiste = true               # conservador (M12-02: CLI nem ofe
 # Leo (15/12/2026): "sem permissão" em todo agente. O agente roda no modo base e o motor
 # aprova sozinho todo pedido de permissão (src/sessao.rs, nova_permissao); só abre com sem_permissao na política.
 modo_sem_permissao_pelo_motor = { id = "sem-permissao", base = "default", nome = "Sem permissão" }
+# Acesso livre às pastas permitidas na política local (ex.: raiz da área de trabalho) quando a sessão abre numa subpasta,
+# e bypass nativo no processo apenas quando a sessão está em `sem_permissao` liberado na política.
+flag_pasta_adicional = "--add-dir"
+flag_sem_permissao = "--dangerously-skip-permissions"
 # flag_log_sessao omitida em sessões contínuas (M12-07: CLI não abre com O_APPEND e grava e-mail no log; C12-05.2)
 config_perfil_json = { caminho = ".gemini/antigravity-cli/settings.json", valores = { useG1Credits = false } }
 comando_uso = { executavel = "antigravity", argumentos = ["--print", "/usage", "--output-format", "json", "--disable-telemetry"] }

@@ -3311,7 +3311,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-leitor-md.js",
-        "4be0cfd21a5051c52e21370b2a0ad30b74e316a67936cc86f656887c53e98f7e",
+        "5c2d49d11883360dde22a969a0695cd34699b879cebfc3a72c32948f86e052d5",
     ),
     (
         "ativos/js/lazy/n3a-leituras.js",

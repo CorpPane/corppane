@@ -23,6 +23,7 @@
 //! | grupo / ação | campos | miolo |
 //! |---|---|---|
 //! | `rotina pausar`, `rotina ligar` | `--slug` | `autorizar_objeto` + `ServicoRotinasSo::alternar` (religar zera as falhas e grava o marco `religada`) |
+//! | `rotina editar` | `--slug [--modelo <m>] [--prompt-arquivo <arq> \| --prompt-stdin]` | `operador_agenda::rotina_editar`: `autorizar_objeto` + `ServicoRotinasSo::editar_com_origem`, restrito a `modelo` e/ou `prompt` em rotinas `agente` |
 //! | `conta importar` | `--provedor --no --caminho --apelido --escopo [--risco-aceito]` | `agentes_rotas_extra::{conferir_no_importacao, conferir_risco_e_teto_importacao, efetivar_importacao}` |
 //! | `conta adotar` | `--no --perfil --apelido --escopo [--risco-aceito]` | `agentes_rotas_extra::{conferir_no_adocao, conferir_perfil_e_limites_adocao, efetivar_adocao}` |
 //! | `conta pausar`, `conta ligar` | `--conta` | `agentes_rotas::efetivar_pausa_conta` (o `PATCH .../contas/{id}` com só `pausada`) |
@@ -78,6 +79,8 @@ pub const ORIGEM: &str = "operador_local";
 const PEDIDO_MAX: usize = 256 * 1024;
 /// Teto do arquivo de `--manifesto` (o mesmo do C4).
 const MANIFESTO_MAX: u64 = 64 * 1024;
+/// Teto do prompt lido de `--prompt-arquivo` ou `--prompt-stdin` (o domínio limita a 15.000 chars).
+const PROMPT_MAX: u64 = 64 * 1024;
 /// Prazo para o pedido chegar depois de conectar.
 const PRAZO_LEITURA: Duration = Duration::from_secs(10);
 /// Prazo total de uma ação: importar (30 s) + conferir (25 s) + até 4 remoções do perfil
@@ -105,6 +108,7 @@ pub const USO_OPERAR: &str = "uso:
   servico operar <grupo> <ação> (--config <arquivo.toml> | --soquete <caminho>) --pessoa <id> [campos] [--ensaiar] [--json]
 
   servico operar rotina pausar|ligar --slug <slug>
+  servico operar rotina editar --slug <slug> [--modelo <modelo>] [--prompt-arquivo <caminho> | --prompt-stdin]
   servico operar conta importar --provedor <claude|antigravity> --no <no_id> --caminho <pasta> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
   servico operar conta adotar --no <no_id> --perfil <perfil> --apelido <apelido> --escopo <pessoal|time> [--risco-aceito]
   servico operar scripts aprovar (--item <item_id> | --lote <0-3>)
@@ -330,6 +334,12 @@ async fn auditar(srv: &Arc<Srv>, pedido: &Value, r: Result<&Value, &ErroApi>) {
         let resumo = format!("sha256:{}", util::sha256_hex(m.as_bytes()));
         o.insert("manifesto".to_owned(), json!(resumo));
     }
+    if let Some(o) = dados.as_object_mut()
+        && let Some(p) = o.get("prompt").and_then(Value::as_str)
+    {
+        let resumo = format!("sha256:{}", util::sha256_hex(p.as_bytes()));
+        o.insert("prompt".to_owned(), json!(resumo));
+    }
     let (resultado, codigo) = match r {
         Ok(_) => ("ok", String::new()),
         Err(e) => ("recusado", e.codigo.clone()),
@@ -442,8 +452,10 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         .to_ascii_lowercase();
     let conhecida = matches!(
         (grupo, acao),
-        ("rotina", "pausar" | "ligar" | "webhook" | "rodar")
-            | ("app", "publicar" | "tarefas" | "parar" | "acessos")
+        (
+            "rotina",
+            "pausar" | "ligar" | "webhook" | "rodar" | "editar"
+        ) | ("app", "publicar" | "tarefas" | "parar" | "acessos")
             | ("hospedagem", "configurar")
             | ("publicado", "criar" | "ligar" | "desligar" | "republicar")
             | (
@@ -472,6 +484,9 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
     match (grupo, acao) {
         ("rotina", "webhook") => {
             crate::operador_agenda::rotina_webhook(srv, &p.pessoa, dados, ensaiar).await
+        }
+        ("rotina", "editar") => {
+            crate::operador_agenda::rotina_editar(srv, &p, dados, ensaiar).await
         }
         ("app", "tarefas") => app_tarefas(srv, &p, dados, ensaiar).await,
         ("app", "parar") => {
@@ -1003,6 +1018,7 @@ const CAMPOS_BOOLEANOS: &[&str] = &[
     "substituir",
     "limpar",
     "palco-liberado",
+    "prompt-stdin",
 ];
 
 /// Teto do valor lido da entrada padrão em `cofre gravar` (o C5 aceita até 8 KiB numa linha).
@@ -1068,6 +1084,44 @@ fn ler_manifesto(caminho: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("--manifesto {caminho}: não é UTF-8"))
 }
 
+/// Lê o prompt de `--prompt-arquivo` (até 64 KiB, UTF-8, não vazio).
+fn ler_prompt_arquivo(caminho: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(caminho).map_err(|e| format!("--prompt-arquivo {caminho}: {e}"))?;
+    let mut bytes = Vec::new();
+    f.take(PROMPT_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--prompt-arquivo {caminho}: {e}"))?;
+    if bytes.len() as u64 > PROMPT_MAX {
+        return Err(format!("--prompt-arquivo {caminho}: maior que 64 KiB"));
+    }
+    let texto =
+        String::from_utf8(bytes).map_err(|_| format!("--prompt-arquivo {caminho}: não é UTF-8"))?;
+    if texto.trim().is_empty() {
+        return Err(format!("--prompt-arquivo {caminho}: arquivo vazio"));
+    }
+    Ok(texto)
+}
+
+/// Lê o prompt de `--prompt-stdin` (até 64 KiB, UTF-8, não vazio).
+pub fn ler_prompt_da_entrada(entrada: &mut dyn std::io::Read) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    entrada
+        .take(PROMPT_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("ler o prompt da entrada padrão: {}", e.kind()))?;
+    if bytes.len() as u64 > PROMPT_MAX {
+        return Err("rotina editar: prompt maior que 64 KiB.".to_owned());
+    }
+    let texto = String::from_utf8(bytes)
+        .map_err(|_| "rotina editar: o prompt na entrada padrão não é UTF-8.".to_owned())?;
+    if texto.trim().is_empty() {
+        return Err("rotina editar: --prompt-stdin recebeu entrada vazia.".to_owned());
+    }
+    Ok(texto)
+}
+
 /// Lê os argumentos (depois de `operar`): `<grupo> <ação> --flags…`.
 pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
     let mut op = OpcoesOperar::default();
@@ -1091,6 +1145,7 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
             _ => return Err(format!("app tarefas: ligar ou desligar.\n{USO_OPERAR}")),
         }
     }
+    let mut teve_prompt_arquivo = false;
     while i < args.len() {
         let flag = args[i].as_str();
         let Some(nome) = flag.strip_prefix("--") else {
@@ -1126,6 +1181,21 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
                         op.dados
                             .insert("manifesto".to_owned(), Value::String(ler_manifesto(valor)?));
                     }
+                    "prompt-arquivo" => {
+                        if teve_prompt_arquivo || op.dados.contains_key("prompt") {
+                            return Err(format!("{flag} repetido.\n{USO_OPERAR}"));
+                        }
+                        teve_prompt_arquivo = true;
+                        op.dados.insert(
+                            "prompt".to_owned(),
+                            Value::String(ler_prompt_arquivo(valor)?),
+                        );
+                    }
+                    "prompt" if op.grupo == "rotina" && op.acao == "editar" => {
+                        return Err(format!(
+                            "rotina editar: use --prompt-arquivo <caminho> ou --prompt-stdin (não --prompt).\n{USO_OPERAR}"
+                        ));
+                    }
                     _ => {
                         let chave = n.replace('-', "_");
                         if op.dados.contains_key(&chave) {
@@ -1137,6 +1207,30 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
             }
         }
         i += 1;
+    }
+    if op.grupo == "rotina" && op.acao == "editar" {
+        let prompt_stdin = op.dados.get("prompt_stdin") == Some(&Value::Bool(true));
+        if teve_prompt_arquivo && prompt_stdin {
+            return Err(format!(
+                "rotina editar: use --prompt-arquivo ou --prompt-stdin, não os dois.\n{USO_OPERAR}"
+            ));
+        }
+        for chave in op.dados.keys() {
+            if !matches!(
+                chave.as_str(),
+                "slug" | "modelo" | "prompt" | "prompt_stdin"
+            ) {
+                return Err(format!(
+                    "rotina editar não aceita --{}: use apenas --slug, --modelo e --prompt-arquivo|--prompt-stdin.\n{USO_OPERAR}",
+                    chave.replace('_', "-")
+                ));
+            }
+        }
+        if !op.dados.contains_key("modelo") && !teve_prompt_arquivo && !prompt_stdin {
+            return Err(format!(
+                "rotina editar: informe --modelo e/ou --prompt-arquivo|--prompt-stdin.\n{USO_OPERAR}"
+            ));
+        }
     }
     if op.config.is_some() == op.soquete.is_some() {
         return Err(format!(
@@ -1220,22 +1314,41 @@ pub fn cli_operar(args: &[String]) -> Result<(String, bool), String> {
         && args.get(1).map(String::as_str) == Some("gravar")
         && std::io::stdin().is_terminal()
     {
-        return cli_operar_com_valor(args, ler_valor_do_terminal);
+        return cli_operar_com_leitores(args, ler_valor_do_terminal, || {
+            Err("rotina editar não usa leitura sem eco.".to_owned())
+        });
     }
     cli_operar_com_entrada(args, &mut std::io::stdin().lock())
 }
 
-/// [`cli_operar`] com a entrada padrão trocável (os testes passam o valor por aqui).
+/// [`cli_operar`] com a entrada padrão trocável (os testes passam o valor ou o prompt por aqui).
 pub fn cli_operar_com_entrada(
     args: &[String],
     entrada: &mut dyn std::io::Read,
 ) -> Result<(String, bool), String> {
-    cli_operar_com_valor(args, || ler_valor_da_entrada(entrada))
+    let op = parsear_args(args)?;
+    let prompt_stdin = op.grupo == "rotina"
+        && op.acao == "editar"
+        && op.dados.get("prompt_stdin") == Some(&Value::Bool(true));
+    if prompt_stdin {
+        let prompt = ler_prompt_da_entrada(entrada)?;
+        return cli_operar_com_leitores(
+            args,
+            || Err("cofre gravar não usa leitura de prompt.".to_owned()),
+            || Ok(prompt),
+        );
+    }
+    cli_operar_com_leitores(
+        args,
+        || ler_valor_da_entrada(entrada),
+        || Err("rotina editar: falta --prompt-stdin.".to_owned()),
+    )
 }
 
-fn cli_operar_com_valor(
+fn cli_operar_com_leitores(
     args: &[String],
     ler_valor: impl FnOnce() -> Result<Zeroizing<String>, String>,
+    ler_prompt: impl FnOnce() -> Result<String, String>,
 ) -> Result<(String, bool), String> {
     let op = parsear_args(args)?;
     let soquete = match (&op.soquete, &op.config) {
@@ -1251,6 +1364,16 @@ fn cli_operar_com_valor(
     if op.grupo == "cofre" && op.acao == "gravar" {
         let valor = ler_valor()?;
         pedido["dados"]["valor"] = Value::String(valor.as_str().to_owned());
+    }
+    if op.grupo == "rotina"
+        && op.acao == "editar"
+        && op.dados.get("prompt_stdin") == Some(&Value::Bool(true))
+    {
+        let prompt = ler_prompt()?;
+        if let Some(d) = pedido["dados"].as_object_mut() {
+            d.remove("prompt_stdin");
+            d.insert("prompt".to_owned(), Value::String(prompt));
+        }
     }
     let r = rt.block_on(pedir(&soquete, &pedido));
     apagar_valor(&mut pedido);

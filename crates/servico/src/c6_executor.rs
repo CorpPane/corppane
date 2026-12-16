@@ -1919,7 +1919,6 @@ async fn app_esta_publicando(nucleo: &NucleoDominio, item: &ItemAgendaRegistro) 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// : e-mail da pessoa dona do item (`agenda_itens.pessoa`, que é o id da pessoa ou o
 /// próprio e-mail), só se a conta está `ativa`. Conta inativa ou ausente: `None`, e o script fica
 /// sem `NUCLEO_EMAIL` (não age em nome de ninguém).
@@ -1937,7 +1936,9 @@ async fn email_do_dono_ativo(nucleo: &NucleoDominio, pessoa: &str) -> Option<Str
     .await
     .ok()
     .flatten();
-    email.filter(|e| e.contains('@') && !e.contains('\0'))
+    email
+        .map(|e| e.trim().to_owned())
+        .filter(|e| e.contains('@') && !e.contains('\0'))
 }
 
 #[allow(clippy::too_many_arguments)]

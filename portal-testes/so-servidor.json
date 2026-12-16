@@ -1090,6 +1090,10 @@
       "dono": "n3a_por_ti"
     },
     {
+      "op": "GET /api/v1/nos/{no}/metricas",
+      "dono": "nos_metricas"
+    },
+    {
       "op": "DELETE /api/v1/areas/{area}/nuvem/politicas/{id}",
       "dono": "nuvem_rotas"
     },

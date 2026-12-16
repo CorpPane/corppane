@@ -962,3 +962,184 @@ pub(crate) async fn rotina_webhook(
         "aviso": "Token mostrado só agora. Rodar de novo gera outro e invalida este.",
     }))
 }
+
+/// Teto de caracteres do prompt aceito por `rotinas_so::validar_campos_texto_rotina`.
+const MAX_PROMPT_ROTINA_CHARS: usize = 15_000;
+
+/// `rotina editar --slug <slug> [--modelo <modelo>] [--prompt-arquivo <caminho> | --prompt-stdin] [--ensaiar]`
+/// (Onda 3B): edita **apenas** `modelo` e/ou `prompt` de uma rotina de modo `agente`
+/// pelo miolo real do domínio (`ServicoRotinasSo::editar_com_origem`), sem SQL cru.
+///
+/// Nunca altera `comando`, `gate_cmd`, `cron`, `cwd` ou qualquer outro campo da rotina.
+/// Mantém a coerência com o disparo C6 (`agenda_itens.rotina_so_id` lê `prompt` e `modelo` direto
+/// de `rotinas_so` a cada disparo) e grava auditoria `rotina-editar` com `via = "operador_local"`.
+pub(crate) async fn rotina_editar(
+    srv: &Arc<Srv>,
+    p: &crate::operador_local::PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let Some(obj) = dados.as_object() else {
+        return Err(ErroApi::invalido("Campo dados ausente."));
+    };
+    for chave in obj.keys() {
+        if !matches!(chave.as_str(), "slug" | "modelo" | "prompt") {
+            return Err(ErroApi::invalido(&format!(
+                "rotina editar permite apenas slug, modelo e prompt; campo '{chave}' não é permitido."
+            )));
+        }
+    }
+    let slug = obj
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/slug"))?;
+
+    let modelo = match obj.get("modelo") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_owned()),
+        Some(_) => return Err(crate::agentes_contas::erro_campo_invalido("/modelo")),
+    };
+    let prompt = match obj.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let limpo = s.trim().to_owned();
+            if limpo.is_empty() {
+                return Err(ErroApi::invalido(
+                    "O prompt não pode ser vazio em rotina de agente.",
+                ));
+            }
+            if limpo.chars().count() > MAX_PROMPT_ROTINA_CHARS {
+                return Err(ErroApi::invalido(&format!(
+                    "Prompt da rotina excede {MAX_PROMPT_ROTINA_CHARS} caracteres."
+                )));
+            }
+            Some(limpo)
+        }
+        Some(_) => return Err(crate::agentes_contas::erro_campo_invalido("/prompt")),
+    };
+    if modelo.is_none() && prompt.is_none() {
+        return Err(ErroApi::invalido(
+            "Informe --modelo e/ou --prompt-arquivo|--prompt-stdin.",
+        ));
+    }
+
+    let (st, ch) = crate::operador_local::chamador_operador(srv, p)?;
+    ch.exigir_tela_com_login("Editar rotina")?;
+
+    let rotina = st
+        .nucleo
+        .rotinas_so
+        .buscar_rotina_por_slug(&ch.email, slug)
+        .await
+        .map_err(crate::nucleo::recusa_para_erro)?
+        .ok_or_else(|| {
+            ErroApi::novo(
+                404,
+                "rotina.nao_encontrada",
+                "Rotina não encontrada para esta pessoa.",
+                false,
+            )
+        })?;
+    crate::nucleo::rotas_api::autorizar_objeto(
+        &st,
+        &ch,
+        crate::nucleo::rotas_api::ObjetoOrq::Rotina,
+        rotina.id,
+        true,
+    )
+    .await?;
+
+    if rotina.modo != "agente" {
+        return Err(ErroApi::novo(
+            409,
+            "rotina.modo_incompativel",
+            "rotina editar (modelo/prompt) só se aplica a rotinas de modo 'agente'.",
+            false,
+        )
+        .com_detalhes(json!({ "slug": rotina.slug, "modo": rotina.modo })));
+    }
+
+    let pessoa_agenda = ch.como_pessoa_agenda();
+    if let Some(ref m) = modelo {
+        st.nucleo
+            .rotinas_so
+            .conferir_modelo_rotina(&pessoa_agenda, m)
+            .await
+            .map_err(crate::nucleo::recusa_para_erro)?;
+    }
+
+    let modelo_depois = modelo.as_deref().unwrap_or(&rotina.modelo);
+    let prompt_depois = prompt.as_deref().unwrap_or(&rotina.prompt);
+    let modelo_mudou = modelo_depois != rotina.modelo;
+    let prompt_mudou = prompt_depois != rotina.prompt;
+    let muda = modelo_mudou || prompt_mudou;
+    let soltaria_conversa = modelo_mudou && rotina.conversa_id.is_some();
+    let sha_antes = crate::util::sha256_hex(rotina.prompt.as_bytes());
+    let sha_depois = crate::util::sha256_hex(prompt_depois.as_bytes());
+
+    let item_c6_id = st
+        .nucleo
+        .c6
+        .obter_item_por_slug(&p.pessoa, FonteAgenda::RotinaAgente, slug)
+        .await
+        .map_err(erro_c6)?
+        .filter(|i| i.rotina_so_id == Some(rotina.id))
+        .map(|i| i.id);
+
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "rotina": {
+                "id": rotina.id,
+                "slug": rotina.slug,
+                "modo": rotina.modo,
+            },
+            "item_c6_id": item_c6_id,
+            "modelo_antes": rotina.modelo,
+            "modelo_depois": modelo_depois,
+            "prompt_mudou": prompt_mudou,
+            "prompt_sha256_antes": sha_antes,
+            "prompt_sha256_depois": sha_depois,
+            "prompt_bytes_depois": prompt_depois.len(),
+            "soltaria_conversa": soltaria_conversa,
+            "muda": muda,
+        }));
+    }
+
+    let ent = nucleo_agenda::rotinas_so::EntradaEditarRotina {
+        modelo: modelo.clone(),
+        prompt: prompt.clone(),
+        esperado_atualizado_em: Some(rotina.atualizado_em),
+        ..Default::default()
+    };
+    let (soltou_conversa, pendencias) = st
+        .nucleo
+        .rotinas_so
+        .editar_com_origem(
+            &pessoa_agenda,
+            rotina.id,
+            &ent,
+            crate::nucleo::agora_ms(),
+            Some(crate::operador_local::ORIGEM),
+        )
+        .await
+        .map_err(crate::nucleo::recusa_para_erro)?;
+
+    Ok(json!({
+        "ok": true,
+        "rotina": {
+            "id": rotina.id,
+            "slug": rotina.slug,
+        },
+        "item_c6_id": item_c6_id,
+        "modelo": modelo_depois,
+        "prompt_sha256": sha_depois,
+        "prompt_bytes": prompt_depois.len(),
+        "soltou_conversa": soltou_conversa,
+        "pendencias": pendencias,
+        "muda": muda,
+    }))
+}

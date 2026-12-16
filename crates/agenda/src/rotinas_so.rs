@@ -3912,12 +3912,38 @@ impl ServicoRotinasSo {
         Ok(())
     }
 
+    /// Valida o modelo opcional de uma rotina de agente contra a sintaxe e o catálogo da conta
+    /// (mesma conferência de [`Self::editar`]), sem gravar nada.
+    pub async fn conferir_modelo_rotina(
+        &self,
+        p: &PessoaAgenda,
+        modelo: &str,
+    ) -> Result<(), Recusa> {
+        let limpo = modelo.trim();
+        validar_modelo_opcional(limpo)?;
+        if !limpo.is_empty() {
+            self.host.conferir_tarefa(&p.usuario, limpo, "").await?;
+        }
+        Ok(())
+    }
+
     pub async fn editar(
         &self,
         p: &PessoaAgenda,
         id: i64,
         d: &EntradaEditarRotina,
         agora_ms: i64,
+    ) -> Result<(bool, Vec<String>), Recusa> {
+        self.editar_com_origem(p, id, d, agora_ms, None).await
+    }
+
+    pub async fn editar_com_origem(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        d: &EntradaEditarRotina,
+        agora_ms: i64,
+        origem: Option<&str>,
     ) -> Result<(bool, Vec<String>), Recusa> {
         if !p.tela_com_login() {
             return Err(Recusa::proibido(
@@ -4312,7 +4338,7 @@ impl ServicoRotinasSo {
         };
         self.anotar(
             &p.email,
-            p.via_efetiva(),
+            origem.unwrap_or_else(|| p.via_efetiva()),
             "rotina-editar",
             &r.id.to_string(),
             &r.slug,

@@ -3216,6 +3216,126 @@
         }
       }
     },
+    "/api/v1/nos/{no}/metricas": {
+      "get": {
+        "summary": "Telemetria ao vivo e histórico de 7 dias do nó (Fatia 3, #2383)",
+        "parameters": [
+          {
+            "name": "no",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "janela",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d"
+              ],
+              "default": "7d",
+              "description": "24h ou 7d (padrão 7d)"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "no": {
+                      "type": "string"
+                    },
+                    "janela": {
+                      "type": "string"
+                    },
+                    "atual": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "pontos": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "no",
+                    "janela",
+                    "pontos"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nos/{no}/sondar": {
       "post": {
         "summary": "C-18, S-22: agente.sondar (dono ou autorizados)",
@@ -7622,6 +7742,16 @@
           },
           "404": {
             "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "nuvem.vinculo_em_erro",
             "content": {
               "application/json": {
                 "schema": {
@@ -35093,6 +35223,16 @@
               }
             }
           },
+          "404": {
+            "description": "agenda.item_nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "503": {
             "description": "S-44: servidor.indisponivel",
             "content": {
@@ -36196,6 +36336,16 @@
               }
             }
           },
+          "404": {
+            "description": "agenda.item_nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "503": {
             "description": "S-44: servidor.indisponivel",
             "content": {
@@ -36990,6 +37140,16 @@
               }
             }
           },
+          "404": {
+            "description": "agenda.item_nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "503": {
             "description": "S-44: servidor.indisponivel",
             "content": {
@@ -37199,6 +37359,16 @@
           },
           "403": {
             "description": "Nível 3 (auth.*)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agenda.item_nao_encontrado",
             "content": {
               "application/json": {
                 "schema": {
@@ -39194,6 +39364,16 @@
           },
           "403": {
             "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "agenda.item_nao_encontrado",
             "content": {
               "application/json": {
                 "schema": {
@@ -65855,8 +66035,8 @@
               }
             }
           },
-          "503": {
-            "description": "S-44: servidor.indisponivel",
+          "429": {
+            "description": "plugin.inspecao_limite (10 por pessoa em 10 min) { retry_after_s }, plugin.estagio_limite (3 estágios vivos por pessoa) { maximo }",
             "content": {
               "application/json": {
                 "schema": {
@@ -65865,8 +66045,8 @@
               }
             }
           },
-          "429": {
-            "description": "plugin.inspecao_limite (10 por pessoa em 10 min) { retry_after_s }, plugin.estagio_limite (3 estágios vivos por pessoa) { maximo }",
+          "503": {
+            "description": "S-44: servidor.indisponivel",
             "content": {
               "application/json": {
                 "schema": {
@@ -66527,8 +66707,8 @@
               }
             }
           },
-          "409": {
-            "description": "pedido em voo com a mesma Idempotency-Key",
+          "404": {
+            "description": "plugin.concessao_inexistente",
             "content": {
               "application/json": {
                 "schema": {
@@ -66537,8 +66717,8 @@
               }
             }
           },
-          "404": {
-            "description": "plugin.concessao_inexistente",
+          "409": {
+            "description": "pedido em voo com a mesma Idempotency-Key",
             "content": {
               "application/json": {
                 "schema": {
@@ -66793,6 +66973,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "plugin.sem_acesso, plugin.desligado, plugin.desligado_na_instalacao { nivel }, serviço, acesso.somente_apps, fora da área",
             "content": {
@@ -66815,16 +67005,6 @@
           },
           "429": {
             "description": "plugin.bilhete_limite { retry_after_s }",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -66888,8 +67068,8 @@
               }
             }
           },
-          "403": {
-            "description": "serviço, acesso.somente_apps, fora da área",
+          "401": {
+            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -66898,8 +67078,8 @@
               }
             }
           },
-          "401": {
-            "description": "sem credencial",
+          "403": {
+            "description": "serviço, acesso.somente_apps, fora da área",
             "content": {
               "application/json": {
                 "schema": {
@@ -66953,6 +67133,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "serviço, acesso.somente_apps, fora da área",
             "content": {
@@ -66965,16 +67155,6 @@
           },
           "404": {
             "description": "plugin.rascunho_inexistente (inexistente ou de outra pessoa, mesma resposta)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67211,6 +67391,16 @@
               }
             }
           },
+          "401": {
+            "description": "sem credencial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "403": {
             "description": "serviço, acesso.somente_apps",
             "content": {
@@ -67233,16 +67423,6 @@
           },
           "409": {
             "description": "plugin.rascunho_resolvido { estado }",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67286,8 +67466,8 @@
               }
             }
           },
-          "403": {
-            "description": "não é administrador, serviço, acesso.somente_apps",
+          "401": {
+            "description": "sem credencial",
             "content": {
               "application/json": {
                 "schema": {
@@ -67296,8 +67476,8 @@
               }
             }
           },
-          "401": {
-            "description": "sem credencial",
+          "403": {
+            "description": "não é administrador, serviço, acesso.somente_apps",
             "content": {
               "application/json": {
                 "schema": {

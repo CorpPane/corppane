@@ -1,5 +1,5 @@
 // Leitor integrado de Markdown/código em memória (lazy, 0 B na Faixa 1).
-// CSP C-8 / Trusted Types: apenas h(), document.createElement e textContent; zero innerHTML ou estilo inline.
+// CSP C-8 / Trusted Types: apenas h(), document.createElement e textContent; zero inserção de HTML cru ou estilo inline.
 
 import { h, botao, limpar } from '../dom.js';
 import { avisar } from '../dialogos.js';

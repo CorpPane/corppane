@@ -438,6 +438,16 @@ pub struct OpcoesSessao {
     /// Leo: modo "sem permissão" feito pelo motor (ver [`ModoSemPermissaoMotor`]).
     #[serde(default)]
     pub modo_sem_permissao_pelo_motor: Option<ModoSemPermissaoMotor>,
+    /// Flag repetível da CLI para adicionar diretórios permitidos pela política local ao
+    /// workspace do agente no spawn (ex.: `--add-dir` no Antigravity), quando a sessão abre
+    /// numa subpasta dentro de `politica.pastas_permitidas`.
+    #[serde(default)]
+    pub flag_pasta_adicional: Option<String>,
+    /// Flag da CLI para auto-aprovar ferramentas no próprio agente (ex.:
+    /// `--dangerously-skip-permissions` no Antigravity), injetada no spawn SOMENTE quando a
+    /// sessão está em `ClasseModo::SemPermissao` e a política local libera `sem_permissao`.
+    #[serde(default)]
+    pub flag_sem_permissao: Option<String>,
     /// P-23: chave do `_meta` do `usage_update` em que o agente diz o
     /// modelo da resposta. Sem ela, o `uso` não traz modelo.
     #[serde(default)]
@@ -723,6 +733,32 @@ impl Tabela {
                             e.id, v.base
                         ));
                     }
+                }
+            }
+            if let Some(ref f) = e.sessao.flag_pasta_adicional {
+                if !f.starts_with('-')
+                    || f.len() < 2
+                    || f.chars().any(char::is_whitespace)
+                    || matches!(
+                        f.as_str(),
+                        "--dangerously-skip-permissions"
+                            | "--allow-dangerously-skip-permissions"
+                            | "--yolo"
+                            | "--trust"
+                    )
+                {
+                    return errado(format!("{}: flag_pasta_adicional inválida ({f:?})", e.id));
+                }
+            }
+            if let Some(ref f) = e.sessao.flag_sem_permissao {
+                if !f.starts_with('-') || f.len() < 2 || f.chars().any(char::is_whitespace) {
+                    return errado(format!("{}: flag_sem_permissao inválida ({f:?})", e.id));
+                }
+                if !e.modos.values().any(|c| *c == ClasseModo::SemPermissao) {
+                    return errado(format!(
+                        "{}: flag_sem_permissao declarada sem modo de classe sem_permissao",
+                        e.id
+                    ));
                 }
             }
             if !e.credenciais.pastas_extras.is_empty() && !tem_pasta_perfil {
@@ -1570,6 +1606,27 @@ mod testes {
         let ruim =
             TABELA_EMBUTIDA.replacen("desligada = \"o modo", "desligada = \" \"\n# \"o modo", 1);
         assert!(Tabela::ler(&ruim).is_err());
+        // flag_pasta_adicional inválida ou tentando disfarçar bypass.
+        for ruim_flag in [
+            "flag_pasta_adicional = \"add-dir\"",
+            "flag_pasta_adicional = \"--add dir\"",
+            "flag_pasta_adicional = \"--dangerously-skip-permissions\"",
+            "flag_pasta_adicional = \"--yolo\"",
+        ] {
+            let ruim = TABELA_EMBUTIDA.replace("flag_pasta_adicional = \"--add-dir\"", ruim_flag);
+            assert!(Tabela::ler(&ruim).is_err(), "{ruim_flag}");
+        }
+        // flag_sem_permissao inválida.
+        for ruim_flag in [
+            "flag_sem_permissao = \"dangerously-skip-permissions\"",
+            "flag_sem_permissao = \"--skip perm\"",
+        ] {
+            let ruim = TABELA_EMBUTIDA.replace(
+                "flag_sem_permissao = \"--dangerously-skip-permissions\"",
+                ruim_flag,
+            );
+            assert!(Tabela::ler(&ruim).is_err(), "{ruim_flag}");
+        }
     }
 
     #[test]
@@ -1617,6 +1674,11 @@ mod testes {
         );
         assert_eq!(a.modo_no_agente("sem-permissao"), "default");
         assert_eq!(a.modo_no_agente("plan"), "plan");
+        assert_eq!(a.sessao.flag_pasta_adicional.as_deref(), Some("--add-dir"));
+        assert_eq!(
+            a.sessao.flag_sem_permissao.as_deref(),
+            Some("--dangerously-skip-permissions")
+        );
         assert_eq!(
             a.ambiente
                 .fixar

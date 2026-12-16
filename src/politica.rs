@@ -275,6 +275,11 @@ impl Politica {
             .any(|b| caminhos::dentro_de(b, real))
     }
 
+    /// Pastas permitidas resolvidas pelo caminho real (`M-12`).
+    pub fn pastas_permitidas_reais(&self) -> &[PathBuf] {
+        &self.pastas_reais
+    }
+
     /// EP10-07 / C10-25.3: exige `permitir_perfis_geridos = true`.
     pub fn exigir_perfis_geridos(&self) -> Result<(), Erro> {
         if self.regras.permitir_perfis_geridos {

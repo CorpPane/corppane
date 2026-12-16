@@ -2841,3 +2841,110 @@ async fn r2_script_desliga_na_quinta_falha_seguida() {
         0
     );
 }
+
+/// Onda 3B: `NUCLEO_EMAIL` só é injetado quando a conta dona em `auth_contas` está
+/// `ativa`, e jamais pode ser sobrescrito via `env_nao_secreto` (prefixo `NUCLEO_*` bloqueado).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_nucleo_email_conta_inativa_e_bloqueio_sobrescrita() {
+    // 1. Tentativa de injetar NUCLEO_EMAIL em env_nao_secreto é recusada pela validação.
+    let mut env_forjado = BTreeMap::new();
+    env_forjado.insert("NUCLEO_EMAIL".to_owned(), "falso@exemplo.com".to_owned());
+    assert!(
+        nucleo_agenda::c6::execucao::validar_env_nao_secreto(&env_forjado).is_err(),
+        "NUCLEO_EMAIL não pode ser aceito em env_nao_secreto"
+    );
+
+    // 2. Com conta dona suspensa em auth_contas, o script não recebe NUCLEO_EMAIL.
+    let amb = subir_a6().await;
+    let t = agora_s();
+    let scr = criar_item_novo(
+        &amb,
+        FonteAgenda::Script,
+        "script-email-inativa",
+        DonoMotor::Novo,
+        Some(t - 10),
+    )
+    .await;
+    salvar_e_aprovar_script(
+        &amb,
+        NovoScriptC6 {
+            item_id: scr.id.clone(),
+            modo_exec: ModoExecScript::Shell,
+            executavel: String::new(),
+            args: Vec::new(),
+            comando_shell: "printf 'EMAIL=%s\\n' \"${NUCLEO_EMAIL:-ausente}\"".to_owned(),
+            cwd_rel: String::new(),
+            env_nao_secreto: BTreeMap::new(),
+            chaves_refs: Vec::new(),
+            codigo_vazia: None,
+        },
+    )
+    .await;
+
+    // Mantém um segundo administrador ativo para respeitar o gatilho `conta.ultimo_administrador`
+    // ao suspender a conta dona `adm`.
+    sqlx::query(
+        "INSERT INTO auth_contas \
+         (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, senha_hash, criado_em, atualizado_em) \
+         VALUES ('adm2', 'adm2@exemplo.com', 'adm2', 'administrador', 'completo', 'local', 'ativa', '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1) \
+         ON CONFLICT(pessoa) DO UPDATE SET estado = 'ativa'",
+    )
+    .bind(t)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .expect("inserir segundo administrador ativo");
+
+    sqlx::query(
+        "UPDATE auth_contas SET estado = 'suspensa', desativado_em = ?1 WHERE pessoa = 'adm'",
+    )
+    .bind(t)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .expect("suspender conta adm");
+
+    // 2a. Com conta dona suspensa em auth_contas, o agendador não lista nem dispara o item.
+    let opcoes = OpcoesExecutorA6::de_srv(&amb.srv);
+    let estado = Arc::new(EstadoExecutorA6::novo(2));
+    let despachante = Arc::new(DespachanteGravador::default());
+    let res = executar_passo_a6(
+        Some(Arc::clone(&amb.srv)),
+        Arc::clone(&amb.nucleo),
+        Arc::clone(&estado),
+        &opcoes,
+        despachante,
+        t,
+        true,
+    )
+    .await;
+    assert_eq!(
+        res.elegiveis, 0,
+        "conta suspensa não pode ser elegível: {res:?}"
+    );
+    assert_eq!(
+        res.disparados, 0,
+        "conta suspensa não pode disparar: {res:?}"
+    );
+
+    // 2b. Mesmo em disparo manual direto sob conta suspensa, a cerca C6-05.4 recusa com 403
+    // `conta.inativa` e nenhuma execução é registrada nem recebe `NUCLEO_EMAIL`.
+    let err_manual = servico::c6_executor::disparar_manual_a6(
+        Arc::clone(&amb.srv),
+        Arc::clone(&amb.nucleo),
+        scr.clone(),
+        "manual-email-inativa",
+    )
+    .await
+    .expect_err("conta suspensa não pode disparar manualmente");
+    assert_eq!(err_manual.status, 403, "erro={err_manual:?}");
+    assert_eq!(err_manual.codigo, "conta.inativa", "erro={err_manual:?}");
+    let execs = amb
+        .nucleo
+        .c6
+        .listar_execucoes_item(&scr.id, 5)
+        .await
+        .expect("listar execuções");
+    assert!(
+        execs.is_empty(),
+        "conta suspensa não pode gerar execução: {execs:?}"
+    );
+}

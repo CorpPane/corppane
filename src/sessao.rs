@@ -523,6 +523,10 @@ struct AgenteVivo {
     modo_inicial: Option<String>,
     /// O modo vem de uma opção de configuração (categoria `mode`): o id dela.
     modo_por_opcao: Option<String>,
+    /// Verdadeiro quando o processo vivo foi subido com `flag_sem_permissao` da tabela
+    /// (ex.: `--dangerously-skip-permissions` no provedor); sair de `SemPermissao`
+    /// exige reiniciar o processo sem essa flag.
+    com_flag_sem_permissao: bool,
     /// Log privado `<dados>/logs-sessao/<sessao>/acp.log` quando `flag_log_sessao`
     /// está habilitada e a CLI suporta `O_APPEND` (`C12-05.2`).
     log_sessao: Option<GerenciadorLogSessao>,
@@ -896,6 +900,73 @@ fn acrescentar_modo_do_motor(e: &EntradaTabela, modos: &mut Vec<acp::Modo>) {
             )),
         });
     }
+}
+
+/// Confere se um caminho `c` (absoluto ou relativo à pasta da sessão) fica dentro da pasta
+/// da sessão OU dentro da lista de `pastas_permitidas` (já resolvidas pelo caminho real).
+pub fn caminho_dentro_da_sessao_ou_pastas(
+    pasta_sessao: &Path,
+    pastas_permitidas: &[PathBuf],
+    c: &str,
+) -> bool {
+    let p = if Path::new(c).is_absolute() {
+        PathBuf::from(c)
+    } else {
+        pasta_sessao.join(c)
+    };
+    caminhos::caminho_real_aproximado(&p).is_some_and(|r| {
+        caminhos::dentro_de(pasta_sessao, &r)
+            || pastas_permitidas
+                .iter()
+                .any(|base| caminhos::dentro_de(base, &r))
+    })
+}
+
+/// Confere se um caminho `c` (absoluto ou relativo à pasta da sessão) fica dentro da pasta
+/// da sessão OU dentro das `pastas_permitidas` da política local.
+pub fn caminho_dentro_da_sessao_ou_politica(
+    pasta_sessao: &Path,
+    pol: &crate::politica::Politica,
+    c: &str,
+) -> bool {
+    caminho_dentro_da_sessao_ou_pastas(pasta_sessao, pol.pastas_permitidas_reais(), c)
+}
+
+/// Monta os argumentos extras de sessão dependentes da política local e do modo:
+/// - `flag_pasta_adicional` (ex.: `--add-dir`) repetida para cada pasta em
+///   `politica.pastas_permitidas` diferente da pasta da sessão, dando acesso livre à raiz
+///   permitida mesmo quando a sessão abre numa subpasta;
+/// - `flag_sem_permissao` (ex.: `--dangerously-skip-permissions`) injetada SOMENTE quando a
+///   sessão está em `ClasseModo::SemPermissao` e a política local libera `sem_permissao`.
+pub fn montar_argumentos_extras_sessao(
+    entrada: &EntradaTabela,
+    pasta_sessao: &Path,
+    pastas_permitidas: &[PathBuf],
+    classe_modo: ClasseModo,
+    sem_permissao_liberado: bool,
+) -> (Vec<String>, bool) {
+    let mut extras = Vec::new();
+    if let Some(ref flag_dir) = entrada.sessao.flag_pasta_adicional {
+        let mut vistas: Vec<&Path> = Vec::new();
+        for p in pastas_permitidas {
+            if p.as_path() == pasta_sessao || vistas.iter().any(|v| *v == p.as_path()) {
+                continue;
+            }
+            vistas.push(p.as_path());
+            extras.push(flag_dir.clone());
+            extras.push(p.to_string_lossy().into_owned());
+        }
+    }
+    let com_flag_sem_permissao = if let Some(ref flag_sp) = entrada.sessao.flag_sem_permissao
+        && classe_modo == ClasseModo::SemPermissao
+        && sem_permissao_liberado
+    {
+        extras.push(flag_sp.clone());
+        true
+    } else {
+        false
+    };
+    (extras, com_flag_sem_permissao)
 }
 
 /// Leo: a opção que o motor escolhe para aprovar um pedido sozinho: "permitir uma vez";
@@ -1558,6 +1629,14 @@ async fn subir_agente(
         None
     };
     let mut args_cli = qualquer.argumentos.clone();
+    let (extras_sessao, com_flag_sem_permissao) = montar_argumentos_extras_sessao(
+        qualquer,
+        Path::new(&d.pasta),
+        pol.pastas_permitidas_reais(),
+        d.modo.classe,
+        pol.modo_permitido(ClasseModo::SemPermissao),
+    );
+    args_cli.extend(extras_sessao);
     let flags_pasta =
         processo::argumentos_de_pasta_perfil(qualquer, &pasta_perfil).map_err(|e| {
             erro_ag(
@@ -1762,6 +1841,7 @@ async fn subir_agente(
             opcoes: sa.opcoes_config.clone(),
             modo_inicial: sa.modo_atual.clone(),
             modo_por_opcao: sa.modo_por_opcao.clone(),
+            com_flag_sem_permissao,
             log_sessao,
             _repasse: repasse,
         };
@@ -1929,6 +2009,7 @@ async fn subir_agente(
             opcoes: sa.opcoes_config.clone(),
             modo_inicial: sa.modo_atual.clone(),
             modo_por_opcao: sa.modo_por_opcao.clone(),
+            com_flag_sem_permissao,
             log_sessao,
             _repasse: repasse,
         };
@@ -2055,6 +2136,7 @@ async fn subir_agente(
         opcoes: sa.opcoes_config.clone(),
         modo_inicial: sa.modo_atual.clone(),
         modo_por_opcao: sa.modo_por_opcao.clone(),
+        com_flag_sem_permissao,
         log_sessao,
         _repasse: repasse,
     };
@@ -4086,6 +4168,8 @@ async fn construir_adotado(
         None
     };
 
+    let com_flag_sem_permissao = entrada_tab.sessao.flag_sem_permissao.is_some()
+        && d.modo.classe == ClasseModo::SemPermissao;
     let ag = AgenteVivo {
         transporte: TransporteAgente::Anfitriao {
             cliente,
@@ -4100,6 +4184,7 @@ async fn construir_adotado(
         opcoes,
         modo_inicial: modo_reconciliado.or(modo_vivo).or(sa.modo_atual),
         modo_por_opcao: sa.modo_por_opcao,
+        com_flag_sem_permissao,
         log_sessao,
         _repasse: None,
     };
@@ -5125,13 +5210,8 @@ impl Sessao {
     }
 
     fn dentro_da_pasta(&self, c: &str) -> bool {
-        let p = if c.starts_with('/') {
-            PathBuf::from(c)
-        } else {
-            Path::new(&self.d.pasta).join(c)
-        };
-        caminhos::caminho_real_aproximado(&p)
-            .is_some_and(|r| caminhos::dentro_de(Path::new(&self.d.pasta), &r))
+        let pol = self.m.politica();
+        caminho_dentro_da_sessao_ou_politica(Path::new(&self.d.pasta), &pol, c)
     }
 
     /// Começa um turno com o item (M-20, M-21). Grava antes de mandar.
@@ -5546,6 +5626,92 @@ impl Sessao {
     async fn trocar_modo_pedido(&mut self, md: &Value, quem: &str) -> Result<Modo, Erro> {
         let (classe, id) = nucleo::classe_pedida(&self.m.tabela, &self.d.agente, md)?;
         self.m.politica().conferir_modo(classe)?;
+        let precisa_reiniciar_sem_bypass = self
+            .ag
+            .as_ref()
+            .is_some_and(|ag| ag.com_flag_sem_permissao && classe != ClasseModo::SemPermissao);
+        if precisa_reiniciar_sem_bypass {
+            if self.em_turno_real() || self.turno.is_some() {
+                return Err(Erro::novo(
+                    contrato::SESSAO_EM_TURNO,
+                    "Não é possível sair do modo sem permissão com um turno em andamento; pare a sessão ou aguarde o fim do turno.",
+                ));
+            }
+            let novo = {
+                let Some(ag) = self.ag.as_ref() else {
+                    return Err(erro_ag(
+                        contrato::AGENTE_MODO_INDISPONIVEL,
+                        "A sessão não está com o agente ativo.",
+                    ));
+                };
+                let id_resolvido = match id {
+                    Some(i) => i,
+                    None => ag
+                        .entrada
+                        .modo_da_classe(classe)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            erro_ag(
+                                contrato::AGENTE_MODO_INDISPONIVEL,
+                                "A tabela de agentes não tem um modo dessa classe para este agente.",
+                            )
+                        })?,
+                };
+                if ag.entrada.classe_do_modo(&id_resolvido) != classe {
+                    return Err(erro_ag(
+                        contrato::AGENTE_MODO_INDISPONIVEL,
+                        "O modo pedido não é da classe pedida.",
+                    ));
+                }
+                if !ag.modos.iter().any(|m| m.id == id_resolvido) {
+                    return Err(erro_ag(
+                        contrato::AGENTE_MODO_INDISPONIVEL,
+                        "O agente não oferece o modo pedido.",
+                    ));
+                }
+                Modo {
+                    classe,
+                    id: id_resolvido,
+                }
+            };
+            if let Some(ag) = self.ag.take() {
+                ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
+            }
+            self.m.marcar_viva_perfil(&self.d.sessao, None);
+            self.d.pid = None;
+            self.d.host_ns = None;
+            self.d.pid_anfitriao = None;
+            self.d.modo = novo.clone();
+            self.d.modo_antes_do_sempre = None;
+            match self.subir_no_modo_da_sessao().await {
+                Ok((ag, ultimo_ev)) => {
+                    self.d.pid = Some(ag.pid);
+                    let (hns, hpid) = ag.host_info();
+                    self.d.host_ns = hns;
+                    self.d.pid_anfitriao = hpid;
+                    self.d.ultimo_ev_host = ultimo_ev;
+                    self.zerar_acks();
+                    if ag.entrada.usa_adaptador_interno() {
+                        self.maquina = Some(MaquinaTurnoReal::nova(self.m.cfg.turno_real));
+                        self.sincronizar_estado_maquina();
+                    }
+                    self.ag = Some(ag);
+                    self.m
+                        .marcar_viva_perfil(&self.d.sessao, Some(&self.d.perfil));
+                    self.atividade = Instant::now();
+                    let ev = self.ev("sessao.info", json!({"modo": novo, "quem_mudou": quem}));
+                    self.gravar(vec![ev])?;
+                    return Ok(novo);
+                }
+                Err(e) => {
+                    let mut evs =
+                        vec![self.ev("sessao.info", json!({"modo": novo, "quem_mudou": quem}))];
+                    evs.extend(self.mudar_estado("dormindo"));
+                    let _ = self.gravar(evs);
+                    return Err(e);
+                }
+            }
+        }
         let novo = if let Some(ag) = self.ag.as_mut() {
             let sa = acp::SessaoAgente {
                 id: self.d.sessao_acp.clone().unwrap_or_default(),
@@ -9242,5 +9408,154 @@ mod testes {
             }),
             None
         );
+    }
+
+    #[test]
+    fn montar_argumentos_extras_sessao_add_dir_e_sem_permissao() {
+        let tab = crate::agentes::Tabela::embutida();
+        let ag = tab
+            .agentes
+            .iter()
+            .find(|e| e.sessao.flag_pasta_adicional.is_some())
+            .expect("provedor com flag_pasta_adicional na tabela");
+        let raiz_pol = PathBuf::from("/srv/corppane/areas/trabalho");
+        let outra_pol = PathBuf::from("/srv/corppane/extra");
+        let subpasta = raiz_pol.join("produtos/nota-do-afiliado");
+
+        // 1) Em SemPermissao liberado pela política e em subpasta: passa `--add-dir` + flag de bypass.
+        let (extras, com_bypass) = montar_argumentos_extras_sessao(
+            ag,
+            &subpasta,
+            &[raiz_pol.clone(), raiz_pol.clone(), outra_pol.clone()],
+            ClasseModo::SemPermissao,
+            true,
+        );
+        assert!(com_bypass);
+        assert_eq!(
+            extras,
+            vec![
+                "--add-dir",
+                "/srv/corppane/areas/trabalho",
+                "--add-dir",
+                "/srv/corppane/extra",
+                "--dangerously-skip-permissions",
+            ]
+        );
+
+        // 2) Em Automatico: inclui `--add-dir`, mas NUNCA a flag de bypass.
+        let (extras_auto, com_bypass_auto) = montar_argumentos_extras_sessao(
+            ag,
+            &subpasta,
+            &[raiz_pol.clone()],
+            ClasseModo::Automatico,
+            true,
+        );
+        assert!(!com_bypass_auto);
+        assert_eq!(
+            extras_auto,
+            vec!["--add-dir", "/srv/corppane/areas/trabalho"]
+        );
+
+        // 3) Sem liberação na política: nunca injeta a flag de bypass mesmo se classe == SemPermissao.
+        let (extras_bloq, com_bypass_bloq) = montar_argumentos_extras_sessao(
+            ag,
+            &subpasta,
+            &[raiz_pol.clone()],
+            ClasseModo::SemPermissao,
+            false,
+        );
+        assert!(!com_bypass_bloq);
+        assert_eq!(
+            extras_bloq,
+            vec!["--add-dir", "/srv/corppane/areas/trabalho"]
+        );
+
+        // 4) Quando a sessão abre na própria raiz permitida, não duplica `--add-dir`.
+        let (extras_raiz, com_bypass_raiz) = montar_argumentos_extras_sessao(
+            ag,
+            &raiz_pol,
+            &[raiz_pol.clone()],
+            ClasseModo::Automatico,
+            true,
+        );
+        assert!(!com_bypass_raiz);
+        assert!(extras_raiz.is_empty());
+
+        // 5) Agente sem as flags (ex.: claude) não recebe extras.
+        let claude = tab.entrada("claude", "0.112.0").expect("claude");
+        let (extras_c, com_bypass_c) = montar_argumentos_extras_sessao(
+            claude,
+            &subpasta,
+            &[raiz_pol],
+            ClasseModo::SemPermissao,
+            true,
+        );
+        assert!(!com_bypass_c);
+        assert!(extras_c.is_empty());
+    }
+
+    #[test]
+    fn caminho_dentro_da_sessao_ou_politica_libera_irmao_na_raiz_permitida() {
+        let base =
+            std::env::temp_dir().join(format!("motor-teste-dentro-pol-{}", uuid::Uuid::new_v4()));
+        let raiz_permitida = base.join("trabalho");
+        let sessao_dir = raiz_permitida.join("produtos/nota-do-afiliado");
+        let irmao_dir = raiz_permitida.join("produtos/historico-precos/packages/shared/src");
+        let fora_dir = base.join("fora-da-politica");
+        std::fs::create_dir_all(&sessao_dir).unwrap();
+        std::fs::create_dir_all(&irmao_dir).unwrap();
+        std::fs::create_dir_all(&fora_dir).unwrap();
+
+        let arq_sessao = sessao_dir.join("index.ts");
+        let arq_irmao = irmao_dir.join("openapi-zod.ts");
+        let arq_fora = fora_dir.join("segredo.txt");
+        std::fs::write(&arq_sessao, "").unwrap();
+        std::fs::write(&arq_irmao, "").unwrap();
+        std::fs::write(&arq_fora, "").unwrap();
+
+        let raiz_canon = std::fs::canonicalize(&raiz_permitida).unwrap();
+        let sessao_canon = std::fs::canonicalize(&sessao_dir).unwrap();
+        let toml_pol = format!(
+            "pastas_permitidas = [{:?}]\n",
+            raiz_canon.display().to_string()
+        );
+        let arq_pol = base.join("politica.toml");
+        std::fs::write(&arq_pol, toml_pol).unwrap();
+        let pol = crate::politica::Politica::carregar_com(&arq_pol, |p| {
+            std::fs::read_to_string(p).map_err(|e| e.to_string())
+        });
+        assert!(pol.valida());
+
+        // Dentro da própria subpasta da sessão.
+        assert!(caminho_dentro_da_sessao_ou_politica(
+            &sessao_canon,
+            &pol,
+            &arq_sessao.display().to_string()
+        ));
+        // Em pasta irmã dentro de `pastas_permitidas` (ex.: historico-precos a partir de nota-do-afiliado).
+        assert!(caminho_dentro_da_sessao_ou_politica(
+            &sessao_canon,
+            &pol,
+            &arq_irmao.display().to_string()
+        ));
+        // Relativo subindo até pasta irmã dentro de `pastas_permitidas`.
+        assert!(caminho_dentro_da_sessao_ou_politica(
+            &sessao_canon,
+            &pol,
+            "../historico-precos/packages/shared/src/openapi-zod.ts"
+        ));
+        // Fora de todas as `pastas_permitidas` continua sendo barrado/marcado fora.
+        assert!(!caminho_dentro_da_sessao_ou_politica(
+            &sessao_canon,
+            &pol,
+            &arq_fora.display().to_string()
+        ));
+        assert!(!caminho_dentro_da_sessao_ou_politica(
+            &sessao_canon,
+            &pol,
+            "../../../fora-da-politica/segredo.txt"
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
