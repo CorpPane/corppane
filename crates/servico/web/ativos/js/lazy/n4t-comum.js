@@ -282,15 +282,17 @@ export function tabela(rotulo, cabecalhos, linhas, classe = '') {
 }
 
 /** Barra de uso em <progress> com faixa visual (normal, >= 80 atenção, >= 95 crítico). */
-export function barraUso(rotulo, valor, maximo = 100, detalhe) {
+export function barraUso(rotulo, valor, maximo = 100, detalhe, { compacto = false } = {}) {
   const v = Math.max(0, Number(valor) || 0);
   const m = Math.max(1, Number(maximo) || 100);
   const pct = Math.min(100, Math.round((v / m) * 100));
   const faixa = pct >= 95 ? 'critico' : pct >= 80 ? 'atencao' : 'normal';
-  return h('div.n4t-uso', { 'data-faixa': faixa },
-    h('div.n4t-uso-cab', h('span', rotulo), h('span.num', `${pct}%`)),
+  // `compacto` (cartão de conta, #104674): o detalhe vai na linha do rótulo e a barra fica logo
+  // abaixo, sem linha própria para o detalhe entre uma janela e a seguinte.
+  return h(`div.n4t-uso${compacto ? '.n4t-uso-compacto' : ''}`, { 'data-faixa': faixa },
+    h('div.n4t-uso-cab', h('span', rotulo), compacto && detalhe ? h('span.n4t-uso-det', detalhe) : null, h('span.num', `${pct}%`)),
     h('progress.n4t-progresso', { value: String(Math.min(v, m)), max: String(m), 'aria-label': `${rotulo}: ${pct}%`, 'data-faixa': faixa }),
-    detalhe ? h('div.apoio', detalhe) : null,
+    detalhe && !compacto ? h('div.apoio', detalhe) : null,
   );
 }
 

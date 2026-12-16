@@ -163,13 +163,20 @@ export class PainelAgentes {
     const restritos = lista(obj(lim).modelos_restritos);
     const est = ESTADOS_CONTA.includes(c.estado_conta) ? c.estado_conta : txt(c.estado_conta, 'ativa');
     const perfis = lista(c.perfis);
+    // #104674: Renomear é o lápis que aparece com o mouse no nome (no toque fica sempre à vista) e
+    // Conferir é só o símbolo, na linha do consumo; sem consumo, fica no fim do cabeçalho.
+    const conferir = this.botaoConferir(id);
     return h('article.cartao.orq-card.n4t-conta', { 'data-conta': id, 'data-estado-conta': est },
       h('div.orq-card-cab',
-        h('strong', seguro(c.apelido, id)),
-        comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
-        h('span.selo', rotuloTipoConta(c)),
-        c.padrao ? h('span.selo.marca', 'padrão') : null,
-        seloEstado(c.pausada ? 'pausada' : est),
+        h('span.n4t-conta-nome',
+          h('strong', seguro(c.apelido, id)),
+          pode.renomear ? botao('', { classe: 'fantasma pequeno icone n4t-conta-renomear', icone: 'editar', rotuloAria: 'Renomear conta', title: 'Renomear', 'data-acao': 'renomear-conta' }, () => this.renomear(c)) : null),
+        h('span.n4t-conta-selos',
+          comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
+          h('span.selo', rotuloTipoConta(c)),
+          c.padrao ? h('span.selo.marca', 'padrão') : null,
+          seloEstado(c.pausada ? 'pausada' : est),
+          grupos.length ? null : conferir),
       ),
       c.provedor === 'opencode' && c.tipo === 'login_assinatura'
         ? h('p.apoio', 'Piloto Google AI Ultra (até 09/01/2027): reautentica a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso).')
@@ -182,15 +189,13 @@ export class PainelAgentes {
         perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span.mono', seguro(p.no_id)), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
         ehTime && c.quem_usa ? h('div', h('dt', 'Quem usa'), h('dd', c.quem_usa === 'todos' ? 'todos' : lista(c.acessos).map((x) => txt(x)).join(', ') || 'ninguém')) : null,
       ),
-      grupos.length ? h('div.n4t-grupos', grupos.map((g) => this.faixaGrupo(g))) : null,
+      grupos.length ? h('div.n4t-grupos', grupos.map((g, i) => this.faixaGrupo(g, i === 0 ? conferir : null))) : null,
       restritos.length ? h('p.apoio', 'Modelos restritos: ', restritos.map((m) => `${txt(m.modelo)} (${txt(m.motivo).replace(/_/g, ' ')})`).join(', ')) : null,
       h('div.acoes',
         est === 'verificacao_pendente' && pode.manter !== false ? botao('Já verifiquei', { classe: 'primario pequeno', 'data-acao': 'verificacao-concluida' }, () => this.acaoSimples(id, 'verificacao-concluida', 'Conferindo a conta.')) : null,
         (est === 'login_vencido' || est === 'indisponivel') && pode.reautenticar ? botao('Reautenticar', { classe: 'primario pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d)) : null,
         pode.pausar ? botao(c.pausada ? 'Ativar' : 'Pausar', { classe: 'pequeno', 'data-acao': c.pausada ? 'ativar-conta' : 'pausar-conta' }, () => this.patch(c, { pausada: !c.pausada })) : null,
         pode.tornar_padrao && c.tipo !== 'chave_api' ? botao(c.padrao ? 'Deixar de ser padrão' : 'Tornar padrão', { classe: 'pequeno', 'data-acao': 'tornar-padrao' }, () => this.patch(c, { padrao: !c.padrao })) : null,
-        pode.renomear ? botao('Renomear', { classe: 'pequeno', icone: 'editar', 'data-acao': 'renomear-conta' }, () => this.renomear(c)) : null,
-        botao('Conferir agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'conferir-conta' }, () => this.acaoSimples(id, 'conferir', 'Conferindo.')),
         c.tipo === 'chave_api' && pode.manter ? botao('Trocar chave', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'trocar-chave-conta' }, () => this.trocarChave(c, d)) : null,
         ehTime && souAdminPessoa() ? botao('Quem usa', { classe: 'pequeno', 'data-acao': 'acessos-conta' }, () => this.acessos(c)) : null,
         pode.manter && c.tipo !== 'chave_api' ? botao('Materializar no computador', { classe: 'pequeno', 'data-acao': 'materializar' }, () => this.fluxoNo(c, 'materializar', d)) : null,
@@ -200,19 +205,31 @@ export class PainelAgentes {
     );
   }
 
-  faixaGrupo(g) {
+  /** `extra`: o símbolo de Conferir, na linha do título do primeiro grupo (#104674). */
+  faixaGrupo(g, extra = null) {
     const nome = ROT_GRUPO[g.grupo_cota] || txt(g.grupo_cota, 'cota');
     const volta = (t) => (t ? `volta ${quando(t)}` : '');
     const ehPoolMensal = g.grupo_cota === 'google_ai_plan';
+    const compacto = { compacto: true };
     return h('div.n4t-grupo', { 'data-grupo': txt(g.grupo_cota), 'data-estado-grupo': txt(g.estado_grupo) },
-      h('div.n4t-grupo-tit', h('strong', nome), g.estado_grupo && g.estado_grupo !== 'livre' ? h('span.selo.vez', txt(g.estado_grupo).replace(/_/g, ' ')) : null),
+      h('div.n4t-grupo-tit', h('strong', nome), g.estado_grupo && g.estado_grupo !== 'livre' ? h('span.selo.vez', txt(g.estado_grupo).replace(/_/g, ' ')) : null, extra),
       ...(ehPoolMensal
-        ? [barraUso('Franquia mensal', g.uso_semanal_pct ?? g.uso_5h_pct, 100, volta(g.volta_semanal_em || g.volta_5h_em))]
+        ? [barraUso('Franquia mensal', g.uso_semanal_pct ?? g.uso_5h_pct, 100, volta(g.volta_semanal_em || g.volta_5h_em), compacto)]
         : [
-          barraUso('Janela de 5 h', g.uso_5h_pct, 100, volta(g.volta_5h_em)),
-          barraUso('Semanal', g.uso_semanal_pct, 100, volta(g.volta_semanal_em)),
+          barraUso('Janela de 5 h', g.uso_5h_pct, 100, volta(g.volta_5h_em), compacto),
+          barraUso('Semanal', g.uso_semanal_pct, 100, volta(g.volta_semanal_em), compacto),
         ]),
     );
+  }
+
+  /** Conferir agora, só o símbolo: gira enquanto o pedido está no ar e não dispara de novo. */
+  botaoConferir(id) {
+    const b = botao('', { classe: 'fantasma pequeno icone n4t-conta-conferir', icone: 'recarregar', rotuloAria: 'Conferir agora', title: 'Conferir agora', 'data-acao': 'conferir-conta' }, async () => {
+      if (b.getAttribute('aria-busy') === 'true') return;
+      b.setAttribute('aria-busy', 'true');
+      try { await this.acaoSimples(id, 'conferir', 'Conferindo.'); } finally { b.removeAttribute('aria-busy'); }
+    });
+    return b;
   }
 
   // ---------- Mutações ----------

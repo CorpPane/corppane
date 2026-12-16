@@ -670,6 +670,21 @@ async function principal() {
     v.ok(faixa === 'critico', `97% marcado crítico (${faixa})`);
     v.ok(await page.locator('[data-agente="gemini"]').count() === 0, 'nenhum provedor gemini à parte');
     v.ok(/O fornecedor pediu verificação/.test(await page.locator('[data-conta="ct_time1"]').innerText()), 'motivo do estado');
+    // #104674: Renomear é o lápis no nome (só com o mouse em cima) e Conferir é o símbolo na linha do consumo.
+    const lapis = page.locator('[data-conta="ct_pessoal1"] .n4t-conta-nome [data-acao="renomear-conta"]');
+    v.ok(await lapis.count() === 1, 'Renomear no nome da conta');
+    await page.mouse.move(1, 1);
+    await esperar(300);
+    const opFora = await lapis.evaluate((el) => getComputedStyle(el).opacity);
+    await page.locator('[data-conta="ct_pessoal1"] .n4t-conta-nome strong').hover();
+    await esperar(300);
+    const opSobre = await lapis.evaluate((el) => getComputedStyle(el).opacity);
+    v.ok(opFora === '0' && opSobre === '1', `lápis só com o mouse no nome (fora ${opFora}, em cima ${opSobre})`);
+    v.ok(await page.locator('[data-conta="ct_time1"] [data-grupo="gemini"] .n4t-grupo-tit [data-acao="conferir-conta"]').count() === 1, 'Conferir na linha do primeiro grupo de cota');
+    v.ok(await page.locator('[data-conta="ct_api1"] .orq-card-cab [data-acao="conferir-conta"]').count() === 1, 'sem consumo, Conferir no cabeçalho');
+    v.ok(await page.locator('.n4t-conta .acoes :is([data-acao="renomear-conta"], [data-acao="conferir-conta"])').count() === 0, 'Renomear e Conferir fora da fila de botões');
+    v.ok(await page.locator('[data-conta="ct_time1"] .n4t-grupo .n4t-uso > .apoio').count() === 0, 'volta na linha da janela, sem linha própria');
+    v.ok(await page.locator('[data-conta="ct_pessoal1"]').evaluate((el) => getComputedStyle(el).alignContent) === 'start', 'cartão mais baixo da linha não espalha as linhas');
     await page.locator('[data-conta="ct_time1"] [data-acao="verificacao-concluida"]').click();
     await esperar(400);
     const vc = ultimo(obs, /contas\/ct_time1\/verificacao-concluida$/, 'POST');

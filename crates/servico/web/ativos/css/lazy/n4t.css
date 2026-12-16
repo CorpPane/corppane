@@ -73,9 +73,32 @@
 .n4t-grupos { display: grid; gap: 10px; }
 .n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); }
 .n4t-grupo-tit { display: flex; gap: 8px; align-items: center; }
+/* #104674: janela de uso compacta (rótulo, volta e % numa linha, a barra logo abaixo) e trilho à vista
+   no fundo do grupo, que é o mesmo --realce do <progress>. */
+.n4t-uso-compacto { gap: 3px; }
+.n4t-uso-compacto .n4t-uso-cab { flex-wrap: wrap; justify-content: flex-start; gap: 0 8px; }
+.n4t-uso-compacto .n4t-uso-det { color: var(--apagado); }
+.n4t-uso-compacto .n4t-uso-cab .num { margin-left: auto; }
+.n4t-grupo .n4t-uso progress { background: var(--linha); }
+.n4t-grupo .n4t-uso progress::-webkit-progress-bar { background: var(--linha); }
 
 /* ---------- Cartões e itens ---------- */
 .n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; }
+/* #104674: o cartão mais baixo da linha não espalha as linhas (nem as janelas de uso) pela altura. */
+.n4t-conta { align-content: start; }
+.n4t-conta-nome { display: inline-flex; align-items: center; gap: 2px; min-width: 0; margin-right: auto; }
+.n4t-conta-nome > strong { min-width: 0; overflow-wrap: anywhere; }
+/* Os selos quebram juntos: sem espaço ao lado do nome, descem inteiros para a linha de baixo. */
+.n4t-conta-selos { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.n4t-conta-renomear, .n4t-conta-conferir { margin-block: -4px; color: var(--texto-2); }
+.n4t-conta-renomear { opacity: 0; transition: opacity var(--dur) var(--desliza); }
+.n4t-conta-nome:hover .n4t-conta-renomear, .n4t-conta-renomear:focus-visible { opacity: 1; }
+.n4t-grupo-tit .n4t-conta-conferir { margin-left: auto; }
+.n4t-conta-conferir[aria-busy="true"] svg { animation: n4tGirar .9s linear infinite; }
+@keyframes n4tGirar { to { transform: rotate(360deg); } }
+@media (hover: none), (pointer: coarse) {
+  .n4t-conta-renomear { opacity: 1; }
+}
 .n4t-app-ic { width: 28px; height: 28px; border-radius: var(--raio-1); flex: none; }
 .n4t-perfil { display: inline-flex; gap: 4px; align-items: center; margin-right: 8px; }
 .n4t-ini { display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--marca-suave); color: var(--marca-texto); font-weight: 700; font-size: var(--t-apoio); flex: none; }
@@ -201,7 +224,9 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
   :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .n4t-switch-trilho, .n4t-switch-bola { transition: none; }
+  .n4t-switch-trilho, .n4t-switch-bola, .n4t-conta-renomear { transition: none; }
+  .n4t-conta-conferir[aria-busy="true"] svg { animation: none; }
+  .n4t-conta-conferir[aria-busy="true"] { opacity: .55; }
 }
 
 /* Consumo do N3-B embutido em Agentes (W-69): não alarga a coluna no celular. */
