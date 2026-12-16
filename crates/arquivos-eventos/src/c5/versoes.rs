@@ -162,6 +162,7 @@ pub fn ambiente_git_controlado(modo: ModoOperacaoGit) -> BTreeMap<String, String
     env.insert("GIT_ASKPASS".to_owned(), "/bin/false".to_owned());
     env.insert("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned());
     env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+    env.insert("GIT_LITERAL_PATHSPECS".to_owned(), "1".to_owned());
     env.insert("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned());
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     env.insert("SSH_ASKPASS".to_owned(), "/bin/false".to_owned());
@@ -210,6 +211,7 @@ pub fn sobrescritas_cli_git_base() -> Vec<String> {
         "-c",
         "http.sslVerify=true",
         "--no-replace-objects",
+        "--literal-pathspecs",
     ]
     .into_iter()
     .map(str::to_owned)

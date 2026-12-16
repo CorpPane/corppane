@@ -2760,6 +2760,9 @@ async fn conteudo_comum(
                     .obter_vinculo_area(&ctx.area.id, &cam)
                     .await
             {
+                if let Err(err) = crate::nuvem_rotas::recusar_vinculo_em_erro(&vinc) {
+                    return err.into_response();
+                }
                 return crate::nuvem_rotas::servir_conteudo_nuvem(
                     srv,
                     nucleo,
@@ -3117,6 +3120,7 @@ async fn resolver_fonte_pdf(srv: &Srv, ctx: &CtxArea, cam: &str) -> Result<Fonte
                     .obter_vinculo_area(&ctx.area.id, cam)
                     .await
             {
+                crate::nuvem_rotas::recusar_vinculo_em_erro(&vinc)?;
                 if vinc.tamanho_bytes > MAX_PDF_BYTES {
                     return Err(ErroApi::novo(
                         413,

@@ -7,7 +7,7 @@
 // CSP C-8 / Trusted Types: só h() e textContent; nenhum estilo inline.
 
 import { h, botao, limpar } from '../dom.js';
-import { chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
+import { api, chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel, ehSoApps } from '../estado.js';
@@ -1534,11 +1534,273 @@ export function mapaRotulosCurtos(caminhos) {
   return res;
 }
 
+const RE_MD_LINK_ARQ = /\[([^\]\n]{1,500})\]\(([^()\s]{1,2048})\)/g;
+const RE_ARQ_MD = /\.(md|markdown|mdx)$/i;
+
+function garantirCssLeitorMd() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById('css-lazy-leitor-md')) return;
+  if (!/^https?:/.test(import.meta.url)) return;
+  const link = document.createElement('link');
+  link.id = 'css-lazy-leitor-md';
+  link.rel = 'stylesheet';
+  link.href = new URL('../../css/lazy/leitor-md.css', import.meta.url).href;
+  document.head.append(link);
+}
+
+function dispararDownloadArea(url, nome) {
+  if (typeof document === 'undefined' || !document.body) return;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = nome || 'arquivo';
+  a.rel = 'noopener noreferrer';
+  document.body.append(a);
+  if (typeof a.click === 'function') a.click();
+  a.remove();
+}
+
+function copiarTextoComFeedback(el, textoCopia, msgOk) {
+  const ok = () => {
+    if (el) {
+      el.setAttribute('data-copiado', '1');
+      setTimeout(() => { if (el.isConnected) el.removeAttribute('data-copiado'); }, 1400);
+    }
+    avisar(msgOk || 'Caminho copiado.');
+  };
+  try {
+    const p = typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+      ? navigator.clipboard.writeText(textoCopia)
+      : null;
+    if (p && typeof p.then === 'function') p.then(ok, () => avisar('Não foi possível copiar o caminho.', true));
+    else ok();
+  } catch {
+    avisar('Não foi possível copiar o caminho.', true);
+  }
+}
+
+/**
+ * Resolve caminho citado (`file:///...`, `/...` ou relativo) contra `areas` (e `pastaConversa` como fallback).
+ * Recusa `..`, `\\` e caracteres de controle.
+ */
+export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId = estado.areaAtiva, pastaConversa = '') {
+  if (typeof bruto !== 'string') return null;
+  let s = bruto.trim();
+  if (!s || /[\u0000-\u001f\u007f\\]/.test(s)) return null;
+  if (contarOcultos(s) > 0) return null;
+
+  if (/^file:\/\//i.test(s)) {
+    if (/^file:\/\/\//i.test(s)) s = s.slice(7);
+    else if (/^file:\/\/localhost\//i.test(s)) s = s.slice(16);
+    else return null;
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    return null;
+  }
+
+  let linha = null;
+  let cam = s;
+  const mHash = /#L(\d{1,7})(?:-L?(\d{1,7}))?$/i.exec(cam);
+  if (mHash) {
+    linha = mHash[2] ? `${mHash[1]}-${mHash[2]}` : mHash[1];
+    cam = cam.slice(0, mHash.index);
+  } else {
+    const mDoisPontos = /:(\d{1,7})(?:-(\d{1,7})|:(\d{1,7}))?$/.exec(cam);
+    if (mDoisPontos) {
+      linha = mDoisPontos[2] ? `${mDoisPontos[1]}-${mDoisPontos[2]}` : mDoisPontos[1];
+      cam = cam.slice(0, mDoisPontos.index);
+    }
+  }
+
+  if (!cam) return null;
+  if (/%2f/i.test(cam)) return null;
+  if (cam.includes('%')) {
+    try {
+      cam = decodeURIComponent(cam);
+    } catch {
+      return null;
+    }
+  }
+  if (!cam || /[\u0000-\u001f\u007f\\]/.test(cam) || contarOcultos(cam) > 0) return null;
+  const caminhoCompleto = (() => {
+    const suf = mHash ? mHash[0] : (/:(\d{1,7})(?:-(\d{1,7})|:(\d{1,7}))?$/.exec(s)?.[0] || '');
+    return `${cam}${suf}`;
+  })();
+
+  const segs = cam.split('/').filter((seg, idx) => !(idx === 0 && seg === ''));
+  if (!segs.length || segs.some((seg) => seg === '' || seg === '..' || seg === '.')) {
+    // Permite `./` apenas no início de caminho relativo
+    if (!cam.startsWith('./') || cam.slice(2).split('/').some((seg) => !seg || seg === '..' || seg === '.')) return null;
+    cam = cam.slice(2);
+  }
+
+  const nome = cam.split('/').pop() || cam;
+  const listaAreas = Array.isArray(areas) ? areas : [];
+  const areasComCaminho = listaAreas
+    .filter((a) => a && typeof a.caminho === 'string' && a.caminho.trim())
+    .map((a) => ({ id: a.id, base: a.caminho.trim().replace(/\/+$/, '') }))
+    .sort((a, b) => (b.base.length - a.base.length) || (a.id === areaAtivaId ? -1 : b.id === areaAtivaId ? 1 : 0));
+
+  if (cam.startsWith('/')) {
+    for (const a of areasComCaminho) {
+      if (cam.startsWith(`${a.base}/`)) {
+        const rel = cam.slice(a.base.length + 1);
+        if (rel) return { dentro: true, areaId: a.id, caminhoRel: rel, linha, nome, caminhoCompleto };
+      }
+    }
+    const basePasta = String(pastaConversa || '').trim().replace(/\/+$/, '');
+    if (!areasComCaminho.length && basePasta && areaAtivaId && cam.startsWith(`${basePasta}/`)) {
+      const rel = cam.slice(basePasta.length + 1);
+      if (rel) return { dentro: true, areaId: areaAtivaId, caminhoRel: rel, linha, nome, caminhoCompleto };
+    }
+    return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
+  }
+
+  const alvoArea = areaAtivaId || (listaAreas[0] && listaAreas[0].id) || '';
+  if (!alvoArea) return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
+  return { dentro: true, areaId: alvoArea, caminhoRel: cam, linha, nome, caminhoCompleto };
+}
+
+function abrirArquivoCitado(info) {
+  if (!info || !info.dentro) return;
+  emitir('arquivo:abrir', {
+    area: info.areaId,
+    caminho: info.caminhoRel,
+    linha: info.linha || null,
+    modo: RE_ARQ_MD.test(info.caminhoRel) ? 'previa' : null,
+  });
+}
+
+function criarChipArquivo(info, rotulo) {
+  garantirCssLeitorMd();
+  const sufixoLinha = info.linha && !String(rotulo).includes(`:${info.linha}`) && !String(rotulo).includes(`#L${info.linha}`)
+    ? `:${info.linha}`
+    : '';
+  const rotuloVis = `${rotulo}${sufixoLinha}`;
+
+  if (info.dentro) {
+    const btAbrir = h('button.n3a-arq-bt.n3a-arq-bt-abrir', {
+      type: 'button',
+      title: `Abrir no leitor: ${info.caminhoCompleto}`,
+      on: { click: () => abrirArquivoCitado(info) },
+    }, rotuloVis);
+    const btBaixar = h('button.n3a-arq-bt.n3a-arq-bt-baixar', {
+      type: 'button',
+      title: `Baixar ${info.nome}`,
+      'aria-label': `Baixar ${info.nome}`,
+      on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
+    }, 'Baixar');
+    const btCopiar = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
+      type: 'button',
+      title: `Copiar caminho: ${info.caminhoCompleto}`,
+      'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
+      on: { click: () => copiarTextoComFeedback(btCopiar, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
+    }, 'Copiar');
+    return h('span.n3a-arq-chip', {
+      'data-caminho-completo': info.caminhoCompleto,
+      'data-area': info.areaId,
+      'data-caminho': info.caminhoRel,
+    }, btAbrir, btBaixar, btCopiar);
+  }
+
+  const btCopiarFora = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
+    type: 'button',
+    title: `Copiar caminho: ${info.caminhoCompleto}`,
+    'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
+    on: { click: () => copiarTextoComFeedback(btCopiarFora, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
+  }, 'Copiar caminho');
+  return h('span.n3a-arq-chip.fora-area', {
+    title: info.caminhoCompleto,
+    'data-caminho-completo': info.caminhoCompleto,
+  }, h('span.n3a-arq-nome-fora', rotuloVis), h('span.n3a-arq-selo', 'Fora da área'), btCopiarFora);
+}
+
+function pareceDestinoArquivo(dest) {
+  if (!dest || typeof dest !== 'string') return false;
+  if (/^file:\/\//i.test(dest)) return true;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(dest)) return false;
+  if (dest.startsWith('//')) return false;
+  if (dest.startsWith('/')) return !RE_NAO_ARQUIVO.test(dest);
+  return /(\/|#L\d+|:\d+$|\.[a-z0-9]{1,10}(?:$|[#:]))/i.test(dest);
+}
+
+function emContextoProibidoLink(el) {
+  for (let p = el; p; p = p.parentNode) {
+    if (p.nodeType !== 1) continue;
+    const tag = (p.tagName || '').toLowerCase();
+    if (tag === 'pre' || tag === 'code' || tag === 'a' || tag === 'button') return true;
+    if (p.classList && (
+      p.classList.contains('permissao') || p.classList.contains('bloco-fer') ||
+      p.classList.contains('trilha') || p.classList.contains('dif') ||
+      p.classList.contains('cru') || p.classList.contains('n3a-arq-chip')
+    )) return true;
+  }
+  return false;
+}
+
+function coletarNosTextoProsa(el, out) {
+  if (!el || !el.childNodes) return;
+  for (const filho of [...el.childNodes]) {
+    if (filho.nodeType === 3) {
+      const txt = filho.data ?? filho.nodeValue ?? filho.textContent ?? '';
+      if (txt.includes('](')) out.push(filho);
+    } else if (filho.nodeType === 1 && !emContextoProibidoLink(filho)) {
+      coletarNosTextoProsa(filho, out);
+    }
+  }
+}
+
+/**
+ * Converte links markdown `[rotulo](file:///...)` / `[rotulo](caminho/rel.ext#L10)` em chips clicáveis na `.prosa`.
+ */
+export function processarLinksArquivosNaProsa(raiz, ctx = {}) {
+  if (!raiz || typeof raiz.querySelectorAll !== 'function') return 0;
+  const prosas = [...raiz.querySelectorAll('.prosa')];
+  if (raiz.classList && raiz.classList.contains('prosa')) prosas.unshift(raiz);
+  let alterados = 0;
+
+  for (const prosa of prosas) {
+    if (emAreaProibidaCaminho(prosa)) continue;
+    const nos = [];
+    coletarNosTextoProsa(prosa, nos);
+    for (const no of nos) {
+      const txtNo = no.data ?? no.nodeValue ?? no.textContent ?? '';
+      RE_MD_LINK_ARQ.lastIndex = 0;
+      const partes = [];
+      let ultimo = 0;
+      let m;
+      while ((m = RE_MD_LINK_ARQ.exec(txtNo))) {
+        const dest = m[2];
+        if (!pareceDestinoArquivo(dest)) continue;
+        const info = resolverCaminhoEmArea(dest, ctx.areas ?? estado.areas, ctx.areaAtiva ?? estado.areaAtiva, ctx.pastaConversa || '');
+        if (!info) continue;
+        if (m.index > ultimo) partes.push(document.createTextNode(txtNo.slice(ultimo, m.index)));
+        partes.push(criarChipArquivo(info, m[1]));
+        ultimo = m.index + m[0].length;
+        alterados++;
+      }
+      if (ultimo > 0) {
+        if (ultimo < txtNo.length) partes.push(document.createTextNode(txtNo.slice(ultimo)));
+        const pai = no.parentNode;
+        if (typeof no.replaceWith === 'function') {
+          no.replaceWith(...partes);
+        } else if (pai && typeof pai.replaceChildren === 'function') {
+          const novos = [];
+          for (const f of [...pai.childNodes]) {
+            if (f === no) novos.push(...partes);
+            else novos.push(f);
+          }
+          pai.replaceChildren(...novos);
+        }
+      }
+    }
+  }
+  return alterados;
+}
+
 /**
  * Pós-processa `<code>` dentro de `.prosa` em `raiz`, encurtando caminhos longos com desambiguação.
  * NUNCA altera elementos dentro de `.permissao`, `.bloco-fer`, `.trilha`, `.dif`, `.cru` ou `pre`.
  */
-export function encurtarCaminhosNaProsa(raiz) {
+export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
   if (!raiz || typeof raiz.querySelectorAll !== 'function') return 0;
   const elegiveis = [];
   const prosas = [...raiz.querySelectorAll('.prosa')];
@@ -1555,22 +1817,62 @@ export function encurtarCaminhosNaProsa(raiz) {
   if (!elegiveis.length) return 0;
   const mapa = mapaRotulosCurtos(elegiveis.map((x) => x.completo));
   let alterados = 0;
+  const areasCtx = ctx.areas ?? estado.areas;
+  const areaAtivaCtx = ctx.areaAtiva ?? estado.areaAtiva;
+  const pastaCtx = ctx.pastaConversa || '';
+
   for (const { code, completo } of elegiveis) {
     const curto = mapa.get(completo);
     if (!curto || curto === completo) continue;
-    // Idempotente: o observador de `ligarCaminhosCurtos` vigia `class`, e `classList.add` com a
-    // classe já presente regrava o atributo e gera registro de mutação; sem isto o `rodar` se realimenta
-    // por microtarefa sem fim e a aba congela.
-    if (code.textContent === curto && code.classList.contains('n3a-cam-curto')
-      && code.getAttribute('data-caminho-completo') === completo) continue;
-    if (code.textContent !== curto) code.textContent = curto;
-    code.setAttribute('data-caminho-completo', completo);
-    code.setAttribute('title', completo);
-    if (!code.classList.contains('n3a-cam-curto')) code.classList.add('n3a-cam-curto');
-    code.setAttribute('role', 'button');
-    code.setAttribute('tabindex', '0');
-    code.setAttribute('aria-label', `Copiar caminho completo: ${completo}`);
-    alterados++;
+    const jaEncurtado = code.textContent === curto
+      && code.classList.contains('n3a-cam-curto')
+      && code.getAttribute('data-caminho-completo') === completo;
+
+    if (!jaEncurtado) {
+      if (code.textContent !== curto) code.textContent = curto;
+      code.setAttribute('data-caminho-completo', completo);
+      code.setAttribute('title', completo);
+      if (!code.classList.contains('n3a-cam-curto')) code.classList.add('n3a-cam-curto');
+      code.setAttribute('role', 'button');
+      code.setAttribute('tabindex', '0');
+      code.setAttribute('aria-label', `Copiar caminho completo: ${completo}`);
+      alterados++;
+    }
+
+    // Se resolvível em uma área (ou explicitamente fora quando áreas têm caminho), adiciona ações inline compactas uma única vez
+    const prox = code.nextElementSibling || (() => {
+      const ch = code.parentNode && code.parentNode.children;
+      if (!ch) return null;
+      const idx = ch.indexOf(code);
+      return idx >= 0 ? ch[idx + 1] || null : null;
+    })();
+    const jaTemAcoes = code.hasAttribute('data-arq-resolvido')
+      || (prox && prox.classList && (prox.classList.contains('n3a-arq-acoes') || prox.classList.contains('n3a-arq-selo')));
+    if (!jaTemAcoes) {
+      const info = resolverCaminhoEmArea(completo, areasCtx, areaAtivaCtx, pastaCtx);
+      if (info && info.dentro) {
+        garantirCssLeitorMd();
+        code.setAttribute('data-arq-resolvido', '1');
+        code.setAttribute('aria-label', `Abrir no leitor: ${completo}`);
+        const acoes = h('span.n3a-arq-acoes',
+          h('button.n3a-arq-bt.n3a-arq-bt-baixar', {
+            type: 'button',
+            title: `Baixar ${info.nome}`,
+            'aria-label': `Baixar ${info.nome}`,
+            on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
+          }, 'Baixar'),
+          h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
+            type: 'button',
+            title: `Copiar caminho: ${completo}`,
+            'aria-label': `Copiar caminho: ${completo}`,
+            on: { click: () => copiarTextoComFeedback(code, completo, `Caminho copiado: ${curto}`) },
+          }, 'Copiar'),
+        );
+        if (typeof code.after === 'function') code.after(acoes);
+        else if (code.parentNode) code.parentNode.append(acoes);
+        alterados++;
+      }
+    }
   }
   return alterados;
 }
@@ -1579,20 +1881,7 @@ function copiarCaminhoCompleto(code) {
   const full = code && code.getAttribute('data-caminho-completo');
   if (!full) return;
   const curto = code.textContent || full;
-  const ok = () => {
-    code.setAttribute('data-copiado', '1');
-    setTimeout(() => code.removeAttribute('data-copiado'), 1400);
-    avisar(`Caminho copiado: ${curto}`);
-  };
-  try {
-    const p = typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
-      ? navigator.clipboard.writeText(full)
-      : null;
-    if (p && typeof p.then === 'function') p.then(ok, () => avisar('Não foi possível copiar o caminho.', true));
-    else ok();
-  } catch {
-    avisar('Não foi possível copiar o caminho.', true);
-  }
+  copiarTextoComFeedback(code, full, `Caminho copiado: ${curto}`);
 }
 
 /** Reconstrói texto copiado substituindo caminhos encurtados pelo caminho completo. */
@@ -1602,23 +1891,45 @@ export function textoCopiadoComCaminhosCompletos(raiz, sel) {
   const comum = range.commonAncestorContainer;
   const elComum = comum && comum.nodeType === 1 ? comum : comum && comum.parentElement;
   if (!elComum || !raiz.contains(elComum)) return null;
-  const unico = typeof elComum.closest === 'function' ? elComum.closest('.n3a-cam-curto[data-caminho-completo]') : null;
+  const unico = typeof elComum.closest === 'function'
+    ? elComum.closest('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')
+    : null;
   if (unico) return unico.getAttribute('data-caminho-completo');
   const frag = range.cloneContents();
-  const nos = frag.querySelectorAll ? [...frag.querySelectorAll('.n3a-cam-curto[data-caminho-completo]')] : [];
+  if (frag.querySelectorAll) {
+    for (const ac of [...frag.querySelectorAll('.n3a-arq-acoes')]) ac.remove();
+  }
+  const nos = frag.querySelectorAll
+    ? [...frag.querySelectorAll('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')]
+    : [];
   if (!nos.length) return null;
   for (const n of nos) n.textContent = n.getAttribute('data-caminho-completo') || n.textContent;
   return frag.textContent;
+}
+
+function acionarCodeCaminho(code, pastaConversa) {
+  if (!code) return;
+  const full = code.getAttribute('data-caminho-completo');
+  if (code.getAttribute('data-arq-resolvido') === '1' && full) {
+    const info = resolverCaminhoEmArea(full, estado.areas, estado.areaAtiva, pastaConversa);
+    if (info && info.dentro) {
+      abrirArquivoCitado(info);
+      return;
+    }
+  }
+  copiarCaminhoCompleto(code);
 }
 
 function ligarCaminhosCurtos(c) {
   if (!c || !c.lt || c.n3aCamLigado) return;
   c.n3aCamLigado = true;
   let agendado = false;
+  const pasta = () => (c.info && c.info.pasta) || '';
   const rodar = () => {
     agendado = false;
     if (!c.destruida) {
-      encurtarCaminhosNaProsa(c.lt);
+      processarLinksArquivosNaProsa(c.lt, { pastaConversa: pasta() });
+      encurtarCaminhosNaProsa(c.lt, { pastaConversa: pasta() });
       realcarBlocosNaConversa(c.lt);
       mascararSegredosNaConversa(c.lt);
       if (c.elFila) mascararSegredosNaFila(c.elFila);
@@ -1637,14 +1948,14 @@ function ligarCaminhosCurtos(c) {
     const code = e.target && typeof e.target.closest === 'function' ? e.target.closest('.n3a-cam-curto[data-caminho-completo]') : null;
     if (!code) return;
     e.preventDefault();
-    copiarCaminhoCompleto(code);
+    acionarCodeCaminho(code, pasta());
   });
   c.lt.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const code = e.target && typeof e.target.closest === 'function' ? e.target.closest('.n3a-cam-curto[data-caminho-completo]') : null;
     if (!code) return;
     e.preventDefault();
-    copiarCaminhoCompleto(code);
+    acionarCodeCaminho(code, pasta());
   });
   c.lt.addEventListener('copy', (e) => {
     if (!e.clipboardData || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;

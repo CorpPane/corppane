@@ -1,20 +1,20 @@
-// Avatares vivos 16×16 em <canvas> (W-6) e indicador .ag-ativo (W-7): uma telinha de mesa de
-// cantos cortados, olhos acesos na tela escura e pé de monitor. Loop único a ~12 fps (84 ms),
+// Avatares vivos 16×16 em <canvas> (W-6) e indicador .ag-ativo (W-7).
+// Desenho autoral 16×16 em escala real (u = px / 16), loop único a ~12 fps (84 ms),
 // cache de quadro mestre por (chave | px), zero estilos inline (W-11, C-8).
-// Paletas: fórmula OKLCH própria (matiz por chave; L e C fixos por papel), convertida para hex.
+
 export const PALETAS = {
-  ouro: { corpo: '#cf910a', luz: '#fbdcad', sombra: '#785305', bochecha: '#bec16f', ceuClaro: ['#fbf1e2', '#f5e4c9'], ceuEscuro: ['#261c0c', '#191105'] },
-  magenta: { corpo: '#e074af', luz: '#ffd3e8', sombra: '#863e66', bochecha: '#f79f9f', ceuClaro: ['#ffedf5', '#fcdceb'], ceuEscuro: ['#291821', '#1b0e15'] },
-  esmeralda: { corpo: '#15ba81', luz: '#b8f0d3', sombra: '#036c49', bochecha: '#5bd0ce', ceuClaro: ['#e6f7ee', '#d0efde'], ceuEscuro: ['#0f2319', '#07160f'] },
-  roxo: { corpo: '#aa88ef', luz: '#e5dbfe', sombra: '#634b90', bochecha: '#e1a2db', ceuClaro: ['#f4f0ff', '#e9e1fe'], ceuEscuro: ['#201b2b', '#14101d'] },
-  ciano: { corpo: '#0eaedd', luz: '#bbeafe', sombra: '#066480', bochecha: '#90bcfe', ceuClaro: ['#e4f6fe', '#cbecfb'], ceuEscuro: ['#0b212a', '#05151c'] },
-  menta: { corpo: '#0fb7a4', luz: '#b6efe4', sombra: '#036a5e', bochecha: '#5ecce4', ceuClaro: ['#e6f7f3', '#cfeee8'], ceuEscuro: ['#0e221f', '#071613'] },
-  laranja: { corpo: '#e77f3e', luz: '#fed8c4', sombra: '#8a4517', bochecha: '#dcb469', ceuClaro: ['#feefe7', '#fddfcf'], ceuEscuro: ['#2a1a10', '#1c0f08'] },
-  violeta: { corpo: '#c27fdd', luz: '#f2d5ff', sombra: '#724584', bochecha: '#ed9fc6', ceuClaro: ['#f8eefd', '#f1dff9'], ceuEscuro: ['#241928', '#170f1b'] },
-  ardosia: { corpo: '#8fa1b2', luz: '#dae2eb', sombra: '#505c68', bochecha: '#adb3fd', ceuClaro: ['#edf3fa', '#dce8f3'], ceuEscuro: ['#181f25', '#0e1318'] },
-  coral: { corpo: '#ed7473', luz: '#ffd6d4', sombra: '#8e3e3e', bochecha: '#f0a879', ceuClaro: ['#ffeeed', '#ffdddb'], ceuEscuro: ['#2c1817', '#1d0e0d'] },
-  azul: { corpo: '#729afb', luz: '#d4e1fe', sombra: '#3d5798', bochecha: '#c2acf5', ceuClaro: ['#edf3fe', '#dce6fe'], ceuEscuro: ['#171e2d', '#0d121e'] },
-  lavanda: { corpo: '#9995dd', luz: '#dedeff', sombra: '#575484', bochecha: '#d7a5e6', ceuClaro: ['#f1f1fd', '#e4e4f9'], ceuEscuro: ['#1d1d28', '#12121b'] },
+  ouro: { corpo: '#f59e0b', luz: '#fde68a', sombra: '#b45309', bochecha: '#fb7185', ceuClaro: ['#fef3c7', '#fde68a'], ceuEscuro: ['#2b2110', '#1c150a'] },
+  magenta: { corpo: '#ec4899', luz: '#fbcfe8', sombra: '#9d174d', bochecha: '#fda4af', ceuClaro: ['#fce7f3', '#fbcfe8'], ceuEscuro: ['#2e1222', '#1c0b15'] },
+  esmeralda: { corpo: '#10b981', luz: '#a7f3d0', sombra: '#047857', bochecha: '#fb7185', ceuClaro: ['#d1fae5', '#a7f3d0'], ceuEscuro: ['#0d281e', '#071a13'] },
+  roxo: { corpo: '#8b5cf6', luz: '#ddd6fe', sombra: '#5b21b6', bochecha: '#f472b6', ceuClaro: ['#ede9fe', '#ddd6fe'], ceuEscuro: ['#1e1535', '#130d24'] },
+  ciano: { corpo: '#0ea5e9', luz: '#bae6fd', sombra: '#0369a1', bochecha: '#fb7185', ceuClaro: ['#e0f2fe', '#bae6fd'], ceuEscuro: ['#0d2233', '#071522'] },
+  menta: { corpo: '#14b8a6', luz: '#99f6e4', sombra: '#0f766e', bochecha: '#fda4af', ceuClaro: ['#ccfbf1', '#99f6e4'], ceuEscuro: ['#0d2624', '#071917'] },
+  laranja: { corpo: '#f97316', luz: '#fed7aa', sombra: '#c2410c', bochecha: '#fb7185', ceuClaro: ['#ffedd5', '#fed7aa'], ceuEscuro: ['#2e180b', '#1d0f06'] },
+  violeta: { corpo: '#a855f7', luz: '#e9d5ff', sombra: '#6b21a8', bochecha: '#f472b6', ceuClaro: ['#f3e8ff', '#e9d5ff'], ceuEscuro: ['#231233', '#160b21'] },
+  ardosia: { corpo: '#64748b', luz: '#cbd5e1', sombra: '#334155', bochecha: '#fda4af', ceuClaro: ['#e2e8f0', '#cbd5e1'], ceuEscuro: ['#1b222c', '#11161d'] },
+  coral: { corpo: '#f43f5e', luz: '#fecdd3', sombra: '#be123c', bochecha: '#fda4af', ceuClaro: ['#ffe4e6', '#fecdd3'], ceuEscuro: ['#301018', '#1f090f'] },
+  azul: { corpo: '#2563eb', luz: '#bfdbfe', sombra: '#1d4ed8', bochecha: '#fb7185', ceuClaro: ['#dbeafe', '#bfdbfe'], ceuEscuro: ['#101d36', '#0a1224'] },
+  lavanda: { corpo: '#7c3aed', luz: '#c4b5fd', sombra: '#4c1d95', bochecha: '#f9a8d4', ceuClaro: ['#ede9fe', '#ddd6fe'], ceuEscuro: ['#1b1330', '#110b20'] },
 };
 export const CHAVES_PALETA = Object.keys(PALETAS);
 export const OLHOS = ['redondo', 'brilho', 'focado', 'feliz', 'pixel'];
@@ -79,12 +79,6 @@ function temaEscuro() {
   return typeof document !== 'undefined' && document.documentElement.getAttribute('data-tema') === 'escuro';
 }
 
-const AC = {
-  ouro: '#dbbc33', ouroEsc: '#ac7d1b', vinho: '#a13957', vinhoClaro: '#c75372', verde: '#3d8e53', verdeEsc: '#225a31',
-  tinta: '#212730', tinta2: '#303845', laranja: '#e06c34', laranjaEsc: '#93431b', lente: '#74cde1', cinza: '#6c7680',
-  rubi: '#d33b39', claro: '#f7e785', raio: '#eddb49',
-};
-
 export function desenhar(ctx, ap, estado, quadro, escuro, px) {
   const lado = Math.max(16, Math.round(px || (ctx.canvas && ctx.canvas.width) || 16));
   const u = lado / 16;
@@ -98,186 +92,193 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
     );
   };
   const pal = PALETAS[ap.paleta] || PALETAS.roxo;
-  const fundo = escuro ? pal.ceuEscuro : pal.ceuClaro;
+  const ceu = escuro ? pal.ceuEscuro : pal.ceuClaro;
   const t = quadro * 0.084;
   const fase = (ap.semente % 97) * 0.13;
 
   ctx.save();
   ctx.clearRect(0, 0, lado, lado);
 
-  // 1) Fundo: parede lisa e tampo de mesa embaixo
-  p(0, 0, 16, 16, fundo[0]);
-  p(0, 13.4, 16, 2.6, fundo[1]);
+  // 1) Céu em 2 faixas pixeladas
+  p(0, 0, 16, 10, ceu[0]);
+  p(0, 10, 16, 6, ceu[1]);
+
+  // Nuvens (claro) ou estrelinhas piscando (escuro)
   if (escuro) {
-    // lua em quarto no canto e um ponto que acende e apaga
-    p(1, 1, 2, 2, 'rgba(255,250,235,0.5)');
-    p(2, 1, 1, 1, fundo[0]);
-    p(14, 5, 1, 1, Math.sin(t * 1.9 + fase) > 0 ? 'rgba(255,250,235,0.6)' : 'rgba(255,250,235,0.15)');
+    const s1 = Math.sin(t * 2.1 + fase) > -0.2;
+    const s2 = Math.cos(t * 1.7 + fase * 2) > 0;
+    p(2, 2, 1, 1, s1 ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.2)');
+    p(13, 3, 1, 1, s2 ? 'rgba(255,255,255,0.7)' : 'rgba(255,255,255,0.2)');
+    p(12, 1, 1, 1, 'rgba(255,255,255,0.35)');
   } else {
-    // dois fachos de luz verticais que andam devagar pela parede
-    const f = Math.floor((t * 0.3 + (ap.semente % 16)) % 19) - 2;
-    p(f, 0, 1, 13.4, 'rgba(255,255,255,0.4)');
-    p(((f + 7) % 19) - 2, 0, 1, 13.4, 'rgba(255,255,255,0.25)');
+    const drift = Math.floor((t * 0.35 + (ap.semente % 16)) % 18) - 2;
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillRect(Math.round(drift * u), Math.round(2 * u), Math.round(4 * u), Math.round(1.5 * u));
+    ctx.fillRect(Math.round((((drift + 9) % 18) - 2) * u), Math.round(4 * u), Math.round(3 * u), Math.round(1 * u));
   }
 
-  // 2) Balanço lateral em degrau (a tela "inclina" um pixel)
-  let dx = 0;
+  // 2) Movimento vertical (pulinho pixel-art em degrau)
   let dy = 0;
-  if (estado === 'trabalhando') dy = Math.sin(t * 8 + fase) > 0.3 ? -0.6 : 0;
-  else if (estado === 'esperando') dx = Math.sin(t * 2.6 + fase) > 0.55 ? 0.5 : 0;
-  else if (estado === 'pronto') dy = Math.sin(t * 1.6 + fase) > 0.75 ? -0.3 : 0;
-  const x0 = 3 + dx;
-  const y0 = 3.4 + dy;
+  if (estado === 'trabalhando') dy = Math.sin(t * 9 + fase) > 0.25 ? -0.75 : 0;
+  else if (estado === 'esperando') dy = Math.sin(t * 3 + fase) > 0.6 ? -0.35 : 0;
+  else if (estado === 'pronto') dy = Math.sin(t * 1.8 + fase) > 0.7 ? -0.25 : 0;
 
-  // 3) Pé de monitor e base no tampo
-  p(7.2 + dx, y0 + 8.6, 1.6, 1.6, pal.sombra);
-  p(5.2, 13.2, 5.6, 0.9, pal.sombra);
-  p(4.6, 14.1, 6.8, 0.6, escuro ? 'rgba(0,0,0,0.4)' : 'rgba(40,36,28,0.12)');
+  // 3) Sombra no chão
+  p(4, 14.3, 8, 1, escuro ? 'rgba(0,0,0,0.45)' : 'rgba(30,28,20,0.14)');
 
-  // 4) Moldura de cantos cortados (octógono pixelado)
-  p(x0 + 1, y0, 8, 1, pal.corpo);
-  p(x0, y0 + 1, 10, 7, pal.corpo);
-  p(x0 + 1, y0 + 8, 8, 0.8, pal.sombra);
-  p(x0, y0 + 7, 10, 1, pal.sombra);
-  p(x0 + 0.5, y0 + 1, 0.8, 5, pal.luz); // filete de luz na borda esquerda
-  p(x0 + 9, y0 + 2, 0.6, 0.6, pal.bochecha); // led de energia
+  // 4) Corpo pixel-art arredondado (x=3..13, y=4.7..14.3)
+  const y0 = 4.7 + dy;
+  p(4, y0, 8, 1, pal.luz);                // topo iluminado
+  p(3, y0 + 1, 10, 7.2, pal.corpo);       // corpo principal
+  p(4, y0 + 1, 8, 1, pal.luz);            // brilho superior
+  p(3, y0 + 7.2, 10, 1.3, pal.sombra);    // base sombreada
+  p(4, y0 + 8.5, 2.2, 1.2, pal.sombra);   // pezinho esq
+  p(9.8, y0 + 8.5, 2.2, 1.2, pal.sombra); // pezinho dir
+  // Orelhinhas laterais na cor pal.corpo
+  p(2.2, y0 + 3, 1, 2.8, pal.corpo);
+  p(12.8, y0 + 3, 1, 2.8, pal.corpo);
 
-  // 5) Tela escura com reflexo
-  const tela = estado === 'dormindo' ? pal.ceuEscuro[1] : pal.sombra;
-  p(x0 + 1.8, y0 + 1.6, 6.4, 5, tela);
-  p(x0 + 7, y0 + 1.6, 1.2, 0.6, 'rgba(255,255,255,0.22)');
-  if (estado === 'trabalhando') {
-    // linha de varredura descendo pela tela
-    p(x0 + 1.8, y0 + 1.6 + (quadro % 5), 6.4, 0.6, 'rgba(255,255,255,0.13)');
-  }
+  // 5) Visor central claro e bochechas
+  p(4.2, y0 + 2.4, 7.6, 4.4, escuro ? 'rgba(255,255,255,0.92)' : '#ffffff');
+  p(4.3, y0 + 5.4, 1.3, 0.9, pal.bochecha);
+  p(10.4, y0 + 5.4, 1.3, 0.9, pal.bochecha);
 
-  // 6) Olhos acesos na cor clara da paleta
-  const brilho = pal.luz;
-  const cicloPiscar = (t * 0.8 + fase) % 5;
-  const piscando = estado !== 'dormindo' && cicloPiscar > 4.75;
+  // 6) Olhos expressivos (piscar, olhar, trabalhar, dormir)
+  const cicloPiscar = (t * 0.9 + fase) % 4.3;
+  const piscando = estado !== 'dormindo' && cicloPiscar > 4.08;
   let lx = 0;
-  if (estado === 'trabalhando') lx = Math.sin(t * 6 + fase) > 0 ? 0.6 : -0.6;
-  else if (estado === 'pronto') {
-    const olhar = Math.sin(t * 0.6 + fase);
-    lx = olhar > 0.8 ? 0.6 : olhar < -0.8 ? -0.6 : 0;
+  let ly = 0;
+  if (estado === 'esperando') {
+    ly = -0.45;
+  } else if (estado === 'trabalhando') {
+    lx = Math.sin(t * 7 + fase) > 0 ? 0.5 : -0.5;
+    ly = 0.2;
+  } else if (estado === 'pronto') {
+    const look = Math.sin(t * 0.7 + fase);
+    lx = look > 0.75 ? 0.45 : look < -0.75 ? -0.45 : 0;
   }
-  const ex1 = x0 + 2.8 + lx;
-  const ex2 = x0 + 5.6 + lx;
-  const ey = y0 + 2.6 + (estado === 'esperando' ? -0.4 : 0);
+
+  const olhoCor = '#18181b';
+  const ex1 = 5.6 + lx;
+  const ex2 = 9.0 + lx;
+  const ey = y0 + 3.4 + ly;
 
   if (estado === 'dormindo') {
-    p(ex1, ey + 1.2, 1.6, 0.5, brilho);
-    p(ex2, ey + 1.2, 1.6, 0.5, brilho);
-    // quadradinhos subindo ao lado da tela
-    const s = (t * 0.9 + fase) % 3;
-    p(13.4, 5 - s, 0.9, 0.9, escuro ? 'rgba(255,255,255,0.5)' : pal.sombra);
-    p(14.4, 3.4 - s, 0.7, 0.7, escuro ? 'rgba(255,255,255,0.3)' : pal.corpo);
+    // Olhinhos fechados (traços)
+    p(5.4, y0 + 4.3, 2, 0.7, olhoCor);
+    p(8.8, y0 + 4.3, 2, 0.7, olhoCor);
+    // "z" flutuando no canto superior direito
+    const zf = (t * 1.1 + fase) % 2;
+    const zy = 2.6 - zf * 1.1;
+    const zCor = escuro ? '#e5e7eb' : pal.sombra;
+    p(12.2, zy, 2.2, 0.6, zCor);
+    p(13.2, zy + 0.6, 0.7, 0.6, zCor);
+    p(12.2, zy + 1.2, 2.2, 0.6, zCor);
   } else if (piscando) {
-    p(ex1, ey + 0.8, 1.6, 0.4, brilho);
-    p(ex2, ey + 0.8, 1.6, 0.4, brilho);
+    p(ex1, ey + 0.8, 1.7, 0.6, olhoCor);
+    p(ex2, ey + 0.8, 1.7, 0.6, olhoCor);
   } else if (ap.olhos === 'feliz') {
-    for (const ex of [ex1, ex2]) {
-      p(ex + 0.5, ey + 0.2, 0.6, 0.6, brilho);
-      p(ex, ey + 0.8, 0.6, 0.6, brilho);
-      p(ex + 1, ey + 0.8, 0.6, 0.6, brilho);
-    }
+    // Arco feliz ^ ^
+    p(ex1 + 0.4, ey, 1, 0.6, olhoCor);
+    p(ex1, ey + 0.6, 0.6, 0.8, olhoCor);
+    p(ex1 + 1.2, ey + 0.6, 0.6, 0.8, olhoCor);
+    p(ex2 + 0.4, ey, 1, 0.6, olhoCor);
+    p(ex2, ey + 0.6, 0.6, 0.8, olhoCor);
+    p(ex2 + 1.2, ey + 0.6, 0.6, 0.8, olhoCor);
   } else if (ap.olhos === 'focado') {
-    p(ex1, ey + 0.6, 1.8, 0.7, brilho);
-    p(ex2, ey + 0.6, 1.8, 0.7, brilho);
-  } else if (ap.olhos === 'pixel') {
-    p(ex1 + 0.4, ey + 0.4, 0.9, 0.9, brilho);
-    p(ex2 + 0.4, ey + 0.4, 0.9, 0.9, brilho);
+    p(ex1, ey + 0.4, 1.8, 1.3, olhoCor);
+    p(ex2, ey + 0.4, 1.8, 1.3, olhoCor);
+    p(ex1 - 0.1, ey - 0.1, 1.9, 0.5, pal.sombra);
+    p(ex2, ey - 0.1, 1.9, 0.5, pal.sombra);
+  } else if (ap.olhos === 'brilho') {
+    p(ex1, ey, 1.7, 1.9, olhoCor);
+    p(ex1 + 0.2, ey + 0.2, 0.6, 0.6, '#ffffff');
+    p(ex2, ey, 1.7, 1.9, olhoCor);
+    p(ex2 + 0.2, ey + 0.2, 0.6, 0.6, '#ffffff');
   } else {
-    p(ex1, ey, 1.5, 1.6, brilho);
-    p(ex2, ey, 1.5, 1.6, brilho);
-    if (ap.olhos === 'brilho') {
-      p(ex1 + 0.9, ey, 0.6, 0.6, '#ffffff');
-      p(ex2 + 0.9, ey, 0.6, 0.6, '#ffffff');
-    }
+    // redondo / pixel
+    p(ex1, ey + 0.1, 1.5, 1.7, olhoCor);
+    p(ex2, ey + 0.1, 1.5, 1.7, olhoCor);
   }
 
-  // Boca: traço curto em acento; "o" ao esperar; nada ao dormir
-  if (estado === 'esperando') p(x0 + 4.6, y0 + 5, 0.9, 0.9, pal.bochecha);
-  else if (estado !== 'dormindo') p(x0 + 4.2, y0 + 5.2, 1.8, 0.5, pal.bochecha);
-
-  // Esperando: ponto de exclamação piscando à direita
-  if (estado === 'esperando' && Math.sin(t * 4 + fase) > -0.3) {
-    p(14, 3.2, 0.9, 2.2, pal.sombra);
-    p(14, 6, 0.9, 0.9, pal.sombra);
+  // Boquinha (sorriso sutil ou "o" em esperando)
+  if (estado === 'esperando') {
+    p(7.5, y0 + 5.5, 1.1, 1.0, olhoCor);
+  } else if (estado !== 'dormindo') {
+    p(7.1, y0 + 5.7, 1.8, 0.6, olhoCor);
   }
 
-  // 7) Acessório (acompanha a moldura)
-  acessorio(p, ap.acessorio, x0, y0, t, fase, estado, pal);
+  // 7) Acessório característico (acompanha y0)
+  acessorio(p, ap.acessorio, y0, t, fase, estado);
   ctx.restore();
 }
 
-function acessorio(p, tipo, x0, y0, t, fase, estado, pal) {
+function acessorio(p, tipo, y0, t, fase, estado) {
   switch (tipo) {
     case 'coroa':
-      p(x0 + 1.5, y0 - 1.1, 7, 1.2, AC.ouro);
-      for (let i = 0; i < 4; i++) p(x0 + 1.5 + i * 2, y0 - 2.1, 1, 1, AC.ouro);
-      p(x0 + 1.5, y0 - 0.3, 7, 0.4, AC.ouroEsc);
+      p(4.6, y0 - 2.1, 6.8, 2.2, '#facc15');
+      p(4.6, y0 - 3.0, 1.4, 1.1, '#facc15');
+      p(7.3, y0 - 3.3, 1.5, 1.4, '#facc15');
+      p(10.0, y0 - 3.0, 1.4, 1.1, '#facc15');
+      p(7.6, y0 - 1.5, 0.9, 0.9, '#ef4444');
       break;
     case 'boina':
-      p(x0 - 0.6, y0 - 0.9, 7.4, 1.2, AC.vinho);
-      p(x0 + 0.6, y0 - 1.8, 5, 1, AC.vinhoClaro);
-      p(x0 + 4.4, y0 - 2.5, 0.8, 0.8, AC.vinho);
+      p(3.4, y0 - 1.6, 9.2, 1.9, '#be185d');
+      p(4.4, y0 - 2.5, 6.8, 1.2, '#db2777');
+      p(7.5, y0 - 3.2, 1.0, 0.9, '#9d174d');
       break;
     case 'viseira':
-      p(x0, y0 - 0.2, 10, 1, AC.verde);
-      p(x0 + 8.4, y0 + 0.4, 3.4, 0.7, AC.verdeEsc);
+      p(3.5, y0 + 2.5, 9.0, 2.2, 'rgba(16, 185, 129, 0.35)');
+      p(3.5, y0 + 2.2, 9.0, 0.6, '#047857');
+      p(4.8, y0 - 1.2, 6.4, 1.3, '#059669');
       break;
     case 'oculos':
-      p(x0 + 5.2, y0 + 2, 2.6, 0.5, AC.ouro);
-      p(x0 + 5.2, y0 + 4.4, 2.6, 0.5, AC.ouro);
-      p(x0 + 5.2, y0 + 2, 0.5, 2.9, AC.ouro);
-      p(x0 + 7.3, y0 + 2, 0.5, 2.9, AC.ouro);
-      p(x0 + 7.6, y0 + 4.8, 0.5, 2.6, AC.ouroEsc);
+      p(4.3, y0 + 2.9, 3.1, 2.5, 'rgba(14,165,233,0.18)');
+      p(8.6, y0 + 2.9, 3.1, 2.5, 'rgba(14,165,233,0.18)');
+      p(4.1, y0 + 2.7, 3.5, 0.5, '#1e293b');
+      p(4.1, y0 + 5.2, 3.5, 0.5, '#1e293b');
+      p(8.4, y0 + 2.7, 3.5, 0.5, '#1e293b');
+      p(8.4, y0 + 5.2, 3.5, 0.5, '#1e293b');
+      p(7.5, y0 + 3.6, 1.0, 0.5, '#1e293b');
       break;
     case 'cartola':
-      p(x0 + 3, y0 - 0.8, 7, 0.9, AC.tinta);
-      p(x0 + 4, y0 - 3.4, 5, 2.7, AC.tinta2);
-      p(x0 + 4, y0 - 3.4, 0.6, 2.7, AC.cinza);
-      p(x0 + 4, y0 - 1.6, 5, 0.6, pal.bochecha);
+      p(3.4, y0 - 0.8, 9.2, 1.0, '#1e293b');
+      p(5.0, y0 - 3.6, 6.0, 2.9, '#0f172a');
+      p(5.0, y0 - 1.5, 6.0, 0.7, '#10b981');
       break;
     case 'bone':
-      p(x0 + 1.5, y0 - 1.4, 7, 1.5, AC.laranja);
-      p(x0 - 1.4, y0 - 0.2, 3.4, 0.8, AC.laranjaEsc);
-      p(x0 + 4.6, y0 - 1.9, 0.9, 0.6, AC.laranjaEsc);
+      p(4.0, y0 - 1.8, 8.0, 2.0, '#ea580c');
+      p(9.0, y0 - 0.6, 4.6, 0.9, '#9a3412');
       break;
     case 'aviador':
-      p(x0, y0 + 0.2, 10, 0.6, AC.tinta2);
-      p(x0 + 1.4, y0 - 1, 2.8, 1.8, AC.lente);
-      p(x0 + 5.8, y0 - 1, 2.8, 1.8, AC.lente);
-      p(x0 + 4.2, y0 - 0.4, 1.6, 0.5, AC.tinta2);
+      p(3.8, y0 - 1.3, 8.4, 1.5, '#4c1d95');
+      p(4.4, y0 - 1.1, 2.8, 1.2, '#38bdf8');
+      p(8.8, y0 - 1.1, 2.8, 1.2, '#38bdf8');
       break;
     case 'antena': {
-      const ponta = estado === 'trabalhando' && Math.sin(t * 9) > 0 ? AC.claro : pal.bochecha;
-      p(x0 + 2, y0 - 1.8, 0.7, 1.9, AC.cinza);
-      p(x0 + 7.3, y0 - 1.8, 0.7, 1.9, AC.cinza);
-      p(x0 + 1.3, y0 - 2.8, 1.2, 1.1, ponta);
-      p(x0 + 7.6, y0 - 2.8, 1.2, 1.1, ponta);
+      p(7.6, y0 - 2.6, 0.9, 2.7, '#475569');
+      const aceso = estado === 'trabalhando' ? (Math.sin(t * 10) > 0 ? '#fde047' : '#38bdf8') : '#38bdf8';
+      p(7.0, y0 - 3.6, 2.1, 1.4, aceso);
       break;
     }
     case 'headset':
-      p(x0 + 0.6, y0 - 0.9, 8.8, 0.8, AC.tinta2);
-      p(x0 - 1.2, y0 + 1.2, 1.6, 3.2, AC.tinta);
-      p(x0 - 0.6, y0 + 4.4, 3.4, 0.6, AC.cinza);
-      p(x0 + 2.6, y0 + 4.2, 0.9, 0.9, AC.rubi);
+      p(3.0, y0 - 1.1, 10.0, 1.0, '#334155');
+      p(2.0, y0 + 2.4, 1.4, 3.2, '#1e293b');
+      p(12.6, y0 + 2.4, 1.4, 3.2, '#1e293b');
+      p(10.0, y0 + 5.4, 3.0, 0.6, '#475569');
+      p(9.2, y0 + 5.2, 1.0, 1.0, '#a855f7');
       break;
     case 'estrela': {
-      const c = Math.sin(t * 4 + fase) > 0 ? AC.claro : AC.ouro;
-      p(13.4, 0.6, 1, 3, c);
-      p(12.4, 1.4, 3, 1, c);
-      p(12.8, 2.6, 0.6, 0.6, c);
-      p(14.4, 2.6, 0.6, 0.6, c);
+      const br = Math.sin(t * 4 + fase) > 0 ? '#fde047' : '#facc15';
+      p(7.3, y0 - 3.4, 1.4, 3.2, br);
+      p(6.4, y0 - 2.4, 3.2, 1.2, br);
       break;
     }
     case 'raio': {
-      const c = Math.sin(t * 6 + fase) > 0 ? AC.claro : AC.raio;
-      p(1.8, 0.4, 1.2, 1.4, c);
-      p(1, 1.8, 2, 0.8, c);
-      p(1.6, 2.6, 1, 1.4, c);
+      const br = Math.sin(t * 6 + fase) > 0 ? '#fef08a' : '#facc15';
+      p(7.6, y0 - 3.4, 1.8, 1.2, br);
+      p(6.8, y0 - 2.3, 2.2, 1.0, br);
+      p(7.4, y0 - 1.4, 1.6, 1.3, br);
       break;
     }
     default:
@@ -325,7 +326,7 @@ function quadroAtual() {
 
 // ---------- Cache de quadro mestre por tamanho em pixels (TW-15) ----------
 // Os retângulos de um quadro são desenhados uma vez num <canvas> mestre px×px
-// por (paleta, olhos, acessório, fase da semente, deslocamento dos fachos de luz, estado, px).
+// por (paleta, olhos, acessório, fase da semente, deslocamento da nuvem, estado, px).
 // Os avatares iguais copiam esse quadro 1:1 com drawImage (imageSmoothingEnabled = false),
 // preservando 100% a nitidez pixel-art arredondada em u = px / 16 com desenhosMestre === 1.
 
@@ -533,7 +534,7 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
     casulo.setAttribute('aria-label', rotulo);
   }
   casulo.append(canvas);
-  // alpha: false — o fundo cobre os 16×16 inteiros; sem composição alpha (TW-15)
+  // alpha: false — o céu cobre os 16×16 inteiros; sem composição alpha (TW-15)
   const ctx = canvas.getContext ? canvas.getContext('2d', { alpha: false }) : null;
   if (ctx) ctx.imageSmoothingEnabled = false;
   const estatico = !!(opcoes && opcoes.animar === false);

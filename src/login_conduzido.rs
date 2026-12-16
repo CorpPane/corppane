@@ -2064,6 +2064,7 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let ping = d.get("ping").and_then(Value::as_bool).unwrap_or(false);
+    let ler_uso = d.get("ler_uso").and_then(Value::as_bool).unwrap_or(false);
 
     match (perfil_opt, agente_opt) {
         (Some(nome), _) => {
@@ -2100,7 +2101,7 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
             // T3 da virada: ping de conta. Exclusivo: não se combina com leitura de URL, prova,
             // opções nem sonda, e a resposta nunca leva o link de verificação.
             if ping {
-                if ler_url_verif || confirmar_desbloqueio || prova_iso || ler_opcoes {
+                if ler_uso || ler_url_verif || confirmar_desbloqueio || prova_iso || ler_opcoes {
                     return Err(campo_invalido("/ping"));
                 }
                 let prazo_s = d
@@ -2111,6 +2112,13 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                 let res =
                     executar_ping_conta(&m, nome, entrada, Duration::from_secs(prazo_s)).await?;
                 return Ok(resposta_do_ping(res));
+            }
+            // Consumo: leitura ativa de uso (/usage) sob demanda, exclusiva como o ping.
+            if ler_uso {
+                if ler_url_verif || confirmar_desbloqueio || prova_iso || ler_opcoes {
+                    return Err(campo_invalido("/ler_uso"));
+                }
+                return executar_leitura_uso_conferencia(&m, nome, entrada).await;
             }
             // EP12-04: leitura sob demanda da URL volátil em cache sem disparar CLI.
             if ler_url_verif && !confirmar_desbloqueio && !prova_iso && !ler_opcoes {
@@ -2215,6 +2223,129 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
         }
         _ => Err(campo_invalido("/perfil")),
     }
+}
+
+/// Prazo para leitura ativa de `/usage` em `perfil.conferir` (o `claude -p /usage` leva ~16–27 s).
+const PRAZO_LEITURA_USO_S: u64 = 45;
+
+/// Executa `comando_uso` para um perfil parado em `perfil.conferir { ler_uso: true }`.
+/// Nunca toca perfil em uso, respeita a taxa `1/30 s` por perfil e em caso de falha não
+/// altera estado, devolvendo apenas `motivo` e a versão do CLI/adaptador.
+async fn executar_leitura_uso_conferencia(
+    m: &Motor,
+    nome_perfil: &str,
+    entrada: &Entrada,
+) -> Resultado {
+    if m.perfil_com_sessao_viva(nome_perfil) || m.perfil_em_manutencao(nome_perfil) {
+        return Ok(json!({ "em_uso": true }));
+    }
+    let Some(cmd_uso) = entrada.sessao.comando_uso.clone() else {
+        return Ok(json!({ "motivo": "uso_sem_suporte" }));
+    };
+    let versao = entrada
+        .versoes_medidas
+        .first()
+        .cloned()
+        .unwrap_or_else(|| cmd_uso.executavel.clone());
+    if !m
+        .controlador_uso
+        .tentar_reservar(nome_perfil, Instant::now())
+    {
+        return Ok(json!({ "motivo": "taxa_uso", "versao": versao }));
+    }
+    let _vez = m.adquirir_partida_perfil(nome_perfil, &entrada.id).await?;
+    let Some(exe) = processo::achar_executavel(&cmd_uso.executavel) else {
+        return Ok(json!({ "motivo": "uso_sem_executavel", "versao": versao }));
+    };
+    if motor_provedor_interno::integridade::verificar_antes_de_subir(
+        &m.pastas.dados,
+        &entrada.id,
+        &exe,
+        entrada.sha256_binario.as_deref(),
+    )
+    .is_err()
+    {
+        return Ok(json!({ "motivo": "uso_integridade", "versao": versao }));
+    }
+    let pasta_cfg = m.segredos.pasta_config_do_perfil(nome_perfil);
+    if processo::preparar_pastas_do_perfil(entrada, &pasta_cfg).is_err() {
+        return Ok(json!({ "motivo": "uso_pasta_perfil", "versao": versao }));
+    }
+    let marca = format!("uso-conf-{}", uuid::Uuid::new_v4());
+    let pasta_tmp = m.pastas.execucao.join(&marca);
+    if caminhos::criar_pasta_privada(&pasta_tmp).is_err() {
+        return Ok(json!({ "motivo": "uso_pasta_tmp", "versao": versao }));
+    }
+    let mut args = cmd_uso.argumentos.clone();
+    if let Ok(extra) = processo::argumentos_de_pasta_perfil(entrada, &pasta_cfg) {
+        args.extend(extra);
+    }
+    let amb = AmbienteAgente::montar(entrada, None, &pasta_cfg, None, &marca);
+    let saida = match processo::subir(
+        &exe,
+        &args,
+        &pasta_tmp,
+        amb,
+        m.politica().regras.privilegio_liberado,
+    ) {
+        Ok(mut filho) => {
+            let pid = filho.id().unwrap_or(0) as i32;
+            let mut stdout_opt = filho.stdout.take();
+            let res = tokio::time::timeout(Duration::from_secs(PRAZO_LEITURA_USO_S), async {
+                let mut buf = Vec::new();
+                if let Some(ref mut out) = stdout_opt {
+                    let _ = out.take(1024 * 1024).read_to_end(&mut buf).await;
+                }
+                let st = filho.wait().await;
+                (st, buf)
+            })
+            .await;
+            match res {
+                Ok((Ok(st), buf)) if st.success() => Some(buf),
+                _ => {
+                    if pid > 0 {
+                        processo::matar_arvore(pid);
+                    }
+                    let _ = filho.wait().await;
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    };
+    processo::limpar_pastas_da_sessao(&pasta_tmp);
+    let Some(bytes) = saida else {
+        return Ok(json!({ "motivo": "uso_falha", "versao": versao }));
+    };
+    let texto = String::from_utf8_lossy(&bytes);
+    let Ok(leituras) = motor_provedor_interno::uso::parsear_uso_resposta(
+        &texto,
+        &entrada.grupos_cota,
+        OffsetDateTime::now_utc(),
+    ) else {
+        return Ok(json!({ "motivo": "uso_parse_falha", "versao": versao }));
+    };
+    if leituras.is_empty() {
+        return Ok(json!({ "motivo": "uso_vazio", "versao": versao }));
+    }
+    let leituras_json: Vec<Value> = leituras
+        .into_iter()
+        .map(|l| {
+            let mut item = json!({
+                "grupo_cota": l.grupo_cota,
+                "janela": l.janela,
+                "uso_pct": l.uso_pct,
+            });
+            if let Some(ve) = l.volta_em {
+                item["volta_em"] = json!(ve);
+            }
+            item
+        })
+        .collect();
+    Ok(json!({
+        "leituras": leituras_json,
+        "versao": versao,
+    }))
 }
 
 // =========================================================================

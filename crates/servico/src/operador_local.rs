@@ -90,7 +90,9 @@ const PRAZO_LEGADO: Duration = Duration::from_secs(900);
 const PRAZO_LEGADO_ARQUIVOS: Duration = Duration::from_secs(4 * 3600);
 
 fn prazo_do_pedido(pedido: &Value) -> Duration {
-    if pedido["grupo"] != "legado" {
+    if pedido["grupo"] == "consumo" {
+        PRAZO_LEGADO
+    } else if pedido["grupo"] != "legado" {
         PRAZO_ACAO
     } else if pedido["dados"]["midia"].is_string() || pedido["dados"]["transcricoes"].is_string() {
         PRAZO_LEGADO_ARQUIVOS
@@ -141,6 +143,7 @@ pub const USO_OPERAR: &str = "uso:
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
   servico operar legado sincronizar --origem <snapshot .db> [--midia <pasta> [--dados-antigo <pasta>]] [--transcricoes <pasta>] [--incluir-vivos]
+  servico operar consumo importar --de <consumo.db> [--ensaiar]
       (histórico do Orquestrador antigo: conversas, itens, entregas, trocas, dúvidas, agendados,
        retomadas, equipe, memórias, wiki, drive, envios, lotes, eventos, registro, rotinas
        executadas, configuração, benchmarks, PC e Chrome; --midia é a cópia da pasta de dados do
@@ -454,6 +457,7 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             | ("perfil", "remover")
             | ("conversa", "arquivar")
             | ("legado", "sincronizar")
+            | ("consumo", "importar")
             | ("no", "renomear")
     );
     if !conhecida {
@@ -610,6 +614,7 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             crate::operador_agenda::scripts_aprovar(srv, &p.pessoa, dados, ensaiar).await
         }
         ("legado", _) => legado_sincronizar(srv, &p, dados, ensaiar).await,
+        ("consumo", _) => consumo_importar(srv, &p, dados, ensaiar).await,
         _ => crate::operador_agenda::lote_virar(srv, &p.pessoa, dados, ensaiar).await,
     }
 }
@@ -946,6 +951,30 @@ async fn legado_sincronizar(
     crate::legado_sincronizar::sincronizar(srv.banco.pool_nucleo(), &op, crate::nucleo::agora_ms())
         .await
         .map_err(|e| ErroApi::novo(422, "legado.sincronizar_falhou", &e, false))
+}
+
+/// `consumo importar --de <consumo.db> [--ensaiar]` (Fatia 4): importa semanas anteriores
+/// das contas e tokens por dia, modelo e conversa do app Consumo aposentado (só números, nunca
+/// texto; idempotente).
+async fn consumo_importar(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let de = campo(dados, "de")?;
+    let op = crate::consumo_importar::OpcoesImportarConsumo {
+        origem: PathBuf::from(de),
+        pessoa_padrao: p.pessoa.clone(),
+        ensaiar,
+    };
+    let res = crate::consumo_importar::importar(srv.banco.pool_nucleo(), &op)
+        .await
+        .map_err(|e| ErroApi::novo(422, "consumo.importar_falhou", &e, false))?;
+    if !ensaiar {
+        srv.agentes.invalidar_cache_consumo();
+    }
+    Ok(res)
 }
 
 // =========================================================================

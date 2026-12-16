@@ -1,0 +1,440 @@
+// Sub-vista Conexões › Computadores (lazy):
+// - PCs Desktop pareados (GET /api/orq/desktop/aba, com fallback para campos de ResumoDesktop)
+// - Tarefas recentes do Desktop + cancelar (POST /api/orq/desktop/tarefas/{id}/cancelar)
+// - Guia objetivo de conexão do PC Desktop + bloco dedicado da extensão do Chrome
+//   (GET /api/v1/conexoes/navegadores/extensao/pacote.zip, POST .../pareamentos e atalho para Navegadores).
+// Invariantes: zero bytes na Faixa 1, só createElement/textContent (C-8/PS-C4), zero style inline.
+
+import { h, botao, limpar } from '../dom.js';
+import { cabecalhosAuth } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { txt } from '../util.js';
+import {
+  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4,
+  Recurso, tabela, dialogoForm, confirmarDestrutivo, copiarTexto, cabSecao, resumoTopo, seloEstado,
+} from './n4t-comum.js';
+
+/** Mesma janela de `ONLINE_JANELA_MS` em `crates/nucleo-redesenho/src/desktop.rs`. */
+export const ONLINE_JANELA_MS = 45_000;
+const BASE_EXTENSAO = '/api/v1/conexoes/navegadores/extensao';
+const ESTADOS_CANCELAVEIS = new Set(['pendente', 'rodando']);
+
+let cssCarregado = false;
+export function garantirCssComputadores() {
+  if (cssCarregado || typeof document === 'undefined' || !document.head) return;
+  cssCarregado = true;
+  if (document.getElementById('css-lazy-n4t-computadores')) return;
+  if (!/^https?:/.test(import.meta.url)) return;
+  const link = document.createElement('link');
+  link.id = 'css-lazy-n4t-computadores';
+  link.rel = 'stylesheet';
+  link.href = new URL('../../css/lazy/n4t-computadores.css', import.meta.url).href;
+  document.head.append(link);
+}
+
+/** Faz parse seguro de `NoDesktop.capacidades` (JSON string ou objeto). */
+export function lerCapacidades(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Calcula se o nó está online com a mesma regra de `NoDesktop::online_em`. */
+export function noEstaOnline(no, agoraMs) {
+  if (!no || no.estado === 'revogado') return false;
+  const visto = Number(no.ultimo_visto_em);
+  if (!Number.isFinite(visto) || visto <= 0) return false;
+  const ref = Number.isFinite(Number(agoraMs)) ? Number(agoraMs) : Date.now();
+  return Math.max(0, ref - visto) <= ONLINE_JANELA_MS;
+}
+
+function seloNoDesktop(no, agoraMs) {
+  const est = txt(no && no.estado);
+  if (est === 'revogado') {
+    return h('span.selo.erro', { 'data-estado-no': 'revogado' }, 'revogado');
+  }
+  if (noEstaOnline(no, agoraMs)) {
+    const rot = est === 'pausado' ? 'online · pausado' : 'online';
+    return h('span.selo.ok', { 'data-estado-no': 'ativo' }, rot);
+  }
+  return h('span.selo', { 'data-estado-no': 'desconectado' }, 'desconectado');
+}
+
+function formatarSo(no) {
+  const so = txt(no && no.so);
+  const arq = txt(no && no.arquitetura);
+  if (so && arq) return `${so} (${arq})`;
+  return so || arq || '—';
+}
+
+function formatarRam(caps) {
+  const tot = Number(caps.ramTotalMb);
+  const livre = Number(caps.ramLivreMb);
+  if (!Number.isFinite(tot) || tot <= 0) return '';
+  const totGb = (tot / 1024).toFixed(1).replace('.', ',');
+  if (Number.isFinite(livre) && livre >= 0) {
+    const livreGb = (livre / 1024).toFixed(1).replace('.', ',');
+    return `${livreGb} GB livres / ${totGb} GB`;
+  }
+  return `${totGb} GB`;
+}
+
+function formatarHardware(caps) {
+  const partes = [];
+  if (Number.isFinite(Number(caps.cpusLogicos)) && Number(caps.cpusLogicos) > 0) {
+    const uso = Number.isFinite(Number(caps.cpuUsoPct))
+      ? ` (${Math.round(Number(caps.cpuUsoPct))}% uso)`
+      : '';
+    partes.push(`${num(caps.cpusLogicos)} vCPUs${uso}`);
+  }
+  const ram = formatarRam(caps);
+  if (ram) partes.push(`RAM ${ram}`);
+  if (Number.isFinite(Number(caps.discoLivreGb)) && Number(caps.discoLivreGb) >= 0) {
+    partes.push(`${Number(caps.discoLivreGb).toFixed(1).replace('.', ',')} GB livres em disco`);
+  }
+  return partes.length ? partes.join(' · ') : '—';
+}
+
+function formatarRecursos(caps) {
+  const itens = [];
+  if (caps.docker === true) {
+    const c = Number(caps.dockerContainers);
+    itens.push(Number.isFinite(c) ? `Docker (${num(c)} contêineres)` : 'Docker ativo');
+  }
+  if (caps.chrome === true) {
+    const abas = Number(caps.chromeAbas);
+    itens.push(Number.isFinite(abas) ? `Chrome (${num(abas)} abas)` : 'Chrome ativo');
+  }
+  if (caps.ponte && typeof caps.ponte === 'object') {
+    const p = caps.ponte;
+    const estadoPonte = p.ativa === false ? 'pausada' : 'ativa';
+    itens.push(`Ponte ${estadoPonte} (${num(p.rodandoPesadas || 0)}/${num(p.maxPesadas || 1)} pesadas, ${num(p.rodandoLeves || 0)}/${num(p.maxLeves || 4)} leves)`);
+  }
+  return itens.length ? itens.join(' · ') : '—';
+}
+
+function linhaMeta(rotulo, valor) {
+  return h('div', h('dt', rotulo), h('dd', valor));
+}
+
+export class PainelComputadores {
+  constructor({ aoMudar, aoIrNavegadores } = {}) {
+    carregarCssN4();
+    garantirCssComputadores();
+    this.aoMudar = aoMudar || (() => {});
+    this.aoIrNavegadores = aoIrNavegadores || (() => {});
+    this.ativo = true;
+    this.geracao = 0;
+    this.ctrlAcoes = new AbortController();
+    this.cancelando = new Set();
+    this.rec = new Recurso(async (s) => {
+      const r = await ler('/api/orq/desktop/aba', s);
+      return obj(r && r.dados);
+    }, { aoMudar: () => this.aoMudar() });
+  }
+
+  estaVivo(ger) {
+    return this.ativo && this.geracao === ger;
+  }
+
+  zerar() {
+    this.ativo = false;
+    this.geracao += 1;
+    if (this.ctrlAcoes) {
+      this.ctrlAcoes.abort();
+      this.ctrlAcoes = null;
+    }
+    this.cancelando.clear();
+    this.rec.zerar();
+  }
+
+  async baixarExtensao() {
+    if (!this.ativo) return;
+    const ger = this.geracao;
+    try {
+      const r = await fetch(`${BASE_EXTENSAO}/pacote.zip`, {
+        headers: cabecalhosAuth({}),
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: this.ctrlAcoes?.signal,
+      });
+      if (!this.estaVivo(ger)) return;
+      if (r.status === 404) {
+        avisar('Este servidor ainda não tem a pasta da extensão configurada.', true);
+        return;
+      }
+      if (!r.ok) {
+        avisar(`Não deu para baixar a extensão (HTTP ${r.status}).`, true);
+        return;
+      }
+      const disp = r.headers.get('content-disposition') || '';
+      const nome = /filename="?([^";]+)"?/.exec(disp)?.[1] || 'corppane-chrome.zip';
+      const blob = await r.blob();
+      if (!this.estaVivo(ger)) return;
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: nome, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      const t = setTimeout(() => URL.revokeObjectURL(url), 30000);
+      if (t && typeof t.unref === 'function') t.unref();
+    } catch (e) {
+      if (!this.estaVivo(ger) || (e && e.name === 'AbortError')) return;
+      avisar(textoErro(e), true);
+    }
+  }
+
+  async parearExtensao() {
+    if (!this.ativo) return;
+    const ger = this.geracao;
+    let dados;
+    try {
+      ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {}));
+    } catch (e) {
+      if (this.estaVivo(ger)) avisar(textoErro(e), true);
+      return;
+    }
+    if (!this.estaVivo(ger)) return;
+    const codigo = txt(obj(dados).codigo);
+    if (!codigo) {
+      avisar('O servidor não devolveu o código de pareamento.', true);
+      return;
+    }
+    dialogoForm({
+      titulo: 'Parear a extensão do Chrome',
+      rotuloOk: 'Pronto',
+      corpo: [
+        h('p', 'Na extensão do Chrome, abra Parear e digite este código. Ele vale para um único pareamento.'),
+        h('p.apoio', 'Ainda sem a extensão? Baixe o .zip, descompacte e carregue em chrome://extensions com o Modo do desenvolvedor ligado.'),
+        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '' }, codigo),
+        h('p.apoio', 'Vale até ', quando(dados.expira_em), '.'),
+        botao('Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(codigo, avisar)),
+      ],
+      enviar: async () => true,
+    });
+  }
+
+  async cancelarTarefa(tarefa) {
+    const id = Number(tarefa && tarefa.id);
+    if (!this.ativo || !Number.isFinite(id) || id <= 0 || this.cancelando.has(id)) return false;
+    const ger = this.geracao;
+    const rotulo = txt(tarefa && (tarefa.titulo || tarefa.pedido)) || `Tarefa #${id}`;
+    const confirmado = await confirmarDestrutivo({
+      titulo: 'Cancelar tarefa do Desktop?',
+      texto: `A tarefa #${id} ("${rotulo}") será interrompida no computador.`,
+      rotuloOk: 'Cancelar tarefa',
+    });
+    if (!confirmado || !this.estaVivo(ger) || this.cancelando.has(id)) return false;
+    this.cancelando.add(id);
+    this.aoMudar();
+    try {
+      await mudar('POST', `/api/orq/desktop/tarefas/${enc(id)}/cancelar`, {});
+      if (!this.estaVivo(ger)) return false;
+      avisar(`Tarefa #${id} cancelada.`);
+      await this.rec.carregar(true);
+      return true;
+    } catch (e) {
+      if (this.estaVivo(ger)) avisar(textoErro(e), true);
+      return false;
+    } finally {
+      this.cancelando.delete(id);
+      if (this.estaVivo(ger)) this.aoMudar();
+    }
+  }
+
+  cartaoNo(no, agoraMs) {
+    const caps = lerCapacidades(no.capacidades);
+    const nome = txt(no.nome) || txt(no.slug) || `Computador #${txt(no.id)}`;
+    const slug = txt(no.slug);
+    const modelos = lista(caps.modelos);
+    const clis = lista(caps.clis);
+    const ferramentas = lista(caps.ferramentas);
+
+    const metas = [
+      linhaMeta('Último visto', no.ultimo_visto_em ? quando(no.ultimo_visto_em) : 'Nunca conectou'),
+      linhaMeta('Sistema', formatarSo(no)),
+      linhaMeta('Versão Desktop', txt(no.versao) || '—'),
+      linhaMeta('Hardware', formatarHardware(caps)),
+      linhaMeta('Recursos', formatarRecursos(caps)),
+      linhaMeta('Execuções', `${num(no.total_execucoes || 0)} (${num(no.total_erros || 0)} erros)`),
+    ];
+
+    if (modelos.length) metas.push(linhaMeta('Modelos locais', seguro(modelos.join(', '))));
+    if (clis.length) metas.push(linhaMeta('CLIs', seguro(clis.join(', '))));
+    if (ferramentas.length) metas.push(linhaMeta('Ferramentas', seguro(ferramentas.join(', '))));
+
+    return h('article.cartao.orq-card.n4t-comp-card', {
+      'data-computador': txt(no.id),
+      'data-slug': slug,
+    },
+    h('div.n4t-comp-cab-card',
+      h('div.n4t-comp-nome',
+        h('h3', seguro(nome)),
+        slug ? h('span.n4t-comp-slug', seguro(`@${slug}`)) : null,
+      ),
+      seloNoDesktop(no, agoraMs),
+    ),
+    h('dl.n4t-meta', ...metas));
+  }
+
+  secaoComputadores(resumo, agoraMs) {
+    const nos = lista(resumo.nos);
+    const corpo = nos.length
+      ? h('div.n4t-grade', { 'data-lista-computadores': '' }, nos.map((n) => this.cartaoNo(n, agoraMs)))
+      : vazioN4(
+        'Nenhum computador conectado ainda',
+        'Abra o aplicativo CorpPane Desktop no seu PC Windows ou Linux com esta mesma conta para ele aparecer aqui com status online e recursos.',
+      );
+    return h('section.n4t-comp-secao', { 'aria-label': 'Computadores pareados', 'data-secao': 'computadores-nos' },
+      h('h3.n4t-sub', 'Computadores pareados'),
+      corpo);
+  }
+
+  secaoTarefas(resumo) {
+    const tarefas = lista(resumo.tarefas_recentes);
+    const corpo = tarefas.length
+      ? tabela('Tarefas recentes do Desktop', ['Tarefa', 'Estado', 'Criada', 'Concluída', 'Ações'],
+        tarefas.map((t) => {
+          const id = Number(t.id);
+          const estadoTar = txt(t.estado, 'pendente');
+          const podeCancelar = ESTADOS_CANCELAVEIS.has(estadoTar);
+          const emCurso = this.cancelando.has(id);
+          const titulo = txt(t.titulo) || txt(t.pedido) || `Tarefa #${id}`;
+          const detalhe = txt(t.erro) || txt(t.progresso) || txt(t.cwd);
+          return h('tr', { 'data-tarefa-desktop': String(id) },
+            h('td',
+              h('div.n4t-comp-tarefa-tit',
+                h('strong', seguro(titulo)),
+                t.funcionario_slug ? h('span.n4t-comp-tarefa-sub', seguro(`@${t.funcionario_slug}`)) : null,
+                detalhe ? h('span.n4t-comp-tarefa-sub', seguro(detalhe)) : null,
+              )),
+            h('td', seloEstado(estadoTar)),
+            h('td', quando(t.criado_em)),
+            h('td', t.fim_em ? quando(t.fim_em) : '—'),
+            h('td',
+              podeCancelar
+                ? botao(emCurso ? 'Cancelando…' : 'Cancelar', {
+                  classe: 'perigo pequeno',
+                  disabled: emCurso ? true : undefined,
+                  'data-acao': 'cancelar-tarefa-desktop',
+                  'data-tarefa-id': String(id),
+                }, () => this.cancelarTarefa(t))
+                : h('span.apoio', '—')),
+          );
+        }))
+      : h('p.apoio', { 'data-estado': 'vazio-tarefas' }, 'Nenhuma tarefa recente enviada ao Desktop.');
+
+    return h('section.n4t-comp-secao', { 'aria-label': 'Tarefas recentes do Desktop', 'data-secao': 'computadores-tarefas' },
+      h('h3.n4t-sub', 'Tarefas recentes do Desktop'),
+      corpo);
+  }
+
+  secaoGuia() {
+    const cardDesktop = h('article.cartao.orq-card.n4t-comp-card', { 'data-guia': 'pc-desktop' },
+      h('h3', 'Conectar PC Windows ou Linux'),
+      h('p.apoio', 'O vínculo de computador funciona pelo aplicativo CorpPane Desktop instalado na sua máquina.'),
+      h('ol.n4t-comp-passos',
+        h('li', 'Instale e abra o aplicativo ', h('strong', 'CorpPane Desktop'), ' no seu Windows ou Linux.'),
+        h('li', 'Entre com a mesma conta deste portal e ative a conexão na aba ', h('strong', 'Meu PC'), ' do aplicativo.'),
+        h('li', 'O aplicativo envia o heartbeat automático para o servidor e passa a aparecer acima em segundos.'),
+      ),
+      h('p.n4t-comp-nota',
+        'Não há comando de CLI avulso para parear o PC pelo navegador. Para rodar tarefas pesadas do portal no seu computador, use o CorpPane Desktop v0.3.41+ com a ponte ativada em Meu PC.'),
+    );
+
+    const cardExtensao = h('article.cartao.orq-card.n4t-comp-card', { 'data-guia': 'extensao-chrome' },
+      h('h3', 'Extensão do Chrome (navegador do seu PC)'),
+      h('p.apoio', 'Use a extensão no Chrome do seu computador para que os agentes trabalhem com as suas sessões abertas.'),
+      h('ol.n4t-comp-passos',
+        h('li', 'Clique em ', h('strong', 'Baixar extensão (.zip)'), ' e descompacte a pasta no computador.'),
+        h('li', 'Abra ', h('code', 'chrome://extensions'), ', ative o ', h('strong', 'Modo do desenvolvedor'), ' e escolha ', h('strong', 'Carregar sem compactação'), '.'),
+        h('li', 'Clique em ', h('strong', 'Gerar código de pareamento'), ' e informe o código ', h('code', 'CHR-XXXX-XXXX'), ' na extensão.'),
+      ),
+      h('div.acoes',
+        botao('Baixar extensão (.zip)', {
+          classe: 'primario pequeno',
+          icone: 'baixar',
+          'data-acao': 'comp-baixar-extensao',
+        }, () => this.baixarExtensao()),
+        botao('Gerar código de pareamento', {
+          classe: 'pequeno',
+          icone: 'chave',
+          'data-acao': 'comp-parear-extensao',
+        }, () => this.parearExtensao()),
+        botao('Abrir Navegadores', {
+          classe: 'pequeno fantasma',
+          'data-acao': 'comp-ir-navegadores',
+        }, () => this.aoIrNavegadores()),
+      ),
+    );
+
+    return h('section.n4t-comp-secao', { 'aria-label': 'Como conectar seu PC e a extensão do Chrome', 'data-secao': 'computadores-guia' },
+      h('h3.n4t-sub', 'Como conectar seu PC e a extensão do Chrome'),
+      h('div.n4t-grade', cardDesktop, cardExtensao));
+  }
+
+  render() {
+    this.rec.carregar();
+    return this.rec.render((dados) => {
+      const d = obj(dados);
+      const resumo = obj(d.resumo_desktop && typeof d.resumo_desktop === 'object' ? d.resumo_desktop : d);
+      const agoraMs = Number.isFinite(Number(d.agora)) ? Number(d.agora) : Date.now();
+      const nos = lista(resumo.nos);
+      const online = Number.isFinite(Number(resumo.online))
+        ? Number(resumo.online)
+        : nos.filter((n) => noEstaOnline(n, agoraMs)).length;
+      const total = Number.isFinite(Number(resumo.total)) ? Number(resumo.total) : nos.length;
+      const pausados = Number.isFinite(Number(resumo.pausados))
+        ? Number(resumo.pausados)
+        : nos.filter((n) => n.estado === 'pausado').length;
+      const emFila = Number.isFinite(Number(resumo.em_fila)) ? Number(resumo.em_fila) : 0;
+
+      return [
+        cabSecao(
+          'Computadores',
+          'PCs Windows e Linux conectados pelo aplicativo Desktop, tarefas em fila e pareamento da extensão do Chrome.',
+          botao('Atualizar', {
+            classe: 'pequeno',
+            icone: 'recarregar',
+            'data-acao': 'comp-atualizar',
+          }, () => this.rec.carregar(true)),
+        ),
+        resumoTopo([
+          [online, 'Online', online > 0 ? 'ok' : ''],
+          [total, 'Pareados', ''],
+          [pausados, 'Pausados', pausados > 0 ? 'vez' : ''],
+          [emFila, 'Na fila', emFila > 0 ? 'marca' : ''],
+        ]),
+        this.secaoComputadores(resumo, agoraMs),
+        this.secaoTarefas(resumo),
+        this.secaoGuia(),
+      ];
+    });
+  }
+}
+
+export function montarPainelComputadores(raiz, opts = {}) {
+  let vivo = true;
+  const painel = new PainelComputadores({
+    ...opts,
+    aoMudar: () => { if (vivo) desenhar(); },
+  });
+  function desenhar() {
+    limpar(raiz, painel.render());
+  }
+  desenhar();
+  return {
+    recarregar: () => painel.rec.carregar(true),
+    destruir: () => {
+      vivo = false;
+      painel.zerar();
+      limpar(raiz);
+    },
+  };
+}

@@ -23,6 +23,29 @@ pub struct EstagioComando {
     pub args: Vec<String>,
 }
 
+/// Plano validado de execução em `somente_leitura`: estágios, caminhos extraídos para
+/// conferência SFTP canônica e comando canônico reescrito token a token (nunca string crua).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanoComandoSomenteLeitura {
+    pub estagios: Vec<EstagioComando>,
+    pub caminhos: Vec<String>,
+    pub comando_canonico: String,
+}
+
+/// Citação POSIX segura por token: preserva tokens simples em `[A-Za-z0-9_./:=-]+` e envolve
+/// qualquer outro token (vazio, espaços, `~`, `*`, `?`, `[`, `]`, `#`, aspas, etc.) em `'...'`.
+pub fn citar_token_posix(token: &str) -> String {
+    let seguro_cru = !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'=' | b'-')
+        });
+    if seguro_cru {
+        token.to_owned()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
 /// Resultado da classificação de um comando SSH (`R2-1` + Achado `#10`: literais canônicos de `C13-27.1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,9 +217,10 @@ fn validar_estagio_inspecao_arquivos(
     bin: &str,
     args: &[String],
     pastas_permitidas: &[String],
-) -> Result<(), Recusa> {
+) -> Result<Vec<String>, Recusa> {
     let eh_grep = matches!(bin, "grep" | "egrep" | "fgrep");
     let mut usa_flag_e = false;
+    let mut viu_recursivo = false;
     let mut viu_fim_opcoes = false;
     let mut espera_valor: Option<&str> = None;
     let mut posicionais: Vec<&str> = Vec::new();
@@ -250,18 +274,19 @@ fn validar_estagio_inspecao_arquivos(
                     }
                 }
                 "stat" => {
-                    let ok = matches!(arg.as_str(), "-t" | "--terse" | "-L" | "--dereference");
+                    // Bloqueia -L / --dereference (Achado #2: proíbe seguir symlinks)
+                    let ok = matches!(arg.as_str(), "-t" | "--terse");
                     if !ok {
                         return Err(proibido_somente_leitura());
                     }
                 }
                 "file" => {
-                    // Bloqueia -C / --compile, -m / --magic-file, -f / --files-from
+                    // Bloqueia -C / --compile, -m / --magic-file, -f / --files-from e -L / --dereference (Achado #2)
                     let ok_long = matches!(
                         arg.as_str(),
-                        "--brief" | "--mime" | "--mime-type" | "--mime-encoding" | "--dereference"
+                        "--brief" | "--mime" | "--mime-type" | "--mime-encoding"
                     );
-                    let ok_short = validar_flags_curtas_em(arg, &['b', 'i', 'I', 'L', 'k', 's']);
+                    let ok_short = validar_flags_curtas_em(arg, &['b', 'i', 'I', 'k', 's']);
                     if !ok_long && !ok_short {
                         return Err(proibido_somente_leitura());
                     }
@@ -384,14 +409,21 @@ fn validar_estagio_inspecao_arquivos(
                         if !ok_long {
                             return Err(proibido_somente_leitura());
                         }
+                        if arg == "--recursive" {
+                            viu_recursivo = true;
+                        }
                     } else {
-                        // Flags curtas de grep: trata `-e<padrao>` colado e clusters como `-ieroot` (Achado #1)!
+                        // Flags curtas de grep: trata `-e<padrao>` colado e clusters como `-ieroot` (Achado #1).
+                        // Bloqueia `-R` (--dereference-recursive) para não seguir symlinks (Achado #2).
                         let chars: Vec<char> = arg[1..].chars().collect();
                         let mut pos_e: Option<usize> = None;
                         for (idx, &c) in chars.iter().enumerate() {
                             if c == 'e' {
                                 pos_e = Some(idx);
                                 break;
+                            }
+                            if c == 'r' {
+                                viu_recursivo = true;
                             }
                             if !matches!(
                                 c,
@@ -409,7 +441,6 @@ fn validar_estagio_inspecao_arquivos(
                                     | 'h'
                                     | 'H'
                                     | 'r'
-                                    | 'R'
                             ) {
                                 return Err(proibido_somente_leitura());
                             }
@@ -436,18 +467,40 @@ fn validar_estagio_inspecao_arquivos(
 
     // Em grep/egrep/fgrep sem `-e`, o 1º posicional é o padrão; os demais são caminhos.
     let inicio_caminhos = if eh_grep && !usa_flag_e { 1 } else { 0 };
-    for &caminho in posicionais.iter().skip(inicio_caminhos) {
-        validar_caminho_leitura_comando(caminho, pastas_permitidas)?;
+    let caminhos_alvo: Vec<&str> = posicionais.iter().skip(inicio_caminhos).copied().collect();
+    // Busca recursiva sem alvo explícito varreria `.` ($HOME); listagem/inspeção sem alvo vaza `.` quando há allowlist.
+    if eh_grep && viu_recursivo && caminhos_alvo.is_empty() {
+        return Err(proibido_somente_leitura());
     }
-    Ok(())
+    if matches!(bin, "ls" | "du" | "stat" | "file")
+        && !pastas_permitidas.is_empty()
+        && caminhos_alvo.is_empty()
+    {
+        return Err(proibido_somente_leitura());
+    }
+    let mut caminhos_extraidos = Vec::with_capacity(caminhos_alvo.len());
+    for &caminho in &caminhos_alvo {
+        validar_caminho_leitura_comando(caminho, pastas_permitidas)?;
+        let eh_stdin_traco = caminho == "-"
+            && matches!(
+                bin,
+                "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep"
+            );
+        if !eh_stdin_traco {
+            caminhos_extraidos.push(caminho.to_owned());
+        }
+    }
+    Ok(caminhos_extraidos)
 }
 
 fn validar_estagio_info_sistema(
     bin: &str,
     args: &[String],
     pastas_permitidas: &[String],
-) -> Result<(), Recusa> {
+) -> Result<Vec<String>, Recusa> {
     let mut espera_valor = false;
+    let mut viu_fim_opcoes = false;
+    let mut caminhos = Vec::new();
     for arg in args {
         if espera_valor {
             espera_valor = false;
@@ -547,7 +600,9 @@ fn validar_estagio_info_sistema(
                 }
             }
             "df" => {
-                if arg.starts_with("--") {
+                if !viu_fim_opcoes && arg == "--" {
+                    viu_fim_opcoes = true;
+                } else if !viu_fim_opcoes && arg.starts_with("--") {
                     let ok_long = matches!(
                         arg.as_str(),
                         "--human-readable"
@@ -561,13 +616,14 @@ fn validar_estagio_info_sistema(
                     if !ok_long {
                         return Err(proibido_somente_leitura());
                     }
-                } else if arg.starts_with('-') {
+                } else if !viu_fim_opcoes && arg.starts_with('-') {
                     if !validar_flags_curtas_em(arg, &['h', 'H', 'P', 'k', 'm', 'i', 'l', 'T', 'a'])
                     {
                         return Err(proibido_somente_leitura());
                     }
                 } else {
                     validar_caminho_leitura_comando(arg, pastas_permitidas)?;
+                    caminhos.push(arg.to_owned());
                 }
             }
             "uptime" | "whoami" | "lscpu" => {
@@ -660,7 +716,7 @@ fn validar_estagio_info_sistema(
     if espera_valor {
         return Err(proibido_somente_leitura());
     }
-    Ok(())
+    Ok(caminhos)
 }
 
 fn validar_estagio_vmstat_iostat(args: &[String]) -> Result<(), Recusa> {
@@ -1084,20 +1140,103 @@ fn eh_ref_head_git(arg: &str) -> bool {
     false
 }
 
-/// Allowlist fechada de flags somente-leitura por subcomando Git + defesa contra `--no-index` implícito (`R2-C`).
-fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<(), Recusa> {
-    let mut tem_no_pager = false;
-    let mut sub_idx: Option<usize> = None;
+const GIT_ENV_SEGURO: &str = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null";
+const GIT_FLAGS_NEUTRALIZACAO: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.editor=/bin/false",
+    "-c",
+    "core.sshCommand=/bin/false",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=/bin/false",
+    "-c",
+    "gpg.ssh.program=/bin/false",
+    "-c",
+    "gpg.x509.program=/bin/false",
+    "-c",
+    "gpg.format=openpgp",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "--no-replace-objects",
+    "--no-pager",
+];
 
-    for (i, arg) in args.iter().enumerate() {
+fn resolver_alvo_relativo_git(alvo: &str, base_dir_c: Option<&str>) -> String {
+    if alvo.starts_with('/') {
+        alvo.to_owned()
+    } else if let Some(base) = base_dir_c {
+        format!("{}/{}", base.trim_end_matches('/'), alvo)
+    } else {
+        alvo.to_owned()
+    }
+}
+
+/// Allowlist fechada de flags somente-leitura por subcomando Git, defesa contra `--no-index`
+/// implícito (`R2-C`) e reescrita canônica com neutralização de `.git/config` (Achado #1).
+fn validar_estagio_git(
+    args: &[String],
+    pastas_permitidas: &[String],
+) -> Result<(Vec<String>, String), Recusa> {
+    let mut tem_no_pager = false;
+    let mut dirs_c: Vec<String> = Vec::new();
+    let mut base_dir_c: Option<String> = None;
+    let mut caminhos: Vec<String> = Vec::new();
+    let mut sub_idx: Option<usize> = None;
+    let mut pre_i = 0usize;
+
+    while pre_i < args.len() {
+        let arg = args[pre_i].as_str();
         if arg == "--no-pager" {
             tem_no_pager = true;
+            pre_i += 1;
+            continue;
+        }
+        if arg == "-C" {
+            let Some(dir) = args.get(pre_i + 1) else {
+                return Err(proibido_somente_leitura());
+            };
+            if dir.is_empty() || dir.starts_with('-') {
+                return Err(proibido_somente_leitura());
+            }
+            let resolvido = resolver_alvo_relativo_git(dir, base_dir_c.as_deref());
+            validar_caminho_leitura_comando(&resolvido, pastas_permitidas)?;
+            caminhos.push(resolvido.clone());
+            base_dir_c = Some(resolvido);
+            dirs_c.push(dir.clone());
+            pre_i += 2;
+            continue;
+        }
+        if let Some(dir) = arg.strip_prefix("-C")
+            && !dir.is_empty()
+        {
+            if dir.starts_with('-') {
+                return Err(proibido_somente_leitura());
+            }
+            let resolvido = resolver_alvo_relativo_git(dir, base_dir_c.as_deref());
+            validar_caminho_leitura_comando(&resolvido, pastas_permitidas)?;
+            caminhos.push(resolvido.clone());
+            base_dir_c = Some(resolvido);
+            dirs_c.push(dir.to_owned());
+            pre_i += 1;
             continue;
         }
         if arg.starts_with('-') {
             return Err(proibido_somente_leitura());
         }
-        sub_idx = Some(i);
+        sub_idx = Some(pre_i);
         break;
     }
 
@@ -1128,7 +1267,10 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
             continue;
         }
         if !apos_duplo_hifen && arg.starts_with('-') {
-            if eh_flag_follow_ou_maiusculo_f(arg) {
+            if eh_flag_follow_ou_maiusculo_f(arg)
+                || matches!(arg, "--ext-diff" | "--textconv" | "--show-signature")
+                || arg.starts_with("--show-signature=")
+            {
                 return Err(proibido_somente_leitura());
             }
             match sub {
@@ -1234,6 +1376,9 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
                                     | "--patch"
                                     | "--no-patch"
                                     | "-s"
+                                    | "--no-ext-diff"
+                                    | "--no-textconv"
+                                    | "--no-show-signature"
                                     | "--no-color"
                                     | "--color=never"
                             );
@@ -1339,6 +1484,7 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
                                     | "--patch"
                                     | "--no-ext-diff"
                                     | "--no-textconv"
+                                    | "--no-show-signature"
                                     | "--no-color"
                                     | "--color=never"
                             );
@@ -1410,13 +1556,24 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
                 posicionais_pre_hifen.push(arg);
             }
             // Checa sensibilidade inclusive em nomes nus (`id_rsa`, `authorized_keys`, `shadow`, `sudoers`, `ssh_host_*`)
-            // e em referências `<rev>:<caminho>` (`R2-C`).
-            if let Some((_, caminho_rev)) = arg.split_once(':') {
-                if eh_nome_arquivo_sensivel_nu(caminho_rev) {
+            // e em referências `<rev>:<caminho>` ou `:<n>:<caminho>` (`R2-C`).
+            if arg.contains(':') {
+                let (_, apos_primeiro) = arg.split_once(':').unwrap_or(("", ""));
+                let (_, apos_ultimo) = arg.rsplit_once(':').unwrap_or(("", ""));
+                if eh_nome_arquivo_sensivel_nu(apos_primeiro)
+                    || eh_nome_arquivo_sensivel_nu(apos_ultimo)
+                {
                     return Err(proibido_somente_leitura());
                 }
+                let caminho_rev = if !apos_ultimo.is_empty() && arg.starts_with(':') {
+                    apos_ultimo
+                } else {
+                    apos_primeiro
+                };
                 if !caminho_rev.is_empty() {
-                    validar_caminho_leitura_comando(caminho_rev, pastas_permitidas)?;
+                    let alvo = resolver_alvo_relativo_git(caminho_rev, base_dir_c.as_deref());
+                    validar_caminho_leitura_comando(&alvo, pastas_permitidas)?;
+                    caminhos.push(alvo);
                 }
             } else {
                 // Em `git log`/`diff`, intervalos `A..B` não são traversal quando não começam por `.` nem têm `/`
@@ -1428,13 +1585,19 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
                 if !eh_intervalo_git && eh_nome_arquivo_sensivel_nu(arg) {
                     return Err(proibido_somente_leitura());
                 }
-                if apos_duplo_hifen
+                if sub == "status"
+                    || apos_duplo_hifen
                     || arg.starts_with('/')
                     || arg.starts_with('.')
                     || arg.starts_with('~')
                     || arg.contains('/')
                 {
-                    validar_caminho_leitura_comando(arg, pastas_permitidas)?;
+                    let alvo = resolver_alvo_relativo_git(arg, base_dir_c.as_deref());
+                    validar_caminho_leitura_comando(&alvo, pastas_permitidas)?;
+                    caminhos.push(alvo);
+                } else if !eh_intervalo_git && !eh_ref_head_git(arg) && base_dir_c.is_some() {
+                    let alvo = resolver_alvo_relativo_git(arg, base_dir_c.as_deref());
+                    caminhos.push(alvo);
                 }
             }
         } else if arg.starts_with('/') || arg.contains("..") || eh_nome_arquivo_sensivel_nu(arg) {
@@ -1457,7 +1620,117 @@ fn validar_estagio_git(args: &[String], pastas_permitidas: &[String]) -> Result<
         }
     }
 
-    Ok(())
+    let mut tokens_saida: Vec<String> = Vec::with_capacity(
+        1 + GIT_FLAGS_NEUTRALIZACAO.len() + dirs_c.len() * 2 + 4 + sub_args.len(),
+    );
+    tokens_saida.push("git".to_owned());
+    for &flag in GIT_FLAGS_NEUTRALIZACAO {
+        tokens_saida.push(flag.to_owned());
+    }
+    for dir in &dirs_c {
+        tokens_saida.push("-C".to_owned());
+        tokens_saida.push(citar_token_posix(dir));
+    }
+    tokens_saida.push(sub.to_owned());
+    let injeta_no_ext = matches!(sub, "diff" | "log" | "show");
+    if injeta_no_ext {
+        tokens_saida.push("--no-ext-diff".to_owned());
+        tokens_saida.push("--no-textconv".to_owned());
+    }
+    if matches!(sub, "log" | "show") {
+        tokens_saida.push("--no-show-signature".to_owned());
+    }
+    for arg in sub_args {
+        if injeta_no_ext
+            && matches!(
+                arg.as_str(),
+                "--no-ext-diff" | "--no-textconv" | "--no-show-signature"
+            )
+        {
+            continue;
+        }
+        tokens_saida.push(citar_token_posix(arg));
+    }
+    let comando_canonico = format!("{GIT_ENV_SEGURO} {}", tokens_saida.join(" "));
+    Ok((caminhos, comando_canonico))
+}
+
+fn reescrever_estagio_simples(est: &EstagioComando) -> String {
+    let mut partes = Vec::with_capacity(1 + est.args.len());
+    partes.push(citar_token_posix(&est.binario));
+    for arg in &est.args {
+        partes.push(citar_token_posix(arg));
+    }
+    partes.join(" ")
+}
+
+/// Valida e gera o plano canônico de `somente_leitura`: estágios, caminhos extraídos para
+/// conferência SFTP e comando reescrito token a token (nunca string crua em estágios `git`).
+pub fn planejar_comando_somente_leitura(
+    comando: &str,
+    pastas_permitidas: &[String],
+) -> Result<PlanoComandoSomenteLeitura, Recusa> {
+    let estagios = parsear_estagios_sem_shell(comando)?;
+    let mut caminhos = Vec::new();
+    let mut estagios_canonicos = Vec::with_capacity(estagios.len());
+    for est in &estagios {
+        match est.binario.as_str() {
+            "ls" | "stat" | "file" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
+            | "fgrep" | "du" | "md5sum" | "sha256sum" => {
+                let extraidos =
+                    validar_estagio_inspecao_arquivos(&est.binario, &est.args, pastas_permitidas)?;
+                caminhos.extend(extraidos);
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "df" | "free" | "uptime" | "uname" | "id" | "whoami" | "ps" | "ss" | "dig"
+            | "nslookup" | "lsblk" | "lscpu" => {
+                let extraidos =
+                    validar_estagio_info_sistema(&est.binario, &est.args, pastas_permitidas)?;
+                caminhos.extend(extraidos);
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "vmstat" | "iostat" => {
+                validar_estagio_vmstat_iostat(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "hostname" => {
+                validar_estagio_hostname(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "date" => {
+                validar_estagio_date(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "ip" => {
+                validar_estagio_ip(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "systemctl" => {
+                validar_estagio_systemctl(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "journalctl" => {
+                validar_estagio_journalctl(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "docker" | "podman" => {
+                validar_estagio_container_cli(&est.args)?;
+                estagios_canonicos.push(reescrever_estagio_simples(est));
+            }
+            "git" => {
+                let (extraidos, cmd_git) = validar_estagio_git(&est.args, pastas_permitidas)?;
+                caminhos.extend(extraidos);
+                estagios_canonicos.push(cmd_git);
+            }
+            _ => return Err(proibido_somente_leitura()),
+        }
+    }
+    let comando_canonico = estagios_canonicos.join(" | ");
+    Ok(PlanoComandoSomenteLeitura {
+        estagios,
+        caminhos,
+        comando_canonico,
+    })
 }
 
 /// Parser léxico estrito de `somente_leitura` (`C13-25.2`, `TC13-11`, Achado #1).
@@ -1465,29 +1738,7 @@ pub fn validar_comando_somente_leitura(
     comando: &str,
     pastas_permitidas: &[String],
 ) -> Result<Vec<EstagioComando>, Recusa> {
-    let estagios = parsear_estagios_sem_shell(comando)?;
-    for est in &estagios {
-        match est.binario.as_str() {
-            "ls" | "stat" | "file" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
-            | "fgrep" | "du" | "md5sum" | "sha256sum" => {
-                validar_estagio_inspecao_arquivos(&est.binario, &est.args, pastas_permitidas)?;
-            }
-            "df" | "free" | "uptime" | "uname" | "id" | "whoami" | "ps" | "ss" | "dig"
-            | "nslookup" | "lsblk" | "lscpu" => {
-                validar_estagio_info_sistema(&est.binario, &est.args, pastas_permitidas)?;
-            }
-            "vmstat" | "iostat" => validar_estagio_vmstat_iostat(&est.args)?,
-            "hostname" => validar_estagio_hostname(&est.args)?,
-            "date" => validar_estagio_date(&est.args)?,
-            "ip" => validar_estagio_ip(&est.args)?,
-            "systemctl" => validar_estagio_systemctl(&est.args)?,
-            "journalctl" => validar_estagio_journalctl(&est.args)?,
-            "docker" | "podman" => validar_estagio_container_cli(&est.args)?,
-            "git" => validar_estagio_git(&est.args, pastas_permitidas)?,
-            _ => return Err(proibido_somente_leitura()),
-        }
-    }
-    Ok(estagios)
+    planejar_comando_somente_leitura(comando, pastas_permitidas).map(|p| p.estagios)
 }
 
 /// Remove emendas de aspas/barras usadas para ofuscar nomes de binário (`s''udo`, `s""udo`, `s\udo`, `k''ubectl`).

@@ -48,9 +48,16 @@ fn prontas() -> &'static Mutex<MapaProntas> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn travar_prontas() -> std::sync::MutexGuard<'static, MapaProntas> {
+    match prontas().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// Zera o sinal de `tools/list` ao reiniciar ou trocar o perfil do agente.
 pub fn reiniciar_prontidao(sessao: &str) {
-    let g = prontas().lock().expect("prontas");
+    let g = travar_prontas();
     for ((s, _), entrada) in g.iter() {
         if s == sessao {
             let _ = entrada.tx.send(None);
@@ -59,10 +66,7 @@ pub fn reiniciar_prontidao(sessao: &str) {
 }
 
 fn limpar_prontidao(sessao: &str) {
-    prontas()
-        .lock()
-        .expect("prontas")
-        .retain(|(s, _), _| s != sessao);
+    travar_prontas().retain(|(s, _), _| s != sessao);
 }
 
 /// Aguarda `tools/list` nas pontes MCP ativas da sessão, mais curta folga local para
@@ -83,7 +87,7 @@ async fn aguardar_ferramentas_prontas_com_folga(
     folga: Duration,
 ) -> bool {
     let mut rx_lista: Vec<watch::Receiver<Option<Instant>>> = {
-        let g = prontas().lock().expect("prontas");
+        let g = travar_prontas();
         servidores
             .iter()
             .filter_map(|srv| {
@@ -140,7 +144,7 @@ pub fn iniciar(m: Arc<Motor>, sessao: &str, servidor: &str) -> std::io::Result<(
     let ouvinte = Local::ouvir(&p)?;
     let chave = (sessao.to_owned(), servidor.to_owned());
     let (tx_pronta, rx_pronta) = watch::channel(None);
-    prontas().lock().expect("prontas").insert(
+    travar_prontas().insert(
         chave.clone(),
         EntradaPronta {
             tx: tx_pronta,
@@ -353,11 +357,7 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
         }
         let _ = w.flush().await;
         if tools_list_ok {
-            let tx = prontas()
-                .lock()
-                .expect("prontas")
-                .get(&chave)
-                .map(|e| e.tx.clone());
+            let tx = travar_prontas().get(&chave).map(|e| e.tx.clone());
             if let Some(tx) = tx {
                 let _ = tx.send(Some(Instant::now()));
             }
@@ -399,7 +399,7 @@ mod testes {
 
     fn registrar_teste(sessao: &str, servidor: &str) -> watch::Sender<Option<Instant>> {
         let (tx, rx) = watch::channel(None);
-        prontas().lock().expect("prontas").insert(
+        travar_prontas().insert(
             (sessao.to_owned(), servidor.to_owned()),
             EntradaPronta {
                 tx: tx.clone(),

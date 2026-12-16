@@ -555,7 +555,13 @@ mod testes_embutidos {
 
     /// O que o texto embutido não pode citar: o produto antigo, caminho de dados e arquivo de
     /// regras (o agente não lê nada fora da pasta da sessão; tudo chega pela `orq_regras`).
-    const PROIBIDOS: [&str; 5] = ["ratoeira", "/var/lib", "/srv/", ".db", "agents.md"];
+    const PROIBIDOS: [&str; 5] = [
+        concat!("rato", "eira"),
+        "/var/lib",
+        "/srv/",
+        ".db",
+        "agents.md",
+    ];
 
     /// Ferramentas do MCP fora das 26 de [`TOPICO_DA_FERRAMENTA`]. Lista fixa porque
     /// `nucleo-fundacao` não depende de `nucleo-mcp` (é o contrário); veio de

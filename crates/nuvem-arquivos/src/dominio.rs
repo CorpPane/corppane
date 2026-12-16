@@ -633,11 +633,52 @@ pub fn normalizar_prefixo(prefixo: &str) -> Result<String, Recusa> {
 pub fn montar_chave_remota(prefixo: &str, caminho_rel: &str) -> Result<String, Recusa> {
     let p = normalizar_prefixo(prefixo)?;
     let c = validar_caminho_relativo(caminho_rel, false)?;
-    if p.is_empty() {
-        Ok(c)
-    } else {
-        Ok(format!("{p}/{c}"))
+    let chave = if p.is_empty() { c } else { format!("{p}/{c}") };
+    if chave.len() > 1024 {
+        return Err(Recusa::entrada_invalida(
+            "chave_remota excede o limite de 1024 caracteres.",
+        ));
     }
+    Ok(chave)
+}
+
+/// Junta prefixo de destino com namespace isolado por origem e `area_id`, impedindo colisões em
+/// destinos compartilhados (`area_id IS NULL`):
+/// - `OrigemVinculo::Area`: `<prefixo>/areas/<area_id>/<caminho_rel>`
+/// - `OrigemVinculo::Drive`: `<prefixo>/drive/<area_id>/<drive_arquivo_id>/<v>/<caminho_rel>`
+pub fn montar_chave_remota_vinculo(
+    prefixo: &str,
+    origem: OrigemVinculo,
+    area_id: &str,
+    drive_arquivo_id: Option<i64>,
+    drive_versao: Option<i64>,
+    caminho_rel: &str,
+) -> Result<String, Recusa> {
+    let area = validar_caminho_relativo(area_id, false)?;
+    if area.contains('/') || area.chars().any(char::is_whitespace) {
+        return Err(Recusa::entrada_invalida(
+            "area_id inválido para chave remota.",
+        ));
+    }
+    let c = validar_caminho_relativo(caminho_rel, false)?;
+    let sub = match origem {
+        OrigemVinculo::Area => format!("areas/{area}/{c}"),
+        OrigemVinculo::Drive => {
+            let did = drive_arquivo_id.ok_or_else(|| {
+                Recusa::entrada_invalida("drive_arquivo_id obrigatório para chave remota do Drive.")
+            })?;
+            if did <= 0 {
+                return Err(Recusa::entrada_invalida("drive_arquivo_id inválido."));
+            }
+            let ver = match drive_versao {
+                Some(v) if v > 0 => format!("v{v}"),
+                Some(_) => return Err(Recusa::entrada_invalida("drive_versao inválida.")),
+                None => "atual".to_owned(),
+            };
+            format!("drive/{area}/{did}/{ver}/{c}")
+        }
+    };
+    montar_chave_remota(prefixo, &sub)
 }
 
 /// Remove o prefixo do destino de uma chave remota (usado na indexação de pasta existente).
@@ -650,6 +691,37 @@ pub fn retirar_prefixo_remoto(prefixo: &str, chave_remota: &str) -> Option<Strin
         ch.strip_prefix(&format!("{p}/"))?
     };
     validar_caminho_relativo(rel, false).ok()
+}
+
+/// Extrai o `caminho_rel` para `indexar_remoto` respeitando o namespace `<prefixo>/areas/<area_id>/`:
+/// - se estiver sob `areas/<area_id>/<rel>`, devolve `Some(rel)`;
+/// - se estiver sob `areas/<outra_area>/...` ou `drive/...`, recusa (`None`) para não indexar
+///   objetos de outras áreas nem do Drive em destinos compartilhados;
+/// - caso contrário (objeto legado sem namespace), devolve `Some(sem_prefixo)`.
+pub fn retirar_prefixo_e_namespace_area(
+    prefixo: &str,
+    area_id: &str,
+    chave_remota: &str,
+) -> Option<String> {
+    let sem_pref = retirar_prefixo_remoto(prefixo, chave_remota)?;
+    if sem_pref == "areas" || sem_pref.starts_with("areas/") {
+        let resto = sem_pref.strip_prefix("areas/")?;
+        let (obj_area, rel) = resto.split_once('/')?;
+        if obj_area != area_id {
+            return None;
+        }
+        return validar_caminho_relativo(rel, false).ok();
+    }
+    if sem_pref == "drive" || sem_pref.starts_with("drive/") {
+        return None;
+    }
+    Some(sem_pref)
+}
+
+/// Retorna `true` quando `sha256` é a sentinela de 64 zeros usada por vínculos indexados sem
+/// metadado `x-amz-meta-sha256`.
+pub fn sha256_eh_sentinela(sha256: &str) -> bool {
+    sha256.len() == 64 && sha256.bytes().all(|b| b == b'0')
 }
 
 fn normalizar_comp_nfc_lower(seg: &str) -> String {

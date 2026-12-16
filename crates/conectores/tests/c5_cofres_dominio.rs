@@ -1595,6 +1595,41 @@ fn c5_42_redator_automatico_segredos_literal_base64_e_urlencoded() {
     assert!(!txt.contains(url_enc));
 }
 
+#[test]
+fn c5_42_redator_json_escapado_e_curto_explicito() {
+    let seg_aspas = r#"segredo-"com"-barra\e-1234"#;
+    let mut redator = RedatorSegredos::novo();
+    redator.registrar("CHAVE_ASPAS", seg_aspas);
+
+    let texto_json = r#"log={"eco":"segredo-\"com\"-barra\\e-1234"}"#;
+    let saida_texto = redator.redigir_texto(texto_json);
+    assert!(!saida_texto.contains("segredo-"), "{saida_texto}");
+    assert!(
+        saida_texto.contains("[SEGREDO_REDIGIDO:CHAVE_ASPAS]"),
+        "{saida_texto}"
+    );
+
+    let mut curto = RedatorSegredos::novo();
+    curto.registrar_incluso_curto("CURTA_5B", r#"ab"cd"#);
+    assert_eq!(
+        curto.redigir_texto(r#"ab"cd"#),
+        "[SEGREDO_REDIGIDO:CURTA_5B]"
+    );
+    assert_eq!(
+        curto.redigir_texto(r#"{"eco":"ab\"cd"}"#),
+        r#"{"eco":"[SEGREDO_REDIGIDO:CURTA_5B]"}"#
+    );
+    let mut j = serde_json::json!({ r#"ab"cd"#: r#"Bearer ab"cd"#, "num": 42 });
+    assert!(curto.redigir_json(&mut j));
+    assert_eq!(
+        j,
+        serde_json::json!({
+            "[SEGREDO_REDIGIDO:CURTA_5B]": "Bearer [SEGREDO_REDIGIDO:CURTA_5B]",
+            "num": 42
+        })
+    );
+}
+
 // ============================================================================================
 // C5-43 · Varredura de chaves soltas / referências (zero valores) e agregador INT-02
 // ============================================================================================

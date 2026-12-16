@@ -219,7 +219,11 @@ impl ServicoConectores {
             .await
             .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
         let mut redator = RedatorSegredos::novo();
-        registrar_segredo_e_variantes(&mut redator, &aberto.item.nome, aberto.valor.as_str());
+        registrar_segredo_e_variantes_incluso_curto(
+            &mut redator,
+            &aberto.item.nome,
+            aberto.valor.as_str(),
+        );
 
         let mut cabecalhos_extras: Vec<(String, String)> = extras
             .into_iter()
@@ -257,18 +261,30 @@ impl ServicoConectores {
             e
         })?;
 
-        let texto = String::from_utf8_lossy(&resposta.corpo);
-        let texto = redator.redigir_texto_cow(&texto).into_owned();
+        let texto_bruto = String::from_utf8_lossy(&resposta.corpo);
         let mut saida = Map::new();
         saida.insert("status".to_owned(), json!(resposta.status));
         saida.insert("tipo".to_owned(), json!(resposta.content_type));
         let eh_json = resposta.content_type.to_ascii_lowercase().contains("json");
-        match serde_json::from_str::<Value>(&texto) {
-            Ok(dados) if eh_json => {
-                saida.insert("dados".to_owned(), dados);
+        match serde_json::from_str::<Value>(&texto_bruto) {
+            Ok(mut dados) => {
+                let mudou = redator.redigir_json(&mut dados);
+                if eh_json {
+                    saida.insert("dados".to_owned(), dados);
+                } else {
+                    let corpo_redigido = if mudou {
+                        serde_json::to_string(&dados).unwrap_or_else(|_| {
+                            redator.redigir_texto_cow(&texto_bruto).into_owned()
+                        })
+                    } else {
+                        redator.redigir_texto_cow(&texto_bruto).into_owned()
+                    };
+                    saida.insert("corpo".to_owned(), Value::String(corpo_redigido));
+                }
             }
-            _ => {
-                saida.insert("corpo".to_owned(), Value::String(texto));
+            Err(_) => {
+                let corpo_redigido = redator.redigir_texto_cow(&texto_bruto).into_owned();
+                saida.insert("corpo".to_owned(), Value::String(corpo_redigido));
             }
         }
         if (300..400).contains(&resposta.status) {
@@ -293,6 +309,37 @@ impl ServicoConectores {
         executavel: &str,
     ) -> Result<zeroize::Zeroizing<String>, Recusa> {
         let usuario = self.usuario_item(pessoa, conversa).await?;
+        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let aberto = repo
+            .abrir_item_para_saida(
+                &self.cofre,
+                &usuario,
+                nome,
+                &SaidaItemCofre::Processo {
+                    executavel: executavel.to_owned(),
+                },
+                agora_segundos(),
+            )
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok(zeroize::Zeroizing::new(aberto.valor.as_str().to_owned()))
+    }
+
+    /// Leo: abre um item para o login de uma CLI num nó (`gh auth login --with-token`),
+    /// pedido pela pessoa na tela (Config › Agentes). Mesma regra do `orq-chave`: só item com
+    /// `uso = processo`, liberado para esta pessoa (dela ou por concessão) e sem área ou da área
+    /// geral; auditado sem valor como `processo:<executável>`. Sem conversa e sem funcionário.
+    pub async fn abrir_para_cli(
+        &self,
+        pessoa: &str,
+        nome: &str,
+        executavel: &str,
+    ) -> Result<zeroize::Zeroizing<String>, Recusa> {
+        let usuario = UsuarioItemCofre {
+            pessoa: pessoa.trim().to_owned(),
+            funcionario_id: None,
+            area_id: AREA_SEM_AREA.to_owned(),
+        };
         let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
         let aberto = repo
             .abrir_item_para_saida(

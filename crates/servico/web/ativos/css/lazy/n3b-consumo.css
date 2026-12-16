@@ -5,5 +5,9 @@
 .n3b-cons-barra .num { text-align: right; font-variant-numeric: tabular-nums; }
 .n3b-cons-rot { color: var(--apagado); }
 .n3b-cons-resumo .n3b-cartao { gap: 2px; }
+.n3b-cons-orig { margin-left: 6px; }
+.n3b-cons-gaveta-fundo { position: fixed; inset: 0; background: color-mix(in srgb, var(--tinta, #000) 35%, transparent); display: flex; justify-content: flex-end; z-index: 60; }
+.n3b-cons-gaveta { width: min(460px, 100vw); height: 100%; overflow: auto; background: var(--papel, #fff); border-left: 1px solid var(--linha); padding: 18px; display: flex; flex-direction: column; gap: 14px; box-shadow: -8px 0 28px rgba(0, 0, 0, .14); }
+.n3b-cons-gaveta-nums { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
 @container coluna (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }
 @media (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }

@@ -49,7 +49,6 @@ use zeroize::Zeroizing;
 
 use crate::banco;
 use crate::config::Config;
-use crate::nucleo::estado::carregar_ou_gerar_segredo_0600;
 use crate::util;
 
 /// Teto de bytes aceito ao ler um arquivo de chaves ou a entrada padrão (4 MiB).
@@ -1208,39 +1207,6 @@ async fn carregar_lote_da_fonte(
     Ok(mapa)
 }
 
-/// Lê chave-mestra existente em arquivo `0600` (anti-symlink) sem nunca criar arquivo.
-fn ler_chave_mestra_somente_leitura(caminho: &Path) -> Result<Option<Zeroizing<String>>, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut arq = match opts.open(caminho) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("falha ao abrir chave-mestra do cofre: {e}")),
-    };
-    let meta = arq
-        .metadata()
-        .map_err(|e| format!("falha ao ler metadados da chave-mestra: {e}"))?;
-    if !meta.is_file() {
-        return Err("chave-mestra do cofre não é um arquivo regular".to_owned());
-    }
-    #[cfg(unix)]
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err("chave-mestra do cofre com permissão aberta (exige 0600)".to_owned());
-    }
-    let mut bruto = Zeroizing::new(String::new());
-    arq.read_to_string(&mut bruto)
-        .map_err(|e| format!("falha ao ler chave-mestra do cofre: {e}"))?;
-    let limpa = Zeroizing::new(bruto.trim().to_owned());
-    if limpa.chars().count() < 32 {
-        return Err("chave-mestra do cofre é inválida ou menor que 32 caracteres".to_owned());
-    }
-    Ok(Some(limpa))
-}
-
 fn destino_das_opcoes(op: &OpcoesImportar) -> Result<DestinoLote, String> {
     let dono_ou_app_id = match op.escopo {
         EscopoChaveC5::Pessoal => op
@@ -1796,7 +1762,6 @@ pub fn cli_importar(args: &[String]) -> Result<String, String> {
             validar_valor_para_escopo(destino.escopo, nome, valor)?;
         }
         let pasta_bancos = cfg.pasta_dados.join("bancos");
-        let caminho_chave_mestra = cfg.pasta_dados.join("nucleo-n2").join("cofre.key");
         let agora_s = util::agora_unix();
 
         if destino.ensaio {
@@ -1864,8 +1829,12 @@ pub fn cli_importar(args: &[String]) -> Result<String, String> {
                     "nucleo.db na versão {versao}; esquema de cofres exige versão >= 50"
                 ));
             }
-            let chave_opt = ler_chave_mestra_somente_leitura(&caminho_chave_mestra)?;
-            let cofre_opt = chave_opt.as_deref().map(|s| Cofre::novo(s.as_str()));
+            let cofre_opt = crate::agentes_contas::montar_cofre_n2_somente_leitura(
+                &cfg.pasta_dados,
+                cfg.cadernos.c5_cofres.versao_ativa_efetiva(),
+                &cfg.cadernos.c5_cofres.versoes_anteriores,
+                None,
+            )?;
             return executar_lote_no_banco(
                 &pool_ro,
                 None,
@@ -1896,32 +1865,24 @@ pub fn cli_importar(args: &[String]) -> Result<String, String> {
                 "nucleo.db na versão {versao}; esquema de cofres exige versão >= 50"
             ));
         }
-        if matches!(
-            fs::symlink_metadata(&caminho_chave_mestra),
-            Err(ref e) if e.kind() == ErrorKind::NotFound
-        ) {
-            let banco_ja_tem_dados: i64 = sqlx::query_scalar(
-                "SELECT CASE WHEN EXISTS(SELECT 1 FROM chaves_cofre) \
-                              OR EXISTS(SELECT 1 FROM cofres_externos WHERE credencial_enc IS NOT NULL) \
-                             THEN 1 ELSE 0 END",
-            )
-            .fetch_one(&bancos.nucleo.pool)
-            .await
-            .map_err(|e| format!("falha ao verificar estado do cofre: {e}"))?;
-            if banco_ja_tem_dados != 0 {
-                return Err(
-                    "chave-mestra cofre.key ausente, mas nucleo.db já possui cofres ou chaves; \
-                     recuso gerar nova chave-mestra"
-                        .to_owned(),
-                );
-            }
-        }
-        let chave_mestra = carregar_ou_gerar_segredo_0600(&caminho_chave_mestra)
-            .map_err(|e| format!("chave-mestra do cofre: {}", e.mensagem))?;
-        let cofre = Cofre::novo(&chave_mestra);
-        if !cofre.pronto() {
-            return Err("chave-mestra do cofre indisponível ou menor que 32 caracteres".to_owned());
-        }
+        let banco_ja_tem_dados: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM chaves_cofre) \
+                          OR EXISTS(SELECT 1 FROM cofres_externos WHERE credencial_enc IS NOT NULL) \
+                         THEN 1 ELSE 0 END",
+        )
+        .fetch_one(&bancos.nucleo.pool)
+        .await
+        .map_err(|e| format!("falha ao verificar estado do cofre: {e}"))?;
+        let cofre = crate::agentes_contas::montar_cofre_da_config(&cfg, banco_ja_tem_dados == 0)
+            .map_err(|e| {
+                if banco_ja_tem_dados != 0 {
+                    format!(
+                        "{e} (nucleo.db já possui cofres ou chaves; recuso gerar nova chave-mestra)"
+                    )
+                } else {
+                    e
+                }
+            })?;
         executar_lote_no_banco(
             &bancos.nucleo.pool,
             Some(&bancos.eventos.pool),

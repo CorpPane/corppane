@@ -495,6 +495,7 @@ function carregarTudo(inicial = false) {
   carregarApps();
   if (souAdmin()) import('./lazy/n4t-faixa-rede.js').catch(() => {});
   if (!ehSoApps()) import('./lazy/n4t-faixa-cota.js').catch(() => {});
+  if (!ehSoApps()) import('./lazy/login-cli.js').catch(() => {});
 }
 
 // ---------- Troca limpa de área (PS-C2 / PS-G9 / Rev.) ----------
@@ -844,9 +845,9 @@ const sincronizarVisibilidadeNav = () => palcoMod && palcoMod.sincronizarVisibil
 async function montarVisualizadorNaAba(aba, box) {
   if (!aba || !aba.caminho || !logado()) return;
   const ger = estado.geracaoArea;
-  const area = estado.areaAtiva;
+  const area = aba.area || estado.areaAtiva;
   arqVisMod = arqVisMod || await import('./lazy/arquivos-vis.js');
-  if (!aindaValido(ger, area) || !abas || !abas.corposArquivo.has(aba.id)) return;
+  if (!aindaValido(ger, estado.areaAtiva) || !abas || !abas.corposArquivo.has(aba.id)) return;
   arqVisMod.montarAbaArquivo(aba, box, area, {
     aoMudarSuja: (suja) => abas && abas.definirSuja(aba.id, suja),
     aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
@@ -862,13 +863,16 @@ function abrirArquivoVps(itemOuCaminho, opc = {}) {
   if (!caminhoArquivoValido(cam)) return null;
   if (!largo() && painelLat && painelLat.modo !== 'fechado') painelLat.definirModo('fechado');
   if (sidebar) sidebar.fecharGaveta();
+  const area = opc.area || estado.areaAtiva;
   const aba = abas.abrir({
     tipo: 'arquivo',
+    area,
     caminho: cam,
     linha: opc.linha || null,
+    modo: opc.modo || null,
     meta: itemOuCaminho && typeof itemOuCaminho === 'object' ? itemOuCaminho : null,
     abrirVersoes: !!opc.abrirVersoes,
-    chave: `arq:${estado.areaAtiva}:${cam}`,
+    chave: `arq:${area}:${cam}`,
     titulo: cam.split('/').pop() || cam,
   }, { dividir: !!opc.dividir, focar: opc.focar !== false, persistir: opc.persistir !== false, push: opc.push !== false });
   if (aba && arqVisMod) arqVisMod.notificarAbaArquivo(aba.id, opc);
@@ -1619,6 +1623,7 @@ function prepararCasca() {
   ouvir('nos-lista', atualizarIndicadorNos);
   ouvir('navegar', (x) => navegar(x.vista, true, x.subvista || null));
   ouvir('espacos', () => import('./lazy/n3a-espacos.js').then((m) => m.abrir(abas)));
+  ouvir('arquivo:abrir', (x) => abrirArquivoVps(x.caminho, x));
   aoReceber401(() => naoAutenticado());
   setTimeout(() => {
     ligarPorTiN3a();

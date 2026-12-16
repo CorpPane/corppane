@@ -41,7 +41,7 @@
   .conv-sub > .sim-ag[data-sim-de] { display: none; }
 }
 
-/* Claude no laranja da marca (Leo, como a Ratoeira); os demais na cor do texto. O mesmo tom
+/* Claude no laranja da marca (Leo); os demais na cor do texto. O mesmo tom
    passa de 3:1 contra o fundo claro e o escuro ganha um pouco mais de luz. */
 .sim-ag[data-sim-agente="claude"][data-sim-fonte="oficial"] { color: #d97757; }
 :root[data-tema="escuro"] .sim-ag[data-sim-agente="claude"][data-sim-fonte="oficial"] { color: #e08c70; }

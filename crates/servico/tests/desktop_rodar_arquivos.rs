@@ -1,0 +1,593 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nucleo_mcp::mcp::ContextoChamadaMcp;
+use serde_json::{Value, json};
+use servico::config::{Config, Limites, Papel, TipoAtor, Token};
+use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio, sha256_hex};
+use servico::retencao::Retencao;
+use servico::seguranca::Par;
+use servico::{Srv, montar_app};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const EMAIL: &str = "ana@exemplo.com";
+const TOKEN_ANA: &str = "tok-humano-ana-0123456789abcdef";
+const TOKEN_NO_1: &str = "tok-no-principal1-0123456789abcdef";
+const TOKEN_NO_2: &str = "tok-no-outro-0123456789abcdef01";
+
+struct Resp {
+    status: u16,
+    cab: HashMap<String, String>,
+    corpo: Vec<u8>,
+}
+
+impl Resp {
+    fn h(&self, k: &str) -> Option<&str> {
+        self.cab.get(&k.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.corpo).unwrap_or(Value::Null)
+    }
+}
+
+fn desfazer_chunked(mut r: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = r.windows(2).position(|w| w == b"\r\n") {
+        let n = usize::from_str_radix(String::from_utf8_lossy(&r[..i]).trim(), 16).unwrap_or(0);
+        r = &r[i + 2..];
+        if n == 0 || r.len() < n {
+            break;
+        }
+        out.extend_from_slice(&r[..n]);
+        r = &r[n..];
+        r = r.strip_prefix(b"\r\n").unwrap_or(r);
+    }
+    out
+}
+
+async fn http_req(
+    porta: u16,
+    metodo: &str,
+    caminho: &str,
+    cab: &[(&str, &str)],
+    corpo: Option<&[u8]>,
+) -> Resp {
+    let mut s = TcpStream::connect(("127.0.0.1", porta))
+        .await
+        .expect("conectar servidor teste");
+    let mut req = format!("{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
+    for (k, v) in cab {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = corpo {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    if let Some(b) = corpo {
+        s.write_all(b).await.unwrap();
+    }
+    s.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("fim cabecalhos");
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let mut linhas = head.split("\r\n");
+    let status_line = linhas.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut cab_map = HashMap::new();
+    for l in linhas {
+        if let Some((k, v)) = l.split_once(':') {
+            cab_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let body_raw = &raw[sep + 4..];
+    let corpo_final = if cab_map
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        desfazer_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    Resp {
+        status,
+        cab: cab_map,
+        corpo: corpo_final,
+    }
+}
+
+fn sha256_bytes(dados: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(dados);
+    let dig = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in dig.as_slice() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct Ambiente {
+    _dir: tempfile::TempDir,
+    nucleo: Arc<NucleoDominio>,
+    ctx: ContextoChamadaMcp,
+    porta: u16,
+    no1_id: i64,
+    no2_id: i64,
+}
+
+async fn subir() -> Ambiente {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pasta_n2 = dir.path().join("n2");
+    let pasta_srv = dir.path().join("srv");
+    fs::create_dir_all(&pasta_n2).unwrap();
+    fs::create_dir_all(&pasta_srv).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pasta_srv, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let pasta_area = dir.path().join("area-trabalho");
+    fs::create_dir_all(&pasta_area).unwrap();
+    let mut cfg_n2 = ConfigNucleoDominio::padrao(pasta_n2);
+    cfg_n2.areas = vec![nucleo_regras::regras::AreaDefinicao {
+        id: "trabalho".to_owned(),
+        nome: "Trabalho".to_owned(),
+        caminho: pasta_area.to_string_lossy().into_owned(),
+        membros: Vec::new(),
+    }];
+    let nucleo = NucleoDominio::abrir(cfg_n2).await.expect("abrir dominio");
+
+    let cfg_srv = Config {
+        pasta_dados: pasta_srv.clone(),
+        endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        nome_publico: "localhost".to_owned(),
+        endereco_publico: None,
+        certificado: pasta_srv.join("dummy.crt"),
+        chave_tls: pasta_srv.join("dummy.key"),
+        endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        validade_conexao_s: 600,
+        validade_codigo_s: 600,
+        prazo_comando_s: 30,
+        prazo_abrir_s: 60,
+        token: vec![Token {
+            resumo: format!("sha256:{}", sha256_hex(TOKEN_ANA)),
+            pessoa: EMAIL.to_owned(),
+            nome: "Ana".to_owned(),
+            papel: Papel::Administrador,
+            tipo_ator: TipoAtor::Pessoa,
+            escopos: Vec::new(),
+        }],
+        origens_permitidas: vec!["https://tela.exemplo".to_owned()],
+        limites: Limites::default(),
+        proxy_confiavel: None,
+        tls_consumo: None,
+        servidor_ferramentas: Vec::new(),
+        introspeccao_resumo: None,
+        validade_credencial_s: 600,
+        retencao: Retencao::default(),
+        pasta_ativos: None,
+        raiz_areas: None,
+        raizes_proibidas_extras: Vec::new(),
+        area_padrao: None,
+        area: Vec::new(),
+        navegador: Default::default(),
+        terminal: Default::default(),
+        apps: Default::default(),
+        origens_apps_permitidas: Vec::new(),
+        instalacao: Default::default(),
+        gasto: Default::default(),
+        distribuicao: Default::default(),
+        permitir_token_pessoa_teste: true,
+        cadernos: Default::default(),
+    };
+    let srv = Srv::novo(cfg_srv).expect("criar Srv");
+    let app = montar_app(srv, Some(Arc::clone(&nucleo)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let porta = listener.local_addr().unwrap().port();
+    let ouvinte = servico::ouvinte::Ouvinte::claro(listener).expect("ouvinte claro");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            ouvinte,
+            app.into_make_service_with_connect_info::<Par>(),
+        )
+        .await;
+    });
+
+    let agora = servico::nucleo::agora_ms();
+    nucleo
+        .areas_srv
+        .registrar_identidade(EMAIL, EMAIL, Some("ana"), agora)
+        .await
+        .unwrap();
+
+    let conversa_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv Desktop', 'trabalho', 'aberta', 'trabalhando', ?2, ?2) RETURNING id",
+    )
+    .bind(EMAIL)
+    .bind(agora)
+    .fetch_one(nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let caps = json!({
+        "modelos": ["claude"],
+        "clis": ["ffmpeg"],
+        "chrome": false,
+        "docker": true,
+        "ponte": { "ativa": true, "maxPesadas": 1, "maxLeves": 4 }
+    })
+    .to_string();
+
+    let no1_id: i64 = sqlx::query_scalar(
+        "INSERT INTO desktop_nos (email, slug, nome, token_hash, estado, versao, so, arquitetura, capacidades, criado_em, atualizado_em, ultimo_visto_em) \
+         VALUES (?1, 'principal1', 'Principal 1', ?2, 'ativo', '0.3.80', 'linux', 'x64', ?3, ?4, ?4, ?4) RETURNING id",
+    )
+    .bind(EMAIL)
+    .bind(sha256_hex(TOKEN_NO_1))
+    .bind(&caps)
+    .bind(agora)
+    .fetch_one(nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let no2_id: i64 = sqlx::query_scalar(
+        "INSERT INTO desktop_nos (email, slug, nome, token_hash, estado, versao, so, arquitetura, capacidades, criado_em, atualizado_em, ultimo_visto_em) \
+         VALUES (?1, 'outro-pc', 'Outro PC', ?2, 'ativo', '0.3.80', 'linux', 'x64', ?3, ?4, ?4, ?4) RETURNING id",
+    )
+    .bind(EMAIL)
+    .bind(sha256_hex(TOKEN_NO_2))
+    .bind(&caps)
+    .bind(agora)
+    .fetch_one(nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    Ambiente {
+        _dir: dir,
+        nucleo,
+        ctx: ContextoChamadaMcp {
+            email: EMAIL.to_owned(),
+            nome: "Ana".to_owned(),
+            usuario: "ana".to_owned(),
+            conversa_id,
+            funcionario_id: 1,
+        },
+        porta,
+        no1_id,
+        no2_id,
+    }
+}
+
+async fn chamar_mcp_desktop(amb: &Ambiente, args: Value) -> Result<Value, String> {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "orq_desktop",
+            "arguments": args
+        }
+    });
+    let r = amb.nucleo.mcp.atender(&amb.ctx, req).await;
+    let resp = r.corpo.unwrap_or(Value::Null);
+    if let Some(err) = resp.get("error") {
+        return Err(err.to_string());
+    }
+    let result = resp.get("result").unwrap();
+    let is_err = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let texto = result["content"][0]["text"].as_str().unwrap_or("");
+    if is_err {
+        return Err(texto.to_owned());
+    }
+    serde_json::from_str::<Value>(texto).map_err(|e| format!("JSON invalido ({e}): {texto}"))
+}
+
+#[tokio::test]
+async fn estado_compacto_abaixo_de_16kb_mesmo_com_sessoes_e_tarefas_grandes() {
+    let amb = subir().await;
+    let agora = servico::nucleo::agora_ms();
+    let gigante = "X".repeat(80_000);
+
+    for i in 1..=10 {
+        sqlx::query(
+            "INSERT INTO desktop_sessoes (no_id, email, sessao_local_id, titulo, motor, modelo, esforco, cwd, situacao, resumo, total_mensagens, criado_em, atualizado_em, sincronizado_em) \
+             VALUES (?1, ?2, ?3, ?4, 'claude', 'sonnet', 'medium', '/tmp', 'ativa', ?5, 5, ?6, ?6, ?6)",
+        )
+        .bind(amb.no1_id)
+        .bind(EMAIL)
+        .bind(i)
+        .bind(format!("Sessao {i}"))
+        .bind(&gigante[..2000])
+        .bind(agora)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO desktop_tarefas (no_id, email, titulo, pedido, modelo_local, esforco, contexto_json, cwd, estado, progresso, resultado, erro, criado_em) \
+             VALUES (?1, ?2, ?3, 'pedido', 'sonnet', 'medium', ?4, '/tmp', 'concluida', 'ok', ?5, '', ?6)",
+        )
+        .bind(amb.no1_id)
+        .bind(EMAIL)
+        .bind(format!("Tarefa {i}"))
+        .bind(&gigante[..15_000])
+        .bind(&gigante)
+        .bind(agora)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    let estado = chamar_mcp_desktop(&amb, json!({ "acao": "estado" }))
+        .await
+        .expect("estado ok");
+    let serialized = estado.to_string();
+    assert!(
+        serialized.len() < 10_240,
+        "estado deve ficar abaixo de 10 KB, veio {} bytes",
+        serialized.len()
+    );
+    assert_eq!(estado["total"], 2);
+    assert_eq!(estado["online"], 2);
+    assert!(estado["pastaEntradas"].as_str().unwrap().contains("entradas"));
+    assert!(estado["pastaSaidas"].as_str().unwrap().contains("saidas"));
+    assert!(estado.get("sessoes").is_none());
+}
+
+#[tokio::test]
+async fn rodar_despacha_job_e_espera_conclusao() {
+    let amb = subir().await;
+    let pool = amb.nucleo.pool_nucleo().clone();
+
+    tokio::spawn(async move {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let tid: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM desktop_tarefas WHERE estado = 'pendente' ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if let Some(id) = tid {
+                let agora = servico::nucleo::agora_ms();
+                sqlx::query(
+                    "UPDATE desktop_tarefas SET estado = 'concluida', resultado = 'ok-do-pc', fim_em = ?1 WHERE id = ?2",
+                )
+                .bind(agora)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                break;
+            }
+        }
+    });
+
+    let res = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": "echo ok-do-pc",
+            "categoria": "leve",
+            "esperarSeg": 5,
+            "exigirOnline": true,
+        }),
+    )
+    .await
+    .expect("rodar ok");
+
+    assert_eq!(res["ponteProcessamento"], true);
+    assert_eq!(res["no"], "principal1");
+    assert_eq!(res["estado"], "concluida");
+    assert_eq!(res["resultado"], "ok-do-pc");
+}
+
+#[tokio::test]
+async fn arquivos_ponte_download_range_upload_sha256_e_bloqueios() {
+    let amb = subir().await;
+
+    // 1. Preparar pastas da ponte e criar arquivo de entrada
+    let prep = chamar_mcp_desktop(&amb, json!({ "acao": "arquivos", "operacao": "preparar" }))
+        .await
+        .expect("preparar ok");
+    let pasta_entradas = prep["pastaEntradas"].as_str().unwrap();
+    let conteudo_entrada = b"0123456789ABCDEF-conteudo-ponte";
+    let sha_entrada = sha256_bytes(conteudo_entrada);
+    let arq_entrada = std::path::Path::new(pasta_entradas).join("video.bin");
+    fs::write(&arq_entrada, conteudo_entrada).unwrap();
+
+    // 2. Bloquear path traversal `..`
+    let err_trav = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "arquivos",
+            "operacao": "enviar",
+            "no": "principal1",
+            "origem": "../../etc/passwd",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect_err("path traversal deve falhar");
+    assert!(err_trav.contains("..") || err_trav.contains("fora") || err_trav.contains("400"));
+
+    // 3. Enviar arquivo valido pro no 1
+    let env_res = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "arquivos",
+            "operacao": "enviar",
+            "no": "principal1",
+            "origem": "video.bin",
+            "alvo": "entrada/video.bin",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("enviar ok");
+    assert_eq!(env_res["ok"], true);
+    assert_eq!(env_res["operacao"], "enviar");
+    let tar_id = env_res["tarefa"]["id"].as_i64().unwrap();
+
+    let ctx_json = env_res["tarefa"]["contexto_json"].as_str().unwrap();
+    let ctx_val: Value = serde_json::from_str(ctx_json).unwrap();
+    let entrada_id = ctx_val["entradas"][0]["id"].as_str().unwrap();
+
+    // 4. Outro no (no2) NAO pode baixar arquivo do no1 (404)
+    let resp_no2 = http_req(
+        amb.porta,
+        "GET",
+        &format!("/api/orq/no/arquivos/{entrada_id}"),
+        &[("x-orq-desktop-token", TOKEN_NO_2)],
+        None,
+    )
+    .await;
+    assert_eq!(resp_no2.status, 404);
+
+    // 5. No1 baixa completo + com Range 206 + confere x-orq-sha256
+    let resp_full = http_req(
+        amb.porta,
+        "GET",
+        &format!("/api/orq/no/arquivos/{entrada_id}"),
+        &[("x-orq-desktop-token", TOKEN_NO_1)],
+        None,
+    )
+    .await;
+    assert_eq!(resp_full.status, 200);
+    assert_eq!(resp_full.h("x-orq-sha256"), Some(sha_entrada.as_str()));
+    assert_eq!(resp_full.corpo, conteudo_entrada);
+
+    let resp_range = http_req(
+        amb.porta,
+        "GET",
+        &format!("/api/orq/no/arquivos/{entrada_id}"),
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("range", "bytes=0-9"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(resp_range.status, 206);
+    assert_eq!(resp_range.corpo, b"0123456789");
+
+    // 6. Baixar (despachar transfer:baixar) e testar upload em partes pelo no1
+    let baixar_res = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "arquivos",
+            "operacao": "baixar",
+            "no": "principal1",
+            "alvo": "saida/render.mp4",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("baixar ok");
+    assert_eq!(baixar_res["ok"], true);
+    assert_eq!(baixar_res["operacao"], "baixar");
+    let tar_baixar_id = baixar_res["tarefa"]["id"].as_i64().unwrap();
+
+    let saida_bytes = b"render-final-bytes-1234567890";
+    let sha_saida = sha256_bytes(saida_bytes);
+
+    let init_body = json!({
+        "tarefaId": tar_baixar_id,
+        "nome": "render.mp4",
+        "tamanho": saida_bytes.len(),
+        "sha256": sha_saida,
+    })
+    .to_string();
+    let resp_init = http_req(
+        amb.porta,
+        "POST",
+        "/api/orq/no/arquivos/iniciar",
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(init_body.as_bytes()),
+    )
+    .await;
+    assert_eq!(resp_init.status, 200);
+    let upload_id = resp_init.json()["uploadId"].as_str().unwrap().to_owned();
+
+    // No2 tentando enviar parte pro upload do No1 recebe 404
+    let resp_parte_no2 = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/arquivos/{upload_id}/parte?offset=0"),
+        &[("x-orq-desktop-token", TOKEN_NO_2)],
+        Some(&saida_bytes[..10]),
+    )
+    .await;
+    assert_eq!(resp_parte_no2.status, 404);
+
+    // No1 envia parte 1 e parte 2
+    let p1 = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/arquivos/{upload_id}/parte?offset=0"),
+        &[("x-orq-desktop-token", TOKEN_NO_1)],
+        Some(&saida_bytes[..10]),
+    )
+    .await;
+    assert_eq!(p1.status, 200);
+    assert_eq!(p1.json()["recebido"], 10);
+
+    let p2 = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/arquivos/{upload_id}/parte?offset=10"),
+        &[("x-orq-desktop-token", TOKEN_NO_1)],
+        Some(&saida_bytes[10..]),
+    )
+    .await;
+    assert_eq!(p2.status, 200);
+    assert_eq!(p2.json()["recebido"], saida_bytes.len() as u64);
+
+    // Fechar upload e conferir SHA-256 + arquivo salvo no disco
+    let fechar = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/arquivos/{upload_id}/fechar"),
+        &[("x-orq-desktop-token", TOKEN_NO_1)],
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(fechar.status, 200);
+    let fj = fechar.json();
+    assert_eq!(fj["ok"], true);
+    assert_eq!(fj["sha256"], sha_saida);
+    assert_eq!(fj["tarefaId"], tar_baixar_id);
+    let cam_vps = fj["caminhoVps"].as_str().unwrap();
+    assert_eq!(fs::read(cam_vps).unwrap(), saida_bytes);
+    assert!(tar_id > 0 && amb.no2_id > 0);
+}

@@ -123,6 +123,10 @@ pub struct SessaoWeb {
     pub epoca_seguranca_global: i64,
     #[serde(default)]
     pub ip_criacao: String,
+    #[serde(default)]
+    pub mfa_verificado_em: Option<i64>,
+    #[serde(default)]
+    pub mfa_metodo: Option<String>,
 }
 
 impl SessaoWeb {
@@ -808,10 +812,27 @@ pub async fn autenticar_async(
     c: &HeaderMap,
 ) -> Option<Result<(Ator, String), ErroAuthWeb>> {
     let id = cookie_web(c, nome_cookie(srv))?;
-    Some(autenticar_id_async(srv, &id).await)
+    Some(
+        autenticar_id_com_estado_async(srv, &id)
+            .await
+            .map(|(a, h, _)| (a, h)),
+    )
 }
 
-async fn autenticar_id_async(srv: &Srv, id: &str) -> Result<(Ator, String), ErroAuthWeb> {
+/// Igual a [`autenticar_async`], mas também devolve `dois_fatores_pendente` (`true` quando a
+/// política global exige 2FA para esta conta e ela ainda não tem TOTP nem Passkey ativa).
+pub async fn autenticar_com_2fa_async(
+    srv: &Srv,
+    c: &HeaderMap,
+) -> Option<Result<(Ator, String, bool), ErroAuthWeb>> {
+    let id = cookie_web(c, nome_cookie(srv))?;
+    Some(autenticar_id_com_estado_async(srv, &id).await)
+}
+
+async fn autenticar_id_com_estado_async(
+    srv: &Srv,
+    id: &str,
+) -> Result<(Ator, String, bool), ErroAuthWeb> {
     use sqlx::Row;
 
     if id.len() != 43
@@ -828,7 +849,11 @@ async fn autenticar_id_async(srv: &Srv, id: &str) -> Result<(Ator, String), Erro
         "SELECT s.pessoa, s.versao_seguranca AS s_ver, s.epoca_seguranca_global AS s_ep, \
                 s.ultimo_uso_em, s.expira_em, s.revogada_em, \
                 c.nome, c.papel, c.estado, c.senha_hash, c.versao_seguranca AS c_ver, \
-                COALESCE((SELECT epoca_seguranca_global FROM auth_instalacao_estado WHERE id = 1), 1) AS epoca_global \
+                c.totp_ativo, \
+                EXISTS(SELECT 1 FROM auth_passkeys p WHERE p.pessoa = c.pessoa AND p.revogada_em IS NULL) AS tem_passkey, \
+                COALESCE((SELECT epoca_seguranca_global FROM auth_instalacao_estado WHERE id = 1), 1) AS epoca_global, \
+                COALESCE((SELECT exigir_2fa_admin FROM auth_instalacao_estado WHERE id = 1), 1) AS exigir_2fa_admin, \
+                COALESCE((SELECT exigir_2fa_equipe FROM auth_instalacao_estado WHERE id = 1), 0) AS exigir_2fa_equipe \
          FROM sessoes_web s \
          JOIN auth_contas c ON c.pessoa = s.pessoa \
          WHERE s.sessao_hash = ?1",
@@ -874,8 +899,20 @@ async fn autenticar_id_async(srv: &Srv, id: &str) -> Result<(Ator, String), Erro
     let c_ver: i64 = r
         .try_get("c_ver")
         .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
+    let totp_ativo: i64 = r
+        .try_get("totp_ativo")
+        .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
+    let tem_passkey: bool = r
+        .try_get("tem_passkey")
+        .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
     let epoca_global: i64 = r
         .try_get("epoca_global")
+        .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
+    let exigir_2fa_admin: i64 = r
+        .try_get("exigir_2fa_admin")
+        .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
+    let exigir_2fa_equipe: i64 = r
+        .try_get("exigir_2fa_equipe")
         .map_err(|e| ErroAuthWeb::Banco(e.to_string()))?;
 
     let fim = expira_em.min(ultimo_uso_em.saturating_add(INATIVIDADE_S));
@@ -902,6 +939,9 @@ async fn autenticar_id_async(srv: &Srv, id: &str) -> Result<(Ator, String), Erro
     } else {
         Papel::Usuario
     };
+    let requer_2fa =
+        (papel == Papel::Administrador && exigir_2fa_admin != 0) || exigir_2fa_equipe != 0;
+    let dois_fatores_pendente = requer_2fa && totp_ativo == 0 && !tem_passkey;
     Ok((
         Ator {
             pessoa,
@@ -911,6 +951,7 @@ async fn autenticar_id_async(srv: &Srv, id: &str) -> Result<(Ator, String), Erro
             escopos: Vec::new(),
         },
         resumo,
+        dois_fatores_pendente,
     ))
 }
 
@@ -1208,6 +1249,10 @@ pub(crate) fn abrir_sessao(
     let agora = util::agora_unix();
     let expira = agora + TETO_S;
     let epoca_global = srv.banco.epoca_seguranca_global().unwrap_or(1);
+    let (mfa_verificado_em, mfa_metodo) = match mfa {
+        Some(m) => (Some(agora), Some(m.to_owned())),
+        None => (None, None),
+    };
     let s = SessaoWeb {
         pessoa: conta.pessoa.clone(),
         criado_em: util::agora(),
@@ -1222,6 +1267,8 @@ pub(crate) fn abrir_sessao(
         versao_seguranca: conta.versao_seguranca,
         epoca_seguranca_global: epoca_global,
         ip_criacao: ip.to_string(),
+        mfa_verificado_em,
+        mfa_metodo,
     };
     let quem = conta.pessoa.clone();
     let resumo_tx = resumo.clone();
@@ -1252,6 +1299,7 @@ pub async fn atual(
     c: HeaderMap,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
+    pendente_ext: Option<Extension<crate::seguranca::DoisFatoresPendente>>,
 ) -> Response {
     let Ok(a) = ident.ator() else {
         return nao_autenticado().into_response();
@@ -1323,6 +1371,7 @@ pub async fn atual(
             "papel": papel_txt(a.papel),
             "tipo_ator": a.tipo_ator,
             "modo_auth": cred.modo,
+            "dois_fatores_pendente": pendente_ext.is_some_and(|Extension(p)| p.0),
             "versao_ativos": srv.ativos.versao,
             "seq_atual": crate::api::formatar_cursor_global(seq_atual_num),
             "escopo_acesso": escopo_acesso,
@@ -1821,6 +1870,8 @@ mod testes {
             versao_seguranca: 1,
             epoca_seguranca_global: 1,
             ip_criacao: "127.0.0.1".into(),
+            mfa_verificado_em: None,
+            mfa_metodo: None,
         }
     }
 

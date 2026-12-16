@@ -1057,6 +1057,8 @@ fn pedido_do_no(srv: &Srv, no: &str, v: &Value) -> Value {
         Some("credencial_agente.obter") => {
             crate::agentes_contas::pedido_credencial_agente(srv, no, v)
         }
+        // Leo: token de CLI do cofre, só com o bilhete de um `cli.login` a este nó.
+        Some("credencial_cli.obter") => crate::login_cli::pedido_credencial_cli(no, v),
         _ => {
             json!({"v": 1, "tipo": "retorno", "id": id, "ok": false, "erro": erro_json(contrato::COMANDO_DESCONHECIDO.codigo, "Pedido desconhecido.", false)})
         }

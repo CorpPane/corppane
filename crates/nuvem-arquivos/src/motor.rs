@@ -12,15 +12,17 @@
 //!   Drive ou GitHub sem baixar nem reenviar nada;
 //! - `apagar_no_remoto`: remove no provedor apenas sob ordem explícita (bloqueia se `somente_leitura`).
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+use std::sync::{Arc, OnceLock, Weak};
 
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::confinado::openat2_confinado;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, ResolveFlags, fchmod, mkdirat, openat,
+    renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -35,8 +37,9 @@ const RESOLVE_CONFINADO: ResolveFlags = ResolveFlags::BENEATH
 use crate::dominio::{
     ConfigDestino, DestinoNuvem, EstadoLocalVinculo, ModoPolitica, OrigemVinculo, PoliticaNuvem,
     TETO_FAIXA_NUVEM_BYTES, VinculoNuvem, caminho_execucao_automatica_para_nuvem,
-    caminho_sensivel_para_nuvem, gerar_id_opaco, montar_chave_remota, retirar_prefixo_remoto,
-    validar_caminho_relativo, validar_tamanho_para_destino,
+    caminho_sensivel_para_nuvem, gerar_id_opaco, montar_chave_remota_vinculo,
+    retirar_prefixo_e_namespace_area, sha256_eh_sentinela, validar_caminho_relativo,
+    validar_tamanho_para_destino,
 };
 use crate::github::{ClienteGithub, CredenciaisGithub};
 use crate::google_drive::{ClienteGoogleDrive, CredenciaisGoogleDrive};
@@ -92,6 +95,51 @@ pub struct FaixaProxyNuvem {
     pub bytes: Vec<u8>,
     pub content_range: Option<String>,
     pub tamanho_total: u64,
+    pub etag: Option<String>,
+}
+
+/// Confere `etag_remoto` gravado no vínculo contra o `ETag` retornado pelo provedor quando ambos
+/// estão disponíveis.
+pub fn validar_etag_remoto(esperado: Option<&str>, recebido: Option<&str>) -> Result<(), Recusa> {
+    if let (Some(esp), Some(rec)) = (esperado, recebido) {
+        let a = esp.trim().trim_matches('"');
+        let b = rec.trim().trim_matches('"');
+        if !a.is_empty() && !b.is_empty() && a != b {
+            return Err(Recusa::conflito(
+                "ETag do objeto remoto divergiu do vínculo registrado.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Confere o hash SHA-256 calculado (em hex) contra o `vinculo.sha256` quando não for a sentinela
+/// de 64 zeros.
+pub fn validar_sha256_calculado(
+    sha256_esperado: &str,
+    sha256_real_hex: &str,
+) -> Result<(), Recusa> {
+    if !sha256_eh_sentinela(sha256_esperado)
+        && !sha256_real_hex.eq_ignore_ascii_case(sha256_esperado)
+    {
+        return Err(Recusa::conflito(
+            "Integridade SHA-256 dos bytes remotos divergiu do vínculo registrado.",
+        ));
+    }
+    Ok(())
+}
+
+/// Confere SHA-256 dos bytes completos de um objeto remoto contra `vinculo.sha256` (quando não é
+/// a sentinela de zeros).
+pub fn validar_integridade_bytes_completos(
+    sha256_esperado: &str,
+    bytes: &[u8],
+) -> Result<(), Recusa> {
+    if sha256_eh_sentinela(sha256_esperado) {
+        return Ok(());
+    }
+    let sha_real = hex::encode(Sha256::digest(bytes));
+    validar_sha256_calculado(sha256_esperado, &sha_real)
 }
 
 /// Resumo de uma operação de indexação de pasta remota já existente.
@@ -247,6 +295,49 @@ fn mtime_ms_de_meta(meta: &std::fs::Metadata, fallback: i64) -> i64 {
         })
 }
 
+type MapaTravasEnvio = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+static TRAVAS_ENVIO: OnceLock<std::sync::Mutex<MapaTravasEnvio>> = OnceLock::new();
+
+async fn adquirir_trava_envio(
+    area_id: &str,
+    caminho_rel: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let mapa = TRAVAS_ENVIO.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mutex = {
+        let mut g = mapa
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() > 64 {
+            g.retain(|_, w| w.strong_count() > 0);
+        }
+        let chave = (area_id.to_owned(), caminho_rel.to_owned());
+        if let Some(m) = g.get(&chave).and_then(Weak::upgrade) {
+            m
+        } else {
+            let novo = Arc::new(tokio::sync::Mutex::new(()));
+            g.insert(chave, Arc::downgrade(&novo));
+            novo
+        }
+    };
+    mutex.lock_owned().await
+}
+
+fn renameat_sem_sobrescrever(
+    pai_fd: &rustix::fd::OwnedFd,
+    orig: &str,
+    dest: &str,
+) -> rustix::io::Result<()> {
+    match renameat_with(pai_fd, orig, pai_fd, dest, RenameFlags::NOREPLACE) {
+        Err(Errno::NOSYS) => {
+            if statat(pai_fd, dest, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                return Err(Errno::EXIST);
+            }
+            renameat(pai_fd, orig, pai_fd, dest)
+        }
+        outro => outro,
+    }
+}
+
 /// Testa conexão do destino e persiste o resultado (`ultimo_teste_em` / `ultimo_erro`).
 pub async fn testar_destino(
     repo: &RepositorioNuvem,
@@ -311,12 +402,16 @@ pub async fn enviar_ou_descarregar(
         ));
     }
 
+    let _trava_envio = adquirir_trava_envio(pedido.area_id, &caminho_rel).await;
+
     let cfg = destino.config_tipada()?;
     let raiz_fd = abrir_raiz_fd(pedido.raiz_confinamento)?;
     let (arq_std, meta_antes) = abrir_arquivo_leitura_confinado(&raiz_fd, &caminho_rel)?;
     let tamanho = meta_antes.len();
     let ino_antes = meta_antes.ino();
     let dev_antes = meta_antes.dev();
+    let mtime_s_antes = meta_antes.mtime();
+    let mtime_ns_antes = meta_antes.mtime_nsec();
     let mtime_ms = mtime_ms_de_meta(&meta_antes, pedido.agora_ms);
 
     validar_tamanho_para_destino(&cfg, tamanho, pedido.mime_seguro)?;
@@ -325,7 +420,7 @@ pub async fn enviar_ou_descarregar(
     let mut arq = fs::File::from_std(arq_std);
     let mut hasher = Sha256::new();
     let mut total_lido = 0u64;
-    let mut buf_hash = [0u8; 64 * 1024];
+    let mut buf_hash = vec![0u8; 64 * 1024];
     loop {
         let n = arq
             .read(&mut buf_hash)
@@ -347,7 +442,48 @@ pub async fn enviar_ou_descarregar(
         .await
         .map_err(|e| Recusa::erro_interno(format!("reposicionar arquivo local: {e}")))?;
 
-    let chave_remota = montar_chave_remota(cfg.prefixo(), &caminho_rel)?;
+    let vinculo_prev = match pedido.origem {
+        OrigemVinculo::Area => {
+            repo.obter_vinculo_area(pedido.area_id, &caminho_rel)
+                .await?
+        }
+        OrigemVinculo::Drive => match pedido.drive_arquivo_id {
+            Some(did) => repo.obter_vinculo_drive(did, pedido.drive_versao).await?,
+            None => {
+                return Err(Recusa::entrada_invalida(
+                    "drive_arquivo_id obrigatório para origem drive.",
+                ));
+            }
+        },
+    };
+    let vinculo_mesmo_dest = vinculo_prev
+        .as_ref()
+        .filter(|v| v.destino_id == destino.id && v.area_id == pedido.area_id);
+    // Se já existe vínculo neste mesmo destino e área (incluindo legado sem namespace),
+    // preserva a `chave_remota` gravada para não perder acesso nem criar órfão no remoto.
+    let chave_remota = match vinculo_mesmo_dest {
+        Some(prev) => prev.chave_remota.clone(),
+        None => montar_chave_remota_vinculo(
+            cfg.prefixo(),
+            pedido.origem,
+            pedido.area_id,
+            pedido.drive_arquivo_id,
+            pedido.drive_versao,
+            &caminho_rel,
+        )?,
+    };
+
+    repo.validar_posse_chave_remota(
+        &destino.id,
+        &chave_remota,
+        pedido.origem,
+        pedido.area_id,
+        &caminho_rel,
+        pedido.drive_arquivo_id,
+        pedido.drive_versao,
+        vinculo_prev.as_ref().map(|v| v.id.as_str()),
+    )
+    .await?;
 
     let (id_remoto, etag_remoto, md5_remoto, verificado_ok) = match (&cfg, cred) {
         (ConfigDestino::R2(c), CredencialProvedor::R2(k)) => {
@@ -375,26 +511,14 @@ pub async fn enviar_ou_descarregar(
         (ConfigDestino::GoogleDrive(c), CredencialProvedor::GoogleDrive(k)) => {
             let cli = ClienteGoogleDrive::novo(c, k, transporte);
             // Só reaproveita id_remoto se pertencer à MESMA origem e ao MESMO destino Google Drive.
-            let vinculo_prev = match pedido.origem {
-                OrigemVinculo::Area => {
-                    repo.obter_vinculo_area(pedido.area_id, &caminho_rel)
-                        .await?
-                }
-                OrigemVinculo::Drive => match pedido.drive_arquivo_id {
-                    Some(did) => repo.obter_vinculo_drive(did, pedido.drive_versao).await?,
-                    None => None,
-                },
-            };
-            let existente = vinculo_prev
-                .filter(|v| v.destino_id == destino.id)
-                .and_then(|v| v.id_remoto);
+            let existente = vinculo_mesmo_dest.and_then(|v| v.id_remoto.as_deref());
             let enviado = cli
                 .enviar_arquivo(
                     &chave_remota,
                     &mut arq,
                     tamanho,
                     pedido.mime_seguro,
-                    existente.as_deref(),
+                    existente,
                 )
                 .await?;
             let ok = enviado.tamanho == tamanho
@@ -428,91 +552,118 @@ pub async fn enviar_ou_descarregar(
         ));
     }
 
-    // Se vai liberar espaço local, reconfere via openat2 (mesmo dev/ino/size/mtime) que o arquivo
-    // não foi alterado nem substituído por symlink durante o upload.
+    let entrada_vinculo = EntradaVinculoNuvem {
+        origem: pedido.origem,
+        area_id: pedido.area_id.to_owned(),
+        caminho_rel: caminho_rel.clone(),
+        drive_arquivo_id: pedido.drive_arquivo_id,
+        drive_versao: pedido.drive_versao,
+        destino_id: destino.id.clone(),
+        chave_remota,
+        id_remoto,
+        etag_remoto,
+        sha256,
+        md5: md5_remoto,
+        tamanho_bytes: tamanho,
+        mime_seguro: pedido.mime_seguro.to_owned(),
+        mtime_ms,
+        estado_local: if pedido.liberar_local {
+            EstadoLocalVinculo::SomenteNuvem
+        } else {
+            EstadoLocalVinculo::LocalENuvem
+        },
+        miniatura_chave: pedido.miniatura_chave.clone(),
+    };
+
+    // Em `liberar_local = true`, isola o alvo com `renameat` atômico para nome temporário
+    // exclusivo antes do `await salvar_vinculo`, valida `dev/ino/len/mtime` no temporário via
+    // `openat2`, salva o vínculo e só então remove o temporário exclusivo com `unlinkat`.
     if pedido.liberar_local {
-        let (_arq_dep, meta_depois) = abrir_arquivo_leitura_confinado(&raiz_fd, &caminho_rel)
-            .map_err(|_| {
-                Recusa::conflito("Arquivo local desapareceu ou mudou antes da liberação.")
-            })?;
-        let mtime_depois = mtime_ms_de_meta(&meta_depois, 0);
-        if meta_depois.len() != tamanho
-            || mtime_depois != mtime_ms
-            || meta_depois.ino() != ino_antes
-            || meta_depois.dev() != dev_antes
+        let (pai_rel, nome_arq) = match caminho_rel.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => (".", caminho_rel.as_str()),
+        };
+        let pai_fd = openat2_confinado(
+            &raiz_fd,
+            pai_rel,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            RESOLVE_CONFINADO,
+        )
+        .map_err(|e| mapear_errno_confinado(e, "abrir pasta pai para liberar disco"))?;
+
+        let st_antes_ren = statat(&pai_fd, nome_arq, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
+            Recusa::conflito("Arquivo local desapareceu ou mudou antes da liberação.")
+        })?;
+        let ft = FileType::from_raw_mode(st_antes_ren.st_mode);
+        if ft == FileType::Symlink {
+            return Err(Recusa::proibido(
+                "Destino local tornou-se link simbólico; liberação abortada (PS-A3).",
+            ));
+        }
+        if ft != FileType::RegularFile
+            || st_antes_ren.st_dev != dev_antes
+            || st_antes_ren.st_ino != ino_antes
+            || u64::try_from(st_antes_ren.st_size).ok() != Some(tamanho)
+            || st_antes_ren.st_mtime != mtime_s_antes
+            || i64::try_from(st_antes_ren.st_mtime_nsec).ok() != Some(mtime_ns_antes)
         {
             return Err(Recusa::conflito(
                 "Arquivo local foi modificado durante o envio; preservado localmente sem apagar.",
             ));
         }
-    }
 
-    let estado_final = if pedido.liberar_local {
-        EstadoLocalVinculo::SomenteNuvem
-    } else {
-        EstadoLocalVinculo::LocalENuvem
-    };
+        let tmp_nome = format!(".{}.tmp", gerar_id_opaco("orq-offload")?);
+        renameat_sem_sobrescrever(&pai_fd, nome_arq, &tmp_nome).map_err(|e| {
+            mapear_errno_confinado(e, "renameat ao isolar cópia para liberar disco")
+        })?;
 
-    let vinculo = repo
-        .salvar_vinculo(
-            &EntradaVinculoNuvem {
-                origem: pedido.origem,
-                area_id: pedido.area_id.to_owned(),
-                caminho_rel: caminho_rel.clone(),
-                drive_arquivo_id: pedido.drive_arquivo_id,
-                drive_versao: pedido.drive_versao,
-                destino_id: destino.id.clone(),
-                chave_remota,
-                id_remoto,
-                etag_remoto,
-                sha256,
-                md5: md5_remoto,
-                tamanho_bytes: tamanho,
-                mime_seguro: pedido.mime_seguro.to_owned(),
-                mtime_ms,
-                estado_local: estado_final,
-                miniatura_chave: pedido.miniatura_chave.clone(),
-            },
-            pedido.agora_ms,
-        )
-        .await?;
+        let meta_ok = abrir_arquivo_leitura_confinado(&pai_fd, &tmp_nome)
+            .ok()
+            .is_some_and(|(_arq_tmp, meta_tmp)| {
+                let mtime_tmp = mtime_ms_de_meta(&meta_tmp, 0);
+                meta_tmp.dev() == dev_antes
+                    && meta_tmp.ino() == ino_antes
+                    && meta_tmp.len() == tamanho
+                    && meta_tmp.mtime() == mtime_s_antes
+                    && meta_tmp.mtime_nsec() == mtime_ns_antes
+                    && mtime_tmp == mtime_ms
+            });
+        if !meta_ok {
+            let _ = renameat_sem_sobrescrever(&pai_fd, &tmp_nome, nome_arq);
+            return Err(Recusa::conflito(
+                "Arquivo local foi modificado durante o envio; preservado localmente sem apagar.",
+            ));
+        }
 
-    if pedido.liberar_local {
-        let rem_res = (|| -> Result<(), Recusa> {
-            let (pai_rel, nome_arq) = match caminho_rel.rsplit_once('/') {
-                Some((p, n)) => (p, n),
-                None => (".", caminho_rel.as_str()),
-            };
-            let pai_fd = openat2_confinado(
-                &raiz_fd,
-                pai_rel,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                RESOLVE_CONFINADO,
-            )
-            .map_err(|e| mapear_errno_confinado(e, "abrir pasta pai para liberar disco"))?;
-            unlinkat(&pai_fd, nome_arq, AtFlags::empty())
-                .map_err(|e| mapear_errno_confinado(e, "unlinkat ao liberar disco"))
-        })();
-        if let Err(e) = rem_res {
-            // Se falhou remover o disco, volta o vínculo para local_e_nuvem para não mentir o estado.
+        let vinculo = match repo.salvar_vinculo(&entrada_vinculo, pedido.agora_ms).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = renameat_sem_sobrescrever(&pai_fd, &tmp_nome, nome_arq);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = unlinkat(&pai_fd, &tmp_nome, AtFlags::empty()) {
+            let err_msg = mapear_errno_confinado(e, "unlinkat ao liberar disco").mensagem;
+            let _ = renameat_sem_sobrescrever(&pai_fd, &tmp_nome, nome_arq);
             let _ = repo
                 .atualizar_estado_vinculo(
                     &vinculo.id,
                     EstadoLocalVinculo::LocalENuvem,
                     None,
-                    Some(&format!("falha ao liberar disco local: {}", e.mensagem)),
+                    Some(&format!("falha ao liberar disco local: {err_msg}")),
                     pedido.agora_ms,
                 )
                 .await;
             return Err(Recusa::erro_interno(format!(
-                "Arquivo enviado e conferido na nuvem, mas falhou ao remover cópia local: {}",
-                e.mensagem
+                "Arquivo enviado e conferido na nuvem, mas falhou ao remover cópia local: {err_msg}"
             )));
         }
+        Ok(vinculo)
+    } else {
+        repo.salvar_vinculo(&entrada_vinculo, pedido.agora_ms).await
     }
-
-    Ok(vinculo)
 }
 
 /// Proxy `Range` sob demanda para visualização (vídeo/áudio/texto/imagem) sem gravar no disco.
@@ -535,6 +686,7 @@ pub async fn ler_faixa_remota(
                 bytes: f.bytes,
                 content_range: f.content_range,
                 tamanho_total: f.tamanho_total.unwrap_or(vinculo.tamanho_bytes),
+                etag: f.etag,
             })
         }
         (ConfigDestino::GoogleDrive(c), CredencialProvedor::GoogleDrive(k)) => {
@@ -549,6 +701,7 @@ pub async fn ler_faixa_remota(
                 bytes: f.bytes,
                 content_range: f.content_range,
                 tamanho_total: f.tamanho_total.unwrap_or(vinculo.tamanho_bytes),
+                etag: None,
             })
         }
         (ConfigDestino::Github(c), CredencialProvedor::Github(k)) => {
@@ -565,6 +718,7 @@ pub async fn ler_faixa_remota(
                 bytes: f.bytes,
                 content_range: f.content_range,
                 tamanho_total: f.tamanho_total.unwrap_or(vinculo.tamanho_bytes),
+                etag: None,
             })
         }
         _ => Err(Recusa::entrada_invalida(
@@ -755,12 +909,31 @@ pub async fn indexar_remoto(
                 .await?;
             resumo.total_encontrados = objs.len();
             for obj in objs {
-                let Some(cam_rel) = retirar_prefixo_remoto(&c.prefixo, &obj.chave) else {
+                let Some(cam_rel) =
+                    retirar_prefixo_e_namespace_area(&c.prefixo, area_id, &obj.chave)
+                else {
                     resumo.ignorados_invalidos += 1;
                     continue;
                 };
                 if caminho_sensivel_para_nuvem(&cam_rel)
                     || caminho_execucao_automatica_para_nuvem(&cam_rel)
+                {
+                    resumo.ignorados_invalidos += 1;
+                    continue;
+                }
+                if repo
+                    .validar_posse_chave_remota(
+                        &destino.id,
+                        &obj.chave,
+                        OrigemVinculo::Area,
+                        area_id,
+                        &cam_rel,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_err()
                 {
                     resumo.ignorados_invalidos += 1;
                     continue;
@@ -838,12 +1011,31 @@ pub async fn indexar_remoto(
                     continue;
                 }
                 resumo.total_encontrados += 1;
-                let Some(cam_rel) = retirar_prefixo_remoto(&c.prefixo, &chave_norm) else {
+                let Some(cam_rel) =
+                    retirar_prefixo_e_namespace_area(&c.prefixo, area_id, &chave_norm)
+                else {
                     resumo.ignorados_invalidos += 1;
                     continue;
                 };
                 if caminho_sensivel_para_nuvem(&cam_rel)
                     || caminho_execucao_automatica_para_nuvem(&cam_rel)
+                {
+                    resumo.ignorados_invalidos += 1;
+                    continue;
+                }
+                if repo
+                    .validar_posse_chave_remota(
+                        &destino.id,
+                        &chave_norm,
+                        OrigemVinculo::Area,
+                        area_id,
+                        &cam_rel,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_err()
                 {
                     resumo.ignorados_invalidos += 1;
                     continue;
@@ -905,12 +1097,31 @@ pub async fn indexar_remoto(
                 .await?;
             resumo.total_encontrados = objs.len();
             for obj in objs {
-                let Some(cam_rel) = retirar_prefixo_remoto(&c.prefixo, &obj.chave) else {
+                let Some(cam_rel) =
+                    retirar_prefixo_e_namespace_area(&c.prefixo, area_id, &obj.chave)
+                else {
                     resumo.ignorados_invalidos += 1;
                     continue;
                 };
                 if caminho_sensivel_para_nuvem(&cam_rel)
                     || caminho_execucao_automatica_para_nuvem(&cam_rel)
+                {
+                    resumo.ignorados_invalidos += 1;
+                    continue;
+                }
+                if repo
+                    .validar_posse_chave_remota(
+                        &destino.id,
+                        &obj.chave,
+                        OrigemVinculo::Area,
+                        area_id,
+                        &cam_rel,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_err()
                 {
                     resumo.ignorados_invalidos += 1;
                     continue;
@@ -988,6 +1199,30 @@ pub async fn apagar_no_remoto(
             "Destino está em modo somente leitura; remoção remota recusada.",
         ));
     }
+    let atual = repo
+        .obter_vinculo(&vinculo.id)
+        .await?
+        .ok_or_else(|| Recusa::nao_encontrado("Vínculo de nuvem não encontrado."))?;
+    if atual.area_id != vinculo.area_id
+        || atual.origem != vinculo.origem
+        || atual.destino_id != vinculo.destino_id
+        || atual.chave_remota != vinculo.chave_remota
+    {
+        return Err(Recusa::conflito(
+            "Vínculo divergente do registro atual no repositório; remoção remota recusada.",
+        ));
+    }
+    repo.validar_posse_chave_remota(
+        &vinculo.destino_id,
+        &vinculo.chave_remota,
+        vinculo.origem,
+        &vinculo.area_id,
+        &vinculo.caminho_rel,
+        vinculo.drive_arquivo_id,
+        vinculo.drive_versao,
+        Some(&vinculo.id),
+    )
+    .await?;
     let cfg = destino.config_tipada()?;
     match (&cfg, cred) {
         (ConfigDestino::R2(c), CredencialProvedor::R2(k)) => {

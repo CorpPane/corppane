@@ -14,6 +14,7 @@ import { PainelUsoRede, podeVerRede } from './n4t-rede.js';
 
 export const SUBVISTAS_CONEXOES = [
   ['servidores', 'Servidores'],
+  ['computadores', 'Computadores'],
   ['navegadores', 'Navegadores'],
   ['conectores', 'Conectores'],
   ['integracoes', 'Integrações'],
@@ -59,7 +60,10 @@ export class VistaConexoes {
     this.boxRedeAtalho = h('div.n4t-rede-atalhos', { hidden: true });
     this.boxExtra = h('div.lista.n4t-corpo', { hidden: true });
     this.boxServidores = h('div', { hidden: true });
+    this.boxComputadores = h('div.n4t-corpo', { hidden: true });
     this.boxColab = h('div', { hidden: true });
+    this.painelComp = null;
+    this.compInst = null;
     this.painelColab = null;
     this.colabInst = null;
     this.contadorColab = 0;
@@ -87,6 +91,7 @@ export class VistaConexoes {
       this.boxRedeAtalho,
       this.boxMaquinas,
       this.boxServidores,
+      this.boxComputadores,
       this.boxColab,
       this.boxExtra,
     );
@@ -98,6 +103,7 @@ export class VistaConexoes {
       this._zerar();
       limpar(this.boxExtra);
       this.limparServidores();
+      this.limparComputadores();
       this.limparColab();
       if (this.subvista !== 'parear' && vistaVisivel(this.raiz)) this.renderExtra();
     });
@@ -106,6 +112,7 @@ export class VistaConexoes {
       this._zerar();
       limpar(this.boxExtra);
       this.limparServidores();
+      this.limparComputadores();
       this.limparColab();
     });
     ouvir('n4t-evento', (ev) => {
@@ -177,14 +184,16 @@ export class VistaConexoes {
     }
     const ehMaq = id === 'parear';
     const ehSrv = id === 'servidores';
+    const ehComp = id === 'computadores';
     const ehColab = id === 'colab';
     this.btParear.hidden = !ehMaq && !ehSrv;
     this.boxMaquinas.hidden = !ehMaq;
     this.boxRedeAtalho.hidden = !ehMaq;
     this.boxServidores.hidden = !ehSrv;
+    this.boxComputadores.hidden = !ehComp;
     this.boxColab.hidden = !ehColab;
     if (!ehSrv) this.pararServidores();
-    this.boxExtra.hidden = ehMaq || ehSrv || ehColab;
+    this.boxExtra.hidden = ehMaq || ehSrv || ehComp || ehColab;
     if (!vistaVisivel(this.raiz)) return;
     this.carregarContadores();
     if (ehMaq) {
@@ -270,6 +279,30 @@ export class VistaConexoes {
     if (this.soltarSrv) { this.soltarSrv(); this.soltarSrv = null; }
   }
 
+  /** Sub-vista Computadores: só baixa `n4t-computadores.js` (e o CSS) no 1º uso. */
+  abrirComputadores() {
+    if (this.painelComp) return this.painelComp.then((p) => p && p.recarregar());
+    const prom = import('./n4t-computadores.js').then(({ montarPainelComputadores }) => {
+      if (this.painelComp !== prom) return null;
+      const inst = montarPainelComputadores(this.boxComputadores, {
+        aoIrNavegadores: () => this.definirSubvista('navegadores', true),
+      });
+      this.compInst = inst;
+      return inst;
+    });
+    this.painelComp = prom;
+    prom.catch(() => { if (this.painelComp === prom) this.painelComp = null; });
+    return prom;
+  }
+
+  limparComputadores() {
+    this.compInst = null;
+    const p = this.painelComp;
+    this.painelComp = null;
+    if (p) p.then((x) => x && x.destruir(), () => {});
+    limpar(this.boxComputadores);
+  }
+
   /** CONTRATO.md §8.4: a aba Colab só baixa `colab-painel.js` (e `colab.css`) no 1º uso. */
   abrirColab() {
     if (this.painelColab) return this.painelColab.then((p) => p && p.recarregar());
@@ -299,6 +332,7 @@ export class VistaConexoes {
   renderExtra() {
     if (!vistaVisivel(this.raiz)) return;
     if (this.subvista === 'servidores') { this.abrirServidores(); return; }
+    if (this.subvista === 'computadores') { this.abrirComputadores(); return; }
     if (this.subvista === 'colab') { this.abrirColab(); return; }
     if (this.subvista === 'rede') {
       if (!this.rede) this.rede = new PainelUsoRede({ aoMudar: () => { if (vistaVisivel(this.raiz)) this.renderExtra(); }, no: this.noRede });

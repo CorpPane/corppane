@@ -30,11 +30,13 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::AsyncWriteExt;
 
 use crate::dominio::modelo::{EstadoTarefa, sha256_hex};
-use crate::dominio::politica_comandos::validar_comando_somente_leitura;
+use crate::dominio::politica_comandos::planejar_comando_somente_leitura;
 use crate::dominio::redator::{
     ResultadoRedacao, TETO_SAIDA_AGENTE_CHARS, TETO_SAIDA_BRUTA_BYTES, aparar_inicio_cortado,
     redigir_e_truncar, redigir_segredos,
 };
+use crate::dominio::sftp_e_tuneis::validar_caminho_leitura_comando;
+use crate::execucao::validar_caminhos_sftp_somente_leitura;
 use crate::pool::Emprestimo;
 use crate::terminal::citar_posix;
 use crate::transporte::{ErroSsh, SessaoSsh, exec_fixo};
@@ -286,8 +288,8 @@ pub async fn iniciar(
 }
 
 /// `somente_leitura` (`C13-25`) para tarefas, simétrico a
-/// [`crate::execucao::executar_somente_leitura`]: o parser léxico decide antes de qualquer canal
-/// (`403 servidor.somente_leitura`).
+/// [`crate::execucao::executar_somente_leitura`]: o parser léxico, a reescrita canônica e a
+/// resolução SFTP decidem antes de criar a tarefa (`403 servidor.somente_leitura`).
 pub async fn iniciar_somente_leitura(
     emprestimo: &Emprestimo,
     tarefa_id: &str,
@@ -296,8 +298,19 @@ pub async fn iniciar_somente_leitura(
     pastas_permitidas: &[String],
 ) -> Result<TarefaIniciada, ErroSsh> {
     validar_id_tarefa(tarefa_id)?;
-    validar_comando_somente_leitura(comando, pastas_permitidas)?;
-    iniciar(emprestimo, tarefa_id, comando, cwd).await
+    let plano = planejar_comando_somente_leitura(comando, pastas_permitidas)?;
+    if let Some(d) = cwd {
+        validar_caminho_leitura_comando(d, pastas_permitidas)?;
+    }
+    validar_caminhos_sftp_somente_leitura(
+        emprestimo,
+        &plano.caminhos,
+        cwd,
+        pastas_permitidas,
+        Duration::from_secs(15),
+    )
+    .await?;
+    iniciar(emprestimo, tarefa_id, &plano.comando_canonico, cwd).await
 }
 
 fn interpretar_estado(linha: &str) -> (EstadoTarefa, Option<i32>) {

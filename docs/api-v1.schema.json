@@ -3386,6 +3386,202 @@
         }
       }
     },
+    "/api/v1/nos/{no}/logins-cli/github": {
+      "post": {
+        "summary": "Leo #5933: entra no GitHub do nó com um item do cofre (uso processo, liberado para quem clica) e liga o git ao login do gh. Dono do nó ou administrador. O token não passa por esta rota: o nó o puxa por credencial_cli.obter.",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "description": "Cabeçalho explícito de intenção humana (\"1\") obrigatório em mutações.",
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "no",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "item": {
+                    "type": "string",
+                    "pattern": "^[A-Z_][A-Z0-9_]{0,63}$",
+                    "description": "Nome do item do cofre (padrão GITHUB_TOKEN)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "cli": {
+                      "type": "string"
+                    },
+                    "feito": {
+                      "type": "boolean"
+                    },
+                    "estado": {
+                      "enum": [
+                        "ok",
+                        "pendente",
+                        "nao_instalada",
+                        "indeterminado"
+                      ]
+                    },
+                    "motivo": {
+                      "enum": [
+                        "sem_login",
+                        "sem_escopo_repo",
+                        "git_sem_credencial"
+                      ]
+                    },
+                    "falha": {
+                      "enum": [
+                        "gh_ausente",
+                        "gh_recusou_token",
+                        "token_sem_escopo",
+                        "setup_git_falhou",
+                        "interno"
+                      ]
+                    },
+                    "conta": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "cli",
+                    "feito"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nos/{no}/autorizados": {
       "put": {
         "summary": "C-18, S-21, CM-4: autorizados (dono ou administrador); 403 no.isolamento_usuario_so quando o usuário do SO fixado no pareamento é de outro dono",

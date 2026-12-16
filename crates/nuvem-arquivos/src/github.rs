@@ -12,16 +12,26 @@
 //!     antes de commitar e enviar;
 //!   - Autentica `git push` via `http.extraHeader` sem gravar token na URL nem em `.git/config`.
 
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use nucleo_fundacao::Recusa;
+use nucleo_fundacao::ssrf::{
+    DestinoPinado, EsquemaHttp, FluxoHttp, FutConectar, ResolvedorDns, ResolvedorSistema,
+    conectar_tcp_pinado, resolver_e_validar_url_com,
+};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::dominio::{
@@ -687,16 +697,36 @@ pub async fn executar_orq_envio(
     .await
 }
 
+/// Abstração de conexão TCP sobre [`DestinoPinado`] para o proxy efêmero de `orq-envio`.
+pub trait ConectorTcpGit: Send + Sync {
+    fn conectar<'a>(&'a self, destino: &'a DestinoPinado, timeout: Duration) -> FutConectar<'a>;
+}
+
+/// Conector padrão que abre TCP diretamente sobre os IPs públicos já validados e pinados (`R12`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ConectorTcpGitSistema;
+
+impl ConectorTcpGit for ConectorTcpGitSistema {
+    fn conectar<'a>(&'a self, destino: &'a DestinoPinado, timeout: Duration) -> FutConectar<'a> {
+        Box::pin(async move {
+            let stream = conectar_tcp_pinado(destino, timeout).await?;
+            Ok(Box::new(stream) as Box<dyn FluxoHttp>)
+        })
+    }
+}
+
 /// Executa uma rodada segura de sincronização Git (`orq-envio`, C5-24) honrando
 /// `modo_integracao` (`ff_only` ou `rebase`, `C5-24.2.6`):
 /// 1. Recusa estados intermediários (`MERGE_HEAD`, `rebase-merge`, etc.) sem alterar o disco;
 /// 2. Expande diretórios novos com `-uall`, trata renomeações `-z`, recusa symlinks e segredos,
 ///    respeita janela de estabilidade de 2 min e teto de 100 MiB;
-/// 3. Commita arquivos estáveis elegíveis sob `C5-18` (hooks/configs neutralizados);
-/// 4. Quando `remoto_url` está definido: executa `fetch` (com `http.followRedirects=false` e
-///    auth por `GIT_CONFIG_*`, redigindo token puro e Base64 em qualquer erro), integra o remoto
-///    via `merge --ff-only` ou `rebase` (com `--abort` automático em conflito) e envia via `push`
-///    sem `--force`.
+/// 3. Commita arquivos estáveis elegíveis sob `C5-18` (hooks/configs neutralizados e
+///    `--literal-pathspecs` / `GIT_LITERAL_PATHSPECS=1`);
+/// 4. Quando `remoto_url` está definido: resolve e valida todos os IPs (SSRF R12), sobe proxy
+///    HTTP `CONNECT` efêmero em `127.0.0.1` pinado ao IP público validado, executa `fetch` (com
+///    `http.followRedirects=false` e auth por `GIT_CONFIG_*`, redigindo token puro e Base64 em
+///    qualquer erro), integra o remoto via `merge --ff-only` ou `rebase` (com `--abort`
+///    automático em conflito) e envia via `push` sem `--force`.
 pub async fn executar_orq_envio_com_modo(
     raiz_area: &Path,
     remoto_url: &str,
@@ -704,6 +734,59 @@ pub async fn executar_orq_envio_com_modo(
     token: Option<&str>,
     modo_integracao: ModoIntegracaoOrqEnvio,
     agora_s: i64,
+) -> Result<ResultadoOrqEnvio, Recusa> {
+    executar_orq_envio_interno(
+        raiz_area,
+        remoto_url,
+        ramo,
+        token,
+        modo_integracao,
+        agora_s,
+        &ResolvedorSistema,
+        Arc::new(ConectorTcpGitSistema),
+        false,
+    )
+    .await
+}
+
+/// Variante de [`executar_orq_envio_com_modo`] com `ResolvedorDns` e `ConectorTcpGit` injetáveis
+/// (para testes determinísticos de DNS pinning / rebinding sem rede externa).
+#[allow(clippy::too_many_arguments)]
+pub async fn executar_orq_envio_com_transporte(
+    raiz_area: &Path,
+    remoto_url: &str,
+    ramo: &str,
+    token: Option<&str>,
+    modo_integracao: ModoIntegracaoOrqEnvio,
+    agora_s: i64,
+    dns: &dyn ResolvedorDns,
+    conector: Arc<dyn ConectorTcpGit>,
+) -> Result<ResultadoOrqEnvio, Recusa> {
+    executar_orq_envio_interno(
+        raiz_area,
+        remoto_url,
+        ramo,
+        token,
+        modo_integracao,
+        agora_s,
+        dns,
+        conector,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_orq_envio_interno(
+    raiz_area: &Path,
+    remoto_url: &str,
+    ramo: &str,
+    token: Option<&str>,
+    modo_integracao: ModoIntegracaoOrqEnvio,
+    agora_s: i64,
+    dns: &dyn ResolvedorDns,
+    conector: Arc<dyn ConectorTcpGit>,
+    permitir_http_teste: bool,
 ) -> Result<ResultadoOrqEnvio, Recusa> {
     let dot_git = raiz_area.join(".git");
     if !dot_git.exists() {
@@ -732,6 +815,7 @@ pub async fn executar_orq_envio_com_modo(
     let status_out = rodar_git_confinado(
         raiz_area,
         &["status", "--porcelain=v1", "-z", "-uall"],
+        None,
         None,
     )
     .await?;
@@ -814,7 +898,7 @@ pub async fn executar_orq_envio_com_modo(
             let mut args_add = vec!["add".to_owned(), "-A".to_owned(), "--".to_owned()];
             args_add.extend(caminhos_para_stage.iter().cloned());
             let refs_add: Vec<&str> = args_add.iter().map(String::as_str).collect();
-            rodar_git_confinado(raiz_area, &refs_add, None).await?;
+            rodar_git_confinado(raiz_area, &refs_add, None, None).await?;
         }
 
         // Só commita os caminhos elegíveis (`--only -- <caminhos>`), nunca engolindo arquivos
@@ -827,7 +911,7 @@ pub async fn executar_orq_envio_com_modo(
         ];
         args_diff.extend(caminhos_para_commit.iter().cloned());
         let refs_diff: Vec<&str> = args_diff.iter().map(String::as_str).collect();
-        let tem_staged = rodar_git_confinado(raiz_area, &refs_diff, None)
+        let tem_staged = rodar_git_confinado(raiz_area, &refs_diff, None, None)
             .await
             .is_err();
         if tem_staged {
@@ -845,18 +929,20 @@ pub async fn executar_orq_envio_com_modo(
             ];
             args_commit.extend(caminhos_para_commit.iter().cloned());
             let refs_commit: Vec<&str> = args_commit.iter().map(String::as_str).collect();
-            rodar_git_confinado(raiz_area, &refs_commit, None).await?;
-            let sha = rodar_git_confinado(raiz_area, &["rev-parse", "HEAD"], None).await?;
+            rodar_git_confinado(raiz_area, &refs_commit, None, None).await?;
+            let sha = rodar_git_confinado(raiz_area, &["rev-parse", "HEAD"], None, None).await?;
             commit_sha = Some(sha.trim().to_owned());
         }
     }
 
     // 3. Fetch + integração (ff_only/rebase) + push autenticado via `GIT_CONFIG_*` (nunca em URL
-    // nem em argv/cmdline; redige tanto o token puro quanto o Base64 em qualquer mensagem de erro).
+    // nem em argv/cmdline; redige tanto o token puro quanto o Base64 em qualquer mensagem de erro)
+    // e com DNS pinning via proxy HTTP `CONNECT` efêmero em `127.0.0.1` (#11).
     let remoto = remoto_url.trim();
     let enviado = if !remoto.is_empty() {
         let token_limpo = token.filter(|t| !t.is_empty());
-        let b64_auth = token_limpo.map(|t| Zeroizing::new(B64_STD.encode(format!("x-access-token:{t}"))));
+        let b64_auth =
+            token_limpo.map(|t| Zeroizing::new(B64_STD.encode(format!("x-access-token:{t}"))));
         let header_auth = b64_auth
             .as_ref()
             .map(|b| Zeroizing::new(format!("Authorization: Basic {}", b.as_str())));
@@ -872,115 +958,154 @@ pub async fn executar_orq_envio_com_modo(
             if let Some(ref h) = header_auth {
                 segs.push(h.as_str());
             }
-            Recusa::indisponivel(sanitizar_erro(&e.mensagem, &segs))
+            Recusa::nova(e.status, sanitizar_erro(&e.mensagem, &segs))
         };
 
-        let ref_remoto = format!("refs/heads/{ramo}");
-        let remoto_tem_ramo = match rodar_git_confinado(
-            raiz_area,
-            &["fetch", "--no-tags", "--", remoto, &ref_remoto],
-            hdr_ref,
-        )
-        .await
-        {
-            Ok(_) => true,
-            Err(e) => {
-                let baixo = e.mensagem.to_ascii_lowercase();
-                if baixo.contains("couldn't find remote ref")
-                    || baixo.contains("remote ref does not exist")
-                {
-                    false
-                } else {
-                    return Err(sanitizar(e));
-                }
-            }
-        };
-
-        let tem_head = rodar_git_confinado(raiz_area, &["rev-parse", "--verify", "HEAD"], None)
+        let destino_pinado = resolver_e_validar_remoto_git(remoto, dns, permitir_http_teste)
             .await
-            .is_ok();
+            .map_err(sanitizar)?;
+        let proxy = ProxyPinadoGit::iniciar(destino_pinado, conector)
+            .await
+            .map_err(sanitizar)?;
+        let proxy_url = proxy.proxy_url();
+        let proxy_git = ProxyGit {
+            url: proxy_url.as_str(),
+            permitir_http_teste,
+        };
 
-        if remoto_tem_ramo && tem_head {
-            let ja_ancestral = rodar_git_confinado(
+        let res_remoto: Result<bool, Recusa> = async {
+            let ref_remoto = format!("refs/heads/{ramo}");
+            let remoto_tem_ramo = match rodar_git_confinado(
                 raiz_area,
-                &["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"],
-                None,
+                &["fetch", "--no-tags", "--", remoto, &ref_remoto],
+                hdr_ref,
+                Some(proxy_git),
             )
             .await
-            .is_ok();
-            if !ja_ancestral {
-                match modo_integracao {
-                    ModoIntegracaoOrqEnvio::FfOnly => {
-                        if rodar_git_confinado(
-                            raiz_area,
-                            &["merge", "--ff-only", "FETCH_HEAD"],
-                            None,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return Err(Recusa::conflito(
-                                "travado: histórico local divergiu do remoto em modo ff_only; nenhuma alteração local foi perdida.",
-                            ));
-                        }
-                        if let Ok(sha) =
-                            rodar_git_confinado(raiz_area, &["rev-parse", "HEAD"], None).await
-                        {
-                            commit_sha = Some(sha.trim().to_owned());
-                        }
+            {
+                Ok(_) => true,
+                Err(e) => {
+                    let baixo = e.mensagem.to_ascii_lowercase();
+                    if baixo.contains("couldn't find remote ref")
+                        || baixo.contains("remote ref does not exist")
+                    {
+                        false
+                    } else {
+                        return Err(sanitizar(e));
                     }
-                    ModoIntegracaoOrqEnvio::Rebase => {
-                        let res_reb = rodar_git_confinado(
-                            raiz_area,
-                            &[
-                                "-c",
-                                "user.name=CorpPane Sync",
-                                "-c",
-                                "user.email=sync@corppane.local",
-                                "rebase",
-                                "FETCH_HEAD",
-                            ],
-                            None,
-                        )
-                        .await;
-                        if let Err(e) = res_reb {
-                            let em_rebase = git_dir.join("rebase-merge").exists()
-                                || git_dir.join("rebase-apply").exists();
-                            if em_rebase {
-                                let _ = rodar_git_confinado(
-                                    raiz_area,
-                                    &["rebase", "--abort"],
-                                    None,
-                                )
-                                .await;
+                }
+            };
+
+            let tem_head =
+                rodar_git_confinado(raiz_area, &["rev-parse", "--verify", "HEAD"], None, None)
+                    .await
+                    .is_ok();
+
+            if remoto_tem_ramo && tem_head {
+                let ja_ancestral = rodar_git_confinado(
+                    raiz_area,
+                    &["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"],
+                    None,
+                    None,
+                )
+                .await
+                .is_ok();
+                if !ja_ancestral {
+                    match modo_integracao {
+                        ModoIntegracaoOrqEnvio::FfOnly => {
+                            if rodar_git_confinado(
+                                raiz_area,
+                                &["merge", "--ff-only", "FETCH_HEAD"],
+                                None,
+                                None,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 return Err(Recusa::conflito(
-                                    "travado: conflito ao integrar remoto via rebase; rebase abortado sem perder alterações locais.",
+                                    "travado: histórico local divergiu do remoto em modo ff_only; nenhuma alteração local foi perdida.",
                                 ));
                             }
-                            return Err(Recusa::conflito(format!(
-                                "travado: rebase sobre o remoto não pôde iniciar ({}); nenhuma alteração local foi perdida.",
-                                sanitizar(e).mensagem
-                            )));
+                            if let Ok(sha) = rodar_git_confinado(
+                                raiz_area,
+                                &["rev-parse", "HEAD"],
+                                None,
+                                None,
+                            )
+                            .await
+                            {
+                                commit_sha = Some(sha.trim().to_owned());
+                            }
                         }
-                        if let Ok(sha) =
-                            rodar_git_confinado(raiz_area, &["rev-parse", "HEAD"], None).await
-                        {
-                            commit_sha = Some(sha.trim().to_owned());
+                        ModoIntegracaoOrqEnvio::Rebase => {
+                            let res_reb = rodar_git_confinado(
+                                raiz_area,
+                                &[
+                                    "-c",
+                                    "user.name=CorpPane Sync",
+                                    "-c",
+                                    "user.email=sync@corppane.local",
+                                    "rebase",
+                                    "FETCH_HEAD",
+                                ],
+                                None,
+                                None,
+                            )
+                            .await;
+                            if let Err(e) = res_reb {
+                                let em_rebase = git_dir.join("rebase-merge").exists()
+                                    || git_dir.join("rebase-apply").exists();
+                                if em_rebase {
+                                    let _ = rodar_git_confinado(
+                                        raiz_area,
+                                        &["rebase", "--abort"],
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    return Err(Recusa::conflito(
+                                        "travado: conflito ao integrar remoto via rebase; rebase abortado sem perder alterações locais.",
+                                    ));
+                                }
+                                return Err(Recusa::conflito(format!(
+                                    "travado: rebase sobre o remoto não pôde iniciar ({}); nenhuma alteração local foi perdida.",
+                                    sanitizar(e).mensagem
+                                )));
+                            }
+                            if let Ok(sha) = rodar_git_confinado(
+                                raiz_area,
+                                &["rev-parse", "HEAD"],
+                                None,
+                                None,
+                            )
+                            .await
+                            {
+                                commit_sha = Some(sha.trim().to_owned());
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if tem_head {
-            let refspec = format!("HEAD:refs/heads/{ramo}");
-            rodar_git_confinado(raiz_area, &["push", "--", remoto, &refspec], hdr_ref)
+            if tem_head {
+                let refspec = format!("HEAD:refs/heads/{ramo}");
+                rodar_git_confinado(
+                    raiz_area,
+                    &["push", "--", remoto, &refspec],
+                    hdr_ref,
+                    Some(proxy_git),
+                )
                 .await
                 .map_err(sanitizar)?;
-            true
-        } else {
-            false
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
+        .await;
+
+        proxy.encerrar().await;
+        res_remoto?
     } else {
         false
     };
@@ -997,7 +1122,8 @@ async fn resolver_git_dir(raiz_area: &Path, dot_git: &Path) -> std::path::PathBu
     if dot_git.is_dir() {
         return dot_git.to_path_buf();
     }
-    if let Ok(out) = rodar_git_confinado(raiz_area, &["rev-parse", "--absolute-git-dir"], None).await
+    if let Ok(out) =
+        rodar_git_confinado(raiz_area, &["rev-parse", "--absolute-git-dir"], None, None).await
     {
         let t = out.trim();
         if !t.is_empty() {
@@ -1007,20 +1133,314 @@ async fn resolver_git_dir(raiz_area: &Path, dot_git: &Path) -> std::path::PathBu
     dot_git.to_path_buf()
 }
 
+async fn resolver_e_validar_remoto_git(
+    remoto: &str,
+    dns: &dyn ResolvedorDns,
+    permitir_http_teste: bool,
+) -> Result<DestinoPinado, Recusa> {
+    if remoto.starts_with('-') || remoto.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Recusa::entrada_invalida(
+            "URL remota Git inválida ou com caracteres proibidos.",
+        ));
+    }
+    if !permitir_http_teste
+        && let Ok(parsed) = url::Url::parse(remoto)
+        && parsed.scheme().eq_ignore_ascii_case("http")
+    {
+        return Err(Recusa::entrada_invalida(
+            "Remoto Git deve usar https:// em produção (http:// em texto claro recusado).",
+        ));
+    }
+    let destino = resolver_e_validar_url_com(remoto, dns).await?;
+    if !permitir_http_teste && destino.esquema != EsquemaHttp::Https {
+        return Err(Recusa::entrada_invalida(
+            "Remoto Git deve usar https:// em produção (http:// em texto claro recusado).",
+        ));
+    }
+    if matches!(destino.url.host(), Some(url::Host::Domain(_))) {
+        let host = destino.host.trim_end_matches('.');
+        if host.is_empty()
+            || host.contains("..")
+            || host.starts_with('.')
+            || !host.contains('.')
+            || host == "arpa"
+            || host.ends_with(".arpa")
+            || host.ends_with(".localdomain")
+            || host.ends_with(".lan")
+            || host.ends_with(".corp")
+            || host.ends_with(".home")
+            || host.ends_with(".intranet")
+            || host.ends_with(".private")
+        {
+            return Err(Recusa::entrada_invalida(
+                "Host privado, interno ou sem domínio público não é permitido (R12).",
+            ));
+        }
+    }
+    Ok(destino)
+}
+
+struct ProxyPinadoGit {
+    addr: SocketAddr,
+    tx_sair: watch::Sender<bool>,
+    tarefa: Option<JoinHandle<()>>,
+}
+
+impl ProxyPinadoGit {
+    async fn iniciar(
+        destino: DestinoPinado,
+        conector: Arc<dyn ConectorTcpGit>,
+    ) -> Result<Self, Recusa> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("subir proxy pinado Git: {e}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| Recusa::erro_interno(format!("ler endereço do proxy Git: {e}")))?;
+        let (tx_sair, mut rx_sair) = watch::channel(false);
+
+        let tarefa = tokio::spawn(async move {
+            let mut conexoes = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = rx_sair.changed() => {
+                        if *rx_sair.borrow() {
+                            break;
+                        }
+                    }
+                    aceito = listener.accept() => {
+                        match aceito {
+                            Ok((sock, _)) => {
+                                let dest_cl = destino.clone();
+                                let con_cl = Arc::clone(&conector);
+                                conexoes.spawn(async move {
+                                    tratar_conexao_proxy_git(sock, dest_cl, con_cl).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                while conexoes.try_join_next().is_some() {}
+            }
+            conexoes.abort_all();
+            while conexoes.join_next().await.is_some() {}
+        });
+
+        Ok(Self {
+            addr,
+            tx_sair,
+            tarefa: Some(tarefa),
+        })
+    }
+
+    fn proxy_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn encerrar(mut self) {
+        let _ = self.tx_sair.send(true);
+        if let Some(mut handle) = self.tarefa.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ProxyPinadoGit {
+    fn drop(&mut self) {
+        let _ = self.tx_sair.send(true);
+        if let Some(handle) = self.tarefa.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn normalizar_host_proxy(h: &str) -> &str {
+    h.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+async fn tratar_conexao_proxy_git(
+    mut client: TcpStream,
+    destino: DestinoPinado,
+    conector: Arc<dyn ConectorTcpGit>,
+) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let fim_cab = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= 64 * 1024 {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await
+        else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let resto = buf[fim_cab + 4..].to_vec();
+    let cab_txt = String::from_utf8_lossy(&buf[..fim_cab]);
+    let mut linhas = cab_txt.split("\r\n");
+    let Some(linha_req) = linhas.next() else {
+        return;
+    };
+    let mut partes = linha_req.split_whitespace();
+    let (Some(metodo), Some(alvo), Some(versao)) = (partes.next(), partes.next(), partes.next())
+    else {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    if metodo.eq_ignore_ascii_case("CONNECT") {
+        let Some((host_raw, porta_raw)) = alvo.rsplit_once(':') else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        };
+        let Ok(porta) = porta_raw.parse::<u16>() else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        };
+        if !normalizar_host_proxy(host_raw)
+            .eq_ignore_ascii_case(normalizar_host_proxy(&destino.host))
+            || porta != destino.porta
+        {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+
+        let Ok(mut upstream) = conector.conectar(&destino, Duration::from_secs(30)).await else {
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        };
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if !resto.is_empty() && upstream.write_all(&resto).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        return;
+    }
+
+    // Proxy HTTP em texto claro (usado apenas em testes locais sobre http://).
+    let Ok(parsed) = url::Url::parse(alvo) else {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let host_ok = parsed.host_str().is_some_and(|h| {
+        normalizar_host_proxy(h).eq_ignore_ascii_case(normalizar_host_proxy(&destino.host))
+    });
+    if parsed.scheme() != "http"
+        || !host_ok
+        || parsed.port_or_known_default() != Some(destino.porta)
+    {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let caminho = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_owned(),
+    };
+    let mut cab_fwd = format!("{metodo} {caminho} {versao}\r\n");
+    for l in linhas {
+        let baixa = l.to_ascii_lowercase();
+        if baixa.starts_with("proxy-connection:") || baixa.starts_with("connection:") {
+            continue;
+        }
+        if !l.is_empty() {
+            cab_fwd.push_str(l);
+            cab_fwd.push_str("\r\n");
+        }
+    }
+    cab_fwd.push_str("Connection: close\r\n\r\n");
+
+    let Ok(mut upstream) = conector.conectar(&destino, Duration::from_secs(30)).await else {
+        let _ = client
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    if upstream.write_all(cab_fwd.as_bytes()).await.is_err() {
+        return;
+    }
+    if !resto.is_empty() && upstream.write_all(&resto).await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+}
+
+#[derive(Clone, Copy)]
+struct ProxyGit<'a> {
+    url: &'a str,
+    permitir_http_teste: bool,
+}
+
 async fn rodar_git_confinado(
     dir: &Path,
     args: &[&str],
     extra_http_header: Option<&str>,
+    http_proxy: Option<ProxyGit<'_>>,
 ) -> Result<String, Recusa> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/bin/false")
         .env("SSH_ASKPASS", "/bin/false")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env(
+            "GIT_ALLOW_PROTOCOL",
+            match http_proxy {
+                Some(p) if p.permitir_http_teste => "http:https",
+                Some(_) => "https",
+                None => "none",
+            },
+        )
         .args([
             "--no-replace-objects",
+            "--literal-pathspecs",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -1038,12 +1458,19 @@ async fn rodar_git_confinado(
             "-c",
             "http.followRedirects=false",
             "-c",
+            "http.sslVerify=true",
+            "-c",
             "protocol.ext.allow=never",
             "-c",
             "protocol.file.allow=never",
             "-c",
             "diff.external=",
         ]);
+    if let Some(proxy) = http_proxy {
+        cmd.arg("-c").arg(format!("http.proxy={}", proxy.url));
+    } else {
+        cmd.args(["-c", "http.proxy="]);
+    }
     if let Some(hdr) = extra_http_header {
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")

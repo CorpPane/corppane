@@ -718,18 +718,6 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "Alta precisão (54.9 em Medium) em tarefas web simples, uso de ferramentas e triagem operacional.",
                 ),
                 er(
-                    "antigravity",
-                    "gemini-3.8-flash",
-                    "low",
-                    "low",
-                    "Gemini 3.8 Flash",
-                    45.0,
-                    None,
-                    Some(0.15),
-                    Some(0.6),
-                    "Velocidade máxima em lote e tarefas web simples via Antigravity.",
-                ),
-                er(
                     "claude",
                     "sonnet",
                     "medium",
@@ -931,15 +919,6 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             Some(48.0),
             Some(1.5),
             Some(7.5),
-        ),
-        cm(
-            "antigravity",
-            "gemini-3.8-flash",
-            "Gemini 3.8 Flash",
-            "medium",
-            Some(45.0),
-            Some(0.15),
-            Some(0.6),
         ),
         cm(
             "grok",
@@ -1873,9 +1852,6 @@ fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static st
     if contem_seq(&["gemini", "4", "argon"]) {
         return Some(("antigravity", "gemini-4-argon", "medium"));
     }
-    if contem_seq(&["gemini", "3", "8", "flash"]) {
-        return Some(("antigravity", "gemini-3.8-flash", "low"));
-    }
     if contem_seq(&["grok", "4", "7", "fast"]) {
         return Some(("grok", "grok-4.7-build-fast", "low"));
     }
@@ -2207,9 +2183,6 @@ pub fn mapear_nome_kaggle(
     }
     if low.contains("gemini") && tem_token("4") && low.contains("argon") {
         return Some(("antigravity", "gemini-4-argon", "medium"));
-    }
-    if low.contains("gemini") && low.contains("3.8") && low.contains("flash") {
-        return Some(("antigravity", "gemini-3.8-flash", "low"));
     }
     if low.contains("grok") && (low.contains("4.7") || low.contains("4-7")) && low.contains("fast")
     {

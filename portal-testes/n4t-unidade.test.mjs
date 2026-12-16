@@ -1475,7 +1475,7 @@ describe('Publicados (#3989): tela e mundo como c4_apps.rs (slug no caminho, cor
     assert.equal(origemPub('docs/proposta/'), 'docs/proposta');
     for (const o of ['docs', '/docs/x', 'docs/../x', '../x/y', './x/y', 'docs/.git', '']) assert.equal(origemPub(o), null, o);
     const c = corpoNovoPublicado({ titulo: 'T', slug: 't', area_id: 'trabalho', origem_rel: 'docs/proposta', visibilidade: 'time', senha: 'ignorada' });
-    // : a pasta inteira (`["*"]`), como a Ratoeira serve a pasta publicada.
+    // : a pasta inteira (`["*"]`), como o modo ao vivo serve a pasta publicada.
     assert.deepEqual(c, { slug: 't', titulo: 'T', modo: 'aovivo', area_id: 'trabalho', origem_rel: 'docs/proposta', arquivos_permitidos: ['*'], visibilidade: 'time' });
     assert.deepEqual(conferirCorpo('POST', '/api/v1/publicados', c), []);
     assert.deepEqual(conferirCorpo('POST', '/api/v1/publicados', corpoNovoPublicado({ ...c, visibilidade: 'senha', senha: '12345678' })), []);

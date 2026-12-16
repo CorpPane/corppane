@@ -37,6 +37,7 @@
 pub mod agentes_catalogo;
 pub mod agentes_concessoes;
 pub mod agentes_contas;
+pub mod agentes_cotas_ativas;
 pub(crate) mod agentes_importar_cli;
 pub mod agentes_limites;
 pub mod agentes_ping;
@@ -97,7 +98,9 @@ pub mod colab_rotas;
 pub mod comandos;
 pub mod config;
 pub mod config_cadernos;
+pub mod consumo_importar;
 pub mod convite;
+pub mod desktop_arquivos;
 pub mod distribuicao;
 pub mod distribuicao_abertura;
 pub mod distribuicao_rotas;
@@ -120,6 +123,7 @@ pub mod m1_push;
 pub mod modo_reconciliar;
 pub mod n3a_por_ti;
 pub mod navegador;
+pub mod nos_metricas;
 pub mod nucleo;
 pub mod nucleo_migracao;
 pub mod nuvem_rotas;
@@ -440,8 +444,8 @@ impl Srv {
         fases.marcar("bancos (migrações, esquema, quick_check, outbox)");
         let (chave, servidor, semente_srv) =
             chave::carregar_ou_gerar_com_semente(&cfg.pasta_dados, &banco)?;
-        let agentes = Arc::new(agentes_contas::EstadoAgentes::novo(
-            &cfg.pasta_dados,
+        let agentes = Arc::new(agentes_contas::EstadoAgentes::da_config(
+            &cfg,
             semente_srv.as_slice(),
         )?);
         let clientes_nativos = Arc::new(m1_aparelhos::EstadoClientesNativos::novo(
@@ -1076,6 +1080,13 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         parar_rx.clone(),
     );
 
+    // : medição ativa periódica de cotas de contas (10–15 min com sorteio).
+    let cotas_ativas = agentes_cotas_ativas::iniciar(
+        srv.clone(),
+        agentes_cotas_ativas::ConfigCotasAtivas::do_ambiente(),
+        parar_rx.clone(),
+    );
+
     // Leo: aviso de login de CLI pendente nos nós (sino), pelo retrato `logins_cli`.
     let logins_cli = login_cli::iniciar(srv.clone(), parar_rx.clone());
 
@@ -1097,6 +1108,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
                 Ok(Err(e)) => util::registrar(&format!("limpeza falhou: {e}")),
                 Err(e) => util::registrar(&format!("limpeza falhou: {e}")),
             }
+            let _ =
+                nos_metricas::podar_antigas(srv_limpeza.banco.pool_nucleo(), util::agora_unix())
+                    .await;
         }
     });
 
@@ -1112,6 +1126,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         let _ = std::fs::remove_file(&caminho_soquete_operador);
     }
     if let Some(t) = ping_contas {
+        t.abort();
+    }
+    if let Some(t) = cotas_ativas {
         t.abort();
     }
     if let Some(t) = logins_cli {

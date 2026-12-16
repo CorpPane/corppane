@@ -577,16 +577,22 @@ async fn derrubar_revogadas(
 
 // ------------------------------------------------------------ pré-2FA no `entrar`
 
-/// `entrar` (sessao_web.rs) pergunta depois de a senha conferir: a conta tem TOTP ativo?
-/// Falha de banco → erro (falha fechada: nunca abre sessão sem saber).
+/// `entrar` (sessao_web.rs) pergunta depois de a senha conferir: a conta tem TOTP ativo ou
+/// Passkey ativa? Falha de banco → erro (falha fechada: nunca abre sessão sem saber).
 pub(crate) async fn segundo_fator_exigido(srv: &Srv, pessoa: &str) -> Result<bool, ErroApi> {
-    let v: Option<i64> =
-        sqlx::query_scalar::<_, i64>("SELECT totp_ativo FROM auth_contas WHERE pessoa = ?1")
-            .bind(pessoa)
-            .fetch_optional(srv.banco.pool_nucleo())
-            .await
-            .map_err(|e| erro_banco("totp_ativo", e))?;
-    Ok(v == Some(1))
+    let pessoa_norm = pessoa.trim().to_ascii_lowercase();
+    let row: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT c.totp_ativo, \
+                EXISTS(SELECT 1 FROM auth_passkeys p WHERE p.pessoa = c.pessoa AND p.revogada_em IS NULL) AS tem_passkey \
+           FROM auth_contas c \
+          WHERE lower(c.pessoa) = ?1 \
+          LIMIT 1",
+    )
+    .bind(&pessoa_norm)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| erro_banco("segundo_fator_exigido", e))?;
+    Ok(matches!(row, Some((totp, passkey)) if totp == 1 || passkey))
 }
 
 /// `entrar` com senha certa e TOTP ativo (`C3-08.1`): abre o desafio `pre_2fa_web` (300 s, ligado a
@@ -607,6 +613,7 @@ pub(crate) async fn abrir_desafio_pre_2fa(
         )
     })?;
     let pessoa_norm = pessoa.trim().to_ascii_lowercase();
+    let agora = util::agora_unix();
     // Um desafio aberto por pessoa: abrir outro fecha o anterior (o C3 não o faz sozinho). O
     // orçamento de código fica no limitador (par pessoa+IP); isto só impede acumular desafios.
     // Corrida de dois `entrar` paralelos pode deixar dois abertos (cada um preso ao seu IP).
@@ -618,19 +625,41 @@ pub(crate) async fn abrir_desafio_pre_2fa(
     .execute(nucleo.c3.pool_nucleo())
     .await
     .map_err(|e| erro_banco("fechar desafio pré-2FA anterior", e))?;
-    // `metodos` reflete o estado real: recuperação só com código ainda não usado. Só quem acertou
-    // a senha vê esta resposta, então não é oráculo de conta.
+    // `metodos` reflete o estado real: TOTP ativo, Passkeys ativas e recuperação com código ainda
+    // não usado. Só quem acertou a senha vê esta resposta, então não é oráculo de conta.
+    let totp_ativo = sqlx::query_scalar::<_, i64>(
+        "SELECT totp_ativo FROM auth_contas WHERE lower(pessoa) = ?1 LIMIT 1",
+    )
+    .bind(&pessoa_norm)
+    .fetch_optional(nucleo.c3.pool_nucleo())
+    .await
+    .map_err(|e| erro_banco("totp_ativo pré-2FA", e))?
+        == Some(1);
+    let passkeys = passkeys_da_pessoa(nucleo, &pessoa_norm).await?;
+    let tem_passkey = !passkeys.is_empty();
     let tem_codigos = !nucleo
         .c3
         .listar_codigos_recuperacao_ativos(&pessoa_norm)
         .await
         .map_err(erro_c3)?
         .is_empty();
-    let mut metodos = vec![MetodoPre2fa::Totp];
-    let mut metodos_txt = vec!["totp"];
+    let mut metodos = Vec::new();
+    let mut metodos_txt = Vec::new();
+    if totp_ativo {
+        metodos.push(MetodoPre2fa::Totp);
+        metodos_txt.push("totp");
+    }
+    if tem_passkey {
+        metodos.push(MetodoPre2fa::Passkey);
+        metodos_txt.push("passkey");
+    }
     if tem_codigos {
         metodos.push(MetodoPre2fa::Recuperacao);
         metodos_txt.push("recuperacao");
+    }
+    if metodos.is_empty() {
+        metodos.push(MetodoPre2fa::Passkey);
+        metodos_txt.push("passkey");
     }
     let id = util::b64(&util::aleatorio::<32>().map_err(|e| ErroApi::interno(&e))?);
     let desafio = nucleo
@@ -643,17 +672,52 @@ pub(crate) async fn abrir_desafio_pre_2fa(
             // Z6 (F2): o vínculo é a chave de IP (`/32` ou o `/64` do IPv6), a mesma do `verificar`.
             ip_prefixo: crate::seguranca::chave_ip(ip),
             metodos,
-            agora_s: util::agora_unix(),
+            agora_s: agora,
         })
         .await
         .map_err(erro_c3)?;
-    Ok(sem_cache(ok_json(json!({
+    let mut resposta = json!({
         "ok": true,
         "requer_dois_passos": true,
         "desafio_id": desafio.id,
         "expira_em": desafio.expira_em,
         "metodos": metodos_txt,
-    }))))
+    });
+    if tem_passkey
+        && let Ok((nativo, c3cfg)) = rp_webauthn(srv)
+        && conferir_origem_rp(origem, &c3cfg).is_ok()
+    {
+        let ids: Vec<String> = passkeys
+            .iter()
+            .map(|p| p.registrada.credencial_id_b64url.clone())
+            .collect();
+        let (opcoes, estado) = passkey::iniciar_autenticacao_passkey(
+            &nativo,
+            &nucleo.cofre,
+            &pessoa_norm,
+            &ids,
+            None,
+            agora,
+        )
+        .map_err(|e| erro_passkey(&e))?;
+        let webauthn_id = id_cerimonia()?;
+        let d_wa = nucleo
+            .c3
+            .criar_desafio_webauthn_db(&NovoDesafioWebAuthnDb {
+                id_opaco: &webauthn_id,
+                tipo: TipoDesafioWebAuthn::WebauthnLogin,
+                pessoa: Some(&pessoa_norm),
+                origem_requisicao: origem,
+                cfg: &c3cfg,
+                estado_webauthn_enc: Some(&estado),
+                agora_s: agora,
+            })
+            .await
+            .map_err(erro_c3)?;
+        resposta["webauthn_desafio_id"] = json!(d_wa.id);
+        resposta["opcoes_webauthn"] = json!(opcoes);
+    }
+    Ok(sem_cache(ok_json(resposta)))
 }
 
 // ------------------------------------------------------------ conta
@@ -2148,6 +2212,10 @@ struct CorpoVerificar {
     codigo_totp: Option<String>,
     #[serde(default)]
     codigo_recuperacao: Option<String>,
+    #[serde(default)]
+    resposta_webauthn: Option<passkey::RespostaAutenticacaoPasskey>,
+    #[serde(default)]
+    webauthn_desafio_id: Option<String>,
     /// Aceito pelo contrato e ignorado: o aparelho lembrado (`__Host-motor_mfa_trust`) não está
     /// ligado no `entrar` (pular o segundo passo pede ler e validar esse cookie lá).
     #[serde(default)]
@@ -2205,12 +2273,19 @@ async fn verificar_interno(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match (totp, recuperacao) {
-        (Some(t), None) if codigo_totp_bem_formado(t) => {}
-        (None, Some(r)) if r.len() <= 64 && r.bytes().all(|b| b.is_ascii_graphic()) => {}
+    match (totp, recuperacao, c.resposta_webauthn.as_ref()) {
+        (Some(t), None, None) if codigo_totp_bem_formado(t) => {}
+        (None, Some(r), None) if r.len() <= 64 && r.bytes().all(|b| b.is_ascii_graphic()) => {}
+        (None, None, Some(_)) => {
+            if let Some(ref wid) = c.webauthn_desafio_id
+                && !desafio_id_bem_formado(wid.trim())
+            {
+                return Err(ErroApi::invalido("webauthn_desafio_id inválido."));
+            }
+        }
         _ => {
             return Err(ErroApi::invalido(
-                "Mande exatamente um: codigo_totp (6 dígitos) ou codigo_recuperacao.",
+                "Mande exatamente um: codigo_totp (6 dígitos), codigo_recuperacao ou resposta_webauthn.",
             ));
         }
     }
@@ -2318,6 +2393,123 @@ async fn verificar_interno(
                 return Err(erro_c3(e));
             }
             Err(_) => Fator::Invalido,
+        }
+    } else if let Some(resp_wa) = c.resposta_webauthn.as_ref() {
+        let (nativo, c3cfg) = match rp_webauthn(srv) {
+            Ok(v) => v,
+            Err(e) => {
+                srv.web.limitador.liberar_reserva(&pessoa, ip);
+                return Err(e);
+            }
+        };
+        if let Err(e) = conferir_origem_rp(&origem, &c3cfg) {
+            srv.web.limitador.liberar_reserva(&pessoa, ip);
+            return Err(e);
+        }
+        let pessoa_norm = pessoa.trim().to_ascii_lowercase();
+        let wa_linha = if let Some(ref wid) = c.webauthn_desafio_id {
+            sqlx::query(
+                "SELECT id, pessoa, estado_webauthn_enc FROM auth_desafios \
+                  WHERE id = ?1 AND tipo = 'webauthn_login' AND estado = 'aberto' AND expira_em > ?2",
+            )
+            .bind(wid.trim())
+            .bind(agora)
+            .fetch_optional(nucleo.c3.pool_nucleo())
+            .await
+            .map_err(|e| erro_banco("ler desafio webauthn pré-2FA", e))?
+        } else {
+            sqlx::query(
+                "SELECT id, pessoa, estado_webauthn_enc FROM auth_desafios \
+                  WHERE pessoa = ?1 AND tipo = 'webauthn_login' AND origem_http = ?2 \
+                    AND estado = 'aberto' AND expira_em > ?3 \
+                  ORDER BY criado_em DESC LIMIT 1",
+            )
+            .bind(&pessoa_norm)
+            .bind(origem.trim())
+            .bind(agora)
+            .fetch_optional(nucleo.c3.pool_nucleo())
+            .await
+            .map_err(|e| erro_banco("ler desafio webauthn pré-2FA", e))?
+        };
+        let wa_dados = match wa_linha {
+            Some(l) => {
+                let wid: String = l.try_get("id").map_err(|e| erro_banco("desafio", e))?;
+                let wp: Option<String> =
+                    l.try_get("pessoa").map_err(|e| erro_banco("desafio", e))?;
+                let est: Option<String> = l
+                    .try_get("estado_webauthn_enc")
+                    .map_err(|e| erro_banco("desafio", e))?;
+                match (wp, est) {
+                    (Some(p), Some(e)) if p.eq_ignore_ascii_case(&pessoa_norm) => Some((wid, e)),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        if let Some((wa_id, estado_enc)) = wa_dados {
+            let guardadas = match passkeys_da_pessoa(nucleo, &pessoa_norm).await {
+                Ok(v) => v,
+                Err(e) => {
+                    srv.web.limitador.liberar_reserva(&pessoa, ip);
+                    return Err(e);
+                }
+            };
+            let registradas: Vec<passkey::PasskeyRegistrada> =
+                guardadas.iter().map(|p| p.registrada.clone()).collect();
+            match passkey::validar_autenticacao_passkey_sem_consumir(
+                &nativo,
+                &nucleo.cofre,
+                &pessoa_norm,
+                &estado_enc,
+                &registradas,
+                resp_wa,
+                None,
+                agora,
+            ) {
+                Ok(validada) if validada.resultado().uv_verificado => {
+                    let assercao = AssercaoWebAuthn {
+                        desafio_id: wa_id,
+                        origem_requisicao: origem.clone(),
+                        rp_id_assercao: c3cfg.rp_id.clone(),
+                        origem_assercao: c3cfg.rp_origin.clone(),
+                        credencial_id_b64: validada.resultado().credencial_id_b64url.clone(),
+                        up: true,
+                        uv: validada.resultado().uv_verificado,
+                        sign_count: validada.resultado().novo_sign_count,
+                        assinatura_valida: true,
+                        acao_hash_no_challenge: None,
+                    };
+                    match nucleo
+                        .c3
+                        .autenticar_passkey_webauthn(&c3cfg, &assercao, true, agora)
+                        .await
+                    {
+                        Ok(_) => {
+                            if passkey::consumir_autenticacao_passkey_atomica(
+                                nucleo.c3.pool_nucleo(),
+                                challenges_usados(),
+                                validada,
+                                agora,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                Fator::Valido("passkey")
+                            } else {
+                                Fator::Invalido
+                            }
+                        }
+                        Err(e) if e.status >= 500 => {
+                            srv.web.limitador.liberar_reserva(&pessoa, ip);
+                            return Err(erro_c3(e));
+                        }
+                        Err(_) => Fator::Invalido,
+                    }
+                }
+                _ => Fator::Invalido,
+            }
+        } else {
+            Fator::Invalido
         }
     } else {
         Fator::Invalido

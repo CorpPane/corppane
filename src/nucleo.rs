@@ -1192,6 +1192,8 @@ impl Motor {
             "perfil.login_conferir" => self.logins.conferir(self.clone(), d).await,
             "perfil.login_cancelar" => self.logins.cancelar(d).await,
             "perfil.conferir" => crate::login_conduzido::comando_conferir(self.clone(), d).await,
+            // Leo: login de CLI pelo token do cofre (puxado por `credencial_cli.obter`).
+            "cli.login" => crate::login_cli::comando_login(self.clone(), d).await,
             "perfil.importar" => self.perfil_importar(d),
             "revisor.perguntar" => crate::revisor::perguntar(self.clone(), d).await,
             _ => Err(Erro::novo(
@@ -1670,7 +1672,7 @@ impl Motor {
         };
         let medida = self
             .carga
-            .medir(&self.pastas.dados, crate::armazenamento::espaco_livre_em);
+            .medir_com_disco(&self.pastas.dados, crate::armazenamento::espaco_disco_em);
         crate::carga::montar(
             &crate::armazenamento::hora_agora(),
             &medida,

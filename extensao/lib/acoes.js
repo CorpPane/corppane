@@ -12,10 +12,13 @@
 
 import {
   dominioRaiz,
+  ehIpPrivadoOuReservado,
   filtrarCookiesPorDominios,
   filtrarStoragePorDominios,
   hostCasaComDominios,
   normalizarDominio,
+  urlCasaAllowlistTransfer,
+  validarDnsUrl,
   validarUrlNavegacao,
   validarUrlTransferencia,
 } from './dominios.js';
@@ -105,6 +108,7 @@ export const TITULO_GRUPO_ABAS = PRODUTO;
 export const COR_GRUPO_ABAS = 'purple';
 export const MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
 export const TIMEOUT_TRANSFER_MS = 95_000;
+export const MAX_SALTOS_REDIRECT = 5;
 
 function extrairTabIdParam(params) {
   const cru = params?.tabId ?? params?.tab_id;
@@ -375,12 +379,15 @@ export function criarExecutorAcoes({
   chromeApi,
   armazenamento,
   fetchImpl = globalThis.fetch,
+  resolverDns = null,
   solicitarAprovacao = null,
   notificarOverlay = null,
   ocultarOverlayParaCaptura = null,
   buffersDebugger = null,
 }) {
   const debuggerAnexado = new Set();
+  const monitoramentoNavegacao = new Map(); // tabId -> { allowlistTransfer, dominiosBloqueados, violacao }
+  const violacoesSsrfAba = new Map(); // tabId -> erro R12
   const buffers = buffersDebugger || {
     rede: new Map(), // tabId -> Array
     console: new Map(), // tabId -> Array
@@ -679,46 +686,262 @@ export function criarExecutorAcoes({
     return true;
   }
 
+  async function validarDestinoNavegacaoOuErro(urlCru, cfg) {
+    const v = validarUrlNavegacao(urlCru, cfg.allowlist_transfer);
+    if (!v.ok) throw new Error(v.erro);
+    if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
+      throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
+    }
+    const dnsRes = await validarDnsUrl(v.url, {
+      allowlistTransfer: cfg.allowlist_transfer,
+      resolverDns,
+      fetchImpl,
+    });
+    if (!dnsRes.ok) throw new Error(dnsRes.erro);
+    return { ...v, ips: dnsRes.ips, autorizadoAllowlist: dnsRes.autorizadoAllowlist };
+  }
+
+  async function prepararMonitorCdpNavegacao(tabId, cfg) {
+    const monitor = {
+      allowlistTransfer: cfg.allowlist_transfer || [],
+      dominiosBloqueados: cfg.dominios_bloqueados || [],
+      violacao: null,
+    };
+    monitoramentoNavegacao.set(tabId, monitor);
+    if (cfg.usar_debugger && chromeApi?.debugger?.sendCommand && (await anexarDebugger(tabId, cfg))) {
+      await chromeApi.debugger.sendCommand({ tabId }, 'Network.enable', {}).catch(() => {});
+    }
+    return monitor;
+  }
+
+  function urlAutorizadaNaAllowlist(urlStr, allowlistTransfer) {
+    try {
+      return urlCasaAllowlistTransfer(new URL(urlStr), allowlistTransfer);
+    } catch {
+      return false;
+    }
+  }
+
+  function ehUrlInternaSemRede(urlStr) {
+    return urlStr === 'about:blank' || urlStr.startsWith('data:') || urlStr.startsWith('blob:');
+  }
+
+  function verificarEventoSsrfCdp(tabId, method, params, monitor) {
+    if (!monitor || monitor.violacao) return;
+    let violacao = null;
+
+    if (method === 'Network.requestWillBeSent') {
+      const redir = params?.redirectResponse;
+      if (redir) {
+        const ipRedir = String(redir.remoteIPAddress || '').trim();
+        if (ipRedir && ehIpPrivadoOuReservado(ipRedir) && !urlAutorizadaNaAllowlist(redir.url || '', monitor.allowlistTransfer)) {
+          violacao = `Destino privado, loopback ou interno bloqueado pela política R12 (CDP remoteIPAddress: ${ipRedir}).`;
+        }
+      }
+      const reqUrl = String(params?.request?.url || '').trim();
+      if (!violacao && reqUrl && !ehUrlInternaSemRede(reqUrl) && (redir || params?.type === 'Document')) {
+        const vReq = validarUrlNavegacao(reqUrl, monitor.allowlistTransfer);
+        if (!vReq.ok) {
+          violacao = redir ? `Redirecionamento bloqueado pela política R12: ${vReq.erro}` : vReq.erro;
+        } else if (monitor.dominiosBloqueados.length > 0 && hostCasaComDominios(vReq.host, monitor.dominiosBloqueados)) {
+          violacao = `Domínio bloqueado pela pessoa: ${vReq.host}`;
+        }
+      }
+    } else if (method === 'Network.responseReceived') {
+      const resp = params?.response || {};
+      const respUrl = String(resp.url || '').trim();
+      const ipResp = String(resp.remoteIPAddress || '').trim();
+      if (ipResp && ehIpPrivadoOuReservado(ipResp) && !urlAutorizadaNaAllowlist(respUrl, monitor.allowlistTransfer)) {
+        violacao = `Destino privado, loopback ou interno bloqueado pela política R12 (CDP remoteIPAddress: ${ipResp}).`;
+      } else if (params?.type === 'Document' && respUrl && !ehUrlInternaSemRede(respUrl)) {
+        const vResp = validarUrlNavegacao(respUrl, monitor.allowlistTransfer);
+        if (!vResp.ok) {
+          violacao = vResp.erro;
+        }
+      }
+    }
+
+    if (violacao) {
+      monitor.violacao = violacao;
+      violacoesSsrfAba.set(tabId, violacao);
+      chromeApi?.debugger?.sendCommand?.({ tabId }, 'Page.stopLoading', {}).catch(() => {});
+      chromeApi?.tabs?.update?.(tabId, { url: 'about:blank' }).catch(() => {});
+    }
+  }
+
   /**
-   * Baixa o arquivo em `transferir_arquivo` sem seguir redirecionamentos (`redirect: 'error'`).
-   * Comportamento fail-closed uniforme em Chromium real (onde `redirect: 'manual'` devolve
-   * `opaqueredirect` para qualquer 3xx) e em Node: o agente deve informar sempre a URL final
-   * já autorizada em `allowlist_transfer`.
+   * Baixa o arquivo em `transferir_arquivo` com `redirect: 'manual'` em laço (teto de 5 saltos),
+   * validando DNS inicial e cada `Location` de `3xx` com `validarUrlTransferencia` + DNS.
+   * Em Chromium real, `opaqueredirect` (3xx sem acesso a Location) falha fechado.
    */
   async function buscarArquivoTransferenciaSeguro(urlInicial, allowlistTransfer, signal) {
-    let resp;
-    try {
-      resp = await fetchImpl(urlInicial, {
-        method: 'GET',
-        credentials: 'omit',
-        redirect: 'error',
-        signal,
-      });
-    } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) {
-        throw new Error('Tempo esgotado ao baixar arquivo em transferir_arquivo.');
+    const dnsInicial = await validarDnsUrl(urlInicial, { allowlistTransfer, resolverDns, fetchImpl });
+    if (!dnsInicial.ok) {
+      throw new Error(dnsInicial.erro);
+    }
+
+    let urlAtual = dnsInicial.url;
+    for (let salto = 0; salto <= MAX_SALTOS_REDIRECT; salto++) {
+      let resp;
+      try {
+        resp = await fetchImpl(urlAtual, {
+          method: 'GET',
+          credentials: 'omit',
+          redirect: 'manual',
+          signal,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) {
+          throw new Error('Tempo esgotado ao baixar arquivo em transferir_arquivo.');
+        }
+        throw new Error(
+          'Redirecionamento bloqueado ou falha de rede em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
+        );
       }
-      throw new Error(
-        'Redirecionamento bloqueado ou falha de rede em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
-      );
-    }
 
-    if (resp.type === 'opaqueredirect' || resp.redirected || (resp.status >= 300 && resp.status < 400)) {
-      throw new Error(
-        'Redirecionamento bloqueado em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
-      );
-    }
-
-    let urlFinal = urlInicial;
-    if (resp.url) {
-      const vFinal = validarUrlTransferencia(resp.url, allowlistTransfer);
-      if (!vFinal.ok) {
-        throw new Error(`Destino final bloqueado em transferir_arquivo: ${vFinal.erro}`);
+      if (resp.type === 'opaqueredirect' || resp.redirected) {
+        throw new Error(
+          'Redirecionamento bloqueado em transferir_arquivo: informe a URL final autorizada em allowlist_transfer.',
+        );
       }
-      urlFinal = vFinal.url;
+
+      if (resp.status >= 300 && resp.status < 400) {
+        if (salto >= MAX_SALTOS_REDIRECT) {
+          throw new Error('Redirecionamento bloqueado em transferir_arquivo: limite de saltos excedido.');
+        }
+        const loc = resp.headers?.get?.('location');
+        if (!loc) {
+          throw new Error('Redirecionamento bloqueado em transferir_arquivo: cabeçalho Location ausente.');
+        }
+        let proxUrl;
+        try {
+          proxUrl = new URL(loc, urlAtual).toString();
+        } catch {
+          throw new Error('Redirecionamento bloqueado em transferir_arquivo: URL de destino inválida.');
+        }
+        const vProx = validarUrlTransferencia(proxUrl, allowlistTransfer);
+        if (!vProx.ok) {
+          throw new Error(`Redirecionamento bloqueado em transferir_arquivo: ${vProx.erro}`);
+        }
+        const dnsProx = await validarDnsUrl(vProx.url, { allowlistTransfer, resolverDns, fetchImpl });
+        if (!dnsProx.ok) {
+          throw new Error(`Redirecionamento bloqueado em transferir_arquivo: ${dnsProx.erro}`);
+        }
+        urlAtual = dnsProx.url;
+        continue;
+      }
+
+      let urlFinal = urlAtual;
+      if (resp.url) {
+        const vFinal = validarUrlTransferencia(resp.url, allowlistTransfer);
+        if (!vFinal.ok) {
+          throw new Error(`Destino final bloqueado em transferir_arquivo: ${vFinal.erro}`);
+        }
+        const dnsFinal = await validarDnsUrl(vFinal.url, { allowlistTransfer, resolverDns, fetchImpl });
+        if (!dnsFinal.ok) {
+          throw new Error(`Destino final bloqueado em transferir_arquivo: ${dnsFinal.erro}`);
+        }
+        urlFinal = dnsFinal.url;
+      }
+
+      return { resp, urlFinal };
     }
 
-    return { resp, urlFinal };
+    throw new Error('Redirecionamento bloqueado em transferir_arquivo: limite de saltos excedido.');
+  }
+
+  /**
+   * Pré-valida redirecionamentos e DNS para `baixar` usando `fetch(..., { redirect: 'manual' })`
+   * até o teto de `MAX_SALTOS_REDIRECT` saltos antes de chamar `chrome.downloads.download`.
+   */
+  async function resolverUrlDownloadSeguro(urlInicial, cfg) {
+    let urlAtual = urlInicial;
+    for (let salto = 0; salto <= MAX_SALTOS_REDIRECT; salto++) {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
+      let resp;
+      try {
+        resp = await fetchImpl(urlAtual, {
+          method: 'HEAD',
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: ctrl?.signal,
+        });
+        if (resp.status === 405 || resp.status === 501) {
+          resp = await fetchImpl(urlAtual, {
+            method: 'GET',
+            credentials: 'omit',
+            redirect: 'manual',
+            signal: ctrl?.signal,
+          });
+          await resp.body?.cancel?.().catch(() => {});
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || ctrl?.signal?.aborted) {
+          throw new Error('Tempo esgotado ao validar URL de download.');
+        }
+        throw new Error(`Falha de rede ao validar URL de download: ${err?.message || 'erro desconhecido'}`);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      if (resp.type === 'opaqueredirect' || resp.redirected) {
+        throw new Error('Redirecionamento bloqueado em baixar: não foi possível inspecionar o destino.');
+      }
+
+      if (resp.status >= 300 && resp.status < 400) {
+        if (salto >= MAX_SALTOS_REDIRECT) {
+          throw new Error('Redirecionamento bloqueado em baixar: limite de saltos excedido.');
+        }
+        const loc = resp.headers?.get?.('location');
+        if (!loc) {
+          throw new Error('Redirecionamento bloqueado em baixar: cabeçalho Location ausente.');
+        }
+        let proxUrl;
+        try {
+          proxUrl = new URL(loc, urlAtual).toString();
+        } catch {
+          throw new Error('Redirecionamento bloqueado em baixar: URL de destino inválida.');
+        }
+        const vProx = validarUrlNavegacao(proxUrl, cfg.allowlist_transfer);
+        if (!vProx.ok) {
+          throw new Error(`Redirecionamento bloqueado em baixar: ${vProx.erro}`);
+        }
+        if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(vProx.host, cfg.dominios_bloqueados)) {
+          throw new Error(`Redirecionamento bloqueado em baixar: domínio bloqueado (${vProx.host}).`);
+        }
+        const dnsProx = await validarDnsUrl(vProx.url, {
+          allowlistTransfer: cfg.allowlist_transfer,
+          resolverDns,
+          fetchImpl,
+        });
+        if (!dnsProx.ok) {
+          throw new Error(`Redirecionamento bloqueado em baixar: ${dnsProx.erro}`);
+        }
+        urlAtual = dnsProx.url;
+        continue;
+      }
+
+      if (resp.url) {
+        const vFinal = validarUrlNavegacao(resp.url, cfg.allowlist_transfer);
+        if (!vFinal.ok) {
+          throw new Error(`Destino final bloqueado em baixar: ${vFinal.erro}`);
+        }
+        const dnsFinal = await validarDnsUrl(vFinal.url, {
+          allowlistTransfer: cfg.allowlist_transfer,
+          resolverDns,
+          fetchImpl,
+        });
+        if (!dnsFinal.ok) {
+          throw new Error(`Destino final bloqueado em baixar: ${dnsFinal.erro}`);
+        }
+        return dnsFinal.url;
+      }
+
+      return urlAtual;
+    }
+
+    throw new Error('Redirecionamento bloqueado em baixar: limite de saltos excedido.');
   }
 
   async function capturarImagemAba(aba, params, cfg) {
@@ -1005,11 +1228,7 @@ export function criarExecutorAcoes({
           const urlCru = String(params.url || '').trim();
           let urlFinal = 'about:blank';
           if (urlCru) {
-            const v = validarUrlNavegacao(urlCru, cfg.allowlist_transfer);
-            if (!v.ok) throw new Error(v.erro);
-            if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
-              throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
-            }
+            const v = await validarDestinoNavegacaoOuErro(urlCru, cfg);
             if (
               await verificarDominioNovoSeNecessario(
                 v.dominioRaiz,
@@ -1026,12 +1245,26 @@ export function criarExecutorAcoes({
           }
           // Padrão seguro C7-20.3: abertura em 2º plano sem roubar foco (`ativa: false`).
           const ativa = params.ativa === true;
-          const criada = await chromeApi.tabs.create({ url: urlFinal, active: ativa });
+          const criada = await chromeApi.tabs.create({ url: 'about:blank', active: ativa });
           const grupoId = await garantirGrupoRoxo(criada.id);
           let focoEmulado = false;
           if (!ativa) {
             focoEmulado = await aplicarFocoEmuladoSegundoPlano(criada.id, cfg);
           }
+
+          let abaFinal = criada;
+          if (urlFinal !== 'about:blank') {
+            const monitor = await prepararMonitorCdpNavegacao(criada.id, cfg);
+            abaFinal = (await chromeApi.tabs.update(criada.id, { url: urlFinal })) || criada;
+            await Promise.resolve();
+            if (monitor.violacao) {
+              monitoramentoNavegacao.delete(criada.id);
+              await desanexarDebugger(criada.id);
+              await chromeApi.tabs.remove(criada.id).catch(() => {});
+              throw new Error(monitor.violacao);
+            }
+          }
+
           if (notificarOverlay) {
             await notificarOverlay(criada.id, { estado: 'executando', acao: 'abrir', contexto });
           }
@@ -1039,8 +1272,8 @@ export function criarExecutorAcoes({
             ok: true,
             dados: {
               tab_id: criada.id,
-              titulo: String(criada.title || ''),
-              url: String(criada.url || urlFinal),
+              titulo: String(abaFinal.title || criada.title || ''),
+              url: String(abaFinal.url || urlFinal),
               ativa,
               grupo_id: grupoId,
               foco_emulado: focoEmulado,
@@ -1049,11 +1282,7 @@ export function criarExecutorAcoes({
         }
 
         case 'navegar': {
-          const v = validarUrlNavegacao(params.url, cfg.allowlist_transfer);
-          if (!v.ok) throw new Error(v.erro);
-          if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
-            throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
-          }
+          const v = await validarDestinoNavegacaoOuErro(params.url, cfg);
           if (
             await verificarDominioNovoSeNecessario(
               v.dominioRaiz,
@@ -1067,8 +1296,16 @@ export function criarExecutorAcoes({
             houveAprovacao = true;
           }
           const aba = await resolverAbaAlvo(params, cfg, true);
+          violacoesSsrfAba.delete(aba.id);
           const grupoId = await garantirGrupoRoxo(aba.id);
+          const monitor = await prepararMonitorCdpNavegacao(aba.id, cfg);
           const atualizada = await chromeApi.tabs.update(aba.id, { url: v.url });
+          await Promise.resolve();
+          if (monitor.violacao) {
+            monitoramentoNavegacao.delete(aba.id);
+            await chromeApi.tabs.update(aba.id, { url: 'about:blank' }).catch(() => {});
+            throw new Error(monitor.violacao);
+          }
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'navegar', contexto });
           }
@@ -1098,6 +1335,8 @@ export function criarExecutorAcoes({
         case 'fechar_aba': {
           const aba = await resolverAbaAlvo(params, cfg, true);
           await desanexarDebugger(aba.id);
+          monitoramentoNavegacao.delete(aba.id);
+          violacoesSsrfAba.delete(aba.id);
           buffers.rede.delete(aba.id);
           buffers.console.delete(aba.id);
           await chromeApi.tabs.remove(aba.id);
@@ -1106,12 +1345,25 @@ export function criarExecutorAcoes({
 
         case 'ler': {
           const aba = await resolverAbaAlvo(params, cfg, true);
+          const violacaoPrevia = violacoesSsrfAba.get(aba.id);
+          if (violacaoPrevia) {
+            throw new Error(violacaoPrevia);
+          }
+          const abaAtualizada = chromeApi?.tabs?.get ? await chromeApi.tabs.get(aba.id).catch(() => aba) : aba;
+          const urlAtual = String(abaAtualizada?.url || aba.url || '').trim();
+          if (urlAtual && urlAtual !== 'about:blank') {
+            await validarDestinoNavegacaoOuErro(urlAtual, cfg);
+          }
           await garantirGrupoRoxo(aba.id);
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'ler', contexto });
           }
           const maxChars = params.max_chars ?? params.maxChars ?? 18_000;
           const dados = await executarNaPagina(aba.id, fnLerPagina, [maxChars]);
+          const urlExtraida = String(dados?.url || '').trim();
+          if (urlExtraida && urlExtraida !== 'about:blank' && urlExtraida !== urlAtual) {
+            await validarDestinoNavegacaoOuErro(urlExtraida, cfg);
+          }
           return { ok: true, dados: { tab_id: aba.id, ...(dados || {}) } };
         }
 
@@ -1527,11 +1779,7 @@ export function criarExecutorAcoes({
         }
 
         case 'baixar': {
-          const v = validarUrlNavegacao(params.url, cfg.allowlist_transfer);
-          if (!v.ok) throw new Error(v.erro);
-          if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
-            throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${v.host}`);
-          }
+          const v = await validarDestinoNavegacaoOuErro(params.url, cfg);
           if (cfg.modo === 'grupo') {
             const hostsGrupo = await obterHostsExatosDoGrupoRoxo(cfg);
             const hostDownload = normalizarDominio(v.host);
@@ -1566,11 +1814,12 @@ export function criarExecutorAcoes({
           if (!chromeApi?.downloads?.download) {
             throw new Error('API chrome.downloads indisponível.');
           }
+          const urlFinalDownload = await resolverUrlDownloadSeguro(v.url, cfg);
           const filename = sanitizarNomeArquivoDownload(params.arquivo || params.filename);
-          const opcoes = { url: v.url, saveAs: false };
+          const opcoes = { url: urlFinalDownload, saveAs: false };
           if (filename) opcoes.filename = filename;
           const downloadId = await chromeApi.downloads.download(opcoes);
-          return { ok: true, dados: { download_id: downloadId, url: v.url, arquivo: filename || null } };
+          return { ok: true, dados: { download_id: downloadId, url: urlFinalDownload, arquivo: filename || null } };
         }
 
         case 'limpar_destaques': {
@@ -1920,6 +2169,9 @@ export function criarExecutorAcoes({
   function registrarEventoDebugger(source, method, params) {
     const tabId = source?.tabId;
     if (!tabId) return;
+    if (monitoramentoNavegacao.has(tabId)) {
+      verificarEventoSsrfCdp(tabId, method, params, monitoramentoNavegacao.get(tabId));
+    }
     if (method === 'Network.responseReceived') {
       const lista = garantirBuffer(buffers.rede, tabId);
       const r = params?.response || {};
@@ -1952,7 +2204,10 @@ export function criarExecutorAcoes({
   }
 
   function aoDesanexarDebugger(source) {
-    if (source?.tabId) debuggerAnexado.delete(source.tabId);
+    if (source?.tabId) {
+      debuggerAnexado.delete(source.tabId);
+      monitoramentoNavegacao.delete(source.tabId);
+    }
   }
 
   return {

@@ -23,7 +23,7 @@ use nucleo_servidores::dominio::modelo::{
     validar_host_sintaxe, validar_hostname_access, validar_usuario_remoto,
 };
 use nucleo_servidores::dominio::politica_comandos::{
-    classificar_operacao_comando, validar_comando_somente_leitura,
+    classificar_operacao_comando, planejar_comando_somente_leitura, validar_comando_somente_leitura,
 };
 use nucleo_servidores::dominio::redator::{
     TETO_SAIDA_AGENTE_CHARS, TETO_SAIDA_BRUTA_BYTES, cercar_saida_servidor, detectar_sinais_m73,
@@ -37,13 +37,18 @@ use nucleo_servidores::dominio::sftp_e_tuneis::{
     AcaoFechamentoTunel, EstrategiaRenameSftp, EventoSseServidor, autorizar_fechamento_tunel,
     caminho_contido_em_prefixo, eh_caminho_sensivel_remoto, estrategia_rename_sftp,
     filtrar_evento_sse_para_destinatario, gerar_nome_temporario_sftp, validar_bind_tunel,
-    validar_caminho_sftp, validar_destino_tunel,
+    validar_caminho_canonico_leitura, validar_caminho_sftp, validar_destino_tunel,
 };
 use nucleo_servidores::dominio::ssrf_e_transporte::{
     ChavePoolSsh, OfertaAlgoritmosSsh, PoliticaAlgoritmosSsh, SaltoProxyJump,
     montar_argv_cloudflared, negociar_algoritmos_ssh, resolver_destino_para_proxy_jump,
     validar_binario_cloudflared_caminho, validar_cadeia_proxy_jump, validar_host_e_ips_destino,
     validar_ip_destino_ssh, validar_sequencia_pre_newkeys, validar_tamanho_chave_rsa,
+};
+use nucleo_servidores::execucao::{
+    ErroResolucaoCaminho, FuturoCaminho, FuturoEhSymlink, ResolvedorCaminhoRemoto,
+    preparar_comando_somente_leitura_com_resolvedor,
+    preparar_comando_somente_leitura_em_cwd_com_resolvedor,
 };
 use sqlx::Row;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -3405,6 +3410,365 @@ fn teste_regressao_r2_politica_comandos_r2a_r2b_r2c_r2d() -> Res {
             cls.motivos
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn sec5986_achado1_reescrita_canonica_git_e_bloqueios() -> Res {
+    let pastas = vec!["/srv/app".to_owned()];
+
+    // 1. Rejeita flags que reativam ext-diff/textconv/show-signature ou configs pré-subcomando
+    for bypass in [
+        "git --no-pager diff --ext-diff HEAD~1",
+        "git --no-pager diff --textconv HEAD~1",
+        "git --no-pager log --ext-diff",
+        "git --no-pager log --textconv",
+        "git --no-pager log --show-signature",
+        "git --no-pager show --ext-diff HEAD",
+        "git --no-pager show --textconv HEAD",
+        "git --no-pager show --show-signature HEAD",
+        "git --no-pager show --show-signature=true HEAD",
+        "git -c core.fsmonitor=evil --no-pager status",
+        "git --exec-path=/tmp --no-pager status",
+        "git --no-pager -C /etc/shadow status",
+        "git --no-pager show :0:/etc/shadow",
+        "git --no-pager show :0:id_rsa",
+    ] {
+        let res = validar_comando_somente_leitura(bypass, &pastas);
+        assert_eq!(
+            res.err().map(|e| (e.status, e.mensagem)),
+            Some((403, "servidor.somente_leitura".to_owned())),
+            "Achado #1 deveria bloquear: {bypass}"
+        );
+    }
+
+    // 2. Reescrita canônica de estágios git com pipes e quoting por token
+    let plano = planejar_comando_somente_leitura(
+        "git -C /srv/app --no-pager diff HEAD~1 -- '/srv/app/meu arquivo.rs' | grep 'algo bom' | wc -l",
+        &pastas,
+    )?;
+    assert_eq!(
+        plano.caminhos,
+        vec!["/srv/app".to_owned(), "/srv/app/meu arquivo.rs".to_owned()]
+    );
+    let c = &plano.comando_canonico;
+    assert!(c.starts_with("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git "));
+    for obrigatorio in [
+        "-c core.fsmonitor=false",
+        "-c core.hooksPath=/dev/null",
+        "-c core.pager=cat",
+        "-c core.editor=/bin/false",
+        "-c core.sshCommand=/bin/false",
+        "-c core.attributesFile=/dev/null",
+        "-c diff.external=",
+        "-c log.showSignature=false",
+        "-c gpg.program=/bin/false",
+        "-c protocol.ext.allow=never",
+        "-c protocol.file.allow=never",
+        "--no-replace-objects",
+        "--no-pager",
+        "-C /srv/app diff --no-ext-diff --no-textconv 'HEAD~1' -- '/srv/app/meu arquivo.rs'",
+        "| grep 'algo bom' | wc -l",
+    ] {
+        assert!(
+            c.contains(obrigatorio),
+            "reescrita deveria conter {obrigatorio:?}: {c}"
+        );
+    }
+
+    // 3. log e show também recebem --no-ext-diff --no-textconv
+    let plano_log = planejar_comando_somente_leitura("git --no-pager log -n 3 --oneline", &pastas)?;
+    assert!(
+        plano_log
+            .comando_canonico
+            .contains("log --no-ext-diff --no-textconv --no-show-signature -n 3 --oneline"),
+        "{}",
+        plano_log.comando_canonico
+    );
+    let plano_show = planejar_comando_somente_leitura("git --no-pager show --stat HEAD", &pastas)?;
+    assert!(
+        plano_show
+            .comando_canonico
+            .contains("show --no-ext-diff --no-textconv --no-show-signature --stat HEAD"),
+        "{}",
+        plano_show.comando_canonico
+    );
+
+    Ok(())
+}
+
+#[test]
+fn sec5986_achado2_bloqueio_flags_symlink_e_extracao_caminhos() -> Res {
+    let pastas = vec!["/srv/app".to_owned()];
+    for bypass in [
+        "grep -R segredo /srv/app",
+        "grep -iR segredo /srv/app",
+        "grep --dereference-recursive segredo /srv/app",
+        "grep -r segredo",
+        "grep -r -e segredo",
+        "find -L /srv/app",
+        "find -H /srv/app",
+        "ls -L /srv/app",
+        "ls -lL /srv/app",
+        "ls -H /srv/app",
+        "ls --dereference /srv/app",
+        "ls -la",
+        "du -L /srv/app",
+        "du -sh",
+        "stat -L /srv/app/a",
+        "stat --dereference /srv/app/a",
+        "file -L /srv/app/a",
+        "file -bL /srv/app/a",
+        "file --dereference /srv/app/a",
+    ] {
+        let res = validar_comando_somente_leitura(bypass, &pastas);
+        assert_eq!(
+            res.err().map(|e| (e.status, e.mensagem)),
+            Some((403, "servidor.somente_leitura".to_owned())),
+            "Achado #2 deveria bloquear: {bypass}"
+        );
+    }
+
+    // Extrai todos os caminhos inclusive -C, alvos git, df e posicionais após --
+    let plano = planejar_comando_somente_leitura(
+        "git -C /srv/app --no-pager show HEAD:sub/arq.txt | grep -- -pat",
+        &pastas,
+    )?;
+    assert_eq!(
+        plano.caminhos,
+        vec!["/srv/app".to_owned(), "/srv/app/sub/arq.txt".to_owned()]
+    );
+
+    let plano_grep = planejar_comando_somente_leitura(
+        "grep -r -e chave -- /srv/app/logs /srv/app/conf.yml",
+        &pastas,
+    )?;
+    assert_eq!(
+        plano_grep.caminhos,
+        vec!["/srv/app/logs".to_owned(), "/srv/app/conf.yml".to_owned()]
+    );
+
+    let plano_df = planejar_comando_somente_leitura("df -h /srv/app", &pastas)?;
+    assert_eq!(plano_df.caminhos, vec!["/srv/app".to_owned()]);
+
+    // Validação canônica direta
+    assert!(validar_caminho_canonico_leitura("/srv/app/ok.txt", &pastas).is_ok());
+    assert!(validar_caminho_canonico_leitura("/etc/shadow", &[]).is_err());
+    assert!(validar_caminho_canonico_leitura("/srv/app/.ssh/id_rsa", &pastas).is_err());
+    assert!(validar_caminho_canonico_leitura("/srv/app2/x", &pastas).is_err());
+
+    Ok(())
+}
+
+struct ResolvedorFalso {
+    mapa: std::collections::HashMap<String, Result<String, ErroResolucaoCaminho>>,
+    symlinks: std::collections::HashMap<String, Result<bool, ErroResolucaoCaminho>>,
+    atraso_ms: u64,
+}
+
+impl ResolvedorCaminhoRemoto for ResolvedorFalso {
+    fn canonicalize<'a>(&'a self, caminho: &'a str) -> FuturoCaminho<'a> {
+        let res = self
+            .mapa
+            .get(caminho)
+            .cloned()
+            .unwrap_or(Err(ErroResolucaoCaminho::NaoEncontrado));
+        let atraso = self.atraso_ms;
+        Box::pin(async move {
+            if atraso > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(atraso)).await;
+            }
+            res
+        })
+    }
+
+    fn eh_symlink<'a>(&'a self, caminho: &'a str) -> FuturoEhSymlink<'a> {
+        let res = self
+            .symlinks
+            .get(caminho)
+            .cloned()
+            .unwrap_or(Err(ErroResolucaoCaminho::NaoEncontrado));
+        Box::pin(async move { res })
+    }
+}
+
+#[tokio::test]
+async fn sec5986_achado2_resolvedor_injetavel_bloqueia_symlink_falha_e_timeout() -> Res {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    let mut mapa = HashMap::new();
+    mapa.insert("/srv/current".to_owned(), Ok("/srv/releases/42".to_owned()));
+    mapa.insert(
+        "/srv/current/app.log".to_owned(),
+        Ok("/srv/releases/42/app.log".to_owned()),
+    );
+    mapa.insert(
+        "/srv/current/link_fora".to_owned(),
+        Ok("/etc/passwd".to_owned()),
+    );
+    mapa.insert(
+        "/srv/current/link_ssh".to_owned(),
+        Ok("/home/pessoa/.ssh/id_rsa".to_owned()),
+    );
+    mapa.insert(
+        "/srv/current/dir_link_etc".to_owned(),
+        Ok("/etc".to_owned()),
+    );
+    mapa.insert(
+        "/tmp/link_sensivel".to_owned(),
+        Ok("/home/pessoa/.ssh/id_ed25519".to_owned()),
+    );
+    mapa.insert(
+        "/srv/current/erro_sftp".to_owned(),
+        Err(ErroResolucaoCaminho::Falha),
+    );
+
+    let mut symlinks = HashMap::new();
+    symlinks.insert("/srv/current/dangling".to_owned(), Ok(true));
+
+    let res_ok = ResolvedorFalso {
+        mapa,
+        symlinks,
+        atraso_ms: 0,
+    };
+
+    let pastas = vec!["/srv/current".to_owned()];
+
+    // Pasta permitida é symlink (/srv/current -> /srv/releases/42) e alvo também: ambos canonicalizam e batem
+    let ok = preparar_comando_somente_leitura_com_resolvedor(
+        "cat /srv/current/app.log",
+        &pastas,
+        &res_ok,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert_eq!(ok, "cat /srv/current/app.log");
+
+    // Alvo não existente com pai válido dentro de pastas_permitidas
+    assert!(
+        preparar_comando_somente_leitura_com_resolvedor(
+            "git -C /srv/current --no-pager diff HEAD~1 -- novo.txt",
+            &pastas,
+            &res_ok,
+            Duration::from_secs(2),
+        )
+        .await
+        .is_ok()
+    );
+
+    // Symlink fora de pastas_permitidas, symlink para .ssh, pai symlink para /etc, symlink quebrado, erro SFTP -> 403
+    for bloqueado in [
+        "cat /srv/current/link_fora",
+        "cat /srv/current/link_ssh",
+        "cat /srv/current/dir_link_etc/novo.txt",
+        "cat /srv/current/dangling",
+        "cat /srv/current/erro_sftp",
+        "git -C /srv/current/link_fora --no-pager status",
+    ] {
+        let e = preparar_comando_somente_leitura_com_resolvedor(
+            bloqueado,
+            &pastas,
+            &res_ok,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .ok_or("esperava bloqueio")?;
+        assert_eq!(
+            (e.status, e.mensagem.as_str()),
+            (403, "servidor.somente_leitura"),
+            "{bloqueado}"
+        );
+    }
+
+    // Mesmo com pastas_permitidas vazio, symlink para arquivo sensível é bloqueado
+    let e = preparar_comando_somente_leitura_com_resolvedor(
+        "cat /tmp/link_sensivel",
+        &[],
+        &res_ok,
+        Duration::from_secs(2),
+    )
+    .await
+    .err()
+    .ok_or("esperava bloqueio sensível")?;
+    assert_eq!(
+        (e.status, e.mensagem.as_str()),
+        (403, "servidor.somente_leitura")
+    );
+
+    // Timeout na resolução SFTP em comando com caminho falha fechado; comando sem caminho passa
+    let res_lento = ResolvedorFalso {
+        mapa: HashMap::new(),
+        symlinks: HashMap::new(),
+        atraso_ms: 200,
+    };
+    let e_to = preparar_comando_somente_leitura_com_resolvedor(
+        "cat /srv/current/app.log",
+        &pastas,
+        &res_lento,
+        Duration::from_millis(20),
+    )
+    .await
+    .err()
+    .ok_or("esperava timeout fail-closed")?;
+    assert_eq!(
+        (e_to.status, e_to.mensagem.as_str()),
+        (403, "servidor.somente_leitura")
+    );
+    assert!(
+        preparar_comando_somente_leitura_com_resolvedor(
+            "uptime",
+            &pastas,
+            &res_lento,
+            Duration::from_millis(20),
+        )
+        .await
+        .is_ok()
+    );
+
+    // Grok: pastas_permitidas = [] e cwd = Some("/srv/app") ancora caminhos relativos em cwd
+    // (não em canonicalize(".") = "/home/pessoa", onde "link_ssh" nem existe).
+    let mut mapa_cwd = HashMap::new();
+    mapa_cwd.insert(".".to_owned(), Ok("/home/pessoa".to_owned()));
+    mapa_cwd.insert("/srv/app".to_owned(), Ok("/srv/app".to_owned()));
+    mapa_cwd.insert(
+        "/srv/app/link_ssh".to_owned(),
+        Ok("/home/pessoa/.ssh/id_rsa".to_owned()),
+    );
+    mapa_cwd.insert(
+        "/srv/app/app.log".to_owned(),
+        Ok("/srv/app/app.log".to_owned()),
+    );
+    let res_cwd = ResolvedorFalso {
+        mapa: mapa_cwd,
+        symlinks: HashMap::new(),
+        atraso_ms: 0,
+    };
+    let e_cwd = preparar_comando_somente_leitura_em_cwd_com_resolvedor(
+        "cat link_ssh",
+        Some("/srv/app"),
+        &[],
+        &res_cwd,
+        Duration::from_secs(2),
+    )
+    .await
+    .err()
+    .ok_or("esperava bloqueio de caminho relativo ancorado em cwd")?;
+    assert_eq!(
+        (e_cwd.status, e_cwd.mensagem.as_str()),
+        (403, "servidor.somente_leitura")
+    );
+    let ok_cwd = preparar_comando_somente_leitura_em_cwd_com_resolvedor(
+        "cat app.log",
+        Some("/srv/app"),
+        &[],
+        &res_cwd,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert_eq!(ok_cwd, "cat app.log");
 
     Ok(())
 }

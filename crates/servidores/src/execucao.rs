@@ -9,15 +9,23 @@
 //! (`256 KiB` / `24.000` caracteres). A política (`somente_leitura`, portões, `S-24`) é do
 //! chamador: [`executar_somente_leitura`] aplica o parser léxico antes de tocar o canal.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use nucleo_fundacao::recusa::Recusa;
 use russh::ChannelMsg;
+use russh_sftp::client::SftpSession;
+use russh_sftp::client::error::Error as ErroSftp;
+use russh_sftp::protocol::StatusCode;
 
-use crate::dominio::politica_comandos::validar_comando_somente_leitura;
+use crate::dominio::politica_comandos::planejar_comando_somente_leitura;
 use crate::dominio::redator::{
     ResultadoRedacao, TETO_SAIDA_AGENTE_CHARS, TETO_SAIDA_BRUTA_BYTES, aparar_fim_cortado,
     cercar_saida_servidor, redigir_e_truncar,
+};
+use crate::dominio::sftp_e_tuneis::{
+    normalizar_caminho_posix, validar_caminho_canonico_leitura, validar_caminho_leitura_comando,
 };
 use crate::pool::Emprestimo;
 use crate::transporte::ErroSsh;
@@ -226,15 +234,300 @@ where
         .map_err(|_| ErroSsh::from(Recusa::erro_interno("servidor.redacao_falhou")))
 }
 
-/// `somente_leitura` (`C13-25`): o parser léxico decide antes de abrir qualquer canal; recusa
-/// devolve `403 servidor.somente_leitura` sem tocar o SSH.
+/// Erro de resolução de caminho remoto para `somente_leitura`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErroResolucaoCaminho {
+    NaoEncontrado,
+    Falha,
+}
+
+pub type FuturoCaminho<'a> =
+    Pin<Box<dyn Future<Output = Result<String, ErroResolucaoCaminho>> + Send + 'a>>;
+pub type FuturoEhSymlink<'a> =
+    Pin<Box<dyn Future<Output = Result<bool, ErroResolucaoCaminho>> + Send + 'a>>;
+
+/// Resolvedor remoto de caminhos (SFTP em produção; injetável em testes unitários).
+pub trait ResolvedorCaminhoRemoto: Send + Sync {
+    fn canonicalize<'a>(&'a self, caminho: &'a str) -> FuturoCaminho<'a>;
+    fn eh_symlink<'a>(&'a self, caminho: &'a str) -> FuturoEhSymlink<'a>;
+}
+
+struct ResolvedorSftp<'a>(&'a SftpSession);
+
+impl ResolvedorCaminhoRemoto for ResolvedorSftp<'_> {
+    fn canonicalize<'a>(&'a self, caminho: &'a str) -> FuturoCaminho<'a> {
+        Box::pin(async move {
+            match self.0.canonicalize(caminho).await {
+                Ok(s) => Ok(s),
+                Err(ErroSftp::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                    Err(ErroResolucaoCaminho::NaoEncontrado)
+                }
+                Err(_) => Err(ErroResolucaoCaminho::Falha),
+            }
+        })
+    }
+
+    fn eh_symlink<'a>(&'a self, caminho: &'a str) -> FuturoEhSymlink<'a> {
+        Box::pin(async move {
+            match self.0.symlink_metadata(caminho).await {
+                Ok(attrs) => Ok(attrs.is_symlink()),
+                Err(ErroSftp::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                    Err(ErroResolucaoCaminho::NaoEncontrado)
+                }
+                Err(_) => Err(ErroResolucaoCaminho::Falha),
+            }
+        })
+    }
+}
+
+fn proibido_ro() -> Recusa {
+    Recusa::proibido("servidor.somente_leitura")
+}
+
+fn separar_pai_e_folha(caminho: &str) -> Option<(String, String)> {
+    let norm = normalizar_caminho_posix(caminho);
+    if norm == "/" {
+        return None;
+    }
+    let pos = norm.rfind('/')?;
+    let folha = &norm[pos + 1..];
+    if folha.is_empty() {
+        return None;
+    }
+    let pai = if pos == 0 { "/" } else { &norm[..pos] };
+    Some((pai.to_owned(), folha.to_owned()))
+}
+
+async fn resolver_caminho_com_pai(
+    resolvedor: &dyn ResolvedorCaminhoRemoto,
+    caminho: &str,
+    base_relativa: Option<&str>,
+) -> Result<String, Recusa> {
+    if caminho.is_empty() || caminho.contains('\0') {
+        return Err(proibido_ro());
+    }
+    let abs = if caminho.starts_with('/') {
+        normalizar_caminho_posix(caminho)
+    } else {
+        let base = match base_relativa {
+            Some(b) => b.to_owned(),
+            None => resolvedor
+                .canonicalize(".")
+                .await
+                .map_err(|_| proibido_ro())?,
+        };
+        if !base.starts_with('/') {
+            return Err(proibido_ro());
+        }
+        normalizar_caminho_posix(&format!("{}/{}", base.trim_end_matches('/'), caminho))
+    };
+
+    match resolvedor.canonicalize(&abs).await {
+        Ok(canon) => {
+            if !canon.starts_with('/') {
+                return Err(proibido_ro());
+            }
+            return Ok(normalizar_caminho_posix(&canon));
+        }
+        Err(ErroResolucaoCaminho::Falha) => return Err(proibido_ro()),
+        Err(ErroResolucaoCaminho::NaoEncontrado) => {}
+    }
+
+    // Alvo não existe (ou é symlink quebrado): recusa symlink quebrado e sobe para o pai existente.
+    match resolvedor.eh_symlink(&abs).await {
+        Err(ErroResolucaoCaminho::NaoEncontrado) => {}
+        _ => return Err(proibido_ro()),
+    }
+
+    let mut cursor = abs;
+    let mut sufixo: Vec<String> = Vec::new();
+    for _ in 0..64 {
+        let Some((pai, folha)) = separar_pai_e_folha(&cursor) else {
+            return Err(proibido_ro());
+        };
+        sufixo.push(folha);
+        cursor = pai;
+        match resolvedor.canonicalize(&cursor).await {
+            Ok(canon_pai) => {
+                if !canon_pai.starts_with('/') {
+                    return Err(proibido_ro());
+                }
+                let mut completo = normalizar_caminho_posix(&canon_pai);
+                for comp in sufixo.iter().rev() {
+                    if completo == "/" {
+                        completo = format!("/{comp}");
+                    } else {
+                        completo.push('/');
+                        completo.push_str(comp);
+                    }
+                }
+                return Ok(normalizar_caminho_posix(&completo));
+            }
+            Err(ErroResolucaoCaminho::Falha) => return Err(proibido_ro()),
+            Err(ErroResolucaoCaminho::NaoEncontrado) => {
+                match resolvedor.eh_symlink(&cursor).await {
+                    Err(ErroResolucaoCaminho::NaoEncontrado) => continue,
+                    _ => return Err(proibido_ro()),
+                }
+            }
+        }
+    }
+    Err(proibido_ro())
+}
+
+async fn validar_caminhos_com_resolvedor(
+    resolvedor: &dyn ResolvedorCaminhoRemoto,
+    caminhos: &[String],
+    cwd: Option<&str>,
+    pastas_permitidas: &[String],
+) -> Result<(), Recusa> {
+    if caminhos.is_empty() && cwd.is_none() {
+        return Ok(());
+    }
+    let mut pastas_canonicas = Vec::with_capacity(pastas_permitidas.len());
+    for pref in pastas_permitidas {
+        pastas_canonicas.push(resolver_caminho_com_pai(resolvedor, pref, None).await?);
+    }
+    let base_rel = match cwd {
+        Some(dir) => {
+            let cwd_canon = resolver_caminho_com_pai(resolvedor, dir, None).await?;
+            validar_caminho_canonico_leitura(&cwd_canon, &pastas_canonicas)?;
+            Some(cwd_canon)
+        }
+        None => None,
+    };
+    for cam in caminhos {
+        let canon = resolver_caminho_com_pai(resolvedor, cam, base_rel.as_deref()).await?;
+        validar_caminho_canonico_leitura(&canon, &pastas_canonicas)?;
+    }
+    Ok(())
+}
+
+/// Valida e reescreve comando `somente_leitura` com `cwd` opcional usando um resolvedor de
+/// caminhos injetável (útil para testes unitários determinísticos de symlinks, `cwd`, falhas e timeouts).
+pub async fn preparar_comando_somente_leitura_em_cwd_com_resolvedor(
+    comando: &str,
+    cwd: Option<&str>,
+    pastas_permitidas: &[String],
+    resolvedor: &dyn ResolvedorCaminhoRemoto,
+    prazo_resolucao: Duration,
+) -> Result<String, Recusa> {
+    validar_texto_comando(comando)?;
+    let plano = planejar_comando_somente_leitura(comando, pastas_permitidas)?;
+    if let Some(d) = cwd {
+        validar_caminho_leitura_comando(d, pastas_permitidas)?;
+    }
+    if !plano.caminhos.is_empty() || cwd.is_some() {
+        match tokio::time::timeout(
+            prazo_resolucao,
+            validar_caminhos_com_resolvedor(resolvedor, &plano.caminhos, cwd, pastas_permitidas),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => return Err(proibido_ro()),
+        }
+    }
+    Ok(plano.comando_canonico)
+}
+
+/// Valida e reescreve comando `somente_leitura` usando um resolvedor de caminhos injetável
+/// (útil para testes unitários determinísticos de symlinks, falhas e timeouts).
+pub async fn preparar_comando_somente_leitura_com_resolvedor(
+    comando: &str,
+    pastas_permitidas: &[String],
+    resolvedor: &dyn ResolvedorCaminhoRemoto,
+    prazo_resolucao: Duration,
+) -> Result<String, Recusa> {
+    preparar_comando_somente_leitura_em_cwd_com_resolvedor(
+        comando,
+        None,
+        pastas_permitidas,
+        resolvedor,
+        prazo_resolucao,
+    )
+    .await
+}
+
+pub(crate) async fn validar_caminhos_sftp_somente_leitura(
+    emprestimo: &Emprestimo,
+    caminhos: &[String],
+    cwd: Option<&str>,
+    pastas_permitidas: &[String],
+    prazo_resolucao: Duration,
+) -> Result<(), ErroSsh> {
+    if caminhos.is_empty() && cwd.is_none() {
+        return Ok(());
+    }
+    let resultado = tokio::time::timeout(prazo_resolucao, async {
+        let _vaga = emprestimo
+            .vaga_de_canal()
+            .await
+            .map_err(|_| proibido_ro())?;
+        let canal = emprestimo
+            .sessao()
+            .canal_sessao()
+            .await
+            .map_err(|_| proibido_ro())?;
+        canal
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|_| proibido_ro())?;
+        let sessao = SftpSession::new(canal.into_stream())
+            .await
+            .map_err(|_| proibido_ro())?;
+        let secs = prazo_resolucao.as_secs().clamp(1, 30);
+        sessao.set_timeout(secs);
+        let validacao = validar_caminhos_com_resolvedor(
+            &ResolvedorSftp(&sessao),
+            caminhos,
+            cwd,
+            pastas_permitidas,
+        )
+        .await;
+        let _ = sessao.close().await;
+        validacao
+    })
+    .await;
+
+    match resultado {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(ErroSsh::from(proibido_ro())),
+    }
+}
+
+/// Valida, canonicaliza caminhos via SFTP e devolve o comando reescrito para `somente_leitura`.
+pub(crate) async fn preparar_comando_somente_leitura(
+    emprestimo: &Emprestimo,
+    comando: &str,
+    pastas_permitidas: &[String],
+    prazo_resolucao: Duration,
+) -> Result<String, ErroSsh> {
+    validar_texto_comando(comando)?;
+    let plano = planejar_comando_somente_leitura(comando, pastas_permitidas)?;
+    validar_caminhos_sftp_somente_leitura(
+        emprestimo,
+        &plano.caminhos,
+        None,
+        pastas_permitidas,
+        prazo_resolucao,
+    )
+    .await?;
+    Ok(plano.comando_canonico)
+}
+
+/// `somente_leitura` (`C13-25`): o parser léxico, a reescrita canônica (Achado #1) e a resolução
+/// canônica SFTP contra escape por symlink (Achado #2) decidem antes de abrir canal `exec`;
+/// qualquer recusa ou falha SFTP devolve `403 servidor.somente_leitura` sem executar o comando.
 pub async fn executar_somente_leitura(
     emprestimo: &Emprestimo,
     comando: &str,
     pastas_permitidas: &[String],
     opcoes: &OpcoesExec,
 ) -> Result<ResultadoExec, ErroSsh> {
-    validar_texto_comando(comando)?;
-    validar_comando_somente_leitura(comando, pastas_permitidas)?;
-    executar(emprestimo, comando, opcoes).await
+    let prazo_sftp = opcoes.prazo.min(Duration::from_secs(15));
+    let comando_canonico =
+        preparar_comando_somente_leitura(emprestimo, comando, pastas_permitidas, prazo_sftp)
+            .await?;
+    executar(emprestimo, &comando_canonico, opcoes).await
 }

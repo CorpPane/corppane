@@ -14,6 +14,8 @@ use std::path::Path;
 pub trait Diversos {
     /// Bytes livres, para quem não é administrador, no disco de `p`.
     fn espaco_livre(p: &Path) -> io::Result<u64>;
+    /// `(total_bytes, livre_bytes)` no disco de `p` (`statvfs`).
+    fn espaco_disco(p: &Path) -> io::Result<(u64, u64)>;
     /// Trava exclusiva, sem esperar, no arquivo aberto.
     fn trava_exclusiva(f: &File) -> io::Result<()>;
     /// Nome da máquina.
@@ -39,6 +41,10 @@ pub mod linux {
 
     impl super::Diversos for Linux {
         fn espaco_livre(p: &Path) -> io::Result<u64> {
+            Self::espaco_disco(p).map(|(_, livre)| livre)
+        }
+
+        fn espaco_disco(p: &Path) -> io::Result<(u64, u64)> {
             use std::os::unix::ffi::OsStrExt;
             let c = std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "caminho com byte nulo")
@@ -47,7 +53,11 @@ pub mod linux {
             let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
             let r = unsafe { libc::statvfs(c.as_ptr(), &mut s) };
             if r == 0 {
-                Ok(s.f_bavail as u64 * s.f_frsize as u64)
+                let fr = s.f_frsize as u64;
+                Ok((
+                    (s.f_blocks as u64).saturating_mul(fr),
+                    (s.f_bavail as u64).saturating_mul(fr),
+                ))
             } else {
                 Err(io::Error::last_os_error())
             }
@@ -114,6 +124,9 @@ pub mod windows {
 
     impl super::Diversos for Windows {
         fn espaco_livre(_: &Path) -> io::Result<u64> {
+            Err(erro())
+        }
+        fn espaco_disco(_: &Path) -> io::Result<(u64, u64)> {
             Err(erro())
         }
         fn trava_exclusiva(_: &File) -> io::Result<()> {

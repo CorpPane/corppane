@@ -364,7 +364,10 @@ async fn fluxo_r2_completo_enviar_descarregar_range_trazer_e_pastas_virtuais() -
         "cópia local deve ser liberada após conferência"
     );
     assert_eq!(vinc.estado_local, EstadoLocalVinculo::SomenteNuvem);
-    assert_eq!(vinc.chave_remota, "arq/conteudo/videos/vsl-1/clip.mp4");
+    assert_eq!(
+        vinc.chave_remota,
+        "arq/areas/trabalho/conteudo/videos/vsl-1/clip.mp4"
+    );
 
     // 3. Pastas virtuais + listagem na pasta + busca + uso
     let raiz = repo
@@ -1307,14 +1310,63 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     rodar_git_async(&bare, &["init", "--bare", "-b", "main"]).await?;
     rodar_git_async(&bare, &["config", "http.receivepack", "true"]).await?;
 
-    let (url_remoto, srv_git) = subir_servidor_git_http(raiz_http.clone(), None).await?;
+    let (url_remoto_cru, srv_git) = subir_servidor_git_http(raiz_http.clone(), None).await?;
+    let porta_remoto = url::Url::parse(&url_remoto_cru)?
+        .port()
+        .ok_or("porta remoto")?;
+    let url_remoto = format!("http://git-teste.publico.exemplo:{porta_remoto}/remoto.git");
+
+    struct DnsPublicoTeste(std::net::IpAddr);
+    impl nucleo_fundacao::ssrf::ResolvedorDns for DnsPublicoTeste {
+        fn resolver<'a>(
+            &'a self,
+            _host: &'a str,
+            porta: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Recusa>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let ip = self.0;
+            Box::pin(async move { Ok(vec![std::net::SocketAddr::new(ip, porta)]) })
+        }
+    }
+    struct ConectorLocalTeste(u16);
+    impl nucleo_nuvem_arquivos::github::ConectorTcpGit for ConectorLocalTeste {
+        fn conectar<'a>(
+            &'a self,
+            _destino: &'a nucleo_fundacao::ssrf::DestinoPinado,
+            _timeout: std::time::Duration,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Box<dyn nucleo_fundacao::ssrf::FluxoHttp>, Recusa>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let p = self.0;
+            Box::pin(async move {
+                let s = tokio::net::TcpStream::connect(("127.0.0.1", p))
+                    .await
+                    .map_err(|e| Recusa::indisponivel(format!("conectar teste local: {e}")))?;
+                Ok(Box::new(s) as Box<dyn nucleo_fundacao::ssrf::FluxoHttp>)
+            })
+        }
+    }
+    let dns_pub = DnsPublicoTeste(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+        93, 184, 216, 34,
+    )));
+    let con_remoto = std::sync::Arc::new(ConectorLocalTeste(porta_remoto));
 
     // Clone A (área local) e Clone B (outro cliente adiantando o remoto)
     let local = tmp.path().join("area-local");
     let outro = tmp.path().join("outro-cliente");
     rodar_git_async(
         tmp.path(),
-        &["clone", &url_remoto, local.to_str().ok_or("local")?],
+        &["clone", &url_remoto_cru, local.to_str().ok_or("local")?],
     )
     .await?;
     rodar_git_async(&local, &["checkout", "-B", "main"]).await?;
@@ -1337,7 +1389,7 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
 
     rodar_git_async(
         tmp.path(),
-        &["clone", &url_remoto, outro.to_str().ok_or("outro")?],
+        &["clone", &url_remoto_cru, outro.to_str().ok_or("outro")?],
     )
     .await?;
     std::fs::write(outro.join("remoto.txt"), "do remoto\n")?;
@@ -1364,13 +1416,16 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     // 1) Em modo ff_only, divergência deve falhar com "travado:" sem perder o commit local
     let err_ff = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        executar_orq_envio_com_modo(
+        nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
             &local,
             &url_remoto,
             "main",
             None,
             ModoIntegracaoOrqEnvio::FfOnly,
             fut,
+            &dns_pub,
+            std::sync::Arc::clone(&con_remoto)
+                as std::sync::Arc<dyn nucleo_nuvem_arquivos::github::ConectorTcpGit>,
         ),
     )
     .await
@@ -1388,13 +1443,16 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     // 2) Em modo rebase, faz fetch + rebase limpo sobre o commit remoto + push!
     let ok_reb = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        executar_orq_envio_com_modo(
+        nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
             &local,
             &url_remoto,
             "main",
             None,
             ModoIntegracaoOrqEnvio::Rebase,
             fut + 10,
+            &dns_pub,
+            std::sync::Arc::clone(&con_remoto)
+                as std::sync::Arc<dyn nucleo_nuvem_arquivos::github::ConectorTcpGit>,
         ),
     )
     .await
@@ -1428,13 +1486,16 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     std::fs::write(local.join("base.txt"), "alteracao-local-conflito\n")?;
     let err_conf = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        executar_orq_envio_com_modo(
+        nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
             &local,
             &url_remoto,
             "main",
             None,
             ModoIntegracaoOrqEnvio::Rebase,
             fut + 20,
+            &dns_pub,
+            std::sync::Arc::clone(&con_remoto)
+                as std::sync::Arc<dyn nucleo_nuvem_arquivos::github::ConectorTcpGit>,
         ),
     )
     .await
@@ -1459,17 +1520,23 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     srv_git.abort();
 
     // 4) http.followRedirects=false recusa 302
-    let (url_redir, srv_redir) =
+    let (url_redir_cru, srv_redir) =
         subir_servidor_git_http(raiz_http.clone(), Some("redirect")).await?;
+    let porta_redir = url::Url::parse(&url_redir_cru)?
+        .port()
+        .ok_or("porta redir")?;
+    let url_redir = format!("http://git-teste.publico.exemplo:{porta_redir}/remoto.git");
     let err_redir = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        executar_orq_envio_com_modo(
+        nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
             &local,
             &url_redir,
             "main",
             Some("ghp_SegredoRedirect999"),
             ModoIntegracaoOrqEnvio::FfOnly,
             fut + 30,
+            &dns_pub,
+            std::sync::Arc::new(ConectorLocalTeste(porta_redir)),
         ),
     )
     .await
@@ -1480,16 +1547,20 @@ async fn regressao_r2_rodada_token_oculto_orq_envio_rebase_ffonly_redacao_e_redi
     // 5) Redação de PAT bruto e Base64 em erro de autenticação HTTP
     let pat = "ghp_SuperSecretoPatBase64Teste999";
     let b64_pat = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{pat}"));
-    let (url_403, srv_403) = subir_servidor_git_http(raiz_http, Some("ecoar_auth_403")).await?;
+    let (url_403_cru, srv_403) = subir_servidor_git_http(raiz_http, Some("ecoar_auth_403")).await?;
+    let porta_403 = url::Url::parse(&url_403_cru)?.port().ok_or("porta 403")?;
+    let url_403 = format!("http://git-teste.publico.exemplo:{porta_403}/remoto.git");
     let err_403 = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        executar_orq_envio_com_modo(
+        nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
             &local,
             &url_403,
             "main",
             Some(pat),
             ModoIntegracaoOrqEnvio::FfOnly,
             fut + 40,
+            &dns_pub,
+            std::sync::Arc::new(ConectorLocalTeste(porta_403)),
         ),
     )
     .await
@@ -2089,5 +2160,778 @@ async fn regressao_r2_bloqueado_ps_a6_a7_e_destino_inativo() -> Res {
             "política automática jamais pode remover arquivo PS-A6/PS-A7: {preservado}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn achado_4_namespace_area_drive_posse_409_e_integridade_proxy() -> Res {
+    use nucleo_nuvem_arquivos::motor::{validar_etag_remoto, validar_integridade_bytes_completos};
+    use nucleo_nuvem_arquivos::repositorio::EntradaVinculoNuvem;
+
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("dados")).await?;
+    for area in ["trabalho", "marketing"] {
+        sqlx::query(
+            "INSERT OR IGNORE INTO areas (id, nome, raiz_rel, criado_em, atualizado_em) \
+             VALUES (?1, ?1, ?1, 1000, 1000)",
+        )
+        .bind(area)
+        .execute(&conj.nucleo.pool)
+        .await?;
+    }
+    let repo = RepositorioNuvem::novo(conj.nucleo.pool.clone());
+
+    let dest = repo
+        .salvar_destino(
+            &EntradaDestinoNuvem {
+                id: "dst-compartilhado".into(),
+                area_id: None,
+                nome: "R2 Compartilhado".into(),
+                config: ConfigDestino::R2(ConfigDestinoR2 {
+                    account_id: "acc1".into(),
+                    bucket: "bkt-shared".into(),
+                    prefixo: "shared".into(),
+                    endpoint: None,
+                    regiao: "auto".into(),
+                }),
+                cofre_ref: "cofre://r2_shared".into(),
+                somente_leitura: false,
+                ativo: true,
+                criado_por: "ana".into(),
+            },
+            10_000,
+        )
+        .await?;
+    let cred = CredencialProvedor::R2(CredenciaisR2 {
+        access_key_id: "ak".into(),
+        secret_access_key: "sk".into(),
+    });
+
+    let dir_t = tmp.path().join("area-trabalho");
+    let dir_m = tmp.path().join("area-marketing");
+    std::fs::create_dir_all(dir_t.join("docs"))?;
+    std::fs::create_dir_all(dir_m.join("docs"))?;
+    let bytes_t = b"conteudo-area-trabalho";
+    let bytes_m = b"conteudo-area-marketing";
+    std::fs::write(dir_t.join("docs/relatorio.pdf"), bytes_t)?;
+    std::fs::write(dir_m.join("docs/relatorio.pdf"), bytes_m)?;
+
+    let tr_t = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"et-t\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", &bytes_t.len().to_string()),
+                ("etag", "\"et-t\""),
+                ("x-amz-meta-sha256", &sha256_hex(bytes_t)),
+            ],
+            b"",
+        ),
+    ]);
+    let tr_m = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"et-m\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", &bytes_m.len().to_string()),
+                ("etag", "\"et-m\""),
+                ("x-amz-meta-sha256", &sha256_hex(bytes_m)),
+            ],
+            b"",
+        ),
+    ]);
+
+    let vt = enviar_ou_descarregar(
+        &repo,
+        &dest,
+        &cred,
+        &tr_t,
+        &PedidoEnvioLocal {
+            origem: OrigemVinculo::Area,
+            area_id: "trabalho",
+            caminho_rel: "docs/relatorio.pdf",
+            raiz_confinamento: &dir_t,
+            drive_arquivo_id: None,
+            drive_versao: None,
+            mime_seguro: "application/pdf",
+            miniatura_chave: None,
+            liberar_local: false,
+            agora_ms: 11_000,
+        },
+    )
+    .await?;
+    let vm = enviar_ou_descarregar(
+        &repo,
+        &dest,
+        &cred,
+        &tr_m,
+        &PedidoEnvioLocal {
+            origem: OrigemVinculo::Area,
+            area_id: "marketing",
+            caminho_rel: "docs/relatorio.pdf",
+            raiz_confinamento: &dir_m,
+            drive_arquivo_id: None,
+            drive_versao: None,
+            mime_seguro: "application/pdf",
+            miniatura_chave: None,
+            liberar_local: false,
+            agora_ms: 11_100,
+        },
+    )
+    .await?;
+
+    assert_eq!(vt.chave_remota, "shared/areas/trabalho/docs/relatorio.pdf");
+    assert_eq!(vm.chave_remota, "shared/areas/marketing/docs/relatorio.pdf");
+    assert_ne!(vt.chave_remota, vm.chave_remota);
+
+    // Origem Drive também usa namespace isolado (<prefixo>/drive/<area>/<id>/<v>/<caminho>).
+    sqlx::query(
+        "INSERT INTO drive_arquivos (id, area_id, caminho, tipo, tamanho, sha, versao, criado_por, criado_em, atualizado_em) \
+         VALUES (42, 'trabalho', 'docs/relatorio.pdf', 'pdf', 22, ?1, 1, 'ana', 1000, 1000)",
+    )
+    .bind(sha256_hex(bytes_t))
+    .execute(&conj.nucleo.pool)
+    .await?;
+    let dir_drv = tmp.path().join("drive-raiz");
+    std::fs::create_dir_all(dir_drv.join("docs"))?;
+    std::fs::write(dir_drv.join("docs/relatorio.pdf"), bytes_t)?;
+    let tr_drv = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"et-d\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", &bytes_t.len().to_string()),
+                ("etag", "\"et-d\""),
+                ("x-amz-meta-sha256", &sha256_hex(bytes_t)),
+            ],
+            b"",
+        ),
+    ]);
+    let vd = enviar_ou_descarregar(
+        &repo,
+        &dest,
+        &cred,
+        &tr_drv,
+        &PedidoEnvioLocal {
+            origem: OrigemVinculo::Drive,
+            area_id: "trabalho",
+            caminho_rel: "docs/relatorio.pdf",
+            raiz_confinamento: &dir_drv,
+            drive_arquivo_id: Some(42),
+            drive_versao: None,
+            mime_seguro: "application/pdf",
+            miniatura_chave: None,
+            liberar_local: false,
+            agora_ms: 11_200,
+        },
+    )
+    .await?;
+    assert_eq!(
+        vd.chave_remota,
+        "shared/drive/trabalho/42/atual/docs/relatorio.pdf"
+    );
+
+    // Vínculo legado existente no mesmo destino preserva sua `chave_remota` ao reenviar,
+    // mas outra área tentando usar a mesma `(destino_id, chave_remota)` recebe 409!
+    let _v_leg = repo
+        .salvar_vinculo(
+            &EntradaVinculoNuvem {
+                origem: OrigemVinculo::Area,
+                area_id: "trabalho".into(),
+                caminho_rel: "legado.txt".into(),
+                drive_arquivo_id: None,
+                drive_versao: None,
+                destino_id: dest.id.clone(),
+                chave_remota: "shared/legado.txt".into(),
+                id_remoto: None,
+                etag_remoto: Some("\"leg1\"".into()),
+                sha256: sha256_hex(b"v1"),
+                md5: None,
+                tamanho_bytes: 2,
+                mime_seguro: "text/plain".into(),
+                mtime_ms: 1000,
+                estado_local: EstadoLocalVinculo::LocalENuvem,
+                miniatura_chave: None,
+            },
+            11_300,
+        )
+        .await?;
+    std::fs::write(dir_t.join("legado.txt"), b"v2-leg")?;
+    let tr_leg = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"leg2\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", "6"),
+                ("etag", "\"leg2\""),
+                ("x-amz-meta-sha256", &sha256_hex(b"v2-leg")),
+            ],
+            b"",
+        ),
+    ]);
+    let v_leg_upd = enviar_ou_descarregar(
+        &repo,
+        &dest,
+        &cred,
+        &tr_leg,
+        &PedidoEnvioLocal {
+            origem: OrigemVinculo::Area,
+            area_id: "trabalho",
+            caminho_rel: "legado.txt",
+            raiz_confinamento: &dir_t,
+            drive_arquivo_id: None,
+            drive_versao: None,
+            mime_seguro: "text/plain",
+            miniatura_chave: None,
+            liberar_local: false,
+            agora_ms: 11_400,
+        },
+    )
+    .await?;
+    assert_eq!(v_leg_upd.chave_remota, "shared/legado.txt");
+
+    // Outra área tentando gravar a mesma `(destino_id, chave_remota)` -> 409!
+    let err_col = repo
+        .salvar_vinculo(
+            &EntradaVinculoNuvem {
+                origem: OrigemVinculo::Area,
+                area_id: "marketing".into(),
+                caminho_rel: "outro.txt".into(),
+                drive_arquivo_id: None,
+                drive_versao: None,
+                destino_id: dest.id.clone(),
+                chave_remota: "shared/legado.txt".into(),
+                id_remoto: None,
+                etag_remoto: None,
+                sha256: sha256_hex(b"x"),
+                md5: None,
+                tamanho_bytes: 1,
+                mime_seguro: "text/plain".into(),
+                mtime_ms: 1000,
+                estado_local: EstadoLocalVinculo::LocalENuvem,
+                miniatura_chave: None,
+            },
+            11_500,
+        )
+        .await
+        .err()
+        .ok_or("colisão de chave_remota deveria falhar 409")?;
+    assert_eq!(err_col.status, 409);
+
+    // `apagar_no_remoto` recusa com 409 se vínculo forjado tentar apagar objeto de outra área
+    let mut forjado = v_leg_upd.clone();
+    forjado.area_id = "marketing".into();
+    let tr_sem_delete = TransporteFalso::com_respostas(vec![]);
+    let err_del = apagar_no_remoto(&repo, &dest, &forjado, &cred, &tr_sem_delete)
+        .await
+        .err()
+        .ok_or("apagar_no_remoto de outra área deveria falhar 409")?;
+    assert_eq!(err_del.status, 409);
+    assert!(
+        tr_sem_delete
+            .recebidas
+            .lock()
+            .map_err(|_| "lock")?
+            .is_empty(),
+        "não pode enviar DELETE ao remoto quando validação de posse recusa"
+    );
+
+    // `indexar_remoto` em destino compartilhado ignora objetos de outras áreas e do Drive
+    let xml_shared = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <ListBucketResult><IsTruncated>false</IsTruncated>
+      <Contents><Key>shared/areas/trabalho/novo.txt</Key><Size>4</Size><ETag>"e1"</ETag></Contents>
+      <Contents><Key>shared/areas/marketing/docs/relatorio.pdf</Key><Size>23</Size><ETag>"et-m"</ETag></Contents>
+      <Contents><Key>shared/drive/trabalho/42/atual/docs/relatorio.pdf</Key><Size>22</Size><ETag>"et-d"</ETag></Contents>
+    </ListBucketResult>"#;
+    let tr_idx = TransporteFalso::com_respostas(vec![TransporteFalso::ok_resp(
+        200,
+        &[("content-type", "application/xml")],
+        xml_shared.as_bytes(),
+    )]);
+    let res_idx = indexar_remoto(
+        &repo, &dest, &cred, &tr_idx, "trabalho", None, "", 100, 11_600,
+    )
+    .await?;
+    assert_eq!(res_idx.vinculados, 1);
+    assert!(
+        repo.obter_vinculo_area("trabalho", "novo.txt")
+            .await?
+            .is_some()
+    );
+    assert!(
+        repo.obter_vinculo_area("trabalho", "areas/marketing/docs/relatorio.pdf")
+            .await?
+            .is_none()
+    );
+
+    // Validação de SHA-256 / ETag para proxy inteiro
+    assert!(validar_integridade_bytes_completos(&vt.sha256, bytes_t).is_ok());
+    assert_eq!(
+        validar_integridade_bytes_completos(&vt.sha256, bytes_m)
+            .err()
+            .map(|e| e.status),
+        Some(409)
+    );
+    assert!(validar_etag_remoto(Some("\"et-t\""), Some("et-t")).is_ok());
+    assert_eq!(
+        validar_etag_remoto(Some("\"et-t\""), Some("\"et-m\""))
+            .err()
+            .map(|e| e.status),
+        Some(409)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn achado_10_toctou_offload_preserva_versao_nova_e_serializa() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let repo = preparar_banco(tmp.path()).await?;
+    let dest = repo
+        .salvar_destino(
+            &EntradaDestinoNuvem {
+                id: "dst-r2-toctou".into(),
+                area_id: Some("trabalho".into()),
+                nome: "R2 TOCTOU".into(),
+                config: ConfigDestino::R2(ConfigDestinoR2 {
+                    account_id: "acc1".into(),
+                    bucket: "bkt-toctou".into(),
+                    prefixo: "p".into(),
+                    endpoint: None,
+                    regiao: "auto".into(),
+                }),
+                cofre_ref: "cofre://R2_TOCTOU".into(),
+                somente_leitura: false,
+                ativo: true,
+                criado_por: "ana".into(),
+            },
+            20_000,
+        )
+        .await?;
+    let cred = CredencialProvedor::R2(CredenciaisR2 {
+        access_key_id: "ak".into(),
+        secret_access_key: "sk".into(),
+    });
+    let area = tmp.path().join("area-toctou");
+    std::fs::create_dir_all(area.join("docs"))?;
+    let alvo = area.join("docs/nota.txt");
+    let antigo = b"versao-antiga-para-offload";
+    std::fs::write(&alvo, antigo)?;
+    let sha_antigo = sha256_hex(antigo);
+
+    // Transporte que simula edição concorrente em disco exatamente durante o HeadObject pós-envio
+    struct TransporteComMutacao {
+        caminho_alvo: std::path::PathBuf,
+        respostas: Mutex<Vec<RespostaNuvem>>,
+    }
+    impl TransporteNuvem for TransporteComMutacao {
+        fn enviar<'a>(
+            &'a self,
+            req: RequisicaoNuvem,
+            _hosts: &'a [&'a str],
+        ) -> FutNuvem<'a, Result<RespostaNuvem, Recusa>> {
+            Box::pin(async move {
+                if req.metodo == "HEAD" {
+                    // Substitui o arquivo no disco por uma versão nova (via rename atômico de novo inode)
+                    let novo_tmp = self.caminho_alvo.with_extension("novo.tmp");
+                    std::fs::write(&novo_tmp, b"VERSAO_NOVA_CONCORRENTE_NAO_APAGAR")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    std::fs::rename(&novo_tmp, &self.caminho_alvo)
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                }
+                self.respostas
+                    .lock()
+                    .ok()
+                    .and_then(|mut v| {
+                        if v.is_empty() {
+                            None
+                        } else {
+                            Some(v.remove(0))
+                        }
+                    })
+                    .ok_or_else(|| Recusa::indisponivel("fila esgotada"))
+            })
+        }
+    }
+
+    let tr_mut = TransporteComMutacao {
+        caminho_alvo: alvo.clone(),
+        respostas: Mutex::new(vec![
+            TransporteFalso::ok_resp(200, &[("etag", "\"e1\"")], b""),
+            TransporteFalso::ok_resp(
+                200,
+                &[
+                    ("content-length", &antigo.len().to_string()),
+                    ("etag", "\"e1\""),
+                    ("x-amz-meta-sha256", &sha_antigo),
+                ],
+                b"",
+            ),
+        ]),
+    };
+
+    let err = enviar_ou_descarregar(
+        &repo,
+        &dest,
+        &cred,
+        &tr_mut,
+        &PedidoEnvioLocal {
+            origem: OrigemVinculo::Area,
+            area_id: "trabalho",
+            caminho_rel: "docs/nota.txt",
+            raiz_confinamento: &area,
+            drive_arquivo_id: None,
+            drive_versao: None,
+            mime_seguro: "text/plain",
+            miniatura_chave: None,
+            liberar_local: true,
+            agora_ms: 20_100,
+        },
+    )
+    .await
+    .err()
+    .ok_or("substituição concorrente deveria abortar com 409")?;
+    assert_eq!(err.status, 409);
+    assert_eq!(
+        std::fs::read(&alvo)?,
+        b"VERSAO_NOVA_CONCORRENTE_NAO_APAGAR",
+        "arquivo novo gravado concorrentemente deve permanecer intacto no disco"
+    );
+    assert!(
+        repo.obter_vinculo_area("trabalho", "docs/nota.txt")
+            .await?
+            .is_none(),
+        "vínculo não pode ser gravado como somente_nuvem quando offload é abortado"
+    );
+
+    // Serialização em processo: dois descarregamentos simultâneos no mesmo `(area_id, caminho_rel)`
+    // executam em ordem sem corromper o disco nem perder dados (o 2º vê 404 após o 1º liberar).
+    let alvo2 = area.join("docs/serial.txt");
+    let dados2 = b"serializado-ok";
+    std::fs::write(&alvo2, dados2)?;
+    let sha2 = sha256_hex(dados2);
+    let tr_a = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"s1\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", &dados2.len().to_string()),
+                ("etag", "\"s1\""),
+                ("x-amz-meta-sha256", &sha2),
+            ],
+            b"",
+        ),
+    ]);
+    let tr_b = TransporteFalso::com_respostas(vec![
+        TransporteFalso::ok_resp(200, &[("etag", "\"s2\"")], b""),
+        TransporteFalso::ok_resp(
+            200,
+            &[
+                ("content-length", &dados2.len().to_string()),
+                ("etag", "\"s2\""),
+                ("x-amz-meta-sha256", &sha2),
+            ],
+            b"",
+        ),
+    ]);
+    let ped_a = PedidoEnvioLocal {
+        origem: OrigemVinculo::Area,
+        area_id: "trabalho",
+        caminho_rel: "docs/serial.txt",
+        raiz_confinamento: &area,
+        drive_arquivo_id: None,
+        drive_versao: None,
+        mime_seguro: "text/plain",
+        miniatura_chave: None,
+        liberar_local: true,
+        agora_ms: 20_200,
+    };
+    let ped_b = PedidoEnvioLocal {
+        origem: OrigemVinculo::Area,
+        area_id: "trabalho",
+        caminho_rel: "docs/serial.txt",
+        raiz_confinamento: &area,
+        drive_arquivo_id: None,
+        drive_versao: None,
+        mime_seguro: "text/plain",
+        miniatura_chave: None,
+        liberar_local: true,
+        agora_ms: 20_201,
+    };
+    let (ra, rb) = tokio::join!(
+        Box::pin(enviar_ou_descarregar(&repo, &dest, &cred, &tr_a, &ped_a)),
+        Box::pin(enviar_ou_descarregar(&repo, &dest, &cred, &tr_b, &ped_b)),
+    );
+    assert!(
+        ra.is_ok() ^ rb.is_ok(),
+        "um deve concluir e o segundo deve ver 404 serializado"
+    );
+    let v_ser = repo
+        .obter_vinculo_area("trabalho", "docs/serial.txt")
+        .await?
+        .ok_or("vínculo serializado ausente")?;
+    assert_eq!(v_ser.estado_local, EstadoLocalVinculo::SomenteNuvem);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn achados_11_e_12_git_dns_pinning_e_literal_pathspecs() -> Res {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir()?;
+    let gdir = tmp.path().join("repo-sec-git");
+    std::fs::create_dir_all(&gdir)?;
+    rodar_git_async(&gdir, &["init", "-b", "main"]).await?;
+    std::fs::write(gdir.join("base.txt"), "base\n")?;
+    rodar_git_async(&gdir, &["add", "base.txt"]).await?;
+    rodar_git_async(
+        &gdir,
+        &[
+            "-c",
+            "user.name=Init",
+            "-c",
+            "user.email=init@local",
+            "commit",
+            "-m",
+            "base",
+        ],
+    )
+    .await?;
+
+    // #12: Arquivo literalmente chamado `*` (estável >= 120 s) NÃO puxa vizinho instável (< 120 s).
+    std::fs::write(gdir.join("*"), "estrela-estavel\n")?;
+    let _ = filetime_retroceder_5min(&gdir.join("*"))?;
+    std::fs::write(gdir.join("vizinho-instavel.txt"), "digitando-agora\n")?;
+    let agora_s = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let res_lit = executar_orq_envio(&gdir, "", "main", None, agora_s).await?;
+    assert!(res_lit.commit_sha.is_some());
+    assert_eq!(res_lit.arquivos_enviados, vec!["*".to_owned()]);
+    assert_eq!(
+        res_lit.aguardando_estabilidade,
+        vec!["vizinho-instavel.txt".to_owned()]
+    );
+    let arqs_commit =
+        rodar_git_async(&gdir, &["show", "--name-only", "--pretty=format:", "HEAD"]).await?;
+    assert!(arqs_commit.lines().any(|l| l.trim() == "*"));
+    assert!(!arqs_commit.contains("vizinho-instavel.txt"));
+
+    // #11: Remotos com IP privado, loopback, CGNAT, link-local, IPv6-mapped e host interno são
+    // recusados antes de invocar git fetch/push.
+    for url_ruim in [
+        "https://127.0.0.1/org/repo.git",
+        "http://127.0.0.1:8080/org/repo.git",
+        "https://10.0.0.5/org/repo.git",
+        "https://192.168.1.1/org/repo.git",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/org/repo.git",
+        "https://[::1]/org/repo.git",
+        "https://[::ffff:127.0.0.1]/org/repo.git",
+        "https://localhost/org/repo.git",
+        "https://intranet/org/repo.git",
+    ] {
+        let r = executar_orq_envio_com_modo(
+            &gdir,
+            url_ruim,
+            "main",
+            None,
+            ModoIntegracaoOrqEnvio::FfOnly,
+            agora_s + 5,
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "URL privada/interna deveria ser recusada: {url_ruim}"
+        );
+    }
+
+    // #11 DNS rebinding: se o DNS retornar qualquer IP privado misturado, recusa imediatamente;
+    // se retornar apenas IP público, resolve UMA única vez e o proxy pinado conecta no IP fixado.
+    struct DnsRebind {
+        respostas: Vec<Vec<std::net::IpAddr>>,
+        chamadas: AtomicUsize,
+    }
+    impl nucleo_fundacao::ssrf::ResolvedorDns for DnsRebind {
+        fn resolver<'a>(
+            &'a self,
+            _host: &'a str,
+            porta: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Recusa>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let i = self.chamadas.fetch_add(1, Ordering::SeqCst);
+            let ips = self
+                .respostas
+                .get(i)
+                .or_else(|| self.respostas.last())
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move {
+                Ok(ips
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, porta))
+                    .collect())
+            })
+        }
+    }
+    struct ConectorPinadoEspiao {
+        porta_local: u16,
+        ips_vistos: Mutex<Vec<std::net::SocketAddr>>,
+    }
+    impl nucleo_nuvem_arquivos::github::ConectorTcpGit for ConectorPinadoEspiao {
+        fn conectar<'a>(
+            &'a self,
+            destino: &'a nucleo_fundacao::ssrf::DestinoPinado,
+            _timeout: std::time::Duration,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Box<dyn nucleo_fundacao::ssrf::FluxoHttp>, Recusa>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            if let Ok(mut g) = self.ips_vistos.lock() {
+                g.extend_from_slice(&destino.ips_fixados);
+            }
+            let p = self.porta_local;
+            Box::pin(async move {
+                let s = tokio::net::TcpStream::connect(("127.0.0.1", p))
+                    .await
+                    .map_err(|e| Recusa::indisponivel(format!("conectar espiao: {e}")))?;
+                Ok(Box::new(s) as Box<dyn nucleo_fundacao::ssrf::FluxoHttp>)
+            })
+        }
+    }
+
+    let raiz_http = tmp.path().join("http-pin");
+    let bare = raiz_http.join("remoto.git");
+    std::fs::create_dir_all(&bare)?;
+    rodar_git_async(&bare, &["init", "--bare", "-b", "main"]).await?;
+    rodar_git_async(&bare, &["config", "http.receivepack", "true"]).await?;
+    let (url_cru, srv_pin) = subir_servidor_git_http(raiz_http, None).await?;
+    let porta_pin = url::Url::parse(&url_cru)?.port().ok_or("porta")?;
+    let url_pin = format!("http://git-rebinding.publico.exemplo:{porta_pin}/remoto.git");
+
+    // 1) DNS com IP privado misturado é bloqueado antes de qualquer conexão TCP
+    let dns_misto = DnsRebind {
+        respostas: vec![vec![
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50)),
+        ]],
+        chamadas: AtomicUsize::new(0),
+    };
+    let con_misto = std::sync::Arc::new(ConectorPinadoEspiao {
+        porta_local: porta_pin,
+        ips_vistos: Mutex::new(Vec::new()),
+    });
+    let err_misto = nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
+        &gdir,
+        &url_pin,
+        "main",
+        None,
+        ModoIntegracaoOrqEnvio::FfOnly,
+        agora_s + 10,
+        &dns_misto,
+        std::sync::Arc::clone(&con_misto)
+            as std::sync::Arc<dyn nucleo_nuvem_arquivos::github::ConectorTcpGit>,
+    )
+    .await;
+    assert!(
+        err_misto.is_err(),
+        "DNS com IP privado misturado deve falhar"
+    );
+    assert!(con_misto.ips_vistos.lock().map_err(|_| "lock")?.is_empty());
+
+    // 2) DNS que mudaria para 127.0.0.1 na 2ª consulta: resolve só 1 vez e o proxy usa 93.184.216.34!
+    let dns_ok = DnsRebind {
+        respostas: vec![
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))],
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))],
+        ],
+        chamadas: AtomicUsize::new(0),
+    };
+    let con_ok = std::sync::Arc::new(ConectorPinadoEspiao {
+        porta_local: porta_pin,
+        ips_vistos: Mutex::new(Vec::new()),
+    });
+    let res_pin = nucleo_nuvem_arquivos::github::executar_orq_envio_com_transporte(
+        &gdir,
+        &url_pin,
+        "main",
+        None,
+        ModoIntegracaoOrqEnvio::FfOnly,
+        agora_s + 20,
+        &dns_ok,
+        std::sync::Arc::clone(&con_ok)
+            as std::sync::Arc<dyn nucleo_nuvem_arquivos::github::ConectorTcpGit>,
+    )
+    .await?;
+    assert!(res_pin.enviado_ao_remoto);
+    assert_eq!(
+        dns_ok.chamadas.load(Ordering::SeqCst),
+        1,
+        "DNS deve ser resolvido uma única vez por operação (imune a DNS rebinding)"
+    );
+    let ips_usados = con_ok.ips_vistos.lock().map_err(|_| "lock")?.clone();
+    assert!(!ips_usados.is_empty());
+    assert!(
+        ips_usados
+            .iter()
+            .all(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))),
+        "proxy deve conectar exclusivamente ao IP público pinado: {ips_usados:?}"
+    );
+    srv_pin.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn orq_envio_producao_recusa_http_em_texto_claro() -> Res {
+    use nucleo_nuvem_arquivos::github::{ModoIntegracaoOrqEnvio, executar_orq_envio_com_modo};
+
+    let tmp = tempfile::tempdir()?;
+    let gdir = tmp.path().join("area_http");
+    std::fs::create_dir_all(&gdir)?;
+    rodar_git_async(&gdir, &["init", "-b", "main"]).await?;
+
+    let arq = gdir.join("nota.txt");
+    std::fs::write(&arq, "conteudo\n")?;
+    let _ = filetime_retroceder_5min(&arq)?;
+    let agora_s = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let token_segredo = "ghp_segredo_http_nao_enviar_123456";
+    let err = match executar_orq_envio_com_modo(
+        &gdir,
+        "http://github.com/org/repo.git",
+        "main",
+        Some(token_segredo),
+        ModoIntegracaoOrqEnvio::FfOnly,
+        agora_s,
+    )
+    .await
+    {
+        Ok(_) => return Err("http:// deve ser recusado em produção".into()),
+        Err(e) => e,
+    };
+
+    assert_eq!(
+        err.status, 400,
+        "http:// deve retornar Recusa::entrada_invalida (400): {err:?}"
+    );
+    assert!(
+        err.mensagem.contains("https://"),
+        "mensagem deve explicar exigência de https://: {}",
+        err.mensagem
+    );
+    assert!(
+        !err.mensagem.contains(token_segredo),
+        "erro não pode vazar token: {}",
+        err.mensagem
+    );
     Ok(())
 }

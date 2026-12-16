@@ -63,8 +63,21 @@ impl ConectorTransporte for ConectorLocal {
     }
 }
 
-/// Servidor de teste: guarda cada requisição crua; `/volta` responde 302, o resto devolve JSON
-/// com o `Authorization` recebido.
+fn escapar_u00xx_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str(r"\u0022"),
+            '\\' => out.push_str(r"\u005c"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Servidor de teste: guarda cada requisição crua; `/volta` responde 302, rotas específicas
+/// testam variantes de escape JSON / `text/plain`, e o resto devolve JSON com o `Authorization`
+/// recebido.
 async fn servidor() -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let porta = l.local_addr().unwrap().port();
@@ -82,6 +95,39 @@ async fn servidor() -> (u16, Arc<Mutex<Vec<String>>>) {
                     .to_owned();
                 let resp = if req.starts_with("GET /volta ") {
                     "HTTP/1.1 302 Found\r\nLocation: https://outro.exemplo.net/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else if req.starts_with("GET /json-u0022 ") {
+                    let esc = escapar_u00xx_json(&auth);
+                    let corpo = format!(r#"{{"ok":true,"eco":"{esc}"}}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                        corpo.len()
+                    )
+                } else if req.starts_with("GET /json-chave ") {
+                    let corpo = json!({ auth.clone(): auth }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                        corpo.len()
+                    )
+                } else if req.starts_with("GET /text-plain ") {
+                    let corpo = format!("eco={auth}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                        corpo.len()
+                    )
+                } else if req.starts_with("GET /text-json-escapado ") {
+                    let json_literal = json!({ "eco": auth }).to_string();
+                    let corpo = format!("log={json_literal}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                        corpo.len()
+                    )
+                } else if req.starts_with("GET /text-json-valido-u0022 ") {
+                    let esc = escapar_u00xx_json(&auth);
+                    let corpo = format!(r#"{{"ok":true,"eco":"{esc}"}}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                        corpo.len()
+                    )
                 } else {
                     let corpo = json!({ "ok": true, "eco": auth }).to_string();
                     format!(
@@ -134,6 +180,10 @@ struct Amb {
 }
 
 async fn amb(com_transporte: bool, alvos: &[&str]) -> Amb {
+    amb_com_valor(com_transporte, VALOR, alvos).await
+}
+
+async fn amb_com_valor(com_transporte: bool, valor_chave: &str, alvos: &[&str]) -> Amb {
     let dir = TempDir::new().unwrap();
     let conj = abrir_conjunto_bancos(dir.path()).await.unwrap();
     let n = conj.nucleo.pool.clone();
@@ -186,7 +236,7 @@ async fn amb(com_transporte: bool, alvos: &[&str]) -> Amb {
                 escopo: EscopoChaveC5::Pessoal,
                 dono_ou_app_id: Some(PESSOA_ANA.into()),
                 cofre_id: "cofre-ana".into(),
-                valor: VALOR.into(),
+                valor: valor_chave.into(),
                 servico: "exemplo".into(),
                 finalidade: "teste".into(),
                 expira_em: None,
@@ -499,4 +549,161 @@ async fn processo_so_com_uso_processo_e_auditado() {
     assert_eq!(resultados, vec!["negada", "resolvida", "negada"]);
     assert!(linhas[1].1.contains("processo:gh"), "{}", linhas[1].1);
     assert!(linhas.iter().all(|l| !l.1.contains(VALOR)));
+}
+
+#[tokio::test]
+async fn segredo_com_aspas_e_barra_nao_vaza_em_json_ou_text_plain() {
+    let seg = r#"segredo-"com"-barra\e-aspas"#;
+    let a = amb_com_valor(true, seg, &["https://api.exemplo.com"]).await;
+
+    // 1. JSON padrão (`\"` e `\\` escapados no payload HTTP) não vaza em `dados` (valor e chave).
+    let r_json = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/json-chave"),
+        )
+        .await
+        .unwrap();
+    let txt_json = r_json.to_string();
+    assert!(!txt_json.contains(seg), "vazou em dados: {txt_json}");
+    assert!(
+        txt_json.contains("[SEGREDO_REDIGIDO:API_EXEMPLO]"),
+        "{txt_json}"
+    );
+
+    // 2. JSON com escapes Unicode (`\u0022` e `\u005c`) não vaza em `dados`.
+    let r_u = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/json-u0022"),
+        )
+        .await
+        .unwrap();
+    let txt_u = r_u.to_string();
+    assert!(!txt_u.contains(seg), "vazou com \\u0022/\\u005c: {txt_u}");
+    assert_eq!(r_u["dados"]["eco"], "Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]");
+
+    // 3a. `text/plain` cru com `"` e `\` é redigido em `corpo`.
+    let r_txt = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/text-plain"),
+        )
+        .await
+        .unwrap();
+    let corpo_txt = r_txt["corpo"].as_str().unwrap();
+    assert!(!corpo_txt.contains(seg), "vazou em text/plain: {corpo_txt}");
+    assert_eq!(corpo_txt, "eco=Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]");
+
+    // 3b. `text/plain` não-JSON contendo trecho JSON-escapado é redigido em `corpo`.
+    let r_txt_esc = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/text-json-escapado"),
+        )
+        .await
+        .unwrap();
+    let corpo_esc = r_txt_esc["corpo"].as_str().unwrap();
+    assert!(!corpo_esc.contains(seg), "vazou cru: {corpo_esc}");
+    assert!(
+        !corpo_esc.contains(r#"segredo-\"com\"-barra\\e-aspas"#),
+        "vazou JSON-escapado em text/plain: {corpo_esc}"
+    );
+    assert!(
+        corpo_esc.contains("[SEGREDO_REDIGIDO:API_EXEMPLO]"),
+        "{corpo_esc}"
+    );
+
+    // 3c. `text/plain` que na verdade é JSON válido com `\u0022`/`\u005c` também é redigido em `corpo`.
+    let r_txt_u = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/text-json-valido-u0022"),
+        )
+        .await
+        .unwrap();
+    let corpo_u = r_txt_u["corpo"].as_str().unwrap();
+    assert!(
+        !corpo_u.contains(seg),
+        "vazou em text/plain JSON: {corpo_u}"
+    );
+    assert!(
+        corpo_u.contains("Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]"),
+        "{corpo_u}"
+    );
+}
+
+#[tokio::test]
+async fn segredo_curto_5_bytes_em_orq_http_e_redigido_em_dados_e_corpo() {
+    let seg_curto = r#"ab"cd"#;
+    assert_eq!(seg_curto.len(), 5);
+    let a = amb_com_valor(true, seg_curto, &["https://api.exemplo.com"]).await;
+
+    // JSON (`application/json`) -> `dados`
+    let r_dados = a
+        .svc
+        .http_intermediado(&a.ana, &a.conv, pedido("https://api.exemplo.com/v1/eco"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r_dados["dados"]["eco"],
+        "Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]"
+    );
+    assert!(!r_dados.to_string().contains(seg_curto));
+
+    // JSON com `\u0022` -> `dados`
+    let r_u = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/json-u0022"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_u["dados"]["eco"], "Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]");
+    assert!(!r_u.to_string().contains(seg_curto));
+
+    // `text/plain` cru -> `corpo`
+    let r_corpo = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/text-plain"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_corpo["corpo"],
+        "eco=Bearer [SEGREDO_REDIGIDO:API_EXEMPLO]"
+    );
+
+    // `text/plain` com JSON escapado -> `corpo`
+    let r_corpo_esc = a
+        .svc
+        .http_intermediado(
+            &a.ana,
+            &a.conv,
+            pedido("https://api.exemplo.com/text-json-escapado"),
+        )
+        .await
+        .unwrap();
+    let corpo_esc = r_corpo_esc["corpo"].as_str().unwrap();
+    assert!(!corpo_esc.contains(seg_curto), "{corpo_esc}");
+    assert!(!corpo_esc.contains(r#"ab\"cd"#), "{corpo_esc}");
+    assert!(
+        corpo_esc.contains("[SEGREDO_REDIGIDO:API_EXEMPLO]"),
+        "{corpo_esc}"
+    );
 }

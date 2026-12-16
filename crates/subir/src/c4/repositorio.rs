@@ -3935,7 +3935,7 @@ impl RepositorioC4 {
     }
 
     /// E-mail, nome e papel da conta para a identidade assinada que o proxy manda ao app
-    /// (`C4-11.2` e o `x-ratoeira-identidade` da compatibilidade). `None` quando a conta não
+    /// (`C4-11.2` e o cabeçalho de identidade de compatibilidade dos apps). `None` quando a conta não
     /// existe ou não está `ativa`.
     pub async fn conta_para_identidade(
         &self,

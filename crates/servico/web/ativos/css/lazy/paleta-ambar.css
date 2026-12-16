@@ -56,16 +56,17 @@
 :root[data-paleta="ambar"] .appic-p.t4 { background: #431407; color: #fdba74; border-color: #7c2d12; }
 :root[data-paleta="ambar"] .vis-img-palco[data-fundo-img="xadrez"] { background-color: #1f1f1c; background-image: conic-gradient(#2c2c27 90deg, transparent 90deg 180deg, #2c2c27 180deg 270deg, transparent 270deg); }
 :root[data-paleta="ambar"][data-tema] { --syn-kw: #d4a8ff; --syn-tag: #ff9188; --syn-attr: #f6c16b; --syn-str: #7ee0a8; --syn-num: #79d8f5; --syn-fn: #8ec5ff; --syn-type: #6de0d8; --syn-prop: #a5d2ff; --syn-var: #ff9ed0; --syn-com: #a5a7ad; --syn-meta: #e0b3ff; }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ouro { background: linear-gradient(#261c0c 0 84%, #191105 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-magenta { background: linear-gradient(#291821 0 84%, #1b0e15 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-esmeralda { background: linear-gradient(#0f2319 0 84%, #07160f 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-roxo { background: linear-gradient(#201b2b 0 84%, #14101d 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ciano { background: linear-gradient(#0b212a 0 84%, #05151c 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-menta { background: linear-gradient(#0e221f 0 84%, #071613 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-laranja { background: linear-gradient(#2a1a10 0 84%, #1c0f08 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-violeta { background: linear-gradient(#241928 0 84%, #170f1b 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ardosia { background: linear-gradient(#181f25 0 84%, #0e1318 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-coral { background: linear-gradient(#2c1817 0 84%, #1d0e0d 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-azul { background: linear-gradient(#171e2d 0 84%, #0d121e 84% 100%); }
-:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-lavanda { background: linear-gradient(#1d1d28 0 84%, #12121b 84% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ouro { background: linear-gradient(#2b2110 0 62%, #1c150a 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-magenta { background: linear-gradient(#2e1222 0 62%, #1c0b15 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-esmeralda { background: linear-gradient(#0d281e 0 62%, #071a13 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-roxo { background: linear-gradient(#1e1535 0 62%, #130d24 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ciano { background: linear-gradient(#0d2233 0 62%, #071522 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-menta { background: linear-gradient(#0d2624 0 62%, #071917 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-laranja { background: linear-gradient(#2e180b 0 62%, #1d0f06 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-violeta { background: linear-gradient(#231233 0 62%, #160b21 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ardosia { background: linear-gradient(#1b222c 0 62%, #11161d 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-coral { background: linear-gradient(#301018 0 62%, #1f090f 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-azul { background: linear-gradient(#101d36 0 62%, #0a1224 62% 100%); }
+:root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-lavanda { background: linear-gradient(#1b1330 0 62%, #110b20 62% 100%); }
 :root[data-paleta="ambar"][data-tema] { --ansi-0: #ecebe8; --ansi-1: #df2e40; --ansi-2: #29c090; --ansi-3: #fcc447; --ansi-4: #8db7ff; --ansi-5: #d9a0f5; --ansi-6: #7bd6df; --ansi-7: #cfcdcb; --ansi-8: #a5a4a2; --ansi-9: #ffb3aa; --ansi-10: #9ee3b3; --ansi-11: #f6d419; --ansi-12: #adcaff; --ansi-13: #e5b8fa; --ansi-14: #9ce6ed; --ansi-15: #ffffff; }
+:root[data-paleta="ambar"] .sim-ag[data-sim-agente="claude"][data-sim-fonte="oficial"] { color: #e08c70; }

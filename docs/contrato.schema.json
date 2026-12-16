@@ -35,7 +35,8 @@
     "perfil.login_cancelar":{ "muda_estado": true,  "dados": "#/$defs/cmd_perfil_login_ref",     "resultado": "#/$defs/res_perfil_login_cancelar" },
     "perfil.conferir":      { "muda_estado": false, "dados": "#/$defs/cmd_perfil_conferir",      "resultado": "#/$defs/res_perfil_conferir" },
     "perfil.importar":      { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_importar",      "resultado": "#/$defs/res_perfil_importar" },
-    "revisor.perguntar":    { "muda_estado": false, "dados": "#/$defs/cmd_revisor_perguntar",    "resultado": "#/$defs/res_revisor_perguntar" }
+    "revisor.perguntar":    { "muda_estado": false, "dados": "#/$defs/cmd_revisor_perguntar",    "resultado": "#/$defs/res_revisor_perguntar" },
+    "cli.login":            { "muda_estado": false, "dados": "#/$defs/cmd_cli_login",            "resultado": "#/$defs/res_cli_login" }
   },
 
   "x-pedidos-do-no": {
@@ -46,7 +47,8 @@
     "chave.resolver":          { "dados": "#/$defs/ped_chave_resolver",          "retorno": "#/$defs/ret_chave_resolver" },
     "repasse.abrir":           { "dados": "#/$defs/ped_repasse_abrir",           "retorno": "#/$defs/ret_repasse_abrir" },
     "repasse.ler":             { "dados": "#/$defs/ped_repasse_ler",             "retorno": "#/$defs/ret_repasse_ler" },
-    "repasse.cancelar":        { "dados": "#/$defs/ped_repasse_cancelar",        "retorno": "#/$defs/vazio" }
+    "repasse.cancelar":        { "dados": "#/$defs/ped_repasse_cancelar",        "retorno": "#/$defs/vazio" },
+    "credencial_cli.obter":    { "dados": "#/$defs/ped_credencial_cli_obter",    "retorno": "#/$defs/ret_credencial_cli_obter" }
   },
 
   "x-eventos": {
@@ -1042,7 +1044,20 @@
         "rede": { "$ref": "#/$defs/rede_no" },
         "revisao_contrato": { "type": "integer", "minimum": 1, "description": "Revisão 11: revisão do contrato anunciada pelo nó dentro da versão 1" },
         "recursos": { "type": "array", "items": { "type": "string" }, "description": "Revisão 8+: recursos opcionais que este nó aceita (ex.: sessao.anexo_gravar, repasse). Ausente = nenhum" },
-        "carga": { "$ref": "#/$defs/carga_no" }
+        "carga": { "$ref": "#/$defs/carga_no" },
+        "logins_cli": {
+          "description": "Leo #5933: login das CLIs dos agentes, conferido no nó como o usuário do motor (também no sinal de vida). Nunca traz token nem saída de comando.",
+          "type": "object",
+          "properties": {
+            "conferido_em": { "type": ["integer", "null"] },
+            "clis": { "type": "array", "items": { "type": "object", "required": ["cli", "estado", "desde"], "properties": {
+              "cli": { "type": "string" },
+              "estado": { "enum": ["ok", "pendente", "nao_instalada", "indeterminado"] },
+              "motivo": { "enum": ["sem_login", "sem_escopo_repo", "git_sem_credencial"] },
+              "conta": { "type": "string" },
+              "desde": { "type": "integer" } } } }
+          }
+        }
       }
     },
     "prioridade_envio": { "enum": ["normal", "furar_fila", "entrar_ja"] },
@@ -1216,9 +1231,14 @@
         "cpu_pct": { "type": "number", "minimum": 0, "maximum": 100 },
         "mem_total_bytes": { "type": "integer", "minimum": 0 },
         "mem_disponivel_bytes": { "type": "integer", "minimum": 0 },
+        "ram_pct": { "type": "number", "minimum": 0, "maximum": 100 },
         "psi_cpu_some10": { "type": "number", "minimum": 0 },
         "psi_mem_some10": { "type": "number", "minimum": 0 },
+        "disco_total_bytes": { "type": "integer", "minimum": 0 },
         "disco_livre_bytes": { "type": "integer", "minimum": 0 },
+        "disco_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "rede_rx_bps": { "type": "integer", "minimum": 0 },
+        "rede_tx_bps": { "type": "integer", "minimum": 0 },
         "fila_local": { "type": "integer", "minimum": 0 },
         "tetos": { "type": "object", "required": ["sessoes_acordadas", "memoria_no_mb"], "properties": {
           "sessoes_acordadas": { "type": "integer", "minimum": 0 },
@@ -1434,6 +1454,43 @@
       "required": ["codigo"],
       "properties": {
         "codigo": { "type": "string", "minLength": 1, "maxLength": 2048 }
+      }
+    },
+    "cmd_cli_login": {
+      "description": "Leo #5933: login de CLI do nó com o token do cofre. O token não vem aqui: o nó o pede por credencial_cli.obter com o bilhete de uso único.",
+      "type": "object",
+      "required": ["cli", "bilhete"],
+      "properties": {
+        "cli": { "enum": ["github"] },
+        "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
+      }
+    },
+    "res_cli_login": {
+      "type": "object",
+      "required": ["cli", "feito"],
+      "properties": {
+        "cli": { "type": "string" },
+        "feito": { "type": "boolean" },
+        "estado": { "enum": ["ok", "pendente", "nao_instalada", "indeterminado"] },
+        "motivo": { "enum": ["sem_login", "sem_escopo_repo", "git_sem_credencial"] },
+        "falha": { "enum": ["gh_ausente", "gh_recusou_token", "token_sem_escopo", "setup_git_falhou", "interno"] },
+        "conta": { "type": "string" }
+      }
+    },
+    "ped_credencial_cli_obter": {
+      "description": "Leo #5933: o nó pede o token do cofre que o servidor separou para um cli.login (bilhete de uso único, 2 min).",
+      "type": "object",
+      "required": ["cli", "bilhete"],
+      "properties": {
+        "cli": { "enum": ["github"] },
+        "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
+      }
+    },
+    "ret_credencial_cli_obter": {
+      "type": "object",
+      "required": ["segredo"],
+      "properties": {
+        "segredo": { "type": "string", "minLength": 20, "maxLength": 512 }
       }
     },
     "ped_credencial_agente_obter": {

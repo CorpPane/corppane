@@ -2025,6 +2025,7 @@ pub struct RedatorSegredos {
     nomes: Vec<String>,
     entradas: Vec<EntradaRedacao>,
     tem_espaco_em_segredo: bool,
+    min_padrao_bytes: Option<usize>,
     automato: OnceLock<AutomatoAc>,
 }
 
@@ -2034,6 +2035,7 @@ impl Clone for RedatorSegredos {
             nomes: self.nomes.clone(),
             entradas: self.entradas.clone(),
             tem_espaco_em_segredo: self.tem_espaco_em_segredo,
+            min_padrao_bytes: self.min_padrao_bytes,
             automato: OnceLock::new(),
         }
     }
@@ -2107,16 +2109,55 @@ fn construir_visao_percent_decodificada(
     (dec, dec_ini, dec_fim)
 }
 
+fn json_escapado_sem_aspas(valor: &str) -> Option<Zeroizing<String>> {
+    let serializado = Zeroizing::new(serde_json::to_string(valor).ok()?);
+    let interno = serializado.strip_prefix('"')?.strip_suffix('"')?;
+    if interno == valor {
+        None
+    } else {
+        Some(Zeroizing::new(interno.to_owned()))
+    }
+}
+
 impl RedatorSegredos {
     pub fn novo() -> Self {
         Self::default()
     }
 
-    /// Registra um segredo resolvido (`>= 8` bytes) e suas fatias Base64 nos 3 offsets (padrão e
-    /// URL-safe). Variantes percent-encoded (inclusive caixa mista e `/` crua) e intercalações
-    /// `M-73`/controle são cobertas diretamente na passagem de redação.
+    /// Registra um segredo resolvido (`>= 8` bytes), sua forma JSON-escapada (sem aspas externas)
+    /// e suas fatias Base64 nos 3 offsets (padrão e URL-safe). Variantes percent-encoded
+    /// (inclusive caixa mista e `/` crua) e intercalações `M-73`/controle são cobertas diretamente na
+    /// passagem de redação.
     pub fn registrar(&mut self, nome: &str, valor: &str) {
-        if valor.len() < MIN_BYTES_REDACAO_SEGREDO {
+        self.registrar_com_minimo(
+            nome,
+            valor,
+            MIN_BYTES_REDACAO_SEGREDO,
+            MIN_BYTES_REDACAO_SEGREDO,
+        );
+    }
+
+    /// Registra também segredos curtos (`1..=7` bytes) para contextos pontuais de saída única
+    /// (como `orq.http`), mantendo `min_chars = MIN_BYTES_REDACAO_SEGREDO` nas fatias Base64 para
+    /// evitar falsos positivos curtos.
+    pub fn registrar_incluso_curto(&mut self, nome: &str, valor: &str) {
+        self.registrar_com_minimo(
+            nome,
+            valor,
+            VALOR_CHAVE_MIN_BYTES,
+            MIN_BYTES_REDACAO_SEGREDO,
+        );
+    }
+
+    fn registrar_com_minimo(
+        &mut self,
+        nome: &str,
+        valor: &str,
+        min_bytes: usize,
+        min_base64: usize,
+    ) {
+        let min_bytes = min_bytes.max(VALOR_CHAVE_MIN_BYTES);
+        if valor.len() < min_bytes {
             return;
         }
         let rotulo = if nome_chave_valido_lexico(nome) {
@@ -2144,18 +2185,20 @@ impl RedatorSegredos {
                     .filter(|&c| !eh_char_intercalacao_redacao(c))
                     .collect::<String>(),
             );
-            if norm_seg.len() >= MIN_BYTES_REDACAO_SEGREDO {
+            if norm_seg.len() >= min_bytes {
                 variantes.push(norm_seg);
             }
         }
-        variantes.extend(base64_variantes_3_offsets(
-            valor.as_bytes(),
-            MIN_BYTES_REDACAO_SEGREDO,
-        ));
+        if let Some(json_escapado) = json_escapado_sem_aspas(valor)
+            && json_escapado.len() >= min_bytes
+        {
+            variantes.push(json_escapado);
+        }
+        variantes.extend(base64_variantes_3_offsets(valor.as_bytes(), min_base64));
 
         let mut mudou = false;
         for var in variantes {
-            if var.len() < MIN_BYTES_REDACAO_SEGREDO {
+            if var.len() < min_bytes {
                 continue;
             }
             if !self
@@ -2163,6 +2206,9 @@ impl RedatorSegredos {
                 .iter()
                 .any(|e| e.padrao.as_str() == var.as_str())
             {
+                let comp = var.len();
+                self.min_padrao_bytes =
+                    Some(self.min_padrao_bytes.map_or(comp, |atual| atual.min(comp)));
                 self.entradas.push(EntradaRedacao {
                     nome_idx,
                     padrao: var,
@@ -2183,7 +2229,10 @@ impl RedatorSegredos {
     /// Redige um texto em passada única sem cascata (fundindo intervalos sobrepostos),
     /// retornando `Cow::Borrowed` (0 alocações) em miss.
     pub fn redigir_texto_cow<'a>(&self, texto: &'a str) -> Cow<'a, str> {
-        if self.entradas.is_empty() || texto.len() < MIN_BYTES_REDACAO_SEGREDO {
+        let Some(min_bytes) = self.min_padrao_bytes else {
+            return Cow::Borrowed(texto);
+        };
+        if self.entradas.is_empty() || texto.len() < min_bytes {
             return Cow::Borrowed(texto);
         }
 

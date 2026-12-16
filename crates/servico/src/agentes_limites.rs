@@ -160,12 +160,17 @@ pub fn comparar_por_estrategia(
             .then_with(|| a.posicao.cmp(&b.posicao))
             .then_with(|| a_id.cmp(b_id)),
         EstrategiaFila::RenovaPrimeiro => {
+            //  : sai da conta em >= 95% (5h ou semanal); se nenhuma estiver
+            // abaixo de 95%, todas voltam a competir pela ordem normal (fallback automático).
+            let a_acima_95 = u5a >= 95.0 || usa >= 95.0;
+            let b_acima_95 = u5b >= 95.0 || usb >= 95.0;
             let vsa_k = vsa.unwrap_or(i64::MAX);
             let vsb_k = vsb.unwrap_or(i64::MAX);
             let v5a_k = v5a.unwrap_or(i64::MAX);
             let v5b_k = v5b.unwrap_or(i64::MAX);
-            vsa_k
-                .cmp(&vsb_k)
+            a_acima_95
+                .cmp(&b_acima_95)
+                .then_with(|| vsa_k.cmp(&vsb_k))
                 .then_with(|| v5a_k.cmp(&v5b_k))
                 .then_with(|| uso_b.total_cmp(&uso_a))
                 .then_with(|| a.posicao.cmp(&b.posicao))
@@ -1084,6 +1089,312 @@ async fn reconciliar_leitura_uso(
         if antecipadas > 0 {
             srv.agentes.acordar_esperas.notify_one();
         }
+    }
+
+    // : histórico semanal por conta e grupo (pico de uso).
+    if let Some(semana_fim) = vs.filter(|&v| v > 0) {
+        let _ = sqlx::query(
+            "INSERT INTO agentes_cotas_semanas \
+                (conta_id, provedor, grupo_cota, semana_fim, pico_uso_pct, atualizado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (conta_id, provedor, grupo_cota, semana_fim) DO UPDATE SET \
+                pico_uso_pct = MAX(agentes_cotas_semanas.pico_uso_pct, excluded.pico_uso_pct), \
+                atualizado_em = excluded.atualizado_em",
+        )
+        .bind(&conta.conta_id)
+        .bind(&conta.provedor)
+        .bind(grupo_cota)
+        .bind(semana_fim)
+        .bind(us)
+        .bind(agora)
+        .execute(pool)
+        .await;
+    }
+
+    // : sino em 80% e 95% da semana, uma vez por janela e conta.
+    if us >= 80.0 {
+        let janela_ts = vs.unwrap_or_else(|| agora - (agora % 604_800));
+        disparar_aviso_semanal_pct(srv, conta, grupo_cota, us, janela_ts, agora).await;
+    }
+}
+
+async fn destinatarios_aviso_conta(
+    pool: &SqlitePool,
+    escopo_conta: &str,
+    dono_pessoa: Option<&str>,
+) -> Vec<String> {
+    if escopo_conta == "pessoal" {
+        return dono_pessoa.map(|p| vec![p.to_owned()]).unwrap_or_default();
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT pessoa FROM auth_contas \
+          WHERE papel = 'admin' AND estado = 'ativa' AND escopo_acesso = 'completo'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// Normaliza timestamp de renovação ao minuto (em segundos Unix) para evitar
+/// avisos duplicados quando provedores oscilam alguns segundos no `volta_em`.
+fn normalizar_volta_minuto(volta_em: i64) -> i64 {
+    (volta_em / 60) * 60
+}
+
+async fn disparar_aviso_semanal_pct(
+    srv: &Srv,
+    conta: &ContaLimiteInfo,
+    grupo_cota: &str,
+    uso_semanal_pct: f64,
+    volta_em: i64,
+    agora: i64,
+) {
+    let pool = srv.banco.pool_nucleo();
+    let volta_norm = normalizar_volta_minuto(volta_em);
+    let marca = if uso_semanal_pct >= 95.0 { 95 } else { 80 };
+    if marca == 95 {
+        // Se pulou direto de <80% para >=95%, marca 80 como já superada nesta janela.
+        let _ = sqlx::query(
+            "INSERT INTO agentes_cotas_avisos \
+                (conta_id, provedor, grupo_cota, janela, marca, volta_em, enviado_em) \
+             VALUES (?1, ?2, ?3, 'semanal', 80, ?4, ?5) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&conta.conta_id)
+        .bind(&conta.provedor)
+        .bind(grupo_cota)
+        .bind(volta_norm)
+        .bind(agora)
+        .execute(pool)
+        .await;
+    }
+    let inseriu: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO agentes_cotas_avisos \
+            (conta_id, provedor, grupo_cota, janela, marca, volta_em, enviado_em) \
+         VALUES (?1, ?2, ?3, 'semanal', ?4, ?5, ?6) \
+         ON CONFLICT DO NOTHING \
+         RETURNING id",
+    )
+    .bind(&conta.conta_id)
+    .bind(&conta.provedor)
+    .bind(grupo_cota)
+    .bind(marca)
+    .bind(volta_norm)
+    .bind(agora)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if inseriu.is_none() {
+        return;
+    }
+    let gravidade = if marca >= 95 { "alto" } else { "aviso" };
+    let nome = if conta.apelido.is_empty() {
+        conta.conta_id.as_str()
+    } else {
+        conta.apelido.as_str()
+    };
+    let titulo = if marca >= 95 {
+        format!(
+            "{nome} ({}) chegou a {:.0}% da cota semanal",
+            conta.provedor, uso_semanal_pct
+        )
+    } else {
+        format!("{nome} ({}) passou de 80% da cota semanal", conta.provedor)
+    };
+    let detalhe = format!(
+        "Grupo {grupo_cota} com {:.0}% usado na janela semanal.",
+        uso_semanal_pct
+    );
+    let chave = format!(
+        "cota_semanal_{marca}:{}:{}:{grupo_cota}:{volta_norm}",
+        conta.provedor, conta.conta_id
+    );
+    for dest in
+        destinatarios_aviso_conta(pool, &conta.escopo_conta, conta.dono_pessoa.as_deref()).await
+    {
+        emitir_aviso_dedup(
+            srv,
+            &dest,
+            "sistema",
+            "cotas_consumo",
+            &chave,
+            gravidade,
+            &titulo,
+            &detalhe,
+            "/config/agentes",
+            7 * 86_400,
+        )
+        .await;
+    }
+}
+
+/// : aviso de sobra a 24 h da renovação com >= 30% sem usar, uma vez por semana da conta.
+pub async fn verificar_avisos_sobra_24h(srv: &Srv) {
+    let pool = srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let teto_24h = agora + 86_400;
+    type Sobra24hRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        f64,
+        i64,
+    );
+    let linhas: Vec<Sobra24hRow> = sqlx::query_as(
+        "SELECT q.conta_id, q.provedor, c.escopo_conta, c.dono_pessoa, c.apelido, \
+                    q.grupo_cota, q.uso_semanal_pct, q.volta_semanal_em \
+               FROM agentes_cotas_estado q \
+               JOIN agentes_contas c ON c.conta_id = q.conta_id \
+              WHERE c.ciclo = 'vigente' \
+                AND c.estado_conta = 'ativa' \
+                AND q.volta_semanal_em IS NOT NULL \
+                AND q.volta_semanal_em > ?1 \
+                AND q.volta_semanal_em <= ?2 \
+                AND q.uso_semanal_pct <= 70.0",
+    )
+    .bind(agora)
+    .bind(teto_24h)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for (conta_id, provedor, escopo_conta, dono_pessoa, apelido, grupo_cota, us, vs) in linhas {
+        let vs_norm = normalizar_volta_minuto(vs);
+        let inseriu: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO agentes_cotas_avisos \
+                (conta_id, provedor, grupo_cota, janela, marca, volta_em, enviado_em) \
+             VALUES (?1, ?2, ?3, 'sobra_24h', 0, ?4, ?5) \
+             ON CONFLICT DO NOTHING \
+             RETURNING id",
+        )
+        .bind(&conta_id)
+        .bind(&provedor)
+        .bind(&grupo_cota)
+        .bind(vs_norm)
+        .bind(agora)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if inseriu.is_none() {
+            continue;
+        }
+        let sobra = (100.0 - us).clamp(0.0, 100.0);
+        let horas = ((vs - agora) as f64 / 3600.0).ceil().max(1.0) as i64;
+        let nome = if apelido.is_empty() {
+            conta_id.as_str()
+        } else {
+            apelido.as_str()
+        };
+        let titulo = format!("{nome} ({provedor}) renova em {horas} h com {sobra:.0}% sem usar");
+        let detalhe = format!(
+            "Grupo {grupo_cota} com apenas {us:.0}% usado e renovação semanal em menos de 24 h."
+        );
+        let chave = format!("cota_sobra_24h:{provedor}:{conta_id}:{grupo_cota}:{vs_norm}");
+        for dest in destinatarios_aviso_conta(pool, &escopo_conta, dono_pessoa.as_deref()).await {
+            emitir_aviso_dedup(
+                srv,
+                &dest,
+                "sistema",
+                "cotas_consumo",
+                &chave,
+                "aviso",
+                &titulo,
+                &detalhe,
+                "/config/agentes",
+                7 * 86_400,
+            )
+            .await;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrevisaoSobraGrupo {
+    pub ritmo_pct: Option<f64>,
+    pub previsao_fim_em: Option<i64>,
+    pub sobra_atual_pct: Option<f64>,
+    pub sobra_prevista_pct: Option<f64>,
+    pub destaque_sobra: Option<&'static str>,
+}
+
+/// Calcula ritmo da janela semanal, previsão de fim no ritmo atual, sobra e destaque
+/// ("agora" <= 24 h com >= 15% sem usar; "logo" <= 72 h com >= 30% sem usar), no molde do
+/// Consumo antigo (`lib/regras.mjs`).
+pub fn calcular_previsao_e_sobra(
+    uso_semanal_pct: f64,
+    volta_semanal_em: Option<i64>,
+    ate_em: i64,
+    agora: i64,
+    estado_conta: &str,
+) -> PrevisaoSobraGrupo {
+    let Some(volta) = volta_semanal_em.filter(|&v| v > agora) else {
+        return PrevisaoSobraGrupo {
+            ritmo_pct: None,
+            previsao_fim_em: None,
+            sobra_atual_pct: None,
+            sobra_prevista_pct: None,
+            destaque_sobra: None,
+        };
+    };
+    if estado_conta != "ativa" {
+        return PrevisaoSobraGrupo {
+            ritmo_pct: None,
+            previsao_fim_em: None,
+            sobra_atual_pct: None,
+            sobra_prevista_pct: None,
+            destaque_sobra: None,
+        };
+    }
+    let duracao = DURACAO_JANELA_SEMANAL_S;
+    let uso = uso_semanal_pct.clamp(0.0, 100.0);
+    let sobra_atual = (100.0 - uso).max(0.0);
+    let faltam = (volta - agora) as f64;
+    let decorrido = (ate_em as f64) - ((volta as f64) - duracao);
+    let ritmo_pct = if decorrido > 0.0 {
+        Some(((decorrido / duracao) * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    };
+
+    let previsao_fim_em = if uso >= 100.0 {
+        Some(ate_em)
+    } else if uso > 0.0 && decorrido >= 6.0 * 3600.0 {
+        let fim = (ate_em as f64) + ((100.0 - uso) / uso) * decorrido;
+        if fim < volta as f64 {
+            Some(fim.round() as i64)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let sobra_prevista_pct = if decorrido >= 6.0 * 3600.0 {
+        let proj = (uso * (duracao / decorrido)).min(100.0);
+        Some((100.0 - proj).max(0.0))
+    } else {
+        None
+    };
+
+    let destaque_sobra = if faltam <= 24.0 * 3600.0 && sobra_atual >= 15.0 {
+        Some("agora")
+    } else if faltam <= 72.0 * 3600.0 && sobra_atual >= 30.0 {
+        Some("logo")
+    } else {
+        None
+    };
+
+    PrevisaoSobraGrupo {
+        ritmo_pct,
+        previsao_fim_em,
+        sobra_atual_pct: Some(sobra_atual),
+        sobra_prevista_pct,
+        destaque_sobra,
     }
 }
 
@@ -3428,6 +3739,7 @@ pub(crate) async fn obter_limites_agentes(
                 && (matches!(eg.as_str(), "livre" | "aviso_80")
                     || (matches!(eg.as_str(), "limitado_5h" | "limitado_semanal")
                         && vef.is_some_and(|v| v <= agora)));
+            let prev = calcular_previsao_e_sobra(us, vs, med.max(agora), agora, &estado_conta);
             grupos_vistos.insert(gc.clone());
             grupos_json.push(json!({
                 "grupo_cota": gc,
@@ -3439,6 +3751,11 @@ pub(crate) async fn obter_limites_agentes(
                 "volta_efetiva_em": vef,
                 "livre": livre,
                 "medido_em": med,
+                "ritmo_pct": prev.ritmo_pct,
+                "previsao_fim_em": prev.previsao_fim_em,
+                "sobra_atual_pct": prev.sobra_atual_pct,
+                "sobra_prevista_pct": prev.sobra_prevista_pct,
+                "destaque_sobra": prev.destaque_sobra,
             }));
 
             let acum = resumo_map.entry((provedor.clone(), gc)).or_default();
@@ -3561,6 +3878,38 @@ pub(crate) async fn obter_limites_agentes(
             restr_json.push(item);
         }
 
+        // Semanas anteriores da conta, excluindo a semana corrente (`semana_fim > agora`).
+        type SemanaCotaRow = (String, i64, f64, i64, i64, i64, i64, i64);
+        let semanas_rows: Vec<SemanaCotaRow> = sqlx::query_as(
+            "SELECT grupo_cota, semana_fim, pico_uso_pct, tokens_entrada, tokens_saida, \
+                    tokens_cache_lida, tokens_cache_escrita, custo_micros \
+               FROM agentes_cotas_semanas \
+              WHERE conta_id = ?1 AND provedor = ?2 AND semana_fim <= ?3 \
+              ORDER BY semana_fim DESC \
+              LIMIT 8",
+        )
+        .bind(&conta_id)
+        .bind(&provedor)
+        .bind(agora)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let semanas_json: Vec<Value> = semanas_rows
+            .into_iter()
+            .map(|(gc, sf, pico, tok_in, tok_out, tok_cl, tok_ce, custo_m)| {
+                json!({
+                    "grupo_cota": gc,
+                    "semana_fim": sf,
+                    "pico_uso_pct": pico,
+                    "tokens_entrada": tok_in,
+                    "tokens_saida": tok_out,
+                    "tokens_cache_lida": tok_cl,
+                    "tokens_cache_escrita": tok_ce,
+                    "custo_micros": custo_m,
+                })
+            })
+            .collect();
+
         let mut conta_obj = json!({
             "provedor": provedor,
             "conta_id": conta_id,
@@ -3568,6 +3917,7 @@ pub(crate) async fn obter_limites_agentes(
             "escopo": escopo_conta,
             "estado_conta": estado_conta,
             "grupos": grupos_json,
+            "semanas_anteriores": semanas_json,
         });
         if !restr_json.is_empty() {
             conta_obj["modelos_restritos"] = json!(restr_json);
@@ -4121,5 +4471,82 @@ mod testes {
             comparar_por_estrategia(EstrategiaFila::Equilibrado, &a, "a", &b, "b", agora),
             std::cmp::Ordering::Less
         );
+    }
+
+    #[test]
+    fn renova_primeiro_sai_em_95_e_faz_fallback_quando_todas_acima() {
+        let agora = 1_800_000_000i64;
+        let a_96 = MetricasCotaOrdenacao {
+            uso_5h_pct: 20.0,
+            volta_5h_em: Some(agora + 3600),
+            uso_semanal_pct: 96.0,
+            volta_semanal_em: Some(agora + 10 * 3600),
+            posicao: 1,
+        };
+        let b_40 = MetricasCotaOrdenacao {
+            uso_5h_pct: 10.0,
+            volta_5h_em: Some(agora + 3600),
+            uso_semanal_pct: 40.0,
+            volta_semanal_em: Some(agora + 48 * 3600),
+            posicao: 2,
+        };
+        // Mesmo renovando antes, `a_96` perde para `b_40` porque passou de 95%.
+        assert_eq!(
+            comparar_por_estrategia(
+                EstrategiaFila::RenovaPrimeiro,
+                &a_96,
+                "a",
+                &b_40,
+                "b",
+                agora
+            ),
+            std::cmp::Ordering::Greater
+        );
+        // Se `b` também estiver >= 95% (na janela 5h), volta à ordem normal (renova antes vence).
+        let b_95_5h = MetricasCotaOrdenacao {
+            uso_5h_pct: 95.0,
+            volta_5h_em: Some(agora + 3600),
+            uso_semanal_pct: 40.0,
+            volta_semanal_em: Some(agora + 48 * 3600),
+            posicao: 2,
+        };
+        assert_eq!(
+            comparar_por_estrategia(
+                EstrategiaFila::RenovaPrimeiro,
+                &a_96,
+                "a",
+                &b_95_5h,
+                "b",
+                agora
+            ),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn previsao_e_destaque_sobra_seguem_regras_consumo() {
+        let agora = 1_800_000_000i64;
+        // Renova em 12 h com 20% sem usar (80% usado) -> destaque "agora"
+        let p1 = calcular_previsao_e_sobra(80.0, Some(agora + 12 * 3600), agora, agora, "ativa");
+        assert_eq!(p1.destaque_sobra, Some("agora"));
+        assert!((p1.sobra_atual_pct.unwrap() - 20.0).abs() < 0.01);
+        assert!(p1.previsao_fim_em.is_none());
+
+        // Renova em 48 h com 40% sem usar (60% usado) -> destaque "logo"
+        let p2 = calcular_previsao_e_sobra(60.0, Some(agora + 48 * 3600), agora, agora, "ativa");
+        assert_eq!(p2.destaque_sobra, Some("logo"));
+
+        // Uso 80% em metade da semana (faltam 84 h): ritmo 50%, acaba antes de renovar
+        let p3 = calcular_previsao_e_sobra(80.0, Some(agora + 84 * 3600), agora, agora, "ativa");
+        assert!(p3.previsao_fim_em.is_some());
+        assert!(p3.destaque_sobra.is_none());
+    }
+
+    #[test]
+    fn normalizar_volta_minuto_absorve_jitter_de_segundos() {
+        assert_eq!(normalizar_volta_minuto(1_800_000_000), 1_800_000_000);
+        assert_eq!(normalizar_volta_minuto(1_800_000_005), 1_800_000_000);
+        assert_eq!(normalizar_volta_minuto(1_800_000_059), 1_800_000_000);
+        assert_eq!(normalizar_volta_minuto(1_800_000_060), 1_800_000_060);
     }
 }

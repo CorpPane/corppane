@@ -222,6 +222,33 @@ pub fn validar_caminho_leitura_comando(
     Ok(())
 }
 
+/// Valida um caminho remoto já resolvido por SFTP `canonicalize` contra `pastas_canonicas`
+/// e a lista fechada de caminhos sensíveis (`C13-25.2`, Achado #2).
+pub fn validar_caminho_canonico_leitura(
+    caminho_canonico: &str,
+    pastas_canonicas: &[String],
+) -> Result<(), Recusa> {
+    if caminho_canonico.is_empty()
+        || !caminho_canonico.starts_with('/')
+        || caminho_canonico.split('/').any(|seg| seg == "..")
+        || caminho_canonico.contains('\0')
+    {
+        return Err(Recusa::proibido("servidor.somente_leitura"));
+    }
+    let norm = normalizar_caminho_posix(caminho_canonico);
+    if eh_caminho_sensivel_remoto(&norm) {
+        return Err(Recusa::proibido("servidor.somente_leitura"));
+    }
+    if !pastas_canonicas.is_empty()
+        && !pastas_canonicas
+            .iter()
+            .any(|pref| caminho_contido_em_prefixo(&norm, pref))
+    {
+        return Err(Recusa::proibido("servidor.somente_leitura"));
+    }
+    Ok(())
+}
+
 /// Gera nome temporário irmão `.orq-tmp-<32_hex>` (128 bits CSPRNG) para escrita SFTP atômica (`C13-20.3`).
 pub fn gerar_nome_temporario_sftp(caminho_alvo: &str) -> Result<String, Recusa> {
     validar_pasta_absoluta(caminho_alvo)?;

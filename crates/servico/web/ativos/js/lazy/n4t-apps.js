@@ -265,8 +265,8 @@ export function origemPub(s) {
 /** Alcance `["*"]`: a pasta inteira, lida a cada pedido (C4-27.3; menos oculto, trancado e manifesto). */
 export const AOVIVO_PASTA_INTEIRA = '*';
 /**
- * Corpo de `POST /api/v1/publicados` (CorpoCriarPublicado): página ao vivo da pasta inteira, como a
- * Ratoeira serve uma pasta publicada (sem o alcance, só o `index.html` sairia e a página abriria quebrada).
+ * Corpo de `POST /api/v1/publicados` (CorpoCriarPublicado): página ao vivo da pasta inteira, como o
+ * modo ao vivo serve uma pasta publicada (sem o alcance, só o `index.html` sairia e a página abriria quebrada).
  */
 export function corpoNovoPublicado({ titulo, slug, area_id, origem_rel, visibilidade, senha }) {
   const c = { slug, titulo, modo: 'aovivo', area_id, origem_rel, arquivos_permitidos: [AOVIVO_PASTA_INTEIRA], visibilidade };

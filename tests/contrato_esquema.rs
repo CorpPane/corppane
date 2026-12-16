@@ -382,7 +382,10 @@ fn revisao_9_carga_no_esquema_texto_e_codigo() {
         mem_disponivel_bytes: Some(4 << 30),
         psi_cpu_some10: Some(0.0),
         psi_mem_some10: Some(0.0),
+        disco_total_bytes: Some(100 << 30),
         disco_livre_bytes: Some(50 << 30),
+        rede_rx_bps: Some(1024),
+        rede_tx_bps: Some(512),
     };
     let v = motor::carga::montar("2026-12-08T00:00:00.000Z", &medida, &contagens, &tetos);
     for k in chaves(&v) {

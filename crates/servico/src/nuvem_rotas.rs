@@ -36,21 +36,23 @@ use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
 use nucleo_arquivos_eventos::drive::ChamadorArea;
 use nucleo_fundacao::Recusa;
 use nucleo_nuvem_arquivos::dominio::{
-    ConfigDestino, DestinoNuvem, EstadoTrabalhoNuvem, ModoPolitica, OrigemVinculo, ProvedorNuvem,
-    TETO_FAIXA_NUVEM_BYTES, TIMEOUT_TRABALHO_ORFAO_MS, TipoTrabalhoNuvem, VinculoNuvem,
-    gerar_id_opaco, validar_caminho_relativo,
+    ConfigDestino, DestinoNuvem, EstadoLocalVinculo, EstadoTrabalhoNuvem, ModoPolitica,
+    OrigemVinculo, ProvedorNuvem, TETO_FAIXA_NUVEM_BYTES, TIMEOUT_TRABALHO_ORFAO_MS,
+    TipoTrabalhoNuvem, VinculoNuvem, gerar_id_opaco, validar_caminho_relativo,
 };
 use nucleo_nuvem_arquivos::http_ssrf::ClienteHttpsSsrf;
 use nucleo_nuvem_arquivos::motor::{
     CredencialProvedor, PedidoEnvioLocal, apagar_no_remoto, avaliar_politica_area,
     enviar_ou_descarregar, indexar_remoto, ler_faixa_remota, ler_prefixo_confinado, testar_destino,
-    trazer_para_disco,
+    trazer_para_disco, validar_etag_remoto, validar_integridade_bytes_completos,
+    validar_sha256_calculado,
 };
 use nucleo_nuvem_arquivos::repositorio::{
     EntradaDestinoNuvem, EntradaPoliticaNuvem, EntradaTrabalhoNuvem,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::api::ErroApi;
 use crate::config::validar_area_id;
@@ -692,6 +694,20 @@ pub(crate) async fn abrir_credencial_destino(
 /// Serve conteúdo de um arquivo `somente_nuvem` em proxy `Range 206`/`416` com cabeçalhos de
 /// segurança canônicos (`CSP_CONTEUDO`, `nosniff`, `attachment`, `CORP: same-origin`, `no-store`).
 /// Usado por `arquivos::conteudo_comum` (Área) e `nucleo_rotas_api::get_drive_arquivo_conteudo` (Drive).
+/// Recusa leitura/serviço quando o vínculo em nuvem está em estado `erro` (`409 Conflict`).
+#[allow(clippy::result_large_err)]
+pub(crate) fn recusar_vinculo_em_erro(vinculo: &VinculoNuvem) -> Result<(), ErroApi> {
+    if vinculo.estado_local == EstadoLocalVinculo::Erro {
+        return Err(ErroApi::novo(
+            409,
+            "nuvem.vinculo_em_erro",
+            "Vínculo em nuvem está em estado de erro ou conflito; verifique ou reenvie o arquivo.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn servir_conteudo_nuvem(
     srv: &Srv,
     nucleo: &NucleoDominio,
@@ -701,6 +717,9 @@ pub(crate) async fn servir_conteudo_nuvem(
     somente_cabeca: bool,
     vinculo: &VinculoNuvem,
 ) -> Response {
+    if let Err(err) = recusar_vinculo_em_erro(vinculo) {
+        return err.into_response();
+    }
     let destino = match nucleo
         .nuvem_arquivos
         .obter_destino(&vinculo.destino_id)
@@ -838,7 +857,8 @@ pub(crate) async fn servir_conteudo_nuvem(
     };
     let transporte = ClienteHttpsSsrf::novo();
 
-    // Para faixa única (<= 8 MiB), busca direto e confere assinatura real dos primeiros bytes.
+    // Para faixa única (<= 8 MiB), busca direto, confere ETag/SHA-256 (quando arquivo inteiro) e
+    // assinatura real dos primeiros bytes.
     if fim_inc.saturating_sub(ini) < TETO_FAIXA_NUVEM_BYTES {
         let _vagas = (vaga_p, vaga_g);
         let faixa =
@@ -858,6 +878,23 @@ pub(crate) async fn servir_conteudo_nuvem(
                 resp.headers_mut().insert(header::CONTENT_RANGE, v);
             }
             return resp;
+        }
+        if let Err(e) = validar_etag_remoto(vinculo.etag_remoto.as_deref(), faixa.etag.as_deref()) {
+            return recusa_para_erro(e).into_response();
+        }
+        if ini == 0 && fim_inc.saturating_add(1) == total {
+            if faixa.bytes.len() as u64 != total {
+                return ErroApi::novo(
+                    502,
+                    "nuvem.integridade_divergente",
+                    "Tamanho do objeto remoto divergiu do vínculo registrado.",
+                    true,
+                )
+                .into_response();
+            }
+            if let Err(e) = validar_integridade_bytes_completos(&vinculo.sha256, &faixa.bytes) {
+                return recusa_para_erro(e).into_response();
+            }
         }
         let mime = if ini == 0 {
             crate::arquivos::mime_conteudo_seguro(nome, &faixa.bytes[..faixa.bytes.len().min(1024)])
@@ -904,23 +941,53 @@ pub(crate) async fn servir_conteudo_nuvem(
     // Download completo > 8 MiB sem Range: devolve o arquivo em streaming de blocos de 8 MiB sem
     // acumular o arquivo todo na memória nem gravar no disco da VPS. As vagas de stream são
     // movidas para dentro da tarefa para permanecerem contabilizadas até o término real do fluxo.
+    let arquivo_completo = ini == 0 && fim_inc.saturating_add(1) == total;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     let destino_cl = destino.clone();
     let vinculo_cl = vinculo.clone();
     tokio::spawn(async move {
         let _vagas = (vaga_p, vaga_g);
         let mut off = ini;
+        let mut hasher = arquivo_completo.then(Sha256::new);
         while off <= fim_inc {
             let fim_bloco = off.saturating_add(TETO_FAIXA_NUVEM_BYTES - 1).min(fim_inc);
             match ler_faixa_remota(&destino_cl, &vinculo_cl, &cred, &transporte, off, fim_bloco)
                 .await
             {
                 Ok(f) if !f.bytes.is_empty() => {
+                    if let Err(e) =
+                        validar_etag_remoto(vinculo_cl.etag_remoto.as_deref(), f.etag.as_deref())
+                    {
+                        let _ = tx.send(Err(std::io::Error::other(e.mensagem))).await;
+                        break;
+                    }
                     let av = f.bytes.len() as u64;
+                    let prox_off = off.saturating_add(av);
+                    if prox_off > fim_inc.saturating_add(1) {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(
+                                "objeto remoto excedeu o tamanho esperado",
+                            )))
+                            .await;
+                        break;
+                    }
+                    if let Some(ref mut h) = hasher {
+                        h.update(&f.bytes);
+                    }
+                    if prox_off > fim_inc
+                        && let Some(h) = hasher.take()
+                    {
+                        let sha_real: String =
+                            h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                        if let Err(e) = validar_sha256_calculado(&vinculo_cl.sha256, &sha_real) {
+                            let _ = tx.send(Err(std::io::Error::other(e.mensagem))).await;
+                            break;
+                        }
+                    }
                     if tx.send(Ok(Bytes::from(f.bytes))).await.is_err() {
                         break;
                     }
-                    off = off.saturating_add(av);
+                    off = prox_off;
                 }
                 _ => {
                     let _ = tx
@@ -959,6 +1026,7 @@ pub(crate) async fn ler_texto_nuvem(
     limite: usize,
     etag_pedido: Option<&str>,
 ) -> Result<Response, ErroApi> {
+    recusar_vinculo_em_erro(vinculo)?;
     let etag = format!("\"nuv-{}-{}\"", vinculo.id, &vinculo.sha256[..16]);
     if etag_pedido.is_some_and(|e| e != etag) {
         return Err(ErroApi::novo(
@@ -1000,6 +1068,12 @@ pub(crate) async fn ler_texto_nuvem(
         let faixa = ler_faixa_remota(&destino, vinculo, &cred, &transporte, inicio, fim)
             .await
             .map_err(recusa_para_erro)?;
+        validar_etag_remoto(vinculo.etag_remoto.as_deref(), faixa.etag.as_deref())
+            .map_err(recusa_para_erro)?;
+        if inicio == 0 && faixa.bytes.len() as u64 == total {
+            validar_integridade_bytes_completos(&vinculo.sha256, &faixa.bytes)
+                .map_err(recusa_para_erro)?;
+        }
         faixa.bytes
     };
 
@@ -1047,6 +1121,7 @@ pub(crate) async fn servir_miniatura_nuvem(
     recurso_cache: &str,
     vinculo: &VinculoNuvem,
 ) -> Result<Response, ErroApi> {
+    recusar_vinculo_em_erro(vinculo)?;
     if vinculo.tamanho_bytes > crate::arquivos_mini::MAX_ENTRADA_MINI {
         return Err(ErroApi::novo(
             413,
@@ -1095,12 +1170,23 @@ pub(crate) async fn servir_miniatura_nuvem(
         let f = ler_faixa_remota(&destino, vinculo, &cred, &transporte, off, fim)
             .await
             .map_err(recusa_para_erro)?;
+        validar_etag_remoto(vinculo.etag_remoto.as_deref(), f.etag.as_deref())
+            .map_err(recusa_para_erro)?;
         if f.bytes.is_empty() {
             break;
         }
         todos.extend_from_slice(&f.bytes);
         off = off.saturating_add(f.bytes.len() as u64);
     }
+    if todos.len() as u64 != vinculo.tamanho_bytes {
+        return Err(ErroApi::novo(
+            502,
+            "nuvem.integridade_divergente",
+            "Tamanho do objeto remoto divergiu do vínculo registrado.",
+            true,
+        ));
+    }
+    validar_integridade_bytes_completos(&vinculo.sha256, &todos).map_err(recusa_para_erro)?;
 
     let tmp_dir = nucleo.pasta_dados.join("tmp-nuvem-mini");
     let mut db = std::fs::DirBuilder::new();
@@ -1158,6 +1244,7 @@ pub(crate) async fn baixar_pdf_nuvem_temporario(
     max_pdf_bytes: u64,
     erro_generico_pdf: &str,
 ) -> Result<(std::fs::File, u64), ErroApi> {
+    recusar_vinculo_em_erro(vinculo)?;
     if vinculo.tamanho_bytes > max_pdf_bytes {
         return Err(ErroApi::novo(
             413,
@@ -1203,6 +1290,7 @@ pub(crate) async fn baixar_pdf_nuvem_temporario(
     let _ = std::fs::remove_file(&tmp_arq);
 
     let mut off = 0u64;
+    let mut hasher = Sha256::new();
     let mut header_buf = Vec::<u8>::with_capacity(1024);
     while off < vinculo.tamanho_bytes {
         let fim = off
@@ -1210,6 +1298,8 @@ pub(crate) async fn baixar_pdf_nuvem_temporario(
             .min(vinculo.tamanho_bytes - 1);
         let f = ler_faixa_remota(&destino, vinculo, &cred, &transporte, off, fim)
             .await
+            .map_err(recusa_para_erro)?;
+        validar_etag_remoto(vinculo.etag_remoto.as_deref(), f.etag.as_deref())
             .map_err(recusa_para_erro)?;
         if f.bytes.is_empty() {
             break;
@@ -1228,10 +1318,25 @@ pub(crate) async fn baixar_pdf_nuvem_temporario(
             let copiar = f.bytes.len().min(falta);
             header_buf.extend_from_slice(&f.bytes[..copiar]);
         }
+        hasher.update(&f.bytes);
         file.write_all(&f.bytes)
             .map_err(|e| ErroApi::interno(&format!("gravar tmp pdf nuvem: {e}")))?;
         off = novo_total;
     }
+    if off != vinculo.tamanho_bytes {
+        return Err(ErroApi::novo(
+            502,
+            "nuvem.integridade_divergente",
+            "Tamanho do PDF remoto divergiu do vínculo registrado.",
+            true,
+        ));
+    }
+    let sha_real: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    validar_sha256_calculado(&vinculo.sha256, &sha_real).map_err(recusa_para_erro)?;
     if !header_buf.windows(5).any(|w| w == b"%PDF-") {
         return Err(ErroApi::novo(
             415,

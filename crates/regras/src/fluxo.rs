@@ -471,7 +471,7 @@ pub fn opcoes_roteador_padrao() -> OpcoesRoteadorSaida {
         "codex/gpt-6-astra",
         "codex/gpt-6.2-sol",
         "antigravity/gemini-4-neon",
-        "antigravity/gemini-3.8-flash",
+        "antigravity/gemini-4-hydrogen",
         "grok/grok-4.7-build-fast",
     ] {
         if let Some(m) = modelos_tarefa.iter().find(|x| x.valor == valor_alvo)

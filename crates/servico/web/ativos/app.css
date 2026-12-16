@@ -1240,31 +1240,31 @@ textarea.compor-texto:focus { outline: none; box-shadow: none; }
   25%, 37.4% { opacity: 0.32; }
   37.5%, 100% { opacity: 0.12; }
 }
-.pal-ouro { --ag-cor: #cf910a; }
-.pal-magenta { --ag-cor: #e074af; }
-.pal-esmeralda { --ag-cor: #15ba81; }
-.pal-roxo { --ag-cor: #aa88ef; }
-.pal-ciano { --ag-cor: #0eaedd; }
-.pal-menta { --ag-cor: #0fb7a4; }
-.pal-laranja { --ag-cor: #e77f3e; }
-.pal-violeta { --ag-cor: #c27fdd; }
-.pal-ardosia { --ag-cor: #8fa1b2; }
-.pal-coral { --ag-cor: #ed7473; }
-.pal-azul { --ag-cor: #729afb; }
-.pal-lavanda { --ag-cor: #9995dd; }
+.pal-ouro { --ag-cor: #f59e0b; }
+.pal-magenta { --ag-cor: #ec4899; }
+.pal-esmeralda { --ag-cor: #10b981; }
+.pal-roxo { --ag-cor: #8b5cf6; }
+.pal-ciano { --ag-cor: #0ea5e9; }
+.pal-menta { --ag-cor: #14b8a6; }
+.pal-laranja { --ag-cor: #f97316; }
+.pal-violeta { --ag-cor: #a855f7; }
+.pal-ardosia { --ag-cor: #64748b; }
+.pal-coral { --ag-cor: #f43f5e; }
+.pal-azul { --ag-cor: #2563eb; }
+.pal-lavanda { --ag-cor: #7c3aed; }
 .pal-marca { --ag-cor: var(--marca); }
-.pal-ouro > i { background: #cf910a; }
-.pal-magenta > i { background: #e074af; }
-.pal-esmeralda > i { background: #15ba81; }
-.pal-roxo > i { background: #aa88ef; }
-.pal-ciano > i { background: #0eaedd; }
-.pal-menta > i { background: #0fb7a4; }
-.pal-laranja > i { background: #e77f3e; }
-.pal-violeta > i { background: #c27fdd; }
-.pal-ardosia > i { background: #8fa1b2; }
-.pal-coral > i { background: #ed7473; }
-.pal-azul > i { background: #729afb; }
-.pal-lavanda > i { background: #9995dd; }
+.pal-ouro > i { background: #f59e0b; }
+.pal-magenta > i { background: #ec4899; }
+.pal-esmeralda > i { background: #10b981; }
+.pal-roxo > i { background: #8b5cf6; }
+.pal-ciano > i { background: #0ea5e9; }
+.pal-menta > i { background: #14b8a6; }
+.pal-laranja > i { background: #f97316; }
+.pal-violeta > i { background: #a855f7; }
+.pal-ardosia > i { background: #64748b; }
+.pal-coral > i { background: #f43f5e; }
+.pal-azul > i { background: #2563eb; }
+.pal-lavanda > i { background: #7c3aed; }
 .pal-marca > i { background: var(--marca); }
 
 /* ---------- Conversa (W-20..W-24, W-37) ---------- */

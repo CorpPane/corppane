@@ -4467,7 +4467,7 @@ async fn banco_em_105_sobe_para_106_em_subdominio_e_rebaixado_adota() -> Res {
     sqlx::query(
         "INSERT INTO hospedagem_config (id, dominio_portal, dominio_apps, dominio_publicados, \
          atualizado_em, mesmo_site_aceito) \
-         VALUES (1, 'corppane.exemplo.com', 'ratoeira.exemplo.com', 'apps.exemplo.com', 1, 1)",
+         VALUES (1, 'corppane.exemplo.com', 'painel.exemplo.com', 'apps.exemplo.com', 1, 1)",
     )
     .execute(&n.pool)
     .await?;

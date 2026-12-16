@@ -1,22 +1,18 @@
 // Avatar autoral 16x16 em <canvas> e indicador .ag-ativo de 3 barrinhas (C7-20.2).
-// Mesmo personagem do portal (a telinha de mesa de cantos cortados), em versão compacta.
 // Zero estilos inline, zero dependências externas, compatível com prefers-reduced-motion.
 
-// Subconjunto das paletas do portal (fórmula OKLCH própria; ver ativos/js/avatar.js).
 export const PALETAS_AVATAR = Object.freeze({
-  ouro: { corpo: '#cf910a', luz: '#fbdcad', sombra: '#785305', bochecha: '#bec16f', ceuClaro: ['#fbf1e2', '#f5e4c9'], ceuEscuro: ['#261c0c', '#191105'] },
-  roxo: { corpo: '#aa88ef', luz: '#e5dbfe', sombra: '#634b90', bochecha: '#e1a2db', ceuClaro: ['#f4f0ff', '#e9e1fe'], ceuEscuro: ['#201b2b', '#14101d'] },
-  esmeralda: { corpo: '#15ba81', luz: '#b8f0d3', sombra: '#036c49', bochecha: '#5bd0ce', ceuClaro: ['#e6f7ee', '#d0efde'], ceuEscuro: ['#0f2319', '#07160f'] },
-  ciano: { corpo: '#0eaedd', luz: '#bbeafe', sombra: '#066480', bochecha: '#90bcfe', ceuClaro: ['#e4f6fe', '#cbecfb'], ceuEscuro: ['#0b212a', '#05151c'] },
-  laranja: { corpo: '#e77f3e', luz: '#fed8c4', sombra: '#8a4517', bochecha: '#dcb469', ceuClaro: ['#feefe7', '#fddfcf'], ceuEscuro: ['#2a1a10', '#1c0f08'] },
-  magenta: { corpo: '#e074af', luz: '#ffd3e8', sombra: '#863e66', bochecha: '#f79f9f', ceuClaro: ['#ffedf5', '#fcdceb'], ceuEscuro: ['#291821', '#1b0e15'] },
-  ardosia: { corpo: '#8fa1b2', luz: '#dae2eb', sombra: '#505c68', bochecha: '#adb3fd', ceuClaro: ['#edf3fa', '#dce8f3'], ceuEscuro: ['#181f25', '#0e1318'] },
-  azul: { corpo: '#729afb', luz: '#d4e1fe', sombra: '#3d5798', bochecha: '#c2acf5', ceuClaro: ['#edf3fe', '#dce6fe'], ceuEscuro: ['#171e2d', '#0d121e'] },
+  ouro: { corpo: '#f59e0b', luz: '#fde68a', sombra: '#b45309', bochecha: '#fb7185', ceuClaro: ['#fef3c7', '#fde68a'], ceuEscuro: ['#2b2110', '#1c150a'] },
+  roxo: { corpo: '#8b5cf6', luz: '#ddd6fe', sombra: '#5b21b6', bochecha: '#f472b6', ceuClaro: ['#ede9fe', '#ddd6fe'], ceuEscuro: ['#1e1535', '#130d24'] },
+  esmeralda: { corpo: '#10b981', luz: '#a7f3d0', sombra: '#047857', bochecha: '#fb7185', ceuClaro: ['#d1fae5', '#a7f3d0'], ceuEscuro: ['#0d281e', '#071a13'] },
+  ciano: { corpo: '#0ea5e9', luz: '#bae6fd', sombra: '#0369a1', bochecha: '#fb7185', ceuClaro: ['#e0f2fe', '#bae6fd'], ceuEscuro: ['#0d2233', '#071522'] },
+  laranja: { corpo: '#f97316', luz: '#fed7aa', sombra: '#c2410c', bochecha: '#fb7185', ceuClaro: ['#ffedd5', '#fed7aa'], ceuEscuro: ['#2e180b', '#1d0f06'] },
+  magenta: { corpo: '#ec4899', luz: '#fbcfe8', sombra: '#9d174d', bochecha: '#fda4af', ceuClaro: ['#fce7f3', '#fbcfe8'], ceuEscuro: ['#2e1222', '#1c0b15'] },
+  ardosia: { corpo: '#64748b', luz: '#cbd5e1', sombra: '#334155', bochecha: '#fda4af', ceuClaro: ['#e2e8f0', '#cbd5e1'], ceuEscuro: ['#1b222c', '#11161d'] },
+  azul: { corpo: '#2563eb', luz: '#bfdbfe', sombra: '#1d4ed8', bochecha: '#fb7185', ceuClaro: ['#dbeafe', '#bfdbfe'], ceuEscuro: ['#101d36', '#0a1224'] },
 });
 
 const CHAVES = Object.keys(PALETAS_AVATAR);
-/** Identificador do agente principal do painel (o único com coroa). */
-const PRINCIPAL = 'orquestrador';
 
 export function fnv1a32(texto) {
   let h = 0x811c9dc5;
@@ -29,8 +25,8 @@ export function fnv1a32(texto) {
 }
 
 export function aparenciaAvatar(id) {
-  const chave = String(id || PRINCIPAL).toLowerCase();
-  if (chave === PRINCIPAL) {
+  const chave = String(id || 'orquestrador').toLowerCase();
+  if (chave === 'orquestrador') {
     return { paleta: 'ouro', coroa: true, semente: fnv1a32(chave) };
   }
   const h = fnv1a32(chave);
@@ -46,7 +42,7 @@ export function desenharAvatar16(ctx, ap, { escuro = false, ativo = false, quadr
   const lado = Math.max(16, Math.round(ctx.canvas?.width || 16));
   const u = lado / 16;
   const pal = PALETAS_AVATAR[ap.paleta] || PALETAS_AVATAR.ouro;
-  const fundo = escuro ? pal.ceuEscuro : pal.ceuClaro;
+  const ceu = escuro ? pal.ceuEscuro : pal.ceuClaro;
   const p = (x, y, cw, ch, cor) => {
     ctx.fillStyle = cor;
     ctx.fillRect(
@@ -61,48 +57,54 @@ export function desenharAvatar16(ctx, ap, { escuro = false, ativo = false, quadr
   ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, lado, lado);
 
-  // Parede e tampo de mesa
-  p(0, 0, 16, 16, fundo[0]);
-  p(0, 13.4, 16, 2.6, fundo[1]);
+  // Céu em 2 faixas
+  p(0, 0, 16, 10, ceu[0]);
+  p(0, 10, 16, 6, ceu[1]);
+
   if (escuro) {
-    p(1, 1, 2, 2, 'rgba(255,250,235,0.5)');
-    p(2, 1, 1, 1, fundo[0]);
+    p(2, 2, 1, 1, 'rgba(255,255,255,0.75)');
+    p(13, 3, 1, 1, 'rgba(253,230,138,0.7)');
   } else {
-    p(12, 0, 1, 13.4, 'rgba(255,255,255,0.4)');
+    p(2, 2, 3, 1, 'rgba(255,255,255,0.55)');
+    p(11, 3, 3, 1, 'rgba(255,255,255,0.45)');
   }
 
   const dy = ativo && (quadro % 2 === 1) ? -0.5 : 0;
-  const x0 = 3;
-  const y0 = 3.4 + dy;
+  const y0 = 4.7 + dy;
 
-  // Pé de monitor e base
-  p(7.2, y0 + 8.6, 1.6, 1.6, pal.sombra);
-  p(5.2, 13.2, 5.6, 0.9, pal.sombra);
+  // Sombra
+  p(4, 14.3, 8, 1, escuro ? 'rgba(0,0,0,0.45)' : 'rgba(30,28,20,0.14)');
 
-  // Moldura de cantos cortados
-  p(x0 + 1, y0, 8, 1, pal.corpo);
-  p(x0, y0 + 1, 10, 7, pal.corpo);
-  p(x0 + 1, y0 + 8, 8, 0.8, pal.sombra);
-  p(x0, y0 + 7, 10, 1, pal.sombra);
-  p(x0 + 0.5, y0 + 1, 0.8, 5, pal.luz);
-  p(x0 + 9, y0 + 2, 0.6, 0.6, pal.bochecha);
-
-  // Tela escura, olhos acesos e boca em acento
-  p(x0 + 1.8, y0 + 1.6, 6.4, 5, pal.sombra);
-  p(x0 + 7, y0 + 1.6, 1.2, 0.6, 'rgba(255,255,255,0.22)');
-  const lx = ativo ? (quadro % 2 === 0 ? 0.6 : -0.6) : 0;
-  p(x0 + 2.8 + lx, y0 + 2.6, 1.5, 1.6, pal.luz);
-  p(x0 + 5.6 + lx, y0 + 2.6, 1.5, 1.6, pal.luz);
-  p(x0 + 3.7 + lx, y0 + 2.6, 0.6, 0.6, '#ffffff');
-  p(x0 + 6.5 + lx, y0 + 2.6, 0.6, 0.6, '#ffffff');
-  p(x0 + 4.2, y0 + 5.2, 1.8, 0.5, pal.bochecha);
-
-  // Coroa de quatro dentes do agente principal
+  // Coroa dourada para o ícone principal
   if (ap.coroa) {
-    p(x0 + 1.5, y0 - 1.1, 7, 1.2, '#dbbc33');
-    for (let i = 0; i < 4; i++) p(x0 + 1.5 + i * 2, y0 - 2.1, 1, 1, '#dbbc33');
-    p(x0 + 1.5, y0 - 0.3, 7, 0.4, '#ac7d1b');
+    p(4.6, y0 - 2.1, 6.8, 2.2, '#f6d419');
+    p(4.6, y0 - 3.0, 1.4, 1.1, '#f6d419');
+    p(7.3, y0 - 3.3, 1.5, 1.4, '#f6d419');
+    p(10.0, y0 - 3.0, 1.4, 1.1, '#f6d419');
+    p(7.6, y0 - 1.5, 0.9, 0.9, '#ef4444');
   }
+
+  // Corpo arredondado pixel-art
+  p(4, y0, 8, 1, pal.luz);
+  p(3, y0 + 1, 10, 7.2, pal.corpo);
+  p(4, y0 + 1, 8, 1, pal.luz);
+  p(3, y0 + 7.2, 10, 1.3, pal.sombra);
+  p(4, y0 + 8.5, 2.2, 1.2, pal.sombra);
+  p(9.8, y0 + 8.5, 2.2, 1.2, pal.sombra);
+  p(2.2, y0 + 3, 1, 2.8, pal.corpo);
+  p(12.8, y0 + 3, 1, 2.8, pal.corpo);
+
+  // Visor, bochechas, olhos e sorriso
+  p(4.2, y0 + 2.4, 7.6, 4.4, '#ffffff');
+  p(4.3, y0 + 5.4, 1.3, 0.9, pal.bochecha);
+  p(10.4, y0 + 5.4, 1.3, 0.9, pal.bochecha);
+
+  const lx = ativo ? (quadro % 2 === 0 ? 0.35 : -0.35) : 0;
+  p(5.6 + lx, y0 + 3.4, 1.7, 1.9, '#18181b');
+  p(5.8 + lx, y0 + 3.6, 0.6, 0.6, '#ffffff');
+  p(9.0 + lx, y0 + 3.4, 1.7, 1.9, '#18181b');
+  p(9.2 + lx, y0 + 3.6, 0.6, 0.6, '#ffffff');
+  p(7.1, y0 + 5.7, 1.8, 0.6, '#18181b');
 
   ctx.restore();
 }

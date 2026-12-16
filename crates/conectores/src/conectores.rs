@@ -53,10 +53,30 @@ pub const MAX_ESQUEMA: usize = 30_000;
 pub const MAX_NA_LISTA: usize = 60;
 pub const MAX_BYTES_MENSAGEM: usize = 100_000;
 /// Registra no redator um valor aberto para a sessão e as formas em que ele costuma reaparecer:
-/// cru, sem o esquema de autorização (`Bearer …`, `Basic …`), base64 padrão e URL nos 3 offsets e
-/// URL-encoding (estes dois pelo próprio [`RedatorSegredos`]) e hex em minúsculas e maiúsculas.
-/// Valor com menos de 8 bytes não entra (o redator recusa: casaria com texto comum).
+/// cru, sem o esquema de autorização (`Bearer …`, `Basic …`), JSON-escapado (sem aspas externas),
+/// base64 padrão e URL nos 3 offsets e URL-encoding (estes dois pelo próprio [`RedatorSegredos`]) e
+/// hex em minúsculas e maiúsculas. Valor com menos de 8 bytes não entra (o redator recusa:
+/// casaria com texto comum).
 pub fn registrar_segredo_e_variantes(redator: &mut RedatorSegredos, nome: &str, valor: &str) {
+    registrar_segredo_e_variantes_interno(redator, nome, valor, false);
+}
+
+/// Como [`registrar_segredo_e_variantes`], mas também registra valores curtos (`1..=7` bytes) no
+/// redator para uso pontual de saída única (como `orq.http`).
+pub fn registrar_segredo_e_variantes_incluso_curto(
+    redator: &mut RedatorSegredos,
+    nome: &str,
+    valor: &str,
+) {
+    registrar_segredo_e_variantes_interno(redator, nome, valor, true);
+}
+
+fn registrar_segredo_e_variantes_interno(
+    redator: &mut RedatorSegredos,
+    nome: &str,
+    valor: &str,
+    incluir_curto: bool,
+) {
     let mut formas: Vec<Zeroizing<String>> = vec![Zeroizing::new(valor.to_owned())];
     let aparado = valor.trim();
     for esquema in ["bearer ", "basic ", "token ", "bot "] {
@@ -66,11 +86,18 @@ pub fn registrar_segredo_e_variantes(redator: &mut RedatorSegredos, nome: &str, 
                 .is_some_and(|p| p.eq_ignore_ascii_case(esquema))
             && let Some(resto) = aparado.get(esquema.len()..)
         {
-            formas.push(Zeroizing::new(resto.trim().to_owned()));
+            let limpo = resto.trim();
+            if !limpo.is_empty() {
+                formas.push(Zeroizing::new(limpo.to_owned()));
+            }
         }
     }
     for forma in formas {
-        redator.registrar(nome, &forma);
+        if incluir_curto {
+            redator.registrar_incluso_curto(nome, &forma);
+        } else {
+            redator.registrar(nome, &forma);
+        }
         let mut hex = Zeroizing::new(String::with_capacity(forma.len() * 2));
         for b in forma.bytes() {
             hex.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
@@ -4565,7 +4592,10 @@ impl ServicoConectores {
 
 #[cfg(test)]
 mod testes_indice {
-    use super::{RedatorSegredos, classificar_custo, registrar_segredo_e_variantes};
+    use super::{
+        RedatorSegredos, classificar_custo, registrar_segredo_e_variantes,
+        registrar_segredo_e_variantes_incluso_curto,
+    };
 
     /// Valor de teste, sem relação com credencial alguma.
     const VALOR: &str = "valor-de-teste-F5/abc+xyz";
@@ -4621,6 +4651,28 @@ mod testes_indice {
         let mut r = RedatorSegredos::novo();
         registrar_segredo_e_variantes(&mut r, "x", "abc");
         assert_eq!(r.redigir_texto_cow("abc abc abc abc"), "abc abc abc abc");
+    }
+
+    #[test]
+    fn json_escapado_e_curto_explicito_sao_redigidos() {
+        let seg = r#"seg"com\aspas"#;
+        let mut r = RedatorSegredos::novo();
+        registrar_segredo_e_variantes(&mut r, "API_JSON", seg);
+        let escapado = r#"payload={"k":"seg\"com\\aspas"}"#;
+        let saida = r.redigir_texto_cow(escapado);
+        assert!(!saida.contains(r#"seg\"com\\aspas"#), "{saida}");
+        assert!(saida.contains("[SEGREDO_REDIGIDO:API_JSON]"), "{saida}");
+
+        let mut r_curto = RedatorSegredos::novo();
+        registrar_segredo_e_variantes_incluso_curto(&mut r_curto, "CURTA", r#"ab"cd"#);
+        assert_eq!(
+            r_curto.redigir_texto_cow(r#"ab"cd"#),
+            "[SEGREDO_REDIGIDO:CURTA]"
+        );
+        assert_eq!(
+            r_curto.redigir_texto_cow(r#"x=ab\"cd"#),
+            "x=[SEGREDO_REDIGIDO:CURTA]"
+        );
     }
 
     #[test]

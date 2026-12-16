@@ -75,6 +75,8 @@ const LIGADAS: &[(&str, &str)] = &[
     ("chrome", "*"),
     ("nuvem", "*"),
     ("desktop", "estado"),
+    ("desktop", "rodar"),
+    ("desktop", "arquivos"),
     ("desktop", "sessoes"),
     ("desktop", "tarefa"),
     ("desktop", "cancelar"),
@@ -228,7 +230,10 @@ async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
         ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
         ("rotinas", json!({ "acao": "propor", "slug": "x" })),
         ("fiscal_subidas", json!({ "acao": "cobrar" })),
-        ("desktop", json!({ "acao": "rodar", "comando": "true" })),
+        (
+            "desktop",
+            json!({ "acao": "executar", "funcionario": "x", "pedido": "y" }),
+        ),
     ];
     let mut falhas = Vec::new();
     for (ferramenta, args) in casos {

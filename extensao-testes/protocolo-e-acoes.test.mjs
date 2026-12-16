@@ -33,6 +33,20 @@ const SENDER_ABA = Object.freeze({ id: EXT_ID, tab: { id: 1 }, url: 'https://hos
 const PNG_1X1_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
+const resolverDnsTestePublico = async () => ['93.184.216.34'];
+
+const fetchTesteComMockExemplo = async (url, opts) => {
+  try {
+    const u = new URL(String(url));
+    if (u.hostname.endsWith('.exemplo.org')) {
+      return new Response('', { status: 200 });
+    }
+  } catch {
+    // delega ao fetch real
+  }
+  return globalThis.fetch(url, opts);
+};
+
 function criarMockChrome({
   cookies = [],
   abasIniciais = null,
@@ -690,7 +704,7 @@ test('Achado 3 / R2-1 (regressão): ignora params.prazo_ms, aplica tetos 25s/85s
     }
     return origSessionSet(obj);
   };
-  const ctrlProd = criarControladorExtensao({ chromeApi: chromeProd, autoPoll: false });
+  const ctrlProd = criarControladorExtensao({ chromeApi: chromeProd, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   await ctrlProd.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'AprovarProd' });
   await ctrlProd.atualizarConfig({
     modo: 'aprovar',
@@ -911,7 +925,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
     { name: 'banco_tok', value: 'SEGREDO_BANCO', domain: 'banco.exemplo.org', path: '/', secure: true, httpOnly: true },
   ];
   const chromeApi = criarMockChrome({ cookies: cookiesMock });
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
 
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Chrome 24' });
   await ctrl.atualizarConfig({ perguntar_dominio_novo: false });
@@ -1037,13 +1051,13 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   assert.equal(rRedirLoop.ok, false);
   assert.match(rRedirLoop.erro, /Redirecionamento bloqueado/i);
 
-  // Mesmo redirect para caminho no mesmo host autorizado na allowlist é recusado (URL deve ser a final)
+  // Redirect para caminho no mesmo host autorizado na allowlist é validado e seguido via redirect: 'manual' (Achado #8)
   const hitsRelatorioAntes = srv.estado.requisicoes.filter((r) => r.caminho === '/arquivos/relatorio.txt').length;
   const rRedirMesmoHost = await rodar('transferir_arquivo', { tabId: novaTabId, url: `${srv.urlBase}/arquivos/redir-ok`, seletor: '#anexo' });
-  assert.equal(rRedirMesmoHost.ok, false);
-  assert.match(rRedirMesmoHost.erro, /Redirecionamento bloqueado/i);
+  assert.equal(rRedirMesmoHost.ok, true);
+  assert.equal(rRedirMesmoHost.dados.bytes, Buffer.byteLength('conteudo-teste-transferencia'));
   const hitsRelatorioDepois = srv.estado.requisicoes.filter((r) => r.caminho === '/arquivos/relatorio.txt').length;
-  assert.equal(hitsRelatorioDepois, hitsRelatorioAntes, 'Redirect não pode ser seguido mesmo dentro do host autorizado');
+  assert.equal(hitsRelatorioDepois, hitsRelatorioAntes + 1, 'Redirect dentro do host autorizado pode ser seguido após validação');
 
   // 22..25: baixar, limpar_destaques, fechar_aba, muse
   const rBaixar = await rodar('baixar', { url: 'https://loja.exemplo.org/nota.pdf', arquivo: '../../nota.pdf' });
@@ -1068,7 +1082,7 @@ test('Achado 7 (regressão): cookies e baixar respeitam dominios_bloqueados e is
     { name: 'c_outro', value: 'v3', domain: 'outro.exemplo.org', path: '/', secure: true, httpOnly: true },
   ];
   const chromeApi = criarMockChrome({ cookies: cookiesMock });
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Isolamento' });
 
   // 1. dominios_bloqueados bloqueia cookies e baixar mesmo no modo todas
@@ -1146,7 +1160,7 @@ test('perguntar_dominio_novo, Parar, Caixa e Equipe', async (t) => {
   t.after(() => srv.fechar());
 
   const chromeApi = criarMockChrome();
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Fluxo' });
 
   // perguntar_dominio_novo: "sempre" grava em dominios_autorizados
@@ -1263,7 +1277,7 @@ test('R3-1 (regressão): dupla aprovação sem prazo_restante_ms desconta decorr
     return origSet(obj);
   };
 
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   t.after(() => ctrl.pausar());
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'DuplaAprovacao' });
   await ctrl.atualizarConfig({ modo: 'aprovar', perguntar_dominio_novo: true });
@@ -1342,7 +1356,7 @@ test('R3-2 (regressão): SW MV3 frio preserva overlays via chrome.storage.sessio
   t.after(() => srv.fechar());
 
   const chromeApi = criarMockChrome();
-  const ctrl1 = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl1 = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   await ctrl1.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'SwFrio' });
   await ctrl1.atualizarConfig({ perguntar_dominio_novo: false });
 
@@ -1391,7 +1405,7 @@ test('R3-2 (regressão): SW MV3 frio preserva overlays via chrome.storage.sessio
   assert.equal(chromeApi._storageSession.orq_overlays_por_aba?.['1'], undefined, 'tabs.onRemoved deve remover aba fechada da sessão');
 
   chromeApi._mensagensAba.length = 0;
-  const ctrl6 = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl6 = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, autoPoll: false });
   await ctrl6.retomar();
   assert.equal(
     chromeApi._mensagensAba.filter((m) => m.tabId === 1 && m.msg.tipo === 'ORQ_OVERLAY_ATUALIZAR').length,
@@ -1416,7 +1430,7 @@ test('R3-2 (regressão): SW MV3 frio preserva overlays via chrome.storage.sessio
 
   // Fallback seguro quando chrome.storage.session não está disponível no ambiente
   const chromeSemSession = criarMockChrome({ comStorageSession: false });
-  const ctrlSemSession = criarControladorExtensao({ chromeApi: chromeSemSession, autoPoll: false });
+  const ctrlSemSession = criarControladorExtensao({ chromeApi: chromeSemSession, resolverDns: resolverDnsTestePublico, autoPoll: false });
   await ctrlSemSession.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'SemSession' });
   await ctrlSemSession.atualizarConfig({ perguntar_dominio_novo: false });
   const rFallback = await ctrlSemSession.executor.executarComando({ id: 403, acao: 'ler', parametros: { tabId: 1 }, contexto: 'Fallback RAM' });
@@ -1449,7 +1463,7 @@ test('R3-3 (regressão): resolverAprovacao valida Date.now() >= expira_em e recu
     return origExec(opts);
   };
 
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   t.after(() => ctrl.pausar());
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'TimerThrottled' });
   await ctrl.atualizarConfig({ modo: 'aprovar', perguntar_dominio_novo: false });
@@ -1526,7 +1540,7 @@ test('#3770 citação: só por gesto do painel, retorno da aba casado por aba+qu
   t.after(() => srv.fechar());
 
   const chromeApi = criarMockChrome();
-  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, fetchImpl: fetchTesteComMockExemplo, autoPoll: false });
   await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Citar' });
 
   // Aba não pode iniciar, comandar nem descartar seleção

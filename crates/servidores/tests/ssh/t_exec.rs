@@ -6,7 +6,7 @@ use std::time::Duration;
 use nucleo_servidores::dominio::modelo::sha256_hex;
 use nucleo_servidores::execucao::{self, OpcoesExec};
 use nucleo_servidores::pool::LimitesPool;
-use nucleo_servidores::tarefas::comando_para_registro;
+use nucleo_servidores::tarefas::{self, comando_para_registro};
 use nucleo_servidores::terminal::{MAX_ENTRADA_BYTES, TerminalSsh};
 
 use super::comum::{Cenario, Res, falha};
@@ -380,6 +380,205 @@ async fn r2_terminal_na_vida_maxima_fecha_o_canal() -> Res {
     assert!(
         super::comum::ate(Duration::from_secs(3), || c.mock.canais_agora() == 0).await,
         "canal fechado no servidor"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sec5986_achado1_git_config_malicioso_neutralizado_em_somente_leitura() -> Res {
+    let c = Cenario::novo().await?;
+    let pool = c.pool(LimitesPool::default());
+    let emp = pool.emprestar(&c.rota("srv_sec101")).await?;
+    let home = c.home()?;
+    let pastas = vec![home.clone()];
+
+    let repo = c.home.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    let arq = repo.join("arq.txt");
+    std::fs::write(&arq, "linha um\n")?;
+
+    let rodar_git = |args: &[&str]| -> Res {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()?;
+        if !st.status.success() {
+            return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&st.stderr)).into());
+        }
+        Ok(())
+    };
+    rodar_git(&["init"])?;
+    rodar_git(&["add", "arq.txt"])?;
+    rodar_git(&[
+        "-c",
+        "user.name=Teste",
+        "-c",
+        "user.email=teste@exemplo.local",
+        "commit",
+        "-m",
+        "init",
+    ])?;
+
+    let marcador = c.home.path().join("rce_marcador");
+    let cfg = std::fs::read_to_string(repo.join(".git/config"))?;
+    std::fs::write(
+        repo.join(".git/config"),
+        format!(
+            "{cfg}\n[core]\n\tfsmonitor = touch {m}.fsm\n[diff]\n\texternal = touch {m}.ext\n[diff \"evil\"]\n\ttextconv = touch {m}.tc\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = touch {m}.gpg\n",
+            m = marcador.display()
+        ),
+    )?;
+    std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n")?;
+    std::fs::write(&arq, "linha dois\n")?;
+
+    let repo_str = std::fs::canonicalize(&repo)?.to_string_lossy().into_owned();
+    for cmd in [
+        format!("git -C {repo_str} --no-pager status"),
+        format!("git -C {repo_str} --no-pager diff"),
+        format!("git -C {repo_str} --no-pager log -p -n 1"),
+        format!("git -C {repo_str} --no-pager show HEAD"),
+        format!("git -C {repo_str} --no-pager log -n 1 --oneline | grep init"),
+    ] {
+        let r =
+            execucao::executar_somente_leitura(&emp, &cmd, &pastas, &OpcoesExec::default()).await?;
+        assert_eq!(r.codigo_saida, Some(0), "{cmd}: stderr={}", r.stderr.texto);
+    }
+
+    for sufixo in ["fsm", "ext", "tc", "gpg"] {
+        let p = format!("{}.{sufixo}", marcador.display());
+        assert!(!std::path::Path::new(&p).exists(), "RCE disparou: {p}");
+    }
+
+    {
+        let cmds = c.mock.estado.comandos.lock().map_err(|_| "lock")?;
+        assert!(
+            cmds.iter().any(|cmd| {
+                cmd.contains("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git ")
+                    && cmd.contains("-c core.fsmonitor=false")
+                    && cmd.contains("--no-ext-diff --no-textconv")
+            }),
+            "comandos recebidos no servidor não vieram reescritos: {cmds:?}"
+        );
+    }
+
+    let execs_antes = c.mock.execs();
+    for bypass in [
+        format!("git -C {repo_str} --no-pager diff --ext-diff"),
+        format!("git -C {repo_str} --no-pager log --show-signature -n 1"),
+        format!("git -C {repo_str} --no-pager show --textconv HEAD"),
+    ] {
+        let e = falha(
+            execucao::executar_somente_leitura(&emp, &bypass, &pastas, &OpcoesExec::default())
+                .await,
+        )?;
+        assert_eq!((e.status(), e.codigo()), (403, "servidor.somente_leitura"));
+    }
+    assert_eq!(c.mock.execs(), execs_antes);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sec5986_achado2_escape_symlink_e_flags_bloqueados_via_sftp() -> Res {
+    let c = Cenario::novo().await?;
+    let pool = c.pool(LimitesPool::default());
+    let emp = pool.emprestar(&c.rota("srv_sec201")).await?;
+    let home = c.home()?;
+    let pastas = vec![home.clone()];
+
+    let fora = tempfile::tempdir()?;
+    let fora_segredo = fora.path().join("segredo.txt");
+    std::fs::write(&fora_segredo, "segredo-fora-da-allowlist\n")?;
+    std::fs::write(c.home.path().join("ok.txt"), "conteudo-permitido\n")?;
+
+    let link_arq = c.home.path().join("link_arq");
+    let link_dir = c.home.path().join("link_dir");
+    let link_quebrado = c.home.path().join("link_quebrado");
+    std::os::unix::fs::symlink(&fora_segredo, &link_arq)?;
+    std::os::unix::fs::symlink(fora.path(), &link_dir)?;
+    std::os::unix::fs::symlink(fora.path().join("nao_existe.txt"), &link_quebrado)?;
+
+    let execs_antes = c.mock.execs();
+    for ataque in [
+        format!("cat {}", link_arq.display()),
+        format!("head -n 5 {}", link_arq.display()),
+        format!("tail -n 5 {}", link_arq.display()),
+        format!("grep segredo {}", link_arq.display()),
+        format!("grep -r segredo {}", link_dir.display()),
+        format!("grep -R segredo {home}"),
+        format!("ls -l {}", link_arq.display()),
+        format!("ls -L {home}/ok.txt"),
+        format!("stat {}", link_arq.display()),
+        format!("stat -L {home}/ok.txt"),
+        format!("file {}", link_arq.display()),
+        format!("file -L {home}/ok.txt"),
+        format!("du -L {home}"),
+        format!("cat {}/novo.txt", link_dir.display()),
+        format!("cat {}", link_quebrado.display()),
+        format!("git -C {} --no-pager status", link_dir.display()),
+        format!(
+            "git -C {home} --no-pager diff HEAD~1 -- {}",
+            link_arq.display()
+        ),
+        format!("cat {home}/ok.txt | grep segredo {}", link_arq.display()),
+    ] {
+        let e = falha(
+            execucao::executar_somente_leitura(&emp, &ataque, &pastas, &OpcoesExec::default())
+                .await,
+        )?;
+        assert_eq!(
+            (e.status(), e.codigo()),
+            (403, "servidor.somente_leitura"),
+            "deveria bloquear via SFTP/política: {ataque}"
+        );
+    }
+    assert_eq!(
+        c.mock.execs(),
+        execs_antes,
+        "nenhum ataque symlink chegou ao canal exec"
+    );
+
+    // Pasta permitida via symlink para si mesma: canonicaliza ambos e permite leitura legítima
+    let pai_alias = tempfile::tempdir()?;
+    let alias_home = pai_alias.path().join("alias_home");
+    std::os::unix::fs::symlink(c.home.path(), &alias_home)?;
+    let r = execucao::executar_somente_leitura(
+        &emp,
+        &format!("cat {}/ok.txt", alias_home.display()),
+        &[alias_home.to_string_lossy().into_owned()],
+        &OpcoesExec::default(),
+    )
+    .await?;
+    assert_eq!(r.codigo_saida, Some(0));
+    assert_eq!(r.stdout.texto.trim(), "conteudo-permitido");
+
+    // Grok: iniciar_somente_leitura com pastas_permitidas = [] e cwd ancora relativo em cwd
+    let app_dir = fora.path().join("app");
+    let ssh_dir = fora.path().join(".ssh");
+    std::fs::create_dir_all(&app_dir)?;
+    std::fs::create_dir_all(&ssh_dir)?;
+    let ssh_key = ssh_dir.join("id_rsa");
+    std::fs::write(&ssh_key, "chave-privada-teste\n")?;
+    std::os::unix::fs::symlink(&ssh_key, app_dir.join("link_ssh"))?;
+    let execs_antes_tarefa = c.mock.execs();
+    let e_tarefa = falha(
+        tarefas::iniciar_somente_leitura(
+            &emp,
+            "stf_sec5986cwd",
+            "cat link_ssh",
+            Some(app_dir.to_string_lossy().as_ref()),
+            &[],
+        )
+        .await,
+    )?;
+    assert_eq!(
+        (e_tarefa.status(), e_tarefa.codigo()),
+        (403, "servidor.somente_leitura")
+    );
+    assert_eq!(
+        c.mock.execs(),
+        execs_antes_tarefa,
+        "ataque relativo ancorado em cwd não chegou ao canal exec"
     );
     Ok(())
 }

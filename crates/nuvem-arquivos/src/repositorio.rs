@@ -322,6 +322,18 @@ impl RepositorioNuvem {
             }
         };
 
+        self.validar_posse_chave_remota(
+            &ent.destino_id,
+            chave_remota,
+            ent.origem,
+            &ent.area_id,
+            &caminho,
+            ent.drive_arquivo_id,
+            ent.drive_versao,
+            existente.as_ref().map(|v| v.id.as_str()),
+        )
+        .await?;
+
         let id = if let Some(prev) = existente {
             sqlx::query(
                 "UPDATE nuvem_vinculos \
@@ -348,7 +360,7 @@ impl RepositorioNuvem {
             .bind(agora_ms)
             .execute(&self.pool)
             .await
-            .map_err(err_banco)?;
+            .map_err(err_salvar_vinculo)?;
             prev.id
         } else {
             let novo_id = gerar_id_opaco("nv")?;
@@ -382,7 +394,7 @@ impl RepositorioNuvem {
             .bind(agora_ms)
             .execute(&self.pool)
             .await
-            .map_err(err_banco)?;
+            .map_err(err_salvar_vinculo)?;
             novo_id
         };
 
@@ -404,6 +416,66 @@ impl RepositorioNuvem {
         .await
         .map_err(err_banco)?;
         row.as_ref().map(ler_vinculo).transpose()
+    }
+
+    pub async fn obter_vinculos_por_destino_e_chave(
+        &self,
+        destino_id: &str,
+        chave_remota: &str,
+    ) -> Result<Vec<VinculoNuvem>, Recusa> {
+        let chave_norm = chave_remota.trim().trim_start_matches('/');
+        let rows = sqlx::query(
+            "SELECT id, origem, area_id, caminho_rel, pasta_pai, drive_arquivo_id, drive_versao, \
+                    destino_id, chave_remota, id_remoto, etag_remoto, sha256, md5, tamanho_bytes, \
+                    mime_seguro, mtime_ms, estado_local, miniatura_chave, sincronizado_em, \
+                    verificado_em, ultimo_erro, criado_em, atualizado_em \
+             FROM nuvem_vinculos \
+             WHERE destino_id = ?1 AND chave_remota = ?2",
+        )
+        .bind(destino_id)
+        .bind(chave_norm)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err_banco)?;
+        rows.iter().map(ler_vinculo).collect()
+    }
+
+    /// Valida posse e unicidade de `(destino_id, chave_remota)` antes de sobrescrever no envio ou
+    /// remover objeto no remoto. Recusa com `409 Conflict` caso outro vínculo de área/origem ou
+    /// item distinto já ocupe a mesma `(destino_id, chave_remota)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn validar_posse_chave_remota(
+        &self,
+        destino_id: &str,
+        chave_remota: &str,
+        origem: OrigemVinculo,
+        area_id: &str,
+        caminho_rel: &str,
+        drive_arquivo_id: Option<i64>,
+        drive_versao: Option<i64>,
+        vinculo_id_esperado: Option<&str>,
+    ) -> Result<(), Recusa> {
+        let caminho_norm = validar_caminho_relativo(caminho_rel, false)?;
+        let existentes = self
+            .obter_vinculos_por_destino_e_chave(destino_id, chave_remota)
+            .await?;
+        for ex in existentes {
+            let mesmo_id = vinculo_id_esperado.is_none_or(|id| ex.id == id);
+            let mesmo_dono = ex.origem == origem
+                && ex.area_id == area_id
+                && match origem {
+                    OrigemVinculo::Area => ex.caminho_rel == caminho_norm,
+                    OrigemVinculo::Drive => {
+                        ex.drive_arquivo_id == drive_arquivo_id && ex.drive_versao == drive_versao
+                    }
+                };
+            if !mesmo_id || !mesmo_dono {
+                return Err(Recusa::conflito(
+                    "Chave remota já está vinculada a outro arquivo ou área neste destino.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn obter_vinculo_area(
@@ -1186,6 +1258,17 @@ impl RepositorioNuvem {
 
 fn err_banco(e: sqlx::Error) -> Recusa {
     Recusa::erro_interno(format!("erro no banco de nuvem: {e}"))
+}
+
+fn err_salvar_vinculo(e: sqlx::Error) -> Recusa {
+    if e.as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+    {
+        return Recusa::conflito(
+            "Chave remota já está vinculada a outro arquivo ou área neste destino.",
+        );
+    }
+    err_banco(e)
 }
 
 fn ler_destino(row: &sqlx::sqlite::SqliteRow) -> Result<DestinoNuvem, Recusa> {

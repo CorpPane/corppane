@@ -33,7 +33,7 @@
 //! - **Ao vivo** (`aovivo`, `C4-27.3`): o mesmo servidor, sem cópia. `origem_rel` é a pasta
 //!   da área e `/` é o `index.html` dela; o alcance vem de `arquivos_permitidos` (`["*"]` = pasta
 //!   inteira; senão cada entrada vale por prefixo de segmento, [`aovivo_permite`]), conferido antes
-//!   do disco, com oculto, trancado e os dois manifestos (o do núcleo e o da Ratoeira) sempre fora. A área
+//!   do disco, com oculto, trancado e os dois manifestos (o do núcleo e o legado) sempre fora. A área
 //!   (não arquivada) é lida a cada pedido; pasta e arquivo saem por `openat2` confinado a partir da
 //!   raiz dela (sem link em nenhum componente), com a queda para `openat` em `ENOSYS`. Pasta sem
 //!   barra: `308` relativo para `<nome>/`. Sem leitura para o processo: `403 publicado.sem_leitura`
@@ -1618,7 +1618,7 @@ enum AoVivo {
     Nada,
 }
 
-/// `403` de arquivo que o núcleo não lê (como a Ratoeira, reporte 306): sem isso o leitor
+/// `403` de arquivo que o núcleo não lê (como no contrato legado, reporte 306): sem isso o leitor
 /// falharia no meio do corpo e a conexão cairia sem explicação.
 fn sem_leitura() -> ErroApi {
     ErroApi::novo(

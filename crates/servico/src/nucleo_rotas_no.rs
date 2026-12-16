@@ -12,11 +12,14 @@ use std::collections::HashMap;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, Method, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
+use nucleo_fundacao::Recusa;
 use nucleo_redesenho::computadores::{ModoNavegador, PedidoChatComputador, PedidoCriarSite};
 use nucleo_redesenho::desktop::{
-    HeartbeatNo, PedidoAtualizarTarefaNo, PedidoProcessamento, SessaoSyncItemEntrada,
+    ArquivoSaidaPonte, HeartbeatNo, PedidoAtualizarTarefaNo, PedidoProcessamento,
+    SessaoSyncItemEntrada,
 };
 use nucleo_redesenho::sincronia::{
     AcaoSyncRegistro, PedidoAcaoSyncWeb, RetratoWorkspace, SyncConfigPatch,
@@ -89,6 +92,9 @@ pub fn rotas() -> Router<EstadoOrq> {
         // Nó desktop (endpoints leves)
         .route("/no/heartbeat", post(no_heartbeat))
         .route("/no/tarefas/{id}", post(no_atualizar_tarefa))
+        .route("/no/arquivos/iniciar", post(no_iniciar_arquivo))
+        .route("/no/arquivos/{id}/fechar", post(no_fechar_arquivo))
+        .route("/no/arquivos/{id}", get(no_baixar_arquivo))
         .layer(DefaultBodyLimit::max(LIMITE_CORPO_NO_PADRAO));
 
     let sync_pesado = Router::new()
@@ -96,7 +102,13 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/no/sincronia/estado", post(no_sincronizar_estado))
         .layer(DefaultBodyLimit::max(LIMITE_CORPO_NO_SYNC));
 
-    padrao.merge(sync_pesado)
+    let upload_parte = Router::new()
+        .route("/no/arquivos/{id}/parte", post(no_parte_arquivo))
+        .layer(DefaultBodyLimit::max(
+            crate::desktop_arquivos::CHUNK_MAX_BYTES,
+        ));
+
+    padrao.merge(sync_pesado).merge(upload_parte)
 }
 
 // ------------------------------------------------------------ Desktop
@@ -837,4 +849,244 @@ async fn no_sincronizar_estado(
         .await
         .map_err(recusa_para_erro)?;
     ok_json(res)
+}
+
+#[derive(Deserialize)]
+struct CorpoIniciarUploadArquivo {
+    #[serde(alias = "tarefaId")]
+    tarefa_id: i64,
+    nome: String,
+    tamanho: u64,
+    sha256: String,
+}
+
+async fn no_iniciar_arquivo(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let no = autenticar_no_desktop(&st, &headers, uri.query(), &par).await?;
+    let ent: CorpoIniciarUploadArquivo = parsear_json(&corpo)?;
+
+    let row =
+        sqlx::query("SELECT estado FROM desktop_tarefas WHERE id = ?1 AND no_id = ?2 LIMIT 1")
+            .bind(ent.tarefa_id)
+            .bind(no.id)
+            .fetch_optional(&st.nucleo.bancos.nucleo.pool)
+            .await
+            .map_err(|e| {
+                recusa_para_erro(Recusa::erro_interno(format!(
+                    "Falha ao consultar tarefa: {e}"
+                )))
+            })?;
+
+    let Some(row) = row else {
+        return Err(recusa_para_erro(Recusa::nao_encontrado(
+            "Tarefa Desktop não encontrada para este computador.",
+        )));
+    };
+    let estado: String = sqlx::Row::try_get(&row, "estado").unwrap_or_default();
+    if estado != "pendente" && estado != "rodando" {
+        return Err(recusa_para_erro(Recusa::nova(
+            409,
+            format!(
+                "A tarefa #{} já está encerrada ({estado}) e não aceita novos arquivos.",
+                ent.tarefa_id
+            ),
+        )));
+    }
+
+    let usuario: Option<String> =
+        sqlx::query_scalar("SELECT usuario FROM pessoas WHERE email = ?1 LIMIT 1")
+            .bind(&no.email)
+            .fetch_optional(&st.nucleo.bancos.nucleo.pool)
+            .await
+            .ok()
+            .flatten();
+
+    let res = st
+        .nucleo
+        .ponte_arquivos
+        .iniciar_upload(crate::desktop_arquivos::PedidoIniciarUpload {
+            no_id: no.id,
+            email: &no.email,
+            usuario: usuario.as_deref(),
+            tarefa_id: ent.tarefa_id,
+            nome_cru: &ent.nome,
+            tamanho: ent.tamanho,
+            sha256_cru: &ent.sha256,
+            agora_ms: agora_ms(),
+        })
+        .map_err(recusa_para_erro)?;
+    ok_json(res)
+}
+
+async fn no_parte_arquivo(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let no = autenticar_no_desktop(&st, &headers, uri.query(), &par).await?;
+    let offset_str = q
+        .get("offset")
+        .map(String::as_str)
+        .or_else(|| headers.get("x-orq-offset").and_then(|v| v.to_str().ok()))
+        .unwrap_or("0");
+    let offset: u64 = offset_str
+        .trim()
+        .parse()
+        .map_err(|_| recusa_para_erro(Recusa::entrada_invalida("Parâmetro offset inválido.")))?;
+
+    let res = st
+        .nucleo
+        .ponte_arquivos
+        .receber_parte(&id, no.id, offset, &corpo, agora_ms())
+        .map_err(recusa_para_erro)?;
+    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::OK);
+    Ok((status, axum::Json(res)).into_response())
+}
+
+async fn no_fechar_arquivo(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ResOrq {
+    let no = autenticar_no_desktop(&st, &headers, uri.query(), &par).await?;
+    let res = st
+        .nucleo
+        .ponte_arquivos
+        .fechar_upload(&id, no.id)
+        .map_err(recusa_para_erro)?;
+    let agora = agora_ms();
+    st.nucleo
+        .desktop
+        .registrar_saida_verificada(
+            res.tarefa_id,
+            ArquivoSaidaPonte {
+                nome: res.nome.clone(),
+                caminho_vps: res.caminho_vps.clone(),
+                tamanho: res.tamanho,
+                sha256: res.sha256.clone(),
+            },
+            agora,
+        )
+        .map_err(recusa_para_erro)?;
+    ok_json(res)
+}
+
+async fn no_baixar_arquivo(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<String>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ResOrq {
+    let no = autenticar_no_desktop(&st, &headers, uri.query(), &par).await?;
+    let apenas_head = metodo == Method::HEAD;
+    let agora = agora_ms();
+    match st
+        .nucleo
+        .ponte_arquivos
+        .servir_download(&id, no.id, &headers, apenas_head, agora)
+    {
+        Ok(resp) => Ok(resp),
+        Err(e) if e.status == 404 || e.status == 410 => {
+            if reidratar_entrada_tarefa_no(&st, &no, &id).await {
+                st.nucleo
+                    .ponte_arquivos
+                    .servir_download(&id, no.id, &headers, apenas_head, agora)
+                    .map_err(recusa_para_erro)
+            } else {
+                Err(recusa_para_erro(e))
+            }
+        }
+        Err(e) => Err(recusa_para_erro(e)),
+    }
+}
+
+async fn reidratar_entrada_tarefa_no(
+    st: &EstadoOrq,
+    no: &nucleo_redesenho::desktop::NoDesktop,
+    arquivo_id: &str,
+) -> bool {
+    let Ok(rows) = sqlx::query(
+        "SELECT id, contexto_json FROM desktop_tarefas \
+         WHERE no_id = ?1 AND estado IN ('pendente', 'rodando') \
+         ORDER BY id DESC LIMIT 20",
+    )
+    .bind(no.id)
+    .fetch_all(&st.nucleo.bancos.nucleo.pool)
+    .await
+    else {
+        return false;
+    };
+
+    let usuario: Option<String> =
+        sqlx::query_scalar("SELECT usuario FROM pessoas WHERE email = ?1 LIMIT 1")
+            .bind(&no.email)
+            .fetch_optional(&st.nucleo.bancos.nucleo.pool)
+            .await
+            .ok()
+            .flatten();
+
+    for row in rows {
+        let tarefa_id: i64 = sqlx::Row::try_get(&row, "id").unwrap_or(0);
+        let ctx_json: String = sqlx::Row::try_get(&row, "contexto_json").unwrap_or_default();
+        let Ok(val) = serde_json::from_str::<Value>(&ctx_json) else {
+            continue;
+        };
+        let Some(entradas) = val.get("entradas").and_then(Value::as_array) else {
+            continue;
+        };
+        for ent in entradas {
+            let Some(id) = ent.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id != arquivo_id {
+                continue;
+            }
+            let Some(caminho_vps) = ent.get("caminhoVps").and_then(Value::as_str) else {
+                continue;
+            };
+            let nome = ent
+                .get("nome")
+                .and_then(Value::as_str)
+                .unwrap_or("arquivo.bin");
+            let destino_pc = ent.get("destinoPc").and_then(Value::as_str).unwrap_or(nome);
+            let extrair = ent.get("extrair").and_then(Value::as_bool).unwrap_or(false);
+            let tamanho = ent.get("tamanho").and_then(Value::as_u64).unwrap_or(0);
+            let sha256 = ent.get("sha256").and_then(Value::as_str).unwrap_or("");
+            let user_pasta = val
+                .get("usuarioPasta")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| usuario.clone());
+            use nucleo_redesenho::desktop::PortaArquivosPonte;
+            return st.nucleo.ponte_arquivos.reidratar_download(
+                nucleo_redesenho::desktop::ReidratacaoDownload {
+                    id: id.to_owned(),
+                    no_id: no.id,
+                    email: no.email.clone(),
+                    usuario: user_pasta,
+                    tarefa_id,
+                    nome: nome.to_owned(),
+                    destino_pc: destino_pc.to_owned(),
+                    extrair,
+                    caminho_vps: caminho_vps.to_owned(),
+                    tamanho,
+                    sha256: sha256.to_owned(),
+                },
+            );
+        }
+    }
+    false
 }

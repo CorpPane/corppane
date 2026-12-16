@@ -395,8 +395,8 @@ async fn ler_valor_raw_conn(conn: &mut SqliteConnection, t: Tab, k: &str) -> Res
             };
             let row = sqlx::query(
                 "SELECT sessao_hash, pessoa, versao_seguranca, epoca_seguranca_global, \
-                        ip_criacao, ip_ultimo, ua_resumo, criado_em, ultimo_uso_em, \
-                        expira_em, revogada_em \
+                        ip_criacao, ip_ultimo, ua_resumo, mfa_verificado_em, mfa_metodo, \
+                        criado_em, ultimo_uso_em, expira_em, revogada_em \
                  FROM sessoes_web WHERE sessao_hash = ?1",
             )
             .bind(&hash_64)
@@ -442,6 +442,8 @@ fn sessao_web_row_para_json(r: &sqlx::sqlite::SqliteRow) -> Res<String> {
     let versao_seguranca: i64 = r.try_get("versao_seguranca").map_err(erro)?;
     let epoca_seguranca_global: i64 = r.try_get("epoca_seguranca_global").map_err(erro)?;
     let ip_criacao: String = r.try_get("ip_criacao").map_err(erro)?;
+    let mfa_verificado_em: Option<i64> = r.try_get("mfa_verificado_em").map_err(erro)?;
+    let mfa_metodo: Option<String> = r.try_get("mfa_metodo").map_err(erro)?;
     let criado_em: i64 = r.try_get("criado_em").map_err(erro)?;
     let ultimo_uso_em: i64 = r.try_get("ultimo_uso_em").map_err(erro)?;
     let expira_em: i64 = r.try_get("expira_em").map_err(erro)?;
@@ -458,6 +460,8 @@ fn sessao_web_row_para_json(r: &sqlx::sqlite::SqliteRow) -> Res<String> {
         "versao_seguranca": versao_seguranca,
         "epoca_seguranca_global": epoca_seguranca_global,
         "ip_criacao": ip_criacao,
+        "mfa_verificado_em": mfa_verificado_em,
+        "mfa_metodo": mfa_metodo,
     });
     para_json(&v)
 }
@@ -588,8 +592,8 @@ async fn listar_raw_conn(conn: &mut SqliteConnection, t: Tab) -> Res<Vec<(String
         Tab::SessoesWeb => {
             let rows = sqlx::query(
                 "SELECT sessao_hash, pessoa, versao_seguranca, epoca_seguranca_global, \
-                        ip_criacao, ip_ultimo, ua_resumo, criado_em, ultimo_uso_em, \
-                        expira_em, revogada_em \
+                        ip_criacao, ip_ultimo, ua_resumo, mfa_verificado_em, mfa_metodo, \
+                        criado_em, ultimo_uso_em, expira_em, revogada_em \
                  FROM sessoes_web ORDER BY sessao_hash",
             )
             .fetch_all(&mut *conn)
@@ -924,6 +928,11 @@ async fn gravar_valor_conn(
                 .unwrap_or(1)
                 .max(1);
             let ip_criacao = extrair_texto_json(v_val, "ip_criacao");
+            let mfa_verificado_em = v_val.get("mfa_verificado_em").and_then(Value::as_i64);
+            let mfa_metodo = v_val
+                .get("mfa_metodo")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let hash_64 = if k.len() == 64 {
                 k.to_owned()
             } else {
@@ -932,18 +941,23 @@ async fn gravar_valor_conn(
             sqlx::query(
                 "INSERT INTO sessoes_web \
                  (sessao_hash, pessoa, versao_seguranca, epoca_seguranca_global, ip_criacao, \
-                  ip_ultimo, ua_resumo, criado_em, ultimo_uso_em, expira_em, revogada_em) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, '', ?6, ?7, ?8, ?9) \
+                  ip_ultimo, ua_resumo, mfa_verificado_em, mfa_metodo, \
+                  criado_em, ultimo_uso_em, expira_em, revogada_em) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(sessao_hash) DO UPDATE SET \
                      ultimo_uso_em = excluded.ultimo_uso_em, \
                      expira_em = excluded.expira_em, \
-                     revogada_em = excluded.revogada_em",
+                     revogada_em = excluded.revogada_em, \
+                     mfa_verificado_em = excluded.mfa_verificado_em, \
+                     mfa_metodo = excluded.mfa_metodo",
             )
             .bind(&hash_64)
             .bind(&pessoa)
             .bind(versao_seguranca)
             .bind(epoca_global)
             .bind(&ip_criacao)
+            .bind(mfa_verificado_em)
+            .bind(mfa_metodo)
             .bind(criado_em)
             .bind(ultimo_uso_em)
             .bind(expira_em)

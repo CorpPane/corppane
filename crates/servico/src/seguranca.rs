@@ -74,6 +74,11 @@ pub struct Credencial {
     pub escopo_aparelho: Option<String>,
 }
 
+/// Indica que a sessão web atual pertence a uma conta sem segundo fator (TOTP ou Passkey)
+/// enquanto a política global exige 2FA (`403 auth.dois_passos_obrigatorio` fora das rotas de setup).
+#[derive(Debug, Clone, Copy)]
+pub struct DoisFatoresPendente(pub bool);
+
 /// Classe do caminho: decide o filtro e os cabeçalhos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classe {
@@ -912,6 +917,19 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
         if let Err(m) = id {
             return Err(ErroApi::novo(401, "acesso.nao_autenticado", m, false));
         }
+        if partes
+            .extensions
+            .get::<DoisFatoresPendente>()
+            .is_some_and(|p| p.0)
+            && !rota_permitida_com_2fa_pendente(&partes.method, &caminho)
+        {
+            return Err(ErroApi::novo(
+                403,
+                "auth.dois_passos_obrigatorio",
+                "Ativação de 2FA (TOTP ou Passkey) obrigatória antes de prosseguir.",
+                false,
+            ));
+        }
         conferir_origem(srv, &partes.method, &caminho, &partes.headers, mesmo_site)?;
         pre_auth = Some((id, cred));
     } else if !interno && !web {
@@ -974,6 +992,20 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
             Some(p) => p,
             None => autenticar_pedido(srv, &mut partes, par).await?,
         };
+        if id.is_ok()
+            && partes
+                .extensions
+                .get::<DoisFatoresPendente>()
+                .is_some_and(|p| p.0)
+            && !rota_permitida_com_2fa_pendente(&partes.method, &caminho)
+        {
+            return Err(ErroApi::novo(
+                403,
+                "auth.dois_passos_obrigatorio",
+                "Ativação de 2FA (TOTP ou Passkey) obrigatória antes de prosseguir.",
+                false,
+            ));
+        }
         // S1: aplica `Credencial.escopo_aparelho` globalmente (inclusive fora de C10/C6)
         // antes de rate-limit e de qualquer rota: aparelho `leitura` jamais muta e escopo
         // desconhecido falha fechado (`403`). Privilégios administrativos já são rebaixados
@@ -1167,18 +1199,75 @@ async fn autenticar_pedido(
     {
         return r;
     }
-    autenticar(srv, &partes.headers, partes.uri.query(), par).await
+    let (id, cred, pendente) =
+        autenticar_com_2fa(srv, &partes.headers, partes.uri.query(), par).await?;
+    partes.extensions.insert(DoisFatoresPendente(pendente));
+    Ok((id, cred))
+}
+
+fn segmento_unico_seguro(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && !s.contains("..") && !s.contains('%')
+}
+
+fn rota_permitida_com_2fa_pendente(m: &Method, caminho: &str) -> bool {
+    if caminho.contains("..") || caminho.contains('%') {
+        return false;
+    }
+    if matches!(
+        (m, caminho),
+        (&Method::GET, "/saude")
+            | (&Method::GET, "/api/v1/sessao-web/atual")
+            | (&Method::POST, "/api/v1/sessao-web/sair")
+            | (&Method::POST, "/api/v1/aparelhos/sair")
+            | (&Method::POST, "/api/v1/config/conta/dois-passos/iniciar")
+            | (&Method::POST, "/api/v1/config/conta/dois-passos/confirmar")
+            | (
+                &Method::POST,
+                "/api/v1/config/conta/passkeys/registrar/iniciar"
+            )
+            | (
+                &Method::POST,
+                "/api/v1/config/conta/passkeys/registrar/concluir"
+            )
+            | (&Method::POST, "/api/v1/auth/titular/desafios")
+            | (&Method::POST, "/api/v1/sessao-web/entrar")
+            | (&Method::POST, "/api/v1/sessao-web/dois-passos/verificar")
+            | (&Method::POST, "/api/v1/sessao-web/passkey/iniciar")
+            | (&Method::POST, "/api/v1/sessao-web/passkey/concluir")
+            | (&Method::POST, "/api/v1/sessao-web/recuperar-senha")
+            | (&Method::POST, "/api/v1/sessao-web/redefinir-senha")
+            | (&Method::POST, "/api/v1/convites/validar")
+            | (&Method::POST, "/api/v1/convites/aceitar")
+    ) {
+        return true;
+    }
+    if *m == Method::GET
+        && caminho
+            .strip_prefix("/api/v1/auth/titular/desafios/")
+            .is_some_and(segmento_unico_seguro)
+    {
+        return true;
+    }
+    if *m == Method::POST
+        && caminho
+            .strip_prefix("/api/v1/auth/titular/desafios/")
+            .and_then(|r| r.strip_suffix("/confirmar"))
+            .is_some_and(segmento_unico_seguro)
+    {
+        return true;
+    }
+    false
 }
 
 /// A abstração única (S-5) mais o cookie de navegador (C-11) e tokens de aparelho (`C3-08`):
 /// proxy e `Authorization` vêm antes; depois o cookie de sessão web.
 #[allow(clippy::result_large_err)]
-async fn autenticar(
+async fn autenticar_com_2fa(
     srv: &Srv,
     c: &HeaderMap,
     consulta: Option<&str>,
     par: SocketAddr,
-) -> Result<(Result<Ator, &'static str>, Credencial), ErroApi> {
+) -> Result<(Result<Ator, &'static str>, Credencial, bool), ErroApi> {
     let modo = match via(c) {
         Via::Proxy => "proxy",
         Via::Bearer => "bearer",
@@ -1196,20 +1285,22 @@ async fn autenticar(
                 sessao_web: None,
                 escopo_aparelho: None,
             },
+            false,
         ));
     }
     if !c.contains_key(crate::autenticacao::CABECALHO_PROXY)
         && !c.contains_key(header::AUTHORIZATION)
-        && let Some(r) = crate::sessao_web::autenticar_async(srv, c).await
+        && let Some(r) = crate::sessao_web::autenticar_com_2fa_async(srv, c).await
     {
         return match r {
-            Ok((a, resumo)) => Ok((
+            Ok((a, resumo, pendente)) => Ok((
                 Ok(a),
                 Credencial {
                     modo: "cookie",
                     sessao_web: Some(resumo),
                     escopo_aparelho: None,
                 },
+                pendente,
             )),
             Err(crate::sessao_web::ErroAuthWeb::NaoAutenticado(m)) => Ok((
                 Err(m),
@@ -1218,6 +1309,7 @@ async fn autenticar(
                     sessao_web: None,
                     escopo_aparelho: None,
                 },
+                false,
             )),
             Err(crate::sessao_web::ErroAuthWeb::Banco(e)) => {
                 crate::util::registrar(&format!("erro interno na autenticação web: {e}"));
@@ -1245,6 +1337,7 @@ async fn autenticar(
                     sessao_web: None,
                     escopo_aparelho: Some(esc),
                 },
+                false,
             )),
             Err(m) => Ok((
                 Err(m),
@@ -1253,6 +1346,7 @@ async fn autenticar(
                     sessao_web: None,
                     escopo_aparelho: None,
                 },
+                false,
             )),
         };
     }
@@ -1263,6 +1357,7 @@ async fn autenticar(
             sessao_web: None,
             escopo_aparelho: None,
         },
+        false,
     ))
 }
 

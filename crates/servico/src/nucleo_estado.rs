@@ -679,6 +679,7 @@ pub struct NucleoDominio {
     pub nuvem_arquivos: Arc<nucleo_nuvem_arquivos::repositorio::RepositorioNuvem>,
     pub ditado: Arc<ServicoDitado>,
     pub desktop: Arc<ServicoDesktop>,
+    pub ponte_arquivos: Arc<crate::desktop_arquivos::ServicoPonteArquivos>,
     pub computadores: Arc<ServicoComputadores>,
     /// Cliente UDS tipado do daemon `nucleo-navegador` (`PS-N1`, quando configurado).
     pub cliente_daemon_navegador: Option<Arc<ClienteDaemonNavegador>>,
@@ -1250,9 +1251,15 @@ impl NucleoDominio {
             Arc::clone(&avisos_tx),
         ));
 
+        let ponte_arquivos = Arc::new(crate::desktop_arquivos::ServicoPonteArquivos::novo(
+            cfg.pasta_dados.clone(),
+        ));
+        let porta_arquivos_desktop: Arc<dyn nucleo_redesenho::desktop::PortaArquivosPonte> =
+            Arc::clone(&ponte_arquivos) as Arc<dyn nucleo_redesenho::desktop::PortaArquivosPonte>;
         let desktop = Arc::new(
             ServicoDesktop::novo(pool_nucleo.clone(), pool_eventos.clone())
-                .com_emissor(Arc::clone(&eventos)),
+                .com_emissor(Arc::clone(&eventos))
+                .com_arquivos(porta_arquivos_desktop),
         );
         let cliente_daemon_navegador = match cfg.socket_daemon_navegador.clone() {
             None => None,
@@ -1463,6 +1470,7 @@ impl NucleoDominio {
         });
         let porta_desktop_mcp: Arc<dyn PortaDesktopMcp> = Arc::new(PortaDesktopMcpReal {
             desktop: Arc::clone(&desktop),
+            ponte_arquivos: Arc::clone(&ponte_arquivos),
         });
         let ferramentas_conversa = Arc::new(crate::nucleo::conversa_agentes::FerramentasConversa {
             equipe: Arc::clone(&equipe),
@@ -1650,6 +1658,7 @@ impl NucleoDominio {
             nuvem_arquivos,
             ditado,
             desktop,
+            ponte_arquivos,
             computadores,
             cliente_daemon_navegador,
             c4,
@@ -2225,6 +2234,158 @@ impl ValidadorConversaMcp for ValidadorConversaSql {
 
 struct PortaDesktopMcpReal {
     desktop: Arc<ServicoDesktop>,
+    ponte_arquivos: Arc<crate::desktop_arquivos::ServicoPonteArquivos>,
+}
+
+fn pegar_str<'a>(args: &'a Value, chaves: &[&str]) -> Option<&'a str> {
+    chaves
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+}
+
+fn pegar_i64(args: &Value, chaves: &[&str]) -> Option<i64> {
+    chaves
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_i64))
+}
+
+fn pegar_bool(args: &Value, chaves: &[&str]) -> Option<bool> {
+    chaves
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_bool))
+}
+
+fn truncar_texto_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn parsear_pedido_processamento_mcp(
+    args: &Value,
+    conversa_id: i64,
+) -> Result<(PedidoProcessamento, u64), Recusa> {
+    let comando = pegar_str(args, &["comando"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Recusa::entrada_invalida("Passe \"comando\" ao chamar desktop(acao=\"rodar\").")
+        })?;
+    let entradas = match args.get("entradas") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value::<Vec<nucleo_redesenho::desktop::EntradaArquivoJob>>(v.clone())
+                .map_err(|e| Recusa::entrada_invalida(format!("Campo \"entradas\" inválido: {e}")))?
+        }
+        _ => Vec::new(),
+    };
+    let saidas = match args.get("saidas") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value::<Vec<nucleo_redesenho::desktop::SaidaSpec>>(v.clone())
+                .map_err(|e| Recusa::entrada_invalida(format!("Campo \"saidas\" inválido: {e}")))?
+        }
+        _ => Vec::new(),
+    };
+    let env = match args.get("env") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<std::collections::BTreeMap<String, String>>(v.clone())
+                .map_err(|e| Recusa::entrada_invalida(format!("Campo \"env\" inválido: {e}")))?,
+        ),
+        _ => None,
+    };
+    let esperar_seg = pegar_i64(args, &["esperarSeg", "esperar_seg"])
+        .unwrap_or(0)
+        .clamp(0, 60) as u64;
+
+    let req = PedidoProcessamento {
+        no_id: pegar_i64(args, &["noId", "no_id"]),
+        no_slug: pegar_str(args, &["no", "noSlug", "no_slug"]).map(ToOwned::to_owned),
+        titulo: pegar_str(args, &["titulo"]).map(ToOwned::to_owned),
+        comando: comando.to_owned(),
+        cwd: pegar_str(args, &["cwd"]).unwrap_or("").to_owned(),
+        categoria: pegar_str(args, &["categoria"])
+            .unwrap_or("pesado")
+            .to_owned(),
+        timeout_seg: pegar_i64(args, &["timeoutSeg", "timeout_seg"]).unwrap_or(1800),
+        prioridade_baixa: pegar_bool(args, &["prioridadeBaixa", "prioridade_baixa"]),
+        docker_imagem: pegar_str(args, &["dockerImagem", "docker_imagem"])
+            .unwrap_or("")
+            .to_owned(),
+        entradas,
+        saidas,
+        env,
+        rotina_id: None,
+        rotina_chave: None,
+        conversa_origem_id: (conversa_id > 0).then_some(conversa_id),
+        exigir_online: pegar_bool(args, &["exigirOnline", "exigir_online"]).unwrap_or(false),
+    };
+    Ok((req, esperar_seg))
+}
+
+async fn aguardar_tarefa_desktop(
+    desktop: &ServicoDesktop,
+    email: &str,
+    mut tar: nucleo_redesenho::desktop::TarefaDesktop,
+    esperar_seg: u64,
+) -> Result<nucleo_redesenho::desktop::TarefaDesktop, Recusa> {
+    if esperar_seg == 0 || matches!(tar.estado.as_str(), "concluida" | "falhou" | "cancelada") {
+        return Ok(tar);
+    }
+    let prazo = tokio::time::Instant::now() + std::time::Duration::from_secs(esperar_seg);
+    while tokio::time::Instant::now() < prazo {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tar = desktop.obter_tarefa(email, tar.id).await?;
+        if matches!(tar.estado.as_str(), "concluida" | "falhou" | "cancelada") {
+            break;
+        }
+    }
+    Ok(tar)
+}
+
+fn formatar_resposta_rodar(
+    tar: &nucleo_redesenho::desktop::TarefaDesktop,
+    nos: &[nucleo_redesenho::desktop::NoDesktop],
+    agora_ms: i64,
+) -> Value {
+    let no_info = nos.iter().find(|n| n.id == tar.no_id);
+    let no_slug = no_info.map(|n| n.slug.as_str()).unwrap_or("");
+    let no_online = no_info.is_some_and(|n| n.online_em(agora_ms));
+    let spec = nucleo_redesenho::desktop::ler_spec_processamento(&tar.contexto_json);
+    let terminada = matches!(tar.estado.as_str(), "concluida" | "falhou" | "cancelada");
+    if terminada {
+        json!({
+            "ponteProcessamento": true,
+            "tarefa": tar.id,
+            "no": no_slug,
+            "estado": tar.estado,
+            "categoria": spec.as_ref().map(|s| s.categoria.as_str()).unwrap_or("pesado"),
+            "tipo": spec.as_ref().map(|s| s.tipo.as_str()).unwrap_or("comando"),
+            "onlineAgora": no_online,
+            "codigoSaida": spec.as_ref().and_then(|s| s.codigo_saida),
+            "duracaoMs": spec.as_ref().and_then(|s| s.duracao_ms),
+            "resultado": tar.resultado,
+            "erro": if tar.erro.is_empty() { Value::Null } else { Value::String(tar.erro.clone()) },
+            "saidas": spec.as_ref().and_then(|s| s.saidas_enviadas.as_ref()).cloned().unwrap_or_default(),
+        })
+    } else {
+        json!({
+            "ponteProcessamento": true,
+            "tarefa": tar.id,
+            "no": no_slug,
+            "estado": tar.estado,
+            "categoria": spec.as_ref().map(|s| s.categoria.as_str()).unwrap_or("pesado"),
+            "tipo": spec.as_ref().map(|s| s.tipo.as_str()).unwrap_or("comando"),
+            "onlineAgora": no_online,
+            "progresso": if tar.progresso.is_empty() { Value::Null } else { Value::String(tar.progresso.clone()) },
+            "aviso": if no_online {
+                "Job enviado pro PC online (0 tokens de IA). Acompanhe com acao=\"tarefa\" ou aguarde o retorno automático."
+            } else {
+                "O PC está offline no momento; o job ficou na fila e rodará assim que o Orquestrador Desktop reconectar."
+            }
+        })
+    }
 }
 
 impl PortaDesktopMcp for PortaDesktopMcpReal {
@@ -2239,7 +2400,257 @@ impl PortaDesktopMcp for PortaDesktopMcpReal {
             match acao {
                 "estado" => {
                     let res = self.desktop.resumo(&ctx.email, t).await?;
-                    Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                    let pastas = self
+                        .ponte_arquivos
+                        .pastas_usuario(&ctx.email, Some(&ctx.usuario))?;
+                    let nos_compactos: Vec<Value> = res
+                        .nos
+                        .iter()
+                        .map(|n| {
+                            let caps = nucleo_redesenho::desktop::ler_capacidades(&n.capacidades);
+                            json!({
+                                "id": n.id,
+                                "slug": n.slug,
+                                "nome": n.nome,
+                                "estado": n.estado,
+                                "online": n.online_em(t),
+                                "versao": n.versao,
+                                "so": n.so,
+                                "arquitetura": n.arquitetura,
+                                "ultimoVistoEm": n.ultimo_visto_em,
+                                "ponteAtiva": caps.ponte.as_ref().is_some_and(|p| p.ativa),
+                                "chrome": caps.chrome,
+                                "docker": caps.docker,
+                            })
+                        })
+                        .collect();
+                    let tarefas_compactas: Vec<Value> = res
+                        .tarefas_recentes
+                        .iter()
+                        .take(5)
+                        .map(|tar| {
+                            json!({
+                                "id": tar.id,
+                                "noId": tar.no_id,
+                                "titulo": truncar_texto_chars(&tar.titulo, 100),
+                                "estado": tar.estado,
+                                "progresso": truncar_texto_chars(&tar.progresso, 120),
+                                "erro": truncar_texto_chars(&tar.erro, 160),
+                                "criadoEm": tar.criado_em,
+                                "fimEm": tar.fim_em,
+                            })
+                        })
+                        .collect();
+                    let out = json!({
+                        "nos": nos_compactos,
+                        "online": res.online,
+                        "em_fila": res.em_fila,
+                        "total": res.total,
+                        "pausados": res.pausados,
+                        "pastaEntradas": pastas.entradas.to_string_lossy(),
+                        "pastaSaidas": pastas.saidas.to_string_lossy(),
+                        "tarefas_recentes": tarefas_compactas,
+                    });
+                    Ok(out.to_string())
+                }
+                "rodar" => {
+                    let (req, esperar_seg) =
+                        parsear_pedido_processamento_mcp(&args, ctx.conversa_id)?;
+                    let tar = self
+                        .desktop
+                        .despachar_processamento(&ctx.email, Some(&ctx.usuario), "chat", req, t)
+                        .await?;
+                    let tar = aguardar_tarefa_desktop(&self.desktop, &ctx.email, tar, esperar_seg)
+                        .await?;
+                    let resumo = self.desktop.resumo(&ctx.email, agora_ms()).await?;
+                    Ok(formatar_resposta_rodar(&tar, &resumo.nos, agora_ms()).to_string())
+                }
+                "arquivos" => {
+                    let op = pegar_str(&args, &["operacao"]).unwrap_or("preparar");
+                    match op {
+                        "preparar" | "status" => {
+                            let info = self
+                                .ponte_arquivos
+                                .listar_arquivos_usuario(&ctx.email, Some(&ctx.usuario))?;
+                            let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "comoUsar".to_owned(),
+                                    Value::String(format!(
+                                        "Copie arquivos grandes pra {} (ou use drive:<caminho>) e passe em \"entradas\" de acao=\"rodar\" ou acao=\"arquivos\" (operacao=\"enviar\"). Resultados do PC chegam em {}/job-<id>/.",
+                                        info.pasta_entradas, info.pasta_saidas
+                                    )),
+                                );
+                            }
+                            Ok(val.to_string())
+                        }
+                        "enviar" => {
+                            let origem = pegar_str(&args, &["origem"])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Recusa::entrada_invalida(
+                                        "Passe \"origem\" (arquivo na VPS) com acao=\"arquivos\" e operacao=\"enviar\".",
+                                    )
+                                })?;
+                            let alvo = pegar_str(&args, &["alvo", "destino"]).unwrap_or("");
+                            let extrair = pegar_bool(&args, &["extrair"]).unwrap_or(false);
+                            let esperar_seg = pegar_i64(&args, &["esperarSeg", "esperar_seg"])
+                                .unwrap_or(20)
+                                .clamp(0, 60) as u64;
+                            let nome_base = std::path::Path::new(origem)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("arquivo");
+                            let titulo = pegar_str(&args, &["titulo"])
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("Enviar arquivo pro PC ({nome_base})"));
+                            let req = PedidoProcessamento {
+                                no_id: pegar_i64(&args, &["noId", "no_id"]),
+                                no_slug: pegar_str(&args, &["no", "noSlug", "no_slug"])
+                                    .map(ToOwned::to_owned),
+                                titulo: Some(titulo),
+                                comando: "transfer:enviar".to_owned(),
+                                cwd: pegar_str(&args, &["cwd"]).unwrap_or("").to_owned(),
+                                categoria: "leve".to_owned(),
+                                timeout_seg: pegar_i64(&args, &["timeoutSeg", "timeout_seg"])
+                                    .unwrap_or(1800),
+                                prioridade_baixa: Some(false),
+                                docker_imagem: String::new(),
+                                entradas: vec![nucleo_redesenho::desktop::EntradaArquivoJob {
+                                    origem: origem.to_owned(),
+                                    destino: (!alvo.is_empty()).then(|| alvo.to_owned()),
+                                    extrair,
+                                }],
+                                saidas: Vec::new(),
+                                env: None,
+                                rotina_id: None,
+                                rotina_chave: None,
+                                conversa_origem_id: (ctx.conversa_id > 0)
+                                    .then_some(ctx.conversa_id),
+                                exigir_online: pegar_bool(
+                                    &args,
+                                    &["exigirOnline", "exigir_online"],
+                                )
+                                .unwrap_or(false),
+                            };
+                            let tar = self
+                                .desktop
+                                .despachar_processamento(
+                                    &ctx.email,
+                                    Some(&ctx.usuario),
+                                    "chat",
+                                    req,
+                                    t,
+                                )
+                                .await?;
+                            let tar = aguardar_tarefa_desktop(
+                                &self.desktop,
+                                &ctx.email,
+                                tar,
+                                esperar_seg,
+                            )
+                            .await?;
+                            let resumo = self.desktop.resumo(&ctx.email, agora_ms()).await?;
+                            let online = resumo
+                                .nos
+                                .iter()
+                                .find(|n| n.id == tar.no_id)
+                                .is_some_and(|n| n.online_em(agora_ms()));
+                            Ok(json!({
+                                "ok": true,
+                                "operacao": "enviar",
+                                "tarefa": tar,
+                                "onlineAgora": online,
+                            })
+                            .to_string())
+                        }
+                        "baixar" => {
+                            let alvo = pegar_str(&args, &["alvo"])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Recusa::entrada_invalida(
+                                        "Passe \"alvo\" (caminho do arquivo no PC) com acao=\"arquivos\" e operacao=\"baixar\".",
+                                    )
+                                })?;
+                            let esperar_seg = pegar_i64(&args, &["esperarSeg", "esperar_seg"])
+                                .unwrap_or(20)
+                                .clamp(0, 60) as u64;
+                            let nome_base = std::path::Path::new(alvo)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("arquivo");
+                            let nome_saida = pegar_str(&args, &["origem"])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(nome_base);
+                            let titulo = pegar_str(&args, &["titulo"])
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("Trazer arquivo do PC ({nome_base})"));
+                            let req = PedidoProcessamento {
+                                no_id: pegar_i64(&args, &["noId", "no_id"]),
+                                no_slug: pegar_str(&args, &["no", "noSlug", "no_slug"])
+                                    .map(ToOwned::to_owned),
+                                titulo: Some(titulo),
+                                comando: "transfer:baixar".to_owned(),
+                                cwd: pegar_str(&args, &["cwd"]).unwrap_or("").to_owned(),
+                                categoria: "leve".to_owned(),
+                                timeout_seg: pegar_i64(&args, &["timeoutSeg", "timeout_seg"])
+                                    .unwrap_or(1800),
+                                prioridade_baixa: Some(false),
+                                docker_imagem: String::new(),
+                                entradas: Vec::new(),
+                                saidas: vec![nucleo_redesenho::desktop::SaidaSpec {
+                                    origem: alvo.to_owned(),
+                                    nome: nome_saida.to_owned(),
+                                }],
+                                env: None,
+                                rotina_id: None,
+                                rotina_chave: None,
+                                conversa_origem_id: (ctx.conversa_id > 0)
+                                    .then_some(ctx.conversa_id),
+                                exigir_online: pegar_bool(
+                                    &args,
+                                    &["exigirOnline", "exigir_online"],
+                                )
+                                .unwrap_or(false),
+                            };
+                            let tar = self
+                                .desktop
+                                .despachar_processamento(
+                                    &ctx.email,
+                                    Some(&ctx.usuario),
+                                    "chat",
+                                    req,
+                                    t,
+                                )
+                                .await?;
+                            let tar = aguardar_tarefa_desktop(
+                                &self.desktop,
+                                &ctx.email,
+                                tar,
+                                esperar_seg,
+                            )
+                            .await?;
+                            let resumo = self.desktop.resumo(&ctx.email, agora_ms()).await?;
+                            let online = resumo
+                                .nos
+                                .iter()
+                                .find(|n| n.id == tar.no_id)
+                                .is_some_and(|n| n.online_em(agora_ms()));
+                            Ok(json!({
+                                "ok": true,
+                                "operacao": "baixar",
+                                "tarefa": tar,
+                                "onlineAgora": online,
+                            })
+                            .to_string())
+                        }
+                        outra => Err(Recusa::entrada_invalida(format!(
+                            "Operação de arquivos desconhecida: \"{outra}\". Use preparar, enviar ou baixar."
+                        ))),
+                    }
                 }
                 "sessoes" => {
                     let no = args.get("no").and_then(Value::as_str);
@@ -2267,7 +2678,12 @@ impl PortaDesktopMcp for PortaDesktopMcpReal {
                         .get("tarefa")
                         .and_then(Value::as_i64)
                         .ok_or_else(|| Recusa::entrada_invalida("Informe tarefa."))?;
+                    let esperar_seg = pegar_i64(&args, &["esperarSeg", "esperar_seg"])
+                        .unwrap_or(0)
+                        .clamp(0, 60) as u64;
                     let tar = self.desktop.obter_tarefa(&ctx.email, tid).await?;
+                    let tar = aguardar_tarefa_desktop(&self.desktop, &ctx.email, tar, esperar_seg)
+                        .await?;
                     Ok(serde_json::to_string(&tar).unwrap_or_else(|_| "{}".to_owned()))
                 }
                 //  C1: ação sem execução ligada neste servidor é erro explícito; nunca um

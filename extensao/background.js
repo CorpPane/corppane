@@ -84,6 +84,7 @@ function detectarNavegador() {
 export function criarControladorExtensao({
   chromeApi = globalThis.chrome,
   fetchImpl = globalThis.fetch,
+  resolverDns = null,
   autoPoll = true,
   timeoutAprovacaoMs = TIMEOUT_APROVACAO_PADRAO_MS,
   timeoutTransferirMs = TIMEOUT_APROVACAO_TRANSFER_MS,
@@ -361,6 +362,7 @@ export function criarControladorExtensao({
     chromeApi,
     armazenamento,
     fetchImpl,
+    resolverDns,
     solicitarAprovacao,
     notificarOverlay,
     ocultarOverlayParaCaptura,

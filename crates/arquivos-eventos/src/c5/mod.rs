@@ -553,6 +553,9 @@ pub(crate) fn validar_url_https_r12(
         || host.ends_with(".localdomain")
         || host.ends_with(".lan")
         || host.ends_with(".corp")
+        || host.ends_with(".home")
+        || host.ends_with(".intranet")
+        || host.ends_with(".private")
     {
         return Err(ErroC5::invalido(
             codigo_erro,

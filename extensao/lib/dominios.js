@@ -38,6 +38,102 @@ function parsearIpv4(host) {
   return octetos;
 }
 
+function parsearParteInteiroIpv4(parte) {
+  if (!parte) return null;
+  if (/^0x[0-9a-f]+$/i.test(parte)) {
+    const n = Number.parseInt(parte.slice(2), 16);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (/^0[0-7]+$/.test(parte)) {
+    const n = Number.parseInt(parte, 8);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (/^(?:0|[1-9]\d*)$/.test(parte)) {
+    const n = Number.parseInt(parte, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Faz parsing de IPv4 nas formas decimal pontuada, octal, hexadecimal, inteiro 32-bit
+ * ou notação abreviada (ex.: 127.1, 0177.0.0.1, 0x7f000001, 2130706433).
+ */
+export function parsearIpv4Flexivel(cru) {
+  if (typeof cru !== 'string') return null;
+  const host = cru.trim().toLowerCase();
+  if (!host || host.includes(':')) return null;
+  const partes = host.split('.');
+  if (partes.length < 1 || partes.length > 4) return null;
+  const nums = partes.map(parsearParteInteiroIpv4);
+  if (nums.some((n) => n === null)) return null;
+
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i] > 255) return null;
+  }
+  const ultimo = nums[nums.length - 1];
+  const bytesRestantes = 5 - nums.length; // 4, 3, 2 ou 1
+  const limiteUltimo = 2 ** (8 * bytesRestantes) - 1;
+  if (ultimo > limiteUltimo) return null;
+
+  if (nums.length === 1) {
+    return [(ultimo >>> 24) & 0xff, (ultimo >>> 16) & 0xff, (ultimo >>> 8) & 0xff, ultimo & 0xff];
+  }
+  if (nums.length === 2) {
+    return [nums[0], (ultimo >>> 16) & 0xff, (ultimo >>> 8) & 0xff, ultimo & 0xff];
+  }
+  if (nums.length === 3) {
+    return [nums[0], nums[1], (ultimo >>> 8) & 0xff, ultimo & 0xff];
+  }
+  return nums;
+}
+
+export function parsearIpv6(cru) {
+  if (typeof cru !== 'string') return null;
+  let s = cru.trim().toLowerCase();
+  if (!s) return null;
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  const idxZona = s.indexOf('%');
+  if (idxZona >= 0) s = s.slice(0, idxZona);
+  if (!s.includes(':')) return null;
+
+  const partesCompressao = s.split('::');
+  if (partesCompressao.length > 2) return null;
+
+  const parsearLado = (lado, permitirIpv4Final) => {
+    if (!lado) return [];
+    const segs = lado.split(':');
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (!seg) return null;
+      if (seg.includes('.')) {
+        if (!permitirIpv4Final || i !== segs.length - 1) return null;
+        const v4 = parsearIpv4(seg);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+        out.push(Number.parseInt(seg, 16));
+      }
+    }
+    return out;
+  };
+
+  if (partesCompressao.length === 1) {
+    const grupos = parsearLado(partesCompressao[0], true);
+    if (!grupos || grupos.length !== 8) return null;
+    return Uint16Array.from(grupos);
+  }
+
+  const esq = parsearLado(partesCompressao[0], false);
+  const dir = parsearLado(partesCompressao[1], true);
+  if (!esq || !dir) return null;
+  const faltam = 8 - (esq.length + dir.length);
+  if (faltam < 1) return null;
+  return Uint16Array.from([...esq, ...new Array(faltam).fill(0), ...dir]);
+}
+
 function ehIpv4PrivadoOuReservado([a, b, c]) {
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
@@ -54,6 +150,48 @@ function ehIpv4PrivadoOuReservado([a, b, c]) {
   if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
   if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
   return false;
+}
+
+function ehIpv6PrivadoOuReservado(g) {
+  const todosZero = g.every((x) => x === 0);
+  if (todosZero) return true; // ::/128
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+    return true; // ::1/128 loopback
+  }
+  // IPv4-mapped ::ffff:0:0/96 e IPv4-compatible ::/96
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+    return ehIpv4PrivadoOuReservado([(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff]);
+  }
+  // NAT64 64:ff9b::/96 e 64:ff9b:1::/48
+  if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
+  // Discard-only 100::/64
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  // Documentação 2001:db8::/32 e Teredo 2001::/32
+  if (g[0] === 0x2001 && (g[1] === 0x0db8 || g[1] === 0x0000)) return true;
+  // 6to4 2002::/16
+  if (g[0] === 0x2002) return true;
+  // ULA fc00::/7
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10 e site-local fec0::/10
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+/**
+ * Valida um endereço IP literal (IPv4 em qualquer sintaxe ou IPv6 incluindo IPv4-mapped).
+ * Fail-closed: IPs malformados também retornam `true`.
+ */
+export function ehIpPrivadoOuReservado(ipCru) {
+  if (typeof ipCru !== 'string') return true;
+  const limpo = ipCru.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!limpo) return true;
+  const v4 = parsearIpv4Flexivel(limpo);
+  if (v4) return ehIpv4PrivadoOuReservado(v4);
+  const v6 = parsearIpv6(limpo);
+  if (v6) return ehIpv6PrivadoOuReservado(v6);
+  return true;
 }
 
 export function ehHostPrivadoOuInterno(cru) {
@@ -75,19 +213,18 @@ export function ehHostPrivadoOuInterno(cru) {
   }
 
   // IPv4 decimal ou forma numérica alternativa (octal/hex/inteiro)
-  const ipv4 = parsearIpv4(host);
+  const ipv4 = parsearIpv4Flexivel(host);
   if (ipv4) return ehIpv4PrivadoOuReservado(ipv4);
-  if (/^(?:0x[0-9a-f]+|\d+)$/.test(host)) return true;
 
   // IPv6 literal
   if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (host.startsWith('::ffff:') || host.startsWith('64:ff9b:')) return true;
-    if (host.startsWith('fc') || host.startsWith('fd')) return true;
-    if (/^fe[89ab]/.test(host)) return true;
-    if (host.startsWith('ff') || host.startsWith('100::') || host.startsWith('2001:db8:') || host.startsWith('2002:')) return true;
-    return true; // conservador contra literais IPv6 sem domínio DNS
+    const ipv6 = parsearIpv6(host);
+    if (!ipv6) return true;
+    return ehIpv6PrivadoOuReservado(ipv6);
   }
+
+  // Hostname de rótulo único (ex.: intranet, redis, metadata) é interno
+  if (!host.includes('.')) return true;
 
   return false;
 }
@@ -120,7 +257,7 @@ export function normalizarDominio(cru) {
   const limpo = s.replace(/^\.+/, '').replace(/\.+$/, '');
   if (!limpo || limpo.length > 253) return null;
   if (ehHostPrivadoOuInterno(limpo)) return null;
-  if (parsearIpv4(limpo)) return null;
+  if (parsearIpv4Flexivel(limpo) || parsearIpv6(limpo)) return null;
 
   const partes = limpo.split('.');
   if (partes.length < 2) return null;
@@ -318,6 +455,128 @@ export function validarUrlTransferencia(cru, allowlistTransfer = []) {
     };
   }
   return base;
+}
+
+const PROVEDORES_DOH = Object.freeze([
+  (host, tipo) => `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${tipo}`,
+  (host, tipo) => `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=${tipo}`,
+]);
+
+/**
+ * Resolve registros A e AAAA via DoH JSON (Cloudflare com fallback para Google).
+ * Fail-closed: retorna `{ ok: false, ips: [] }` se não houver resposta válida.
+ */
+export async function resolverDnsDoH(host, { fetchImpl = globalThis.fetch, timeoutMs = 4000 } = {}) {
+  const hostLimpo = String(host || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!hostLimpo || typeof fetchImpl !== 'function') {
+    return { ok: false, ips: [], erro: 'Host ou cliente HTTP indisponível para resolução DNS.' };
+  }
+
+  for (const montarUrl of PROVEDORES_DOH) {
+    const ips = [];
+    let aoMenosUmSucesso = false;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const respostas = await Promise.all(
+        ['A', 'AAAA'].map(async (tipo) => {
+          const resp = await fetchImpl(montarUrl(hostLimpo, tipo), {
+            method: 'GET',
+            headers: { Accept: 'application/dns-json' },
+            credentials: 'omit',
+            signal: ctrl?.signal,
+          });
+          if (!resp.ok) return null;
+          return resp.json();
+        }),
+      );
+
+      for (const dados of respostas) {
+        if (!dados || typeof dados !== 'object') continue;
+        if (dados.Status === 0) aoMenosUmSucesso = true;
+        if (!Array.isArray(dados.Answer)) continue;
+        for (const ans of dados.Answer) {
+          if ((ans?.type === 1 || ans?.type === 28) && typeof ans?.data === 'string') {
+            const ip = ans.data.trim();
+            if (parsearIpv4Flexivel(ip) || parsearIpv6(ip)) {
+              ips.push(ip);
+            }
+          }
+        }
+      }
+
+      if (aoMenosUmSucesso && ips.length > 0) {
+        return { ok: true, ips: [...new Set(ips)] };
+      }
+    } catch {
+      // tenta próximo provedor DoH
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  return {
+    ok: false,
+    ips: [],
+    erro: 'Destino bloqueado pela política R12: não foi possível resolver DNS público para o host.',
+  };
+}
+
+/**
+ * Valida URL e resolve DNS de forma fail-closed contra SSRF (achado #8):
+ * - rejeita host literal privado/interno ou qualquer IP resolvido privado/loopback/link-local/CGNAT;
+ * - respeita exceção explícita em `allowlist_transfer`.
+ */
+export async function validarDnsUrl(
+  cru,
+  { allowlistTransfer = [], resolverDns = null, fetchImpl = globalThis.fetch } = {},
+) {
+  const base = validarUrlNavegacao(cru, allowlistTransfer);
+  if (!base.ok) return base;
+
+  const u = new URL(base.url);
+  if (urlCasaAllowlistTransfer(u, allowlistTransfer)) {
+    return { ...base, ips: [], autorizadoAllowlist: true };
+  }
+
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (parsearIpv4Flexivel(host) || parsearIpv6(host)) {
+    if (ehIpPrivadoOuReservado(host)) {
+      return { ok: false, erro: 'Destino privado, loopback ou interno bloqueado pela política R12.' };
+    }
+    return { ...base, ips: [host], autorizadoAllowlist: false };
+  }
+
+  let res;
+  try {
+    res = resolverDns
+      ? await resolverDns(host)
+      : await resolverDnsDoH(host, { fetchImpl });
+  } catch {
+    return {
+      ok: false,
+      erro: 'Destino privado, loopback ou interno bloqueado pela política R12 (falha na resolução DNS).',
+    };
+  }
+
+  const ipsBrutos = Array.isArray(res) ? res : (Array.isArray(res?.ips) ? res.ips : []);
+  if ((res && !Array.isArray(res) && res.ok === false) || ipsBrutos.length === 0) {
+    return {
+      ok: false,
+      erro: res?.erro || 'Destino privado, loopback ou interno bloqueado pela política R12 (DNS sem resposta).',
+    };
+  }
+
+  for (const ip of ipsBrutos) {
+    if (ehIpPrivadoOuReservado(ip)) {
+      return {
+        ok: false,
+        erro: `Destino privado, loopback ou interno bloqueado pela política R12 (DNS resolveu para ${ip}).`,
+      };
+    }
+  }
+
+  return { ...base, ips: ipsBrutos, autorizadoAllowlist: false };
 }
 
 /** Remove credenciais, fragmento e parâmetros sensíveis antes de enviar URL em telemetria/pulso. */

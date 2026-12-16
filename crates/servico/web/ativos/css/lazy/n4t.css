@@ -117,6 +117,17 @@
 .n4t-faixa-cota strong { color: var(--erro-texto); }
 .n4t-faixa-cota-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
 .n4t-faixa-cota .botao { min-height: 36px; }
+/* Leo: login de CLI pendente numa máquina (tom de "tua vez", abaixo da faixa de cota). */
+.n4t-faixa-login-cli { position: sticky; top: 0; z-index: 28; display: grid; gap: 6px; padding: 10px 14px; background: var(--vez-suave); color: var(--texto); border-bottom: 1px solid var(--vez-linha); }
+.n4t-faixa-login-cli strong { color: var(--vez-texto); }
+.n4t-faixa-login-cli-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.n4t-faixa-login-cli .botao { min-height: 36px; }
+/* No desktop a casca é grade de uma linha: a faixa visível ganha linha própria em toda a largura. */
+@media (min-width: 1024px) {
+  .casca > .n4t-faixa-login-cli { grid-column: 1 / -1; }
+  .casca:has(> .n4t-faixa-login-cli:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
+}
+.n4t-guia-github { margin: 0 0 8px; padding-left: 1.2em; }
 
 /* ---------- Estados ---------- */
 .n4t-erro, .n4t-vazio { display: grid; gap: 8px; justify-items: start; padding: 16px; }

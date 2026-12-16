@@ -1,0 +1,89 @@
+/* Conexões › Computadores (lazy).
+   Usa apenas tokens do app.css/n4t.css; sem transition: all; alvos >= 40 px no mobile. */
+
+.n4t-comp-secao {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.n4t-comp-cab-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.n4t-comp-nome {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.n4t-comp-nome h3 {
+  margin: 0;
+  font-size: var(--t-corpo);
+  overflow-wrap: anywhere;
+}
+
+.n4t-comp-slug {
+  color: var(--apagado);
+  font-size: var(--t-apoio);
+  font-family: var(--f-mono);
+  overflow-wrap: anywhere;
+}
+
+.n4t-comp-card {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+}
+
+.n4t-comp-passos {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.n4t-comp-passos li {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.n4t-comp-nota {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--raio-2);
+  border: 1px solid var(--linha);
+  background: var(--realce);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  line-height: 1.45;
+}
+
+.n4t-comp-tarefa-tit {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.n4t-comp-tarefa-sub {
+  color: var(--apagado);
+  font-size: var(--t-apoio);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .n4t-comp-card .acoes {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .n4t-comp-card .acoes .botao {
+    width: 100%;
+    justify-content: center;
+  }
+}

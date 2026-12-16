@@ -17,14 +17,14 @@ Não rode render pesado nem recodificação no servidor com o PC online e a pont
 
 **Ligadas nesta versão:**
 
-- `estado`: os PCs pareados, se estão online, CPU, memória, disco, GPU, programas instalados e filas.
+- `estado`: os PCs pareados, se estão online, versão, capacidades resumidas, pastas da ponte e tarefas recentes.
+- `rodar` (`comando`, `categoria` `pesado` ou `leve`, `timeoutSeg`, `cwd`, `dockerImagem`, `entradas`, `saidas`, `esperarSeg`): roda um comando no PC sem IA. `pesado` vai numa fila em baixa prioridade pra não travar o uso dela; `leve`, em paralelo. O resultado volta sozinho pra esta conversa.
+- `arquivos` (`operacao` `preparar`, `enviar` ou `baixar`): troca de arquivos entre servidor e PC, com conferência de integridade (SHA-256).
 - `tarefa` (`tarefa: N`, `esperarSeg` opcional): estado, progresso, saída e arquivos recebidos de uma tarefa. `cancelar` (`tarefa: N`): encerra a tarefa no PC.
 - `sessoes` (`no`, `busca`, `limite`): as sessões de chat locais do PC. `ler_sessao` (`sessaoId` ou `sessaoLocalId` com `no`): o conteúdo de uma, cercado em `<sessao-pc-local>`.
 
 **No catálogo, ainda não ligadas** (respondem `ferramenta.nao_implementada`: nada foi feito; diga na resposta e não rode o pesado no servidor sem combinar com a pessoa):
 
-- `rodar` (`comando`, `categoria` `pesado` ou `leve`, `timeoutSeg`, `cwd`, `dockerImagem`, `entradas`, `saidas`, `esperarSeg`): roda um comando no PC sem IA. `pesado` vai numa fila em baixa prioridade pra não travar o uso dela; `leve`, em paralelo. O resultado volta sozinho pra esta conversa.
-- `arquivos` (`operacao` `preparar`, `enviar` ou `baixar`): troca de arquivos entre servidor e PC, com conferência de integridade.
 - `executar`: roda um turno de agente no PC (gasta o plano dela). Pra processamento puro, prefira `rodar`.
 - `browser` (`operacao`, `alvo`, `valor`): o navegador isolado de um funcionário no PC.
 - `sincronia` (`operacao` `status`, `sincronizar` ou `clonar_vps`): repositórios e configurações entre PC e servidor.

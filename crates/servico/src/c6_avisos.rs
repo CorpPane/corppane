@@ -1674,7 +1674,7 @@ async fn aviso_de_app(
 
 /// Baldes de tentativas de aviso de app, antes de qualquer leitura e nenhum pelo slug (Z9, F4):
 /// por IP primeiro (mapa anônimo), depois o global (chave fixa). Recusa no por IP não gasta vaga
-/// do global. Também para o aviso no contrato da Ratoeira (`c4_ponte_ratoeira`).
+/// do global. Também para o aviso no contrato de compatibilidade dos apps.
 pub(crate) fn contar_tentativa_aviso_app(srv: &Srv, ip: std::net::IpAddr) -> Result<(), ErroApi> {
     let msg_taxa = "Tentativas de aviso por minuto acima do limite.";
     if let Err(espera) = srv.taxa.contar_anonimo(
@@ -1697,8 +1697,7 @@ pub(crate) fn contar_tentativa_aviso_app(srv: &Srv, ip: std::net::IpAddr) -> Res
 /// Entrega de um aviso de app já autenticado e validado, aos `destinatarios` já filtrados pelo
 /// acesso (`C4-12`): nonce (`409` replay, `429` teto de 60/h, primeira gravação), emissão no C6
 /// com o segredo do app no redator e `por_ti.aviso` a cada um. Devolve quem recebeu; a recusa
-/// sai pronta (com `Retry-After` no `429`). Também a usa o aviso no contrato da Ratoeira
-/// (`c4_ponte_ratoeira`).
+/// sai pronta (com `Retry-After` no `429`). Também a usa o aviso no contrato de compatibilidade dos apps.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn entregar_aviso_app(
     srv: &Arc<Srv>,

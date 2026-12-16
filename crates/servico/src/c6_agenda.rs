@@ -605,24 +605,80 @@ fn para_json<T: serde::Serialize>(v: &T) -> Result<Value, ErroApi> {
 
 // ------------------------------------------------------------ C6: itens, execuções, logs
 
-/// Item do C6 que o ator pode ver: o dele, ou qualquer um se administrador. Alheio ou de outro
-/// tipo responde 404, sem oráculo.
+fn erro_item_nao_encontrado() -> ErroApi {
+    ErroApi::novo(
+        404,
+        "agenda.item_nao_encontrado",
+        "Item da agenda não encontrado.",
+        false,
+    )
+}
+
+/// Revalida se o ator ainda tem acesso ativo à área do item (#7).
+/// Quando `item.area_id` é `None`/vazio (item sem área vinculada), não há área a exigir.
+/// Falhas de autorização/área arquivada viram `404` sem oráculo (como item inexistente).
+async fn validar_area_item(
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    item: &ItemAgendaRegistro,
+    exigir_escrita: bool,
+) -> Result<(), ErroApi> {
+    let Some(area_id) = item
+        .area_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    match nucleo
+        .areas_srv
+        .autorizar_ativa(ator, area_id, exigir_escrita)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.status >= 500 => Err(e),
+        Err(_) => Err(erro_item_nao_encontrado()),
+    }
+}
+
+async fn item_visivel_com_acesso(
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    id: &str,
+    tipo: FonteAgenda,
+    exigir_escrita: bool,
+) -> Result<ItemAgendaRegistro, ErroApi> {
+    let item = nucleo.c6.obter_item(id).await.map_err(erro_c6)?;
+    match item {
+        Some(i) if i.tipo == tipo && (i.pessoa == ator.pessoa || ator.admin()) => {
+            validar_area_item(nucleo, ator, &i, exigir_escrita).await?;
+            Ok(i)
+        }
+        _ => Err(erro_item_nao_encontrado()),
+    }
+}
+
+/// Item do C6 que o ator pode ver (leitura): o dele, ou qualquer um se administrador, com acesso
+/// ativo à área do item quando houver. Alheio, outro tipo ou sem área ativa responde 404, sem oráculo.
 async fn item_visivel(
     nucleo: &NucleoDominio,
     ator: &Ator,
     id: &str,
     tipo: FonteAgenda,
 ) -> Result<ItemAgendaRegistro, ErroApi> {
-    let item = nucleo.c6.obter_item(id).await.map_err(erro_c6)?;
-    match item {
-        Some(i) if i.tipo == tipo && (i.pessoa == ator.pessoa || ator.admin()) => Ok(i),
-        _ => Err(ErroApi::novo(
-            404,
-            "agenda.item_nao_encontrado",
-            "Item da agenda não encontrado.",
-            false,
-        )),
-    }
+    item_visivel_com_acesso(nucleo, ator, id, tipo, false).await
+}
+
+/// Item do C6 que o ator pode mutar/disparar (escrita na área quando houver). Sem acesso ativo de
+/// escrita na área responde 404, sem oráculo.
+async fn item_visivel_escrita(
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    id: &str,
+    tipo: FonteAgenda,
+) -> Result<ItemAgendaRegistro, ErroApi> {
+    item_visivel_com_acesso(nucleo, ator, id, tipo, true).await
 }
 
 /// Ids de `agenda_itens` de um tipo, da pessoa (`Some`) ou de todos (`None`), mais novos primeiro.
@@ -715,8 +771,14 @@ async fn listar_do_tipo(
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(item) = nucleo.c6.obter_item(&id).await.map_err(erro_c6)? {
-            let v = visao_item(nucleo, &item).await?;
-            out.push((item, v));
+            match validar_area_item(nucleo, ator, &item, false).await {
+                Ok(()) => {
+                    let v = visao_item(nucleo, &item).await?;
+                    out.push((item, v));
+                }
+                Err(e) if e.status < 500 => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(out)
@@ -853,7 +915,11 @@ async fn tarefas_do_app(
     let mut tarefas = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(item) = nucleo.c6.obter_item(&id).await.map_err(erro_c6)? {
-            tarefas.push(visao_item(nucleo, &item).await?);
+            match validar_area_item(nucleo, &ator, &item, false).await {
+                Ok(()) => tarefas.push(visao_item(nucleo, &item).await?),
+                Err(e) if e.status < 500 => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(resposta(
@@ -987,7 +1053,7 @@ pub(crate) async fn efetivar_rodar_item(
     tipo: FonteAgenda,
     chave: &str,
 ) -> Result<Value, ErroApi> {
-    let item = item_visivel(&nucleo, ator, id, tipo).await?;
+    let item = item_visivel_escrita(&nucleo, ator, id, tipo).await?;
     crate::c6_executor::disparar_manual_a6(srv, nucleo, item, chave).await
 }
 
@@ -1181,7 +1247,7 @@ async fn item_de_admin(
             "Aprovar ou rotacionar token da agenda exige administrador.",
         ));
     }
-    item_visivel(nucleo, ator, id, tipo).await
+    item_visivel_escrita(nucleo, ator, id, tipo).await
 }
 
 /// `POST /api/v1/agenda/scripts/{id}/aprovar` (C6:180) e `POST /api/v1/agenda/rotinas/{id}/aprovar`
@@ -1720,7 +1786,7 @@ async fn remover_rotina(
     exigir_nao_so_apps(nucleo, &ator).await?;
     let id = id_c6(&id)?;
     let etag = etag_do_pedido(&headers, &q)?;
-    let item = item_visivel(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
+    let item = item_visivel_escrita(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
     conferir_etag(&item, &etag)?;
     remover_item_conferido(nucleo, &item, &ator).await
 }
@@ -1784,7 +1850,7 @@ async fn pausar_ou_ligar_rotina(
     exigir_nao_so_apps(nucleo, &ator).await?;
     let id = id_c6(id)?;
     let etag = etag_do_pedido(headers, q)?;
-    let item = item_visivel(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
+    let item = item_visivel_escrita(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
     conferir_etag(&item, &etag)?;
     let corpo =
         pausar_ou_ligar_item_c6(nucleo, &item, &etag, ligar, &ator.pessoa, "agenda").await?;
@@ -1820,7 +1886,7 @@ async fn script_do_item(
     if !ator.admin() {
         return Err(ErroApi::proibido("Scripts da agenda exigem administrador."));
     }
-    item_visivel(nucleo, ator, id, FonteAgenda::Script).await
+    item_visivel_escrita(nucleo, ator, id, FonteAgenda::Script).await
 }
 
 /// Corpo de `PATCH /agenda/scripts/{id}`: a especificação inteira (C6-09.1/.2), o `etag_base`
@@ -2007,6 +2073,13 @@ async fn dono_lote(
         &chave,
         &resumo,
         || async move {
+            for id in &ids {
+                if let Some(item) = nucleo.c6.obter_item(id).await.map_err(erro_c6)? {
+                    validar_area_item(nucleo, ator_r, &item, true)
+                        .await
+                        .map_err(|e| e.com_detalhes(json!({ "item_id": id })))?;
+                }
+            }
             let alvo = json!({
                 "item_ids": ids,
                 "de": c.de.as_str(),

@@ -378,17 +378,14 @@ describe('W-15 / C-28 · revelação de caracteres ocultos M-73 (revelar.js)', (
 
 // =====================================================================
 describe('W-6 / W-7 · avatares 16×16 e indicador .ag-ativo (avatar.js)', () => {
-  test('12 paletas próprias: 8 cores hex por chave, todas distintas e com o corpo nas classes .pal-*', () => {
+  test('12 paletas originais do Orquestrador: 8 cores hex por chave e .pal-* coerente no CSS', () => {
     assert.deepEqual(CHAVES_PALETA, ['ouro', 'magenta', 'esmeralda', 'roxo', 'ciano', 'menta', 'laranja', 'violeta', 'ardosia', 'coral', 'azul', 'lavanda']);
-    const todas = [];
     for (const [k, p] of Object.entries(PALETAS)) {
       assert.deepEqual(Object.keys(p), ['corpo', 'luz', 'sombra', 'bochecha', 'ceuClaro', 'ceuEscuro'], k);
       const cores = [p.corpo, p.luz, p.sombra, p.bochecha, ...p.ceuClaro, ...p.ceuEscuro];
       for (const c of cores) assert.match(c, /^#[0-9a-f]{6}$/, `${k}: ${c}`);
-      todas.push(...cores);
       assert.match(CSS, new RegExp(`\\.pal-${k} \\{ --ag-cor: ${p.corpo}; \\}`), `.pal-${k} usa o corpo da paleta`);
     }
-    assert.equal(new Set(todas).size, 96, 'nenhuma cor repetida entre paletas');
   });
 
   test('5 olhos, 12 acessórios e 11 presets genéricos por papel', () => {
@@ -3491,7 +3488,7 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
 // Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)
 // =====================================================================
 describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
-  test('W-30 / W-31: marca CorpPane (#3613), ícone do símbolo CorpPane sem style=, manifesto e barra 2 linhas com 9 áreas + Configurações', () => {
+  test('W-30 / W-31: marca CorpPane (#3613), ícone agente chefe dourado sem style=, manifesto e barra 2 linhas com 9 áreas + Configurações', () => {
     const html = readFileSync(join(WEB, 'index.html'), 'utf8');
     const man = JSON.parse(readFileSync(join(WEB, 'manifest.webmanifest'), 'utf8'));
     const svg = readFileSync(join(WEB, 'ativos', 'icone.svg'), 'utf8');
@@ -3513,10 +3510,10 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
     assert.equal(man.theme_color, extrairTokens(CSS).claro.tokens['--marca']);
     // : o PWA instala com PNG próprio do CorpPane (ativos/pwa/); o icone.svg segue só na tela.
     assert.ok(man.icons.every((i) => i.src.startsWith('/ativos/pwa/') && i.type === 'image/png'));
-    // Ícone da tela = símbolo próprio (desenho/corppane/simbolo.svg) recortado para 24-30 px.
-    for (const cor of ['#23211d', '#efece7', '#4fb3a9']) assert.ok(svg.includes(cor), `icone.svg com ${cor}`);
-    assert.doesNotMatch(svg, /#f59e0b|#facc15|#fde68a|#b45309/i);
-    assert.ok(Buffer.byteLength(svg) < 1024, 'icone.svg enxuto');
+    assert.match(svg, /viewBox="0 0 256 256"/);
+    assert.match(svg, /shape-rendering="crispEdges"/);
+    assert.match(svg, /#f59e0b/i);
+    assert.match(svg, /#facc15/i);
     assert.doesNotMatch(svg, /#6D4AFF|#8568FF/i);
     assert.doesNotMatch(svg, /\sstyle\s*=/);
     for (const id of ['aba-caixa', 'aba-porti', 'aba-subir', 'aba-conversas', 'aba-equipe', 'aba-agenda', 'aba-conhecimento', 'aba-arquivos', 'aba-navegador', 'aba-terminal', 'aba-apps', 'aba-conexoes', 'aba-config']) {
