@@ -3502,7 +3502,6 @@ async fn despachar_nuvem_concreto(
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
 mod testes_mcp_externo {
     use super::*;
 
