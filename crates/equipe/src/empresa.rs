@@ -40,12 +40,12 @@ use crate::benchmarks::{
     EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
     ItemCatalogoConta, ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo,
     PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
-    ResultadoSincronizacaoCompleta, catalogo_da_conta, catalogo_modelos_curado,
-    definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
-    garantir_benchmarks, listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
-    ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario, resolver_modelo,
-    resolver_proposta_benchmark, rotulo_especialidade, sincronizar_benchmarks_com_dados,
-    sincronizar_benchmarks_kaggle_e_aa,
+    ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta,
+    catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
+    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, listar_benchmarks,
+    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
+    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
+    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,
@@ -2751,13 +2751,16 @@ impl ServicoEquipe {
 
         let cfg = self.ler_config().await?;
         let rankings = mapa_benchmarks(&self.pool_nucleo, agora_ms).await?;
+        // Orquestrador #104670: agente sem conta não vence a escolha quando outro candidato tem.
+        let com_conta = agentes_com_conta(&self.pool_nucleo).await;
+        let sem_conta = harness_sem_conta(&com_conta, &func.modelo_ref(), &rankings);
         let res_mod = resolver_modelo(
             &func.modelo_ref(),
             &rankings,
             &OpcoesResolverModelo {
                 autor_harness: autor.map(|a| a.0),
                 autor_modelo: autor.map(|a| a.1),
-                limitados: None,
+                limitados: Some(&sem_conta),
                 perfil: cfg.perfil_benchmark,
                 ..OpcoesResolverModelo::default()
             },
@@ -4860,13 +4863,16 @@ impl ServicoEquipe {
             Some(ref f) => {
                 let cfg = self.ler_config().await?;
                 let rankings = mapa_benchmarks(&self.pool_nucleo, agora_ms).await?;
+                // Orquestrador #104670: como na abertura, agente sem conta não vence a escolha.
+                let com_conta = agentes_com_conta(&self.pool_nucleo).await;
+                let sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
                 let r = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,
                     &OpcoesResolverModelo {
                         autor_harness: None,
                         autor_modelo: None,
-                        limitados: None,
+                        limitados: Some(&sem_conta),
                         perfil: cfg.perfil_benchmark,
                         ..OpcoesResolverModelo::default()
                     },
@@ -6317,15 +6323,20 @@ impl ServicoEquipe {
         }
 
         let mut listas = crate::reservas::listas_de_todos(&self.pool_nucleo).await?;
+        // Orquestrador #104670: o modelo efetivo da tela é o de nascimento, que pula agente sem
+        // conta quando outro candidato tem.
+        let com_conta = agentes_com_conta(&self.pool_nucleo).await;
         let funcs_view: Vec<FuncionarioEstadoView> = funcs
             .into_iter()
             .map(|f| {
                 let estado =
                     crate::reservas::estado_de(&f, listas.remove(&f.id).unwrap_or_default());
+                let sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
                 let res = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,
                     &OpcoesResolverModelo {
+                        limitados: Some(&sem_conta),
                         perfil: cfg.perfil_benchmark,
                         ..OpcoesResolverModelo::default()
                     },

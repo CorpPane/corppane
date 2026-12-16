@@ -1666,7 +1666,59 @@ pub fn resolver_modelo(
     }
 }
 
-/// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador; mesma regra de
+/// Orquestrador #104670: os agentes em que a abertura acha conta. É o critério de
+/// `modulo_contas_ativo_para_provedor` (serviço), lido de uma vez para todos os agentes: conta
+/// de verdade (fora a semente `sem_conta`), regra ou padrão de alguém. Com agente fora deste
+/// conjunto o servidor manda `sessao.abrir` sem perfil e o motor recusa ("Sem conta disponível
+/// para o agente…"). Leitura que falha devolve vazio, e vazio não filtra nada
+/// ([`harness_sem_conta`]): a escolha do modelo nunca para por causa desta consulta.
+pub async fn agentes_com_conta(pool: &SqlitePool) -> HashSet<String> {
+    let lidos: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT provedor FROM agentes_contas WHERE tipo != 'sem_conta' \
+         UNION SELECT provedor FROM agentes_contas_regras \
+         UNION SELECT provedor FROM agentes_contas_padrao",
+    )
+    .fetch_all(pool)
+    .await;
+    lidos.unwrap_or_default().into_iter().collect()
+}
+
+/// Orquestrador #104670: os agentes candidatos deste funcionário (ranking da especialidade,
+/// padrão e fallback dele) que não têm conta, para entrarem em `limitados` do
+/// [`resolver_modelo`]: a conversa nasce no próximo candidato com conta em vez de falhar na
+/// abertura. Só devolve algo quando pelo menos um candidato tem conta: sem nenhum (instalação
+/// sem contas cadastradas, ou nenhum agente do funcionário conectado), a escolha fica como
+/// antes e a abertura mostra o erro que manda conectar a conta.
+pub fn harness_sem_conta(
+    com_conta: &HashSet<String>,
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+) -> HashSet<String> {
+    let padrao;
+    let ranking: &[EntradaRanking] = match rankings.get(&func.especialidade) {
+        Some(v) => v.as_slice(),
+        None => {
+            padrao = benchmark_padrao(&func.especialidade).1;
+            padrao.as_slice()
+        }
+    };
+    let candidatos: HashSet<&str> = ranking
+        .iter()
+        .map(|e| e.harness.as_str())
+        .chain([func.harness.as_str(), func.fallback_harness.as_str()])
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !candidatos.iter().any(|h| com_conta.contains(*h)) {
+        return HashSet::new();
+    }
+    candidatos
+        .into_iter()
+        .filter(|h| !com_conta.contains(*h))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador #1636; mesma regra de
 /// `claudeNoAntigravity` em `lib/benchmarks.ts`): só a mesma linha (Opus ou Sonnet), na versão mais nova que a conta
 /// tem; sem retrato do Antigravity, o id de hoje; conta sem Claude, nada.
 pub fn claude_no_antigravity(op: &OpcoesAgentes, modelo_claude: &str) -> Option<String> {
@@ -4249,5 +4301,182 @@ mod testes_grupo_antigravity {
                 "aa {nome}"
             );
         }
+    }
+}
+
+/// Orquestrador #104670: conversa de funcionário não nasce em agente sem conta quando há outro
+/// candidato com conta.
+#[cfg(test)]
+mod testes_agente_com_conta {
+    use super::*;
+
+    fn entrada(harness: &str, modelo: &str, nome: &str, score: f64) -> EntradaRanking {
+        EntradaRanking {
+            harness: harness.into(),
+            modelo: modelo.into(),
+            esforco: "high".into(),
+            esforco_economico: None,
+            nome: nome.into(),
+            score,
+            elo: None,
+            preco_in: None,
+            preco_out: None,
+            motivo: "Teste".into(),
+            fixado: None,
+        }
+    }
+
+    fn func(modo: &str, especialidade: &str, harness: &str, modelo: &str) -> FuncionarioModeloRef {
+        FuncionarioModeloRef {
+            modo_modelo: modo.into(),
+            especialidade: especialidade.into(),
+            papel: String::new(),
+            harness: harness.into(),
+            modelo: modelo.into(),
+            esforco: "high".into(),
+            conta: String::new(),
+            fallback_harness: String::new(),
+            fallback_modelo: String::new(),
+        }
+    }
+
+    fn contas(agentes: &[&str]) -> HashSet<String> {
+        agentes.iter().copied().map(str::to_owned).collect()
+    }
+
+    /// Ranking de "arquitetura" com um modelo do `codex` à frente do Claude.
+    fn ranking_com_codex_na_frente() -> HashMap<String, Vec<EntradaRanking>> {
+        [(
+            "arquitetura".to_owned(),
+            vec![
+                entrada("codex", "gpt-6.3-astra", "GPT-6.3 Astra", 70.0),
+                entrada("claude", "fable", "Claude Fable 5.2", 65.0),
+            ],
+        )]
+        .into()
+    }
+
+    /// A escolha como os pontos de nascimento fazem: os agentes sem conta entram em `limitados`.
+    fn resolver(
+        f: &FuncionarioModeloRef,
+        rankings: &HashMap<String, Vec<EntradaRanking>>,
+        com_conta: &HashSet<String>,
+    ) -> ResolucaoModelo {
+        let sem_conta = harness_sem_conta(com_conta, f, rankings);
+        resolver_modelo(
+            f,
+            rankings,
+            &OpcoesResolverModelo {
+                limitados: Some(&sem_conta),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// O caso do pedido: o 1º do ranking é de um agente sem conta (`codex`).
+    #[test]
+    fn primeiro_do_ranking_sem_conta_cai_no_proximo_com_conta() {
+        let rankings = ranking_com_codex_na_frente();
+        let f = func("benchmark", "arquitetura", "claude", "opus");
+        let com_conta = contas(&["claude", "antigravity"]);
+
+        assert_eq!(
+            harness_sem_conta(&com_conta, &f, &rankings),
+            contas(&["codex"])
+        );
+        let r = resolver(&f, &rankings, &com_conta);
+        assert_eq!(r.harness, "claude");
+        assert_eq!(r.modelo, "fable");
+        assert_eq!(r.origem, "fallback");
+
+        // Com conta no codex, o 1º do ranking segue valendo.
+        let com_codex = contas(&["claude", "codex"]);
+        assert!(harness_sem_conta(&com_codex, &f, &rankings).is_empty());
+        let r = resolver(&f, &rankings, &com_codex);
+        assert_eq!(r.harness, "codex");
+        assert_eq!(r.modelo, "gpt-6.3-astra");
+        assert_eq!(r.origem, "benchmark");
+    }
+
+    #[test]
+    fn fixado_no_funcionario_sem_conta_cai_no_fallback_dele_ou_no_ranking() {
+        // Sem linha no banco vale o ranking padrão de "geral", que tem Claude.
+        let rankings = HashMap::new();
+        let com_conta = contas(&["claude"]);
+        let mut f = func("fixo", "geral", "codex", "gpt-6.3-astra");
+
+        // Sem fallback configurado: o primeiro do ranking com conta.
+        let r = resolver(&f, &rankings, &com_conta);
+        assert_eq!(r.harness, "claude");
+        assert_ne!(r.origem, "fixo");
+
+        // Com fallback configurado num agente com conta: ele.
+        f.fallback_harness = "claude".into();
+        f.fallback_modelo = "opus".into();
+        let r = resolver(&f, &rankings, &com_conta);
+        assert_eq!(r.harness, "claude");
+        assert_eq!(r.modelo, "opus");
+        assert_eq!(r.origem, "fallback");
+    }
+
+    #[test]
+    fn sem_candidato_com_conta_a_escolha_fica_como_antes() {
+        let rankings = ranking_com_codex_na_frente();
+        let f = func("benchmark", "arquitetura", "claude", "opus");
+
+        // Instalação sem conta nenhuma (ou leitura que falhou): nada bloqueado.
+        assert!(harness_sem_conta(&HashSet::new(), &f, &rankings).is_empty());
+        // Só há conta num agente que não é candidato deste funcionário: nada bloqueado.
+        let so_grok = contas(&["grok"]);
+        assert!(harness_sem_conta(&so_grok, &f, &rankings).is_empty());
+        assert_eq!(resolver(&f, &rankings, &so_grok).harness, "codex");
+    }
+
+    /// Agente que nem existe no módulo de contas (`deepseek`, do ranking padrão do Sem Censura)
+    /// sai do mesmo jeito; sem outro com conta no ranking, vale o padrão do funcionário.
+    #[test]
+    fn agente_fora_do_modulo_de_contas_cai_no_padrao_do_funcionario() {
+        // Ranking padrão de "sem_censura": só `deepseek` e `grok`.
+        let rankings = HashMap::new();
+        let f = func(
+            "benchmark",
+            "sem_censura",
+            "opencode",
+            "lyber/deepseek-v4.1-flash-1214-abliterated",
+        );
+        let com_conta = contas(&["opencode", "claude"]);
+
+        let sem_conta = harness_sem_conta(&com_conta, &f, &rankings);
+        assert!(sem_conta.contains("deepseek") && sem_conta.contains("grok"));
+        assert!(!sem_conta.contains("opencode"));
+        let r = resolver(&f, &rankings, &com_conta);
+        assert_eq!(r.harness, "opencode");
+        assert_eq!(r.modelo, "lyber/deepseek-v4.1-flash-1214-abliterated");
+    }
+
+    /// Modelo fixado na mão em 1º (Modelos e reservas) num agente sem conta: nasce no próximo.
+    #[test]
+    fn fixado_na_mao_em_agente_sem_conta_cai_no_proximo() {
+        let mut fixado = entrada(
+            "opencode",
+            "lyber/deepseek-v4.1-flash-1214-abliterated",
+            "opencode/lyber/deepseek-v4.1-flash-1214-abliterated",
+            0.0,
+        );
+        fixado.fixado = Some(true);
+        let rankings: HashMap<String, Vec<EntradaRanking>> = [(
+            "sem_censura".to_owned(),
+            vec![fixado, entrada("grok", "grok-4.7", "Grok 4.7", 35.2)],
+        )]
+        .into();
+        let f = func("benchmark", "sem_censura", "grok", "grok-4.7");
+
+        let r = resolver(&f, &rankings, &contas(&["grok"]));
+        assert_eq!(r.harness, "grok");
+        assert_eq!(r.modelo, "grok-4.7");
+
+        let r = resolver(&f, &rankings, &contas(&["grok", "opencode"]));
+        assert_eq!(r.harness, "opencode");
+        assert!(r.motivo.contains("fixado na mão"));
     }
 }

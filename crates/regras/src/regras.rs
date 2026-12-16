@@ -15,9 +15,9 @@ use nucleo_equipe::bastao::{
     migrar_vinculos_mae_em_tx, montar_mapa_delegacoes, texto_dos_retornos,
 };
 use nucleo_equipe::benchmarks::{
-    EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark,
+    EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, agentes_com_conta,
     catalogo_modelos_curado, dividir_modelo, esforco_que_cabe, garantir_migracao_revisao_sem_grok,
-    ler_limitados, ler_opcoes_agentes, normalizar_id_modelo, resolver_modelo,
+    harness_sem_conta, ler_limitados, ler_opcoes_agentes, normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::topicos::{
@@ -2736,6 +2736,12 @@ impl ServicoRegras {
         let mut esforco = item.esforco_tarefa.clone();
         let mut conta = String::new();
         let opcoes_item = self.opcoes_item(item.id).await?;
+        // Orquestrador #104670: pedido que vai a um PC pareado roda com o login do próprio PC,
+        // fora do módulo de contas do servidor.
+        let vai_para_pc = opcoes_item
+            .no_id
+            .as_deref()
+            .is_some_and(|n| n.starts_with("pc:"));
         let mut cwd = opcoes_item
             .pasta
             .filter(|s| !s.trim().is_empty())
@@ -2800,6 +2806,13 @@ impl ServicoRegras {
                 && let Some(com_rotinas) = &self.harness_com_rotinas
             {
                 bloquear_harness_sem_rotinas(&mut limitados, com_rotinas, &func_ref, &rankings);
+            }
+            // Orquestrador #104670: agente sem conta não vence a escolha quando outro candidato
+            // tem; a abertura falharia com "Sem conta disponível para o agente…". Modelo
+            // forçado no pedido segue como a pessoa pediu.
+            if !vai_para_pc {
+                let com_conta = agentes_com_conta(&self.nucleo).await;
+                limitados.extend(harness_sem_conta(&com_conta, &func_ref, &rankings));
             }
             let res = resolver_modelo(
                 &func_ref,
