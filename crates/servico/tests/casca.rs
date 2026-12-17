@@ -3235,7 +3235,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "a5645b6e38badc40366cadb27e51ac17e6c20802e045ac0e45f0da5b591fe35f",
+        "80e8d410735568f7ac9eedc6470f3cd9a29cfe1b1994f6276df80d6904f15a85",
     ),
     (
         "ativos/js/lazy/colab-painel.js",
@@ -3284,6 +3284,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/menuContexto.js",
         "5f0d619898c671df81cad55ee7c0bcc1acd3f3eae4ed54ec58b8012f3adeddcc",
+    ),
+    (
+        "ativos/js/lazy/muse-sugestao.js",
+        "cb6248a995fe79837e387427dfa379faee9cbe6f943bea75d1bfbdba7ff54a84",
     ),
     (
         "ativos/js/lazy/n3a-caixa.js",
@@ -3419,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "f353808c7a403a4a40d67fbc7d93e3f8980af560be4bd0d8d92d279c483de0df",
+        "7b89fd461218fc0278d92ff6e43baf564ac57704ea3e4839d520623c91e8d38e",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",
@@ -3487,7 +3491,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-equipe.js",
-        "0671bdfb6911312d641551f065d588373f66d2a2f64852f90befa6a18f7896ad",
+        "541104312ba86feae11ecfeedca592b96ea2e9e22e754dd92b9e3dd613098796",
     ),
     (
         "ativos/js/lazy/orq-subir.js",

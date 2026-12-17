@@ -186,11 +186,14 @@
   if (origFetch) {
     const fetchAnterior = window.fetch;
     window.fetch = function (...args) {
+      let ehPostCota = false;
+      let ehAcaoNext = false;
+      let urlReq = '';
       try {
         const req = args[0];
         const init = args[1];
-        const urlStr = typeof req === 'string' ? req : req?.url || '';
-        if (urlStr.startsWith('/') || urlStr.startsWith('https://muse.ai')) {
+        urlReq = typeof req === 'string' ? req : req?.url || '';
+        if (urlReq.startsWith('/') || urlReq.startsWith('https://muse.ai')) {
           const h = init?.headers || (req instanceof Request ? req.headers : null);
           const actionId = lerCabecalho(h, 'next-action');
           const routerTree = lerCabecalho(h, 'next-router-state-tree');
@@ -198,7 +201,9 @@
           if (routerTree) cabecalhos.routerStateTree = routerTree;
           if (depId) cabecalhos.deploymentId = depId;
           const bodyStr = typeof init?.body === 'string' ? init.body : '';
-          if (actionId && /includeAgreement/i.test(bodyStr)) cabecalhos.actionId = actionId;
+          ehAcaoNext = Boolean(actionId);
+          ehPostCota = Boolean(actionId && /includeAgreement/i.test(bodyStr));
+          if (ehPostCota) cabecalhos.actionId = actionId;
         }
       } catch {
         // nunca interfere no tráfego da página
@@ -209,10 +214,23 @@
         .then((res) => {
           try {
             if (!res || !res.ok) return;
-            const u = res.url || '';
+            const u = res.url || urlReq || '';
             if (!u.startsWith('https://muse.ai')) return;
+            if (window.__museGroupsBridgeLoaded && !ehPostCota) return;
             const ct = res.headers?.get?.('content-type') || '';
-            if (!ct.includes('text/x-component') && !ct.includes('application/json')) return;
+            if (ct.includes('text/event-stream')) return;
+            const len = Number(res.headers?.get?.('content-length') || '0');
+            if (Number.isFinite(len) && len > 350_000) return;
+
+            const ehRsc = ct.includes('text/x-component');
+            const ehJson = ct.includes('application/json');
+            if (!ehRsc && !ehJson) return;
+            if (/\/stream\b/i.test(u)) return;
+            if (ehRsc && !ehPostCota && !ehAcaoNext && u !== 'https://muse.ai/' && u !== 'https://muse.ai') {
+              return;
+            }
+            if (ehRsc && !ehPostCota && /\/chat|\/message/i.test(u)) return;
+
             res
               .clone()
               .text()

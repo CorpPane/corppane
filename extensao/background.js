@@ -396,12 +396,33 @@ export function criarControladorExtensao({
     notificarPainel();
   }
 
+  async function detectarUsoMuse(abas = []) {
+    const temAbaMuse = abas.some((a) => /^https:\/\/(?:[^/]+\.)?muse\.ai(?:\/|$)/i.test(String(a?.url || '')));
+    if (temAbaMuse) return true;
+    try {
+      const [cota, pastas, log, cfg] = await Promise.all([
+        typeof armazenamento.lerCotaMuseCache === 'function' ? armazenamento.lerCotaMuseCache() : null,
+        typeof armazenamento.lerPastasMuse === 'function' ? armazenamento.lerPastasMuse() : null,
+        typeof armazenamento.lerLogAprovacoesMuse === 'function' ? armazenamento.lerLogAprovacoesMuse() : null,
+        typeof armazenamento.lerConfig === 'function' ? armazenamento.lerConfig() : null,
+      ]);
+      const temCota = Boolean(cota && (Number.isFinite(Number(cota.percent_used)) || Number.isFinite(Number(cota.atualizado_em))));
+      const temPastas = Boolean(pastas && ((pastas.grupos && pastas.grupos.length > 0) || Object.keys(pastas.atribuicoes || {}).length > 0));
+      const temLog = Boolean(log && ((log.recentes && log.recentes.length > 0) || Number(log.hoje) > 0));
+      const temAuto = Boolean(cfg && (cfg.muse_auto_aprovar || (cfg.muse_aprovacao && cfg.muse_aprovacao !== 'perguntar')));
+      return temCota || temPastas || temLog || temAuto;
+    } catch {
+      return false;
+    }
+  }
+
   async function coletarPulso(esperaMs = 25_000) {
     let abasTotal = 0;
     let titulo = '';
     let url = '';
+    let abas = [];
     try {
-      const abas = (await chromeApi.tabs.query({})) || [];
+      abas = (await chromeApi.tabs.query({})) || [];
       abasTotal = abas.length;
       const ativa = abas.find((a) => a.active) || abas[0];
       if (ativa) {
@@ -411,12 +432,14 @@ export function criarControladorExtensao({
     } catch {
       // ignora em ambiente mínimo
     }
+    const museDetectado = await detectarUsoMuse(abas);
     return {
       versao: VERSAO_EXTENSAO,
       navegador: detectarNavegador(),
       abas_total: abasTotal,
       aba_ativa_titulo: titulo,
       aba_ativa_url: url,
+      muse_detectado: museDetectado,
       espera_ms: esperaMs,
     };
   }

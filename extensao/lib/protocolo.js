@@ -6,7 +6,7 @@
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
 import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.4.5';
+export const VERSAO_EXTENSAO = '0.4.6';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
@@ -292,6 +292,7 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
         abas_total: Math.max(0, Number.parseInt(String(pulso.abas_total ?? 0), 10) || 0),
         aba_ativa_titulo: String(pulso.aba_ativa_titulo || '').slice(0, 240),
         aba_ativa_url: sanitizarUrlParaTelemetria(pulso.aba_ativa_url || ''),
+        muse_detectado: Boolean(pulso.muse_detectado),
         espera_ms: esperaMs,
       };
       const res = await requisitar({

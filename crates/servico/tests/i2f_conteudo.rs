@@ -854,7 +854,7 @@ async fn roteiro_integridade_remocao_e_catalogo_embarcado() {
     .await;
     assert_eq!(r.status, 404, "{}", String::from_utf8_lossy(&r.corpo));
 
-    // Catálogo de agentes (13), detalhe do item e 6 perfis.
+    // Catálogo de agentes (14), detalhe do item e 6 perfis.
     let r = pedir(
         p,
         "GET",
@@ -865,7 +865,14 @@ async fn roteiro_integridade_remocao_e_catalogo_embarcado() {
     .await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
     let vj = r.json();
-    assert_eq!(vj["itens"].as_array().unwrap().len(), 13);
+    assert_eq!(vj["itens"].as_array().unwrap().len(), 14);
+    assert!(
+        vj["itens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["id"] == "ag_fab_muse" && it["slug"] == "muse")
+    );
 
     let r = pedir(
         p,

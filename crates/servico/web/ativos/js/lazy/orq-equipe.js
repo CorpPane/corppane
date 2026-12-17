@@ -13,6 +13,10 @@ import { esqueleto, estadoVazio } from '../vistas.js';
 import { txt, tempoRelativo } from '../util.js';
 import { comSimbolo } from './simbolos-agentes.js';
 import {
+  consultarDisponibilidadeMuse, criarAgenteMuse, deveSugerirAgenteMuse, renderBannerSugestaoMuse,
+  sugestaoMuseDispensada, temAgenteMuse,
+} from './muse-sugestao.js';
+import {
   garantirCss, ler, listaDe, num, T, subAbas, segmentado, avatarDe, linkConversa, vazioN3b,
   blocoErroN3b, pode, trocarUrl, seletor, avisarOcultos, paletaDoAvatar,
 } from './n3b-base.js';
@@ -144,6 +148,8 @@ export class VistaEquipe {
     this.equipe = null;
     this.equipeSituacao = 'inicial';
     this.equipeErro = null;
+    this.museDisp = null;
+    this.museBuscando = false;
     this.memorias = [];
     this.memoriasSituacao = 'inicial';
     this.memoriasErro = null;
@@ -168,6 +174,8 @@ export class VistaEquipe {
     ouvir('area-trocada', () => {
       this.equipe = null;
       this.equipeSituacao = 'inicial';
+      this.museDisp = null;
+      this.museBuscando = false;
       this.memorias = [];
       this.memoriasSituacao = 'inicial';
       if (vistaVisivel(this.raiz)) this.render();
@@ -176,6 +184,8 @@ export class VistaEquipe {
     ouvir('estado-limpo', () => {
       this.equipe = null;
       this.equipeSituacao = 'inicial';
+      this.museDisp = null;
+      this.museBuscando = false;
       this.memorias = [];
       this.memoriasSituacao = 'inicial';
       this.filtroMem = '';
@@ -221,6 +231,15 @@ export class VistaEquipe {
       this.equipeSituacao = 'ok';
       this.equipeErro = null;
       this.atualizarContadores();
+      if (pode('equipe_editar') && !temAgenteMuse(this.equipe.funcionarios) && !sugestaoMuseDispensada() && !this.museDisp && !this.museBuscando) {
+        this.museBuscando = true;
+        consultarDisponibilidadeMuse({ sinal: sinalAreaAtual() }).then((disp) => {
+          this.museBuscando = false;
+          if (!aindaValido(ger, area)) return;
+          this.museDisp = disp;
+          if (disp.museDetectado) this.agendarRender();
+        }, () => { this.museBuscando = false; });
+      }
     } catch (e) {
       if (e && e.name === 'AbortError') return;
       if (!aindaValido(ger, area)) return;
@@ -370,7 +389,28 @@ export class VistaEquipe {
       : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`);
     this.gradeEl = h('div.func-grade', { role: 'list' });
     this.preencherGrade(vis);
-    const cont = h('div.n3b-sec', barra, resumo, this.gradeEl);
+    const bannerMuse = deveSugerirAgenteMuse({
+      museDetectado: Boolean(this.museDisp && this.museDisp.museDetectado),
+      temMuse: temAgenteMuse(eq.funcionarios),
+      dispensado: sugestaoMuseDispensada(),
+      podeCriar,
+    })
+      ? renderBannerSugestaoMuse({
+        contexto: 'equipe',
+        aoCriar: async ({ chave, renovarChave }) => {
+          try {
+            await criarAgenteMuse({ chave });
+            avisar('Agente @muse criado e pronto para receber tarefas no chat.');
+            await this.carregarEquipe(true, true);
+          } catch (e) {
+            if (!e || !e.rede) renovarChave();
+            avisar(mensagemAmigavel(e), true);
+          }
+        },
+        aoDispensar: () => this.render(),
+      })
+      : null;
+    const cont = h('div.n3b-sec', barra, bannerMuse, resumo, this.gradeEl);
     return avisarOcultos(cont, 'nos nomes ou cargos');
   }
 
