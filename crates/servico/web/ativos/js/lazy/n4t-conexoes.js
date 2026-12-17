@@ -15,6 +15,9 @@ import {
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 import { PainelMcpExterno } from './mcp-externo.js';
+import {
+  criarAgenteMuse, renderBannerSugestaoMuse, sessaoDetectaMuse, sugestaoMuseDispensada, temAgenteMuse,
+} from './muse-sugestao.js';
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 /** c5_cofres.rs MOTIVO_COFRE_EXTERNO: a troca é no provedor (501). */
@@ -333,12 +336,25 @@ export class PainelNavegadores {
         lerApoio(`${BASE_NUVEM}/sessoes`, s),
         souAdminPessoa() ? lerApoio(`${BASE_NUVEM}/chaves`, s) : null,
       ]);
+      const sessoesExt = ext.erro ? [] : lista(obj(ext.dados).sessoes);
+      let sugerirMuse = false;
+      if (
+        souAdminPessoa()
+        && !sugestaoMuseDispensada()
+        && sessoesExt.some((ss) => ss.estado !== 'revogado' && sessaoDetectaMuse(ss))
+      ) {
+        const ag = await lerApoio('/api/v1/equipe/agentes', s);
+        if (!ag.erro) {
+          sugerirMuse = !temAgenteMuse(lista(obj(ag.dados).agentes));
+        }
+      }
       return {
         ...n.dados,
         pedidos: lista(n.dados.ajudas).filter((a) => !a.estado || ['aberta', 'assumida'].includes(a.estado)),
-        extensao: ext.erro ? { erro: ext.erro } : { sessoes: lista(obj(ext.dados).sessoes) },
+        extensao: ext.erro ? { erro: ext.erro } : { sessoes: sessoesExt },
         nuvem: nuvem.erro ? { erro: nuvem.erro } : { sessoes: lista(obj(nuvem.dados).sessoes) },
         chavesNuvem: chaves && !chaves.erro ? lista(obj(chaves.dados).chaves) : null,
+        sugerirMuse,
       };
     }, { aoMudar });
   }
@@ -372,7 +388,7 @@ export class PainelNavegadores {
         grupos.pessoa.length ? h('section', { 'aria-label': 'Teus navegadores' }, h('h2.n4t-sub', 'Teus'),
           h('div.n4t-grade', grupos.pessoa.map((n) => this.cartaoPerfil(n, sessoes)))) : null,
         this.blocoNuvem(nuvem, d.chavesNuvem),
-        h('section', { 'aria-label': 'Navegador local pela extensão' }, this.blocoExtensao(ext)),
+        h('section', { 'aria-label': 'Navegador local pela extensão' }, this.blocoExtensao(ext, Boolean(d.sugerirMuse))),
       ];
     });
   }
@@ -480,14 +496,31 @@ export class PainelNavegadores {
    * ajuda_conversa_id, ajuda_em, total_acoes, total_erros, ultimo_visto_em, criado_em, atualizado_em,
    * allowlist_transfer, perguntar_dominio_novo`. Revogadas não aparecem.
    */
-  blocoExtensao(ext) {
+  blocoExtensao(ext, sugerirMuse = false) {
     const sessoes = lista(ext.sessoes).filter((s) => s.estado !== 'revogado');
+    const bannerMuse = sugerirMuse && !sugestaoMuseDispensada()
+      ? renderBannerSugestaoMuse({
+        contexto: 'conexoes',
+        aoCriar: async ({ chave, renovarChave }) => {
+          try {
+            await criarAgenteMuse({ chamarFn: (c, o) => mudar(o.metodo || 'POST', c, o.corpo, o.chave), chave });
+            avisar('Agente @muse criado e pronto para operar a Meta Muse AI.');
+            this.rec.carregar(true);
+          } catch (e) {
+            if (!e || !e.rede) renovarChave();
+            avisar(textoErro(e), true);
+          }
+        },
+        aoDispensar: () => this.rec.carregar(true),
+      })
+      : null;
     return [
       cabSecao('Navegador local (extensão)', 'Cookies e senhas ficam no teu navegador. A extensão só executa o que os agentes pedem aqui.',
         ...(souPessoa() ? [
           botao('Baixar extensão', { classe: 'pequeno', icone: 'baixar', 'data-acao': 'baixar-extensao' }, () => this.baixarExtensao()),
           botao('Parear extensão', { classe: 'pequeno', icone: 'novo', 'data-acao': 'parear-extensao' }, () => this.parear()),
         ] : [])),
+      bannerMuse,
       ext.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as extensões: ', textoErro(ext.erro))
         : sessoes.length ? h('div.n4t-grade', sessoes.map((s) => this.cartaoExtensao(s)))
           : h('p.apoio', 'Nenhuma extensão pareada. Cookies e senhas do teu navegador ficam sempre na tua máquina.'),
@@ -497,8 +530,14 @@ export class PainelNavegadores {
   cartaoExtensao(s) {
     const id = txt(s.id);
     const pausada = s.estado === 'pausado';
+    const temMuse = sessaoDetectaMuse(s);
     return h('article.cartao.orq-card', { 'data-sessao-extensao': id },
-      h('div.orq-card-cab', h('strong', seguro(s.nome, 'Chrome')), h('span.selo', seguro(s.navegador, 'Chrome')), seloEstado(txt(s.estado, 'ativo'))),
+      h('div.orq-card-cab',
+        h('strong', seguro(s.nome, 'Chrome')),
+        h('span.selo', seguro(s.navegador, 'Chrome')),
+        temMuse ? h('span.selo', 'Muse AI') : null,
+        seloEstado(txt(s.estado, 'ativo')),
+      ),
       h('div.orq-card-meta', h('span', `${Number(s.abas_total) || 0} abas`), s.versao ? h('span', `versão ${txt(s.versao)}`) : null, h('span', 'Visto ', quando(s.ultimo_visto_em))),
       s.aba_ativa_titulo || s.aba_ativa_url ? h('p.apoio', 'Aba ativa: ', seguro(s.aba_ativa_titulo, 'sem título'), s.aba_ativa_url ? [' ', h('span.mono', seguro(s.aba_ativa_url))] : null) : null,
       s.ajuda_motivo ? h('p.nota', { role: 'note' }, 'Um agente pediu ajuda nesta extensão: ', h('strong', MOTIVO_AJUDA[s.ajuda_motivo] || seguro(s.ajuda_motivo)), '.') : null,

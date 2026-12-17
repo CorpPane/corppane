@@ -7,7 +7,11 @@
 
 import { h, botao, limpar, icone } from '../dom.js';
 import { criarAvatar } from '../avatar.js';
-import { estado, ouvir, emitir, logado, aindaValido, sinalAreaAtual, atualizarSessao, salvarPastaNo, podeEscrever, ehSoApps, vistaVisivel, rotuloNo } from '../estado.js';
+import { estado, ouvir, emitir, logado, aindaValido, sinalAreaAtual, atualizarSessao, salvarPastaNo, podeEscrever, souAdmin, ehSoApps, vistaVisivel, rotuloNo } from '../estado.js';
+import {
+  consultarDisponibilidadeMuse, criarAgenteMuse, deveSugerirAgenteMuse, renderBannerSugestaoMuse,
+  sugestaoMuseDispensada, temAgenteMuse, textoMencionaMuse,
+} from './muse-sugestao.js';
 import { chamar, Intencao, ErroApi, mensagemAmigavel, resultadoDe, enc } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt, ROTULO_CONEXAO, bytesUtf8, LIMITE_TEXTO } from '../util.js';
@@ -393,6 +397,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     funcionarios: [],
     desktopNos: [],
     contas: [],
+    museDisp: null,
+    museChecadoChave: '',
     carregando: false,
     chaveCarga: '',
     agendando: false,
@@ -536,6 +542,9 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     ),
   );
   v.elCompor.append(elAjustes);
+
+  const elSugestaoMuse = h('div.caixa-sugestao-muse', { hidden: true });
+  inserirAntes(v.elCompor, elSugestaoMuse, v.elCompor.firstChild || null);
 
   // --- Aviso pós-agendamento / envio ---
   const txtAgendou = h('span.caixa-agendou-txt');
@@ -870,6 +879,55 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarEstadoAgendar();
   }
 
+  function atualizarSugestaoMuse() {
+    const museDetectado = Boolean(st.museDisp && st.museDisp.museDetectado);
+    const chromeConectado = Boolean(st.museDisp && st.museDisp.disponivel);
+    const mostrar = deveSugerirAgenteMuse({
+      museDetectado,
+      mencaoNoTexto: textoMencionaMuse(v.campoTexto && v.campoTexto.value),
+      chromeConectado,
+      temMuse: temAgenteMuse(st.funcionarios),
+      dispensado: sugestaoMuseDispensada(),
+      podeCriar: souAdmin() && podeEscrever(),
+    });
+    if (!mostrar) {
+      elSugestaoMuse.hidden = true;
+      elSugestaoMuse.removeAttribute('data-modo-muse');
+      limpar(elSugestaoMuse);
+      return;
+    }
+    const modo = museDetectado ? 'detectado' : 'mencao';
+    if (!elSugestaoMuse.hidden && elSugestaoMuse.getAttribute('data-modo-muse') === modo) return;
+    elSugestaoMuse.setAttribute('data-modo-muse', modo);
+    elSugestaoMuse.hidden = false;
+    limpar(elSugestaoMuse, renderBannerSugestaoMuse({
+      contexto: 'caixa',
+      porMencao: !museDetectado,
+      aoCriar: async ({ chave, renovarChave }) => {
+        try {
+          const r = await criarAgenteMuse({ chave });
+          await carregarDados(true);
+          const fMuse = funcionariosAtivos().find((f) => f.slug.toLowerCase() === 'muse')
+            || (r.funcionario ? normalizarFuncionarioCaixa(r.funcionario) : null);
+          if (fMuse && opcoesDeSelect(selFunc).some((o) => o.value === String(fMuse.id))) {
+            selFunc.value = String(fMuse.id);
+            pintarAvatarFunc();
+            atualizarRotulosModeloEsforco();
+          } else if (v.campoTexto && !v.campoTexto.value.trim()) {
+            v.campoTexto.value = '@muse ';
+            v.campoTexto.focus();
+          }
+          atualizarSugestaoMuse();
+          avisar('Agente @muse criado. Já pode mandar sua tarefa no chat.');
+        } catch (e) {
+          if (!e || !e.rede) renovarChave();
+          avisar(mensagemAmigavel(e), true);
+        }
+      },
+      aoDispensar: () => atualizarSugestaoMuse(),
+    }));
+  }
+
   function sincronizarLayout(opts = {}) {
     const roteado = emModoRoteado();
     const suportado = suportaCaixaRoteada(st.orqEstado, st.funcionarios);
@@ -898,6 +956,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarAjustes(opts);
     atualizarItensRoteados();
     atualizarBotao();
+    atualizarSugestaoMuse();
   }
 
   // --- Persistência de configurações no servidor (/api/orq/configurar) ---
@@ -1076,6 +1135,14 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       if (!aindaValido(ger, area)) return;
       if (eq && Array.isArray(eq.funcionarios)) {
         st.funcionarios = eq.funcionarios.map(normalizarFuncionarioCaixa).filter(Boolean);
+      }
+      if (souAdmin() && podeEscrever() && !temAgenteMuse(st.funcionarios) && !sugestaoMuseDispensada() && (forcar || st.museChecadoChave !== chave)) {
+        st.museChecadoChave = chave;
+        consultarDisponibilidadeMuse({ sinal }).then((disp) => {
+          if (!aindaValido(ger, area)) return;
+          st.museDisp = disp;
+          atualizarSugestaoMuse();
+        }, () => {});
       }
       if (est && typeof est === 'object') {
         st.orqEstado = est;
@@ -1405,6 +1472,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       pintarAvatarFunc();
       atualizarRotulosModeloEsforco();
     }
+    atualizarSugestaoMuse();
   });
 
   selRotModelo.addEventListener('change', () => {
@@ -1447,6 +1515,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
 
   ouvir('area-trocada', () => {
     st.chaveCarga = '';
+    st.museChecadoChave = '';
+    st.museDisp = null;
     st.orqEstado = null;
     elAgendou.hidden = true;
     txtAgendou.textContent = '';
@@ -1460,6 +1530,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     st.funcionarios = [];
     st.desktopNos = [];
     st.contas = [];
+    st.museDisp = null;
+    st.museChecadoChave = '';
     st.carregando = false;
     st.chaveCarga = '';
     st.agendando = false;
@@ -1499,6 +1571,9 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     listaItens.replaceChildren();
     erroAjustes.hidden = true;
     erroAjustes.textContent = '';
+    elSugestaoMuse.hidden = true;
+    elSugestaoMuse.removeAttribute('data-modo-muse');
+    limpar(elSugestaoMuse);
     sincronizarLayout({ manterFoco: false });
   }
 

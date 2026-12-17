@@ -794,7 +794,11 @@ fn sessao_nao_encontrada() -> ErroApi {
 // ------------------------------------------------------------ visões (sem segredo)
 
 /// Sessão da extensão para a tela: nunca `token_hash` nem `token_dica`.
-fn ver_sessao(s: &SessaoChromePublica, ext: Option<&LinhaChromeSessaoExtV3>) -> Value {
+fn ver_sessao(
+    s: &SessaoChromePublica,
+    ext: Option<&LinhaChromeSessaoExtV3>,
+    muse_detectado: bool,
+) -> Value {
     json!({
         "id": s.id,
         "slug": s.slug,
@@ -806,6 +810,7 @@ fn ver_sessao(s: &SessaoChromePublica, ext: Option<&LinhaChromeSessaoExtV3>) -> 
         "abas_total": s.abas_total,
         "aba_ativa_titulo": s.aba_ativa_titulo,
         "aba_ativa_url": s.aba_ativa_url,
+        "muse_detectado": muse_detectado,
         "ajuda_motivo": s.ajuda_motivo,
         "ajuda_conversa_id": s.ajuda_conversa_id,
         "ajuda_em": s.ajuda_em,
@@ -989,7 +994,13 @@ async fn listar_sessoes(
         .map_err(e7)?;
     let lista: Vec<Value> = sessoes
         .iter()
-        .map(|s| ver_sessao(s, ext.iter().find(|e| e.sessao_id == s.id)))
+        .map(|s| {
+            let muse = q
+                .nucleo
+                .chrome
+                .muse_detectado_sessao(s.id, &s.aba_ativa_url);
+            ver_sessao(s, ext.iter().find(|e| e.sessao_id == s.id), muse)
+        })
         .collect();
     Ok(resposta(StatusCode::OK, json!({ "sessoes": lista })))
 }
@@ -1106,9 +1117,13 @@ async fn alterar_sessao(
         Err(e) if e.status == 404 => None,
         Err(e) => return Err(e7(e)),
     };
+    let muse = q
+        .nucleo
+        .chrome
+        .muse_detectado_sessao(s.id, &s.aba_ativa_url);
     Ok(resposta(
         StatusCode::OK,
-        json!({ "ok": true, "sessao": ver_sessao(s, ext.as_ref()) }),
+        json!({ "ok": true, "sessao": ver_sessao(s, ext.as_ref(), muse) }),
     ))
 }
 
@@ -1654,7 +1669,11 @@ async fn parear(
         StatusCode::OK,
         json!({
             "ok": true,
-            "sessao": ver_sessao(&r.sessao, None),
+            "sessao": ver_sessao(
+                &r.sessao,
+                None,
+                nucleo.chrome.muse_detectado_sessao(r.sessao.id, &r.sessao.aba_ativa_url),
+            ),
             "token": r.token.as_str(),
             "reutilizou": r.reutilizou,
             "chave_servidor": chave_servidor,
@@ -1678,6 +1697,8 @@ struct CorpoPoll {
     aba_ativa_titulo: Option<String>,
     #[serde(default, alias = "abaAtivaUrl")]
     aba_ativa_url: Option<String>,
+    #[serde(default, alias = "museDetectado")]
+    muse_detectado: Option<bool>,
     #[serde(default, alias = "esperaMs")]
     espera_ms: Option<u64>,
 }
@@ -1708,6 +1729,7 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
         abas_total: c.abas_total,
         aba_ativa_titulo: c.aba_ativa_titulo,
         aba_ativa_url: c.aba_ativa_url,
+        muse_detectado: c.muse_detectado,
         espera_ms: Some(espera),
     };
     let r = x

@@ -1259,6 +1259,8 @@ pub struct SessaoDisponibilidade {
     pub estado: String,
     pub abas_total: i64,
     pub visto_ha_s: Option<u64>,
+    #[serde(default)]
+    pub muse_detectado: bool,
 }
 
 /// Resultado determinístico da avaliação de disponibilidade da extensão Chrome (`C7-24`).
@@ -1287,6 +1289,7 @@ pub struct PulsoExtensao {
     pub abas_total: Option<i64>,
     pub aba_ativa_titulo: Option<String>,
     pub aba_ativa_url: Option<String>,
+    pub muse_detectado: Option<bool>,
     pub espera_ms: Option<u64>,
 }
 
@@ -1444,8 +1447,19 @@ struct EstadoRamChrome {
     esperando_poll: HashMap<i64, EsperaPoll>,
     fila_comandos: HashMap<i64, VecDeque<ComandoNaFila>>,
     em_curso: HashMap<i64, EsperaComando>,
+    muse_detectado_por_sessao: HashMap<i64, bool>,
     rate_limit: RateLimitParear,
     cache_zip: Option<PacoteExtensao>,
+}
+
+fn eh_url_muse(url: &str) -> bool {
+    let limpa = url.trim().to_ascii_lowercase();
+    let Some(resto) = limpa.strip_prefix("https://") else {
+        return false;
+    };
+    let host = resto.split(['/', '?', '#']).next().unwrap_or("");
+    let host_sem_porta = host.split(':').next().unwrap_or("");
+    host_sem_porta == "muse.ai" || host_sem_porta.ends_with(".muse.ai")
 }
 
 struct GuardaPoll {
@@ -2160,6 +2174,9 @@ impl ServicoChrome {
                 ));
             }
 
+            if let Ok(mut g) = self.ram.lock() {
+                g.muse_detectado_por_sessao.remove(&sessao_id);
+            }
             self.substituir_poll_ativo(sessao_id);
             self.cancelar_comandos_da_sessao(
                 sessao_id,
@@ -2311,6 +2328,18 @@ impl ServicoChrome {
         ))
     }
 
+    /// Retorna se há uso recente ou ativo de Meta Muse AI observado para esta sessão.
+    pub fn muse_detectado_sessao(&self, sessao_id: i64, aba_ativa_url: &str) -> bool {
+        if eh_url_muse(aba_ativa_url) {
+            return true;
+        }
+        self.ram
+            .lock()
+            .ok()
+            .and_then(|g| g.muse_detectado_por_sessao.get(&sessao_id).copied())
+            .unwrap_or(false)
+    }
+
     /// Avalia a disponibilidade da extensão Chrome do titular `email` sem expor segredos ou
     /// URLs de abas (`C7-24`, `S-22`), servindo de base de domínio para `/disponibilidade`.
     pub async fn disponibilidade(
@@ -2347,7 +2376,7 @@ impl ServicoChrome {
 
         let rows = if let Some(slug_alvo) = slug_filtro {
             sqlx::query(
-                "SELECT id, slug, nome, versao, estado, abas_total, ultimo_visto_em \
+                "SELECT id, slug, nome, versao, estado, abas_total, aba_ativa_url, ultimo_visto_em \
                  FROM chrome_sessoes \
                  WHERE email = ? AND slug = ? AND estado != 'revogado' \
                  ORDER BY COALESCE(ultimo_visto_em, 0) DESC, id ASC",
@@ -2361,7 +2390,7 @@ impl ServicoChrome {
             })?
         } else {
             sqlx::query(
-                "SELECT id, slug, nome, versao, estado, abas_total, ultimo_visto_em \
+                "SELECT id, slug, nome, versao, estado, abas_total, aba_ativa_url, ultimo_visto_em \
                  FROM chrome_sessoes \
                  WHERE email = ? AND estado != 'revogado' \
                  ORDER BY COALESCE(ultimo_visto_em, 0) DESC, id ASC",
@@ -2404,18 +2433,21 @@ impl ServicoChrome {
                         .max(janela_efetiva_s.saturating_add(1))
                 }
             });
+            let id: i64 = col_req(row, "id")?;
+            let aba_ativa_url: String = col_req(row, "aba_ativa_url")?;
             let versao: String = col_req(row, "versao")?;
             let versao_ok = versao_min_limpa.is_none_or(|vmin| comparar_versao(&versao, vmin) >= 0);
 
             candidatas.push(CandidataDisp {
                 sessao: SessaoDisponibilidade {
-                    id: col_req(row, "id")?,
+                    id,
                     slug: col_req(row, "slug")?,
                     nome: col_req(row, "nome")?,
                     versao,
                     estado: col_req(row, "estado")?,
                     abas_total: col_req(row, "abas_total")?,
                     visto_ha_s,
+                    muse_detectado: self.muse_detectado_sessao(id, &aba_ativa_url),
                 },
                 dentro_janela,
                 versao_ok,
@@ -2609,6 +2641,11 @@ impl ServicoChrome {
             return Err(Recusa::nao_autenticado(
                 "Esta extensão foi revogada. Gere um novo código para reconectar.",
             ));
+        }
+
+        let detectou = pulso.muse_detectado.unwrap_or(false) || eh_url_muse(&aba_url);
+        if detectou && let Ok(mut g) = self.ram.lock() {
+            g.muse_detectado_por_sessao.insert(sessao.id, true);
         }
 
         Ok(versao_atual.to_owned())
@@ -4711,6 +4748,62 @@ mod tests {
         assert!(r_rev_slug.sessao.is_none());
     }
 
+    #[tokio::test]
+    async fn muse_detectado_pulso_marca_disponibilidade_sem_vazar_url() {
+        let dir = TempDir::new().unwrap();
+        let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
+        let uploads = dir.path().join("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+
+        let srv = ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads, None),
+            Arc::new(HostChromeNulo),
+        );
+        let ana = pessoa_tela_teste("ana@example.com");
+        let cod = srv
+            .criar_codigo_pareamento(&ana, Some("Chrome Muse"), None)
+            .await
+            .unwrap();
+        let par = srv
+            .concluir_pareamento("203.0.113.15", &cod.codigo, None, Some("0.4.6"), None)
+            .await
+            .unwrap();
+
+        let r_antes = srv
+            .disponibilidade(&ana.email, None, None, None)
+            .await
+            .unwrap();
+        assert!(!r_antes.sessao.as_ref().unwrap().muse_detectado);
+
+        let _lp = srv
+            .esperar_long_poll(
+                &par.token,
+                PulsoExtensao {
+                    versao: Some("0.4.6".to_owned()),
+                    abas_total: Some(3),
+                    aba_ativa_url: Some("https://muse.ai/c/thread-privada".to_owned()),
+                    muse_detectado: Some(true),
+                    espera_ms: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let r_depois = srv
+            .disponibilidade(&ana.email, None, None, None)
+            .await
+            .unwrap();
+        assert!(r_depois.disponivel);
+        let s_depois = r_depois.sessao.as_ref().unwrap();
+        assert!(s_depois.muse_detectado);
+        let json_disp = serde_json::to_string(&r_depois).unwrap();
+        assert!(!json_disp.contains("thread-privada"));
+        assert!(!json_disp.contains("aba_ativa_url"));
+    }
+
     #[test]
     fn c3770_nome_do_produto_igual_ao_da_extensao() {
         let produto =
@@ -4746,7 +4839,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.4.5"));
+        assert_eq!(manifest["version"], json!("0.4.6"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -4761,12 +4854,12 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.4.5");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.5.zip");
+        assert_eq!(pacote.versao, "0.4.6");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.6.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 
-        // Segunda chamada usa cache da versão 0.4.5 com bytes idênticos
+        // Segunda chamada usa cache da versão 0.4.6 com bytes idênticos
         let pacote_cache = srv.pacote_extensao().unwrap();
         assert_eq!(pacote.bytes, pacote_cache.bytes);
 

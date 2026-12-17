@@ -948,7 +948,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.5');
+  assert.equal(rEstado.dados.versao, '0.4.6');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -1972,4 +1972,49 @@ test('mensageiros protegidos (#4488): bloqueia avaliar (JS), exige aprovação e
     parametros: { tabId: 1, expressao: '1+1' },
   });
   assert.equal(rEvalLiberado.ok, true);
+});
+
+test('poll envia muse_detectado=false sem uso de Muse e true quando há aba muse.ai ou estado Muse salvo', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const corposPoll = [];
+  const origHandler = srv.estado;
+  const chromeApi = criarMockChrome({
+    abasIniciais: [
+      { id: 1, windowId: 1, active: true, title: 'Painel', url: 'https://loja.exemplo.org/', groupId: -1 },
+    ],
+  });
+  const fetchSpy = async (url, opts = {}) => {
+    if (String(url).includes('/extensao/poll') && opts.body) {
+      corposPoll.push(JSON.parse(opts.body));
+    }
+    return fetchTesteComMockExemplo(url, opts);
+  };
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: resolverDnsTestePublico,
+    fetchImpl: fetchSpy,
+    autoPoll: false,
+  });
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Chrome Muse Poll' });
+
+  // 1. Nenhuma aba muse.ai nem cota/pasta/auto-aprovação -> false
+  await ctrl.passoPoll(60);
+  assert.equal(corposPoll.at(-1)?.muse_detectado, false);
+
+  // 2. Com aba em https://muse.ai/* em segundo plano -> true (sem alterar aba ativa)
+  chromeApi._tabs.set(99, { id: 99, windowId: 1, active: false, title: 'Muse AI', url: 'https://muse.ai/c/123', groupId: -1 });
+  await ctrl.passoPoll(60);
+  assert.equal(corposPoll.at(-1)?.muse_detectado, true);
+  assert.equal(corposPoll.at(-1)?.aba_ativa_url, 'https://loja.exemplo.org/');
+
+  // 3. Mesmo fechando a aba muse.ai, cache de cota Muse salvo continua sinalizando true
+  chromeApi._tabs.delete(99);
+  await ctrl.passoPoll(60);
+  assert.equal(corposPoll.at(-1)?.muse_detectado, false);
+  await ctrl.armazenamento.salvarCotaMuseCache({ percent_used: 42, atualizado_em: Date.now() });
+  await ctrl.passoPoll(60);
+  assert.equal(corposPoll.at(-1)?.muse_detectado, true);
+  assert.ok(origHandler);
 });

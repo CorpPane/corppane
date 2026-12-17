@@ -2880,6 +2880,14 @@ const MODELOS_AGENTES_FABRICA: &[ModeloAgenteCatalogo] = &[
         resumo: "Organiza prioridades da caixa de entrada, agrupa demandas por área e acompanha prazos.",
         conteudo: "Priorize pendências críticas, encaminhe tarefas para a área correta com contexto completo e mantenha resumos curtos do que aguarda decisão humana.",
     },
+    ModeloAgenteCatalogo {
+        id: "ag_fab_muse",
+        slug: "muse",
+        nome: "Operador Meta Muse AI",
+        categoria: "operacao",
+        resumo: "Opera a Meta Muse AI (muse.ai) pelo Chrome conectado: envia tarefas do chat, acompanha cota e gerencia aprovações seguras.",
+        conteudo: "Você é o operador dedicado da Meta Muse AI (https://muse.ai/) via extensão CorpPane Chrome (acao: \"muse\"). Comece com operacao \"estado\" (ou \"abrir\"); confira cota.percent_used; organize threads paralelas com listar_conversas / abrir_conversa / nova_conversa; envie instruções claras com \"enviar\" e aguarde com \"esperar\"; gerencie aprovações seguras respeitando a política do Side Panel e nunca aprove pagamento, compra, PIX, assinatura ou exclusão de conta (acione chrome ajuda ou perguntar).",
+    },
 ];
 
 struct PerfilCatalogo {
