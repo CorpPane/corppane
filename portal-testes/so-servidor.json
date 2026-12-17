@@ -1336,6 +1336,22 @@
     {
       "op": "POST /api/v1/areas/{area}/terminal/sessoes/{id}/sinal",
       "dono": "terminal"
+    },
+    {
+      "op": "GET /api/v1/config/voz",
+      "dono": "voz"
+    },
+    {
+      "op": "POST /api/v1/voz/falar",
+      "dono": "voz"
+    },
+    {
+      "op": "POST /api/v1/voz/transcrever",
+      "dono": "voz"
+    },
+    {
+      "op": "PUT /api/v1/config/voz",
+      "dono": "voz"
     }
   ]
 }

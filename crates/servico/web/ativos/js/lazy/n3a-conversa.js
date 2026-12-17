@@ -224,7 +224,14 @@ export function ligar(c) {
   ligarAnexosDoHistorico(c);
 
   // botões novos do compositor
-  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'audio', rotuloAria: 'Ditar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
+  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'audio', rotuloAria: 'Falar (Ctrl+Shift+M)', title: 'Falar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
+  c.inputAudioComp = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
+  c.inputAudioComp.addEventListener('change', async () => {
+    const f = c.inputAudioComp.files && c.inputAudioComp.files[0];
+    c.inputAudioComp.value = '';
+    if (f) (await garantirDitado(c)).enviarArquivo(f);
+  });
+  c.btEnviarAudio = botao('Enviar áudio', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => c.inputAudioComp.click());
   c.btAgendar = botao('', { classe: 'fantasma icone', icone: 'relogio', rotuloAria: 'Agendar este pedido', 'data-acao': 'agendar' }, () => agendar(c));
   c.btSegredo = botao('', { classe: 'fantasma icone', icone: 'cadeado', rotuloAria: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', title: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', 'data-acao': 'inserir-segredo' }, () => dialogoSegredo({ campo: c.texto }));
   c.estrategia = estrategiaPadrao(c);
@@ -233,7 +240,7 @@ export function ligar(c) {
   c.elDitado = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   // linha própria de ferramentas: a grade anexar | campo | [parar] | enviar fica intacta
   const linha = c.compositor.querySelector('.comp-linha');
-  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btAgendar, c.btSegredo, c.btEstrategia);
+  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btEnviarAudio, c.btAgendar, c.btSegredo, c.btEstrategia, c.inputAudioComp);
   if (linha) linha.after(c.n3aFerr);
   else c.compositor.append(c.n3aFerr);
   inserirAntes(c.compositor, c.elDitado, c.compositor.firstChild);

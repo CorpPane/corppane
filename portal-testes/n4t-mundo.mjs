@@ -1169,6 +1169,10 @@ export class MundoN4 {
     if (c === '/api/v1/config/roteador' && metodo === 'PUT') return ok({});
     if (c === '/api/v1/config/ditado' && metodo === 'GET') return ok({ motor: 'local', idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', etag: 'di1' });
     if (c === '/api/v1/config/ditado' && metodo === 'PUT') return ok({});
+    if (c === '/api/v1/config/voz' && metodo === 'GET') return ok({ stt: { modo: 'auto', provedor: 'local', modelo: '', chave_configurada: false, chave_sufixo: '', modelo_local_disponivel: true }, tts: { modo: 'navegador', provedor: 'navegador', modelo: '', voz: '', velocidade: 1, chave_configurada: false, chave_sufixo: '' }, idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', auto_ler_respostas: false, provedores_stt: [], provedores_tts: [], etag: 'vz1' });
+    if (c === '/api/v1/config/voz' && metodo === 'PUT') return ok({ etag: 'vz2' });
+    if (c === '/api/v1/voz/transcrever' && metodo === 'POST') return ok({ texto: 'áudio transcrito', duracao_ms: 1200, motor_usado: 'local', idioma: 'pt-BR' });
+    if (c === '/api/v1/voz/falar' && metodo === 'POST') return ok({ modo: 'navegador', texto: String(b.texto || ''), idioma: 'pt-BR', velocidade: 1, voz: '' });
     // c3_aparencia.rs: `versao` texto (16 hex), pública só ok/paleta/matiz/versao, GET da config para
     // qualquer pessoa logada, PUT só admin e matiz só na grade.
     const apAtual = () => {

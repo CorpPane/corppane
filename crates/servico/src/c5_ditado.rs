@@ -901,12 +901,12 @@ const INTERVALO_CONSULTA: Duration = Duration::from_millis(250);
 const CAPACIDADE_LIMITADOR: usize = 4096;
 
 /// Áudio recebido e parâmetros (o áudio é só uma fatia do corpo do pedido, sem cópia).
-struct AudioRecebido {
-    audio: Bytes,
-    mime: String,
-    idioma: Option<String>,
-    area: Option<String>,
-    duracao_ms: Option<u64>,
+pub(crate) struct AudioRecebido {
+    pub(crate) audio: Bytes,
+    pub(crate) mime: String,
+    pub(crate) idioma: Option<String>,
+    pub(crate) area: Option<String>,
+    pub(crate) duracao_ms: Option<u64>,
 }
 
 fn multipart_invalido() -> ErroApi {
@@ -1239,7 +1239,7 @@ fn ler_multipart(corpo: &Bytes, boundary: &str) -> Result<AudioRecebido, ErroApi
 }
 
 /// Corpo do pedido → áudio e parâmetros (multipart ou cru `audio/*`; a query completa o que faltar).
-fn ler_pedido_audio(
+pub(crate) fn ler_pedido_audio(
     content_type: &str,
     corpo: &Bytes,
     qs: &HashMap<String, String>,
@@ -1277,7 +1277,7 @@ fn idioma_valido(s: &str) -> bool {
 
 /// Formato (MIME × assinatura), tamanho e duração (C5-35.2, C5-35.3). Áudio abaixo de 0,5 s
 /// é "sem fala" (`422`).
-fn validar_audio(a: &AudioRecebido) -> Result<(), ErroApi> {
+pub(crate) fn validar_audio(a: &AudioRecebido) -> Result<(), ErroApi> {
     let tamanho = u64::try_from(a.audio.len()).unwrap_or(u64::MAX);
     if tamanho == 0 {
         return Err(sem_fala());
@@ -1433,7 +1433,13 @@ async fn transcrever(
     // que o reconhece exige ler o áudio, e a leitura é justamente o que se quer limitar.
     let cfg = &srv.cfg.cadernos.c5_ditado;
     if !cfg.ligado {
+        if crate::voz::stt_api_ativo(&srv).await {
+            return crate::voz::transcrever_http_interno(&srv, &ident, &cab, &qs, corpo).await;
+        }
         return Err(indisponivel());
+    }
+    if crate::voz::stt_api_preferido(&srv).await {
+        return crate::voz::transcrever_http_interno(&srv, &ident, &cab, &qs, corpo).await;
     }
     let agora_s = agora_ms() / 1000;
     if let Err(retry) = conferir_taxa(&srv, &pessoa, cfg.transcrever_por_minuto, agora_s) {

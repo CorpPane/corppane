@@ -11,6 +11,8 @@ import { opcoesDaDuvida } from '../vistas.js';
 import { api, mensagemAmigavel } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
+import { ligarAudioNoCampo } from './n3a-ditado.js';
+import { ouvirTexto } from './n3a-narrador.js';
 
 /** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
 export function ecoRespostaDuvida(d) {
@@ -55,8 +57,9 @@ export function duvidasAbertasDaConversa(conversaId, lista = estado.orqDuvidas) 
 
 function cartaoDuvidaConversa(d, aoMudar) {
   const id = d.id;
+  const textoPerg = txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição');
   const pergunta = h('div.duv-pergunta');
-  revelarEm(pergunta, txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição'));
+  revelarEm(pergunta, textoPerg);
   // : no clique o cartão vira "Resposta enviada" sem botões; some quando a API confirma.
   const eco = ecoRespostaDuvida(d);
   const escreve = podeEscrever() && !eco;
@@ -65,6 +68,8 @@ function cartaoDuvidaConversa(d, aoMudar) {
     placeholder: 'Responder diretamente…',
     'aria-label': `Resposta para a dúvida #${id}`,
   });
+  const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
+  const audioCtl = escreve ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false }) : null;
   const enviar = (valor) => responderDuvidaNaTela(d, String(valor ?? campo.value).trim(), aoMudar);
   campo.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -74,14 +79,17 @@ function cartaoDuvidaConversa(d, aoMudar) {
   });
   const ops = opcoesDaDuvida(d.opcoes);
   return h('article.cartao.permissao.duvida', { 'data-duvida': String(id), 'aria-busy': eco ? 'true' : 'false' },
-    h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),
+    h('div.perm-cab',
+      h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),
+      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
     pergunta,
     eco,
     escreve && ops.length
       ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
       : null,
+    escreve ? elAudio : null,
     escreve
-      ? h('div.acoes.duv-acoes', campo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
+      ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.btArquivo, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
       : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
   );
 }

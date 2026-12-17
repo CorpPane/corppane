@@ -34423,8 +34423,28 @@
               }
             }
           },
+          "502": {
+            "description": "S-44: voz.provedor_recusou",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "503": {
             "description": "S-44: ditado.indisponivel, ditado.tempo_esgotado, servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "S-44: voz.tempo_esgotado",
             "content": {
               "application/json": {
                 "schema": {
@@ -73510,6 +73530,90 @@
           "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/config/voz": {
+      "get": {
+        "summary": "Voz: lê configuração unificada de transcrição (STT) e leitura (TTS) com chaves mascaradas.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/voz.rs",
+        "x-quem": "login (exceto so_apps)",
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok", "stt", "tts", "idioma", "etag"], "properties": { "ok": { "type": "boolean" }, "stt": { "type": "object" }, "tts": { "type": "object" }, "idioma": { "type": "string" }, "etag": { "type": "string" } } } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      },
+      "put": {
+        "summary": "Voz: atualiza motor local/API de STT e TTS (chaves cifradas no cofre, CAS etag_base).",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/voz.rs",
+        "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["stt", "tts", "idioma"] } } } },
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/voz/transcrever": {
+      "post": {
+        "summary": "Voz: transcreve áudio enviado (microfone ou arquivo) usando modelo local ou API configurada.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/voz.rs",
+        "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok", "texto"], "properties": { "ok": { "type": "boolean" }, "texto": { "type": "string" }, "motor_usado": { "type": "string" } } } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "voz.chave_ausente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "ditado.grande_demais", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "415": { "description": "ditado.formato_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "422": { "description": "ditado.sem_fala", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "502": { "description": "voz.provedor_recusou", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "voz.motor_nao_configurado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "504": { "description": "voz.tempo_esgotado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/voz/falar": {
+      "post": {
+        "summary": "Voz: sintetiza áudio em voz alta (ElevenLabs/OpenAI/Gemini) ou devolve instrução para voz do navegador.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/voz.rs",
+        "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["texto"], "properties": { "texto": { "type": "string" }, "voz": { "type": "string" }, "velocidade": { "type": "number" } } } } } },
+        "responses": {
+          "200": { "description": "Áudio binário (audio/*) ou JSON modo navegador", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "voz.tts_desligado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "502": { "description": "voz.provedor_recusou", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "504": { "description": "voz.tempo_esgotado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
         }
       }
     }

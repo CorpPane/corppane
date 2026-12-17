@@ -143,7 +143,7 @@ fn exigir_nao_so_apps(srv: &Srv, ator: &Ator) -> Result<(), ErroApi> {
     Ok(())
 }
 
-async fn ler_empresa_config(srv: &Srv, chave: &str) -> Result<Option<String>, ErroApi> {
+pub(crate) async fn ler_empresa_config(srv: &Srv, chave: &str) -> Result<Option<String>, ErroApi> {
     sqlx::query_scalar::<_, String>("SELECT valor FROM empresa_config WHERE chave = ?1 LIMIT 1")
         .bind(chave)
         .fetch_optional(srv.banco.pool_nucleo())
@@ -151,7 +151,11 @@ async fn ler_empresa_config(srv: &Srv, chave: &str) -> Result<Option<String>, Er
         .map_err(|e| ErroApi::interno(&format!("ler empresa_config ({chave}): {e}")))
 }
 
-async fn gravar_empresa_config(srv: &Srv, chave: &str, valor: &str) -> Result<(), ErroApi> {
+pub(crate) async fn gravar_empresa_config(
+    srv: &Srv,
+    chave: &str,
+    valor: &str,
+) -> Result<(), ErroApi> {
     let agora = util::agora_unix();
     sqlx::query(
         "INSERT INTO empresa_config (chave, valor, atualizado_em) \

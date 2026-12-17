@@ -3079,6 +3079,11 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       assert.equal((await ana('PUT', '/api/v1/config/aparencia', { paleta: 'sepia', matiz: 30 }, cabAcao)).status, 400);
       assert.equal((await bia('PUT', '/api/v1/config/aparencia', { paleta: 'grade', matiz: 30 }, cabAcao)).status, 403);
       assert.equal((await chamarSim('GET', '/api/v1/publico/aparencia')).json.versao, apNova.json.versao);
+      // Empresa (/api/v1/config/empresa): GET qualquer pessoa, PUT apenas administrador
+      const empAntes = await bia('GET', '/api/v1/config/empresa');
+      assert.equal(empAntes.status, 200);
+      assert.equal((await bia('PUT', '/api/v1/config/empresa', { nome: 'X', fuso: 'America/Sao_Paulo', idioma: 'pt-BR', primeiro_dia: 'domingo' }, cabAcao)).status, 403);
+      assert.equal((await ana('PUT', '/api/v1/config/empresa', { nome: 'Empresa Nova', fuso: 'America/Sao_Paulo', idioma: 'pt-BR', primeiro_dia: 'domingo' }, cabAcao)).status, 200);
       // Rotas exclusivas do servidor Rust: portal-testes/so-servidor.json, gerado por
       // `node scripts/validar-esquema-api-v1.mjs --gerar-so-servidor` (dono = módulo de crates/servico/src)
       const SO_SERVIDOR_LISTA = JSON.parse(readFileSync(new URL('./so-servidor.json', import.meta.url), 'utf8')).operacoes;

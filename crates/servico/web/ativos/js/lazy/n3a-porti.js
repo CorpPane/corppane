@@ -22,6 +22,8 @@ import {
 } from './n3a-lembrete.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
+import { ligarAudioNoCampo } from './n3a-ditado.js';
+import { ouvirTexto } from './n3a-narrador.js';
 
 export const RECARGA_MS = 10000;
 export const LIMITE_AVISOS = 50;
@@ -1273,6 +1275,8 @@ function cartaoDuvida(v, d) {
     ctxEl = h('div.duv-contexto.n3a-contexto');
     renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
   }
+  const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
+  const audioCtl = souPessoa() ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false }) : null;
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
       criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
@@ -1281,12 +1285,14 @@ function cartaoDuvida(v, d) {
         h('div.perm-sessao',
           d.agente ? h('span.selo.vez', 'Dúvida') : null,
           d.origem ? h('span.selo', txt(d.origem)) : null,
-          d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null))),
+          d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null)),
+      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
     pergEl,
     ctxEl,
     opsEl,
     slotDesfazer,
-    souPessoa() ? h('div.acoes.duv-acoes', campo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
+    souPessoa() ? elAudio : null,
+    souPessoa() ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.btArquivo, audioCtl.inputArquivo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
     erro,
     sessaoId ? h('div.acoes', botao('Abrir conversa', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))) : null,
   );

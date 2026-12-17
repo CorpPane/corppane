@@ -907,7 +907,7 @@ function rotaAtual() {
   if (mr) return { vista: 'conexoes', subvista: `rede:${mr[1]}` };
   if (p === '/config') return { vista: 'config', subvista: 'conta' };
   const mc = /^\/config\/([a-z-]{1,20})$/.exec(p);
-  if (mc && SECOES_CONFIG_URL.includes(mc[1])) return { vista: 'config', subvista: mc[1] };
+  if (mc && (SECOES_CONFIG_URL.includes(mc[1]) || mc[1] === 'voz')) return { vista: 'config', subvista: mc[1] === 'voz' ? 'ditado' : mc[1] };
   return { vista: 'caixa' };
 }
 

@@ -798,6 +798,11 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/ajuda/sugestoes"),
     ("POST", "/api/v1/ajuda/sugestoes"),
     ("POST", "/api/v1/ajuda/relatos"),
+    // Voz (STT local/API + TTS navegador/API, `voz.rs`).
+    ("GET", "/api/v1/config/voz"),
+    ("PUT", "/api/v1/config/voz"),
+    ("POST", "/api/v1/voz/transcrever"),
+    ("POST", "/api/v1/voz/falar"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1114,6 +1119,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::mcp_externo::rotas_api_v1())
         .merge(crate::proxies_rotas::rotas())
         .merge(crate::config_sistema::rotas())
+        .merge(crate::voz::rotas())
 }
 
 // ------------------------------------------------------------ formato

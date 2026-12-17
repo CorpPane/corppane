@@ -148,6 +148,7 @@ pub mod subir_v1;
 pub mod terminal;
 pub mod teto_script;
 pub mod util;
+pub mod voz;
 pub mod web;
 
 use std::collections::{HashMap, HashSet};
@@ -367,6 +368,8 @@ pub struct Srv {
     pub historico_carga: Mutex<HashMap<String, distribuicao::Historico>>,
     /// D5 (achado 5): travas da decisão por abertura lógica, em fatias fixas.
     pub travas_decisao: [tokio::sync::Mutex<()>; TRAVAS_DECISAO],
+    /// Voz: ativo em tempo de execução quando `config_voz_json` habilita entrada por voz.
+    pub voz_ativa: AtomicBool,
 }
 
 /// Fatias das travas de decisão da distribuição (`Srv::trava_de_decisao`).
@@ -548,6 +551,7 @@ impl Srv {
             coletor_rede: Arc::default(),
             borda_access: Arc::default(),
             turnstile: Arc::default(),
+            voz_ativa: AtomicBool::new(false),
         }))
     }
 

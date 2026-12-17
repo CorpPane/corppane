@@ -2882,4 +2882,73 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       }
     });
   });
+
+  test('Voz: painel Voz (AssemblyAI / ElevenLabs / TTS), menu renomeado e áudio nas caixas de dúvida', async () => {
+    const { SECOES_CONFIG } = await import(jsUrl('lazy/config.js'));
+    const secVoz = SECOES_CONFIG.find((x) => x[0] === 'ditado');
+    assert.deepEqual(secVoz, ['ditado', 'Voz']);
+
+    const { PainelVoz } = await import(jsUrl('lazy/n4t-config-a.js'));
+    await comTela('admin', ANA, async () => {
+      const enviosVoz = [];
+      const fetchAntes = globalThis.fetch;
+      globalThis.fetch = async (url, opts = {}) => {
+        const s = String(url);
+        const m = String(opts.method || 'GET').toUpperCase();
+        if (s.includes('/api/v1/config/voz') && m === 'GET') {
+          return new Response(JSON.stringify({
+            ok: true,
+            stt: { modo: 'api', provedor: 'assemblyai', modelo: 'best', chave_configurada: true, chave_sufixo: '…3456', modelo_local_disponivel: false },
+            tts: { modo: 'api', provedor: 'elevenlabs', modelo: 'eleven_multilingual_v2', voz: 'EXAVITQu4vr4xnSDxMaL', velocidade: 1.25, chave_configurada: true, chave_sufixo: '…9876' },
+            idioma: 'pt-BR',
+            pontuacao: true,
+            vocabulario: true,
+            atalho: 'Alt+D',
+            auto_ler_respostas: false,
+            provedores_stt: [
+              { id: 'local', nome: 'Modelo local no servidor' },
+              { id: 'assemblyai', nome: 'AssemblyAI' },
+              { id: 'elevenlabs', nome: 'ElevenLabs (Scribe)' },
+            ],
+            provedores_tts: [
+              { id: 'navegador', nome: 'Voz do navegador' },
+              { id: 'elevenlabs', nome: 'ElevenLabs' },
+            ],
+            etag: 'vz7',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (s.includes('/api/v1/config/voz') && m === 'PUT') {
+          enviosVoz.push(JSON.parse(opts.body));
+          return new Response(JSON.stringify({ ok: true, etag: 'vz8' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return fetchAntes(url, opts);
+      };
+      try {
+        const { raiz } = await painel(PainelVoz);
+        assert.match(raiz.textContent, /Voz/);
+        assert.match(raiz.textContent, /…3456/);
+        assert.match(raiz.textContent, /…9876/);
+        assert.ok(raiz.querySelector('select[data-stt-provedor="assemblyai"]'));
+        assert.ok(raiz.querySelector('select[data-tts-provedor="elevenlabs"]'));
+        assert.ok(raiz.querySelector('button[data-acao="testar-voz"]'));
+        assert.ok(raiz.querySelector('button[data-acao="testar-mic"]'));
+        raiz.querySelector('button[data-acao="salvar-ditado"]').dispatch('click');
+        await assentar();
+        assert.equal(enviosVoz.length, 1);
+        assert.equal(enviosVoz[0].stt.provedor, 'assemblyai');
+        assert.equal(enviosVoz[0].tts.provedor, 'elevenlabs');
+      } finally {
+        globalThis.fetch = fetchAntes;
+      }
+    });
+
+    const duvConvFonte = readFileSync(js('lazy/n3a-duvida-conversa.js'), 'utf8');
+    assert.ok(duvConvFonte.includes('ligarAudioNoCampo'), 'dúvida da conversa inclui áudio');
+    assert.ok(duvConvFonte.includes('ouvirTexto'), 'dúvida da conversa inclui botão Ouvir');
+    const portiFonte = readFileSync(js('lazy/n3a-porti.js'), 'utf8');
+    assert.ok(portiFonte.includes('ligarAudioNoCampo'), 'dúvida de Por ti inclui áudio');
+    assert.ok(portiFonte.includes('ouvirTexto'), 'dúvida de Por ti inclui botão Ouvir');
+    const vistasFonte = readFileSync(js('vistas.js'), 'utf8');
+    assert.ok(vistasFonte.includes('duvida-audio') && vistasFonte.includes('duvida-audio-arquivo'), 'cartão de dúvida base inclui microfone e envio de áudio');
+  });
 });

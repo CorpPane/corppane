@@ -446,6 +446,27 @@ export class VistaPorTi {
     if (this.enriquecerDuvida) this.enriquecerDuvida(pergunta, textoPerg);
     else revelarEm(pergunta, textoPerg);
     const campo = h('input.campo', { type: 'text', placeholder: 'Responder diretamente…', 'aria-label': `Resposta para dúvida #${id}` });
+    const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
+    let audioCtl = null;
+    const btAudio = botao('', { classe: 'fantasma icone', icone: 'audio', rotuloAria: 'Responder por voz ou áudio', 'data-acao': 'duvida-audio' }, async () => {
+      if (!audioCtl) {
+        const m = await import('./lazy/n3a-ditado.js');
+        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
+      }
+      audioCtl.alternar();
+    });
+    const inArq = h('input', { type: 'file', accept: 'audio/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
+    inArq.addEventListener('change', async () => {
+      const f = inArq.files && inArq.files[0];
+      inArq.value = '';
+      if (!f) return;
+      if (!audioCtl) {
+        const m = await import('./lazy/n3a-ditado.js');
+        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
+      }
+      audioCtl.enviarArquivo(f);
+    });
+    const btArq = botao('', { classe: 'fantasma icone', icone: 'anexar', rotuloAria: 'Enviar arquivo de áudio', 'data-acao': 'duvida-audio-arquivo' }, () => inArq.click());
     const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then((m) => (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render()));
     const ops = opcoesDaDuvida(d.opcoes);
     const eco = duvMod && duvMod.ecoRespostaDuvida(d);
@@ -461,6 +482,7 @@ export class VistaPorTi {
             d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null,
           ),
         ),
+        botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(textoPerg))),
       ),
       pergunta,
       eco,
@@ -468,8 +490,12 @@ export class VistaPorTi {
         ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
         : null,
       escreve || eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
+      escreve ? elAudio : null,
       escreve ? h('div.acoes.duv-acoes',
         campo,
+        btAudio,
+        btArq,
+        inArq,
         botao('Responder', { classe: 'primario pequeno' }, () => enviar()),
         botao('Descartar', { classe: 'fantasma pequeno' }, async () => {
           try {

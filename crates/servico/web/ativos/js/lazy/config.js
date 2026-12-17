@@ -21,7 +21,7 @@ export const SECOES_CONFIG = [
   ['avisos', 'Avisos'],
   ['agentes', 'Agentes e consumo'],
   ['trabalho', 'Roteador e permissões'],
-  ['ditado', 'Ditado'],
+  ['ditado', 'Voz'],
   ['empresa', 'Empresa'],
   ['instalacao', 'Onde roda'],
   ['rede', 'Rede e firewall'],

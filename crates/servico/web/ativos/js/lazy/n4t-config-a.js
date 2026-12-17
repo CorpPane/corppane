@@ -1148,49 +1148,208 @@ export class PainelTrabalho {
 }
 
 // ---------------------------------------------------------------------------
-// W-69.3 Ditado
+// W-69.3 Voz (Transcrição STT + Leitura em voz alta TTS)
 // ---------------------------------------------------------------------------
+const MODOS_STT = [['auto', 'Automático'], ['local', 'Local'], ['api', 'Chave de API']];
+const PROVS_STT_FALLBACK = [
+  ['local', 'Modelo local no servidor'],
+  ['assemblyai', 'AssemblyAI'],
+  ['elevenlabs', 'ElevenLabs (Scribe)'],
+  ['openai', 'OpenAI (Whisper / GPT-4o)'],
+  ['groq', 'Groq (Whisper Turbo)'],
+  ['deepgram', 'Deepgram (Nova)'],
+  ['gemini', 'Google Gemini (Áudio)'],
+];
+const MODOS_TTS = [['navegador', 'Voz do navegador'], ['api', 'Chave de API'], ['desligado', 'Desligado']];
+const PROVS_TTS_FALLBACK = [
+  ['navegador', 'Voz do navegador'],
+  ['elevenlabs', 'ElevenLabs'],
+  ['openai', 'OpenAI (TTS)'],
+  ['gemini', 'Google Gemini (TTS)'],
+];
+const VELS_VOZ = [['0.75', '0,75×'], ['1', '1×'], ['1.25', '1,25×'], ['1.5', '1,5×'], ['2', '2×']];
+
 export class PainelDitado {
   constructor({ aoMudar }) {
     carregarCssN4();
-    this.rec = new Recurso((s) => ler(`${C}/ditado`, s).then((x) => x.dados), { aoMudar });
+    this.aoMudar = aoMudar;
+    this.rec = new Recurso((s) => ler(`${C}/voz`, s).then((x) => x.dados), { aoMudar });
     this.mic = null;
+    this.rascunho = null;
+    this.etagRascunho = '';
+    this.segStt = null;
+    this.segTts = null;
   }
 
-  zerar() { this.rec.zerar(); this.pararMic(); }
+  zerar() {
+    this.rec.zerar();
+    this.pararMic();
+    this.rascunho = null;
+    this.etagRascunho = '';
+    this.segStt = null;
+    this.segTts = null;
+  }
 
   render() {
     this.rec.carregar();
     return this.rec.render((d) => {
-      const cfg = { motor: 'local', idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', ...d };
-      const temLocal = !!(globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
-      const selIdioma = seletor('Idioma principal', [['pt-BR', 'Português (Brasil)'], ['en-US', 'Inglês (EUA)'], ['es-ES', 'Espanhol']], txt(cfg.idioma));
+      const etag = txt(d.etag, 'vz1');
+      const sttSrv = obj(d.stt);
+      const ttsSrv = obj(d.tts);
+      if (!this.rascunho || this.etagRascunho !== etag) {
+        this.etagRascunho = etag;
+        this.rascunho = {
+          stt: {
+            modo: txt(sttSrv.modo, 'auto'),
+            provedor: txt(sttSrv.provedor, 'local'),
+            modelo: txt(sttSrv.modelo),
+            remover_chave: false,
+          },
+          tts: {
+            modo: txt(ttsSrv.modo, 'navegador'),
+            provedor: txt(ttsSrv.provedor, 'navegador'),
+            modelo: txt(ttsSrv.modelo),
+            voz: txt(ttsSrv.voz),
+            velocidade: String(Number(ttsSrv.velocidade) || 1),
+            remover_chave: false,
+          },
+          idioma: txt(d.idioma, 'pt-BR'),
+          pontuacao: d.pontuacao !== false,
+          vocabulario: d.vocabulario !== false,
+          atalho: txt(d.atalho, 'Alt+D'),
+          auto_ler_respostas: !!d.auto_ler_respostas,
+        };
+      }
+      const cfg = this.rascunho;
+      const provSttOpts = lista(d.provedores_stt).length
+        ? lista(d.provedores_stt).map((p) => [txt(p.id), txt(p.nome, p.id)])
+        : PROVS_STT_FALLBACK;
+      const provTtsOpts = lista(d.provedores_tts).length
+        ? lista(d.provedores_tts).map((p) => [txt(p.id), txt(p.nome, p.id)])
+        : PROVS_TTS_FALLBACK;
+      const metaStt = lista(d.provedores_stt).find((p) => txt(p.id) === cfg.stt.provedor) || {};
+      const metaTts = lista(d.provedores_tts).find((p) => txt(p.id) === cfg.tts.provedor) || {};
+      const precisaChaveStt = cfg.stt.provedor !== 'local';
+      const precisaChaveTts = cfg.tts.modo === 'api' && cfg.tts.provedor !== 'navegador';
+
+      const selProvStt = seletor('Provedor de transcrição', provSttOpts, cfg.stt.provedor, { 'data-stt-provedor': cfg.stt.provedor });
+      selProvStt.addEventListener('change', () => {
+        cfg.stt.provedor = selProvStt.value;
+        if (cfg.stt.provedor !== 'local' && cfg.stt.modo === 'local') cfg.stt.modo = 'api';
+        if (cfg.stt.provedor === 'local') cfg.stt.modo = 'local';
+        this.aoMudar();
+      });
+      const modStt = h('input.campo.mono', { type: 'text', value: cfg.stt.modelo, maxlength: '120', placeholder: txt(metaStt.modelo_padrao, 'padrão do provedor'), autocomplete: 'off', 'aria-label': 'Modelo de transcrição' });
+      modStt.addEventListener('change', () => { cfg.stt.modelo = modStt.value.trim(); });
+      if (!this.segStt) this.segStt = campoSegredo('Chave de API (transcrição)');
+
+      const selProvTts = seletor('Provedor de voz (saída)', provTtsOpts, cfg.tts.provedor, { 'data-tts-provedor': cfg.tts.provedor });
+      selProvTts.addEventListener('change', () => {
+        cfg.tts.provedor = selProvTts.value;
+        if (cfg.tts.provedor === 'navegador') cfg.tts.modo = 'navegador';
+        else if (cfg.tts.modo === 'navegador') cfg.tts.modo = 'api';
+        this.aoMudar();
+      });
+      const modTts = h('input.campo.mono', { type: 'text', value: cfg.tts.modelo, maxlength: '120', placeholder: txt(metaTts.modelo_padrao, 'padrão'), autocomplete: 'off', 'aria-label': 'Modelo de voz' });
+      modTts.addEventListener('change', () => { cfg.tts.modelo = modTts.value.trim(); });
+      const idVoz = h('input.campo.mono', { type: 'text', value: cfg.tts.voz, maxlength: '120', placeholder: txt(metaTts.voz_padrao, 'ID ou nome da voz'), autocomplete: 'off', 'aria-label': 'Voz / voice_id' });
+      idVoz.addEventListener('change', () => { cfg.tts.voz = idVoz.value.trim(); });
+      const selVel = seletor('Velocidade da leitura', VELS_VOZ, cfg.tts.velocidade);
+      selVel.addEventListener('change', () => { cfg.tts.velocidade = selVel.value; });
+      if (!this.segTts) this.segTts = campoSegredo('Chave de API (leitura)');
+
+      const selIdioma = seletor('Idioma principal', [['pt-BR', 'Português (Brasil)'], ['en-US', 'Inglês (EUA)'], ['es-ES', 'Espanhol']], cfg.idioma);
       selIdioma.addEventListener('change', () => { cfg.idioma = selIdioma.value; });
-      const atalho = h('input.campo.mono', { type: 'text', value: txt(cfg.atalho), maxlength: '20', autocomplete: 'off', 'aria-label': 'Atalho de teclado' });
+      const atalho = h('input.campo.mono', { type: 'text', value: cfg.atalho, maxlength: '24', autocomplete: 'off', 'aria-label': 'Atalho de teclado' });
       atalho.addEventListener('change', () => { cfg.atalho = atalho.value.trim(); });
+
       const canvas = h('canvas.n4t-medidor', { width: '280', height: '24', role: 'img', 'aria-label': 'Nível do microfone' });
       const btMic = botao('Testar microfone', { classe: 'pequeno', icone: 'audio', 'data-acao': 'testar-mic' }, () => (this.mic ? this.pararMic(btMic) : this.testarMic(canvas, btMic)));
+      const btTestarVoz = botao('Testar voz', { classe: 'pequeno', icone: 'audio', 'data-acao': 'testar-voz' }, async () => {
+        try {
+          const m = await import('./n3a-narrador.js');
+          await m.ouvirTexto('Voz do CorpPane configurada e pronta para uso.', { velocidade: Number(cfg.tts.velocidade) || 1, voz: cfg.tts.voz });
+        } catch (e) { avisar(textoErro(e), true); }
+      });
+
+      const chaveSttBloco = precisaChaveStt ? h('div.cfg-sub',
+        sttSrv.chave_configurada && !cfg.stt.remover_chave
+          ? h('p.apoio', 'Chave guardada: ', h('span.mono', txt(sttSrv.chave_sufixo, '••••')), ' ',
+            botao('Remover chave', { classe: 'fantasma pequeno', 'data-acao': 'remover-chave-stt' }, () => { cfg.stt.remover_chave = true; this.aoMudar(); }))
+          : h('p.apoio', cfg.stt.remover_chave ? 'A chave será removida ao salvar.' : 'Nenhuma chave configurada para transcrição via API.'),
+        this.segStt.el) : h('p.apoio', sttSrv.modelo_local_disponivel ? 'Modelo local disponível no servidor.' : 'Motor local desligado; selecione uma API (AssemblyAI, ElevenLabs, OpenAI, Groq, Deepgram ou Gemini) para transcrever.');
+
+      const chaveTtsBloco = precisaChaveTts ? h('div.cfg-sub',
+        ttsSrv.chave_configurada && !cfg.tts.remover_chave
+          ? h('p.apoio', 'Chave guardada: ', h('span.mono', txt(ttsSrv.chave_sufixo, '••••')), ' ',
+            cfg.tts.provedor === cfg.stt.provedor ? '(pode reaproveitar a mesma chave da transcrição) ' : '',
+            botao('Remover chave', { classe: 'fantasma pequeno', 'data-acao': 'remover-chave-tts' }, () => { cfg.tts.remover_chave = true; this.aoMudar(); }))
+          : h('p.apoio', cfg.tts.provedor === cfg.stt.provedor && sttSrv.chave_configurada ? 'Se deixar vazio, usa a chave do mesmo provedor configurada acima.' : 'Informe a chave do provedor de voz.'),
+        this.segTts.el) : null;
+
       return [
-        cabSecao('Ditado', 'Como a voz vira texto no compositor.'),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Motor' },
-          h('h2', 'Motor de transcrição'),
-          segmentos('Motor de transcrição', [['local', 'Local no aparelho'], ['servidor', 'No servidor']], cfg.motor, (v) => { cfg.motor = v; }, 'motor-ditado'),
-          h('p.apoio', cfg.motor === 'local'
-            ? (temLocal ? 'A voz é transcrita pelo próprio navegador.' : 'Este navegador não transcreve localmente; o ditado vai usar o servidor.')
-            : 'O áudio vai por HTTPS ao servidor, vira texto e é descartado na hora.')),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Ajustes' },
+        cabSecao('Voz', 'Entrada por áudio (microfone ou arquivo) e leitura em voz alta das respostas.'),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Transcrição (áudio para texto)' },
+          h('h2', 'Transcrição (falar e enviar áudio)'),
+          segmentos('Modo de transcrição', MODOS_STT, cfg.stt.modo, (v) => { cfg.stt.modo = v; this.aoMudar(); }, 'stt-modo'),
+          h('label.rotulo', 'Provedor', selProvStt),
+          precisaChaveStt ? h('label.rotulo', 'Modelo (opcional)', modStt) : null,
+          chaveSttBloco),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Leitura em voz alta (texto para áudio)' },
+          h('h2', 'Leitura em voz alta (ouvir textos)'),
+          segmentos('Modo de leitura', MODOS_TTS, cfg.tts.modo, (v) => { cfg.tts.modo = v; this.aoMudar(); }, 'tts-modo'),
+          cfg.tts.modo !== 'desligado' ? h('label.rotulo', 'Provedor de voz', selProvTts) : null,
+          cfg.tts.modo === 'api' ? [
+            h('label.rotulo', 'Modelo', modTts),
+            h('label.rotulo', 'Voz (voice_id ou nome)', idVoz),
+            chaveTtsBloco,
+          ] : null,
+          cfg.tts.modo !== 'desligado' ? [
+            h('label.rotulo', 'Velocidade', selVel),
+            h('div.acoes', btTestarVoz),
+          ] : null),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Ajustes de voz' },
           h('label.rotulo', 'Idioma principal', selIdioma),
           h('div.n4t-linha', h('span', 'Pontuação automática'), interruptor('Pontuação automática', cfg.pontuacao, (v) => { cfg.pontuacao = v; }, { id: 'pontuacao' })),
           h('div.n4t-linha', h('span', 'Aprender nomes dos projetos e do time'), interruptor('Vocabulário', cfg.vocabulario, (v) => { cfg.vocabulario = v; }, { id: 'vocabulario' })),
-          h('label.rotulo', 'Atalho para ditar', atalho)),
+          h('div.n4t-linha', h('span', 'Ler respostas novas automaticamente'), interruptor('Auto-ler respostas', cfg.auto_ler_respostas, (v) => { cfg.auto_ler_respostas = v; }, { id: 'auto-ler' })),
+          h('label.rotulo', 'Atalho para falar', atalho)),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Microfone' },
           h('h2', 'Microfone'),
-          h('p.apoio', 'O navegador pede permissão na primeira vez. O teste não grava nem envia nada.'),
+          h('p.apoio', 'O teste fica só neste navegador e ajuda a conferir o nível de entrada.'),
           canvas, h('div.acoes', btMic)),
         h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-ditado' }, async () => {
+          const kStt = this.segStt ? this.segStt.lerEZerar() : '';
+          const kTts = this.segTts ? this.segTts.lerEZerar() : '';
+          const corpo = {
+            stt: {
+              modo: cfg.stt.modo,
+              provedor: cfg.stt.provedor,
+              modelo: cfg.stt.modelo,
+              ...(kStt ? { nova_chave: kStt } : {}),
+              ...(cfg.stt.remover_chave ? { remover_chave: true } : {}),
+            },
+            tts: {
+              modo: cfg.tts.modo,
+              provedor: cfg.tts.provedor,
+              modelo: cfg.tts.modelo,
+              voz: cfg.tts.voz,
+              velocidade: Number(cfg.tts.velocidade) || 1,
+              ...(kTts ? { nova_chave: kTts } : {}),
+              ...(cfg.tts.remover_chave ? { remover_chave: true } : {}),
+            },
+            idioma: cfg.idioma,
+            pontuacao: cfg.pontuacao,
+            vocabulario: cfg.vocabulario,
+            atalho: cfg.atalho,
+            auto_ler_respostas: cfg.auto_ler_respostas,
+            etag_base: etag,
+          };
           try {
-            await mudar('PUT', `${C}/ditado`, { motor: cfg.motor, idioma: cfg.idioma, pontuacao: cfg.pontuacao, vocabulario: cfg.vocabulario, atalho: cfg.atalho, etag_base: txt(d.etag) });
-            avisar('Salvo.');
+            await mudar('PUT', `${C}/voz`, corpo);
+            import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz()).catch(() => {});
+            avisar('Configurações de voz salvas.');
+            this.rascunho = null;
             this.rec.carregar(true);
           } catch (e) { avisar(textoErro(e), true); }
         })),
@@ -1241,4 +1400,5 @@ export class PainelDitado {
   }
 }
 
+export const PainelVoz = PainelDitado;
 export const podeVerConfigAgentes = () => !!estado.eu && !ehSoApps();
