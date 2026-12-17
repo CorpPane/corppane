@@ -6,13 +6,81 @@
 import { h, botao } from '../dom.js';
 import { cabecalhosAuth } from '../api.js';
 import { avisar } from '../dialogos.js';
-import { ouvir } from '../estado.js';
+import { ouvir, estado, ehSoApps, vistaVisivel } from '../estado.js';
 import { inserirAntes } from './n3a-compositor.js';
 
 let vozTtsModo = null; // null | 'api' | 'navegador' | 'desligado'
+let vozVelocidadePadrao = null;
+let vozIdPadrao = '';
+let autoLerRespostas = false;
+let promConfigVoz = null;
 let audioAtivo = null; // { src, ctx, controleAbortar }
 
-export function invalCacheVoz(modo = null) { vozTtsModo = modo; }
+function aplicarConfigVoz(dados) {
+  if (!dados || typeof dados !== 'object') return;
+  const tts = dados.tts && typeof dados.tts === 'object' ? dados.tts : null;
+  if (tts) {
+    const metodos = Array.isArray(tts.metodos) ? tts.metodos : [];
+    const ativoTts = metodos.find((m) => m && m.ativo !== false) || null;
+    const modo = typeof tts.modo === 'string' && tts.modo
+      ? tts.modo
+      : (ativoTts ? (ativoTts.provedor === 'navegador' ? 'navegador' : 'api') : (metodos.length ? 'desligado' : null));
+    if (modo) vozTtsModo = modo;
+    const vel = Number((ativoTts && ativoTts.velocidade) ?? tts.velocidade);
+    vozVelocidadePadrao = Number.isFinite(vel) && vel > 0 ? vel : null;
+    if (vozVelocidadePadrao !== null) velocidadeAtual = vozVelocidadePadrao;
+    vozIdPadrao = String((ativoTts && ativoTts.voz) ?? tts.voz ?? '').trim();
+  }
+  if (dados.auto_ler_respostas !== undefined) {
+    autoLerRespostas = Boolean(dados.auto_ler_respostas);
+  }
+}
+
+export function invalCacheVoz(dados = null) {
+  promConfigVoz = null;
+  if (dados && typeof dados === 'object' && (dados.tts || dados.auto_ler_respostas !== undefined)) {
+    aplicarConfigVoz(dados);
+    return;
+  }
+  vozTtsModo = typeof dados === 'string' ? dados : null;
+  if (!vozTtsModo) {
+    vozVelocidadePadrao = null;
+    vozIdPadrao = '';
+    autoLerRespostas = false;
+  }
+}
+
+export async function garantirConfigVoz(g = globalThis) {
+  if (!estado.eu || ehSoApps()) return null;
+  if (vozTtsModo !== null) {
+    return { modo: vozTtsModo, velocidade: vozVelocidadePadrao, voz: vozIdPadrao, auto_ler_respostas: autoLerRespostas };
+  }
+  if (promConfigVoz) return promConfigVoz;
+  const chamarFetch = g && typeof g.fetch === 'function'
+    ? g.fetch.bind(g)
+    : (typeof fetch === 'function' ? fetch : null);
+  if (!chamarFetch) return null;
+  promConfigVoz = (async () => {
+    try {
+      const res = await chamarFetch('/api/v1/config/voz', {
+        method: 'GET',
+        headers: cabecalhosAuth({ Accept: 'application/json' }),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res || !res.ok) return null;
+      const dados = await res.json().catch(() => null);
+      if (!dados || typeof dados !== 'object') return null;
+      aplicarConfigVoz(dados);
+      return dados;
+    } catch {
+      return null;
+    } finally {
+      promConfigVoz = null;
+    }
+  })();
+  return promConfigVoz;
+}
 
 function pararAudioApi() {
   if (!audioAtivo) return;
@@ -182,7 +250,7 @@ export function proximaVelocidade(atual = 1) {
 
 export function garantirCssNarrador() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-narrador')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-n3a-narrador',
     rel: 'stylesheet',
@@ -198,6 +266,8 @@ function criarSvg(caminhos) {
   }
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '17');
+  svg.setAttribute('height', '17');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
   svg.setAttribute('stroke-width', '2');
@@ -327,7 +397,7 @@ let ouvintesGlobais = false;
 function garantirOuvintesGlobais() {
   if (ouvintesGlobais) return;
   ouvintesGlobais = true;
-  ouvir('estado-limpo', () => { vozTtsModo = null; pararNarrador(); });
+  ouvir('estado-limpo', () => { invalCacheVoz(); pararNarrador(); });
   ouvir('area-trocada', () => pararNarrador());
   ouvir('sessao-saindo', () => pararNarrador());
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -388,7 +458,7 @@ function pintarBarra(ctrl) {
   ctrl.btPular.disabled = ativo.idx + 1 >= ativo.itens.length;
 }
 
-function falarIndiceAtual(g) {
+async function falarIndiceAtual(g) {
   if (!ativo) return;
   const atual = ativo;
   const it = atual.itens[atual.idx];
@@ -398,9 +468,19 @@ function falarIndiceAtual(g) {
   }
 
   const ger = ++atual.geracao;
-  if (vozTtsModo === 'api' && typeof fetch === 'function') {
+  if (vozTtsModo === null && estado.eu && !ehSoApps()) {
+    await garantirConfigVoz(g);
+    if (!ativo || ativo !== atual || ativo.geracao !== ger) return;
+  }
+  if (vozTtsModo === 'desligado') {
+    avisar('A leitura em voz alta está desligada nas configurações.', true);
+    pararNarrador();
+    return;
+  }
+  if (vozTtsModo === 'api' && ((g && typeof g.fetch === 'function') || typeof fetch === 'function')) {
     tocarViaApiOuNavegador(it.texto, {
       velocidade: velocidadeAtual,
+      voz: vozIdPadrao,
       g,
       aoFim: () => {
         if (!ativo || ativo !== atual || ativo.geracao !== ger || ativo.pausado) return;
@@ -425,6 +505,7 @@ function falarIndiceAtual(g) {
   const synth = g.speechSynthesis;
   const Utterance = g.SpeechSynthesisUtterance;
   if (!synth || typeof Utterance !== 'function') {
+    avisar('Leitura por voz não disponível neste navegador.', true);
     pararNarrador();
     return;
   }
@@ -479,21 +560,17 @@ export function pararNarrador() {
   return Boolean(prev);
 }
 
-/**
- * Inicia leitura síncrona (dentro do handler de clique para destravar áudio em iOS/Android).
- * `itens`: `[{ texto, turnoEl, bt }]`.
- */
-export function iniciarLeitura(ctrl, itens, g = globalThis) {
+function iniciarLeituraPronta(ctrl, validos, g, manual = true) {
+  if (vozTtsModo === 'desligado') {
+    avisar('A leitura em voz alta está desligada nas configurações.', true);
+    return false;
+  }
   if (vozTtsModo !== 'api' && !narradorSuportado(g)) {
     avisar('Leitura por voz não disponível neste navegador.', true);
     return false;
   }
-  const validos = (Array.isArray(itens) ? itens : []).filter((x) => x && x.texto);
-  if (!validos.length) {
-    avisar('Não há texto falável nesta resposta.');
-    return false;
-  }
 
+  pararAudioApi();
   const prev = ativo;
   ativo = null;
   if (g.speechSynthesis && typeof g.speechSynthesis.cancel === 'function') {
@@ -501,17 +578,37 @@ export function iniciarLeitura(ctrl, itens, g = globalThis) {
   }
   if (prev && prev.ctrl !== ctrl) pintarBarra(prev.ctrl);
 
-  ativo = { ctrl, itens: validos, idx: 0, pausado: false, geracao: 0, g };
+  ativo = { ctrl, itens: validos, idx: 0, pausado: false, geracao: 0, g, manual };
   pintarBarra(ctrl);
   falarIndiceAtual(g);
   return true;
 }
 
+/**
+ * Inicia leitura síncrona (dentro do handler de clique para destravar áudio em iOS/Android).
+ * `itens`: `[{ texto, turnoEl, bt }]`.
+ */
+export function iniciarLeitura(ctrl, itens, g = globalThis, { manual = true } = {}) {
+  const validos = (Array.isArray(itens) ? itens : []).filter((x) => x && x.texto);
+  if (!validos.length) {
+    avisar('Não há texto falável nesta resposta.');
+    return false;
+  }
+  if (vozTtsModo === null && estado.eu && !ehSoApps()) {
+    return garantirConfigVoz(g).then(() => iniciarLeituraPronta(ctrl, validos, g, manual));
+  }
+  return iniciarLeituraPronta(ctrl, validos, g, manual);
+}
+
 function alternarPausa(ctrl) {
   if (!ativo || ativo.ctrl !== ctrl) return;
   const synth = ativo.g.speechSynthesis;
+  const ctx = audioAtivo && audioAtivo.ctx;
   if (!ativo.pausado) {
     ativo.pausado = true;
+    if (ctx && typeof ctx.suspend === 'function') {
+      try { Promise.resolve(ctx.suspend()).catch(() => {}); } catch { /* ignora */ }
+    }
     if (synth && typeof synth.pause === 'function') {
       try { synth.pause(); } catch { /* ignora */ }
     }
@@ -519,6 +616,9 @@ function alternarPausa(ctrl) {
   } else {
     ativo.pausado = false;
     pintarBarra(ctrl);
+    if (ctx && typeof ctx.resume === 'function') {
+      try { Promise.resolve(ctx.resume()).catch(() => {}); return; } catch { /* cai no restart */ }
+    }
     if (synth && synth.paused && typeof synth.resume === 'function') {
       try { synth.resume(); return; } catch { /* cai no restart do pedaço atual */ }
     }
@@ -687,9 +787,55 @@ export function ligarNarrador(c, g = globalThis) {
   }
 
   enriquecerTurnosNarrador(c, g);
+  void garantirConfigVoz(g);
 
-  if (c.lt && typeof MutationObserver === 'function') {
-    ctrl.obs = new MutationObserver(() => enriquecerTurnosNarrador(c, g));
+  const vistosAbertura = new WeakSet();
+  const divisoresVistos = new WeakSet();
+  const jaAutoLidos = new WeakSet();
+  if (c.lt) {
+    for (const t of c.lt.querySelectorAll('.turno-agente')) vistosAbertura.add(t);
+    for (const d of c.lt.querySelectorAll('.divisor-turno')) divisoresVistos.add(d);
+  }
+
+  const tentarAutoLerNovoTurno = () => {
+    if (!c.lt) return;
+    let ultimoDivisorNovo = null;
+    for (const d of c.lt.querySelectorAll('.divisor-turno')) {
+      if (!divisoresVistos.has(d)) {
+        divisoresVistos.add(d);
+        ultimoDivisorNovo = d;
+      }
+    }
+    if (!ultimoDivisorNovo || !autoLerRespostas || vozTtsModo === 'desligado') return;
+    if (ativo && ativo.manual) return;
+    if (c.raiz && !vistaVisivel(c.raiz)) return;
+    const filhos = [...(c.lt.children || c.lt.childNodes || [])];
+    const idxDiv = filhos.indexOf(ultimoDivisorNovo);
+    if (idxDiv <= 0) return;
+    let turno = null;
+    for (let i = idxDiv - 1; i >= 0; i--) {
+      const el = filhos[i];
+      if (!el || !el.classList) continue;
+      if (el.classList.contains('turno-agente')) { turno = el; break; }
+      if (el.classList.contains('divisor-turno') || el.classList.contains('balao')) break;
+    }
+    if (!turno || vistosAbertura.has(turno) || jaAutoLidos.has(turno)) return;
+    const prosa = turno.querySelector('.prosa');
+    if (!prosa || (prosa.classList && prosa.classList.contains('ativa'))) return;
+    const texto = extrairTextoFalavel(prosa);
+    const frases = fatiarFrases(texto);
+    if (!frases.length) return;
+    jaAutoLidos.add(turno);
+    const bt = turno.querySelector('button[data-acao="narrar-turno"]');
+    iniciarLeitura(c.n3aNarrador, frases.map((f) => ({ texto: f, turnoEl: turno, bt })), g, { manual: false });
+  };
+
+  const MO = (g && g.MutationObserver) || (typeof MutationObserver === 'function' ? MutationObserver : null);
+  if (c.lt && MO) {
+    ctrl.obs = new MO(() => {
+      enriquecerTurnosNarrador(c, g);
+      tentarAutoLerNovoTurno();
+    });
     ctrl.obs.observe(c.lt, { childList: true });
   }
 

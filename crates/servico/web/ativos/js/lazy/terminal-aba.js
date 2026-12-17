@@ -31,7 +31,7 @@ const ROTULO_ESTADO_TERM = {
 export function garantirCssTerminal() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-terminal')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-terminal';
   link.rel = 'stylesheet';

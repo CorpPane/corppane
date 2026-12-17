@@ -2,8 +2,9 @@
 // Abrir app segue o lançador/bilhete do palco (aoAbrirApp, EM-T6): nada do app entra no DOM do portal.
 // Chaves do app só entram por cartão seguro e nunca voltam em GET (W-62, TW-34).
 
-import { h, botao, limpar } from '../dom.js';
+import { h, botao, limpar, icone } from '../dom.js';
 import { estado, souAdmin } from '../estado.js';
+import { validarOrigemAppIsolado } from '../abas.js';
 import { cabecalhosAuth, ErroApi } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
@@ -42,10 +43,33 @@ function estadoApp(a) {
 // =====================================================================
 // W-62 · Apps › Apps
 // =====================================================================
+const ICONES_SEM = new Set();
+const ICONE_SLUG = { caixa: 'caixa', securo: 'cadeado', 'monitor-vps': 'nos', obscura: 'olho' };
+
+function svgEmail(tam) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const s = document.createElementNS(ns, 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('width', tam);
+  s.setAttribute('height', tam);
+  s.setAttribute('class', 'icone-svg');
+  s.setAttribute('aria-hidden', 'true');
+  for (const d of ['M4 6h16v12H4z', 'M4 7l8 6l8-6']) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    s.append(p);
+  }
+  return s;
+}
+
 function iconeAppEl(slug, nome) {
-  const letra = nome.trim().slice(0, 1).toUpperCase() || 'A';
-  const fallback = h('span.n4t-app-ic', { 'aria-hidden': 'true' }, letra);
-  if (!slug || typeof document === 'undefined') return fallback;
+  const ic = ICONE_SLUG[slug]
+    ? icone(ICONE_SLUG[slug])
+    : slug === 'email'
+      ? svgEmail('16')
+      : (nome.trim().slice(0, 1).toUpperCase() || 'A');
+  const fallback = h('span.n4t-app-ic', { 'aria-hidden': 'true' }, ic);
+  if (!slug || typeof document === 'undefined' || ICONES_SEM.has(slug)) return fallback;
   const img = h('img.n4t-app-ic', {
     src: `/api/v1/apps/${enc(slug)}/icone`,
     alt: '',
@@ -54,8 +78,8 @@ function iconeAppEl(slug, nome) {
     hidden: true,
   });
   img.addEventListener('load', () => { img.hidden = false; fallback.hidden = true; });
-  img.addEventListener('error', () => { img.remove(); fallback.hidden = false; });
-  return h('span', { 'aria-hidden': 'true' }, img, fallback);
+  img.addEventListener('error', () => { ICONES_SEM.add(slug); img.remove(); fallback.hidden = false; });
+  return h('span.n4t-app-ic-wrap', { 'aria-hidden': 'true' }, img, fallback);
 }
 
 export class PainelAppsInternos {
@@ -89,7 +113,8 @@ export class PainelAppsInternos {
     const est = estadoApp(a);
     const admin = souAdminPessoa();
     const papeis = lista(a.papeis).map((p) => txt(p)).filter(Boolean);
-    const urlJanela = txt(a.url_isolada || a.endereco) || (slug ? `/apps/${enc(slug)}/abrir` : '');
+    const urlSegura = validarOrigemAppIsolado(txt(a.url_isolada || a.endereco));
+    const urlJanela = urlSegura || (slug ? `/apps/${enc(slug)}/abrir` : '');
     return h('article.cartao.orq-card.n4t-app', { 'data-app': slug },
       h('div.orq-card-cab',
         iconeAppEl(slug, nome),
@@ -105,8 +130,8 @@ export class PainelAppsInternos {
         a.pasta || a.caminho_codigo ? h('div', h('dt', 'Código'), h('dd.mono', seguro(a.pasta || a.caminho_codigo))) : null,
       ),
       h('div.acoes',
-        botao('Abrir', { classe: 'primario pequeno', icone: 'externo', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, false)),
-        botao('Abrir ao lado', { classe: 'pequeno', 'data-acao': 'abrir-app-lado', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, true)),
+        botao('Abrir ao lado', { classe: 'primario pequeno', icone: 'dividir', 'data-acao': 'abrir-app-lado', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, true)),
+        botao('Abrir', { classe: 'pequeno', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, false)),
         urlJanela ? botao('Nova janela', { classe: 'pequeno', icone: 'externo', 'data-acao': 'abrir-app-janela', disabled: est === 'parado' ? true : undefined }, () => globalThis.open && globalThis.open(urlJanela, '_blank', 'noopener,noreferrer')) : null,
         botao('Conversar com o app', { classe: 'pequeno', 'data-acao': 'conversar-app' }, () => this.conversar(a)),
         // c4_apps.rs `sem_ajudante`: publicar, chaves (gravar/remover) e apagar/preparar respondem 501 antes do

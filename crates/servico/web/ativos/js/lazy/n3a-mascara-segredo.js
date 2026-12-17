@@ -569,6 +569,8 @@ export function garantirCssMascara() {
 function svgOlho(caminhos) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
   svg.setAttribute('class', 'n3a-seg-olho-ico');
   svg.setAttribute('aria-hidden', 'true');
   for (const d of caminhos) {

@@ -13,7 +13,7 @@ export const MAX_BYTES_REALCE = 320 * 1024;
 export function garantirCssCodigo() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-codigo')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-codigo';
   link.rel = 'stylesheet';
@@ -1880,6 +1880,7 @@ export function realcarBlocosNaConversa(raiz) {
           if (formatado) {
             const mod = await import('./n3a-leitor-md.js');
             if (bloco.getAttribute('data-md-modo') !== 'formatado') return;
+            corpo.classList.toggle('com-linhas', !formatado && res.linhas >= 4);
             if (!mdBox) {
               mdBox = h('div.cod-md-formatado');
               corpo.append(mdBox);
@@ -1890,6 +1891,7 @@ export function realcarBlocosNaConversa(raiz) {
             if (gutter) gutter.hidden = true;
             btQuebra.hidden = true;
           } else {
+            corpo.classList.toggle('com-linhas', !formatado && res.linhas >= 4);
             if (mdBox) mdBox.hidden = true;
             pre.hidden = false;
             if (gutter) gutter.hidden = false;

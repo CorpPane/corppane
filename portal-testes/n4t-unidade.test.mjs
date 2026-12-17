@@ -3112,3 +3112,280 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     });
   });
 });
+
+describe('Onda 3 UI: F2 (2FA pendente), F3 (Passkey login), N-F01 (R2 URL), N-F06 (foco Rede/Config), N-F11 (origem app), N-F12 (Testar cofre)', () => {
+  const b64 = (t) => Buffer.from(t).toString('base64url');
+  const assentar = async () => { for (let i = 0; i < 35; i++) await new Promise((r) => setTimeout(r, 1)); };
+
+  test('F3: segundoPasso só com Passkey oculta input codigo-2p, assina com WebAuthn e valida no esquema', async () => {
+    const fetchOrig = globalThis.fetch;
+    const navOrig = globalThis.navigator;
+    const envios = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      const p = new URL(String(url), 'http://x').pathname;
+      const corpo = opts.body ? JSON.parse(opts.body) : {};
+      envios.push({ p, corpo });
+      if (p === '/api/v1/sessao-web/entrar') {
+        return new Response(JSON.stringify({
+          ok: true,
+          requer_dois_passos: true,
+          desafio_id: 'pw_' + 'b'.repeat(40),
+          expira_em: 0,
+          metodos: ['passkey'],
+          webauthn_desafio_id: 'wa_' + 'c'.repeat(40),
+          opcoes_webauthn: { challenge: b64('chal-1'), rpId: 'localhost', allowCredentialIds: [b64('cred-1')], timeoutMs: 60000 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (p === '/api/v1/sessao-web/dois-passos/verificar') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        credentials: {
+          get: async ({ publicKey }) => {
+            assert.ok(publicKey.challenge instanceof Uint8Array);
+            assert.equal(publicKey.rpId, 'localhost');
+            return {
+              id: 'cred-1',
+              rawId: Buffer.from('cred-1'),
+              response: {
+                clientDataJSON: Buffer.from('{"type":"webauthn.get"}'),
+                authenticatorData: Buffer.from('authdata'),
+                signature: Buffer.from('sig'),
+              },
+            };
+          },
+        },
+      },
+    });
+    const des = instalarDomFalso();
+    try {
+      const L = await import(jsUrl('lazy/login-dois-passos.js'));
+      const { h } = await import(jsUrl('dom.js'));
+      const caixa = h('div');
+      document.body.append(caixa);
+      const pessoa = h('input'); pessoa.value = 'ana';
+      const senha = h('input'); senha.value = 'senha-bem-longa';
+      const form = h('form');
+      const alerta = h('div');
+      caixa.append(form, alerta);
+      let iniciou = 0;
+      await L.entrar(form, alerta, pessoa, senha, h('button'), async () => { iniciou += 1; });
+      const f2 = caixa.querySelector('[data-login="dois-passos"]');
+      assert.ok(f2);
+      assert.equal(f2.querySelector('input[name="codigo-2p"]'), null, 'sem campo de código quando só Passkey');
+      const btPk = f2.querySelector('[data-acao="entrar-passkey"]');
+      assert.ok(btPk && btPk.textContent === 'Confirmar com Passkey');
+      btPk.dispatch('click');
+      await assentar();
+      assert.equal(iniciou, 1);
+      const ver = envios.find((x) => x.p === '/api/v1/sessao-web/dois-passos/verificar');
+      assert.ok(ver && ver.corpo.webauthn_desafio_id === 'wa_' + 'c'.repeat(40));
+      assert.equal(conferirEsquema('POST', '/api/v1/sessao-web/dois-passos/verificar', ver.corpo), null);
+    } finally {
+      des();
+      globalThis.fetch = fetchOrig;
+      if (navOrig === undefined) delete globalThis.navigator;
+      else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: navOrig });
+    }
+  });
+
+  test('F2: entrar() com dois_fatores_pendente abre banner 2FA obrigatório + Sair sem disparar fluxo/403 em cascata', async () => {
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    globalThis.fetch = async (url) => {
+      chamadas.push(String(url));
+      return new Response(JSON.stringify({ ok: false }), { status: 403, headers: { 'content-type': 'application/json' } });
+    };
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    try {
+      E.limparEstado();
+      const { entrar } = await import(jsUrl('main.js'));
+      const { h } = await import(jsUrl('dom.js'));
+      const ini = h('div', { id: 'inicial' });
+      const casca = h('div', { id: 'casca', hidden: true });
+      const acesso = h('div', { id: 'acesso', hidden: true });
+      document.body.append(ini, casca, acesso);
+      entrar({ pessoa: 'ana', nome: 'Ana', papel: 'administrador', tipo_ator: 'pessoa', dois_fatores_pendente: true });
+      await assentar();
+      assert.equal(acesso.hidden, false);
+      assert.equal(casca.hidden, true);
+      assert.ok(acesso.querySelector('[data-banner="2fa-obrigatorio"]'), 'banner 2FA obrigatório exibido');
+      assert.ok(acesso.querySelector('[data-acao="ativar-2fa-obrigatorio"]'), 'botão Ativar 2FA carregado de n4t-config-a.js');
+      assert.ok(acesso.querySelector('[data-acao="sair-2fa-obrigatorio"]'), 'botão Sair visível');
+      assert.deepEqual(chamadas, [], 'nenhum fetch em cascata (sem 403)');
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.fetch = fetchOrig;
+    }
+  });
+
+  test('N-F01: normalizarEndpointR2 valida https, rejeita credencial/query/hash e remove barra final', async () => {
+    const { normalizarEndpointR2 } = await import(jsUrl('lazy/n4t-config-b.js'));
+    assert.equal(normalizarEndpointR2('  https://conta.r2.cloudflarestorage.com///  '), 'https://conta.r2.cloudflarestorage.com');
+    assert.equal(normalizarEndpointR2('https://conta.r2.cloudflarestorage.com/sub/'), 'https://conta.r2.cloudflarestorage.com/sub');
+    for (const ruim of [
+      '',
+      'http://conta.r2.cloudflarestorage.com',
+      'https://u:s@conta.r2.cloudflarestorage.com',
+      'https://conta.r2.cloudflarestorage.com?x=1',
+      'https://conta.r2.cloudflarestorage.com#frag',
+    ]) {
+      assert.throws(() => normalizarEndpointR2(ruim));
+    }
+  });
+
+  test('N-F06: filtros da Rede mantêm foco/espaços sem aoMudar e VistaConfig preserva foco/seleção por data-campo', async () => {
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    const { PainelRedeAdmin } = await import(jsUrl('lazy/n4t-rede.js'));
+    const { VistaConfig } = await import(jsUrl('lazy/config.js'));
+    const { h, limpar } = await import(jsUrl('dom.js'));
+    const fetchOrig = globalThis.fetch;
+    try {
+      E.limparEstado();
+      E.estado.eu = { pessoa: 'ana', nome: 'Ana', papel: 'administrador', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      const rRede = document.createElement('section');
+      document.body.append(rRede);
+      let mudancas = 0;
+      const pr = new PainelRedeAdmin({ aoMudar: () => { mudancas += 1; } });
+      pr.aba = 'bloqueios';
+      const nodesBlq = pr.bloqueios({
+        bloqueios: [
+          { id: 'b1', cidr: '203.0.113.10/32', camada: 'l7', origem: 'manual', motivo: 'abuso web' },
+          { id: 'b2', cidr: '198.51.100.20/32', camada: 'l4', origem: 'auto', motivo: 'flood' },
+        ],
+        protegidos: [],
+        configResp: { ok: true, config: {} },
+      });
+      limpar(rRede, ...nodesBlq);
+      const inpBlq = rRede.querySelector('[data-campo="filtro-bloqueio"]');
+      inpBlq.focus();
+      inpBlq.value = ' abuso ';
+      inpBlq.dispatch('input');
+      assert.equal(document.activeElement, inpBlq, 'foco preservado no filtro de bloqueios');
+      assert.equal(pr.filtroBloqueio, ' abuso ', 'não aplica trim no valor do input');
+      assert.equal(mudancas, 0, 'não dispara aoMudar global');
+      assert.equal(rRede.querySelectorAll('tr[data-bloqueio]').length, 1);
+
+      // VistaConfig preserva foco + seleção em re-render
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, config: {}, versoes: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      const rCfg = document.createElement('section');
+      document.body.append(rCfg);
+      const vc = new VistaConfig(rCfg, {});
+      vc.secao = 'rede';
+      vc.paineis.set('rede', {
+        render: () => h('div', h('input.campo', { 'data-campo': 'filtro-bloqueio', value: 'abc' })),
+      });
+      vc.render();
+      const c1 = rCfg.querySelector('[data-campo="filtro-bloqueio"]');
+      c1.selectionStart = 1;
+      c1.selectionEnd = 2;
+      c1.focus();
+      let selChamada = null;
+      vc.paineis.set('rede', {
+        render: () => {
+          const inp = h('input.campo', { 'data-campo': 'filtro-bloqueio', value: 'abc' });
+          inp.setSelectionRange = (a, b) => { selChamada = [a, b]; };
+          return h('div', inp);
+        },
+      });
+      vc.render();
+      const c2 = rCfg.querySelector('[data-campo="filtro-bloqueio"]');
+      assert.equal(document.activeElement, c2, 'VistaConfig restaura foco por [data-campo]');
+      assert.deepEqual(selChamada, [1, 2], 'VistaConfig restaura selectionStart/End');
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.fetch = fetchOrig;
+    }
+  });
+
+  test('N-F11: PainelAppsInternos, apps-palco e main.js validarOrigemAppIsolado bloqueiam URL externa não permitida', async () => {
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    const { PainelAppsInternos } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { montarAppNoPalco, montarCartaoApp34 } = await import(jsUrl('lazy/apps-palco.js'));
+    const openOrig = globalThis.open;
+    const abertas = [];
+    globalThis.open = (u) => abertas.push(u);
+    try {
+      E.limparEstado();
+      E.estado.eu = { pessoa: 'ana', nome: 'Ana', papel: 'administrador', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      E.estado.origensAppsPermitidas = ['https://app-ok.exemplo.invalid'];
+      E.estado.apps = [
+        { slug: 'mal', nome: 'Mal', estado: 'no_ar', url_isolada: 'https://evil.exemplo.invalid/x' },
+        { slug: 'bom', nome: 'Bom', estado: 'no_ar', url_isolada: 'https://app-ok.exemplo.invalid/app' },
+      ];
+      const p = new PainelAppsInternos({});
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      raiz.append(...p.render());
+      raiz.querySelector('[data-app="mal"]').querySelector('[data-acao="abrir-app-janela"]').dispatch('click');
+      raiz.querySelector('[data-app="bom"]').querySelector('[data-acao="abrir-app-janela"]').dispatch('click');
+      assert.deepEqual(abertas, ['/apps/mal/abrir', 'https://app-ok.exemplo.invalid/app']);
+
+      const box1 = document.createElement('div');
+      montarAppNoPalco({ id: 'a1', slug: 'mal', titulo: 'Mal', modoAbertura: 'janela_externa', urlIsolada: 'https://evil.exemplo.invalid/x' }, box1, {});
+      assert.equal(box1.querySelector('a').getAttribute('href'), '/apps/mal/abrir');
+
+      const box2 = document.createElement('div');
+      montarCartaoApp34(box2, { id: 'c1', slug: 'mal', nome: 'Mal', urlIsolada: 'https://evil.exemplo.invalid/x' });
+      assert.equal(box2.querySelector('a').getAttribute('href'), '/apps/mal/abrir');
+
+      const mainSrc = readFileSync(js('main.js'), 'utf8');
+      assert.match(mainSrc, /modo_abertura === 'aba_isolada' && abas && validarOrigemAppIsolado\(urlIso\)/);
+      assert.match(mainSrc, /const url = validarOrigemAppIsolado\(urlIso\) \|\| \(slug \? `\/apps\/\$\{enc\(slug\)\}\/abrir` : ''\);/);
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.open = openOrig;
+    }
+  });
+
+  test('N-F12: botão Testar do cofre fica oculto para membro em cofre do time', async () => {
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+    const fetchOrig = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/chaves')) return new Response(JSON.stringify({ ok: true, chaves: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (u.endsWith('/cofres')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          cofres: [
+            { id: 'c-time', nome: 'Cofre do Time', provedor: 'local_hkdf', escopo: 'equipe', estado: 'ativo' },
+            { id: 'c-bia', nome: 'Cofre Bia', provedor: 'local_hkdf', escopo: 'pessoal', dono_pessoa: 'bia', estado: 'ativo' },
+            { id: 'c-ana', nome: 'Cofre Ana', provedor: 'local_hkdf', escopo: 'pessoal', dono_pessoa: 'ana', estado: 'ativo' },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, pedidos: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      E.limparEstado();
+      E.estado.eu = { pessoa: 'bia', nome: 'Bia', papel: 'usuario', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const { limpar } = await import(jsUrl('dom.js'));
+      const pc = new PainelChaves({ aoMudar: () => limpar(raiz, ...pc.render()) });
+      limpar(raiz, ...pc.render());
+      await assentar();
+      limpar(raiz, ...pc.render());
+      assert.equal(raiz.querySelector('[data-cofre="c-time"]').querySelector('[data-acao="testar-cofre"]'), null, 'membro não testa cofre do time');
+      assert.equal(raiz.querySelector('[data-cofre="c-ana"]').querySelector('[data-acao="testar-cofre"]'), null, 'membro não testa cofre pessoal de outra pessoa');
+      assert.ok(raiz.querySelector('[data-cofre="c-bia"]').querySelector('[data-acao="testar-cofre"]'), 'membro testa próprio cofre pessoal');
+      pc.zerar();
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.fetch = fetchOrig;
+    }
+  });
+});

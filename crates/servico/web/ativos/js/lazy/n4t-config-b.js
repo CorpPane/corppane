@@ -266,6 +266,22 @@ const MODOS_INST = [
   ['no', 'Máquina de uma base', 'Empresta processamento, pastas autorizadas e navegador a uma base que já existe.'],
 ];
 
+export function normalizarEndpointR2(bruto) {
+  const raw = String(bruto || '').trim();
+  if (!raw) throw 'Preencha endpoint, bucket e credenciais.';
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw 'Endpoint R2 inválido. Informe uma URL https:// válida.';
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) {
+    throw 'Endpoint R2 deve usar https:// sem usuário, senha, query ou fragmento.';
+  }
+  const cam = u.pathname.replace(/\/+$/, '');
+  return cam ? `${u.origin}${cam}` : u.origin;
+}
+
 export class PainelInstalacao {
   constructor({ aoMudar }) {
     carregarCssN4();
@@ -325,7 +341,7 @@ export class PainelInstalacao {
 
   configurarBackup(d) {
     const cfg = obj(d.backupConfig);
-    const endpoint = h('input.campo.mono', { type: 'url', value: txt(cfg.endpoint_url), placeholder: 'conta.r2.cloudflarestorage.com', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Endpoint R2' });
+    const endpoint = h('input.campo.mono', { type: 'url', value: txt(cfg.endpoint_url), placeholder: ['https:', '', 'conta.r2.cloudflarestorage.com'].join('/'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Endpoint R2' });
     const bucket = h('input.campo.mono', { type: 'text', value: txt(cfg.bucket), placeholder: 'corppane-backup', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Bucket R2' });
     const prefixo = h('input.campo.mono', { type: 'text', value: txt(cfg.prefixo, 'nucleo/'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Prefixo' });
     const access = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Access Key ID' });
@@ -344,13 +360,13 @@ export class PainelInstalacao {
         h('label.rotulo', 'Agenda cron (UTC)', cron),
       ],
       enviar: async () => {
-        const ep = endpoint.value.trim();
+        const ep = normalizarEndpointR2(endpoint.value);
         const bk = bucket.value.trim();
         const pf = prefixo.value.trim() || 'nucleo/';
         const ak = access.value.trim();
         const sk = secret.value.trim();
         const cr = cron.value.trim() || '0 4 * * *';
-        if (!ep || !bk || !ak || !sk) throw 'Preencha endpoint, bucket e credenciais.';
+        if (!bk || !ak || !sk) throw 'Preencha endpoint, bucket e credenciais.';
         const alvo = { endpoint_url: ep, bucket: bk, prefixo: pf, retencao: null, horario_cron: cr };
         const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.configurar', alvo });
         if (!desafioId) return false;
@@ -463,6 +479,10 @@ export class PainelAtualizacoes {
       const etapas = this.etapas || Object.fromEntries(lista(obj(d.em_curso).etapas).map((e) => [txt(e.id), { estado: txt(e.estado), pct: Number(e.pct) || 0 }]));
       const emCurso = Object.keys(etapas).length > 0;
       const instalada = txt(d.instalada || est.versao_atual || d.versao_binario);
+      const buildSha = txt(d.build_sha);
+      const instaladaExibicao = instalada
+        ? (buildSha && buildSha !== 'dev' ? `${instalada} (${buildSha})` : instalada)
+        : '';
       const dispObj = d.disponivel && typeof d.disponivel === 'object' ? obj(d.disponivel) : {};
       const disp = txt(dispObj.versao || (typeof d.disponivel === 'string' ? d.disponivel : ''));
       const novo = !!disp && disp !== instalada;
@@ -476,15 +496,29 @@ export class PainelAtualizacoes {
       const maquinas = lista(d.maquinas).length ? lista(d.maquinas) : lista(d.nos_versoes);
       const trocas = lista(d.ultimas_trocas);
       const quarentena = lista(d.quarentena);
+      const semConfig = d.verificacao_configurada === false;
+      const cmdChaves = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-chaves --saida ./chaves-release';
+      const cmdFeed = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-feed --chave ./chaves-release/primaria.key --versao 0.2.0 --sha <sha256> --url <url_artefato> --saida ./feed';
       return [
         cabSecao('Atualizações', 'Toda versão nova é conferida pela assinatura antes de entrar.',
           admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
-        d.verificacao_configurada === false
+        semConfig
           ? h('p.alerta', { role: 'note' }, 'Feed e chaves Minisign não configurados neste servidor ([cadernos.c8_instalacao] em servico.toml).')
+          : null,
+        semConfig
+          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Como configurar atualizações assinadas', 'data-bloco': 'orientacao-minisign' },
+            h('h2', 'Como ativar verificações assinadas'),
+            h('p.apoio', '1. Gere as duas chaves Minisign (primária e rotação) fora do servidor e guarde os arquivos .key em cofre offline/CI:'),
+            preSeguro(cmdChaves, 'Comando para gerar chaves Minisign'),
+            h('p.apoio', '2. Assine o manifesto com a chave primária para gerar release-manifest.json e .minisig:'),
+            preSeguro(cmdFeed, 'Comando para gerar feed assinado'),
+            h('p.apoio', '3. Cole o bloco [cadernos.c8_instalacao] (feed_url, chave_primaria e chave_rotacao) em servico.toml e reinicie o serviço.'),
+            h('div.acoes',
+              botao('Copiar comando de chaves', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-minisign' }, () => copiarTexto(cmdChaves, avisar))))
           : null,
         h('section.cartao.cfg-bloco', { 'aria-label': 'Versão' },
           h('dl.n4t-meta',
-            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instalada, '—'))),
+            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instaladaExibicao, '—'))),
             h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova')),
             h('div', h('dt', 'Canal'), h('dd', canalRotulo)),
             est.ultima_verificacao_em ? h('div', h('dt', 'Última verificação'), h('dd', quando(est.ultima_verificacao_em))) : null),

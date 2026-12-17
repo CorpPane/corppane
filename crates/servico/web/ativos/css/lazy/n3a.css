@@ -3,7 +3,7 @@
    Alvos de toque >= 40 px e campos de 16 px no celular (W-4). */
 
 /* ---------- compositor ---------- */
-.n3a-comp-ferr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.n3a-comp-ferr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .n3a-comp-ferr .botao.icone { width: var(--alt-p); min-height: var(--alt-p); }
 .n3a-estrategia[aria-pressed="true"] { background: var(--marca-suave); border-color: var(--marca-linha); color: var(--marca-texto); }
 .botao.primario[data-estrategia="entrar_ja"] { box-shadow: 0 0 0 2px var(--marca-linha); }
@@ -32,12 +32,12 @@
 .n3a-ciente { display: flex; gap: 8px; align-items: flex-start; font-size: var(--t-apoio); }
 .n3a-ciente input { width: 20px; height: 20px; margin: 0; flex: none; }
 .n3a-seg-lista { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 10px; }
-.n3a-seg-item { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--vez-linha); border-radius: var(--raio-1); background: var(--vez-suave); }
+.n3a-seg-item { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--vez-linha); border-radius: var(--raio-1); background: var(--vez-suave); min-width: 0; }
 .n3a-seg-previa { font-size: var(--t-apoio); word-break: break-all; }
 
 /* ---------- barra técnica, limite, 2º plano ---------- */
 .n3a-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--linha); font-size: var(--t-apoio); min-width: 0; }
-.n3a-ctx { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.n3a-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 .n3a-ctx progress { width: 120px; height: 6px; accent-color: var(--marca); }
 .n3a-ctx.alerta progress { accent-color: var(--vez); }
 .n3a-ctx.alerta .num { color: var(--vez-texto); font-weight: 650; }
@@ -105,9 +105,9 @@
 .n3a-avisos-rodape .botao.n3a-avisos-mais { min-height: 40px; padding-inline: 16px; }
 .n3a-aviso .acoes, .n3a-envio .acoes, .n3a-duvida .acoes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .n3a-duvida .acoes .campo { flex: 1 1 200px; min-width: 0; }
-.n3a-envio { display: grid; gap: 8px; }
-.n3a-envio-previa { margin: 0; padding: 10px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); font-family: var(--f-mono); font-size: var(--t-apoio); }
-.n3a-envio-confirma { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--vez-linha); border-radius: var(--raio-1); background: var(--vez-suave); }
+.n3a-envio { display: grid; gap: 8px; min-width: 0; }
+.n3a-envio-previa { margin: 0; padding: 10px; max-width: 100%; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); font-family: var(--f-mono); font-size: var(--t-apoio); }
+.n3a-envio-confirma { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--vez-linha); border-radius: var(--raio-1); background: var(--vez-suave); min-width: 0; }
 .n3a-contexto { margin: 0; }
 
 /* ---------- Banner de versão nova e recarga PWA (P0-2) ---------- */
@@ -166,6 +166,7 @@
   box-shadow: var(--sombra-cartao);
   padding: 16px 20px;
   gap: 14px;
+  min-width: 0;
 }
 .permissao.duvida .perm-cab {
   padding-bottom: 12px;
@@ -284,6 +285,7 @@
 }
 :is(.duv-pergunta, .duv-contexto) .md-cod-cab {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -291,6 +293,7 @@
   border-bottom: 1px solid var(--linha);
   font-size: var(--t-apoio);
   color: var(--apagado);
+  min-width: 0;
 }
 :is(.duv-pergunta, .duv-contexto) .md-bloco-cod pre:not(.cod-pre) {
   margin: 0;
@@ -359,6 +362,10 @@
 .permissao.duvida .perm-opcoes .botao {
   justify-content: flex-start;
   text-align: left;
+  white-space: normal;
+  height: auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 8px 14px;
   min-height: 38px;
   line-height: 1.4;
@@ -400,9 +407,9 @@
 .n3a-esp-novo { display: flex; gap: 8px; flex-wrap: wrap; }
 .n3a-esp-novo .campo { flex: 1 1 200px; min-width: 0; }
 .n3a-espacos { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
-.n3a-esp { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-1); }
+.n3a-esp { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-1); min-width: 0; }
 .n3a-esp-nome { font-weight: 650; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.n3a-esp .acoes { display: flex; gap: 6px; margin-left: auto; }
+.n3a-esp .acoes { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 
 /* ---------- Por ti · coordenação (Fatia R, fluxo.coordenacao) ---------- */
 .n3a-coord-cartao { display: grid; gap: 8px; padding: 12px 14px; min-width: 0; }
@@ -424,7 +431,7 @@
 
 /* ---------- página offline ---------- */
 .n3a-offline-corpo { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 16px; background: var(--fundo); }
-.n3a-offline { max-width: 440px; display: grid; gap: 12px; padding: 24px; }
+.n3a-offline { width: 100%; max-width: 440px; min-width: 0; display: grid; gap: 12px; padding: 24px; }
 .n3a-offline[data-estado="tentando"] #off-estado { color: var(--marca-texto); }
 
 /* ---------- agendamento compartilhado (Caixa inline + diálogo Conversa) ---------- */
@@ -437,9 +444,9 @@ select.campo.n3a-quando-rep { width: auto; min-width: 0; max-width: 100%; min-he
 .n3a-dia { min-width: 32px; padding: 0 6px; font-weight: 600; font-variant-numeric: tabular-nums; transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out; }
 .n3a-dia[aria-pressed="true"] { background: var(--marca); border-color: var(--marca); color: var(--marca-sobre); }
 
-/* ---------- celular (360–430 px) ---------- */
-@media (max-width: 720px), (pointer: coarse) {
-  .n3a-comp-ferr .botao, .n3a-perg-form .botao, .n3a-porti-sec .botao, .n3a-ditado .botao, .n3a-limite .botao, .n3a-esp .botao, .n3a-atalho, .n3a-dia { min-height: 40px; }
+/* ---------- celular (360–430 px) e tablet estreito (<= 768 px) ---------- */
+@media (max-width: 768px), (pointer: coarse) {
+  .n3a-comp-ferr .botao, .n3a-perg-form .botao, .n3a-porti-sec .botao, .n3a-filtro .chip, .n3a-filtro button, .n3a-ditado .botao, .n3a-limite .botao, .n3a-esp .botao, .n3a-coord-acoes .botao, .n3a-atalho, .n3a-dia { min-height: 40px; }
   .n3a-dia { min-width: 40px; }
   input.campo.n3a-quando-dt, select.campo.n3a-quando-rep { font-size: 16px; min-height: 40px; flex: 1 1 160px; width: 100%; }
   .n3a-comp-ferr .botao.icone { width: 40px; min-height: 40px; }
@@ -461,7 +468,13 @@ select.campo.n3a-quando-rep { width: auto; min-width: 0; max-width: 100%; min-he
   .n3a-dias { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); width: 100%; gap: 4px; }
   .n3a-dia { min-width: 0; width: 100%; padding: 0; justify-content: center; }
   .n3a-barra { padding: 6px 10px; }
+  .n3a-comp-ferr { gap: 6px; }
+  .n3a-ditado .acoes { margin-left: 0; width: 100%; }
+  .n3a-ditado .acoes .botao { flex: 1 1 auto; }
+  .n3a-anexo-nome { max-width: 120px; }
+  .n3a-anexo-prog { width: 56px; }
   .n3a-limite .acoes, .n3a-esp .acoes { margin-left: 0; }
+  .n3a-esp-novo .botao { flex: 1 1 100%; }
   .n3a-perg-form .acoes .botao { flex: 1 1 auto; }
   .n3a-verif { padding: 10px 12px; }
   .n3a-verif-acoes .botao { flex: 1 1 auto; min-height: 40px; }
@@ -470,6 +483,9 @@ select.campo.n3a-quando-rep { width: auto; min-width: 0; max-width: 100%; min-he
   .n3a-coord-acoes .botao { flex: 1 1 100%; }
   .n3a-aviso { padding: 10px 12px; }
   .n3a-aviso-hora { margin-left: 0; }
+  .n3a-aviso .acoes .botao, .n3a-envio .acoes .botao, .permissao.duvida .duv-acoes .botao { flex: 1 1 auto; }
+  .n3a-faixa-atualizacao { gap: 6px; padding: 6px 8px; }
+  .n3a-faixa-atualizacao .botao, .n3a-faixa-atualizacao .botao.pequeno { padding-inline: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .n3a-ditado, .n3a-perg-op { scroll-behavior: auto; }

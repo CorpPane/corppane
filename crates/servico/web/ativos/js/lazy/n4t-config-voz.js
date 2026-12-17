@@ -96,6 +96,7 @@ function normalizarMetodoTts(raw, painel) {
     velocidade: String(Number(m.velocidade) || 1),
     chave_configurada: Boolean(m.chave_configurada),
     chave_sufixo: txt(m.chave_sufixo),
+    chave_herdada_stt: Boolean(m.chave_herdada_stt),
     remover_chave: false,
   };
 }
@@ -128,6 +129,7 @@ export function normalizarConfigVoz(d, painel = {}) {
       velocidade: Number(ttsSrv.velocidade) || 1,
       chave_configurada: Boolean(ttsSrv.chave_configurada),
       chave_sufixo: txt(ttsSrv.chave_sufixo),
+      chave_herdada_stt: Boolean(ttsSrv.chave_herdada_stt),
     }, painel)];
 
   return {
@@ -146,7 +148,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
   const sttMetodos = lista(obj(cfg.stt).metodos).map((m, idx) => {
     const k = typeof lerChaveStt === 'function' ? txt(lerChaveStt(m)) : '';
     return {
-      ...(m.id ? { id: m.id } : {}),
+      id: txt(m.id || m._uid) || `stt-${idx + 1}`,
       prioridade: idx + 1,
       ativo: Boolean(m.ativo),
       ...(txt(m.rotulo).trim() ? { rotulo: txt(m.rotulo).trim() } : {}),
@@ -167,7 +169,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
   const ttsMetodos = lista(obj(cfg.tts).metodos).map((m, idx) => {
     const k = typeof lerChaveTts === 'function' ? txt(lerChaveTts(m)) : '';
     return {
-      ...(m.id ? { id: m.id } : {}),
+      id: txt(m.id || m._uid) || `tts-${idx + 1}`,
       prioridade: idx + 1,
       ativo: Boolean(m.ativo),
       ...(txt(m.rotulo).trim() ? { rotulo: txt(m.rotulo).trim() } : {}),
@@ -481,14 +483,18 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
   const chaveBloco = precisaChave
     ? h('div.n4t-voz-chave-box',
       m.chave_configurada && !m.remover_chave
-        ? h('p.apoio', 'Chave guardada: ', h('span.mono', txt(m.chave_sufixo, '••••')), ' ',
-          sttMesmoProv ? '(pode reaproveitar a chave STT do mesmo provedor) ' : '',
-          botao('Remover chave', {
+        ? h('p.apoio',
+          m.chave_herdada_stt ? 'Chave herdada do STT: ' : 'Chave guardada: ',
+          h('span.mono', txt(m.chave_sufixo, '••••')), ' ',
+          !m.chave_herdada_stt && sttMesmoProv ? '(pode reaproveitar a chave STT do mesmo provedor) ' : '',
+          botao(m.chave_herdada_stt ? 'Desligar herança' : 'Remover chave', {
             classe: 'fantasma pequeno',
             'data-acao': 'remover-chave-tts',
             'data-idx': String(i),
           }, () => { m.remover_chave = true; aoMudar(); }))
-        : h('p.apoio', m.remover_chave ? 'A chave será removida ao salvar.' : avisoReusoStt),
+        : h('p.apoio', m.remover_chave
+          ? (m.chave_herdada_stt ? 'A herança da chave STT será desligada ao salvar.' : 'A chave será removida ao salvar.')
+          : avisoReusoStt),
       seg.el)
     : h('p.apoio', 'Usa a síntese de voz local do próprio navegador, sem chave de API.');
 
@@ -673,8 +679,9 @@ export function montarPainelVozMulti(painel, d) {
       },
     });
     try {
-      await mudar('PUT', `${C}/voz`, corpo);
-      import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz()).catch(() => {});
+      const r = await mudar('PUT', `${C}/voz`, corpo);
+      const res = r && r.dados ? r.dados : null;
+      import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz(res)).catch(() => {});
       avisar('Configurações de voz salvas.');
       painel.rascunho = null;
       if (painel.rec && typeof painel.rec.carregar === 'function') painel.rec.carregar(true);

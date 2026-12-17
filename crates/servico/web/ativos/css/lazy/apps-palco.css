@@ -7,6 +7,18 @@
   flex-direction: column;
 }
 
+.app-aba-cab strong {
+  font-size: var(--t-corpo);
+  font-weight: 650;
+}
+
+.app-aba-cab .acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
 .app-palco-estado {
   padding: 6px 12px;
   border-bottom: 1px solid var(--linha);

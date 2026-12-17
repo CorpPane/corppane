@@ -247,6 +247,8 @@ export function substituirPreservandoFoco(cont, conteudo, fallbackEl = null) {
 function svgMicro(caminhos) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 12 12');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
   svg.setAttribute('class', 'ma-ico');
   svg.setAttribute('aria-hidden', 'true');
   for (const d of caminhos) {

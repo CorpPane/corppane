@@ -37,7 +37,7 @@ const MOTIVO_ROTULO = {
 
 export function garantirCssLembrete() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-lembrete')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-n3a-lembrete',
     rel: 'stylesheet',

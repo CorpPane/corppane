@@ -1,6 +1,4 @@
-// Casca do Orquestrador (Onda 1: Menu lateral, Áreas, Orquestração dedicada,
-// Sistema de Abas + Split, Divisor arrastável do chat e Mobile unificado).
-// 100% compatível com CSP C-8 / Trusted Types (PS-C3, PS-C4) e carregamento lazy sob demanda.
+// Casca do Orquestrador.
 
 import { h, botao, limpar } from './dom.js';
 import { api, Intencao, definirToken, aoReceber401, aoReconectando, ErroApi, mensagemAmigavel, ehIndisponivel, enc } from './api.js';
@@ -73,11 +71,11 @@ let painelLat = null;
 let origemConversa = null;
 let fluxoGlobal = null;
 let vistas = null;
-let rascunho = null; // { pessoa, sessao, texto } preservado num 401 (C-30)
+let rascunho = null;
 let seqTrocaArea = 0;
 let seqAbaDin = 0;
-let arqVisMod = null; // lazy/arquivos-vis.js (Onda 2, PS-C2)
-let palcoMod = null; // lazy/apps-palco.js (Onda 3)
+let arqVisMod = null;
+let palcoMod = null;
 
 function preferenciaTema() {
   const t = lerPref('portal.tema');
@@ -98,7 +96,7 @@ function aplicarTema(pref) {
   }
   if (vistas && vistas.config && estado.vista === 'config') vistas.config.render();
   if (typeof window !== 'undefined' && window.orquestradorNativo && typeof window.orquestradorNativo.definirTema === 'function') {
-    try { window.orquestradorNativo.definirTema(efetivo); } catch { /* ignora */ }
+    try { window.orquestradorNativo.definirTema(efetivo); } catch {}
   }
   if (palcoMod) palcoMod.enviarTemaParaIframes(pref);
   repintarTodos();
@@ -147,11 +145,16 @@ function prepararTecladoVirtual() {
   vv.addEventListener('scroll', atualizar);
 }
 
+function abrirTelaAcesso() {
+  if ($('inicial')) $('inicial').hidden = true;
+  if ($('casca')) $('casca').hidden = true;
+  const cx = $('acesso');
+  if (cx) cx.hidden = false;
+  return cx;
+}
+
 function mostrarAcesso(mensagem) {
-  $('inicial').hidden = true;
-  $('casca').hidden = true;
-  const caixa = $('acesso');
-  caixa.hidden = false;
+  const caixa = abrirTelaAcesso();
   const alerta = h('div.alerta', { role: 'alert', hidden: !mensagem }, mensagem || '');
   const { pessoa, senha } = camposConta();
   const btEntrar = botao('Entrar', { classe: 'primario', tipo: 'submit' });
@@ -208,6 +211,17 @@ function iniciaisPessoa(nome) {
   return (partes[0] || '?').slice(0, 2).toUpperCase();
 }
 
+function mostrar2faPendente() {
+  const cx = abrirTelaAcesso();
+  if (!cx) return;
+  limpar(cx, h('section.cartao.acesso-caixa', { 'data-2fa-obrigatorio': '1' },
+    h('div.alerta', { role: 'status', 'data-banner': '2fa-obrigatorio' }, '2FA obrigatório.'),
+    botao('Sair', { classe: 'fantasma', 'data-acao': 'sair-2fa-obrigatorio' }, sair)));
+  import('./lazy/n4t-config-a.js').then((m) => {
+    if (estado.eu?.dois_fatores_pendente && !cx.hidden) m.montarFluxo2faObrigatorio(cx, { aoConcluir: iniciarSessaoWeb, aoSair: sair, icone: ICONE, produto: PRODUTO });
+  }, () => {});
+}
+
 function entrar(eu) {
   if (typeof eu.seq_atual === 'string' && eu.seq_atual.startsWith('g1:')) {
     estado.cursorGlobal = eu.seq_atual;
@@ -220,7 +234,9 @@ function entrar(eu) {
     tipo_ator: txt(eu.tipo_ator, 'pessoa'),
     escopo_acesso: eu.escopo_acesso === 'so_apps' ? 'so_apps' : 'completo',
     capacidades: eu.capacidades && typeof eu.capacidades === 'object' ? eu.capacidades : {},
+    dois_fatores_pendente: !!eu.dois_fatores_pendente,
   };
+  if (eu.dois_fatores_pendente === true) return mostrar2faPendente();
   const areaInicial = typeof eu.area_ativa === 'string' && eu.area_ativa.trim() ? eu.area_ativa.trim() : 'trabalho';
   estado.areaAtiva = areaInicial;
   estado.areas = normalizarAreas(eu.areas, areaInicial);
@@ -261,10 +277,6 @@ function entrar(eu) {
   if (rascunho && rascunho.pessoa !== estado.eu.pessoa) rascunho = null;
 }
 
-/**
- * R2 M-4: a conversa da URL só abre se o detalhe da sessão for da área ativa; recusa do
- * servidor (403, 404, rede) abre e mostra o próprio erro, sem dado da sessão.
- */
 async function sessaoDaUrlPodeAbrir(id) {
   const ger = estado.geracaoArea;
   const area = estado.areaAtiva;
@@ -294,7 +306,6 @@ async function abrirSessaoDaUrl(id) {
   atualizarUrl(false);
 }
 
-/** W-95 / PS-C2: o comum do sair e do 401: para fluxos, esvazia a tela e apaga o que é da pessoa. */
 function encerrarSessaoNaTela() {
   emitir('sessao-saindo');
   seqTrocaArea += 1;
@@ -334,7 +345,7 @@ function naoAutenticado() {
 async function sair() {
   rascunho = null;
   encerrarSessaoNaTela();
-  try { await api.sair(); } catch { /* ignora */ }
+  try { await api.sair(); } catch {}
   definirToken(null);
   mostrarAcesso();
 }
@@ -374,7 +385,7 @@ async function carregarPareamentos() {
     if (!aindaValido(ger)) return;
     estado.pareamentos = Array.isArray(dados.pareamentos) ? dados.pareamentos : [];
     emitir('nos-lista');
-  } catch { /* mantém lista anterior */ }
+  } catch {}
 }
 
 async function carregarAreas() {
@@ -401,7 +412,7 @@ async function carregarOrqEstado() {
   const ger = estado.geracaoArea;
   try {
     const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
-    if (!aindaValido(ger, area)) return; // PS-C2
+    if (!aindaValido(ger, area)) return;
     estado.orqEstado = dados;
     estado.orqDisponivel = true;
     estado.orqDuvidas = Array.isArray(dados.duvidas) ? dados.duvidas : [];
@@ -445,7 +456,7 @@ async function carregarSessoes() {
   emitir('sessoes-lista');
   try {
     const { dados } = await api.sessoes(area, sinalAreaAtual());
-    if (!aindaValido(ger, area)) return; // PS-C2: descarta resposta atrasada
+    if (!aindaValido(ger, area)) return;
     for (const s of Array.isArray(dados.sessoes) ? dados.sessoes : []) {
       if (s && typeof s.sessao === 'string') {
         const atual = estado.sessoes.get(s.sessao);
@@ -518,7 +529,7 @@ async function trocarArea(novaAreaId) {
   }
   if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
 
-  if (abas) abas.salvar(); // B-7: só grava se as abas na tela são da área que está saindo
+  if (abas) abas.salvar();
   fecharSessao(false);
   limparVisualizadoresArquivo();
   limparModulosOnda3(false);
@@ -613,7 +624,6 @@ function aplicarGlobal(nome, env) {
   }
 }
 
-/** M-1 / B-01: o fluxo global leva `?area=<ativa>` (o servidor filtra e corta quem sai da área). */
 function urlFluxoGlobal(area = estado.areaAtiva) {
   return `/api/v1/fluxo?area=${enc(area || 'trabalho')}`;
 }
@@ -755,7 +765,7 @@ async function garantirVistaLazy(chave) {
     if (!raiz) return null;
     vistasLazyMod = vistasLazyMod || await import('./lazy/vistas-lazy.js');
     const inst = await vistasLazyMod.instanciarVistaLazy(chave, raiz, {
-      aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
+      aoAbrirApp: abrirApp,
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
       aoNovaSessao: (_el, no) => abrirDialogoNovaSessao(no),
       obterAbas: () => abas,
@@ -1001,7 +1011,10 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
     if (aba.subvista) vistas.porti.definirSubvista(aba.subvista);
     else vistas.porti.render();
   } else if (v === 'conversas' && vistas && vistas.conversas) {
-    vistas.conversas.render();
+    if (aba.subvista) {
+      vistas.conversas.definirSubvista(aba.subvista);
+      aba.subvista = null;
+    } else vistas.conversas.render();
   } else {
     const inst = await garantirVistaLazy(v);
     if (inst) {
@@ -1016,35 +1029,24 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
   repintarTodos();
 }
 
-function abrirApp(app, dividir = false) {
+function abrirApp(app, dividir = true, opc = {}) {
   if (!app) return;
-  const slug = txt(app.slug || app.id);
-  const nome = txt(app.nome, slug);
-  const urlIso = app.url_isolada || app.url || '';
-  if (app.modo_abertura === 'aba_isolada' && abas && validarOrigemAppIsolado(urlIso) && largo()) {
-    abas.abrir({
-      tipo: 'app',
-      slug,
-      modoAbertura: 'aba_isolada',
-      urlIsolada: urlIso,
-      chave: `app:${slug}`,
-      titulo: nome,
-    }, { dividir: !!dividir, focar: true, persistir: true });
+  const slug = txt(app.slug || app.id), nome = txt(app.nome, slug), urlIso = app.url_isolada || app.url || '', fora = !!(opc && opc.novaJanela);
+  if (!fora && app.modo_abertura === 'aba_isolada' && abas && validarOrigemAppIsolado(urlIso) && largo()) {
+    abas.abrir({ tipo: 'app', slug, modoAbertura: 'aba_isolada', urlIsolada: validarOrigemAppIsolado(urlIso), chave: `app:${slug}`, titulo: nome }, { dividir: !!dividir, focar: true, persistir: true });
     return;
   }
-  const url = urlIso;
-  if (/^https?:\/\//.test(url)) {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  } else if (abas) {
-    abas.abrir({
-      tipo: 'app',
-      slug,
-      modoAbertura: 'janela_externa',
-      urlIsolada: url,
-      chave: `app:${slug}`,
-      titulo: nome,
-    }, { focar: true, persistir: true });
+  const url = validarOrigemAppIsolado(urlIso) || (slug ? `/apps/${enc(slug)}/abrir` : '');
+  if (!fora && abas && largo()) {
+    const s = typeof urlIso === 'string' ? urlIso.trim() : '';
+    let mesmo = /^\/(?!\/)/.test(s);
+    if (!mesmo && typeof location !== 'undefined' && /^https?:\/\//.test(s)) try { mesmo = new URL(s).origin === location.origin; } catch {}
+    const up = validarOrigemAppIsolado(urlIso) || (mesmo ? s : url);
+    abas.abrir({ tipo: 'app', slug, modoAbertura: up ? 'aba_isolada' : 'janela_externa', urlIsolada: up, chave: `app:${slug}`, titulo: nome }, { dividir: !!dividir, focar: true, persistir: true });
+    return;
   }
+  if (/^https?:\/\//.test(url) || (fora && url)) window.open(url, '_blank', 'noopener,noreferrer');
+  else if (abas) abas.abrir({ tipo: 'app', slug, modoAbertura: 'janela_externa', urlIsolada: url, chave: `app:${slug}`, titulo: nome }, { focar: true, persistir: true });
 }
 
 function abrirPedidoNaCaixa(textoPrefill) {
@@ -1246,7 +1248,7 @@ function ctxMenuContexto() {
       if (conversa && !largo()) fecharSessao(false);
       navegar(v, true, null, op);
     },
-    abrirApp: (app, div) => abrirApp(app, div),
+    abrirApp,
     irNovoPedido: () => irNovoPedido(),
     novaConversa: () => abrirDialogoNovaSessao(),
     novaAba: () => abas && abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }),
@@ -1409,7 +1411,7 @@ function prepararCasca() {
     aoTrocarArea: (id) => trocarArea(id),
     aoNovaArea: () => navegar('config', true, 'areas'),
     aoGerenciarAreas: () => navegar('config', true, 'areas'),
-    aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
+    aoAbrirApp: abrirApp,
     aoLancarApps: () => navegar('apps', true, 'apps'),
     aoAlternarPainelLat: (modo) => {
       if (painelLat) painelLat.alternar(modo);
@@ -1606,7 +1608,7 @@ async function iniciar() {
     try {
       const tok = await window.orquestradorNativo.obterToken();
       if (tok) definirToken(tok);
-    } catch { /* segue com cookie */ }
+    } catch {}
   }
   try {
     const { dados } = await api.atual();
@@ -1625,6 +1627,7 @@ async function iniciar() {
 if (typeof document !== 'undefined' && $('casca')) iniciar();
 
 export {
+  entrar,
   carregarPareamentos,
   carregarNos,
   carregarAreas,

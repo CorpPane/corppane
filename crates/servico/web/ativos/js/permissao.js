@@ -172,8 +172,9 @@ function resultado(reg) {
   const negada = tipo.startsWith('negar');
   let frase;
   if (reg.situacao === 'aceita' || (reg.situacao === 'encerrada' && reg.motivo === 'respondida')) {
-    const quem = reg.quem && typeof reg.quem === 'object' ? txt(reg.quem.nome) || txt(reg.quem.pessoa) : reg.quem === 'motor' ? 'o motor' : '';
-    frase = `${negada ? 'Negada' : 'Permitida'}: ${nomeOp}${quem ? ` · por ${quem}` : ''}`;
+    const qm = reg.quem && typeof reg.quem === 'object' ? txt(reg.quem.nome) || txt(reg.quem.pessoa) : '';
+    const qTxt = qm ? ` · por ${qm}` : reg.quem === 'motor' ? ' · pelo motor' : '';
+    frase = `${negada ? 'Negada' : 'Permitida'}: ${nomeOp}${qTxt}`;
   } else {
     frase = `Encerrado: ${ROTULO_ENCERRADA[reg.motivo] || ROTULO_SEM_EFEITO[reg.motivo] || txt(reg.motivo, 'sem efeito')}`;
   }

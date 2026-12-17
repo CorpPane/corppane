@@ -34,7 +34,7 @@ const PLURAL = { editar: 'arquivos', ler: 'arquivos', buscar: 'buscas', baixar: 
 
 export function garantirCssSimples() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-conversa-simples')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-conversa-simples',
     rel: 'stylesheet',

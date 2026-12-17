@@ -677,21 +677,27 @@ export class PainelRedeAdmin {
     const res = obj(resumoBloqueios || meta.resumo_escudos);
     const somenteLeitura = txt(c.gestao_firewall, 'somente_leitura') === 'somente_leitura';
 
-    const filtrados = bloqueios.filter((b) => {
-      if (this.filtroCamada !== 'todas' && txt(b.camada) !== this.filtroCamada) return false;
-      if (this.filtroBloqueio) {
-        const q = this.filtroBloqueio.toLowerCase();
-        const texto = `${txt(b.cidr)} ${txt(b.motivo)} ${txt(b.origem)}`.toLowerCase();
-        if (!texto.includes(q)) return false;
-      }
-      return true;
-    });
+    const renderTabelaBlq = () => {
+      const q = this.filtroBloqueio.trim().toLowerCase();
+      const filtrados = bloqueios.filter((b) => {
+        if (this.filtroCamada !== 'todas' && txt(b.camada) !== this.filtroCamada) return false;
+        if (q) {
+          const texto = `${txt(b.cidr)} ${txt(b.motivo)} ${txt(b.origem)}`.toLowerCase();
+          if (!texto.includes(q)) return false;
+        }
+        return true;
+      });
+      return tabela('Bloqueios ativos', ['Endereço', 'Camada', 'Origem', 'Motivo', 'Até', ''], filtrados.map((b) => h('tr', { 'data-bloqueio': txt(b.id) },
+        h('td.mono', seguro(b.cidr)), h('td', h('span.selo', txt(b.camada))), h('td', txt(b.origem)), h('td', seguro(b.motivo)), h('td', b.expira_em ? quando(b.expira_em) : 'permanente'),
+        h('td', botao('Desbloquear', { classe: 'pequeno', 'data-acao': 'desbloquear' }, () => this.mutar('DELETE', `/api/v1/config/rede/bloqueios/${enc(b.id)}`, {}, bloqueioPedeNivel3(b.cidr, diasRestantes(b.expira_em)) ? 'rede_desbloquear_amplo' : null))))));
+    };
+    const tabelaBlqBox = h('div', renderTabelaBlq());
 
     const buscaBlq = h('input.campo', {
       type: 'search', value: this.filtroBloqueio, placeholder: 'Filtrar CIDR, motivo ou origem…',
       'aria-label': 'Filtrar bloqueios ativos', 'data-campo': 'filtro-bloqueio',
     });
-    buscaBlq.addEventListener('input', () => { this.filtroBloqueio = buscaBlq.value.trim(); this.aoMudar(); });
+    buscaBlq.addEventListener('input', () => { this.filtroBloqueio = buscaBlq.value; limpar(tabelaBlqBox, renderTabelaBlq()); });
 
     const l7Min = h('input.campo.num', { type: 'number', min: '60', max: '60000', value: String(Number(c.escudo_l7_por_min) || 300), 'aria-label': 'Escudo L7 máximo por minuto por IP', 'data-campo': 'escudo_l7_por_min' });
     const l7Hora = h('input.campo.num', { type: 'number', min: '600', max: '1000000', value: String(Number(c.escudo_l7_por_hora) || 3000), 'aria-label': 'Escudo L7 máximo por hora por IP', 'data-campo': 'escudo_l7_por_hora' });
@@ -710,10 +716,8 @@ export class PainelRedeAdmin {
           botao('Bloquear endereço', { classe: 'primario pequeno', icone: 'novo', 'data-acao': 'bloquear' }, () => this.bloquear(somenteLeitura))),
         h('div.n4t-rede-barra-filtros',
           buscaBlq,
-          segmentos('Filtrar por camada', [['todas', 'Todas'], ['l7', 'L7'], ['l4', 'L4'], ['ambas', 'Ambas']], this.filtroCamada, (v) => { this.filtroCamada = v; this.aoMudar(); }, 'filtro-camada-blq')),
-        tabela('Bloqueios ativos', ['Endereço', 'Camada', 'Origem', 'Motivo', 'Até', ''], filtrados.map((b) => h('tr', { 'data-bloqueio': txt(b.id) },
-          h('td.mono', seguro(b.cidr)), h('td', h('span.selo', txt(b.camada))), h('td', txt(b.origem)), h('td', seguro(b.motivo)), h('td', b.expira_em ? quando(b.expira_em) : 'permanente'),
-          h('td', botao('Desbloquear', { classe: 'pequeno', 'data-acao': 'desbloquear' }, () => this.mutar('DELETE', `/api/v1/config/rede/bloqueios/${enc(b.id)}`, {}, bloqueioPedeNivel3(b.cidr, diasRestantes(b.expira_em)) ? 'rede_desbloquear_amplo' : null)))))),
+          segmentos('Filtrar por camada', [['todas', 'Todas'], ['l7', 'L7'], ['l4', 'L4'], ['ambas', 'Ambas']], this.filtroCamada, (v) => { this.filtroCamada = v; limpar(tabelaBlqBox, renderTabelaBlq()); }, 'filtro-camada-blq')),
+        tabelaBlqBox,
       ),
       h('section.cartao.cfg-bloco', { 'aria-label': 'Proteções' },
         cabSecao('Proteções', 'Endereços que nenhum bloqueio cobre (encerra os bloqueios que já os cobrem).',
@@ -901,27 +905,40 @@ export class PainelRedeAdmin {
     const expostosCount = e.total_expostos ?? itens.filter((x) => ['exposto', 'exposto_por_conteiner'].includes(x.classificacao)).length;
     const novosCount = lista(e.novos).length || itens.filter((x) => x.novo || x.diferenca === 'novo' || x.diferenca === 'nova').length;
 
-    const itensVis = itens.filter((x) => {
-      if (this.filtroExposicao === 'expostos') return ['exposto', 'exposto_por_conteiner'].includes(x.classificacao);
-      if (this.filtroExposicao === 'novos') return x.novo || x.diferenca === 'novo' || x.diferenca === 'nova';
-      return true;
-    });
+    const renderTabelaExp = () => {
+      const itensVis = itens.filter((x) => {
+        if (this.filtroExposicao === 'expostos') return ['exposto', 'exposto_por_conteiner'].includes(x.classificacao);
+        if (this.filtroExposicao === 'novos') return x.novo || x.diferenca === 'novo' || x.diferenca === 'nova';
+        return true;
+      });
+      return tabela('Itens expostos', ['Porta', 'Endereço', 'Classificação', 'Processo', 'Mudança', ''], itensVis.map((x) => h('tr', { 'data-exposto': `${txt(x.proto)}-${txt(x.porta)}` },
+        h('td.mono', `${txt(x.proto)} ${txt(x.porta)}`), h('td.mono', seguro(x.endereco)), h('td', seloEstado(x.classificacao)), h('td', seguro(x.processo, '—')), h('td', txt(x.diferenca, '—')),
+        h('td', ['exposto', 'exposto_por_conteiner'].includes(x.classificacao) ? botaoForaDeOnda('Fechar exposição', { classe: 'perigo pequeno', acao: 'fechar-exposicao', nome: 'rede_fechar_exposicao', motivo: MOTIVO_AJUDANTE }) : null))));
+    };
+    const tabelaExpBox = h('div', renderTabelaExp());
 
-    const conFiltradas = conexoes.filter((c) => {
-      if (this.filtroEstadoConexao !== 'todos' && txt(c.estado).toUpperCase() !== this.filtroEstadoConexao) return false;
-      if (this.filtroConexao) {
-        const q = this.filtroConexao.toLowerCase();
-        const texto = `${txt(c.proto)} ${txt(c.local)} ${txt(c.remoto)} ${txt(c.processo)}`.toLowerCase();
-        if (!texto.includes(q)) return false;
-      }
-      return true;
-    });
+    const renderTabelaCon = () => {
+      const q = this.filtroConexao.trim().toLowerCase();
+      const conFiltradas = conexoes.filter((c) => {
+        if (this.filtroEstadoConexao !== 'todos' && txt(c.estado).toUpperCase() !== this.filtroEstadoConexao) return false;
+        if (q) {
+          const texto = `${txt(c.proto)} ${txt(c.local)} ${txt(c.remoto)} ${txt(c.processo)}`.toLowerCase();
+          if (!texto.includes(q)) return false;
+        }
+        return true;
+      });
+      return conFiltradas.length
+        ? tabela('Conexões', ['Proto', 'Local', 'Remoto', 'Estado', 'Processo'], conFiltradas.slice(0, 200).map((c) => h('tr',
+          h('td', txt(c.proto)), h('td.mono', seguro(c.local)), h('td.mono', seguro(c.remoto)), h('td', txt(c.estado)), h('td', seguro(c.processo, '—')))))
+        : h('p.apoio', 'Nenhuma conexão ativa encontrada neste filtro.');
+    };
+    const tabelaConBox = h('div', renderTabelaCon());
 
     const buscaCon = h('input.campo', {
       type: 'search', value: this.filtroConexao, placeholder: 'Buscar porta, IP ou processo…',
       'aria-label': 'Filtrar conexões ativas', 'data-campo': 'filtro-conexao',
     });
-    buscaCon.addEventListener('input', () => { this.filtroConexao = buscaCon.value.trim(); this.aoMudar(); });
+    buscaCon.addEventListener('input', () => { this.filtroConexao = buscaCon.value; limpar(tabelaConBox, renderTabelaCon()); });
 
     return [
       h('div.n4t-rede-resumo', { 'aria-label': 'Resumo da exposição' },
@@ -937,10 +954,8 @@ export class PainelRedeAdmin {
           })),
         e.firewall_conferido === false ? h('p.apoio', 'Mostra o que escuta fora de 127.0.0.1. O firewall ainda não é conferido: uma porta aqui pode estar fechada por ele.') : null,
         h('div.n4t-rede-barra-filtros',
-          segmentos('Filtrar itens expostos', [['todas', 'Todas'], ['expostos', 'Expostas'], ['novos', 'Novas']], this.filtroExposicao, (v) => { this.filtroExposicao = v; this.aoMudar(); }, 'filtro-exposicao')),
-        tabela('Itens expostos', ['Porta', 'Endereço', 'Classificação', 'Processo', 'Mudança', ''], itensVis.map((x) => h('tr', { 'data-exposto': `${txt(x.proto)}-${txt(x.porta)}` },
-          h('td.mono', `${txt(x.proto)} ${txt(x.porta)}`), h('td.mono', seguro(x.endereco)), h('td', seloEstado(x.classificacao)), h('td', seguro(x.processo, '—')), h('td', txt(x.diferenca, '—')),
-          h('td', ['exposto', 'exposto_por_conteiner'].includes(x.classificacao) ? botaoForaDeOnda('Fechar exposição', { classe: 'perigo pequeno', acao: 'fechar-exposicao', nome: 'rede_fechar_exposicao', motivo: MOTIVO_AJUDANTE }) : null)))),
+          segmentos('Filtrar itens expostos', [['todas', 'Todas'], ['expostos', 'Expostas'], ['novos', 'Novas']], this.filtroExposicao, (v) => { this.filtroExposicao = v; limpar(tabelaExpBox, renderTabelaExp()); }, 'filtro-exposicao')),
+        tabelaExpBox,
       ),
       h('section.cartao.cfg-bloco', { 'aria-label': 'Conexões' },
         cabSecao('Conexões agora',
@@ -951,11 +966,8 @@ export class PainelRedeAdmin {
           })),
         h('div.n4t-rede-barra-filtros',
           buscaCon,
-          segmentos('Filtrar estado', [['todos', 'Todos'], ['LISTEN', 'LISTEN'], ['ESTAB', 'ESTAB'], ['TIME_WAIT', 'TIME_WAIT']], this.filtroEstadoConexao, (v) => { this.filtroEstadoConexao = v; this.aoMudar(); }, 'filtro-estado-con')),
-        conFiltradas.length
-          ? tabela('Conexões', ['Proto', 'Local', 'Remoto', 'Estado', 'Processo'], conFiltradas.slice(0, 200).map((c) => h('tr',
-            h('td', txt(c.proto)), h('td.mono', seguro(c.local)), h('td.mono', seguro(c.remoto)), h('td', txt(c.estado)), h('td', seguro(c.processo, '—')))))
-          : h('p.apoio', 'Nenhuma conexão ativa encontrada neste filtro.'),
+          segmentos('Filtrar estado', [['todos', 'Todos'], ['LISTEN', 'LISTEN'], ['ESTAB', 'ESTAB'], ['TIME_WAIT', 'TIME_WAIT']], this.filtroEstadoConexao, (v) => { this.filtroEstadoConexao = v; limpar(tabelaConBox, renderTabelaCon()); }, 'filtro-estado-con')),
+        tabelaConBox,
       ),
     ];
   }

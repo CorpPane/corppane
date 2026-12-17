@@ -333,7 +333,7 @@ export const MATIZES_NOMEADAS = [
 function garantirCssConfig() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-config') || document.querySelector('link[rel="stylesheet"][href$="/css/lazy/config.css"]')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-config';
   link.rel = 'stylesheet';
@@ -926,7 +926,22 @@ export class VistaConfig {
     }
 
     if (PAINEIS_N4[this.secao]) {
+      const ativo = typeof document !== 'undefined' ? document.activeElement : null;
+      const campoFocado = ativo && this.corpo && typeof this.corpo.contains === 'function' && this.corpo.contains(ativo) && typeof ativo.getAttribute === 'function'
+        ? ativo.getAttribute('data-campo')
+        : null;
+      const selIni = campoFocado && typeof ativo.selectionStart === 'number' ? ativo.selectionStart : null;
+      const selFim = campoFocado && typeof ativo.selectionEnd === 'number' ? ativo.selectionEnd : null;
       limpar(this.corpo, ...[].concat(this.blocoN4(this.secao)));
+      if (campoFocado) {
+        const alvo = [...this.corpo.querySelectorAll('[data-campo]')].find((el) => el.getAttribute('data-campo') === campoFocado);
+        if (alvo) {
+          if (typeof alvo.focus === 'function') alvo.focus();
+          if (selIni !== null && typeof alvo.setSelectionRange === 'function') {
+            try { alvo.setSelectionRange(selIni, selFim ?? selIni); } catch { /* ignora */ }
+          }
+        }
+      }
       return;
     }
 

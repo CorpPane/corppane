@@ -1099,7 +1099,9 @@ export function criarContagemDesfazer({ rotulo = 'resposta', duracaoMs = DESFAZE
   const txtEl = h('span.n3a-desfazer-txt');
   const atualizarTxt = () => {
     limpar(txtEl);
-    revelarEm(txtEl, `Enviando "${txt(rotulo).slice(0, 60)}" em ${restante} s…`);
+    const bruto = txt(rotulo);
+    const rotCurto = bruto.length > 60 ? `${bruto.slice(0, 59)}…` : bruto;
+    revelarEm(txtEl, `Enviando "${rotCurto}" em ${restante} s…`);
   };
   atualizarTxt();
 
@@ -1584,7 +1586,7 @@ const RE_ARQ_MD = /\.(md|markdown|mdx)$/i;
 function garantirCssLeitorMd() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-leitor-md')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-leitor-md';
   link.rel = 'stylesheet';

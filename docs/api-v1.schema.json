@@ -2156,9 +2156,16 @@
                           "items": {
                             "enum": [
                               "totp",
-                              "recuperacao"
+                              "recuperacao",
+                              "passkey"
                             ]
                           }
+                        },
+                        "webauthn_desafio_id": {
+                          "type": "string"
+                        },
+                        "opcoes_webauthn": {
+                          "type": "object"
                         }
                       },
                       "required": [
@@ -2984,6 +2991,16 @@
           },
           "401": {
             "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.somente_apps",
             "content": {
               "application/json": {
                 "schema": {
@@ -3963,6 +3980,16 @@
           },
           "401": {
             "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.somente_apps",
             "content": {
               "application/json": {
                 "schema": {
@@ -22575,6 +22602,12 @@
                   "codigo_recuperacao": {
                     "type": "string"
                   },
+                  "webauthn_desafio_id": {
+                    "type": "string"
+                  },
+                  "resposta_webauthn": {
+                    "type": "object"
+                  },
                   "lembrar_aparelho": {
                     "type": "boolean"
                   }
@@ -29912,7 +29945,7 @@
         "x-fatia": "Z11 (do contrato do módulo)",
         "x-arquivo": "crates/servico/src/c5_conteudo.rs",
         "x-quem": "login; C5-04 (so_apps/servico → 403)",
-        "description": "Caderno: ?area=&tipo=todos/agente/skill/prompt&categoria=&origem=&estado=&q=&cursor=&limite= (C5-34.4) → 200 { ok, versao_catalogo, contadores, categorias, itens, proximo_cursor? }. 400, 403.\n\nHoje: 501 servidor.nao_ligado depois da autenticação (ver o cabeçalho do módulo).\n\nHoje: o handler responde 501 servidor.nao_ligado (depois da autenticação e das conferências que já faz). O que está em x-contrato-futuro, e os cabeçalhos e o corpo que o handler ainda não confere, são o contrato do caderno para quando a rota ligar.",
+        "description": "Caderno: ?area=&tipo=todos/agente/skill/habilidade/prompt&categoria=&origem=&estado=&q=&cursor=&limite= (C5-34.4) → 200 { ok, versao_catalogo, contadores, categorias, itens, proximo_cursor? }. 400, 403.",
         "parameters": [
           {
             "name": "area",
@@ -29926,8 +29959,16 @@
             "name": "tipo",
             "in": "query",
             "required": false,
+            "description": "Filtro por tipo: todos, agente, skill, habilidade ou prompt.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "todos",
+                "agente",
+                "skill",
+                "habilidade",
+                "prompt"
+              ]
             }
           },
           {
@@ -29966,6 +30007,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
+            "description": "Cursor opaco de paginação.",
             "schema": {
               "type": "string"
             }
@@ -29980,6 +30022,72 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "Catálogo de agentes, skills e prompts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "versao_catalogo": {
+                      "type": "string"
+                    },
+                    "contadores": {
+                      "type": "object",
+                      "properties": {
+                        "agentes": {
+                          "type": "integer"
+                        },
+                        "skills": {
+                          "type": "integer"
+                        },
+                        "prompts": {
+                          "type": "integer"
+                        },
+                        "total": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agentes",
+                        "skills",
+                        "prompts",
+                        "total"
+                      ]
+                    },
+                    "categorias": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "itens": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "proximo_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "versao_catalogo",
+                    "contadores",
+                    "categorias",
+                    "itens"
+                  ]
+                }
+              }
+            }
+          },
           "400": {
             "description": "Erro no formato único S-44",
             "content": {
@@ -73928,6 +74036,7 @@
           "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "409": { "description": "voz.tts_desligado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "429": { "description": "voz.muitos_pedidos ou voz.ocupado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "502": { "description": "voz.provedor_recusou", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
           "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },

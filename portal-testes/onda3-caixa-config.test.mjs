@@ -734,3 +734,50 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
     });
   }
 });
+
+describe('Onda 3 · N-F07: +N em curso abre Conversas com filtro ativas', () => {
+  test('Sidebar (+N em curso), VistaConversas.definirSubvista e main.js ativarVistaNaAba', async () => {
+    const des = instalarDomFalso();
+    try {
+      limparEstado();
+      const { Sidebar } = await import('../crates/servico/web/ativos/js/sidebar.js');
+      const { VistaConversas } = await import('../crates/servico/web/ativos/js/vistas.js');
+
+      for (const id of ['rail', 'rail-veu', 'bt-mob-menu', 'bt-rail-recolher', 'bt-area', 'area-cor', 'area-nome', 'area-sinal', 'menu-area', 'rail-vivo-sec', 'rail-vivo-cont', 'rail-vivo-lista', 'rail-apps-sec', 'rail-apps-lista']) {
+        const tag = id === 'rail' ? 'aside' : id.startsWith('bt-') ? 'button' : 'div';
+        const el = document.createElement(tag);
+        el.id = id;
+        document.body.append(el);
+      }
+
+      for (let i = 1; i <= 6; i++) {
+        estado.sessoes.set(`s-v${i}`, { sessao: `s-v${i}`, estado: 'rodando', titulo: `T${i}`, ultima_atividade: new Date(1765900000000 + i * 1000).toISOString() });
+      }
+      const navegados = [];
+      const sb = new Sidebar({ aoNavegar: (v, sub) => navegados.push([v, sub]) });
+      sb.renderVivo();
+      const btMais = document.getElementById('rail-vivo-lista').querySelector('.rail-mais-apps');
+      assert.ok(btMais && btMais.textContent.includes('+2 em curso'));
+      clicar(btMais);
+      assert.deepEqual(navegados, [['conversas', 'ativas']]);
+
+      const rConv = document.createElement('section');
+      document.body.append(rConv);
+      const vc = new VistaConversas(rConv, { aoRecarregar() {}, aoNova() {} });
+      vc.definirSubvista('ativas');
+      assert.equal(vc.filtro, 'ativas');
+      assert.equal(estado.subvista.conversas, 'ativas');
+      assert.equal(rConv.querySelector('[data-filtro="ativas"]').getAttribute('aria-selected'), 'true');
+      assert.equal(rConv.querySelector('[data-filtro="todas"]').getAttribute('aria-selected'), 'false');
+
+      vc.definirSubvista('desconhecida');
+      assert.equal(vc.filtro, 'todas', 'fallback seguro para todas');
+
+      const mainSrc = readFileSync(join(WEB, 'ativos', 'js', 'main.js'), 'utf8');
+      assert.match(mainSrc, /vistas\.conversas\.definirSubvista\(aba\.subvista\);\s*aba\.subvista = null;/);
+    } finally {
+      limparEstado();
+      des();
+    }
+  });
+});

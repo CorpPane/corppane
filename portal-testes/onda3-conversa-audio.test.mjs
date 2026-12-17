@@ -205,7 +205,7 @@ describe('4. Remoção de placeholders "Etapa N3" e sub-abas reais', () => {
 
 describe('5. Cartão visual de Browser ao vivo e CSP C-8', () => {
   test('ehFerramentaNavegador detecta ferramentas de browser/Obscura sem falso positivo em edição de arquivo', () => {
-    assert.equal(browserMod.ehFerramentaNavegador({ tipo: 'outro', titulo: 'mcp__obscura__browser_navigate', url: 'https://nerdofertas.com' }), true);
+    assert.equal(browserMod.ehFerramentaNavegador({ tipo: 'outro', titulo: 'mcp__obscura__browser_navigate', url: 'https://exemplo.invalid' }), true);
     assert.equal(browserMod.ehFerramentaNavegador({ tipo: 'baixar', titulo: 'browser_screenshot', estado: 'concluida' }), true);
     assert.equal(browserMod.ehFerramentaNavegador({ tipo: 'navegador', titulo: 'Navegando' }), true);
     assert.equal(browserMod.ehFerramentaNavegador({ tipo: 'editar', titulo: 'Editar browser-cartao.js', conteudo: [{ tipo: 'mudanca', mudanca: { caminho: 'browser-cartao.js' } }] }), false);
@@ -220,7 +220,7 @@ describe('5. Cartão visual de Browser ao vivo e CSP C-8', () => {
         chamada: 'br-1',
         tipo: 'outro',
         titulo: 'mcp__obscura__navegar',
-        url: 'https://nerdofertas.com/ofertas',
+        url: 'https://exemplo.invalid/ofertas',
         estado: 'concluida',
         conteudo: [{ tipo: 'imagem', mime: 'image/png', dados_b64: imgB64 }],
       },
@@ -232,7 +232,7 @@ describe('5. Cartão visual de Browser ao vivo e CSP C-8', () => {
     const selo = el.querySelector('.browser-cartao-selo');
     assert.ok(selo && selo.querySelector('svg'), 'selo com globo SVG');
     assert.equal(el.querySelector('.browser-cartao-titulo').textContent, 'Browser');
-    assert.match(el.querySelector('.browser-cartao-sub').textContent, /nerdofertas\.com/);
+    assert.match(el.querySelector('.browser-cartao-sub').textContent, /exemplo\.invalid/);
     const img = el.querySelector('img.browser-cartao-img');
     assert.ok(img);
     assert.equal(img.getAttribute('src'), `data:image/png;base64,${imgB64}`);
@@ -248,7 +248,7 @@ describe('5. Cartão visual de Browser ao vivo e CSP C-8', () => {
       const bt = el.querySelector('[data-acao="abrir-navegador"]');
       assert.equal(bt.textContent, 'Abrir navegador');
       bt.dispatch('click');
-      assert.deepEqual(recebido, { sessao: 's1', area: 'trabalho', url: 'https://nerdofertas.com/ofertas', chamada: 'br-1' });
+      assert.deepEqual(recebido, { sessao: 's1', area: 'trabalho', url: 'https://exemplo.invalid/ofertas', chamada: 'br-1' });
     } finally {
       off();
     }

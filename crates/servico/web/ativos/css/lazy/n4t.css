@@ -106,7 +106,16 @@
 @media (hover: none), (pointer: coarse) {
   .n4t-conta-renomear { opacity: 1; }
 }
-.n4t-app-ic { width: 28px; height: 28px; border-radius: var(--raio-1); flex: none; }
+.n4t-app-ic-wrap { display: inline-flex; flex: none; }
+.n4t-app-ic {
+  width: 28px; height: 28px; border-radius: var(--raio-1); flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-family: var(--f-titulo); font-weight: 800; font-size: 13px; line-height: 1;
+  background: var(--marca-suave); color: var(--marca-texto); border: 1px solid var(--marca-linha);
+}
+img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
+.n4t-app-ic svg { width: 16px; height: 16px; }
+.n4t-app-ic[hidden] { display: none; }
 .n4t-perfil { display: inline-flex; gap: 4px; align-items: center; margin-right: 8px; }
 .n4t-ini { display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--marca-suave); color: var(--marca-texto); font-weight: 700; font-size: var(--t-apoio); flex: none; }
 .n4t-pilha { display: inline-flex; }

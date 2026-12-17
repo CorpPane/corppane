@@ -414,3 +414,35 @@ describe('3. VisualizadorArquivo: opc.modo e alternância Código | Markdown em 
     }
   });
 });
+
+describe('4. F18: bloco markdown >= 4 linhas remove .com-linhas no modo Formatado e CSS usa grid-column / --f-mono', () => {
+  test('alternar entre Formatado e Código atualiza .com-linhas no corpo e leitor-md.css corrige layout', async () => {
+    const host = document.createElement('div');
+    const prosa = document.createElement('div');
+    prosa.className = 'prosa';
+    F.renderizar(prosa, '```markdown\n# Linha 1\n\nLinha 2\nLinha 3\nLinha 4\n```');
+    host.append(prosa);
+    document.body.append(host);
+
+    R.realcarBlocosNaConversa(host);
+    const bloco = host.querySelector('.codigo-bloco');
+    const corpo = bloco.querySelector('.cod-bloco-corpo');
+    const btFmt = bloco.querySelector('button[data-acao="cod-md-formatado"]');
+    const btCod = bloco.querySelector('button[data-acao="cod-md-codigo"]');
+    assert.equal(corpo.classList.contains('com-linhas'), true, 'inicia com .com-linhas para >= 4 linhas');
+
+    clicar(btFmt);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(corpo.classList.contains('com-linhas'), false, 'remove .com-linhas em modo formatado');
+
+    clicar(btCod);
+    assert.equal(corpo.classList.contains('com-linhas'), true, 'restaura .com-linhas ao voltar para código');
+    host.remove();
+
+    const css = readFileSync(new URL('../crates/servico/web/ativos/css/lazy/leitor-md.css', import.meta.url), 'utf8');
+    assert.match(css, /\.codigo-bloco\[data-md-modo="formatado"\]\s*\.cod-bloco-corpo\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    assert.match(css, /\.cod-md-formatado\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    assert.match(css, /var\(--f-mono\)/);
+    assert.doesNotMatch(css, /var\(--mono\)/);
+  });
+});

@@ -14,6 +14,25 @@ import { txt, resumoPasta } from './util.js';
 const $ = (id) => document.getElementById(id);
 
 const TONS_APP = ['t0', 't1', 't2', 't3', 't4', 't5'];
+const ICONES_SEM = new Set();
+const ICONE_SLUG = { caixa: 'caixa', securo: 'cadeado', 'monitor-vps': 'nos', obscura: 'olho' };
+
+function svgEmail() {
+  const n = 'http://www.w3.org/2000/svg', s = document.createElementNS(n, 'svg');
+  for (const [k, v] of [['viewBox', '0 0 24 24'], ['width', '13'], ['height', '13'], ['class', 'icone-svg'], ['aria-hidden', 'true']]) s.setAttribute(k, v);
+  for (const d of ['M4 6h16v12H4z', 'M4 7l8 6l8-6']) { const p = document.createElementNS(n, 'path'); p.setAttribute('d', d); s.append(p); }
+  return s;
+}
+
+function iconeApp(slug, nome) {
+  const ic = ICONE_SLUG[slug] ? icone(ICONE_SLUG[slug]) : slug === 'email' ? svgEmail() : (nome.slice(0, 1).toUpperCase() || 'A');
+  const fb = h(`span.appic.appic-p.${tomDoNome(nome)}`, { 'aria-hidden': 'true' }, ic);
+  if (!slug || ICONES_SEM.has(slug)) return fb;
+  const img = h('img.appic-img', { src: `/api/v1/apps/${encodeURIComponent(slug)}/icone`, width: '20', height: '20', alt: '', hidden: true });
+  img.addEventListener('load', () => { img.hidden = false; fb.hidden = true; });
+  img.addEventListener('error', () => { ICONES_SEM.add(slug); img.remove(); fb.hidden = false; });
+  return [img, fb];
+}
 
 function tomDoNome(nome) {
   let acc = 0;
@@ -382,22 +401,14 @@ export class Sidebar {
     const itens = fixados.map((app) => {
       const slug = txt(app.slug || app.id);
       const nome = txt(app.nome, slug);
-      const inicial = nome.slice(0, 1).toUpperCase() || 'A';
-      const externo = app.modo_abertura !== 'aba_isolada';
-      const b = h('button.rail-item.rail-app-item', {
-        type: 'button',
-        'data-app-slug': slug,
-        title: nome,
-      },
-        h(`span.appic.appic-p.${tomDoNome(nome)}`, { 'aria-hidden': 'true' }, inicial),
+      const b = h('button.rail-item.rail-app-item', { type: 'button', 'data-app-slug': slug, title: nome },
+        iconeApp(slug, nome),
         textoComM73('rail-txt', nome),
-        externo ? h('span.rail-ext', { 'aria-hidden': 'true' }, '↗') : null,
       );
-      b.addEventListener('click', () => {
-        this.fecharGaveta();
-        this.aoAbrirApp(app);
-      });
-      return b;
+      b.addEventListener('click', () => { this.fecharGaveta(); this.aoAbrirApp(app, true); });
+      const ext = h('button.rail-app-ext', { type: 'button', title: 'Abrir em nova janela', 'aria-label': `Abrir ${nome} em nova janela` }, icone('externo'));
+      ext.addEventListener('click', (ev) => { ev.stopPropagation(); this.fecharGaveta(); this.aoAbrirApp(app, false, { novaJanela: true }); });
+      return h('div.rail-app-linha', b, ext);
     });
 
     limpar(this.appsLista, itens);

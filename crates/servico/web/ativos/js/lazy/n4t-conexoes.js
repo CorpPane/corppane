@@ -840,13 +840,16 @@ export class PainelChaves {
           gradeBox,
           h('h2.n4t-sub', 'Cofres conectados'),
           // CofreMetadados (c5/repositorio.rs): `provedor`, `escopo`, `estado`, `ultimo_teste_em`; a contagem vem da lista de chaves.
-          tabela('Cofres conectados', ['Cofre', 'Tipo', 'Estado', 'Chaves', 'Último teste', 'Ações'], d.cofres.map((v) => h('tr', { 'data-cofre': txt(v.id) },
-            h('td', seguro(v.nome)),
-            h('td', PROVEDOR[txt(v.provedor)] || txt(v.provedor, '—')),
-            h('td', seloEstado(txt(v.estado, 'nao_testado'))),
-            h('td.num', String(d.chaves.filter((c) => txt(c.cofre_id) === txt(v.id)).length)),
-            h('td', quando(v.ultimo_teste_em)),
-            h('td', botao('Testar', { classe: 'pequeno', 'data-acao': 'testar-cofre' }, () => this.testarCofre(v)))))),
+          tabela('Cofres conectados', ['Cofre', 'Tipo', 'Estado', 'Chaves', 'Último teste', 'Ações'], d.cofres.map((v) => {
+            const podeTestar = souPessoa() && (souAdminPessoa() || (txt(v.escopo) === 'pessoal' && (!v.dono_pessoa || txt(v.dono_pessoa) === txt(estado.eu && estado.eu.pessoa))));
+            return h('tr', { 'data-cofre': txt(v.id) },
+              h('td', seguro(v.nome)),
+              h('td', PROVEDOR[txt(v.provedor)] || txt(v.provedor, '—')),
+              h('td', seloEstado(txt(v.estado, 'nao_testado'))),
+              h('td.num', String(d.chaves.filter((c) => txt(c.cofre_id) === txt(v.id)).length)),
+              h('td', quando(v.ultimo_teste_em)),
+              h('td', podeTestar ? botao('Testar', { classe: 'pequeno', 'data-acao': 'testar-cofre' }, () => this.testarCofre(v)) : null));
+          })),
           souAdminPessoa() ? h('div.acoes', botao('Conectar ou criar cofre', { classe: 'pequeno', icone: 'novo', 'data-acao': 'conectar-cofre' }, () => this.conectarCofre())) : null,
         ];
       }),

@@ -1,4 +1,4 @@
-// Vistas Conversas (W-16, W-37) e Por ti (W-18, W-19, W-36), com estados completos (W-27).
+// Vistas Conversas e Por ti.
 
 import { h, botao, limpar } from './dom.js';
 import { criarAvatar, definirEstadoAvatar } from './avatar.js';
@@ -173,12 +173,7 @@ export class VistaConversas {
           'aria-selected': id === this.filtro ? 'true' : 'false',
           'data-filtro': id,
         }, rot, ' ', cont);
-        b.addEventListener('click', () => {
-          this.filtro = id;
-          estado.subvista.conversas = id;
-          for (const [k, obj] of this.chips) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
-          this.render();
-        });
+        b.addEventListener('click', () => this.definirSubvista(id));
         this.chips.set(id, { bt: b, cont });
         return b;
       }),
@@ -220,6 +215,14 @@ export class VistaConversas {
       this.ag = null;
       this.render();
     }, 50);
+  }
+
+  definirSubvista(id) {
+    if (!this.chips.has(id)) id = 'todas';
+    this.filtro = id;
+    estado.subvista.conversas = id;
+    for (const [k, obj] of this.chips) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    this.render();
   }
 
   definirBusca(t) {
@@ -396,12 +399,7 @@ export class VistaPorTi {
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
         }, rot, ' ', cont);
-        b.addEventListener('click', () => {
-          this.subvista = id;
-          estado.subvista.porti = id;
-          for (const [k, obj] of this.abas) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
-          this.render();
-        });
+        b.addEventListener('click', () => this.definirSubvista(id));
         this.abas.set(id, { bt: b, cont });
         return b;
       }),

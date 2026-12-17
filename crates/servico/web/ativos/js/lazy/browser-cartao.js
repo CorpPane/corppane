@@ -16,7 +16,7 @@ const RE_BASE64 = /^[A-Za-z0-9+/=\r\n]+$/;
 export function garantirCssBrowserCartao() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-browser-cartao')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-browser-cartao',
     rel: 'stylesheet',

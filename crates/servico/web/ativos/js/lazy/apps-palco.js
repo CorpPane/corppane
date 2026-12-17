@@ -34,7 +34,7 @@ const RE_ID_RASCUNHO = /^[A-Za-z0-9._:-]{8,256}$/;
 export function garantirCssAppsPalco() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('css-lazy-apps-palco')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-apps-palco';
   link.rel = 'stylesheet';
@@ -153,7 +153,7 @@ function registrarTelaApp(ctx) {
 }
 
 function criarFallbackAbaPropria(slug, nome, urlDestino, motivo, { aoPedirNaCaixa, ehCartao = false } = {}) {
-  const href = urlDestino && /^https?:\/\//.test(urlDestino)
+  const href = urlDestino && (/^https?:\/\//.test(urlDestino) || /^\/(?!\/)/.test(urlDestino))
     ? urlDestino
     : `/apps/${enc(slug)}/abrir`;
   const link = h('a.botao.primario', {
@@ -329,6 +329,23 @@ function resolverAppDaAba(aba) {
   return { slug: txt(aba && aba.slug), nome: txt(nome), urlIsolada: txt(urlIsolada), modoAbertura };
 }
 
+function validarUrlMesmaOrigemApp(urlBruta) {
+  if (typeof urlBruta !== 'string') return null;
+  const s = urlBruta.trim();
+  if (!s || /[\x00-\x1f\\]/.test(s)) return null;
+  if (/^\/(?!\/)/.test(s)) return s;
+  if (typeof location === 'undefined' || !location.origin) return null;
+  try {
+    const u = new URL(s);
+    if (u.username || u.password) return null;
+    if ((u.protocol === 'https:' || (u.protocol === 'http:' && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(u.hostname)))
+      && u.origin === location.origin) {
+      return u.href;
+    }
+  } catch { /* ignora */ }
+  return null;
+}
+
 /**
  * Monta um app na aba do palco Web (CM-20.5) com handshake /_nucleo/embutir (d1-d5)
  * e fallback sem laço para "Abrir em aba própria".
@@ -340,17 +357,17 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
 
   const info = resolverAppDaAba(aba);
   const largo = typeof opcoes.ehDesktopLargo === 'function' ? opcoes.ehDesktopLargo() : true;
-  const urlSegura = info.modoAbertura === 'aba_isolada' ? validarOrigemAppIsolado(info.urlIsolada) : null;
+  const urlValidada = validarOrigemAppIsolado(info.urlIsolada);
+  const urlMesmaOrigem = !urlValidada ? validarUrlMesmaOrigemApp(info.urlIsolada) : null;
+  const urlSegura = info.modoAbertura === 'aba_isolada' ? (urlValidada || urlMesmaOrigem) : null;
   const chaveFalha = `palco:${info.slug}`;
   const jaFalhou = falhasNestaCarga.has(chaveFalha);
 
-  const linkExterno = info.urlIsolada && /^https?:\/\//.test(info.urlIsolada)
-    ? info.urlIsolada
-    : `/apps/${enc(info.slug)}/abrir`;
+  const linkExterno = urlValidada || urlMesmaOrigem || `/apps/${enc(info.slug)}/abrir`;
 
   const cab = h('div.app-aba-cab',
     h('strong', info.nome),
-    h('span.selo', urlSegura && largo && !jaFalhou ? 'Palco isolado' : 'Aba própria'),
+    h('span.selo', urlSegura && largo && !jaFalhou ? (urlValidada ? 'Palco isolado' : 'No palco') : 'Aba própria'),
     h('div.acoes',
       opcoes.aoPedirNaCaixa ? botao('Conversar sobre o app', { classe: 'pequeno', icone: 'conversas' }, () => opcoes.aoPedirNaCaixa(aba)) : null,
       h('a.botao.pequeno', { href: linkExterno, target: '_blank', rel: 'noopener noreferrer' }, 'Abrir fora ↗'),
@@ -373,10 +390,12 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
     return null;
   }
 
-  const origemApp = new URL(urlSegura).origin;
-  const urlEmbutir = `${origemApp}/_nucleo/embutir`;
-  const elEstado = h('div.app-palco-estado', { role: 'status' }, h('span', 'Conectando sessão isolada do app…'));
-  const iframe = criarIframePalco(urlEmbutir, info.nome);
+  const origemApp = urlValidada
+    ? new URL(urlValidada).origin
+    : (typeof location !== 'undefined' && location.origin ? location.origin : '');
+  const urlIframe = urlValidada ? `${origemApp}/_nucleo/embutir` : urlMesmaOrigem;
+  const elEstado = h('div.app-palco-estado', { role: 'status' }, h('span', urlValidada ? 'Conectando sessão isolada do app…' : 'Carregando app no palco…'));
+  const iframe = criarIframePalco(urlIframe, info.nome);
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;
   const timeoutMs = Number.isFinite(Number(opcoes.timeoutMs)) ? Number(opcoes.timeoutMs) : TIMEOUT_EMBUTIR_MS;
 
@@ -405,14 +424,26 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
     timerConf: null,
   };
 
-  iframe.addEventListener('load', () => {
-    if (entry.caido || !entry.bilheteEnviado || entry.autenticado) return;
-    // Após o 303 do d5, dá breve janela para eventual nucleo:sem_sessao antes de confirmar autenticado
-    clearTimeout(entry.timerConf);
-    entry.timerConf = setTimeout(() => {
-      if (!entry.caido && !entry.autenticado && montados.has(entry.id)) confirmarAutenticado(entry);
-    }, 180);
-  });
+  if (urlValidada) {
+    iframe.addEventListener('load', () => {
+      if (entry.caido || !entry.bilheteEnviado || entry.autenticado) return;
+      // Após o 303 do d5, dá breve janela para eventual nucleo:sem_sessao antes de confirmar autenticado
+      clearTimeout(entry.timerConf);
+      entry.timerConf = setTimeout(() => {
+        if (!entry.caido && !entry.autenticado && montados.has(entry.id)) confirmarAutenticado(entry);
+      }, 180);
+    });
+  } else {
+    iframe.addEventListener('load', () => {
+      if (entry.caido || entry.autenticado) return;
+      entry.autenticado = true;
+      clearTimeout(entry.timer);
+      if (entry.elEstado) entry.elEstado.hidden = true;
+    });
+    iframe.addEventListener('error', () => {
+      if (!entry.caido) acionarFallbackSemLaco(entry, 'Não foi possível carregar o app no palco. Abra em aba própria.');
+    });
+  }
 
   entry.timer = setTimeout(() => {
     if (!entry.autenticado && !entry.caido) {
@@ -442,7 +473,7 @@ export function montarCartaoApp34(box, { id, slug, nome, urlIsolada, sessaoId, t
   const jaFalhou = falhasNestaCarga.has(chaveFalha);
 
   if (!urlSegura || jaFalhou) {
-    limpar(box, criarFallbackAbaPropria(s, tit, urlIsolada || `/apps/${enc(s)}/abrir`, 'Abra este cartão em aba própria.', { ehCartao: true }));
+    limpar(box, criarFallbackAbaPropria(s, tit, urlSegura || `/apps/${enc(s)}/abrir`, 'Abra este cartão em aba própria.', { ehCartao: true }));
     return null;
   }
 

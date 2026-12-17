@@ -1,6 +1,13 @@
 /* Leitor integrado de Markdown/código em memória e chips de arquivos citados (lazy, 0 B na Faixa 1) */
 
+.codigo-bloco[data-md-modo="formatado"] .cod-bloco-corpo {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .cod-md-formatado {
+  grid-column: 1 / -1;
+  min-width: 0;
+  font-family: var(--f-texto);
   padding: 14px 18px;
   background: var(--painel);
   color: var(--texto);
@@ -52,7 +59,7 @@
 }
 
 .cod-md-formatado .md-doc code {
-  font-family: var(--mono);
+  font-family: var(--f-mono);
   font-size: 0.9em;
   padding: 1px 5px;
   border-radius: 4px;
@@ -257,7 +264,7 @@
 }
 
 .n3a-arq-bt-abrir {
-  font-family: var(--mono);
+  font-family: var(--f-mono);
   font-weight: 500;
   color: var(--marca-texto);
 }
@@ -276,7 +283,7 @@
 }
 
 .n3a-arq-nome-fora {
-  font-family: var(--mono);
+  font-family: var(--f-mono);
   color: var(--texto);
 }
 

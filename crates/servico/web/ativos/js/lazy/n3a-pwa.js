@@ -61,7 +61,7 @@ const normVersao = (v) => (typeof v === 'string' ? v.trim().replace(/^v/, '').to
 
 function garantirCssN3a(doc = typeof document !== 'undefined' ? document : null) {
   if (!doc || typeof doc.getElementById !== 'function' || doc.getElementById('css-lazy-n3a')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-n3a',
     rel: 'stylesheet',

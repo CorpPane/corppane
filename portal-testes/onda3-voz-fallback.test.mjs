@@ -468,3 +468,231 @@ describe('5. CSP C-8, auditoria estática e orçamento <= 60 KiB', () => {
     assert.ok(modVoz.gzip <= ORCAMENTO_LAZY_KIB * 1024, `gzip <= 60 KiB (${modVoz.gzip} B)`);
   });
 });
+
+describe('6. N-F02, N-F03 e N-F04: config de voz, pausa AudioContext, auto_ler_respostas, chave_herdada_stt e id', () => {
+  test('N-F02: garantirConfigVoz busca quando logado, narra via API sem speechSynthesis, suspende/retoma ctx, bloqueia desligado e atualiza via invalCacheVoz', async () => {
+    const { estado, limparEstado } = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
+    const { Conversa } = await import(new URL('../crates/servico/web/ativos/js/conversa.js', import.meta.url));
+    const fetchAntes = globalThis.fetch;
+    const acAntes = globalThis.AudioContext;
+    let suspensos = 0;
+    let retomados = 0;
+    let audioIniciado = 0;
+    let falarCorpos = [];
+    let getVozChamadas = 0;
+
+    class FakeCtx {
+      constructor() { this.destination = {}; }
+      async decodeAudioData(b) { return { b }; }
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          connect() {},
+          onended: null,
+          start() { audioIniciado += 1; },
+          stop() {},
+        };
+      }
+      async suspend() { suspensos += 1; }
+      async resume() { retomados += 1; }
+      close() {}
+    }
+
+    globalThis.AudioContext = FakeCtx;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/config/voz') && (!opts.method || opts.method === 'GET')) {
+        getVozChamadas += 1;
+        return new Response(JSON.stringify({
+          ok: true,
+          tts: { modo: 'api', provedor: 'openai', voz: 'nova', velocidade: 1.25 },
+          auto_ler_respostas: false,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.endsWith('/api/v1/voz/falar')) {
+        falarCorpos.push(JSON.parse(opts.body));
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'audio/mpeg' : 'openai') },
+          arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+        };
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+
+    try {
+      limparEstado();
+      narrMod.invalCacheVoz();
+      // Deslogado não chama /api/v1/config/voz
+      assert.equal(await narrMod.garantirConfigVoz(), null);
+      assert.equal(getVozChamadas, 0);
+
+      // Logado carrega e cacheia
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-nf02', raiz, {});
+      const turno = document.createElement('div');
+      turno.className = 'turno-agente';
+      const corpo = document.createElement('div');
+      corpo.className = 'turno-corpo';
+      const prosa = document.createElement('div');
+      prosa.className = 'prosa';
+      prosa.append(domMod.h('p', 'Teste de leitura pela API.'));
+      corpo.append(prosa);
+      turno.append(corpo);
+      c.lt.append(turno);
+
+      narrMod.ligarNarrador(c, { fetch: globalThis.fetch, AudioContext: FakeCtx });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getVozChamadas, 1);
+
+      // Clique no turno funciona mesmo sem speechSynthesis
+      turno.querySelector('button[data-acao="narrar-turno"]').dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(audioIniciado, 1);
+      assert.equal(falarCorpos[0].voz, 'nova');
+      assert.equal(falarCorpos[0].velocidade, 1.25);
+
+      // alternarPausa suspende e retoma AudioContext
+      c.n3aNarrador.btPausar.dispatch('click');
+      assert.equal(suspensos, 1);
+      c.n3aNarrador.btPausar.dispatch('click');
+      assert.equal(retomados, 1);
+      narrMod.pararNarrador();
+
+      // invalCacheVoz({ tts: { modo: 'desligado' } }) bloqueia leitura sem fetch novo
+      narrMod.invalCacheVoz({ tts: { modo: 'desligado', velocidade: 1, voz: '' }, auto_ler_respostas: false });
+      const avisos = document.createElement('div');
+      avisos.id = 'avisos';
+      document.body.append(avisos);
+      const okDesligado = narrMod.iniciarLeitura(c.n3aNarrador, [{ texto: 'Oi' }], { fetch: globalThis.fetch });
+      assert.equal(okDesligado, false);
+      assert.match(avisos.textContent, /desligada/i);
+      avisos.remove();
+      c.fechar();
+      raiz.remove();
+    } finally {
+      narrMod.pararNarrador();
+      narrMod.invalCacheVoz();
+      limparEstado();
+      globalThis.fetch = fetchAntes;
+      globalThis.AudioContext = acAntes;
+    }
+  });
+
+  test('N-F03: auto_ler_respostas lê apenas turno novo concluído com divisor-turno quando vista visível e sem leitura manual', async () => {
+    const { estado, limparEstado } = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
+    const { Conversa } = await import(new URL('../crates/servico/web/ativos/js/conversa.js', import.meta.url));
+    const moAntes = globalThis.MutationObserver;
+    let obsCb = null;
+    class FakeMO {
+      constructor(cb) { obsCb = cb; }
+      observe() {}
+      disconnect() {}
+    }
+    globalThis.MutationObserver = FakeMO;
+    const fakeSpeech = criarFakeSpeech();
+
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      narrMod.invalCacheVoz({ tts: { modo: 'navegador', velocidade: 1, voz: '' }, auto_ler_respostas: true });
+
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-nf03', raiz, {});
+
+      // Turno já carregado na abertura NÃO deve ser lido automaticamente
+      const turnoAntigo = domMod.h('div.turno-agente', domMod.h('div.turno-corpo', domMod.h('div.prosa', domMod.h('p', 'Turno antigo.'))));
+      c.lt.append(turnoAntigo);
+
+      narrMod.ligarNarrador(c, fakeSpeech.g);
+
+      // Novo turno ainda ativo (com .prosa.ativa) + divisor -> não lê
+      const turnoAtivo = domMod.h('div.turno-agente', domMod.h('div.turno-corpo', domMod.h('div.prosa.ativa', domMod.h('p', 'Ainda escrevendo.'))));
+      const div1 = domMod.h('div.divisor-turno', 'Fim');
+      c.lt.append(turnoAtivo, div1);
+      obsCb([]);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(fakeSpeech.faladas.length, 0, 'não auto-lê turno ainda com .prosa.ativa');
+
+      // Novo turno concluído (sem .prosa.ativa) + divisor -> lê automaticamente
+      const turnoNovo = domMod.h('div.turno-agente', domMod.h('div.turno-corpo', domMod.h('div.prosa', domMod.h('p', 'Resposta nova concluída.'))));
+      const div2 = domMod.h('div.divisor-turno', 'Fim');
+      c.lt.append(turnoNovo, div2);
+      obsCb([]);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(fakeSpeech.faladas.length, 1);
+      assert.equal(fakeSpeech.faladas[0].text, 'Resposta nova concluída.');
+
+      c.fechar();
+      raiz.remove();
+    } finally {
+      narrMod.pararNarrador();
+      narrMod.invalCacheVoz();
+      limparEstado();
+      globalThis.MutationObserver = moAntes;
+    }
+  });
+
+  test('N-F04: montarCorpoSalvarVoz sempre envia id e UI distingue chave_herdada_stt permitindo desligar herança', async () => {
+    const { PainelDitado } = await import(new URL('../crates/servico/web/ativos/js/lazy/n4t-config-a.js', import.meta.url));
+    const { estado, limparEstado } = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
+
+    // 1. montarCorpoSalvarVoz sempre preenche `id` (fallback para `_uid`)
+    const corpo = vozMod.montarCorpoSalvarVoz({
+      stt: { metodos: [{ _uid: 'stt-7', id: '', ativo: true, provedor: 'local', modelo: '' }] },
+      tts: { metodos: [{ _uid: 'tts-9', id: '', ativo: true, provedor: 'openai', modelo: '', voz: '', velocidade: 1, remover_chave: true }] },
+    }, { etag: 'v20' });
+    assert.equal(corpo.stt.metodos[0].id, 'stt-7');
+    assert.equal(corpo.tts.metodos[0].id, 'tts-9');
+    assert.equal(corpo.tts.remover_chave, true);
+
+    // 2. Painel multi-provedor distingue chave_herdada_stt
+    const dadosHerdada = {
+      etag: 'v21',
+      stt: { metodos: [{ id: 's1', ativo: true, provedor: 'openai', chave_configurada: true, chave_sufixo: '…9999' }] },
+      tts: { metodos: [{ id: 't1', ativo: true, provedor: 'openai', chave_configurada: true, chave_sufixo: '…9999', chave_herdada_stt: true }] },
+    };
+    const { painel, raiz } = montarPainelTeste(dadosHerdada);
+    const cardTts = raiz.querySelector('[data-voz-tipo="tts"]');
+    assert.match(cardTts.textContent, /Chave herdada do STT:.*…9999/);
+    const btDesligar = cardTts.querySelector('button[data-acao="remover-chave-tts"]');
+    assert.equal(btDesligar.textContent, 'Desligar herança');
+    btDesligar.dispatch('click');
+    assert.equal(painel.rascunho.tts.metodos[0].remover_chave, true);
+    assert.match(raiz.querySelector('[data-voz-tipo="tts"]').textContent, /herança da chave STT será desligada ao salvar/i);
+    raiz.remove();
+
+    // 3. Fallback legado em n4t-config-a.js também distingue chave_herdada_stt
+    const fetchAntes = globalThis.fetch;
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
+      globalThis.fetch = async () => new Response(JSON.stringify({
+        ok: true,
+        etag: 'v22',
+        stt: { modo: 'api', provedor: 'openai', modelo: '', chave_configurada: true, chave_sufixo: '…1234' },
+        tts: { modo: 'api', provedor: 'openai', modelo: '', voz: '', velocidade: 1, chave_configurada: true, chave_sufixo: '…1234', chave_herdada_stt: true },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+      const rLeg = domMod.h('div');
+      document.body.append(rLeg);
+      const pd = new PainelDitado({ aoMudar() { domMod.limpar(rLeg, pd.render()); } });
+      pd.aoMudar();
+      await new Promise((r) => setTimeout(r, 25));
+      pd.aoMudar();
+      assert.match(rLeg.textContent, /Chave herdada do STT:.*…1234/);
+      rLeg.querySelector('button[data-acao="remover-chave-tts"]').dispatch('click');
+      assert.match(rLeg.textContent, /herança da chave STT será desligada ao salvar/i);
+      pd.zerar();
+      rLeg.remove();
+    } finally {
+      limparEstado();
+      globalThis.fetch = fetchAntes;
+    }
+  });
+});

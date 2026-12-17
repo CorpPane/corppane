@@ -1,17 +1,63 @@
 /* Subir N3-B (W-61): projetos, verificações, etapas em <progress>, latência e política. */
-.n3b-proj { display: flex; flex-direction: column; gap: 10px; }
-.n3b-proj-cab h2 { flex: 0 1 auto; margin: 0; }
-.n3b-entrega .orq-card-cab { flex-wrap: wrap; }
+.n3b-proj { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.n3b-proj-cab h2 { flex: 0 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.n3b-entrega .orq-card-cab { flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
 .n3b-delta .ok { color: var(--ok-texto, var(--ok)); }
 .n3b-delta .erro { color: var(--erro-texto); }
-.n3b-verif, .n3b-lat { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none; font-size: var(--t-apoio); }
-.n3b-verif li, .n3b-lat li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.n3b-subida { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--linha); }
-.n3b-etapas { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.n3b-etapa { display: grid; grid-template-columns: 8px minmax(0, 1fr); align-items: center; column-gap: 10px; row-gap: 4px; font-size: var(--t-apoio); }
+.n3b-verif, .n3b-lat { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none; font-size: var(--t-apoio); min-width: 0; }
+.n3b-verif li, .n3b-lat li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.n3b-subida { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--linha); min-width: 0; }
+.n3b-subida > strong { overflow-wrap: anywhere; }
+.n3b-etapas { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.n3b-etapa { display: grid; grid-template-columns: 8px minmax(0, 1fr); align-items: center; column-gap: 10px; row-gap: 4px; font-size: var(--t-apoio); min-width: 0; }
+.n3b-etapa > span { min-width: 0; overflow-wrap: anywhere; }
 .n3b-etapa .n3b-prog { grid-column: 2; }
 .n3b-etapa.falta { color: var(--apagado); }
 .n3b-etapa.ativa { font-weight: 620; }
-.n3b-fiscal-med { display: flex; flex-direction: column; gap: 6px; }
+.n3b-fiscal-med { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.n3b-invariantes { min-width: 0; }
 .n3b-invariantes ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
-.n3b-sem-decl .n3b-cartao { gap: 6px; }
+.n3b-sem-decl { min-width: 0; }
+.n3b-sem-decl .n3b-cartao { gap: 8px; min-width: 0; }
+.n3b-sem-decl .n3b-cartao-cab { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
+.n3b-sem-decl .n3b-cartao-cab > strong { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.n3b-sem-decl button.n3b-link-conv,
+.n3b-sem-decl .n3b-link-conv {
+  background: transparent;
+  color: var(--marca-texto);
+  border: 1px solid var(--borda-suave, transparent);
+  border-radius: var(--raio-p, var(--raio-1, 6px));
+  padding: 4px 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  text-decoration: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.n3b-sem-decl button.n3b-link-conv:hover,
+.n3b-sem-decl .n3b-link-conv:hover {
+  background: var(--realce);
+  border-color: var(--linha-botao);
+}
+
+@media (max-width: 768px) {
+  .n3b-entrega .n3b-tarefa-tit { flex: 1 1 180px; }
+  .n3b-entrega .acoes,
+  .n3b-subida .acoes,
+  .n3b-sem-decl .acoes { flex-wrap: wrap; gap: 8px; }
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .n3b-sem-decl button.n3b-link-conv,
+  .n3b-sem-decl .n3b-link-conv,
+  .n3b-entrega .acoes .botao,
+  .n3b-subida .acoes .botao,
+  .n3b-sem-decl .acoes .botao { min-height: 40px; }
+}
+@media (max-width: 430px) {
+  .n3b-verif, .n3b-lat { gap: 6px 12px; }
+  .n3b-sem-decl .n3b-cartao { padding: 12px; }
+  .n3b-sem-decl .n3b-cartao-cab { align-items: flex-start; }
+  .n3b-sem-decl .acoes .botao,
+  .n3b-subida .acoes .botao { flex: 1 1 auto; justify-content: center; }
+  .n3b-invariantes ul { padding-left: 16px; }
+}

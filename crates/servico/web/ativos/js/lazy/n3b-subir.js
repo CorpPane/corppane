@@ -151,6 +151,7 @@ async function retirar(vs, e) {
 
 /** Bloco "Sem entrega declarada" (v1, faltando): conversas que pediram subida sem ramo/commit. */
 export function blocoSemDeclaracao(vs) {
+  garantirCss('subir');
   const u = vs.n3b || (vs.n3b = {});
   if (!u.semSit) {
     u.semSit = 'carregando';
@@ -180,6 +181,7 @@ export function blocoSemDeclaracao(vs) {
 }
 
 export function cabecalhoProjeto(g) {
+  garantirCss('subir');
   return h('div.n3b-sec-cab.n3b-proj-cab',
     h('h2', T(g.projeto)),
     h('span.n3b-seg-n', String(g.entregas.length)),
@@ -386,4 +388,4 @@ export function mesmoCommit(a, b) {
   return n >= 7 && x.slice(0, n) === y.slice(0, n);
 }
 
-export { dataHoraCurta, quando, seloEstado, podeDecidir };
+export { garantirCss, dataHoraCurta, quando, seloEstado, podeDecidir };

@@ -486,6 +486,10 @@
       "dono": "c5_cofres"
     },
     {
+      "op": "GET /api/v1/catalogo",
+      "dono": "c5_conteudo"
+    },
+    {
       "op": "POST /api/v1/uploads",
       "dono": "c5_conteudo"
     },

@@ -17,16 +17,22 @@
   display: inline-flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 2px 6px;
   min-height: var(--alt-p);
-  border: 1px solid var(--linha);
+  border: 0;
   border-radius: var(--raio-1);
-  background: var(--campo);
+  background: transparent;
   color: var(--texto-2);
   font-size: var(--t-apoio);
+  transition: background-color 140ms ease-out;
+}
+
+.caixa-orq-escolha:hover,
+.caixa-orq-escolha:focus-within {
+  background: var(--realce);
 }
 
 .caixa-orq-escolha-rot {
@@ -82,16 +88,21 @@
   gap: 5px;
   padding: 2px 8px;
   min-height: 26px;
-  border: 1px solid var(--linha-botao);
+  border: 1px solid transparent;
   border-radius: var(--raio-1);
-  background: var(--painel);
-  color: var(--texto);
+  background: transparent;
+  color: var(--texto-2);
   font-size: var(--t-apoio);
   font-weight: 600;
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
   transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+.caixa-orq-forcar:hover {
+  background: var(--realce);
+  color: var(--texto);
 }
 
 .caixa-orq-forcar input {

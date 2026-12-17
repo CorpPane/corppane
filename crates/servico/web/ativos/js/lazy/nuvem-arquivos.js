@@ -33,7 +33,7 @@ export function garantirCssNuvem() {
   if (cssNuvemCarregado || typeof document === 'undefined' || !document.head) return;
   cssNuvemCarregado = true;
   if (document.getElementById('css-lazy-nuvem-arquivos')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-nuvem-arquivos';
   link.rel = 'stylesheet';

@@ -202,7 +202,7 @@ export function montarPainelProxies(raiz) {
     const atalhoInp = !editando
       ? h('input.campo', {
         type: 'text', autocomplete: 'off', spellcheck: 'false',
-        placeholder: 'socks5h://usuario:senha@147.15.69.225:1080',
+        placeholder: 'socks5h://<usuario>:<senha>@198.51.100.10:1080',
         'aria-label': 'Colar URL do proxy', 'data-campo': 'proxy-url-atalho',
       })
       : null;
@@ -228,7 +228,7 @@ export function montarPainelProxies(raiz) {
     const hostInp = h('input.campo', {
       type: 'text', maxlength: '253', autocomplete: 'off', spellcheck: 'false',
       value: txt(existente && existente.host),
-      placeholder: '147.15.69.225 ou proxy.dominio.com',
+      placeholder: '198.51.100.10 ou proxy.exemplo.com',
       'aria-label': 'Host do proxy', 'data-campo': 'proxy-host',
     });
     const portaInp = h('input.campo', {

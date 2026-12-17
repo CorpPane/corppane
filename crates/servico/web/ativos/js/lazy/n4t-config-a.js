@@ -552,14 +552,18 @@ export class PainelContaExtra {
   }
 
   /** Os 8 códigos aparecem uma vez só; ao fechar, saem do DOM e da memória. */
-  mostrarCodigos(codigos) {
+  mostrarCodigos(codigos, aoFechar = null) {
     const lst = h('ol.n4t-codigos.mono', codigos.slice(0, 8).map((c) => h('li', txt(c))));
     dialogoForm({
       titulo: 'Códigos de reserva',
       rotuloOk: 'Guardei os códigos',
       corpo: [h('p.alerta', 'Guarde agora: estes 8 códigos não aparecem de novo. Cada um vale uma vez.'), lst,
         botao('Copiar os 8', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(codigos.join('\n'), avisar))],
-      enviar: async () => { limpar(lst); codigos.length = 0; },
+      enviar: async () => {
+        limpar(lst);
+        codigos.length = 0;
+        if (typeof aoFechar === 'function') await aoFechar();
+      },
     });
   }
 
@@ -1361,10 +1365,14 @@ export class PainelDitado {
 
       const chaveTtsBloco = precisaChaveTts ? h('div.cfg-sub',
         ttsSrv.chave_configurada && !cfg.tts.remover_chave
-          ? h('p.apoio', 'Chave guardada: ', h('span.mono', txt(ttsSrv.chave_sufixo, '••••')), ' ',
-            cfg.tts.provedor === cfg.stt.provedor ? '(pode reaproveitar a mesma chave da transcrição) ' : '',
-            botao('Remover chave', { classe: 'fantasma pequeno', 'data-acao': 'remover-chave-tts' }, () => { cfg.tts.remover_chave = true; this.aoMudar(); }))
-          : h('p.apoio', cfg.tts.provedor === cfg.stt.provedor && sttSrv.chave_configurada ? 'Se deixar vazio, usa a chave do mesmo provedor configurada acima.' : 'Informe a chave do provedor de voz.'),
+          ? h('p.apoio',
+            ttsSrv.chave_herdada_stt ? 'Chave herdada do STT: ' : 'Chave guardada: ',
+            h('span.mono', txt(ttsSrv.chave_sufixo, '••••')), ' ',
+            !ttsSrv.chave_herdada_stt && cfg.tts.provedor === cfg.stt.provedor ? '(pode reaproveitar a mesma chave da transcrição) ' : '',
+            botao(ttsSrv.chave_herdada_stt ? 'Desligar herança' : 'Remover chave', { classe: 'fantasma pequeno', 'data-acao': 'remover-chave-tts' }, () => { cfg.tts.remover_chave = true; this.aoMudar(); }))
+          : h('p.apoio', cfg.tts.remover_chave
+            ? (ttsSrv.chave_herdada_stt ? 'A herança da chave STT será desligada ao salvar.' : 'A chave será removida ao salvar.')
+            : (cfg.tts.provedor === cfg.stt.provedor && sttSrv.chave_configurada ? 'Se deixar vazio, usa a chave do mesmo provedor configurada acima.' : 'Informe a chave do provedor de voz.')),
         this.segTts.el) : null;
 
       return [
@@ -1426,8 +1434,9 @@ export class PainelDitado {
             etag_base: etag,
           };
           try {
-            await mudar('PUT', `${C}/voz`, corpo);
-            import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz()).catch(() => {});
+            const r = await mudar('PUT', `${C}/voz`, corpo);
+            const res = r && r.dados ? r.dados : null;
+            import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz(res)).catch(() => {});
             avisar('Configurações de voz salvas.');
             this.rascunho = null;
             this.rec.carregar(true);
@@ -1482,3 +1491,25 @@ export class PainelDitado {
 
 export const PainelVoz = PainelDitado;
 export const podeVerConfigAgentes = () => !!estado.eu && !ehSoApps();
+
+/** Fluxo enxuto de ativação obrigatória de 2FA sem disparar GETs bloqueados por `dois_fatores_pendente`. */
+export function montarFluxo2faObrigatorio(caixa, { aoConcluir, aoSair, icone: iconeUrl, produto } = {}) {
+  carregarCssN4();
+  const painel = new PainelContaExtra({ aoMudar: () => {} });
+  painel.rec = { carregar() {}, zerar() {}, render: () => null };
+  const mostrarCodigosOrig = painel.mostrarCodigos.bind(painel);
+  painel.mostrarCodigos = (codigos) => mostrarCodigosOrig(codigos, aoConcluir);
+  const acoes = h('div.acoes',
+    botao('Ativar 2FA agora', { classe: 'primario', 'data-acao': 'ativar-2fa-obrigatorio' }, () => painel.ativar2fa()),
+    aoSair ? botao('Sair', { classe: 'fantasma', 'data-acao': 'sair-2fa-obrigatorio' }, aoSair) : null,
+  );
+  if (caixa) {
+    limpar(caixa, h('section.cartao.acesso-caixa', { 'aria-labelledby': 'tit-2fa', 'data-2fa-obrigatorio': '1' },
+      iconeUrl ? h('span.marca', h('img.marca-simbolo', { src: iconeUrl, alt: '', width: '30', height: '30' }), h('span.marca-nome', txt(produto, 'CorpPane'))) : null,
+      h('h1', { id: 'tit-2fa' }, 'Verificação em dois passos obrigatória'),
+      h('div.alerta', { role: 'status', 'data-banner': '2fa-obrigatorio' }, 'Sua conta exige ativar 2FA (autenticador TOTP) antes de acessar o painel.'),
+      acoes,
+    ));
+  }
+  return { ativar: () => painel.ativar2fa(), acoes };
+}

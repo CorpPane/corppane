@@ -60,7 +60,7 @@ export function aplicarVistaConversa(c) {
 function ligarVista(c, header) {
   // o CSS da vista é pequeno e lazy: vem nas duas vistas porque também desenha este botão
   // (mesmo id do garantirCssSimples de conversa-simples.js: nunca entra duas vezes)
-  if (typeof document !== 'undefined' && !document.getElementById('css-lazy-conversa-simples') && /^https?:/.test(import.meta.url) && document.head) {
+  if (typeof document !== 'undefined' && !document.getElementById('css-lazy-conversa-simples') && /^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url) && document.head) {
     document.head.append(h('link', { id: 'css-lazy-conversa-simples', rel: 'stylesheet', href: new URL('../../css/lazy/conversa-simples.css', import.meta.url).href }));
   }
   const bt = botao('', { classe: 'fantasma pequeno n3a-vista-bt', 'data-acao': 'vista-conversa' }, () => {
@@ -87,7 +87,7 @@ const ROTULO_TIPO_ORIGEM = {
 
 export function garantirCssTopo() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-topo')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
     id: 'css-lazy-n3a-topo',
     rel: 'stylesheet',
@@ -103,6 +103,8 @@ export function criarIconeAcessoTotal() {
   }
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
   svg.setAttribute('stroke-width', '2');

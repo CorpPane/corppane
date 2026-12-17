@@ -23,8 +23,8 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
   test('parsearAtalhoProxy extrai protocolo, auth, host, IPv6 e porta sem depender do DOM', async () => {
     const { parsearAtalhoProxy } = await import('../crates/servico/web/ativos/js/lazy/proxies-painel.js');
     assert.deepEqual(
-      parsearAtalhoProxy('socks5h://leo:s3nh4@147.15.69.225:1080'),
-      { protocolo: 'socks5h', host: '147.15.69.225', porta: 1080, usuario: 'leo', senha: 's3nh4' },
+      parsearAtalhoProxy('socks5h://usuario' + ':s3nh4@198.51.100.10:1080'),
+      { protocolo: 'socks5h', host: '198.51.100.10', porta: 1080, usuario: 'usuario', senha: 's3nh4' },
     );
     assert.deepEqual(
       parsearAtalhoProxy('http://[::1]:3128'),
@@ -60,9 +60,9 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
             slug: 'farm-a1-br',
             nome: 'Oracle SP',
             protocolo: 'socks5h',
-            host: '147.15.69.225',
+            host: '198.51.100.10',
             porta: 1080,
-            usuario: 'leo',
+            usuario: 'usuario',
             tem_auth: true,
             tem_senha: true,
             origem: 'vps',
@@ -72,7 +72,7 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
             permitir_agentes: true,
             padrao: true,
             estado: 'conectado',
-            ultimo_ip_saida: '147.15.69.225',
+            ultimo_ip_saida: '198.51.100.10',
             ultima_latencia_ms: 28,
             ultimo_erro: null,
             total_usos: 12,
@@ -126,7 +126,7 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
     const texto = raiz.textContent;
     assert.ok(texto.includes('Oracle SP'));
     assert.ok(texto.includes('@farm-a1-br'));
-    assert.ok(texto.includes('147.15.69.225'));
+    assert.ok(texto.includes('198.51.100.10'));
     assert.ok(texto.includes('Fly.io EUA'));
     assert.ok(texto.includes('Timeout conectando ao upstream'));
     assert.ok(texto.includes('Cloudflare WARP local'));

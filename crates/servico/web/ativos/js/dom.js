@@ -132,6 +132,8 @@ const ICONES = {
 export function icone(nome, rotulo) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
   svg.setAttribute('class', 'icone-svg');
   if (rotulo) {
     svg.setAttribute('role', 'img');

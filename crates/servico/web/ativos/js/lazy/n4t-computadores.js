@@ -24,7 +24,7 @@ export function garantirCssComputadores() {
   if (cssCarregado || typeof document === 'undefined' || !document.head) return;
   cssCarregado = true;
   if (document.getElementById('css-lazy-n4t-computadores')) return;
-  if (!/^https?:/.test(import.meta.url)) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = document.createElement('link');
   link.id = 'css-lazy-n4t-computadores';
   link.rel = 'stylesheet';
@@ -117,6 +117,45 @@ function formatarRecursos(caps) {
     itens.push(`Ponte ${estadoPonte} (${num(p.rodandoPesadas || 0)}/${num(p.maxPesadas || 1)} pesadas, ${num(p.rodandoLeves || 0)}/${num(p.maxLeves || 4)} leves)`);
   }
   return itens.length ? itens.join(' · ') : '—';
+}
+
+export function lerProcessadorIa(caps) {
+  const p = caps && (caps.processador_ia || caps.processadorIa);
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+  return {
+    ativo: p.ativo === true,
+    containerNome: txt(p.container_nome || p.containerNome, 'corppane-no-pc'),
+    clis: lista(p.clis_disponiveis || p.clisDisponiveis),
+    cpus: Number(p.cpus_logicos ?? p.cpusLogicos),
+    ramLivreMb: Number(p.ram_livre_mb ?? p.ramLivreMb),
+    distribuicaoPronta: p.distribuicao_pronta !== false && p.distribuicaoPronta !== false,
+  };
+}
+
+function formatarProcessadorIa(procIa) {
+  if (!procIa) return '';
+  const partes = [procIa.ativo ? `Ativo (${procIa.containerNome})` : `Parado (${procIa.containerNome})`];
+  if (Number.isFinite(procIa.cpus) && procIa.cpus > 0) {
+    partes.push(`${num(procIa.cpus)} vCPUs`);
+  }
+  if (Number.isFinite(procIa.ramLivreMb) && procIa.ramLivreMb >= 0) {
+    partes.push(`${(procIa.ramLivreMb / 1024).toFixed(1).replace('.', ',')} GB livres`);
+  }
+  return partes.join(' · ');
+}
+
+function seloProcessadorIa(procIa, caps) {
+  if (procIa) {
+    if (procIa.ativo) {
+      const rotulo = procIa.distribuicaoPronta ? 'Nó IA ativo · divide VPS' : 'Nó IA ativo';
+      return h('span.selo.ok', { 'data-processador-ia': 'ativo' }, rotulo);
+    }
+    return h('span.selo', { 'data-processador-ia': 'parado' }, 'Nó IA parado');
+  }
+  if (caps.docker === true) {
+    return h('span.selo', { 'data-processador-ia': 'docker' }, 'Docker pronto');
+  }
+  return null;
 }
 
 function linhaMeta(rotulo, valor) {
@@ -262,6 +301,7 @@ export class PainelComputadores {
 
   cartaoNo(no, agoraMs) {
     const caps = lerCapacidades(no.capacidades);
+    const procIa = lerProcessadorIa(caps);
     const nome = txt(no.nome) || txt(no.slug) || `Computador #${txt(no.id)}`;
     const slug = txt(no.slug);
     const modelos = lista(caps.modelos);
@@ -277,9 +317,17 @@ export class PainelComputadores {
       linhaMeta('Execuções', `${num(no.total_execucoes || 0)} (${num(no.total_erros || 0)} erros)`),
     ];
 
+    if (procIa) {
+      metas.push(linhaMeta('Processador IA', seguro(formatarProcessadorIa(procIa))));
+      if (procIa.clis.length) {
+        metas.push(linhaMeta('CLIs de IA no PC', seguro(procIa.clis.join(', '))));
+      }
+    }
     if (modelos.length) metas.push(linhaMeta('Modelos locais', seguro(modelos.join(', '))));
     if (clis.length) metas.push(linhaMeta('CLIs', seguro(clis.join(', '))));
     if (ferramentas.length) metas.push(linhaMeta('Ferramentas', seguro(ferramentas.join(', '))));
+
+    const seloProc = seloProcessadorIa(procIa, caps);
 
     return h('article.cartao.orq-card.n4t-comp-card', {
       'data-computador': txt(no.id),
@@ -290,7 +338,7 @@ export class PainelComputadores {
         h('h3', seguro(nome)),
         slug ? h('span.n4t-comp-slug', seguro(`@${slug}`)) : null,
       ),
-      seloNoDesktop(no, agoraMs),
+      h('div.acoes', seloProc, seloNoDesktop(no, agoraMs)),
     ),
     h('dl.n4t-meta', ...metas));
   }
@@ -358,6 +406,12 @@ export class PainelComputadores {
       ),
       h('p.n4t-comp-nota',
         'Não há comando de CLI avulso para parear o PC pelo navegador. Para rodar tarefas pesadas do portal no seu computador, use o CorpPane Desktop v0.3.41+ com a ponte ativada em Meu PC.'),
+      h('details.n4t-comp-nota', { 'data-ajuda-no-processador': '' },
+        h('summary', 'Dividir sessões de IA com a VPS (nó processador Docker no PC)'),
+        h('p.apoio', 'Para rodar sessões completas do motor no Windows (WSL2 + Docker Desktop), execute no PowerShell da raiz do repositório:'),
+        h('p.n4t-codigo.mono', '.\\deploy\\no-windows\\iniciar-no-processador.ps1 -UrlServidor "wss://servidor.exemplo:8443" -CodigoPareamento "<codigo>"'),
+        h('p.apoio', 'Depois ligue o nó à área desejada e ative [distribuicao] ligada = true no servidor.'),
+      ),
     );
 
     const cardExtensao = h('article.cartao.orq-card.n4t-comp-card', { 'data-guia': 'extensao-chrome' },

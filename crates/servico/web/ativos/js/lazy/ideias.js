@@ -148,6 +148,8 @@ export function criarIconeIdeia(nome, rotulo = '') {
   const chave = Object.hasOwn(ICONES_IDEIA, nome) ? nome : 'centelha';
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
   svg.setAttribute('data-icone', chave);
   if (rotulo) {
     svg.setAttribute('role', 'img');

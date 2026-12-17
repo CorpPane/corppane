@@ -78,7 +78,7 @@ export class VistaSubir {
     this.corpo = h('div.lista');
     this.abas = new Map();
 
-    const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Subir' },
+    const barra = h('div.sub-abas.n3b-subabas', { role: 'tablist', 'aria-label': 'Sub-vistas de Subir' },
       SUBVISTAS.map(([id, rot]) => {
         const b = h('button.sub-aba', {
           type: 'button',
@@ -320,6 +320,7 @@ export class VistaSubir {
   }
 
   render() {
+    N3.garantirCss('subir');
     if (estado.orqDisponivel === false) {
       limpar(this.corpo, h('div.em-breve.cartao',
         h('span.selo.marca', 'Orquestração'),

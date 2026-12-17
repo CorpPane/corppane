@@ -13,17 +13,25 @@ import { txt, tempoRelativo, FMT_DATA_HORA, FMT_NUMERO } from '../util.js';
 import { botaoPedirIa, pedidoInvestigarM73, pedidoCorrigirErro } from './pedir-ia.js';
 
 // ---------- CSS sob demanda (um arquivo por área, <= 60 KiB gzip junto do JS) ----------
+const RE_ESQUEMA_CSS = /^(?:https?|tauri|app|corppane|capacitor):/;
 const cssCarregado = new Set();
 export function garantirCss(nome) {
   if (nome !== 'base') garantirCss('base');
   if (typeof document === 'undefined' || !document.head || cssCarregado.has(nome)) return;
-  cssCarregado.add(nome);
+  if (!RE_ESQUEMA_CSS.test(import.meta.url)) return;
   const id = `css-n3b-${nome}`;
-  if (document.getElementById(id)) return;
+  if (document.getElementById(id)) { cssCarregado.add(nome); return; }
+  let href;
+  try {
+    href = new URL(`../../css/lazy/n3b-${nome}.css`, import.meta.url).href;
+  } catch {
+    return;
+  }
+  cssCarregado.add(nome);
   const link = document.createElement('link');
   link.id = id;
   link.rel = 'stylesheet';
-  link.href = new URL(`../../css/lazy/n3b-${nome}.css`, import.meta.url).href;
+  link.href = href;
   document.head.append(link);
 }
 
