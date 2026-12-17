@@ -105,15 +105,39 @@ describe('resumo da faixa', () => {
     assert.equal(simples.resumoTurno([], { rodando: false, raciocinios: 1 }).grupos[0].texto, 'Raciocínio');
     assert.equal(simples.resumoTurno([], { rodando: true }).grupos[0].texto, 'Pensando');
   });
+
+  test('formatarDuracao, segmentos e contagem de concluidas/falhas', () => {
+    assert.equal(simples.formatarDuracao(NaN), '');
+    assert.equal(simples.formatarDuracao(400), '');
+    assert.equal(simples.formatarDuracao(25000), '25s');
+    assert.equal(simples.formatarDuracao(72000), '1m 12s');
+    assert.equal(simples.formatarDuracao(120000), '2m');
+
+    const r1 = simples.resumoTurno(
+      [cmd('a', 'concluida'), cmd('b', 'falhou'), cmd('c', 'rodando')],
+      { rodando: true, duracaoMs: 14000 },
+    );
+    assert.equal(r1.falhas, 1);
+    assert.equal(r1.concluidas, 1);
+    assert.equal(r1.duracao, '14s');
+    assert.deepEqual(r1.segmentos, ['ok', 'falhou', 'rodando']);
+
+    const muitos = Array.from({ length: 24 }, (_, i) => cmd(`c${i}`, i === 13 ? 'falhou' : 'concluida'));
+    const r2 = simples.resumoTurno(muitos, { rodando: false, duracaoMs: 65000 });
+    assert.equal(r2.segmentos.length, 10);
+    assert.ok(r2.segmentos.includes('falhou'), 'amostragem preserva falhas');
+    assert.equal(r2.duracao, '1m 5s');
+  });
 });
 
 describe('turnos e atenção', () => {
   test('turnosDe junta ferramentas e raciocínios por turno, herdando o do pedido', () => {
     const itens = [
-      { tipo: 'pedido', turno: 't1' },
+      { tipo: 'pedido', turno: 't1', hora: '2026-12-17T10:00:00Z' },
       { tipo: 'raciocinio', turno: 't1' },
       { tipo: 'ferramenta', dados: cmd('a') }, // sem turno no envelope: herda t1
       { tipo: 'prosa', turno: 't1' },
+      { tipo: 'divisor', turno: 't1', hora: '2026-12-17T10:00:28Z' },
       { tipo: 'pedido', turno: 't2' },
       { tipo: 'ferramenta', turno: 't2', dados: cmd('b') },
       { tipo: 'permissao', turno: 't2' },
@@ -122,7 +146,37 @@ describe('turnos e atenção', () => {
     assert.deepEqual([...t.keys()], ['t1', 't2']);
     assert.equal(t.get('t1').itens.length, 2);
     assert.equal(t.get('t1').raciocinios, 1);
+    assert.equal(t.get('t1').fimMs - t.get('t1').inicioMs, 28000);
     assert.equal(t.get('t2').dados.length, 1);
+  });
+
+  test('marcar renderiza barra segmentada sem atributo style', () => {
+    const lt = document.createElement('div');
+    const el1 = document.createElement('div');
+    const el2 = document.createElement('div');
+    lt.append(el1, el2);
+    el1.before = (no) => {
+      no.parentNode = lt;
+      const idx = lt.childNodes.indexOf(el1);
+      lt.childNodes.splice(idx, 0, no);
+    };
+    const c = {
+      lt,
+      turnoAtivo: null,
+      itens: [
+        { tipo: 'pedido', turno: 't1', hora: '2026-12-17T10:00:00Z' },
+        { tipo: 'ferramenta', turno: 't1', dados: cmd('npm test'), el: el1 },
+        { tipo: 'ferramenta', turno: 't1', dados: ler('src/a.js'), el: el2 },
+        { tipo: 'divisor', turno: 't1', hora: '2026-12-17T10:00:25Z' },
+      ],
+    };
+    simples.ligarSimples(c);
+    const faixa = lt.querySelector('.cs-faixa');
+    assert.ok(faixa);
+    assert.equal(faixa.querySelectorAll('.cs-seg').length, 2);
+    assert.equal(faixa.querySelector('.cs-dur').textContent, '25s');
+    assert.equal(faixa.querySelector('.cs-cont-seg').textContent, '2 de 2');
+    assert.equal(faixa.querySelectorAll('[style]').length, 0);
   });
 
   test('falha e alerta renderizado pedem atenção; o resto não', () => {

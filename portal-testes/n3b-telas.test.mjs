@@ -258,6 +258,54 @@ describe('Arquivos N3-B (W-54..W-56)', () => {
     assert.equal(svg.querySelectorAll('circle').length, 2);
     assert.equal(svg.querySelectorAll('line').length, 1);
   });
+
+  test('metaTipoWiki, feed Agora na memória, filtro no grafo e inspetor com vizinhos', async () => {
+    const A = await import(js('lazy/n3b-arquivos.js'));
+    assert.equal(A.metaTipoWiki('armadilha').rotulo, 'Armadilha');
+    assert.equal(A.metaTipoWiki('decisao').rotulo, 'Decisão');
+
+    const pags = [
+      { id: 1, slug: 'a', titulo: 'Regra de deploy', tipo: 'regra', caminho: 'regras/deploy.md', resumo: 'Sempre via Subir.', atualizado_por: 'release', atualizado_em: 1797500000 },
+      { id: 2, slug: 'b', titulo: 'Armadilha\u202Eoculta', tipo: 'armadilha', caminho: 'gotchas/armadilha.md', resumo: 'Evitar scan.', atualizado_por: 'rev-codigo', atualizado_em: 1797500100 },
+    ];
+    const revs = [
+      { id: 9, titulo: 'Atualizar rota', origem: 'dev-api', paginas: ['Regra de deploy'], atualizado_em: 1797500200 },
+      { id: 10, titulo: 'Ignorar checagem', origem: 'checagem', atualizado_em: 1797500300 },
+    ];
+    const ats = A.atividadesMemoria(pags, revs, 6);
+    assert.equal(ats.length, 3, 'ignora checagem');
+    assert.deepEqual(ats.map((x) => [x.acao, x.quem]), [['propôs', 'dev-api'], ['guardou', 'rev-codigo'], ['guardou', 'release']]);
+
+    const feed = A.feedMemoria({ wikiPaginas: pags }, pags, revs);
+    assert.ok(feed && feed.querySelectorAll('.n3b-mem-item').length === 3);
+    assert.ok(feed.querySelector('.u-oculto'), 'M-73 aplicado no feed');
+
+    const g = A.grafoSvg(
+      { wikiPaginas: pags, wikiExtra: { revisoes: revs } },
+      {
+        nos: [
+          { id: 'a', paginaId: 1, slug: 'a', titulo: 'Regra de deploy', tipo: 'regra', grau: 2, comunidade: 0 },
+          { id: 'b', paginaId: 2, slug: 'b', titulo: 'Armadilha\u202Eoculta', tipo: 'armadilha', grau: 1, comunidade: 1 },
+        ],
+        arestas: [{ origem: 'a', destino: 'b', direta: false }],
+      },
+    );
+    assert.ok(g.querySelector('.n3b-g-aresta.indireta'), 'aresta indireta marcada');
+    const insp = g.querySelector('.n3b-grafo-inspetor');
+    assert.match(insp.textContent, /Regra de deploy/);
+    assert.match(insp.textContent, /regras\/deploy\.md/);
+    // Clicar no vizinho muda o nó selecionado no inspetor
+    insp.querySelector('button.n3b-wiki-link').dispatch('click');
+    assert.match(insp.textContent, /gotchas\/armadilha\.md/);
+    // Filtrar por categoria esmaece o outro nó
+    const btArmadilha = g.querySelectorAll('button.n3b-g-filtro').find((b) => b.getAttribute('data-cat') === 'armadilha');
+    btArmadilha.dispatch('click');
+    assert.equal(btArmadilha.getAttribute('aria-pressed'), 'true');
+    assert.ok(g.querySelector('g[data-no="a"]').classList.contains('esmaecido'));
+    assert.ok(!g.querySelector('g[data-no="b"]').classList.contains('esmaecido'));
+    // Feed renderizado dentro do grafo quando wikiPaginas existe
+    assert.ok(g.querySelector('.n3b-mem-feed'));
+  });
 });
 
 describe('Consumo, Máquinas e Busca', () => {

@@ -114,16 +114,69 @@ function rotularGrupo(g) {
   return { tipo: g.tipo, n: g.n, texto, codigo, rodando: g.rodando };
 }
 
+/** Formata duração em ms para exibição compacta ("25s", "1m 12s"). */
+export function formatarDuracao(ms) {
+  if (!Number.isFinite(ms) || ms < 1000) return '';
+  const seg = Math.round(ms / 1000);
+  if (seg < 60) return `${seg}s`;
+  const min = Math.floor(seg / 60);
+  const resto = seg % 60;
+  return resto ? `${min}m ${resto}s` : `${min}m`;
+}
+
+function segmentarChamadas(dados, rodando) {
+  const n = Array.isArray(dados) ? dados.length : 0;
+  if (!n) return [];
+  const estadoItem = (d) => {
+    const est = d && d.estado;
+    if (est === 'falhou') return 'falhou';
+    if (rodando && (est === 'rodando' || est === 'pendente')) return 'rodando';
+    if (est === 'concluida' || !rodando) return 'ok';
+    return 'pendente';
+  };
+  if (n <= 10) return dados.map(estadoItem);
+  const prio = { falhou: 3, rodando: 2, pendente: 1, ok: 0 };
+  const segs = [];
+  for (let i = 0; i < 10; i++) {
+    const ini = Math.floor((i * n) / 10);
+    const fim = Math.max(ini + 1, Math.floor(((i + 1) * n) / 10));
+    let melhor = 'ok';
+    for (let j = ini; j < fim && j < n; j++) {
+      const e = estadoItem(dados[j]);
+      if (prio[e] > prio[melhor]) melhor = e;
+    }
+    segs.push(melhor);
+  }
+  return segs;
+}
+
 /**
  * Resumo de um turno para a faixa: os últimos grupos e quantas ações ficaram de fora.
  * `rodando`: o turno está ativo; aí a ação atual vai à frente com spinner.
  */
-export function resumoTurno(dados, { rodando = false, raciocinios = 0, pensandoAgora = false } = {}) {
-  const grupos = agruparAcoes(dados, rodando);
-  const total = dados.length;
+export function resumoTurno(dados, { rodando = false, raciocinios = 0, pensandoAgora = false, duracaoMs = NaN } = {}) {
+  const lista = Array.isArray(dados) ? dados : [];
+  const grupos = agruparAcoes(lista, rodando);
+  const total = lista.length;
+  const falhas = lista.filter((d) => d && d.estado === 'falhou').length;
+  const concluidas = rodando
+    ? lista.filter((d) => d && d.estado === 'concluida').length
+    : Math.max(0, total - falhas);
+  const duracao = formatarDuracao(duracaoMs);
+  const segmentos = segmentarChamadas(lista, rodando);
   if (!grupos.length) {
     const texto = rodando ? 'Pensando' : raciocinios ? 'Raciocínio' : 'Sem ações';
-    return { total, grupos: [{ tipo: 'pensar', n: 0, texto, codigo: '', rodando }], fora: 0, foraEstreito: 0, rodando };
+    return {
+      total,
+      grupos: [{ tipo: 'pensar', n: 0, texto, codigo: '', rodando }],
+      fora: 0,
+      foraEstreito: 0,
+      rodando,
+      falhas,
+      concluidas,
+      duracao,
+      segmentos,
+    };
   }
   let mostrar;
   if (rodando) {
@@ -138,7 +191,17 @@ export function resumoTurno(dados, { rodando = false, raciocinios = 0, pensandoA
   const contadas = mostrar.reduce((a, g) => a + (g.n || 0), 0);
   // no celular só o último grupo aparece: o "+N" de lá conta também os outros mostrados
   const ult = mostrar[mostrar.length - 1];
-  return { total, grupos: mostrar, fora: Math.max(0, total - contadas), foraEstreito: Math.max(0, total - (ult.n || 0)), rodando };
+  return {
+    total,
+    grupos: mostrar,
+    fora: Math.max(0, total - contadas),
+    foraEstreito: Math.max(0, total - (ult.n || 0)),
+    rodando,
+    falhas,
+    concluidas,
+    duracao,
+    segmentos,
+  };
 }
 
 /** Item que pede atenção e fica visível mesmo com a faixa recolhida. */
@@ -183,14 +246,26 @@ function desenharFaixa(f, resumo, aberto) {
     acoes.append(sp);
     partesAria.push(`${g.texto}${g.codigo ? ' ' + g.codigo : ''}${g.rodando ? '…' : ''}`);
   }
+  const dur = resumo.duracao ? h('span.cs-dur', resumo.duracao) : null;
   const mais = resumo.fora > 0 ? h('span.cs-mais.cs-largo', textoMais(resumo.fora)) : null;
   const maisEstreito = resumo.foraEstreito > 0 ? h('span.cs-mais.cs-estreito', textoMais(resumo.foraEstreito)) : null;
   const rotAcao = aberto ? 'Recolher' : 'Ver tudo';
-  limpar(f.bt, ico, acoes, mais, maisEstreito, h('span.cs-ver', rotAcao));
+  const linha = h('span.cs-linha', ico, acoes, dur, mais, maisEstreito, h('span.cs-ver', rotAcao));
+  let progLinha = null;
+  if (resumo.total >= 2 && Array.isArray(resumo.segmentos) && resumo.segmentos.length) {
+    const barraSeg = h('span.cs-barra-seg', { 'aria-hidden': 'true' },
+      resumo.segmentos.map((st) => h(`span.cs-seg.cs-seg-${st}`)),
+    );
+    const contTexto = resumo.falhas > 0
+      ? `${resumo.concluidas}/${resumo.total} · ${resumo.falhas} ${resumo.falhas === 1 ? 'falha' : 'falhas'}`
+      : `${resumo.concluidas} de ${resumo.total}`;
+    progLinha = h('span.cs-prog-linha', barraSeg, h('span.cs-cont-seg', contTexto));
+  }
+  limpar(f.bt, linha, progLinha);
   f.bt.setAttribute('aria-expanded', aberto ? 'true' : 'false');
   const n = resumo.total;
   const quantas = n === 1 ? '1 ação' : `${n} ações`;
-  f.bt.setAttribute('aria-label', `${resumo.rodando ? 'Trabalhando: ' : ''}${partesAria.join(', ')}${resumo.fora ? `, ${textoMais(resumo.fora)}` : ''}. ${rotAcao} (${quantas} neste turno)`);
+  f.bt.setAttribute('aria-label', `${resumo.rodando ? 'Trabalhando: ' : ''}${partesAria.join(', ')}${resumo.duracao ? `, ${resumo.duracao}` : ''}${resumo.fora ? `, ${textoMais(resumo.fora)}` : ''}. ${rotAcao} (${quantas} neste turno)`);
   f.el.classList.toggle('cs-rodando', resumo.rodando);
   f.el.classList.toggle('cs-expandida', aberto);
 }
@@ -208,18 +283,41 @@ export function alternarTurno(c, turno) {
 /** Turnos da conversa com as chamadas e raciocínios de cada um, na ordem. */
 export function turnosDe(itens) {
   const turnos = new Map();
+  const horas = new Map();
   let atual = '';
+  const obterHora = (t) => {
+    let hInfo = horas.get(t);
+    if (!hInfo) {
+      hInfo = { inicioMs: NaN, fimMs: NaN };
+      horas.set(t, hInfo);
+    }
+    return hInfo;
+  };
   for (const it of itens) {
     if (!it) continue;
     if (it.tipo === 'pedido') {
       if (it.turno) atual = String(it.turno);
+      const t = it.turno ? String(it.turno) : atual;
+      const ms = Date.parse(it.hora);
+      if (Number.isFinite(ms)) obterHora(t).inicioMs = ms;
+      continue;
+    }
+    if (it.tipo === 'divisor') {
+      const t = it.turno ? String(it.turno) : atual;
+      const ms = Date.parse(it.hora);
+      if (Number.isFinite(ms)) {
+        obterHora(t).fimMs = ms;
+        const g = turnos.get(t);
+        if (g) g.fimMs = ms;
+      }
       continue;
     }
     if (it.tipo !== 'ferramenta' && it.tipo !== 'raciocinio') continue;
     const t = it.turno ? String(it.turno) : atual;
     let g = turnos.get(t);
     if (!g) {
-      g = { turno: t, itens: [], dados: [], raciocinios: 0 };
+      const hInfo = obterHora(t);
+      g = { turno: t, itens: [], dados: [], raciocinios: 0, inicioMs: hInfo.inicioMs, fimMs: hInfo.fimMs };
       turnos.set(t, g);
     }
     g.itens.push(it);
@@ -261,7 +359,10 @@ export function marcar(c) {
     const rodando = Boolean(c.turnoAtivo) && String(c.turnoAtivo) === g.turno;
     const ultimo = g.itens[g.itens.length - 1];
     const pensandoAgora = rodando && ultimo && ultimo.tipo === 'raciocinio';
-    desenharFaixa(f, resumoTurno(g.dados, { rodando, raciocinios: g.raciocinios, pensandoAgora }), aberto);
+    const duracaoMs = Number.isFinite(g.inicioMs) && Number.isFinite(g.fimMs) && g.fimMs >= g.inicioMs
+      ? g.fimMs - g.inicioMs
+      : NaN;
+    desenharFaixa(f, resumoTurno(g.dados, { rodando, raciocinios: g.raciocinios, pensandoAgora, duracaoMs }), aberto);
   }
   for (const [t, f] of c.cs.faixas) {
     if (!vivos.has(t)) {
