@@ -204,6 +204,12 @@ impl EntradaAgente {
 
     pub fn resolver_grupo_cota(&self, modelo_ou_grupo: Option<&str>) -> String {
         let Some(bruto) = modelo_ou_grupo.map(str::trim).filter(|s| !s.is_empty()) else {
+            let conhecidos = self.grupos_cota_conhecidos();
+            if conhecidos.len() == 1
+                && let Some(unico) = conhecidos.into_iter().next()
+            {
+                return unico;
+            }
             return self
                 .grupos_cota
                 .padrao_desconhecido
@@ -333,7 +339,7 @@ impl CatalogoAgentes {
             return Err((
                 "conta.provedor_desligado",
                 "isolamento_nao_provado",
-                "O isolamento por pasta deste provedor ainda não está comprovado na tabela.",
+                "Login por assinatura para este provedor exige prova de isolamento neste nó antes — ou selecione Chave de API para conectar agora.",
             ));
         }
         Ok(e)

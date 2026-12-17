@@ -32,7 +32,38 @@ async fn roteador_leitura_gravacao_cas_permissao_validacao_e_sincronizacao() {
     assert_eq!(j["ok"], true);
     assert_eq!(j["classe_modo"], "pergunta_sempre");
     assert_eq!(j["etag"], "ro1");
-    assert!(j["roteador"]["modelos_disponiveis"].is_array());
+    let modelos: Vec<String> = j["roteador"]["modelos_disponiveis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(modelos.first().map(String::as_str), Some("jev"));
+    for esperado in [
+        "jev",
+        "haiku",
+        "sonnet",
+        "opus",
+        "gemini-2.5-flash",
+        "gpt-5-mini",
+        "codex/gpt-6-astra",
+        "codex/gpt-6.3-astra",
+        "antigravity/gemini-4-neon",
+        "grok/grok-4.7-build-fast",
+        "deepseek/deepseek-r2",
+        "opencode/auto",
+    ] {
+        assert!(
+            modelos.iter().any(|m| m == esperado),
+            "modelos_disponiveis deve incluir {esperado}; lista={modelos:?}"
+        );
+    }
+    let unicos: std::collections::HashSet<&str> = modelos.iter().map(String::as_str).collect();
+    assert_eq!(
+        unicos.len(),
+        modelos.len(),
+        "modelos_disponiveis não deve conter duplicatas"
+    );
 
     let r_so = com_token(
         amb.porta,
@@ -112,6 +143,99 @@ async fn roteador_leitura_gravacao_cas_permissao_validacao_e_sincronizacao() {
     )
     .await;
     assert_eq!(r_cas.status, 409);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roteador_inclui_modelos_sondados_de_nos_ativos() {
+    let amb = subir().await;
+
+    let no_ativo = servico::canal::No {
+        no: "no-sonda-1".to_owned(),
+        chave_publica: String::new(),
+        impressao_digital: "imp-sonda-1".to_owned(),
+        dono: "ana".to_owned(),
+        autorizados: Vec::new(),
+        estado: "ativo".to_owned(),
+        maquina: "pc-sonda".to_owned(),
+        nome: None,
+        usuario: "motor".to_owned(),
+        motor: None,
+        ultimo_seq: 1,
+        epoca: None,
+        versao_incompativel: false,
+        ultimo_no_estado: Some(json!({
+            "agentes": [
+                {
+                    "agente": "claude",
+                    "modelos": ["claude-custom-probe", { "id": "haiku" }]
+                },
+                {
+                    "agente": "codex",
+                    "modelos": [
+                        "gpt-6.9-probe",
+                        { "id": "gpt-6.8-obj" },
+                        { "modelo": "codex/gpt-6.7-prefixed" },
+                        { "nome": "gpt-6.6-nome" }
+                    ]
+                }
+            ]
+        })),
+        sinal_de_vida: None,
+        criado_em: servico::util::agora(),
+    };
+    let no_revogado = servico::canal::No {
+        no: "no-sonda-rev".to_owned(),
+        estado: "revogado".to_owned(),
+        ultimo_no_estado: Some(json!({
+            "agentes": [
+                { "agente": "grok", "modelos": ["grok-revogado-nao-entra"] }
+            ]
+        })),
+        ..no_ativo.clone()
+    };
+
+    amb.srv
+        .banco
+        .transacao(move |tx| {
+            servico::banco::gravar(tx, servico::banco::NOS, &no_ativo.no.clone(), &no_ativo)?;
+            servico::banco::gravar(
+                tx,
+                servico::banco::NOS,
+                &no_revogado.no.clone(),
+                &no_revogado,
+            )
+        })
+        .unwrap();
+
+    let r = com_token(amb.porta, TOK_ANA, "GET", "/api/v1/config/roteador", None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
+    let modelos: Vec<String> = r.json()["roteador"]["modelos_disponiveis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+
+    for esperado in [
+        "claude-custom-probe",
+        "codex/gpt-6.9-probe",
+        "codex/gpt-6.8-obj",
+        "codex/gpt-6.7-prefixed",
+        "codex/gpt-6.6-nome",
+    ] {
+        assert!(
+            modelos.iter().any(|m| m == esperado),
+            "esperado {esperado} em modelos_disponiveis: {modelos:?}"
+        );
+    }
+    assert!(
+        !modelos
+            .iter()
+            .any(|m| m.contains("grok-revogado-nao-entra")),
+        "nó revogado não deve expor modelos sondados"
+    );
+    let unicos: std::collections::HashSet<&str> = modelos.iter().map(String::as_str).collect();
+    assert_eq!(unicos.len(), modelos.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -281,4 +405,56 @@ async fn ajuda_sugestoes_votos_e_relatos() {
     .await;
     assert_eq!(r_rel.status, 201);
     assert!(r_rel.json()["id"].as_str().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roteador_carregar_config_do_projeto_opt_in_e_padrao_falso() {
+    let amb = subir().await;
+
+    assert!(
+        !servico::config_sistema::carregar_config_do_projeto_ativo(&amb.srv).await,
+        "M-55: padrão deve ser false"
+    );
+    let r0 = com_token(amb.porta, TOK_ANA, "GET", "/api/v1/config/roteador", None).await;
+    assert_eq!(r0.status, 200);
+    assert_eq!(r0.json()["roteador"]["carregar_config_do_projeto"], false);
+
+    let put = json!({
+        "roteador": {
+            "modelo": "sonnet",
+            "incluir_fora_caixa": true,
+            "segundo_plano": false,
+            "carregar_config_do_projeto": true
+        },
+        "classe_modo": "aceita_edicoes",
+        "recuperacao": {
+            "retomar_apos_min": 30,
+            "lembrete_fechamento": false,
+            "contingencia_cota": false
+        },
+        "limites_maquina": [],
+        "etag_base": r0.json()["etag"]
+    });
+    let r_put = com_token(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/roteador",
+        Some(&put),
+    )
+    .await;
+    assert_eq!(
+        r_put.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_put.corpo)
+    );
+    assert!(
+        servico::config_sistema::carregar_config_do_projeto_ativo(&amb.srv).await,
+        "opt-in salvo deveria ativar carregar_config_do_projeto_ativo"
+    );
+
+    let r1 = com_token(amb.porta, TOK_ANA, "GET", "/api/v1/config/roteador", None).await;
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.json()["roteador"]["carregar_config_do_projeto"], true);
 }

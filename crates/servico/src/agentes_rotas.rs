@@ -1228,11 +1228,12 @@ pub async fn criar_conta(
     {
         return Err(erro_campo_invalido("/variante"));
     }
-    let apelido = d["apelido"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| apelido_valido(s))
-        .ok_or_else(|| erro_campo_invalido("/apelido"))?;
+    if let Some(ap_v) = d.get("apelido")
+        && !ap_v.is_null()
+        && !ap_v.is_string()
+    {
+        return Err(erro_campo_invalido("/apelido"));
+    }
     let no_id = d["no_id"]
         .as_str()
         .filter(|s| util::id_valido(s))
@@ -1240,6 +1241,15 @@ pub async fn criar_conta(
 
     // Confere tipo/provedor antes de tocar em nó ou banco (`TC10-10`).
     let pool = srv.banco.pool_nucleo();
+    let apelido = match d.get("apelido").and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if !apelido_valido(s) {
+                return Err(erro_campo_invalido("/apelido"));
+            }
+            s.to_owned()
+        }
+        _ => gerar_apelido_automatico(pool, escopo_conta, &ctx.pessoa, provedor).await,
+    };
     let (prov_desl, prova_ok_no, _) = estado_provedor_no_no(pool, no_id, provedor).await?;
     let entrada =
         match CatalogoAgentes::global().conferir_provedor_e_tipo(provedor, tipo, prova_ok_no) {
@@ -1628,7 +1638,7 @@ pub async fn criar_conta(
         })
         .bind(provedor)
         .bind(&variante)
-        .bind(apelido)
+        .bind(&apelido)
         .bind(quem_usa)
         .bind(&chave_id)
         .bind(&ctx.pessoa)
@@ -7404,4 +7414,54 @@ pub async fn listar_modelos_conta(
             "nos": nos_out,
         }),
     ))
+}
+
+async fn gerar_apelido_automatico(
+    pool: &SqlitePool,
+    escopo_conta: &str,
+    pessoa: &str,
+    provedor: &str,
+) -> String {
+    let existentes: Vec<String> = sqlx::query_scalar(
+        "SELECT apelido FROM agentes_contas \
+          WHERE provedor = ?1 \
+            AND escopo_conta = ?2 \
+            AND (escopo_conta = 'time' OR dono_pessoa = ?3) \
+            AND ciclo != 'removida'",
+    )
+    .bind(provedor)
+    .bind(escopo_conta)
+    .bind(pessoa)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let usados: std::collections::HashSet<String> = existentes
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let mut n = existentes.len() + 1;
+    loop {
+        let cand = format!("{provedor} {n}");
+        if !usados.contains(&cand.to_ascii_lowercase()) && apelido_valido(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod testes_apelido {
+    use super::*;
+
+    #[tokio::test]
+    async fn gera_apelido_numerado_automatico_sem_colisao() {
+        let dir = tempfile::tempdir().unwrap();
+        let bancos = nucleo_fundacao::esquema::abrir_conjunto_bancos(dir.path())
+            .await
+            .unwrap();
+        let pool = &bancos.nucleo.pool;
+        let a1 = gerar_apelido_automatico(pool, "pessoal", "ana@exemplo.com", "claude").await;
+        assert_eq!(a1, "claude 1");
+    }
 }

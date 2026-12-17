@@ -6,9 +6,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nucleo_mcp::mcp::{
-    DefinicaoFerramentaMcp, catalogo_26_ferramentas, catalogo_ferramentas_colab,
-    catalogo_ferramentas_ideias, catalogo_ferramentas_muse, catalogo_ferramentas_proxies,
-    catalogo_ferramentas_regras, catalogo_ferramentas_servidores,
+    DefinicaoFerramentaMcp, catalogo_26_ferramentas, catalogo_ferramentas_banco_ler,
+    catalogo_ferramentas_colab, catalogo_ferramentas_ideias, catalogo_ferramentas_muse,
+    catalogo_ferramentas_proxies, catalogo_ferramentas_regras, catalogo_ferramentas_servidores,
     catalogo_ferramentas_shell_rapido,
 };
 use serde_json::Value;
@@ -52,6 +52,7 @@ fn todas() -> Vec<DefinicaoFerramentaMcp> {
     v.extend(catalogo_ferramentas_shell_rapido(p));
     v.extend(catalogo_ferramentas_ideias(p));
     v.extend(catalogo_ferramentas_proxies(p));
+    v.extend(catalogo_ferramentas_banco_ler(p));
     v.extend(catalogo_ferramentas_muse(p));
     v.extend(catalogo_ferramentas_servidores(p));
     v

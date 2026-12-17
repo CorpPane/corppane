@@ -93,6 +93,7 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/itens/{id}/entregue", post(post_marcar_entregue))
         .route("/conversas/conferir-todas", post(post_conferir_todas))
         .route("/conversas/{id}/mudar", post(post_mudar_conversa))
+        .route("/conversas/{id}/concluir", post(post_concluir_conversa))
         .route("/duvidas/{id}/responder", post(post_responder_duvida))
         .route("/duvidas/{id}/reabrir", post(post_reabrir_duvida))
         .route("/duvidas/{id}/descartar", post(post_descartar_duvida))
@@ -1247,6 +1248,41 @@ async fn post_mudar_conversa(
         .await
         .map_err(recusa_para_erro)?;
     ok_json(json!({ "ok": true }))
+}
+
+async fn post_concluir_conversa(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<i64>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    autorizar_objeto(&st, &ch, ObjetoOrq::Conversa, id, true).await?;
+    let pessoa = ch.como_pessoa_agenda();
+    let email = pessoa.email.trim().to_ascii_lowercase();
+    let ent = EntradaMudarConversa {
+        area: None,
+        fora: None,
+        concluir: true,
+        visto: true,
+    };
+    st.nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?
+        .mudar_conversa(&pessoa, id, &ent, agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    sqlx::query("UPDATE conversas SET pede_subir = '' WHERE id = ?1 AND email = ?2")
+        .bind(id)
+        .bind(&email)
+        .execute(st.nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("Falha ao limpar pede_subir: {e}")))?;
+    st.nucleo.situacao.emitir_da_conversa(id).await;
+    ok_json(json!({ "ok": true, "conversa_id": id, "situacao": "concluida" }))
 }
 
 async fn post_responder_duvida(

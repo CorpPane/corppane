@@ -886,6 +886,12 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         || texto.contains("usage limit reached")
         || texto.contains("quota exceeded")
         || texto.contains("resource_exhausted")
+        || texto.contains("you've hit your")
+        || (texto.contains("hit your ") && texto.contains(" limit"))
+        || texto.contains("switch to another model")
+        || texto.contains("out of extra usage")
+        || texto.contains("credit balance is too low")
+        || texto.contains("rate limit exceeded")
     {
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
             tipo: "limitado",
@@ -936,7 +942,10 @@ struct PerguntaViva {
 }
 
 /// Identificador de regra de auditoria para auto-aprovação estrita da memória do Claude.
+/// Auto-aprovação segura de escrita exclusivamente na memória privada do Claude.
 pub const REGRA_MEMORIA_CLAUDE: &str = "memoria_claude_auto_aprovada";
+/// Auto-aprovação segura de leitura para ferramentas MCP internas do Orquestrador.
+pub const REGRA_MCP_ORQUESTRADOR_LEITURA: &str = "mcp_orquestrador_leitura_auto_aprovada";
 /// Leo: pedido de permissão aprovado pelo motor numa sessão no modo sem permissão.
 pub const REGRA_SEM_PERMISSAO: &str = "sem_permissao_aprovado_pelo_motor";
 
@@ -1359,6 +1368,59 @@ pub fn avaliar_auto_aprovacao_memoria_claude(
         }
     }
     Some((permitir.id.clone(), validados))
+}
+
+fn extrair_nome_orq_leitura(cru: &str) -> Option<&str> {
+    let limpo = cru.trim();
+    if let Some(rest) = limpo.strip_prefix("mcp_orquestrador_") {
+        return Some(rest);
+    }
+    if let Some(rest) = limpo.strip_prefix("mcp__orquestrador__") {
+        return Some(rest);
+    }
+    if limpo.starts_with("orq_") {
+        return Some(limpo);
+    }
+    None
+}
+
+/// Auto-aprova ferramentas MCP internas do próprio CorpPane (`mcp_orquestrador_orq_*`) que sejam
+/// estritamente de leitura, evitando bloqueio manual com expiração (`Encerrado: Prazo vencido`).
+pub fn avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+    ferramenta_nome: &str,
+    params_crus: &str,
+    opcoes: &[acp::Opcao],
+) -> Option<(String, String)> {
+    let canonico = extrair_nome_orq_leitura(ferramenta_nome)?;
+    let permitido = matches!(
+        canonico,
+        "orq_regras"
+            | "orq_conversas"
+            | "orq_ler"
+            | "orq_banco_ler"
+            | "orq_contexto"
+            | "orq_status"
+            | "orq_wiki_ler"
+            | "orq_memoria_ler"
+            | "orq_equipe"
+    ) || (canonico == "orq_ideias" && {
+        serde_json::from_str::<Value>(params_crus)
+            .ok()
+            .and_then(|v| {
+                v.get("acao")
+                    .or_else(|| v.pointer("/args/acao"))
+                    .and_then(Value::as_str)
+                    .map(|s| matches!(s.trim(), "listar" | "contexto"))
+            })
+            .unwrap_or(false)
+    });
+    if !permitido {
+        return None;
+    }
+    let permitir = opcoes
+        .iter()
+        .find(|o| o.tipo == Some(TipoOpcao::PermitirUmaVez))?;
+    Some((permitir.id.clone(), canonico.to_owned()))
 }
 
 /// P-22: se "permitir sempre" num pedido de escrita pode valer como troca
@@ -8452,6 +8514,45 @@ impl Sessao {
                     evs.extend(self.mudar_estado("esperando_permissao"));
                 }
             }
+        } else if let Some((opcao_id, canonico_mcp)) =
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(&titulo, &p.params_crus, &opcoes)
+        {
+            let d = json!({
+                "pedido": pedido,
+                "motivo": "respondida",
+                "opcao": opcao_id,
+                "tipo_opcao": "permitir_uma_vez",
+                "quem": "motor",
+                "regra": REGRA_MCP_ORQUESTRADOR_LEITURA,
+            });
+            let resp_ag = ag
+                .responder_permissao(&id, &opcao_id, Some(d.clone()))
+                .await;
+            match resp_ag {
+                Ok(None) => {
+                    if let Some(ref mut mq) = self.maquina {
+                        mq.ao_interacao_encerrada(false, std::time::Instant::now());
+                    }
+                    reg["estado"] = json!("respondida");
+                    reg["regra"] = json!(REGRA_MCP_ORQUESTRADOR_LEITURA);
+                    reg["ferramenta_orq"] = json!(canonico_mcp);
+                    evs.push(self.ev("permissao.encerrada", d));
+                }
+                Ok(Some("ja_respondida")) => {}
+                Ok(Some(_)) | Err(_) => {
+                    self.perms.insert(
+                        pedido.clone(),
+                        PermViva {
+                            id_rpc: id,
+                            chamada,
+                            opcoes,
+                            vence: Instant::now() + prazo,
+                            tipo,
+                        },
+                    );
+                    evs.extend(self.mudar_estado("esperando_permissao"));
+                }
+            }
         } else {
             self.perms.insert(
                 pedido.clone(),
@@ -9708,6 +9809,67 @@ mod testes {
             }),
             None
         );
+
+        // Erro real de limite de modelo/plano (ex.: "You've hit your Fable limit...").
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "Internal error: You've hit your Fable limit · resets Dec 19, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage, to continue.".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado",
+                motivo_parada: "limite_grupo",
+            })
+        );
+    }
+
+    #[test]
+    fn auto_aprova_mcp_orquestrador_somente_leitura() {
+        let opcoes = vec![
+            acp::Opcao {
+                id: "allow".into(),
+                nome: "Allow".into(),
+                tipo: Some(TipoOpcao::PermitirUmaVez),
+            },
+            acp::Opcao {
+                id: "deny".into(),
+                nome: "Deny".into(),
+                tipo: Some(TipoOpcao::NegarUmaVez),
+            },
+        ];
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "mcp_orquestrador_orq_regras",
+                r#"{"toolSummary":"Ler regras nucleo do Orquestrador"}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_regras".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "mcp_orquestrador_orq_ideias",
+                r#"{"acao":"listar"}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_ideias".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "mcp_orquestrador_orq_mandar",
+                "{}",
+                &opcoes,
+            ),
+            None
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "mcp_orquestrador_orq_ideias",
+                r#"{"acao":"propor"}"#,
+                &opcoes,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -10246,10 +10408,11 @@ mod testes {
         );
         let (evs_antes, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
         assert!(
-            !evs_antes
-                .iter()
-                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
-                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
+            !evs_antes.iter().any(|e| e
+                .get("dados")
+                .and_then(|d| d.get("codigo"))
+                .and_then(Value::as_str)
+                == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
             "não deve emitir sessao.chamada_negada_avancou em falha"
         );
 
@@ -10274,10 +10437,11 @@ mod testes {
         );
         let (evs_depois, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
         assert!(
-            evs_depois
-                .iter()
-                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
-                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
+            evs_depois.iter().any(|e| e
+                .get("dados")
+                .and_then(|d| d.get("codigo"))
+                .and_then(Value::as_str)
+                == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
             "deve emitir sessao.chamada_negada_avancou quando avança de verdade"
         );
 

@@ -438,7 +438,22 @@ pub const SQL_EVENTOS_COLAB_GPU: &str = include_str!(concat!(
     arquivo_migracao_colab_gpu_eventos!()
 ));
 
-pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_COLAB_GPU_EVENTOS;
+// Ação `medicao_uso` no CHECK de `agentes_contas_auditoria` em `eventos.db`.
+macro_rules! arquivo_migracao_auditoria_medicao_uso_eventos {
+    () => {
+        "014-agentes-contas-auditoria-medicao-uso.sql"
+    };
+}
+/// Versão (`user_version`) da auditoria com `medicao_uso` em `eventos.db`.
+pub const VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS: u32 = 14;
+pub const NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS: &str =
+    arquivo_migracao_auditoria_medicao_uso_eventos!();
+pub const SQL_EVENTOS_AUDITORIA_MEDICAO_USO: &str = include_str!(concat!(
+    "../migracoes/eventos/",
+    arquivo_migracao_auditoria_medicao_uso_eventos!()
+));
+
+pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS;
 
 // Cofre: modelo do item (`tipo`, `uso`, `alvos_json`, `area_id` em `chaves_cofre`) e concessões de
 // uso por pessoa ou agente (`cofre_concessoes`), M-a de `docs/cofre-e-modo-codigo.md`. Números do
@@ -948,6 +963,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_SINCRONIZACAO_NUVEM_NUCLEO,
     NOME_MIGRACAO_COLAB_GPU_NUCLEO,
     NOME_MIGRACAO_COLAB_GPU_EVENTOS,
+    NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
     NOME_MIGRACAO_CAIXA_ITENS_OPCOES_NUCLEO,
     NOME_MIGRACAO_CONECTORES_PERMITIDAS_NUCLEO,
     NOME_MIGRACAO_PLUGINS_NUCLEO,
@@ -1300,6 +1316,11 @@ pub const MIGRACOES_EVENTOS: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_COLAB_GPU_EVENTOS,
         nome: NOME_MIGRACAO_COLAB_GPU_EVENTOS,
         sql: SQL_EVENTOS_COLAB_GPU,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
+        nome: NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
+        sql: SQL_EVENTOS_AUDITORIA_MEDICAO_USO,
     },
 ];
 
@@ -1671,6 +1692,13 @@ pub const SENTINELAS_EVENTOS: &[SentinelaMigracao] = &[
         "table",
         "colab_auditoria",
     ),
+    // Ação `medicao_uso` no CHECK de `agentes_contas_auditoria` (014).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
+        tipo: "table",
+        nome: "agentes_contas_auditoria",
+        trecho: Some("'medicao_uso'"),
+    },
 ];
 
 pub const MIGRACOES_BUSCA: &[MigracaoSql<'static>] = &[MigracaoSql {

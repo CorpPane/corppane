@@ -71,6 +71,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/sessoes/{sessao}/mensagens"),
     ("POST", "/api/v1/sessoes/{sessao}/parar"),
     ("POST", "/api/v1/sessoes/{sessao}/fechar"),
+    ("POST", "/api/v1/sessoes/{sessao}/concluir"),
     ("GET", "/api/v1/sessoes/{sessao}/fila"),
     ("PATCH", "/api/v1/sessoes/{sessao}/fila/{item}"),
     ("DELETE", "/api/v1/sessoes/{sessao}/fila/{item}"),
@@ -482,6 +483,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     // S1 (`n3a_por_ti.rs`): Por ti › Dúvidas e Envios da N3-A (sobre `duvidas` e `conector_chamadas`).
     ("GET", "/api/v1/por-ti/duvidas"),
     ("POST", "/api/v1/por-ti/duvidas/{id}/responder"),
+    ("POST", "/api/v1/por-ti/duvidas/{id}/descartar"),
     ("GET", "/api/v1/por-ti/envios"),
     ("POST", "/api/v1/por-ti/envios/{id}/responder"),
     // I-2m (`c7_conexoes.rs`): C7 navegadores do nó (perfis, ajudas, sessões CDP) e proxy do computador.
@@ -908,6 +910,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/sessoes/{s}/mensagens", post(mensagens))
         .route("/api/v1/sessoes/{s}/parar", post(parar))
         .route("/api/v1/sessoes/{s}/fechar", post(fechar))
+        .route("/api/v1/sessoes/{s}/concluir", post(concluir_sessao))
         .route("/api/v1/sessoes/{s}/fila", get(fila))
         .route("/api/v1/sessoes/{s}/fila/soltar", post(soltar))
         .route(
@@ -1786,6 +1789,104 @@ async fn fechar(
     b: Bytes,
 ) -> Response {
     comando(srv, c, uri, ident, s, "fechar", b).await
+}
+
+async fn concluir_sessao(
+    State(srv): State<Arc<Srv>>,
+    headers: HeaderMap,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    Path(s): Path<String>,
+) -> Response {
+    let res: Result<Response, ErroApi> = async {
+        crate::i2_comum::exigir_acao(&headers)?;
+        let (ator, nucleo) = crate::i2_comum::exigir_humano(&srv, &ident)?;
+        if cred.escopo_aparelho.as_deref() == Some("leitura") {
+            return Err(ErroApi::novo(
+                403,
+                "auth.aparelho_somente_leitura",
+                "Aparelho com acesso de leitura não pode concluir sessões.",
+                false,
+            ));
+        }
+        let idt = nucleo
+            .areas_srv
+            .resolver_identidade_sync(&ator.pessoa)
+            .map_err(crate::nucleo::recusa_para_erro)?;
+        let email = idt.email.trim().to_ascii_lowercase();
+        let conv_id = match api::sessao_autorizada(&srv, &ator, &s, true).await {
+            Ok(_) => sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&email)
+            .bind(&s)
+            .fetch_optional(nucleo.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao buscar conversa da sessão: {e}")))?
+            .ok_or_else(|| ErroApi::nao_encontrado("Conversa da sessão não encontrada."))?,
+            Err(e) if e.status == 404 => {
+                let (id, area_trab) = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT c.id, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
+                     FROM conversas c LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                     WHERE c.email = ?1 AND c.sessao = ?2 ORDER BY c.id DESC LIMIT 1",
+                )
+                .bind(&email)
+                .bind(&s)
+                .fetch_optional(nucleo.pool_nucleo())
+                .await
+                .map_err(|err| {
+                    ErroApi::interno(&format!("Falha ao buscar conversa da sessão: {err}"))
+                })?
+                .ok_or(e)?;
+                let area_ef = if area_trab.trim().is_empty() {
+                    nucleo.area_casa.as_str()
+                } else {
+                    area_trab.trim()
+                };
+                nucleo.areas_srv.autorizar_ativa(&ator, area_ef, true).await?;
+                id
+            }
+            Err(e) => return Err(e),
+        };
+        let p = nucleo_agenda::agendados::PessoaAgenda {
+            email: email.clone(),
+            nome: ator.nome.clone(),
+            via: "tela".to_owned(),
+            usuario: idt.usuario,
+            eh_ponte: false,
+        };
+        let ent = nucleo_regras::regras::EntradaMudarConversa {
+            area: None,
+            fora: None,
+            concluir: true,
+            visto: true,
+        };
+        nucleo
+            .regras_vivas()
+            .await
+            .map_err(crate::nucleo::recusa_para_erro)?
+            .mudar_conversa(&p, conv_id, &ent, crate::i2_comum::agora_ms())
+            .await
+            .map_err(crate::nucleo::recusa_para_erro)?;
+        sqlx::query("UPDATE conversas SET pede_subir = '' WHERE id = ?1 AND email = ?2")
+            .bind(conv_id)
+            .bind(&email)
+            .execute(nucleo.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao limpar pede_subir: {e}")))?;
+        nucleo.situacao.emitir_da_conversa(conv_id).await;
+        crate::nucleo::ok_json(json!({
+            "ok": true,
+            "conversa_id": conv_id,
+            "sessao": s,
+            "situacao": "concluida",
+        }))
+    }
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
 }
 
 // ------------------------------------------------------------ fila (C-23)

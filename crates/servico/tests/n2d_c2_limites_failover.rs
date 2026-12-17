@@ -4950,3 +4950,109 @@ async fn estrategia_fila_renova_primeiro_abertura_failover_e_api() {
         "abertura com ordem_fila deve respeitar a posição 1 da fila"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_fable_limitado_modelo_sem_reserva_troca_e_retoma() {
+    let amb = Ambiente::novo().await;
+    let comandos_no = amb
+        .registrar_no(
+            "no-fable",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            |nome, dados| match nome {
+                "sessao.abrir" => json!({ "sessao": "s-fable-1" }),
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_claude_fable",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude 1",
+        "dono",
+        "no-fable",
+        "p-claude-1",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 1, 'troca-1', ?1, 'etag-fable-1', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let r_ab = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-fable",
+            "agente": "claude",
+            "conta_id": "ct_claude_fable",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "automatico" },
+            "modelo": "claude-fable"
+        })),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
+
+    amb.emitir_evento(
+        "no-fable",
+        json!({
+            "nome": "limite",
+            "sessao": "s-fable-1",
+            "dados": {
+                "perfil": "p-claude-1",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "claude-fable",
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut achou_retomada = false;
+    for _ in 0..100 {
+        let log = comandos_no.lock().unwrap();
+        let definiu = log.iter().any(|c| {
+            c["nome"] == "sessao.definir"
+                && c["dados"]["sessao"] == "s-fable-1"
+                && c["dados"]["modelo"] == "claude-sonnet-4-6"
+        });
+        let soltou = log
+            .iter()
+            .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fable-1");
+        let enviou = log.iter().any(|c| {
+            c["nome"] == "sessao.enviar"
+                && c["dados"]["sessao"] == "s-fable-1"
+                && c["dados"]["origem"] == "aplicativo"
+        });
+        if definiu && soltou && enviou {
+            achou_retomada = true;
+            break;
+        }
+        drop(log);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        achou_retomada,
+        "failover Fable sem reserva deve trocar para modelo fallback e retomar o turno: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+}

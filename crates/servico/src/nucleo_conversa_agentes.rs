@@ -306,14 +306,29 @@ impl FerramentasConversa {
         ctx: &ContextoChamadaMcp,
         args: &Value,
     ) -> Result<(ConversaResumo, String), Recusa> {
-        let id = args
-            .get("conversa")
-            .and_then(Value::as_i64)
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Recusa::entrada_invalida("Informe o número da conversa alvo."))?;
+        let email = ctx.email.trim().to_ascii_lowercase();
+        let ident = extrair_identificador_conversa(args).ok_or_else(|| {
+            Recusa::entrada_invalida("Informe o número da conversa alvo ou o UUID/URL em `sessao`.")
+        })?;
+        let id = match ident {
+            AlvoConversa::Id(n) => n,
+            AlvoConversa::Sessao(ref uuid) => sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&email)
+            .bind(uuid)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(erro_banco)?
+            .ok_or_else(|| {
+                Recusa::nao_encontrado(
+                    "Essa sessão não pertence a uma conversa da Caixa ao alcance.",
+                )
+            })?,
+        };
         let alvo = self
             .equipe
-            .conversa_do_chat(&ctx.email.trim().to_ascii_lowercase(), id)
+            .conversa_do_chat(&email, id)
             .await
             .map_err(|_| {
                 Recusa::nao_encontrado(
@@ -338,6 +353,40 @@ impl FerramentasConversa {
 
     async fn ler(&self, ctx: &ContextoChamadaMcp, args: &Value) -> Result<String, Recusa> {
         let origem = self.origem(ctx).await?;
+        let ident = extrair_identificador_conversa(args).ok_or_else(|| {
+            Recusa::entrada_invalida("Informe o número da conversa alvo ou o UUID/URL em `sessao`.")
+        })?;
+        if let AlvoConversa::Sessao(ref uuid) = ident {
+            if origem.sessao.as_deref() == Some(uuid.as_str()) {
+                return Err(Recusa::entrada_invalida("Essa é esta própria conversa."));
+            }
+            let cid_opt: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&origem.email)
+            .bind(uuid)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(erro_banco)?;
+            if cid_opt.is_none() {
+                // Sessão direta criada na tela sem linha em `conversas`: lê direto pelo motor, que
+                // valida titularidade e área via `sessao_autorizada`.
+                let motor = self.motor()?;
+                let ultima = motor.ler_subchat(&origem.email, uuid).await?;
+                let ultima = cortar_chars(&ultima, MAX_LER_CHARS, true);
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "conversa": Value::Null,
+                    "sessao": uuid,
+                    "titulo": "(sessão direta sem linha na Caixa)",
+                    "ultima_resposta": if ultima.is_empty() {
+                        "(ainda sem resposta do agente)".to_owned()
+                    } else {
+                        ultima
+                    },
+                }))
+                .unwrap_or_else(|_| "{}".to_owned()));
+            }
+        }
         let (alvo, sessao) = self.alvo(ctx, args).await?;
         if alvo.id == origem.id {
             return Err(Recusa::entrada_invalida("Essa é esta própria conversa."));
@@ -357,6 +406,7 @@ impl FerramentasConversa {
         let ultima = cortar_chars(&ultima, MAX_LER_CHARS, true);
         Ok(serde_json::to_string_pretty(&json!({
             "conversa": alvo.id,
+            "sessao": sessao,
             "titulo": alvo.titulo,
             "situacao": alvo.situacao,
             "resumo": resumo,
@@ -500,6 +550,14 @@ impl FerramentasConversa {
                     "nascendo"
                 },
             });
+            if let Some(s) = r
+                .try_get::<Option<String>, _>("sessao")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+            {
+                v["sessao"] = json!(s);
+            }
             for k in ["area", "situacao"] {
                 let s: String = r.try_get(k).unwrap_or_default();
                 if !s.is_empty() {
@@ -534,7 +592,11 @@ impl FerramentasConversa {
             .take(MAX_LISTA)
             .collect();
         let mut saida = json!({
-            "esta": {"conversa": eu.id, "titulo": if eu.titulo.is_empty() { "(sem título)".to_owned() } else { eu.titulo.clone() }},
+            "esta": {
+                "conversa": eu.id,
+                "sessao": eu.sessao,
+                "titulo": if eu.titulo.is_empty() { "(sem título)".to_owned() } else { eu.titulo.clone() }
+            },
             "mae": mae,
             "subchats": filhas.iter().map(|r| linha(r)).collect::<Vec<_>>(),
         });
@@ -567,9 +629,14 @@ impl FerramentasConversa {
                         && Some(id) != eu.mae_id
                         && !filhas.iter().any(|f| id_de(f) == id)
                         && (busca.is_empty() || {
-                            let campos = ["titulo", "area", "resumo"]
+                            let campos = ["titulo", "area", "resumo", "sessao"]
                                 .iter()
-                                .map(|k| r.try_get::<String, _>(*k).unwrap_or_default())
+                                .map(|k| {
+                                    r.try_get::<Option<String>, _>(*k)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default()
+                                })
                                 .collect::<Vec<_>>()
                                 .join(" ")
                                 .to_lowercase();
@@ -582,5 +649,88 @@ impl FerramentasConversa {
             saida["outras"] = json!(outras);
         }
         Ok(serde_json::to_string_pretty(&saida).unwrap_or_else(|_| "{}".to_owned()))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AlvoConversa {
+    Id(i64),
+    Sessao(String),
+}
+
+fn extrair_uuid_sessao(cru: &str) -> Option<String> {
+    let t = cru.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let sem_query = t
+        .split(&['?', '#'][..])
+        .next()
+        .unwrap_or(t)
+        .trim_end_matches('/');
+    let candidato = if let Some((_, ult)) = sem_query.rsplit_once("/sessoes/") {
+        ult.split('/').next().unwrap_or("")
+    } else {
+        sem_query
+    }
+    .trim();
+    if !candidato.is_empty() && crate::util::id_valido(candidato) {
+        Some(candidato.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extrair_identificador_conversa(args: &Value) -> Option<AlvoConversa> {
+    if let Some(c) = args.get("conversa") {
+        if let Some(n) = c.as_i64().filter(|n| *n > 0) {
+            return Some(AlvoConversa::Id(n));
+        }
+        if let Some(s) = c.as_str() {
+            let t = s.trim();
+            if let Ok(n) = t.parse::<i64>()
+                && n > 0
+            {
+                return Some(AlvoConversa::Id(n));
+            }
+            if let Some(u) = extrair_uuid_sessao(t) {
+                return Some(AlvoConversa::Sessao(u));
+            }
+        }
+    }
+    args.get("sessao")
+        .and_then(Value::as_str)
+        .and_then(extrair_uuid_sessao)
+        .map(AlvoConversa::Sessao)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn extrai_numero_uuid_ou_url_sessoes() {
+        assert_eq!(
+            extrair_identificador_conversa(&json!({ "conversa": 3717 })),
+            Some(AlvoConversa::Id(3717))
+        );
+        assert_eq!(
+            extrair_identificador_conversa(&json!({
+                "sessao": "https://corppane.nerdofertas.com/sessoes/96378979-ed74-41d2-9a80-21bdabe583dd"
+            })),
+            Some(AlvoConversa::Sessao(
+                "96378979-ed74-41d2-9a80-21bdabe583dd".to_owned()
+            ))
+        );
+        assert_eq!(
+            extrair_identificador_conversa(&json!({
+                "conversa": "96378979-ed74-41d2-9a80-21bdabe583dd"
+            })),
+            Some(AlvoConversa::Sessao(
+                "96378979-ed74-41d2-9a80-21bdabe583dd".to_owned()
+            ))
+        );
+        assert_eq!(extrair_identificador_conversa(&json!({})), None);
     }
 }

@@ -4914,7 +4914,8 @@ impl ServicoRegras {
         Ok(())
     }
 
-    /// **R18:** Descarta dúvida (bloqueia `409` para `modo='executar'` já `respondida`, CAS estrito).
+    /// **R18:** Descarta dúvida (bloqueia `409` para `modo='executar'` já `respondida` quando
+    /// recente em conversa ativa, CAS estrito).
     pub async fn descartar_duvida(&self, p: &PessoaAgenda, id: i64, t: i64) -> Result<(), Recusa> {
         if !p.tela_com_login() {
             return Err(Recusa::proibido("Descartar dúvida exige tela autenticada."));
@@ -4925,9 +4926,21 @@ impl ServicoRegras {
             return Err(Recusa::conflito("Essa dúvida já foi respondida."));
         }
         if duv.modo == "executar" && duv.estado == "respondida" {
-            return Err(Recusa::conflito(
-                "A rotina já recebeu essa resposta e pode estar agindo. Espere o resultado ou reabra antes.",
-            ));
+            let ref_ms = duv.respondida_em.unwrap_or(duv.criado_em);
+            let antiga = t.saturating_sub(ref_ms) > 300_000;
+            let conversa_encerrada = if duv.conversa_id <= 0 {
+                true
+            } else {
+                match self.uma_conversa(&email, duv.conversa_id).await? {
+                    Some(c) => !c.aberta || c.estado == "arquivada" || c.situacao == "concluida",
+                    None => true,
+                }
+            };
+            if !antiga && !conversa_encerrada {
+                return Err(Recusa::conflito(
+                    "A rotina já recebeu essa resposta e pode estar agindo. Espere o resultado ou reabra antes.",
+                ));
+            }
         }
         let cas = sqlx::query(
             "UPDATE duvidas SET estado = 'descartada' WHERE id = ? AND email = ? AND estado = ?",

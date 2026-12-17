@@ -2240,9 +2240,11 @@ impl ServicoConectores {
             return Err(Recusa::entrada_invalida("funcionarioId inválido."));
         }
         let nivel_str = entrada.nivel.trim();
-        if !nivel_str.is_empty() && NivelConector::parsear(nivel_str).is_none() {
+        let apagar_vinculo =
+            nivel_str.is_empty() || (nivel_str == "nao" && entrada.funcionario_id == 0);
+        if !apagar_vinculo && nivel_str != "nao" && NivelConector::parsear(nivel_str).is_none() {
             return Err(Recusa::entrada_invalida(
-                "Nível inválido (use '', 'leitura', 'aprovar' ou 'livre').",
+                "Nível inválido (use '', 'nao', 'leitura', 'aprovar' ou 'livre').",
             ));
         }
         if entrada.permitidas.len() > 200 {
@@ -2294,7 +2296,7 @@ impl ServicoConectores {
             }
         }
 
-        if nivel_str.is_empty() {
+        if apagar_vinculo {
             sqlx::query(
                 "DELETE FROM conectores_funcionario WHERE conector_id = ? AND funcionario_id = ?",
             )
@@ -2305,8 +2307,10 @@ impl ServicoConectores {
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         } else {
             // Mantendo: o UPDATE regrava a própria coluna (`permitidas = permitidas`) e o vínculo
-            // novo nasce com `["*"]`.
-            let perm_json = if manter_permitidas {
+            // novo nasce com `["*"]`. Override explícito `nao` zera `permitidas`.
+            let perm_json = if nivel_str == "nao" {
+                "[]".to_owned()
+            } else if manter_permitidas {
                 "[\"*\"]".to_owned()
             } else {
                 serde_json::to_string(&perm_unicas)
@@ -2353,7 +2357,7 @@ impl ServicoConectores {
         } else {
             format!("@{}", quem.slug)
         };
-        let extra = if !nivel_str.is_empty() && !perm_unicas.is_empty() {
+        let extra = if !apagar_vinculo && nivel_str != "nao" && !perm_unicas.is_empty() {
             format!(" · {} permitida(s)", perm_unicas.len())
         } else {
             String::new()
@@ -2365,7 +2369,7 @@ impl ServicoConectores {
             &id.to_string(),
             &format!(
                 "{slug_conector} · {quem_txt} · {}{extra}",
-                if nivel_str.is_empty() {
+                if apagar_vinculo || nivel_str == "nao" {
                     "não usa"
                 } else {
                     nivel_str
@@ -2399,15 +2403,28 @@ impl ServicoConectores {
             })?;
         let c = linha_conector(&row)?;
 
-        let vinc_row = sqlx::query(
-            "SELECT conector_id, funcionario_id, nivel, permitidas \
-             FROM conectores_funcionario WHERE conector_id = ? AND funcionario_id = ?",
-        )
-        .bind(c.id)
-        .bind(funcionario_id)
-        .fetch_optional(&self.pool_nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let vinc_row = if funcionario_id > 0 {
+            sqlx::query(
+                "SELECT conector_id, funcionario_id, nivel, permitidas \
+                 FROM conectores_funcionario \
+                 WHERE conector_id = ? AND funcionario_id IN (?, 0) \
+                 ORDER BY funcionario_id DESC LIMIT 1",
+            )
+            .bind(c.id)
+            .bind(funcionario_id)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+        } else {
+            sqlx::query(
+                "SELECT conector_id, funcionario_id, nivel, permitidas \
+                 FROM conectores_funcionario WHERE conector_id = ? AND funcionario_id = 0",
+            )
+            .bind(c.id)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+        };
 
         let Some(vr) = vinc_row else {
             return Err(Recusa::proibido(format!(
@@ -2574,21 +2591,42 @@ impl ServicoConectores {
         &self,
         funcionario_id: i64,
     ) -> Result<Vec<(ConectorLinha, VinculoLinha, NivelConector)>, Recusa> {
-        let rows = sqlx::query(
-            "SELECT c.*, v.conector_id AS v_cid, v.funcionario_id AS v_fid, \
-                    v.nivel AS v_nivel, v.permitidas AS v_permitidas \
-             FROM conectores_funcionario v \
-             INNER JOIN conectores c ON c.id = v.conector_id \
-             WHERE v.funcionario_id = ? \
-             ORDER BY c.slug ASC",
-        )
-        .bind(funcionario_id)
-        .fetch_all(&self.pool_nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let rows = if funcionario_id > 0 {
+            sqlx::query(
+                "SELECT c.*, v.conector_id AS v_cid, v.funcionario_id AS v_fid, \
+                        v.nivel AS v_nivel, v.permitidas AS v_permitidas \
+                 FROM conectores_funcionario v \
+                 INNER JOIN conectores c ON c.id = v.conector_id \
+                 WHERE v.funcionario_id IN (?, 0) \
+                 ORDER BY c.slug ASC, v.funcionario_id DESC",
+            )
+            .bind(funcionario_id)
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+        } else {
+            sqlx::query(
+                "SELECT c.*, v.conector_id AS v_cid, v.funcionario_id AS v_fid, \
+                        v.nivel AS v_nivel, v.permitidas AS v_permitidas \
+                 FROM conectores_funcionario v \
+                 INNER JOIN conectores c ON c.id = v.conector_id \
+                 WHERE v.funcionario_id = 0 \
+                 ORDER BY c.slug ASC",
+            )
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+        };
 
         let mut out = Vec::with_capacity(rows.len());
+        let mut vistos: HashSet<i64> = HashSet::new();
         for r in &rows {
+            let v_cid: i64 = r
+                .try_get("v_cid")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if !vistos.insert(v_cid) {
+                continue;
+            }
             let nivel_s: String = r
                 .try_get("v_nivel")
                 .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -2597,9 +2635,7 @@ impl ServicoConectores {
             };
             let c = linha_conector(r)?;
             let v = VinculoLinha {
-                conector_id: r
-                    .try_get("v_cid")
-                    .map_err(|e| Recusa::erro_interno(e.to_string()))?,
+                conector_id: v_cid,
                 funcionario_id: r
                     .try_get("v_fid")
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?,

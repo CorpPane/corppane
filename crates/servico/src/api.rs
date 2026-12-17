@@ -1925,6 +1925,14 @@ pub(crate) async fn abrir_sessao_com(
     if let Some(ar) = &area {
         prender_pasta_distribuida(&srv, &a, &no, ar, &mut dados).await?;
     }
+    if dados
+        .get("carregar_config_do_projeto")
+        .is_none_or(Value::is_null)
+        && area.is_some()
+        && crate::config_sistema::carregar_config_do_projeto_ativo(&srv).await
+    {
+        dados["carregar_config_do_projeto"] = json!(true);
+    }
     // C10-21 / EP10-09 / C12-04.3: resolução determinística de conta (ou validação de conta_id/perfil).
     let conta_id_pedida = match d.get("conta_id").filter(|x| !x.is_null()) {
         Some(v) => {

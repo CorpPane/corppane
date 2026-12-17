@@ -332,9 +332,26 @@ fn identidade_aberta(_: &File) -> Option<(u64, u64)> {
 
 /// O caminho do soquete gravado no descritor não existe mais (nem como link)?
 fn soquete_sumiu(caminho: &str) -> bool {
-    !caminho.is_empty()
-        && std::fs::symlink_metadata(caminho)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    if caminho.is_empty() {
+        return false;
+    }
+    let p = Path::new(caminho);
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            true
+        }
+        Err(_) => !p.exists(),
+    }
+}
+
+fn erro_soquete_inexistente(msg: &str) -> bool {
+    msg.contains("os error 2") || msg.contains("No such file or directory")
 }
 
 /// O soquete que este anfitrião criou sumiu do caminho, ou outro tomou o lugar
@@ -2362,7 +2379,7 @@ pub async fn adotar(
                     // em "inacessível". O de agora sai sozinho em segundos; o de uma versão
                     // anterior não sabe. Encerra o órfão (marca da sessão conferida) e segue
                     // como morto, para o caminho M-58 subir um novo.
-                    if soquete_sumiu(&desc.soquete) {
+                    if soquete_sumiu(&desc.soquete) || erro_soquete_inexistente(&m) {
                         if processo::e_da_sessao(desc.pid_agente, &dono.sessao) {
                             processo::matar_arvore(desc.pid_agente);
                         }
@@ -2397,7 +2414,21 @@ pub async fn adotar(
 pub fn tem_anfitriao_vivo(pastas: &Pastas, sessao: &str) -> bool {
     match ler_descritor(pastas, sessao) {
         Ok(None) => false,
-        Ok(Some(desc)) => e_anfitriao_da_sessao(desc.pid_anfitriao, sessao),
+        Ok(Some(desc)) => {
+            if !e_anfitriao_da_sessao(desc.pid_anfitriao, sessao) {
+                return false;
+            }
+            if soquete_sumiu(&desc.soquete) {
+                // Soquete sumiu com processo órfão vivo: não impede novo anfitrião nem trava Retentar.
+                if processo::e_da_sessao(desc.pid_agente, sessao) {
+                    processo::matar_arvore(desc.pid_agente);
+                }
+                processo::matar_arvore(desc.pid_anfitriao);
+                remover_artefatos(pastas, sessao);
+                return false;
+            }
+            true
+        }
         // Descritor ilegível: o processo (se houver) é achado pela marca no
         // ambiente, e um descritor corrompido não trava a sessão para sempre.
         Err(_) => algum_anfitriao_vivo(sessao),

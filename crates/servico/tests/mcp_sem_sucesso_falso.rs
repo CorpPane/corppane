@@ -35,6 +35,8 @@ const LIGADAS: &[(&str, &str)] = &[
     ("conectores", "*"),
     ("usar", "*"),
     ("codigo", "*"),
+    ("entregar", "*"),
+    ("computador", "*"),
     //  C3/C7: conversa entre agentes, memória por ação e wiki por ação vão ao domínio.
     ("mandar", "*"),
     ("abrir", "*"),
@@ -216,18 +218,12 @@ async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
     let amb = subir().await;
     // Argumentos que passam na validação do MCP e chegam ao despacho.
     let casos: Vec<(&str, Value)> = vec![
-        (
-            "entregar",
-            json!({ "produto": "nucleo", "repo": "r", "branch": "b", "sha": "abcdef1",
-                    "muda": "m", "alvo": "a", "sobe": "dona" }),
-        ),
         ("subida", json!({ "entrega": 1, "situacao": "no_ar" })),
         (
             "revisar",
             json!({ "entrega": 1, "parecer": "aprovado", "resumo": "ok" }),
         ),
         ("escopo", json!({ "soltar": true })),
-        ("computador", json!({ "acao": "estado" })),
         ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
         ("rotinas", json!({ "acao": "propor", "slug": "x" })),
         ("fiscal_subidas", json!({ "acao": "cobrar" })),
@@ -296,7 +292,7 @@ async fn codigo_chama_as_ferramentas_do_nucleo() {
         &amb,
         "orq_codigo",
         &json!({ "codigo": r#"
-            try { await orq.entregar({ produto: "p", repo: "r", branch: "b", sha: "abcdef1", muda: "m", alvo: "a", sobe: "dona" }); return "FEZ"; }
+            try { await orq.subida({ entrega: 1, situacao: "no_ar" }); return "FEZ"; }
             catch (e) { return "RECUSOU " + String(e && e.message); }
         "# }),
     )
@@ -306,4 +302,66 @@ async fn codigo_chama_as_ferramentas_do_nucleo() {
         texto.contains("RECUSOU") && texto.contains(CODIGO_NAO_IMPLEMENTADA),
         "{texto}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entregar_chega_ao_dominio_e_persiste_entrega() {
+    let amb = subir().await;
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_entregar",
+        &json!({
+            "produto": "nucleo",
+            "repo": "corppane/nucleo",
+            "branch": "fix/entregar-mcp",
+            "sha": "abcdef12",
+            "muda": "Liga orq_entregar no MCP real",
+            "alvo": "producao",
+            "sobe": "dona"
+        }),
+    )
+    .await;
+    assert!(!erro, "orq_entregar falhou: {texto}");
+    let v: Value = serde_json::from_str(&texto).expect("json de orq_entregar");
+    let entrega_id = v["entrega"].as_i64().unwrap_or(0);
+    assert!(entrega_id > 0, "id de entrega ausente: {v}");
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entregas WHERE email = ?1 AND conversa_id = ?2 AND id = ?3",
+    )
+    .bind(EMAIL)
+    .bind(amb.ctx.conversa_id)
+    .bind(entrega_id)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .expect("contar entregas");
+    assert_eq!(total, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn computador_chega_ao_dominio_e_respeita_k07() {
+    let amb = subir().await;
+    let (erro, texto) = chamar(&amb, "orq_computador", &json!({ "acao": "estado" })).await;
+    assert!(!erro, "estado falhou: {texto}");
+    assert!(!texto.contains(CODIGO_NAO_IMPLEMENTADA), "{texto}");
+
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_computador",
+        &json!({ "acao": "criar_site", "nome": "Kiwify", "url": "https://kiwify.com.br" }),
+    )
+    .await;
+    assert!(!erro, "criar_site falhou: {texto}");
+
+    let (erro, texto) = chamar(&amb, "orq_computador", &json!({ "acao": "listar_sites" })).await;
+    assert!(!erro, "listar_sites falhou: {texto}");
+    assert!(texto.contains("kiwify"), "site não apareceu: {texto}");
+
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_computador",
+        &json!({ "acao": "importar_cookies", "site": "kiwify" }),
+    )
+    .await;
+    assert!(erro, "importar_cookies deveria recusar (K07): {texto}");
+    assert!(texto.contains("K07"), "mensagem K07 esperada: {texto}");
 }

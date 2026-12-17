@@ -17,7 +17,7 @@
     clippy::todo
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
@@ -185,6 +185,8 @@ struct RoteadorEstado {
     incluir_fora_caixa: bool,
     #[serde(default = "padrao_true")]
     segundo_plano: bool,
+    #[serde(default)]
+    carregar_config_do_projeto: bool,
     #[serde(default = "classe_modo_padrao")]
     classe_modo: String,
     #[serde(default = "retomar_padrao")]
@@ -205,6 +207,7 @@ impl Default for RoteadorEstado {
             modelo: modelo_padrao(),
             incluir_fora_caixa: false,
             segundo_plano: true,
+            carregar_config_do_projeto: false,
             classe_modo: classe_modo_padrao(),
             retomar_apos_min: retomar_padrao(),
             lembrete_fechamento: true,
@@ -249,6 +252,8 @@ struct CorpoRoteadorInterno {
     modelo: String,
     incluir_fora_caixa: bool,
     segundo_plano: bool,
+    #[serde(default)]
+    carregar_config_do_projeto: bool,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +269,14 @@ struct CorpoRecuperacao {
 struct CorpoLimiteMaquina {
     no_id: String,
     max_sessoes: i64,
+}
+
+/// Opt-in global M-55/P-7: lê se a empresa habilitou `carregar_config_do_projeto`.
+pub async fn carregar_config_do_projeto_ativo(srv: &Srv) -> bool {
+    carregar_roteador_estado(srv)
+        .await
+        .map(|e| e.carregar_config_do_projeto)
+        .unwrap_or(false)
 }
 
 async fn carregar_roteador_estado(srv: &Srv) -> Result<RoteadorEstado, ErroApi> {
@@ -286,10 +299,35 @@ async fn carregar_roteador_estado(srv: &Srv) -> Result<RoteadorEstado, ErroApi> 
 }
 
 async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, ErroApi> {
-    let mut modelos_set = BTreeSet::new();
+    let mut nos: Vec<(String, No)> = srv
+        .banco
+        .listar(NOS)
+        .map_err(|e| ErroApi::interno(&format!("listar nós: {e}")))?;
+    nos.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut modelos_disponiveis = Vec::new();
+    let mut modelos_vistos = HashSet::new();
+    let mut inserir_modelo = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && modelos_vistos.insert(trimmed.to_owned()) {
+            modelos_disponiveis.push(trimmed.to_owned());
+        }
+    };
+
+    inserir_modelo("jev");
     for m in MODELOS_PADRAO_TRIAGEM {
-        modelos_set.insert(m.to_owned());
+        inserir_modelo(m);
     }
+
+    let opcoes_rot = nucleo_regras::fluxo::opcoes_roteador_padrao();
+    for item in opcoes_rot
+        .modelos_roteador
+        .iter()
+        .chain(opcoes_rot.modelos_tarefa.iter())
+    {
+        inserir_modelo(&item.valor);
+    }
+
     if let Ok(linhas) = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT modelo FROM funcionarios WHERE modelo != '' ORDER BY modelo ASC LIMIT 50",
     )
@@ -297,22 +335,67 @@ async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, 
     .await
     {
         for m in linhas {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() {
-                modelos_set.insert(trimmed.to_owned());
+            inserir_modelo(&m);
+        }
+    }
+
+    for (_, no) in &nos {
+        if no.estado != "ativo" {
+            continue;
+        }
+        let Some(agentes) = no
+            .ultimo_no_estado
+            .as_ref()
+            .and_then(|st| st.get("agentes"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for ag in agentes {
+            let agente = ag
+                .get("agente")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if agente.is_empty() {
+                continue;
+            }
+            let Some(modelos) = ag.get("modelos").and_then(Value::as_array) else {
+                continue;
+            };
+            for m in modelos {
+                let id = m
+                    .as_str()
+                    .or_else(|| {
+                        m.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        m.get("modelo")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        m.get("nome")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .map(str::trim)
+                    .unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                if agente != "claude" && !id.contains('/') {
+                    inserir_modelo(&format!("{agente}/{id}"));
+                } else {
+                    inserir_modelo(id);
+                }
             }
         }
     }
-    if !est.modelo.trim().is_empty() {
-        modelos_set.insert(est.modelo.trim().to_owned());
-    }
-    let modelos_disponiveis: Vec<String> = modelos_set.into_iter().collect();
 
-    let mut nos: Vec<(String, No)> = srv
-        .banco
-        .listar(NOS)
-        .map_err(|e| ErroApi::interno(&format!("listar nós: {e}")))?;
-    nos.sort_by(|a, b| a.0.cmp(&b.0));
+    inserir_modelo(&est.modelo);
 
     let mut limites = Vec::new();
     for (id, no) in nos {
@@ -347,6 +430,7 @@ async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, 
             "modelos_disponiveis": modelos_disponiveis,
             "incluir_fora_caixa": est.incluir_fora_caixa,
             "segundo_plano": est.segundo_plano,
+            "carregar_config_do_projeto": est.carregar_config_do_projeto,
         },
         "classe_modo": est.classe_modo,
         "recuperacao": {
@@ -438,6 +522,7 @@ async fn gravar_roteador_interno(
         modelo,
         incluir_fora_caixa: req.roteador.incluir_fora_caixa,
         segundo_plano: req.roteador.segundo_plano,
+        carregar_config_do_projeto: req.roteador.carregar_config_do_projeto,
         classe_modo: req.classe_modo,
         retomar_apos_min: req.recuperacao.retomar_apos_min,
         lembrete_fechamento: req.recuperacao.lembrete_fechamento,

@@ -287,18 +287,45 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         Ok(s) => s,
         Err(_) => return recusar("banco"),
     };
-    // (b) sessão já ativa, com a lista gravada na abertura.
-    let ativa = gravada.as_ref().filter(|s| {
-        s["no"] == no
-            && !matches!(s["estado"].as_str(), Some("fechada" | "erro"))
-            && s.get(CAMPO_SESSAO).is_some()
-    });
-    let (pessoa, provisoria) = if let Some(s) = ativa {
-        let lista: Vec<Pedido> =
-            serde_json::from_value(s[CAMPO_SESSAO].clone()).unwrap_or_default();
+    // (b) sessão ativa neste nó com lista gravada na abertura (ou servidor interno `orquestrador`
+    //     quando o núcleo está ligado; em `erro`, `preparar_retomada_erro` libera para `livre`).
+    let ativa = gravada
+        .as_ref()
+        .filter(|s| s["no"] == no && !matches!(s["estado"].as_str(), Some("fechada" | "erro")));
+    let mut reemissao_orq = false;
+    let (pessoa, provisoria) = if let Some(s) = ativa
+        && let Some(aut) = s.get(CAMPO_SESSAO)
+    {
+        let lista: Vec<Pedido> = serde_json::from_value(aut.clone()).unwrap_or_default();
         if !cobre(&lista, nome, url, &ferramentas) {
             return recusar("fora da lista da sessão");
         }
+        (
+            s["dono_sessao"].as_str().unwrap_or_default().to_owned(),
+            false,
+        )
+    } else if let Some(s) = ativa
+        && nome == SERVIDOR_ORQUESTRADOR
+        && srv.nucleo().is_some()
+        && let Some(alvo) = srv
+            .cfg
+            .servidor_ferramentas
+            .iter()
+            .find(|f| f.nome == SERVIDOR_ORQUESTRADOR && f.url == url)
+    {
+        let permitidas: Vec<String> = srv
+            .nucleo()
+            .map(|n| n.mcp.ferramentas().into_iter().map(|f| f.name).collect())
+            .unwrap_or_default();
+        let pedido_orq = [Pedido {
+            nome: alvo.nome.clone(),
+            url: alvo.url.clone(),
+            ferramentas: permitidas,
+        }];
+        if !cobre(&pedido_orq, nome, url, &ferramentas) {
+            return recusar("fora da lista do orquestrador");
+        }
+        reemissao_orq = true;
         (
             s["dono_sessao"].as_str().unwrap_or_default().to_owned(),
             false,
@@ -361,7 +388,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         banco::gravar(tx, CREDENCIAIS, &resumo_tx, &reg)?;
         banco::auditar(
             tx,
-            &json!({"tipo": "credencial.emitida", "id": cid_tx, "no": no_tx, "sessao": sessao_tx,
+            &json!({"tipo": if reemissao_orq { "credencial.reemitida" } else { "credencial.emitida" }, "id": cid_tx, "no": no_tx, "sessao": sessao_tx,
             "pessoa": pessoa, "servidor_ferramentas": nome_tx, "url": url_tx, "ferramentas": ferramentas,
             "provisoria": provisoria, "expira_em": expira_tx}),
         )

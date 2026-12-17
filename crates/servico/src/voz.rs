@@ -14,7 +14,7 @@
     clippy::todo
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -24,7 +24,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
@@ -54,11 +54,15 @@ fn escopo_tts() -> EscopoCofre {
     EscopoCofre::Time("voz.tts.chave".to_owned())
 }
 
-const TETO_CORPO_CONFIG: usize = 32 * 1024;
+const TETO_CORPO_CONFIG: usize = 128 * 1024;
+const MAX_METODOS_VOZ: usize = 12;
 const TETO_CORPO_FALAR: usize = 32 * 1024;
 const TETO_TEXTO_FALAR: usize = 4000;
 const TETO_RESPOSTA_API_BYTES: usize = 16 * 1024 * 1024;
 const TIMEOUT_REDE_MS: u64 = 45_000;
+
+const CABECALHO_VOZ_PROVEDOR: HeaderName = HeaderName::from_static("x-voz-provedor");
+const CABECALHO_VOZ_FALLBACK: HeaderName = HeaderName::from_static("x-voz-fallback");
 
 const STT_MODOS: [&str; 3] = ["local", "api", "auto"];
 const STT_PROVEDORES: [&str; 7] = [
@@ -207,6 +211,42 @@ fn validar_url_voz(url: &str) -> Result<(), ErroApi> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetodoSttEstado {
+    id: String,
+    #[serde(default)]
+    rotulo: String,
+    provedor: String,
+    #[serde(default)]
+    modelo: String,
+    #[serde(default = "padrao_true")]
+    ativo: bool,
+    #[serde(default)]
+    chave_enc: String,
+    #[serde(default)]
+    chave_sufixo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetodoTtsEstado {
+    id: String,
+    #[serde(default)]
+    rotulo: String,
+    provedor: String,
+    #[serde(default)]
+    modelo: String,
+    #[serde(default)]
+    voz: String,
+    #[serde(default = "vel_padrao")]
+    velocidade: f64,
+    #[serde(default = "padrao_true")]
+    ativo: bool,
+    #[serde(default)]
+    chave_enc: String,
+    #[serde(default)]
+    chave_sufixo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct VozEstado {
     #[serde(default = "stt_modo_padrao")]
     stt_modo: String,
@@ -218,6 +258,8 @@ struct VozEstado {
     stt_chave_enc: String,
     #[serde(default)]
     stt_chave_sufixo: String,
+    #[serde(default)]
+    stt_metodos: Vec<MetodoSttEstado>,
     #[serde(default = "tts_modo_padrao")]
     tts_modo: String,
     #[serde(default = "tts_provedor_padrao")]
@@ -232,6 +274,8 @@ struct VozEstado {
     tts_chave_enc: String,
     #[serde(default)]
     tts_chave_sufixo: String,
+    #[serde(default)]
+    tts_metodos: Vec<MetodoTtsEstado>,
     #[serde(default = "idioma_padrao")]
     idioma: String,
     #[serde(default = "padrao_true")]
@@ -254,6 +298,7 @@ impl Default for VozEstado {
             stt_modelo: String::new(),
             stt_chave_enc: String::new(),
             stt_chave_sufixo: String::new(),
+            stt_metodos: Vec::new(),
             tts_modo: tts_modo_padrao(),
             tts_provedor: tts_provedor_padrao(),
             tts_modelo: String::new(),
@@ -261,6 +306,7 @@ impl Default for VozEstado {
             tts_velocidade: vel_padrao(),
             tts_chave_enc: String::new(),
             tts_chave_sufixo: String::new(),
+            tts_metodos: Vec::new(),
             idioma: idioma_padrao(),
             pontuacao: true,
             vocabulario: true,
@@ -361,10 +407,27 @@ fn sufixo_chave(chave: &str) -> String {
     }
 }
 
+fn tem_stt_api_configurado(est: &VozEstado) -> bool {
+    if !est.stt_metodos.is_empty() {
+        est.stt_metodos
+            .iter()
+            .any(|m| m.ativo && m.provedor != "local" && !m.chave_enc.is_empty())
+    } else {
+        !est.stt_chave_enc.is_empty() && est.stt_provedor != "local"
+    }
+}
+
 fn atualizar_flag_voz_srv(srv: &Srv, est: &VozEstado, existe_config: bool) {
-    let tem_stt_api = !est.stt_chave_enc.is_empty() && est.stt_provedor != "local";
+    let tem_stt_api = tem_stt_api_configurado(est);
+    let tem_local_metodo = est
+        .stt_metodos
+        .iter()
+        .any(|m| m.ativo && m.provedor == "local");
     let ativo = existe_config
-        && (tem_stt_api || est.stt_modo == "local" || srv.cfg.cadernos.c5_ditado.ligado);
+        && (tem_stt_api
+            || est.stt_modo == "local"
+            || (tem_local_metodo && srv.cfg.cadernos.c5_ditado.ligado)
+            || srv.cfg.cadernos.c5_ditado.ligado);
     srv.voz_ativa.store(ativo, Ordering::Relaxed);
 }
 
@@ -387,10 +450,7 @@ pub async fn stt_api_ativo(srv: &Srv) -> bool {
     let Ok((est, existe)) = carregar_voz_estado(srv).await else {
         return false;
     };
-    existe
-        && !est.stt_chave_enc.is_empty()
-        && est.stt_provedor != "local"
-        && matches!(est.stt_modo.as_str(), "api" | "auto")
+    existe && tem_stt_api_configurado(&est) && matches!(est.stt_modo.as_str(), "api" | "auto")
 }
 
 /// True se o admin escolheu `stt.modo == "api"` explicitamente e há chave configurada.
@@ -398,13 +458,13 @@ pub async fn stt_api_preferido(srv: &Srv) -> bool {
     let Ok((est, existe)) = carregar_voz_estado(srv).await else {
         return false;
     };
-    existe && est.stt_modo == "api" && !est.stt_chave_enc.is_empty() && est.stt_provedor != "local"
+    existe && est.stt_modo == "api" && tem_stt_api_configurado(&est)
 }
 
 fn catalogo_provedores_stt() -> Value {
     json!([
         { "id": "local", "nome": "Modelo local no servidor", "precisa_chave": false, "modelo_padrao": "local" },
-        { "id": "assemblyai", "nome": "AssemblyAI", "precisa_chave": true, "modelo_padrao": "best" },
+        { "id": "assemblyai", "nome": "AssemblyAI", "precisa_chave": true, "modelo_padrao": "best", "url_convite": "https://assemblyai.cello.so/b73f5cpgioa" },
         { "id": "elevenlabs", "nome": "ElevenLabs (Scribe)", "precisa_chave": true, "modelo_padrao": "scribe_v1" },
         { "id": "openai", "nome": "OpenAI (Whisper / GPT-4o)", "precisa_chave": true, "modelo_padrao": "whisper-1" },
         { "id": "groq", "nome": "Groq (Whisper Turbo)", "precisa_chave": true, "modelo_padrao": "whisper-large-v3-turbo" },
@@ -422,17 +482,85 @@ fn catalogo_provedores_tts() -> Value {
     ])
 }
 
+fn chave_stt_para_provedor<'a>(est: &'a VozEstado, provedor: &str) -> Option<(&'a str, &'a str)> {
+    if provedor.is_empty() || provedor == "local" || provedor == "navegador" {
+        return None;
+    }
+    if let Some(m) = est
+        .stt_metodos
+        .iter()
+        .find(|m| m.ativo && m.provedor == provedor && !m.chave_enc.is_empty())
+    {
+        return Some((m.chave_enc.as_str(), m.chave_sufixo.as_str()));
+    }
+    if !est.stt_chave_enc.is_empty() && est.stt_provedor == provedor {
+        return Some((est.stt_chave_enc.as_str(), est.stt_chave_sufixo.as_str()));
+    }
+    None
+}
+
 fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
-    let herda_stt = est.tts_chave_enc.is_empty()
-        && !est.stt_chave_enc.is_empty()
-        && est.tts_provedor == est.stt_provedor;
+    let stt_herdado = if est.tts_chave_enc.is_empty() {
+        chave_stt_para_provedor(est, &est.tts_provedor)
+    } else {
+        None
+    };
+    let herda_stt = stt_herdado.is_some();
     let tts_sufixo = if !est.tts_chave_sufixo.is_empty() {
         est.tts_chave_sufixo.clone()
-    } else if herda_stt {
-        est.stt_chave_sufixo.clone()
+    } else if let Some((_, suf)) = stt_herdado {
+        suf.to_owned()
     } else {
         String::new()
     };
+
+    let stt_metodos_json: Vec<Value> = est
+        .stt_metodos
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "rotulo": m.rotulo,
+                "provedor": m.provedor,
+                "modelo": m.modelo,
+                "ativo": m.ativo,
+                "chave_configurada": !m.chave_enc.is_empty(),
+                "chave_sufixo": m.chave_sufixo,
+            })
+        })
+        .collect();
+
+    let tts_metodos_json: Vec<Value> = est
+        .tts_metodos
+        .iter()
+        .map(|m| {
+            let herdada = if m.chave_enc.is_empty() {
+                chave_stt_para_provedor(est, &m.provedor)
+            } else {
+                None
+            };
+            let chave_configurada = !m.chave_enc.is_empty() || herdada.is_some();
+            let chave_sufixo = if !m.chave_sufixo.is_empty() {
+                m.chave_sufixo.clone()
+            } else if let Some((_, suf)) = herdada {
+                suf.to_owned()
+            } else {
+                String::new()
+            };
+            json!({
+                "id": m.id,
+                "rotulo": m.rotulo,
+                "provedor": m.provedor,
+                "modelo": m.modelo,
+                "voz": m.voz,
+                "velocidade": m.velocidade,
+                "ativo": m.ativo,
+                "chave_configurada": chave_configurada,
+                "chave_sufixo": chave_sufixo,
+            })
+        })
+        .collect();
+
     json!({
         "ok": true,
         "stt": {
@@ -442,6 +570,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
             "chave_configurada": !est.stt_chave_enc.is_empty(),
             "chave_sufixo": est.stt_chave_sufixo,
             "modelo_local_disponivel": srv.cfg.cadernos.c5_ditado.ligado,
+            "metodos": stt_metodos_json,
         },
         "tts": {
             "modo": est.tts_modo,
@@ -451,6 +580,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
             "velocidade": est.tts_velocidade,
             "chave_configurada": !est.tts_chave_enc.is_empty() || herda_stt,
             "chave_sufixo": tts_sufixo,
+            "metodos": tts_metodos_json,
         },
         "idioma": est.idioma,
         "pontuacao": est.pontuacao,
@@ -479,11 +609,15 @@ async fn ler_config_interno(srv: &Srv, ident: &Identidade) -> R {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CorpoPutStt {
-    modo: String,
+struct CorpoPutMetodoStt {
+    id: String,
+    #[serde(default)]
+    rotulo: String,
     provedor: String,
     #[serde(default)]
     modelo: String,
+    #[serde(default = "padrao_true")]
+    ativo: bool,
     #[serde(default)]
     nova_chave: Option<String>,
     #[serde(default)]
@@ -492,8 +626,46 @@ struct CorpoPutStt {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CorpoPutMetodoTts {
+    id: String,
+    #[serde(default)]
+    rotulo: String,
+    provedor: String,
+    #[serde(default)]
+    modelo: String,
+    #[serde(default)]
+    voz: String,
+    #[serde(default = "vel_padrao")]
+    velocidade: f64,
+    #[serde(default = "padrao_true")]
+    ativo: bool,
+    #[serde(default)]
+    nova_chave: Option<String>,
+    #[serde(default)]
+    remover_chave: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoPutStt {
+    modo: String,
+    #[serde(default)]
+    provedor: String,
+    #[serde(default)]
+    modelo: String,
+    #[serde(default)]
+    nova_chave: Option<String>,
+    #[serde(default)]
+    remover_chave: bool,
+    #[serde(default)]
+    metodos: Option<Vec<CorpoPutMetodoStt>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CorpoPutTts {
     modo: String,
+    #[serde(default)]
     provedor: String,
     #[serde(default)]
     modelo: String,
@@ -505,6 +677,8 @@ struct CorpoPutTts {
     nova_chave: Option<String>,
     #[serde(default)]
     remover_chave: bool,
+    #[serde(default)]
+    metodos: Option<Vec<CorpoPutMetodoTts>>,
 }
 
 #[derive(Deserialize)]
@@ -533,6 +707,36 @@ fn validar_texto_curto(v: &str, max_chars: usize, campo: &str) -> Result<String,
     Ok(s.to_owned())
 }
 
+fn resolver_chave_put(
+    srv: &Srv,
+    escopo: &EscopoCofre,
+    remover: bool,
+    nova_chave: Option<&str>,
+    existente: Option<(&str, &str)>,
+    campo_erro: &str,
+) -> Result<(String, String), ErroApi> {
+    if remover {
+        return Ok((String::new(), String::new()));
+    }
+    if let Some(k_raw) = nova_chave {
+        let k = k_raw.trim();
+        if k.is_empty() || k.len() > 512 || k.chars().any(char::is_control) {
+            return Err(campo_invalido(&format!("{campo_erro} inválida.")));
+        }
+        let enc = srv
+            .agentes
+            .cofre
+            .cifrar_no_escopo(escopo, k)
+            .map_err(|e| ErroApi::interno(&format!("cifrar chave voz: {}", e.mensagem)))?;
+        return Ok((enc, sufixo_chave(k)));
+    }
+    if let Some((enc, suf)) = existente {
+        Ok((enc.to_owned(), suf.to_owned()))
+    } else {
+        Ok((String::new(), String::new()))
+    }
+}
+
 async fn gravar_config(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -551,22 +755,40 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
     if !STT_MODOS.contains(&req.stt.modo.as_str()) {
         return Err(campo_invalido("stt.modo inválido."));
     }
-    if !STT_PROVEDORES.contains(&req.stt.provedor.as_str()) {
-        return Err(campo_invalido("stt.provedor inválido."));
-    }
     if !TTS_MODOS.contains(&req.tts.modo.as_str()) {
         return Err(campo_invalido("tts.modo inválido."));
     }
-    if !TTS_PROVEDORES.contains(&req.tts.provedor.as_str()) {
+
+    let stt_tem_metodos = req.stt.metodos.as_ref().is_some_and(|v| !v.is_empty());
+    if let Some(ref lista) = req.stt.metodos
+        && lista.len() > MAX_METODOS_VOZ
+    {
+        return Err(campo_invalido("Máximo de 12 métodos STT permitidos."));
+    }
+    if (!stt_tem_metodos || !req.stt.provedor.is_empty())
+        && !STT_PROVEDORES.contains(&req.stt.provedor.as_str())
+    {
+        return Err(campo_invalido("stt.provedor inválido."));
+    }
+
+    let tts_tem_metodos = req.tts.metodos.as_ref().is_some_and(|v| !v.is_empty());
+    if let Some(ref lista) = req.tts.metodos
+        && lista.len() > MAX_METODOS_VOZ
+    {
+        return Err(campo_invalido("Máximo de 12 métodos TTS permitidos."));
+    }
+    if (!tts_tem_metodos || !req.tts.provedor.is_empty())
+        && !TTS_PROVEDORES.contains(&req.tts.provedor.as_str())
+    {
         return Err(campo_invalido("tts.provedor inválido."));
     }
     if !req.tts.velocidade.is_finite() || !(0.5..=2.0).contains(&req.tts.velocidade) {
         return Err(campo_invalido("tts.velocidade deve ficar entre 0.5 e 2.0."));
     }
 
-    let stt_modelo = validar_texto_curto(&req.stt.modelo, 120, "stt.modelo")?;
-    let tts_modelo = validar_texto_curto(&req.tts.modelo, 120, "tts.modelo")?;
-    let tts_voz = validar_texto_curto(&req.tts.voz, 120, "tts.voz")?;
+    let stt_modelo_req = validar_texto_curto(&req.stt.modelo, 120, "stt.modelo")?;
+    let tts_modelo_req = validar_texto_curto(&req.tts.modelo, 120, "tts.modelo")?;
+    let tts_voz_req = validar_texto_curto(&req.tts.voz, 120, "tts.voz")?;
     let idioma = validar_texto_curto(&req.idioma, 16, "idioma")?;
     if idioma.is_empty() {
         return Err(campo_invalido("idioma obrigatório."));
@@ -587,55 +809,292 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         ));
     }
 
-    let (stt_chave_enc, stt_chave_sufixo) = if req.stt.remover_chave {
-        (String::new(), String::new())
-    } else if let Some(ref k_raw) = req.stt.nova_chave {
-        let k = k_raw.trim();
-        if k.is_empty() || k.len() > 512 || k.chars().any(char::is_control) {
-            return Err(campo_invalido("stt.nova_chave inválida."));
-        }
-        let esc = escopo_stt();
-        let enc = srv
-            .agentes
-            .cofre
-            .cifrar_no_escopo(&esc, k)
-            .map_err(|e| ErroApi::interno(&format!("cifrar chave STT: {}", e.mensagem)))?;
-        (enc, sufixo_chave(k))
-    } else {
-        (atual.stt_chave_enc, atual.stt_chave_sufixo)
-    };
+    let esc_stt = escopo_stt();
+    let (stt_metodos, stt_provedor, stt_modelo, stt_chave_enc, stt_chave_sufixo) =
+        if let Some(ref lista) = req.stt.metodos {
+            if lista.is_empty() {
+                let (enc, suf) = resolver_chave_put(
+                    srv,
+                    &esc_stt,
+                    req.stt.remover_chave,
+                    req.stt.nova_chave.as_deref(),
+                    Some((
+                        atual.stt_chave_enc.as_str(),
+                        atual.stt_chave_sufixo.as_str(),
+                    )),
+                    "stt.nova_chave",
+                )?;
+                (Vec::new(), req.stt.provedor, stt_modelo_req, enc, suf)
+            } else {
+                let prev_map: HashMap<&str, &MetodoSttEstado> = atual
+                    .stt_metodos
+                    .iter()
+                    .map(|m| (m.id.as_str(), m))
+                    .collect();
+                let mut ids_vistos = HashSet::with_capacity(lista.len());
+                let mut novos = Vec::with_capacity(lista.len());
+                for (idx, m) in lista.iter().enumerate() {
+                    let id = validar_texto_curto(&m.id, 64, "stt.metodos.id")?;
+                    if id.is_empty() || !ids_vistos.insert(id.clone()) {
+                        return Err(campo_invalido("stt.metodos[].id inválido ou duplicado."));
+                    }
+                    let rotulo = validar_texto_curto(&m.rotulo, 80, "stt.metodos.rotulo")?;
+                    let provedor = m.provedor.trim();
+                    if !STT_PROVEDORES.contains(&provedor) {
+                        return Err(campo_invalido("stt.metodos[].provedor inválido."));
+                    }
+                    let modelo = validar_texto_curto(&m.modelo, 120, "stt.metodos.modelo")?;
+                    let existente = prev_map
+                        .get(id.as_str())
+                        .map(|p| (p.chave_enc.as_str(), p.chave_sufixo.as_str()));
+                    let (chave_enc, chave_sufixo) = resolver_chave_put(
+                        srv,
+                        &esc_stt,
+                        m.remover_chave,
+                        m.nova_chave.as_deref(),
+                        existente,
+                        &format!("stt.metodos[{idx}].nova_chave"),
+                    )?;
+                    novos.push(MetodoSttEstado {
+                        id,
+                        rotulo,
+                        provedor: provedor.to_owned(),
+                        modelo,
+                        ativo: m.ativo,
+                        chave_enc,
+                        chave_sufixo,
+                    });
+                }
+                let (prim_prov, prim_mod, prim_enc, prim_suf) = novos
+                    .iter()
+                    .find(|m| m.ativo)
+                    .or_else(|| novos.first())
+                    .map(|p| {
+                        (
+                            p.provedor.clone(),
+                            p.modelo.clone(),
+                            p.chave_enc.clone(),
+                            p.chave_sufixo.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            req.stt.provedor.clone(),
+                            stt_modelo_req.clone(),
+                            String::new(),
+                            String::new(),
+                        )
+                    });
+                (novos, prim_prov, prim_mod, prim_enc, prim_suf)
+            }
+        } else {
+            let (enc, suf) = resolver_chave_put(
+                srv,
+                &esc_stt,
+                req.stt.remover_chave,
+                req.stt.nova_chave.as_deref(),
+                Some((
+                    atual.stt_chave_enc.as_str(),
+                    atual.stt_chave_sufixo.as_str(),
+                )),
+                "stt.nova_chave",
+            )?;
+            let mut lista = atual.stt_metodos.clone();
+            let primeiro = MetodoSttEstado {
+                id: lista
+                    .first()
+                    .map(|m| m.id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "stt-1".to_owned()),
+                rotulo: lista
+                    .first()
+                    .filter(|m| m.provedor == req.stt.provedor && !m.rotulo.is_empty())
+                    .map(|m| m.rotulo.clone())
+                    .unwrap_or_else(|| req.stt.provedor.clone()),
+                provedor: req.stt.provedor.clone(),
+                modelo: stt_modelo_req.clone(),
+                ativo: true,
+                chave_enc: enc.clone(),
+                chave_sufixo: suf.clone(),
+            };
+            if lista.is_empty() {
+                lista.push(primeiro);
+            } else {
+                lista[0] = primeiro;
+            }
+            (lista, req.stt.provedor, stt_modelo_req, enc, suf)
+        };
 
-    let (tts_chave_enc, tts_chave_sufixo) = if req.tts.remover_chave {
-        (String::new(), String::new())
-    } else if let Some(ref k_raw) = req.tts.nova_chave {
-        let k = k_raw.trim();
-        if k.is_empty() || k.len() > 512 || k.chars().any(char::is_control) {
-            return Err(campo_invalido("tts.nova_chave inválida."));
+    let esc_tts = escopo_tts();
+    let (
+        tts_metodos,
+        tts_provedor,
+        tts_modelo,
+        tts_voz,
+        tts_velocidade,
+        tts_chave_enc,
+        tts_chave_sufixo,
+    ) = if let Some(ref lista) = req.tts.metodos {
+        if lista.is_empty() {
+            let (enc, suf) = resolver_chave_put(
+                srv,
+                &esc_tts,
+                req.tts.remover_chave,
+                req.tts.nova_chave.as_deref(),
+                Some((
+                    atual.tts_chave_enc.as_str(),
+                    atual.tts_chave_sufixo.as_str(),
+                )),
+                "tts.nova_chave",
+            )?;
+            (
+                Vec::new(),
+                req.tts.provedor,
+                tts_modelo_req,
+                tts_voz_req,
+                req.tts.velocidade,
+                enc,
+                suf,
+            )
+        } else {
+            let prev_map: HashMap<&str, &MetodoTtsEstado> = atual
+                .tts_metodos
+                .iter()
+                .map(|m| (m.id.as_str(), m))
+                .collect();
+            let mut ids_vistos = HashSet::with_capacity(lista.len());
+            let mut novos = Vec::with_capacity(lista.len());
+            for (idx, m) in lista.iter().enumerate() {
+                let id = validar_texto_curto(&m.id, 64, "tts.metodos.id")?;
+                if id.is_empty() || !ids_vistos.insert(id.clone()) {
+                    return Err(campo_invalido("tts.metodos[].id inválido ou duplicado."));
+                }
+                let rotulo = validar_texto_curto(&m.rotulo, 80, "tts.metodos.rotulo")?;
+                let provedor = m.provedor.trim();
+                if !TTS_PROVEDORES.contains(&provedor) {
+                    return Err(campo_invalido("tts.metodos[].provedor inválido."));
+                }
+                let modelo = validar_texto_curto(&m.modelo, 120, "tts.metodos.modelo")?;
+                let voz = validar_texto_curto(&m.voz, 120, "tts.metodos.voz")?;
+                if !m.velocidade.is_finite() || !(0.5..=2.0).contains(&m.velocidade) {
+                    return Err(campo_invalido(
+                        "tts.metodos[].velocidade deve ficar entre 0.5 e 2.0.",
+                    ));
+                }
+                let existente = prev_map
+                    .get(id.as_str())
+                    .map(|p| (p.chave_enc.as_str(), p.chave_sufixo.as_str()));
+                let (chave_enc, chave_sufixo) = resolver_chave_put(
+                    srv,
+                    &esc_tts,
+                    m.remover_chave,
+                    m.nova_chave.as_deref(),
+                    existente,
+                    &format!("tts.metodos[{idx}].nova_chave"),
+                )?;
+                novos.push(MetodoTtsEstado {
+                    id,
+                    rotulo,
+                    provedor: provedor.to_owned(),
+                    modelo,
+                    voz,
+                    velocidade: m.velocidade,
+                    ativo: m.ativo,
+                    chave_enc,
+                    chave_sufixo,
+                });
+            }
+            let (prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf) = novos
+                .iter()
+                .find(|m| m.ativo)
+                .or_else(|| novos.first())
+                .map(|p| {
+                    (
+                        p.provedor.clone(),
+                        p.modelo.clone(),
+                        p.voz.clone(),
+                        p.velocidade,
+                        p.chave_enc.clone(),
+                        p.chave_sufixo.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        req.tts.provedor.clone(),
+                        tts_modelo_req.clone(),
+                        tts_voz_req.clone(),
+                        req.tts.velocidade,
+                        String::new(),
+                        String::new(),
+                    )
+                });
+            (
+                novos, prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf,
+            )
         }
-        let esc = escopo_tts();
-        let enc = srv
-            .agentes
-            .cofre
-            .cifrar_no_escopo(&esc, k)
-            .map_err(|e| ErroApi::interno(&format!("cifrar chave TTS: {}", e.mensagem)))?;
-        (enc, sufixo_chave(k))
     } else {
-        (atual.tts_chave_enc, atual.tts_chave_sufixo)
+        let (enc, suf) = resolver_chave_put(
+            srv,
+            &esc_tts,
+            req.tts.remover_chave,
+            req.tts.nova_chave.as_deref(),
+            Some((
+                atual.tts_chave_enc.as_str(),
+                atual.tts_chave_sufixo.as_str(),
+            )),
+            "tts.nova_chave",
+        )?;
+        let mut lista = atual.tts_metodos.clone();
+        let primeiro = MetodoTtsEstado {
+            id: lista
+                .first()
+                .map(|m| m.id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "tts-1".to_owned()),
+            rotulo: lista
+                .first()
+                .filter(|m| m.provedor == req.tts.provedor && !m.rotulo.is_empty())
+                .map(|m| m.rotulo.clone())
+                .unwrap_or_else(|| req.tts.provedor.clone()),
+            provedor: req.tts.provedor.clone(),
+            modelo: tts_modelo_req.clone(),
+            voz: tts_voz_req.clone(),
+            velocidade: req.tts.velocidade,
+            ativo: true,
+            chave_enc: enc.clone(),
+            chave_sufixo: suf.clone(),
+        };
+        if lista.is_empty() {
+            lista.push(primeiro);
+        } else {
+            lista[0] = primeiro;
+        }
+        (
+            lista,
+            req.tts.provedor,
+            tts_modelo_req,
+            tts_voz_req,
+            req.tts.velocidade,
+            enc,
+            suf,
+        )
     };
 
     let novo = VozEstado {
         stt_modo: req.stt.modo,
-        stt_provedor: req.stt.provedor,
+        stt_provedor,
         stt_modelo,
         stt_chave_enc,
         stt_chave_sufixo,
+        stt_metodos,
         tts_modo: req.tts.modo,
-        tts_provedor: req.tts.provedor,
+        tts_provedor,
         tts_modelo,
         tts_voz,
-        tts_velocidade: req.tts.velocidade,
+        tts_velocidade,
         tts_chave_enc,
         tts_chave_sufixo,
+        tts_metodos,
         idioma,
         pontuacao: req.pontuacao,
         vocabulario: req.vocabulario,
@@ -681,6 +1140,144 @@ async fn transcrever(
     responder(transcrever_http_interno(&srv, &ident, &cab, &qs, corpo).await)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct TentativaVoz {
+    id: String,
+    provedor: String,
+    erro: String,
+}
+
+struct CandidatoStt {
+    id: String,
+    provedor: String,
+    modelo: String,
+    chave_enc: String,
+}
+
+fn erro_permite_fallback(e: &ErroApi) -> bool {
+    e.codigo == "voz.chave_ausente"
+        || e.codigo == "ditado.sem_fala"
+        || e.codigo == "voz.provedor_falhou"
+        || e.codigo == "voz.provedor_recusou"
+        || e.codigo == "voz.resposta_invalida"
+        || e.codigo == "voz.tempo_esgotado"
+        || e.codigo == "voz.local_falhou"
+        || e.codigo == "voz.motor_nao_configurado"
+        || matches!(e.status, 429 | 500 | 502 | 503 | 504)
+        || e.pode_repetir
+}
+
+fn resumir_erro_tentativa(err: &ErroApi, segredos: &[&str]) -> String {
+    let mut msg = format!("{}: {}", err.codigo, err.mensagem);
+    for s in segredos {
+        if !s.is_empty() {
+            msg = msg.replace(s, "[redigido]");
+        }
+    }
+    msg
+}
+
+fn montar_cadeia_stt(est: &VozEstado, local_ligado: bool) -> Vec<CandidatoStt> {
+    let mut cadeia = Vec::new();
+    let mut tem_local = false;
+
+    if !est.stt_metodos.is_empty() {
+        for m in est.stt_metodos.iter().filter(|m| m.ativo) {
+            if m.provedor == "local" {
+                if matches!(est.stt_modo.as_str(), "local" | "auto") {
+                    tem_local = true;
+                    cadeia.push(CandidatoStt {
+                        id: m.id.clone(),
+                        provedor: "local".to_owned(),
+                        modelo: m.modelo.clone(),
+                        chave_enc: String::new(),
+                    });
+                }
+            } else if matches!(est.stt_modo.as_str(), "api" | "auto") {
+                cadeia.push(CandidatoStt {
+                    id: m.id.clone(),
+                    provedor: m.provedor.clone(),
+                    modelo: m.modelo.clone(),
+                    chave_enc: m.chave_enc.clone(),
+                });
+            }
+        }
+        if matches!(est.stt_modo.as_str(), "local" | "auto") && !tem_local && local_ligado {
+            cadeia.push(CandidatoStt {
+                id: "local".to_owned(),
+                provedor: "local".to_owned(),
+                modelo: "local".to_owned(),
+                chave_enc: String::new(),
+            });
+        }
+    } else {
+        if matches!(est.stt_modo.as_str(), "api" | "auto")
+            && est.stt_provedor != "local"
+            && !est.stt_chave_enc.is_empty()
+        {
+            cadeia.push(CandidatoStt {
+                id: "padrao".to_owned(),
+                provedor: est.stt_provedor.clone(),
+                modelo: est.stt_modelo.clone(),
+                chave_enc: est.stt_chave_enc.clone(),
+            });
+        }
+        if matches!(est.stt_modo.as_str(), "local" | "auto") && local_ligado {
+            cadeia.push(CandidatoStt {
+                id: "local".to_owned(),
+                provedor: "local".to_owned(),
+                modelo: "local".to_owned(),
+                chave_enc: String::new(),
+            });
+        }
+    }
+
+    cadeia
+}
+
+async fn transcrever_via_local(
+    nucleo: &crate::nucleo::estado::NucleoDominio,
+    pessoa: &str,
+    idioma: &str,
+    pedido: &AudioRecebido,
+) -> Result<(String, u64), ErroApi> {
+    let entrada = nucleo_navegadores::ditado::EntradaTranscricao {
+        email: pessoa.to_owned(),
+        audio: pedido.audio.to_vec(),
+        mime: pedido.mime.clone(),
+        nome: None,
+        idioma: Some(idioma.to_owned()),
+        duracao_ms: pedido.duracao_ms.and_then(|d| i64::try_from(d).ok()),
+    };
+    let mut res = nucleo
+        .ditado
+        .transcrever(entrada)
+        .await
+        .map_err(|e| ErroApi::novo(e.status, "voz.local_falhou", &e.mensagem, true))?;
+    let prazo = tokio::time::Instant::now() + Duration::from_secs(25);
+    while res.estado == nucleo_navegadores::ditado::EstadoFala::Transcrevendo
+        && tokio::time::Instant::now() < prazo
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(r) = nucleo.ditado.consultar(pessoa, &res.id) {
+            res = r;
+        }
+    }
+    let texto_limpo = res.texto.as_deref().unwrap_or_default().trim().to_owned();
+    if texto_limpo.is_empty() {
+        return Err(ErroApi::novo(
+            422,
+            "ditado.sem_fala",
+            "Não foi detectada fala no áudio enviado.",
+            false,
+        ));
+    }
+    Ok((
+        texto_limpo,
+        u64::try_from(res.duracao_ms.unwrap_or(0).max(0)).unwrap_or(0),
+    ))
+}
+
 /// Executa transcrição usando provedor de API configurado em Voz, ou motor local se disponível.
 pub async fn transcrever_http_interno(
     srv: &Srv,
@@ -714,46 +1311,11 @@ pub async fn transcrever_http_interno(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(est.idioma.as_str())
         .to_owned();
-    let duracao_ms = pedido.duracao_ms.unwrap_or(0);
+    let duracao_ms_padrao = pedido.duracao_ms.unwrap_or(0);
+    let local_ligado = srv.cfg.cadernos.c5_ditado.ligado;
+    let cadeia = montar_cadeia_stt(&est, local_ligado);
 
-    let usar_api = !est.stt_chave_enc.is_empty()
-        && est.stt_provedor != "local"
-        && matches!(est.stt_modo.as_str(), "api" | "auto");
-
-    if usar_api {
-        let esc = escopo_stt();
-        let chave = abrir_chave_cofre(srv, &esc, &est.stt_chave_enc)?;
-        let texto = transcrever_via_provedor(
-            &est.stt_provedor,
-            &est.stt_modelo,
-            &chave,
-            &idioma,
-            est.pontuacao,
-            &pedido,
-        )
-        .await?;
-        let texto_limpo = texto.trim();
-        if texto_limpo.is_empty() {
-            return Err(ErroApi::novo(
-                422,
-                "ditado.sem_fala",
-                "Não foi detectada fala no áudio enviado.",
-                false,
-            ));
-        }
-        return Ok(privada(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "texto": texto_limpo,
-                "duracao_ms": duracao_ms,
-                "motor_usado": est.stt_provedor,
-                "idioma": idioma,
-            }),
-        ));
-    }
-
-    if !srv.cfg.cadernos.c5_ditado.ligado {
+    if cadeia.is_empty() {
         return Err(ErroApi::novo(
             503,
             "voz.motor_nao_configurado",
@@ -762,49 +1324,139 @@ pub async fn transcrever_http_interno(
         ));
     }
 
-    // Fallback: motor local em memória (nucleo.ditado).
-    let pessoa = ator.pessoa.clone();
-    let entrada = nucleo_navegadores::ditado::EntradaTranscricao {
-        email: pessoa.clone(),
-        audio: pedido.audio.to_vec(),
-        mime: pedido.mime,
-        nome: None,
-        idioma: Some(idioma.clone()),
-        duracao_ms: pedido.duracao_ms.and_then(|d| i64::try_from(d).ok()),
-    };
-    let mut res = nucleo
-        .ditado
-        .transcrever(entrada)
-        .await
-        .map_err(|e| ErroApi::novo(e.status, "voz.local_falhou", &e.mensagem, true))?;
-    let prazo = tokio::time::Instant::now() + Duration::from_secs(25);
-    while res.estado == nucleo_navegadores::ditado::EstadoFala::Transcrevendo
-        && tokio::time::Instant::now() < prazo
-    {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Ok(r) = nucleo.ditado.consultar(&pessoa, &res.id) {
-            res = r;
+    let esc = escopo_stt();
+    let mut tentativas: Vec<TentativaVoz> = Vec::new();
+    let mut ultimo_erro: Option<ErroApi> = None;
+
+    for cand in cadeia {
+        if cand.provedor == "local" {
+            if !local_ligado {
+                let err = ErroApi::novo(
+                    503,
+                    "voz.motor_nao_configurado",
+                    "Motor local de voz está desligado.",
+                    false,
+                );
+                tentativas.push(TentativaVoz {
+                    id: cand.id,
+                    provedor: cand.provedor,
+                    erro: resumir_erro_tentativa(&err, &[]),
+                });
+                ultimo_erro = Some(err);
+                continue;
+            }
+            match transcrever_via_local(nucleo, &ator.pessoa, &idioma, &pedido).await {
+                Ok((texto_limpo, dur_local)) => {
+                    return Ok(privada(
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "texto": texto_limpo,
+                            "duracao_ms": dur_local,
+                            "motor_usado": "local",
+                            "metodo_id": cand.id,
+                            "idioma": idioma,
+                            "fallback_usado": !tentativas.is_empty(),
+                            "tentativas": tentativas,
+                        }),
+                    ));
+                }
+                Err(err) => {
+                    if !erro_permite_fallback(&err) {
+                        return Err(err);
+                    }
+                    tentativas.push(TentativaVoz {
+                        id: cand.id,
+                        provedor: cand.provedor,
+                        erro: resumir_erro_tentativa(&err, &[]),
+                    });
+                    ultimo_erro = Some(err);
+                    continue;
+                }
+            }
         }
-    }
-    let texto_limpo = res.texto.as_deref().unwrap_or_default().trim();
-    if texto_limpo.is_empty() {
-        return Err(ErroApi::novo(
-            422,
-            "ditado.sem_fala",
-            "Não foi detectada fala no áudio enviado.",
-            false,
+
+        let chave = match abrir_chave_cofre(srv, &esc, &cand.chave_enc) {
+            Ok(k) => k,
+            Err(err) => {
+                if !erro_permite_fallback(&err) {
+                    return Err(err);
+                }
+                tentativas.push(TentativaVoz {
+                    id: cand.id,
+                    provedor: cand.provedor,
+                    erro: resumir_erro_tentativa(&err, &[]),
+                });
+                ultimo_erro = Some(err);
+                continue;
+            }
+        };
+
+        let texto = match transcrever_via_provedor(
+            &cand.provedor,
+            &cand.modelo,
+            &chave,
+            &idioma,
+            est.pontuacao,
+            &pedido,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                if !erro_permite_fallback(&err) {
+                    return Err(err);
+                }
+                tentativas.push(TentativaVoz {
+                    id: cand.id,
+                    provedor: cand.provedor,
+                    erro: resumir_erro_tentativa(&err, &[&chave]),
+                });
+                ultimo_erro = Some(err);
+                continue;
+            }
+        };
+
+        let texto_limpo = texto.trim();
+        if texto_limpo.is_empty() {
+            let err = ErroApi::novo(
+                422,
+                "ditado.sem_fala",
+                "Não foi detectada fala no áudio enviado.",
+                false,
+            );
+            tentativas.push(TentativaVoz {
+                id: cand.id,
+                provedor: cand.provedor,
+                erro: resumir_erro_tentativa(&err, &[&chave]),
+            });
+            ultimo_erro = Some(err);
+            continue;
+        }
+
+        return Ok(privada(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "texto": texto_limpo,
+                "duracao_ms": duracao_ms_padrao,
+                "motor_usado": cand.provedor,
+                "metodo_id": cand.id,
+                "idioma": idioma,
+                "fallback_usado": !tentativas.is_empty(),
+                "tentativas": tentativas,
+            }),
         ));
     }
-    Ok(privada(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "texto": texto_limpo,
-            "duracao_ms": res.duracao_ms.unwrap_or(0),
-            "motor_usado": "local",
-            "idioma": idioma,
-        }),
-    ))
+
+    Err(ultimo_erro.unwrap_or_else(|| {
+        ErroApi::novo(
+            503,
+            "voz.motor_nao_configurado",
+            "Configure um provedor de voz em Configurações › Voz ou ligue o motor local.",
+            false,
+        )
+    }))
 }
 
 fn extensao_mime(mime: &str) -> &'static str {
@@ -1143,6 +1795,81 @@ async fn falar(
     responder(falar_interno(&srv, &ident, &cab, &corpo).await)
 }
 
+fn resposta_tts_navegador(
+    texto: &str,
+    idioma: &str,
+    velocidade: f64,
+    voz: &str,
+    tentativas: &[TentativaVoz],
+) -> Response {
+    let mut resp = privada(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "modo": "navegador",
+            "texto": texto,
+            "idioma": idioma,
+            "velocidade": velocidade,
+            "voz": voz,
+            "fallback_usado": !tentativas.is_empty(),
+            "tentativas": tentativas,
+        }),
+    );
+    let h = resp.headers_mut();
+    h.insert(
+        CABECALHO_VOZ_PROVEDOR,
+        HeaderValue::from_static("navegador"),
+    );
+    h.insert(
+        CABECALHO_VOZ_FALLBACK,
+        HeaderValue::from_static(if tentativas.is_empty() { "0" } else { "1" }),
+    );
+    resp
+}
+
+fn resposta_tts_binaria(
+    mime_saida: &str,
+    bytes_audio: Vec<u8>,
+    provedor: &str,
+    fallback_usado: bool,
+) -> Response {
+    let mut resp = (StatusCode::OK, bytes_audio).into_response();
+    let h = resp.headers_mut();
+    if let Ok(ct) = HeaderValue::from_str(mime_saida) {
+        h.insert(header::CONTENT_TYPE, ct);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(pv) = HeaderValue::from_str(provedor) {
+        h.insert(CABECALHO_VOZ_PROVEDOR, pv);
+    }
+    h.insert(
+        CABECALHO_VOZ_FALLBACK,
+        HeaderValue::from_static(if fallback_usado { "1" } else { "0" }),
+    );
+    resp
+}
+
+fn resolver_chave_tts_para_metodo<'a>(
+    est: &'a VozEstado,
+    provedor: &str,
+    chave_propria: &'a str,
+) -> Option<(EscopoCofre, &'a str)> {
+    if !chave_propria.is_empty() {
+        return Some((escopo_tts(), chave_propria));
+    }
+    if !est.tts_chave_enc.is_empty() && est.tts_provedor == provedor {
+        return Some((escopo_tts(), est.tts_chave_enc.as_str()));
+    }
+    if let Some((enc, _)) = chave_stt_para_provedor(est, provedor) {
+        return Some((escopo_stt(), enc));
+    }
+    None
+}
+
 async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &Bytes) -> R {
     let (ator, _) = exigir_humano(srv, ident)?;
     exigir_nao_so_apps(srv, &ator)?;
@@ -1176,25 +1903,107 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
         .unwrap_or(est.tts_voz.as_str())
         .to_owned();
 
-    if est.tts_modo != "api" || est.tts_provedor == "navegador" {
-        return Ok(privada(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "modo": "navegador",
-                "texto": texto,
-                "idioma": est.idioma,
-                "velocidade": vel,
-                "voz": voz,
-            }),
-        ));
+    if est.tts_modo != "api" {
+        return Ok(resposta_tts_navegador(&texto, &est.idioma, vel, &voz, &[]));
     }
 
-    let (escopo, enc) = if !est.tts_chave_enc.is_empty() {
-        (escopo_tts(), &est.tts_chave_enc)
-    } else if !est.stt_chave_enc.is_empty() && est.tts_provedor == est.stt_provedor {
-        (escopo_stt(), &est.stt_chave_enc)
-    } else {
+    if !est.tts_metodos.is_empty() {
+        let mut tentativas: Vec<TentativaVoz> = Vec::new();
+        let mut ultimo_erro: Option<ErroApi> = None;
+
+        for m in est.tts_metodos.iter().filter(|m| m.ativo) {
+            let vel_m = req.velocidade.unwrap_or(m.velocidade).clamp(0.5, 2.0);
+            let voz_m = req
+                .voz
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(m.voz.as_str());
+
+            if m.provedor == "navegador" {
+                return Ok(resposta_tts_navegador(
+                    &texto,
+                    &est.idioma,
+                    vel_m,
+                    voz_m,
+                    &tentativas,
+                ));
+            }
+
+            let Some((escopo, enc)) =
+                resolver_chave_tts_para_metodo(&est, &m.provedor, &m.chave_enc)
+            else {
+                let err = ErroApi::novo(
+                    409,
+                    "voz.chave_ausente",
+                    "Configure uma chave de API para o provedor de voz de saída.",
+                    false,
+                );
+                tentativas.push(TentativaVoz {
+                    id: m.id.clone(),
+                    provedor: m.provedor.clone(),
+                    erro: resumir_erro_tentativa(&err, &[]),
+                });
+                ultimo_erro = Some(err);
+                continue;
+            };
+
+            let chave = match abrir_chave_cofre(srv, &escopo, enc) {
+                Ok(k) => k,
+                Err(err) => {
+                    if !erro_permite_fallback(&err) {
+                        return Err(err);
+                    }
+                    tentativas.push(TentativaVoz {
+                        id: m.id.clone(),
+                        provedor: m.provedor.clone(),
+                        erro: resumir_erro_tentativa(&err, &[]),
+                    });
+                    ultimo_erro = Some(err);
+                    continue;
+                }
+            };
+
+            match falar_via_provedor(&m.provedor, &m.modelo, &chave, &texto, voz_m, vel_m).await {
+                Ok((mime_saida, bytes_audio)) => {
+                    return Ok(resposta_tts_binaria(
+                        mime_saida,
+                        bytes_audio,
+                        &m.provedor,
+                        !tentativas.is_empty(),
+                    ));
+                }
+                Err(err) => {
+                    if !erro_permite_fallback(&err) {
+                        return Err(err);
+                    }
+                    tentativas.push(TentativaVoz {
+                        id: m.id.clone(),
+                        provedor: m.provedor.clone(),
+                        erro: resumir_erro_tentativa(&err, &[&chave]),
+                    });
+                    ultimo_erro = Some(err);
+                }
+            }
+        }
+
+        return Err(ultimo_erro.unwrap_or_else(|| {
+            ErroApi::novo(
+                409,
+                "voz.chave_ausente",
+                "Configure uma chave de API para o provedor de voz de saída.",
+                false,
+            )
+        }));
+    }
+
+    if est.tts_provedor == "navegador" {
+        return Ok(resposta_tts_navegador(&texto, &est.idioma, vel, &voz, &[]));
+    }
+
+    let Some((escopo, enc)) =
+        resolver_chave_tts_para_metodo(&est, &est.tts_provedor, &est.tts_chave_enc)
+    else {
         return Err(ErroApi::novo(
             409,
             "voz.chave_ausente",
@@ -1213,17 +2022,12 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
     )
     .await?;
 
-    let mut resp = (StatusCode::OK, bytes_audio).into_response();
-    let h = resp.headers_mut();
-    if let Ok(ct) = HeaderValue::from_str(mime_saida) {
-        h.insert(header::CONTENT_TYPE, ct);
-    }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(resp)
+    Ok(resposta_tts_binaria(
+        mime_saida,
+        bytes_audio,
+        &est.tts_provedor,
+        false,
+    ))
 }
 
 async fn falar_via_provedor(

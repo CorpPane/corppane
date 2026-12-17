@@ -698,3 +698,52 @@ async fn usos_filtram_area_antes_do_teto() {
         .collect();
     assert_eq!(ids, visiveis);
 }
+
+#[tokio::test]
+async fn permissoes_sem_funcionario_grava_e_respeita_override_no_chat() {
+    let amb = subir_s3().await;
+    let gh = semear_conector(&amb, "github", "GitHub").await;
+    let redator = semear_funcionario(&amb, "redator").await;
+
+    let r = put_permissoes(
+        &amb,
+        TOK_ADM,
+        gh,
+        &json!({
+            "nivel_sem_funcionario": "leitura",
+            "permitidas_sem_funcionario": ["ler_issue"],
+            "permissoes": { "redator": "nao" }
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(
+        vinculo(&amb, gh, 0).await,
+        Some(("leitura".to_owned(), r#"["ler_issue"]"#.to_owned()))
+    );
+    assert_eq!(
+        vinculo(&amb, gh, redator).await,
+        Some(("nao".to_owned(), "[]".to_owned()))
+    );
+
+    let lista = ler(&amb, TOK_ADM, CONECTORES).await;
+    let c = conector_de(&lista, gh);
+    assert_eq!(c["nivel_sem_funcionario"], "leitura");
+    assert_eq!(c["permitidas_sem_funcionario"], json!(["ler_issue"]));
+    assert_eq!(c["permissoes"]["redator"], "nao");
+
+    // Limpar sem_funcionario com "nao" remove apenas o vínculo 0, mantendo o override do redator.
+    let r = put_permissoes(
+        &amb,
+        TOK_ADM,
+        gh,
+        &json!({ "nivel_sem_funcionario": "nao" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(vinculo(&amb, gh, 0).await, None);
+    assert_eq!(
+        vinculo(&amb, gh, redator).await,
+        Some(("nao".to_owned(), "[]".to_owned()))
+    );
+}

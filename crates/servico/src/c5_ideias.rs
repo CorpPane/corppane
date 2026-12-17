@@ -932,6 +932,79 @@ async fn resolver_area_sessao_brainstorming_pessoal(
     ))
 }
 
+async fn resolver_agente_padrao_brainstorming(srv: &Srv, pessoa: &str, no_id: &str) -> String {
+    const PRIORIDADE: &[&str] = &[
+        "claude",
+        "antigravity",
+        "opencode",
+        "codex",
+        "gemini",
+        "grok",
+    ];
+    let pool = srv.banco.pool_nucleo();
+    let contas_ativas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT c.provedor \
+           FROM agentes_contas c \
+           JOIN agentes_contas_perfis p ON p.conta_id = c.conta_id \
+          WHERE p.no_id = ?1 \
+            AND c.ciclo = 'vigente' \
+            AND c.pausada = 0 \
+            AND p.estado_local = 'pronto' \
+            AND (c.escopo_conta = 'time' OR c.dono_pessoa = ?2)",
+    )
+    .bind(no_id)
+    .bind(pessoa)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let disponiveis: Vec<String> = srv
+        .banco
+        .ler::<No>(NOS, no_id)
+        .ok()
+        .flatten()
+        .and_then(|n| n.ultimo_no_estado)
+        .and_then(|u| u["agentes"].as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter(|x| {
+                    x["disponivel"].as_bool() != Some(false)
+                        && x["estado"].as_str() != Some("ausente")
+                })
+                .filter_map(|x| {
+                    x["agente"]
+                        .as_str()
+                        .or_else(|| x["id"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for cand in PRIORIDADE {
+        let tem_conta = contas_ativas.iter().any(|a| a == cand);
+        let no_ok = disponiveis.is_empty() || disponiveis.iter().any(|d| d == cand);
+        if tem_conta && no_ok {
+            return (*cand).to_owned();
+        }
+    }
+    if let Some(primeiro_disp) = PRIORIDADE
+        .iter()
+        .find(|c| disponiveis.iter().any(|d| d == *c))
+    {
+        return (*primeiro_disp).to_owned();
+    }
+    if let Some(primeiro_raw) = disponiveis.into_iter().next() {
+        return primeiro_raw;
+    }
+    if let Some(primeira_conta) = contas_ativas.into_iter().next() {
+        return primeira_conta;
+    }
+    "claude".to_owned()
+}
+
 async fn iniciar_brainstorming(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1037,12 +1110,13 @@ async fn iniciar_brainstorming(
     // M6: abre a sessão SEM `primeiro_pedido`, persiste `conversas` + `ideias_rodadas` antes de
     // despachar o prompt inicial, eliminando a janela de corrida `conversa_id = 0` no MCP.
     // C-B3: envia `area_sessao` (editável) para `abrir_sessao_da_rota` sem alterar `rodada.area_id`.
-    let mut payload_abrir = json!({});
+    let agente_efetivo = match c.agente.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ag) => ag.to_owned(),
+        None => resolver_agente_padrao_brainstorming(&srv, &q.ator.pessoa, &no_alvo).await,
+    };
+    let mut payload_abrir = json!({ "agente": agente_efetivo });
     if let Some(a) = area_sessao.as_deref() {
         payload_abrir["area"] = json!(a);
-    }
-    if let Some(ag) = c.agente.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        payload_abrir["agente"] = json!(ag);
     }
     if let Some(md) = c.modelo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         payload_abrir["modelo"] = json!(md);
@@ -1079,15 +1153,19 @@ async fn iniciar_brainstorming(
             .c5
             .atualizar_sessao_rodada_brainstorming(&rodada.id, None, "", "falhou", agora_s)
             .await;
+        let cod = v_abrir["erro"]["codigo"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ideias.brainstorming_abertura_falhou");
         let msg = v_abrir["erro"]["mensagem"]
             .as_str()
             .unwrap_or("Falha ao abrir sessão de brainstorming no nó.");
-        return Err(ErroApi::novo(
-            status_abrir.as_u16().max(502),
-            "ideias.brainstorming_abertura_falhou",
-            msg,
-            true,
-        ));
+        let status_code = if status_abrir.as_u16() >= 400 {
+            status_abrir.as_u16()
+        } else {
+            502
+        };
+        return Err(ErroApi::novo(status_code, cod, msg, status_code >= 500));
     }
     let sessao_id = v_abrir["resultado"]["sessao"]
         .as_str()
@@ -1110,7 +1188,7 @@ async fn iniciar_brainstorming(
         &q,
         &sessao_id,
         area_rodada,
-        c.agente.as_deref(),
+        Some(&agente_efetivo),
         c.modelo.as_deref(),
         c.funcionario_slug.as_deref(),
         agora_ms(),

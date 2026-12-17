@@ -118,6 +118,10 @@
       "dono": "api_v1"
     },
     {
+      "op": "POST /api/v1/sessoes/{sessao}/concluir",
+      "dono": "api_v1"
+    },
+    {
       "op": "GET /api/v1/rede/borda",
       "dono": "borda"
     },
@@ -1143,6 +1147,10 @@
     },
     {
       "op": "GET /api/v1/por-ti/envios",
+      "dono": "n3a_por_ti"
+    },
+    {
+      "op": "POST /api/v1/por-ti/duvidas/{id}/descartar",
       "dono": "n3a_por_ti"
     },
     {

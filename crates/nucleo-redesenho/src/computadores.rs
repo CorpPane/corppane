@@ -931,6 +931,57 @@ impl ServicoComputadores {
         Ok(res)
     }
 
+    /// Desliga navegador de site (para Chrome + leve sem apagar o cadastro).
+    pub async fn desligar_site(
+        &self,
+        email: &str,
+        slug_ou_id: &str,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        let chave = slug_ou_id.trim();
+        if chave.is_empty() {
+            return Err(Recusa::nova(400, "Informe o slug ou id do site."));
+        }
+        let site = match chave.parse::<i64>() {
+            Ok(id) if id > 0 => self.obter_site_por_id(email, id).await?,
+            _ => self.obter_site_por_slug(email, chave).await?,
+        };
+        let alvo = AlvoNavegador::Site {
+            email: email.to_string(),
+            site_id: site.id,
+            slug: site.slug.clone(),
+        };
+        let _ = self
+            .executor
+            .parar(alvo.clone(), ModoNavegador::Chrome)
+            .await;
+        let _ = self.executor.parar(alvo, ModoNavegador::Leve).await;
+
+        sqlx::query(
+            "UPDATE navegadores_site \
+             SET ligado_em = NULL, ajuda_motivo = '', ajuda_conversa_id = NULL, ajuda_em = NULL, \
+                 atualizado_em = ?1 \
+             WHERE id = ?2 AND email = ?3",
+        )
+        .bind(agora_ms)
+        .bind(site.id)
+        .bind(email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::nova(500, format!("Falha ao desligar navegador de site: {e}")))?;
+
+        self.anotar(
+            email,
+            "chat",
+            "site-desligar",
+            &site.id.to_string(),
+            &site.slug,
+            agora_ms,
+        )
+        .await;
+        Ok(())
+    }
+
     /// `K10`: ao apagar navegador de site, para silenciosamente `chrome` + `leve` antes do DELETE.
     pub async fn apagar_site(
         &self,
@@ -1045,23 +1096,37 @@ impl ServicoComputadores {
                 });
             }
 
+            let alvo_site = AlvoNavegador::Site {
+                email: email.to_string(),
+                site_id: site.id,
+                slug: site.slug.clone(),
+            };
             if req.modo == ModoNavegador::Chrome && site.ligado_em.is_none() {
                 self.ligar_site(email, site.id, ModoNavegador::Chrome, agora_ms)
                     .await?;
             }
-            let res = self
+            let res = match self
                 .executor
                 .executar_acao(
-                    AlvoNavegador::Site {
-                        email: email.to_string(),
-                        site_id: site.id,
-                        slug: site.slug.clone(),
-                    },
+                    alvo_site.clone(),
                     req.modo,
-                    acao,
-                    req.params,
+                    acao.clone(),
+                    req.params.clone(),
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if req.modo == ModoNavegador::Chrome && e.status == 404 => {
+                    // Se o daemon reiniciou e perdeu o perfil em memória, religa de forma
+                    // idempotente antes de repetir a ação (sem duplicar aba no caminho normal).
+                    self.ligar_site(email, site.id, ModoNavegador::Chrome, agora_ms)
+                        .await?;
+                    self.executor
+                        .executar_acao(alvo_site, req.modo, acao, req.params)
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             let _ = sqlx::query(
                 "UPDATE navegadores_site SET usado_em = ?1, atualizado_em = ?1 \
                  WHERE id = ?2 AND email = ?3",

@@ -667,6 +667,7 @@ fn id_conector(id: &str) -> Result<i64, ErroApi> {
 /// Nível do domínio (`conectores_funcionario.nivel`) → nível da tela (W-65.1).
 fn nivel_para_tela(nivel: &str) -> Option<&'static str> {
     match nivel {
+        "nao" => Some("nao"),
         "leitura" => Some("leitura"),
         "aprovar" => Some("pede_aprovacao"),
         "livre" => Some("leitura_escrita"),
@@ -1116,6 +1117,7 @@ fn pessoa_conector(q: &Quem<'_>) -> PessoaConector {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoPermissoes {
+    #[serde(default)]
     permissoes: BTreeMap<String, String>,
     #[serde(default)]
     etag_base: Option<String>,
@@ -1125,6 +1127,32 @@ struct CorpoPermissoes {
     /// (paridade com o antigo "livre = todas", decisão da coordenação).
     #[serde(default)]
     permitidas: Option<Vec<String>>,
+    /// Nível para conversas gerais sem funcionário (`funcionario_id = 0`).
+    #[serde(default)]
+    nivel_sem_funcionario: Option<String>,
+    /// Ferramentas liberadas para conversas gerais sem funcionário (`funcionario_id = 0`).
+    #[serde(default)]
+    permitidas_sem_funcionario: Option<Vec<String>>,
+}
+
+fn validar_lista_permitidas(lista: &[String]) -> Result<(), ErroApi> {
+    let forma_ok = lista.len() <= TETO_FERRAMENTAS
+        && lista.iter().all(|n| {
+            !n.is_empty()
+                && n.len() <= 128
+                && !n.chars().any(char::is_control)
+                && (n == "*" || !n.contains('*'))
+        });
+    let estrela_sozinha = !lista.iter().any(|n| n == "*") || lista.len() == 1;
+    if !forma_ok || !estrela_sozinha {
+        return Err(ErroApi::novo(
+            400,
+            "pedido.invalido",
+            "permitidas: nomes de ferramenta do conector, [\"*\"] sozinho para todas, ou [] para nenhuma.",
+            false,
+        ));
+    }
+    Ok(())
 }
 
 fn ler_corpo_permissoes(corpo: &Bytes) -> Result<CorpoPermissoes, ErroApi> {
@@ -1148,28 +1176,26 @@ fn ler_corpo_permissoes(corpo: &Bytes) -> Result<CorpoPermissoes, ErroApi> {
             ));
         }
     }
+    if let Some(ref nivel_sem) = c.nivel_sem_funcionario
+        && nivel_da_tela(nivel_sem).is_none()
+    {
+        return Err(ErroApi::novo(
+            400,
+            "pedido.invalido",
+            "nivel_sem_funcionario deve ser nao, leitura, pede_aprovacao ou leitura_escrita.",
+            false,
+        ));
+    }
     if let Some(e) = c.etag_base.as_deref()
         && (e.is_empty() || e.len() > 128)
     {
         return Err(corpo_invalido());
     }
     if let Some(lista) = &c.permitidas {
-        let forma_ok = lista.len() <= TETO_FERRAMENTAS
-            && lista.iter().all(|n| {
-                !n.is_empty()
-                    && n.len() <= 128
-                    && !n.chars().any(char::is_control)
-                    && (n == "*" || !n.contains('*'))
-            });
-        let estrela_sozinha = !lista.iter().any(|n| n == "*") || lista.len() == 1;
-        if !forma_ok || !estrela_sozinha {
-            return Err(ErroApi::novo(
-                400,
-                "pedido.invalido",
-                "permitidas: nomes de ferramenta do conector, [\"*\"] sozinho para todas, ou [] para nenhuma.",
-                false,
-            ));
-        }
+        validar_lista_permitidas(lista)?;
+    }
+    if let Some(lista) = &c.permitidas_sem_funcionario {
+        validar_lista_permitidas(lista)?;
     }
     Ok(c)
 }
@@ -1436,7 +1462,18 @@ async fn gravar_permissoes(
         .as_deref()
         .map(|l| permitidas_conferidas(l, conector))
         .transpose()?;
+    let pedidas_sem = c
+        .permitidas_sem_funcionario
+        .as_deref()
+        .map(|l| permitidas_conferidas(l, conector))
+        .transpose()?;
     // Slugs → ids (só funcionário ativo: o desligado some da lista e não recebe nível).
+    let sem_func_ativo = match c.nivel_sem_funcionario.as_deref().and_then(nivel_da_tela) {
+        Some(n) => !n.is_empty(),
+        None => meus
+            .iter()
+            .any(|v| v.funcionario_id == 0 && !v.nivel.is_empty() && v.nivel != "nao"),
+    };
     let mut plano: Vec<(i64, &str, &'static str, String)> = Vec::new();
     for (slug, nivel_tela) in &c.permissoes {
         let fid: Option<i64> =
@@ -1454,7 +1491,11 @@ async fn gravar_permissoes(
             )
             .com_detalhes(json!({ "funcionario": slug })));
         };
-        let nivel = nivel_da_tela(nivel_tela).unwrap_or_default();
+        let nivel = if nivel_tela == "nao" && sem_func_ativo {
+            "nao"
+        } else {
+            nivel_da_tela(nivel_tela).unwrap_or_default()
+        };
         let atual = meus.iter().find(|v| v.funcionario_id == fid);
         // Sem `permitidas` no corpo: o vínculo existente mantém as dele (se ilegíveis, `[]`, fecha
         // em falha); o novo nasce com `["*"]` (: paridade com o antigo "livre = todas").
@@ -1464,14 +1505,35 @@ async fn gravar_permissoes(
                 .unwrap_or_else(|| "[]".to_owned()),
             None => "[\"*\"]".to_owned(),
         };
-        let permitidas = match (&pedidas, nivel.is_empty()) {
-            (Some(p), false) => p.clone(),
-            _ => atuais.clone(),
+        let permitidas = if nivel == "nao" {
+            "[]".to_owned()
+        } else {
+            match (&pedidas, nivel.is_empty()) {
+                (Some(p), false) => p.clone(),
+                _ => atuais.clone(),
+            }
         };
         if atual.map(|v| v.nivel.as_str()).unwrap_or_default() == nivel && permitidas == atuais {
             continue;
         }
         plano.push((fid, slug.as_str(), nivel, permitidas));
+    }
+    if let Some(ref nivel_tela_sem) = c.nivel_sem_funcionario {
+        let nivel = nivel_da_tela(nivel_tela_sem).unwrap_or_default();
+        let atual = meus.iter().find(|v| v.funcionario_id == 0);
+        let atuais = match atual {
+            Some(v) => Some(v.permitidas.clone())
+                .filter(|p| serde_json::from_str::<Vec<String>>(p).is_ok())
+                .unwrap_or_else(|| "[]".to_owned()),
+            None => "[\"*\"]".to_owned(),
+        };
+        let permitidas = match (pedidas_sem.as_ref().or(pedidas.as_ref()), nivel.is_empty()) {
+            (Some(p), false) => p.clone(),
+            _ => atuais.clone(),
+        };
+        if atual.map(|v| v.nivel.as_str()).unwrap_or_default() != nivel || permitidas != atuais {
+            plano.push((0, "", nivel, permitidas));
+        }
     }
     for (fid, _, nivel, permitidas) in &plano {
         if nivel.is_empty() {
@@ -1518,16 +1580,21 @@ async fn gravar_permissoes(
     let etag = etag_conector(conector, &vinculos_de(&vinculos, id));
     let mudancas = plano
         .iter()
-        .map(|(_, slug, nivel, permitidas)| {
-            if nivel.is_empty() {
-                return format!("{} · @{slug} · não usa", conector.slug);
+        .map(|(fid, slug, nivel, permitidas)| {
+            let alvo = if *fid == 0 {
+                "sem funcionário".to_owned()
+            } else {
+                format!("@{slug}")
+            };
+            if nivel.is_empty() || *nivel == "nao" {
+                return format!("{} · {alvo} · não usa", conector.slug);
             }
             let ferramentas = match permitidas_lidas(permitidas).as_slice() {
                 [] => "nenhuma ferramenta".to_owned(),
                 [um] if um == "*" => "todas as ferramentas".to_owned(),
                 l => l.join(", "),
             };
-            format!("{} · @{slug} · {nivel} · {ferramentas}", conector.slug)
+            format!("{} · {alvo} · {nivel} · {ferramentas}", conector.slug)
         })
         .collect();
     tx.commit().await.map_err(falha)?;

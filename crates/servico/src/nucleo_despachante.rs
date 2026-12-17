@@ -1458,6 +1458,12 @@ async fn abrir(srv: &Arc<Srv>, p: PedidoAbrirConversa) -> Result<ConversaAberta,
             d[k] = json!(v);
         }
     }
+    if d.get("carregar_config_do_projeto").is_none()
+        && area_filha.is_some()
+        && crate::config_sistema::carregar_config_do_projeto_ativo(srv).await
+    {
+        d["carregar_config_do_projeto"] = json!(true);
+    }
     // : a origem estrutural do primeiro pedido vai ao `turno.inicio` pelo canal.
     // A sessão ainda não existe: registra solta e vincula quando a abertura a devolve.
     let registro = crate::nucleo::origem::registrar(srv, &p.email, None, &p.pedido, p.de.as_ref());

@@ -932,3 +932,46 @@ async fn x1_provedor_religar_segundo_ciclo_exige_novo_n3_e_desliga_cancela_aguar
     assert_eq!(est_final, "ligado");
     Ok(())
 }
+
+#[tokio::test]
+async fn agentes_contas_auditoria_aceita_medicao_uso() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bancos = abrir_conjunto_bancos(dir.path()).await?;
+    let pool = &bancos.eventos.pool;
+
+    sqlx::query(
+        "INSERT INTO agentes_contas_auditoria \
+         (pessoa, tipo_ator, acao, conta_id, provedor, no_id, resultado, detalhe, em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind("sistema")
+    .bind("sistema")
+    .bind("medicao_uso")
+    .bind("ct_medicao_1")
+    .bind("claude")
+    .bind("no-teste")
+    .bind("ok")
+    .bind("uso_5h_pct=12.5")
+    .bind(1_765_900_000_i64)
+    .execute(pool)
+    .await?;
+
+    let acao: String = sqlx::query_scalar(
+        "SELECT acao FROM agentes_contas_auditoria WHERE conta_id = 'ct_medicao_1'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(acao, "medicao_uso");
+
+    let err = sqlx::query(
+        "INSERT INTO agentes_contas_auditoria \
+         (pessoa, tipo_ator, acao, conta_id, provedor, no_id, resultado, detalhe, em) \
+         VALUES ('sistema', 'sistema', 'invalida_xyz', 'ct_medicao_2', 'claude', 'no-teste', 'ok', 'uso_5h_pct=0', 1765900000)",
+    )
+    .execute(pool)
+    .await
+    .expect_err("acao fora da lista CHECK deve falhar");
+    assert!(err.to_string().contains("CHECK constraint"), "{err}");
+
+    Ok(())
+}

@@ -2000,6 +2000,9 @@ pub async fn conferir_perfil_completo(
     if perfil.agente == "antigravity" && res.rotulo_cru.is_none() {
         res.rotulo_cru = ler_email_token_antigravity(&pasta_cfg);
     }
+    if perfil.agente == "claude" && res.rotulo_cru.is_none() {
+        res.rotulo_cru = ler_email_config_claude(&pasta_cfg);
+    }
 
     if let Some(ref rot) = res.rotulo_cru {
         res.impressao = Some(resumo::impressao_identidade_conta(
@@ -3556,6 +3559,59 @@ mod testes {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn extrai_oauth_email_claude_sem_ler_tokens() {
+        let base = std::env::temp_dir().join(format!(
+            "corppane-claude-email-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        std::fs::write(
+            base.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"Leo.Claude@Exemplo.com","accountUuid":"abc"}}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            ler_email_config_claude(&base).as_deref(),
+            Some("Leo.Claude@Exemplo.com")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+fn ler_email_config_claude(pasta_cfg: &Path) -> Option<String> {
+    for rel in [".claude.json", ".claude/.claude.json"] {
+        let arq = pasta_cfg.join(rel);
+        let Ok(raw) = std::fs::read_to_string(arq) else {
+            continue;
+        };
+        if raw.len() > 128 * 1024 {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(email) = v
+            .get("oauthAccount")
+            .and_then(|o| o.get("emailAddress"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !email.is_empty()
+            && email.len() <= 120
+            && email.contains('@')
+            && !email.chars().any(char::is_control)
+        {
+            return Some(email.to_owned());
+        }
+    }
+    None
 }
 
 fn ler_email_token_antigravity(pasta_cfg: &Path) -> Option<String> {

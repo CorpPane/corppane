@@ -655,3 +655,133 @@ async fn cancelar_envio_grava_negado_e_o_replay_devolve_a_mesma_resposta() {
     );
     assert!(!ids(&listar(&amb, ENVIOS, TOK_ANA).await, "envios").contains(&id.to_string()));
 }
+
+#[tokio::test]
+async fn descartar_duvida_pela_rota_v1_e_concluir_conversa_e_sessao() {
+    let amb = subir_s1().await;
+    let ana = email_de(&amb, "ana");
+    let bob = email_de(&amb, "bob");
+    let conv1 = semear_conversa(&amb, &ana, "trabalho", "s-ana-conc-1").await;
+    let conv2 = semear_conversa(&amb, &ana, "trabalho", "s-ana-conc-2").await;
+    let _conv_bob = semear_conversa(&amb, &bob, "trabalho", "s-bob-conc-1").await;
+
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'esperando', situacao_de = 'app', pede_subir = 'pendente', aberta = 1 WHERE id IN (?1, ?2)",
+    )
+    .bind(conv1)
+    .bind(conv2)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let d1 = semear_duvida(&amb, &ana, conv1, "[]").await;
+    let lista = listar(&amb, DUVIDAS, TOK_ANA).await;
+    let it = item(&lista, "duvidas", d1);
+    assert_eq!(it["pode_descartar"], true);
+    let resumo = it["resumo"].as_str().unwrap().to_owned();
+
+    // Descartar pela rota /api/v1/por-ti/duvidas/{id}/descartar (com replay idempotente).
+    let corpo = json!({ "resumo": resumo, "origem_entrada": "app" }).to_string();
+    let chave = idem();
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{DUVIDAS}/{d1}/descartar"),
+        &[bearer(TOK_ANA), origem(), acao(), chave.clone()],
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json()["duvida"]["descartada"], true);
+    assert_eq!(estado_da_duvida(&amb, d1).await.0, "descartada");
+
+    let r_rep = pedir(
+        amb.porta,
+        "POST",
+        &format!("{DUVIDAS}/{d1}/descartar"),
+        &[bearer(TOK_ANA), origem(), acao(), chave],
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!((r_rep.status, r_rep.json()), (200, r.json()));
+
+    // Dúvida respondida recente em modo='executar' continua protegida (409).
+    let d_exec = semear_duvida(&amb, &ana, conv1, "[]").await;
+    let resumo_exec = item(&listar(&amb, DUVIDAS, TOK_ANA).await, "duvidas", d_exec)["resumo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query(
+        "UPDATE duvidas SET estado = 'respondida', modo = 'executar', respondida_em = ?1 WHERE id = ?2",
+    )
+    .bind(servico::nucleo::agora_ms())
+    .bind(d_exec)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    let r_409 = pedir(
+        amb.porta,
+        "POST",
+        &format!("{DUVIDAS}/{d_exec}/descartar"),
+        &[bearer(TOK_ANA), origem(), acao(), idem()],
+        Some(&json!({ "resumo": resumo_exec, "origem_entrada": "app" }).to_string()),
+    )
+    .await;
+    assert_eq!(r_409.status, 409, "{}", r_409.json());
+
+    // Concluir via /api/v1/sessoes/{sessao}/concluir: exige X-Nucleo-Acao, isola dono e limpa pede_subir.
+    let r_sem_acao = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-ana-conc-1/concluir",
+        &[bearer(TOK_ANA), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(r_sem_acao.status, 403);
+
+    let r_alheio = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-bob-conc-1/concluir",
+        &[bearer(TOK_ANA), origem(), acao()],
+        None,
+    )
+    .await;
+    assert_eq!(r_alheio.status, 404);
+
+    let r_conc1 = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-ana-conc-1/concluir",
+        &[bearer(TOK_ANA), origem(), acao()],
+        None,
+    )
+    .await;
+    assert_eq!(r_conc1.status, 200, "{}", r_conc1.json());
+    let (sit1, ps1): (String, String) =
+        sqlx::query_as("SELECT situacao, pede_subir FROM conversas WHERE id = ?1")
+            .bind(conv1)
+            .fetch_one(amb.nucleo.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!((sit1.as_str(), ps1.as_str()), ("concluida", ""));
+
+    // Concluir via /api/orq/conversas/{id}/concluir também conclui e limpa pede_subir.
+    let r_conc2 = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/conversas/{conv2}/concluir"),
+        &[bearer(TOK_ANA), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(r_conc2.status, 200, "{}", r_conc2.json());
+    let (sit2, ps2): (String, String) =
+        sqlx::query_as("SELECT situacao, pede_subir FROM conversas WHERE id = ?1")
+            .bind(conv2)
+            .fetch_one(amb.nucleo.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!((sit2.as_str(), ps2.as_str()), ("concluida", ""));
+}

@@ -1285,7 +1285,7 @@ async fn t07_mcp_jsonrpc_26_tools_fail_closed_e_passo_shutdown() {
     assert_eq!(r_init.status, 200, "init: {:?}", r_init.json());
     assert!(r_init.json()["result"]["protocolVersion"].is_string());
 
-    // 2. tools/list -> 26 ferramentas orq_* + 6 de servidores SSH + orq_ideias + orq_colab
+    // 2. tools/list -> 26 orq_* + 6 servidores SSH + orq_colab + orq_ideias + orq_proxies + orq_banco_ler + orq_muse + orq_regras
     let r_list = http_req(
         amb.porta,
         "POST",
@@ -1300,8 +1300,8 @@ async fn t07_mcp_jsonrpc_26_tools_fail_closed_e_passo_shutdown() {
         .expect("tools array")
         .len();
     assert_eq!(
-        tools, 34,
-        "esperava exatamente 26 ferramentas orq_* + 6 de servidores SSH + orq_ideias + orq_colab"
+        tools, 38,
+        "esperava exatamente 26 ferramentas orq_* + 6 de servidores SSH + orq_colab + orq_ideias + orq_proxies + orq_banco_ler + orq_muse + orq_regras"
     );
 
     // 3. tools/call real (orq_conversas)

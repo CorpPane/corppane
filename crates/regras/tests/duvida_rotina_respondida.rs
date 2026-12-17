@@ -134,3 +134,105 @@ async fn rotina_que_reaplica_nao_muda_dados_de_duvida_ja_respondida() {
         .expect("ler outra");
     assert_eq!(estado_outra, "descartada");
 }
+
+#[tokio::test]
+async fn descartar_duvida_executar_respondida_bloqueia_recente_e_permite_antiga_ou_concluida() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bancos = abrir_conjunto_bancos(tmp.path())
+        .await
+        .expect("abrir conjunto bancos");
+    let nucleo = bancos.nucleo.pool.clone();
+    let svc = ServicoRegras::novo(
+        nucleo.clone(),
+        bancos.eventos.pool.clone(),
+        ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/tmp/trabalho".to_owned(),
+                membros: vec!["ana".to_owned()],
+            }],
+            pasta_agente: PathBuf::from("/tmp/orq-regras-descartar-respondida"),
+            opcoes_conta_json: None,
+        },
+        None,
+    );
+    let ana = PessoaAgenda {
+        email: "ana@exemplo.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        via: "tela".to_owned(),
+        eh_ponte: false,
+    };
+    let pes = svc.tocar_pessoa(&ana, BASE_T).await.expect("tocar_pessoa");
+    let cid_ativa: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, aberta, criado_em, atualizado_em) \
+         VALUES (?1, 'Ativa', 'trabalho', 'ativa', 'trabalhando', 1, ?2, ?2) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(BASE_T)
+    .fetch_one(&nucleo)
+    .await
+    .expect("conversa ativa");
+    let cid_conc: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, aberta, criado_em, atualizado_em) \
+         VALUES (?1, 'Concluida', 'trabalho', 'ativa', 'concluida', 1, ?2, ?2) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(BASE_T)
+    .fetch_one(&nucleo)
+    .await
+    .expect("conversa concluida");
+
+    let inserir_duv = |cid: i64, resp_em: i64| {
+        let nucleo = nucleo.clone();
+        let email = pes.email.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, estado, resposta, criado_em, respondida_em, modo) \
+                 VALUES (?1, ?2, 'Pode?', '[]', 'respondida', 'Sim', ?3, ?4, 'executar') RETURNING id",
+            )
+            .bind(email)
+            .bind(cid)
+            .bind(BASE_T)
+            .bind(resp_em)
+            .fetch_one(&nucleo)
+            .await
+            .expect("duvida")
+        }
+    };
+
+    let d_recente = inserir_duv(cid_ativa, BASE_T + 10_000).await;
+    let d_antiga = inserir_duv(cid_ativa, BASE_T + 10_000).await;
+    let d_concluida = inserir_duv(cid_conc, BASE_T + 10_000).await;
+
+    // Recente (<= 300s) com conversa ativa ainda protege contra corrida (409).
+    let err = svc
+        .descartar_duvida(&ana, d_recente, BASE_T + 60_000)
+        .await
+        .expect_err("dúvida recente em conversa ativa deveria dar 409");
+    assert_eq!(err.status, 409);
+
+    // Antiga (> 300s) pode ser descartada normalmente.
+    svc.descartar_duvida(&ana, d_antiga, BASE_T + 320_000)
+        .await
+        .expect("dúvida antiga deve poder ser descartada");
+    let st_antiga: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(d_antiga)
+        .fetch_one(&nucleo)
+        .await
+        .expect("estado antiga");
+    assert_eq!(st_antiga, "descartada");
+
+    // Recente mas com conversa já concluída também pode ser descartada.
+    svc.descartar_duvida(&ana, d_concluida, BASE_T + 60_000)
+        .await
+        .expect("dúvida de conversa concluída deve poder ser descartada");
+    let st_conc: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(d_concluida)
+        .fetch_one(&nucleo)
+        .await
+        .expect("estado concluida");
+    assert_eq!(st_conc, "descartada");
+}

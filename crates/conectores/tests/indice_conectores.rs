@@ -139,3 +139,110 @@ async fn indice_tem_uma_linha_curta_por_conector_sem_esquema() -> Res {
     conj.fechar().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn conector_sem_funcionario_vale_em_chat_geral_e_especialista_com_override_nao() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoConectores::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        None,
+        Arc::new(Cofre::novo(CHAVE_MESTRA)),
+        Arc::new(ClienteMcp::novo(OpcoesClienteMcp::default())),
+        Vec::new(),
+        None,
+        None,
+    );
+    let leo = PessoaConector {
+        email: "leo@exemplo.invalid".into(),
+        nome: "Leo".into(),
+        via: "tela".into(),
+    };
+    let t0 = 1_800_000_000_000i64;
+    let salvo = svc
+        .salvar(
+            &leo,
+            &EntradaSalvarConector {
+                slug: "crm".into(),
+                nome: "CRM".into(),
+                descricao: "Consulta clientes.".into(),
+                url: "https://crm.exemplo.com/mcp".into(),
+                ..EntradaSalvarConector::default()
+            },
+            t0,
+        )
+        .await?;
+    let ferrs = json!([
+        { "nome": "buscar", "descricao": "Busca cliente", "leitura": true, "destrutiva": false,
+          "esquema": { "type": "object" }, "leituraManual": null }
+    ])
+    .to_string();
+    sqlx::query("UPDATE conectores SET estado = 'ok', ferramentas = ? WHERE id = ?")
+        .bind(&ferrs)
+        .bind(salvo.id)
+        .execute(&conj.nucleo.pool)
+        .await?;
+
+    // Libera para conversas gerais (funcionario_id = 0).
+    svc.definir_uso(
+        &leo,
+        salvo.id,
+        &EntradaDefinirUso {
+            funcionario_id: 0,
+            nivel: "leitura".into(),
+            permitidas: vec!["buscar".into()],
+        },
+        t0 + 1,
+    )
+    .await?;
+
+    let chat_geral = ConversaConector {
+        id: 1,
+        email: leo.email.clone(),
+        funcionario_id: None,
+        agente: "claude".into(),
+        sessao: Some("s1".into()),
+        cwd: "/srv".into(),
+    };
+    let especialista = ConversaConector {
+        id: 2,
+        email: leo.email.clone(),
+        funcionario_id: Some(77),
+        agente: "claude".into(),
+        sessao: Some("s2".into()),
+        cwd: "/srv".into(),
+    };
+    assert!(svc.indice_pelo_chat(&chat_geral).await?.contains("crm"));
+    assert!(svc.indice_pelo_chat(&especialista).await?.contains("crm"));
+
+    sqlx::query(
+        "INSERT INTO funcionarios (id, slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES (77, 'especialista', 'Especialista', 1, ?1, ?1)",
+    )
+    .bind(t0)
+    .execute(&conj.nucleo.pool)
+    .await?;
+
+    // Override explícito `'nao'` no especialista bloqueia mesmo com geral liberado.
+    svc.definir_uso(
+        &leo,
+        salvo.id,
+        &EntradaDefinirUso {
+            funcionario_id: 77,
+            nivel: "nao".into(),
+            permitidas: Vec::new(),
+        },
+        t0 + 2,
+    )
+    .await?;
+    assert!(svc.indice_pelo_chat(&chat_geral).await?.contains("crm"));
+    assert!(
+        svc.indice_pelo_chat(&especialista)
+            .await?
+            .contains("Nenhum conector")
+    );
+
+    conj.fechar().await;
+    Ok(())
+}

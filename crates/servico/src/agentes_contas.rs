@@ -5691,7 +5691,7 @@ async fn processar_perfil_login(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                     motivo_estado = '', conectada_em = COALESCE(conectada_em, ?1), \
                     impressao_identidade = COALESCE(impressao_identidade, ?3), \
                     identificacao_mascarada = CASE WHEN identificacao_mascarada = '' AND ?4 != '' THEN ?4 ELSE identificacao_mascarada END, \
-                    identificacao = COALESCE(?6, identificacao), \
+                    identificacao = COALESCE(NULLIF(?6, ''), identificacao), \
                     plano_rotulo = CASE WHEN ?5 != '' THEN ?5 ELSE plano_rotulo END, \
                     atualizada_em = ?1 \
               WHERE conta_id = ?2 AND ciclo != 'removendo'",
@@ -6850,7 +6850,7 @@ pub async fn aplicar_resultado_conferencia_no_banco(
             "UPDATE agentes_contas \
                 SET identificacao_mascarada = CASE WHEN identificacao_mascarada = '' THEN ?1 ELSE identificacao_mascarada END, \
                     impressao_identidade = COALESCE(impressao_identidade, ?2), \
-                    identificacao = COALESCE(?5, identificacao), \
+                    identificacao = COALESCE(NULLIF(?5, ''), identificacao), \
                     atualizada_em = ?3 \
               WHERE conta_id = ?4",
         )

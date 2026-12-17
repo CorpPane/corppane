@@ -480,6 +480,11 @@ pub fn opcoes_roteador_padrao() -> OpcoesRoteadorSaida {
             modelos_roteador.push(m.clone());
         }
     }
+    for m in &modelos_tarefa {
+        if vistos_rot.insert(m.valor.clone()) {
+            modelos_roteador.push(m.clone());
+        }
+    }
 
     let esforcos = vec![
         OpcaoValorNome {
@@ -2948,6 +2953,20 @@ mod testes_caixa_paridade {
             "modelos_roteador deve listar modelos codex/*"
         );
         assert!(!ops.modelos_tarefa.is_empty());
+        for m in &ops.modelos_tarefa {
+            assert!(
+                ops.modelos_roteador.iter().any(|r| r.valor == m.valor),
+                "modelos_roteador deve incluir todo modelo de modelos_tarefa: faltou {}",
+                m.valor
+            );
+        }
+        for m in &ops.modelos_roteador {
+            assert!(
+                validar_modelo_roteador(&m.valor).is_ok(),
+                "validar_modelo_roteador deve aceitar {}",
+                m.valor
+            );
+        }
         assert!(!ops.esforcos.is_empty());
         assert!(ops.esforcos_por_agente.contains_key("claude"));
         assert!(ops.esforcos_por_agente.contains_key("codex"));

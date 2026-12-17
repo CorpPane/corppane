@@ -84,6 +84,7 @@ use crate::{Publico, Srv, util};
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/por-ti/duvidas"),
     ("POST", "/api/v1/por-ti/duvidas/{id}/responder"),
+    ("POST", "/api/v1/por-ti/duvidas/{id}/descartar"),
     ("GET", "/api/v1/por-ti/envios"),
     ("POST", "/api/v1/por-ti/envios/{id}/responder"),
 ];
@@ -98,6 +99,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/por-ti/duvidas/{id}/responder",
             post(responder_duvida),
+        )
+        .route(
+            "/api/v1/por-ti/duvidas/{id}/descartar",
+            post(descartar_duvida),
         )
         .route("/api/v1/por-ti/envios", get(listar_envios))
         .route(
@@ -412,13 +417,16 @@ async fn listar_duvidas(
         ));
     }
     let areas = areas_da_pessoa(&q).await?;
+    let corte_respondida_ms = agora_ms().saturating_sub(300_000);
     let sql = format!(
-        "{SQL_DUVIDAS} WHERE d.email = ?1 AND d.estado IN ('aberta', 'respondida') \
+        "{SQL_DUVIDAS} WHERE d.email = ?1 \
+          AND (d.estado = 'aberta' OR (d.estado = 'respondida' AND d.conversa_id > 0 AND COALESCE(d.respondida_em, d.criado_em) >= ?3)) \
          ORDER BY d.id DESC LIMIT ?2"
     );
     let linhas = sqlx::query(&sql)
         .bind(&q.email)
         .bind(TETO_LISTA)
+        .bind(corte_respondida_ms)
         .fetch_all(q.nucleo.pool_nucleo())
         .await
         .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: listar duvidas: {e}")))?;
@@ -449,6 +457,7 @@ async fn listar_duvidas(
             "respondida": !aberta,
             "resumo": d.resumo(),
             "pode_responder": aberta && escreve && !q.aparelho_leitura,
+            "pode_descartar": escreve && !q.aparelho_leitura,
         }));
     }
     Ok(resposta_privada(
@@ -545,9 +554,24 @@ fn erro_duvida(r: Recusa) -> ErroApi {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoDescartarDuvida {
+    resumo: String,
+    #[serde(default)]
+    visto_ate_evento_id: Option<Value>,
+    #[serde(default)]
+    origem_entrada: Option<String>,
+}
+
 /// Conferências baratas, nesta ordem: existe e é da pessoa (`404`), área visível (`404`) e com
-/// escrita (`403`), ainda aberta (`409`) e o `resumo` exato (`409`, tempo constante).
-async fn conferir_duvida(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Duvida, ErroApi> {
+/// escrita (`403`), estado compatível (`409`) e o `resumo` exato (`409`, tempo constante).
+async fn conferir_duvida_com_estados(
+    q: &Quem<'_>,
+    id: i64,
+    resumo: &str,
+    aceita_respondida: bool,
+) -> Result<Duvida, ErroApi> {
     let sql = format!("{SQL_DUVIDAS} WHERE d.id = ?1 AND d.email = ?2");
     let linha = sqlx::query(&sql)
         .bind(id)
@@ -565,6 +589,7 @@ async fn conferir_duvida(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Duvida, 
     )?;
     match d.estado.as_str() {
         "aberta" => {}
+        "respondida" if aceita_respondida => {}
         "respondida" | "entregue" => {
             return Err(ErroApi::novo(
                 409,
@@ -591,6 +616,10 @@ async fn conferir_duvida(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Duvida, 
         ));
     }
     Ok(d)
+}
+
+async fn conferir_duvida(q: &Quem<'_>, id: i64, resumo: &str) -> Result<Duvida, ErroApi> {
+    conferir_duvida_com_estados(q, id, resumo, false).await
 }
 
 /// `POST /api/v1/por-ti/duvidas/{id}/responder`: a resposta vai à conversa do agente pelo domínio.
@@ -669,6 +698,78 @@ async fn responder_duvida(
                         "respondida_em": res.respondida_em,
                         "executor": res.executor,
                         "item": res.item,
+                    },
+                }),
+            ))
+        },
+    )
+    .await
+}
+
+/// `POST /api/v1/por-ti/duvidas/{id}/descartar`: descarta uma dúvida aberta ou já respondida antiga.
+async fn descartar_duvida(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let q = quem(&srv, &ident, &cred).await?;
+    exigir_acao(&cab)?;
+    q.exigir_resposta()?;
+    let chave = exigir_chave_idempotencia(&cab)?;
+    let id = id_do_caminho(&id, duvida_nao_encontrada)?;
+    let mapa = mapa_do_corpo(&corpo)?;
+    let c: CorpoDescartarDuvida = serde_json::from_value(Value::Object(mapa))
+        .map_err(|_| corpo_invalido("Corpo JSON com tipo errado ou campo desconhecido."))?;
+    let origem = c.origem_entrada.as_deref().unwrap_or("app");
+    conferir_resumo_e_origem(&c.resumo, origem)?;
+    let cursor = json!({
+        "visto_ate_evento_id": c.visto_ate_evento_id,
+        "origem_entrada": origem,
+    });
+    crate::api::validar_visto_ate(&srv, &q.ator, &cursor)?;
+    let resumo_idem = util::sha256_hex(&corpo);
+    let rota = format!("/api/v1/por-ti/duvidas/{id}/descartar");
+    let pessoa = q.ator.pessoa.clone();
+    let srv_r: &Srv = &srv;
+    com_idempotencia(
+        srv_r,
+        &pessoa,
+        "POST",
+        &rota,
+        &chave,
+        &resumo_idem,
+        || async move {
+            let d = conferir_duvida_com_estados(&q, id, &c.resumo, true).await?;
+            let p = PessoaAgenda {
+                email: q.email.clone(),
+                nome: q.ator.nome.clone(),
+                via: "tela".to_owned(),
+                usuario: q.usuario.clone(),
+                eh_ponte: false,
+            };
+            q.nucleo
+                .regras_vivas()
+                .await
+                .map_err(recusa_para_erro)?
+                .descartar_duvida(&p, d.id, agora_ms())
+                .await
+                .map_err(erro_duvida)?;
+            srv_r.avisar(
+                "por_ti.duvida",
+                json!({ "tipo": "descartada", "id": d.id.to_string() }),
+                Publico::Pessoa(q.ator.pessoa.clone()),
+            );
+            Ok(resposta_privada(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "duvida": {
+                        "id": d.id.to_string(),
+                        "descartada": true,
                     },
                 }),
             ))

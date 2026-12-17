@@ -893,6 +893,33 @@ pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp
     )]
 }
 
+/// Nomes canônicos das ferramentas de leitura segura SQLite (`orq_banco_ler`), fora das 26 e
+/// fora de `FERRAMENTAS_SO_NO_CODIGO`: aparece em `tools/list` quando `ServicosMcp::banco_ler`
+/// está ligado.
+pub const FERRAMENTAS_BANCO_LER: [&str; 1] = ["banco_ler"];
+
+/// Catálogo estrito da ferramenta `banco_ler` (`orq_banco_ler`), esquema plano sem `anyOf`/`oneOf`.
+pub fn catalogo_ferramentas_banco_ler(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    vec![def_tool(
+        prefixo,
+        "banco_ler",
+        "Consulta SQL somente leitura (SELECT/WITH/PRAGMA table_list|table_info) nos bancos SQLite do CorpPane (nucleo, eventos, busca). Tabelas e colunas de segredos, credenciais, tokens e passkeys são bloqueadas; máximo de 200 linhas e 32 KiB por resposta.",
+        json!({
+            "type": "object",
+            "properties": {
+                "banco": { "type": "string", "enum": ["nucleo", "eventos", "busca"] },
+                "sql": { "type": "string", "minLength": 1, "maxLength": 4000 },
+                "limite": { "type": "integer", "minimum": 1, "maximum": 200 }
+            },
+            "required": ["sql"],
+            "additionalProperties": false
+        }),
+        true,
+        false,
+        true,
+    )]
+}
+
 /// As 4 ações permitidas em `orq_ideias`.
 pub const ACOES_IDEIAS_MCP: [&str; 4] = ["contexto", "listar", "propor", "atualizar"];
 
@@ -1523,7 +1550,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "conversas",
-            "Lista as conversas ao alcance desta (mãe, sub chats e opcionalmente todas).",
+            "Lista as conversas ao alcance desta (mãe, sub chats e opcionalmente todas); `busca` filtra por título, área, resumo ou UUID da sessão.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1539,11 +1566,13 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "ler",
-            "Lê a última resposta do agente de outra conversa do titular sem enviar nada.",
+            "Lê a última resposta do agente de outra conversa do titular sem enviar nada (informe `conversa` inteiro ou `sessao` com UUID ou URL /sessoes/<uuid>).",
             json!({
                 "type": "object",
-                "properties": { "conversa": { "type": "integer" } },
-                "required": ["conversa"],
+                "properties": {
+                    "conversa": { "type": "integer" },
+                    "sessao": { "type": "string", "maxLength": 200 }
+                },
                 "additionalProperties": false
             }),
             true,
@@ -1553,14 +1582,14 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "parar",
-            "Interrompe o turno de um sub chat aberto por esta conversa.",
+            "Interrompe o turno de um sub chat aberto por esta conversa (por `conversa` inteiro ou `sessao` UUID).",
             json!({
                 "type": "object",
                 "properties": {
                     "conversa": { "type": "integer" },
+                    "sessao": { "type": "string", "maxLength": 200 },
                     "motivo": { "type": "string", "maxLength": 200 }
                 },
-                "required": ["conversa"],
                 "additionalProperties": false
             }),
             false,
@@ -1721,7 +1750,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "computador",
-            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar).",
+            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar). Em acao=\"usar\", use opcionalmente operacao (listar_abas, abrir_aba, fechar_aba, ativar_aba, navegar, voltar, avancar, recarregar, redimensionar, capturar) com url, aba_id, largura, altura e pagina_inteira.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1730,7 +1759,12 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     "nome": { "type": "string", "maxLength": 80 },
                     "url": { "type": "string", "maxLength": 2000 },
                     "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
-                    "motivo": { "type": "string", "maxLength": 500 }
+                    "motivo": { "type": "string", "maxLength": 500 },
+                    "operacao": { "type": "string", "enum": ["listar_abas", "abrir_aba", "fechar_aba", "ativar_aba", "navegar", "voltar", "avancar", "recarregar", "redimensionar", "capturar"] },
+                    "aba_id": { "type": "string", "maxLength": 120 },
+                    "largura": { "type": "integer", "minimum": 320, "maximum": 2560 },
+                    "altura": { "type": "integer", "minimum": 320, "maximum": 1600 },
+                    "pagina_inteira": { "type": "boolean" }
                 },
                 "required": ["acao"],
                 "additionalProperties": false
@@ -2214,6 +2248,8 @@ pub struct ServicosMcp {
     pub ideias: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Proxies conectados: `proxies` (`orq_proxies`) só entra no catálogo e no despacho quando esta porta está ligada.
     pub proxies: Option<Arc<dyn PortaFerramentaMcp>>,
+    /// Consulta SQLite somente leitura (`orq_banco_ler`): só entra quando ligada pelo núcleo.
+    pub banco_ler: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Conectores no modo direto (ver [`PortaConectoresDiretosMcp`]).
     pub conectores_diretos: Option<Arc<dyn PortaConectoresDiretosMcp>>,
 }
@@ -2525,6 +2561,9 @@ impl ServidorMcp {
         }
         if self.servicos.proxies.is_some() {
             v.extend(catalogo_ferramentas_proxies(&self.cfg.prefixo_ferramenta));
+        }
+        if self.servicos.banco_ler.is_some() {
+            v.extend(catalogo_ferramentas_banco_ler(&self.cfg.prefixo_ferramenta));
         }
         if self.servicos.chrome.is_some() {
             v.extend(catalogo_ferramentas_muse(&self.cfg.prefixo_ferramenta));
@@ -3073,33 +3112,17 @@ impl ServidorMcp {
             return Ok(mascarar_segredos_mcp(&saida));
         }
 
-        if FERRAMENTAS_MUSE.contains(&nome_canonico) {
-            let Some(args_obj) = args.as_object() else {
+        if FERRAMENTAS_BANCO_LER.contains(&nome_canonico) {
+            let Some(ref porta) = self.servicos.banco_ler else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            if !args.is_object() {
                 return Err(Recusa::entrada_invalida(
                     "Argumentos devem ser um objeto JSON.",
                 ));
-            };
-            let Some(ref chr) = self.servicos.chrome else {
-                return Err(self.erro_ferramenta_desconhecida(nome_req));
-            };
-            let mut params = args_obj.clone();
-            params.insert("acao".to_owned(), Value::String("muse".to_owned()));
-            let pessoa = ctx.pessoa_chat();
-            let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
-            let resp = chr
-                .chamar_acao(
-                    &pessoa,
-                    "muse",
-                    Value::Object(params),
-                    sessao_alvo,
-                    Some(ctx.conversa_id),
-                    None,
-                )
-                .await?;
-            if let Some(cercado) = resp.texto_cercado {
-                return Ok(cercado);
             }
-            return Ok(serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned()));
+            let saida = porta.chamar(nome_canonico, ctx, args).await?;
+            return Ok(mascarar_segredos_mcp(&saida));
         }
 
         if !TOPICO_DA_FERRAMENTA
@@ -3303,14 +3326,17 @@ impl ServidorMcp {
                 }
             }
             "ler" | "parar" => {
-                if args_obj
-                    .get("conversa")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    <= 0
-                {
+                let tem_id = args_obj.get("conversa").is_some_and(|v| {
+                    v.as_i64().is_some_and(|n| n > 0)
+                        || v.as_str().is_some_and(|s| !s.trim().is_empty())
+                });
+                let tem_sessao = args_obj
+                    .get("sessao")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !tem_id && !tem_sessao {
                     return Err(Recusa::entrada_invalida(
-                        "Informe o número positivo da conversa alvo.",
+                        "Informe o número positivo da conversa ou o UUID em `sessao`.",
                     ));
                 }
             }

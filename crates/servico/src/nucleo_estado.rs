@@ -80,8 +80,9 @@ use nucleo_navegadores::nuvem_provedores::{
     AdaptadorProvedores, ClienteHttpNuvem, ClienteHttpSsrf,
 };
 use nucleo_redesenho::computadores::{
-    AlvoNavegador, ConfigComputadores, FutComp, ModoNavegador, PortaExecutorNavegador,
-    ResultadoExecutor, ServicoComputadores,
+    AlvoNavegador, ConfigComputadores, FutComp, ModoNavegador, PedidoChatComputador,
+    PedidoCriarSite, PortaExecutorNavegador, ResultadoExecutor, ServicoComputadores,
+    SessaoChamadorComp,
 };
 use nucleo_redesenho::desktop::{NoDesktop, PedidoProcessamento, ServicoDesktop};
 use nucleo_redesenho::equipe_conversa::{
@@ -100,7 +101,7 @@ use nucleo_regras::regras::{
 use nucleo_subir::c4::ciclo_vida_e_ponte::{ContextoTelaApp, contexto_tela_ativo};
 use nucleo_subir::c4::repositorio::RepositorioC4;
 use nucleo_subir::fiscal_subidas::{HostFiscalSubidas, ServicoFiscalSubidas};
-use nucleo_subir::release::{HostReleaseNulo, ServicoSubida};
+use nucleo_subir::release::{EntradaDeclararEntrega, HostReleaseNulo, ServicoSubida};
 use nucleo_subir::risco::{
     HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao, ServicoRevisaoRisco,
 };
@@ -1496,6 +1497,8 @@ impl NucleoDominio {
             agendados: Arc::clone(&agendados),
             rotinas_so: Arc::clone(&rotinas_so),
             fiscal: Arc::clone(&fiscal),
+            subida: Arc::clone(&subida),
+            computadores: Arc::clone(&computadores),
             nucleo: pool_nucleo.clone(),
             situacao: Arc::clone(&situacao),
             conversa: ferramentas_conversa,
@@ -1632,6 +1635,11 @@ impl NucleoDominio {
                 })),
                 proxies: Some(Arc::new(crate::proxies_rotas::PortaProxiesMcp {
                     vinculo: Arc::clone(&vinculo_proxies),
+                })),
+                banco_ler: Some(Arc::new(crate::nucleo::banco_ler::PortaBancoLerMcp {
+                    nucleo: pool_nucleo.clone(),
+                    eventos: pool_eventos.clone(),
+                    busca: pool_busca.clone(),
                 })),
                 conectores_diretos: Some(porta_diretos_mcp),
             },
@@ -2908,6 +2916,8 @@ struct PortaFerramentaMcpReal {
     agendados: Arc<ServicoAgendados>,
     rotinas_so: Arc<ServicoRotinasSo>,
     fiscal: Arc<ServicoFiscalSubidas>,
+    subida: Arc<ServicoSubida>,
+    computadores: Arc<ServicoComputadores>,
     nucleo: SqlitePool,
     situacao: Arc<crate::nucleo::situacao::EmissorSituacao>,
     ///  C3: mandar, abrir, falar, perguntar, ler, parar e conversas.
@@ -3302,6 +3312,269 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             Ok(serde_json::to_string(&diag).unwrap_or_else(|_| "{}".to_owned()))
                         }
                         outra => Err(ferramenta_nao_ligada(&format!("fiscal_subidas/{outra}"))),
+                    }
+                }
+                "entregar" => {
+                    if let Some(item_val) = args.get("item").filter(|v| !v.is_null())
+                        && !item_val.as_i64().is_some_and(|n| n > 0)
+                    {
+                        return Err(Recusa::entrada_invalida(
+                            "\"item\" deve ser um inteiro positivo.",
+                        ));
+                    }
+                    let ent: EntradaDeclararEntrega = serde_json::from_value(args)
+                        .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                    let res = self
+                        .subida
+                        .declarar_entrega_pelo_chat(&pessoa, ctx.conversa_id, &ent, t)
+                        .await?;
+                    self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                    Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "computador" => {
+                    let acao = args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let site = args
+                        .get("site")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    match acao {
+                        "listar_sites" => {
+                            let sites = self.computadores.listar_sites(email_norm).await?;
+                            Ok(json!({ "ok": true, "sites": sites }).to_string())
+                        }
+                        "estado" => {
+                            let resumo = self.computadores.resumo(email_norm).await?;
+                            let abas = if let Some(ref slug) = site {
+                                self.computadores
+                                    .executar_pelo_chat(
+                                        email_norm,
+                                        PedidoChatComputador {
+                                            conversa_id: ctx.conversa_id,
+                                            acao: "listar_abas".to_owned(),
+                                            modo: ModoNavegador::Chrome,
+                                            site_slug: Some(slug.clone()),
+                                            motivo_ajuda: None,
+                                            params: json!({}),
+                                        },
+                                        t,
+                                    )
+                                    .await
+                                    .ok()
+                                    .map(|r| r.dados)
+                            } else {
+                                None
+                            };
+                            let mut out = json!({ "ok": true, "resumo": resumo });
+                            if let Some(a) = abas {
+                                out["abas"] = a;
+                            }
+                            Ok(out.to_string())
+                        }
+                        "criar_site" => {
+                            let nome = args
+                                .get("nome")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Recusa::entrada_invalida("Informe \"nome\" para criar o site.")
+                                })?
+                                .to_owned();
+                            let url_inicial = args
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Recusa::entrada_invalida(
+                                        "Informe \"url\" inicial para criar o site.",
+                                    )
+                                })?
+                                .to_owned();
+                            let dominios: Vec<String> = args
+                                .get("dominios")
+                                .and_then(Value::as_array)
+                                .map(|l| {
+                                    l.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let descricao = args
+                                .get("motivo")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_owned();
+                            let site_criado = self
+                                .computadores
+                                .criar_site(
+                                    &SessaoChamadorComp::ponte_desktop(email_norm),
+                                    PedidoCriarSite {
+                                        nome,
+                                        url_inicial,
+                                        dominios,
+                                        descricao,
+                                        importar_cookies: false,
+                                        cookies: Vec::new(),
+                                        storage: Vec::new(),
+                                    },
+                                    t,
+                                )
+                                .await?;
+                            Ok(serde_json::to_string(&site_criado)
+                                .unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        "importar_cookies" => Err(Recusa::proibido(
+                            "Por segurança (K07), cookies não são importados pelo chat; importe pela extensão CorpPane no Chrome ou na aba Computadores.",
+                        )),
+                        "ajuda" => {
+                            let motivo = args
+                                .get("motivo")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let r = self
+                                .computadores
+                                .executar_pelo_chat(
+                                    email_norm,
+                                    PedidoChatComputador {
+                                        conversa_id: ctx.conversa_id,
+                                        acao: "ajuda".to_owned(),
+                                        modo: ModoNavegador::Chrome,
+                                        site_slug: site,
+                                        motivo_ajuda: motivo,
+                                        params: json!({}),
+                                    },
+                                    t,
+                                )
+                                .await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        "desligar" => {
+                            if let Some(ref slug) = site {
+                                self.computadores.desligar_site(email_norm, slug, t).await?;
+                                Ok(json!({ "ok": true, "desligado": "site", "site": slug })
+                                    .to_string())
+                            } else if ctx.funcionario_id > 0 {
+                                self.computadores
+                                    .desligar_funcionario(email_norm, ctx.funcionario_id, t)
+                                    .await?;
+                                Ok(json!({
+                                    "ok": true,
+                                    "desligado": "funcionario",
+                                    "funcionario_id": ctx.funcionario_id,
+                                })
+                                .to_string())
+                            } else {
+                                Err(Recusa::entrada_invalida(
+                                    "Informe \"site\" para desligar um navegador de site.",
+                                ))
+                            }
+                        }
+                        "usar" => {
+                            const OPS_USAR: &[&str] = &[
+                                "listar_abas",
+                                "abrir_aba",
+                                "fechar_aba",
+                                "ativar_aba",
+                                "navegar",
+                                "voltar",
+                                "avancar",
+                                "recarregar",
+                                "redimensionar",
+                                "capturar",
+                            ];
+                            let mut params = serde_json::Map::new();
+                            if let Some(url) = args
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                params.insert("url".to_owned(), json!(url));
+                            }
+                            if let Some(aba_id) = args
+                                .get("aba_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                params.insert("aba_id".to_owned(), json!(aba_id));
+                            }
+                            if let Some(w) = args.get("largura").and_then(Value::as_u64) {
+                                params.insert("largura".to_owned(), json!(w));
+                            }
+                            if let Some(h) = args.get("altura").and_then(Value::as_u64) {
+                                params.insert("altura".to_owned(), json!(h));
+                            }
+                            if let Some(pi) = args.get("pagina_inteira").and_then(Value::as_bool) {
+                                params.insert("pagina_inteira".to_owned(), json!(pi));
+                            }
+                            let op_explicit = args
+                                .get("operacao")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let acao_exec = match op_explicit {
+                                Some(op) => {
+                                    if !OPS_USAR.contains(&op) {
+                                        return Err(Recusa::entrada_invalida(format!(
+                                            "Operação inválida em computador(acao=\"usar\"): \"{op}\"."
+                                        )));
+                                    }
+                                    op.to_owned()
+                                }
+                                None if params.contains_key("url") => "abrir_aba".to_owned(),
+                                None => {
+                                    if let Some(ref slug) = site {
+                                        let s_reg = self
+                                            .computadores
+                                            .obter_site_por_slug(email_norm, slug)
+                                            .await?;
+                                        if s_reg.ligado_em.is_none() {
+                                            let _ = self
+                                                .computadores
+                                                .ligar_site(
+                                                    email_norm,
+                                                    s_reg.id,
+                                                    ModoNavegador::Chrome,
+                                                    t,
+                                                )
+                                                .await?;
+                                        }
+                                    }
+                                    "listar_abas".to_owned()
+                                }
+                            };
+                            let r = self
+                                .computadores
+                                .executar_pelo_chat(
+                                    email_norm,
+                                    PedidoChatComputador {
+                                        conversa_id: ctx.conversa_id,
+                                        acao: acao_exec,
+                                        modo: ModoNavegador::Chrome,
+                                        site_slug: site,
+                                        motivo_ajuda: None,
+                                        params: Value::Object(params),
+                                    },
+                                    t,
+                                )
+                                .await?;
+                            Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(ferramenta_nao_ligada(&format!("computador/{outra}"))),
                     }
                 }
                 //  C1: ferramenta sem execução ligada: erro explícito (antes devolvia

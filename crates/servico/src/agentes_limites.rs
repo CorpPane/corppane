@@ -1932,6 +1932,86 @@ async fn aplicar_failover_ou_espera(
         }
     }
 
+    // Passo 2c (fallback automático de modelo quando não há reserva e o modelo bateu limite, ex.: Fable):
+    // tenta trocar para outro modelo compatível na própria conta ou em outra conta da fila.
+    if reserva.is_empty() && troca_automatica == 1 && tipo_limite == "limitado_modelo" {
+        let fallbacks: &[&str] = match conta_atual.provedor.as_str() {
+            "claude" => &["claude-sonnet-4-6", "sonnet", "claude-opus-4-6"],
+            "antigravity" => &["gemini-3-pro", "claude-sonnet-4-6", "gemini-2.5-pro"],
+            "codex" => &["gpt-5.3-codex", "gpt-5.1-codex-mini"],
+            "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash"],
+            "grok" => &["grok-4", "grok-3"],
+            _ => &[],
+        };
+        for &cand_mod in fallbacks {
+            if modelo_ef.is_some_and(|m| m.eq_ignore_ascii_case(cand_mod)) {
+                continue;
+            }
+            let cand_grupo = normalizar_grupo_cota(&conta_atual.provedor, None, Some(cand_mod));
+            if conta_elegivel_e_livre_para_modelo(
+                pool,
+                &pessoa,
+                no_id,
+                &conta_atual.provedor,
+                &conta_atual.conta_id,
+                &cand_grupo,
+                Some(cand_mod),
+                agora,
+            )
+            .await
+                && executar_troca_modelo_mesma_conta(
+                    srv,
+                    no_id,
+                    sessao_id,
+                    &pessoa,
+                    &conta_atual.provedor,
+                    &conta_atual.conta_id,
+                    &cand_grupo,
+                    Some(cand_mod),
+                    None,
+                    "fallback_modelo_padrao",
+                )
+                .await
+            {
+                return;
+            }
+            let candidatas = listar_contas_fila_livres(
+                pool,
+                &pessoa,
+                no_id,
+                &conta_atual.provedor,
+                &cand_grupo,
+                Some(cand_mod),
+                &ja_tentadas,
+                estrategia,
+                agora,
+            )
+            .await;
+            for cand in candidatas {
+                if executar_troca_perfil_failover(
+                    srv,
+                    no_id,
+                    sessao_id,
+                    &pessoa,
+                    &conta_atual.provedor,
+                    &conta_atual.conta_id,
+                    &cand,
+                    &cand_grupo,
+                    Some(cand_mod),
+                    None,
+                    "fallback_modelo_padrao",
+                )
+                .await
+                {
+                    return;
+                }
+                ja_tentadas = srv
+                    .agentes
+                    .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+            }
+        }
+    }
+
     // Passo 3 (`C6-21.1`): nenhuma opção livre -> grava espera durável em `agenda_esperas_limite`
     // se `esperar_no_limite == 1` e o bloqueio tem volta temporal (nunca para `credito_aparte`).
     if esperar_no_limite != 1 || tipo_limite == "credito_aparte" {
@@ -2393,7 +2473,46 @@ async fn executar_troca_perfil_failover(
     // M2 (reservas de modelo): registro na conversa e aviso, depois de soltar a trava.
     crate::reserva_modelos::ao_aplicar_troca(srv, &ev_dados, no_id);
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
+    retomar_turno_pos_failover(srv, no_id, sessao_id).await;
     true
+}
+
+async fn retomar_turno_pos_failover(srv: &Arc<Srv>, no_id: &str, sessao_id: &str) {
+    let r_soltar = encaminhar_no(
+        srv,
+        no_id,
+        "fila.soltar",
+        json!({ "sessao": sessao_id }),
+        Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
+    )
+    .await;
+    let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_soltar else {
+        return;
+    };
+    if v["ok"] != true {
+        return;
+    }
+    let res = &v["resultado"];
+    let drenou_fila = res["retomou"].as_bool() == Some(true)
+        || res["liberados"].as_u64().unwrap_or(0) > 0
+        || res["soltos"].as_u64().unwrap_or(0) > 0
+        || res["itens"].as_u64().unwrap_or(0) > 0
+        || res["quantidade"].as_u64().unwrap_or(0) > 0;
+    if drenou_fila {
+        return;
+    }
+    let _ = encaminhar_no(
+        srv,
+        no_id,
+        "sessao.enviar",
+        json!({
+            "sessao": sessao_id,
+            "origem": "aplicativo",
+            "texto": "Continue de onde parou após troca automática no limite.",
+        }),
+        Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2465,6 +2584,7 @@ async fn executar_troca_modelo_mesma_conta(
     // M2 (reservas de modelo): registro na conversa e aviso, depois de soltar a trava.
     crate::reserva_modelos::ao_aplicar_troca(srv, &ev_dados, no_id);
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
+    retomar_turno_pos_failover(srv, no_id, sessao_id).await;
     true
 }
 

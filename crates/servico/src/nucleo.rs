@@ -11,6 +11,8 @@
     clippy::todo
 )]
 
+#[path = "nucleo_banco_ler.rs"]
+pub(crate) mod banco_ler;
 #[path = "nucleo_codemode_host.rs"]
 pub mod codemode_host;
 #[path = "nucleo_conversa_agentes.rs"]

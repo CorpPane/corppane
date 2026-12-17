@@ -5482,6 +5482,131 @@
         }
       }
     },
+    "/api/v1/sessoes/{sessao}/concluir": {
+      "post": {
+        "summary": "Conclui conversa/sessão pelo humano e limpa pendência de Esperando ok",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "sessao",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "conversa_id": {
+                      "type": "integer"
+                    },
+                    "sessao": {
+                      "type": "string"
+                    },
+                    "situacao": {
+                      "const": "concluida"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "conversa_id",
+                    "sessao",
+                    "situacao"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sessoes/{sessao}/fila": {
       "get": {
         "summary": "C-23: fila",
@@ -40940,6 +41065,180 @@
           },
           "422": {
             "description": "S-44: contrato.campo_proibido (quem)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel / servidor.interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/por-ti/duvidas/{id}/descartar": {
+      "post": {
+        "summary": "S1: descartar dúvida aberta ou já respondida antiga",
+        "x-fatia": "S1 (rotas do núcleo para a N3-A)",
+        "x-arquivo": "crates/servico/src/n3a_por_ti.rs",
+        "x-quem": "login; tipo_ator == pessoa (S-24), conta completo (so_apps → 403), dona do item com escrita na área dele; aparelho leitura → 403",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "resumo": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "visto_ate_evento_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "origem_entrada": {
+                    "enum": [
+                      "app",
+                      "fila_offline"
+                    ]
+                  }
+                },
+                "required": [
+                  "resumo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "duvida": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "descartada": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "descartada"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "duvida"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "S-44: pedido.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "S-44: acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "S-44: acesso.somente_apps; acesso.somente_leitura; auth.aparelho_somente_leitura; acesso.cabecalho_acao_*",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "S-44: duvida.nao_encontrada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "S-44: duvida.ja_respondida; duvida.encerrada; duvida.resumo_divergente; duvida.conflito; contrato.conflito_idempotencia",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "S-44: contrato.campo_proibido",
             "content": {
               "application/json": {
                 "schema": {
