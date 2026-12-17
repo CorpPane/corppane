@@ -1097,3 +1097,68 @@ async fn ajudante_operacoes_paginadas() {
     assert_eq!(itens[0]["id_operacao"], "op-i2c-0000000000001");
     assert!(v["proximo_cursor"].is_null());
 }
+
+#[tokio::test]
+async fn backup_configurar_canonicaliza_endpoint_e_apara_campos_no_desafio() {
+    let a = subir().await;
+    let alvo = json!({
+        "endpoint_url": "HTTPS://CONTA.R2.CLOUDFLARESTORAGE.COM:443/",
+        "bucket": "  bk-i2c-canon  ",
+        "prefixo": "  pasta/sub  ",
+        "retencao": null,
+        "horario_cron": "  0 4 * * *  "
+    });
+    let d = desafio_n3(&a, "backup.configurar", alvo).await;
+
+    let resumo_json: String =
+        sqlx::query_scalar("SELECT resumo_canonico_json FROM auth_desafios WHERE id = ?1")
+            .bind(&d)
+            .fetch_one(a.srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    let resumo: Value = serde_json::from_str(&resumo_json).unwrap();
+    assert_eq!(
+        resumo["alvo"]["endpoint_url"],
+        "https://conta.r2.cloudflarestorage.com"
+    );
+    assert_eq!(resumo["alvo"]["bucket"], "bk-i2c-canon");
+    assert_eq!(resumo["alvo"]["prefixo"], "pasta/sub");
+    assert_eq!(resumo["alvo"]["horario_cron"], "0 4 * * *");
+
+    confirmar_n3(&a, &d).await;
+    let r = pedir(
+        a.porta,
+        "PUT",
+        "/api/v1/config/backup",
+        &mut_adm("i2c-cfg-canon-000001"),
+        Some(
+            &json!({
+                "endpoint_url": "HTTPS://CONTA.R2.CLOUDFLARESTORAGE.COM:443/",
+                "bucket": "  bk-i2c-canon  ",
+                "prefixo": "  pasta/sub  ",
+                "bucket_privado": true,
+                "access_key_id": "id-de-teste",
+                "secret_access_key": "segredo-de-teste",
+                "horario_cron": "  0 4 * * *  ",
+                "desafio_id": d
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    // Passou pela conferência de alvo Nível 3 (para apenas na sonda/servidor R2).
+    assert!(
+        matches!(r.status, 501 | 502),
+        "status={} {}",
+        r.status,
+        String::from_utf8_lossy(&r.corpo)
+    );
+    assert!(
+        matches!(
+            r.codigo().as_str(),
+            "servidor.nao_ligado" | "backup.sonda_r2_falhou"
+        ),
+        "codigo={}",
+        r.codigo()
+    );
+}

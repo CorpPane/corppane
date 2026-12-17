@@ -2729,10 +2729,12 @@ async fn get_equipe(
     let sem_memorias = q
         .get("sem_memorias")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ac = ch.chamador_area(&st).await?;
     let estado = st
         .nucleo
         .equipe
-        .estado_empresa(
+        .estado_empresa_na_area(
+            &ac,
             &ch.email,
             &OpcoesAgentes::default(),
             sem_memorias,

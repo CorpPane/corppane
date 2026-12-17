@@ -1128,7 +1128,7 @@ async fn destinatarios_aviso_conta(
     }
     sqlx::query_scalar::<_, String>(
         "SELECT pessoa FROM auth_contas \
-          WHERE papel = 'admin' AND estado = 'ativa' AND escopo_acesso = 'completo'",
+          WHERE papel = 'administrador' AND estado = 'ativa' AND escopo_acesso = 'completo'",
     )
     .fetch_all(pool)
     .await
@@ -1787,8 +1787,28 @@ async fn aplicar_failover_ou_espera(
     .await
     .ok()
     .flatten();
-    let (troca_automatica, _retornar_primaria, esperar_no_limite, estrategia_str) =
-        cfg_opt.unwrap_or_else(|| (0, 0, 0, ESTRATEGIA_FILA_PADRAO.to_owned()));
+    let (troca_automatica, _retornar_primaria, esperar_no_limite, estrategia_str) = match cfg_opt {
+        Some(cfg) => cfg,
+        None => {
+            let troca_emp: Option<String> = sqlx::query_scalar(
+                "SELECT valor FROM empresa_config WHERE chave = 'troca_no_limite' LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+            let troca_fallback = troca_emp
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            (
+                i64::from(troca_fallback),
+                0,
+                0,
+                ESTRATEGIA_FILA_PADRAO.to_owned(),
+            )
+        }
+    };
     let estrategia = EstrategiaFila::parse(&estrategia_str).unwrap_or_else(EstrategiaFila::padrao);
 
     let modelo_ef = modelo_atual.or_else(|| {
@@ -2075,64 +2095,25 @@ struct CandidataFila {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn listar_contas_fila_livres(
+async fn filtrar_candidatas_fila_rows(
     pool: &SqlitePool,
-    pessoa: &str,
-    no_id: &str,
+    rows: Vec<sqlx::sqlite::SqliteRow>,
     provedor: &str,
-    grupo_cota: &str,
     modelo_alvo: Option<&str>,
     ja_tentadas: &HashSet<String>,
-    estrategia: EstrategiaFila,
+    visto: &mut HashSet<String>,
     agora: i64,
+    posicao_padrao: i64,
 ) -> Vec<CandidataFila> {
-    if !no_ativo_e_provedor_ligado(pool, no_id, provedor).await {
-        return Vec::new();
-    }
-
-    let Ok(rows) = sqlx::query(
-        "SELECT fi.conta_id, fi.posicao, c.tipo, c.estado_conta, c.ciclo, \
-                f.perfil_nome, f.estado_local, \
-                q.estado_grupo, q.uso_5h_pct, q.volta_5h_em, \
-                q.uso_semanal_pct, q.volta_semanal_em, q.volta_efetiva_em \
-           FROM agentes_fila_itens fi \
-           JOIN agentes_contas_alcance v ON v.pessoa = fi.pessoa AND v.conta_id = fi.conta_id \
-           JOIN agentes_contas c ON c.conta_id = fi.conta_id \
-           LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
-           LEFT JOIN agentes_cotas_estado q \
-             ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
-            AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
-          WHERE fi.pessoa = ?1 AND fi.entra = 1 AND c.provedor = ?2 \
-            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
-            AND NOT EXISTS ( \
-                SELECT 1 FROM agentes_provedores_nos pn \
-                 WHERE pn.no_id = ?3 AND pn.provedor = c.provedor AND pn.estado = 'desligado' \
-            ) \
-            AND NOT EXISTS ( \
-                SELECT 1 FROM nos_usuarios_so n \
-                 WHERE n.no_id = ?3 AND n.revogado_em IS NOT NULL \
-            ) \
-          ORDER BY fi.posicao ASC",
-    )
-    .bind(pessoa)
-    .bind(provedor)
-    .bind(no_id)
-    .bind(grupo_cota)
-    .fetch_all(pool)
-    .await
-    else {
-        return Vec::new();
-    };
-
-    let mut candidatas: Vec<CandidataFila> = Vec::new();
+    let mut candidatas = Vec::new();
     for r in rows {
         let Ok(cid) = r.try_get::<String, _>("conta_id") else {
             continue;
         };
-        if ja_tentadas.contains(&cid) {
+        if ja_tentadas.contains(&cid) || !visto.insert(cid.clone()) {
             continue;
         }
-        let posicao: i64 = r.try_get("posicao").unwrap_or(999);
+        let posicao: i64 = r.try_get("posicao").unwrap_or(posicao_padrao);
         let tipo: String = r.try_get("tipo").unwrap_or_default();
         let perfil_nome: Option<String> = r.try_get("perfil_nome").ok().flatten();
         let estado_local: Option<String> = r.try_get("estado_local").ok().flatten();
@@ -2185,7 +2166,108 @@ async fn listar_contas_fila_livres(
             },
         });
     }
+    candidatas
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn listar_contas_fila_livres(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: &str,
+    provedor: &str,
+    grupo_cota: &str,
+    modelo_alvo: Option<&str>,
+    ja_tentadas: &HashSet<String>,
+    estrategia: EstrategiaFila,
+    agora: i64,
+) -> Vec<CandidataFila> {
+    if !no_ativo_e_provedor_ligado(pool, no_id, provedor).await {
+        return Vec::new();
+    }
+
+    let rows_explicitas = sqlx::query(
+        "SELECT fi.conta_id, fi.posicao, c.tipo, c.estado_conta, c.ciclo, \
+                f.perfil_nome, f.estado_local, \
+                q.estado_grupo, q.uso_5h_pct, q.volta_5h_em, \
+                q.uso_semanal_pct, q.volta_semanal_em, q.volta_efetiva_em \
+           FROM agentes_fila_itens fi \
+           JOIN agentes_contas_alcance v ON v.pessoa = fi.pessoa AND v.conta_id = fi.conta_id \
+           JOIN agentes_contas c ON c.conta_id = fi.conta_id \
+           LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
+           LEFT JOIN agentes_cotas_estado q \
+             ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
+            AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
+          WHERE fi.pessoa = ?1 AND fi.entra = 1 AND c.provedor = ?2 \
+            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM agentes_provedores_nos pn \
+                 WHERE pn.no_id = ?3 AND pn.provedor = c.provedor AND pn.estado = 'desligado' \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM nos_usuarios_so n \
+                 WHERE n.no_id = ?3 AND n.revogado_em IS NOT NULL \
+            ) \
+          ORDER BY fi.posicao ASC",
+    )
+    .bind(pessoa)
+    .bind(provedor)
+    .bind(no_id)
+    .bind(grupo_cota)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // Contas de assinatura elegíveis sem linha em `agentes_fila_itens` entram automaticamente
+    // após as explícitas (`entra = 0` continua bloqueado; `chave_api` nunca entra sem `entra = 1`).
+    let rows_auto = sqlx::query(
+        "SELECT c.conta_id, 1000000 AS posicao, c.tipo, c.estado_conta, c.ciclo, \
+                f.perfil_nome, f.estado_local, \
+                q.estado_grupo, q.uso_5h_pct, q.volta_5h_em, \
+                q.uso_semanal_pct, q.volta_semanal_em, q.volta_efetiva_em \
+           FROM agentes_contas_alcance v \
+           JOIN agentes_contas c ON c.conta_id = v.conta_id \
+           JOIN agentes_contas_perfis f \
+             ON f.conta_id = c.conta_id AND f.no_id = ?3 AND f.estado_local = 'pronto' \
+           LEFT JOIN agentes_cotas_estado q \
+             ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
+            AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
+          WHERE v.pessoa = ?1 AND c.provedor = ?2 \
+            AND c.tipo IN ('login_assinatura', 'token_longo') \
+            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM agentes_fila_itens fi2 \
+                 WHERE fi2.pessoa = ?1 AND fi2.conta_id = c.conta_id \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM agentes_provedores_nos pn \
+                 WHERE pn.no_id = ?3 AND pn.provedor = c.provedor AND pn.estado = 'desligado' \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM nos_usuarios_so n \
+                 WHERE n.no_id = ?3 AND n.revogado_em IS NOT NULL \
+            ) \
+          ORDER BY c.prioridade ASC, c.criada_em ASC, c.conta_id ASC",
+    )
+    .bind(pessoa)
+    .bind(provedor)
+    .bind(no_id)
+    .bind(grupo_cota)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut visto = HashSet::new();
+    let mut candidatas = filtrar_candidatas_fila_rows(
+        pool,
+        rows_explicitas,
+        provedor,
+        modelo_alvo,
+        ja_tentadas,
+        &mut visto,
+        agora,
+        999,
+    )
+    .await;
     candidatas.sort_by(|a, b| {
         comparar_por_estrategia(
             estrategia,
@@ -2196,6 +2278,19 @@ async fn listar_contas_fila_livres(
             agora,
         )
     });
+
+    let automaticas = filtrar_candidatas_fila_rows(
+        pool,
+        rows_auto,
+        provedor,
+        modelo_alvo,
+        ja_tentadas,
+        &mut visto,
+        agora,
+        1_000_000,
+    )
+    .await;
+    candidatas.extend(automaticas);
     candidatas
 }
 
@@ -2309,15 +2404,19 @@ async fn menor_volta_na_fila(
     }
     let row: Option<(String, i64)> = sqlx::query_as(
         "SELECT c.conta_id, q.volta_efetiva_em \
-           FROM agentes_fila_itens fi \
-           JOIN agentes_contas_alcance v ON v.pessoa = fi.pessoa AND v.conta_id = fi.conta_id \
-           JOIN agentes_contas c ON c.conta_id = fi.conta_id \
+           FROM agentes_contas_alcance v \
+           JOIN agentes_contas c ON c.conta_id = v.conta_id \
+           LEFT JOIN agentes_fila_itens fi ON fi.pessoa = v.pessoa AND fi.conta_id = c.conta_id \
            JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 AND f.estado_local = 'pronto' \
            JOIN agentes_cotas_estado q \
              ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
             AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
-          WHERE fi.pessoa = ?1 AND fi.entra = 1 AND c.provedor = ?2 \
+          WHERE v.pessoa = ?1 AND c.provedor = ?2 \
             AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND ( \
+                fi.entra = 1 \
+                OR (fi.conta_id IS NULL AND c.tipo IN ('login_assinatura', 'token_longo')) \
+            ) \
             AND q.volta_efetiva_em IS NOT NULL AND q.volta_efetiva_em > ?5 \
             AND NOT EXISTS ( \
                 SELECT 1 FROM agentes_provedores_nos pn \
@@ -2327,7 +2426,7 @@ async fn menor_volta_na_fila(
                 SELECT 1 FROM nos_usuarios_so n \
                  WHERE n.no_id = ?3 AND n.revogado_em IS NOT NULL \
             ) \
-          ORDER BY q.volta_efetiva_em ASC, fi.posicao ASC LIMIT 1",
+          ORDER BY q.volta_efetiva_em ASC, COALESCE(fi.posicao, 1000000) ASC, c.prioridade ASC, c.criada_em ASC LIMIT 1",
     )
     .bind(pessoa)
     .bind(provedor)
@@ -4668,5 +4767,37 @@ mod testes {
         assert_eq!(normalizar_volta_minuto(1_800_000_005), 1_800_000_000);
         assert_eq!(normalizar_volta_minuto(1_800_000_059), 1_800_000_000);
         assert_eq!(normalizar_volta_minuto(1_800_000_060), 1_800_000_060);
+    }
+
+    #[tokio::test]
+    async fn f4_destinatarios_aviso_conta_encontra_papel_administrador() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE auth_contas (
+                pessoa TEXT PRIMARY KEY,
+                papel TEXT NOT NULL,
+                estado TEXT NOT NULL,
+                escopo_acesso TEXT NOT NULL
+            );
+            INSERT INTO auth_contas (pessoa, papel, estado, escopo_acesso) VALUES
+                ('adm_ok', 'administrador', 'ativa', 'completo'),
+                ('adm_suspenso', 'administrador', 'suspensa', 'completo'),
+                ('adm_so_apps', 'administrador', 'ativa', 'so_apps'),
+                ('user_ok', 'usuario', 'ativa', 'completo'),
+                ('legado_admin', 'admin', 'ativa', 'completo');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dest = destinatarios_aviso_conta(&pool, "compartilhada", Some("dono")).await;
+        assert_eq!(dest, vec!["adm_ok".to_owned()]);
+
+        let pessoal = destinatarios_aviso_conta(&pool, "pessoal", Some("ana")).await;
+        assert_eq!(pessoal, vec!["ana".to_owned()]);
     }
 }

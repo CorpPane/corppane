@@ -17,6 +17,7 @@ getrandom = "0.4.3"
 hex = "0.4.3"
 hmac = "0.13.0"
 icu_normalizer = "2.4.0"
+nucleo-arquivos-eventos = { path = "../arquivos-eventos" }
 nucleo-fundacao = { path = "../fundacao" }
 percent-encoding = "2.3.2"
 ring = "0.17.14"

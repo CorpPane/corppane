@@ -431,7 +431,10 @@ async fn titular_sem_passkey_config_anuncia_e_confirma_por_sessao() {
         "POST",
         "/api/v1/auth/titular/desafios",
         &[bearer(TOK_ADM), origem(), acao()],
-        Some(&json!({ "acao_codigo": "agentes.conta.criar", "alvo": { "agente": "gemini" } }).to_string()),
+        Some(
+            &json!({ "acao_codigo": "agentes.conta.criar", "alvo": { "agente": "gemini" } })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(r_criar_v.status, 200, "{}", texto(&r_criar_v));
@@ -479,7 +482,10 @@ async fn titular_sem_passkey_config_anuncia_e_confirma_por_sessao() {
         "POST",
         "/api/v1/auth/titular/desafios",
         &[bearer(TOK_ADM), origem(), acao()],
-        Some(&json!({ "acao_codigo": "agentes.conta.criar", "alvo": { "agente": "gemini" } }).to_string()),
+        Some(
+            &json!({ "acao_codigo": "agentes.conta.criar", "alvo": { "agente": "gemini" } })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(r_criar.status, 200, "{}", texto(&r_criar));

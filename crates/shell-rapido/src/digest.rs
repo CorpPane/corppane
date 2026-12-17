@@ -73,7 +73,11 @@ pub fn detectar_tipo(content_type: &str, texto: &str) -> TipoDocumento {
     if head.contains("<!doctype html") || head.contains("<html") || head.contains("<body") {
         return TipoDocumento::Html;
     }
-    if trim.lines().take(20).any(|l| l.starts_with("# ") || l.starts_with("## ")) {
+    if trim
+        .lines()
+        .take(20)
+        .any(|l| l.starts_with("# ") || l.starts_with("## "))
+    {
         return TipoDocumento::Markdown;
     }
     TipoDocumento::Texto
@@ -398,7 +402,10 @@ fn extrair_secao(linhas: &[&str], consulta: &str) -> String {
         }
     }
     let Some((ini_idx, nivel_base)) = inicio else {
-        return format!("[seção '{}' não encontrada; use --query ou mapa L...]", consulta);
+        return format!(
+            "[seção '{}' não encontrada; use --query ou mapa L...]",
+            consulta
+        );
     };
     let mut fim_idx = linhas.len();
     for (i, l) in linhas.iter().enumerate().skip(ini_idx + 1) {
@@ -418,7 +425,9 @@ fn buscar_padrao_linhas(linhas: &[&str], padrao: &str) -> String {
     for (i, l) in linhas.iter().enumerate() {
         let casou = match &re {
             Ok(r) => r.is_match(l),
-            Err(_) => l.to_ascii_lowercase().contains(&padrao.to_ascii_lowercase()),
+            Err(_) => l
+                .to_ascii_lowercase()
+                .contains(&padrao.to_ascii_lowercase()),
         };
         if casou {
             let a = i.saturating_sub(2);
@@ -487,8 +496,11 @@ fn buscar_relevantes_query(linhas: &[&str], consulta: &str) -> String {
         return format!("[nenhum trecho relevante para '{}']", consulta);
     }
 
-    let mut selecionados: Vec<(usize, usize)> =
-        blocos.into_iter().take(10).map(|(_, a, b)| (a, b)).collect();
+    let mut selecionados: Vec<(usize, usize)> = blocos
+        .into_iter()
+        .take(10)
+        .map(|(_, a, b)| (a, b))
+        .collect();
     selecionados.sort_by_key(|&(a, _)| a);
 
     let mut out = String::new();

@@ -815,3 +815,364 @@ async fn tts_multimetodo_fallback_automatico_e_navegador() {
     assert_eq!(tentativas[0]["provedor"], "openai");
     assert_eq!(tentativas[1]["provedor"], "elevenlabs");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_voz_cas_concorrente_e_contrato_onda3() {
+    let _ = injetar_transporte_teste(Arc::new(TransporteVozTeste));
+    let amb = subir().await;
+
+    // Contrato Onda 3: `prioridade` presente e `id` omitido/vazio geram `stt-1` e `tts-1`.
+    let put_onda3 = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "openai",
+            "metodos": [
+                {
+                    "rotulo": "STT sem ID",
+                    "provedor": "openai",
+                    "modelo": "whisper-1",
+                    "ativo": true,
+                    "prioridade": 1,
+                    "nova_chave": "sk-openai-chave-1234"
+                }
+            ]
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "openai",
+            "metodos": [
+                {
+                    "id": "",
+                    "rotulo": "TTS vazio ID",
+                    "provedor": "openai",
+                    "modelo": "gpt-4o-mini-tts",
+                    "voz": "alloy",
+                    "velocidade": 1.0,
+                    "ativo": true,
+                    "prioridade": 1,
+                    "nova_chave": "sk-openai-chave-1234"
+                }
+            ]
+        },
+        "idioma": "pt-BR",
+        "etag_base": "vz1"
+    });
+    let r_ok = req_json(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/voz",
+        Some(&put_onda3),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", String::from_utf8_lossy(&r_ok.corpo));
+    let j_ok = r_ok.json();
+    assert_eq!(j_ok["stt"]["metodos"][0]["id"], "stt-1");
+    assert_eq!(j_ok["tts"]["metodos"][0]["id"], "tts-1");
+    let etag2 = j_ok["etag"].as_str().unwrap().to_owned();
+
+    // N-S11: duas atualizações concorrentes com o mesmo `etag_base` -> uma 200 e outra 409.
+    let mut put_a = put_onda3.clone();
+    put_a["etag_base"] = json!(etag2);
+    put_a["idioma"] = json!("en-US");
+    let mut put_b = put_a.clone();
+    put_b["idioma"] = json!("es-ES");
+
+    let (ra, rb) = tokio::join!(
+        req_json(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/voz",
+            Some(&put_a)
+        ),
+        req_json(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/voz",
+            Some(&put_b)
+        ),
+    );
+    let mut sts = [ra.status, rb.status];
+    sts.sort_unstable();
+    assert_eq!(sts, [200, 409], "ra={} rb={}", ra.status, rb.status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tts_remover_chave_desliga_heranca_stt_e_multi_metodo_nao_cruza() {
+    let _ = injetar_transporte_teste(Arc::new(TransporteVozTeste));
+    let amb = subir().await;
+
+    // 1. STT OpenAI com chave, TTS OpenAI sem chave própria -> herda chave do STT.
+    let put_herda = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "whisper-1",
+            "nova_chave": "sk-openai-chave-1234"
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "gpt-4o-mini-tts",
+            "voz": "alloy",
+            "velocidade": 1.0
+        },
+        "idioma": "pt-BR",
+        "etag_base": "vz1"
+    });
+    let r1 = req_json(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/voz",
+        Some(&put_herda),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.corpo));
+    let j1 = r1.json();
+    assert_eq!(j1["tts"]["chave_configurada"], true);
+    assert_eq!(j1["tts"]["chave_propria_configurada"], false);
+    assert_eq!(j1["tts"]["chave_herdada_stt"], true);
+
+    // 2. remover_chave: true no TTS desabilita herança da chave STT (`ignorar_chave_stt = true`).
+    let put_rem = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "whisper-1"
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "gpt-4o-mini-tts",
+            "voz": "alloy",
+            "velocidade": 1.0,
+            "remover_chave": true
+        },
+        "idioma": "pt-BR",
+        "etag_base": j1["etag"]
+    });
+    let r2 = req_json(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/voz",
+        Some(&put_rem),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.corpo));
+    let j2 = r2.json();
+    assert_eq!(j2["tts"]["chave_configurada"], false);
+    assert_eq!(j2["tts"]["chave_propria_configurada"], false);
+    assert_eq!(j2["tts"]["chave_herdada_stt"], false);
+
+    let r_falar_sem = req_json(
+        amb.porta,
+        TOK_ANA,
+        "POST",
+        "/api/v1/voz/falar",
+        Some(&json!({ "texto": "Sem chave" })),
+    )
+    .await;
+    assert_ne!(
+        r_falar_sem.status, 200,
+        "TTS não deve herdar STT após remover_chave"
+    );
+
+    // 3. Trocar provedor do TTS volta `ignorar_chave_stt = false` e permite herança no novo provedor.
+    let put_troca = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "elevenlabs",
+            "modelo": "scribe_v1",
+            "nova_chave": "xi-eleven-chave-9876"
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "elevenlabs",
+            "modelo": "eleven_multilingual_v2",
+            "voz": "EXAVITQu4vr4xnSDxMaL",
+            "velocidade": 1.0
+        },
+        "idioma": "pt-BR",
+        "etag_base": j2["etag"]
+    });
+    let r3 = req_json(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/voz",
+        Some(&put_troca),
+    )
+    .await;
+    assert_eq!(r3.status, 200, "{}", String::from_utf8_lossy(&r3.corpo));
+    let j3 = r3.json();
+    assert_eq!(j3["tts"]["chave_configurada"], true);
+    assert_eq!(j3["tts"]["chave_propria_configurada"], false);
+    assert_eq!(j3["tts"]["chave_herdada_stt"], true);
+
+    // 4. Multi-método: segundo método (elevenlabs sem chave enquanto STT é openai) não herda chave cruzada do primeiro TTS.
+    let put_multi = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "whisper-1",
+            "nova_chave": "sk-openai-chave-1234"
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "openai",
+            "metodos": [
+                {
+                    "id": "t1",
+                    "rotulo": "OpenAI TTS",
+                    "provedor": "openai",
+                    "modelo": "gpt-4o-mini-tts",
+                    "voz": "alloy",
+                    "velocidade": 1.0,
+                    "ativo": true,
+                    "nova_chave": "sk-openai-chave-1234"
+                },
+                {
+                    "id": "t2",
+                    "rotulo": "Eleven sem chave",
+                    "provedor": "elevenlabs",
+                    "modelo": "eleven_multilingual_v2",
+                    "voz": "EXAVITQu4vr4xnSDxMaL",
+                    "velocidade": 1.0,
+                    "ativo": true
+                }
+            ]
+        },
+        "idioma": "pt-BR",
+        "etag_base": j3["etag"]
+    });
+    let r4 = req_json(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/voz",
+        Some(&put_multi),
+    )
+    .await;
+    assert_eq!(r4.status, 200, "{}", String::from_utf8_lossy(&r4.corpo));
+    let met_tts = r4.json()["tts"]["metodos"].as_array().unwrap().clone();
+    assert_eq!(met_tts[0]["chave_propria_configurada"], true);
+    assert_eq!(met_tts[1]["chave_configurada"], false);
+    assert_eq!(met_tts[1]["chave_propria_configurada"], false);
+    assert_eq!(met_tts[1]["chave_herdada_stt"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voz_transcrever_idempotencia_sem_texto_no_sqlite_e_rate_limit() {
+    let _ = injetar_transporte_teste(Arc::new(TransporteVozTeste));
+    let amb = subir().await;
+
+    let put = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "whisper-1",
+            "nova_chave": "sk-openai-chave-1234"
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "openai",
+            "modelo": "gpt-4o-mini-tts",
+            "voz": "alloy",
+            "velocidade": 1.0,
+            "nova_chave": "sk-openai-chave-1234"
+        },
+        "idioma": "pt-BR",
+        "etag_base": "vz1"
+    });
+    let r_cfg = req_json(amb.porta, TOK_ADM, "PUT", "/api/v1/config/voz", Some(&put)).await;
+    assert_eq!(r_cfg.status, 200);
+
+    // 1. Idempotency-Key em /api/v1/voz/transcrever: devolve do cache em RAM no replay sem gravar texto no SQLite.
+    let r_id1 = postar_wav_bruto(
+        amb.porta,
+        TOK_ANA,
+        "/api/v1/voz/transcrever",
+        &[("Idempotency-Key", "voz-idem-chave-0001")],
+    )
+    .await;
+    assert_eq!(
+        r_id1.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_id1.corpo)
+    );
+    assert_eq!(r_id1.json()["texto"], "olá openai");
+
+    let recibo: String = sqlx::query_scalar(
+        "SELECT resposta_json FROM idempotencia_http \
+         WHERE rota = '/api/v1/voz/transcrever' AND idempotency_key = 'voz-idem-chave-0001'",
+    )
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert!(
+        !recibo.contains("olá openai"),
+        "texto transcrito nunca deve ser persistido no SQLite: {recibo}"
+    );
+
+    let r_id2 = postar_wav_bruto(
+        amb.porta,
+        TOK_ANA,
+        "/api/v1/voz/transcrever",
+        &[("Idempotency-Key", "voz-idem-chave-0001")],
+    )
+    .await;
+    assert_eq!(r_id2.status, 200);
+    assert_eq!(r_id2.json()["texto"], "olá openai");
+
+    // 2. Rate limit em /api/v1/voz/transcrever -> 429 voz.muitos_pedidos + Retry-After.
+    let mut ok_stt = 0usize;
+    let mut barrou_stt = None;
+    for _ in 0..30 {
+        let r = postar_wav_bruto(amb.porta, TOK_ANA, "/api/v1/voz/transcrever", &[]).await;
+        if r.status == 429 {
+            barrou_stt = Some(r);
+            break;
+        }
+        assert_eq!(r.status, 200);
+        ok_stt += 1;
+    }
+    let r_429_stt = barrou_stt.expect("rate limit de /api/v1/voz/transcrever não disparou");
+    assert!(
+        ok_stt >= 15,
+        "poucas requisições aceitas antes do 429: {ok_stt}"
+    );
+    assert_eq!(r_429_stt.codigo(), "voz.muitos_pedidos");
+    assert!(r_429_stt.h("retry-after").is_some());
+
+    // 3. Rate limit em /api/v1/voz/falar -> 429 voz.muitos_pedidos + Retry-After.
+    let mut ok_tts = 0usize;
+    let mut barrou_tts = None;
+    for _ in 0..35 {
+        let r = req_json(
+            amb.porta,
+            TOK_ADM,
+            "POST",
+            "/api/v1/voz/falar",
+            Some(&json!({ "texto": "Teste limite" })),
+        )
+        .await;
+        if r.status == 429 {
+            barrou_tts = Some(r);
+            break;
+        }
+        assert_eq!(r.status, 200);
+        ok_tts += 1;
+    }
+    let r_429_tts = barrou_tts.expect("rate limit de /api/v1/voz/falar não disparou");
+    assert!(
+        ok_tts >= 25,
+        "poucas requisições aceitas antes do 429: {ok_tts}"
+    );
+    assert_eq!(r_429_tts.codigo(), "voz.muitos_pedidos");
+    assert!(r_429_tts.h("retry-after").is_some());
+}

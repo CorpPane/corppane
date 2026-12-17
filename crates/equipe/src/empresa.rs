@@ -40,12 +40,12 @@ use crate::benchmarks::{
     EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
     ItemCatalogoConta, ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo,
     PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
-    ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta,
-    catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
-    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, listar_benchmarks,
-    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
-    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
-    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado,
+    definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
+    garantir_benchmarks, harness_sem_conta, listar_benchmarks, mapa_benchmarks, nivel_esforco,
+    normalizar_id_modelo, ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario,
+    resolver_modelo, resolver_proposta_benchmark, rotulo_especialidade,
+    sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,

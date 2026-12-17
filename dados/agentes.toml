@@ -465,6 +465,12 @@ build = "pergunta_sempre"
 plan = "planejamento"
 sem-permissao = "sem_permissao"               # Leo: modo do motor (modo_sem_permissao_pelo_motor)
 
+[agente.grupos_cota]
+# Leo: modelos do Lyber (`lyber/...`) gastam o saldo da chave Lyber também na V1.
+padrao_desconhecido = "padrao"
+prefixos = { "opencode/" = "opencode", "lyber/" = "lyber" }
+apelidos = { "opencode" = "opencode", "lyber" = "lyber" }
+
 [agente.fatos_medidos]
 modo_inicial = "pergunta_sempre"              # medido: a sessão nasce em build
 modo_por_opcao_de_configuracao = true         # medido: configOptions, categoria mode

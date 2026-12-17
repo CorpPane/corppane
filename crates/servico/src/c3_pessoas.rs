@@ -442,20 +442,14 @@ fn lista_sem_passkey_aceita(lista: &[String], acao_codigo: &str) -> bool {
 
 fn conferir_lista_sem_passkey(campo: &str, lista: &[String]) -> Result<(), String> {
     if lista.len() > NIVEL3_SEM_PASSKEY_MAX {
-        return Err(format!(
-            "{campo}: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
-        ));
+        return Err(format!("{campo}: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"));
     }
     for item in lista {
         let valido = !item.is_empty()
             && item != "."
             && item.len() <= 64
             && item.bytes().all(|c| {
-                c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || c == b'_'
-                    || c == b'.'
-                    || c == b'-'
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.' || c == b'-'
             });
         if !valido {
             return Err(format!(
@@ -2292,11 +2286,25 @@ async fn criar_desafio(
     if !acao_codigo_valido(acao) {
         return Err(invalido("acao_codigo inválido."));
     }
-    let alvo = match pedido.alvo {
+    let mut alvo = match pedido.alvo {
         None | Some(Value::Null) => Value::Object(Map::new()),
         Some(v @ Value::Object(_)) => v,
         Some(_) => return Err(invalido("alvo deve ser um objeto JSON.")),
     };
+    if acao == "backup.configurar"
+        && let Some(m) = alvo.as_object_mut()
+    {
+        if let Some(ep) = m.get("endpoint_url").and_then(Value::as_str) {
+            let canon =
+                nucleo_equipe::c3::backup_r2::validar_endpoint_r2_ssrf(ep).map_err(erro_c3)?;
+            m.insert("endpoint_url".to_owned(), Value::String(canon));
+        }
+        for chave in ["bucket", "prefixo", "horario_cron"] {
+            if let Some(Value::String(s)) = m.get_mut(chave) {
+                *s = s.trim().to_owned();
+            }
+        }
+    }
     let resumo = resumo_canonico(acao, &alvo);
     if resumo.len() > RESUMO_MAX {
         return Err(invalido("alvo grande demais."));

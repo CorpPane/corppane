@@ -377,7 +377,7 @@ fn resposta(status: StatusCode, v: Value) -> Response {
     (status, axum::Json(v)).into_response()
 }
 
-fn com_retry_after(err: ErroApi, segundos: i64) -> Response {
+pub(crate) fn com_retry_after(err: ErroApi, segundos: i64) -> Response {
     let s = u64::try_from(segundos.max(1)).unwrap_or(1);
     let err = err.com_detalhes(json!({ "retry_after_s": s }));
     let mut r = err.into_response();
@@ -1313,7 +1313,7 @@ pub(crate) fn validar_audio(a: &AudioRecebido) -> Result<(), ErroApi> {
 
 /// Hash do pedido para a idempotência: `sha256` do áudio mais os parâmetros. O áudio nunca é
 /// gravado; o hash não depende do `boundary` (a tela repete com outro corpo multipart).
-fn hash_pedido(a: &AudioRecebido) -> String {
+pub(crate) fn hash_pedido(a: &AudioRecebido) -> String {
     let h_audio = util::sha256_hex(&a.audio);
     let mime = a
         .mime
@@ -1339,7 +1339,12 @@ static LIMITADORES_TRANSCREVER: LazyLock<Mutex<HashMap<(usize, u32), LimitadorTa
 /// Limite de taxa por pessoa no `transcrever` (janela de 60 s). A chave inclui o `Srv`, para
 /// servidores distintos no mesmo processo (testes) não dividirem a janela. A trava `std` só
 /// vive dentro desta função, nunca atravessa `.await`.
-fn conferir_taxa(srv: &Srv, pessoa: &str, por_minuto: u32, agora_s: i64) -> Result<(), i64> {
+pub(crate) fn conferir_taxa(
+    srv: &Srv,
+    pessoa: &str,
+    por_minuto: u32,
+    agora_s: i64,
+) -> Result<(), i64> {
     let chave_srv = std::ptr::from_ref(srv).addr();
     let teto = usize::try_from(por_minuto).unwrap_or(usize::MAX);
     let mut mapa = travar(&*LIMITADORES_TRANSCREVER);
@@ -1353,7 +1358,7 @@ fn conferir_taxa(srv: &Srv, pessoa: &str, por_minuto: u32, agora_s: i64) -> Resu
 }
 
 /// `Retry-After` quando não há vaga de leitura.
-const SEGUNDOS_VAGA_OCUPADA: i64 = 2;
+pub(crate) const SEGUNDOS_VAGA_OCUPADA: i64 = 2;
 
 /// Vagas de leitura por chave.
 type VagasLeitura = Mutex<HashMap<(usize, u32), Arc<Semaphore>>>;
@@ -1363,7 +1368,7 @@ static VAGAS_LEITURA: LazyLock<VagasLeitura> = LazyLock::new(|| Mutex::new(HashM
 /// Vaga de leitura de áudio (`try_acquire`, sem fila): `None` quando as `teto` vagas do servidor
 /// estão ocupadas. A vaga se solta ao cair a licença. Como em [`conferir_taxa`], a chave inclui
 /// o `Srv` e a trava `std` não atravessa `.await`.
-fn vaga_de_leitura(srv: &Srv, teto: u32) -> Option<OwnedSemaphorePermit> {
+pub(crate) fn vaga_de_leitura(srv: &Srv, teto: u32) -> Option<OwnedSemaphorePermit> {
     vaga_na_chave(std::ptr::from_ref(srv).addr(), teto)
 }
 
@@ -1434,12 +1439,28 @@ async fn transcrever(
     let cfg = &srv.cfg.cadernos.c5_ditado;
     if !cfg.ligado {
         if crate::voz::stt_api_ativo(&srv).await {
-            return crate::voz::transcrever_http_interno(&srv, &ident, &cab, &qs, corpo).await;
+            return crate::voz::transcrever_http_com_rota(
+                &srv,
+                &ident,
+                &cab,
+                &qs,
+                corpo,
+                ROTA_TRANSCREVER,
+            )
+            .await;
         }
         return Err(indisponivel());
     }
     if crate::voz::stt_api_preferido(&srv).await {
-        return crate::voz::transcrever_http_interno(&srv, &ident, &cab, &qs, corpo).await;
+        return crate::voz::transcrever_http_com_rota(
+            &srv,
+            &ident,
+            &cab,
+            &qs,
+            corpo,
+            ROTA_TRANSCREVER,
+        )
+        .await;
     }
     let agora_s = agora_ms() / 1000;
     if let Err(retry) = conferir_taxa(&srv, &pessoa, cfg.transcrever_por_minuto, agora_s) {

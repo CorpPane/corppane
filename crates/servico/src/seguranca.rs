@@ -1025,8 +1025,11 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
                     if mutacao(&partes.method)
                         && !mutacao_do_aparelho_leitura(&partes.method, &caminho)
                     {
-                        return Err(ErroApi::proibido(
+                        return Err(ErroApi::novo(
+                            403,
+                            "auth.aparelho_somente_leitura",
                             "Aparelho com escopo leitura não executa mutações.",
+                            false,
                         ));
                     }
                 }
@@ -1223,6 +1226,8 @@ fn rota_permitida_com_2fa_pendente(m: &Method, caminho: &str) -> bool {
             | (&Method::GET, "/api/v1/sessao-web/atual")
             | (&Method::POST, "/api/v1/sessao-web/sair")
             | (&Method::POST, "/api/v1/aparelhos/sair")
+            | (&Method::GET, "/api/v1/config/conta")
+            | (&Method::GET, "/api/v1/config/conta/passkeys")
             | (&Method::POST, "/api/v1/config/conta/dois-passos/iniciar")
             | (&Method::POST, "/api/v1/config/conta/dois-passos/confirmar")
             | (

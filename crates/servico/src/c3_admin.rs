@@ -1405,7 +1405,7 @@ fn recuperar_chave_mestra_idempotencia(
 
 fn resolver_prefixo_backup(pedido: Option<&str>, anterior: Option<&str>) -> String {
     pedido
-        .map(str::to_owned)
+        .map(|s| s.trim().to_owned())
         .unwrap_or_else(|| anterior.map_or_else(|| "nucleo/".to_owned(), str::to_owned))
 }
 
@@ -1489,9 +1489,9 @@ async fn configurar_backup_interno(
         &json!({
             "endpoint_url": endpoint,
             "bucket": pedido.bucket.trim(),
-            "prefixo": pedido.prefixo,
+            "prefixo": pedido.prefixo.as_deref().map(str::trim),
             "retencao": pedido.retencao,
-            "horario_cron": pedido.horario_cron,
+            "horario_cron": pedido.horario_cron.as_deref().map(str::trim),
         }),
         desafio_id.as_deref(),
     )

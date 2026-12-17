@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, OnceLock, Weak};
 
-use nucleo_codemode::codemode::{ChamadaHostModulo, DespachanteCodeMode};
+use nucleo_codemode::codemode::{ChamadaHostModulo, DespachanteCodeMode, OpcoesChamadaCodeMode};
 use nucleo_codemode::sandbox_codigo::FuturoHost;
 use nucleo_conectores::conectores::{
     AvisoSinoConector, CallbackSinoConector, ConversaConector, EntregadorConversaConector,
@@ -22,7 +22,9 @@ use nucleo_conectores::conectores::{
 };
 use nucleo_equipe::trocas::{DespachanteConversas, PedidoEnviarConversa};
 use nucleo_fundacao::Recusa;
-use nucleo_mcp::mcp::{ContextoChamadaMcp, ServidorMcp, recusa_nao_implementada};
+use nucleo_mcp::mcp::{
+    ContextoChamadaMcp, ContextoExternoMcp, EscopoMcpExterno, ServidorMcp, recusa_nao_implementada,
+};
 use nucleo_regras::conclusao::{AvisoSino, PortaSino};
 use serde_json::{Map, Value};
 use sqlx::SqlitePool;
@@ -119,12 +121,27 @@ pub struct DespachanteCodeModeMcp {
     pub areas: Arc<crate::areas::ServicoAreas>,
 }
 
+static OPCOES_CODEMODE_VAZIAS: OpcoesChamadaCodeMode = OpcoesChamadaCodeMode {
+    externo: None,
+    ferramentas_permitidas: None,
+};
+
 impl DespachanteCodeMode for DespachanteCodeModeMcp {
     fn chamar_modulo<'a>(
         &'a self,
         pessoa: &'a PessoaConector,
         conversa: &'a ConversaConector,
         chamada: ChamadaHostModulo,
+    ) -> FuturoHost<'a> {
+        self.chamar_modulo_com_opcoes(pessoa, conversa, chamada, &OPCOES_CODEMODE_VAZIAS)
+    }
+
+    fn chamar_modulo_com_opcoes<'a>(
+        &'a self,
+        pessoa: &'a PessoaConector,
+        conversa: &'a ConversaConector,
+        chamada: ChamadaHostModulo,
+        opcoes: &'a OpcoesChamadaCodeMode,
     ) -> FuturoHost<'a> {
         Box::pin(async move {
             let ChamadaHostModulo { alvo, metodo, args } = chamada;
@@ -147,13 +164,27 @@ impl DespachanteCodeMode for DespachanteCodeModeMcp {
                 .resolver_identidade_sync(&pessoa.email)
                 .map(|i| i.usuario)
                 .unwrap_or_default();
+            let externo = opcoes.externo.as_ref().map(|e| {
+                let escopos = e
+                    .escopos
+                    .iter()
+                    .filter_map(|s| EscopoMcpExterno::parse(s).ok())
+                    .collect();
+                ContextoExternoMcp {
+                    token_id: e.token_id.clone(),
+                    nome_token: e.nome_token.clone(),
+                    area_id: e.area_id.clone(),
+                    escopos,
+                }
+            });
             let ctx = ContextoChamadaMcp {
                 email: pessoa.email.clone(),
                 nome: pessoa.nome.clone(),
                 usuario,
                 conversa_id: conversa.id,
                 funcionario_id: conversa.funcionario_id.unwrap_or(0),
-                externo: None,
+                externo,
+                ferramentas_permitidas: opcoes.ferramentas_permitidas.clone(),
             };
             let texto = mcp
                 .chamar_ferramenta(&ctx, canonica, Value::Object(args))

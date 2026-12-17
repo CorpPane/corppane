@@ -150,9 +150,13 @@ async fn subir() -> Amb {
     sqlx::query(
         "INSERT INTO conversas \
          (id, email, area_trabalho, agente, sessao, titulo, estado, criado_em, atualizado_em) \
-         VALUES (42, ?1, 'trabalho', 'claude', 'sess-proxies', 'Proxies', 'ativa', ?2, ?2)",
+         VALUES \
+         (42, ?1, 'trabalho', 'claude', 'sess-proxies', 'Proxies', 'ativa', ?3, ?3), \
+         (43, ?1, 'trabalho', 'claude', 'sess-proxies-43', 'Proxies 43', 'ativa', ?3, ?3), \
+         (99, ?2, 'trabalho', 'claude', 'sess-proxies-99', 'Proxies 99', 'ativa', ?3, ?3)",
     )
     .bind(ANA_EMAIL)
+    .bind(BIA_EMAIL)
     .bind(agora)
     .execute(nucleo.pool_nucleo())
     .await
@@ -235,6 +239,31 @@ fn ctx_ana() -> ContextoChamadaMcp {
         conversa_id: 42,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
+    }
+}
+
+fn ctx_bia() -> ContextoChamadaMcp {
+    ContextoChamadaMcp {
+        email: BIA_EMAIL.to_owned(),
+        nome: "Bia".to_owned(),
+        usuario: BIA.to_owned(),
+        conversa_id: 99,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    }
+}
+
+fn ctx_ana_conv(conversa_id: i64) -> ContextoChamadaMcp {
+    ContextoChamadaMcp {
+        email: ANA_EMAIL.to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: ANA.to_owned(),
+        conversa_id,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
     }
 }
 
@@ -243,7 +272,7 @@ fn ctx_ext(escopos: Vec<EscopoMcpExterno>) -> ContextoChamadaMcp {
         email: ANA_EMAIL.to_owned(),
         nome: "MCP Ext".to_owned(),
         usuario: ANA.to_owned(),
-        conversa_id: 0,
+        conversa_id: 43,
         funcionario_id: 0,
         externo: Some(ContextoExternoMcp {
             token_id: "mcptok_px".to_owned(),
@@ -251,6 +280,7 @@ fn ctx_ext(escopos: Vec<EscopoMcpExterno>) -> ContextoChamadaMcp {
             area_id: "trabalho".to_owned(),
             escopos,
         }),
+        ferramentas_permitidas: None,
     }
 }
 
@@ -311,6 +341,10 @@ async fn crud_authz_sigilo_e_mcp_orq_proxies() {
     assert_eq!(r_bia_post.status, 403);
 
     // 3. Ana (admin) cria proxy 1 via url_atalho com senha; senha vai cifrada e nunca volta na resposta
+    let url_atalho_p1 = format!(
+        "socks5h://{}:{}@198.51.100.10:1080",
+        "usuario", "SENHA_ULTRA_SECRETA"
+    );
     let r_p1 = http_req(
         amb.porta,
         "POST",
@@ -323,7 +357,7 @@ async fn crud_authz_sigilo_e_mcp_orq_proxies() {
         Some(&json!({
             "nome": "Oracle SP",
             "slug": "farm-a1-br",
-            "url_atalho": "socks5h://leo:SENHA_ULTRA_SECRETA@147.15.69.225:1080",
+            "url_atalho": url_atalho_p1,
             "pais": "br",
             "regiao": "São Paulo",
             "origem": "vps",
@@ -353,7 +387,7 @@ async fn crud_authz_sigilo_e_mcp_orq_proxies() {
             "nome": "Fly EUA",
             "slug": "farm-node-us",
             "protocolo": "http",
-            "host": "66.241.124.27",
+            "host": "203.0.113.27",
             "porta": 3128,
             "pais": "US",
             "padrao": true,
@@ -519,4 +553,277 @@ async fn crud_authz_sigilo_e_mcp_orq_proxies() {
     )
     .await;
     assert_eq!(r_del.status, 200);
+}
+
+#[tokio::test]
+async fn idempotencia_criacao_proxy_n_s17() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let corpo_a = json!({
+        "nome": "Proxy Idemp",
+        "slug": "px-idemp-1",
+        "protocolo": "socks5h",
+        "host": "198.51.100.20",
+        "porta": 1080,
+        "usuario": "usuario",
+        "senha": "segredo-idemp",
+        "testar_agora": false
+    });
+
+    let r1 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-idem-proxy-1"),
+        ],
+        Some(&corpo_a),
+    )
+    .await;
+    assert_eq!(r1.status, 201, "resp={}", r1.bruto);
+    let id1 = r1.json["proxy"]["id"].as_str().unwrap().to_owned();
+
+    // Replay com mesma chave e mesmo corpo -> 201 com o mesmo id (sem duplicar nem 409 slug_em_uso)
+    let r2 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-idem-proxy-1"),
+        ],
+        Some(&corpo_a),
+    )
+    .await;
+    assert_eq!(r2.status, 201, "replay={}", r2.bruto);
+    assert_eq!(r2.json["proxy"]["id"].as_str(), Some(id1.as_str()));
+
+    // Mesma chave com corpo diferente -> 409 contrato.conflito_idempotencia
+    let corpo_b = json!({
+        "nome": "Proxy Idemp Alterado",
+        "slug": "px-idemp-2",
+        "protocolo": "socks5h",
+        "host": "198.51.100.21",
+        "porta": 1080,
+        "testar_agora": false
+    });
+    let r3 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-idem-proxy-1"),
+        ],
+        Some(&corpo_b),
+    )
+    .await;
+    assert_eq!(r3.status, 409, "conflito={}", r3.bruto);
+    assert_eq!(r3.json["erro"]["codigo"], "contrato.conflito_idempotencia");
+}
+
+#[tokio::test]
+async fn isolamento_tuneis_historico_e_mascaramento_erros_n_s08_n_s16() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let auth_bia = format!("Bearer {TOK_BIA}");
+
+    let r_create = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-iso-1"),
+        ],
+        Some(&json!({
+            "nome": "Proxy Isolamento",
+            "slug": "px-iso-1",
+            "protocolo": "socks5h",
+            "host": "198.51.100.55",
+            "porta": 1080,
+            "usuario": "usr_priv_iso",
+            "senha": "pass_priv_iso",
+            "testar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_create.status, 201);
+    let proxy_id = r_create.json["proxy"]["id"].as_str().unwrap().to_owned();
+
+    // Ana (conversa 42) abre túnel
+    let res_tunel = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(),
+            "proxies",
+            json!({ "acao": "abrir_tunel", "proxy": "px-iso-1", "ttl_s": 120 }),
+        )
+        .await
+        .unwrap();
+    let v_tunel: Value = serde_json::from_str(&res_tunel).unwrap();
+    let tunel_id = v_tunel["tunel"]["tunel_id"].as_str().unwrap().to_owned();
+
+    // N-S08: Bia, outra conversa de Ana (43) e token externo não veem nem fecham túnel da conversa 42
+    for outro_ctx in [
+        ctx_bia(),
+        ctx_ana_conv(43),
+        ctx_ext(vec![EscopoMcpExterno::Leitura]),
+    ] {
+        let lt: Value = serde_json::from_str(
+            &amb.nucleo
+                .mcp
+                .chamar_ferramenta(&outro_ctx, "proxies", json!({ "acao": "listar_tuneis" }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lt["tuneis"].as_array().unwrap().len(), 0);
+
+        let ls: Value = serde_json::from_str(
+            &amb.nucleo
+                .mcp
+                .chamar_ferramenta(&outro_ctx, "proxies", json!({ "acao": "listar" }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ls["tuneis_ativos"].as_array().unwrap().len(), 0);
+        assert_eq!(ls["resumo"]["tuneis_ativos"], 0);
+    }
+
+    for fechar_ctx in [
+        ctx_bia(),
+        ctx_ana_conv(43),
+        ctx_ext(vec![EscopoMcpExterno::Execucao]),
+    ] {
+        let err_fechar = amb
+            .nucleo
+            .mcp
+            .chamar_ferramenta(
+                &fechar_ctx,
+                "proxies",
+                json!({ "acao": "fechar_tunel", "tunel_id": tunel_id }),
+            )
+            .await;
+        assert!(err_fechar.is_err());
+    }
+
+    // N-S08 + N-S16: popula erro bruto e histórico de Ana e Bia para checar isolamento e sanitização
+    let agora = util::agora_unix();
+    sqlx::query("UPDATE proxies_conectados SET ultimo_erro = ?1 WHERE id = ?2")
+        .bind("Falha TCP ao conectar no proxy [198.51.100.55]:1080 usr_priv_iso (os error 111)")
+        .bind(&proxy_id)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO proxies_usos_hist (proxy_id, proxy_slug, acao, ator, conversa_id, destino_host, ok, erro, em) \
+         VALUES (?1, 'px-iso-1', 'requisicao', ?2, 99, 'alvo-bia.test', 0, ?3, ?4)",
+    )
+    .bind(&proxy_id)
+    .bind(BIA_EMAIL)
+    .bind("Falha TCP ao conectar no proxy 198.51.100.55:1080 usr_priv_iso (os error 111)")
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    // Status de Bia vê apenas uso de Bia (com erro sanitizado) e não vê uso/túnel de Ana
+    let st_bia: Value = serde_json::from_str(
+        &amb.nucleo
+            .mcp
+            .chamar_ferramenta(
+                &ctx_bia(),
+                "proxies",
+                json!({ "acao": "status", "proxy": "px-iso-1" }),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let st_bia_txt = st_bia.to_string();
+    assert!(!st_bia_txt.contains("198.51.100.55"), "st_bia={st_bia_txt}");
+    assert!(!st_bia_txt.contains("1080"), "st_bia={st_bia_txt}");
+    assert!(!st_bia_txt.contains("usr_priv_iso"), "st_bia={st_bia_txt}");
+    assert!(!st_bia_txt.contains("os error"), "st_bia={st_bia_txt}");
+    let usos_bia = st_bia["usos_recentes"].as_array().unwrap();
+    assert_eq!(usos_bia.len(), 1);
+    assert_eq!(usos_bia[0]["ator"], BIA_EMAIL);
+
+    // Status de outra conversa da Ana não vê uso de Bia nem túnel da conversa 42
+    let st_ana_43: Value = serde_json::from_str(
+        &amb.nucleo
+            .mcp
+            .chamar_ferramenta(
+                &ctx_ana_conv(43),
+                "proxies",
+                json!({ "acao": "status", "proxy": "px-iso-1" }),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_ana_43["usos_recentes"].as_array().unwrap().len(), 0);
+
+    // HTTP GET /api/v1/conexoes/proxies: Bia (!admin) não vê túnel de Ana nem histórico de Ana,
+    // nem host/porta/usuario/os error em ultimo_erro ou usos_recentes
+    let r_bia_list = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/proxies",
+        &[("Authorization", &auth_bia)],
+        None,
+    )
+    .await;
+    assert_eq!(r_bia_list.status, 200);
+    assert_eq!(
+        r_bia_list.json["tuneis_ativos"].as_array().unwrap().len(),
+        0
+    );
+    assert!(
+        !r_bia_list.bruto.contains("198.51.100.55"),
+        "bia={}",
+        r_bia_list.bruto
+    );
+    assert!(
+        !r_bia_list.bruto.contains("1080"),
+        "bia={}",
+        r_bia_list.bruto
+    );
+    assert!(
+        !r_bia_list.bruto.contains("usr_priv_iso"),
+        "bia={}",
+        r_bia_list.bruto
+    );
+    assert!(
+        !r_bia_list.bruto.contains("os error"),
+        "bia={}",
+        r_bia_list.bruto
+    );
+    for u in r_bia_list.json["usos_recentes"].as_array().unwrap() {
+        assert_ne!(u["ator"], ANA_EMAIL);
+    }
+
+    // HTTP GET como Ana (admin) continua vendo túnel e todos os usos
+    let r_ana_list = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/proxies",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    assert_eq!(r_ana_list.status, 200);
+    assert_eq!(
+        r_ana_list.json["tuneis_ativos"].as_array().unwrap().len(),
+        1
+    );
+    assert!(r_ana_list.json["usos_recentes"].as_array().unwrap().len() >= 2);
 }

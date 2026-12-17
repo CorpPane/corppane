@@ -1112,6 +1112,25 @@ async fn gravar_eventos(srv: &Arc<Srv>, ws: &mut Ws, no: &str, lote: Vec<Value>)
     // `ws.send(confirmacao)`, no worker FIFO serializado por `no_id` (reutilizado em `Substituida`),
     // evitando perda permanente se `ws.send(confirmacao)` falhar e mantendo `laco()` livre.
     if !aceitos_agentes.is_empty() {
+        for ev in aceitos_agentes
+            .iter()
+            .filter(|e| e["nome"].as_str() == Some("no.estado"))
+        {
+            if let Some(agentes) = ev["dados"].get("agentes").and_then(Value::as_array) {
+                let pares = crate::modelos_descoberta::extrair_modelos_de_agentes_estado(agentes);
+                if !pares.is_empty() {
+                    let srv_bg = Arc::clone(srv);
+                    tokio::spawn(async move {
+                        for (prov, modelos) in pares {
+                            let _ = crate::modelos_descoberta::registrar_modelos_provedor(
+                                &srv_bg, &prov, &modelos,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+        }
         srv.agentes.enfileirar_eventos_no(srv, no, aceitos_agentes);
     }
     if houve

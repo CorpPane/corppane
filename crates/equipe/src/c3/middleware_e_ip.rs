@@ -1986,13 +1986,11 @@ pub fn validar_confirmacao_nivel3(
         MetodoConfirmacao::SessaoSemPasskeyConfig => Ok(()),
         MetodoConfirmacao::SessaoSemPasskeyTitularConfig
         | MetodoConfirmacao::TotpSozinho
-        | MetodoConfirmacao::SenhaETotpWeb { .. } => {
-            Err(ErroC3::proibido(
-                "auth.totp_proibido_nivel3",
-                "TOTP ou senha não satisfazem confirmação Nível 3 administrativa.",
-            )
-            .com_regra("C3-12.1"))
-        }
+        | MetodoConfirmacao::SenhaETotpWeb { .. } => Err(ErroC3::proibido(
+            "auth.totp_proibido_nivel3",
+            "TOTP ou senha não satisfazem confirmação Nível 3 administrativa.",
+        )
+        .com_regra("C3-12.1")),
     }
 }
 

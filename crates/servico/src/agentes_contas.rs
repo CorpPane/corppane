@@ -2466,6 +2466,21 @@ pub async fn resolver_conta_para_abertura(
         res.perfil_nome =
             assegurar_perfil_sem_conta_no_no(srv, no_id, provedor, &res.conta_id, &ator.pessoa)
                 .await?;
+    } else if res.tipo == "chave_api" {
+        let ja_pronto: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM agentes_contas_perfis \
+              WHERE conta_id = ?1 AND no_id = ?2 AND estado_local = 'pronto'",
+        )
+        .bind(&res.conta_id)
+        .bind(no_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&e.to_string()))?;
+        if ja_pronto.is_none() {
+            res.perfil_nome =
+                assegurar_perfil_chave_api_no_no(srv, no_id, provedor, &res.conta_id, &ator.pessoa)
+                    .await?;
+        }
     }
     Ok(Some(res))
 }
@@ -2988,6 +3003,9 @@ pub async fn resolver_conta_automatica(
                 p
             }
             None if tipo == "sem_conta" => nome_perfil_sem_conta(provedor),
+            None if tipo == "chave_api" && variante_exigida.is_some() => {
+                nome_perfil_para_conta(&conta_id)
+            }
             None => {
                 motivos.push(format!("{conta_id}:sem_perfil_no_no"));
                 continue;

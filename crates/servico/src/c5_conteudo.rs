@@ -129,7 +129,8 @@ use nucleo_arquivos_eventos::c5::habilidades::{
     CamadaHabilidade, FiltroCatalogoHabilidade, OrigemHabilidade,
 };
 use nucleo_arquivos_eventos::c5::ideias::{
-    DestinoVinculoIdeia, EsferaIdeia, EstadoIdeia, FiltroIdeias, TipoIdeia, validar_categoria_ideia,
+    DestinoVinculoIdeia, EsferaIdeia, EstadoIdeia, FiltroIdeias, IdeiaFabrica, TipoIdeia,
+    catalogo_fabrica_ideias, validar_categoria_ideia,
 };
 use nucleo_arquivos_eventos::c5::prompts::{
     EscopoPrompt, FiltroPrompts, PedidoAtualizarPrompt, PedidoCriarPrompt, PromptPronto,
@@ -2991,6 +2992,56 @@ fn item_skill_catalogo_json(h: &HabilidadeFabrica, instalada: bool, completo: bo
     v
 }
 
+fn item_prompt_pronto_catalogo_json(p: &PromptPronto, completo: bool) -> Value {
+    let mut v = json!({
+        "id": p.id,
+        "slug": p.slug,
+        "tipo": "prompt",
+        "nome": p.nome,
+        "titulo": p.nome,
+        "categoria": p.categoria,
+        "escopo": p.escopo.como_str(),
+        "origem": p.origem.como_str(),
+        "estado": if p.ligado { "instalada" } else { "disponivel" },
+        "resumo": p.resumo,
+        "descricao": p.resumo,
+        "variaveis": p.variaveis,
+        "licenca_spdx": "Apache-2.0",
+        "autor_origem": p.criado_por,
+    });
+    if completo {
+        v["conteudo"] = json!(p.corpo);
+        v["integridade"] = json!("integro");
+        v["sinais_texto"] = json!(detectar_sinais_m73(&p.corpo));
+    }
+    v
+}
+
+fn item_prompt_fabrica_catalogo_json(i: &IdeiaFabrica, completo: bool) -> Value {
+    let mut v = json!({
+        "id": i.id,
+        "slug": i.slug,
+        "tipo": "prompt",
+        "nome": i.titulo,
+        "titulo": i.titulo,
+        "categoria": i.categoria,
+        "escopo": "fabrica",
+        "origem": "fabrica",
+        "estado": "disponivel",
+        "resumo": i.descricao,
+        "descricao": i.descricao,
+        "variaveis": i.variaveis,
+        "licenca_spdx": "Apache-2.0",
+        "autor_origem": "CorpPane",
+    });
+    if completo {
+        v["conteudo"] = json!(i.corpo_prompt);
+        v["integridade"] = json!("integro");
+        v["sinais_texto"] = json!(detectar_sinais_m73(&i.corpo_prompt));
+    }
+    v
+}
+
 fn item_catalogo_nao_encontrado() -> ErroApi {
     ErroApi::novo(
         404,
@@ -3024,6 +3075,12 @@ async fn listar_catalogo(
     let origem_filtro = texto_param(&qs, "origem");
     let estado_filtro = texto_param(&qs, "estado");
     let busca = texto_param(&qs, "q").map(|s| s.to_ascii_lowercase());
+    let cursor: usize = match texto_param(&qs, "cursor") {
+        None => 0,
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| ErroApi::invalido("Parâmetro 'cursor' inválido."))?,
+    };
     let limite: usize = match texto_param(&qs, "limite") {
         None => 50,
         Some(v) => v
@@ -3032,9 +3089,31 @@ async fn listar_catalogo(
             .clamp(1, 100),
     };
 
+    let prompts_custom = q
+        .nucleo
+        .c5
+        .listar_prompts_prontos(
+            &q.ctx,
+            &q.ator.pessoa,
+            &FiltroPrompts {
+                area_id: area.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(erro_c5)?;
+    let prompts_fabrica: Vec<&IdeiaFabrica> = catalogo_fabrica_ideias()
+        .map_err(erro_c5)?
+        .itens
+        .iter()
+        .filter(|i| i.tipo == TipoIdeia::Pedido)
+        .collect();
+    let total_prompts = prompts_custom.len() + prompts_fabrica.len();
+
     let mut itens: Vec<Value> = Vec::new();
     let quer_agentes = matches!(tipo_filtro, "todos" | "agente");
     let quer_skills = matches!(tipo_filtro, "todos" | "skill" | "habilidade");
+    let quer_prompts = matches!(tipo_filtro, "todos" | "prompt");
 
     if quer_agentes {
         for a in MODELOS_AGENTES_FABRICA {
@@ -3044,6 +3123,14 @@ async fn listar_catalogo(
     if quer_skills {
         for h in HABILIDADES_FABRICA {
             itens.push(item_skill_catalogo_json(h, true, false));
+        }
+    }
+    if quer_prompts {
+        for p in &prompts_custom {
+            itens.push(item_prompt_pronto_catalogo_json(p, false));
+        }
+        for p in &prompts_fabrica {
+            itens.push(item_prompt_fabrica_catalogo_json(p, false));
         }
     }
 
@@ -3077,36 +3164,43 @@ async fn listar_catalogo(
             }
             true
         })
-        .take(limite)
         .collect();
 
-    Ok(resposta(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "versao_catalogo": VERSAO_CATALOGO,
-            "contadores": {
-                "agentes": MODELOS_AGENTES_FABRICA.len(),
-                "skills": HABILIDADES_FABRICA.len(),
-                "prompts": 0,
-                "total": filtrados.len(),
-            },
-            "categorias": [
-                "engenharia",
-                "operacao",
-                "conteudo",
-                "pesquisa",
-                "dados",
-                "atendimento",
-                "financeiro",
-                "navegador",
-                "midia",
-                "publicacao",
-                "apps",
-            ],
-            "itens": filtrados,
-        }),
-    ))
+    let total_filtrado = filtrados.len();
+    let inicio = cursor.min(total_filtrado);
+    let fim = inicio.saturating_add(limite).min(total_filtrado);
+    let proximo_cursor = (fim < total_filtrado).then(|| fim.to_string());
+    let pagina = filtrados[inicio..fim].to_vec();
+
+    let mut corpo = json!({
+        "ok": true,
+        "versao_catalogo": VERSAO_CATALOGO,
+        "contadores": {
+            "agentes": MODELOS_AGENTES_FABRICA.len(),
+            "skills": HABILIDADES_FABRICA.len(),
+            "prompts": total_prompts,
+            "total": total_filtrado,
+        },
+        "categorias": [
+            "engenharia",
+            "operacao",
+            "conteudo",
+            "pesquisa",
+            "dados",
+            "atendimento",
+            "financeiro",
+            "navegador",
+            "midia",
+            "publicacao",
+            "apps",
+        ],
+        "itens": pagina,
+    });
+    if let Some(prox) = proximo_cursor {
+        corpo["proximo_cursor"] = json!(prox);
+    }
+
+    Ok(resposta(StatusCode::OK, corpo))
 }
 
 /// `GET /api/v1/catalogo/itens/{id}` (C5-422).
@@ -3138,6 +3232,39 @@ async fn obter_item_catalogo(
         return Ok(resposta(
             StatusCode::OK,
             json!({ "ok": true, "item": item_skill_catalogo_json(sk, true, true) }),
+        ));
+    }
+    if let Some(pf) = catalogo_fabrica_ideias()
+        .map_err(erro_c5)?
+        .itens
+        .iter()
+        .find(|i| i.tipo == TipoIdeia::Pedido && (i.id == chave || i.slug == chave))
+    {
+        return Ok(resposta(
+            StatusCode::OK,
+            json!({ "ok": true, "item": item_prompt_fabrica_catalogo_json(pf, true) }),
+        ));
+    }
+    let prompts_custom = q
+        .nucleo
+        .c5
+        .listar_prompts_prontos(
+            &q.ctx,
+            &q.ator.pessoa,
+            &FiltroPrompts {
+                area_id: area,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(erro_c5)?;
+    if let Some(pc) = prompts_custom
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&chave) || p.slug.eq_ignore_ascii_case(&chave))
+    {
+        return Ok(resposta(
+            StatusCode::OK,
+            json!({ "ok": true, "item": item_prompt_pronto_catalogo_json(pc, true) }),
         ));
     }
     Err(item_catalogo_nao_encontrado())

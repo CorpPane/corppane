@@ -3267,6 +3267,7 @@ fn normalizar_erro_abertura_caixa(agente: &str, v: &Value, msg: String) -> Strin
 fn resolver_modo_abertura_caixa(
     opcoes_modo: Option<&Value>,
     permissao_modos: &[String],
+    modo_empresa: Option<&str>,
     como_pessoa: bool,
     origem_item: &str,
 ) -> Value {
@@ -3282,6 +3283,7 @@ fn resolver_modo_abertura_caixa(
                 .first()
                 .and_then(|s| normalizar_classe_modo_item(s))
         })
+        .or_else(|| modo_empresa.and_then(normalizar_classe_modo_item))
         .unwrap_or("pergunta_sempre");
     // Trava de segurança: item sem autoridade humana (ex.: app/ponte fora de rotina) nunca eleva acima de `pergunta_sempre`.
     let classe = if !como_pessoa && origem_item != "rotina" {
@@ -3353,7 +3355,7 @@ async fn entregar_abrir_pelo_srv(
         corpo["anexos_ids"] = json!(opcoes.anexos_ids);
     }
     if let Some(ref m) = opcoes.modo {
-        corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], *como_pessoa, origem_item);
+        corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], None, *como_pessoa, origem_item);
     }
     let chave = format!("caixa-item-enviar-{item_id}");
     mandar_na_sessao_existente(srv, n, email, sessao, &corpo, &chave, *como_pessoa).await
@@ -3577,6 +3579,7 @@ async fn entregar_nova_pelo_srv(
             primeiro["contexto_tela"] = ctx.clone();
         }
 
+        let modo_empresa = crate::config_sistema::classe_modo_padrao_empresa(srv).await;
         let mut d = json!({
             "agente": agente_ef,
             "area": area_trabalho,
@@ -3584,6 +3587,7 @@ async fn entregar_nova_pelo_srv(
             "modo": resolver_modo_abertura_caixa(
                 opcoes.modo.as_ref(),
                 permissao,
+                modo_empresa.as_deref(),
                 *como_pessoa,
                 origem_item,
             ),

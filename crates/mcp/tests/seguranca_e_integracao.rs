@@ -11,10 +11,11 @@ use nucleo_fundacao::ssrf::{
 };
 use nucleo_mcp::jev_orq::{ClienteJev, ClienteJevHttpSsrf, validar_endpoint_jev};
 use nucleo_mcp::mcp::{
-    ACOES_DESKTOP_D17, ConfigMcp, ContextoChamadaMcp, FutMcp, MAX_LER_SESSAO_PC_CHARS,
-    MensagemSessaoPcLocal, PortaDesktopMcp, PortaFerramentaMcp, ServicosMcp, ServidorMcp,
-    SessaoPcLocalLeitura, ValidadorConversaMcp, formatar_ler_sessao_pc_local,
-    mascarar_segredos_mcp,
+    ACOES_DESKTOP_D17, CatalogoMcp, ConfigMcp, ContextoChamadaMcp, ContextoExternoMcp,
+    EscopoMcpExterno, FutMcp, MAX_LER_SESSAO_PC_CHARS, MensagemSessaoPcLocal, PROTOCOLO_MCP_PADRAO,
+    PROTOCOLOS_MCP_ACEITOS, PortaConectoresDiretosMcp, PortaDesktopMcp, PortaFerramentaMcp,
+    ServicosMcp, ServidorMcp, SessaoPcLocalLeitura, ValidadorConversaMcp, escopo_exigido_externo,
+    ferramenta_requer_conversa_externo, formatar_ler_sessao_pc_local, mascarar_segredos_mcp,
 };
 use nucleo_mcp::pedido::resolver_colega_secundario;
 use serde_json::{Value, json};
@@ -144,6 +145,7 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         conversa_id: 15,
         funcionario_id: 2,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     let chamadas_validas = vec![
@@ -303,6 +305,7 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         conversa_id: 10,
         funcionario_id: 1,
         externo: None,
+        ferramentas_permitidas: None,
     };
     let ctx_bob = ContextoChamadaMcp {
         email: "bob@example.com".to_owned(),
@@ -311,6 +314,7 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         conversa_id: 10,
         funcionario_id: 2,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     // Payload acima do teto -> 413 / -32600
@@ -658,6 +662,7 @@ async fn bloco1_fail_closed_default_jsonrpc_estrito_e_protocol_version() {
         conversa_id: 10,
         funcionario_id: 1,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     // Fail-closed por padrão: tools/call sem ValidadorConversaMcp é recusado
@@ -776,6 +781,7 @@ async fn bloco2_anti_spoofing_ampliado_limites_payload_e_validacao_runtime_26_to
         conversa_id: 10,
         funcionario_id: 1,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     // 1. Novas chaves bloqueadas (inclusive maiúsculas e aninhadas)
@@ -969,6 +975,7 @@ async fn drive_acoes_nuvem_do_schema_chegam_ao_servico() {
         conversa_id: 10,
         funcionario_id: 1,
         externo: None,
+        ferramentas_permitidas: None,
     };
     let acoes = [
         "nuvem_destinos",
@@ -1103,4 +1110,225 @@ fn bloco4_sem_marca_linear_adversarial_50k() {
         decorrido < Duration::from_secs(2),
         "sem_marca demorou demais em entradas adversariais: {decorrido:?}"
     );
+}
+
+#[tokio::test]
+async fn onda3_ns15_ns14_ns18_m08_e_ns10_ns13_no_servidor_mcp() {
+    use nucleo_mcp::mcp::{AnotacoesFerramenta, DefinicaoFerramentaMcp};
+
+    struct PortaDiretaTeste;
+    impl PortaConectoresDiretosMcp for PortaDiretaTeste {
+        fn listar<'a>(
+            &'a self,
+            _ctx: &'a ContextoChamadaMcp,
+        ) -> FutMcp<'a, Result<Vec<DefinicaoFerramentaMcp>, Recusa>> {
+            Box::pin(async move {
+                Ok(vec![DefinicaoFerramentaMcp {
+                    name: "c_slack_postar".to_owned(),
+                    description: "Posta no Slack".to_owned(),
+                    input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                    annotations: AnotacoesFerramenta {
+                        read_only_hint: false,
+                        destructive_hint: true,
+                        idempotent_hint: false,
+                    },
+                }])
+            })
+        }
+
+        fn chamar<'a>(
+            &'a self,
+            _ctx: &'a ContextoChamadaMcp,
+            nome: &'a str,
+            _args: Value,
+        ) -> FutMcp<'a, Result<String, Recusa>> {
+            Box::pin(async move { Ok(format!("direta:{nome}")) })
+        }
+    }
+
+    let srv = ServidorMcp::novo(
+        ConfigMcp {
+            prefixo_ferramenta: "orq_".to_owned(),
+            exigir_validador_conversa: false,
+            catalogo: CatalogoMcp::Completo,
+            regras_embutidas: true,
+            ..ConfigMcp::default()
+        },
+        ServicosMcp {
+            desktop: Some(Arc::new(DesktopMock)),
+            porta_generica: Some(Arc::new(PortaContadora {
+                chamadas: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })),
+            conectores_diretos: Some(Arc::new(PortaDiretaTeste)),
+            ..Default::default()
+        },
+    );
+
+    let ctx = ContextoChamadaMcp {
+        email: "ana@example.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        conversa_id: 10,
+        funcionario_id: 1,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+
+    // N-S15: protocolVersion fora da allowlist cai para PROTOCOLO_MCP_PADRAO (2025-06-18).
+    let r_proto_inv = srv
+        .atender(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "1999-01-01" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        r_proto_inv.corpo.unwrap()["result"]["protocolVersion"],
+        PROTOCOLO_MCP_PADRAO
+    );
+    for aceito in PROTOCOLOS_MCP_ACEITOS {
+        let r_ok = srv
+            .atender(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": { "protocolVersion": aceito }
+                }),
+            )
+            .await;
+        assert_eq!(r_ok.corpo.unwrap()["result"]["protocolVersion"], *aceito);
+    }
+
+    // N-S14 e N-S18: ideias e proxies exigem conversa âncora sempre; proxies ""/desconhecido exige Execucao.
+    assert!(ferramenta_requer_conversa_externo(
+        "ideias",
+        &json!({ "acao": "listar" })
+    ));
+    assert!(ferramenta_requer_conversa_externo(
+        "ideias",
+        &json!({ "acao": "contexto" })
+    ));
+    assert!(ferramenta_requer_conversa_externo(
+        "proxies",
+        &json!({ "acao": "listar" })
+    ));
+    assert_eq!(
+        escopo_exigido_externo("proxies", &json!({ "acao": "listar" })),
+        Some(EscopoMcpExterno::Leitura)
+    );
+    assert_eq!(
+        escopo_exigido_externo("proxies", &json!({ "acao": "status" })),
+        Some(EscopoMcpExterno::Leitura)
+    );
+    assert_eq!(
+        escopo_exigido_externo("proxies", &json!({ "acao": "listar_tuneis" })),
+        Some(EscopoMcpExterno::Leitura)
+    );
+    assert_eq!(
+        escopo_exigido_externo("proxies", &json!({})),
+        Some(EscopoMcpExterno::Execucao)
+    );
+    assert_eq!(
+        escopo_exigido_externo("proxies", &json!({ "acao": "invalida" })),
+        Some(EscopoMcpExterno::Execucao)
+    );
+
+    // M08: allowlist filtra tools/list (normalizando orq_ e mantendo c_* com usar/conectores) e recusa fora da lista.
+    let ctx_m08 = ContextoChamadaMcp {
+        ferramentas_permitidas: Some(vec!["conversas".to_owned(), "orq_usar".to_owned()]),
+        ..ctx.clone()
+    };
+    let list_m08 = srv
+        .atender(
+            &ctx_m08,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+        )
+        .await;
+    let nomes_m08: Vec<String> = list_m08.corpo.unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(nomes_m08.contains(&"orq_conversas".to_owned()));
+    assert!(nomes_m08.contains(&"orq_usar".to_owned()));
+    assert!(nomes_m08.contains(&"c_slack_postar".to_owned()));
+    assert!(!nomes_m08.contains(&"orq_equipe".to_owned()));
+    assert!(!nomes_m08.contains(&"orq_desktop".to_owned()));
+
+    let call_neg = srv
+        .atender(
+            &ctx_m08,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "orq_equipe", "arguments": {} }
+            }),
+        )
+        .await;
+    assert_eq!(call_neg.corpo.unwrap()["result"]["isError"], true);
+
+    let call_dir = srv
+        .atender(
+            &ctx_m08,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "c_slack_postar", "arguments": {} }
+            }),
+        )
+        .await;
+    assert!(call_dir.corpo.unwrap()["result"].get("isError").is_none());
+
+    // N-S10 / N-S13: pc_tela: em rodar e dimensões fora do teto recusadas.
+    for invalido in [
+        json!({ "acao": "rodar", "comando": "  pc_tela:{\"operacao\":\"capturar\"}" }),
+        json!({ "acao": "tela", "operacao": "capturar", "largura": 7681 }),
+        json!({ "acao": "tela", "operacao": "capturar", "altura": 4321 }),
+        json!({ "acao": "tela", "operacao": "capturar", "max_largura": 3841 }),
+        json!({ "acao": "tela", "operacao": "capturar", "qualidade": 96 }),
+        json!({ "acao": "tela", "operacao": "arrastar", "x": 0, "y": 0, "para_x": 10, "para_y": 10, "passos": 61 }),
+        json!({ "acao": "tela", "operacao": "clicar", "x": 10, "y": 10, "cliques": 4 }),
+        json!({ "acao": "sessoes", "limite": 101 }),
+    ] {
+        let r = srv
+            .atender(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": { "name": "orq_desktop", "arguments": invalido }
+                }),
+            )
+            .await;
+        assert_eq!(
+            r.corpo.as_ref().unwrap()["result"]["isError"],
+            true,
+            "esperava recusa para {r:?}"
+        );
+    }
+
+    // Externo: M08 também pode restringir um token externo.
+    let ctx_ext_m08 = ContextoChamadaMcp {
+        externo: Some(ContextoExternoMcp {
+            token_id: "tok".to_owned(),
+            nome_token: "Ext".to_owned(),
+            area_id: "trabalho".to_owned(),
+            escopos: vec![EscopoMcpExterno::Leitura],
+        }),
+        ferramentas_permitidas: Some(vec!["orq_regras".to_owned()]),
+        ..ctx
+    };
+    let list_ext = srv.ferramentas_da_conversa(&ctx_ext_m08).await;
+    assert_eq!(list_ext.len(), 1);
+    assert_eq!(list_ext[0].name, "orq_regras");
 }

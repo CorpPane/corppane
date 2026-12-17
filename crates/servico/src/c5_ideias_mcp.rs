@@ -62,6 +62,7 @@ struct ChamadorIdeiasMcp {
     nome: String,
     papel: Papel,
     area_id: Option<String>,
+    area_restrita_externo: Option<String>,
     ctx: ContextoAutorizacaoC5,
 }
 
@@ -139,7 +140,10 @@ impl PortaIdeiasMcp {
             escopos: Vec::new(),
         };
 
-        let area_candidata = if conv_area.trim().is_empty() {
+        let area_restrita_externo = ctx.externo.as_ref().map(|ext| ext.area_id.clone());
+        let area_candidata = if let Some(ref area_ext) = area_restrita_externo {
+            area_ext.clone()
+        } else if conv_area.trim().is_empty() {
             self.area_casa.clone()
         } else {
             conv_area.trim().to_owned()
@@ -179,6 +183,7 @@ impl PortaIdeiasMcp {
             nome,
             papel,
             area_id,
+            area_restrita_externo,
             ctx: c5_ctx,
         })
     }
@@ -226,7 +231,7 @@ impl PortaIdeiasMcp {
         let incluir_empresa = esfera_req != "pessoal" && ch.area_id.is_some();
 
         // 1. Áreas acessíveis à pessoa (A1: espelha ServicoAreas — exclui `somente_admins` para não-admin e inclui `todos_membros`)
-        let areas_acessiveis: Vec<Value> = if ch.papel == Papel::Administrador {
+        let mut areas_rows: Vec<(String, String)> = if ch.papel == Papel::Administrador {
             sqlx::query_as::<_, (String, String)>(
                 "SELECT id, nome FROM areas WHERE arquivada = 0 ORDER BY nome LIMIT 20",
             )
@@ -254,10 +259,14 @@ impl PortaIdeiasMcp {
             .fetch_all(&self.nucleo)
             .await
             .unwrap_or_default()
+        };
+        if let Some(ref area_ext) = ch.area_restrita_externo {
+            areas_rows.retain(|(id, _)| id == area_ext);
         }
-        .into_iter()
-        .map(|(id, nome)| json!({ "id": id, "nome": nome }))
-        .collect();
+        let areas_acessiveis: Vec<Value> = areas_rows
+            .into_iter()
+            .map(|(id, nome)| json!({ "id": id, "nome": nome }))
+            .collect();
 
         // 2. Equipe (startups, setores, funcionários ativos da área)
         let equipe = if incluir_empresa {

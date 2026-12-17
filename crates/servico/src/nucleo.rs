@@ -411,10 +411,18 @@ async fn autenticar_ator_casca(
 
     let (ator, modo) = if !cabecalhos.contains_key(crate::autenticacao::CABECALHO_PROXY)
         && !cabecalhos.contains_key(header::AUTHORIZATION)
-        && let Some(r) = crate::sessao_web::autenticar_async(srv, cabecalhos).await
+        && let Some(r) = crate::sessao_web::autenticar_com_2fa_async(srv, cabecalhos).await
     {
         match r {
-            Ok((a, _resumo)) => (a, Via::Cookie),
+            Ok((_a, _resumo, true)) => {
+                return Err(ErroApi::novo(
+                    403,
+                    "auth.dois_passos_obrigatorio",
+                    "Ativação de 2FA (TOTP ou Passkey) obrigatória antes de prosseguir.",
+                    false,
+                ));
+            }
+            Ok((a, _resumo, false)) => (a, Via::Cookie),
             Err(crate::sessao_web::ErroAuthWeb::NaoAutenticado(m)) => {
                 return Err(ErroApi::novo(401, "acesso.nao_autenticado", m, false));
             }

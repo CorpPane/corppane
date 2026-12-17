@@ -504,6 +504,15 @@ fn unix_para_iso(ts: i64) -> String {
         .unwrap_or_else(|_| util::agora())
 }
 
+fn unix_ms_ou_s_para_iso(ts: i64) -> String {
+    let secs = if ts.abs() >= 100_000_000_000 {
+        ts / 1_000
+    } else {
+        ts
+    };
+    unix_para_iso(secs)
+}
+
 fn opt_iso(ts: Option<i64>) -> Value {
     ts.map_or(Value::Null, |t| Value::String(unix_para_iso(t)))
 }
@@ -1299,7 +1308,7 @@ async fn listar_registros_app(
     .await
     {
         for (via, acao, alvo, det, em) in evs.into_iter().rev() {
-            let mut linha = format!("[{}] {via} {acao} {alvo}", unix_para_iso(em));
+            let mut linha = format!("[{}] {via} {acao} {alvo}", unix_ms_ou_s_para_iso(em));
             if !det.trim().is_empty() {
                 linha.push_str(&format!(" — {}", det.trim()));
             }

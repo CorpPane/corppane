@@ -107,10 +107,20 @@ pub fn recusa_certa(codigo: &str) -> bool {
         || matches!(
             codigo,
             "no.eventos_retidos"
+                | "no.armazenamento_cheio"
                 | "sessao.abertura_em_andamento"
+                | "sessao.pasta_inexistente"
                 | "provedor.desligado_no_no"
                 | "perfil.sem_login"
+                | "perfil.nao_encontrado"
+                | "perfil.tipo_nao_aceito"
+                | "perfil.em_manutencao"
+                | "perfil.credencial_indisponivel"
+                | "conta.nenhuma_elegivel"
                 | "agente.nao_instalado"
+                | "agente.versao_desconhecida"
+                | "agente.protocolo_incompativel"
+                | "agente.proibido"
         )
 }
 
@@ -221,6 +231,11 @@ impl<'a> Distribuidor<'a> {
 
     /// O próximo nó. `Ok(None)`: acabou (nenhum nó novo); o chamador devolve a última falha.
     pub async fn proximo(&mut self) -> Result<Option<String>, SemNo> {
+        if !self.tentados.is_empty()
+            && self.tentados.len() >= usize::from(self.srv.cfg.distribuicao.max_nos_por_abertura)
+        {
+            return Ok(None);
+        }
         let srv: &'a Arc<Srv> = self.srv;
         // Achado 5: a primeira tentativa (ler a anterior, juntar, decidir e gravar) corre sob
         // a trava da abertura lógica. Duas tentativas da mesma `ref` nunca decidem juntas: a
@@ -1373,5 +1388,142 @@ mod testes {
         let texto = json!(itens).to_string();
         assert!(texto.len() <= TETO_CANDIDATOS_JSON, "{}", texto.len());
         assert!(!itens.is_empty() && itens.len() < 32, "{}", itens.len());
+    }
+
+    #[test]
+    fn recusa_certa_cobre_falhas_pre_sessao_em_nos_heterogeneos() {
+        for c in [
+            "sessao.pasta_inexistente",
+            "perfil.nao_encontrado",
+            "perfil.tipo_nao_aceito",
+            "perfil.em_manutencao",
+            "perfil.credencial_indisponivel",
+            "conta.nenhuma_elegivel",
+            "agente.versao_desconhecida",
+            "agente.protocolo_incompativel",
+            "agente.proibido",
+            "no.armazenamento_cheio",
+        ] {
+            assert!(recusa_certa(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn distribuicao_dois_nos_heterogeneos_vps_e_pc_docker() {
+        let estado_vps = json!({
+            "agentes": [{"agente": "claude", "instalado": true}],
+            "politica": {
+                "valida": true,
+                "agentes_permitidos": ["claude", "opencode"],
+                "pastas_permitidas": ["/srv/areas/trabalho"]
+            }
+        });
+        let estado_pc = json!({
+            "agentes": [{"agente": "claude", "instalado": true}],
+            "politica": {
+                "valida": true,
+                "agentes_permitidos": ["claude", "opencode"],
+                "pastas_permitidas": ["/workspaces/Nerd-ofertas-SO", "/workspaces/wt"]
+            }
+        });
+
+        assert!(agente_no_retrato(&estado_vps, "claude"));
+        assert!(agente_no_retrato(&estado_pc, "claude"));
+        assert!(pasta_para_candidato(
+            Some("/srv/areas/trabalho"),
+            Some("/srv/areas/trabalho"),
+            Some("/srv/areas/trabalho/sub"),
+            true,
+            &estado_vps,
+        ));
+        assert!(pasta_para_candidato(
+            Some("/workspaces/Nerd-ofertas-SO"),
+            Some("/srv/areas/trabalho"),
+            Some("/srv/areas/trabalho/sub"),
+            true,
+            &estado_pc,
+        ));
+
+        let vps_livre = Candidato {
+            no: "srv800068".to_owned(),
+            acesso: true,
+            dono: true,
+            area: VinculoArea::Ligado,
+            pasta: true,
+            agente: true,
+            conta: true,
+            teto_area_cheio: false,
+            casa: false,
+            conectado: true,
+            carga: EstadoCarga::Ocupado { folga: 0.30 },
+        };
+        let pc_livre = Candidato {
+            no: "pc-principal-win".to_owned(),
+            acesso: true,
+            dono: true,
+            area: VinculoArea::Ligado,
+            pasta: true,
+            agente: true,
+            conta: true,
+            teto_area_cheio: false,
+            casa: false,
+            conectado: true,
+            carga: EstadoCarga::Livre { folga: 0.88 },
+        };
+
+        // 1. Modo automático sem preferência: escolhe o nó com maior folga (PC).
+        let pedido_auto = Pedido {
+            modo: Modo::Automatico,
+            no_referencia: None,
+            incluir_autorizados: false,
+            vagas_em_nos_alheios: 4,
+        };
+        let d_auto = distribuicao::decidir(&pedido_auto, &[vps_livre.clone(), pc_livre.clone()]);
+        assert_eq!(
+            d_auto.resultado,
+            Resultado::Escolhido {
+                no: "pc-principal-win".to_owned(),
+                motivo: motivo::AUTOMATICO,
+            }
+        );
+
+        // 2. Com casa na VPS (ocupada, não saturada): mantém na VPS por afinidade.
+        let mut vps_casa = vps_livre.clone();
+        vps_casa.casa = true;
+        let d_casa = distribuicao::decidir(&pedido_auto, &[vps_casa.clone(), pc_livre.clone()]);
+        assert_eq!(
+            d_casa.resultado,
+            Resultado::Escolhido {
+                no: "srv800068".to_owned(),
+                motivo: motivo::AFINIDADE,
+            }
+        );
+
+        // 3. VPS saturada: redistribui automaticamente para o PC.
+        let mut vps_saturada = vps_casa;
+        vps_saturada.carga = EstadoCarga::Saturado(MotivoSaturado::MemoriaHost);
+        let d_redis = distribuicao::decidir(&pedido_auto, &[vps_saturada, pc_livre.clone()]);
+        assert_eq!(
+            d_redis.resultado,
+            Resultado::Escolhido {
+                no: "pc-principal-win".to_owned(),
+                motivo: motivo::REDISTRIBUIDO,
+            }
+        );
+
+        // 4. PC como casa desconectado: cai de volta na VPS.
+        let mut pc_casa_off = pc_livre;
+        pc_casa_off.casa = true;
+        pc_casa_off.conectado = false;
+        pc_casa_off.carga =
+            EstadoCarga::Desconhecido(distribuicao::MotivoDesconhecido::Desconectado);
+        let d_off = distribuicao::decidir(&pedido_auto, &[vps_livre, pc_casa_off]);
+        assert_eq!(
+            d_off.resultado,
+            Resultado::Escolhido {
+                no: "srv800068".to_owned(),
+                motivo: motivo::REDISTRIBUIDO,
+            }
+        );
     }
 }

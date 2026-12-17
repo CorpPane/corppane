@@ -1301,6 +1301,18 @@ impl ServicoFiscalSubidas {
         produto: Option<&str>,
         agora_ms: i64,
     ) -> Result<DiagnosticoSubidas, Recusa> {
+        self.diagnosticar_subidas_na_area(email, produto, None, agora_ms)
+            .await
+    }
+
+    /// Variante de [`Self::diagnosticar_subidas`] com recorte opcional por `area_trabalho` (`N-S03`).
+    pub async fn diagnosticar_subidas_na_area(
+        &self,
+        email: Option<&str>,
+        produto: Option<&str>,
+        area_trabalho: Option<&str>,
+        agora_ms: i64,
+    ) -> Result<DiagnosticoSubidas, Recusa> {
         let db = self.subida.db();
         let filtro_prod_owned = match produto.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => validar_produto(p)?,
@@ -1341,14 +1353,25 @@ impl ServicoFiscalSubidas {
         let email_principal = email.unwrap_or(&primeiro_email).to_owned();
 
         // 2. Entregas abertas
-        let sql_abertas = format!(
-            "SELECT {COLS_ENTREGA} FROM entregas \
-             WHERE estado IN ('pronta', 'aprovada', 'subindo', 'falhou') ORDER BY id ASC"
-        );
-        let abertas_rows = sqlx::query(&sql_abertas)
-            .fetch_all(db)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("erro ao listar entregas abertas: {e}")))?;
+        let abertas_rows = match area_trabalho {
+            Some(area) => {
+                let sql_abertas = format!(
+                    "SELECT {COLS_ENTREGA} FROM entregas \
+                     WHERE estado IN ('pronta', 'aprovada', 'subindo', 'falhou') \
+                       AND EXISTS (SELECT 1 FROM conversas c WHERE c.id = entregas.conversa_id AND c.area_trabalho = ?) \
+                     ORDER BY id ASC"
+                );
+                sqlx::query(&sql_abertas).bind(area).fetch_all(db).await
+            }
+            None => {
+                let sql_abertas = format!(
+                    "SELECT {COLS_ENTREGA} FROM entregas \
+                     WHERE estado IN ('pronta', 'aprovada', 'subindo', 'falhou') ORDER BY id ASC"
+                );
+                sqlx::query(&sql_abertas).fetch_all(db).await
+            }
+        }
+        .map_err(|e| Recusa::erro_interno(format!("erro ao listar entregas abertas: {e}")))?;
         let mut abertas = Vec::new();
         for r in abertas_rows {
             let e = mapear_entrega(&r)?;
@@ -1364,8 +1387,20 @@ impl ServicoFiscalSubidas {
         }
 
         // 3. Conversas
-        let conv_rows = match email {
-            Some(em) => {
+        let conv_rows = match (email, area_trabalho) {
+            (Some(em), Some(area)) => {
+                sqlx::query(
+                    "SELECT id, email, agente, sessao, sessoes_antes, titulo, area, \
+                     substr(resumo, 1, 200) AS resumo, situacao, estado, ultima_atividade, \
+                     atualizado_em, criado_em, declarar_em, limite, rodando, inicio, cwd, funcionario_id, mae_id \
+                     FROM conversas WHERE email = ? AND area_trabalho = ?",
+                )
+                .bind(em)
+                .bind(area)
+                .fetch_all(db)
+                .await
+            }
+            (Some(em), None) => {
                 sqlx::query(
                     "SELECT id, email, agente, sessao, sessoes_antes, titulo, area, \
                      substr(resumo, 1, 200) AS resumo, situacao, estado, ultima_atividade, \
@@ -1376,7 +1411,18 @@ impl ServicoFiscalSubidas {
                 .fetch_all(db)
                 .await
             }
-            None => {
+            (None, Some(area)) => {
+                sqlx::query(
+                    "SELECT id, email, agente, sessao, sessoes_antes, titulo, area, \
+                     substr(resumo, 1, 200) AS resumo, situacao, estado, ultima_atividade, \
+                     atualizado_em, criado_em, declarar_em, limite, rodando, inicio, cwd, funcionario_id, mae_id \
+                     FROM conversas WHERE area_trabalho = ?",
+                )
+                .bind(area)
+                .fetch_all(db)
+                .await
+            }
+            (None, None) => {
                 sqlx::query(
                     "SELECT id, email, agente, sessao, sessoes_antes, titulo, area, \
                      substr(resumo, 1, 200) AS resumo, situacao, estado, ultima_atividade, \
@@ -1942,13 +1988,30 @@ impl ServicoFiscalSubidas {
         }
 
         // 7) Dúvidas abertas do fiscal
-        let duv_rows = sqlx::query(
-            "SELECT id, email, conversa_id, origem, modo, opcoes, dados, criado_em, \
-             substr(pergunta, 1, 180) AS pergunta \
-             FROM duvidas WHERE estado IN ('aberta', 'respondida') ORDER BY id DESC",
-        )
-        .fetch_all(db)
-        .await
+        let duv_rows = match area_trabalho {
+            Some(area) => {
+                sqlx::query(
+                    "SELECT id, email, conversa_id, origem, modo, opcoes, dados, criado_em, \
+                     substr(pergunta, 1, 180) AS pergunta \
+                     FROM duvidas WHERE estado IN ('aberta', 'respondida') \
+                       AND (area_trabalho = ? OR (area_trabalho = '' AND EXISTS (SELECT 1 FROM conversas c WHERE c.id = duvidas.conversa_id AND c.area_trabalho = ?))) \
+                     ORDER BY id DESC",
+                )
+                .bind(area)
+                .bind(area)
+                .fetch_all(db)
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, email, conversa_id, origem, modo, opcoes, dados, criado_em, \
+                     substr(pergunta, 1, 180) AS pergunta \
+                     FROM duvidas WHERE estado IN ('aberta', 'respondida') ORDER BY id DESC",
+                )
+                .fetch_all(db)
+                .await
+            }
+        }
         .map_err(|e| Recusa::erro_interno(format!("erro ao listar dúvidas fiscais: {e}")))?;
 
         let mut duvidas_abertas = Vec::new();
@@ -1981,12 +2044,25 @@ impl ServicoFiscalSubidas {
 
         // 8) Estatísticas lotes 24h
         let corte_24h = agora_ms - JANELA_ESTAT_MS;
-        let lotes_rec_rows =
-            sqlx::query("SELECT id, email, produto FROM lotes WHERE criado_em >= ?")
+        let lotes_rec_rows = match area_trabalho {
+            Some(area) => {
+                sqlx::query(
+                    "SELECT id, email, produto FROM lotes WHERE criado_em >= ? \
+                     AND EXISTS (SELECT 1 FROM entregas e JOIN conversas c ON c.id = e.conversa_id WHERE e.lote = lotes.id AND c.area_trabalho = ?)",
+                )
                 .bind(corte_24h)
+                .bind(area)
                 .fetch_all(db)
                 .await
-                .map_err(|e| Recusa::erro_interno(format!("erro ao consultar lotes 24h: {e}")))?;
+            }
+            None => {
+                sqlx::query("SELECT id, email, produto FROM lotes WHERE criado_em >= ?")
+                    .bind(corte_24h)
+                    .fetch_all(db)
+                    .await
+            }
+        }
+        .map_err(|e| Recusa::erro_interno(format!("erro ao consultar lotes 24h: {e}")))?;
         let mut lotes_recentes = Vec::new();
         for r in lotes_rec_rows {
             let em: String = r.try_get("email").unwrap_or_default();
@@ -2004,11 +2080,25 @@ impl ServicoFiscalSubidas {
 
         let mut qtd_por_lote: HashMap<i64, usize> = HashMap::new();
         for &(lid, _) in &lotes_recentes {
-            let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM entregas WHERE lote = ?")
-                .bind(lid)
-                .fetch_one(db)
-                .await
-                .map_err(|e| Recusa::erro_interno(format!("erro ao contar entregas lote: {e}")))?;
+            let cnt: i64 = match area_trabalho {
+                Some(area) => {
+                    sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM entregas WHERE lote = ? \
+                         AND EXISTS (SELECT 1 FROM conversas c WHERE c.id = entregas.conversa_id AND c.area_trabalho = ?)",
+                    )
+                    .bind(lid)
+                    .bind(area)
+                    .fetch_one(db)
+                    .await
+                }
+                None => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM entregas WHERE lote = ?")
+                        .bind(lid)
+                        .fetch_one(db)
+                        .await
+                }
+            }
+            .map_err(|e| Recusa::erro_interno(format!("erro ao contar entregas lote: {e}")))?;
             qtd_por_lote.insert(lid, usize::try_from(cnt).unwrap_or(0));
         }
 

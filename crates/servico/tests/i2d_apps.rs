@@ -1149,3 +1149,37 @@ async fn i2d_app_icone_le_svg_confinado_e_404_quando_ausente() {
         404
     );
 }
+
+#[tokio::test]
+async fn registros_app_normaliza_em_segundos_e_milissegundos() {
+    let a = subir().await;
+    com_app_demo(&a).await;
+
+    for (detalhe, em) in [
+        ("evento_segundos", 1_700_000_000_i64),
+        ("evento_milissegundos", 1_700_000_005_000_i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+             VALUES ('adm@exemplo.invalid', 'sistema', 'app.teste', 'app:demo', ?1, ?2)",
+        )
+        .bind(detalhe)
+        .bind(em)
+        .execute(a.nucleo.pool_eventos())
+        .await
+        .unwrap();
+    }
+
+    let r = ler(&a, TOK_ADM, "/api/v1/apps/demo/registros?linhas=20").await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
+    let v = r.json();
+    let texto = v["texto"].as_str().unwrap();
+    assert!(
+        texto.contains("2023-11-14T22:13:20"),
+        "timestamp em segundos mal formatado: {texto}"
+    );
+    assert!(
+        texto.contains("2023-11-14T22:13:25"),
+        "timestamp em ms não foi normalizado para ISO válido: {texto}"
+    );
+}

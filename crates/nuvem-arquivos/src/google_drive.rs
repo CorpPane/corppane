@@ -755,9 +755,8 @@ impl<'a> ClienteGoogleDrive<'a> {
                                 fila.push((id.to_owned(), cam));
                             }
                         } else if !mime.starts_with("application/vnd.google-apps.") {
-                            let arq_relevante = pref.is_empty()
-                                || cam == pref
-                                || cam.starts_with(&pref_barra);
+                            let arq_relevante =
+                                pref.is_empty() || cam == pref || cam.starts_with(&pref_barra);
                             if !arq_relevante {
                                 continue;
                             }

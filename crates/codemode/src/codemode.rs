@@ -537,6 +537,22 @@ pub struct ChamadaHostModulo {
     pub args: Map<String, Value>,
 }
 
+/// Contexto opcional de token MCP externo (`cp_mcp_...`) propagado para o Code Mode (`N-S01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextoExternoCodeMode {
+    pub token_id: String,
+    pub nome_token: String,
+    pub area_id: String,
+    pub escopos: Vec<String>,
+}
+
+/// Opções de autorização propagadas da chamada MCP para o Code Mode (`N-S01` + `M08`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpcoesChamadaCodeMode {
+    pub externo: Option<ContextoExternoCodeMode>,
+    pub ferramentas_permitidas: Option<Vec<String>>,
+}
+
 /// Trait plugável para integrar os módulos de domínio do host (`orq.*`, `drive`, `wiki`, etc.)
 /// ao `ServicoCodeMode` sem acoplar `nucleo-codemode` ao servidor HTTP.
 pub trait DespachanteCodeMode: Send + Sync {
@@ -546,6 +562,16 @@ pub trait DespachanteCodeMode: Send + Sync {
         conversa: &'a ConversaConector,
         chamada: ChamadaHostModulo,
     ) -> FuturoHost<'a>;
+
+    fn chamar_modulo_com_opcoes<'a>(
+        &'a self,
+        pessoa: &'a PessoaConector,
+        conversa: &'a ConversaConector,
+        chamada: ChamadaHostModulo,
+        _opcoes: &'a OpcoesChamadaCodeMode,
+    ) -> FuturoHost<'a> {
+        self.chamar_modulo(pessoa, conversa, chamada)
+    }
 }
 
 /// Serviço principal do Code Mode, combinando `ServicoConectores`, um despachante opcional
@@ -718,8 +744,15 @@ impl ServicoCodeMode {
         entrada: &EntradaCodigo,
         agora_ms: i64,
     ) -> Result<String, Recusa> {
-        self.executar_com_semente(pessoa, conversa, entrada, agora_ms, false)
-            .await
+        self.executar_com_semente(
+            pessoa,
+            conversa,
+            entrada,
+            agora_ms,
+            false,
+            OpcoesChamadaCodeMode::default(),
+        )
+        .await
     }
 
     /// Igual a `executar_pelo_chat`, mas o script nasce contaminado para o Portão 3 de
@@ -733,7 +766,28 @@ impl ServicoCodeMode {
         entrada: &EntradaCodigo,
         agora_ms: i64,
     ) -> Result<String, Recusa> {
-        self.executar_com_semente(pessoa, conversa, entrada, agora_ms, true)
+        self.executar_com_semente(
+            pessoa,
+            conversa,
+            entrada,
+            agora_ms,
+            true,
+            OpcoesChamadaCodeMode::default(),
+        )
+        .await
+    }
+
+    /// Igual a `executar_pelo_chat_contaminado`, propagando contexto/escopos de token MCP externo
+    /// e lista de ferramentas permitidas (`N-S01`, `M08`).
+    pub async fn executar_pelo_chat_contaminado_externo(
+        &self,
+        pessoa: &PessoaConector,
+        conversa: &ConversaConector,
+        entrada: &EntradaCodigo,
+        agora_ms: i64,
+        opcoes: OpcoesChamadaCodeMode,
+    ) -> Result<String, Recusa> {
+        self.executar_com_semente(pessoa, conversa, entrada, agora_ms, true, opcoes)
             .await
     }
 
@@ -744,6 +798,7 @@ impl ServicoCodeMode {
         entrada: &EntradaCodigo,
         agora_ms: i64,
         semente_externa: bool,
+        opcoes: OpcoesChamadaCodeMode,
     ) -> Result<String, Recusa> {
         if conversa.email != pessoa.email {
             return Err(Recusa::proibido("Esta conversa pertence a outra pessoa."));
@@ -792,6 +847,7 @@ impl ServicoCodeMode {
             colab: self.colab.clone(),
             fontes_externas: Arc::clone(&fontes_externas),
             semente_a4,
+            opcoes,
         });
 
         let mut opc = self.opcoes_sandbox.clone();
@@ -887,9 +943,102 @@ struct PonteCodeMode {
     fontes_externas: Arc<Mutex<Vec<String>>>,
     /// R1 `A2`: contaminação herdada de antes deste script (turno ou entrada MCP).
     semente_a4: bool,
+    /// Contexto externo (`cp_mcp_...`) e allowlist de ferramentas (`N-S01`, `M08`).
+    opcoes: OpcoesChamadaCodeMode,
 }
 
 impl PonteCodeMode {
+    fn ferramenta_permitida_na_lista(&self, canonica: &str) -> bool {
+        let Some(ref lista) = self.opcoes.ferramentas_permitidas else {
+            return true;
+        };
+        if lista.is_empty() {
+            return true;
+        }
+        lista.iter().any(|item| {
+            let limpo = item.trim();
+            let sem_pref = limpo.strip_prefix("orq_").unwrap_or(limpo);
+            sem_pref == canonica || (canonica == "usar" && sem_pref == "conectores")
+        })
+    }
+
+    fn verificar_permissao_externa(&self, alvo: &str, metodo: &str) -> Result<(), Recusa> {
+        if let Some(ref ext) = self.opcoes.externo {
+            let tem = |esc: &str| ext.escopos.iter().any(|s| s.eq_ignore_ascii_case(esc));
+            match alvo {
+                "cofre" => {
+                    return Err(Recusa::proibido(
+                        "Acesso ao cofre (orq.http / orq.chave) não é permitido para tokens MCP externos.",
+                    ));
+                }
+                "conectores" => match metodo {
+                    "listar" | "buscar" | "ver" | "indice" => {
+                        if !tem("leitura") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"conectores\" exige o escopo \"leitura\".",
+                            ));
+                        }
+                    }
+                    _ => {
+                        if !tem("execucao") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"conectores.usar\" exige o escopo \"execucao\".",
+                            ));
+                        }
+                    }
+                },
+                "servidor" => match metodo {
+                    "listar" | "sondar" => {
+                        if !tem("leitura") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.servidor\" de leitura exige o escopo \"leitura\".",
+                            ));
+                        }
+                    }
+                    _ => {
+                        if !tem("execucao") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.servidor\" exige o escopo \"execucao\".",
+                            ));
+                        }
+                    }
+                },
+                "colab" if !tem("execucao") => {
+                    return Err(Recusa::proibido(
+                        "Escopo MCP externo insuficiente: \"orq.colab\" exige o escopo \"execucao\".",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let ferramenta_local = match alvo {
+            "conectores" => match metodo {
+                "listar" | "buscar" | "ver" | "indice" => Some("conectores"),
+                "usar" => Some("usar"),
+                _ => Some("usar"),
+            },
+            "servidor" => match metodo {
+                "listar" => Some("servidores_listar"),
+                "sondar" => Some("servidor_sondar"),
+                "executar" => Some("servidor_executar"),
+                "tarefa" => Some("servidor_tarefa"),
+                "arquivos" => Some("servidor_arquivos"),
+                "tunel" => Some("servidor_tunel"),
+                _ => Some("servidor_executar"),
+            },
+            "colab" => Some("colab"),
+            _ => None,
+        };
+        if let Some(canonica) = ferramenta_local
+            && !self.ferramenta_permitida_na_lista(canonica)
+        {
+            return Err(Recusa::proibido(format!(
+                "Ferramenta \"{canonica}\" fora da lista permitida para esta credencial."
+            )));
+        }
+        Ok(())
+    }
+
     fn registrar_fonte(&self, fonte: String) {
         if let Ok(mut guard) = self.fontes_externas.lock()
             && !guard.contains(&fonte)
@@ -927,6 +1076,7 @@ impl ChamadorHost for PonteCodeMode {
         metodo: &str,
         args: &Map<String, Value>,
     ) -> Result<(), Recusa> {
+        self.verificar_permissao_externa(alvo, metodo)?;
         match alvo {
             "conectores" => {
                 if metodo == "buscar" {
@@ -1031,9 +1181,9 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "desktop" => {
+                let args_val = Value::Object(args.clone());
                 let acao = args.get("acao").and_then(Value::as_str).unwrap_or("estado");
-                let op = args.get("operacao").and_then(Value::as_str).unwrap_or("");
-                if !eh_acao_leitura_desktop(acao, op) {
+                if !eh_acao_leitura_desktop(&args_val) {
                     self.exigir_sem_contaminacao(&format!("orq.desktop({acao})"))?;
                 }
                 self.registrar_fonte("desktop".to_owned());
@@ -1070,6 +1220,7 @@ impl ChamadorHost for PonteCodeMode {
         args: Map<String, Value>,
     ) -> FuturoHost<'a> {
         Box::pin(async move {
+            self.verificar_permissao_externa(&alvo, &metodo)?;
             match alvo.as_str() {
                 "conectores" => self.tratar_conectores(&metodo, args).await,
                 "orq" => self.tratar_orq(&metodo, args).await,
@@ -1217,7 +1368,7 @@ impl PonteCodeMode {
         args.retain(|k, _| !k.starts_with('_'));
         args.insert("_contaminado_a4".to_owned(), Value::Bool(contaminado));
         let res = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1225,6 +1376,7 @@ impl PonteCodeMode {
                     metodo: metodo.to_owned(),
                     args,
                 },
+                &self.opcoes,
             )
             .await;
         let mut res = match res {
@@ -1279,7 +1431,7 @@ impl PonteCodeMode {
         args.retain(|k, _| !k.starts_with('_'));
         args.insert("_contaminado_a4".to_owned(), Value::Bool(contaminado));
         let res = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1287,6 +1439,7 @@ impl PonteCodeMode {
                     metodo: metodo.to_owned(),
                     args,
                 },
+                &self.opcoes,
             )
             .await;
         let mut res = match res {
@@ -1439,7 +1592,7 @@ impl PonteCodeMode {
             }
         }
         let desp = self.exigir_despachante("Camada de regras/empresa indisponível.")?;
-        desp.chamar_modulo(
+        desp.chamar_modulo_com_opcoes(
             &self.pessoa,
             &self.conversa,
             ChamadaHostModulo {
@@ -1447,6 +1600,7 @@ impl PonteCodeMode {
                 metodo: metodo.to_owned(),
                 args,
             },
+            &self.opcoes,
         )
         .await
     }
@@ -1467,7 +1621,7 @@ impl PonteCodeMode {
         }
         args.insert("acao".to_owned(), Value::String(metodo.to_owned()));
         let desp = self.exigir_despachante("Camada de empresa indisponível.")?;
-        desp.chamar_modulo(
+        desp.chamar_modulo_com_opcoes(
             &self.pessoa,
             &self.conversa,
             ChamadaHostModulo {
@@ -1475,6 +1629,7 @@ impl PonteCodeMode {
                 metodo: metodo.to_owned(),
                 args,
             },
+            &self.opcoes,
         )
         .await
     }
@@ -1487,7 +1642,7 @@ impl PonteCodeMode {
         let desp = self.exigir_despachante("Módulo Drive indisponível.")?;
         match metodo {
             "listar" => {
-                desp.chamar_modulo(
+                desp.chamar_modulo_com_opcoes(
                     &self.pessoa,
                     &self.conversa,
                     ChamadaHostModulo {
@@ -1495,6 +1650,7 @@ impl PonteCodeMode {
                         metodo: "listar".to_owned(),
                         args,
                     },
+                    &self.opcoes,
                 )
                 .await
             }
@@ -1512,7 +1668,7 @@ impl PonteCodeMode {
                 self.registrar_fonte(format!("drive:{sufixo}"));
                 args.insert("acao".to_owned(), Value::String("ler".to_owned()));
                 let val = desp
-                    .chamar_modulo(
+                    .chamar_modulo_com_opcoes(
                         &self.pessoa,
                         &self.conversa,
                         ChamadaHostModulo {
@@ -1520,6 +1676,7 @@ impl PonteCodeMode {
                             metodo: "ler".to_owned(),
                             args,
                         },
+                        &self.opcoes,
                     )
                     .await?;
                 match val {
@@ -1531,7 +1688,7 @@ impl PonteCodeMode {
             "versoes" | "salvar" | "registrar" | "mover" | "restaurar" | "apagar" => {
                 args.insert("acao".to_owned(), Value::String(metodo.to_owned()));
                 let val = desp
-                    .chamar_modulo(
+                    .chamar_modulo_com_opcoes(
                         &self.pessoa,
                         &self.conversa,
                         ChamadaHostModulo {
@@ -1539,6 +1696,7 @@ impl PonteCodeMode {
                             metodo: metodo.to_owned(),
                             args,
                         },
+                        &self.opcoes,
                     )
                     .await?;
                 match val {
@@ -1569,7 +1727,7 @@ impl PonteCodeMode {
             };
             self.registrar_fonte(format!("wiki:{sufixo}"));
             let res = desp
-                .chamar_modulo(
+                .chamar_modulo_com_opcoes(
                     &self.pessoa,
                     &self.conversa,
                     ChamadaHostModulo {
@@ -1577,6 +1735,7 @@ impl PonteCodeMode {
                         metodo: "ler".to_owned(),
                         args: norm,
                     },
+                    &self.opcoes,
                 )
                 .await?;
             return Ok(res);
@@ -1584,7 +1743,7 @@ impl PonteCodeMode {
         if metodo == "buscar" {
             self.registrar_fonte("wiki:busca".to_owned());
             let res = desp
-                .chamar_modulo(
+                .chamar_modulo_com_opcoes(
                     &self.pessoa,
                     &self.conversa,
                     ChamadaHostModulo {
@@ -1592,6 +1751,7 @@ impl PonteCodeMode {
                         metodo: "buscar".to_owned(),
                         args: norm,
                     },
+                    &self.opcoes,
                 )
                 .await?;
             return Ok(res);
@@ -1601,7 +1761,7 @@ impl PonteCodeMode {
         }
         norm.insert("acao".to_owned(), Value::String(metodo.to_owned()));
         let val = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1609,6 +1769,7 @@ impl PonteCodeMode {
                     metodo: metodo.to_owned(),
                     args: norm,
                 },
+                &self.opcoes,
             )
             .await?;
         Ok(decodificar_json_ou_mensagem(val))
@@ -1625,7 +1786,7 @@ impl PonteCodeMode {
         }
         let mut norm = normalizar_args_rotinas(&args);
         norm.insert("acao".to_owned(), Value::String(metodo.to_owned()));
-        desp.chamar_modulo(
+        desp.chamar_modulo_com_opcoes(
             &self.pessoa,
             &self.conversa,
             ChamadaHostModulo {
@@ -1633,6 +1794,7 @@ impl PonteCodeMode {
                 metodo: metodo.to_owned(),
                 args: norm,
             },
+            &self.opcoes,
         )
         .await
     }
@@ -1648,7 +1810,7 @@ impl PonteCodeMode {
         }
         args.insert("acao".to_owned(), Value::String(metodo.to_owned()));
         let val = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1656,6 +1818,7 @@ impl PonteCodeMode {
                     metodo: metodo.to_owned(),
                     args,
                 },
+                &self.opcoes,
             )
             .await?;
         Ok(decodificar_json_ou_mensagem(val))
@@ -1671,7 +1834,7 @@ impl PonteCodeMode {
         if acao != "estado" && acao != "listar_sites" {
             self.exigir_sem_contaminacao(&format!("orq.computador({acao})"))?;
         }
-        desp.chamar_modulo(
+        desp.chamar_modulo_com_opcoes(
             &self.pessoa,
             &self.conversa,
             ChamadaHostModulo {
@@ -1679,6 +1842,7 @@ impl PonteCodeMode {
                 metodo: "acao".to_owned(),
                 args,
             },
+            &self.opcoes,
         )
         .await
     }
@@ -1696,7 +1860,7 @@ impl PonteCodeMode {
             self.registrar_fonte("chrome".to_owned());
         }
         let saida = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1704,6 +1868,7 @@ impl PonteCodeMode {
                     metodo: "acao".to_owned(),
                     args,
                 },
+                &self.opcoes,
             )
             .await?;
         Ok(saida)
@@ -1715,7 +1880,7 @@ impl PonteCodeMode {
         // registrar `"desktop"`, evitando que `rodar` em script limpo bloqueie a si mesmo.
         self.registrar_fonte("desktop".to_owned());
         let val = desp
-            .chamar_modulo(
+            .chamar_modulo_com_opcoes(
                 &self.pessoa,
                 &self.conversa,
                 ChamadaHostModulo {
@@ -1723,6 +1888,7 @@ impl PonteCodeMode {
                     metodo: "acao".to_owned(),
                     args,
                 },
+                &self.opcoes,
             )
             .await?;
         Ok(decodificar_json_ou_mensagem(val))
@@ -1764,11 +1930,21 @@ fn eh_acao_escrita_chrome(acao: &str, operacao: &str) -> bool {
     )
 }
 
-fn eh_acao_leitura_desktop(acao: &str, op: &str) -> bool {
+fn eh_acao_leitura_desktop(args: &Value) -> bool {
+    let acao = match args.get("acao") {
+        None | Some(Value::Null) => "estado",
+        Some(Value::String(s)) => s.trim(),
+        _ => return false,
+    };
+    let op = match args.get("operacao") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.trim(),
+        _ => return false,
+    };
     matches!(acao, "estado" | "tarefa" | "sessoes" | "ler_sessao")
-        || (acao == "sincronia" && (op.is_empty() || op == "status"))
-        || (acao == "arquivos" && (op.is_empty() || op == "preparar" || op == "status"))
-        || (acao == "tela" && matches!(op, "" | "estado" | "janelas" | "capturar" | "print"))
+        || (acao == "sincronia" && matches!(op, "" | "status"))
+        || (acao == "arquivos" && matches!(op, "" | "preparar" | "status"))
+        || (acao == "tela" && matches!(op, "" | "estado" | "janelas"))
 }
 
 fn decodificar_json_ou_mensagem(val: Value) -> Value {
@@ -1824,5 +2000,164 @@ mod tests_muse {
         assert!(!sdk.contains("criarProjeto"));
         assert!(!sdk.contains("criar_projeto"));
         assert!(sdk.contains("listar: (projeto, opcoes = {}) => __pedir('wiki', 'projetos'"));
+    }
+
+    #[test]
+    fn ns10_desktop_tela_capturar_e_print_exigem_ausencia_de_contaminacao() {
+        for leitura in [
+            json!({ "acao": "estado" }),
+            json!({ "acao": "tela" }),
+            json!({ "acao": "tela", "operacao": "estado" }),
+            json!({ "acao": "tela", "operacao": " janelas " }),
+        ] {
+            assert!(
+                eh_acao_leitura_desktop(&leitura),
+                "esperava leitura para {leitura}"
+            );
+        }
+        for nao_leitura in [
+            json!({ "acao": "tela", "operacao": "capturar" }),
+            json!({ "acao": "tela", "operacao": "print" }),
+            json!({ "acao": "tela", "operacao": "clicar" }),
+            json!({ "acao": "tela", "operacao": 123 }),
+            json!({ "acao": 123 }),
+        ] {
+            assert!(
+                !eh_acao_leitura_desktop(&nao_leitura),
+                "esperava fail-closed (nao leitura) para {nao_leitura}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ns01_ponte_codemode_aplica_escopos_externos_e_bloqueia_cofre() {
+        let ponte_leitura = PonteCodeMode {
+            pessoa: PessoaConector {
+                email: "ana@exemplo.invalid".to_owned(),
+                nome: "Ana".to_owned(),
+                via: "chat".to_owned(),
+            },
+            conversa: ConversaConector {
+                id: 1,
+                email: "ana@exemplo.invalid".to_owned(),
+                funcionario_id: None,
+                agente: "claude".to_owned(),
+                sessao: Some("s1".to_owned()),
+                cwd: "/tmp".to_owned(),
+            },
+            agora_ms: 1_000,
+            conectores: None,
+            despachante: None,
+            servidores: None,
+            colab: None,
+            fontes_externas: Arc::new(Mutex::new(Vec::new())),
+            semente_a4: true,
+            opcoes: OpcoesChamadaCodeMode {
+                externo: Some(ContextoExternoCodeMode {
+                    token_id: "mcptok_1".to_owned(),
+                    nome_token: "Ext".to_owned(),
+                    area_id: "trabalho".to_owned(),
+                    escopos: vec!["leitura".to_owned()],
+                }),
+                ferramentas_permitidas: None,
+            },
+        };
+
+        // Token só leitura não pode usar cofre, conectores.usar, colab nem servidor.executar.
+        assert_eq!(
+            ponte_leitura
+                .chamar("cofre".to_owned(), "http".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_leitura
+                .chamar("conectores".to_owned(), "usar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_leitura
+                .chamar("colab".to_owned(), "contas".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_leitura
+                .chamar("servidor".to_owned(), "executar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        // Para leitura em servidor/conectores passa da verificação de escopo (falha em 501 por falta de módulo no unit test).
+        assert_eq!(
+            ponte_leitura
+                .chamar("servidor".to_owned(), "listar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(501)
+        );
+        assert_eq!(
+            ponte_leitura
+                .chamar("conectores".to_owned(), "buscar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(501)
+        );
+
+        // Token só execução bloqueia cofre e leituras de servidor/conectores.
+        let ponte_exec = PonteCodeMode {
+            opcoes: OpcoesChamadaCodeMode {
+                externo: Some(ContextoExternoCodeMode {
+                    token_id: "mcptok_2".to_owned(),
+                    nome_token: "Exec".to_owned(),
+                    area_id: "trabalho".to_owned(),
+                    escopos: vec!["execucao".to_owned()],
+                }),
+                ferramentas_permitidas: None,
+            },
+            ..ponte_leitura
+        };
+        assert_eq!(
+            ponte_exec
+                .chamar("cofre".to_owned(), "pedir".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_exec
+                .chamar("conectores".to_owned(), "buscar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_exec
+                .chamar("servidor".to_owned(), "sondar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_exec
+                .chamar("colab".to_owned(), "contas".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(501)
+        );
     }
 }

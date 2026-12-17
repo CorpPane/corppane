@@ -111,7 +111,8 @@ pub trait TransporteNuvem: Send + Sync {
         hosts_permitidos: &'a [&'a str],
     ) -> FutNuvem<'a, Result<RespostaNuvem, Recusa>> {
         Box::pin(async move {
-            let mut dados = Vec::with_capacity(usize::try_from(tamanho.min(1024 * 1024)).unwrap_or(0));
+            let mut dados =
+                Vec::with_capacity(usize::try_from(tamanho.min(1024 * 1024)).unwrap_or(0));
             arq.read_to_end(&mut dados)
                 .await
                 .map_err(|e| Recusa::erro_interno(format!("ler arquivo para envio: {e}")))?;
@@ -382,7 +383,8 @@ async fn enviar_arquivo_unico(
     let mut buf = vec![0u8; 64 * 1024];
     let mut enviados = 0u64;
     while enviados < tamanho {
-        let falta = usize::try_from((tamanho - enviados).min(buf.len() as u64)).unwrap_or(buf.len());
+        let falta =
+            usize::try_from((tamanho - enviados).min(buf.len() as u64)).unwrap_or(buf.len());
         let n = arq
             .read(&mut buf[..falta])
             .await
@@ -627,7 +629,10 @@ mod testes {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nso-dez-byt";
         let mut cursor = std::io::Cursor::new(&raw[..]);
         let res = ler_resposta_http(&mut cursor, false, 1024, Duration::from_secs(5)).await;
-        assert!(res.is_err(), "EOF prematuro antes de Content-Length deve falhar");
+        assert!(
+            res.is_err(),
+            "EOF prematuro antes de Content-Length deve falhar"
+        );
 
         let ok_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
         let mut ok_cursor = std::io::Cursor::new(&ok_raw[..]);

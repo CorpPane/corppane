@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 pub const MAX_PAYLOAD_MCP_BYTES: usize = 512 * 1024;
 pub const MAX_LER_SESSAO_PC_CHARS: usize = 24_000;
 pub const PROTOCOLO_MCP_PADRAO: &str = "2025-06-18";
+pub const PROTOCOLOS_MCP_ACEITOS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// As 11 ações oficiais da ferramenta `desktop` (**D17** + `tela`).
 pub const ACOES_DESKTOP_D17: &[&str] = &[
@@ -1937,8 +1938,8 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                         "headless": { "type": "boolean" }
                     }),
                     json!({
-                        "largura": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                        "altura": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                        "largura": { "type": "integer", "minimum": 1, "maximum": 7680 },
+                        "altura": { "type": "integer", "minimum": 1, "maximum": 4320 },
                         "max_largura": { "type": "integer", "minimum": 160, "maximum": 3840 },
                         "qualidade": { "type": "integer", "minimum": 30, "maximum": 95 },
                         "monitor": { "type": "string", "maxLength": 16 },
@@ -2040,7 +2041,7 @@ impl ContextoExternoMcp {
 /// Identidade autenticada pelo gateway/servidor para esta chamada MCP.
 /// Nunca vem do payload JSON da ferramenta; `pessoa_chat()` força `via = "chat"` e
 /// `eh_ponte = false` (`tela_com_login() == false`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContextoChamadaMcp {
     pub email: String,
     pub nome: String,
@@ -2048,6 +2049,7 @@ pub struct ContextoChamadaMcp {
     pub conversa_id: i64,
     pub funcionario_id: i64,
     pub externo: Option<ContextoExternoMcp>,
+    pub ferramentas_permitidas: Option<Vec<String>>,
 }
 
 impl ContextoChamadaMcp {
@@ -2365,6 +2367,60 @@ fn verificar_estrutura_payload(
     }
 }
 
+fn validar_faixa_inteiro_opcional(
+    args: &Map<String, Value>,
+    campo: &str,
+    min: i64,
+    max: i64,
+) -> Result<Option<i64>, Recusa> {
+    let Some(val) = args.get(campo).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(n) = val.as_i64() else {
+        return Err(Recusa::entrada_invalida(format!(
+            "\"{campo}\" deve ser um inteiro entre {min} e {max}."
+        )));
+    };
+    if !(min..=max).contains(&n) {
+        return Err(Recusa::entrada_invalida(format!(
+            "\"{campo}\" fora do limite permitido ({min}..={max})."
+        )));
+    }
+    Ok(Some(n))
+}
+
+fn validar_limites_desktop(args: &Map<String, Value>) -> Result<(), Recusa> {
+    let largura = validar_faixa_inteiro_opcional(args, "largura", 1, 7_680)?;
+    let altura = validar_faixa_inteiro_opcional(args, "altura", 1, 4_320)?;
+    if let (Some(w), Some(h)) = (largura, altura)
+        && (w as i128) * (h as i128) > 33_177_600
+    {
+        return Err(Recusa::entrada_invalida(
+            "\"largura * altura\" excede o teto máximo de 33_177_600 pixels.",
+        ));
+    }
+    validar_faixa_inteiro_opcional(args, "max_largura", 160, 3_840)?;
+    validar_faixa_inteiro_opcional(args, "qualidade", 30, 95)?;
+    validar_faixa_inteiro_opcional(args, "passos", 2, 60)?;
+    validar_faixa_inteiro_opcional(args, "cliques", 1, 3)?;
+    validar_faixa_inteiro_opcional(args, "limite", 1, 100)?;
+    Ok(())
+}
+
+fn exigir_inteiros_desktop(
+    args: &Map<String, Value>,
+    campos: &[&str],
+    msg: &str,
+) -> Result<(), Recusa> {
+    if campos
+        .iter()
+        .any(|k| args.get(*k).and_then(Value::as_i64).is_none())
+    {
+        return Err(Recusa::entrada_invalida(msg));
+    }
+    Ok(())
+}
+
 fn validar_args_desktop_d17(args: &Map<String, Value>) -> Result<String, Recusa> {
     let acao = args
         .get("acao")
@@ -2376,6 +2432,7 @@ fn validar_args_desktop_d17(args: &Map<String, Value>) -> Result<String, Recusa>
             "Ação de desktop inválida: \"{acao}\"."
         )));
     }
+    validar_limites_desktop(args)?;
     match acao {
         "rodar" => {
             let cmd = args
@@ -2386,6 +2443,11 @@ fn validar_args_desktop_d17(args: &Map<String, Value>) -> Result<String, Recusa>
             if cmd.is_empty() || cmd.chars().count() > 15_000 {
                 return Err(Recusa::entrada_invalida(
                     "Passe \"comando\" (1..15000 chars) ao chamar desktop com acao=\"rodar\".",
+                ));
+            }
+            if cmd.starts_with("pc_tela:") {
+                return Err(Recusa::entrada_invalida(
+                    "Use acao=\"tela\" em vez de prefixo \"pc_tela:\" em desktop(acao=\"rodar\").",
                 ));
             }
         }
@@ -2499,24 +2561,18 @@ fn validar_args_desktop_d17(args: &Map<String, Value>) -> Result<String, Recusa>
                     }
                 }
                 "mover" => {
-                    if args.get("x").and_then(Value::as_i64).is_none()
-                        || args.get("y").and_then(Value::as_i64).is_none()
-                    {
-                        return Err(Recusa::entrada_invalida(
-                            "Passe inteiros \"x\" e \"y\" para desktop(acao=\"tela\", operacao=\"mover\").",
-                        ));
-                    }
+                    exigir_inteiros_desktop(
+                        args,
+                        &["x", "y"],
+                        "Passe inteiros \"x\" e \"y\" para desktop(acao=\"tela\", operacao=\"mover\").",
+                    )?;
                 }
                 "arrastar" => {
-                    if args.get("x").and_then(Value::as_i64).is_none()
-                        || args.get("y").and_then(Value::as_i64).is_none()
-                        || args.get("para_x").and_then(Value::as_i64).is_none()
-                        || args.get("para_y").and_then(Value::as_i64).is_none()
-                    {
-                        return Err(Recusa::entrada_invalida(
-                            "Passe \"x\", \"y\", \"para_x\" e \"para_y\" para arrastar.",
-                        ));
-                    }
+                    exigir_inteiros_desktop(
+                        args,
+                        &["x", "y", "para_x", "para_y"],
+                        "Passe \"x\", \"y\", \"para_x\" e \"para_y\" para arrastar.",
+                    )?;
                 }
                 _ => {}
             }
@@ -2582,6 +2638,38 @@ impl ServidorMcp {
         v
     }
 
+    fn nome_canonico_allowlist<'a>(&self, nome: &'a str) -> &'a str {
+        if nome.starts_with(PREFIXO_CONECTOR_DIRETO) {
+            return nome;
+        }
+        let pref = self.cfg.prefixo_ferramenta.as_str();
+        if !pref.is_empty()
+            && let Some(sem) = nome.strip_prefix(pref)
+        {
+            return sem;
+        }
+        nome.strip_prefix("orq_").unwrap_or(nome)
+    }
+
+    fn ferramenta_permitida_na_lista(&self, ctx: &ContextoChamadaMcp, nome: &str) -> bool {
+        let Some(ref lista) = ctx.ferramentas_permitidas else {
+            return true;
+        };
+        if lista.is_empty() {
+            return true;
+        }
+        if nome.starts_with(PREFIXO_CONECTOR_DIRETO) {
+            return lista.iter().any(|item| {
+                let item = item.trim();
+                item == nome || matches!(self.nome_canonico_allowlist(item), "usar" | "conectores")
+            });
+        }
+        let alvo = self.nome_canonico_allowlist(nome);
+        lista
+            .iter()
+            .any(|item| self.nome_canonico_allowlist(item.trim()) == alvo)
+    }
+
     /// `tools/list` desta conversa: o catálogo fixo mais as ferramentas diretas de conector, só
     /// quando o contexto é válido e a conversa é de quem chama (falha = sem as diretas).
     /// Quando `ctx.externo` está presente, aplica o filtro estrito de escopos.
@@ -2620,33 +2708,30 @@ impl ServidorMcp {
                     );
                 }
             }
+            v.retain(|f| self.ferramenta_permitida_na_lista(ctx, &f.name));
             return v;
         }
 
         let mut v = self.ferramentas();
-        let Some(ref porta) = self.servicos.conectores_diretos else {
-            return v;
-        };
-        if ctx.validar().is_err() {
-            return v;
+        if let Some(ref porta) = self.servicos.conectores_diretos
+            && ctx.validar().is_ok()
+        {
+            let posse_ok = match self.servicos.validador_conversa {
+                Some(ref validador) => validador
+                    .validar_posse(&ctx.email.trim().to_ascii_lowercase(), ctx.conversa_id)
+                    .await
+                    .is_ok(),
+                None => !self.cfg.exigir_validador_conversa,
+            };
+            if posse_ok && let Ok(diretas) = porta.listar(ctx).await {
+                v.extend(
+                    diretas
+                        .into_iter()
+                        .filter(|d| d.name.starts_with(PREFIXO_CONECTOR_DIRETO)),
+                );
+            }
         }
-        let posse_ok = match self.servicos.validador_conversa {
-            Some(ref validador) => validador
-                .validar_posse(&ctx.email.trim().to_ascii_lowercase(), ctx.conversa_id)
-                .await
-                .is_ok(),
-            None => !self.cfg.exigir_validador_conversa,
-        };
-        if !posse_ok {
-            return v;
-        }
-        if let Ok(diretas) = porta.listar(ctx).await {
-            v.extend(
-                diretas
-                    .into_iter()
-                    .filter(|d| d.name.starts_with(PREFIXO_CONECTOR_DIRETO)),
-            );
-        }
+        v.retain(|f| self.ferramenta_permitida_na_lista(ctx, &f.name));
         v
     }
 
@@ -2743,13 +2828,7 @@ impl ServidorMcp {
                 let proto = params
                     .and_then(|p| p.get("protocolVersion"))
                     .and_then(Value::as_str)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s.len() <= 32
-                            && s.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-                            })
-                    })
+                    .filter(|s| PROTOCOLOS_MCP_ACEITOS.contains(s))
                     .unwrap_or(PROTOCOLO_MCP_PADRAO);
                 let onde = if self.cfg.regras_embutidas {
                     format!(
@@ -2807,7 +2886,10 @@ impl ServidorMcp {
                     }
                 };
 
-                if ctx.externo.is_none() && self.so_no_codigo(nome_req) {
+                if ctx.externo.is_none()
+                    && self.ferramenta_permitida_na_lista(ctx, nome_req)
+                    && self.so_no_codigo(nome_req)
+                {
                     let canonico = nome_req
                         .strip_prefix(self.cfg.prefixo_ferramenta.as_str())
                         .unwrap_or(nome_req);
@@ -2844,6 +2926,12 @@ impl ServidorMcp {
         args: Value,
     ) -> Result<String, Recusa> {
         ctx.validar()?;
+        if !self.ferramenta_permitida_na_lista(ctx, nome_req) {
+            return Err(Recusa::proibido(format!(
+                "Ferramenta \"{}\" fora da lista permitida para esta credencial.",
+                cortar_chars(nome_req, 60, false)
+            )));
+        }
         let eh_conector_direto = nome_req.starts_with(PREFIXO_CONECTOR_DIRETO)
             && self.servicos.conectores_diretos.is_some();
         let nome_canonico_opt = if eh_conector_direto {
@@ -3564,11 +3652,8 @@ pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<Escop
             _ => Some(EscopoMcpExterno::Agenda),
         },
         "proxies" => match acao {
-            "" | "listar" | "status" | "listar_tuneis" => Some(EscopoMcpExterno::Leitura),
-            "testar" | "requisitar" | "abrir_tunel" | "fechar_tunel" => {
-                Some(EscopoMcpExterno::Execucao)
-            }
-            _ => None,
+            "listar" | "status" | "listar_tuneis" => Some(EscopoMcpExterno::Leitura),
+            _ => Some(EscopoMcpExterno::Execucao),
         },
         "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
         | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
@@ -3589,8 +3674,6 @@ pub fn ferramenta_requer_conversa_externo(nome_canonico: &str, args: &Value) -> 
     match nome_canonico {
         "regras" | "equipe" | "servidores_listar" | "servidor_sondar" => false,
         "fiscal_subidas" => !matches!(acao, "" | "diagnosticar"),
-        "ideias" => !matches!(acao, "contexto" | "listar"),
-        "proxies" => !matches!(acao, "" | "listar" | "status" | "listar_tuneis"),
         _ => true,
     }
 }
@@ -3929,6 +4012,7 @@ mod testes_mcp_externo {
                 area_id: "trabalho".to_owned(),
                 escopos,
             }),
+            ferramentas_permitidas: None,
         }
     }
 
@@ -4079,6 +4163,7 @@ mod testes_mcp_externo {
             conversa_id: 0,
             funcionario_id: 1,
             externo: None,
+            ferramentas_permitidas: None,
         };
         assert!(ctx_interno_sem_conv.validar().is_err());
     }

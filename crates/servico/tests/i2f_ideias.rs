@@ -524,6 +524,7 @@ async fn brainstorming_rate_limit_rodadas_e_mcp_orq_ideias_isolado() {
         conversa_id: conv_bob,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
     let ctx_soapps = ContextoChamadaMcp {
         email: "soapps@exemplo.invalid".to_owned(),
@@ -532,6 +533,7 @@ async fn brainstorming_rate_limit_rodadas_e_mcp_orq_ideias_isolado() {
         conversa_id: conv_soapps,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     // tools/list expõe `orq_ideias`
@@ -867,6 +869,7 @@ async fn regressoes_r1_http_sse_e_mcp() {
         conversa_id: conv_bob,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     let r_ctx = amb
@@ -1154,6 +1157,7 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
         conversa_id: conv_bob,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     let r_ctx = amb

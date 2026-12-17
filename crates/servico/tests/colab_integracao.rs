@@ -1687,6 +1687,7 @@ async fn fluxo_completo_colab_reauth_cofre_triggers_execucao_reconciliador_e_age
         conversa_id: conv_id,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
     let mcp_contas = amb
         .nucleo
@@ -2063,6 +2064,7 @@ async fn colab_padrao_automatico_backfill_promocao_e_alternancia() {
         conversa_id: conv_id,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
     let mcp_res = amb
         .nucleo
@@ -2171,5 +2173,365 @@ async fn colab_padrao_automatico_backfill_promocao_e_alternancia() {
             .iter()
             .any(|p| p["area_id"] == "*" && p["conta_id"] == c2_id),
         "remoção da conta padrão não promoveu a segunda conta para `*`: {st_pos_del}"
+    );
+}
+
+async fn criar_token_aparelho_colab(amb: &Ambiente, pessoa: &str, escopo: &str) -> String {
+    let pool = amb.srv.banco.pool_nucleo();
+    let (vs, ea): (i64, i64) = sqlx::query_as(
+        "SELECT versao_seguranca, epoca_aparelhos FROM auth_contas WHERE pessoa = ?1",
+    )
+    .bind(pessoa)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let eg: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT epoca_seguranca_global FROM auth_instalacao_estado WHERE id = 1), 1)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let agora = util::agora_unix();
+    let ap_id = util::novo_id("ap").unwrap();
+    let tok = format!("orq_at_{}", sha256_hex(&ap_id));
+    let tok_hash = sha256_hex(&tok);
+    sqlx::query(
+        "INSERT INTO sessoes_dispositivo \
+         (aparelho_id, pessoa, nome, plataforma, chave_publica, algoritmo_chave, escopo, \
+          versao_seguranca, epoca_aparelhos, epoca_seguranca_global, criado_em, ultimo_uso_em) \
+         VALUES (?1, ?2, 'Leitura Colab', 'desktop_linux', ?3, 'ed25519', ?4, ?5, ?6, ?7, ?8, ?8)",
+    )
+    .bind(&ap_id)
+    .bind(pessoa)
+    .bind(format!("kpub-{ap_id}"))
+    .bind(escopo)
+    .bind(vs)
+    .bind(ea)
+    .bind(eg)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aparelhos_tokens_acesso \
+         (token_hash, aparelho_id, familia_id, criado_em, expira_em) \
+         VALUES (?1, ?2, 'fam-colab', ?3, ?4)",
+    )
+    .bind(&tok_hash)
+    .bind(&ap_id)
+    .bind(agora)
+    .bind(agora + 600)
+    .execute(pool)
+    .await
+    .unwrap();
+    tok
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn colab_m06_aparelho_leitura_area_ativa_e_mcp_saidas() {
+    let amb = subir_ambiente().await;
+    let pool = amb.srv.banco.pool_nucleo();
+
+    // 1. Aparelho com escopo `leitura`: GET passa (200), mas todas as 8 rotas de mutação bloqueiam com 403.
+    let tok_leitura = criar_token_aparelho_colab(&amb, "ana", "leitura").await;
+    let (st_get, _) = req_json(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/colab",
+        &tok_leitura,
+        false,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_get, 200);
+
+    let mutacoes_bloqueadas = [
+        (
+            "POST",
+            "/api/v1/conexoes/colab/logins/lg-inex/codigo",
+            Some(json!({ "codigo": "x", "state": "s" })),
+        ),
+        (
+            "PATCH",
+            "/api/v1/conexoes/colab/contas/cc-inex",
+            Some(json!({ "pausada": true, "etag_base": "e1" })),
+        ),
+        (
+            "PUT",
+            "/api/v1/conexoes/colab/padrao",
+            Some(json!({ "area_id": "*", "conta_id": "cc-inex" })),
+        ),
+        (
+            "DELETE",
+            "/api/v1/conexoes/colab/padrao?area_id=trabalho",
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/conexoes/colab/contas/cc-inex/conferir",
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/conexoes/colab/contas/cc-inex/sessoes/encerrar",
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/conexoes/colab/execucoes",
+            Some(json!({ "acelerador": "T4", "codigo_python": "print(1)" })),
+        ),
+        (
+            "POST",
+            "/api/v1/conexoes/colab/execucoes/ex-inex/cancelar",
+            None,
+        ),
+    ];
+    for (metodo, caminho, corpo) in mutacoes_bloqueadas {
+        let (st, body) = req_json(
+            amb.porta,
+            metodo,
+            caminho,
+            &tok_leitura,
+            true,
+            Some(&chave_idem()),
+            corpo.as_ref(),
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "{metodo} {caminho} deveria bloquear leitura: {body}"
+        );
+        assert_eq!(
+            body["erro"]["codigo"], "auth.aparelho_somente_leitura",
+            "{metodo} {caminho}: {body}"
+        );
+    }
+
+    // 2. Bob conecta uma conta Colab em `trabalho` e depois cai para `somente_leitura`.
+    let d_bob = confirmar_titular(
+        &amb,
+        "bob",
+        "colab.conta.conectar",
+        &json!({ "perfil_slug": "bob-1", "area_id": "trabalho" }),
+    )
+    .await;
+    let (st_ini, ini_body) = req_json(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/colab/contas/iniciar-login",
+        TOKEN_BOB,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({
+            "perfil_slug": "bob-1",
+            "apelido": "Bob 1",
+            "area_id": "trabalho",
+            "desafio_id": d_bob
+        })),
+    )
+    .await;
+    assert_eq!(st_ini, 201, "{ini_body}");
+    let login_id = ini_body["login_id"].as_str().unwrap();
+
+    let (st_cod, cod_body) = req_json(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/conexoes/colab/logins/{login_id}/codigo"),
+        TOKEN_BOB,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({ "codigo": "cod-conta-1" })),
+    )
+    .await;
+    assert_eq!(st_cod, 200, "{cod_body}");
+    let conta_bob_id = cod_body["conta"]["id"].as_str().unwrap().to_owned();
+    let conta_bob_etag = cod_body["conta"]["etag"].as_str().unwrap().to_owned();
+
+    sqlx::query(
+        "UPDATE areas_membros SET papel_area = 'somente_leitura' WHERE area_id = 'trabalho' AND pessoa = 'bob'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // `autorizar_ativa(ator, area_id, true)` bloqueia definir padrão, atualizar area_id e criar execução.
+    let (st_pad, body_pad) = req_json(
+        amb.porta,
+        "PUT",
+        "/api/v1/conexoes/colab/padrao",
+        TOKEN_BOB,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({ "area_id": "trabalho", "conta_id": conta_bob_id })),
+    )
+    .await;
+    assert_eq!(st_pad, 403, "{body_pad}");
+    assert_eq!(body_pad["erro"]["codigo"], "acesso.proibido");
+
+    let (st_pat, body_pat) = req_json(
+        amb.porta,
+        "PATCH",
+        &format!("/api/v1/conexoes/colab/contas/{conta_bob_id}"),
+        TOKEN_BOB,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({ "area_id": "trabalho", "etag_base": conta_bob_etag })),
+    )
+    .await;
+    assert_eq!(st_pat, 403, "{body_pat}");
+    assert_eq!(body_pat["erro"]["codigo"], "acesso.proibido");
+
+    let (st_exec, body_exec) = req_json(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/colab/execucoes",
+        TOKEN_BOB,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({
+            "conta_id": conta_bob_id,
+            "acelerador": "T4",
+            "codigo_python": "print('negado')"
+        })),
+    )
+    .await;
+    assert_eq!(st_exec, 403, "{body_exec}");
+    assert_eq!(body_exec["erro"]["codigo"], "acesso.proibido");
+
+    // 3. Área arquivada bloqueia `validar_area_opcional` com 409.
+    sqlx::query("UPDATE areas SET arquivada = 1 WHERE id = 'restrita'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (st_arq, body_arq) = req_json(
+        amb.porta,
+        "PUT",
+        "/api/v1/conexoes/colab/padrao",
+        TOKEN_ANA,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({ "area_id": "restrita", "conta_id": conta_bob_id })),
+    )
+    .await;
+    assert_eq!(st_arq, 409, "{body_arq}");
+    assert_eq!(body_arq["erro"]["codigo"], "recurso.conflito");
+
+    // 4. Fluxo MCP `rodar` com `saidas` exige escrita ativa na área da conversa (403 acesso.proibido).
+    let conv_bob_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, area_trabalho, agente, sessao, titulo, estado, criado_em, atualizado_em) \
+         VALUES ('bob@exemplo.invalid', 'trabalho', 'claude', 'sess-colab-m06-bob', 'Colab M06 Bob', 'ativa', ?1, ?1) \
+         RETURNING id",
+    )
+    .bind(util::agora_unix())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let ctx_bob_mcp = nucleo_mcp::mcp::ContextoChamadaMcp {
+        email: "bob@exemplo.invalid".to_owned(),
+        nome: "Bob".to_owned(),
+        usuario: "bob".to_owned(),
+        conversa_id: conv_bob_id,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let err_mcp_ro = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_bob_mcp,
+            "colab",
+            json!({
+                "acao": "rodar",
+                "conta": "bob-1",
+                "acelerador": "T4",
+                "codigo_python": "print(1)",
+                "saidas": [{"remoto": "resultado.txt", "local": "resultado.txt"}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_mcp_ro.mensagem.contains("acesso.proibido"),
+        "MCP rodar com saidas em área somente leitura deve retornar acesso.proibido: {}",
+        err_mcp_ro.mensagem
+    );
+
+    let d_ana_m06 = confirmar_titular(
+        &amb,
+        "ana",
+        "colab.conta.conectar",
+        &json!({ "perfil_slug": "ana-m06", "area_id": "trabalho" }),
+    )
+    .await;
+    let (st_ini_ana, ini_ana) = req_json(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/colab/contas/iniciar-login",
+        TOKEN_ANA,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({
+            "perfil_slug": "ana-m06",
+            "apelido": "Ana M06",
+            "area_id": "trabalho",
+            "desafio_id": d_ana_m06
+        })),
+    )
+    .await;
+    assert_eq!(st_ini_ana, 201, "{ini_ana}");
+    let login_ana = ini_ana["login_id"].as_str().unwrap();
+    let (st_cod_ana, cod_ana) = req_json(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/conexoes/colab/logins/{login_ana}/codigo"),
+        TOKEN_ANA,
+        true,
+        Some(&chave_idem()),
+        Some(&json!({ "codigo": "cod-conta-1" })),
+    )
+    .await;
+    assert_eq!(st_cod_ana, 200, "{cod_ana}");
+
+    let conv_ana_arq_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, area_trabalho, agente, sessao, titulo, estado, criado_em, atualizado_em) \
+         VALUES ('ana@exemplo.invalid', 'restrita', 'claude', 'sess-colab-m06-ana', 'Colab M06 Ana', 'ativa', ?1, ?1) \
+         RETURNING id",
+    )
+    .bind(util::agora_unix())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let ctx_ana_mcp = nucleo_mcp::mcp::ContextoChamadaMcp {
+        email: "ana@exemplo.invalid".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        conversa_id: conv_ana_arq_id,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let err_mcp_arq = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana_mcp,
+            "colab",
+            json!({
+                "acao": "rodar",
+                "acelerador": "T4",
+                "codigo_python": "print(1)",
+                "saidas": [{"remoto": "resultado.txt", "local": "resultado.txt"}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_mcp_arq.mensagem.contains("acesso.proibido"),
+        "MCP rodar com saidas em área arquivada deve retornar acesso.proibido: {}",
+        err_mcp_arq.mensagem
     );
 }

@@ -272,6 +272,7 @@ async fn subir() -> Ambiente {
             conversa_id,
             funcionario_id: 1,
             externo: None,
+            ferramentas_permitidas: None,
         },
         porta,
         no1_id,

@@ -583,6 +583,7 @@ async fn mcp_jsonrpc_ciclo_26_ferramentas_e_integracao_chrome_real() {
         conversa_id: 42,
         funcionario_id: 7,
         externo: None,
+        ferramentas_permitidas: None,
     };
 
     // initialize

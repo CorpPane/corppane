@@ -348,7 +348,12 @@ fn builtin_cat(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShel
     SaidaBuiltin::ok(out)
 }
 
-fn builtin_head(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell) -> SaidaBuiltin {
+fn builtin_head(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    politica: &PoliticaShell,
+) -> SaidaBuiltin {
     let mut n = 10usize;
     let mut arquivos = Vec::new();
     let mut i = 0usize;
@@ -387,7 +392,12 @@ fn builtin_head(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShe
     SaidaBuiltin::ok(out)
 }
 
-fn builtin_tail(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell) -> SaidaBuiltin {
+fn builtin_tail(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    politica: &PoliticaShell,
+) -> SaidaBuiltin {
     let mut n = 10usize;
     let mut arquivos = Vec::new();
     let mut i = 0usize;
@@ -500,7 +510,12 @@ fn builtin_wc(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell
     SaidaBuiltin::ok(out)
 }
 
-fn builtin_sort(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell) -> SaidaBuiltin {
+fn builtin_sort(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    politica: &PoliticaShell,
+) -> SaidaBuiltin {
     let mut reverso = false;
     let mut numerico = false;
     let mut unico = false;
@@ -555,7 +570,12 @@ fn extrair_numero_inicial(s: &str) -> f64 {
     token.parse::<f64>().unwrap_or(0.0)
 }
 
-fn builtin_uniq(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell) -> SaidaBuiltin {
+fn builtin_uniq(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    politica: &PoliticaShell,
+) -> SaidaBuiltin {
     let mut contar = false;
     let mut arquivos = Vec::new();
     for a in args {
@@ -770,10 +790,7 @@ fn builtin_jq(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell
             pos.push(a.clone());
         }
     }
-    let filtro = pos
-        .first()
-        .cloned()
-        .unwrap_or_else(|| ".".to_owned());
+    let filtro = pos.first().cloned().unwrap_or_else(|| ".".to_owned());
     let arquivos: Vec<String> = pos.into_iter().skip(1).collect();
     let texto = match ler_entrada_ou_arquivos(&arquivos, stdin, cwd, politica) {
         Ok(t) => t,
@@ -786,9 +803,7 @@ fn builtin_jq(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell
     let resultados = avaliar_filtro_jq(&val, &filtro);
     let mut out = String::new();
     for item in resultados {
-        if raw_out
-            && let Some(s) = item.as_str()
-        {
+        if raw_out && let Some(s) = item.as_str() {
             out.push_str(s);
             out.push('\n');
         } else {
@@ -987,7 +1002,8 @@ pub fn eh_linha_outline(ext: &str, linha: &str) -> bool {
                 || (trim.starts_with("pub ") && sem_vis.starts_with("const "))
         }
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
-            let sem_exp = trim.strip_prefix("export default ")
+            let sem_exp = trim
+                .strip_prefix("export default ")
                 .or_else(|| trim.strip_prefix("export "))
                 .unwrap_or(trim);
             sem_exp.starts_with("function ")
@@ -998,9 +1014,7 @@ pub fn eh_linha_outline(ext: &str, linha: &str) -> bool {
                 || sem_exp.starts_with("enum ")
         }
         "py" => {
-            trim.starts_with("def ")
-                || trim.starts_with("async def ")
-                || trim.starts_with("class ")
+            trim.starts_with("def ") || trim.starts_with("async def ") || trim.starts_with("class ")
         }
         "go" => trim.starts_with("func ") || trim.starts_with("type "),
         "md" | "markdown" => {
@@ -1126,10 +1140,12 @@ fn builtin_fd(args: &[String], cwd: &Path, politica: &PoliticaShell) -> SaidaBui
         Err(e) => return SaidaBuiltin::erro(1, e),
     };
     let re = match padrao_opt {
-        Some(ref pat) if pat != "." => match RegexBuilder::new(pat).case_insensitive(true).build() {
-            Ok(r) => Some(r),
-            Err(e) => return SaidaBuiltin::erro(2, format!("fd: regex inválido '{pat}': {e}")),
-        },
+        Some(ref pat) if pat != "." => {
+            match RegexBuilder::new(pat).case_insensitive(true).build() {
+                Ok(r) => Some(r),
+                Err(e) => return SaidaBuiltin::erro(2, format!("fd: regex inválido '{pat}': {e}")),
+            }
+        }
         _ => None,
     };
 
@@ -1270,7 +1286,15 @@ fn builtin_rg(args: &[String], stdin: &str, cwd: &Path, politica: &PoliticaShell
 
     // Modo `--counts`: conta cada padrão em uma única varredura (zero passes repetidos).
     if modo_counts {
-        return executar_rg_counts(&padroes, &caminhos, &exts_glob, ignore_case, literal, cwd, politica);
+        return executar_rg_counts(
+            &padroes,
+            &caminhos,
+            &exts_glob,
+            ignore_case,
+            literal,
+            cwd,
+            politica,
+        );
     }
 
     let combinada = if literal {
@@ -1560,18 +1584,44 @@ mod tests {
         let cache = CacheWeb::novo(dir.path().join("cache"));
         let met = MetricasShell::novo();
 
-        let out_o = executar_builtin("outline", &["src/lib.rs".to_owned()], "", &ws, &pol, &cache, &met).await;
+        let out_o = executar_builtin(
+            "outline",
+            &["src/lib.rs".to_owned()],
+            "",
+            &ws,
+            &pol,
+            &cache,
+            &met,
+        )
+        .await;
         assert_eq!(out_o.codigo, 0);
         assert!(out_o.stdout.contains("L1: pub struct Alfa;"));
         assert!(out_o.stdout.contains("L2: pub fn soma"));
 
-        let out_s = executar_builtin("slice", &["src/lib.rs:2-4".to_owned()], "", &ws, &pol, &cache, &met).await;
+        let out_s = executar_builtin(
+            "slice",
+            &["src/lib.rs:2-4".to_owned()],
+            "",
+            &ws,
+            &pol,
+            &cache,
+            &met,
+        )
+        .await;
         assert_eq!(out_s.codigo, 0);
         assert!(out_s.stdout.contains("L3:     a + b"));
 
         let out_rg = executar_builtin(
             "rg",
-            &["--counts".to_owned(), "-F".to_owned(), "-e".to_owned(), "struct ".to_owned(), "-e".to_owned(), "fn ".to_owned(), "src".to_owned()],
+            &[
+                "--counts".to_owned(),
+                "-F".to_owned(),
+                "-e".to_owned(),
+                "struct ".to_owned(),
+                "-e".to_owned(),
+                "fn ".to_owned(),
+                "src".to_owned(),
+            ],
             "",
             &ws,
             &pol,
@@ -1583,15 +1633,47 @@ mod tests {
         assert!(out_rg.stdout.contains("struct : 2"));
         assert!(out_rg.stdout.contains("fn : 3"));
 
-        let out_fd = executar_builtin("fd", &["-t".to_owned(), "f".to_owned(), "-e".to_owned(), "rs".to_owned()], "", &ws, &pol, &cache, &met).await;
+        let out_fd = executar_builtin(
+            "fd",
+            &[
+                "-t".to_owned(),
+                "f".to_owned(),
+                "-e".to_owned(),
+                "rs".to_owned(),
+            ],
+            "",
+            &ws,
+            &pol,
+            &cache,
+            &met,
+        )
+        .await;
         assert_eq!(out_fd.codigo, 0);
         assert!(out_fd.stdout.contains("src/lib.rs"));
 
-        let out_diff = executar_builtin("diff", &["src/lib.rs".to_owned(), "src/lib2.rs".to_owned()], "", &ws, &pol, &cache, &met).await;
+        let out_diff = executar_builtin(
+            "diff",
+            &["src/lib.rs".to_owned(), "src/lib2.rs".to_owned()],
+            "",
+            &ws,
+            &pol,
+            &cache,
+            &met,
+        )
+        .await;
         assert_eq!(out_diff.codigo, 1);
         assert!(out_diff.stdout.contains("+    a + b + 1"));
 
-        let out_jq = executar_builtin("jq", &["-r".to_owned(), ".a.b".to_owned()], r#"{"a":{"b":"ok"}}"#, &ws, &pol, &cache, &met).await;
+        let out_jq = executar_builtin(
+            "jq",
+            &["-r".to_owned(), ".a.b".to_owned()],
+            r#"{"a":{"b":"ok"}}"#,
+            &ws,
+            &pol,
+            &cache,
+            &met,
+        )
+        .await;
         assert_eq!(out_jq.codigo, 0);
         assert_eq!(out_jq.stdout.trim(), "ok");
     }

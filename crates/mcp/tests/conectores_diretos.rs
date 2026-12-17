@@ -91,6 +91,7 @@ fn ctx(email: &str) -> ContextoChamadaMcp {
         conversa_id: 10,
         funcionario_id: 2,
         externo: None,
+        ferramentas_permitidas: None,
     }
 }
 

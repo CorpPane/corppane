@@ -14,7 +14,7 @@
 
 mod i2_comum;
 
-use i2_comum::{Ambiente, Resp, SENHA, acao, origem, pedir, subir_com};
+use i2_comum::{Ambiente, Resp, SENHA, TOK_SO_APPS, acao, bearer, origem, pedir, subir_com};
 use nucleo_clientes_nativos::b64url_codificar;
 use nucleo_clientes_nativos::passkey_webauthn::{
     FLAG_AT, FLAG_UP, FLAG_UV, RespostaAutenticacaoPasskey, RespostaRegistroPasskey,
@@ -660,4 +660,171 @@ async fn login_mfa_persiste_verificado_em_e_metodo_em_sessoes_web() {
         "parear com 2FA recente deve aceitar: {}",
         texto(&r_parear_ana)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f1_admin_sem_2fa_com_fatores_desligados_nao_fica_bloqueado() {
+    let amb = subir_com(|c| {
+        c.cadernos.c3_conta.dois_passos_habilitado = false;
+        c.cadernos.c3_conta.webauthn = Default::default();
+    })
+    .await;
+
+    let r_adm = entrar_pessoa(&amb, "adm", SENHA).await;
+    assert_eq!(r_adm.status, 200, "entrar adm: {}", texto(&r_adm));
+    let cookie_adm = cookie_de(&r_adm);
+
+    let r_atual = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/sessao-web/atual",
+        &[("cookie", cookie_adm.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(r_atual.status, 200, "atual: {}", texto(&r_atual));
+    assert_eq!(r_atual.json()["dois_fatores_pendente"], json!(false));
+
+    let r_areas = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/areas",
+        &[("cookie", cookie_adm)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_areas.status,
+        200,
+        "sem fator configurável no servidor, admin não deve ficar bloqueado: {}",
+        texto(&r_areas)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f2_leitura_conta_e_passkeys_liberada_com_2fa_pendente() {
+    let amb = subir_com(|c| c.cadernos.c3_conta.dois_passos_habilitado = true).await;
+
+    let r_adm = entrar_pessoa(&amb, "adm", SENHA).await;
+    assert_eq!(r_adm.status, 200, "entrar adm: {}", texto(&r_adm));
+    let cookie_adm = cookie_de(&r_adm);
+
+    let r_atual = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/sessao-web/atual",
+        &[("cookie", cookie_adm.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(r_atual.status, 200);
+    assert_eq!(r_atual.json()["dois_fatores_pendente"], json!(true));
+
+    let r_conta = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/config/conta",
+        &[("cookie", cookie_adm.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_conta.status,
+        200,
+        "GET /api/v1/config/conta deve liberar com 2FA pendente: {}",
+        texto(&r_conta)
+    );
+
+    let r_passkeys = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/config/conta/passkeys",
+        &[("cookie", cookie_adm)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_passkeys.status,
+        200,
+        "GET /api/v1/config/conta/passkeys deve liberar com 2FA pendente: {}",
+        texto(&r_passkeys)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m01_s2_orq_estado_bloqueia_com_2fa_pendente() {
+    let amb = subir_com(|c| c.cadernos.c3_conta.dois_passos_habilitado = true).await;
+
+    let r_adm = entrar_pessoa(&amb, "adm", SENHA).await;
+    assert_eq!(r_adm.status, 200, "entrar adm: {}", texto(&r_adm));
+    let cookie_adm = cookie_de(&r_adm);
+
+    let r_orq = pedir(
+        amb.porta,
+        "GET",
+        "/api/orq/estado",
+        &[("cookie", cookie_adm)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_orq.status,
+        403,
+        "GET /api/orq/estado deve bloquear com 2FA pendente: {}",
+        texto(&r_orq)
+    );
+    assert_eq!(r_orq.codigo(), "auth.dois_passos_obrigatorio");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m14_so_apps_bloqueado_em_pareamento_e_nos() {
+    let amb = subir_com(|_| {}).await;
+
+    let r_par = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/nos/pareamento",
+        &[bearer(TOK_SO_APPS), origem(), acao()],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(
+        r_par.status,
+        403,
+        "POST /api/v1/nos/pareamento deve bloquear so_apps: {}",
+        texto(&r_par)
+    );
+    assert_eq!(r_par.codigo(), "acesso.somente_apps");
+
+    let r_lista_par = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/nos/pareamentos",
+        &[bearer(TOK_SO_APPS), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_lista_par.status,
+        403,
+        "GET /api/v1/nos/pareamentos deve bloquear so_apps: {}",
+        texto(&r_lista_par)
+    );
+    assert_eq!(r_lista_par.codigo(), "acesso.somente_apps");
+
+    let r_nos = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/nos",
+        &[bearer(TOK_SO_APPS), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_nos.status,
+        403,
+        "GET /api/v1/nos deve bloquear so_apps: {}",
+        texto(&r_nos)
+    );
+    assert_eq!(r_nos.codigo(), "acesso.somente_apps");
 }

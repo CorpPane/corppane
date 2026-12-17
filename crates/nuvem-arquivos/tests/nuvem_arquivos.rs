@@ -2935,3 +2935,89 @@ async fn orq_envio_producao_recusa_http_em_texto_claro() -> Res {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn orq_envio_recusa_git_symlink_commondir_alternates_e_config_malicioso() -> Res {
+    use nucleo_nuvem_arquivos::github::{ModoIntegracaoOrqEnvio, executar_orq_envio_com_modo};
+
+    let agora_s = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    // 1. .git como symlink é recusado com 403.
+    {
+        let tmp = tempfile::tempdir()?;
+        let fora = tmp.path().join("fora");
+        std::fs::create_dir_all(&fora)?;
+        let gdir = tmp.path().join("area_symlink");
+        std::fs::create_dir_all(&gdir)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fora, gdir.join(".git"))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&fora, gdir.join(".git"))?;
+
+        let Err(err) = executar_orq_envio_com_modo(
+            &gdir,
+            "https://github.com/org/repo.git",
+            "main",
+            Some("ghp_teste_s1"),
+            ModoIntegracaoOrqEnvio::FfOnly,
+            agora_s,
+        )
+        .await
+        else {
+            return Err("symlink .git deve ser rejeitado".into());
+        };
+        assert_eq!(err.status, 403, "symlink .git: {err:?}");
+    }
+
+    // 2. .git/commondir, .git/objects/info/alternates, http-alternates e .git/config malicioso -> 403.
+    for caso in [
+        "commondir",
+        "alternates",
+        "http-alternates",
+        "config_malicioso",
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let gdir = tmp.path().join(format!("area_{caso}"));
+        std::fs::create_dir_all(&gdir)?;
+        rodar_git_async(&gdir, &["init", "-b", "main"]).await?;
+
+        match caso {
+            "commondir" => {
+                std::fs::write(gdir.join(".git/commondir"), "../outro\n")?;
+            }
+            "alternates" => {
+                let info = gdir.join(".git/objects/info");
+                std::fs::create_dir_all(&info)?;
+                std::fs::write(info.join("alternates"), "/tmp/outro\n")?;
+            }
+            "http-alternates" => {
+                let info = gdir.join(".git/objects/info");
+                std::fs::create_dir_all(&info)?;
+                std::fs::write(info.join("http-alternates"), "https://evil.invalid/obj\n")?;
+            }
+            "config_malicioso" => {
+                std::fs::write(
+                    gdir.join(".git/config"),
+                    "[core]\n\tworktree = /etc\n[http \"https://evil.invalid\"]\n\tsslVerify = false\n",
+                )?;
+            }
+            _ => unreachable!(),
+        }
+
+        let Err(err) = executar_orq_envio_com_modo(
+            &gdir,
+            "https://github.com/org/repo.git",
+            "main",
+            Some("ghp_teste_s1"),
+            ModoIntegracaoOrqEnvio::FfOnly,
+            agora_s,
+        )
+        .await
+        else {
+            return Err(format!("caso {caso} deve retornar 403").into());
+        };
+        assert_eq!(err.status, 403, "caso {caso} deve retornar 403: {err:?}");
+    }
+
+    Ok(())
+}

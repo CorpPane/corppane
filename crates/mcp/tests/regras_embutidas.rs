@@ -22,6 +22,7 @@ fn ctx() -> ContextoChamadaMcp {
         conversa_id: 42,
         funcionario_id: 1,
         externo: None,
+        ferramentas_permitidas: None,
     }
 }
 

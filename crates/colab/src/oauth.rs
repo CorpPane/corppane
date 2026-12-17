@@ -304,18 +304,17 @@ impl ConectorTlsPinado {
                 "Nenhum certificado raiz TLS do sistema disponível.",
             ));
         }
-        let cfg = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            ErroColab::novo(
-                CodigoErroColab::Interno,
-                format!("Falha ao configurar TLS rustls: {e}"),
-            )
-        })?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| {
+                    ErroColab::novo(
+                        CodigoErroColab::Interno,
+                        format!("Falha ao configurar TLS rustls: {e}"),
+                    )
+                })?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         Ok(Self {
             tls: TlsConnector::from(Arc::new(cfg)),
         })
@@ -329,9 +328,8 @@ impl ConectorTransporte for ConectorTlsPinado {
             match destino.esquema {
                 EsquemaHttp::Http => Ok(Box::new(tcp) as Box<dyn FluxoHttp>),
                 EsquemaHttp::Https => {
-                    let sni = ServerName::try_from(destino.host.clone()).map_err(|_| {
-                        Recusa::entrada_invalida("Host TLS inválido para SNI.")
-                    })?;
+                    let sni = ServerName::try_from(destino.host.clone())
+                        .map_err(|_| Recusa::entrada_invalida("Host TLS inválido para SNI."))?;
                     let tls_stream = tokio::time::timeout(timeout, self.tls.connect(sni, tcp))
                         .await
                         .map_err(|_| Recusa::nova(504, "Tempo esgotado no handshake TLS."))?
@@ -525,8 +523,14 @@ impl ClienteOAuthColab {
             )
             .await?
         } else {
-            self.requisicao_pinada("GET", &self.cfg.tokeninfo_uri, None, &[], Some(access_token))
-                .await?
+            self.requisicao_pinada(
+                "GET",
+                &self.cfg.tokeninfo_uri,
+                None,
+                &[],
+                Some(access_token),
+            )
+            .await?
         };
 
         if status == 401 {

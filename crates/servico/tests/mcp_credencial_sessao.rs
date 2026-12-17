@@ -764,7 +764,10 @@ async fn retomar_sessao_em_erro_por_fila_soltar_emite_credencial_e_reverte_se_fa
     .await;
     assert_ne!(st_f, 200, "falha simulada no nó em fila/soltar: {resp_f}");
     let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    assert_eq!(s_falha["estado"], "erro", "falha no fila/soltar restaura erro");
+    assert_eq!(
+        s_falha["estado"], "erro",
+        "falha no fila/soltar restaura erro"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -827,7 +830,10 @@ async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_
         }),
     )
     .await;
-    assert_eq!(st_init, 200, "initialize em voo deve responder 200: {v_init}");
+    assert_eq!(
+        st_init, 200,
+        "initialize em voo deve responder 200: {v_init}"
+    );
 
     let (st_list, v_list) = mcp(
         &amb,
@@ -835,19 +841,37 @@ async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
     )
     .await;
-    assert_eq!(st_list, 200, "tools/list em voo deve responder 200: {v_list}");
+    assert_eq!(
+        st_list, 200,
+        "tools/list em voo deve responder 200: {v_list}"
+    );
     let tools = v_list["result"]["tools"]
         .as_array()
         .expect("result.tools array");
+    assert_eq!(
+        tools.len(),
+        2,
+        "tools/list com credencial limitada deve expor apenas a allowlist: {v_list}"
+    );
     assert!(
         tools.iter().any(|t| t["name"] == "orq_conversas"),
         "tools/list deve incluir orq_conversas: {v_list}"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "orq_regras"),
+        "tools/list deve incluir orq_regras: {v_list}"
+    );
+    assert!(
+        !tools.iter().any(|t| t["name"] == "orq_mandar"),
+        "tools/list não pode expor ferramenta fora da credencial: {v_list}"
     );
 
     // Sem conversa_id (> 0) ainda recusa tools/call.
     let (st_call, v_call) = mcp(&amb, &cred_voo, &chamada("orq_conversas")).await;
     assert!(
-        st_call != 200 || v_call["result"]["isError"] == json!(true) || v_call.get("error").is_some(),
+        st_call != 200
+            || v_call["result"]["isError"] == json!(true)
+            || v_call.get("error").is_some(),
         "tools/call em voo sem conversa_id deve ser recusado: st={st_call} {v_call}"
     );
 
@@ -863,4 +887,143 @@ async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_
         st_apos, 401,
         "credencial provisória após fim_da_abertura(None) deve dar 401: {v_apos}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m08_credencial_limitada_filtra_tools_list_e_recusa_fora_da_lista() {
+    let amb = subir(true).await;
+    let _conv = conversa_da_sessao(&amb, "sess-m08-1").await;
+    let cred = credencial(&amb, "sess-m08-1", |c| {
+        c.ferramentas = vec!["orq_conversas".to_owned(), "orq_codigo".to_owned()];
+    });
+
+    let (st_list, v_list) = mcp(
+        &amb,
+        &cred,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(st_list, 200, "{v_list}");
+    let nomes: Vec<&str> = v_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(nomes.len(), 2, "allowlist M08: {nomes:?}");
+    assert!(nomes.contains(&"orq_conversas"));
+    assert!(nomes.contains(&"orq_codigo"));
+
+    // Ferramenta permitida funciona.
+    let (st_ok, v_ok) = mcp(&amb, &cred, &chamada("orq_conversas")).await;
+    assert_eq!(st_ok, 200, "{v_ok}");
+    assert_ne!(v_ok["result"]["isError"], json!(true), "{v_ok}");
+
+    // Ferramenta fora da lista é recusada antes de despachar.
+    let (st_neg, v_neg) = mcp(&amb, &cred, &chamada("orq_equipe")).await;
+    assert_eq!(st_neg, 200, "{v_neg}");
+    assert_eq!(v_neg["result"]["isError"], json!(true), "{v_neg}");
+
+    // Dentro de `orq_codigo`, chamada permitida passa e chamada fora da allowlist é barrada.
+    let (st_cod_ok, v_cod_ok) = mcp(
+        &amb,
+        &cred,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "orq_codigo",
+                "arguments": { "codigo": "return await orq.conversas();" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_cod_ok, 200, "{v_cod_ok}");
+    assert_ne!(v_cod_ok["result"]["isError"], json!(true), "{v_cod_ok}");
+
+    let (st_cod_neg, v_cod_neg) = mcp(
+        &amb,
+        &cred,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "orq_codigo",
+                "arguments": { "codigo": "return await orq.equipe();" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_cod_neg, 200, "{v_cod_neg}");
+    assert_eq!(v_cod_neg["result"]["isError"], json!(true), "{v_cod_neg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reemissao_orquestrador_em_sessao_ativa_com_catalogo_atualizado() {
+    let amb = subir(true).await;
+    let _conv = conversa_da_sessao(&amb, "sess-orq-cat-1").await;
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "sess-orq-cat-1",
+            &json!({
+                "sessao": "sess-orq-cat-1",
+                "no": "no-ana",
+                "dono_sessao": ANA,
+                "estado": "dormindo",
+                "ferramentas_autorizadas": [{
+                    "nome": "orquestrador",
+                    "url": URL_ORQ,
+                    "ferramentas": ["orq_conversas"]
+                }]
+            }),
+        )
+        .unwrap();
+
+    // Ferramenta nova do catálogo vivo (`orq_proxies` / `orq_conectores`) passa mesmo sem constar no campo antigo da sessão.
+    let ok = servico::ferramentas::emitir(
+        &amb.srv,
+        "no-ana",
+        &json!({
+            "v": 1,
+            "tipo": "pedido",
+            "id": "p-cat-1",
+            "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "sess-orq-cat-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": ["orq_conversas", "orq_conectores", "orq_proxies"]
+            }
+        }),
+    );
+    assert_eq!(ok["ok"], json!(true), "reemissão orquestrador: {ok}");
+    assert!(
+        ok["resultado"]["credencial"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("mcf_")),
+        "{ok}"
+    );
+
+    // Ferramenta inventada fora do catálogo oficial segue recusada (403 / ok=false).
+    let neg_ferr = servico::ferramentas::emitir(
+        &amb.srv,
+        "no-ana",
+        &json!({
+            "v": 1,
+            "tipo": "pedido",
+            "id": "p-cat-2",
+            "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "sess-orq-cat-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": ["orq_inexistente_999"]
+            }
+        }),
+    );
+    assert_eq!(neg_ferr["ok"], json!(false), "{neg_ferr}");
 }

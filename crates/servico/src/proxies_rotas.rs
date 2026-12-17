@@ -47,7 +47,7 @@ use nucleo_segredo::{Segredo, tapar};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -272,6 +272,13 @@ impl RegistroProxy {
     }
 
     fn json_tela(&self, admin: bool) -> Value {
+        let ultimo_erro = if admin {
+            self.ultimo_erro.clone()
+        } else {
+            self.ultimo_erro.as_deref().map(|e| {
+                sanitizar_erro_externo(e, Some((&self.host, self.porta)), self.usuario.as_deref())
+            })
+        };
         let mut o = json!({
             "id": self.id,
             "slug": self.slug,
@@ -289,7 +296,7 @@ impl RegistroProxy {
             "tem_senha": self.senha_cifrada.is_some(),
             "ultimo_ip_saida": self.ultimo_ip_saida,
             "ultima_latencia_ms": self.ultima_latencia_ms,
-            "ultimo_erro": self.ultimo_erro,
+            "ultimo_erro": ultimo_erro,
             "falhas_seguidas": self.falhas_seguidas,
             "total_usos": self.total_usos,
             "total_falhas": self.total_falhas,
@@ -314,6 +321,9 @@ impl RegistroProxy {
     }
 
     fn json_agente(&self) -> Value {
+        let ultimo_erro = self.ultimo_erro.as_deref().map(|e| {
+            sanitizar_erro_externo(e, Some((&self.host, self.porta)), self.usuario.as_deref())
+        });
         json!({
             "id": self.id,
             "slug": self.slug,
@@ -329,7 +339,7 @@ impl RegistroProxy {
             "tem_auth": self.usuario.is_some() || self.senha_cifrada.is_some(),
             "ultimo_ip_saida": self.ultimo_ip_saida,
             "ultima_latencia_ms": self.ultima_latencia_ms,
-            "ultimo_erro": self.ultimo_erro,
+            "ultimo_erro": ultimo_erro,
             "falhas_seguidas": self.falhas_seguidas,
             "total_usos": self.total_usos,
             "ultima_sonda_em": self.ultima_sonda_em,
@@ -416,7 +426,7 @@ pub fn parsear_url_proxy(bruta: &str) -> Result<UrlProxyParseada, String> {
     } else {
         let (h, p_str) = host_porta
             .rsplit_once(':')
-            .ok_or_else(|| "Informe host:porta no proxy (ex.: 147.15.69.225:1080).".to_owned())?;
+            .ok_or_else(|| "Informe host:porta no proxy (ex.: 198.51.100.10:1080).".to_owned())?;
         let p = p_str
             .parse::<u16>()
             .map_err(|_| "Porta do proxy inválida (1..=65535).".to_owned())?;
@@ -577,7 +587,9 @@ struct TunelProxyAtivo {
     proxy_slug: String,
     protocolo: ProtocoloProxy,
     porta_local: u16,
+    ator: String,
     conversa_id: Option<i64>,
+    token_externo_id: Option<String>,
     criado_em: i64,
     expira_em: i64,
     fechar_tx: watch::Sender<bool>,
@@ -915,13 +927,8 @@ async fn conectar_socket_proxy(
         TcpStream::connect((spec.host.as_str(), spec.porta)),
     )
     .await
-    .map_err(|_| format!("Timeout ao conectar no proxy {}:{}", spec.host, spec.porta))?
-    .map_err(|e| {
-        format!(
-            "Falha TCP ao conectar no proxy {}:{}: {e}",
-            spec.host, spec.porta
-        )
-    })?;
+    .map_err(|_| "Timeout ao conectar no proxy.".to_owned())?
+    .map_err(|_| "Falha TCP ao conectar no proxy.".to_owned())?;
     let _ = tcp.set_nodelay(true);
     if spec.protocolo == ProtocoloProxy::Https {
         let cfg = tls_config_padrao()?;
@@ -930,7 +937,7 @@ async fn conectar_socket_proxy(
         let tls = tokio::time::timeout(timeout, TlsConnector::from(cfg).connect(sni, tcp))
             .await
             .map_err(|_| "Timeout no handshake TLS com proxy HTTPS.".to_owned())?
-            .map_err(|e| format!("Falha TLS com proxy HTTPS: {e}"))?;
+            .map_err(|_| "Falha TLS ao conectar no proxy HTTPS.".to_owned())?;
         Ok(Box::new(tls) as FluxoBox)
     } else {
         Ok(Box::new(tcp) as FluxoBox)
@@ -1131,7 +1138,7 @@ async fn http_proxy_connect(
     timeout: Duration,
 ) -> Result<(), String> {
     tokio::time::timeout(timeout, async {
-        let autoridade = if dest_host.contains(':') {
+        let autoridade = if dest_host.contains(':') && !dest_host.starts_with('[') {
             format!("[{dest_host}]:{dest_porta}")
         } else {
             format!("{dest_host}:{dest_porta}")
@@ -1167,6 +1174,22 @@ async fn http_proxy_connect(
     .map_err(|_| "Timeout no CONNECT via proxy HTTP.".to_owned())?
 }
 
+fn formatar_ip_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn formatar_ip_hp(ip: IpAddr, porta: u16, esquema: EsquemaHttp) -> String {
+    let h = formatar_ip_host(ip);
+    if porta == esquema.porta_padrao() {
+        h
+    } else {
+        format!("{h}:{porta}")
+    }
+}
+
 async fn conectar_tunel_via_proxy(
     spec: &SpecProxyDial,
     dest_host: &str,
@@ -1174,20 +1197,18 @@ async fn conectar_tunel_via_proxy(
     dest_porta: u16,
     timeout: Duration,
 ) -> Result<FluxoBox, String> {
+    let ip = dest_ips
+        .first()
+        .copied()
+        .ok_or_else(|| "Sem IP resolvido para destino do proxy.".to_owned())?;
     let mut stream = conectar_socket_proxy(spec, timeout).await?;
     match spec.protocolo {
-        ProtocoloProxy::Socks5h => {
-            handshake_socks5(&mut stream, spec, dest_host, None, dest_porta, timeout).await?;
-        }
-        ProtocoloProxy::Socks5 => {
-            let ip = dest_ips
-                .first()
-                .copied()
-                .ok_or_else(|| "Sem IP resolvido para SOCKS5.".to_owned())?;
+        ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5 => {
             handshake_socks5(&mut stream, spec, dest_host, Some(ip), dest_porta, timeout).await?;
         }
         ProtocoloProxy::Http | ProtocoloProxy::Https => {
-            http_proxy_connect(&mut stream, spec, dest_host, dest_porta, timeout).await?;
+            let ip_fmt = formatar_ip_host(ip);
+            http_proxy_connect(&mut stream, spec, &ip_fmt, dest_porta, timeout).await?;
         }
     }
     Ok(stream)
@@ -1433,12 +1454,19 @@ async fn requisitar_via_proxy(
         };
 
         let (mut stream, target_uri, auth_hdr) = match (spec.protocolo, dest.esquema) {
-            // Para HTTP simples em proxy HTTP/HTTPS, envia absolute-URI diretamente no proxy.
+            // Para HTTP simples em proxy HTTP/HTTPS, envia absolute-URI com IP pinado no proxy
+            // mantendo o header `Host: <host_hdr>` original para evitar double-resolve / DNS rebinding.
             (ProtocoloProxy::Http | ProtocoloProxy::Https, EsquemaHttp::Http) => {
+                let ip = dest
+                    .ips_resolvidos
+                    .first()
+                    .copied()
+                    .ok_or_else(|| "Sem IP resolvido para destino do proxy.".to_owned())?;
+                let ip_hp = formatar_ip_hp(ip, dest.porta, dest.esquema);
                 let st =
                     conectar_socket_proxy(spec, Duration::from_millis(TIMEOUT_CONECTAR_PROXY_MS))
                         .await?;
-                let abs = format!("http://{host_hdr}{}", dest.caminho_e_query);
+                let abs = format!("http://{ip_hp}{}", dest.caminho_e_query);
                 (st, abs, cabecalho_proxy_auth(spec.auth.as_ref()))
             }
             (_, EsquemaHttp::Http) => {
@@ -1541,14 +1569,93 @@ struct ResultadoSonda {
     erro: Option<String>,
 }
 
-fn mascarar_erro_proxy(msg: &str, auth: Option<&(String, Segredo)>) -> String {
+fn substituir_sem_caso(texto: &str, alvo: &str, por: &str) -> String {
+    if alvo.is_empty() {
+        return texto.to_owned();
+    }
+    let texto_low = texto.to_ascii_lowercase();
+    let alvo_low = alvo.to_ascii_lowercase();
+    let mut out = String::with_capacity(texto.len());
+    let mut pos = 0usize;
+    while let Some(rel) = texto_low[pos..].find(&alvo_low) {
+        let ini = pos + rel;
+        let fim = ini + alvo_low.len();
+        if texto.is_char_boundary(ini) && texto.is_char_boundary(fim) {
+            out.push_str(&texto[pos..ini]);
+            out.push_str(por);
+            pos = fim;
+        } else {
+            let Some(ch) = texto[pos..].chars().next() else {
+                break;
+            };
+            let next = pos + ch.len_utf8();
+            out.push_str(&texto[pos..next]);
+            pos = next;
+        }
+    }
+    out.push_str(&texto[pos..]);
+    out
+}
+
+fn remover_detalhes_os(texto: &str) -> String {
+    let mut cur = texto.to_owned();
+    loop {
+        let low = cur.to_ascii_lowercase();
+        let Some(idx) = low.find(" (os error ").or_else(|| low.find("(os error ")) else {
+            break;
+        };
+        let Some(rel_fim) = cur[idx..].find(')') else {
+            cur.truncate(idx);
+            break;
+        };
+        let fim = idx + rel_fim + 1;
+        let mut novo = String::with_capacity(cur.len());
+        novo.push_str(&cur[..idx]);
+        novo.push_str(&cur[fim..]);
+        cur = novo;
+    }
+    cur.trim().to_owned()
+}
+
+fn sanitizar_erro_externo(
+    msg: &str,
+    host_porta: Option<(&str, u16)>,
+    usuario: Option<&str>,
+) -> String {
+    let mut alvos: Vec<String> = Vec::new();
+    if let Some((host, porta)) = host_porta {
+        let h = host.trim();
+        if !h.is_empty() {
+            alvos.push(format!("[{h}]:{porta}"));
+            alvos.push(format!("{h}:{porta}"));
+            alvos.push(h.to_owned());
+        }
+    }
+    if let Some(u) = usuario.map(str::trim).filter(|u| !u.is_empty()) {
+        alvos.push(u.to_owned());
+    }
+    alvos.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut limpo = msg.to_owned();
+    for alvo in alvos {
+        limpo = substituir_sem_caso(&limpo, &alvo, "[proxy]");
+    }
+    limpo = remover_detalhes_os(&limpo);
+    limpo.chars().take(240).collect()
+}
+
+fn mascarar_erro_proxy(
+    msg: &str,
+    host_porta: Option<(&str, u16)>,
+    auth: Option<&(String, Segredo)>,
+) -> String {
     let mut limpo = msg.to_owned();
     if let Some((_, pass)) = auth
         && !pass.is_empty()
     {
         limpo = tapar(&limpo, &[pass]);
     }
-    limpo.chars().take(240).collect()
+    let usuario = auth.map(|(u, _)| u.as_str());
+    sanitizar_erro_externo(&limpo, host_porta, usuario)
 }
 
 fn extrair_ip_saida(corpo: &[u8]) -> Option<String> {
@@ -1628,7 +1735,15 @@ async fn executar_sonda_proxy(
             None,
             Some(format!("Sonda via proxy retornou HTTP {}.", r.status)),
         ),
-        Err(e) => (false, None, Some(mascarar_erro_proxy(&e, auth.as_ref()))),
+        Err(e) => (
+            false,
+            None,
+            Some(mascarar_erro_proxy(
+                &e,
+                Some((&spec.host, spec.porta)),
+                auth.as_ref(),
+            )),
+        ),
     };
 
     let novo_estado = if !reg.habilitado {
@@ -1666,10 +1781,7 @@ async fn executar_sonda_proxy(
     .execute(pool)
     .await;
 
-    let destino_host = validar_url_destino_proxy(url_sonda, permitir_loopback_teste)
-        .await
-        .ok()
-        .map(|d| d.host);
+    let destino_host = validar_url_sintaxe(url_sonda).ok().map(|v| v.host);
     let _ = registrar_uso_hist(
         pool,
         &reg.id,
@@ -1821,29 +1933,46 @@ async fn obter_proxy_por_id_ou_slug(
     }
 }
 
+struct FiltroUsosHist<'a> {
+    proxy_id: Option<&'a str>,
+    atores: Option<(&'a str, &'a str)>,
+    conversa: Option<Option<i64>>,
+    admin: bool,
+    limite: i64,
+}
+
 async fn listar_usos_recentes_db(
     pool: &SqlitePool,
-    proxy_id: Option<&str>,
-    limite: i64,
+    filtro: FiltroUsosHist<'_>,
 ) -> Result<Vec<Value>, ErroApi> {
-    let rows = if let Some(pid) = proxy_id {
-        sqlx::query(
-            "SELECT id, proxy_id, proxy_slug, acao, ator, conversa_id, destino_host, status_http, latencia_ms, ok, erro, em \
-             FROM proxies_usos_hist WHERE proxy_id = ?1 ORDER BY id DESC LIMIT ?2",
-        )
-        .bind(pid)
-        .bind(limite)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query(
-            "SELECT id, proxy_id, proxy_slug, acao, ator, conversa_id, destino_host, status_http, latencia_ms, ok, erro, em \
-             FROM proxies_usos_hist ORDER BY id DESC LIMIT ?1",
-        )
-        .bind(limite)
-        .fetch_all(pool)
-        .await
-    }
+    let (filtrar_ator, ator_a, ator_b) = match filtro.atores {
+        Some((a, b)) => (1i64, a, b),
+        None => (0i64, "", ""),
+    };
+    let (filtrar_conv, conv_val) = match filtro.conversa {
+        Some(c) => (1i64, c),
+        None => (0i64, None),
+    };
+    let rows = sqlx::query(
+        "SELECT h.id, h.proxy_id, h.proxy_slug, h.acao, h.ator, h.conversa_id, h.destino_host, \
+                h.status_http, h.latencia_ms, h.ok, h.erro, h.em, \
+                p.host AS p_host, p.porta AS p_porta, p.usuario AS p_usuario \
+         FROM proxies_usos_hist h \
+         LEFT JOIN proxies_conectados p ON p.id = h.proxy_id \
+         WHERE (?1 IS NULL OR h.proxy_id = ?1) \
+           AND (?2 = 0 OR lower(h.ator) = lower(?3) OR lower(h.ator) = lower(?4)) \
+           AND (?5 = 0 OR (?6 IS NOT NULL AND h.conversa_id = ?6) OR (?6 IS NULL AND h.conversa_id IS NULL)) \
+         ORDER BY h.id DESC LIMIT ?7",
+    )
+    .bind(filtro.proxy_id)
+    .bind(filtrar_ator)
+    .bind(ator_a)
+    .bind(ator_b)
+    .bind(filtrar_conv)
+    .bind(conv_val)
+    .bind(filtro.limite)
+    .fetch_all(pool)
+    .await
     .map_err(|e| ErroApi::interno(&format!("proxies_usos_hist listar: {e}")))?;
 
     rows.into_iter()
@@ -1864,6 +1993,18 @@ async fn listar_usos_recentes_db(
                 r.try_get::<Option<i64>, _>(c)
                     .map_err(|e| ErroApi::interno(&format!("proxies_usos_hist.{c}: {e}")))
             };
+            let erro_raw = get_so("erro")?;
+            let erro = if filtro.admin {
+                erro_raw
+            } else {
+                let p_host = get_so("p_host")?;
+                let p_porta = get_io("p_porta")?.and_then(|v| u16::try_from(v).ok());
+                let p_usuario = get_so("p_usuario")?;
+                let hp = p_host.as_deref().zip(p_porta);
+                erro_raw
+                    .as_deref()
+                    .map(|e| sanitizar_erro_externo(e, hp, p_usuario.as_deref()))
+            };
             Ok(json!({
                 "id": get_i("id")?,
                 "proxy_id": get_s("proxy_id")?,
@@ -1875,7 +2016,7 @@ async fn listar_usos_recentes_db(
                 "status_http": get_io("status_http")?,
                 "latencia_ms": get_io("latencia_ms")?,
                 "ok": get_i("ok")? != 0,
-                "erro": get_so("erro")?,
+                "erro": erro,
                 "em": get_i("em")?,
             }))
         })
@@ -1994,14 +2135,30 @@ async fn listar_rota(
         let est = estado_proxies(&srv);
         encerrar_tuneis_expirados(&est, agora_s());
         let proxies = listar_todos_db(&pool).await?;
+        let admin = q.admin();
+        let pessoa = q.pessoa();
+        let email = q.email();
         let tuneis_ativos: Vec<Value> = {
             let m = travar(&est.tuneis);
-            m.values().map(TunelProxyAtivo::json_info).collect()
+            m.values()
+                .filter(|t| admin || t.ator == pessoa || t.ator.eq_ignore_ascii_case(email))
+                .map(TunelProxyAtivo::json_info)
+                .collect()
         };
         let resumo = calcular_resumo(&proxies, tuneis_ativos.len());
-        let usos_recentes = listar_usos_recentes_db(&pool, None, 25).await?;
-        let (warp, nos_proxy) = resumir_saidas_nativas(&srv, q.nucleo, &q.a7, q.admin()).await;
-        let lista_json: Vec<Value> = proxies.iter().map(|p| p.json_tela(q.admin())).collect();
+        let usos_recentes = listar_usos_recentes_db(
+            &pool,
+            FiltroUsosHist {
+                proxy_id: None,
+                atores: (!admin).then_some((pessoa, email)),
+                conversa: None,
+                admin,
+                limite: 25,
+            },
+        )
+        .await?;
+        let (warp, nos_proxy) = resumir_saidas_nativas(&srv, q.nucleo, &q.a7, admin).await;
+        let lista_json: Vec<Value> = proxies.iter().map(|p| p.json_tela(admin)).collect();
         ok_json(json!({
             "ok": true,
             "proxies": lista_json,
@@ -2062,158 +2219,172 @@ async fn criar_rota(
     let res: Result<Response, ErroApi> = async {
         let q = quem_mutacao(&srv, &ident, &cred, &cab).await?;
         q.exigir_admin_aparelho()?;
-        let _chave = exigir_chave_idempotencia(&cab)?;
-        let mut c: CorpoCriarProxy = json_corpo(&corpo)?;
+        let chave = exigir_chave_idempotencia(&cab)?;
+        let resumo = crate::i2_comum::resumo_corpo_idempotencia(&srv, &corpo)?;
+        crate::i2_comum::com_idempotencia(
+            &srv,
+            q.pessoa(),
+            "POST",
+            "/api/v1/conexoes/proxies",
+            &chave,
+            &resumo,
+            || async {
+                let mut c: CorpoCriarProxy = json_corpo(&corpo)?;
 
-        let nome = c.nome.trim().to_owned();
-        if nome.is_empty() || nome.chars().count() > 80 {
-            return Err(ErroApi::invalido(
-                "Nome do proxy deve ter entre 1 e 80 caracteres.",
-            ));
-        }
-        if let Some(ref atalho) = c.url_atalho
-            && !atalho.trim().is_empty()
-        {
-            let p = parsear_url_proxy(atalho).map_err(|m| ErroApi::invalido(&m))?;
-            if c.protocolo.as_deref().is_none_or(|x| x.trim().is_empty()) {
-                c.protocolo = Some(p.protocolo.as_str().to_owned());
-            }
-            if c.host.as_deref().is_none_or(|x| x.trim().is_empty()) {
-                c.host = Some(p.host);
-            }
-            if c.porta.is_none() {
-                c.porta = Some(p.porta);
-            }
-            if c.usuario.as_deref().is_none_or(|x| x.trim().is_empty()) {
-                c.usuario = p.usuario;
-            }
-            if c.senha.as_deref().is_none_or(str::is_empty) {
-                c.senha = p.senha;
-            }
-        }
+                let nome = c.nome.trim().to_owned();
+                if nome.is_empty() || nome.chars().count() > 80 {
+                    return Err(ErroApi::invalido(
+                        "Nome do proxy deve ter entre 1 e 80 caracteres.",
+                    ));
+                }
+                if let Some(ref atalho) = c.url_atalho
+                    && !atalho.trim().is_empty()
+                {
+                    let p = parsear_url_proxy(atalho).map_err(|m| ErroApi::invalido(&m))?;
+                    if c.protocolo.as_deref().is_none_or(|x| x.trim().is_empty()) {
+                        c.protocolo = Some(p.protocolo.as_str().to_owned());
+                    }
+                    if c.host.as_deref().is_none_or(|x| x.trim().is_empty()) {
+                        c.host = Some(p.host);
+                    }
+                    if c.porta.is_none() {
+                        c.porta = Some(p.porta);
+                    }
+                    if c.usuario.as_deref().is_none_or(|x| x.trim().is_empty()) {
+                        c.usuario = p.usuario;
+                    }
+                    if c.senha.as_deref().is_none_or(str::is_empty) {
+                        c.senha = p.senha;
+                    }
+                }
 
-        let slug = match c.slug.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(s) => validar_slug_proxy(s)?,
-            None => validar_slug_proxy(&gerar_slug_de_nome(&nome))?,
-        };
-        let protocolo = ProtocoloProxy::parse(c.protocolo.as_deref().unwrap_or("socks5h"))
-            .ok_or_else(|| {
-                ErroApi::invalido("Protocolo do proxy deve ser socks5h, socks5, http ou https.")
-            })?;
-        let host = validar_host_proxy(c.host.as_deref().unwrap_or(""))
-            .map_err(|m| ErroApi::invalido(&m))?;
-        let porta = c
-            .porta
-            .filter(|p| *p >= 1)
-            .ok_or_else(|| ErroApi::invalido("Porta do proxy deve estar entre 1 e 65535."))?;
-        let usuario = validar_texto_opc(c.usuario, 128, "usuario")?;
-        let senha_cifrada = match c.senha.filter(|s| !s.is_empty()) {
-            Some(s) => Some(
-                q.nucleo
-                    .cofre
-                    .cifrar_no_escopo(&escopo_proxies(), &s)
-                    .map_err(recusa_para_erro)?,
-            ),
-            None => None,
-        };
-        let origem = match c.origem.as_deref() {
-            Some(o) if !o.trim().is_empty() => OrigemProxy::parse(o)
-                .ok_or_else(|| ErroApi::invalido("Origem do proxy inválida."))?,
-            _ => OrigemProxy::Manual,
-        };
-        let regiao = validar_texto_opc(c.regiao, 80, "regiao")?;
-        let pais = validar_pais_opc(c.pais)?;
-        let notas = validar_texto_opc(c.notas, 400, "notas")?;
-        let habilitado = c.habilitado.unwrap_or(true);
-        let permitir_agentes = c.permitir_agentes.unwrap_or(true);
-        let padrao = c.padrao.unwrap_or(false);
-        let estado_inicial = if habilitado {
-            "nao_conferido"
-        } else {
-            "desligado"
-        };
+                let slug = match c.slug.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(s) => validar_slug_proxy(s)?,
+                    None => validar_slug_proxy(&gerar_slug_de_nome(&nome))?,
+                };
+                let protocolo =
+                    ProtocoloProxy::parse(c.protocolo.as_deref().unwrap_or("socks5h"))
+                        .ok_or_else(|| {
+                            ErroApi::invalido(
+                                "Protocolo do proxy deve ser socks5h, socks5, http ou https.",
+                            )
+                        })?;
+                let host = validar_host_proxy(c.host.as_deref().unwrap_or(""))
+                    .map_err(|m| ErroApi::invalido(&m))?;
+                let porta = c.porta.filter(|p| *p >= 1).ok_or_else(|| {
+                    ErroApi::invalido("Porta do proxy deve estar entre 1 e 65535.")
+                })?;
+                let usuario = validar_texto_opc(c.usuario, 128, "usuario")?;
+                let senha_cifrada = match c.senha.filter(|s| !s.is_empty()) {
+                    Some(s) => Some(
+                        q.nucleo
+                            .cofre
+                            .cifrar_no_escopo(&escopo_proxies(), &s)
+                            .map_err(recusa_para_erro)?,
+                    ),
+                    None => None,
+                };
+                let origem = match c.origem.as_deref() {
+                    Some(o) if !o.trim().is_empty() => OrigemProxy::parse(o)
+                        .ok_or_else(|| ErroApi::invalido("Origem do proxy inválida."))?,
+                    _ => OrigemProxy::Manual,
+                };
+                let regiao = validar_texto_opc(c.regiao, 80, "regiao")?;
+                let pais = validar_pais_opc(c.pais)?;
+                let notas = validar_texto_opc(c.notas, 400, "notas")?;
+                let habilitado = c.habilitado.unwrap_or(true);
+                let permitir_agentes = c.permitir_agentes.unwrap_or(true);
+                let padrao = c.padrao.unwrap_or(false);
+                let estado_inicial = if habilitado {
+                    "nao_conferido"
+                } else {
+                    "desligado"
+                };
 
-        let pool = q.nucleo.bancos.nucleo.pool.clone();
-        let id = gerar_id_hex("px_", 12)?;
-        let agora = agora_s();
+                let pool = q.nucleo.bancos.nucleo.pool.clone();
+                let id = gerar_id_hex("px_", 12)?;
+                let agora = agora_s();
 
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| ErroApi::interno(&format!("proxies tx: {e}")))?;
-        if padrao {
-            sqlx::query("UPDATE proxies_conectados SET padrao = 0 WHERE padrao != 0")
+                let mut tx = pool
+                    .begin()
+                    .await
+                    .map_err(|e| ErroApi::interno(&format!("proxies tx: {e}")))?;
+                if padrao {
+                    sqlx::query("UPDATE proxies_conectados SET padrao = 0 WHERE padrao != 0")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| ErroApi::interno(&format!("proxies limpar padrao: {e}")))?;
+                }
+                let ins = sqlx::query(
+                    "INSERT INTO proxies_conectados \
+                     (id, slug, nome, protocolo, host, porta, usuario, senha_cifrada, origem, regiao, pais, notas, habilitado, permitir_agentes, padrao, estado, criado_por, criado_em, atualizado_em) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+                )
+                .bind(&id)
+                .bind(&slug)
+                .bind(&nome)
+                .bind(protocolo.as_str())
+                .bind(&host)
+                .bind(i64::from(porta))
+                .bind(&usuario)
+                .bind(&senha_cifrada)
+                .bind(origem.as_str())
+                .bind(&regiao)
+                .bind(&pais)
+                .bind(&notas)
+                .bind(i64::from(habilitado))
+                .bind(i64::from(permitir_agentes))
+                .bind(i64::from(padrao))
+                .bind(estado_inicial)
+                .bind(q.pessoa())
+                .bind(agora)
                 .execute(&mut *tx)
-                .await
-                .map_err(|e| ErroApi::interno(&format!("proxies limpar padrao: {e}")))?;
-        }
-        let ins = sqlx::query(
-            "INSERT INTO proxies_conectados \
-             (id, slug, nome, protocolo, host, porta, usuario, senha_cifrada, origem, regiao, pais, notas, habilitado, permitir_agentes, padrao, estado, criado_por, criado_em, atualizado_em) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
-        )
-        .bind(&id)
-        .bind(&slug)
-        .bind(&nome)
-        .bind(protocolo.as_str())
-        .bind(&host)
-        .bind(i64::from(porta))
-        .bind(&usuario)
-        .bind(&senha_cifrada)
-        .bind(origem.as_str())
-        .bind(&regiao)
-        .bind(&pais)
-        .bind(&notas)
-        .bind(i64::from(habilitado))
-        .bind(i64::from(permitir_agentes))
-        .bind(i64::from(padrao))
-        .bind(estado_inicial)
-        .bind(q.pessoa())
-        .bind(agora)
-        .execute(&mut *tx)
-        .await;
-        if let Err(e) = ins {
-            let txt = e.to_string();
-            if txt.contains("UNIQUE") {
-                return Err(ErroApi::novo(
-                    409,
-                    "proxy.slug_em_uso",
-                    "Já existe um proxy conectado com esse slug.",
-                    false,
-                ));
-            }
-            return Err(ErroApi::interno(&format!("proxies inserir: {e}")));
-        }
-        tx.commit()
-            .await
-            .map_err(|e| ErroApi::interno(&format!("proxies commit: {e}")))?;
+                .await;
+                if let Err(e) = ins {
+                    let txt = e.to_string();
+                    if txt.contains("UNIQUE") {
+                        return Err(ErroApi::novo(
+                            409,
+                            "proxy.slug_em_uso",
+                            "Já existe um proxy conectado com esse slug.",
+                            false,
+                        ));
+                    }
+                    return Err(ErroApi::interno(&format!("proxies inserir: {e}")));
+                }
+                tx.commit()
+                    .await
+                    .map_err(|e| ErroApi::interno(&format!("proxies commit: {e}")))?;
 
-        let mut reg = obter_proxy_por_id_ou_slug(&pool, &id)
-            .await?
-            .ok_or_else(|| ErroApi::interno("Proxy recém-criado não encontrado."))?;
-        let mut sonda = None;
-        if habilitado && c.testar_agora == Some(true) {
-            let s = executar_sonda_proxy(
-                &pool,
-                q.nucleo,
-                &reg,
-                q.pessoa(),
-                Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
-                &url_sonda_efetiva(),
-                false,
-            )
-            .await;
-            sonda = Some(s);
-            if let Ok(Some(atualizado)) = obter_proxy_por_id_ou_slug(&pool, &id).await {
-                reg = atualizado;
-            }
-        }
-        let body = json!({
-            "ok": true,
-            "proxy": reg.json_tela(true),
-            "sonda": sonda,
-        });
-        Ok((StatusCode::CREATED, axum::Json(body)).into_response())
+                let mut reg = obter_proxy_por_id_ou_slug(&pool, &id)
+                    .await?
+                    .ok_or_else(|| ErroApi::interno("Proxy recém-criado não encontrado."))?;
+                let mut sonda = None;
+                if habilitado && c.testar_agora == Some(true) {
+                    let s = executar_sonda_proxy(
+                        &pool,
+                        q.nucleo,
+                        &reg,
+                        q.pessoa(),
+                        Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
+                        &url_sonda_efetiva(),
+                        false,
+                    )
+                    .await;
+                    sonda = Some(s);
+                    if let Ok(Some(atualizado)) = obter_proxy_por_id_ou_slug(&pool, &id).await {
+                        reg = atualizado;
+                    }
+                }
+                let body = json!({
+                    "ok": true,
+                    "proxy": reg.json_tela(true),
+                    "sonda": sonda,
+                });
+                Ok((StatusCode::CREATED, axum::Json(body)).into_response())
+            },
+        )
+        .await
     }
     .await;
     res.unwrap_or_else(|e| e.into_response())
@@ -2541,12 +2712,14 @@ async fn fechar_tunel_rota(
 
 // ------------------------------------------------------------------ túnel loopback para agentes
 
+#[allow(clippy::too_many_arguments)]
 async fn abrir_tunel_para_agente(
     srv: &Arc<Srv>,
     nucleo: &NucleoDominio,
     reg: &RegistroProxy,
     ator: &str,
     conversa_id: Option<i64>,
+    token_externo_id: Option<&str>,
     ttl_s: i64,
     permitir_loopback_teste: bool,
 ) -> Result<Value, ErroApi> {
@@ -2613,7 +2786,9 @@ async fn abrir_tunel_para_agente(
         proxy_slug: reg.slug.clone(),
         protocolo: reg.protocolo,
         porta_local,
+        ator: ator.to_owned(),
         conversa_id,
+        token_externo_id: token_externo_id.map(str::to_owned),
         criado_em: agora,
         expira_em,
         fechar_tx,
@@ -2647,6 +2822,161 @@ async fn abrir_tunel_para_agente(
     .await;
 
     Ok(info)
+}
+
+fn tunel_pertence_ao_chamador(
+    t: &TunelProxyAtivo,
+    ator: &str,
+    conv_id: Option<i64>,
+    token_ext: Option<&str>,
+) -> bool {
+    if !t.ator.eq_ignore_ascii_case(ator) {
+        return false;
+    }
+    match (conv_id, token_ext) {
+        (Some(c), None) => t.conversa_id == Some(c) && t.token_externo_id.is_none(),
+        (None, Some(tid)) => t.conversa_id.is_none() && t.token_externo_id.as_deref() == Some(tid),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimitacaoCorpoReq {
+    Nenhum,
+    ContentLength(usize),
+    Chunked,
+}
+
+enum FaseChunkedReq {
+    Tamanho {
+        linha: Vec<u8>,
+    },
+    Dados {
+        restante: usize,
+    },
+    DadosCr,
+    DadosLf,
+    Trailers {
+        linha: Vec<u8>,
+        bytes_trailers: usize,
+    },
+    Concluido,
+}
+
+struct ParserChunkedReq {
+    fase: FaseChunkedReq,
+}
+
+impl ParserChunkedReq {
+    fn novo() -> Self {
+        Self {
+            fase: FaseChunkedReq::Tamanho { linha: Vec::new() },
+        }
+    }
+
+    fn avancar(&mut self, dados: &[u8]) -> Result<Option<usize>, String> {
+        let mut pos = 0usize;
+        while pos < dados.len() {
+            match &mut self.fase {
+                FaseChunkedReq::Tamanho { linha } => {
+                    let b = dados[pos];
+                    pos += 1;
+                    if b == b'\n' {
+                        let sem_cr = linha
+                            .strip_suffix(b"\r")
+                            .ok_or_else(|| "Linha de tamanho chunked sem CR.".to_owned())?;
+                        let txt = std::str::from_utf8(sem_cr)
+                            .map_err(|_| "Linha de tamanho chunked inválida.".to_owned())?;
+                        let hex_part = txt.split(';').next().unwrap_or("").trim();
+                        if hex_part.is_empty() || !hex_part.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            return Err("Tamanho de chunk inválido.".to_owned());
+                        }
+                        let tam = usize::from_str_radix(hex_part, 16)
+                            .map_err(|_| "Tamanho de chunk excede limite.".to_owned())?;
+                        if tam == 0 {
+                            self.fase = FaseChunkedReq::Trailers {
+                                linha: Vec::new(),
+                                bytes_trailers: 0,
+                            };
+                        } else {
+                            self.fase = FaseChunkedReq::Dados { restante: tam };
+                        }
+                    } else {
+                        if linha.len() >= 4096 {
+                            return Err("Linha de tamanho chunked muito longa.".to_owned());
+                        }
+                        linha.push(b);
+                    }
+                }
+                FaseChunkedReq::Dados { restante } => {
+                    let disp = dados.len() - pos;
+                    let tomar = (*restante).min(disp);
+                    pos += tomar;
+                    *restante -= tomar;
+                    if *restante == 0 {
+                        self.fase = FaseChunkedReq::DadosCr;
+                    }
+                }
+                FaseChunkedReq::DadosCr => {
+                    if dados[pos] != b'\r' {
+                        return Err("Chunk sem CR final.".to_owned());
+                    }
+                    pos += 1;
+                    self.fase = FaseChunkedReq::DadosLf;
+                }
+                FaseChunkedReq::DadosLf => {
+                    if dados[pos] != b'\n' {
+                        return Err("Chunk sem LF final.".to_owned());
+                    }
+                    pos += 1;
+                    self.fase = FaseChunkedReq::Tamanho { linha: Vec::new() };
+                }
+                FaseChunkedReq::Trailers {
+                    linha,
+                    bytes_trailers,
+                } => {
+                    let b = dados[pos];
+                    pos += 1;
+                    *bytes_trailers += 1;
+                    if *bytes_trailers > 16 * 1024 {
+                        return Err("Trailers chunked excedem o limite.".to_owned());
+                    }
+                    if b == b'\n' {
+                        let sem_cr = linha
+                            .strip_suffix(b"\r")
+                            .ok_or_else(|| "Trailer chunked sem CR.".to_owned())?;
+                        if sem_cr.is_empty() {
+                            self.fase = FaseChunkedReq::Concluido;
+                            return Ok(Some(pos));
+                        }
+                        let txt = std::str::from_utf8(sem_cr)
+                            .map_err(|_| "Trailer chunked não UTF-8.".to_owned())?;
+                        let Some((tk, _)) = txt.split_once(':') else {
+                            return Err("Trailer chunked malformado.".to_owned());
+                        };
+                        if tk.is_empty() || tk.bytes().any(|c| c.is_ascii_whitespace()) {
+                            return Err("Nome de trailer chunked inválido.".to_owned());
+                        }
+                        linha.clear();
+                    } else {
+                        if linha.len() >= 4096 {
+                            return Err("Linha de trailer chunked muito longa.".to_owned());
+                        }
+                        linha.push(b);
+                    }
+                }
+                FaseChunkedReq::Concluido => {
+                    return Ok(Some(pos));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+async fn responder_erro_http_local(cliente: &mut TcpStream, status_linha: &str) {
+    let msg = format!("{status_linha}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = cliente.write_all(msg.as_bytes()).await;
 }
 
 async fn atender_conexao_tunel_local(
@@ -2751,16 +3081,153 @@ async fn atender_conexao_tunel_local(
         return Ok(());
     }
 
-    // HTTP em claro: valida URL absoluta (`http://...`), conecta ao destino via proxy e repassa.
+    // HTTP em claro: valida URL absoluta (`http://...`), delimita estritamente a 1ª requisição,
+    // pina IP no upstream HTTP/HTTPS e fecha escrita antes de devolver a resposta.
+    if metodo.is_empty()
+        || !metodo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || alvo.is_empty()
+        || !versao.starts_with("HTTP/1.")
+        || partes.next().is_some()
+    {
+        responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+        return Err("Linha de requisição HTTP inválida no túnel.".to_owned());
+    }
+
     let dest = match validar_url_destino_proxy(alvo, permitir_loopback_teste).await {
         Ok(d) => d,
         Err(_) => {
-            let _ = cliente
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            responder_erro_http_local(&mut cliente, "HTTP/1.1 403 Forbidden").await;
             return Err("URL HTTP recusada por SSRF R12.".to_owned());
         }
     };
+    if dest.esquema != EsquemaHttp::Http {
+        responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+        return Err("Somente URLs http:// são permitidas fora de CONNECT no túnel.".to_owned());
+    }
+    let Some(ip) = dest.ips_resolvidos.first().copied() else {
+        responder_erro_http_local(&mut cliente, "HTTP/1.1 502 Bad Gateway").await;
+        return Err("Sem IP resolvido para destino do túnel.".to_owned());
+    };
+    let ip_hp = formatar_ip_hp(ip, dest.porta, dest.esquema);
+    let host_hdr = if dest.porta == dest.esquema.porta_padrao() {
+        if dest.host.contains(':') {
+            format!("[{}]", dest.host)
+        } else {
+            dest.host.clone()
+        }
+    } else if dest.host.contains(':') {
+        format!("[{}]:{}", dest.host, dest.porta)
+    } else {
+        format!("{}:{}", dest.host, dest.porta)
+    };
+
+    let mut cab_limpos = String::new();
+    let mut cl_visto: Option<usize> = None;
+    let mut tem_te = false;
+    let mut tem_host = false;
+    for l in linhas {
+        let Some((k, v)) = l.split_once(':') else {
+            responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+            return Err("Cabeçalho HTTP malformado no túnel.".to_owned());
+        };
+        if k.is_empty()
+            || k.bytes()
+                .any(|b| b.is_ascii_whitespace() || b < 0x21 || b == 0x7f)
+            || v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        {
+            responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+            return Err("Cabeçalho HTTP inválido no túnel.".to_owned());
+        }
+        let kl = k.trim().to_ascii_lowercase();
+        let vt = v.trim();
+        match kl.as_str() {
+            "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" => {
+                continue;
+            }
+            "content-length" => {
+                if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Content-Length inválido no túnel.".to_owned());
+                }
+                let Ok(n) = vt.parse::<usize>() else {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Content-Length fora de faixa no túnel.".to_owned());
+                };
+                if let Some(prev) = cl_visto {
+                    if prev != n {
+                        responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                        return Err("Content-Length múltiplo divergente no túnel.".to_owned());
+                    }
+                    continue;
+                }
+                cl_visto = Some(n);
+                cab_limpos.push_str(&format!("Content-Length: {n}\r\n"));
+            }
+            "transfer-encoding" => {
+                if tem_te || !vt.eq_ignore_ascii_case("chunked") {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Transfer-Encoding inválido no túnel.".to_owned());
+                }
+                tem_te = true;
+                cab_limpos.push_str("Transfer-Encoding: chunked\r\n");
+            }
+            "host" => {
+                tem_host = true;
+                cab_limpos.push_str(l);
+                cab_limpos.push_str("\r\n");
+            }
+            _ => {
+                cab_limpos.push_str(l);
+                cab_limpos.push_str("\r\n");
+            }
+        }
+    }
+    if cl_visto.is_some() && tem_te {
+        responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+        return Err("Content-Length e Transfer-Encoding simultâneos no túnel.".to_owned());
+    }
+
+    let delimitacao = if tem_te {
+        DelimitacaoCorpoReq::Chunked
+    } else if let Some(n) = cl_visto {
+        DelimitacaoCorpoReq::ContentLength(n)
+    } else {
+        DelimitacaoCorpoReq::Nenhum
+    };
+
+    let mut parser_ch = ParserChunkedReq::novo();
+    let mut ch_concluido = false;
+    match delimitacao {
+        DelimitacaoCorpoReq::Nenhum | DelimitacaoCorpoReq::ContentLength(0) => {
+            if !sobra.is_empty() {
+                responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                return Err("Bytes excedentes/pipelined rejeitados no túnel.".to_owned());
+            }
+        }
+        DelimitacaoCorpoReq::ContentLength(n) => {
+            if sobra.len() > n {
+                responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                return Err("Corpo excede Content-Length (pipeline rejeitado) no túnel.".to_owned());
+            }
+        }
+        DelimitacaoCorpoReq::Chunked => match parser_ch.avancar(sobra) {
+            Ok(Some(usados)) => {
+                if usados < sobra.len() {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Bytes extras após terminador chunked no túnel.".to_owned());
+                }
+                ch_concluido = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                return Err(e);
+            }
+        },
+    }
+
     let mut upstream = match spec.protocolo {
         ProtocoloProxy::Http | ProtocoloProxy::Https => {
             conectar_socket_proxy(spec, Duration::from_millis(TIMEOUT_CONECTAR_PROXY_MS)).await?
@@ -2778,20 +3245,19 @@ async fn atender_conexao_tunel_local(
     };
 
     let req_target = match spec.protocolo {
-        ProtocoloProxy::Http | ProtocoloProxy::Https => alvo.to_owned(),
+        ProtocoloProxy::Http | ProtocoloProxy::Https => {
+            format!("http://{ip_hp}{}", dest.caminho_e_query)
+        }
         ProtocoloProxy::Socks5 | ProtocoloProxy::Socks5h => dest.caminho_e_query.clone(),
     };
     let mut enviado = format!("{metodo} {req_target} {versao}\r\n");
-    for l in linhas {
-        if let Some((k, _)) = l.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "proxy-connection" || kl == "proxy-authorization" {
-                continue;
-            }
-        }
-        enviado.push_str(l);
+    if !tem_host {
+        enviado.push_str("Host: ");
+        enviado.push_str(&host_hdr);
         enviado.push_str("\r\n");
     }
+    enviado.push_str(&cab_limpos);
+    enviado.push_str("Connection: close\r\n");
     if matches!(spec.protocolo, ProtocoloProxy::Http | ProtocoloProxy::Https)
         && let Some(auth) = cabecalho_proxy_auth(spec.auth.as_ref())
     {
@@ -2805,9 +3271,79 @@ async fn atender_conexao_tunel_local(
         .await
         .map_err(|e| format!("Falha ao escrever no upstream do túnel: {e}"))?;
     if !sobra.is_empty() {
-        let _ = upstream.write_all(sobra).await;
+        upstream
+            .write_all(sobra)
+            .await
+            .map_err(|e| format!("Falha ao escrever corpo inicial no upstream do túnel: {e}"))?;
     }
-    let _ = copy_bidirectional(&mut cliente, &mut upstream).await;
+
+    match delimitacao {
+        DelimitacaoCorpoReq::Nenhum | DelimitacaoCorpoReq::ContentLength(0) => {}
+        DelimitacaoCorpoReq::ContentLength(n) => {
+            let mut restante = n - sobra.len();
+            let mut body_tmp = [0u8; 4096];
+            while restante > 0 {
+                let lim = restante.min(body_tmp.len());
+                let lido = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    cliente.read(&mut body_tmp[..lim]),
+                )
+                .await
+                .map_err(|_| "Timeout lendo corpo no túnel local.".to_owned())?
+                .map_err(|e| format!("Falha ao ler corpo no túnel local: {e}"))?;
+                if lido == 0 {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Corpo HTTP truncado antes de Content-Length.".to_owned());
+                }
+                upstream
+                    .write_all(&body_tmp[..lido])
+                    .await
+                    .map_err(|e| format!("Falha ao escrever corpo no upstream do túnel: {e}"))?;
+                restante -= lido;
+            }
+        }
+        DelimitacaoCorpoReq::Chunked => {
+            let mut body_tmp = [0u8; 4096];
+            while !ch_concluido {
+                let lido =
+                    tokio::time::timeout(Duration::from_secs(30), cliente.read(&mut body_tmp))
+                        .await
+                        .map_err(|_| "Timeout lendo chunked no túnel local.".to_owned())?
+                        .map_err(|e| format!("Falha ao ler chunked no túnel local: {e}"))?;
+                if lido == 0 {
+                    responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                    return Err("Corpo chunked truncado antes do terminador.".to_owned());
+                }
+                match parser_ch.avancar(&body_tmp[..lido]) {
+                    Ok(Some(usados)) => {
+                        if usados < lido {
+                            responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request")
+                                .await;
+                            return Err("Bytes extras após terminador chunked no túnel.".to_owned());
+                        }
+                        upstream
+                            .write_all(&body_tmp[..usados])
+                            .await
+                            .map_err(|e| format!("Falha ao escrever chunked no upstream: {e}"))?;
+                        ch_concluido = true;
+                    }
+                    Ok(None) => {
+                        upstream
+                            .write_all(&body_tmp[..lido])
+                            .await
+                            .map_err(|e| format!("Falha ao escrever chunked no upstream: {e}"))?;
+                    }
+                    Err(e) => {
+                        responder_erro_http_local(&mut cliente, "HTTP/1.1 400 Bad Request").await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = upstream.shutdown().await;
+    let _ = copy(&mut upstream, &mut cliente).await;
     Ok(())
 }
 
@@ -2928,6 +3464,7 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                 ctx.email.trim()
             };
             let conv_id = (ctx.conversa_id > 0).then_some(ctx.conversa_id);
+            let token_ext = ctx.externo.as_ref().map(|e| e.token_id.as_str());
             let est = estado_proxies(&srv);
             encerrar_tuneis_expirados(&est, agora_s());
 
@@ -2954,10 +3491,7 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                         .collect();
                     let tuneis_ativos: Vec<Value> = travar(&est.tuneis)
                         .values()
-                        .filter(|t| {
-                            conv_id
-                                .is_none_or(|c| t.conversa_id == Some(c) || t.conversa_id.is_none())
-                        })
+                        .filter(|t| tunel_pertence_ao_chamador(t, ator, conv_id, token_ext))
                         .map(TunelProxyAtivo::json_info)
                         .collect();
                     json!({
@@ -2972,9 +3506,18 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                     let pais = obj.get("pais").and_then(Value::as_str);
                     let todos = listar_todos_db(pool).await.map_err(erro_api_para_recusa)?;
                     let reg = escolher_proxy_para_agente(todos, alvo, pais)?;
-                    let usos = listar_usos_recentes_db(pool, Some(&reg.id), 5)
-                        .await
-                        .map_err(erro_api_para_recusa)?;
+                    let usos = listar_usos_recentes_db(
+                        pool,
+                        FiltroUsosHist {
+                            proxy_id: Some(&reg.id),
+                            atores: Some((ator, ator)),
+                            conversa: Some(conv_id),
+                            admin: false,
+                            limite: 5,
+                        },
+                    )
+                    .await
+                    .map_err(erro_api_para_recusa)?;
                     json!({
                         "ok": true,
                         "proxy": reg.json_agente(),
@@ -3071,10 +3614,7 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                     .await;
                     let lat_ms = i64::try_from(ini.elapsed().as_millis()).unwrap_or(i64::MAX);
                     let agora = agora_s();
-                    let dest_host = validar_url_destino_proxy(url_str, false)
-                        .await
-                        .ok()
-                        .map(|d| d.host);
+                    let dest_host = validar_url_sintaxe(url_str).ok().map(|v| v.host);
 
                     match resp {
                         Ok(r) => {
@@ -3133,7 +3673,11 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                             })
                         }
                         Err(e) => {
-                            let msg = mascarar_erro_proxy(&e, auth.as_ref());
+                            let msg = mascarar_erro_proxy(
+                                &e,
+                                Some((&spec.host, spec.porta)),
+                                auth.as_ref(),
+                            );
                             let _ = sqlx::query(
                                 "UPDATE proxies_conectados SET total_usos = total_usos + 1, total_falhas = total_falhas + 1, ultimo_uso_em = ?1 WHERE id = ?2",
                             )
@@ -3169,19 +3713,17 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                         .unwrap_or(TTL_TUNEL_PADRAO_S);
                     let todos = listar_todos_db(pool).await.map_err(erro_api_para_recusa)?;
                     let reg = escolher_proxy_para_agente(todos, alvo, pais)?;
-                    let info =
-                        abrir_tunel_para_agente(&srv, nucleo, &reg, ator, conv_id, ttl_s, false)
-                            .await
-                            .map_err(erro_api_para_recusa)?;
+                    let info = abrir_tunel_para_agente(
+                        &srv, nucleo, &reg, ator, conv_id, token_ext, ttl_s, false,
+                    )
+                    .await
+                    .map_err(erro_api_para_recusa)?;
                     json!({ "ok": true, "tunel": info })
                 }
                 "listar_tuneis" => {
                     let lista: Vec<Value> = travar(&est.tuneis)
                         .values()
-                        .filter(|t| {
-                            conv_id
-                                .is_none_or(|c| t.conversa_id == Some(c) || t.conversa_id.is_none())
-                        })
+                        .filter(|t| tunel_pertence_ao_chamador(t, ator, conv_id, token_ext))
                         .map(TunelProxyAtivo::json_info)
                         .collect();
                     json!({ "ok": true, "tuneis": lista })
@@ -3197,17 +3739,20 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                                 "Informe \"tunel_id\" ao chamar orq_proxies(acao=\"fechar_tunel\").",
                             )
                         })?;
-                    let rem = travar(&est.tuneis).remove(tid);
-                    match rem {
-                        Some(t) => {
-                            if let (Some(c_req), Some(c_tunel)) = (conv_id, t.conversa_id)
-                                && c_req != c_tunel
-                            {
-                                travar(&est.tuneis).insert(t.id.clone(), t);
+                    let rem = {
+                        let mut mapa = travar(&est.tuneis);
+                        match mapa.get(tid) {
+                            Some(t) if !tunel_pertence_ao_chamador(t, ator, conv_id, token_ext) => {
                                 return Err(Recusa::proibido(
-                                    "Este túnel pertence a outra conversa.",
+                                    "Este túnel pertence a outro usuário ou conversa.",
                                 ));
                             }
+                            Some(_) => mapa.remove(tid),
+                            None => None,
+                        }
+                    };
+                    match rem {
+                        Some(t) => {
                             t.encerrar();
                             json!({ "ok": true, "tunel_id": tid })
                         }
@@ -3320,11 +3865,12 @@ mod testes {
 
     #[test]
     fn parsear_url_proxy_aceita_formatos_com_e_sem_auth_e_ipv6() {
-        let a = parsear_url_proxy("socks5h://leo:s3nh4@147.15.69.225:1080").unwrap();
+        let url_a = format!("socks5h://{}:{}@198.51.100.10:1080", "usuario", "s3nh4");
+        let a = parsear_url_proxy(&url_a).unwrap();
         assert_eq!(a.protocolo, ProtocoloProxy::Socks5h);
-        assert_eq!(a.host, "147.15.69.225");
+        assert_eq!(a.host, "198.51.100.10");
         assert_eq!(a.porta, 1080);
-        assert_eq!(a.usuario.as_deref(), Some("leo"));
+        assert_eq!(a.usuario.as_deref(), Some("usuario"));
         assert_eq!(a.senha.as_deref(), Some("s3nh4"));
 
         let b = parsear_url_proxy("http://[::1]:3128").unwrap();
@@ -3361,7 +3907,7 @@ mod testes {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let _ = s.read(&mut buf).await;
-                    let corpo = r#"{"ip":"147.15.69.225"}"#;
+                    let corpo = r#"{"ip":"198.51.100.10"}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         corpo.len(),
@@ -3497,7 +4043,8 @@ mod testes {
                     let target = parts.next().unwrap_or("");
                     if method.eq_ignore_ascii_case("CONNECT") {
                         let (h, p) = target.rsplit_once(':').unwrap();
-                        let mut dest = TcpStream::connect((h, p.parse::<u16>().unwrap()))
+                        let h_clean = h.trim_start_matches('[').trim_end_matches(']');
+                        let mut dest = TcpStream::connect((h_clean, p.parse::<u16>().unwrap()))
                             .await
                             .unwrap();
                         let _ = cli
@@ -3506,14 +4053,39 @@ mod testes {
                         let _ = copy_bidirectional(&mut cli, &mut dest).await;
                     } else if let Some(rest) = target.strip_prefix("http://") {
                         let (hp, path) = rest.split_once('/').unwrap_or((rest, ""));
-                        let (h, p) = hp.rsplit_once(':').unwrap();
+                        let (h, p) = if let Some(sem_c) = hp.strip_prefix('[') {
+                            let (hi, dep) = sem_c.split_once(']').unwrap();
+                            let po = dep.strip_prefix(':').unwrap_or("80");
+                            (hi, po)
+                        } else {
+                            hp.rsplit_once(':').unwrap_or((hp, "80"))
+                        };
                         let mut dest = TcpStream::connect((h, p.parse::<u16>().unwrap()))
                             .await
                             .unwrap();
-                        let fwd = format!(
-                            "{method} /{path} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"
-                        );
+                        let mut fwd = format!("{method} /{path} HTTP/1.1\r\n");
+                        let mut tem_host = false;
+                        for hdr in &headers {
+                            let low = hdr.to_ascii_lowercase();
+                            if low.starts_with("proxy-connection:")
+                                || low.starts_with("proxy-authorization:")
+                            {
+                                continue;
+                            }
+                            if low.starts_with("host:") {
+                                tem_host = true;
+                            }
+                            fwd.push_str(hdr);
+                            fwd.push_str("\r\n");
+                        }
+                        if !tem_host {
+                            fwd.push_str(&format!("Host: {hp}\r\n"));
+                        }
+                        fwd.push_str("\r\n");
                         let _ = dest.write_all(fwd.as_bytes()).await;
+                        if buf.len() > end + 4 {
+                            let _ = dest.write_all(&buf[end + 4..]).await;
+                        }
                         let _ = copy_bidirectional(&mut cli, &mut dest).await;
                     }
                 });
@@ -3552,7 +4124,7 @@ mod testes {
         assert_eq!(r_socks.status, 200);
         assert_eq!(
             extrair_ip_saida(&r_socks.corpo).as_deref(),
-            Some("147.15.69.225")
+            Some("198.51.100.10")
         );
 
         // Senha errada é recusada e nunca vaza na mensagem de erro
@@ -3574,7 +4146,11 @@ mod testes {
         )
         .await
         .unwrap_err();
-        let mascarado = mascarar_erro_proxy(&err, spec_ruim.auth.as_ref());
+        let mascarado = mascarar_erro_proxy(
+            &err,
+            Some((&spec_ruim.host, spec_ruim.porta)),
+            spec_ruim.auth.as_ref(),
+        );
         assert!(!mascarado.contains("SENHA_SECRETA_XYZ"));
 
         // Proxy HTTP com Basic auth
@@ -3601,19 +4177,19 @@ mod testes {
         assert_eq!(r_http.status, 200);
         assert_eq!(
             extrair_ip_saida(&r_http.corpo).as_deref(),
-            Some("147.15.69.225")
+            Some("198.51.100.10")
         );
     }
 
     #[tokio::test]
     async fn tunel_loopback_encaminha_para_proxy_socks5_com_auth_e_bloqueia_ssrf() {
         let (t_port, _t_task) = subir_target_http_mock().await;
-        let (s_port, _s_task) = subir_proxy_socks5_mock(Some(("leo", "p4ss"))).await;
+        let (s_port, _s_task) = subir_proxy_socks5_mock(Some(("usuario", "p4ss"))).await;
         let spec = Arc::new(SpecProxyDial {
             protocolo: ProtocoloProxy::Socks5h,
             host: "127.0.0.1".to_owned(),
             porta: s_port,
-            auth: Some(("leo".to_owned(), Segredo::novo("p4ss"))),
+            auth: Some(("usuario".to_owned(), Segredo::novo("p4ss"))),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3656,7 +4232,7 @@ mod testes {
         assert_eq!(resp.status, 200);
         assert_eq!(
             extrair_ip_saida(&resp.corpo).as_deref(),
-            Some("147.15.69.225")
+            Some("198.51.100.10")
         );
 
         // Quando SSRF R12 está ativo (permitir_loopback_teste=false), CONNECT no túnel para 127.0.0.1 volta 403
@@ -3677,5 +4253,338 @@ mod testes {
         let n = s.read(&mut resp_b).await.unwrap();
         let txt = String::from_utf8_lossy(&resp_b[..n]);
         assert!(txt.contains("403 Forbidden"), "txt={txt}");
+    }
+
+    async fn abrir_tunel_local_teste(
+        spec: Arc<SpecProxyDial>,
+        permitir_loopback_teste: bool,
+    ) -> (u16, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((cli, _)) = listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&spec);
+                tokio::spawn(async move {
+                    let _ = atender_conexao_tunel_local(cli, &sc, permitir_loopback_teste).await;
+                });
+            }
+        });
+        (port, h)
+    }
+
+    #[tokio::test]
+    async fn tunel_http_claro_rejeita_pipeline_e_smuggling_n_s04() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let capturas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_c = Arc::clone(&capturas);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t_port = target_listener.local_addr().unwrap().port();
+        let _t_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = target_listener.accept().await else {
+                    break;
+                };
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let cap = Arc::clone(&cap_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        loop {
+                            let n = s.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                    })
+                    .await;
+                    travar(&cap).push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let (s_port, _s_task) = subir_proxy_socks5_mock(None).await;
+        let spec = Arc::new(SpecProxyDial {
+            protocolo: ProtocoloProxy::Socks5h,
+            host: "127.0.0.1".to_owned(),
+            porta: s_port,
+            auth: None,
+        });
+        let (tunel_port, _tunel_task) = abrir_tunel_local_teste(spec, true).await;
+
+        // 1. 2ª requisição pipelined no mesmo write após GET -> 400 e zero hits no target
+        let mut s1 = TcpStream::connect(("127.0.0.1", tunel_port)).await.unwrap();
+        let req_pipe = format!(
+            "GET http://127.0.0.1:{t_port}/a HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\n\r\nGET http://127.0.0.1:{t_port}/b HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\n\r\n"
+        );
+        s1.write_all(req_pipe.as_bytes()).await.unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&out1).starts_with("HTTP/1.1 400 Bad Request"),
+            "resp={}",
+            String::from_utf8_lossy(&out1)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Content-Length + Transfer-Encoding simultâneos -> 400
+        let mut s2 = TcpStream::connect(("127.0.0.1", tunel_port)).await.unwrap();
+        let req_cl_te = format!(
+            "POST http://127.0.0.1:{t_port}/a HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        );
+        s2.write_all(req_cl_te.as_bytes()).await.unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        assert!(String::from_utf8_lossy(&out2).starts_with("HTTP/1.1 400 Bad Request"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 3. Content-Length múltiplo divergente -> 400
+        let mut s3 = TcpStream::connect(("127.0.0.1", tunel_port)).await.unwrap();
+        let req_cl_div = format!(
+            "POST http://127.0.0.1:{t_port}/a HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd"
+        );
+        s3.write_all(req_cl_div.as_bytes()).await.unwrap();
+        let mut out3 = Vec::new();
+        s3.read_to_end(&mut out3).await.unwrap();
+        assert!(String::from_utf8_lossy(&out3).starts_with("HTTP/1.1 400 Bad Request"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 4. Chunked com bytes extras de pipeline após 0\r\n\r\n -> 400
+        let mut s4 = TcpStream::connect(("127.0.0.1", tunel_port)).await.unwrap();
+        let req_ch_pipe = format!(
+            "POST http://127.0.0.1:{t_port}/a HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET http://127.0.0.1:{t_port}/smuggled HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\n\r\n"
+        );
+        s4.write_all(req_ch_pipe.as_bytes()).await.unwrap();
+        let mut out4 = Vec::new();
+        s4.read_to_end(&mut out4).await.unwrap();
+        assert!(String::from_utf8_lossy(&out4).starts_with("HTTP/1.1 400 Bad Request"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 5. Requisição válida remove Connection/Keep-Alive, injeta Connection: close e ignora 2ª req tardia
+        let mut s5 = TcpStream::connect(("127.0.0.1", tunel_port)).await.unwrap();
+        let req_ok = format!(
+            "POST http://127.0.0.1:{t_port}/um HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        s5.write_all(req_ok.as_bytes()).await.unwrap();
+        let mut out5 = Vec::new();
+        s5.read_to_end(&mut out5).await.unwrap();
+        assert!(String::from_utf8_lossy(&out5).starts_with("HTTP/1.1 200 OK"));
+        let _ = s5
+            .write_all(
+                format!("GET http://127.0.0.1:{t_port}/dois HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let cap_um = travar(&capturas)[0].clone();
+        assert!(!cap_um.to_ascii_lowercase().contains("keep-alive"));
+        assert!(cap_um.contains("Connection: close\r\n"));
+        assert!(cap_um.ends_with("hello"));
+    }
+
+    #[tokio::test]
+    async fn dns_pinning_socks5h_e_http_connect_e_absolute_uri_n_s05() {
+        // 1. SOCKS5h recebe ATYP=0x01 (IP pinado), nunca ATYP=0x03 (domínio)
+        let atyp_visto = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let atyp_c = Arc::clone(&atyp_visto);
+        let s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s_port = s_listener.local_addr().unwrap().port();
+        let _s_task = tokio::spawn(async move {
+            let Ok((mut cli, _)) = s_listener.accept().await else {
+                return;
+            };
+            let mut h = [0u8; 3];
+            let _ = cli.read_exact(&mut h).await;
+            let _ = cli.write_all(&[0x05, 0x00]).await;
+            let mut req = [0u8; 4];
+            let _ = cli.read_exact(&mut req).await;
+            travar(&atyp_c).push(req[3]);
+            if req[3] == 0x01 {
+                let mut b = [0u8; 6];
+                let _ = cli.read_exact(&mut b).await;
+            }
+            let _ = cli
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await;
+        });
+
+        let spec_s5h = SpecProxyDial {
+            protocolo: ProtocoloProxy::Socks5h,
+            host: "127.0.0.1".to_owned(),
+            porta: s_port,
+            auth: None,
+        };
+        let ip_pin = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let _ = conectar_tunel_via_proxy(
+            &spec_s5h,
+            "exemplo.invalid",
+            &[ip_pin],
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(travar(&atyp_visto).as_slice(), &[0x01]);
+
+        // Falha fechado quando lista de IPs está vazia
+        let err_vazio = conectar_tunel_via_proxy(
+            &spec_s5h,
+            "exemplo.invalid",
+            &[],
+            443,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(err_vazio.is_err());
+
+        // 2. Proxy HTTP CONNECT recebe CONNECT <ip>:<porta> (IPv4 e IPv6 com colchetes únicos)
+        let connects = Arc::new(Mutex::new(Vec::<String>::new()));
+        let conn_c = Arc::clone(&connects);
+        let h_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_port = h_listener.local_addr().unwrap().port();
+        let _h_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut cli, _)) = h_listener.accept().await else {
+                    break;
+                };
+                let cc = Arc::clone(&conn_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = cli.read(&mut buf).await.unwrap_or(0);
+                    let linha = String::from_utf8_lossy(&buf[..n])
+                        .split("\r\n")
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    travar(&cc).push(linha);
+                    let _ = cli
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let spec_http = SpecProxyDial {
+            protocolo: ProtocoloProxy::Http,
+            host: "127.0.0.1".to_owned(),
+            porta: h_port,
+            auth: None,
+        };
+        let _ = conectar_tunel_via_proxy(
+            &spec_http,
+            "exemplo.invalid",
+            &[ip_pin],
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let ip6 = "::1".parse::<IpAddr>().unwrap();
+        let _ = conectar_tunel_via_proxy(
+            &spec_http,
+            "exemplo.invalid",
+            &[ip6],
+            8443,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let vista = travar(&connects).clone();
+        assert!(
+            vista
+                .iter()
+                .any(|l| l.starts_with("CONNECT 198.51.100.42:443 "))
+        );
+        assert!(vista.iter().any(|l| l.starts_with("CONNECT [::1]:8443 ")));
+
+        // 3. HTTP em claro via proxy HTTP usa absolute-URI com IP pinado mantendo Host original
+        let req_recebida = Arc::new(Mutex::new(String::new()));
+        let req_c = Arc::clone(&req_recebida);
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_port = p_listener.local_addr().unwrap().port();
+        let _p_task = tokio::spawn(async move {
+            let Ok((mut cli, _)) = p_listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let n = cli.read(&mut buf).await.unwrap_or(0);
+            *travar(&req_c) = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let spec_pin_http = SpecProxyDial {
+            protocolo: ProtocoloProxy::Http,
+            host: "127.0.0.1".to_owned(),
+            porta: p_port,
+            auth: None,
+        };
+        let r = requisitar_via_proxy(
+            &spec_pin_http,
+            PedidoProxy {
+                url_inicial: "http://localhost:8080/caminho?x=1",
+                metodo: "GET",
+                cabecalhos: &[],
+                corpo: None,
+                max_bytes: 4096,
+                timeout: Duration::from_secs(3),
+                permitir_loopback_teste: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        let bruto = travar(&req_recebida).clone();
+        assert!(
+            bruto.starts_with("GET http://127.0.0.1:8080/caminho?x=1 HTTP/1.1\r\n")
+                || bruto.starts_with("GET http://[::1]:8080/caminho?x=1 HTTP/1.1\r\n"),
+            "bruto={bruto}"
+        );
+        assert!(bruto.contains("Host: localhost:8080\r\n"), "bruto={bruto}");
+    }
+
+    #[tokio::test]
+    async fn mascaramento_erros_proxy_nao_expoe_host_porta_usuario_ou_os_n_s16() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta_fechada = l.local_addr().unwrap().port();
+        drop(l);
+        let spec = SpecProxyDial {
+            protocolo: ProtocoloProxy::Socks5h,
+            host: "127.0.0.1".to_owned(),
+            porta: porta_fechada,
+            auth: Some(("usuario_privado".to_owned(), Segredo::novo("SEG_XYZ"))),
+        };
+        let err = conectar_socket_proxy(&spec, Duration::from_secs(1))
+            .await
+            .err()
+            .unwrap();
+        assert!(!err.contains("127.0.0.1"), "err={err}");
+        assert!(!err.contains(&porta_fechada.to_string()), "err={err}");
+        assert!(!err.contains("os error"), "err={err}");
+
+        let msg_bruta = "Falha TCP ao conectar no proxy [198.51.100.10]:1080 usuario_privado SEG_XYZ (os error 111)";
+        let limpo = mascarar_erro_proxy(
+            msg_bruta,
+            Some(("198.51.100.10", 1080)),
+            Some(&("usuario_privado".to_owned(), Segredo::novo("SEG_XYZ"))),
+        );
+        assert!(!limpo.contains("198.51.100.10"), "limpo={limpo}");
+        assert!(!limpo.contains("1080"), "limpo={limpo}");
+        assert!(!limpo.contains("usuario_privado"), "limpo={limpo}");
+        assert!(!limpo.contains("SEG_XYZ"), "limpo={limpo}");
+        assert!(!limpo.contains("os error"), "limpo={limpo}");
+        assert!(limpo.contains("[proxy]"), "limpo={limpo}");
     }
 }

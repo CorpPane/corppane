@@ -122,6 +122,7 @@ pub mod m1_midias;
 pub mod m1_primeira_entrada;
 pub mod m1_push;
 pub mod mcp_externo;
+pub mod modelos_descoberta;
 pub mod modo_reconciliar;
 pub mod n3a_por_ti;
 pub mod navegador;

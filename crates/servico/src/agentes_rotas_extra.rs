@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
@@ -3058,8 +3058,8 @@ async fn reconstruir_consumo_diario_de_sessoes(srv: &Srv) {
         custo_micros: i64,
     }
 
-    let mut diarios: HashMap<(String, String, String, String, String, String, String), RecAcum> =
-        HashMap::new();
+    type ChaveDiaria = (String, String, String, String, String, String, String);
+    let mut diarios: HashMap<ChaveDiaria, RecAcum> = HashMap::new();
     let mut por_origem: HashMap<(String, String, String, String, String), RecAcum> = HashMap::new();
     let mut dias_reconstruidos: HashSet<(String, String)> = HashSet::new();
 
@@ -4341,4 +4341,55 @@ pub async fn trocar_conta_sessao(
         &resp,
     );
     Ok(json_resp(StatusCode::OK, resp))
+}
+
+// =========================================================================
+// 29. Handler de listagem de modelos dinâmicos da equipe (Lyber / DeepSeek harness)
+//     Observação: a rota HTTP `GET /api/v1/equipe/modelos` requer registro em
+//     `api_v1.rs` + `docs/api-v1.schema.json` (fora do escopo exclusivo atual).
+// =========================================================================
+
+pub async fn listar_modelos_equipe(
+    State(srv): State<Arc<Srv>>,
+    _h: HeaderMap,
+    Query(qs): Query<HashMap<String, String>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+) -> R {
+    let a = ident.ator()?;
+    let _ctx = exigir_pessoa_completa(&srv, &a, &cred, false, false, false).await?;
+
+    let flag_true = |k: &str| {
+        qs.get(k)
+            .map(|v| v.trim())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    };
+    let forcar = flag_true("sincronizar") || flag_true("forcar");
+
+    let lyber_modelos =
+        crate::modelos_descoberta::listar_modelos_lyber_com_sync(&srv, forcar).await?;
+    let itens: Vec<Value> = lyber_modelos
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "nome": m.nome,
+                "provedor": "lyber",
+                "harness": "opencode",
+                "badge": "Lyber · DeepSeek Harness",
+                "contexto": m.contexto,
+                "atualizado_em": m.atualizado_em,
+                "dinamico": true,
+            })
+        })
+        .collect();
+
+    Ok(json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "modelos": itens,
+            "lyber": itens,
+        }),
+    ))
 }

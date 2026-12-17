@@ -788,13 +788,7 @@ async fn executar_orq_envio_interno(
     conector: Arc<dyn ConectorTcpGit>,
     permitir_http_teste: bool,
 ) -> Result<ResultadoOrqEnvio, Recusa> {
-    let dot_git = raiz_area.join(".git");
-    if !dot_git.exists() {
-        return Err(Recusa::conflito(
-            "A pasta da área não é um repositório Git inicializado.",
-        ));
-    }
-    let git_dir = resolver_git_dir(raiz_area, &dot_git).await;
+    let git_dir = validar_repositorio_git_seguro(raiz_area)?;
     // 1. Detecta estados intermediários (C5-24.2.1)
     for marcador in [
         "MERGE_HEAD",
@@ -1118,19 +1112,70 @@ async fn executar_orq_envio_interno(
     })
 }
 
-async fn resolver_git_dir(raiz_area: &Path, dot_git: &Path) -> std::path::PathBuf {
-    if dot_git.is_dir() {
-        return dot_git.to_path_buf();
+fn validar_repositorio_git_seguro(raiz_area: &Path) -> Result<std::path::PathBuf, Recusa> {
+    let dot_git = raiz_area.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Recusa::conflito(
+                "A pasta da área não é um repositório Git inicializado.",
+            ));
+        }
+        Err(e) => {
+            return Err(Recusa::proibido(format!(
+                "Não foi possível inspecionar .git da área: {e}"
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Recusa::proibido(
+            "Diretório .git inválido (symlink ou arquivo não permitido).",
+        ));
     }
-    if let Ok(out) =
-        rodar_git_confinado(raiz_area, &["rev-parse", "--absolute-git-dir"], None, None).await
+    if std::fs::symlink_metadata(dot_git.join("commondir")).is_ok() {
+        return Err(Recusa::proibido(
+            "Repositório com .git/commondir não é permitido.",
+        ));
+    }
+    let info_dir = dot_git.join("objects").join("info");
+    if std::fs::symlink_metadata(info_dir.join("alternates")).is_ok()
+        || std::fs::symlink_metadata(info_dir.join("http-alternates")).is_ok()
     {
-        let t = out.trim();
-        if !t.is_empty() {
-            return std::path::PathBuf::from(t);
+        return Err(Recusa::proibido(
+            "Repositório com alternates em .git/objects/info não é permitido.",
+        ));
+    }
+    let cfg_path = dot_git.join("config");
+    match std::fs::symlink_metadata(&cfg_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err(Recusa::proibido(
+                    "Arquivo .git/config inválido (symlink ou não regular).",
+                ));
+            }
+            if m.len() > 1024 * 1024 {
+                return Err(Recusa::proibido(
+                    "Arquivo .git/config excede o tamanho máximo permitido.",
+                ));
+            }
+            let bytes = std::fs::read(&cfg_path)
+                .map_err(|e| Recusa::proibido(format!("Falha ao ler .git/config: {e}")))?;
+            let texto = String::from_utf8_lossy(&bytes);
+            let insp = nucleo_arquivos_eventos::c5::versoes::inspecionar_git_config(&texto);
+            if insp.recusado {
+                return Err(Recusa::proibido(insp.aviso_seguranca.unwrap_or_else(
+                    || "Configuração Git insegura em .git/config recusada.".to_owned(),
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Recusa::proibido(format!(
+                "Não foi possível inspecionar .git/config: {e}"
+            )));
         }
     }
-    dot_git.to_path_buf()
+    Ok(dot_git)
 }
 
 async fn resolver_e_validar_remoto_git(
@@ -1414,6 +1459,11 @@ async fn rodar_git_confinado(
     extra_http_header: Option<&str>,
     http_proxy: Option<ProxyGit<'_>>,
 ) -> Result<String, Recusa> {
+    let mut flag_git_dir = std::ffi::OsString::from("--git-dir=");
+    flag_git_dir.push(dir.join(".git"));
+    let mut flag_work_tree = std::ffi::OsString::from("--work-tree=");
+    flag_work_tree.push(dir);
+
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
         .env_remove("HTTP_PROXY")
@@ -1430,6 +1480,7 @@ async fn rodar_git_confinado(
         .env("GIT_ASKPASS", "/bin/false")
         .env("SSH_ASKPASS", "/bin/false")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env(
             "GIT_ALLOW_PROTOCOL",
             match http_proxy {
@@ -1437,35 +1488,46 @@ async fn rodar_git_confinado(
                 Some(_) => "https",
                 None => "none",
             },
-        )
-        .args([
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.editor=/bin/false",
-            "-c",
-            "core.sshCommand=/bin/false",
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
-            "credential.helper=",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "http.sslVerify=true",
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "protocol.file.allow=never",
-            "-c",
-            "diff.external=",
-        ]);
+        );
+    if let Some(pai) = dir.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", pai);
+    }
+    cmd.arg(flag_git_dir).arg(flag_work_tree).args([
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.editor=/bin/false",
+        "-c",
+        "core.sshCommand=/bin/false",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "core.alternateRefsCommand=",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.cookieFile=",
+        "-c",
+        "http.sslVerify=true",
+        "-c",
+        "gpg.program=",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "diff.external=",
+    ]);
     if let Some(proxy) = http_proxy {
         cmd.arg("-c").arg(format!("http.proxy={}", proxy.url));
     } else {

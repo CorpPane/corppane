@@ -2865,3 +2865,70 @@ fn r3_r2_2_update_ref_symbolic_ref_e_pull_precedencia_ultima_flag() {
         OperacaoHistoricoGit::NormalNaoDestrutiva
     );
 }
+
+#[test]
+fn git_config_http_estrito_e_sobrescritas_cli() {
+    // S1: qualquer diretiva dentro de [http "<url>"] é recusada.
+    let com_sub = "[http \"https://atacante.invalid\"]\n\tsslVerify = false\n";
+    let res_sub = inspecionar_git_config(com_sub);
+    assert!(
+        res_sub.recusado,
+        "subseção [http \"...\"] deve ser recusada"
+    );
+    assert!(!res_sub.seguro_para_executar);
+
+    let com_sub_ok = "[http \"https://github.com\"]\n\tpostBuffer = 524288000\n";
+    let res_sub_ok = inspecionar_git_config(com_sub_ok);
+    assert!(
+        res_sub_ok.recusado,
+        "qualquer diretiva em [http \"<url>\"] deve ser recusada"
+    );
+
+    // S1: http.sslVerify usa allowlist estrita ("true", "yes", "on", "1").
+    for bom in ["true", "yes", "on", "1", "TRUE"] {
+        let cfg = format!("[http]\n\tsslVerify = {bom}\n");
+        let r = inspecionar_git_config(&cfg);
+        assert!(
+            !r.recusado && r.seguro_para_executar,
+            "sslVerify={bom} deveria ser aceito: {:?}",
+            r.aviso_seguranca
+        );
+    }
+    for ruim in ["false", "0", "no", "off", "talvez", ""] {
+        let cfg = format!("[http]\n\tsslVerify = {ruim}\n");
+        let r = inspecionar_git_config(&cfg);
+        assert!(
+            r.recusado && !r.seguro_para_executar,
+            "sslVerify={ruim:?} deveria ser recusado"
+        );
+    }
+
+    // S1: chaves http perigosas recusadas no bloco [http] global.
+    for chave in [
+        "followRedirects = true",
+        "cookieFile = /tmp/cookies.txt",
+        "sslCAInfo = /tmp/ca.pem",
+        "sslCAPath = /tmp/certs",
+        "sslCert = /tmp/client.crt",
+        "sslKey = /tmp/client.key",
+        "sslBackend = openssl",
+        "schannelCheckRevoke = false",
+        "pinnedPubKey = sha256//abc",
+    ] {
+        let cfg = format!("[http]\n\t{chave}\n");
+        let r = inspecionar_git_config(&cfg);
+        assert!(
+            r.recusado && !r.seguro_para_executar,
+            "http.{chave} deveria ser recusado"
+        );
+    }
+
+    // S1: sobrescritas CLI base neutralizam followRedirects e cookieFile.
+    let flags = sobrescritas_cli_git_base();
+    assert!(
+        flags
+            .windows(2)
+            .any(|w| w == ["-c", "http.followRedirects=false"])
+    );
+    assert!(flags.windows(2).any(|w| w == ["-c", "http.cookieFile="]));
+}

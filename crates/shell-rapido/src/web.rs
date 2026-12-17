@@ -390,12 +390,7 @@ pub async fn executar_fetch(
 }
 
 /// Helper para popular o cache diretamente em testes offline determinísticos.
-pub fn semear_cache_para_teste(
-    cache: &CacheWeb,
-    url: &str,
-    content_type: &str,
-    corpo_bruto: &str,
-) {
+pub fn semear_cache_para_teste(cache: &CacheWeb, url: &str, content_type: &str, corpo_bruto: &str) {
     let (tipo, canonico) = preparar_documento_canonico(content_type, corpo_bruto);
     cache.salvar(
         url,
@@ -447,11 +442,8 @@ mod tests {
         let html = "<h1>Manual</h1><h2>Auth</h2><p>Use Bearer token.</p><h2>Limites</h2><p>Teto de 8800 bytes.</p>";
         semear_cache_para_teste(&cache, url, "text/html", html);
 
-        let opc = parsear_args_fetch(&[
-            "--section".to_owned(),
-            "Limites".to_owned(),
-            url.to_owned(),
-        ]);
+        let opc =
+            parsear_args_fetch(&["--section".to_owned(), "Limites".to_owned(), url.to_owned()]);
         assert!(opc.is_ok());
         let Ok(opc) = opc else { return };
 

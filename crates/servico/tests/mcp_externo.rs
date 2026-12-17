@@ -1047,3 +1047,392 @@ async fn token_externo_nunca_emite_origem_como_pessoa() {
         assert_eq!(orig, "colega");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onda3_seguranca_mcp_externo_ns01_ns02_ns03_ns14_ns15_ns18_ns10_ns13() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let t = servico::nucleo::agora_ms();
+
+    let soquete = cli::caminho_soquete(amb.srv.cfg.pasta_dados.as_path());
+    let criar_tok = |nome: &str, escopos: Vec<&str>| {
+        let auth_ana = auth_ana.clone();
+        let porta = amb.porta;
+        let soq = soquete.to_string_lossy().into_owned();
+        let soquete = soquete.clone();
+        let nome = nome.to_owned();
+        let usa_cli = escopos.contains(&"execucao");
+        let escopos_csv = escopos.join(",");
+        let escopos: Vec<String> = escopos.into_iter().map(str::to_owned).collect();
+        async move {
+            if usa_cli {
+                let ped = cli::montar_pedido(
+                    &cli::parsear_args(&[
+                        "mcp-token".to_owned(),
+                        "criar".to_owned(),
+                        "--soquete".to_owned(),
+                        soq,
+                        "--pessoa".to_owned(),
+                        ANA.to_owned(),
+                        "--nome".to_owned(),
+                        nome.clone(),
+                        "--area".to_owned(),
+                        "trabalho".to_owned(),
+                        "--escopos".to_owned(),
+                        escopos_csv,
+                    ])
+                    .unwrap(),
+                );
+                let resp = cli::pedir(&soquete, &ped).await.unwrap();
+                assert_eq!(resp["ok"], true, "criar token {nome}: {resp:?}");
+                return format!("Bearer {}", resp["resultado"]["token"].as_str().unwrap());
+            }
+            let r = http_req(
+                porta,
+                "POST",
+                "/api/v1/mcp/tokens",
+                &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+                Some(&json!({
+                    "nome": nome,
+                    "area_id": "trabalho",
+                    "escopos": escopos
+                })),
+            )
+            .await;
+            assert_eq!(r.status, 201, "criar token {nome}: {:?}", r.json);
+            format!("Bearer {}", r.json["token"].as_str().unwrap())
+        }
+    };
+
+    let auth_exec = criar_tok("Só Execução", vec!["execucao"]).await;
+    let auth_leitura_ideias = criar_tok("Leitura Ideias", vec!["leitura"]).await;
+    let auth_leitura_proxies = criar_tok("Leitura Proxies", vec!["leitura"]).await;
+
+    // N-S15: initialize com protocolVersion desconhecido cai para 2025-06-18
+    let r_init = http_req(
+        amb.porta,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_leitura_ideias)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "1999-01-01" }
+        })),
+    )
+    .await;
+    assert_eq!(r_init.status, 200);
+    assert_eq!(r_init.json["result"]["protocolVersion"], "2025-06-18");
+
+    // N-S14: orq_ideias(listar) e orq_ideias(contexto) em token novo sem âncora prévia
+    let r_ideias_listar = http_req(
+        amb.porta,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_leitura_ideias)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "orq_ideias", "arguments": { "acao": "listar" } }
+        })),
+    )
+    .await;
+    assert_eq!(r_ideias_listar.status, 200);
+    assert_ne!(
+        r_ideias_listar.json["result"]["isError"], true,
+        "orq_ideias(listar) falhou: {:?}",
+        r_ideias_listar.json
+    );
+
+    let r_ideias_ctx = http_req(
+        amb.porta,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_leitura_ideias)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "orq_ideias", "arguments": { "acao": "contexto" } }
+        })),
+    )
+    .await;
+    assert_eq!(r_ideias_ctx.status, 200);
+    assert_ne!(r_ideias_ctx.json["result"]["isError"], true);
+    let txt_ctx = r_ideias_ctx.json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        txt_ctx.contains("\"trabalho\""),
+        "esperava trabalho: {txt_ctx}"
+    );
+    assert!(
+        !txt_ctx.contains("\"privada\""),
+        "área privada vazou no contexto de ideias: {txt_ctx}"
+    );
+
+    // N-S18: orq_proxies ações válidas em token novo sem âncora + recusa de ação vazia/execucao sem escopo
+    let r_px_seed = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-mcp-ext-px-seed"),
+        ],
+        Some(&json!({
+            "nome": "Proxy MCP Ext",
+            "slug": "px-mcp-ext",
+            "protocolo": "socks5h",
+            "host": "198.51.100.77",
+            "porta": 1080,
+            "permitir_agentes": true,
+            "testar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_px_seed.status, 201, "{:?}", r_px_seed.json);
+    for (id, acao) in [(4, "listar"), (5, "status"), (6, "listar_tuneis")] {
+        let r_px = http_req(
+            amb.porta,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_leitura_proxies)],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "orq_proxies", "arguments": { "acao": acao } }
+            })),
+        )
+        .await;
+        assert_eq!(r_px.status, 200);
+        assert_ne!(
+            r_px.json["result"]["isError"], true,
+            "orq_proxies({acao}) falhou: {:?}",
+            r_px.json
+        );
+    }
+    for (id, args_px) in [
+        (7, json!({})),
+        (8, json!({ "acao": "testar" })),
+        (9, json!({ "acao": "desconhecida" })),
+    ] {
+        let r_px_neg = http_req(
+            amb.porta,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_leitura_proxies)],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "orq_proxies", "arguments": args_px }
+            })),
+        )
+        .await;
+        assert_eq!(r_px_neg.status, 200);
+        assert_eq!(
+            r_px_neg.json["result"]["isError"], true,
+            "esperava 403 para {args_px}: {:?}",
+            r_px_neg.json
+        );
+    }
+
+    // N-S01: token só `execucao` barrado no orq_codigo ao chamar leitura/conhecimento/conectores/cofre
+    for (id, script) in [
+        (10, "return await orq.equipe();"),
+        (
+            11,
+            "return await orq.memoria.salvar({ escopo: 'global', tipo: 'fato', titulo: 'x', conteudo: 'y' });",
+        ),
+        (12, "return await conectores.listar();"),
+        (
+            13,
+            "return await orq.http({ url: 'https://exemplo.invalid/a', chave: 'k' });",
+        ),
+    ] {
+        let r_cod = http_req(
+            amb.porta,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_exec)],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "orq_codigo",
+                    "arguments": { "codigo": script }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_cod.status, 200);
+        assert_eq!(
+            r_cod.json["result"]["isError"], true,
+            "script '{script}' deveria ter sido barrado em token só execucao: {:?}",
+            r_cod.json
+        );
+    }
+
+    // N-S02: memórias em_disputa cross-area filtradas em orq_equipe
+    sqlx::query(
+        "INSERT INTO memorias (escopo, escopo_id, tipo, titulo, conteudo, estado, area_id, criado_em, atualizado_em) \
+         VALUES ('global', '', 'regra', 'Disputa Trabalho', 'conteudo trab', 'em_disputa', 'trabalho', ?1, ?1)",
+    )
+    .bind(t)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO memorias (escopo, escopo_id, tipo, titulo, conteudo, estado, area_id, criado_em, atualizado_em) \
+         VALUES ('global', '', 'regra', 'Disputa Privada', 'conteudo priv', 'em_disputa', 'privada', ?1, ?1)",
+    )
+    .bind(t)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let r_eq = http_req(
+        amb.porta,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_leitura_ideias)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "orq_equipe", "arguments": {} }
+        })),
+    )
+    .await;
+    assert_eq!(r_eq.status, 200);
+    assert_ne!(r_eq.json["result"]["isError"], true, "{:?}", r_eq.json);
+    let txt_eq = r_eq.json["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        txt_eq.contains("Disputa Trabalho"),
+        "falta disputa da área: {txt_eq}"
+    );
+    assert!(
+        !txt_eq.contains("Disputa Privada"),
+        "vazou disputa da área privada em orq_equipe: {txt_eq}"
+    );
+
+    // N-S03: orq_fiscal_subidas só retorna conversas/entregas da área do token
+    let conv_trab_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, criado_em, atualizado_em) \
+         VALUES (?1, 'claude', 'ses-fisc-trab', 'Conv Trab', 'trabalho', 'trabalho', 'ativa', 1, ?2, 'trabalhando', ?3, ?3) \
+         RETURNING id",
+    )
+    .bind(ANA_EMAIL)
+    .bind(&amb.pasta_trabalho)
+    .bind(t - 3_600_000)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    let conv_priv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, criado_em, atualizado_em) \
+         VALUES (?1, 'claude', 'ses-fisc-priv', 'Conv Priv', 'privada', 'privada', 'ativa', 1, ?2, 'trabalhando', ?3, ?3) \
+         RETURNING id",
+    )
+    .bind(ANA_EMAIL)
+    .bind(&amb.pasta_trabalho)
+    .bind(t - 3_600_000)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, alvo, sobe, estado, criado_em, atualizado_em) \
+         VALUES (?1, ?2, 'prod-trab', 'r', 'b', '1234567', 'm', 'main', 'release', 'pronta', ?3, ?3)",
+    )
+    .bind(ANA_EMAIL)
+    .bind(conv_trab_id)
+    .bind(t - 3_600_000)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, alvo, sobe, estado, criado_em, atualizado_em) \
+         VALUES (?1, ?2, 'prod-priv', 'r', 'b', '1234567', 'm', 'main', 'release', 'pronta', ?3, ?3)",
+    )
+    .bind(ANA_EMAIL)
+    .bind(conv_priv_id)
+    .bind(t - 3_600_000)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let r_fisc = http_req(
+        amb.porta,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_leitura_ideias)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "orq_fiscal_subidas", "arguments": { "acao": "diagnosticar" } }
+        })),
+    )
+    .await;
+    assert_eq!(r_fisc.status, 200);
+    assert_ne!(r_fisc.json["result"]["isError"], true, "{:?}", r_fisc.json);
+    let txt_fisc = r_fisc.json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let diag: Value = serde_json::from_str(txt_fisc).unwrap();
+    assert_eq!(
+        diag["total_abertas"], 1,
+        "esperava só 1 entrega aberta: {diag}"
+    );
+    assert!(
+        txt_fisc.contains("prod-trab"),
+        "faltou prod-trab: {txt_fisc}"
+    );
+    assert!(
+        !txt_fisc.contains("prod-priv"),
+        "vazou entrega da área privada em orq_fiscal_subidas: {txt_fisc}"
+    );
+
+    // N-S10 / N-S13: pc_tela: em rodar e dimensões fora do teto recusadas no servidor
+    for (id, desk_args) in [
+        (
+            16,
+            json!({ "acao": "rodar", "comando": "pc_tela:{\"operacao\":\"capturar\"}" }),
+        ),
+        (
+            17,
+            json!({ "acao": "tela", "operacao": "capturar", "largura": 9000 }),
+        ),
+        (
+            18,
+            json!({ "acao": "tela", "operacao": "capturar", "altura": 5000 }),
+        ),
+    ] {
+        let r_desk = http_req(
+            amb.porta,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_exec)],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "orq_desktop", "arguments": desk_args }
+            })),
+        )
+        .await;
+        assert_eq!(r_desk.status, 200);
+        assert_eq!(
+            r_desk.json["result"]["isError"], true,
+            "esperava recusa em orq_desktop({desk_args}): {:?}",
+            r_desk.json
+        );
+    }
+}

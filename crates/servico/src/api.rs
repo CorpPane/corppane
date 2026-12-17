@@ -882,6 +882,47 @@ pub(crate) async fn eu(
 
 // ------------------------------------------------------------ pareamento
 
+/// M14: impede que conta `so_apps` (ou ator com escopo `so_apps`) acesse pareamento e gestão de nós.
+async fn exigir_nao_so_apps(srv: &Srv, ator: &Ator) -> Result<(), ErroApi> {
+    if ator.tem_escopo("so_apps") {
+        return Err(ErroApi::novo(
+            403,
+            "acesso.somente_apps",
+            "Conta só de apps não tem acesso a pareamento e gestão de nós.",
+            false,
+        ));
+    }
+    let pessoa_norm = ator.pessoa.trim().to_ascii_lowercase();
+    let conta: Option<(String, String)> = sqlx::query_as(
+        "SELECT escopo_acesso, estado FROM auth_contas \
+          WHERE lower(pessoa) = ?1 OR lower(email) = ?1 LIMIT 1",
+    )
+    .bind(&pessoa_norm)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler auth_contas: {e}")))?;
+    match conta {
+        Some((escopo, _)) if escopo == "so_apps" => Err(ErroApi::novo(
+            403,
+            "acesso.somente_apps",
+            "Conta só de apps não tem acesso a pareamento e gestão de nós.",
+            false,
+        )),
+        Some((escopo, estado))
+            if escopo == "completo"
+                && (estado == "ativa"
+                    || (estado == "convite_pendente"
+                        && srv.cfg.token_pessoa_teste_permitido())) =>
+        {
+            Ok(())
+        }
+        Some((_, estado)) if estado != "ativa" => Err(ErroApi::proibido("Conta sem acesso ativo.")),
+        Some(_) => Err(ErroApi::proibido("Esta rota exige acesso completo.")),
+        None if !ator.humano() || srv.cfg.token_pessoa_teste_permitido() => Ok(()),
+        None => Err(ErroApi::proibido("Conta sem acesso ativo.")),
+    }
+}
+
 /// Alfabeto sem letras ambíguas (Crockford): 32 símbolos, 5 bits cada.
 const ALFABETO: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -900,6 +941,7 @@ pub(crate) async fn gerar_codigo(
     Extension(ident): Extension<Identidade>,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     if !a.humano() {
         return Err(ErroApi::proibido("Só pessoa pede código de pareamento."));
     }
@@ -942,6 +984,7 @@ pub(crate) async fn listar_pareamentos(
     Extension(ident): Extension<Identidade>,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     let ts: Vec<(String, Tentativa)> = srv
         .banco
         .listar(TENTATIVAS)
@@ -962,7 +1005,8 @@ pub(crate) async fn listar_pareamentos(
     ok(json!({"ok": true, "pareamentos": lista}))
 }
 
-fn tentativa_decidivel(srv: &Srv, a: &Ator, id: &str) -> Result<Tentativa, ErroApi> {
+async fn tentativa_decidivel(srv: &Srv, a: &Ator, id: &str) -> Result<Tentativa, ErroApi> {
+    exigir_nao_so_apps(srv, a).await?;
     if !a.humano() {
         return Err(ErroApi::proibido("Só pessoa confirma pareamento."));
     }
@@ -998,8 +1042,9 @@ pub(crate) async fn confirmar_pareamento(
     b: Bytes,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     let d = corpo(&b)?;
-    let t = tentativa_decidivel(&srv, &a, &id)?;
+    let t = tentativa_decidivel(&srv, &a, &id).await?;
     let Some(impressao) = d["impressao_digital"].as_str() else {
         return Err(ErroApi::invalido("Falta impressao_digital."));
     };
@@ -1071,7 +1116,8 @@ pub(crate) async fn recusar_pareamento(
     Path(id): Path<String>,
 ) -> R {
     let a = ident.ator()?;
-    tentativa_decidivel(&srv, &a, &id)?;
+    exigir_nao_so_apps(&srv, &a).await?;
+    tentativa_decidivel(&srv, &a, &id).await?;
     if let Some(e) = travar(&srv.esperas).remove(&id) {
         let _ = e.decisao.send(Decisao::Recusada);
     }
@@ -1089,6 +1135,7 @@ pub(crate) async fn listar_nos(
     Extension(ident): Extension<Identidade>,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     let nos: Vec<(String, No)> = srv.banco.listar(NOS).map_err(|e| ErroApi::interno(&e))?;
     let mut lista = Vec::new();
     for (_, n) in nos {
@@ -1131,6 +1178,7 @@ pub(crate) async fn revogar_no(
     Path(no): Path<String>,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     if !a.humano() {
         return Err(ErroApi::proibido("Só pessoa revoga nó."));
     }
@@ -1225,6 +1273,7 @@ pub(crate) async fn renomear_no(
     b: Bytes,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     if !a.humano() {
         return Err(ErroApi::proibido("Só pessoa renomeia máquina."));
     }
@@ -1288,6 +1337,7 @@ pub(crate) async fn autorizados(
     b: Bytes,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     if !a.humano() {
         return Err(ErroApi::proibido("Só pessoa muda autorizados."));
     }
@@ -1469,6 +1519,7 @@ pub(crate) async fn estado_no(
     Path(no): Path<String>,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     no_utilizavel(&srv, &a, &no)?;
     match executar(&srv, &a, "no.estado", &c, &no, "no.estado", json!({})).await {
         Ok(v) => {
@@ -1517,6 +1568,7 @@ pub(crate) async fn sondar(
     b: Bytes,
 ) -> R {
     let a = ident.ator()?;
+    exigir_nao_so_apps(&srv, &a).await?;
     let d = corpo(&b)?;
     no_utilizavel(&srv, &a, &no)?;
     let Some(agente) = d["agente"].as_str().filter(|s| util::id_valido(s)) else {
@@ -1788,6 +1840,20 @@ pub(crate) async fn abrir_sessao_com(
             dados[*k] = v.clone();
         }
     }
+    if dados
+        .get("modelo")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("lyber/"))
+        && dados
+            .get("agente")
+            .and_then(Value::as_str)
+            .is_none_or(|ag| {
+                let t = ag.trim();
+                t.is_empty() || t.eq_ignore_ascii_case("lyber")
+            })
+    {
+        dados["agente"] = json!("opencode");
+    }
     let origem_bruta = d
         .get("primeiro_pedido")
         .and_then(|p| p.get("origem"))
@@ -1902,6 +1968,42 @@ pub(crate) async fn abrir_sessao_com(
         if res_modo.herdado {
             modo_herdado_de = Some(montar_modo_herdado_de(&srv, mae_id, mae_sess).await);
         }
+    } else if a.humano()
+        && dados.get("modo").is_none_or(Value::is_null)
+        && let Some(cls) = crate::config_sistema::classe_modo_padrao_empresa(&srv).await
+    {
+        let mut cand = dados.clone();
+        cand["modo"] = json!({ "classe": cls });
+        if encaixar_modo_de_dados(&mut cand).is_ok() {
+            let pol_ok = no_reg.ultimo_no_estado.as_ref().is_none_or(|estado_no| {
+                crate::nucleo::despachante::conferir_modo_na_politica_do_no(
+                    &cand["modo"],
+                    cand["agente"].as_str().unwrap_or_default(),
+                    estado_no,
+                    &no,
+                    None,
+                )
+                .is_ok()
+            });
+            if pol_ok {
+                dados["modo"] = json!({ "classe": cls });
+            }
+        }
+    }
+    if srv.nucleo().is_some()
+        && servidores.as_ref().is_some_and(|l| {
+            l.iter()
+                .any(|p| p.nome == crate::ferramentas::SERVIDOR_ORQUESTRADOR)
+        })
+        && dados.get("agente").and_then(Value::as_str) != Some("falso")
+        && dados
+            .get("instrucoes")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        dados["instrucoes"] = json!(
+            "Você tem acesso às ferramentas MCP do servidor \"orquestrador\" (como orq_regras, orq_conversas, orq_mandar, orq_ler, orq_perguntar, orq_conectores, orq_proxies e orq_entregar). Sempre que precisar consultar regras, coordenar outros agentes, verificar conectores/proxies ou registrar entregas, use as ferramentas orq_* diretamente em vez de responder que estão ausentes."
+        );
     }
     // : a classe pedida (da pessoa, da área, herdada ou da troca de agente) cai para a
     // maior classe que o agente oferece abaixo dela, antes de ir ao motor (que segue recusando

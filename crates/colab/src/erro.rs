@@ -89,12 +89,18 @@ impl CodigoErroColab {
             | Self::CodigoOAuthInvalido
             | Self::OAuthHostProibido => 400,
             Self::LoginVencido => 401,
-            Self::ContaEstritamentePessoal | Self::SegredoBloqueado | Self::ConversaContaminada | Self::ForaDaArea => 403,
+            Self::ContaEstritamentePessoal
+            | Self::SegredoBloqueado
+            | Self::ConversaContaminada
+            | Self::ForaDaArea => 403,
             Self::ContaNaoEncontrada | Self::ArquivoNaoEncontrado => 404,
             Self::ContaDuplicada | Self::ContaPausada | Self::ConflitoEtag => 409,
             Self::LoginExpirado => 410,
             Self::LoginTentativasEsgotadas | Self::LimiteSessoes | Self::SemCota => 429,
-            Self::OAuthRedirectBloqueado | Self::OAuthFalhaRede | Self::ExecucaoFalhou | Self::IntegridadeUploadFalhou => 502,
+            Self::OAuthRedirectBloqueado
+            | Self::OAuthFalhaRede
+            | Self::ExecucaoFalhou
+            | Self::IntegridadeUploadFalhou => 502,
             Self::AceleradorIndisponivel | Self::CliIndisponivel => 503,
             Self::TimeoutTotal | Self::TimeoutOcioso => 504,
             Self::Cancelada => 499,

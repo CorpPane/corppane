@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -29,21 +29,28 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use nucleo_arquivos_eventos::c5::{DecisaoTaxaLru, LimitadorTaxaLru};
 use nucleo_fundacao::EscopoCofre;
 use nucleo_fundacao::ssrf::{OpcoesPostHttp, ResolvedorSistema, requisitar_http_seguro_com};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::SqliteConnection;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::Srv;
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
 use crate::banco::CONTAS;
-use crate::c5_ditado::{AudioRecebido, ler_pedido_audio, validar_audio};
-use crate::config_sistema::{gravar_empresa_config, ler_empresa_config};
-use crate::i2_comum::{exigir_acao, exigir_admin_pessoa, exigir_ator, exigir_humano, json_corpo};
+use crate::c5_ditado::{
+    AudioRecebido, SEGUNDOS_VAGA_OCUPADA, com_retry_after, conferir_taxa, hash_pedido,
+    ler_pedido_audio, vaga_de_leitura, validar_audio,
+};
+use crate::config_sistema::{gravar_empresa_config_tx, ler_empresa_config, ler_empresa_config_tx};
+use crate::i2_comum::{
+    agora_ms, exigir_acao, exigir_admin_pessoa, exigir_ator, exigir_humano, json_corpo,
+};
 use crate::nucleo::estado::ConectorTlsPinado;
 use crate::seguranca::Identidade;
-use crate::util;
+use crate::{Srv, travar, util};
 
 const CHAVE_VOZ: &str = "config_voz_json";
 
@@ -244,6 +251,8 @@ struct MetodoTtsEstado {
     chave_enc: String,
     #[serde(default)]
     chave_sufixo: String,
+    #[serde(default)]
+    ignorar_chave_stt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +283,8 @@ struct VozEstado {
     tts_chave_enc: String,
     #[serde(default)]
     tts_chave_sufixo: String,
+    #[serde(default)]
+    tts_ignorar_chave_stt: bool,
     #[serde(default)]
     tts_metodos: Vec<MetodoTtsEstado>,
     #[serde(default = "idioma_padrao")]
@@ -306,6 +317,7 @@ impl Default for VozEstado {
             tts_velocidade: vel_padrao(),
             tts_chave_enc: String::new(),
             tts_chave_sufixo: String::new(),
+            tts_ignorar_chave_stt: false,
             tts_metodos: Vec::new(),
             idioma: idioma_padrao(),
             pontuacao: true,
@@ -445,6 +457,19 @@ async fn carregar_voz_estado(srv: &Srv) -> Result<(VozEstado, bool), ErroApi> {
     Ok((est, existe))
 }
 
+async fn carregar_voz_estado_tx(conn: &mut SqliteConnection) -> Result<(VozEstado, bool), ErroApi> {
+    let bruto = ler_empresa_config_tx(conn, CHAVE_VOZ).await?;
+    let existe = bruto.is_some();
+    let mut est = match bruto {
+        Some(raw) => serde_json::from_str::<VozEstado>(&raw).unwrap_or_default(),
+        None => VozEstado::default(),
+    };
+    if est.versao == 0 {
+        est.versao = 1;
+    }
+    Ok((est, existe))
+}
+
 /// True se há configuração de voz em API ativa em `empresa_config` (usado por `c5_ditado::transcrever`).
 pub async fn stt_api_ativo(srv: &Srv) -> bool {
     let Ok((est, existe)) = carregar_voz_estado(srv).await else {
@@ -500,12 +525,13 @@ fn chave_stt_para_provedor<'a>(est: &'a VozEstado, provedor: &str) -> Option<(&'
 }
 
 fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
-    let stt_herdado = if est.tts_chave_enc.is_empty() {
+    let stt_herdado = if est.tts_chave_enc.is_empty() && !est.tts_ignorar_chave_stt {
         chave_stt_para_provedor(est, &est.tts_provedor)
     } else {
         None
     };
     let herda_stt = stt_herdado.is_some();
+    let tts_chave_propria = !est.tts_chave_enc.is_empty();
     let tts_sufixo = if !est.tts_chave_sufixo.is_empty() {
         est.tts_chave_sufixo.clone()
     } else if let Some((_, suf)) = stt_herdado {
@@ -534,12 +560,14 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
         .tts_metodos
         .iter()
         .map(|m| {
-            let herdada = if m.chave_enc.is_empty() {
+            let herdada = if m.chave_enc.is_empty() && !m.ignorar_chave_stt {
                 chave_stt_para_provedor(est, &m.provedor)
             } else {
                 None
             };
-            let chave_configurada = !m.chave_enc.is_empty() || herdada.is_some();
+            let chave_propria = !m.chave_enc.is_empty();
+            let chave_herdada_stt = !chave_propria && herdada.is_some();
+            let chave_configurada = chave_propria || chave_herdada_stt;
             let chave_sufixo = if !m.chave_sufixo.is_empty() {
                 m.chave_sufixo.clone()
             } else if let Some((_, suf)) = herdada {
@@ -556,6 +584,8 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
                 "velocidade": m.velocidade,
                 "ativo": m.ativo,
                 "chave_configurada": chave_configurada,
+                "chave_propria_configurada": chave_propria,
+                "chave_herdada_stt": chave_herdada_stt,
                 "chave_sufixo": chave_sufixo,
             })
         })
@@ -578,7 +608,9 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
             "modelo": est.tts_modelo,
             "voz": est.tts_voz,
             "velocidade": est.tts_velocidade,
-            "chave_configurada": !est.tts_chave_enc.is_empty() || herda_stt,
+            "chave_configurada": tts_chave_propria || herda_stt,
+            "chave_propria_configurada": tts_chave_propria,
+            "chave_herdada_stt": herda_stt,
             "chave_sufixo": tts_sufixo,
             "metodos": tts_metodos_json,
         },
@@ -610,7 +642,8 @@ async fn ler_config_interno(srv: &Srv, ident: &Identidade) -> R {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoPutMetodoStt {
-    id: String,
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     rotulo: String,
     provedor: String,
@@ -618,6 +651,10 @@ struct CorpoPutMetodoStt {
     modelo: String,
     #[serde(default = "padrao_true")]
     ativo: bool,
+    // Aceito sob deny_unknown_fields para compatibilidade com n4t-config-voz.js.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub prioridade: Option<u32>,
     #[serde(default)]
     nova_chave: Option<String>,
     #[serde(default)]
@@ -627,7 +664,8 @@ struct CorpoPutMetodoStt {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoPutMetodoTts {
-    id: String,
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     rotulo: String,
     provedor: String,
@@ -639,6 +677,10 @@ struct CorpoPutMetodoTts {
     velocidade: f64,
     #[serde(default = "padrao_true")]
     ativo: bool,
+    // Aceito sob deny_unknown_fields para compatibilidade com n4t-config-voz.js.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub prioridade: Option<u32>,
     #[serde(default)]
     nova_chave: Option<String>,
     #[serde(default)]
@@ -795,7 +837,14 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
     }
     let atalho = validar_texto_curto(&req.atalho, 24, "atalho")?;
 
-    let (atual, _) = carregar_voz_estado(srv).await?;
+    let mut tx = srv
+        .banco
+        .pool_nucleo()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ErroApi::interno(&format!("iniciar tx voz: {e}")))?;
+
+    let (atual, _) = carregar_voz_estado_tx(&mut tx).await?;
     let etag_atual = format!("vz{}", atual.versao);
     if let Some(ref base) = req.etag_base
         && !base.trim().is_empty()
@@ -834,8 +883,13 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                 let mut ids_vistos = HashSet::with_capacity(lista.len());
                 let mut novos = Vec::with_capacity(lista.len());
                 for (idx, m) in lista.iter().enumerate() {
-                    let id = validar_texto_curto(&m.id, 64, "stt.metodos.id")?;
-                    if id.is_empty() || !ids_vistos.insert(id.clone()) {
+                    let id_bruto = validar_texto_curto(&m.id, 64, "stt.metodos.id")?;
+                    let id = if id_bruto.is_empty() {
+                        format!("stt-{}", idx + 1)
+                    } else {
+                        id_bruto
+                    };
+                    if !ids_vistos.insert(id.clone()) {
                         return Err(campo_invalido("stt.metodos[].id inválido ou duplicado."));
                     }
                     let rotulo = validar_texto_curto(&m.rotulo, 80, "stt.metodos.rotulo")?;
@@ -934,6 +988,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         tts_velocidade,
         tts_chave_enc,
         tts_chave_sufixo,
+        tts_ignorar_chave_stt,
     ) = if let Some(ref lista) = req.tts.metodos {
         if lista.is_empty() {
             let (enc, suf) = resolver_chave_put(
@@ -947,6 +1002,19 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                 )),
                 "tts.nova_chave",
             )?;
+            let nova_nao_vazia = req
+                .tts
+                .nova_chave
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty());
+            let trocou_prov = atual.tts_provedor != req.tts.provedor;
+            let ignorar_stt = if req.tts.remover_chave {
+                true
+            } else if nova_nao_vazia || trocou_prov {
+                false
+            } else {
+                atual.tts_ignorar_chave_stt
+            };
             (
                 Vec::new(),
                 req.tts.provedor,
@@ -955,6 +1023,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                 req.tts.velocidade,
                 enc,
                 suf,
+                ignorar_stt,
             )
         } else {
             let prev_map: HashMap<&str, &MetodoTtsEstado> = atual
@@ -965,8 +1034,13 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             let mut ids_vistos = HashSet::with_capacity(lista.len());
             let mut novos = Vec::with_capacity(lista.len());
             for (idx, m) in lista.iter().enumerate() {
-                let id = validar_texto_curto(&m.id, 64, "tts.metodos.id")?;
-                if id.is_empty() || !ids_vistos.insert(id.clone()) {
+                let id_bruto = validar_texto_curto(&m.id, 64, "tts.metodos.id")?;
+                let id = if id_bruto.is_empty() {
+                    format!("tts-{}", idx + 1)
+                } else {
+                    id_bruto
+                };
+                if !ids_vistos.insert(id.clone()) {
                     return Err(campo_invalido("tts.metodos[].id inválido ou duplicado."));
                 }
                 let rotulo = validar_texto_curto(&m.rotulo, 80, "tts.metodos.rotulo")?;
@@ -981,9 +1055,8 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         "tts.metodos[].velocidade deve ficar entre 0.5 e 2.0.",
                     ));
                 }
-                let existente = prev_map
-                    .get(id.as_str())
-                    .map(|p| (p.chave_enc.as_str(), p.chave_sufixo.as_str()));
+                let prev = prev_map.get(id.as_str()).copied();
+                let existente = prev.map(|p| (p.chave_enc.as_str(), p.chave_sufixo.as_str()));
                 let (chave_enc, chave_sufixo) = resolver_chave_put(
                     srv,
                     &esc_tts,
@@ -992,6 +1065,18 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     existente,
                     &format!("tts.metodos[{idx}].nova_chave"),
                 )?;
+                let nova_nao_vazia = m
+                    .nova_chave
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
+                let trocou_prov = prev.is_some_and(|p| p.provedor != provedor);
+                let ignorar_chave_stt = if m.remover_chave {
+                    true
+                } else if nova_nao_vazia || trocou_prov {
+                    false
+                } else {
+                    prev.is_some_and(|p| p.ignorar_chave_stt)
+                };
                 novos.push(MetodoTtsEstado {
                     id,
                     rotulo,
@@ -1002,9 +1087,10 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     ativo: m.ativo,
                     chave_enc,
                     chave_sufixo,
+                    ignorar_chave_stt,
                 });
             }
-            let (prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf) = novos
+            let (prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf, prim_ign) = novos
                 .iter()
                 .find(|m| m.ativo)
                 .or_else(|| novos.first())
@@ -1016,6 +1102,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         p.velocidade,
                         p.chave_enc.clone(),
                         p.chave_sufixo.clone(),
+                        p.ignorar_chave_stt,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -1026,10 +1113,11 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         req.tts.velocidade,
                         String::new(),
                         String::new(),
+                        false,
                     )
                 });
             (
-                novos, prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf,
+                novos, prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf, prim_ign,
             )
         }
     } else {
@@ -1044,6 +1132,19 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             )),
             "tts.nova_chave",
         )?;
+        let nova_nao_vazia = req
+            .tts
+            .nova_chave
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let trocou_prov = atual.tts_provedor != req.tts.provedor;
+        let ignorar_stt = if req.tts.remover_chave {
+            true
+        } else if nova_nao_vazia || trocou_prov {
+            false
+        } else {
+            atual.tts_ignorar_chave_stt
+        };
         let mut lista = atual.tts_metodos.clone();
         let primeiro = MetodoTtsEstado {
             id: lista
@@ -1063,6 +1164,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             ativo: true,
             chave_enc: enc.clone(),
             chave_sufixo: suf.clone(),
+            ignorar_chave_stt: ignorar_stt,
         };
         if lista.is_empty() {
             lista.push(primeiro);
@@ -1077,6 +1179,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             req.tts.velocidade,
             enc,
             suf,
+            ignorar_stt,
         )
     };
 
@@ -1094,6 +1197,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         tts_velocidade,
         tts_chave_enc,
         tts_chave_sufixo,
+        tts_ignorar_chave_stt,
         tts_metodos,
         idioma,
         pontuacao: req.pontuacao,
@@ -1105,7 +1209,10 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
 
     let json_txt = serde_json::to_string(&novo)
         .map_err(|e| ErroApi::interno(&format!("serializar voz: {e}")))?;
-    gravar_empresa_config(srv, CHAVE_VOZ, &json_txt).await?;
+    gravar_empresa_config_tx(&mut tx, CHAVE_VOZ, &json_txt).await?;
+    tx.commit()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("confirmar tx voz: {e}")))?;
     atualizar_flag_voz_srv(srv, &novo, true);
 
     Ok(privada(StatusCode::OK, config_voz_json(srv, &novo)))
@@ -1278,6 +1385,51 @@ async fn transcrever_via_local(
     ))
 }
 
+const TTL_CACHE_VOZ_S: i64 = 600;
+const CAPACIDADE_CACHE_VOZ: usize = 4096;
+
+struct EntradaCacheTranscricaoVoz {
+    resposta: Value,
+    expira_em: i64,
+}
+
+static CACHE_TRANSCRICOES_VOZ: LazyLock<
+    Mutex<HashMap<(String, String), EntradaCacheTranscricaoVoz>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn novo_pedido_id_voz() -> String {
+    let bytes = util::aleatorio::<16>().unwrap_or([0x5a; 16]);
+    let mut s = String::from("vz_");
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn salvar_cache_transcricao_ram(pessoa: &str, pedido_id: &str, resposta: Value, agora_s: i64) {
+    let mut mapa = travar(&*CACHE_TRANSCRICOES_VOZ);
+    mapa.retain(|_, v| v.expira_em > agora_s);
+    if mapa.len() >= CAPACIDADE_CACHE_VOZ
+        && let Some(k) = mapa.keys().next().cloned()
+    {
+        mapa.remove(&k);
+    }
+    mapa.insert(
+        (pessoa.to_owned(), pedido_id.to_owned()),
+        EntradaCacheTranscricaoVoz {
+            resposta,
+            expira_em: agora_s + TTL_CACHE_VOZ_S,
+        },
+    );
+}
+
+fn consultar_cache_transcricao_ram(pessoa: &str, pedido_id: &str, agora_s: i64) -> Option<Value> {
+    let mut mapa = travar(&*CACHE_TRANSCRICOES_VOZ);
+    mapa.retain(|_, v| v.expira_em > agora_s);
+    mapa.get(&(pessoa.to_owned(), pedido_id.to_owned()))
+        .map(|e| e.resposta.clone())
+}
+
 /// Executa transcrição usando provedor de API configurado em Voz, ou motor local se disponível.
 pub async fn transcrever_http_interno(
     srv: &Srv,
@@ -1286,9 +1438,55 @@ pub async fn transcrever_http_interno(
     qs: &HashMap<String, String>,
     corpo: Bytes,
 ) -> R {
+    transcrever_http_com_rota(srv, ident, cab, qs, corpo, "/api/v1/voz/transcrever").await
+}
+
+/// Versão interna parametrizada pela rota para idempotência isolada entre `/voz/transcrever`
+/// e delegações de `/ditado/transcrever`.
+pub(crate) async fn transcrever_http_com_rota(
+    srv: &Srv,
+    ident: &Identidade,
+    cab: &HeaderMap,
+    qs: &HashMap<String, String>,
+    corpo: Bytes,
+    rota: &str,
+) -> R {
     let (ator, nucleo) = exigir_humano(srv, ident)?;
     exigir_nao_so_apps(srv, &ator)?;
     exigir_acao(cab)?;
+
+    let chave_idem = cab
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| crate::comandos::validar_chave_http(c).map(str::to_owned))
+        .transpose()?;
+
+    let cfg = &srv.cfg.cadernos.c5_ditado;
+    let agora_s = agora_ms() / 1000;
+    if let Err(retry) = conferir_taxa(srv, &ator.pessoa, cfg.transcrever_por_minuto, agora_s) {
+        return Ok(com_retry_after(
+            ErroApi::novo(
+                429,
+                "voz.muitos_pedidos",
+                "Muitos pedidos de transcrição em pouco tempo. Aguarde um pouco.",
+                true,
+            ),
+            retry,
+        ));
+    }
+    let Some(vaga) = vaga_de_leitura(srv, cfg.transcrever_simultaneos) else {
+        return Ok(com_retry_after(
+            ErroApi::novo(
+                429,
+                "voz.ocupado",
+                "Muitas transcrições ao mesmo tempo neste servidor. Aguarde um pouco.",
+                true,
+            ),
+            SEGUNDOS_VAGA_OCUPADA,
+        ));
+    };
 
     let content_type = cab
         .get(header::CONTENT_TYPE)
@@ -1296,13 +1494,49 @@ pub async fn transcrever_http_interno(
         .unwrap_or_default()
         .to_owned();
     let qs_c = qs.clone();
-    let pedido = tokio::task::spawn_blocking(move || {
+    let (pedido, hash) = tokio::task::spawn_blocking(move || {
         let a = ler_pedido_audio(&content_type, &corpo, &qs_c)?;
         validar_audio(&a)?;
-        Ok::<_, ErroApi>(a)
+        let h = hash_pedido(&a);
+        Ok::<_, ErroApi>((a, h))
     })
     .await
     .map_err(|_| ErroApi::interno("voz: tarefa de leitura do áudio interrompida"))??;
+    drop(vaga);
+
+    if let Some(ref chave) = chave_idem
+        && let Some((_, recibo)) = crate::comandos::verificar_idempotencia_http(
+            srv,
+            &ator.pessoa,
+            "POST",
+            rota,
+            chave,
+            &hash,
+        )?
+    {
+        drop(pedido);
+        let r_val: Value = serde_json::from_str(&recibo)
+            .map_err(|_| ErroApi::interno("voz: recibo de idempotência ilegível"))?;
+        let Some(pedido_id) = r_val.get("pedido_id").and_then(Value::as_str) else {
+            return Err(ErroApi::novo(
+                410,
+                "ditado.resultado_expirado",
+                "O resultado desta transcrição não está mais guardado. Envie o áudio de novo com outra Idempotency-Key.",
+                false,
+            ));
+        };
+        let agora_replay = agora_ms() / 1000;
+        let Some(cached) = consultar_cache_transcricao_ram(&ator.pessoa, pedido_id, agora_replay)
+        else {
+            return Err(ErroApi::novo(
+                410,
+                "ditado.resultado_expirado",
+                "O resultado desta transcrição não está mais guardado. Envie o áudio de novo com outra Idempotency-Key.",
+                false,
+            ));
+        };
+        return Ok(privada(StatusCode::OK, cached));
+    }
 
     let (est, _) = carregar_voz_estado(srv).await?;
     let idioma = pedido
@@ -1347,19 +1581,47 @@ pub async fn transcrever_http_interno(
             }
             match transcrever_via_local(nucleo, &ator.pessoa, &idioma, &pedido).await {
                 Ok((texto_limpo, dur_local)) => {
-                    return Ok(privada(
-                        StatusCode::OK,
-                        json!({
+                    let pedido_id = novo_pedido_id_voz();
+                    let resp = json!({
+                        "ok": true,
+                        "pedido_id": pedido_id,
+                        "texto": texto_limpo,
+                        "duracao_ms": dur_local,
+                        "motor_usado": "local",
+                        "metodo_id": cand.id,
+                        "idioma": idioma,
+                        "fallback_usado": !tentativas.is_empty(),
+                        "tentativas": tentativas,
+                    });
+                    if let Some(ref chave) = chave_idem {
+                        let agora_fim = agora_ms() / 1000;
+                        salvar_cache_transcricao_ram(
+                            &ator.pessoa,
+                            &pedido_id,
+                            resp.clone(),
+                            agora_fim,
+                        );
+                        let recibo = json!({
                             "ok": true,
-                            "texto": texto_limpo,
+                            "recibo": true,
+                            "pedido_id": pedido_id,
                             "duracao_ms": dur_local,
                             "motor_usado": "local",
                             "metodo_id": cand.id,
                             "idioma": idioma,
-                            "fallback_usado": !tentativas.is_empty(),
-                            "tentativas": tentativas,
-                        }),
-                    ));
+                        });
+                        crate::comandos::salvar_idempotencia_http(
+                            srv,
+                            &ator.pessoa,
+                            "POST",
+                            rota,
+                            chave,
+                            &hash,
+                            StatusCode::OK.as_u16(),
+                            &recibo.to_string(),
+                        );
+                    }
+                    return Ok(privada(StatusCode::OK, resp));
                 }
                 Err(err) => {
                     if !erro_permite_fallback(&err) {
@@ -1434,19 +1696,42 @@ pub async fn transcrever_http_interno(
             continue;
         }
 
-        return Ok(privada(
-            StatusCode::OK,
-            json!({
+        let pedido_id = novo_pedido_id_voz();
+        let resp = json!({
+            "ok": true,
+            "pedido_id": pedido_id,
+            "texto": texto_limpo,
+            "duracao_ms": duracao_ms_padrao,
+            "motor_usado": cand.provedor,
+            "metodo_id": cand.id,
+            "idioma": idioma,
+            "fallback_usado": !tentativas.is_empty(),
+            "tentativas": tentativas,
+        });
+        if let Some(ref chave) = chave_idem {
+            let agora_fim = agora_ms() / 1000;
+            salvar_cache_transcricao_ram(&ator.pessoa, &pedido_id, resp.clone(), agora_fim);
+            let recibo = json!({
                 "ok": true,
-                "texto": texto_limpo,
+                "recibo": true,
+                "pedido_id": pedido_id,
                 "duracao_ms": duracao_ms_padrao,
                 "motor_usado": cand.provedor,
                 "metodo_id": cand.id,
                 "idioma": idioma,
-                "fallback_usado": !tentativas.is_empty(),
-                "tentativas": tentativas,
-            }),
-        ));
+            });
+            crate::comandos::salvar_idempotencia_http(
+                srv,
+                &ator.pessoa,
+                "POST",
+                rota,
+                chave,
+                &hash,
+                StatusCode::OK.as_u16(),
+                &recibo.to_string(),
+            );
+        }
+        return Ok(privada(StatusCode::OK, resp));
     }
 
     Err(ultimo_erro.unwrap_or_else(|| {
@@ -1853,18 +2138,52 @@ fn resposta_tts_binaria(
     resp
 }
 
+const FALAR_POR_MINUTO_PADRAO: usize = 30;
+const FALAR_SIMULTANEOS_MAX: usize = 6;
+const CAPACIDADE_LIMITADOR_VOZ: usize = 4096;
+
+static LIMITADORES_FALAR: LazyLock<Mutex<HashMap<usize, LimitadorTaxaLru>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static VAGAS_FALAR: LazyLock<Mutex<HashMap<usize, Arc<Semaphore>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn conferir_taxa_falar(srv: &Srv, pessoa: &str, agora_s: i64) -> Result<(), i64> {
+    let chave_srv = std::ptr::from_ref(srv).addr();
+    let mut mapa = travar(&*LIMITADORES_FALAR);
+    let lim = mapa.entry(chave_srv).or_insert_with(|| {
+        LimitadorTaxaLru::novo(CAPACIDADE_LIMITADOR_VOZ, 60, FALAR_POR_MINUTO_PADRAO)
+    });
+    match lim.registrar(pessoa, agora_s) {
+        DecisaoTaxaLru::Permitido { .. } => Ok(()),
+        DecisaoTaxaLru::Limitado { retry_after_s } => Err(retry_after_s),
+    }
+}
+
+fn vaga_falar(srv: &Srv) -> Option<OwnedSemaphorePermit> {
+    let chave_srv = std::ptr::from_ref(srv).addr();
+    let sem = {
+        let mut mapa = travar(&*VAGAS_FALAR);
+        Arc::clone(
+            mapa.entry(chave_srv)
+                .or_insert_with(|| Arc::new(Semaphore::new(FALAR_SIMULTANEOS_MAX))),
+        )
+    };
+    sem.try_acquire_owned().ok()
+}
+
 fn resolver_chave_tts_para_metodo<'a>(
     est: &'a VozEstado,
     provedor: &str,
     chave_propria: &'a str,
+    ignorar_chave_stt: bool,
 ) -> Option<(EscopoCofre, &'a str)> {
     if !chave_propria.is_empty() {
         return Some((escopo_tts(), chave_propria));
     }
-    if !est.tts_chave_enc.is_empty() && est.tts_provedor == provedor {
+    if est.tts_metodos.is_empty() && !est.tts_chave_enc.is_empty() && est.tts_provedor == provedor {
         return Some((escopo_tts(), est.tts_chave_enc.as_str()));
     }
-    if let Some((enc, _)) = chave_stt_para_provedor(est, provedor) {
+    if !ignorar_chave_stt && let Some((enc, _)) = chave_stt_para_provedor(est, provedor) {
         return Some((escopo_stt(), enc));
     }
     None
@@ -1907,6 +2226,30 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
         return Ok(resposta_tts_navegador(&texto, &est.idioma, vel, &voz, &[]));
     }
 
+    let agora_s = agora_ms() / 1000;
+    if let Err(retry) = conferir_taxa_falar(srv, &ator.pessoa, agora_s) {
+        return Ok(com_retry_after(
+            ErroApi::novo(
+                429,
+                "voz.muitos_pedidos",
+                "Muitos pedidos de leitura em voz alta em pouco tempo. Aguarde um pouco.",
+                true,
+            ),
+            retry,
+        ));
+    }
+    let Some(_vaga_tts) = vaga_falar(srv) else {
+        return Ok(com_retry_after(
+            ErroApi::novo(
+                429,
+                "voz.ocupado",
+                "Muitas leituras em voz alta simultâneas neste servidor. Aguarde um pouco.",
+                true,
+            ),
+            SEGUNDOS_VAGA_OCUPADA,
+        ));
+    };
+
     if !est.tts_metodos.is_empty() {
         let mut tentativas: Vec<TentativaVoz> = Vec::new();
         let mut ultimo_erro: Option<ErroApi> = None;
@@ -1930,9 +2273,12 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
                 ));
             }
 
-            let Some((escopo, enc)) =
-                resolver_chave_tts_para_metodo(&est, &m.provedor, &m.chave_enc)
-            else {
+            let Some((escopo, enc)) = resolver_chave_tts_para_metodo(
+                &est,
+                &m.provedor,
+                &m.chave_enc,
+                m.ignorar_chave_stt,
+            ) else {
                 let err = ErroApi::novo(
                     409,
                     "voz.chave_ausente",
@@ -2001,9 +2347,12 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
         return Ok(resposta_tts_navegador(&texto, &est.idioma, vel, &voz, &[]));
     }
 
-    let Some((escopo, enc)) =
-        resolver_chave_tts_para_metodo(&est, &est.tts_provedor, &est.tts_chave_enc)
-    else {
+    let Some((escopo, enc)) = resolver_chave_tts_para_metodo(
+        &est,
+        &est.tts_provedor,
+        &est.tts_chave_enc,
+        est.tts_ignorar_chave_stt,
+    ) else {
         return Err(ErroApi::novo(
             409,
             "voz.chave_ausente",

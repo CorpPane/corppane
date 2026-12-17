@@ -717,7 +717,7 @@ mod testes {
         );
         assert_eq!(
             extrair_identificador_conversa(&json!({
-                "sessao": "https://corppane.nerdofertas.com/sessoes/96378979-ed74-41d2-9a80-21bdabe583dd"
+                "sessao": "https://corppane.exemplo.invalid/sessoes/96378979-ed74-41d2-9a80-21bdabe583dd"
             })),
             Some(AlvoConversa::Sessao(
                 "96378979-ed74-41d2-9a80-21bdabe583dd".to_owned()

@@ -458,3 +458,208 @@ async fn roteador_carregar_config_do_projeto_opt_in_e_padrao_falso() {
     assert_eq!(r1.status, 200);
     assert_eq!(r1.json()["roteador"]["carregar_config_do_projeto"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cas_concorrente_roteador_empresa_e_ajuda_sem_perda() {
+    let amb = subir().await;
+
+    // 1. Roteador: duas escritas concorrentes com o mesmo etag_base -> 200 + 409.
+    let g_rot = com_token(amb.porta, TOK_ADM, "GET", "/api/v1/config/roteador", None).await;
+    assert_eq!(g_rot.status, 200);
+    let etag_rot = g_rot.json()["etag"].clone();
+    let put_rot_a = json!({
+        "roteador": {
+            "modelo": "sonnet",
+            "incluir_fora_caixa": true,
+            "segundo_plano": false,
+            "carregar_config_do_projeto": false
+        },
+        "classe_modo": "aceita_edicoes",
+        "recuperacao": {
+            "retomar_apos_min": 15,
+            "lembrete_fechamento": false,
+            "contingencia_cota": false
+        },
+        "limites_maquina": [],
+        "etag_base": etag_rot
+    });
+    let mut put_rot_b = put_rot_a.clone();
+    put_rot_b["roteador"]["modelo"] = json!("haiku");
+
+    let (ra, rb) = tokio::join!(
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/roteador",
+            Some(&put_rot_a)
+        ),
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/roteador",
+            Some(&put_rot_b)
+        ),
+    );
+    let mut sts_rot = [ra.status, rb.status];
+    sts_rot.sort_unstable();
+    assert_eq!(sts_rot, [200, 409], "ra={} rb={}", ra.status, rb.status);
+
+    // 2. Empresa: duas escritas concorrentes com o mesmo etag_base -> 200 + 409 e fuso consistente.
+    let g_emp = com_token(amb.porta, TOK_ADM, "GET", "/api/v1/config/empresa", None).await;
+    assert_eq!(g_emp.status, 200);
+    let etag_emp = g_emp.json()["etag"].clone();
+    let put_emp_a = json!({
+        "nome": "Empresa A",
+        "fuso": "America/Manaus",
+        "idioma": "pt-BR",
+        "primeiro_dia": "domingo",
+        "etag_base": etag_emp
+    });
+    let put_emp_b = json!({
+        "nome": "Empresa B",
+        "fuso": "America/Belem",
+        "idioma": "pt-BR",
+        "primeiro_dia": "segunda",
+        "etag_base": etag_emp
+    });
+    let (ea, eb) = tokio::join!(
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/empresa",
+            Some(&put_emp_a)
+        ),
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "PUT",
+            "/api/v1/config/empresa",
+            Some(&put_emp_b)
+        ),
+    );
+    let mut sts_emp = [ea.status, eb.status];
+    sts_emp.sort_unstable();
+    assert_eq!(sts_emp, [200, 409], "ea={} eb={}", ea.status, eb.status);
+    let vencedor = if ea.status == 200 {
+        ea.json()
+    } else {
+        eb.json()
+    };
+    let fuso_db: String =
+        sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = 'fuso'")
+            .fetch_one(amb.srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!(fuso_db, vencedor["fuso"].as_str().unwrap());
+
+    // 3. Sugestões e relatos concorrentes preservam ambos os registros com IDs sequenciais distintos.
+    let sug_a = json!({ "texto": "Sugestão concorrente A" });
+    let sug_b = json!({ "texto": "Sugestão concorrente B" });
+    let (sa, sb) = tokio::join!(
+        com_token(
+            amb.porta,
+            TOK_ANA,
+            "POST",
+            "/api/v1/ajuda/sugestoes",
+            Some(&sug_a),
+        ),
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "POST",
+            "/api/v1/ajuda/sugestoes",
+            Some(&sug_b),
+        ),
+    );
+    assert_eq!(sa.status, 201);
+    assert_eq!(sb.status, 201);
+    let id_sa = sa.json()["sugestao"]["id"].as_str().unwrap().to_owned();
+    let id_sb = sb.json()["sugestao"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(id_sa, id_sb);
+    let lista_sg = com_token(amb.porta, TOK_ANA, "GET", "/api/v1/ajuda/sugestoes", None).await;
+    assert_eq!(lista_sg.status, 200);
+    assert_eq!(lista_sg.json()["sugestoes"].as_array().unwrap().len(), 2);
+
+    let rel_a = json!({ "texto_revisado": "Relato concorrente A", "anexar_captura": false, "anexar_logs": false });
+    let rel_b = json!({ "texto_revisado": "Relato concorrente B", "anexar_captura": false, "anexar_logs": false });
+    let (rla, rlb) = tokio::join!(
+        com_token(
+            amb.porta,
+            TOK_ANA,
+            "POST",
+            "/api/v1/ajuda/relatos",
+            Some(&rel_a),
+        ),
+        com_token(
+            amb.porta,
+            TOK_ADM,
+            "POST",
+            "/api/v1/ajuda/relatos",
+            Some(&rel_b),
+        ),
+    );
+    assert_eq!(rla.status, 201);
+    assert_eq!(rlb.status, 201);
+    assert_ne!(rla.json()["id"], rlb.json()["id"]);
+
+    // 4. PUT /api/v1/config/roteador com classe_modo=sem_permissao sincroniza pessoas.permissao = 'bypass'.
+    sqlx::query(
+        "INSERT OR IGNORE INTO pessoas (email, nome, usuario, criado_em, visto_em, permissao) \
+         VALUES ('ana@exemplo.invalid', 'Ana', 'ana', 0, 0, 'manual')",
+    )
+    .execute(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    let rot_atual = com_token(amb.porta, TOK_ADM, "GET", "/api/v1/config/roteador", None).await;
+    assert_eq!(rot_atual.status, 200);
+    let put_bypass = json!({
+        "roteador": {
+            "modelo": rot_atual.json()["roteador"]["modelo"].as_str().unwrap_or("sonnet"),
+            "incluir_fora_caixa": true,
+            "segundo_plano": true,
+            "carregar_config_do_projeto": false
+        },
+        "classe_modo": "sem_permissao",
+        "recuperacao": {
+            "retomar_apos_min": 30,
+            "lembrete_fechamento": true,
+            "contingencia_cota": true
+        },
+        "limites_maquina": [],
+        "etag_base": rot_atual.json()["etag"]
+    });
+    let r_bypass = com_token(
+        amb.porta,
+        TOK_ADM,
+        "PUT",
+        "/api/v1/config/roteador",
+        Some(&put_bypass),
+    )
+    .await;
+    assert_eq!(
+        r_bypass.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_bypass.corpo)
+    );
+    assert_eq!(
+        servico::config_sistema::classe_modo_padrao_empresa(&amb.srv)
+            .await
+            .as_deref(),
+        Some("sem_permissao")
+    );
+    let total_pessoas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pessoas")
+        .fetch_one(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    assert!(total_pessoas >= 1);
+    let fora_bypass: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pessoas WHERE permissao != 'bypass'")
+            .fetch_one(amb.srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!(fora_bypass, 0);
+}

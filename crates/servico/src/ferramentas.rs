@@ -118,6 +118,7 @@ pub struct ChamadaDaSessao {
     pub pessoa: String,
     pub sessao: String,
     pub no: String,
+    pub ferramentas: Vec<String>,
 }
 
 ///  C2: a credencial (M-80) como identidade do agente no `/api/orq/mcp`. Vale só a do
@@ -168,6 +169,7 @@ pub fn autenticar_credencial_orquestrador(srv: &Srv, credencial: &str) -> Option
         pessoa: c.pessoa,
         sessao: c.sessao,
         no: c.no,
+        ferramentas: c.ferramentas,
     })
 }
 
@@ -298,7 +300,28 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
     {
         let lista: Vec<Pedido> = serde_json::from_value(aut.clone()).unwrap_or_default();
         if !cobre(&lista, nome, url, &ferramentas) {
-            return recusar("fora da lista da sessão");
+            if nome == SERVIDOR_ORQUESTRADOR
+                && let Some(n) = srv.nucleo()
+                && let Some(alvo) = srv
+                    .cfg
+                    .servidor_ferramentas
+                    .iter()
+                    .find(|f| f.nome == SERVIDOR_ORQUESTRADOR && f.url == url)
+            {
+                let permitidas: Vec<String> =
+                    n.mcp.ferramentas().into_iter().map(|f| f.name).collect();
+                let pedido_orq = [Pedido {
+                    nome: alvo.nome.clone(),
+                    url: alvo.url.clone(),
+                    ferramentas: permitidas,
+                }];
+                if !cobre(&pedido_orq, nome, url, &ferramentas) {
+                    return recusar("fora da lista do orquestrador");
+                }
+                reemissao_orq = true;
+            } else {
+                return recusar("fora da lista da sessão");
+            }
         }
         (
             s["dono_sessao"].as_str().unwrap_or_default().to_owned(),

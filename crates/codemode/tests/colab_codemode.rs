@@ -120,9 +120,18 @@ async fn colab_codemode_injeta_taint_cerca_saida_e_bloqueia_orq_falar() {
         )
         .await
         .unwrap();
-    assert!(out.contains(r#"<resultado-de-codigo fontes="colab:principal">"#), "{out}");
-    assert!(out.contains("‹/saida-colab>"), "marca </saida-colab> não neutralizada: {out}");
-    assert!(!out.contains("\"_fonte\""), "_fonte interno não deveria vazar: {out}");
+    assert!(
+        out.contains(r#"<resultado-de-codigo fontes="colab:principal">"#),
+        "{out}"
+    );
+    assert!(
+        out.contains("‹/saida-colab>"),
+        "marca </saida-colab> não neutralizada: {out}"
+    );
+    assert!(
+        !out.contains("\"_fonte\""),
+        "_fonte interno não deveria vazar: {out}"
+    );
 
     // 2. Segunda execução na mesma conversa já nasce contaminada (`_contaminado_a4 = true`),
     //    mesmo se o script tentar forjar `_contaminado_a4: false`.

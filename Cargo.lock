@@ -2867,6 +2867,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "icu_normalizer",
+ "nucleo-arquivos-eventos",
  "nucleo-fundacao",
  "percent-encoding",
  "ring",

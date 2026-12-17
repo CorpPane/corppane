@@ -30,7 +30,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::Srv;
 use crate::api::ErroApi;
@@ -151,8 +151,19 @@ pub(crate) async fn ler_empresa_config(srv: &Srv, chave: &str) -> Result<Option<
         .map_err(|e| ErroApi::interno(&format!("ler empresa_config ({chave}): {e}")))
 }
 
-pub(crate) async fn gravar_empresa_config(
-    srv: &Srv,
+pub(crate) async fn ler_empresa_config_tx(
+    conn: &mut SqliteConnection,
+    chave: &str,
+) -> Result<Option<String>, ErroApi> {
+    sqlx::query_scalar::<_, String>("SELECT valor FROM empresa_config WHERE chave = ?1 LIMIT 1")
+        .bind(chave)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("ler empresa_config ({chave}): {e}")))
+}
+
+pub(crate) async fn gravar_empresa_config_tx(
+    conn: &mut SqliteConnection,
     chave: &str,
     valor: &str,
 ) -> Result<(), ErroApi> {
@@ -167,7 +178,7 @@ pub(crate) async fn gravar_empresa_config(
     .bind(chave)
     .bind(valor)
     .bind(agora)
-    .execute(srv.banco.pool_nucleo())
+    .execute(conn)
     .await
     .map_err(|e| ErroApi::interno(&format!("gravar empresa_config ({chave}): {e}")))?;
     Ok(())
@@ -271,6 +282,31 @@ struct CorpoLimiteMaquina {
     max_sessoes: i64,
 }
 
+pub(crate) fn permissao_pessoa_para_classe_modo(classe_modo: &str) -> &'static str {
+    match classe_modo.trim() {
+        "aceita_edicoes" => "edicoes",
+        "planejamento" => "plano",
+        "automatico" => "auto",
+        "sem_permissao" => "bypass",
+        _ => "manual",
+    }
+}
+
+/// Classe de modo padrão configurada na empresa (`config_roteador_json`), somente quando a chave já existe gravada no banco.
+pub async fn classe_modo_padrao_empresa(srv: &Srv) -> Option<String> {
+    let bruto = ler_empresa_config(srv, CHAVE_ROTEADOR)
+        .await
+        .ok()
+        .flatten()?;
+    let est: RoteadorEstado = serde_json::from_str(&bruto).ok()?;
+    let cls = est.classe_modo.trim();
+    if MODOS_VALIDOS.contains(&cls) || cls == "automatico" {
+        Some(cls.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Opt-in global M-55/P-7: lê se a empresa habilitou `carregar_config_do_projeto`.
 pub async fn carregar_config_do_projeto_ativo(srv: &Srv) -> bool {
     carregar_roteador_estado(srv)
@@ -288,6 +324,27 @@ async fn carregar_roteador_estado(srv: &Srv) -> Result<RoteadorEstado, ErroApi> 
         est.versao = 1;
     }
     if let Ok(Some(troca)) = ler_empresa_config(srv, "troca_no_limite").await {
+        let t = troca.trim();
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            est.contingencia_cota = false;
+        } else if t == "1" || t.eq_ignore_ascii_case("true") {
+            est.contingencia_cota = true;
+        }
+    }
+    Ok(est)
+}
+
+async fn carregar_roteador_estado_tx(
+    conn: &mut SqliteConnection,
+) -> Result<RoteadorEstado, ErroApi> {
+    let Some(bruto) = ler_empresa_config_tx(conn, CHAVE_ROTEADOR).await? else {
+        return Ok(RoteadorEstado::default());
+    };
+    let mut est: RoteadorEstado = serde_json::from_str(&bruto).unwrap_or_default();
+    if est.versao == 0 {
+        est.versao = 1;
+    }
+    if let Ok(Some(troca)) = ler_empresa_config_tx(conn, "troca_no_limite").await {
         let t = troca.trim();
         if t == "0" || t.eq_ignore_ascii_case("false") {
             est.contingencia_cota = false;
@@ -395,6 +452,10 @@ async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, 
         }
     }
 
+    for m in crate::modelos_descoberta::listar_modelos_lyber_sync_ou_cache(srv).await {
+        inserir_modelo(&m.id);
+    }
+
     inserir_modelo(&est.modelo);
 
     let mut limites = Vec::new();
@@ -493,7 +554,14 @@ async fn gravar_roteador_interno(
         ));
     }
 
-    let atual = carregar_roteador_estado(srv).await?;
+    let mut tx = srv
+        .banco
+        .pool_nucleo()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ErroApi::interno(&format!("iniciar tx roteador: {e}")))?;
+
+    let atual = carregar_roteador_estado_tx(&mut tx).await?;
     let etag_atual = format!("ro{}", atual.versao);
     if let Some(ref base) = req.etag_base
         && base.trim() != etag_atual
@@ -533,13 +601,21 @@ async fn gravar_roteador_interno(
 
     let json_txt = serde_json::to_string(&novo)
         .map_err(|e| ErroApi::interno(&format!("serializar roteador: {e}")))?;
-    gravar_empresa_config(srv, CHAVE_ROTEADOR, &json_txt).await?;
-    gravar_empresa_config(
-        srv,
+    gravar_empresa_config_tx(&mut tx, CHAVE_ROTEADOR, &json_txt).await?;
+    gravar_empresa_config_tx(
+        &mut tx,
         "troca_no_limite",
         if novo.contingencia_cota { "1" } else { "0" },
     )
     .await?;
+    sqlx::query("UPDATE pessoas SET permissao = ?1")
+        .bind(permissao_pessoa_para_classe_modo(&novo.classe_modo))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("sincronizar pessoas.permissao: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("confirmar tx roteador: {e}")))?;
 
     Ok(privada(
         StatusCode::OK,
@@ -720,6 +796,44 @@ async fn carregar_empresa_estado(srv: &Srv) -> Result<(EmpresaEstado, bool), Err
     Ok((est, bruto.is_some()))
 }
 
+async fn carregar_empresa_estado_tx(
+    conn: &mut SqliteConnection,
+    nome_publico: &str,
+) -> Result<(EmpresaEstado, bool), ErroApi> {
+    let bruto = ler_empresa_config_tx(conn, CHAVE_EMPRESA).await?;
+    let mut est = match &bruto {
+        Some(raw) => serde_json::from_str::<EmpresaEstado>(raw).unwrap_or_default(),
+        None => EmpresaEstado::default(),
+    };
+    if est.versao == 0 {
+        est.versao = 1;
+    }
+    if est.nome.trim().is_empty() {
+        let pub_nome = nome_publico.trim();
+        est.nome = if pub_nome.is_empty() {
+            "CorpPane".to_owned()
+        } else {
+            pub_nome.to_owned()
+        };
+    }
+    if est.fuso.trim().is_empty() {
+        est.fuso = fuso_padrao();
+    }
+    if bruto.is_none()
+        && let Ok(Some(f)) = sqlx::query_scalar::<_, String>(
+            "SELECT valor FROM empresa_config WHERE chave IN ('fuso', 'fuso_horario') LIMIT 1",
+        )
+        .fetch_optional(conn)
+        .await
+    {
+        let f_trim = f.trim();
+        if !f_trim.is_empty() {
+            est.fuso = f_trim.to_owned();
+        }
+    }
+    Ok((est, bruto.is_some()))
+}
+
 async fn montar_empresa_json(
     srv: &Srv,
     est: &EmpresaEstado,
@@ -858,7 +972,19 @@ async fn gravar_empresa_interno(
         return Err(campo_invalido("Primeiro dia deve ser domingo ou segunda."));
     }
 
-    let (atual, _) = carregar_empresa_estado(srv).await?;
+    let simbolo_novo = match req.simbolo {
+        Some(ref s) => Some(validar_e_codificar_simbolo(s)?),
+        None => None,
+    };
+
+    let mut tx = srv
+        .banco
+        .pool_nucleo()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ErroApi::interno(&format!("iniciar tx empresa: {e}")))?;
+
+    let (atual, _) = carregar_empresa_estado_tx(&mut tx, &srv.cfg.nome_publico).await?;
     let etag_atual = format!("em{}", atual.versao);
     if let Some(ref base) = req.etag_base
         && base.trim() != etag_atual
@@ -871,8 +997,8 @@ async fn gravar_empresa_interno(
         ));
     }
 
-    let simbolo_url = match req.simbolo {
-        Some(ref s) => Some(validar_e_codificar_simbolo(s)?),
+    let simbolo_url = match simbolo_novo {
+        Some(s) => Some(s),
         None => atual.simbolo_url,
     };
 
@@ -886,8 +1012,11 @@ async fn gravar_empresa_interno(
     };
     let json_txt = serde_json::to_string(&novo)
         .map_err(|e| ErroApi::interno(&format!("serializar empresa: {e}")))?;
-    gravar_empresa_config(srv, CHAVE_EMPRESA, &json_txt).await?;
-    gravar_empresa_config(srv, "fuso", &fuso).await?;
+    gravar_empresa_config_tx(&mut tx, CHAVE_EMPRESA, &json_txt).await?;
+    gravar_empresa_config_tx(&mut tx, "fuso", &fuso).await?;
+    tx.commit()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("confirmar tx empresa: {e}")))?;
 
     Ok(privada(
         StatusCode::OK,
@@ -956,6 +1085,13 @@ struct CorpoPostRelato {
     anexar_logs: bool,
 }
 
+async fn carregar_sugestoes_tx(conn: &mut SqliteConnection) -> Result<ListaSugestoes, ErroApi> {
+    let Some(raw) = ler_empresa_config_tx(conn, CHAVE_SUGESTOES).await? else {
+        return Ok(ListaSugestoes::default());
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
 async fn carregar_sugestoes(srv: &Srv) -> Result<ListaSugestoes, ErroApi> {
     let Some(raw) = ler_empresa_config(srv, CHAVE_SUGESTOES).await? else {
         return Ok(ListaSugestoes::default());
@@ -1013,8 +1149,6 @@ async fn postar_sugestao_interno(
     corpo_limitado(corpo, TETO_CORPO_SUGESTOES)?;
     let req: CorpoPostSugestao = json_corpo(corpo)?;
 
-    let mut lista = carregar_sugestoes(srv).await?;
-
     if let Some(texto_bruto) = req.texto {
         let texto = texto_bruto.trim().to_owned();
         if texto.is_empty()
@@ -1025,6 +1159,13 @@ async fn postar_sugestao_interno(
                 "A sugestão deve ter entre 1 e 500 caracteres.",
             ));
         }
+        let mut tx = srv
+            .banco
+            .pool_nucleo()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| ErroApi::interno(&format!("iniciar tx sugestao: {e}")))?;
+        let mut lista = carregar_sugestoes_tx(&mut tx).await?;
         lista.proximo_seq = lista.proximo_seq.saturating_add(1);
         let item = SugestaoArmazenada {
             id: format!("sg{}", lista.proximo_seq),
@@ -1040,7 +1181,10 @@ async fn postar_sugestao_interno(
         }
         let raw = serde_json::to_string(&lista)
             .map_err(|e| ErroApi::interno(&format!("serializar sugestões: {e}")))?;
-        gravar_empresa_config(srv, CHAVE_SUGESTOES, &raw).await?;
+        gravar_empresa_config_tx(&mut tx, CHAVE_SUGESTOES, &raw).await?;
+        tx.commit()
+            .await
+            .map_err(|e| ErroApi::interno(&format!("confirmar tx sugestao: {e}")))?;
         return Ok(privada(
             StatusCode::CREATED,
             json!({ "ok": true, "sugestao": resp_item }),
@@ -1050,6 +1194,13 @@ async fn postar_sugestao_interno(
     if let Some(alvo_id) = req.voto {
         let id = alvo_id.trim();
         let votar = req.votar.unwrap_or(true);
+        let mut tx = srv
+            .banco
+            .pool_nucleo()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| ErroApi::interno(&format!("iniciar tx voto: {e}")))?;
+        let mut lista = carregar_sugestoes_tx(&mut tx).await?;
         let Some(pos) = lista.itens.iter().position(|s| s.id == id) else {
             return Err(ErroApi::novo(
                 404,
@@ -1069,7 +1220,10 @@ async fn postar_sugestao_interno(
         let resp_item = sugestao_json(item, &ator.pessoa);
         let raw = serde_json::to_string(&lista)
             .map_err(|e| ErroApi::interno(&format!("serializar sugestões: {e}")))?;
-        gravar_empresa_config(srv, CHAVE_SUGESTOES, &raw).await?;
+        gravar_empresa_config_tx(&mut tx, CHAVE_SUGESTOES, &raw).await?;
+        tx.commit()
+            .await
+            .map_err(|e| ErroApi::interno(&format!("confirmar tx voto: {e}")))?;
         return Ok(privada(
             StatusCode::OK,
             json!({ "ok": true, "sugestao": resp_item }),
@@ -1101,7 +1255,14 @@ async fn postar_relato_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         ));
     }
 
-    let mut lista = match ler_empresa_config(srv, CHAVE_RELATOS).await? {
+    let mut tx = srv
+        .banco
+        .pool_nucleo()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ErroApi::interno(&format!("iniciar tx relato: {e}")))?;
+
+    let mut lista = match ler_empresa_config_tx(&mut tx, CHAVE_RELATOS).await? {
         Some(raw) => serde_json::from_str::<ListaRelatos>(&raw).unwrap_or_default(),
         None => ListaRelatos::default(),
     };
@@ -1123,7 +1284,10 @@ async fn postar_relato_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
     }
     let raw = serde_json::to_string(&lista)
         .map_err(|e| ErroApi::interno(&format!("serializar relatos: {e}")))?;
-    gravar_empresa_config(srv, CHAVE_RELATOS, &raw).await?;
+    gravar_empresa_config_tx(&mut tx, CHAVE_RELATOS, &raw).await?;
+    tx.commit()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("confirmar tx relato: {e}")))?;
 
     Ok(privada(
         StatusCode::CREATED,

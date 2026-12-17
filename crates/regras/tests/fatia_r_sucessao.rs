@@ -492,8 +492,9 @@ fn conversa_concluida_sem_delegados_vivos_nao_gera_card_fantasma_mesmo_com_limit
         id: 3717,
         estado: "ativa".to_owned(),
         situacao: "concluida".to_owned(),
-        limite: r#"{"tipo":"interrompido","texto":"O turno parou no meio","volta":null,"janela":null}"#
-            .to_owned(),
+        limite:
+            r#"{"tipo":"interrompido","texto":"O turno parou no meio","volta":null,"janela":null}"#
+                .to_owned(),
         ..ConversaDados::default()
     };
     assert!(

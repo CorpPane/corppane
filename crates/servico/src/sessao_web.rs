@@ -951,7 +951,9 @@ async fn autenticar_id_com_estado_async(
     };
     let requer_2fa =
         (papel == Papel::Administrador && exigir_2fa_admin != 0) || exigir_2fa_equipe != 0;
-    let dois_fatores_pendente = requer_2fa && totp_ativo == 0 && !tem_passkey;
+    let fator_configuravel = srv.cfg.cadernos.c3_conta.dois_passos_habilitado
+        || srv.cfg.cadernos.c3_conta.webauthn.ligada();
+    let dois_fatores_pendente = requer_2fa && fator_configuravel && totp_ativo == 0 && !tem_passkey;
     Ok((
         Ator {
             pessoa,

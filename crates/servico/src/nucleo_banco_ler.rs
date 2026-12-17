@@ -472,6 +472,7 @@ mod testes {
             conversa_id: 1,
             funcionario_id: 0,
             externo: None,
+            ferramentas_permitidas: None,
         };
         let out = porta
             .chamar(

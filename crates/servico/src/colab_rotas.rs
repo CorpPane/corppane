@@ -588,6 +588,18 @@ fn novo_etag() -> Result<String, ErroApi> {
     Ok(s)
 }
 
+fn exigir_aparelho_que_muta(cred: &Credencial) -> Result<(), ErroApi> {
+    match cred.escopo_aparelho.as_deref() {
+        None | Some("operacao" | "admin") => Ok(()),
+        Some(_) => Err(ErroApi::novo(
+            403,
+            "auth.aparelho_somente_leitura",
+            "Aparelho somente leitura não pode alterar configurações ou executar no Google Colab.",
+            false,
+        )),
+    }
+}
+
 async fn exigir_humano_completo<'a>(
     srv: &'a Srv,
     ident: &Identidade,
@@ -1309,8 +1321,8 @@ async fn validar_area_opcional(
     if raw.len() > 64 {
         return Err(ErroApi::invalido("area_id excede 64 caracteres."));
     }
-    // C1: exige ACL completa da área via `areas_srv.autorizar` (sem oráculo 404/403 para não-membros).
-    let (reg, _) = nucleo.areas_srv.autorizar(ator, raw).await?;
+    // C1: exige ACL ativa com permissão de escrita na área (arquivada -> 409; somente_leitura -> 403).
+    let (reg, _) = nucleo.areas_srv.autorizar_ativa(ator, raw, true).await?;
     Ok(Some(reg.id))
 }
 
@@ -1768,11 +1780,13 @@ struct CorpoEnviarCodigo {
 pub async fn enviar_codigo_login(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     AxumPath(login_id): AxumPath<String>,
     cab: HeaderMap,
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let (ator, _nucleo, est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
     let req: CorpoEnviarCodigo = json_corpo(&corpo)?;
@@ -2341,11 +2355,13 @@ struct CorpoAtualizarConta {
 pub async fn atualizar_conta(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     AxumPath(id): AxumPath<String>,
     cab: HeaderMap,
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let (ator, nucleo, _est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
     let req: CorpoAtualizarConta = json_corpo(&corpo)?;
@@ -2697,10 +2713,12 @@ struct CorpoDefinirPadrao {
 pub async fn definir_padrao(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     cab: HeaderMap,
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let (ator, nucleo, _est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
     let req: CorpoDefinirPadrao = json_corpo(&corpo)?;
@@ -2776,10 +2794,12 @@ pub async fn definir_padrao(
 pub async fn remover_padrao(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     Query(qs): Query<HashMap<String, String>>,
     cab: HeaderMap,
 ) -> Result<Response, ErroApi> {
     let (ator, _nucleo, _est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let Some(area_id) = qs
         .get("area_id")
@@ -2806,10 +2826,12 @@ pub async fn remover_padrao(
 pub async fn conferir_conta(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     AxumPath(id): AxumPath<String>,
     cab: HeaderMap,
 ) -> Result<Response, ErroApi> {
     let (ator, _nucleo, est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let _ = chave_idempotencia(&cab)?;
     let pool = srv.banco.pool_nucleo();
@@ -3000,11 +3022,13 @@ struct CorpoEncerrarSessao {
 pub async fn encerrar_sessao_remota(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     AxumPath(id): AxumPath<String>,
     cab: HeaderMap,
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let (ator, _nucleo, est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
     let req: CorpoEncerrarSessao = json_corpo(&corpo)?;
@@ -3121,10 +3145,12 @@ fn codigo_api_rotacionavel(codigo: &str) -> bool {
 pub async fn criar_execucao(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     cab: HeaderMap,
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let (ator, nucleo, est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     garantir_backfill_padroes_iniciais(&srv, &est).await;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
@@ -3189,7 +3215,7 @@ pub async fn criar_execucao(
                 // `PoliticaSegredosColab` falha fechado com `403 colab.fora_da_area` para arquivos).
                 let raiz_area = match conta.area_id.as_deref() {
                     Some(aid) => {
-                        let (reg, _) = nucleo.areas_srv.autorizar(&ator, aid).await?;
+                        let (reg, _) = nucleo.areas_srv.autorizar_ativa(&ator, aid, true).await?;
                         nucleo
                             .areas_srv
                             .caminho_area_sync(&reg.id)
@@ -3278,10 +3304,12 @@ pub async fn detalhe_execucao(
 pub async fn cancelar_execucao(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
     AxumPath(id): AxumPath<String>,
     cab: HeaderMap,
 ) -> Result<Response, ErroApi> {
     let (ator, _nucleo, est) = exigir_humano_completo(&srv, &ident).await?;
+    exigir_aparelho_que_muta(&cred)?;
     exigir_acao(&cab)?;
     let chave_idem = exigir_chave_idempotencia(&cab)?;
     let rota = format!("/api/v1/conexoes/colab/execucoes/{id}/cancelar");
@@ -4590,6 +4618,45 @@ async fn selecionar_conta_para_agente(
     })
 }
 
+async fn ator_dono_completo(srv: &Srv, dono: &str) -> Result<Ator, ErroApi> {
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| ErroApi::interno("Núcleo indisponível."))?;
+    let conta = nucleo
+        .c3
+        .obter_conta(dono)
+        .await
+        .map_err(crate::i2_comum::erro_c3)?
+        .ok_or_else(|| ErroApi::proibido("Conta humana não encontrada."))?;
+    let papel = match conta.papel {
+        nucleo_equipe::c3::PapelContaS4::Administrador => crate::config::Papel::Administrador,
+        nucleo_equipe::c3::PapelContaS4::Usuario => crate::config::Papel::Usuario,
+    };
+    Ok(Ator {
+        pessoa: conta.pessoa,
+        nome: conta.nome,
+        papel,
+        tipo_ator: crate::config::TipoAtor::Pessoa,
+        escopos: Vec::new(),
+    })
+}
+
+async fn exigir_escrita_area_mcp(srv: &Srv, ator: &Ator, area_id: &str) -> Result<(), ErroApi> {
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| ErroApi::interno("Núcleo indisponível."))?;
+    match nucleo.areas_srv.autorizar_ativa(ator, area_id, true).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.status == 409 => Err(ErroApi::novo(
+            403,
+            "acesso.proibido",
+            "Esta área está arquivada e não permite gravação de saídas.",
+            false,
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 async fn despachar_agente(
     srv: &Arc<Srv>,
     actx: &ContextoAgenteColab,
@@ -4789,6 +4856,15 @@ async fn despachar_agente(
             let args_vec = parsear_args_colab(args.get("args"))?;
             let entradas = parsear_entradas_colab(args.get("entradas"), raiz_area.as_deref())?;
             let saidas = parsear_saidas_colab(args.get("saidas"), raiz_area.as_deref())?;
+            let ator_mcp = if !saidas.is_empty() {
+                let ator_d = ator_dono_completo(srv, &dono).await?;
+                if let Some(ref aid) = area_atual {
+                    exigir_escrita_area_mcp(srv, &ator_d, aid).await?;
+                }
+                Some(ator_d)
+            } else {
+                None
+            };
 
             let rotina_id = rotina_da_conversa(pool, actx.conversa_id).await;
             let origem = if rotina_id.is_some() {
@@ -4841,6 +4917,12 @@ async fn despachar_agente(
             let mut escolhido: Option<(ContaColab, ExecucaoRegistro)> = None;
 
             for (idx, conta) in candidatos.into_iter().enumerate() {
+                if let Some(ref ator_d) = ator_mcp
+                    && let Some(ref aid) = conta.area_id
+                    && area_atual.as_deref() != Some(aid.as_str())
+                {
+                    exigir_escrita_area_mcp(srv, ator_d, aid).await?;
+                }
                 // B1: sem clamp silencioso — valores fora de `15..=86400` retornam `400 colab.teto_invalido`.
                 let teto_total_s =
                     teto_total_req.unwrap_or_else(|| conta.teto_padrao_min.saturating_mul(60));

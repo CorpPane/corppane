@@ -164,8 +164,8 @@ pub fn parsear_whoami(stdout: &str) -> InfoWhoamiColab {
 
     for linha in stdout.lines() {
         let l = linha.trim();
-        if let Some(v) = strip_prefix_ascii_ci(l, "Email:")
-            .or_else(|| strip_prefix_ascii_ci(l, "Account:"))
+        if let Some(v) =
+            strip_prefix_ascii_ci(l, "Email:").or_else(|| strip_prefix_ascii_ci(l, "Account:"))
         {
             let e = v.trim();
             if e.contains('@') {
@@ -179,8 +179,8 @@ pub fn parsear_whoami(stdout: &str) -> InfoWhoamiColab {
             if !ex.is_empty() {
                 expira_em = Some(ex.to_owned());
             }
-        } else if let Some(v) = strip_prefix_ascii_ci(l, "Scopes:")
-            .or_else(|| strip_prefix_ascii_ci(l, "Scope:"))
+        } else if let Some(v) =
+            strip_prefix_ascii_ci(l, "Scopes:").or_else(|| strip_prefix_ascii_ci(l, "Scope:"))
         {
             for item in v.split(|c: char| c.is_whitespace() || c == ',') {
                 let s = item.trim();
@@ -309,7 +309,11 @@ pub fn planejar_reconciliacao_orfas(
         let reg_opt = por_endpoint
             .get(rem.endpoint.as_str())
             .copied()
-            .or_else(|| (!rem.sem_estado_local).then(|| por_nome.get(rem.nome.as_str()).copied()).flatten());
+            .or_else(|| {
+                (!rem.sem_estado_local)
+                    .then(|| por_nome.get(rem.nome.as_str()).copied())
+                    .flatten()
+            });
 
         let Some(reg) = reg_opt else {
             plano.externas_preservadas.push(AcaoReconciliacao {

@@ -68,8 +68,55 @@ fn percorrer(raiz: &Path, d: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn resolver_build_sha(manifest_dir: &Path) -> String {
+    println!("cargo:rerun-if-env-changed=CORPPANE_BUILD_SHA");
+    if let Ok(v) = std::env::var("CORPPANE_BUILD_SHA") {
+        let limpo = v.trim();
+        if !limpo.is_empty()
+            && limpo.len() <= 40
+            && limpo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return limpo.to_owned();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .current_dir(manifest_dir)
+        .output()
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !sha.is_empty() {
+            if let Ok(head) = std::process::Command::new("git")
+                .args(["rev-parse", "--git-path", "HEAD"])
+                .current_dir(manifest_dir)
+                .output()
+                && head.status.success()
+            {
+                let p = PathBuf::from(String::from_utf8_lossy(&head.stdout).trim());
+                let abs = if p.is_absolute() {
+                    p
+                } else {
+                    manifest_dir.join(p)
+                };
+                if abs.exists() {
+                    println!("cargo:rerun-if-changed={}", abs.display());
+                }
+            }
+            return sha;
+        }
+    }
+    "dev".to_owned()
+}
+
 fn main() {
-    let raiz = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("web");
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let build_sha = resolver_build_sha(&manifest_dir);
+    println!("cargo:rustc-env=CORPPANE_BUILD_SHA={build_sha}");
+
+    let raiz = manifest_dir.join("web");
     let saida = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // Qualquer mudança em web/ refaz a compilação (o Cargo varre a pasta).
     println!("cargo:rerun-if-changed=web");

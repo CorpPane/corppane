@@ -4654,6 +4654,8 @@ async fn estrategia_fila_renova_primeiro_abertura_failover_e_api() {
                     let n = seq_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     json!({ "sessao": format!("s-rp-{n}") })
                 }
+                "perfil.criar" => json!({ "ok": true }),
+                "perfil.conferir" => json!({ "autenticado": true, "isolamento": "ok" }),
                 "sessao.trocar_perfil" => json!({ "ok": true, "perfil": dados["perfil"] }),
                 _ => json!({}),
             },
@@ -5029,30 +5031,458 @@ async fn failover_fable_limitado_modelo_sem_reserva_troca_e_retoma() {
 
     let mut achou_retomada = false;
     for _ in 0..100 {
-        let log = comandos_no.lock().unwrap();
-        let definiu = log.iter().any(|c| {
-            c["nome"] == "sessao.definir"
-                && c["dados"]["sessao"] == "s-fable-1"
-                && c["dados"]["modelo"] == "claude-sonnet-4-6"
-        });
-        let soltou = log
-            .iter()
-            .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fable-1");
-        let enviou = log.iter().any(|c| {
-            c["nome"] == "sessao.enviar"
-                && c["dados"]["sessao"] == "s-fable-1"
-                && c["dados"]["origem"] == "aplicativo"
-        });
-        if definiu && soltou && enviou {
+        let pronto = {
+            let log = comandos_no.lock().unwrap();
+            let definiu = log.iter().any(|c| {
+                c["nome"] == "sessao.definir"
+                    && c["dados"]["sessao"] == "s-fable-1"
+                    && c["dados"]["modelo"] == "claude-sonnet-4-6"
+            });
+            let soltou = log
+                .iter()
+                .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fable-1");
+            let enviou = log.iter().any(|c| {
+                c["nome"] == "sessao.enviar"
+                    && c["dados"]["sessao"] == "s-fable-1"
+                    && c["dados"]["origem"] == "aplicativo"
+            });
+            definiu && soltou && enviou
+        };
+        if pronto {
             achou_retomada = true;
             break;
         }
-        drop(log);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
         achou_retomada,
         "failover Fable sem reserva deve trocar para modelo fallback e retomar o turno: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_fable_limitado_modelo_troca_segunda_assinatura_fora_de_fila_itens_e_bloqueia_entra0_e_chave_api()
+ {
+    let amb = Ambiente::novo().await;
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seq_c = seq.clone();
+    let comandos_no = amb
+        .registrar_no(
+            "no-fable-2",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    let n = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    json!({ "sessao": format!("s-fable2-{n}") })
+                }
+                "perfil.criar" => json!({ "ok": true }),
+                "perfil.conferir" => json!({ "autenticado": true, "isolamento": "ok" }),
+                "sessao.trocar_perfil" => json!({ "ok": true, "perfil": dados["perfil"] }),
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_fable_1",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude 1",
+        "dono",
+        "no-fable-2",
+        "p-cl-1",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_fable_entra0",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude OptOut",
+        "dono",
+        "no-fable-2",
+        "p-cl-0",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_fable_2",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude 2",
+        "dono",
+        "no-fable-2",
+        "p-cl-2",
+    )
+    .await;
+
+    // Cria também uma conta `chave_api` sem linha em `agentes_fila_itens`: jamais pode entrar automaticamente!
+    let d_api = emitir_desafio_em(
+        &amb.nucleo,
+        "ana@exemplo.com",
+        "titular_reauth",
+        "agente_conta.criar",
+        &json!({
+            "provedor": "claude",
+            "tipo": "chave_api",
+            "escopo_conta": "pessoal",
+            "no_id": "no-fable-2",
+            "cobranca_aviso_versao": "cob-1"
+        }),
+    )
+    .await;
+    let r_api = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "claude",
+            "tipo": "chave_api",
+            "escopo_conta": "pessoal",
+            "apelido": "Claude API Paga",
+            "no_id": "no-fable-2",
+            "chave": { "valor": "sk-ant-teste-bloqueio-chave-api-0000" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" },
+            "desafio_id": d_api
+        })),
+    )
+    .await;
+    assert_eq!(r_api.status, 201, "{}", r_api.texto());
+    let cid_api = r_api.json()["conta"]["conta_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let perfil_api = servico::agentes_contas::nome_perfil_para_conta(&cid_api);
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+
+    // `ct_fable_entra0` tem opt-out explícito `entra = 0`; `ct_fable_2` NÃO tem linha em `agentes_fila_itens`.
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) \
+         VALUES ('ana@exemplo.com', 'ct_fable_entra0', 1, 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Sem linha em `agentes_fila_config` para Ana, mas com `empresa_config.troca_no_limite = '1'` ativo.
+    sqlx::query(
+        "INSERT INTO empresa_config (chave, valor, atualizado_em) \
+         VALUES ('troca_no_limite', '1', ?1) \
+         ON CONFLICT(chave) DO UPDATE SET valor = '1', atualizado_em = ?1",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let r_ab = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-fable-2",
+            "agente": "claude",
+            "conta_id": "ct_fable_1",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "automatico" },
+            "modelo": "claude-fable"
+        })),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
+
+    amb.emitir_evento(
+        "no-fable-2",
+        json!({
+            "nome": "limite",
+            "sessao": "s-fable2-1",
+            "dados": {
+                "perfil": "p-cl-1",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "claude-fable",
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut trocou_para_2 = false;
+    for _ in 0..100 {
+        let cid_atual: Option<String> = sqlx::query_scalar(
+            "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fable2-1'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        let pronto = {
+            let log = comandos_no.lock().unwrap();
+            let trocou = log.iter().any(|c| {
+                c["nome"] == "sessao.trocar_perfil"
+                    && c["dados"]["sessao"] == "s-fable2-1"
+                    && c["dados"]["perfil"] == "p-cl-2"
+            });
+            let soltou = log
+                .iter()
+                .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fable2-1");
+            let enviou = log.iter().any(|c| {
+                c["nome"] == "sessao.enviar"
+                    && c["dados"]["sessao"] == "s-fable2-1"
+                    && c["dados"]["origem"] == "aplicativo"
+            });
+            trocou && soltou && enviou && cid_atual.as_deref() == Some("ct_fable_2")
+        };
+        if pronto {
+            trocou_para_2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        trocou_para_2,
+        "deve trocar automaticamente para 2a assinatura elegível mesmo fora de agentes_fila_itens: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+    let log = comandos_no.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|c| {
+            c["nome"] == "sessao.trocar_perfil"
+                && (c["dados"]["perfil"] == "p-cl-0" || c["dados"]["perfil"] == perfil_api)
+        }),
+        "conta com entra=0 e conta chave_api sem entra=1 jamais podem entrar no failover: {log:?}"
+    );
+
+    // Quando existe linha explícita em `agentes_fila_config` com `troca_automatica = 0`, ela prevalece sobre `empresa_config`.
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 0, 0, 0, 'troca-1', ?1, 'etag-fable-off', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let r_ab2 = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-fable-2",
+            "agente": "claude",
+            "conta_id": "ct_fable_1",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "automatico" },
+            "modelo": "claude-opus-4-6"
+        })),
+    )
+    .await;
+    assert_eq!(r_ab2.status, 200, "{}", r_ab2.texto());
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-fable-2",
+        json!({
+            "nome": "limite",
+            "sessao": "s-fable2-2",
+            "dados": {
+                "perfil": "p-cl-1",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "claude-opus-4-6",
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        comandos_no
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c["nome"] != "sessao.trocar_perfil" && c["nome"] != "sessao.definir"),
+        "troca_automatica = 0 explícito em agentes_fila_config deve bloquear troca mesmo com empresa_config.troca_no_limite = 1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_fable_limitado_modelo_sem_conta_livre_no_modelo_faz_fallback_passo_2c_e_retoma() {
+    let amb = Ambiente::novo().await;
+    let comandos_no = amb
+        .registrar_no(
+            "no-fable-p2c",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            |nome, dados| match nome {
+                "sessao.abrir" => json!({ "sessao": "s-fable-p2c" }),
+                "perfil.criar" => json!({ "ok": true }),
+                "perfil.conferir" => json!({ "autenticado": true, "isolamento": "ok" }),
+                "sessao.trocar_perfil" => json!({ "ok": true, "perfil": dados["perfil"] }),
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_p2c_1",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude P2C 1",
+        "dono",
+        "no-fable-p2c",
+        "p-p2c-1",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_p2c_2",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude P2C 2",
+        "dono",
+        "no-fable-p2c",
+        "p-p2c-2",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 1, 'troca-1', ?1, 'etag-fable-p2c', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Abre sessão em `ct_p2c_1` usando `claude-fable`.
+    let r_ab = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-fable-p2c",
+            "agente": "claude",
+            "conta_id": "ct_p2c_1",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "automatico" },
+            "modelo": "claude-fable"
+        })),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
+
+    // Marca `ct_p2c_2` também limitada em `claude-fable` (Passo 1 não tem nenhuma conta livre em Fable),
+    // e limita o grupo `padrao` de `ct_p2c_1` em `limitado_5h` (para que Passo 2c não consiga usar `ct_p2c_1`
+    // nem mesmo em `claude-sonnet-4-6`, tendo que usar `ct_p2c_2` com `claude-sonnet-4-6`).
+    amb.emitir_evento(
+        "no-fable-p2c",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-p2c-2",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "claude-fable",
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+    amb.emitir_evento(
+        "no-fable-p2c",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-p2c-1",
+                "tipo": "limitado_5h",
+                "grupo_cota": "padrao",
+                "uso_pct": 100.0,
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    // Agora a sessão em `ct_p2c_1` bate `limitado_modelo` em `claude-fable`.
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-fable-p2c",
+        json!({
+            "nome": "limite",
+            "sessao": "s-fable-p2c",
+            "dados": {
+                "perfil": "p-p2c-1",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "claude-fable",
+                "volta_em": agora + 3600,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut achou_p2c = false;
+    for _ in 0..100 {
+        let cid_atual: Option<String> = sqlx::query_scalar(
+            "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fable-p2c'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        let pronto = {
+            let log = comandos_no.lock().unwrap();
+            let trocou = log.iter().any(|c| {
+                c["nome"] == "sessao.trocar_perfil"
+                    && c["dados"]["sessao"] == "s-fable-p2c"
+                    && c["dados"]["perfil"] == "p-p2c-2"
+            });
+            let definiu = log.iter().any(|c| {
+                c["nome"] == "sessao.definir"
+                    && c["dados"]["sessao"] == "s-fable-p2c"
+                    && c["dados"]["modelo"] == "claude-sonnet-4-6"
+            });
+            let soltou = log
+                .iter()
+                .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fable-p2c");
+            let enviou = log.iter().any(|c| {
+                c["nome"] == "sessao.enviar"
+                    && c["dados"]["sessao"] == "s-fable-p2c"
+                    && c["dados"]["origem"] == "aplicativo"
+            });
+            trocou && definiu && soltou && enviou && cid_atual.as_deref() == Some("ct_p2c_2")
+        };
+        if pronto {
+            achou_p2c = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        achou_p2c,
+        "Passo 2c deve trocar para conta livre com modelo fallback claude-sonnet-4-6 e retomar turno: {:?}",
         *comandos_no.lock().unwrap()
     );
 }

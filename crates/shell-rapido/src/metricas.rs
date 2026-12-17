@@ -50,13 +50,18 @@ impl MetricasShell {
         self.chamadas_run.fetch_add(1, Ordering::Relaxed);
         self.tempo_execucao_ms
             .fetch_add(duracao_ms, Ordering::Relaxed);
-        self.bytes_brutos
-            .fetch_add(bruto as u64, Ordering::Relaxed);
+        self.bytes_brutos.fetch_add(bruto as u64, Ordering::Relaxed);
         self.bytes_entregues
             .fetch_add(entregue as u64, Ordering::Relaxed);
     }
 
-    pub fn registrar_lote(&self, qtd_comandos: usize, duracao_ms: u64, bruto: usize, entregue: usize) {
+    pub fn registrar_lote(
+        &self,
+        qtd_comandos: usize,
+        duracao_ms: u64,
+        bruto: usize,
+        entregue: usize,
+    ) {
         self.chamadas_lote.fetch_add(1, Ordering::Relaxed);
         self.comandos_no_lote
             .fetch_add(qtd_comandos as u64, Ordering::Relaxed);
@@ -66,8 +71,7 @@ impl MetricasShell {
         }
         self.tempo_execucao_ms
             .fetch_add(duracao_ms, Ordering::Relaxed);
-        self.bytes_brutos
-            .fetch_add(bruto as u64, Ordering::Relaxed);
+        self.bytes_brutos.fetch_add(bruto as u64, Ordering::Relaxed);
         self.bytes_entregues
             .fetch_add(entregue as u64, Ordering::Relaxed);
     }
@@ -91,11 +95,9 @@ impl MetricasShell {
         self.chamadas_fetch.fetch_add(1, Ordering::Relaxed);
         if do_cache {
             self.fetch_cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.turnos_economizados_est
-                .fetch_add(1, Ordering::Relaxed);
+            self.turnos_economizados_est.fetch_add(1, Ordering::Relaxed);
         }
-        self.bytes_brutos
-            .fetch_add(bruto as u64, Ordering::Relaxed);
+        self.bytes_brutos.fetch_add(bruto as u64, Ordering::Relaxed);
         self.bytes_entregues
             .fetch_add(entregue as u64, Ordering::Relaxed);
     }

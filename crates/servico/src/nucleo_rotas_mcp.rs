@@ -93,6 +93,7 @@ async fn autenticar_chamador(
             conversa_id: reg.conversa_id,
             funcionario_id: reg.funcionario_id,
             externo: None,
+            ferramentas_permitidas: None,
         }
     };
 
@@ -183,6 +184,7 @@ async fn contexto_da_sessao(
     } else {
         ident.usuario.clone()
     };
+    let ferramentas_permitidas = (!ch.ferramentas.is_empty()).then_some(ch.ferramentas);
     Ok(ContextoChamadaMcp {
         email: ident.email,
         nome,
@@ -190,5 +192,6 @@ async fn contexto_da_sessao(
         conversa_id,
         funcionario_id: funcionario_id.unwrap_or(0),
         externo: None,
+        ferramentas_permitidas,
     })
 }

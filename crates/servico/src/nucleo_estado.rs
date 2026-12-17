@@ -28,13 +28,15 @@ use nucleo_agenda::rotinas_so::{
 };
 use nucleo_arquivos_eventos::c5::repositorio::RepositorioC5;
 use nucleo_arquivos_eventos::drive::{
-    ChamadorArea, OpcoesDrive, ServicoDrive, chamador_da_conversa,
+    ChamadorArea, OpcoesDrive, ServicoDrive, chamador_da_conversa, conta_por_chave,
 };
 use nucleo_arquivos_eventos::eventos::{EventoEmitido, OrigemEvento, ServicoEventos};
 use nucleo_arquivos_eventos::tarefas::{
     AreaTarefa, EntradaCriarTarefa, GerenciadorTarefas, OndeTarefa, PessoaTarefa,
 };
-use nucleo_codemode::codemode::{EntradaCodigo, ServicoCodeMode};
+use nucleo_codemode::codemode::{
+    ContextoExternoCodeMode, EntradaCodigo, OpcoesChamadaCodeMode, ServicoCodeMode,
+};
 use nucleo_conectores::conectores::{
     ConversaConector, EntradaUsarConector, EntradaVerConectores, EntregadorConversaConector,
     PessoaConector, ServicoConectores,
@@ -2312,6 +2314,11 @@ fn parsear_pedido_processamento_mcp(
         .ok_or_else(|| {
             Recusa::entrada_invalida("Passe \"comando\" ao chamar desktop(acao=\"rodar\").")
         })?;
+    if comando.starts_with("pc_tela:") {
+        return Err(Recusa::entrada_invalida(
+            "Use acao=\"tela\" em vez de prefixo \"pc_tela:\" em desktop(acao=\"rodar\").",
+        ));
+    }
     let entradas = match args.get("entradas") {
         Some(v) if !v.is_null() => {
             serde_json::from_value::<Vec<nucleo_redesenho::desktop::EntradaArquivoJob>>(v.clone())
@@ -2426,12 +2433,48 @@ fn formatar_resposta_rodar(
     }
 }
 
+fn validar_faixa_pc_tela(
+    args: &Value,
+    campo: &str,
+    min: i64,
+    max: i64,
+) -> Result<Option<i64>, Recusa> {
+    let Some(val) = args.get(campo).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(n) = val.as_i64() else {
+        return Err(Recusa::entrada_invalida(format!(
+            "\"{campo}\" deve ser um inteiro entre {min} e {max}."
+        )));
+    };
+    if !(min..=max).contains(&n) {
+        return Err(Recusa::entrada_invalida(format!(
+            "\"{campo}\" fora do limite permitido ({min}..={max})."
+        )));
+    }
+    Ok(Some(n))
+}
+
 fn construir_comando_pc_tela(args: &Value) -> Result<(String, String), Recusa> {
     let op = pegar_str(args, &["operacao"])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("estado")
         .to_owned();
+    let largura = validar_faixa_pc_tela(args, "largura", 1, 7_680)?;
+    let altura = validar_faixa_pc_tela(args, "altura", 1, 4_320)?;
+    if let (Some(w), Some(h)) = (largura, altura)
+        && (w as i128) * (h as i128) > 33_177_600
+    {
+        return Err(Recusa::entrada_invalida(
+            "\"largura * altura\" excede o teto máximo de 33_177_600 pixels.",
+        ));
+    }
+    validar_faixa_pc_tela(args, "max_largura", 160, 3_840)?;
+    validar_faixa_pc_tela(args, "qualidade", 30, 95)?;
+    validar_faixa_pc_tela(args, "passos", 2, 60)?;
+    validar_faixa_pc_tela(args, "cliques", 1, 3)?;
+    validar_faixa_pc_tela(args, "limite", 1, 100)?;
     let mut payload = serde_json::Map::new();
     payload.insert("operacao".to_owned(), Value::String(op.clone()));
     for k in [
@@ -2985,9 +3028,32 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                     Ok(v.to_string())
                 }
                 "equipe" => {
+                    let ac = if let Some(ref ext) = ctx.externo {
+                        if ext.area_id.trim().is_empty() {
+                            return Err(Recusa::proibido(
+                                "Token externo sem área autorizada para consultar equipe.",
+                            ));
+                        }
+                        let (pessoa_ac, papel_conta) = conta_por_chave(&self.nucleo, email_norm)
+                            .await?
+                            .ok_or_else(|| {
+                                Recusa::proibido("Conta sem acesso ativo para consultar equipe.")
+                            })?;
+                        ChamadorArea::Conversa {
+                            pessoa: pessoa_ac,
+                            papel_conta,
+                            area_id: ext.area_id.clone(),
+                        }
+                    } else if ctx.conversa_id > 0 {
+                        chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?
+                    } else {
+                        return Err(Recusa::proibido(
+                            "Conversa ou área obrigatória para consultar equipe.",
+                        ));
+                    };
                     let r = self
                         .equipe
-                        .estado_empresa(email_norm, &OpcoesAgentes::default(), true, t)
+                        .estado_empresa_na_area(&ac, email_norm, &OpcoesAgentes::default(), true, t)
                         .await?;
                     Ok(serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_owned()))
                 }
@@ -3224,10 +3290,35 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                     let conv_c = self.conversa_conector(ctx).await?;
                     // `CADERNO-13` R1 `A2`: o MCP não sabe o que o agente já leu no turno; o
                     // script nasce contaminado para o Portão 3 de `orq.servidor`.
-                    let r = self
-                        .codemode
-                        .executar_pelo_chat_contaminado(&pc, &conv_c, &EntradaCodigo { codigo }, t)
-                        .await?;
+                    let opcoes = OpcoesChamadaCodeMode {
+                        externo: ctx.externo.as_ref().map(|e| ContextoExternoCodeMode {
+                            token_id: e.token_id.clone(),
+                            nome_token: e.nome_token.clone(),
+                            area_id: e.area_id.clone(),
+                            escopos: e.escopos.iter().map(|s| s.como_str().to_owned()).collect(),
+                        }),
+                        ferramentas_permitidas: ctx.ferramentas_permitidas.clone(),
+                    };
+                    let r = if opcoes.externo.is_some() || opcoes.ferramentas_permitidas.is_some() {
+                        self.codemode
+                            .executar_pelo_chat_contaminado_externo(
+                                &pc,
+                                &conv_c,
+                                &EntradaCodigo { codigo },
+                                t,
+                                opcoes,
+                            )
+                            .await?
+                    } else {
+                        self.codemode
+                            .executar_pelo_chat_contaminado(
+                                &pc,
+                                &conv_c,
+                                &EntradaCodigo { codigo },
+                                t,
+                            )
+                            .await?
+                    };
                     Ok(r)
                 }
                 "agendar" => {
@@ -3305,9 +3396,41 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                     match acao {
                         "diagnosticar" => {
                             let produto = args.get("produto").and_then(Value::as_str);
+                            let area_filtro: Option<String> = if let Some(ref ext) = ctx.externo {
+                                if ext.area_id.trim().is_empty() {
+                                    return Err(Recusa::proibido(
+                                        "Token externo sem área autorizada para diagnosticar subidas.",
+                                    ));
+                                }
+                                Some(ext.area_id.clone())
+                            } else if ctx.conversa_id > 0 {
+                                match chamador_da_conversa(
+                                    &self.nucleo,
+                                    ctx.conversa_id,
+                                    email_norm,
+                                )
+                                .await?
+                                {
+                                    ChamadorArea::Conversa { area_id, .. }
+                                        if !area_id.trim().is_empty() =>
+                                    {
+                                        Some(area_id)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                return Err(Recusa::proibido(
+                                    "Conversa ou área obrigatória para diagnosticar subidas.",
+                                ));
+                            };
                             let diag = self
                                 .fiscal
-                                .diagnosticar_subidas(Some(email_norm), produto, t)
+                                .diagnosticar_subidas_na_area(
+                                    Some(email_norm),
+                                    produto,
+                                    area_filtro.as_deref(),
+                                    t,
+                                )
                                 .await?;
                             Ok(serde_json::to_string(&diag).unwrap_or_else(|_| "{}".to_owned()))
                         }

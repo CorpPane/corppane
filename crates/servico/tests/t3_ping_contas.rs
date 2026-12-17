@@ -381,7 +381,10 @@ async fn t3_rodada_de_ping_boa_barrada_sem_licenca_em_uso_e_prazo() {
         rel.desfecho("ct_ping_barrada"),
         Some(&DesfechoPing::Verificacao { com_host: true })
     );
-    assert_eq!(rel.desfecho("ct_ping_sem_lic"), Some(&DesfechoPing::SemLicenca));
+    assert_eq!(
+        rel.desfecho("ct_ping_sem_lic"),
+        Some(&DesfechoPing::SemLicenca)
+    );
     assert_eq!(rel.desfecho("ct_ping_uso"), Some(&DesfechoPing::EmUso));
     assert_eq!(rel.desfecho("ct_ping_uso_no"), Some(&DesfechoPing::EmUso));
     assert_eq!(rel.desfecho("ct_ping_prazo"), Some(&DesfechoPing::Prazo));
@@ -430,7 +433,10 @@ async fn t3_rodada_de_ping_boa_barrada_sem_licenca_em_uso_e_prazo() {
         .fetch_all(srv.banco.pool_nucleo())
         .await
         .unwrap();
-    assert!(chaves.iter().any(|c| c == "verif:ct_ping_barrada"), "{chaves:?}");
+    assert!(
+        chaves.iter().any(|c| c == "verif:ct_ping_barrada"),
+        "{chaves:?}"
+    );
     assert!(
         chaves.iter().any(|c| c == "sem_licenca:ct_ping_sem_lic"),
         "{chaves:?}"
@@ -450,7 +456,10 @@ async fn t3_rodada_de_ping_boa_barrada_sem_licenca_em_uso_e_prazo() {
         "{aud:?}"
     );
     assert_eq!(aud.len(), 5, "{aud:?}");
-    assert!(!aud.iter().any(|l| l.starts_with("ct_ping_uso|")), "{aud:?}");
+    assert!(
+        !aud.iter().any(|l| l.starts_with("ct_ping_uso|")),
+        "{aud:?}"
+    );
 
     // --- o link nunca aparece: banco, sino, auditoria, avisos ao vivo e relatório ---
     // (as mensagens não imprimem o conteúdo, para o token não ir parar na saída do teste)

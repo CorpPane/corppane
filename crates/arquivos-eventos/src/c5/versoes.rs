@@ -210,6 +210,10 @@ pub fn sobrescritas_cli_git_base() -> Vec<String> {
         "http.proxy=",
         "-c",
         "http.sslVerify=true",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.cookieFile=",
         "--no-replace-objects",
         "--literal-pathspecs",
     ]
@@ -759,47 +763,69 @@ impl AcumuladorGitConfig {
                     ),
                 );
             }
-            // HTTP (`http.*.proxy`, `http.*extraHeader`, `http.*sslVerify=false`, `http.proxy`).
-            "http" => match chave_lower {
-                "proxy" => {
-                    if sec.subsecao.is_some() {
-                        self.registrar_recusa(
-                            chave_canonica,
-                            linha_num,
-                            format!(
-                                "Diretiva não neutralizável '{chave_canonica}' na linha {linha_num} define proxy HTTP por escopo."
-                            ),
-                        );
-                    } else {
-                        self.registrar_neutralizacao(
-                            sec,
-                            chave_canonica,
-                            linha_num,
-                            "",
-                            "http.proxy neutralizado via -c.".to_owned(),
-                        );
+            // HTTP (`http.*` e qualquer diretiva por escopo `[http "<url>"]`).
+            "http" => {
+                if sec.subsecao.is_some() {
+                    self.registrar_recusa(
+                        chave_canonica,
+                        linha_num,
+                        format!(
+                            "Diretiva não neutralizável '{chave_canonica}' na linha {linha_num} define configuração HTTP por escopo."
+                        ),
+                    );
+                } else {
+                    match chave_lower {
+                        "proxy" => {
+                            self.registrar_neutralizacao(
+                                sec,
+                                chave_canonica,
+                                linha_num,
+                                "",
+                                "http.proxy neutralizado via -c.".to_owned(),
+                            );
+                        }
+                        "extraheader" => {
+                            self.registrar_recusa(
+                                chave_canonica,
+                                linha_num,
+                                format!(
+                                    "Diretiva multi-valor não neutralizável '{chave_canonica}' na linha {linha_num} pode injetar cabeçalhos HTTP."
+                                ),
+                            );
+                        }
+                        "sslverify" => {
+                            let lower = valor.trim().to_ascii_lowercase();
+                            if !matches!(lower.as_str(), "true" | "yes" | "on" | "1") {
+                                self.registrar_recusa(
+                                    chave_canonica,
+                                    linha_num,
+                                    format!(
+                                        "Diretiva '{chave_canonica}' na linha {linha_num} com valor inválido ou inseguro para validação TLS."
+                                    ),
+                                );
+                            }
+                        }
+                        "followredirects"
+                        | "cookiefile"
+                        | "sslcainfo"
+                        | "sslcapath"
+                        | "sslcert"
+                        | "sslkey"
+                        | "sslbackend"
+                        | "schannelcheckrevoke"
+                        | "pinnedpubkey" => {
+                            self.registrar_recusa(
+                                chave_canonica,
+                                linha_num,
+                                format!(
+                                    "Diretiva não permitida '{chave_canonica}' na linha {linha_num} altera comportamento HTTP/TLS."
+                                ),
+                            );
+                        }
+                        _ => {}
                     }
                 }
-                "extraheader" => {
-                    self.registrar_recusa(
-                        chave_canonica,
-                        linha_num,
-                        format!(
-                            "Diretiva multi-valor não neutralizável '{chave_canonica}' na linha {linha_num} pode injetar cabeçalhos HTTP."
-                        ),
-                    );
-                }
-                "sslverify" if !valor_booleano_git_ativo(valor) => {
-                    self.registrar_recusa(
-                        chave_canonica,
-                        linha_num,
-                        format!(
-                            "Diretiva '{chave_canonica}=false' na linha {linha_num} desabilita validação TLS."
-                        ),
-                    );
-                }
-                _ => {}
-            },
+            }
             // Filtros de conteúdo (`clean` / `smudge` / `process` / `required`): neutraliza e emite `required=false`.
             "filter" if matches!(chave_lower, "clean" | "smudge" | "process" | "required") => {
                 if chave_lower == "required" {

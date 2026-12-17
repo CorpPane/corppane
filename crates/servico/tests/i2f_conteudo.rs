@@ -978,3 +978,117 @@ async fn concluir_repetido_e_manutencao_nunca_perdem_anexo_concluido() {
     assert_eq!(r.status, 503);
     assert_eq!(std::fs::read_dir(&fora).unwrap().count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalogo_pagina_por_cursor_e_expoe_prompts_reais() {
+    let amb = subir().await;
+    let p = amb.porta;
+
+    // Cria um prompt personalizado para somar aos de fábrica.
+    let mut cab = mutar(TOK_ADM);
+    cab.push(("Idempotency-Key", "i2f-cat-prompt-0123456789".to_owned()));
+    let r_prm = pedir(
+        p,
+        "POST",
+        "/api/v1/prompts",
+        &cab,
+        Some(&prompt("prompt-catalogo").to_string()),
+    )
+    .await;
+    assert_eq!(
+        r_prm.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&r_prm.corpo)
+    );
+    let prm_id = r_prm.json()["prompt"]["id"].as_str().unwrap().to_owned();
+
+    // cursor inválido -> 400.
+    let r_inv = pedir(
+        p,
+        "GET",
+        "/api/v1/catalogo?cursor=abc",
+        &[bearer(TOK_ADM)],
+        None,
+    )
+    .await;
+    assert_eq!(r_inv.status, 400);
+    let r_neg = pedir(
+        p,
+        "GET",
+        "/api/v1/catalogo?cursor=-1",
+        &[bearer(TOK_ADM)],
+        None,
+    )
+    .await;
+    assert_eq!(r_neg.status, 400);
+
+    // tipo=prompt retorna prompts reais (personalizado + fábrica) e contadores.prompts > 0.
+    let r_p1 = pedir(
+        p,
+        "GET",
+        "/api/v1/catalogo?tipo=prompt&cursor=0&limite=5",
+        &[bearer(TOK_ADM)],
+        None,
+    )
+    .await;
+    assert_eq!(r_p1.status, 200, "{}", String::from_utf8_lossy(&r_p1.corpo));
+    let j1 = r_p1.json();
+    let total_prompts = j1["contadores"]["prompts"].as_u64().unwrap();
+    let total_filtrado = j1["contadores"]["total"].as_u64().unwrap();
+    assert!(
+        total_prompts >= 2,
+        "esperava prompts reais em contadores: {j1}"
+    );
+    assert_eq!(total_filtrado, total_prompts);
+    assert_eq!(j1["itens"].as_array().unwrap().len(), 5);
+    assert_eq!(j1["proximo_cursor"], "5");
+
+    // Segunda página a partir do proximo_cursor retorna itens diferentes sem sobreposição.
+    let r_p2 = pedir(
+        p,
+        "GET",
+        "/api/v1/catalogo?tipo=prompt&cursor=5&limite=5",
+        &[bearer(TOK_ADM)],
+        None,
+    )
+    .await;
+    assert_eq!(r_p2.status, 200);
+    let j2 = r_p2.json();
+    assert_eq!(j2["contadores"]["total"], total_filtrado);
+    assert!(!j2["itens"].as_array().unwrap().is_empty());
+    let ids_p1: Vec<&str> = j1["itens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    for item in j2["itens"].as_array().unwrap() {
+        assert!(!ids_p1.contains(&item["id"].as_str().unwrap()));
+        assert_eq!(item["tipo"], "prompt");
+    }
+
+    // Detalhe individual de prompt no catálogo.
+    let r_det = pedir(
+        p,
+        "GET",
+        &format!("/api/v1/catalogo/itens/{prm_id}"),
+        &[bearer(TOK_ADM)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_det.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_det.corpo)
+    );
+    assert_eq!(r_det.json()["item"]["id"], prm_id);
+    assert_eq!(r_det.json()["item"]["tipo"], "prompt");
+    assert!(
+        r_det.json()["item"]["conteudo"]
+            .as_str()
+            .unwrap()
+            .contains("{{numero}}")
+    );
+}

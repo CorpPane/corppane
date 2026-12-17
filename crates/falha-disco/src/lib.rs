@@ -22,15 +22,19 @@
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
-use libc::{c_int, c_void, iovec, off64_t, off_t, size_t, ssize_t};
+use libc::{c_int, c_void, iovec, off_t, off64_t, size_t, ssize_t};
 
 fn em_falha(fd: c_int) -> bool {
-    let Some(gatilho) = std::env::var_os("FALHA_DISCO_GATILHO") else { return false };
+    let Some(gatilho) = std::env::var_os("FALHA_DISCO_GATILHO") else {
+        return false;
+    };
     if std::fs::symlink_metadata(&gatilho).is_err() {
         return false;
     }
-    let sufixo = std::env::var_os("FALHA_DISCO_ARQUIVO").unwrap_or_else(|| "armazenamento.redb".into());
-    std::fs::read_link(format!("/proc/self/fd/{fd}")).is_ok_and(|p| p.as_os_str().as_bytes().ends_with(sufixo.as_bytes()))
+    let sufixo =
+        std::env::var_os("FALHA_DISCO_ARQUIVO").unwrap_or_else(|| "armazenamento.redb".into());
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .is_ok_and(|p| p.as_os_str().as_bytes().ends_with(sufixo.as_bytes()))
 }
 
 unsafe fn sem_espaco<T: From<i8>>() -> T {
@@ -87,7 +91,8 @@ macro_rules! interceptar_posix {
                 return libc::ENOSPC;
             }
             // SAFETY: mesma assinatura da função da libc.
-            let f: unsafe extern "C" fn(c_int, $o, $o) -> c_int = unsafe { std::mem::transmute(real($cnome, &C)) };
+            let f: unsafe extern "C" fn(c_int, $o, $o) -> c_int =
+                unsafe { std::mem::transmute(real($cnome, &C)) };
             unsafe { f(fd, off, len) }
         }
     };

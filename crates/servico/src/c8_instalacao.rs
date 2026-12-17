@@ -5,8 +5,8 @@
 //!
 //! | Método | Caminho | Entrada → saída | Fonte |
 //! |---|---|---|---|
-//! | GET | `/api/v1/config/instalacao` | → `{ ok, registrada, instalacao_id, instancia, modo, plataforma_so, arquitetura, sac_windows_estado, webview2_versao, dominios, troca_endereco_ativa, receitas_resumo, versao_binario, etag }` | C8:353 |
-//! | GET | `/api/v1/config/atualizacoes` | → `{ ok, estado, versao_binario, versao_seq_binario, verificacao_configurada, disponivel, quarentena, componentes_drenando, nos_versoes, ultimas_trocas, etag }` | C8:277 |
+//! | GET | `/api/v1/config/instalacao` | → `{ ok, registrada, instalacao_id, instancia, modo, plataforma_so, arquitetura, sac_windows_estado, webview2_versao, dominios, troca_endereco_ativa, receitas_resumo, versao_binario, build_sha, etag }` | C8:353 |
+//! | GET | `/api/v1/config/atualizacoes` | → `{ ok, estado, versao_binario, build_sha, versao_seq_binario, verificacao_configurada, disponivel, quarentena, componentes_drenando, nos_versoes, ultimas_trocas, etag }` | C8:277 |
 //! | POST | `/api/v1/config/atualizacoes/verificar` | `{}` (`X-Nucleo-Acao`, `Idempotency-Key`) → `{ ok, ha_atualizacao, disponivel, verificado_em }` | C8:278 |
 //!
 //! Horários em segundos Unix, como as tabelas do P11 (059).
@@ -108,6 +108,12 @@ const ROTA_APLICAR: &str = "/api/v1/config/atualizacoes/aplicar";
 
 /// Versão deste binário (a "instalada" enquanto o instalador não grava `atualizacao_estado`).
 pub const VERSAO_BINARIO: &str = env!("CARGO_PKG_VERSION");
+
+/// Hash curto do commit em que este binário foi compilado (`"dev"` sem repositório Git).
+pub const BUILD_SHA: &str = match option_env!("CORPPANE_BUILD_SHA") {
+    Some(s) => s,
+    None => "dev",
+};
 
 const fn decimal(s: &str) -> i64 {
     let b = s.as_bytes();
@@ -625,6 +631,7 @@ async fn instalacao_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Erro
         "troca_endereco_ativa": troca,
         "receitas_resumo": receitas,
         "versao_binario": VERSAO_BINARIO,
+        "build_sha": BUILD_SHA,
     });
     let etag = etag_de(&corpo);
     corpo["etag"] = Value::String(etag);
@@ -851,6 +858,7 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
         "ok": true,
         "estado": estado,
         "versao_binario": VERSAO_BINARIO,
+        "build_sha": BUILD_SHA,
         "versao_seq_binario": VERSAO_SEQ_BINARIO,
         "verificacao_configurada": cfg.faltando().is_empty(),
         "disponivel": disponivel,

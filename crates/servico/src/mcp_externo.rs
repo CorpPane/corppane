@@ -28,6 +28,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nucleo_equipe::c3::{EscopoAcesso, EstadoConta, PapelContaS4};
+pub use nucleo_mcp::mcp::PROTOCOLOS_MCP_ACEITOS;
 use nucleo_mcp::mcp::{
     ContextoChamadaMcp, ContextoExternoMcp, EscopoMcpExterno, PROTOCOLO_MCP_PADRAO,
     escopo_exigido_externo, ferramenta_requer_conversa_externo,
@@ -53,7 +54,6 @@ pub const PREFIXO_TOKEN_MCP_EXTERNO: &str = "cp_mcp_";
 pub const TAMANHO_TOKEN_MCP_EXTERNO: usize = PREFIXO_TOKEN_MCP_EXTERNO.len() + 64;
 pub const ACAO_N3_CRIAR_TOKEN: &str = "mcp.tokens.criar";
 pub const CABECALHO_MCP_PROTOCOLO: &str = "mcp-protocol-version";
-pub const PROTOCOLOS_MCP_ACEITOS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
 pub const REALM_MCP: &str = "Bearer realm=\"CorpPane MCP\"";
 
 /// Rotas `/api/v1` deste módulo (mesma ordem do bloco em `api_v1::ROTAS`).
@@ -620,6 +620,7 @@ pub async fn autenticar_contexto_externo(
             area_id,
             escopos,
         }),
+        ferramentas_permitidas: None,
     })
 }
 

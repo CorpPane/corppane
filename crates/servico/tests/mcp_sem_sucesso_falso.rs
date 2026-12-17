@@ -125,6 +125,7 @@ async fn subir() -> Ambiente {
         conversa_id: conversa,
         funcionario_id: 0,
         externo: None,
+        ferramentas_permitidas: None,
     };
     Ambiente {
         _dir: dir,
