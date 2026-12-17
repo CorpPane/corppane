@@ -57,7 +57,7 @@ export function configsClientesMcp(url, token = '<SEU_TOKEN_CP_MCP>') {
 function botoesCopiaClientes(url, token) {
   const cfgs = configsClientesMcp(url, token);
   return h('div.acoes',
-    botao('Claude Code', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-mcp-claude' }, () => copiarTexto(cfgs.claudeCode, avisar)),
+    botao('Claude CLI', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-mcp-claude' }, () => copiarTexto(cfgs.claudeCode, avisar)),
     botao('Codex', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-mcp-codex' }, () => copiarTexto(cfgs.codex, avisar)),
     botao('Cursor', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-mcp-cursor' }, () => copiarTexto(cfgs.cursor, avisar)),
     botao('Antigravity', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-mcp-antigravity' }, () => copiarTexto(cfgs.antigravity, avisar)),
@@ -79,7 +79,7 @@ export class PainelMcpExterno {
     const url = endpointMcp();
     const cab = cabSecao(
       'MCP para agentes externos',
-      'Conecte Claude Code, Codex, Cursor ou Antigravity ao CorpPane via Streamable HTTP.',
+      'Conecte Claude CLI, Codex, Cursor ou Antigravity ao CorpPane via Streamable HTTP.',
       souPessoa()
         ? botao('Novo token MCP', { classe: 'primario', icone: 'novo', 'data-acao': 'novo-token-mcp' }, () => this.abrirCriar())
         : null,
@@ -154,7 +154,7 @@ export class PainelMcpExterno {
       type: 'text',
       maxlength: '80',
       autocomplete: 'off',
-      placeholder: 'Ex.: Claude Code PC',
+      placeholder: 'Ex.: Claude CLI PC',
       'aria-label': 'Nome do token',
       'data-campo': 'nome-token-mcp',
     });
@@ -246,8 +246,8 @@ export class PainelMcpExterno {
         h('p.apoio', 'Configuração em 1 clique para clientes MCP:'),
         botoesCopiaClientes(url, token),
         h('details',
-          h('summary', 'Ver comando Claude Code / JSON Cursor'),
-          preSeguro(cfgs.claudeCode, 'Comando Claude Code'),
+          h('summary', 'Ver comando Claude CLI / JSON Cursor'),
+          preSeguro(cfgs.claudeCode, 'Comando Claude CLI'),
           preSeguro(cfgs.cursor, 'JSON Cursor'),
         ),
       ],

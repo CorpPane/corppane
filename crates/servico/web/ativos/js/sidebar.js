@@ -55,7 +55,6 @@ export class Sidebar {
     this.appsLista = $('rail-apps-lista');
     this.btMaisApps = $('bt-rail-mais-apps');
 
-    // Mobile topo + barra inferior
     this.btMobMenu = $('bt-mob-menu');
     this.mobSinal = $('mob-menu-sinal');
     this.mobAreaCor = $('mob-area-cor');
@@ -109,7 +108,6 @@ export class Sidebar {
       });
     }
 
-    // Barra inferior fixa mobile (56px): Caixa | Por ti | Conversas | Mesa
     const mobMapa = [
       ['mob-nav-caixa', () => this.aoNavegar('caixa')],
       ['mob-nav-porti', () => this.aoNavegar('porti')],
@@ -133,7 +131,6 @@ export class Sidebar {
     ouvir('contador', () => this.atualizarBadges());
     ouvir('sessoes-lista', () => this.atualizarBadges());
     ouvir('apps-lista', () => this.renderApps());
-    // W-95: sair / 401 tira da barra o nome da área, o menu de áreas, os apps fixados e os selos.
     ouvir('estado-limpo', () => this.zerar());
   }
 
@@ -401,25 +398,28 @@ export class Sidebar {
     const cSino = $('contador-sino');
     if (cSino) {
       cSino.hidden = nAvisos === 0;
-      cSino.textContent = String(nAvisos);
+      cSino.textContent = nAvisos > 99 ? '99+' : String(nAvisos);
+    }
+    const btSino = $('bt-sino');
+    if (btSino) {
+      const rotulo = nAvisos ? `Avisos (${nAvisos})` : 'Avisos';
+      btSino.title = rotulo;
+      btSino.setAttribute('aria-label', rotulo);
     }
     if (this.mobSinal) {
       this.mobSinal.hidden = nPorti === 0 && contarPendenciasOutrasAreas() === 0;
     }
 
-    // Gancho opcional PWA / App Mobile
     if (typeof window !== 'undefined' && window.orquestradorNativo && typeof window.orquestradorNativo.notificarBadge === 'function') {
       try {
         window.orquestradorNativo.notificarBadge(nPorti);
       } catch {
-        // ignora erro da ponte nativa
       }
     } else if (typeof navigator !== 'undefined' && typeof navigator.setAppBadge === 'function') {
       try {
         if (nPorti > 0) navigator.setAppBadge(nPorti).catch(() => {});
         else if (typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => {});
       } catch {
-        // ignora
       }
     }
   }

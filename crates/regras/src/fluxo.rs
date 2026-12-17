@@ -1816,6 +1816,13 @@ pub fn calcular_coordenacao(
     let erro = limite_eh_erro_explicito(&c.limite, c.parou_em, c.pessoa_em);
     let definitivo = limite_eh_definitivo(&c.limite, c.parou_em, c.pessoa_em);
     let mae_com_erro = erro.is_some() || definitivo || c.estado == "arquivada";
+    if c.situacao == "concluida"
+        && delegados_ativos == 0
+        && retornos_pendentes == 0
+        && recuperada_de_id.is_none()
+    {
+        return None;
+    }
     if !mae_com_erro
         && delegados_ativos == 0
         && retornos_pendentes == 0
@@ -2662,17 +2669,21 @@ pub fn montar_fluxo_item(i: &ItemDados, ctx: &ContextoFluxoItem<'_>) -> FluxoIte
             0
         },
         trocas: trocas_out,
-        coordenacao: calcular_coordenacao(
-            conv,
-            i.conversa_id
-                .filter(|_| origem_visivel)
-                .and_then(|cid| ctx.trocas_por_origem.get(&cid))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            ret_item,
-            i.conversa_id
-                .and_then(|cid| ctx.recuperada_de.and_then(|m| m.get(&cid)).copied()),
-        ),
+        coordenacao: if matches!(i.estado.as_str(), "cancelado" | "concluido" | "arquivado") {
+            None
+        } else {
+            calcular_coordenacao(
+                conv,
+                i.conversa_id
+                    .filter(|_| origem_visivel)
+                    .and_then(|cid| ctx.trocas_por_origem.get(&cid))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                ret_item,
+                i.conversa_id
+                    .and_then(|cid| ctx.recuperada_de.and_then(|m| m.get(&cid)).copied()),
+            )
+        },
     }
 }
 

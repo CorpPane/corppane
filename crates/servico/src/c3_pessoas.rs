@@ -306,6 +306,11 @@ pub struct ConfigC3Pessoas {
     /// sessao_sem_passkey_config`.
     #[serde(default)]
     pub nivel3_sem_passkey: Vec<String>,
+    /// Ações de reautenticação do titular (`titular_reauth`) que confirmam só com a sessão já
+    /// logada, sem Passkey nem senha+TOTP (mesmas regras de casamento exato ou prefixo `.` de
+    /// `nivel3_sem_passkey`). Vazia por padrão.
+    #[serde(default)]
+    pub titular_sem_passkey: Vec<String>,
 }
 
 /// `[cadernos.c3_pessoas.atestacao_android]`: o que o verificador de produção do Android aceita.
@@ -415,53 +420,64 @@ impl Default for ConfigC3Pessoas {
             nivel3_por_aparelho: false,
             atestacao_android: ConfigAtestacaoAndroid::default(),
             nivel3_sem_passkey: Vec::new(),
+            titular_sem_passkey: Vec::new(),
         }
     }
 }
 
-/// Teto de itens em `nivel3_sem_passkey` (a lista é curta: uma por ação liberada).
+/// Teto de itens em `nivel3_sem_passkey` e `titular_sem_passkey`.
 const NIVEL3_SEM_PASSKEY_MAX: usize = 64;
+
+fn lista_sem_passkey_aceita(lista: &[String], acao_codigo: &str) -> bool {
+    let acao = acao_codigo.trim();
+    !acao.is_empty()
+        && lista.iter().any(|item| {
+            if item.ends_with('.') {
+                acao.len() > item.len() && acao.starts_with(item.as_str())
+            } else {
+                acao == item
+            }
+        })
+}
+
+fn conferir_lista_sem_passkey(campo: &str, lista: &[String]) -> Result<(), String> {
+    if lista.len() > NIVEL3_SEM_PASSKEY_MAX {
+        return Err(format!(
+            "{campo}: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
+        ));
+    }
+    for item in lista {
+        let valido = !item.is_empty()
+            && item != "."
+            && item.len() <= 64
+            && item.bytes().all(|c| {
+                c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || c == b'_'
+                    || c == b'.'
+                    || c == b'-'
+            });
+        if !valido {
+            return Err(format!(
+                "{campo}: item {item:?} inválido (só [a-z0-9_.-], até 64, sem item \
+                 vazio nem \".\" sozinho; terminado em \".\" vale como prefixo)"
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl ConfigC3Pessoas {
     /// A ação `acao_codigo` de um desafio `admin_nivel3` confirma só com a sessão
     /// (`nivel3_sem_passkey`): item exato, ou prefixo quando o item termina em `.`.
     pub fn nivel3_sem_passkey_aceita(&self, acao_codigo: &str) -> bool {
-        let acao = acao_codigo.trim();
-        !acao.is_empty()
-            && self.nivel3_sem_passkey.iter().any(|item| {
-                if item.ends_with('.') {
-                    acao.len() > item.len() && acao.starts_with(item.as_str())
-                } else {
-                    acao == item
-                }
-            })
+        lista_sem_passkey_aceita(&self.nivel3_sem_passkey, acao_codigo)
     }
 
-    fn conferir_nivel3_sem_passkey(&self) -> Result<(), String> {
-        if self.nivel3_sem_passkey.len() > NIVEL3_SEM_PASSKEY_MAX {
-            return Err(format!(
-                "nivel3_sem_passkey: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
-            ));
-        }
-        for item in &self.nivel3_sem_passkey {
-            let valido = !item.is_empty()
-                && item != "."
-                && item.len() <= 64
-                && item.bytes().all(|c| {
-                    c.is_ascii_lowercase()
-                        || c.is_ascii_digit()
-                        || c == b'_'
-                        || c == b'.'
-                        || c == b'-'
-                });
-            if !valido {
-                return Err(format!(
-                    "nivel3_sem_passkey: item {item:?} inválido (só [a-z0-9_.-], até 64, sem item \
-                     vazio nem \".\" sozinho; terminado em \".\" vale como prefixo)"
-                ));
-            }
-        }
-        Ok(())
+    /// A ação `acao_codigo` de um desafio `titular_reauth` confirma só com a sessão
+    /// (`titular_sem_passkey`): item exato, ou prefixo quando o item termina em `.`.
+    pub fn titular_sem_passkey_aceita(&self, acao_codigo: &str) -> bool {
+        lista_sem_passkey_aceita(&self.titular_sem_passkey, acao_codigo)
     }
 
     /// Conferência na subida (`Config::conferir`).
@@ -470,7 +486,8 @@ impl ConfigC3Pessoas {
             return Err("limite_convites_por_ip_15min deve ficar entre 1 e 10000".to_owned());
         }
         self.atestacao_android.conferir()?;
-        self.conferir_nivel3_sem_passkey()?;
+        conferir_lista_sem_passkey("nivel3_sem_passkey", &self.nivel3_sem_passkey)?;
+        conferir_lista_sem_passkey("titular_sem_passkey", &self.titular_sem_passkey)?;
         // N3 (parecer R1 da atestação): ligado sem política, o método `aparelho` seria anunciado
         // e nenhum aparelho conseguiria atestar (cada Nível 3 no Android geraria uma chave à toa
         // antes de cair na Passkey). A subida recusa.
@@ -2470,10 +2487,17 @@ fn metodos_aceitos(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> Vec<&
     m
 }
 
-/// Método `sessao`: só `admin_nivel3` e só ação liberada na configuração.
+/// Método `sessao`: `admin_nivel3` (`nivel3_sem_passkey`) ou `titular_reauth`
+/// (`titular_sem_passkey`), só para ações liberadas na configuração.
 fn sessao_aceita(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> bool {
-    tipo == TipoDesafioConfirmacao::AdminNivel3
-        && srv.cfg.cadernos.c3_pessoas.nivel3_sem_passkey_aceita(acao)
+    match tipo {
+        TipoDesafioConfirmacao::AdminNivel3 => {
+            srv.cfg.cadernos.c3_pessoas.nivel3_sem_passkey_aceita(acao)
+        }
+        TipoDesafioConfirmacao::TitularReauth => {
+            srv.cfg.cadernos.c3_pessoas.titular_sem_passkey_aceita(acao)
+        }
+    }
 }
 
 /// Valor de `metodo` na trilha `nivel3_confirmado` da confirmação só pela sessão.
@@ -3135,7 +3159,12 @@ async fn confirmar_desafio(
                 return Err(recusa_metodo_sessao());
             }
             so_pela_sessao = true;
-            MetodoConfirmacao::SessaoSemPasskeyConfig
+            match tipo {
+                TipoDesafioConfirmacao::AdminNivel3 => MetodoConfirmacao::SessaoSemPasskeyConfig,
+                TipoDesafioConfirmacao::TitularReauth => {
+                    MetodoConfirmacao::SessaoSemPasskeyTitularConfig
+                }
+            }
         }
         _ => {
             return Err(invalido(

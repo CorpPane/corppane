@@ -824,6 +824,35 @@ pub const SQL_NUCLEO_NUVEM_CHAVE_UNICA: &str = include_str!(concat!(
     arquivo_migracao_nuvem_chave_unica_nucleo!()
 ));
 
+// Tokens gerenciáveis para MCP externo (`mcp_tokens_externos`).
+macro_rules! arquivo_migracao_mcp_externo_nucleo {
+    () => {
+        "110-mcp-externo-tokens.sql"
+    };
+}
+/// Versão (`user_version`) da tabela `mcp_tokens_externos` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO: u32 = 110;
+pub const NOME_MIGRACAO_MCP_EXTERNO_NUCLEO: &str = arquivo_migracao_mcp_externo_nucleo!();
+pub const SQL_NUCLEO_MCP_EXTERNO: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_mcp_externo_nucleo!()
+));
+
+// Habilitar provedor Gemini nas contas de agente.
+macro_rules! arquivo_migracao_habilitar_gemini_nucleo {
+    () => {
+        "111-habilitar-gemini-contas.sql"
+    };
+}
+/// Versão (`user_version`) da liberação Gemini em `nucleo.db`.
+pub const VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO: u32 = 111;
+pub const NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO: &str =
+    arquivo_migracao_habilitar_gemini_nucleo!();
+pub const SQL_NUCLEO_HABILITAR_GEMINI: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_habilitar_gemini_nucleo!()
+));
+
 // Catálogo de proxies conectados, sondas e usos (`proxies_conectados`, `proxies_usos_hist`).
 macro_rules! arquivo_migracao_proxies_nucleo {
     () => {
@@ -1511,6 +1540,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO,
         "table",
         "mcp_tokens_externos",
+    ),
+    // Liberação do provedor Gemini nas contas de agente (`v_ag_contas_gemini_habilitado`, 111).
+    sentinela(
+        VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
+        "view",
+        "v_ag_contas_gemini_habilitado",
     ),
     // Catálogo de proxies conectados e histórico (`proxies_conectados`, 112).
     sentinela(

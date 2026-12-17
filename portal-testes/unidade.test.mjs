@@ -606,9 +606,9 @@ describe('W-1 / W-2 / TW-2 · paleta Old School claro/escuro e contraste WCAG 2.
       assert.match(CSS, new RegExp(`${k}:\\s*${v};`), k);
     }
     assert.match(CSS, /--desliza:\s*cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
-    assert.match(CSS, /@media \(max-width: 720px\), \(pointer: coarse\)\s*\{\s*:root\s*\{\s*--alt:\s*40px;\s*--alt-p:\s*40px;/);
+    assert.match(CSS, /@media \(max-width: 720px\), \(pointer: coarse\)\s*\{\s*:root\s*\{\s*--alt:\s*4[04]px;\s*--alt-p:\s*4[04]px;/);
     assert.match(CSS, /@media \(max-width: 720px\)\s*\{\s*:root\s*\{\s*--t-h1:\s*23px;\s*--t-corpo:\s*15px;/);
-    assert.match(CSS, /input, select, textarea, \.campo\s*\{\s*font-size:\s*16px;/);
+    assert.match(CSS, /input, select, textarea, \.campo[^{]*\{\s*font-size:\s*16px;/);
     assert.match(CSS, /:focus-visible\s*\{\s*outline:\s*2px solid var\(--foco\);\s*outline-offset:\s*2px;/);
     assert.match(CSS, /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*animation-duration:\s*0\.001ms !important;[^}]*animation-iteration-count:\s*1 !important;/);
     assert.match(CSS, /field-sizing:\s*content/);

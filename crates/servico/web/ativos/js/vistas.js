@@ -130,7 +130,6 @@ export function cartaoDaOrigem(origem, raiz = document) {
   return reserva;
 }
 
-// Leo: `.agente-nome` com o modelo curto e o id inteiro na dica.
 export function rotularAgente(el, s) {
   const r = rotuloAgenteModelo(s.agente, s.modelo);
   el.textContent = r.texto;
@@ -201,7 +200,6 @@ export class VistaConversas {
     ouvir('contador', () => this.agendar());
     ouvir('areas-lista', () => this.render());
     ouvir('sessao-prefs', () => this.render());
-    // W-95: sair / 401 apaga cartões, busca e filtros (títulos e pastas da pessoa anterior).
     ouvir('estado-limpo', () => {
       clearTimeout(this.ag);
       this.ag = null;
@@ -238,7 +236,6 @@ export class VistaConversas {
   }
 
   render() {
-    // C-F6: `somente_leitura` não abre conversa nova (o servidor recusa também, C-B3).
     this.btNova.hidden = !podeEscrever();
     const nos = new Set([...estado.sessoes.values()].map((s) => s.no).filter(Boolean));
     for (const n of estado.nos) if (n && n.no) nos.add(n.no);
@@ -283,7 +280,6 @@ export class VistaConversas {
     for (const [id] of this.cartoes) if (!estado.sessoes.has(id)) this.cartoes.delete(id);
     const itens = vis.map((s) => this.cartao(s).li);
     if (this.lista.parentNode !== this.corpo) limpar(this.corpo, this.lista);
-    // TW-14: manter identidade dos <li> para não perder foco
     if (!mesmosFilhos(this.lista, itens)) this.lista.replaceChildren(...itens);
     for (const [id, c] of this.cartoes) if (!ids.has(id)) c.li.remove();
     this.marcarAberta();
@@ -379,7 +375,6 @@ export class VistaConversas {
   }
 }
 
-// Compatibilidade com testes unitários N1
 export { VistaConversas as VistaSessoes };
 
 export class VistaPorTi {
@@ -413,7 +408,6 @@ export class VistaPorTi {
     );
 
     limpar(raiz, h('div.vista-cab', h('h1', 'Por ti')), barraAbas, this.corpo);
-    // W-95: sair / 401 apaga os cartões (pedidos, dúvidas e conversas paradas da pessoa anterior).
     ouvir('estado-limpo', () => {
       clearTimeout(this.ag);
       this.ag = null;
@@ -422,7 +416,6 @@ export class VistaPorTi {
       limpar(this.corpo);
       for (const [, obj] of this.abas) obj.cont.textContent = '0';
     });
-    // PS-C2: os cartões de permissão são da área; na troca saem junto com os registros.
     ouvir('area-trocada', () => {
       this.cartoes.clear();
       this.lista.replaceChildren();
@@ -523,7 +516,13 @@ export class VistaPorTi {
           ),
         ),
       ),
-      h('div.acoes', botao('Abrir conversa', { classe: 'primario pequeno', 'data-abrir-sessao': s.sessao }, (e) => emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget }))),
+      h('div.acoes',
+        botao('Abrir conversa', { classe: 'primario pequeno', 'data-abrir-sessao': s.sessao }, (e) => emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget })),
+        podeEscrever() ? botao('Retentar', { classe: 'pequeno', 'data-acao': 'retentar-sessao', 'data-retentar-sessao': s.sessao }, async (e) => {
+          const bt = e.currentTarget;
+          bt.disabled = true;
+          try { await api.soltarFila(s.sessao); avisar('Retomada enviada.'); } catch (err) { avisar(mensagemAmigavel(err), true); } finally { bt.disabled = false; }
+        }) : null),
     ));
   }
 
@@ -543,7 +542,6 @@ export class VistaPorTi {
     const avisos = Array.isArray(estado.orqAvisos) ? estado.orqAvisos : [];
     const respondidas = perms.filter((r) => !pendente(r)).sort((a, b) => (Date.parse(b.decididaEm) || 0) - (Date.parse(a.decididaEm) || 0));
 
-    // Atualiza contadores
     const conts = {
       tudo: soPendentes.length + paradas.length + duvidas.length,
       permissoes: soPendentes.length,
@@ -600,7 +598,6 @@ export class VistaPorTi {
       return;
     }
 
-    // Sub-vistas 'tudo' e 'permissoes'
     const mostrarExtras = this.subvista === 'tudo';
     const temPendente = pendentes.some(pendente);
     const partes = [];

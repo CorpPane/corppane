@@ -265,6 +265,7 @@ export const api = {
   eventos: (s, desde, limite, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=${desde}&limite=${limite}`, { sinal }),
   saidaDe: (s, chamada, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=0&limite=1&saida_de=${enc(chamada)}`, { sinal }),
   fila: (s, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/fila`, { sinal }),
+  soltarFila: (s) => chamar(`/api/v1/sessoes/${enc(s)}/fila/soltar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   permissoes: (area, sinal) => chamar(`/api/v1/permissoes${qs({ area })}`, { sinal }),
 
   // Arquivos VPS & Apps

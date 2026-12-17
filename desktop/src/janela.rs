@@ -269,6 +269,7 @@ fn criar<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 
     let janela = WebviewWindowBuilder::from_config(app, &conf)
         .map_err(|e| e.to_string())?
+        .browser_accelerator_keys(false)
         .on_navigation(move |url| ao_navegar(&app_nav, url))
         .on_new_window(move |url, _recursos| ao_pedir_janela_nova(&app_nova, url))
         .build()

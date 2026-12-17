@@ -951,6 +951,9 @@ pub enum MetodoConfirmacao {
     /// ). Quem confere a lista é o serviço, antes de montar este
     /// método; aqui ele só vale em `admin_nivel3` e nunca em `titular_reauth`.
     SessaoSemPasskeyConfig,
+    /// Reautenticação do titular confirmada só pela sessão já autenticada, sem Passkey, para ações
+    /// liberadas em `[cadernos.c3_pessoas] titular_sem_passkey`.
+    SessaoSemPasskeyTitularConfig,
 }
 
 /// Desafio de confirmação `admin_nivel3` ou `titular_reauth` apresentado na requisição (`C3-12`).
@@ -1981,7 +1984,9 @@ pub fn validar_confirmacao_nivel3(
         // As travas de papel, escopo de acesso, tipo de ator e aparelho `admin` acima já valeram;
         // a lista de ações liberadas é conferida pelo serviço antes de montar o método.
         MetodoConfirmacao::SessaoSemPasskeyConfig => Ok(()),
-        MetodoConfirmacao::TotpSozinho | MetodoConfirmacao::SenhaETotpWeb { .. } => {
+        MetodoConfirmacao::SessaoSemPasskeyTitularConfig
+        | MetodoConfirmacao::TotpSozinho
+        | MetodoConfirmacao::SenhaETotpWeb { .. } => {
             Err(ErroC3::proibido(
                 "auth.totp_proibido_nivel3",
                 "TOTP ou senha não satisfazem confirmação Nível 3 administrativa.",
@@ -2084,6 +2089,7 @@ pub fn validar_confirmacao_titular_reauth(
             "TOTP isolado não satisfaz reautenticação do titular.",
         )
         .com_regra("C3-12.2")),
+        MetodoConfirmacao::SessaoSemPasskeyTitularConfig => Ok(()),
         MetodoConfirmacao::SessaoSemPasskeyConfig => Err(ErroC3::proibido(
             "auth.reauth_metodo_invalido",
             "A sessão sem Passkey não satisfaz reautenticação do titular.",

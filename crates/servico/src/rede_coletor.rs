@@ -770,7 +770,9 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         let (completo, _) = ler_conexoes_texto(TCP, "tcp", false, true, 100);
         assert_eq!(completo[2].remoto, "10.0.0.1:50000");
 
-        let mask_v6 = mascarar_ip_remoto("2001:db8:abcd:1234::1".parse::<IpAddr>().unwrap());
+        let mask_v6 = mascarar_ip_remoto(IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0x1234, 0, 0, 0, 1,
+        )));
         assert_eq!(mask_v6, "2001:db8:abcd::/48");
     }
 }

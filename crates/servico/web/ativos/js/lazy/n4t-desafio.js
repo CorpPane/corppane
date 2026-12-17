@@ -77,9 +77,11 @@ export function metodosDoDesafio(tipo, aceitos) {
   return { passkey: tem('passkey'), senha: titular && tem('senha_totp'), aparelho: tem('aparelho') };
 }
 
-/** O servidor liberou confirmar só com a sessão (Nível 3, ação em `nivel3_sem_passkey`). */
+/** O servidor liberou confirmar só com a sessão (ação em `nivel3_sem_passkey` ou `titular_sem_passkey`). */
 export function sessaoAceita(tipo, aceitos) {
-  return tipo === 'admin_nivel3' && Array.isArray(aceitos) && aceitos.includes('sessao');
+  return (tipo === 'admin_nivel3' || tipo === 'titular_reauth')
+    && Array.isArray(aceitos)
+    && aceitos.includes('sessao');
 }
 
 /** Rótulo do botão de confirmar só com a sessão, pela ação do desafio. */

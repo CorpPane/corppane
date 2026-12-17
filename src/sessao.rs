@@ -9173,10 +9173,11 @@ impl Sessao {
         let mut evs = Vec::new();
         // M-74: chamada negada que avança.
         let avancou = matches!(f.estado, Some("rodando") | Some("concluida"))
-            || f.conteudo
-                .iter()
-                .flatten()
-                .any(|c| matches!(c, Conteudo::Diff { .. }) && !f.nova);
+            || (!matches!(f.estado, Some("falhou") | Some("pendente"))
+                && f.conteudo
+                    .iter()
+                    .flatten()
+                    .any(|c| matches!(c, Conteudo::Diff { .. }) && !f.nova));
         let negada_avancou = self.negadas.contains(&f.chamada)
             && avancou
             && self.turno.as_ref().is_some_and(|t| !t.cancelado);
@@ -9708,7 +9709,7 @@ mod testes {
         let (extras_auto, com_bypass_auto) = montar_argumentos_extras_sessao(
             ag,
             &subpasta,
-            &[raiz_pol.clone()],
+            std::slice::from_ref(&raiz_pol),
             ClasseModo::Automatico,
             true,
         );
@@ -9722,7 +9723,7 @@ mod testes {
         let (extras_bloq, com_bypass_bloq) = montar_argumentos_extras_sessao(
             ag,
             &subpasta,
-            &[raiz_pol.clone()],
+            std::slice::from_ref(&raiz_pol),
             ClasseModo::SemPermissao,
             false,
         );
@@ -9736,7 +9737,7 @@ mod testes {
         let (extras_raiz, com_bypass_raiz) = montar_argumentos_extras_sessao(
             ag,
             &raiz_pol,
-            &[raiz_pol.clone()],
+            std::slice::from_ref(&raiz_pol),
             ClasseModo::Automatico,
             true,
         );
@@ -10164,6 +10165,84 @@ mod testes {
         assert!(!s.d.interrompida);
         assert_eq!(s.d.estado, "livre");
         assert!(s.d.motivo_espera.is_none());
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test]
+    async fn m74_falhou_com_diff_nao_dispara_chamada_negada_avancou_mas_rodando_sim() {
+        let (raiz, m) = motor_de_teste("m74-diff");
+        let mut s = sessao_de_teste(m.clone());
+        s.d.estado = "rodando".into();
+        s.turno = Some(TurnoVivo {
+            id: "t-m74".into(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        s.negadas.insert("c-falhou".into());
+        s.negadas.insert("c-rodando".into());
+
+        // Chamada negada que termina em `falhou` trazendo Diff (ex.: timeout/cancelamento tardio)
+        // não deve disparar `sessao.chamada_negada_avancou` nem cancelar o turno.
+        s.ferramenta(acp::Ferramenta {
+            chamada: "c-falhou".into(),
+            nova: false,
+            titulo: Some("Editar arquivo".into()),
+            tipo: Some("editar"),
+            estado: Some("falhou"),
+            locais: Vec::new(),
+            conteudo: Some(vec![acp::Conteudo::Diff {
+                caminho: "src/a.ts".into(),
+                antigo: Some("a".into()),
+                novo: "b".into(),
+            }]),
+        })
+        .await;
+        assert!(
+            !s.turno.as_ref().unwrap().cancelado,
+            "estado=falhou com Diff não deve cancelar o turno por M-74"
+        );
+        let (evs_antes, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
+        assert!(
+            !evs_antes
+                .iter()
+                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
+                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
+            "não deve emitir sessao.chamada_negada_avancou em falha"
+        );
+
+        // Quando a chamada negada avança de verdade (`rodando` com Diff), M-74 dispara normalmente.
+        s.ferramenta(acp::Ferramenta {
+            chamada: "c-rodando".into(),
+            nova: false,
+            titulo: Some("Editar arquivo".into()),
+            tipo: Some("editar"),
+            estado: Some("rodando"),
+            locais: Vec::new(),
+            conteudo: Some(vec![acp::Conteudo::Diff {
+                caminho: "src/b.ts".into(),
+                antigo: Some("a".into()),
+                novo: "b".into(),
+            }]),
+        })
+        .await;
+        assert!(
+            s.turno.as_ref().unwrap().cancelado,
+            "estado=rodando após negação deve cancelar o turno por M-74"
+        );
+        let (evs_depois, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
+        assert!(
+            evs_depois
+                .iter()
+                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
+                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
+            "deve emitir sessao.chamada_negada_avancou quando avança de verdade"
+        );
 
         drop(s);
         drop(m);

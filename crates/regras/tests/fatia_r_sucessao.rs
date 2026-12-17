@@ -485,3 +485,19 @@ fn rwire_sem_no_unico_vira_precisa_acao_com_escolha_o_servidor() {
             .is_none()
     );
 }
+
+#[test]
+fn conversa_concluida_sem_delegados_vivos_nao_gera_card_fantasma_mesmo_com_limite_interrompido() {
+    let conv_concluida = ConversaDados {
+        id: 3717,
+        estado: "ativa".to_owned(),
+        situacao: "concluida".to_owned(),
+        limite: r#"{"tipo":"interrompido","texto":"O turno parou no meio","volta":null,"janela":null}"#
+            .to_owned(),
+        ..ConversaDados::default()
+    };
+    assert!(
+        calcular_coordenacao(Some(&conv_concluida), &[], None, None).is_none(),
+        "conversa concluida sem delegados vivos nem retornos pendentes nao deve aparecer como fantasma"
+    );
+}

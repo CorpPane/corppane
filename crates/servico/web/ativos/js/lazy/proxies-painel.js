@@ -2,8 +2,8 @@
 // Regras invioláveis: 0 B na Faixa 1, DOM exclusivo via createElement/textContent, texto externo via seguro().
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, souAdmin } from '../estado.js';
-import { avisar } from '../dialogos.js';
+import { estado, souAdmin, emitir } from '../estado.js';
+import { avisar, abrirDialogo } from '../dialogos.js';
 import { esqueleto } from '../vistas.js';
 import { txt } from '../util.js';
 import {
@@ -358,6 +358,33 @@ export function montarPainelProxies(raiz) {
     });
   }
 
+  function abrirModalUsarComoNo(p) {
+    const slug = txt(p.slug);
+    const nome = txt(p.nome, slug);
+    const loc = [txt(p.pais), txt(p.regiao)].filter(Boolean).join(' · ');
+    const host = txt(p.host);
+    const pareavel = !host.endsWith('.fly.dev') && !slug.includes('fly') && !slug.includes('farm-node');
+    const dlg = abrirDialogo({
+      titulo: `Usar ${nome} como nó`,
+      corpo: [
+        h('p', pareavel
+          ? 'Se esta máquina tiver pelo menos 1 GB de RAM e acesso SSH/WireGuard, dá para pareá-la como nó leve do CorpPane (rodando tarefas shell e chamadas MCP), mantendo este túnel como saída proxy.'
+          : 'Micro-VMs de ~256 MB RAM (como instâncias Fly.io mínimas) não comportam processos Node/CLIs do motor sem OOM; mantenha como saída proxy HTTP/SOCKS5 e pareie apenas VPS com ≥ 1 GB de RAM.'),
+        h('dl.n4t-meta',
+          h('div', h('dt', 'Proxy'), h('dd.mono', seguro(`@${slug}`))),
+          host ? h('div', h('dt', 'Host / Porta'), h('dd.mono', seguro(`${host}:${txt(p.porta)}`))) : null,
+          loc ? h('div', h('dt', 'Região'), h('dd', seguro(loc))) : null),
+      ].filter(Boolean),
+      rodape: [
+        botao('Fechar', {}, () => dlg.close()),
+        botao('Ir para Máquinas e parear', { classe: 'primario', 'data-acao': 'ir-parear-no' }, () => {
+          dlg.close();
+          emitir('navegar', { vista: 'conexoes', subvista: 'parear' });
+        }),
+      ],
+    });
+  }
+
   function cartaoProxy(p, admin) {
     const id = txt(p.id);
     const slug = txt(p.slug);
@@ -398,6 +425,9 @@ export function montarPainelProxies(raiz) {
           botao(ligado ? 'Desligar' : 'Ligar', {
             classe: 'pequeno', 'data-acao': 'alternar-proxy',
           }, () => patchProxy(p, { habilitado: !ligado }, ligado ? 'Proxy desligado.' : 'Proxy ligado.')),
+          botao('Usar como nó', {
+            classe: 'pequeno', 'data-acao': 'usar-como-no',
+          }, () => abrirModalUsarComoNo(p)),
           botao('Remover', {
             classe: 'perigo pequeno', 'data-acao': 'remover-proxy',
           }, () => removerProxy(p)))

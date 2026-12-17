@@ -408,14 +408,15 @@ label.rotulo { display: grid; gap: 4px; font-size: var(--t-apoio); color: var(--
 
 /* Rodapé fixo da Rail */
 .rail-rodape {
-  flex: none; display: flex; align-items: center; gap: 4px;
+  flex: none; display: flex; align-items: center; gap: 6px;
   padding-top: 8px; border-top: 1px solid var(--linha);
 }
 .rail-rodape .pessoa { flex: 1; min-width: 0; }
 .rail-rodape .pessoa-bt { width: 100%; justify-content: flex-start; gap: 8px; padding: 0 6px; border-radius: var(--raio-1); }
 .rail-rodape .pessoa-nome { font-size: var(--t-apoio); font-weight: 600; }
 .rail-rodape .menu-pessoa { bottom: calc(100% + 6px); top: auto; left: 0; right: auto; z-index: 70; }
-.sino-cont { position: relative; margin-left: 2px; }
+#bt-sino { position: relative; overflow: visible; flex: none; }
+.sino-cont { position: absolute; top: -5px; right: -5px; margin: 0; min-width: 18px; height: 18px; padding: 0 5px; transform: scale(0.8); transform-origin: top right; pointer-events: none; }
 
 .topo-maq-wrap { position: relative; flex: none; }
 .ind-nos .curto { display: none; }

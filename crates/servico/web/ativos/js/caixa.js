@@ -66,7 +66,6 @@ export class VistaCaixa {
     ouvir('sessao-prefs', () => this.renderLista());
     ouvir('areas-lista', () => this.aplicarPapel());
     ouvir('app-tela-atualizada', () => this.atualizarPonteApps());
-    // PS-C2: a pasta lembrada é da área; na troca, sai a de antes e entra a da área nova.
     ouvir('area-trocada', () => {
       this.campoPasta.value = '';
       this.rascunhoApp = null;
@@ -80,7 +79,6 @@ export class VistaCaixa {
       this.lista.replaceChildren();
       this.aplicarPapel();
     });
-    // W-95: sair / 401 apaga rascunho, pasta, busca, filtros, retrato da máquina e cartões.
     ouvir('estado-limpo', () => this.zerar());
   }
 
@@ -130,7 +128,6 @@ export class VistaCaixa {
   }
 
   montar() {
-    // --- W-33: Compositor inline ---
     this.campoTexto = h('textarea.compor-texto.campo', {
       id: 'compor-texto',
       rows: '2',
@@ -231,7 +228,6 @@ export class VistaCaixa {
       this.painelOpcoes,
     );
 
-    // --- W-34: Trabalhando agora ---
     this.agoraCont = h('span.contador-aba', '0');
     this.agoraFaixa = h('div.agora-faixa', { 'aria-label': 'Conversas ativas agora' });
     this.secAgora = h('section.agora-sec', { 'aria-label': 'Trabalhando agora' },
@@ -242,7 +238,6 @@ export class VistaCaixa {
       this.agoraFaixa,
     );
 
-    // --- W-35: Sub-vistas, filtros e lista de pedidos ---
     this.chips = new Map();
     const barraAbas = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Filtrar pedidos da caixa' },
       SUBVISTAS_CAIXA.map(([id, rot]) => {
@@ -374,7 +369,6 @@ export class VistaCaixa {
           this.preencherNo();
         }
       } catch {
-        // fica com o último retrato
       }
     }
   }
@@ -401,7 +395,6 @@ export class VistaCaixa {
     })));
     if (!this.campoPasta.value && pastas.length) this.campoPasta.value = pastas[0];
 
-    // Modo mais seguro permitido pela política (nunca sem_permissao por padrão)
     const modPerm = Array.isArray(pol.modos_permitidos) ? pol.modos_permitidos : null;
     const classes = CLASSES_OFERECIDAS.filter((c) => c === 'pergunta_sempre' || !modPerm || modPerm.includes(c));
     const modoAnt = this.selModo.value;
@@ -462,7 +455,6 @@ export class VistaCaixa {
     if (!/^(\/|[A-Za-z]:[\\/])/.test(pasta)) return this.erroComp('Informe o caminho absoluto da pasta de trabalho.');
     if (texto && bytesUtf8(texto) > LIMITE_TEXTO) return this.erroComp('O pedido passa do limite de 200.000 bytes.');
 
-    // A-4 / C-F4: a área sai do clique; a conversa nasce nela e a volta só vale nela.
     const area = estado.areaAtiva;
     const ger = estado.geracaoArea;
     let corpo = {
@@ -496,7 +488,6 @@ export class VistaCaixa {
       const r = await this.intencao.executar('/api/v1/sessoes', { metodo: 'POST', corpo });
       if (!r) return;
       if (!aindaValido(ger, area)) {
-        // trocou de área (ou saiu) com o pedido em voo: a conversa fica na área do clique
         if (logado()) avisar('O pedido foi aberto na área em que você clicou; ele aparece lá.');
         return;
       }
@@ -548,8 +539,6 @@ export class VistaCaixa {
   renderLista() {
     const todas = ordenarSessoes([...estado.sessoes.values()]);
 
-    // W-34: Trabalhando agora
-    // N1b.1: só o que está de fato em andamento (dormindo fica em Conversas).
     const ativas = todas.filter((s) => s.estado === 'rodando' || s.estado === 'esperando_permissao');
     this.agoraCont.textContent = String(ativas.length);
     if (!ativas.length) {
@@ -558,13 +547,11 @@ export class VistaCaixa {
       substituirPreservandoFoco(this.agoraFaixa, ativas.map((s) => this.cartaoAgora(s)), this.campoTexto);
     }
 
-    // Contadores das 6 sub-vistas
     for (const [id, , pred] of SUBVISTAS_CAIXA) {
       const obj = this.chips.get(id);
       if (obj) obj.cont.textContent = String(todas.filter(pred).length);
     }
 
-    // Filtro Quem (agentes reais)
     const agentes = new Set();
     for (const s of todas) if (s.agente) agentes.add(txt(s.agente));
     for (const n of estado.nos) {

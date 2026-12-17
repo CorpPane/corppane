@@ -97,8 +97,13 @@ fn montar_argumentos_extras_respeita_modo_politica_e_subpasta() {
         ClasseModo::Planejamento,
         ClasseModo::PerguntaSempre,
     ] {
-        let (args, com_bypass) =
-            montar_argumentos_extras_sessao(ag, &subpasta, &[raiz.clone()], classe, true);
+        let (args, com_bypass) = montar_argumentos_extras_sessao(
+            ag,
+            &subpasta,
+            std::slice::from_ref(&raiz),
+            classe,
+            true,
+        );
         assert!(!com_bypass, "{classe:?}");
         assert_eq!(args, vec!["--add-dir", "/srv/corppane/areas/trabalho"]);
     }
@@ -107,7 +112,7 @@ fn montar_argumentos_extras_respeita_modo_politica_e_subpasta() {
     let (args, com_bypass) = montar_argumentos_extras_sessao(
         ag,
         &subpasta,
-        &[raiz.clone()],
+        std::slice::from_ref(&raiz),
         ClasseModo::SemPermissao,
         false,
     );
@@ -115,8 +120,13 @@ fn montar_argumentos_extras_respeita_modo_politica_e_subpasta() {
     assert_eq!(args, vec!["--add-dir", "/srv/corppane/areas/trabalho"]);
 
     // 4) Quando a sessão já abriu na própria raiz permitida, não duplica `--add-dir`.
-    let (args, com_bypass) =
-        montar_argumentos_extras_sessao(ag, &raiz, &[raiz.clone()], ClasseModo::Automatico, true);
+    let (args, com_bypass) = montar_argumentos_extras_sessao(
+        ag,
+        &raiz,
+        std::slice::from_ref(&raiz),
+        ClasseModo::Automatico,
+        true,
+    );
     assert!(!com_bypass);
     assert!(args.is_empty());
 }
