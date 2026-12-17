@@ -98,6 +98,7 @@ pub mod colab_rotas;
 pub mod comandos;
 pub mod config;
 pub mod config_cadernos;
+pub mod config_sistema;
 pub mod consumo_importar;
 pub mod convite;
 pub mod desktop_arquivos;

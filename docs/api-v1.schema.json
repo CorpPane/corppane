@@ -73180,6 +73180,338 @@
           }
         }
       }
+    },
+    "/api/v1/config/roteador": {
+      "get": {
+        "summary": "W-69.2: lê configuração do roteador, modo padrão de permissão, recuperação e limites por máquina.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "login (exceto so_apps)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "roteador", "classe_modo", "recuperacao", "limites_maquina", "etag"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "roteador": {
+                      "type": "object",
+                      "required": ["modelo", "modelos_disponiveis", "incluir_fora_caixa", "segundo_plano"],
+                      "properties": {
+                        "modelo": { "type": "string" },
+                        "modelos_disponiveis": { "type": "array", "items": { "type": "string" } },
+                        "incluir_fora_caixa": { "type": "boolean" },
+                        "segundo_plano": { "type": "boolean" }
+                      }
+                    },
+                    "classe_modo": { "type": "string", "enum": ["pergunta_sempre", "aceita_edicoes", "planejamento", "sem_permissao"] },
+                    "recuperacao": {
+                      "type": "object",
+                      "required": ["retomar_apos_min", "lembrete_fechamento", "contingencia_cota"],
+                      "properties": {
+                        "retomar_apos_min": { "type": "integer", "minimum": 5, "maximum": 1440 },
+                        "lembrete_fechamento": { "type": "boolean" },
+                        "contingencia_cota": { "type": "boolean" }
+                      }
+                    },
+                    "limites_maquina": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["no_id", "maquina", "max_sessoes"],
+                        "properties": {
+                          "no_id": { "type": "string" },
+                          "maquina": { "type": "string" },
+                          "max_sessoes": { "type": "integer", "minimum": 1, "maximum": 64 },
+                          "min": { "type": "integer" },
+                          "max": { "type": "integer" }
+                        }
+                      }
+                    },
+                    "etag": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      },
+      "put": {
+        "summary": "W-69.2: salva configuração do roteador, permissões, recuperação e limites por máquina (admin + CAS).",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["roteador", "classe_modo", "recuperacao"],
+                "properties": {
+                  "roteador": {
+                    "type": "object",
+                    "required": ["modelo", "incluir_fora_caixa", "segundo_plano"],
+                    "properties": {
+                      "modelo": { "type": "string" },
+                      "incluir_fora_caixa": { "type": "boolean" },
+                      "segundo_plano": { "type": "boolean" }
+                    }
+                  },
+                  "classe_modo": { "type": "string", "enum": ["pergunta_sempre", "aceita_edicoes", "planejamento", "sem_permissao"] },
+                  "recuperacao": {
+                    "type": "object",
+                    "required": ["retomar_apos_min", "lembrete_fechamento", "contingencia_cota"],
+                    "properties": {
+                      "retomar_apos_min": { "type": "integer", "minimum": 5, "maximum": 1440 },
+                      "lembrete_fechamento": { "type": "boolean" },
+                      "contingencia_cota": { "type": "boolean" }
+                    }
+                  },
+                  "limites_maquina": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["no_id", "max_sessoes"],
+                      "properties": {
+                        "no_id": { "type": "string" },
+                        "max_sessoes": { "type": "integer", "minimum": 1, "maximum": 64 }
+                      }
+                    }
+                  },
+                  "etag_base": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/config/empresa": {
+      "get": {
+        "summary": "W-70.1: lê identidade da empresa, fuso, projetos e progresso de primeiros passos.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "login (exceto so_apps)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "nome", "fuso", "idioma", "primeiro_dia", "projetos", "primeiros_passos", "etag"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "nome": { "type": "string" },
+                    "fuso": { "type": "string" },
+                    "idioma": { "type": "string" },
+                    "primeiro_dia": { "type": "string", "enum": ["domingo", "segunda"] },
+                    "simbolo_url": { "type": ["string", "null"] },
+                    "projetos": { "type": "array", "items": { "type": "object" } },
+                    "primeiros_passos": { "type": "object", "properties": { "feitos": { "type": "array", "items": { "type": "string" } } } },
+                    "etag": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      },
+      "put": {
+        "summary": "W-70.1: atualiza nome, região, idioma e símbolo da empresa (admin + CAS).",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["nome", "fuso", "idioma", "primeiro_dia"],
+                "properties": {
+                  "nome": { "type": "string" },
+                  "fuso": { "type": "string" },
+                  "idioma": { "type": "string" },
+                  "primeiro_dia": { "type": "string", "enum": ["domingo", "segunda"] },
+                  "simbolo": {
+                    "type": "object",
+                    "required": ["tipo", "conteudo_b64"],
+                    "properties": {
+                      "tipo": { "type": "string", "enum": ["svg", "png"] },
+                      "conteudo_b64": { "type": "string" }
+                    }
+                  },
+                  "etag_base": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/ajuda/sugestoes": {
+      "get": {
+        "summary": "W-71: lista sugestões de melhorias com contagem de votos.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "login",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "sugestoes"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "sugestoes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["id", "texto", "votos", "votei"],
+                        "properties": {
+                          "id": { "type": "string" },
+                          "texto": { "type": "string" },
+                          "votos": { "type": "integer", "minimum": 0 },
+                          "votei": { "type": "boolean" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      },
+      "post": {
+        "summary": "W-71: cria uma sugestão ou alterna voto numa sugestão existente.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "texto": { "type": "string" },
+                  "voto": { "type": "string" },
+                  "votar": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "OK (voto)", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
+          "201": { "description": "Sugestão criada", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
+    },
+    "/api/v1/ajuda/relatos": {
+      "post": {
+        "summary": "W-71: registra relato revisado de problema enviado pelo usuário.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/config_sistema.rs",
+        "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
+        "parameters": [
+          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["texto_revisado"],
+                "properties": {
+                  "texto_revisado": { "type": "string" },
+                  "anexar_captura": { "type": "boolean" },
+                  "anexar_logs": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Relato registrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "id"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
+          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+        }
+      }
     }
   }
 }

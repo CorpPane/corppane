@@ -922,6 +922,26 @@
       "dono": "colab_rotas"
     },
     {
+      "op": "GET /api/v1/ajuda/sugestoes",
+      "dono": "config_sistema"
+    },
+    {
+      "op": "GET /api/v1/config/roteador",
+      "dono": "config_sistema"
+    },
+    {
+      "op": "POST /api/v1/ajuda/relatos",
+      "dono": "config_sistema"
+    },
+    {
+      "op": "POST /api/v1/ajuda/sugestoes",
+      "dono": "config_sistema"
+    },
+    {
+      "op": "PUT /api/v1/config/roteador",
+      "dono": "config_sistema"
+    },
+    {
       "op": "DELETE /api/v1/nos/{no}/areas/{area}",
       "dono": "distribuicao_rotas"
     },

@@ -790,6 +790,14 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
     ("POST", "/api/v1/conexoes/proxies/testar-todos"),
     ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
+    // Configurações globais de sistema e ajuda (`config_sistema.rs`).
+    ("GET", "/api/v1/config/roteador"),
+    ("PUT", "/api/v1/config/roteador"),
+    ("GET", "/api/v1/config/empresa"),
+    ("PUT", "/api/v1/config/empresa"),
+    ("GET", "/api/v1/ajuda/sugestoes"),
+    ("POST", "/api/v1/ajuda/sugestoes"),
+    ("POST", "/api/v1/ajuda/relatos"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1105,6 +1113,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::nuvem_rotas::rotas())
         .merge(crate::mcp_externo::rotas_api_v1())
         .merge(crate::proxies_rotas::rotas())
+        .merge(crate::config_sistema::rotas())
 }
 
 // ------------------------------------------------------------ formato
