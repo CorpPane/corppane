@@ -2786,86 +2786,28 @@ pub(crate) async fn enviar_na_sessao(
     // de emitir `sessao.estado = "ocupada"`. Sem limpar `"erro"` antes do envio,
     // `ferramentas::emitir` recusa com `sem abertura em voo` (`ferramentas.credencial_indisponivel`).
     // Não altera `"fechada"` e não limpa `"erro"` em replay idempotente (BF-06).
-    let cliente_idem = c.get("idempotency-key").and_then(|v| v.to_str().ok());
-    let em_replay_idem = if let Some(cli) = cliente_idem
-        && motor_contrato::contrato::comando("sessao.enviar").is_some_and(|x| x.muda_estado)
-    {
-        let corpo_sha = util::sha256_hex(dados.to_string().as_bytes());
-        let k = comandos::chave(
+    let retomada_de_erro =
+        preparar_retomada_erro(srv, &a.pessoa, c, "sessao.enviar", &sess, &dados)
+            .map_err(caixa)?;
+    let mut v = match finalizar_retomada_erro(
+        srv,
+        s,
+        &no,
+        retomada_de_erro,
+        executar_com_visto_ate(
             srv,
-            &a.pessoa,
+            a,
             "sessao.enviar",
-            Some(cli),
+            c,
             &no,
             "sessao.enviar",
+            dados,
+            Some(d),
         )
-        .map_err(caixa)?;
-        comandos::verificar_idempotencia_http(
-            srv,
-            &a.pessoa,
-            "POST",
-            "sessao.enviar",
-            &k,
-            &corpo_sha,
-        )
-        .map_err(caixa)?
-        .is_some()
-    } else {
-        false
-    };
-    let retomada_de_erro = if sess["estado"].as_str() == Some("erro") && !em_replay_idem {
-        let s_tx = s.to_owned();
-        let no_tx = no.clone();
-        let dono_tx = sess["dono_sessao"].as_str().map(str::to_owned);
-        srv.banco
-            .transacao(move |tx| {
-                let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
-                    return Ok(None);
-                };
-                if cur["no"] != no_tx.as_str()
-                    || cur["dono_sessao"].as_str() != dono_tx.as_deref()
-                    || cur["estado"].as_str() != Some("erro")
-                {
-                    return Ok(None);
-                }
-                let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
-                cur["estado"] = json!("livre");
-                banco::gravar(tx, SESSOES, &s_tx, &cur)?;
-                Ok(Some(ultimo_evento_antes))
-            })
-            .map_err(|e| caixa(ErroApi::interno(&e)))?
-    } else {
-        None
-    };
-    let mut v = match executar_com_visto_ate(
-        srv,
-        a,
-        "sessao.enviar",
-        c,
-        &no,
-        "sessao.enviar",
-        dados,
-        Some(d),
-    )
-    .await
-    {
-        Ok(v) => {
-            if v.get("repetida").and_then(Value::as_bool) == Some(true)
-                && let Some(ultimo_evento_antes) = retomada_de_erro
-            {
-                reverter_retomada_erro(srv, s, &no, ultimo_evento_antes);
-            }
-            v
-        }
+        .await,
+    ) {
+        Ok(v) => v,
         Err(r) => {
-            if let Some(ultimo_evento_antes) = retomada_de_erro
-                && r.status() != StatusCode::ACCEPTED
-            {
-                reverter_retomada_erro(srv, s, &no, ultimo_evento_antes);
-            }
-            // Recusa definitiva depois da entrega (`visto_ate`, conflito, recusa do nó): o que
-            // este pedido gravou no nó some. Em `202` e `5xx` o nó ainda pode ter aceitado o
-            // pedido, então o arquivo fica.
             if r.status().is_client_error() {
                 crate::anexo_entrega::desfazer_entrega(srv, &no, s, &criados_no_no).await;
             }
@@ -3089,7 +3031,18 @@ pub(crate) async fn comando_fila(
             false,
         ));
     }
-    match executar(&srv, &a, nome, &c, &no, nome, dados).await {
+    let retomada_de_erro = if acao == "soltar" {
+        preparar_retomada_erro(&srv, &a.pessoa, &c, nome, &sess, &dados)?
+    } else {
+        None
+    };
+    match finalizar_retomada_erro(
+        &srv,
+        &s,
+        &no,
+        retomada_de_erro,
+        executar(&srv, &a, nome, &c, &no, nome, dados).await,
+    ) {
         Ok(v) => Ok(resposta_ok(&v)),
         Err(r) => Ok(*r),
     }
@@ -4502,6 +4455,88 @@ fn parsear_autorizados(d: &Value) -> Result<Vec<String>, ErroApi> {
         ));
     }
     Ok(lista)
+}
+
+/// Limpa `estado = "erro"` para `"livre"` antes de retomar uma sessão via `sessao.enviar` ou
+/// `fila.soltar`, permitindo `credencial.emitir` durante a reabertura sem abrir brecha para
+/// `"fechada"` nem mexer no estado em replays idempotentes.
+fn preparar_retomada_erro(
+    srv: &Srv,
+    pessoa: &str,
+    c: &HeaderMap,
+    cmd_nome: &str,
+    sess: &Value,
+    dados: &Value,
+) -> Result<Option<Option<Value>>, ErroApi> {
+    if sess["estado"].as_str() != Some("erro") {
+        return Ok(None);
+    }
+    let no = sess["no"].as_str().unwrap_or_default();
+    let s = sess["sessao"].as_str().unwrap_or_default();
+    if no.is_empty() || s.is_empty() {
+        return Ok(None);
+    }
+    let cliente_idem = c.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let em_replay_idem = if let Some(cli) = cliente_idem
+        && motor_contrato::contrato::comando(cmd_nome).is_some_and(|x| x.muda_estado)
+    {
+        let corpo_sha = util::sha256_hex(dados.to_string().as_bytes());
+        let k = comandos::chave(srv, pessoa, cmd_nome, Some(cli), no, cmd_nome)?;
+        comandos::verificar_idempotencia_http(srv, pessoa, "POST", cmd_nome, &k, &corpo_sha)?
+            .is_some()
+    } else {
+        false
+    };
+    if em_replay_idem {
+        return Ok(None);
+    }
+    let s_tx = s.to_owned();
+    let no_tx = no.to_owned();
+    let dono_tx = sess["dono_sessao"].as_str().map(str::to_owned);
+    srv.banco
+        .transacao(move |tx| {
+            let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                return Ok(None);
+            };
+            if cur["no"] != no_tx.as_str()
+                || cur["dono_sessao"].as_str() != dono_tx.as_deref()
+                || cur["estado"].as_str() != Some("erro")
+            {
+                return Ok(None);
+            }
+            let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
+            cur["estado"] = json!("livre");
+            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+            Ok(Some(ultimo_evento_antes))
+        })
+        .map_err(|e| ErroApi::interno(&e))
+}
+
+fn finalizar_retomada_erro(
+    srv: &Srv,
+    s: &str,
+    no: &str,
+    retomada_de_erro: Option<Option<Value>>,
+    resultado: Result<Value, Box<Response>>,
+) -> Result<Value, Box<Response>> {
+    match resultado {
+        Ok(v) => {
+            if v.get("repetida").and_then(Value::as_bool) == Some(true)
+                && let Some(ultimo_evento_antes) = retomada_de_erro
+            {
+                reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
+            }
+            Ok(v)
+        }
+        Err(r) => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro
+                && r.status() != StatusCode::ACCEPTED
+            {
+                reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
+            }
+            Err(r)
+        }
+    }
 }
 
 fn reverter_retomada_erro(srv: &Srv, s: &str, no: &str, ultimo_evento_antes: Option<Value>) {

@@ -479,8 +479,11 @@ async fn credencial_de_sessao_abre_o_mcp_e_recusa_a_invalida() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_ou_outro_no() {
+async fn configurar_retomada_erro() -> (
+    Amb,
+    Arc<Mutex<Option<Value>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::sync::atomic::AtomicBool;
 
     let amb = subir(true).await;
@@ -532,7 +535,7 @@ async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_o
                     let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                     json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"sessao": format!("s-ana-{n}")}})
                 }
-                "sessao.enviar" => {
+                "sessao.enviar" | "fila.soltar" => {
                     if recusar_no.load(Ordering::SeqCst) {
                         json!({"v": 1, "tipo": "resposta", "id": id, "ok": false, "erro": {"codigo": "no.falha", "mensagem": "falha simulada", "pode_repetir": false}})
                     } else {
@@ -554,7 +557,7 @@ async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_o
                             }),
                         );
                         *emissao_no.lock().unwrap() = Some(r_cred);
-                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"situacao": "enviado"}})
+                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"situacao": "andando"}})
                     }
                 }
                 _ => json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {}}),
@@ -569,6 +572,14 @@ async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_o
         .abrir_conversa(pedido_abrir(&amb))
         .await
         .expect("abre a conversa");
+    (amb, ultima_emissao, recusar_envio)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_ou_outro_no() {
+    use std::sync::atomic::Ordering;
+
+    let (amb, ultima_emissao, recusar_envio) = configurar_retomada_erro().await;
 
     // Simula a sessão caindo em `estado = "erro"`.
     let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
@@ -680,4 +691,78 @@ async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_o
     assert_ne!(st, 200, "falha simulada no nó: {resp}");
     let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
     assert_eq!(s_falha["estado"], "erro", "falha no envio restaura erro");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomar_sessao_em_erro_por_fila_soltar_emite_credencial_e_reverte_se_falhar() {
+    use std::sync::atomic::Ordering;
+
+    let (amb, ultima_emissao, recusar_envio) = configurar_retomada_erro().await;
+
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("erro");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+
+    let (st, resp) = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/fila/soltar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "fila/soltar em erro: {resp}");
+
+    let r_cred = ultima_emissao
+        .lock()
+        .unwrap()
+        .take()
+        .expect("nó pediu credencial ao soltar fila");
+    assert_eq!(
+        r_cred["ok"], true,
+        "credencial emitida ao soltar fila de sessão em erro: {r_cred}"
+    );
+    let cred_nova = r_cred["resultado"]["credencial"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st_mcp, v_mcp) = mcp(&amb, &cred_nova, &chamada("orq_conversas")).await;
+    assert_eq!(st_mcp, 200, "{v_mcp}");
+    assert_ne!(v_mcp["result"]["isError"], json!(true), "{v_mcp}");
+
+    // Sessão fechada continua bloqueada.
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("fechada");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+    *ultima_emissao.lock().unwrap() = None;
+    let _ = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/fila/soltar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({}),
+    )
+    .await;
+    let s_apos: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    assert_eq!(s_apos["estado"], "fechada", "fechada não pode virar livre");
+    let r_fechada = ultima_emissao
+        .lock()
+        .unwrap()
+        .take()
+        .expect("nó tentou emitir");
+    assert_eq!(r_fechada["ok"], false, "fechada não emite: {r_fechada}");
+
+    // Falha não-202 no nó restaura `estado = "erro"`.
+    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    s_val["estado"] = json!("erro");
+    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
+    recusar_envio.store(true, Ordering::SeqCst);
+    let (st_f, resp_f) = post_http(
+        &amb,
+        "/v1/sessoes/s-ana-1/fila/soltar",
+        "tok-rwire-ana-0123456789abcdef",
+        &json!({}),
+    )
+    .await;
+    assert_ne!(st_f, 200, "falha simulada no nó em fila/soltar: {resp_f}");
+    let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
+    assert_eq!(s_falha["estado"], "erro", "falha no fila/soltar restaura erro");
 }
