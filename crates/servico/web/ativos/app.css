@@ -389,6 +389,22 @@ label.rotulo { display: grid; gap: 4px; font-size: var(--t-apoio); color: var(--
 .rail-ext { font-size: var(--t-apoio); color: var(--apagado); flex: none; }
 .rail-apps-lista { display: grid; gap: 2px; }
 .rail-mais-apps { font-size: var(--t-apoio); color: var(--apagado); }
+.rail-vivo {
+  padding: 6px; border-radius: var(--raio-2);
+  background: color-mix(in srgb, var(--painel) 54%, transparent);
+  border: 1px solid var(--linha);
+}
+.rail-vivo-lista { display: grid; gap: 2px; }
+.rail-vivo-item { padding: 4px 8px; height: auto; align-items: center; }
+.rail-vivo-info { display: grid; gap: 1px; min-width: 0; }
+.rail-vivo-quem { display: flex; align-items: center; gap: 5px; font-size: var(--t-apoio); font-weight: 650; color: var(--texto); line-height: 1.25; }
+.rail-vivo-oque { font-size: var(--t-apoio); color: var(--apagado); line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-vivo-tag {
+  padding: 0 5px; border-radius: 999px; font-size: var(--t-apoio); font-weight: 650;
+  background: var(--vez-suave); color: var(--vez-texto); border: 1px solid var(--vez-linha);
+}
+@keyframes railPulso { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.rail-vivo-led.estado-rodando { animation: railPulso 1.8s ease-in-out infinite; }
 
 /* Mini ícones 20x20 dos apps fixados na rail */
 .appic-p {
@@ -706,6 +722,7 @@ body.arrastando-divisor * {
   .casca[data-rail="recolhida"] .area-seta,
   .casca[data-rail="recolhida"] .rail-ext,
   .casca[data-rail="recolhida"] .rail-mais-apps,
+  .casca[data-rail="recolhida"] .rail-vivo-cont,
   .casca[data-rail="recolhida"] .contador-aba,
   .casca[data-rail="recolhida"] .rail-busca kbd { display: none; }
   .casca[data-rail="recolhida"] .area-seletor,
@@ -743,7 +760,7 @@ body.arrastando-divisor * {
     transform: translateX(0); visibility: visible; pointer-events: auto;
     transition: transform var(--dur) var(--desliza);
   }
-  .area-seletor, .rail-item { min-height: 44px; }
+  .area-seletor, .rail-item, .rail-vivo-item { min-height: 44px; }
   .pop-maquinas { left: 12px; right: 12px; bottom: 72px; width: auto; }
   .painel-lat {
     position: fixed; top: var(--mob-topo); left: 0; right: 0;
@@ -2120,6 +2137,7 @@ button.ma-chip:hover { background: var(--realce); border-color: var(--foco); }
     animation: none !important;
     opacity: 0.32;
   }
+  .rail-vivo-led.estado-rodando { animation: none !important; }
   .ag-ativo > i:nth-child(1) { opacity: 1; }
   .ag-ativo > i:nth-child(2) { opacity: 0.62; }
   .divisor-chat:hover::after,

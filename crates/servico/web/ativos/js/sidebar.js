@@ -8,8 +8,8 @@ import {
   contarPendenciasOutrasAreas, contarPendentes, contarAtencaoCaixa, contarSubirEsperando,
   souAdmin, ehSoApps, lerPref, salvarPref,
 } from './estado.js';
-import { revelarEm } from './revelar.js';
-import { txt } from './util.js';
+import { revelarEm, segmentar } from './revelar.js';
+import { txt, resumoPasta } from './util.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,6 +26,22 @@ function textoComM73(classe, valor) {
   const sp = h(`span${classe ? '.' + classe : ''}`);
   revelarEm(sp, txt(valor));
   return sp;
+}
+
+function textoLimpoM73(valor) {
+  return segmentar(txt(valor)).segs.map((x) => (x.t !== undefined ? x.t : x.u)).join('');
+}
+
+export function sessoesTrabalhandoAgora(sessoes) {
+  const lista = sessoes instanceof Map ? [...sessoes.values()] : (Array.isArray(sessoes) ? [...sessoes] : []);
+  return lista
+    .filter((s) => s && (s.estado === 'rodando' || s.estado === 'esperando_permissao'))
+    .sort((a, b) => {
+      const pa = a.estado === 'esperando_permissao' ? 1 : 0;
+      const pb = b.estado === 'esperando_permissao' ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      return (Date.parse(b.ultima_atividade) || 0) - (Date.parse(a.ultima_atividade) || 0);
+    });
 }
 
 export class Sidebar {
@@ -54,6 +70,9 @@ export class Sidebar {
     this.areaSinal = $('area-sinal');
     this.appsLista = $('rail-apps-lista');
     this.btMaisApps = $('bt-rail-mais-apps');
+    this.vivoSec = $('rail-vivo-sec');
+    this.vivoLista = $('rail-vivo-lista');
+    this.vivoCont = $('rail-vivo-cont');
 
     this.btMobMenu = $('bt-mob-menu');
     this.mobSinal = $('mob-menu-sinal');
@@ -126,10 +145,11 @@ export class Sidebar {
     });
 
     ouvir('areas-lista', () => this.renderArea());
-    ouvir('area-trocada', () => this.renderArea());
+    ouvir('area-trocada', () => { this.renderArea(); this.renderVivo(); });
     ouvir('orq-estado', () => this.atualizarBadges());
     ouvir('contador', () => this.atualizarBadges());
-    ouvir('sessoes-lista', () => this.atualizarBadges());
+    ouvir('sessao', () => this.renderVivo());
+    ouvir('sessoes-lista', () => { this.atualizarBadges(); this.renderVivo(); });
     ouvir('apps-lista', () => this.renderApps());
     ouvir('estado-limpo', () => this.zerar());
   }
@@ -138,7 +158,9 @@ export class Sidebar {
     this.fecharMenuArea();
     this.fecharGaveta();
     if (this.menuArea) this.menuArea.replaceChildren();
-    for (const el of [this.areaNome, this.mobAreaNome, this.appsLista]) if (el) el.replaceChildren();
+    for (const el of [this.areaNome, this.mobAreaNome, this.appsLista, this.vivoLista]) if (el) el.replaceChildren();
+    if (this.vivoSec) this.vivoSec.hidden = true;
+    if (this.vivoCont) this.vivoCont.textContent = '0';
     if (this.areaSinal) {
       this.areaSinal.hidden = true;
       this.areaSinal.textContent = '0';
@@ -297,6 +319,53 @@ export class Sidebar {
       h('div.area-menu-lista', itens),
       acoes,
     );
+  }
+
+  renderVivo() {
+    if (!this.vivoSec || !this.vivoLista) return;
+    const ativas = sessoesTrabalhandoAgora(estado.sessoes);
+    if (!ativas.length) {
+      this.vivoSec.hidden = true;
+      limpar(this.vivoLista);
+      if (this.vivoCont) this.vivoCont.textContent = '0';
+      return;
+    }
+    this.vivoSec.hidden = false;
+    if (this.vivoCont) this.vivoCont.textContent = String(ativas.length);
+    const vis = ativas.slice(0, 4).map((s) => {
+      const f = s.funcionario;
+      const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
+      const quem = (f && txt(f.nome).trim()) || (sl ? `@${sl}` : '') || txt(s.agente, 'Agente');
+      const oque = txt(s.titulo) || resumoPasta(s.pasta) || txt(s.sessao);
+      const esp = s.estado === 'esperando_permissao';
+      const quemEl = h('span.rail-vivo-quem', textoComM73('', quem), esp ? h('span.rail-vivo-tag', 'aguardando') : null);
+      const oqueEl = textoComM73('rail-vivo-oque', oque);
+      const rot = `${textoLimpoM73(quem)}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
+      const b = h('button.rail-item.rail-vivo-item', {
+        type: 'button',
+        'data-vivo-sessao': txt(s.sessao),
+        title: rot,
+        'aria-label': rot,
+      },
+        h(`span.led.estado-${txt(s.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
+        h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
+      );
+      b.addEventListener('click', () => {
+        this.fecharGaveta();
+        emitir('abrir-sessao', { sessao: s.sessao, origem: b });
+      });
+      return b;
+    });
+    const resto = ativas.length - vis.length;
+    if (resto > 0) {
+      const btMais = h('button.rail-item.rail-mais-apps', { type: 'button' }, `+${resto} em curso`);
+      btMais.addEventListener('click', () => {
+        this.fecharGaveta();
+        this.aoNavegar('conversas', 'ativas');
+      });
+      vis.push(btMais);
+    }
+    limpar(this.vivoLista, vis);
   }
 
   renderApps() {

@@ -15,15 +15,17 @@
 
 .cs-faixa-bt {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
   width: 100%;
   min-width: 0;
-  height: 34px;
-  padding: 0 10px;
+  min-height: 36px;
+  padding: 7px 11px;
   border: 1px solid var(--linha);
-  border-radius: var(--raio-1);
-  background: var(--campo);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-cartao);
   color: var(--texto-2);
   font-family: inherit;
   font-size: var(--t-apoio);
@@ -31,6 +33,50 @@
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+.cs-linha {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+.cs-dur {
+  font-family: var(--f-mono);
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.cs-prog-linha {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.cs-barra-seg {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  max-width: 180px;
+}
+.cs-seg {
+  height: 5px;
+  flex: 1 1 0;
+  border-radius: 2px;
+  background: var(--linha);
+}
+.cs-seg-ok { background: var(--ok); }
+.cs-seg-rodando { background: var(--vez-led); }
+.cs-seg-falhou { background: var(--erro); }
+.cs-cont-seg {
+  font-family: var(--f-mono);
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+  font-variant-numeric: tabular-nums;
+  flex: none;
 }
 .cs-faixa-bt:hover { border-color: var(--linha-botao); color: var(--texto); }
 .cs-faixa.cs-expandida .cs-faixa-bt { border-color: var(--linha-botao); color: var(--texto); }
@@ -94,7 +140,7 @@
 }
 
 @container conversa (max-width: 620px) {
-  .cs-faixa-bt { height: 40px; }
+  .cs-faixa-bt { min-height: 40px; }
   .cs-ver { display: none; }
   /* no celular, só a ação mais nova; o "+N" estreito conta as outras */
   .cs-acao:not(:last-child) { display: none; }

@@ -385,7 +385,55 @@ export function botaoEnviar(vc) {
 // ---------- Wiki (W-55) ----------
 
 export const PARTES_WIKI = [['paginas', 'Páginas'], ['grafo', 'Grafo'], ['revisao', 'Revisão'], ['fontes', 'Fontes']];
-export const TIPOS_WIKI = [['', 'Todas as categorias'], ['regra', 'Regra'], ['produto', 'Produto'], ['decisao', 'Decisão'], ['referencia', 'Referência'], ['outro', 'Outro']];
+export const TIPOS_WIKI = [
+  ['', 'Todas as categorias'],
+  ['regra', 'Regra'],
+  ['armadilha', 'Armadilha'],
+  ['decisao', 'Decisão'],
+  ['procedimento', 'Procedimento'],
+  ['conceito', 'Conceito'],
+  ['preferencia', 'Preferência'],
+  ['produto', 'Produto'],
+  ['referencia', 'Referência'],
+  ['outro', 'Outro'],
+];
+
+const MAPA_TIPO_WIKI = {
+  regra: { chave: 'regra', rotulo: 'Regra', tom: 't-0' },
+  rule: { chave: 'regra', rotulo: 'Regra', tom: 't-0' },
+  armadilha: { chave: 'armadilha', rotulo: 'Armadilha', tom: 't-3' },
+  gotcha: { chave: 'armadilha', rotulo: 'Armadilha', tom: 't-3' },
+  decisao: { chave: 'decisao', rotulo: 'Decisão', tom: 't-2' },
+  decision: { chave: 'decisao', rotulo: 'Decisão', tom: 't-2' },
+  procedimento: { chave: 'procedimento', rotulo: 'Procedimento', tom: 't-1' },
+  procedure: { chave: 'procedimento', rotulo: 'Procedimento', tom: 't-1' },
+  workflow: { chave: 'procedimento', rotulo: 'Procedimento', tom: 't-1' },
+  conceito: { chave: 'conceito', rotulo: 'Conceito', tom: 't-4' },
+  concept: { chave: 'conceito', rotulo: 'Conceito', tom: 't-4' },
+  schema: { chave: 'conceito', rotulo: 'Conceito', tom: 't-4' },
+  purpose: { chave: 'conceito', rotulo: 'Conceito', tom: 't-4' },
+  preferencia: { chave: 'preferencia', rotulo: 'Preferência', tom: 't-2' },
+  preference: { chave: 'preferencia', rotulo: 'Preferência', tom: 't-2' },
+  produto: { chave: 'produto', rotulo: 'Produto', tom: 't-1' },
+  entity: { chave: 'produto', rotulo: 'Produto', tom: 't-1' },
+  referencia: { chave: 'referencia', rotulo: 'Referência', tom: 't-5' },
+  source: { chave: 'referencia', rotulo: 'Referência', tom: 't-5' },
+  overview: { chave: 'referencia', rotulo: 'Referência', tom: 't-5' },
+  synthesis: { chave: 'referencia', rotulo: 'Referência', tom: 't-5' },
+  index: { chave: 'referencia', rotulo: 'Referência', tom: 't-5' },
+};
+
+export function metaTipoWiki(tipo) {
+  const bruto = txt(tipo, 'outro').trim();
+  const normTipo = bruto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (Object.hasOwn(MAPA_TIPO_WIKI, normTipo)) return MAPA_TIPO_WIKI[normTipo];
+  return { chave: normTipo || 'outro', rotulo: bruto || 'Outro', tom: 't-5' };
+}
+
+function seloTipoWiki(tipo) {
+  const m = metaTipoWiki(tipo);
+  return h('span.selo.n3b-cat-selo', { 'data-cat': m.chave }, h(`span.n3b-g-chip.${m.tom}`, { 'aria-hidden': 'true' }), T(m.rotulo));
+}
 
 /** Separa o corpo em texto e ligações [[Página]] (válidas navegam; quebradas ficam marcadas). */
 export function partesComLigacoes(texto, existe) {
@@ -482,7 +530,7 @@ export function cartaoPagina(vc, pg) {
   const nLinks = Array.isArray(pg.links) ? pg.links.length : num(pg.ligacoes, NaN);
   const nFontes = Array.isArray(pg.fontes) ? pg.fontes.length : num(pg.n_fontes, NaN);
   return h('article.cartao.orq-card.n3b-wiki-cartao', { 'data-wiki-pagina': txt(pg.caminho || pg.slug) },
-    h('div.orq-card-cab', b, pg.tipo ? h('span.selo', txt(pg.tipo)) : null, pg.projeto ? h('span.selo.marca', txt(pg.projeto)) : null),
+    h('div.orq-card-cab', b, pg.tipo ? seloTipoWiki(pg.tipo) : null, pg.projeto ? h('span.selo.marca', txt(pg.projeto)) : null),
     pg.resumo || pg.trecho ? h('p.orq-card-texto', T(pg.resumo || pg.trecho)) : null,
     h('div.orq-card-meta',
       pg.atualizado_por ? h('span.mono', `@${txt(pg.atualizado_por).replace(/^@/, '')}`) : null,
@@ -640,7 +688,122 @@ export function revelarSvg(el, texto) {
   return el;
 }
 
-/** Grafo em SVG: nós em círculo (raio pelo grau), arestas, legenda por categoria, lista sincronizada. */
+/** Atividade recente combinando páginas salvas e propostas de revisão na Wiki. */
+export function atividadesMemoria(paginas = [], revisoes = [], limite = 6) {
+  const evs = [];
+  const toMs = (v) => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v < 1e11 ? v * 1000 : v;
+    if (typeof v === 'string' && v.trim()) {
+      if (/^\d+$/.test(v.trim())) return toMs(Number(v));
+      const t = Date.parse(v);
+      return Number.isFinite(t) ? t : NaN;
+    }
+    return NaN;
+  };
+  for (const pg of Array.isArray(paginas) ? paginas : []) {
+    if (!pg || typeof pg !== 'object') continue;
+    const ts = pg.atualizado_em;
+    const ms = toMs(ts);
+    if (!Number.isFinite(ms)) continue;
+    evs.push({
+      ms,
+      ts,
+      quem: txt(pg.atualizado_por).replace(/^@/, ''),
+      acao: 'guardou',
+      titulo: txt(pg.titulo || pg.caminho || pg.slug),
+      alvo: txt(pg.caminho || pg.titulo || pg.id),
+      tipo: 'pagina',
+    });
+  }
+  for (const r of Array.isArray(revisoes) ? revisoes : []) {
+    if (!r || typeof r !== 'object' || txt(r.origem) === 'checagem') continue;
+    const ts = r.atualizado_em || r.criado_em;
+    const ms = toMs(ts);
+    if (!Number.isFinite(ms)) continue;
+    evs.push({
+      ms,
+      ts,
+      quem: txt(r.origem).replace(/^@/, ''),
+      acao: 'propôs',
+      titulo: txt(r.titulo),
+      alvo: txt((r.paginas || [])[0] || ''),
+      tipo: 'revisao',
+    });
+  }
+  evs.sort((a, b) => b.ms - a.ms);
+  return evs.slice(0, Math.max(1, limite));
+}
+
+export function feedMemoria(vc, paginas = [], revisoes = []) {
+  const itens = atividadesMemoria(paginas, revisoes, 6);
+  if (!itens.length) return null;
+  return h('section.n3b-mem-feed', { 'aria-label': 'Agora na memória' },
+    h('div.n3b-mem-cab', h('span.led.estado-rodando', { 'aria-hidden': 'true' }), h('strong', 'Agora na memória')),
+    h('ul.n3b-mem-lista', itens.map((it) => {
+      const bt = h('button.n3b-wiki-link.n3b-mem-alvo', { type: 'button' });
+      revelarEm(bt, it.titulo);
+      bt.addEventListener('click', () => {
+        if (it.tipo === 'revisao' && vc && typeof vc.carregarWikiParte === 'function' && !it.alvo) {
+          vc.wikiParte = 'revisao';
+          vc.carregarWikiParte('revisao');
+          vc.render();
+          return;
+        }
+        abrirPagina(vc, it.alvo || it.titulo);
+      });
+      return h('li.n3b-mem-item',
+        it.quem ? avatarDe(it.quem, 'livre', 'pp') : null,
+        it.quem ? h('span.mono', `@${it.quem}`) : h('span', 'equipe'),
+        h('span.n3b-mem-acao', it.acao),
+        bt,
+        h('span.apoio.n3b-mem-quando', quando(it.ts)),
+      );
+    })),
+  );
+}
+
+/** Posiciona nós determinísticos por comunidade (quando houver) e grau. */
+function calcularPosicoesGrafo(nos, W, H) {
+  const cx = W / 2;
+  const cy = H / 2;
+  const R = Math.min(W, H) / 2 - 46;
+  const coms = [...new Set(nos.map((n) => (n && n.comunidade !== undefined && n.comunidade !== null ? String(n.comunidade) : '0')))];
+  if (coms.length <= 1 || nos.length <= 3) {
+    return nos.map((n, i) => {
+      const ang = (2 * Math.PI * i) / nos.length - Math.PI / 2;
+      const g = num(n.grau ?? (num(n.grau_entrada) + num(n.grau_saida)));
+      const fator = nos.length > 5 && g >= 3 ? Math.max(0.45, 1 - Math.min(0.45, (g - 2) * 0.08)) : 1;
+      return [Math.round(cx + R * fator * Math.cos(ang)), Math.round(cy + R * fator * Math.sin(ang))];
+    });
+  }
+  const grupos = new Map();
+  nos.forEach((n, i) => {
+    const k = n && n.comunidade !== undefined && n.comunidade !== null ? String(n.comunidade) : '0';
+    if (!grupos.has(k)) grupos.set(k, []);
+    grupos.get(k).push(i);
+  });
+  const pos = new Array(nos.length);
+  const listaGrupos = [...grupos.values()];
+  listaGrupos.forEach((idxs, gi) => {
+    const baseAng = (2 * Math.PI * gi) / listaGrupos.length - Math.PI / 2;
+    const setor = (2 * Math.PI) / listaGrupos.length;
+    const gcx = cx + R * 0.48 * Math.cos(baseAng);
+    const gcy = cy + R * 0.48 * Math.sin(baseAng);
+    const rLocal = Math.min(R * 0.48, Math.max(38, idxs.length * 14));
+    idxs.forEach((idx, j) => {
+      if (idxs.length === 1) {
+        pos[idx] = [Math.round(gcx), Math.round(gcy)];
+        return;
+      }
+      const a = baseAng - setor * 0.35 + ((setor * 0.7) * j) / Math.max(1, idxs.length - 1);
+      const r = j === 0 && idxs.length > 2 ? rLocal * 0.32 : rLocal;
+      pos[idx] = [Math.round(gcx + r * Math.cos(a)), Math.round(gcy + r * Math.sin(a))];
+    });
+  });
+  return pos;
+}
+
+/** Grafo em SVG: nós tipados, filtro por categoria, inspetor lateral e feed Agora na memória. */
 export function grafoSvg(vc, grafo) {
   const nos = listaDe(grafo, 'nos', 'nodes').slice(0, 120);
   const ids = new Map(nos.map((n, i) => [txt(n.id || n.slug), i]));
@@ -648,42 +811,177 @@ export function grafoSvg(vc, grafo) {
   if (!nos.length) return h('div.n3b-vazio', h('h2', 'Sem ligações ainda'), h('p.apoio', 'Quando páginas se ligarem com [[…]], o grafo aparece aqui.'));
   const W = 640;
   const H = 440;
-  const cx = W / 2;
-  const cy = H / 2;
-  const R = Math.min(W, H) / 2 - 40;
-  const pos = nos.map((_, i) => {
-    const ang = (2 * Math.PI * i) / nos.length - Math.PI / 2;
-    return [Math.round(cx + R * Math.cos(ang)), Math.round(cy + R * Math.sin(ang))];
+  const pos = calcularPosicoesGrafo(nos, W, H);
+  const metas = nos.map((n) => metaTipoWiki(n.tipo));
+  const catsUnicas = [];
+  const catsMap = new Map();
+  metas.forEach((m) => {
+    if (!catsMap.has(m.chave)) {
+      const reg = { ...m, qtd: 0 };
+      catsMap.set(m.chave, reg);
+      catsUnicas.push(reg);
+    }
+    catsMap.get(m.chave).qtd += 1;
   });
-  const tipos = [...new Set(nos.map((n) => txt(n.tipo, 'outro')))];
+
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, class: 'n3b-grafo', role: 'img', 'aria-label': `Grafo com ${nos.length} páginas e ${ares.length} ligações` });
+  const arestasEls = [];
   for (const a of ares) {
-    const [x1, y1] = pos[ids.get(txt(a.origem || a.source))];
-    const [x2, y2] = pos[ids.get(txt(a.destino || a.target))];
-    svg.append(s('line', { x1, y1, x2, y2, class: 'n3b-g-aresta' }));
+    const orig = txt(a.origem || a.source);
+    const dest = txt(a.destino || a.target);
+    const [x1, y1] = pos[ids.get(orig)];
+    const [x2, y2] = pos[ids.get(dest)];
+    const elA = s('line', {
+      x1, y1, x2, y2,
+      class: `n3b-g-aresta${a.direta === false ? ' indireta' : ''}`,
+      'data-origem': orig,
+      'data-destino': dest,
+    });
+    arestasEls.push({ el: elA, orig, dest });
+    svg.append(elA);
   }
+
+  const nosEls = [];
+  const paginasVc = vc && Array.isArray(vc.wikiPaginas) ? vc.wikiPaginas : [];
+  const acharPagina = (n) => paginasVc.find((p) => (
+    (n.paginaId && Number(p.id) === Number(n.paginaId))
+    || txt(p.slug) === txt(n.slug)
+    || norm(p.titulo) === norm(n.titulo)
+  )) || null;
+
+  const inspetor = h('aside.n3b-grafo-inspetor', { 'aria-label': 'Detalhes da página selecionada' });
+  let noAtivoIdx = 0;
+  let maiorGrau = -1;
+  nos.forEach((n, i) => {
+    const g = num(n.grau ?? (num(n.grau_entrada) + num(n.grau_saida)));
+    if (g > maiorGrau) { maiorGrau = g; noAtivoIdx = i; }
+  });
+
+  function atualizarInspetor(idx) {
+    noAtivoIdx = idx;
+    const n = nos[idx];
+    if (!n) return;
+    const idNo = txt(n.id || n.slug);
+    nosEls.forEach((el, i) => el.classList.toggle('ativo', i === idx));
+    arestasEls.forEach((a) => a.el.classList.toggle('ativa', a.orig === idNo || a.dest === idNo));
+
+    const pg = acharPagina(n);
+    const vizinhos = [];
+    const vistosViz = new Set();
+    for (const a of ares) {
+      const o = txt(a.origem || a.source);
+      const d = txt(a.destino || a.target);
+      const outro = o === idNo ? d : d === idNo ? o : '';
+      if (outro && !vistosViz.has(outro) && ids.has(outro)) {
+        vistosViz.add(outro);
+        vizinhos.push(ids.get(outro));
+      }
+    }
+    const resumo = pg ? txt(pg.resumo || pg.trecho) : '';
+    const caminho = pg ? txt(pg.caminho) : '';
+    const autor = pg && pg.atualizado_por ? txt(pg.atualizado_por).replace(/^@/, '') : '';
+    const qnd = pg && pg.atualizado_em ? quando(pg.atualizado_em) : '';
+    const btAbrir = botao('Abrir página', { classe: 'primario pequeno', 'data-acao': 'grafo-abrir-pagina' }, () => {
+      abrirPagina(vc, pg || txt(n.titulo));
+    });
+    limpar(inspetor,
+      h('div.n3b-insp-cab',
+        seloTipoWiki(n.tipo),
+        pg && pg.projeto ? h('span.selo.marca', txt(pg.projeto)) : null,
+        autor ? h('span.mono', `@${autor}`) : null,
+        qnd ? h('span.apoio', qnd) : null,
+      ),
+      h('h3.n3b-insp-tit', T(n.titulo)),
+      resumo ? h('p.n3b-insp-resumo', T(resumo)) : null,
+      caminho ? h('p.mono.apoio.n3b-insp-cam', T(caminho)) : null,
+      vizinhos.length ? h('div.n3b-insp-ligs',
+        h('span.apoio', 'Ligada a: '),
+        ...vizinhos.slice(0, 6).map((vi) => {
+          const vn = nos[vi];
+          const b = h('button.n3b-wiki-link', { type: 'button' });
+          revelarEm(b, txt(vn.titulo));
+          b.addEventListener('click', () => atualizarInspetor(vi));
+          return b;
+        }),
+      ) : null,
+      h('div.acoes', btAbrir),
+    );
+  }
+
   nos.forEach((n, i) => {
     const [x, y] = pos[i];
     const r = 5 + Math.min(14, num(n.grau ?? (num(n.grau_entrada) + num(n.grau_saida))) * 1.5);
-    const g = s('g', { class: `n3b-g-no t-${tipos.indexOf(txt(n.tipo, 'outro')) % 6}`, tabindex: '-1', 'data-no': txt(n.id || n.slug) },
-      s('title', {}, `${textoRevelado(n.titulo)} · ${textoRevelado(txt(n.tipo, 'outro'))} · ${num(n.grau)} ligações`),
+    const meta = metas[i];
+    const g = s('g', {
+      class: `n3b-g-no ${meta.tom}`,
+      tabindex: '-1',
+      'data-no': txt(n.id || n.slug),
+      'data-cat': meta.chave,
+    },
+      s('title', {}, `${textoRevelado(n.titulo)} · ${textoRevelado(meta.rotulo)} · ${num(n.grau)} ligações`),
       s('circle', { cx: x, cy: y, r }),
       revelarSvg(s('text', { x, y: y + r + 12, 'text-anchor': 'middle' }), [...txt(n.titulo)].slice(0, 22).join('')));
-    g.addEventListener('click', () => abrirPagina(vc, txt(n.titulo)));
+    g.addEventListener('click', () => {
+      if (noAtivoIdx === i) abrirPagina(vc, acharPagina(n) || txt(n.titulo));
+      else atualizarInspetor(i);
+    });
+    nosEls.push(g);
     svg.append(g);
   });
-  const lista = h('ol.n3b-grafo-lista', { 'aria-label': 'Páginas do grafo' }, nos.map((n) => {
+
+  let catAtiva = '';
+  const filtrosBtns = [];
+  const aplicarFiltro = (chave) => {
+    catAtiva = catAtiva === chave ? '' : chave;
+    for (const fb of filtrosBtns) {
+      fb.setAttribute('aria-pressed', fb.getAttribute('data-cat') === catAtiva ? 'true' : 'false');
+    }
+    nosEls.forEach((el, i) => {
+      const esmaecido = Boolean(catAtiva && metas[i].chave !== catAtiva);
+      el.classList.toggle('esmaecido', esmaecido);
+    });
+    arestasEls.forEach((a) => {
+      if (!catAtiva) { a.el.classList.remove('esmaecido'); return; }
+      const oi = ids.get(a.orig);
+      const di = ids.get(a.dest);
+      const vis = (oi !== undefined && metas[oi].chave === catAtiva) || (di !== undefined && metas[di].chave === catAtiva);
+      a.el.classList.toggle('esmaecido', !vis);
+    });
+  };
+  const legenda = h('div.n3b-grafo-legenda', catsUnicas.map((c) => {
+    const bt = h('button.n3b-g-filtro', { type: 'button', 'aria-pressed': 'false', 'data-cat': c.chave },
+      h(`span.n3b-g-chip.${c.tom}`, { 'aria-hidden': 'true' }),
+      T(`${c.rotulo} (${c.qtd})`),
+    );
+    bt.addEventListener('click', () => aplicarFiltro(c.chave));
+    filtrosBtns.push(bt);
+    return bt;
+  }));
+
+  const lista = h('ol.n3b-grafo-lista', { 'aria-label': 'Páginas do grafo' }, nos.map((n, i) => {
     const b = h('button.n3b-wiki-link', { type: 'button' });
     revelarEm(b, `${txt(n.titulo)} (${num(n.grau)})`);
-    b.addEventListener('click', () => abrirPagina(vc, txt(n.titulo)));
-    b.addEventListener('focus', () => svg.querySelector(`[data-no="${CSS && CSS.escape ? CSS.escape(txt(n.id || n.slug)) : txt(n.id || n.slug)}"]`)?.classList.add('foco'));
+    b.addEventListener('click', () => abrirPagina(vc, acharPagina(n) || txt(n.titulo)));
+    b.addEventListener('focus', () => {
+      svg.querySelector(`[data-no="${CSS && CSS.escape ? CSS.escape(txt(n.id || n.slug)) : txt(n.id || n.slug)}"]`)?.classList.add('foco');
+      atualizarInspetor(i);
+    });
     b.addEventListener('blur', () => svg.querySelectorAll('.foco').forEach((x) => x.classList.remove('foco')));
     return h('li', b);
   }));
+
+  atualizarInspetor(noAtivoIdx);
+  const feed = vc && Array.isArray(vc.wikiPaginas)
+    ? feedMemoria(vc, vc.wikiPaginas, (vc.wikiExtra && vc.wikiExtra.revisoes) || [])
+    : null;
+
   return h('div.n3b-grafo-wrap',
-    h('div.n3b-grafo-legenda', tipos.map((t, i) => h('span', h(`span.n3b-g-chip.t-${i % 6}`), T(t)))),
+    legenda,
     h('div.n3b-grafo-palco', svg),
-    h('details.n3b-grafo-det', h('summary', 'Lista de páginas (teclado)'), lista));
+    inspetor,
+    h('details.n3b-grafo-det', h('summary', 'Lista de páginas (teclado)'), lista),
+    feed,
+  );
 }
 
 export function renderRevisao(vc, revisoes, checagem) {

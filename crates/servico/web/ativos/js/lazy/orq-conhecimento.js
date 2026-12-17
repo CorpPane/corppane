@@ -199,13 +199,16 @@ export class VistaConhecimento {
         this.situacao.drive = 'ok';
         this.situacao.midia = 'ok';
       } else if (id === 'wiki') {
-        const [{ dados: dp }, { dados: dg }] = await Promise.all([
+        const qProj = this.projetoAtivo ? `?projeto=${encodeURIComponent(this.projetoAtivo)}` : '';
+        const [{ dados: dp }, { dados: dg }, { dados: dr }] = await Promise.all([
           api.orqWikiProjetos(sinal),
           api.orqWikiPaginas(this.projetoAtivo, this.buscaWiki, sinal).catch(() => ({ dados: { paginas: [] } })),
+          pegar(`/api/orq/wiki/revisoes${qProj}`, sinal).catch(() => ({ dados: { revisoes: [] } })),
         ]);
         if (!valido()) return;
         this.wikiProjetos = Array.isArray(dp.projetos) ? dp.projetos : Array.isArray(dp) ? dp : [];
         this.wikiPaginas = paginasDaWiki(dg);
+        if (!this.wikiExtra.st_revisao) this.wikiExtra.revisoes = Array.isArray(dr.revisoes) ? dr.revisoes : [];
         this.situacao.wiki = 'ok';
       }
     } catch (e) {
@@ -371,6 +374,10 @@ export class VistaConhecimento {
     if (!this.wikiPaginas.length) {
       partes.push(estadoVazio('wiki-vazio', this.buscaWiki ? 'Nada encontrado na Wiki' : 'Nenhuma página encontrada', this.buscaWiki ? 'Nenhuma página combina com a busca.' : 'Páginas consolidadas da Base de Conhecimento aparecem aqui.'));
     } else {
+      if (!this.buscaWiki && !this.wikiTipo) {
+        const feed = N3.feedMemoria(this, this.wikiPaginas, this.wikiExtra.revisoes || []);
+        if (feed) partes.push(feed);
+      }
       const vis = this.wikiTipo ? this.wikiPaginas.filter((pg) => txt(pg.tipo) === this.wikiTipo) : this.wikiPaginas;
       partes.push(h('div.lista', { 'data-wiki-resultados': this.buscaWiki ? 'busca' : 'lista' }, ...vis.map((pg) => N3.cartaoPagina(this, pg))));
     }
