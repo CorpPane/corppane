@@ -166,6 +166,10 @@
       "dono": "c11_rede"
     },
     {
+      "op": "GET /api/v1/config/rede/unidades",
+      "dono": "c11_rede"
+    },
+    {
       "op": "GET /api/v1/rede/exposicao",
       "dono": "c11_rede"
     },

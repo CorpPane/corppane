@@ -927,6 +927,23 @@ async fn leituras_do_administrador() {
     assert_eq!(classes.json()["classes"].as_array().map(Vec::len), Some(5));
     let exp = ler(&a, TOK_ADM, "/api/v1/rede/exposicao").await;
     assert!(exp.json()["verificado_em"].is_null());
+    assert_eq!(exp.json()["total_itens"], 0);
+    assert_eq!(exp.json()["total_expostos"], 0);
+
+    let cfg_resp = ler(&a, TOK_ADM, "/api/v1/config/rede").await;
+    assert_eq!(cfg_resp.status, 200);
+    let cv = cfg_resp.json();
+    assert_eq!(cv["ok"], true);
+    assert!(cv["config"].is_object());
+    assert!(cv["coletor_ligado"].is_boolean());
+    assert_eq!(cv["filtro_l7_ligado"], true);
+    assert!(cv["interfaces_disponiveis"].is_array());
+    assert!(cv["resumo_escudos"].is_object());
+
+    let un = ler(&a, TOK_ADM, "/api/v1/config/rede/unidades").await;
+    assert_eq!(un.status, 200);
+    assert_eq!(un.json()["ok"], true);
+    assert!(un.json()["unidades"].is_array());
 }
 
 // ------------------------------------------------------------ aplicação (gravado × aplicado)

@@ -407,6 +407,21 @@ fn ler_texto(caminho: &Path) -> Option<String> {
     Some(s)
 }
 
+/// `/proc/net/dev` + `/proc/net/route` -> `(interfaces não-lo ordenadas, rota padrão IPv4)`.
+pub fn listar_interfaces_proc(srv: &Srv) -> (Vec<String>, Option<String>) {
+    let raiz = raiz_proc(srv);
+    let interfaces = ler_texto(&raiz.join("net/dev"))
+        .map(|txt| {
+            ler_proc_net_dev(&txt)
+                .into_keys()
+                .filter(|nome| nome != "lo")
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let padrao = ler_texto(&raiz.join("net/route")).and_then(|txt| rota_padrao(&txt));
+    (interfaces, padrao)
+}
+
 /// Lê vários arquivos de `/proc` fora do runtime (o `servico` não liga `tokio::fs`).
 async fn ler_varios(raiz: PathBuf, rel: &'static [&'static str]) -> Vec<Option<String>> {
     tokio::task::spawn_blocking(move || rel.iter().map(|r| ler_texto(&raiz.join(r))).collect())

@@ -2951,4 +2951,104 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     const vistasFonte = readFileSync(js('vistas.js'), 'utf8');
     assert.ok(vistasFonte.includes('duvida-audio') && vistasFonte.includes('duvida-audio-arquivo'), 'cartão de dúvida base inclui microfone e envio de áudio');
   });
+
+  test('Rede e firewall: contrato cfgRede, 7 abas, salvamento de coletor/cota/limiares, PATCH de limite e uso sem ajudante', async () => {
+    const { cfgRede, PainelRedeAdmin, PainelUsoRede } = await import(jsUrl('lazy/n4t-rede.js'));
+    assert.deepEqual(cfgRede({ ok: true, config: { porta_emergencia: 2222, etag: '' } }), { porta_emergencia: 2222, etag: '' });
+    assert.deepEqual(cfgRede({ porta_emergencia: 2200 }), { porta_emergencia: 2200 });
+
+    await comTela('admin', ANA, async ({ m }) => {
+      const putsRede = [];
+      const fetchAntes = globalThis.fetch;
+      globalThis.fetch = async (url, opts = {}) => {
+        const s = String(url);
+        const metodo = String(opts.method || 'GET').toUpperCase();
+        if (s.includes('/api/v1/config/rede') && metodo === 'PUT' && !s.includes('/borda') && !s.includes('/banda')) {
+          putsRede.push(JSON.parse(opts.body));
+        }
+        return fetchAntes(url, opts);
+      };
+      try {
+        m.rede.config.etag = '';
+        const { raiz, p } = await painel(PainelRedeAdmin);
+        const abas = [...raiz.querySelectorAll('[data-rede-aba]')].map((b) => b.getAttribute('data-rede-aba'));
+        assert.deepEqual(abas, ['firewall', 'trafego', 'bloqueios', 'banda', 'exposicao', 'borda', 'versoes']);
+        assert.ok(raiz.querySelector('.n4t-rede-resumo'), 'faixa de resumo visível no topo');
+        assert.ok(raiz.textContent.includes('2222'), 'lê config.porta_emergencia de { ok, config }');
+
+        // Salvar prazo envia etag_base string mesmo quando vazio ""
+        raiz.querySelector('[data-campo="prazo_reversao_s"]').value = '120';
+        raiz.querySelector('[data-acao="salvar-prazo"]').dispatch('click');
+        await assentar();
+        assert.equal(putsRede[0].prazo_reversao_s, 120);
+        assert.equal(putsRede[0].etag_base, '');
+
+        // Aba Tráfego e cota: coletor + cota + unidades
+        raiz.querySelector('[data-rede-aba="trafego"]').dispatch('click');
+        await assentar();
+        assert.ok(raiz.querySelector('[data-acao="salvar-coletor"]') && raiz.querySelector('[data-acao="salvar-cota"]'));
+        assert.match(raiz.textContent, /orq-servico\.service/);
+        raiz.querySelector('[data-acao="salvar-cota"]').dispatch('click');
+        await assentar();
+        assert.equal(putsRede[1].cota_mensal_bytes, null);
+
+        // Aba Bloqueios e escudos: limiares
+        raiz.querySelector('[data-rede-aba="bloqueios"]').dispatch('click');
+        await assentar();
+        assert.ok(raiz.querySelector('[data-acao="salvar-escudos"]'));
+        raiz.querySelector('[data-campo="escudo_l7_por_min"]').value = '600';
+        raiz.querySelector('[data-acao="salvar-escudos"]').dispatch('click');
+        await assentar();
+        assert.equal(putsRede[2].escudo_l7_por_min, 600);
+
+        // Aba Banda: botão editar-limite chama PATCH ?id=
+        raiz.querySelector('[data-rede-aba="banda"]').dispatch('click');
+        await assentar();
+        const btEd = raiz.querySelector('[data-acao="editar-limite"]');
+        assert.ok(btEd, 'botão Editar limite presente');
+        btEd.dispatch('click');
+        await assentar();
+        const dlg = document.body.querySelectorAll('dialog[open]').slice(-1)[0];
+        dlg.querySelector('[data-campo="teto_saida"]').value = '4096';
+        dlg.querySelector('[data-acao="dialogo-ok"]').dispatch('click');
+        await assentar();
+        assert.equal(m.rede.limites[0].teto_saida_kbit, 4096);
+
+        // Aba Exposição: filtro e toggle IPs completos
+        raiz.querySelector('[data-rede-aba="exposicao"]').dispatch('click');
+        await assentar();
+        assert.match(raiz.textContent, /198\.51\.100\.0\/24/);
+        raiz.querySelector('[data-acao="conexoes-completo"]').dispatch('click');
+        await assentar();
+        assert.match(raiz.textContent, /198\.51\.100\.77:51234/);
+
+        // Aba Versões: lê quem e quando
+        raiz.querySelector('[data-rede-aba="versoes"]').dispatch('click');
+        await assentar();
+        assert.match(raiz.textContent, /Versão aplicada atualmente: v3/);
+        assert.match(raiz.textContent, /abrir 443/);
+
+        p.zerar();
+      } finally {
+        globalThis.fetch = fetchAntes;
+      }
+
+      // PainelUsoRede funciona mesmo quando ajudante === false se contagem_ligada !== false
+      const fetchUsoAntes = globalThis.fetch;
+      globalThis.fetch = async (url, opts = {}) => {
+        if (String(url).includes('/api/v1/rede/estado')) {
+          return new Response(JSON.stringify({ ok: true, ajudante: false, contagem_ligada: true, interface_wan: 'eth0', cota: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return fetchUsoAntes(url, opts);
+      };
+      try {
+        const { raiz: rUso, p: pUso } = await painel(PainelUsoRede, { soMeu: false });
+        assert.ok(!/Sem medição de rede aqui/.test(rUso.textContent), 'ajudante: false não bloqueia gráfico do coletor');
+        assert.match(rUso.textContent, /eth0/);
+        pUso.zerar();
+      } finally {
+        globalThis.fetch = fetchUsoAntes;
+      }
+    });
+  });
 });

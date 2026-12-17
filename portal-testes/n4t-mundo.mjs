@@ -305,7 +305,31 @@ export class MundoN4 {
     this.aparelhoAindaNaoLeu = false;
     this.alteracao = null;
     this.rede = {
-      config: { gestor_detectado: 'ufw', politica_padrao: 'negar entrada', prazo_reversao_s: 90, gestao_firewall: 'ufw', porta_emergencia: 2222, emergencia_origens: ['qualquer'], escudo_l4: 'observar', escudo_l7: 'desligado', etag: 'r1' },
+      config: {
+        gestor_detectado: 'ufw',
+        politica_padrao: 'negar entrada',
+        prazo_reversao_s: 90,
+        gestao_firewall: 'ufw',
+        porta_emergencia: 2222,
+        emergencia_origens: ['qualquer'],
+        contagem_ligada: true,
+        intervalo_coleta_s: 15,
+        interface_wan: '',
+        pico_piso_kbit: 10000,
+        escudo_l4: 'observar',
+        escudo_l4_novas_por_min: 120,
+        escudo_l7: 'desligado',
+        escudo_l7_por_min: 300,
+        escudo_l7_por_hora: 3000,
+        cota_mensal_bytes: null,
+        cota_direcao: 'soma',
+        cota_dia_inicio: 1,
+        cota_fuso: 'UTC',
+        cota_acao: 'avisar',
+        cota_limitar_kbit: 1024,
+        politica_versao: 3,
+        etag: 'r1',
+      },
       portas: [{ id: 'p1', acao: 'abrir', proto: 'tcp', porta_inicio: 443, origens: ['qualquer'], comentario: 'web' }],
       deFora: ['-A DOCKER -p tcp --dport 5432 -j ACCEPT'],
       bloqueios: [{ id: 'b1', cidr: '203.0.113.7/32', camada: 'ambas', origem: 'manual', motivo: 'varredura', expira_em: t + 86400 }],
@@ -678,7 +702,7 @@ export class MundoN4 {
     if (c === '/api/v1/rede/ao-vivo') {
       return { status: 200, sse: `event: rede.amostra\ndata: ${JSON.stringify({ hora: iso(t), bps_entrada: 8e6, bps_saida: 2e6 })}\n\n` };
     }
-    if (c === '/api/v1/rede/exposicao') return ok({ verificado_em: iso(t - 600), itens: [{ proto: 'tcp', porta: 443, endereco: '0.0.0.0', classificacao: 'esperado', processo: 'caddy' }, { proto: 'tcp', porta: 5432, endereco: '0.0.0.0', classificacao: 'exposto_por_conteiner', processo: 'docker-proxy', diferenca: 'nova' }] });
+    if (c === '/api/v1/rede/exposicao') return ok({ verificado_em: iso(t - 600), total_itens: 2, total_expostos: 1, itens: [{ proto: 'tcp', porta: 443, endereco: '0.0.0.0', classificacao: 'esperado', processo: 'caddy' }, { proto: 'tcp', porta: 5432, endereco: '0.0.0.0', classificacao: 'exposto_por_conteiner', processo: 'docker-proxy', diferenca: 'nova' }] });
     if (c === '/api/v1/rede/exposicao/verificar') return ok({ verificado_em: iso(t), itens: [], novos: [], firewall_conferido: false, aplicacao: { aplicado: true, pendente: [] } });
     if (c === '/api/v1/rede/borda' || c === '/api/v1/config/rede/borda') {
       const visao = () => ({
@@ -700,12 +724,35 @@ export class MundoN4 {
         return ok({ ...visao(), aplicacao: { aplicado: true, pendente: [] } });
       }
     }
-    if (c === '/api/v1/rede/conexoes') return ok({ conexoes: [{ proto: 'tcp', local: '10.0.0.2:443', remoto: '198.51.100.0/24', estado: 'ESTAB', processo: 'caddy' }] });
-    if (c === '/api/v1/config/rede' && metodo === 'GET') return ok(this.rede.config);
+    if (c === '/api/v1/rede/conexoes') return ok({ conexoes: [{ proto: 'tcp', local: '10.0.0.2:443', remoto: busca.includes('completo=1') ? '198.51.100.77:51234' : '198.51.100.0/24', estado: 'ESTAB', processo: 'caddy' }], fonte: 'proc', truncado: false });
+    if (c === '/api/v1/config/rede' && metodo === 'GET') {
+      return ok({
+        config: this.rede.config,
+        ajudante: true,
+        gestor_detectado: this.rede.config.gestor_detectado,
+        coletor_ligado: true,
+        filtro_l7_ligado: true,
+        interfaces_disponiveis: ['eth0'],
+        interface_wan_detectada: 'eth0',
+        resumo_escudos: {
+          bloqueios_ativos_total: this.rede.bloqueios.length,
+          ativos_manual: this.rede.bloqueios.length,
+          ativos_auto_l7: 0,
+          ativos_auto_l4: 0,
+          eventos_escudo_24h: 0,
+        },
+      });
+    }
     if (c === '/api/v1/config/rede' && metodo === 'PUT') {
       const n3 = b.gestao_firewall || b.porta_emergencia || b.receita || b.escudo_l4 === 'ligado' || b.escudo_l7 === 'ligado';
       if (n3) { const { desafio_id: _d, ...alvo } = b; const e = this.exigirDesafio(b, { acao: 'rede.config.atualizar', alvo }); if (e) return e; }
-      for (const k of ['gestao_firewall', 'escudo_l4', 'escudo_l7', 'porta_emergencia']) if (b[k] !== undefined) this.rede.config[k] = b[k];
+      for (const k of [
+        'gestao_firewall', 'escudo_l4', 'escudo_l7', 'porta_emergencia',
+        'contagem_ligada', 'intervalo_coleta_s', 'interface_wan', 'prazo_reversao_s',
+        'escudo_l7_por_min', 'escudo_l7_por_hora', 'escudo_l4_novas_por_min',
+        'cota_mensal_bytes', 'cota_direcao', 'cota_dia_inicio', 'cota_fuso',
+        'cota_acao', 'cota_limitar_kbit', 'pico_piso_kbit',
+      ]) if (b[k] !== undefined) this.rede.config[k] = b[k];
       this.rede.config.etag = `r${this.seq++}`;
       if (b.gestao_firewall || b.porta_emergencia || b.receita) return this.abrirAlteracao(b.porta_emergencia ? 'emergencia' : b.receita ? 'receita_firewall' : 'gestao', !!b.porta_emergencia);
       return ok({ config: this.rede.config });
@@ -761,6 +808,17 @@ export class MundoN4 {
       this.rede.limites.push(limite);
       return ok({ limite }, 201);
     }
+    if (c === '/api/v1/config/rede/banda/limites' && metodo === 'PATCH') {
+      const id = new URLSearchParams(busca).get('id');
+      if (!id || !ID_REDE_VALIDO.test(id)) return erro(400, 'rede.entrada_invalida', 'Parâmetro id ausente ou inválido.');
+      const idx = this.rede.limites.findIndex((x) => x.id === id);
+      if (idx < 0) return erro(404, 'recurso.nao_encontrado', 'Limite não encontrado.');
+      const v = validarLimite(b, 0); if (v) return v;
+      const atual = this.rede.limites[idx];
+      const limite = { ...atual, alvo_tipo: b.alvo_tipo, alvo_ref: b.alvo_ref, classe: b.classe, teto_saida_kbit: b.teto_saida_kbit ?? null, teto_entrada_kbit: b.teto_entrada_kbit ?? null, cota_mensal_bytes: b.cota_mensal_bytes ?? null, cota_acao: b.cota_acao || 'avisar', cota_limitar_kbit: b.cota_limitar_kbit ?? null, atualizado_em: t };
+      this.rede.limites[idx] = limite;
+      return ok({ limite });
+    }
     if (c === '/api/v1/config/rede/banda/limites' && metodo === 'DELETE') {
       const id = new URLSearchParams(busca).get('id');
       if (!id || !ID_REDE_VALIDO.test(id)) return erro(400, 'rede.entrada_invalida', 'Parâmetro id ausente ou inválido.');
@@ -768,7 +826,8 @@ export class MundoN4 {
       this.rede.limites = this.rede.limites.filter((x) => x.id !== id);
       return ok({ id });
     }
-    if (c === '/api/v1/config/rede/politica') return ok({ versoes: [{ versao: 3, hash: 'a1b2c3d4e5f6a7b8', motivo: 'abrir 443', autor: 'ana', criado_em: iso(t - 3600), aplicada: true }, { versao: 2, hash: '0f0e0d0c0b0a0908', motivo: 'base', autor: 'ana', criado_em: iso(t - 86400) }] });
+    if (c === '/api/v1/config/rede/politica') return ok({ versao_aplicada: 3, versoes: [{ versao: 3, hash: 'a1b2c3d4e5f6a7b8', motivo: 'abrir 443', quem: 'ana', quando: t - 3600, aplicada: true }, { versao: 2, hash: '0f0e0d0c0b0a0908', motivo: 'base', quem: 'ana', quando: t - 86400 }] });
+    if (c === '/api/v1/config/rede/unidades' && metodo === 'GET') return ok({ ajudante: false, unidades: [{ unidade: 'orq-servico.service', classe: 'interativo', contagem_ligada: true }, { unidade: 'achados.service', classe: 'servicos', contagem_ligada: true }] });
     if ((m = /^\/api\/v1\/config\/rede\/alteracoes\/([^/]+)\/(confirmar|cancelar)$/.exec(c))) {
       if (!this.alteracao || this.alteracao.id !== m[1]) return erro(404, 'alteracao.inexistente', 'Sem alteração aberta.');
       if (m[2] === 'confirmar') {

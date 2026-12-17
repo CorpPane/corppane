@@ -50298,8 +50298,27 @@
     },
     "/api/v1/config/rede/unidades": {
       "get": {
-        "summary": "Z10 (c11_rede): 501 servidor.nao_ligado",
+        "summary": "Z10 (c11_rede)",
         "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "acesso.nao_autenticado",
             "content": {

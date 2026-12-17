@@ -1010,6 +1010,27 @@ async fn estado(
     resposta(estado_impl(&srv, &ident, &cred).await)
 }
 
+async fn detectar_estado_ajudante_rede(srv: &Srv) -> (bool, Value, Option<String>) {
+    let mut ajudante_ok = false;
+    let mut gestor_detectado = Value::Null;
+    let mut rota_padrao = None;
+    if let Some(cli) =
+        crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)
+        && cli.consultar_estado().await.is_ok()
+    {
+        ajudante_ok = true;
+        if let Some(nucleo_equipe::c3::ajudante_fio::DadosOperacao::RedeEstado(est)) =
+            consultar_rede_ajudante(srv, nucleo_equipe::c3::ajudante::EscopoRedeLer::Estado).await
+        {
+            if est.tabela_orq_presente {
+                gestor_detectado = json!("nftables");
+            }
+            rota_padrao = est.rota_padrao_v4;
+        }
+    }
+    (ajudante_ok, gestor_detectado, rota_padrao)
+}
+
 async fn estado_impl(
     srv: &Srv,
     ident: &Identidade,
@@ -1033,37 +1054,37 @@ async fn estado_impl(
         .map_err(erro_c11)?
         .map(|a| alteracao_json(&a));
     let cota = cota_json(&ctx.nucleo, &cfg, agora).await;
-    let mut ajudante_ok = false;
-    let mut interface_wan = cfg.interface_wan.clone();
-    let mut gestor_detectado = Value::Null;
-    if let Some(cli) =
-        crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)
-        && cli.consultar_estado().await.is_ok()
-    {
-        ajudante_ok = true;
-        if let Some(nucleo_equipe::c3::ajudante_fio::DadosOperacao::RedeEstado(est)) =
-            consultar_rede_ajudante(srv, nucleo_equipe::c3::ajudante::EscopoRedeLer::Estado).await
-        {
-            if est.tabela_orq_presente {
-                gestor_detectado = json!("nftables");
-            }
-            if interface_wan.is_empty()
-                && let Some(rota) = est.rota_padrao_v4
-            {
-                interface_wan = rota;
-            }
-        }
-    }
+    let (interfaces_disponiveis, interface_wan_detectada) =
+        crate::rede_coletor::listar_interfaces_proc(srv);
+    let (ajudante_ok, gestor_detectado, rota_ajudante) = detectar_estado_ajudante_rede(srv).await;
+    let interface_wan = if !cfg.interface_wan.is_empty() {
+        cfg.interface_wan.clone()
+    } else if let Some(rota) = rota_ajudante {
+        rota
+    } else {
+        interface_wan_detectada.clone().unwrap_or_default()
+    };
+    let resumo_escudos = repo
+        .obter_resumo_escudos(agora)
+        .await
+        .ok()
+        .and_then(|r| serde_json::to_value(r).ok())
+        .unwrap_or(Value::Null);
     Ok(ok_json(json!({
         "ok": true,
         "contagem_ligada": cfg.contagem_ligada,
+        "coletor_ligado": srv.cfg.cadernos.c11_rede.coletor,
+        "filtro_l7_ligado": crate::rede_aplicacao::FILTRO_L7_LIGADO,
         "interface_wan": interface_wan,
+        "interfaces_disponiveis": interfaces_disponiveis,
+        "interface_wan_detectada": interface_wan_detectada,
         "gestao_firewall": cfg.gestao_firewall,
         "gestor_detectado": gestor_detectado,
         "portas_emergencia": [cfg.porta_emergencia],
         "banda_ligada": cfg.banda_ligada,
         "escudo_l7": cfg.escudo_l7,
         "escudo_l4": cfg.escudo_l4,
+        "resumo_escudos": resumo_escudos,
         "alteracao_aberta": aberta,
         "cota": cota,
         "deriva": Value::Null,
@@ -1538,6 +1559,15 @@ async fn exposicao(
                 .listar_ultima_exposicao()
                 .await
                 .map_err(erro_c11)?;
+            let total_expostos = itens
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.situacao,
+                        SituacaoExposicao::Exposto | SituacaoExposicao::ExpostoPorConteiner
+                    )
+                })
+                .count();
             let novos: Vec<&str> = itens
                 .iter()
                 .filter(|i| i.novo)
@@ -1547,11 +1577,14 @@ async fn exposicao(
                 .iter()
                 .map(|i| item_exposicao_json(&i.item_chave, i.situacao, i.novo))
                 .collect();
+            let total_itens = itens.len();
             Ok::<Response, ErroApi>(ok_json(json!({
                 "ok": true,
                 "verificado_em": verificado_em,
                 "itens": itens,
                 "novos": novos,
+                "total_itens": total_itens,
+                "total_expostos": total_expostos,
                 "firewall_conferido": false,
             })))
         }
@@ -1658,8 +1691,28 @@ async fn config_ler(
     resposta(
         async {
             let ctx = preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConfigAdmin).await?;
-            let cfg = ctx.nucleo.c11.obter_config().await.map_err(erro_c11)?;
-            Ok::<Response, ErroApi>(ok_json(json!({ "ok": true, "config": linha_json(&cfg)? })))
+            let repo = &ctx.nucleo.c11;
+            let cfg = repo.obter_config().await.map_err(erro_c11)?;
+            let (ajudante_ok, gestor_detectado, _) = detectar_estado_ajudante_rede(&srv).await;
+            let (interfaces_disponiveis, interface_wan_detectada) =
+                crate::rede_coletor::listar_interfaces_proc(&srv);
+            let resumo_escudos = repo
+                .obter_resumo_escudos(agora_s())
+                .await
+                .ok()
+                .and_then(|r| serde_json::to_value(r).ok())
+                .unwrap_or(Value::Null);
+            Ok::<Response, ErroApi>(ok_json(json!({
+                "ok": true,
+                "config": linha_json(&cfg)?,
+                "ajudante": ajudante_ok,
+                "gestor_detectado": gestor_detectado,
+                "coletor_ligado": srv.cfg.cadernos.c11_rede.coletor,
+                "filtro_l7_ligado": crate::rede_aplicacao::FILTRO_L7_LIGADO,
+                "interfaces_disponiveis": interfaces_disponiveis,
+                "interface_wan_detectada": interface_wan_detectada,
+                "resumo_escudos": resumo_escudos,
+            })))
         }
         .await,
     )
@@ -1882,15 +1935,26 @@ async fn bloqueios_listar(
                         .ok_or_else(|| erro_entrada("camada deve ser l4, l7 ou ambas."))?,
                 ),
             };
+            let agora = agora_s();
             let linhas = ctx
                 .nucleo
                 .c11
-                .listar_bloqueios_ativos(agora_s(), camada, 2_000)
+                .listar_bloqueios_ativos(agora, camada, 2_000)
                 .await
                 .map_err(erro_c11)?;
-            Ok::<Response, ErroApi>(ok_json(
-                json!({ "ok": true, "bloqueios": linhas_json(&linhas)? }),
-            ))
+            let resumo_escudos = ctx
+                .nucleo
+                .c11
+                .obter_resumo_escudos(agora)
+                .await
+                .ok()
+                .and_then(|r| serde_json::to_value(r).ok())
+                .unwrap_or(Value::Null);
+            Ok::<Response, ErroApi>(ok_json(json!({
+                "ok": true,
+                "bloqueios": linhas_json(&linhas)?,
+                "resumo_escudos": resumo_escudos,
+            })))
         }
         .await,
     )

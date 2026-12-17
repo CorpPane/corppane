@@ -336,8 +336,10 @@ export function pilhaAgentes(slugs) {
 
 /** Seletor <select> com rótulo. */
 export function seletor(rotulo, opcoes, atual, attrs = {}) {
-  return h('select.campo', { 'aria-label': rotulo, ...attrs },
+  const el = h('select.campo', { 'aria-label': rotulo, ...attrs },
     opcoes.map(([v, t]) => h('option', { value: v, selected: v === atual ? true : undefined }, t)));
+  if (atual !== undefined && atual !== null) el.value = String(atual);
+  return el;
 }
 
 /**

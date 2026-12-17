@@ -959,7 +959,7 @@ async function principal() {
 
   await rel.passo('TW-59', 'Config › Rede e firewall: 6 abas, regras nossas/de fora, porta proibida, bloqueio, banda, exposição', async (v) => {
     await ir(page, '/config/rede', '[data-rede-aba="firewall"]');
-    v.ok(await page.locator('[data-rede-aba]').count() === 6, '6 abas (com Borda)');
+    v.ok(await page.locator('[data-rede-aba]').count() === 7, '7 abas (com Tráfego e Borda)');
     v.ok(/orq:p1/.test(await page.locator('section[aria-label="Regras nossas"]').innerText()), 'regra nossa marcada orq:<id>');
     v.ok(/DOCKER/.test(await page.locator('section[aria-label="Regras de fora"]').first().innerText()), 'regra de fora só leitura');
     await foraDeOnda(v, page, obs, 'rede_porta_abrir');

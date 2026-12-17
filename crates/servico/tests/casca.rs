@@ -3079,7 +3079,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "ae6badb1318eaed75c0fd39795397b536174e629ee0ff1bd737e77f8c4c0a263",
+        "8579a2bf7bf1e221bc88c210aed6bbd55f611a9166d5139d7ac99b216adc39a1",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3407,7 +3407,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-borda.js",
-        "4e3177ff8ecaec27f747ed9740c9c029eaff365bcf9aa3732744145a95bf98ef",
+        "5682a3a43e84350230a2be78484c6fb40156762c4c38a647257a1603aaccb065",
     ),
     (
         "ativos/js/lazy/n4t-computadores.js",
@@ -3415,7 +3415,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-comum.js",
-        "d40018084cb9d879f2bc07ba0ea4ee6f15a19c2d5d39a1963966bfe198fe70cb",
+        "2467823903f6a3561daef5e18324a2617ecc830213616f9d823efe75f2f1e7e0",
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
@@ -3447,7 +3447,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-rede.js",
-        "983bab15e0e55eb363208f10b64153cef7c101df4c7da7ca7ed15fc201071457",
+        "d322b5c3b4edd9e288b2c31288ca702d39b595fa747eb0c546d56781a4028005",
     ),
     (
         "ativos/js/lazy/nativo-desktop.js",
