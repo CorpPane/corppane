@@ -1366,15 +1366,15 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
         Arc::new(HostChromeNulo),
     ));
 
-    // Pacote real da extensão v0.4.6
+    // Pacote real da extensão v0.4.3
     let zip = srv.pacote_extensao().unwrap();
-    assert_eq!(zip.versao, "0.4.6");
-    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.4.6.zip");
+    assert_eq!(zip.versao, "0.4.3");
+    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.4.3.zip");
     assert!(zip.bytes.starts_with(b"PK\x03\x04"));
     assert!((zip.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
     let eocd = &zip.bytes[zip.bytes.len() - 22..];
     let qtd_arqs = u16::from_le_bytes([eocd[10], eocd[11]]) as usize;
-    assert_eq!(qtd_arqs, 29);
+    assert_eq!(qtd_arqs, 25);
     assert!(qtd_arqs <= MAX_ARQS_EXTENSAO);
 
     // Disponibilidade via API pública + isolamento S-22

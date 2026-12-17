@@ -61,6 +61,7 @@ const ROTAS = {
   config: '/config/conta',
 };
 
+// L-03: cada subseção de Configurações tem a própria URL (/config/<id>); espelha SECOES_CONFIG do lazy/config.js.
 const SECOES_CONFIG_URL = ['conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'ditado', 'empresa', 'instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre'];
 
 const ICONE = new URL('../icone.svg', import.meta.url).pathname;
@@ -79,6 +80,7 @@ let seqAbaDin = 0;
 let arqVisMod = null; // lazy/arquivos-vis.js (Onda 2, PS-C2)
 let palcoMod = null; // lazy/apps-palco.js (Onda 3)
 
+// ---------- Tema (claro | escuro | sistema) ----------
 function preferenciaTema() {
   const t = lerPref('portal.tema');
   return t === 'claro' || t === 'escuro' ? t : 'sistema';
@@ -128,6 +130,7 @@ function prepararTema() {
   }
 }
 
+// ---------- Teclado virtual mobile com guarda visualViewport.scale <= 1.05 ----------
 function prepararTecladoVirtual() {
   if (typeof window === 'undefined' || !window.visualViewport) return;
   const vv = window.visualViewport;
@@ -147,6 +150,7 @@ function prepararTecladoVirtual() {
   vv.addEventListener('scroll', atualizar);
 }
 
+// ---------- Acesso (W-13, W-30, C-11, C-12) ----------
 function mostrarAcesso(mensagem) {
   $('inicial').hidden = true;
   $('casca').hidden = true;
@@ -160,6 +164,7 @@ function mostrarAcesso(mensagem) {
     h('label.rotulo', 'Senha', senha),
     btEntrar,
   );
+  // Passo 1 (senha) e 2 (código, M1-WIRE-1b-b2) no lazy: fora do pacote inicial (C-33).
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     (await import('./lazy/login-dois-passos.js')).entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
@@ -332,6 +337,7 @@ function naoAutenticado() {
 }
 
 async function sair() {
+  // Para tudo antes do POST: nada busca nem chega com a sessão que está saindo.
   rascunho = null;
   encerrarSessaoNaTela();
   try { await api.sair(); } catch { /* ignora */ }
@@ -339,6 +345,7 @@ async function sair() {
   mostrarAcesso();
 }
 
+// ---------- Carga de dados (W-95: só com pessoa logada; PS-C2: geração + AbortController por área) ----------
 async function carregarNos() {
   if (!logado()) return;
   const ger = estado.geracaoArea;
@@ -385,12 +392,15 @@ async function carregarAreas() {
     if (!aindaValido(ger)) return null;
     const lista = Array.isArray(dados.areas) ? dados.areas : Array.isArray(dados) ? dados : null;
     if (lista) {
+      // B-7: a lista do /api/v1/areas não traz `pendencias`; o selo guarda o que a sessão contou.
+      // Rev.: lista vazia significa perda de todas as áreas ativas (não fabrica área falsa).
       estado.areas = lista.length ? normalizarAreas(lista, estado.areaAtiva, estado.areas) : [];
       emitir('areas-lista');
       return estado.areas;
     }
   } catch (e) {
     if (e && e.name === 'AbortError') return null;
+    // Degradação limpa se /api/v1/areas ainda não estiver no ar
   }
   return null;
 }
@@ -417,6 +427,8 @@ async function carregarOrqEstado() {
 
 async function carregarApps() {
   if (!logado()) return;
+  // O servidor declara em `capacidades` o que ainda não tem (ex.: catálogo de apps).
+  // W-95: mesmo sem catálogo, o rail zera (nada dos apps fixados de quem saiu).
   if (estado.eu.capacidades && estado.eu.capacidades.apps === false) {
     estado.apps = [];
     estado.appsFixados = [];
@@ -474,6 +486,7 @@ function carregarTudo(inicial = false) {
   if (!logado()) return;
   if (!inicial || !estado.areas.length) carregarAreas();
   if (!ehSoApps()) {
+    // M-1: os pendentes se conferem contra as sessões da área; por isso vêm depois da lista.
     const ger = estado.geracaoArea;
     carregarSessoes().then(() => { if (aindaValido(ger)) recarregarPendentes(); });
     carregarNos();
@@ -485,12 +498,15 @@ function carregarTudo(inicial = false) {
   if (!ehSoApps()) import('./lazy/login-cli.js').catch(() => {});
 }
 
+// ---------- Troca limpa de área (PS-C2 / PS-G9 / Rev.) ----------
 async function trocarArea(novaAreaId) {
   if (!logado() || !novaAreaId || novaAreaId === estado.areaAtiva) return false;
   const seq = ++seqTrocaArea;
   const gerAntes = estado.geracaoArea;
   const sinal = sinalAreaAtual();
 
+  // Rev.: confirma a área no servidor ANTES de desmontar abas ou mutar `estado.areaAtiva`.
+  // Em 404 do endpoint principal, tenta `/api/orq/area` (404 nos dois só em simulador legado).
   try {
     await api.definirAreaAtiva(novaAreaId, sinal);
   } catch (e) {
@@ -516,6 +532,7 @@ async function trocarArea(novaAreaId) {
       return false;
     }
   }
+  // C-F5 / B-7: outra troca (ou o sair) passou na frente enquanto esperava o servidor.
   if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
 
   if (abas) abas.salvar(); // B-7: só grava se as abas na tela são da área que está saindo
@@ -527,12 +544,14 @@ async function trocarArea(novaAreaId) {
   // M-1 / B-01: o fluxo ao vivo é da área ativa e reabre em toda troca (assina a derrubada).
   iniciarFluxoGlobal();
   carregarPrefsConversas(novaAreaId);
+  // Restaura abas da nova área e substitui URL (sem manter caminho da área anterior)
   if (abas) abas.restaurarParaArea(novaAreaId, null);
   if (sidebar) sidebar.renderArea();
   carregarTudo();
   return true;
 }
 
+// ---------- Fluxo global SSE (C-21) ----------
 let nosAgendado = null;
 function agendarNos() {
   if (!logado()) return;
@@ -562,6 +581,7 @@ function aplicarGlobal(nome, env) {
     if (!d.area || d.area === estado.areaAtiva) emitir('arquivo-alterado', d);
     return;
   }
+  // PS-C1: evento efêmero só abre arquivo relativo da área ativa (nunca /pdf/original, navegador ou terminal).
   if (n === 'tela.abrir_arquivo') {
     if ((!d.area || d.area === estado.areaAtiva) && caminhoArquivoValido(d.caminho)) {
       abrirArquivoVps(d.caminho, { linha: d.linha || null, dividir: !!d.ao_lado, push: true });
@@ -589,9 +609,12 @@ function aplicarGlobal(nome, env) {
     if (!eventoDeOutraArea(d.sessao, d)) atualizarSessao(d.sessao, { gasto: d.gasto });
     return;
   }
+  // Aviso da conta (sessão em `dados.sessao`): a conversa aberta e a folha decidem (lazy/n3a-conversa.js).
   if (n === 'conta.estado' && !s) return emitir('conta-estado', d);
   if (/^(por_ti|pergunta)\./.test(n)) emitir('n3a-porti', env);
   if (s) {
+    // PS-C2 / M-1 / M-05: evento de sessão de outra área (pelo rótulo do evento ou da sessão
+    // já conhecida) não entra: nem estado, nem pedido de permissão (antes do registrarPermissao).
     if (eventoDeOutraArea(s, d)) return;
     const parcial = { ultima_atividade: env.hora || new Date().toISOString() };
     if (env.no) parcial.no = env.no;
@@ -605,6 +628,7 @@ function aplicarGlobal(nome, env) {
     atualizarSessao(s, parcial);
     if (sidebar) sidebar.atualizarBadges();
   }
+  // Pedido de permissão sem sessão não tem área: não entra (o filtro de área acima já passou).
   if (n === 'permissao.pedida' && s) registrarPermissao(permissaoDeEvento(env));
   else if (n === 'permissao.encerrada' && typeof d.pedido === 'string') encerrarPermissao(d.pedido, d.motivo, { opcao: d.opcao, tipo_opcao: d.tipo_opcao, quem: d.quem });
   if (!s && (n.startsWith('no.') || n.startsWith('pareamento') || n === 'aguardando_confirmacao')) {
@@ -618,6 +642,7 @@ function urlFluxoGlobal(area = estado.areaAtiva) {
   return `/api/v1/fluxo?area=${enc(area || 'trabalho')}`;
 }
 
+// : faixa se o fluxo global ou alguma leitura (api.js) reconecta.
 const rec = { fluxo: false, api: false };
 function desenharFaixaGlobal() {
   if (typeof document === 'undefined') return;
@@ -726,6 +751,7 @@ function iniciarFluxoGlobal() {
     },
     aoEstado: (st) => {
       definirFaixaGlobalVisivel(st === 'reconectando');
+      // aviso efêmero (sem `id:`) não volta na retomada: quem vive dele se confere de novo
       if (st === 'aberto') emitir('fluxo-aberto');
     },
     aoReconectar: (info) => {
@@ -741,6 +767,7 @@ function iniciarFluxoGlobal() {
   }).iniciar();
 }
 
+// ---------- Carregamento sob demanda de módulos lazy (<= 60 KiB / módulo) ----------
 const promessasLazy = new Map();
 let vistasLazyMod = null;
 
@@ -755,7 +782,7 @@ async function garantirVistaLazy(chave) {
     if (!raiz) return null;
     vistasLazyMod = vistasLazyMod || await import('./lazy/vistas-lazy.js');
     const inst = await vistasLazyMod.instanciarVistaLazy(chave, raiz, {
-      aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
+      aoAbrirApp: (app) => abrirApp(app),
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
       aoNovaSessao: (_el, no) => abrirDialogoNovaSessao(no),
       obterAbas: () => abas,
@@ -786,6 +813,7 @@ async function abrirDialogoNovaSessao(noPreferido) {
   m.abrirNovaSessao(noPreferido);
 }
 
+// ---------- Arquivos da VPS (Onda 2, PS-C1/PS-C2) ----------
 function caminhoArquivoValido(bruto) {
   if (typeof bruto !== 'string') return false;
   const s = bruto.trim();
@@ -863,6 +891,7 @@ function citarArquivoNaConversa(cam) {
   abrirPedidoNaCaixa(`Sobre @${cam}: `);
 }
 
+// ---------- Roteamento History API ----------
 function rotaAtual() {
   const p = location.pathname.replace(/\/+$/, '') || '/';
   if (p === '/conversas/nova') {
@@ -907,7 +936,7 @@ function rotaAtual() {
   if (mr) return { vista: 'conexoes', subvista: `rede:${mr[1]}` };
   if (p === '/config') return { vista: 'config', subvista: 'conta' };
   const mc = /^\/config\/([a-z-]{1,20})$/.exec(p);
-  if (mc && (SECOES_CONFIG_URL.includes(mc[1]) || mc[1] === 'voz')) return { vista: 'config', subvista: mc[1] === 'voz' ? 'ditado' : mc[1] };
+  if (mc && SECOES_CONFIG_URL.includes(mc[1])) return { vista: 'config', subvista: mc[1] };
   return { vista: 'caixa' };
 }
 
@@ -1021,6 +1050,8 @@ function abrirApp(app, dividir = false) {
   const slug = txt(app.slug || app.id);
   const nome = txt(app.nome, slug);
   const urlIso = app.url_isolada || app.url || '';
+  // C-F1 / PS-C5 / CM-20.5 (fail-closed): só vira aba do palco em desktop largo (>= 1280px)
+  // com origem na lista fechada do servidor; senão abre em aba própria do navegador (W-62).
   if (app.modo_abertura === 'aba_isolada' && abas && validarOrigemAppIsolado(urlIso) && largo()) {
     abas.abrir({
       tipo: 'app',
@@ -1135,6 +1166,7 @@ function fecharSessao(restaurarFoco, atualizarHistorico = restaurarFoco) {
   origemConversa = null;
 }
 
+// ---------- Ações rápidas e Menu de Contexto (botão direito) ----------
 function abrirConversaEmAba(sessaoId, { dividir = false } = {}) {
   if (!sessaoId || !abas) return;
   const s = estado.sessoes.get(sessaoId);
@@ -1296,6 +1328,7 @@ function tratarMenuContextoCasca(e, alvoExplicito = null) {
   return true;
 }
 
+// ---------- Paleta Ctrl K (lazy/busca.js) ----------
 let buscaMod = null;
 async function abrirBusca(tudo) {
   if (document.querySelector('dialog[open]')) return;
@@ -1316,6 +1349,7 @@ async function abrirBusca(tudo) {
   });
 }
 
+// ---------- Popover de Máquinas & Menu da Pessoa ----------
 function fecharPopMaquinas(focar) {
   const pop = $('pop-maquinas');
   if (!pop || pop.hidden) return;
@@ -1380,6 +1414,7 @@ function ligarPorTiN3a() {
   if (vistas) import('./lazy/n3a-porti.js').then((m) => vistas && m.ligar(vistas.porti), () => {});
 }
 
+// ---------- Montagem das vistas iniciais ----------
 function montarVistasBase() {
   vistas = {
     caixa: new VistaCaixa($('vista-caixa'), {
@@ -1398,6 +1433,8 @@ function prepararCasca() {
   prepararTema();
   prepararTecladoVirtual();
 
+  // A largura salva vale já na 1ª pintura; o arraste (lazy/divisor-chat.js) chega depois e confere a faixa.
+  // (mesma regra do validarLarguraChat: inteiro de 25 a 90)
   const larg = String(lerPref('portal.chatLarg') ?? '').trim();
   if (/^\d+$/.test(larg) && +larg >= 25 && +larg <= 90 && $('palco')) $('palco').setAttribute('data-chat-larg', String(+larg));
   import('./lazy/divisor-chat.js').then((m) => {
@@ -1409,7 +1446,7 @@ function prepararCasca() {
     aoTrocarArea: (id) => trocarArea(id),
     aoNovaArea: () => navegar('config', true, 'areas'),
     aoGerenciarAreas: () => navegar('config', true, 'areas'),
-    aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
+    aoAbrirApp: (app) => abrirApp(app),
     aoLancarApps: () => navegar('apps', true, 'apps'),
     aoAlternarPainelLat: (modo) => {
       if (painelLat) painelLat.alternar(modo);
@@ -1445,6 +1482,7 @@ function prepararCasca() {
     ehDesktopLargo: largo,
   });
 
+  // Liga botões da rail esquerda
   for (const v of VISTAS) {
     const bt = $(`aba-${v}`);
     if (!bt) continue;
@@ -1492,6 +1530,7 @@ function prepararCasca() {
   });
   $('bt-sair').addEventListener('click', sair);
 
+  // Menu de contexto (botão direito + Shift+F10 / ContextMenu) nas abas, conversas e botões da casca
   const cascaEl = $('casca');
   if (cascaEl) {
     cascaEl.addEventListener('contextmenu', (e) => tratarMenuContextoCasca(e));
@@ -1507,36 +1546,28 @@ function prepararCasca() {
 
   document.addEventListener('keydown', (e) => {
     if (!estado.eu) return;
+    // Suprime atalhos globais quando o foco está no terminal ou no navegador em Assumir (UX §3.4)
     const tgt = e.target;
     if (tgt && typeof tgt.closest === 'function' && (tgt.closest('.term-saida, .term-input') || (tgt.classList && tgt.classList.contains('nav-tela') && tgt.closest('[data-nav-modo="assumir"]')))) {
       return;
     }
     const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
-    const km = e.key.toLowerCase();
-    const emCampo = tgt && /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName);
-    if (mod && km === 'k') { e.preventDefault(); abrirBusca(e.shiftKey); return; }
-    if (mod && km === 'b') { e.preventDefault(); sidebar.alternarRail(); return; }
+    if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); abrirBusca(e.shiftKey); return; }
+    if (mod && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); sidebar.alternarRail(); return; }
     if (mod && e.key === '\\') { e.preventDefault(); painelLat.alternar('conversas'); return; }
-    if (mod && km === 'j') { e.preventDefault(); navegar('apps'); return; }
-    if (mod && km === 'w' && !e.shiftKey) { const a = abas.abaAtiva(); if (a) { e.preventDefault(); abas.fechar(a.id); } return; }
-    if (mod && km === 't') { e.preventDefault(); if (e.shiftKey) abas.reabrirUltima(); else abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }); return; }
-    if (mod && km === 'n' && !e.shiftKey && !emCampo) { e.preventDefault(); irNovoPedido(); return; }
-    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') { e.preventDefault(); abas.navegarRelativo(e.shiftKey ? -1 : 1); return; }
-    if (mod && (e.key === 'PageUp' || e.key === 'PageDown')) { e.preventDefault(); abas.navegarRelativo(e.key === 'PageUp' ? -1 : 1); return; }
-    if (mod && !e.shiftKey && /^[1-9]$/.test(e.key) && !emCampo) {
-      e.preventDefault();
-      if (e.key === '9') { const p = abas.painel(); const u = p.abas[p.abas.length - 1]; if (u) abas.ativar(u.id, p.id, true); } else abas.navegarIndice(Number(e.key));
-      return;
-    }
+    if (mod && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); navegar('apps'); return; }
 
+    // Atalhos Alt+* estilo navegador (sem conflito com browser/inputs)
+    const emCampo = e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
     if (e.altKey && !e.ctrlKey && !e.metaKey && !emCampo) {
-      if (km === 'n') { e.preventDefault(); irNovoPedido(); return; }
-      if (km === 't') { e.preventDefault(); abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }); return; }
-      if (km === 'w') { const a = abas.abaAtiva(); if (a) { e.preventDefault(); abas.fechar(a.id); } return; }
-      if (km === '\\' && largo()) { e.preventDefault(); abas.dividirPainel('h'); return; }
-      if (km === '[' || e.key === 'ArrowLeft') { e.preventDefault(); abas.navegarRelativo(-1); return; }
-      if (km === ']' || e.key === 'ArrowRight') { e.preventDefault(); abas.navegarRelativo(1); return; }
-      if (/^[1-9]$/.test(km)) { e.preventDefault(); abas.navegarIndice(Number(km)); return; }
+      const k = e.key.toLowerCase();
+      if (k === 'n') { e.preventDefault(); irNovoPedido(); return; }
+      if (k === 't') { e.preventDefault(); abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }); return; }
+      if (k === 'w') { const a = abas.abaAtiva(); if (a) { e.preventDefault(); abas.fechar(a.id); } return; }
+      if (k === '\\' && largo()) { e.preventDefault(); abas.dividirPainel('h'); return; }
+      if (k === '[') { e.preventDefault(); abas.navegarRelativo(-1); return; }
+      if (k === ']') { e.preventDefault(); abas.navegarRelativo(1); return; }
+      if (/^[1-9]$/.test(k)) { e.preventDefault(); abas.navegarIndice(Number(k)); return; }
     }
 
     if (e.key !== 'Escape' || e.defaultPrevented) return;
@@ -1555,6 +1586,7 @@ function prepararCasca() {
   window.addEventListener('popstate', () => {
     if (!estado.eu) return;
     const r = rotaAtual();
+    // B-7: o histórico guarda conversas de outras áreas; só reabre a que está na lista da área ativa.
     if (r.sessao && !ehSoApps() && sessaoDaAreaAtiva(r.sessao)) abrirSessao(r.sessao, null, false);
     else if (r.sessao) {
       fecharSessao(false);
@@ -1602,6 +1634,7 @@ function prepararCasca() {
 async function iniciar() {
   prepararCasca();
   if (window.Capacitor || window.__TAURI_INTERNALS__) await import('./lazy/nativo.js').then((m) => m.iniciarNativo(), () => {});
+  // App Mobile/Desktop: token Bearer em memória
   if (typeof window !== 'undefined' && window.orquestradorNativo && typeof window.orquestradorNativo.obterToken === 'function') {
     try {
       const tok = await window.orquestradorNativo.obterToken();

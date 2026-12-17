@@ -176,240 +176,6 @@ function fnLerPagina(maxChars) {
   };
 }
 
-function fnLocalizarAlvo(seletor, textoAlvo, x, y) {
-  const idCss = '__orq_destaque_css';
-  if (!document.getElementById(idCss)) {
-    const st = document.createElement('style');
-    st.id = idCss;
-    st.textContent = '[data-orq-destaque="1"]{outline:2px solid #7c3aed !important;outline-offset:2px !important;}';
-    (document.head || document.documentElement).append(st);
-  }
-  const temPonto = typeof x === 'number' && typeof y === 'number';
-  let el = null;
-  if (seletor) {
-    el = document.querySelector(seletor);
-  } else if (textoAlvo) {
-    const alvoLower = String(textoAlvo).trim().toLowerCase();
-    const candidatos = document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"], label, summary, [tabindex]');
-    for (const c of candidatos) {
-      const txt = String(c.textContent || c.getAttribute('aria-label') || c.value || '').trim().toLowerCase();
-      if (txt && (txt === alvoLower || txt.includes(alvoLower))) {
-        el = c;
-        break;
-      }
-    }
-  } else if (temPonto) {
-    el = document.elementFromPoint(x, y);
-  }
-  if (!el) {
-    if (!seletor && !textoAlvo && temPonto) {
-      return {
-        ok: true,
-        tag: 'ponto',
-        texto: '',
-        caixa: { x: Math.round(x), y: Math.round(y), width: 0, height: 0 },
-        focavel: false,
-        ehCampo: false,
-      };
-    }
-    return { ok: false, erro: 'Elemento não encontrado na página.' };
-  }
-  el.setAttribute('data-orq-destaque', '1');
-  if (!temPonto && typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  }
-  const r = el.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
-  const cx = temPonto && !seletor && !textoAlvo ? Math.round(x) : Math.round(r.left + r.width / 2);
-  const cy = temPonto && !seletor && !textoAlvo ? Math.round(y) : Math.round(r.top + r.height / 2);
-  const tag = String(el.tagName || '').toLowerCase();
-  const ehCampo = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
-  return {
-    ok: true,
-    tag,
-    texto: String(el.textContent || el.getAttribute?.('aria-label') || '').trim().slice(0, 120),
-    caixa: { x: cx, y: cy, width: Math.round(r.width), height: Math.round(r.height) },
-    focavel: ehCampo || typeof el.focus === 'function',
-    ehCampo,
-  };
-}
-
-function fnFocarCampoParaDigitacao(seletor) {
-  const idCss = '__orq_destaque_css';
-  if (!document.getElementById(idCss)) {
-    const st = document.createElement('style');
-    st.id = idCss;
-    st.textContent = '[data-orq-destaque="1"]{outline:2px solid #7c3aed !important;outline-offset:2px !important;}';
-    (document.head || document.documentElement).append(st);
-  }
-  const el = seletor ? document.querySelector(seletor) : document.activeElement;
-  if (!el || el === document.body) {
-    return { ok: false, erro: `Campo não encontrado: ${seletor || '(foco atual)'}` };
-  }
-  el.setAttribute('data-orq-destaque', '1');
-  if (typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  }
-  if (typeof el.focus === 'function') el.focus();
-  const r = el.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
-  return {
-    ok: true,
-    tag: String(el.tagName || '').toLowerCase(),
-    contentEditable: Boolean(el.isContentEditable),
-    caixa: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
-  };
-}
-
-function fnObterPontoRolagem(seletor, x, y) {
-  if (seletor) {
-    const el = document.querySelector(seletor);
-    if (!el) return { ok: false, erro: `Elemento para rolagem não encontrado: ${seletor}` };
-    const r = el.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
-    return {
-      ok: true,
-      x: Math.round(r.left + r.width / 2),
-      y: Math.round(r.top + r.height / 2),
-      scroll_x: Math.round(window.scrollX),
-      scroll_y: Math.round(window.scrollY),
-    };
-  }
-  return {
-    ok: true,
-    x: typeof x === 'number' ? Math.round(x) : Math.round((window.innerWidth || 800) / 2),
-    y: typeof y === 'number' ? Math.round(y) : Math.round((window.innerHeight || 600) / 2),
-    scroll_x: Math.round(window.scrollX),
-    scroll_y: Math.round(window.scrollY),
-  };
-}
-
-const TECLAS_ESPECIAIS_CDP = Object.freeze({
-  enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-  return: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-  tab: { key: 'Tab', code: 'Tab', vk: 9, text: '' },
-  escape: { key: 'Escape', code: 'Escape', vk: 27, text: '' },
-  esc: { key: 'Escape', code: 'Escape', vk: 27, text: '' },
-  backspace: { key: 'Backspace', code: 'Backspace', vk: 8, text: '' },
-  delete: { key: 'Delete', code: 'Delete', vk: 46, text: '' },
-  del: { key: 'Delete', code: 'Delete', vk: 46, text: '' },
-  space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
-  espaco: { key: ' ', code: 'Space', vk: 32, text: ' ' },
-  arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38, text: '' },
-  up: { key: 'ArrowUp', code: 'ArrowUp', vk: 38, text: '' },
-  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40, text: '' },
-  down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40, text: '' },
-  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37, text: '' },
-  left: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37, text: '' },
-  arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39, text: '' },
-  right: { key: 'ArrowRight', code: 'ArrowRight', vk: 39, text: '' },
-  home: { key: 'Home', code: 'Home', vk: 36, text: '' },
-  end: { key: 'End', code: 'End', vk: 35, text: '' },
-  pageup: { key: 'PageUp', code: 'PageUp', vk: 33, text: '' },
-  pagedown: { key: 'PageDown', code: 'PageDown', vk: 34, text: '' },
-  insert: { key: 'Insert', code: 'Insert', vk: 45, text: '' },
-});
-
-export function normalizarTeclaCdp(teclaCru, modificadoresObj = {}) {
-  let bruta = String(teclaCru || 'Enter').trim();
-  if (!bruta) bruta = 'Enter';
-  let modifiers = 0;
-  if (modificadoresObj?.alt) modifiers |= 1;
-  if (modificadoresObj?.ctrl || modificadoresObj?.control) modifiers |= 2;
-  if (modificadoresObj?.meta || modificadoresObj?.win || modificadoresObj?.cmd) modifiers |= 4;
-  if (modificadoresObj?.shift) modifiers |= 8;
-
-  let base = bruta;
-  if (bruta.includes('+') && bruta.length > 1) {
-    const partes = bruta.split('+').map((p) => p.trim()).filter(Boolean);
-    if (partes.length > 1) {
-      base = partes[partes.length - 1];
-      for (const mod of partes.slice(0, -1)) {
-        const m = mod.toLowerCase();
-        if (m === 'alt') modifiers |= 1;
-        else if (m === 'ctrl' || m === 'control') modifiers |= 2;
-        else if (m === 'meta' || m === 'cmd' || m === 'command' || m === 'win') modifiers |= 4;
-        else if (m === 'shift') modifiers |= 8;
-      }
-    }
-  }
-
-  const lower = base.toLowerCase();
-  if (TECLAS_ESPECIAIS_CDP[lower]) {
-    const t = TECLAS_ESPECIAIS_CDP[lower];
-    return {
-      key: t.key,
-      code: t.code,
-      windowsVirtualKeyCode: t.vk,
-      nativeVirtualKeyCode: t.vk,
-      text: t.text,
-      modifiers,
-    };
-  }
-  const fMatch = /^f(\d{1,2})$/i.exec(base);
-  if (fMatch) {
-    const num = Number(fMatch[1]);
-    if (num >= 1 && num <= 24) {
-      const vk = 111 + num;
-      return {
-        key: `F${num}`,
-        code: `F${num}`,
-        windowsVirtualKeyCode: vk,
-        nativeVirtualKeyCode: vk,
-        text: '',
-        modifiers,
-      };
-    }
-  }
-  if (base.length === 1) {
-    const ch = base;
-    if (ch >= 'a' && ch <= 'z') {
-      const upper = ch.toUpperCase();
-      return {
-        key: ch,
-        code: `Key${upper}`,
-        windowsVirtualKeyCode: upper.charCodeAt(0),
-        nativeVirtualKeyCode: upper.charCodeAt(0),
-        text: ch,
-        modifiers,
-      };
-    }
-    if (ch >= 'A' && ch <= 'Z') {
-      return {
-        key: ch,
-        code: `Key${ch}`,
-        windowsVirtualKeyCode: ch.charCodeAt(0),
-        nativeVirtualKeyCode: ch.charCodeAt(0),
-        text: ch,
-        modifiers,
-      };
-    }
-    if (ch >= '0' && ch <= '9') {
-      return {
-        key: ch,
-        code: `Digit${ch}`,
-        windowsVirtualKeyCode: ch.charCodeAt(0),
-        nativeVirtualKeyCode: ch.charCodeAt(0),
-        text: ch,
-        modifiers,
-      };
-    }
-    return {
-      key: ch,
-      code: '',
-      windowsVirtualKeyCode: ch.charCodeAt(0),
-      nativeVirtualKeyCode: ch.charCodeAt(0),
-      text: ch,
-      modifiers,
-    };
-  }
-  return {
-    key: base,
-    code: base,
-    windowsVirtualKeyCode: 0,
-    nativeVirtualKeyCode: 0,
-    text: '',
-    modifiers,
-  };
-}
-
 function fnDestacarEClicar(seletor, textoAlvo, x, y) {
   const idCss = '__orq_destaque_css';
   if (!document.getElementById(idCss)) {
@@ -795,154 +561,6 @@ export function criarExecutorAcoes({
     } catch {
       return false;
     }
-  }
-
-  async function despacharTeclaCdp(tabId, teclaInfo) {
-    const modSemTexto = (teclaInfo.modifiers & ~8) !== 0;
-    const temTexto = Boolean(teclaInfo.text) && !modSemTexto;
-    await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      modifiers: teclaInfo.modifiers,
-      key: teclaInfo.key,
-      code: teclaInfo.code,
-      windowsVirtualKeyCode: teclaInfo.windowsVirtualKeyCode,
-      nativeVirtualKeyCode: teclaInfo.nativeVirtualKeyCode,
-    });
-    if (temTexto) {
-      await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-        type: 'char',
-        modifiers: teclaInfo.modifiers,
-        text: teclaInfo.text,
-        unmodifiedText: teclaInfo.text,
-        key: teclaInfo.key,
-        code: teclaInfo.code,
-        windowsVirtualKeyCode: teclaInfo.windowsVirtualKeyCode,
-        nativeVirtualKeyCode: teclaInfo.nativeVirtualKeyCode,
-      });
-    }
-    await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      modifiers: teclaInfo.modifiers,
-      key: teclaInfo.key,
-      code: teclaInfo.code,
-      windowsVirtualKeyCode: teclaInfo.windowsVirtualKeyCode,
-      nativeVirtualKeyCode: teclaInfo.nativeVirtualKeyCode,
-    });
-  }
-
-  function resolverBotaoMouseCdp(cru) {
-    const b = String(cru || 'left').trim().toLowerCase();
-    if (b === 'direito' || b === 'right') return { button: 'right', buttons: 2 };
-    if (b === 'meio' || b === 'middle') return { button: 'middle', buttons: 4 };
-    return { button: 'left', buttons: 1 };
-  }
-
-  async function despacharMouseCdp(tabId, opts) {
-    const x = Math.round(Number(opts.x) || 0);
-    const y = Math.round(Number(opts.y) || 0);
-    const { button, buttons } = resolverBotaoMouseCdp(opts.botao);
-    await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x,
-      y,
-      button: 'none',
-      buttons: 0,
-    });
-    if (opts.mover || opts.apenas_mover) {
-      return { modo: 'mover', botao: button, cliques: 0, x, y };
-    }
-    if (opts.arrastarPara) {
-      const x2 = Math.round(Number(opts.arrastarPara.x) || 0);
-      const y2 = Math.round(Number(opts.arrastarPara.y) || 0);
-      await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x,
-        y,
-        button,
-        buttons,
-        clickCount: 1,
-      });
-      const passos = 8;
-      for (let i = 1; i <= passos; i++) {
-        const px = Math.round(x + ((x2 - x) * i) / passos);
-        const py = Math.round(y + ((y2 - y) * i) / passos);
-        await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-          type: 'mouseMoved',
-          x: px,
-          y: py,
-          button,
-          buttons,
-        });
-      }
-      await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x: x2,
-        y: y2,
-        button,
-        buttons: 0,
-        clickCount: 1,
-      });
-      return { modo: 'arrastar', botao: button, cliques: 1, x, y, para_x: x2, para_y: y2 };
-    }
-    const cliques = opts.duplo || opts.cliques === 2 ? 2 : Math.min(3, Math.max(1, Number(opts.cliques) || 1));
-    for (let i = 1; i <= cliques; i++) {
-      await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x,
-        y,
-        button,
-        buttons,
-        clickCount: i,
-      });
-      await chromeApi.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x,
-        y,
-        button,
-        buttons: 0,
-        clickCount: i,
-      });
-    }
-    return { modo: cliques > 1 ? 'duplo_clique' : 'clique', botao: button, cliques, x, y };
-  }
-
-  async function digitarTextoCdpNaAba(tabId, texto, { limpar = false, enviar = false, teclaATecla = false, atrasoMs = 15 } = {}) {
-    if (limpar) {
-      await despacharTeclaCdp(tabId, normalizarTeclaCdp('Control+a'));
-      await despacharTeclaCdp(tabId, normalizarTeclaCdp('Backspace'));
-    }
-    const linhas = String(texto).split(/\r?\n/);
-    const atraso = Math.min(120, Math.max(0, Number(atrasoMs) || 0));
-    for (let idx = 0; idx < linhas.length; idx++) {
-      const linha = linhas[idx];
-      if (linha) {
-        if (teclaATecla) {
-          for (const ch of linha) {
-            await chromeApi.debugger.sendCommand({ tabId }, 'Input.insertText', { text: ch });
-            if (atraso > 0) await aguardarMs(atraso);
-          }
-        } else {
-          await chromeApi.debugger.sendCommand({ tabId }, 'Input.insertText', { text: linha });
-        }
-      }
-      if (idx < linhas.length - 1) {
-        await despacharTeclaCdp(tabId, normalizarTeclaCdp('Shift+Enter'));
-      }
-    }
-    if (enviar) {
-      await despacharTeclaCdp(tabId, normalizarTeclaCdp('Enter'));
-    }
-  }
-
-  async function aguardarAbaCompleta(tabId, limiteMs = 12_000) {
-    if (!chromeApi?.tabs?.get) return null;
-    const teto = Date.now() + Math.min(20_000, Math.max(200, limiteMs));
-    while (Date.now() < teto) {
-      const atual = await chromeApi.tabs.get(tabId).catch(() => null);
-      if (!atual || atual.status !== 'loading') return atual;
-      await aguardarMs(150);
-    }
-    return chromeApi.tabs.get(tabId).catch(() => null);
   }
 
   async function verificarDominioNovoSeNecessario(
@@ -1562,9 +1180,6 @@ export function criarExecutorAcoes({
               allowlist_transfer: [...cfg.allowlist_transfer],
               mensageiros_protegidos: [...(cfg.mensageiros_protegidos || [])],
               muse_aprovacao: normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
-              muse_auto_aprovar: Boolean(cfg.muse_auto_aprovar),
-              muse_expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
-              muse_preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
               perguntar_dominio_novo: cfg.perguntar_dominio_novo,
             },
           };
@@ -1642,9 +1257,6 @@ export function criarExecutorAcoes({
             const monitor = await prepararMonitorCdpNavegacao(criada.id, cfg);
             abaFinal = (await chromeApi.tabs.update(criada.id, { url: urlFinal })) || criada;
             await Promise.resolve();
-            if (params.aguardar === true) {
-              abaFinal = (await aguardarAbaCompleta(criada.id)) || abaFinal;
-            }
             if (monitor.violacao) {
               monitoramentoNavegacao.delete(criada.id);
               await desanexarDebugger(criada.id);
@@ -1687,11 +1299,8 @@ export function criarExecutorAcoes({
           violacoesSsrfAba.delete(aba.id);
           const grupoId = await garantirGrupoRoxo(aba.id);
           const monitor = await prepararMonitorCdpNavegacao(aba.id, cfg);
-          let atualizada = await chromeApi.tabs.update(aba.id, { url: v.url });
+          const atualizada = await chromeApi.tabs.update(aba.id, { url: v.url });
           await Promise.resolve();
-          if (params.aguardar === true) {
-            atualizada = (await aguardarAbaCompleta(aba.id)) || atualizada;
-          }
           if (monitor.violacao) {
             monitoramentoNavegacao.delete(aba.id);
             await chromeApi.tabs.update(aba.id, { url: 'about:blank' }).catch(() => {});
@@ -1795,62 +1404,14 @@ export function criarExecutorAcoes({
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'clicar', contexto });
           }
-          const seletor = params.seletor ?? params.selector ?? '';
-          const textoAlvo = params.texto ?? params.text ?? '';
-          const xParam = typeof params.x === 'number' ? params.x : null;
-          const yParam = typeof params.y === 'number' ? params.y : null;
-          const arrastarObj =
-            params.arrastar_para && typeof params.arrastar_para.x === 'number' && typeof params.arrastar_para.y === 'number'
-              ? { x: params.arrastar_para.x, y: params.arrastar_para.y }
-              : typeof params.para_x === 'number' && typeof params.para_y === 'number'
-                ? { x: params.para_x, y: params.para_y }
-                : null;
-          const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            const alvo = await executarNaPagina(aba.id, fnLocalizarAlvo, [seletor, textoAlvo, xParam, yParam]);
-            const caixa =
-              alvo?.ok && alvo.caixa
-                ? alvo.caixa
-                : !seletor && !textoAlvo && xParam !== null && yParam !== null
-                  ? { x: Math.round(xParam), y: Math.round(yParam) }
-                  : null;
-            if (caixa) {
-              const info = await despacharMouseCdp(aba.id, {
-                x: caixa.x,
-                y: caixa.y,
-                botao: params.botao ?? params.button ?? 'left',
-                cliques: params.cliques,
-                duplo: Boolean(params.duplo),
-                mover: Boolean(params.mover),
-                apenas_mover: Boolean(params.apenas_mover),
-                arrastarPara: arrastarObj,
-              });
-              return {
-                ok: true,
-                dados: {
-                  tab_id: aba.id,
-                  clicado: !(params.mover || params.apenas_mover),
-                  via: 'cdp',
-                  confiavel: true,
-                  tag: alvo?.tag || 'ponto',
-                  texto: alvo?.texto || '',
-                  caixa,
-                  ...info,
-                },
-              };
-            }
-            if (alvo && !alvo.ok) {
-              throw new Error(alvo.erro || 'Não foi possível localizar o alvo.');
-            }
-          }
           const res = await executarNaPagina(aba.id, fnDestacarEClicar, [
-            seletor,
-            textoAlvo,
-            xParam,
-            yParam,
+            params.seletor ?? params.selector ?? '',
+            params.texto ?? params.text ?? '',
+            typeof params.x === 'number' ? params.x : null,
+            typeof params.y === 'number' ? params.y : null,
           ]);
           if (!res?.ok) throw new Error(res?.erro || 'Não foi possível clicar no alvo.');
-          return { ok: true, dados: { tab_id: aba.id, clicado: true, via: 'dom', confiavel: false, ...res } };
+          return { ok: true, dados: { tab_id: aba.id, clicado: true, ...res } };
         }
 
         case 'digitar': {
@@ -1873,34 +1434,13 @@ export function criarExecutorAcoes({
           }
           const texto = String(params.texto ?? params.text ?? '');
           const seletor = params.seletor ?? params.selector ?? '';
-          const limpar = Boolean(params.limpar);
-          const enviar = Boolean(params.enviar);
-          const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            const foco = await executarNaPagina(aba.id, fnFocarCampoParaDigitacao, [seletor]);
-            if (foco?.ok) {
-              if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
-                await despacharMouseCdp(aba.id, { x: foco.caixa.x, y: foco.caixa.y, cliques: 1 });
-              }
-              await digitarTextoCdpNaAba(aba.id, texto, {
-                limpar,
-                enviar,
-                teclaATecla: Boolean(params.tecla_a_tecla),
-                atrasoMs: params.atraso_ms,
-              });
-              return { ok: true, dados: { tab_id: aba.id, digitado: true, via: 'cdp', confiavel: true, tamanho: texto.length } };
-            }
-            if (foco && !foco.ok) {
-              throw new Error(foco.erro || 'Não foi possível localizar o campo para digitar.');
-            }
-          }
           const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [
             [{ seletor, valor: texto }],
-            limpar,
-            enviar,
+            Boolean(params.limpar),
+            Boolean(params.enviar),
           ]);
           if (!res?.ok) throw new Error(res?.erro || 'Não foi possível digitar no campo.');
-          return { ok: true, dados: { tab_id: aba.id, digitado: true, via: 'dom', confiavel: false, tamanho: texto.length } };
+          return { ok: true, dados: { tab_id: aba.id, digitado: true, tamanho: texto.length } };
         }
 
         case 'preencher': {
@@ -1927,37 +1467,9 @@ export function criarExecutorAcoes({
                 valor: c.valor ?? c.value ?? '',
               }))
             : [{ seletor: params.seletor ?? params.selector ?? '', valor: params.valor ?? params.value ?? '' }];
-          const enviar = Boolean(params.enviar);
-          const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            const primeiroFoco = await executarNaPagina(aba.id, fnFocarCampoParaDigitacao, [campos[0]?.seletor || '']);
-            if (primeiroFoco) {
-              if (!primeiroFoco.ok) {
-                throw new Error(primeiroFoco.erro || 'Não foi possível localizar o campo.');
-              }
-              const preenchidos = [];
-              for (let i = 0; i < campos.length; i++) {
-                const item = campos[i];
-                const foco = i === 0 ? primeiroFoco : await executarNaPagina(aba.id, fnFocarCampoParaDigitacao, [item.seletor]);
-                if (!foco?.ok) {
-                  throw new Error(foco?.erro || `Campo não encontrado: ${item.seletor || '(foco atual)'}`);
-                }
-                if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
-                  await despacharMouseCdp(aba.id, { x: foco.caixa.x, y: foco.caixa.y, cliques: 1 });
-                }
-                const val = String(item.valor ?? '');
-                await digitarTextoCdpNaAba(aba.id, val, {
-                  limpar: true,
-                  enviar: enviar && i === campos.length - 1,
-                });
-                preenchidos.push({ seletor: item.seletor || 'ativo', tamanho: val.length });
-              }
-              return { ok: true, dados: { tab_id: aba.id, via: 'cdp', confiavel: true, preenchidos } };
-            }
-          }
-          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [campos, true, enviar]);
+          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [campos, true, Boolean(params.enviar)]);
           if (!res?.ok) throw new Error(res?.erro || 'Não foi possível preencher os campos.');
-          return { ok: true, dados: { tab_id: aba.id, via: 'dom', confiavel: false, preenchidos: res.preenchidos } };
+          return { ok: true, dados: { tab_id: aba.id, preenchidos: res.preenchidos } };
         }
 
         case 'selecionar': {
@@ -2002,62 +1514,21 @@ export function criarExecutorAcoes({
           }
           await garantirGrupoRoxo(aba.id);
           const tecla = String(params.tecla ?? params.key ?? 'Enter');
-          const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            const info = normalizarTeclaCdp(tecla, params.modificadores || {});
-            await despacharTeclaCdp(aba.id, info);
-            return { ok: true, dados: { tab_id: aba.id, tecla, via: 'cdp', confiavel: true, modifiers: info.modifiers } };
-          }
           const res = await executarNaPagina(aba.id, fnEnviarTecla, [tecla, params.modificadores || {}]);
-          return { ok: true, dados: { tab_id: aba.id, tecla: res?.tecla || tecla, via: 'dom', confiavel: false } };
+          return { ok: true, dados: { tab_id: aba.id, tecla: res?.tecla || tecla } };
         }
 
         case 'rolar': {
           const aba = await resolverAbaAlvo(params, cfg, true);
           await garantirGrupoRoxo(aba.id);
-          const seletor = params.seletor ?? params.selector ?? null;
-          const dx = Number(params.dx ?? 0) || 0;
-          const dy = Number(params.dy ?? 400) || 0;
-          const para = params.para ?? null;
-          const usarReal = params.real !== false && !para && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            const ponto = await executarNaPagina(aba.id, fnObterPontoRolagem, [
-              seletor,
-              typeof params.x === 'number' ? params.x : null,
-              typeof params.y === 'number' ? params.y : null,
-            ]);
-            if (ponto && !ponto.ok) {
-              throw new Error(ponto.erro || 'Elemento para rolagem não encontrado.');
-            }
-            const px = typeof ponto?.x === 'number' ? ponto.x : 400;
-            const py = typeof ponto?.y === 'number' ? ponto.y : 300;
-            await chromeApi.debugger.sendCommand({ tabId: aba.id }, 'Input.dispatchMouseEvent', {
-              type: 'mouseWheel',
-              x: px,
-              y: py,
-              deltaX: dx,
-              deltaY: dy,
-            });
-            const posFinal = await executarNaPagina(aba.id, fnObterPontoRolagem, [null, px, py]).catch(() => null);
-            return {
-              ok: true,
-              dados: {
-                tab_id: aba.id,
-                via: 'cdp',
-                confiavel: true,
-                scroll_x: posFinal?.scroll_x ?? ponto?.scroll_x ?? 0,
-                scroll_y: posFinal?.scroll_y ?? ponto?.scroll_y ?? 0,
-              },
-            };
-          }
           const res = await executarNaPagina(aba.id, fnRolar, [
-            dx,
-            dy,
-            para,
-            seletor,
+            params.dx ?? 0,
+            params.dy ?? 400,
+            params.para ?? null,
+            params.seletor ?? params.selector ?? null,
           ]);
           if (!res?.ok) throw new Error(res?.erro || 'Falha ao rolar a página.');
-          return { ok: true, dados: { tab_id: aba.id, via: 'dom', confiavel: false, scroll_x: res.scroll_x, scroll_y: res.scroll_y } };
+          return { ok: true, dados: { tab_id: aba.id, scroll_x: res.scroll_x, scroll_y: res.scroll_y } };
         }
 
         case 'esperar': {
@@ -2373,7 +1844,7 @@ export function criarExecutorAcoes({
           const operacao = normalizarOperacaoMuse(params.operacao);
           if (!operacao) {
             throw new Error(
-              'Informe operacao válida para muse (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).',
+              'Informe operacao válida para muse (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, recusar, parar, cota).',
             );
           }
 
@@ -2485,12 +1956,6 @@ export function criarExecutorAcoes({
           if (operacao === 'estado') {
             const ponte = await garantirPonteMuseMain(aba.id, Boolean(params.atualizar_cota));
             const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
-            const cotaCache = (await armazenamento.lerCotaMuseCache?.()) || null;
-            const cotaAtual = est?.cota || ponte?.cota || cotaCache || null;
-            if ((est?.cota || ponte?.cota) && armazenamento.salvarCotaMuseCache) {
-              await armazenamento.salvarCotaMuseCache(est?.cota || ponte?.cota);
-            }
-            const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
             const aprovacoes = Array.isArray(est?.aprovacoes_pendentes)
               ? est.aprovacoes_pendentes.map((c) => {
                   const classificacao = classificarCartaoAprovacaoMuse(c.texto_acao || c.texto);
@@ -2516,18 +1981,10 @@ export function criarExecutorAcoes({
               dados: {
                 tab_id: aba.id,
                 ...(est || {}),
-                cota: cotaAtual,
+                cota: est?.cota || ponte?.cota || null,
                 aprovacoes_pendentes: aprovacoes,
                 pendentes_recolhidos: pendentesRecolhidos,
                 politica_aprovacao: politicaMuse,
-                config_muse: {
-                  politica: politicaMuse,
-                  auto_aprovar: Boolean(cfg.muse_auto_aprovar),
-                  expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
-                  preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
-                },
-                aprovacoes_hoje: logMuse.hoje || 0,
-                ultimas_aprovacoes: Array.isArray(logMuse.recentes) ? logMuse.recentes.slice(0, 10) : [],
               },
             };
           }
@@ -2535,16 +1992,11 @@ export function criarExecutorAcoes({
           if (operacao === 'cota') {
             const ponte = await garantirPonteMuseMain(aba.id, true);
             const est = await executarNaPagina(aba.id, fnMuseLerEstado, []);
-            const cotaCache = (await armazenamento.lerCotaMuseCache?.()) || null;
-            const cotaAtual = ponte?.cota || est?.cota || cotaCache || null;
-            if ((ponte?.cota || est?.cota) && armazenamento.salvarCotaMuseCache) {
-              await armazenamento.salvarCotaMuseCache(ponte?.cota || est?.cota);
-            }
             return {
               ok: true,
               dados: {
                 tab_id: aba.id,
-                cota: cotaAtual,
+                cota: ponte?.cota || est?.cota || null,
                 politica_aprovacao: politicaMuse,
               },
             };
@@ -2655,14 +2107,10 @@ export function criarExecutorAcoes({
               );
               houveAprovacao = true;
             }
-            const tentarSempre = Boolean(
-              cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false && !exigeHumano,
-            );
             const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
               cartao.indice,
               'aprovar',
               cartao.texto,
-              tentarSempre,
             ]);
             if (!res?.ok) throw new Error(res?.erro || 'Falha ao aprovar cartão na Meta Muse AI.');
             const aprovadoPor = exigeHumano
@@ -2670,12 +2118,6 @@ export function criarExecutorAcoes({
               : politicaMuse === 'tudo_exceto_pagamento'
                 ? 'politica_tudo_exceto_pagamento'
                 : 'politica_somente_leitura';
-            await armazenamento.registrarAprovacaoMuse?.({
-              titulo: cartao.titulo,
-              acao: res.rotulo || 'Permitir',
-              classificacao,
-              origem: exigeHumano ? 'humano' : 'agente',
-            });
             return {
               ok: true,
               dados: {
@@ -2685,111 +2127,6 @@ export function criarExecutorAcoes({
                 expandido_pendente: expandidoAutomaticamente,
                 titulo_cartao: cartao.titulo,
                 ...res,
-              },
-            };
-          }
-
-          if (operacao === 'aprovar_todos') {
-            const limite = Math.min(20, Math.max(1, Number(params.limite) || 10));
-            const expandirPendente =
-              params.expandir_pendente === undefined
-                ? Boolean(cfg.muse_expandir_pendentes)
-                : Boolean(params.expandir_pendente);
-            const tentarSempre = Boolean(cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false);
-            const exigeHumanoPorModo = cfg.modo === 'aprovar' || Boolean(hostEmMensageiroProtegido(HOST_MUSE, cfg));
-
-            const aprovados = [];
-            const bloqueados = [];
-            const aguardandoHumano = [];
-            const erros = [];
-            let cursor = 0;
-            let iteracoes = 0;
-
-            while (aprovados.length < limite && iteracoes < limite + 20) {
-              iteracoes += 1;
-              let cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
-              if (!cartao?.encontrado) {
-                if (expandirPendente) {
-                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [0]);
-                  if (exp?.ok) {
-                    await aguardarMs(260);
-                    cursor = 0;
-                    continue;
-                  }
-                }
-                break;
-              }
-              if (cartao.desabilitado) {
-                erros.push({ indice: cartao.indice, titulo: cartao.titulo, erro: 'Botão de aprovação desabilitado.' });
-                cursor += 1;
-                continue;
-              }
-              const classificacao = classificarCartaoAprovacaoMuse(cartao.texto_acao || cartao.texto);
-              const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
-              if (!decisao.permitido) {
-                bloqueados.push({
-                  indice: cartao.indice,
-                  titulo: cartao.titulo,
-                  classificacao,
-                  motivo: decisao.motivo,
-                });
-                cursor += 1;
-                continue;
-              }
-              if (decisao.requerHumano || exigeHumanoPorModo) {
-                aguardandoHumano.push({
-                  indice: cartao.indice,
-                  titulo: cartao.titulo,
-                  classificacao,
-                  motivo: exigeHumanoPorModo
-                    ? 'Modo de aprovação humana ativo exige confirmação manual.'
-                    : decisao.motivo,
-                });
-                cursor += 1;
-                continue;
-              }
-
-              const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
-                cartao.indice,
-                'aprovar',
-                cartao.texto,
-                tentarSempre,
-              ]);
-              if (res?.ok) {
-                await armazenamento.registrarAprovacaoMuse?.({
-                  titulo: cartao.titulo,
-                  acao: res.rotulo || 'Permitir',
-                  classificacao,
-                  origem: 'agente',
-                });
-                aprovados.push({
-                  indice: cartao.indice,
-                  titulo: cartao.titulo,
-                  classificacao,
-                  acao_cartao: res.acao_cartao,
-                  rotulo: res.rotulo,
-                });
-                await aguardarMs(220);
-              } else {
-                erros.push({
-                  indice: cartao.indice,
-                  titulo: cartao.titulo,
-                  erro: res?.erro || 'Falha ao aprovar cartão.',
-                });
-                cursor += 1;
-              }
-            }
-
-            return {
-              ok: true,
-              dados: {
-                tab_id: aba.id,
-                politica_aprovacao: politicaMuse,
-                total_aprovados: aprovados.length,
-                aprovados,
-                bloqueados,
-                aguardando_humano: aguardandoHumano,
-                erros,
               },
             };
           }

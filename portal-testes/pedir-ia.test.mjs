@@ -113,7 +113,6 @@ test('pedir-ia: Terminal (Alerta M-73 + erro) e Navegador (Alerta M-73 + erro) p
     const { AbaTerminal } = await import(js('lazy/terminal-aba.js'));
     const { AbaNavegador } = await import(js('lazy/navegador-aba.js'));
     const { contarOcultos } = await import(js('revelar.js'));
-    const { definirReconexao } = await import(js('api.js'));
 
     limparEstado();
     estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
@@ -129,18 +128,7 @@ test('pedir-ia: Terminal (Alerta M-73 + erro) e Navegador (Alerta M-73 + erro) p
       const rTerm = document.createElement('div');
       document.body.append(rTerm);
       const origFetch = globalThis.fetch;
-      const ctlTeste = new AbortController();
-      definirReconexao({ recuoMs: [10], jitter: 0, prazoMs: 50 });
-      globalThis.fetch = async (_u, o) => {
-        if (o?.signal?.aborted || ctlTeste.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        return {
-          ok: false,
-          status: 503,
-          headers: { get: () => 'application/json' },
-          json: async () => ({ erro: { codigo: 'term.off', mensagem: 'off' } }),
-          text: async () => '{"erro":{"codigo":"term.off","mensagem":"off"}}',
-        };
-      };
+      globalThis.fetch = async () => ({ ok: false, status: 503, headers: { get: () => 'application/json' }, text: async () => '{"erro":{"codigo":"term.off","mensagem":"off"}}' });
       try {
         const term = new AbaTerminal({ id: 'term-1', area: 'trabalho' }, rTerm, 'trabalho');
         term.acrescentarSaida('abc\u202e\u200b\u0007def\n');
@@ -186,8 +174,6 @@ test('pedir-ia: Terminal (Alerta M-73 + erro) e Navegador (Alerta M-73 + erro) p
         nav.destruir();
         rNav.remove();
       } finally {
-        ctlTeste.abort();
-        definirReconexao();
         globalThis.fetch = origFetch;
       }
     } finally {

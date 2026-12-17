@@ -188,13 +188,7 @@ test('PainelComputadores: lista PCs online/offline, cancela tarefa e exibe guia 
       return criarRespostaJson(banco.resumo_desktop.tarefas_recentes[0]);
     }
     if (url.endsWith('/api/v1/conexoes/navegadores/extensao/pareamentos') && opts.method === 'POST') {
-      return criarRespostaJson({
-        codigo: 'CPC-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-        convite: 'corppane-chrome:1.eyJ2IjoxfQ.sig',
-        link_conexao: 'https://portal.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig',
-        chave_servidor: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc',
-        expira_em: agora + 600_000,
-      }, 201);
+      return criarRespostaJson({ codigo: 'CHR-1234-ABCD', expira_em: agora + 600_000 }, 201);
     }
     if (url.endsWith('/api/v1/conexoes/navegadores/extensao/pacote.zip')) {
       return {
@@ -267,22 +261,17 @@ test('PainelComputadores: lista PCs online/offline, cancela tarefa e exibe guia 
     eq(navegadoresChamado, true, 'atalho Navegadores aciona navegação');
 
     const btParear = raiz.querySelector('[data-acao="comp-parear-extensao"]');
-    ok(btParear, 'botão Gerar link de conexão presente');
+    ok(btParear, 'botão Gerar código de pareamento presente');
     clicar(btParear);
     await esp(40);
     ok(chamadas.some((c) => c.metodo === 'POST' && c.url.endsWith('/api/v1/conexoes/navegadores/extensao/pareamentos')), 'chamou POST pareamentos');
-    ok(document.body.textContent.includes('https://portal.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig'), 'diálogo exibe link de conexão criptográfico');
+    ok(document.body.textContent.includes('CHR-1234-ABCD'), 'diálogo exibe código CHR-1234-ABCD');
     const btCopiar = document.querySelector('[data-acao="copiar-codigo"]');
-    ok(btCopiar, 'botão Copiar link presente no diálogo');
+    ok(btCopiar, 'botão Copiar código presente no diálogo');
     clicar(btCopiar);
     await esp(20);
-    deq(copiados, ['https://portal.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig'], 'link copiado para clipboard');
+    deq(copiados, ['CHR-1234-ABCD'], 'código copiado para clipboard');
     ok(avisos.textContent.includes('Copiado.'), 'feedback visual de cópia exibido em #avisos');
-    const btCopiarChave = document.querySelector('[data-acao="copiar-chave-convite"]');
-    ok(btCopiarChave, 'botão Copiar só a chave presente no diálogo');
-    clicar(btCopiarChave);
-    await esp(20);
-    deq(copiados, ['https://portal.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig', 'corppane-chrome:1.eyJ2IjoxfQ.sig'], 'chave convite copiada');
 
     const btBaixar = raiz.querySelector('[data-acao="comp-baixar-extensao"]');
     ok(btBaixar, 'botão Baixar extensão (.zip) presente');

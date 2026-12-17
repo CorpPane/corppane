@@ -524,8 +524,7 @@ sessao_exige_login = false
 # Medido 10/12/2026 (Linux x86_64): grava exclusivamente em XDG_DATA_HOME/opencode/opencode.db;
 # zero arquivos em HOME/XDG_CONFIG_HOME e zero uso do cofre do SO (DBUS desabilitado).
 isolamento_por_pasta = true
-# Leo #104672: sem `teto_pessoais` próprio (era 20): conta conectada não tem limite no CorpPane;
-# vale o configurado em `[limites] contas_pessoais_por_provedor` (padrão: o teto do banco).
+teto_pessoais = 20
 chave_api_variavel = "OPENCODE_API_KEY"
 # Variante `gemini`/`google` injeta GEMINI_API_KEY (Paid Terms / créditos Ultra);
 # `lyber` injeta LYBER_API_KEY (Leo), mas o provedor `lyber` ainda NÃO está na
@@ -645,42 +644,36 @@ executavel = "grok"
 # `--trust`.
 argumentos = ["agent", "--no-leader", "stdio"]
 versao_minima = "1.0.92"
-versao_maxima_exclusiva = "1.2.0"
-versoes_medidas = ["1.0.92", "1.0.104"]
+versao_maxima_exclusiva = "1.1.0"
+versoes_medidas = ["1.0.92"]
 # medido: o initialize não traz agentInfo; a versão vem em _meta.agentVersion.
 versao_anunciada = "/_meta/agentVersion"
+# Desligada até a medição (auditoria do Lote 2): o modo `default` vem da
+# documentação e pode ser trocado por `[ui] permission_mode` em
+# $GROK_HOME/config.toml ou managed_config.toml, por `defaultMode` ou regras
+# allow do ~/.claude/settings.json do HOME, e o `grok agent` não aceita
+# `--permission-mode` (medido na ajuda dele). A conta da máquina está sem
+# cota (402), então o turno com configuração hostil não foi medido. O que
+# falta está em docs/agentes.md.
+desligada = "o modo que sempre pergunta não foi medido (falta turno com configuração hostil); ver docs/agentes.md"
 protocolo_acp = 1                          # medido: protocolVersion 1
-
-[agente.capacidades]
-transporte = "acp_v1"
-rotinas_suportadas = false                 # fail-closed (H12)
-identidade_conhecida = false
 
 [agente.credenciais]
 tipos = ["chave_api", "login_no_agente"]
 login_no_agente_permitido = true
-# doc: "grok login --device-auth" na CLI 1.0.104 (sem --oauth proibido por C10-06.5).
-# Sem `isolamento_por_pasta = true`: conta por assinatura exige prova de isolamento no nó;
-# conta `chave_api` entra direto usando `XAI_API_KEY`.
-login = { executavel = "grok", argumentos = ["login", "--device-auth"] }
-login_forma = "codigo_dispositivo"
-login_imprime_credencial = false
-login_dominios = [{ dominio = "accounts.x.ai" }, { dominio = "x.ai" }, { dominio = "grok.com" }]
-login_retornos = [{ dominio = "grok.com" }, { dominio = "x.ai" }]
-sessao_exige_login = true
-teto_pessoais = 1000
+# doc: "grok login: Sign in to Grok"; medido: authMethods traz "grok.com", e
+# sem login o session/new responde -32000 (auth_required).
+login = { executavel = "grok", argumentos = ["login"] }
 chave_api_variavel = "XAI_API_KEY"         # doc: 02-authentication.md
 provedores_chave_api = ["xai"]
 # M-44. doc (26-config-reference.md): "Default $GROK_HOME is ~/.grok".
 pasta_config_variavel = "GROK_HOME"
-guarda_em_arquivo = { DBUS_SESSION_BUS_ADDRESS = "disabled:" }
 
 [agente.ambiente]
 # Credenciais, configuração por fora e confiança na pasta (M-43, M-44). doc
 # (26-config-reference.md e 22-permissions-and-safety.md).
 remover = [
   "XAI_API_KEY",
-  "XAI_BASE_URL",
   "GROK_HOME",
   "GROK_CONFIG",
   "GROK_CONFIG_PATH",
@@ -697,12 +690,6 @@ remover = [
 [agente.ambiente.fixar]
 # M-45, P-12. doc: "cli.auto_update ... Also GROK_DISABLE_AUTOUPDATER to suppress".
 GROK_DISABLE_AUTOUPDATER = "1"
-DBUS_SESSION_BUS_ADDRESS = "disabled:"
-NO_UPDATE_NOTIFIER = "1"
-
-[agente.repasse]
-base_url_variavel = "XAI_BASE_URL"
-cabecalhos_permitidos = ["content-type", "accept"]
 
 [agente.sessao]
 # O motor não manda `_meta`: nele caberia o `yoloMode`, que liga o modo que
@@ -727,11 +714,6 @@ modo_sem_permissao_pelo_motor = { id = "sem-permissao", base = "default", nome =
 default = "pergunta_sempre"
 sem-permissao = "sem_permissao"               # Leo: modo do motor (modo_sem_permissao_pelo_motor)
 
-[agente.grupos_cota]
-padrao_desconhecido = "padrao"
-prefixos = { grok = "grok" }
-apelidos = { grok = "grok" }
-
 [agente.fatos_medidos]
 modo_inicial = "pergunta_sempre"               # doc
 sem_agent_info = true                          # medido
@@ -739,163 +721,6 @@ opcoes_de_modelo = "model"                     # medido: categoria model
 opcoes_de_esforco = "reasoning_effort"         # medido: categoria thought_level
 retoma_sessao = true                           # medido: sessionCapabilities.resume
 pedido_medido = false                          # 29/11: 402 "Grok Build usage balance exhausted"
-
-# ---------------------------------------------------------------------------
-# Codex CLI / adaptador ACP (`@zed-industries/codex-acp` + `codex login --device-auth`)
-# ---------------------------------------------------------------------------
-
-[[agente]]
-id = "codex"
-nome = "Codex (adaptador ACP público, codex-acp)"
-fornecedor = "openai"
-pacote = "npm:@zed-industries/codex-acp"
-executavel = "codex-acp"
-argumentos = []
-versao_minima = "0.10.0"
-versao_maxima_exclusiva = "1.0.0"
-versoes_medidas = ["0.16.0"]
-protocolo_acp = 1
-
-[agente.capacidades]
-transporte = "acp_v1"
-rotinas_suportadas = false                     # fail-closed (H12)
-identidade_conhecida = false
-
-[agente.credenciais]
-tipos = ["chave_api", "login_no_agente"]
-login_no_agente_permitido = true
-login = { executavel = "codex", argumentos = ["login", "--device-auth"] }
-login_forma = "codigo_dispositivo"
-login_imprime_credencial = false
-login_dominios = [{ dominio = "auth.openai.com", exato = true }, { dominio = "openai.com" }, { dominio = "chatgpt.com" }]
-login_retornos = [{ dominio = "chatgpt.com" }, { dominio = "openai.com" }]
-estado = { executavel = "codex", argumentos = ["login", "status"], formato = "codigo_saida" }
-sessao_exige_login = true
-teto_pessoais = 1000
-chave_api_variavel = "OPENAI_API_KEY"
-provedores_chave_api = ["openai"]
-pasta_config_variavel = "CODEX_HOME"
-guarda_em_arquivo = { DBUS_SESSION_BUS_ADDRESS = "disabled:" }
-
-[agente.ambiente]
-remover = [
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "OPENAI_BASE_URL",
-  "OPENAI_ORG_ID",
-  "OPENAI_PROJECT_ID",
-  "CODEX_HOME",
-  "DEBUG",
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-]
-
-[agente.ambiente.fixar]
-DBUS_SESSION_BUS_ADDRESS = "disabled:"
-NO_UPDATE_NOTIFIER = "1"
-CODEX_DISABLE_UPDATE_CHECK = "1"
-
-[agente.repasse]
-base_url_variavel = "OPENAI_BASE_URL"
-cabecalhos_permitidos = ["content-type", "accept"]
-
-[agente.sessao]
-opcoes_meta = ""
-opcoes_sem_modo_sem_permissao = {}
-opcoes_proibidas = ["dangerouslyBypassApprovalsAndSandbox", "bypassApprovals"]
-modo_sem_permissao_pelo_motor = { id = "sem-permissao", base = "default", nome = "Sem permissão" }
-
-[agente.modos]
-default = "pergunta_sempre"
-read-only = "planejamento"
-auto = "aceita_edicoes"
-full-access = "sem_permissao"
-sem-permissao = "sem_permissao"
-
-[agente.grupos_cota]
-padrao_desconhecido = "padrao"
-prefixos = { "gpt-" = "codex", "o3" = "codex", "o4" = "codex" }
-apelidos = { codex = "codex" }
-
-# ---------------------------------------------------------------------------
-# Gemini CLI oficial (`@google/gemini-cli --acp`, 0.71.1 medido em --help)
-# ---------------------------------------------------------------------------
-
-[[agente]]
-id = "gemini"
-nome = "Gemini CLI (ACP nativo, gemini --acp)"
-fornecedor = "google"
-pacote = "npm:@google/gemini-cli"
-executavel = "gemini"
-argumentos = ["--acp", "--approval-mode", "default"]
-versao_minima = "0.20.0"
-versao_maxima_exclusiva = "2.0.0"
-versoes_medidas = ["0.71.1"]
-protocolo_acp = 1
-
-[agente.capacidades]
-transporte = "acp_v1"
-rotinas_suportadas = false                     # fail-closed (H12)
-identidade_conhecida = false
-
-[agente.credenciais]
-tipos = ["chave_api", "login_no_agente"]
-login_no_agente_permitido = true
-login = { executavel = "gemini", argumentos = [] }
-login_forma = "terminal_da_pessoa"
-login_imprime_credencial = false
-login_dominios = [{ dominio = "accounts.google.com", exato = true }]
-login_retornos = [{ dominio = "codeassist.google.com" }, { dominio = "developers.google.com" }]
-sessao_exige_login = true
-teto_pessoais = 1000
-chave_api_variavel = "GEMINI_API_KEY"
-provedores_chave_api = ["google"]
-pasta_config_variavel = "GEMINI_CLI_HOME"
-pastas_extras = { HOME = "casa", XDG_CONFIG_HOME = "xdg_config", XDG_CACHE_HOME = "xdg_cache", XDG_STATE_HOME = "xdg_state" }
-pastas_novas = []
-guarda_em_arquivo = { DBUS_SESSION_BUS_ADDRESS = "disabled:" }
-
-[agente.ambiente]
-remover = [
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "GOOGLE_GEMINI_BASE_URL",
-  "GOOGLE_CLOUD_PROJECT",
-  "GOOGLE_CLOUD_LOCATION",
-  "GEMINI_CLI_HOME",
-  "CLOUDSDK_*",
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-]
-
-[agente.ambiente.fixar]
-DBUS_SESSION_BUS_ADDRESS = "disabled:"
-GEMINI_CLI_DISABLE_AUTO_UPDATE = "1"
-GEMINI_TELEMETRY_ENABLED = "false"
-NO_UPDATE_NOTIFIER = "1"
-
-[agente.repasse]
-base_url_variavel = "GOOGLE_GEMINI_BASE_URL"
-cabecalhos_permitidos = ["content-type", "accept"]
-
-[agente.sessao]
-opcoes_meta = ""
-opcoes_sem_modo_sem_permissao = {}
-opcoes_proibidas = ["yolo", "dangerouslySkipPermissions"]
-modo_sem_permissao_pelo_motor = { id = "sem-permissao", base = "default", nome = "Sem permissão" }
-
-[agente.modos]
-default = "pergunta_sempre"
-auto_edit = "aceita_edicoes"
-plan = "planejamento"
-yolo = "sem_permissao"
-sem-permissao = "sem_permissao"
-
-[agente.grupos_cota]
-padrao_desconhecido = "padrao"
-prefixos = { gemini = "gemini" }
-apelidos = { gemini = "gemini" }
 
 # ---------------------------------------------------------------------------
 # Marco N2d (Caderno 12, decisão D5): adaptador interno isolado fora do

@@ -35,71 +35,6 @@ use crate::c4::{
 
 // ── Constantes normativas (`C4-27`..`C4-31`, `C11-16.3`/`C11-16.4`) ─────────────────────────
 
-/// Limite de caracteres UTF-8 em `publicados.erro_sanitizado` (`BF-24`).
-pub const MAX_ERRO_SANITIZADO_PUBLICADO_CHARS: usize = 200;
-
-/// Remove caracteres de controle/ANSI, caminhos internos de filesystem, query strings e segredos
-/// básicos antes de gravar `publicados.erro_sanitizado` (máximo 200 caracteres; BF-24).
-pub fn sanitizar_erro_publicado(bruto: &str) -> String {
-    let mut limpo = String::with_capacity(bruto.len().min(MAX_ERRO_SANITIZADO_PUBLICADO_CHARS));
-    let mut chars = bruto.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for seq in chars.by_ref() {
-                if seq.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        if c.is_control() {
-            if !limpo.ends_with(' ') && !limpo.is_empty() {
-                limpo.push(' ');
-            }
-            continue;
-        }
-        limpo.push(c);
-    }
-    let compacto = limpo.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut filtrado = String::with_capacity(compacto.len());
-    for (idx, palavra) in compacto.split_whitespace().enumerate() {
-        if idx > 0 {
-            filtrado.push(' ');
-        }
-        let sem_query = match palavra.split_once('?') {
-            Some((base, _)) if base.starts_with("http://") || base.starts_with("https://") => base,
-            _ => palavra,
-        };
-        let lower = sem_query.to_ascii_lowercase();
-        if sem_query.starts_with("/srv/")
-            || sem_query.starts_with("/var/")
-            || sem_query.starts_with("/home/")
-            || sem_query.starts_with("/etc/")
-            || lower.starts_with("c:\\")
-            || lower.starts_with("d:\\")
-            || lower.starts_with("e:\\")
-            || lower.contains("token=")
-            || lower.contains("senha=")
-            || lower.contains("secret=")
-            || lower.contains("bearer ")
-        {
-            filtrado.push_str("[redigido]");
-        } else {
-            filtrado.push_str(sem_query);
-        }
-    }
-    let mut out = String::new();
-    for ch in filtrado
-        .trim()
-        .chars()
-        .take(MAX_ERRO_SANITIZADO_PUBLICADO_CHARS)
-    {
-        out.push(ch);
-    }
-    out
-}
-
 pub const MAX_SLUG_PUBLICADO: usize = 41;
 pub const MAX_ITENS_FOTO: usize = 200;
 pub const MAX_TAMANHO_FOTO_BYTES: u64 = 52_428_800; // 50 MiB
@@ -1467,20 +1402,5 @@ mod testes_aovivo {
         assert!(e.is_err_and(|e| e.status == 400));
         let e = validar_origem_aovivo("pagina", &v(&["*"]));
         assert!(e.is_err_and(|e| e.status == 400));
-    }
-
-    #[test]
-    fn bf24_sanitizar_erro_publicado_remove_caminhos_controle_e_trunca() {
-        let sujo = "falha\x1b[31m ao copiar\n/srv/nucleo/segredo.txt?token=abc https://site.com/a?token=secreto";
-        let s = sanitizar_erro_publicado(sujo);
-        assert!(!s.contains('\x1b'));
-        assert!(!s.contains('\n'));
-        assert!(!s.contains("/srv/"));
-        assert!(!s.contains("secreto"));
-        assert!(s.contains("[redigido]"));
-        assert!(s.contains("https://site.com/a"));
-
-        let longo = "a".repeat(350);
-        assert_eq!(sanitizar_erro_publicado(&longo).chars().count(), 200);
     }
 }

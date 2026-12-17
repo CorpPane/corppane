@@ -147,31 +147,13 @@ async fn i2n_mutacao_exige_acao_e_chave() {
 async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     let amb = subir().await;
     let corpo = r#"{"nome_sugerido":"Notebook"}"#;
-    let r_cria = pedir(
-        amb.porta,
-        "POST",
-        &format!("{EXT}/pareamentos"),
-        &mutacao(TOK_BOB, "k-par-1"),
-        Some(corpo),
-    )
-    .await;
-    assert_eq!(r_cria.status, 201, "pareamentos: {}", corpo_txt(&r_cria));
-    let v_cria = r_cria.json();
-    let codigo = v_cria["codigo"].as_str().unwrap().to_owned();
-    let expira_em = v_cria["expira_em"].as_i64().unwrap();
-    let convite = v_cria["convite"].as_str().unwrap().to_owned();
-    let link_conexao = v_cria["link_conexao"].as_str().unwrap().to_owned();
-    let chave_servidor = v_cria["chave_servidor"].as_str().unwrap().to_owned();
-
-    assert_eq!(codigo.len(), 47);
-    assert!(codigo.starts_with("CPC-"));
-    assert!(convite.starts_with("corppane-chrome:1."));
-    assert!(link_conexao.ends_with(&format!("#{convite}")));
-    assert_eq!(chave_servidor.len(), 43);
+    let (codigo, expira_em) = gerar_codigo(&amb, TOK_BOB, "k-par-1", corpo).await;
+    assert_eq!(codigo.len(), 13);
+    assert!(codigo.starts_with("CHR-"));
     let agora_ms = servico::util::agora_unix() * 1000;
     assert!(expira_em > agora_ms && expira_em <= agora_ms + 600_000 + 5_000);
 
-    // O banco não guarda o código nem o convite em claro.
+    // O banco não guarda o código em claro.
     let pool = amb.srv.banco.pool_nucleo();
     let em_claro: Option<String> =
         sqlx::query_scalar("SELECT codigo FROM chrome_pareamentos WHERE codigo = ?1")
@@ -186,13 +168,9 @@ async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     .fetch_all(pool)
     .await
     .unwrap();
-    assert!(
-        linhas
-            .iter()
-            .all(|c| !c.contains(&codigo) && !c.contains(&convite))
-    );
+    assert!(linhas.iter().all(|c| !c.contains(&codigo)));
 
-    // Mesma chave, mesmo corpo: 200 repetido, sem reexibir o código nem o convite.
+    // Mesma chave, mesmo corpo: 200 repetido, sem reexibir o código.
     let r = pedir(
         amb.porta,
         "POST",
@@ -204,10 +182,7 @@ async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     assert_eq!(r.status, 200, "{}", corpo_txt(&r));
     assert_eq!(r.json()["repetido"], Value::Bool(true));
     assert!(r.json()["codigo"].is_null());
-    assert!(r.json()["convite"].is_null());
-    assert!(r.json()["link_conexao"].is_null());
     assert!(!corpo_txt(&r).contains(&codigo));
-    assert!(!corpo_txt(&r).contains(&convite));
     // Mesma chave, outro corpo: 409.
     let r = pedir(
         amb.porta,
@@ -220,17 +195,15 @@ async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     assert_eq!(r.status, 409);
     assert_eq!(r.codigo(), "contrato.conflito_idempotencia");
 
-    // Primeiro uso (prefixo em minúsculas preservando a caixa base64url, com espaço + nonce_extensao):
-    // 200 com token e prova Ed25519; segundo uso: 401.
-    let nonce = "nonce_extensao_teste_0123456789";
-    let codigo_prefixo_min = format!(" cpc-{} ", &codigo[4..]);
+    // Primeiro uso (em minúsculas, com espaço): 200 com token; segundo uso: 401.
     let r = pedir(
         amb.porta,
         "POST",
         &format!("{EXT}/parear"),
         &[],
         Some(&format!(
-            r#"{{"codigo":"{codigo_prefixo_min}","versao":"0.4.4","nonce_extensao":"{nonce}"}}"#,
+            r#"{{"codigo":" {} ","versao":"0.3.0"}}"#,
+            codigo.to_ascii_lowercase()
         )),
     )
     .await;
@@ -240,43 +213,6 @@ async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     assert!(token.starts_with("orqchrome:"));
     assert_eq!(v["sessao"]["nome"], Value::from("Notebook"));
     assert!(v["sessao"].get("token_dica").is_none());
-    assert_eq!(v["chave_servidor"].as_str(), Some(chave_servidor.as_str()));
-    assert!(v["prova_servidor"].as_str().is_some_and(|p| p.len() == 86));
-
-    // Verifica assinatura Ed25519 do convite e da prova_servidor usando a chave pública do servidor.
-    {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-        let pk_bytes: [u8; 32] = servico::util::de_b64_fixo(&chave_servidor).unwrap();
-        let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
-
-        let partes: Vec<&str> = convite
-            .strip_prefix(servico::convite::PREFIXO_CHROME)
-            .unwrap()
-            .split('.')
-            .collect();
-        assert_eq!(partes.len(), 3);
-        assert_eq!(partes[0], "1");
-        let sig_conv_vec = servico::util::de_b64(partes[2]).unwrap();
-        let sig_conv = Signature::from_slice(&sig_conv_vec).unwrap();
-        let msg_conv = format!(
-            "{}{}",
-            servico::convite::DOMINIO_ASSINATURA_CONVITE_CHROME,
-            partes[1]
-        );
-        vk.verify(msg_conv.as_bytes(), &sig_conv).unwrap();
-
-        let prova_b64 = v["prova_servidor"].as_str().unwrap();
-        let sig_prova_vec = servico::util::de_b64(prova_b64).unwrap();
-        let sig_prova = Signature::from_slice(&sig_prova_vec).unwrap();
-        let msg_prova = format!(
-            "{}{}\0{nonce}\0{}",
-            servico::convite::DOMINIO_ASSINATURA_PAREAR_CHROME,
-            servico::util::sha256_hex(codigo.as_bytes()),
-            servico::util::sha256_hex(token.as_bytes()),
-        );
-        vk.verify(msg_prova.as_bytes(), &sig_prova).unwrap();
-    }
-
     let r = pedir(
         amb.porta,
         "POST",
@@ -290,7 +226,7 @@ async fn i2n_pareamento_codigo_de_uso_unico_e_guardado_so_por_resumo() {
     // Nenhum código em claro sobra (Z10: o `parear` conclui por `concluir_pareamento_por_dono`,
     // sem código efêmero intermediário).
     let em_claro: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chrome_pareamentos WHERE codigo LIKE 'CHR-%' OR codigo LIKE 'ORQ-%' OR codigo LIKE 'CPC-%'",
+        "SELECT COUNT(*) FROM chrome_pareamentos WHERE codigo LIKE 'CHR-%' OR codigo LIKE 'ORQ-%'",
     )
     .fetch_one(pool)
     .await
@@ -1093,10 +1029,7 @@ async fn i2n_warp_operacoes_nao_executam_e_param_em_501() {
         None,
     )
     .await;
-    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
-    let wt = r.json();
-    assert!(wt["conectado"].is_boolean());
-    assert_eq!(wt["bind_porta"], 40100);
+    assert_eq!(r.status, 501);
     let r = pedir(
         amb.porta,
         "PUT",
@@ -1162,94 +1095,4 @@ async fn i2n_warp_recadastro_em_cooldown_429() {
     )
     .await;
     assert_eq!(r.status, 501);
-}
-
-#[tokio::test]
-async fn i2n_extensao_equipe_autentica_e_lista_ativos() {
-    let amb = subir().await;
-    // Sem token ou com token na query -> 401.
-    let r = pedir(amb.porta, "GET", &format!("{EXT}/equipe"), &[], None).await;
-    assert_eq!(r.status, 401, "sem token: {}", corpo_txt(&r));
-    assert_eq!(r.codigo(), "acesso.nao_autenticado");
-
-    let r = pedir(
-        amb.porta,
-        "GET",
-        &format!("{EXT}/equipe?token=orqchrome:qualquer"),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 401, "token na url: {}", corpo_txt(&r));
-
-    let (sessao_id, token) = parear_extensao(&amb, TOK_ADM, "k-eq-1", "Chrome Equipe").await;
-    let agora = servico::util::agora_unix();
-    sqlx::query(
-        "INSERT INTO funcionarios (slug, nome, cargo, papel, ativo, criado_em, atualizado_em) \
-         VALUES (?1, ?2, '', ?3, ?4, ?5, ?5)",
-    )
-    .bind("ana-ext")
-    .bind("Ana Ext")
-    .bind("executor")
-    .bind(1_i64)
-    .bind(agora)
-    .execute(amb.srv.banco.pool_nucleo())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO funcionarios (slug, nome, cargo, papel, ativo, criado_em, atualizado_em) \
-         VALUES (?1, ?2, '', ?3, ?4, ?5, ?5)",
-    )
-    .bind("inativo-ext")
-    .bind("Inativo Ext")
-    .bind("executor")
-    .bind(0_i64)
-    .bind(agora)
-    .execute(amb.srv.banco.pool_nucleo())
-    .await
-    .unwrap();
-
-    let r = pedir(
-        amb.porta,
-        "GET",
-        &format!("{EXT}/equipe"),
-        &ext(&token),
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "equipe: {}", corpo_txt(&r));
-    let v = r.json();
-    assert_eq!(v["ok"], Value::Bool(true));
-    let lista = v["funcionarios"].as_array().unwrap();
-    let ana = lista.iter().find(|f| f["slug"] == "ana-ext");
-    assert!(ana.is_some(), "ana-ext ausente: {v}");
-    let ana = ana.unwrap();
-    assert!(ana["id"].as_i64().unwrap_or(0) > 0);
-    assert_eq!(ana["nome"], "Ana Ext");
-    assert_eq!(ana["papel"], "executor");
-    assert!(
-        !lista.iter().any(|f| f["slug"] == "inativo-ext"),
-        "inativo-ext não deve aparecer: {v}"
-    );
-
-    // Revogar sessão invalida o token para GET .../equipe.
-    let r = pedir(
-        amb.porta,
-        "POST",
-        &format!("{EXT}/sessoes/{sessao_id}/revogar"),
-        &mutacao(TOK_ADM, "k-eq-rev"),
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "revogar: {}", corpo_txt(&r));
-
-    let r = pedir(
-        amb.porta,
-        "GET",
-        &format!("{EXT}/equipe"),
-        &ext(&token),
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 401, "após revogar: {}", corpo_txt(&r));
 }

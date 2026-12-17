@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::agentes_catalogo::{CatalogoAgentes, provedor_valido};
 use crate::agentes_url::{
-    SegredoVolatil, UrlVolatil, extrair_host_seguro, identificacao_guardavel, impressao_identidade,
-    mascarar_identificacao, parece_email, redigir_detalhe_auditoria, validar_url_login,
+    SegredoVolatil, UrlVolatil, extrair_host_seguro, impressao_identidade, mascarar_identificacao,
+    parece_email, redigir_detalhe_auditoria, validar_url_login,
 };
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
@@ -2806,7 +2806,7 @@ pub async fn validar_conta_para_item(
 
 /// Variante de chave de API que o grupo de cota `grupo` exige no agente `provedor`: o grupo tem o
 /// nome de uma variante de `chave_api_variaveis_por_variante` e não é o grupo genérico do próprio
-/// agente. Hoje só `lyber` no opencode (modelos `lyber/…`, LYBER_API_KEY, Leo #5852); o grupo
+/// agente. Hoje só `lyber` no opencode (modelos `lyber/…`, LYBER_API_KEY, Leo); o grupo
 /// `opencode` (OPENCODE_API_KEY) fica de fora de propósito: cobriria todo modelo `opencode/…`.
 pub(crate) fn variante_de_chave_do_grupo(provedor: &str, grupo: &str) -> Option<&'static str> {
     if grupo.is_empty() || grupo == provedor {
@@ -2822,7 +2822,7 @@ pub(crate) fn variante_de_chave_do_grupo(provedor: &str, grupo: &str) -> Option<
 
 /// Resolução automática determinística (`C10-21.3`, `C10-21.4`, `TC10-07`, `TC10-21`, `M3` revisão R1).
 /// Não seleciona `chave_api` na resolução automática, fora o modelo que só roda na variante da
-/// chave (`variante_de_chave_do_grupo`, Leo #104667): aí só ela entra. Respeita estritamente a regra
+/// chave (`variante_de_chave_do_grupo`, Leo 7): aí só ela entra. Respeita estritamente a regra
 /// (`so_propria`, `sempre_time`, `propria_senao_time`), o padrão (`agentes_contas_padrao`)
 /// dentro da precedência da regra, e desempate por `criada_em ASC` ("mais antiga") em pessoais
 /// e `(prioridade ASC, criada_em ASC)` em contas do time.
@@ -2844,7 +2844,7 @@ pub async fn resolver_conta_automatica(
     .unwrap_or_else(|| "so_propria".to_owned());
 
     let grupo_alvo = CatalogoAgentes::global().resolver_grupo_cota(provedor, modelo_opt);
-    // Leo #104667 (dúvida #102308): modelo de um grupo que só roda com a chave de uma variante
+    // Leo 7 (8): modelo de um grupo que só roda com a chave de uma variante
     // (hoje `lyber/…` no opencode, com LYBER_API_KEY) abre sozinho só com conta `chave_api`
     // dessa variante; as outras contas do agente não têm a chave e o turno falharia.
     let variante_exigida = variante_de_chave_do_grupo(provedor, &grupo_alvo);
@@ -2959,7 +2959,7 @@ pub async fn resolver_conta_automatica(
             .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
         if let Some(var) = variante_exigida {
-            // Leo #104667: modelo da variante só abre com a chave dela (ver `variante_exigida`).
+            // Leo 7: modelo da variante só abre com a chave dela (ver `variante_exigida`).
             if tipo != "chave_api" || variante != var {
                 motivos.push(format!("{conta_id}:fora_da_variante_{var}"));
                 continue;
@@ -5691,7 +5691,6 @@ async fn processar_perfil_login(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                     motivo_estado = '', conectada_em = COALESCE(conectada_em, ?1), \
                     impressao_identidade = COALESCE(impressao_identidade, ?3), \
                     identificacao_mascarada = CASE WHEN identificacao_mascarada = '' AND ?4 != '' THEN ?4 ELSE identificacao_mascarada END, \
-                    identificacao = COALESCE(?6, identificacao), \
                     plano_rotulo = CASE WHEN ?5 != '' THEN ?5 ELSE plano_rotulo END, \
                     atualizada_em = ?1 \
               WHERE conta_id = ?2 AND ciclo != 'removendo'",
@@ -5701,7 +5700,6 @@ async fn processar_perfil_login(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         .bind(imp_srv_opt.as_deref())
         .bind(&mascarada_nova)
         .bind(plano_novo)
-        .bind(rotulo_opt.as_deref().and_then(identificacao_guardavel))
         .execute(pool)
         .await;
         let _ = sqlx::query(
@@ -6015,77 +6013,25 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
     // 1. Contabiliza consumo diário em `agentes_consumo_diario` + `agentes_consumo_sessoes` (`C10-23`, `TC10-29`).
     let dia = dia_utc_de_unix(agora);
     let uso = &dados["uso"];
-    let tokens = dados
-        .get("tokens")
-        .and_then(crate::gasto::normalizar_tokens_turno)
-        .or_else(|| {
-            dados
-                .get("uso")
-                .and_then(crate::gasto::normalizar_tokens_turno)
-        })
-        .unwrap_or_default();
-    let tok_in = i64::try_from(tokens.entrada).unwrap_or(i64::MAX);
-    let tok_out = i64::try_from(tokens.saida).unwrap_or(i64::MAX);
-    let tok_cl = i64::try_from(tokens.cache_lida).unwrap_or(i64::MAX);
-    let tok_cg = i64::try_from(tokens.cache_gravada).unwrap_or(i64::MAX);
-
-    let sess_val = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
-    let turno_id_ev = dados["turno"]
-        .as_str()
-        .or_else(|| ev["turno"].as_str())
-        .unwrap_or("")
-        .trim();
-    let turno_sess = sess_val
-        .as_ref()
-        .and_then(|s| s.get("gasto_estado"))
-        .and_then(|g| g.get("turnos_recentes"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            if !turno_id_ev.is_empty() {
-                arr.iter()
-                    .rev()
-                    .find(|t| t["turno"].as_str().unwrap_or("") == turno_id_ev)
-            } else {
-                arr.last()
-            }
-        });
+    let tok_in = uso["entrada"].as_i64().unwrap_or(0).max(0);
+    let tok_out = uso["saida"].as_i64().unwrap_or(0).max(0);
+    let tok_cl = uso["cache_lida"].as_i64().unwrap_or(0).max(0);
+    let tok_cg = uso["cache_gravada"].as_i64().unwrap_or(0).max(0);
     let custo_micros = uso["custo_usd"]
         .as_f64()
-        .filter(|u| u.is_finite() && *u > 0.0)
-        .map(|u| (u * 1_000_000.0).round() as i64)
-        .or_else(|| {
-            crate::gasto::ler_custo_usd_micros(&dados["custo"])
-                .map(|m| m.min(i64::MAX as u64) as i64)
-        })
-        .or_else(|| {
-            turno_sess
-                .and_then(|t| t["custo_micros"].as_i64())
-                .filter(|&c| c > 0)
-        })
+        .map(|u| (u.max(0.0) * 1_000_000.0).round() as i64)
         .unwrap_or(0);
     let moeda = if custo_micros > 0 { "USD" } else { "" };
     let modelo = uso["modelo"]
         .as_str()
         .or_else(|| dados["modelo"].as_str())
-        .or_else(|| turno_sess.and_then(|t| t["modelo"].as_str()))
-        .or_else(|| {
-            sess_val
-                .as_ref()
-                .and_then(|s| s.get("gasto_estado"))
-                .and_then(|g| g.get("modelo_turno_atual"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            sess_val
-                .as_ref()
-                .and_then(|s| s.get("modelo").and_then(Value::as_str))
-        })
         .unwrap_or("")
-        .trim()
         .chars()
         .take(96)
         .collect::<String>();
     let conta_chave = conta_id_opt.as_deref().unwrap_or("");
+
+    let sess_val = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
     let funcionario = sess_val
         .as_ref()
         .and_then(|s| {
@@ -6850,7 +6796,6 @@ pub async fn aplicar_resultado_conferencia_no_banco(
             "UPDATE agentes_contas \
                 SET identificacao_mascarada = CASE WHEN identificacao_mascarada = '' THEN ?1 ELSE identificacao_mascarada END, \
                     impressao_identidade = COALESCE(impressao_identidade, ?2), \
-                    identificacao = COALESCE(?5, identificacao), \
                     atualizada_em = ?3 \
               WHERE conta_id = ?4",
         )
@@ -6858,7 +6803,6 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .bind(imp)
         .bind(agora)
         .bind(conta_id)
-        .bind(identificacao_guardavel(rot))
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
@@ -7081,7 +7025,7 @@ mod testes_variante_de_chave {
     use super::variante_de_chave_do_grupo;
     use crate::agentes_catalogo::CatalogoAgentes;
 
-    /// Leo #104667: modelo `lyber/…` exige a conta `chave_api` da variante `lyber`; nenhum outro
+    /// Leo 7: modelo `lyber/…` exige a conta `chave_api` da variante `lyber`; nenhum outro
     /// grupo de cota muda a regra de que chave de API só entra escolhida na mão.
     #[test]
     fn so_o_grupo_lyber_do_opencode_exige_variante() {

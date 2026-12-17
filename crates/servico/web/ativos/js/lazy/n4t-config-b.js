@@ -8,10 +8,9 @@ import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
   carregarCssN4, seguro, preSeguro, quando, num, bytesCurto, lista, obj, ler, mudar, textoErro, Recurso, interruptor, segmentos,
-  tabela, seletor, dialogoForm, campoSegredo, copiarTexto, cabSecao, seloEstado, barraUso,
-  botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR,
+  tabela, seletor, dialogoForm, copiarTexto, cabSecao, seloEstado, barraUso,
+  botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR, MOTIVO_COPIA_AGORA,
 } from './n4t-comum.js';
-import { obterDesafio } from './n4t-desafio.js';
 import { souAdminPessoaCfg } from './n4t-config-a.js';
 import { githubPronto } from './login-cli.js';
 import {
@@ -271,117 +270,15 @@ export class PainelInstalacao {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.rec = new Recurso(async (s) => {
-      const [i, b] = await Promise.all([
-        ler(`${C}/instalacao`, s),
-        ler(`${C}/backup`, s).catch(() => ({ dados: {} })),
-      ]);
-      const d = obj(i.dados);
-      const bk = obj(b.dados);
-      const doms = obj(d.dominios);
-      const ultima = obj(bk.ultima_execucao);
-      const cfgBk = obj(bk.config);
-      const execs = lista(bk.execucoes).map((e) => ({
-        id: e.backup_id,
-        em: e.concluido_em || e.iniciado_em,
-        tamanho: e.tamanho_cifrado_bytes || 0,
-        estado: e.estado === 'concluido' ? 'verificada' : txt(e.estado, 'pendente'),
-      }));
-      const copiaPadrao = {
-        ultima_em: ultima.concluido_em || ultima.iniciado_em || null,
-        ok: ultima.estado ? ultima.estado === 'concluido' || ultima.estado === 'verificada' : undefined,
-        agenda: txt(bk.horario_cron, '04:00 UTC'),
-        retencao_dias: Number(obj(cfgBk.retencao).diario) || 14,
-      };
-      return {
-        ...d,
-        endereco: txt(d.endereco) || (doms.portal ? `https://${txt(doms.portal)}` : ''),
-        tunel: obj(d.tunel).ativo !== undefined ? d.tunel : { ativo: !!doms.portal, tls_ok: true },
-        backupConfigurado: Boolean(bk.configurado),
-        backupConfig: cfgBk,
-        copia: obj(d.copia).agenda || obj(d.copia).ultima_em ? obj(d.copia) : copiaPadrao,
-        copias: execs.length ? execs : lista(d.copias),
-      };
+      const [i, c] = await Promise.all([ler(`${C}/instalacao`, s), ler(`${C}/instalacao/copias`, s).catch(() => ({ dados: { copias: [] } }))]);
+      return { ...i.dados, copias: lista(c.dados.copias) };
     }, { aoMudar });
     ouvir('n4t-evento', (ev) => {
-      if (ev && typeof ev.nome === 'string' && (ev.nome.startsWith('instalacao.') || ev.nome.startsWith('backup.'))) { this.rec.carregar(true); }
+      if (ev && typeof ev.nome === 'string' && ev.nome.startsWith('instalacao.')) { this.rec.carregar(true); }
     });
   }
 
   zerar() { this.rec.zerar(); }
-
-  async fazerCopiaAgora(d) {
-    if (!d.backupConfigurado) {
-      this.configurarBackup(d);
-      return;
-    }
-    const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.agora', alvo: {} });
-    if (!desafioId) return;
-    try {
-      await mudar('POST', `${C}/backup/agora`, { desafio_id: desafioId });
-      avisar('Cópia de segurança iniciada em segundo plano.');
-      this.rec.carregar(true);
-    } catch (e) { avisar(textoErro(e), true); }
-  }
-
-  configurarBackup(d) {
-    const cfg = obj(d.backupConfig);
-    const endpoint = h('input.campo.mono', { type: 'url', value: txt(cfg.endpoint_url), placeholder: 'conta.r2.cloudflarestorage.com', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Endpoint R2' });
-    const bucket = h('input.campo.mono', { type: 'text', value: txt(cfg.bucket), placeholder: 'corppane-backup', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Bucket R2' });
-    const prefixo = h('input.campo.mono', { type: 'text', value: txt(cfg.prefixo, 'nucleo/'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Prefixo' });
-    const access = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Access Key ID' });
-    const secret = campoSegredo('Secret Access Key', { required: true, autocomplete: 'new-password' });
-    const cron = h('input.campo.mono', { type: 'text', value: txt(obj(d.copia).agenda, '0 4 * * *'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Agenda cron UTC' });
-    dialogoForm({
-      titulo: 'Configurar backup R2',
-      rotuloOk: 'Testar e salvar',
-      corpo: [
-        h('p.apoio', 'O bucket deve ser estritamente privado. Antes de salvar, o servidor testa leitura, escrita e remoção.'),
-        h('label.rotulo', 'Endpoint R2 (https://)', endpoint),
-        h('label.rotulo', 'Bucket', bucket),
-        h('label.rotulo', 'Prefixo', prefixo),
-        h('label.rotulo', 'Access Key ID', access),
-        h('label.rotulo', 'Secret Access Key', secret),
-        h('label.rotulo', 'Agenda cron (UTC)', cron),
-      ],
-      enviar: async () => {
-        const ep = endpoint.value.trim();
-        const bk = bucket.value.trim();
-        const pf = prefixo.value.trim() || 'nucleo/';
-        const ak = access.value.trim();
-        const sk = secret.value.trim();
-        const cr = cron.value.trim() || '0 4 * * *';
-        if (!ep || !bk || !ak || !sk) throw 'Preencha endpoint, bucket e credenciais.';
-        const alvo = { endpoint_url: ep, bucket: bk, prefixo: pf, retencao: null, horario_cron: cr };
-        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.configurar', alvo });
-        if (!desafioId) return false;
-        const { dados } = await mudar('PUT', `${C}/backup`, {
-          endpoint_url: ep,
-          bucket: bk,
-          bucket_privado: true,
-          prefixo: pf,
-          access_key_id: ak,
-          secret_access_key: sk,
-          horario_cron: cr,
-          desafio_id: desafioId,
-        });
-        avisar(dados && dados.chave_backup_mestra ? 'Backup R2 salvo e chave mestra gerada.' : 'Backup R2 configurado.');
-        if (dados && dados.chave_backup_mestra) {
-          dialogoForm({
-            titulo: 'Guarde a chave mestra do backup',
-            rotuloOk: 'Já guardei',
-            corpo: [
-              h('p.apoio', txt(dados.aviso, 'Esta chave aparece só uma vez. Sem ela não é possível restaurar.')),
-              h('pre.n4t-codigo', seguro(dados.chave_backup_mestra)),
-              botao('Copiar chave', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(dados.chave_backup_mestra, avisar)),
-            ],
-            enviar: async () => true,
-          });
-        }
-        this.rec.carregar(true);
-        return true;
-      },
-    });
-  }
 
   render() {
     if (!souAdminPessoaCfg()) return h('div.vazio.cartao', { 'data-estado': 'vazio' }, h('p', 'Só administrador vê onde a instalação roda.'));
@@ -408,14 +305,11 @@ export class PainelInstalacao {
             d.endereco ? botao('Copiar endereço', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(d.endereco, avisar)) : null,
             botaoForaDeOnda('Trocar endereço', { acao: 'trocar-endereco', nome: 'instalacao_endereco' }))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Cópia de segurança' },
-          cabSecao('Cópia de segurança', 'Cifrada em R2, todo dia de madrugada.',
-            h('div.acoes',
-              botao('Configurar R2', { classe: 'pequeno', 'data-acao': 'configurar-backup' }, () => this.configurarBackup(d)),
-              botao('Fazer agora', { classe: 'primario pequeno', 'data-acao': 'copia-agora' }, () => this.fazerCopiaAgora(d)))),
+          // c3_admin.rs `backup_agora`: 501 depois das travas (VACUUM INTO e envio ao R2 não rodam).
+          cabSecao('Cópia de segurança', 'Cifrada, todo dia de madrugada.', botaoForaDeOnda('Fazer agora', { acao: 'copia-agora', nome: 'instalacao_copia_agora', motivo: MOTIVO_COPIA_AGORA })),
           h('dl.n4t-meta',
-            h('div', h('dt', 'Destino R2'), h('dd', d.backupConfigurado ? h('span.selo.ok', 'configurado') : h('span.selo', 'não configurado'))),
             h('div', h('dt', 'Última'), h('dd', quando(copia.ultima_em), ' ', copia.ok === false ? h('span.selo.erro', 'falhou') : copia.ultima_em ? h('span.selo.ok', 'verificada') : null)),
-            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '04:00 UTC')} · guarda ${num(copia.retencao_dias || 14)} dias`))),
+            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '03:00')} · guarda ${num(copia.retencao_dias || 14)} dias`))),
           d.copias.length ? tabela('Cópias', ['Quando', 'Tamanho', 'Estado', ''], d.copias.slice(0, 20).map((c) => h('tr', { 'data-copia': txt(c.id) },
             h('td', quando(c.em)), h('td.num', bytesCurto(c.tamanho)), h('td', seloEstado(txt(c.estado))),
             // c3_admin.rs backup_restaurar_interno: 501 depois das travas (baixar, trocar os bancos e religar não rodam).
@@ -459,39 +353,22 @@ export class PainelAtualizacoes {
     this.rec.carregar();
     const admin = souAdminPessoaCfg();
     return this.rec.render((d) => {
-      const est = obj(d.estado);
       const etapas = this.etapas || Object.fromEntries(lista(obj(d.em_curso).etapas).map((e) => [txt(e.id), { estado: txt(e.estado), pct: Number(e.pct) || 0 }]));
       const emCurso = Object.keys(etapas).length > 0;
-      const instalada = txt(d.instalada || est.versao_atual || d.versao_binario);
-      const dispObj = d.disponivel && typeof d.disponivel === 'object' ? obj(d.disponivel) : {};
-      const disp = txt(dispObj.versao || (typeof d.disponivel === 'string' ? d.disponivel : ''));
-      const novo = !!disp && disp !== instalada;
-      const canal = txt(est.canal || d.canal, 'estavel');
-      const canalRotulo = canal === 'previa' ? 'Prévia (previa · configurado em servico.toml)' : 'Estável (estavel · configurado em servico.toml)';
-      const rollbackOk = !!(d.anterior_integra || est.rollback_disponivel);
-      const notasTxt = txt(dispObj.notas);
-      const mudancas = lista(d.mudancas).length
-        ? lista(d.mudancas)
-        : (notasTxt ? notasTxt.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : []);
-      const maquinas = lista(d.maquinas).length ? lista(d.maquinas) : lista(d.nos_versoes);
-      const trocas = lista(d.ultimas_trocas);
-      const quarentena = lista(d.quarentena);
+      const novo = d.disponivel && d.disponivel !== d.instalada;
       return [
         cabSecao('Atualizações', 'Toda versão nova é conferida pela assinatura antes de entrar.',
-          admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
-        d.verificacao_configurada === false
-          ? h('p.alerta', { role: 'note' }, 'Feed e chaves Minisign não configurados neste servidor ([cadernos.c8_instalacao] em servico.toml).')
-          : null,
+          botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar(d.canal))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Versão' },
           h('dl.n4t-meta',
-            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instalada, '—'))),
-            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova')),
-            h('div', h('dt', 'Canal'), h('dd', canalRotulo)),
-            est.ultima_verificacao_em ? h('div', h('dt', 'Última verificação'), h('dd', quando(est.ultima_verificacao_em))) : null),
-          mudancas.length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', mudancas.slice(0, 60).map((m) => h('li', seguro(m))))) : null,
+            h('div', h('dt', 'Instalada'), h('dd.mono', seguro(d.instalada, '—'))),
+            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(d.disponivel) : 'nenhuma mais nova'))),
+          h('label.rotulo', 'Canal', segmentos('Canal de atualização', [['estavel', 'Estável'], ['previa', 'Prévia']], txt(d.canal, 'estavel'), (v) => (admin ? this.verificar(v).then(() => true) : false), 'canal')),
+          lista(d.mudancas).length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', lista(d.mudancas).slice(0, 60).map((m) => h('li', seguro(m))))) : null,
           admin ? h('div.acoes',
-            novo && !emCurso ? botao(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', 'data-acao': 'aplicar-atualizacao' }, () => this.aplicar(disp)) : null,
-            rollbackOk && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
+            // Aplicar e voltar versão (`atualizacao_*`) não têm consumidor no núcleo novo: fora de onda (ROTAS §1).
+            novo && !emCurso ? botaoForaDeOnda(`Atualizar para ${txt(d.disponivel)}`, { classe: 'primario pequeno', acao: 'aplicar-atualizacao', nome: 'atualizacao_aplicar' }) : null,
+            d.anterior_integra && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
         emCurso ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualização em andamento' },
           h('h2', 'Atualizando'),
           h('ol.n4t-etapas', ETAPAS_ATUALIZACAO.map(([id, rot]) => {
@@ -501,41 +378,16 @@ export class PainelAtualizacoes {
               h('progress.n4t-progresso', { value: String(e.estado === 'ok' ? 100 : Math.max(0, Math.min(100, e.pct))), max: '100', 'aria-label': rot }));
           })),
           h('p.apoio', 'Conversas em andamento são retomadas sozinhas depois.')) : null,
-        maquinas.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
+        lista(d.maquinas).length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
           h('h2', 'Versões por máquina'),
-          tabela('Versões por máquina', ['Máquina', 'Versão', ''], maquinas.map((m) => {
-            const emDia = Boolean(m.sincronizado ?? m.sincronizada);
-            return h('tr', { 'data-versao-no': txt(m.no_id) },
-              h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', emDia ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')));
-          }))) : null,
-        quarentena.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões em quarentena' },
-          h('h2', 'Versões em quarentena'),
-          tabela('Versões em quarentena', ['Versão', 'Motivo', 'Bloqueada em'], quarentena.map((q) => h('tr',
-            h('td.mono', seguro(q.versao)), h('td', seguro(q.motivo, '—')), h('td', quando(q.bloqueada_em)))))) : null,
-        trocas.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Últimas atualizações' },
-          h('h2', 'Histórico de trocas'),
-          tabela('Histórico de trocas', ['Origem', 'Alvo', 'Estado', 'Quando'], trocas.map((tr) => h('tr',
-            h('td.mono', seguro(tr.versao_origem, '—')), h('td.mono', seguro(tr.versao_alvo, '—')), h('td', seloEstado(tr.estado)), h('td', quando(tr.iniciada_em)))))) : null,
+          tabela('Versões por máquina', ['Máquina', 'Versão', ''], lista(d.maquinas).map((m) => h('tr', { 'data-versao-no': txt(m.no_id) },
+            h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', m.sincronizada ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')))))) : null,
       ];
     });
   }
 
-  async verificar() {
-    try {
-      const { dados } = await mudar('POST', `${C}/atualizacoes/verificar`, {});
-      const ha = !!(dados && dados.ha_atualizacao);
-      const nova = txt(obj(dados && dados.disponivel).versao);
-      avisar(ha && nova ? `Atualização ${nova} disponível.` : 'Nenhuma atualização mais nova encontrada.');
-      this.rec.carregar(true);
-    } catch (e) { avisar(textoErro(e), true); }
-  }
-
-  async aplicar(versao) {
-    try {
-      const { dados } = await mudar('POST', `${C}/atualizacoes/aplicar`, versao ? { versao: String(versao) } : {});
-      avisar(txt(dados && (dados.detalhe || dados.instrucao), 'Solicitação de atualização registrada.'));
-      this.rec.carregar(true);
-    } catch (e) { avisar(textoErro(e), true); }
+  async verificar(canal) {
+    try { await mudar('POST', `${C}/atualizacoes/verificar`, { canal: canal || undefined }); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
   }
 }
 

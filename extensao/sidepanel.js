@@ -7,7 +7,6 @@ import { h, icone, limpar } from './lib/dom.js';
 import { criarCanvasAvatar, repintarCanvasAvatar } from './lib/avatar.js';
 import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from './lib/dominios.js';
 import { normalizarCodigoPareamento } from './lib/protocolo.js';
-import { parsearEVerificarConvite } from './lib/convite.js';
 import { PRODUTO } from './lib/produto.js';
 
 const DESCRICOES_MODO = {
@@ -42,12 +41,11 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.4.6',
+          versao: '0.4.3',
           cfg: {
             url_base: '',
             conectado: false,
             sessao: null,
-            chave_servidor: null,
             modo: 'todas',
             pausada: false,
             perguntar_dominio_novo: true,
@@ -55,15 +53,6 @@ function obterPonte() {
             dominios_bloqueados: [],
             mensageiros_protegidos: ['web.whatsapp.com', 'web.telegram.org'],
             muse_aprovacao: 'perguntar',
-            muse_auto_aprovar: false,
-            muse_expandir_pendentes: false,
-            muse_preferir_sempre_permitir: false,
-            muse_interface_ativa: true,
-            muse_mostrar_horarios: true,
-            muse_canais_no_final: true,
-            muse_som_concluir: true,
-            muse_som_aprovar: true,
-            paleta: 'grade',
             tema: 'claro',
             usar_debugger: true,
           },
@@ -79,15 +68,6 @@ function obterPonte() {
           },
           abaAtiva: null,
           abasGrupo: 0,
-          muse: {
-            aba_aberta: false,
-            tab_id: null,
-            cota: null,
-            aprovacoes_hoje: 0,
-            ultimas_aprovacoes: [],
-            gatilhos: [],
-            pastas: { grupos: [], atribuicoes: {} },
-          },
         };
       }
       return { ok: false, erro: { mensagem: 'Runtime da extensão indisponível.' } };
@@ -106,14 +86,9 @@ function temaResolvido(pref) {
   return 'claro';
 }
 
-function aplicarTema(pref, prefPaleta) {
+function aplicarTema(pref) {
   const efetivo = temaResolvido(pref);
   document.documentElement.setAttribute('data-tema', efetivo);
-  if (prefPaleta) {
-    document.documentElement.setAttribute('data-paleta', prefPaleta === 'oldschool' ? 'oldschool' : 'grade');
-  } else if (!document.documentElement.getAttribute('data-paleta')) {
-    document.documentElement.setAttribute('data-paleta', 'grade');
-  }
   const btnTema = document.getElementById('btn-tema');
   if (btnTema) {
     limpar(btnTema, icone(efetivo === 'escuro' ? 'sol' : 'lua'));
@@ -144,7 +119,7 @@ function mostrarAviso(texto, tipo = 'erro') {
 
 function selecionarAba(nome) {
   abaSelecionada = nome;
-  for (const id of ['painel', 'muse', 'caixa', 'ajustes']) {
+  for (const id of ['painel', 'caixa', 'ajustes']) {
     const btn = document.getElementById(`aba-btn-${id}`);
     const sec = document.getElementById(`aba-${id}`);
     const ativa = id === nome;
@@ -410,281 +385,11 @@ function renderizarCitacao(runtime) {
   }
 }
 
-function rotuloPoliticaMuse(politica) {
-  if (politica === 'somente_leitura') return 'Somente leitura';
-  if (politica === 'tudo_exceto_pagamento') return 'Tudo exceto pagamento';
-  return 'Perguntar (manual)';
-}
-
-function formatarCotaMuse(cota) {
-  if (!cota || typeof cota !== 'object') return '';
-  const partes = [];
-  if (cota.unlimited === true) {
-    partes.push('Ilimitada');
-  } else if (typeof cota.restante_pct === 'number' && Number.isFinite(cota.restante_pct)) {
-    partes.push(`${Math.round(cota.restante_pct)}% livre`);
-  } else {
-    const usado = Number.isFinite(Number(cota.percent_used))
-      ? Number(cota.percent_used)
-      : Number(cota.usado_pct);
-    if (Number.isFinite(usado)) {
-      partes.push(`${Math.round(usado)}% usado`);
-    }
-  }
-  const plano = cota.plan || cota.plano;
-  if (plano) partes.push(String(plano));
-  const renova = cota.reset_at ?? cota.reinicia_em;
-  if (renova) {
-    const dt = typeof renova === 'number' ? new Date(renova) : new Date(String(renova));
-    if (!Number.isNaN(dt.getTime())) {
-      partes.push(`renova ${dt.toLocaleDateString('pt-BR')}`);
-    } else {
-      partes.push(`renova ${String(renova)}`);
-    }
-  }
-  return partes.join(' · ');
-}
-
-function renderizarMusePainel(cfg, muse) {
-  const elEstado = document.getElementById('muse-painel-estado');
-  const elPol = document.getElementById('muse-painel-politica');
-  const elCota = document.getElementById('muse-painel-cota');
-  const btnAbrir = document.getElementById('btn-abrir-muse');
-
-  const aberta = Boolean(muse?.aba_aberta);
-  if (elEstado) {
-    elEstado.textContent = aberta ? 'Aba Muse ativa' : 'Aba Muse fechada';
-  }
-  if (elPol) {
-    const modo = rotuloPoliticaMuse(cfg.muse_aprovacao);
-    elPol.textContent = cfg.muse_auto_aprovar ? `Modo: ${modo} · Auto-aprovação ativa` : `Modo: ${modo}`;
-  }
-  if (elCota) {
-    const cotaTxt = formatarCotaMuse(muse?.cota);
-    const hoje = Number(muse?.aprovacoes_hoje || 0);
-    elCota.textContent = cotaTxt ? `Cota: ${cotaTxt} · Hoje: ${hoje}` : `Aprovações hoje: ${hoje}`;
-  }
-  if (btnAbrir) {
-    btnAbrir.textContent = aberta ? 'Focar Muse AI' : 'Abrir Muse AI';
-  }
-}
-
-function tocarSomPreviewMuse() {
-  try {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return false;
-    const ctx = new Ctx();
-    const agora = ctx.currentTime;
-    [587.33, 880].forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const ganho = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, agora + idx * 0.08);
-      ganho.gain.setValueAtTime(0.0001, agora + idx * 0.08);
-      ganho.gain.exponentialRampToValueAtTime(0.07, agora + idx * 0.08 + 0.015);
-      ganho.gain.exponentialRampToValueAtTime(0.0001, agora + idx * 0.08 + 0.16);
-      osc.connect(ganho);
-      ganho.connect(ctx.destination);
-      osc.start(agora + idx * 0.08);
-      osc.stop(agora + idx * 0.08 + 0.18);
-    });
-    setTimeout(() => ctx.close?.().catch?.(() => {}), 500);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function extrairPctCotaMuse(cota) {
-  if (!cota || typeof cota !== 'object') return 0;
-  if (cota.unlimited === true) return 100;
-  if (typeof cota.restante_pct === 'number' && Number.isFinite(cota.restante_pct)) {
-    return Math.max(0, Math.min(100, Math.round(cota.restante_pct)));
-  }
-  const usado = Number.isFinite(Number(cota.percent_used))
-    ? Number(cota.percent_used)
-    : Number(cota.usado_pct);
-  if (Number.isFinite(usado)) {
-    return Math.max(0, Math.min(100, Math.round(100 - usado)));
-  }
-  return 0;
-}
-
-function renderizarMuseAjustes(cfg, muse) {
-  const elEstadoAba = document.getElementById('muse-aba-estado');
-  if (elEstadoAba) {
-    elEstadoAba.textContent = muse?.aba_aberta ? 'Aba Muse ativa' : 'Aba Muse fechada';
-  }
-  const btnAbrirAba = document.getElementById('btn-abrir-muse-aba');
-  if (btnAbrirAba) {
-    btnAbrirAba.textContent = muse?.aba_aberta ? 'Focar Muse AI' : 'Abrir Muse AI';
-  }
-
-  const prog = document.getElementById('muse-cota-barra');
-  const elCotaDet = document.getElementById('muse-cota-detalhe');
-  const cotaTxt = formatarCotaMuse(muse?.cota);
-  if (prog) {
-    prog.value = extrairPctCotaMuse(muse?.cota);
-  }
-  if (elCotaDet) {
-    elCotaDet.textContent = cotaTxt || 'Abra muse.ai para sincronizar a cota';
-  }
-
-  const chkAuto = document.getElementById('chk-muse-auto-aprovar');
-  if (chkAuto) chkAuto.checked = Boolean(cfg.muse_auto_aprovar);
-
-  const chkExpandir = document.getElementById('chk-muse-expandir-pendentes');
-  if (chkExpandir) chkExpandir.checked = Boolean(cfg.muse_expandir_pendentes);
-
-  const chkSempre = document.getElementById('chk-muse-sempre-permitir');
-  if (chkSempre) chkSempre.checked = Boolean(cfg.muse_preferir_sempre_permitir);
-
-  const chkSomConcluir = document.getElementById('chk-muse-som-concluir');
-  if (chkSomConcluir) chkSomConcluir.checked = cfg.muse_som_concluir !== false;
-
-  const chkSomAprovar = document.getElementById('chk-muse-som-aprovar');
-  if (chkSomAprovar) chkSomAprovar.checked = cfg.muse_som_aprovar !== false;
-
-  const chkIface = document.getElementById('chk-muse-interface');
-  if (chkIface) chkIface.checked = cfg.muse_interface_ativa !== false;
-
-  const chkHorarios = document.getElementById('chk-muse-horarios');
-  if (chkHorarios) chkHorarios.checked = cfg.muse_mostrar_horarios !== false;
-
-  const chkCanais = document.getElementById('chk-muse-canais-final');
-  if (chkCanais) chkCanais.checked = cfg.muse_canais_no_final !== false;
-
-  const hoje = Number(muse?.aprovacoes_hoje || 0);
-  const lista = Array.isArray(muse?.ultimas_aprovacoes) ? muse.ultimas_aprovacoes : [];
-
-  const elResumo = document.getElementById('muse-log-resumo');
-  if (elResumo) {
-    elResumo.textContent = `${hoje} hoje · ${lista.length} registradas`;
-  }
-
-  const btnLimpar = document.getElementById('btn-limpar-log-muse');
-  if (btnLimpar) btnLimpar.disabled = lista.length === 0;
-
-  const ul = document.getElementById('lista-muse-aprovacoes');
-  if (ul) {
-    limpar(ul);
-    if (!lista.length) {
-      ul.appendChild(h('li', { className: 'vazio' }, 'Nenhuma aprovação registrada.'));
-    } else {
-      for (const item of lista.slice(0, 20)) {
-        const origem = String(item?.origem || item?.status || 'ok');
-        const tipo = String(item?.classificacao || item?.tipo || item?.categoria || '');
-        const ferramenta = String(item?.titulo || item?.ferramenta || item?.acao || 'Aprovação');
-        const brutoTs = item?.em ?? item?.ts;
-        const ts = brutoTs ? new Date(brutoTs) : null;
-        const hora =
-          ts && !Number.isNaN(ts.getTime())
-            ? ts.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-            : '';
-        const detalhe = [origem, tipo, hora].filter(Boolean).join(' · ');
-        ul.appendChild(
-          h(
-            'li',
-            { className: 'item-historico' },
-            h('span', { className: 'item-historico-acao' }, ferramenta),
-            h('span', { className: 'item-historico-detalhe' }, detalhe),
-          ),
-        );
-      }
-    }
-  }
-
-  const ulPastas = document.getElementById('lista-muse-pastas');
-  const pastas = muse?.pastas && typeof muse.pastas === 'object' ? muse.pastas : { grupos: [], atribuicoes: {} };
-  const grupos = Array.isArray(pastas.grupos) ? pastas.grupos : [];
-  if (ulPastas) {
-    if (!grupos.length) {
-      limpar(ulPastas, h('li.apoio', { texto: 'Nenhuma pasta criada.' }));
-    } else {
-      const atr = pastas.atribuicoes && typeof pastas.atribuicoes === 'object' ? pastas.atribuicoes : {};
-      limpar(
-        ulPastas,
-        grupos.map((g) => {
-          const qtd = Object.values(atr).filter((v) => v === g.id).length;
-          return h(
-            'li.item-dominio',
-            h(
-              'span.muse-pasta-info',
-              h('span.muse-pasta-ponto', { dataset: { cor: g.cor || 'ultramar' } }),
-              h('span.item-dominio-texto', { texto: `${g.nome} (${qtd})` }),
-            ),
-            h(
-              'button.botao.pequeno.icone',
-              {
-                attrs: { type: 'button', 'aria-label': `Remover pasta ${g.nome}` },
-                on: {
-                  click: async () => {
-                    const proximosGrupos = grupos.filter((x) => x.id !== g.id);
-                    const proximasAtr = Object.fromEntries(
-                      Object.entries(atr).filter(([, v]) => v !== g.id),
-                    );
-                    await ponte.enviar({
-                      tipo: 'ORQ_SALVAR_PASTAS_MUSE',
-                      pastas: { grupos: proximosGrupos, atribuicoes: proximasAtr },
-                    });
-                    await carregarEstado();
-                  },
-                },
-              },
-              icone('fechar'),
-            ),
-          );
-        }),
-      );
-    }
-  }
-
-  const ulGatilhos = document.getElementById('lista-muse-gatilhos');
-  const gatilhos = Array.isArray(muse?.gatilhos) ? muse.gatilhos : [];
-  if (ulGatilhos) {
-    if (!gatilhos.length) {
-      limpar(ulGatilhos, h('li.apoio', { texto: 'Nenhum gatilho salvo.' }));
-    } else {
-      limpar(
-        ulGatilhos,
-        gatilhos.map((g) =>
-          h(
-            'li.item-dominio',
-            h(
-              'div.muse-gatilho-info',
-              h(
-                'div.muse-gatilho-cabeca',
-                g.gatilho ? h('span.mono.texto-forte', { texto: g.gatilho }) : null,
-                g.atalho ? h('span.apoio.mono', { texto: g.atalho }) : null,
-              ),
-              h('span.apoio.truncar', { texto: g.texto }),
-            ),
-            h(
-              'button.botao.pequeno.icone',
-              {
-                attrs: { type: 'button', 'aria-label': `Remover gatilho ${g.gatilho || g.atalho}` },
-                on: {
-                  click: async () => {
-                    const proximos = gatilhos.filter((x) => x.id !== g.id);
-                    await ponte.enviar({ tipo: 'ORQ_SALVAR_GATILHOS_MUSE', gatilhos: proximos });
-                    await carregarEstado();
-                  },
-                },
-              },
-              icone('fechar'),
-            ),
-          ),
-        ),
-      );
-    }
-  }
-}
-
 function renderizar(estado) {
   estadoAtual = estado;
-  const { cfg, runtime, abaAtiva, abasGrupo, versao, muse } = estado;
+  const { cfg, runtime, abaAtiva, abasGrupo, versao } = estado;
 
-  aplicarTema(cfg.tema, cfg.paleta);
+  aplicarTema(cfg.tema);
 
   const sub = document.getElementById('status-subtitulo');
   if (sub) sub.textContent = rotuloConexao(cfg, runtime);
@@ -773,8 +478,7 @@ function renderizar(estado) {
   if (sDet) {
     const slug = cfg.sessao?.slug || 'sessao';
     const dica = cfg.sessao?.tokenDica || cfg.sessao?.token_dica || '';
-    const chaveCurta = cfg.chave_servidor ? ` · Ed25519 ${String(cfg.chave_servidor).slice(0, 8)}` : '';
-    sDet.textContent = `${slug} · v${versao}${dica ? ` · ${dica}` : ''}${chaveCurta}`;
+    sDet.textContent = `${slug} · v${versao}${dica ? ` · ${dica}` : ''}`;
   }
 
   // Preview da aba na Caixa
@@ -822,12 +526,6 @@ function renderizar(estado) {
         ? cfg.muse_aprovacao
         : 'perguntar';
   }
-  const selPaleta = document.getElementById('sel-paleta');
-  if (selPaleta) {
-    selPaleta.value = cfg.paleta === 'oldschool' ? 'oldschool' : 'grade';
-  }
-  renderizarMusePainel(cfg, muse);
-  renderizarMuseAjustes(cfg, muse);
 }
 
 async function responderAprovacao(id, decisao) {
@@ -871,108 +569,40 @@ function vincularEventos() {
 
   // Abas
   document.getElementById('aba-btn-painel')?.addEventListener('click', () => selecionarAba('painel'));
-  document.getElementById('aba-btn-muse')?.addEventListener('click', () => selecionarAba('muse'));
   document.getElementById('aba-btn-caixa')?.addEventListener('click', () => selecionarAba('caixa'));
   document.getElementById('aba-btn-ajustes')?.addEventListener('click', () => selecionarAba('ajustes'));
-
-  let seqValidacaoConvite = 0;
-  const atualizarStatusConvite = async (bruto) => {
-    const seq = ++seqValidacaoConvite;
-    const elStatus = document.getElementById('convite-status');
-    const inpNome = document.getElementById('inp-nome');
-    const texto = String(bruto || '').trim();
-    if (!texto) {
-      if (elStatus) {
-        elStatus.hidden = true;
-        elStatus.textContent = '';
-        elStatus.classList.remove('aviso-ok', 'aviso-erro');
-      }
-      if (inpNome) inpNome.placeholder = 'Ex.: Chrome de trabalho (Leo)';
-      return null;
-    }
-    const ver = await parsearEVerificarConvite(texto);
-    if (seq !== seqValidacaoConvite) return null;
-    if (elStatus) {
-      elStatus.hidden = false;
-      elStatus.classList.toggle('aviso-ok', ver.ok);
-      elStatus.classList.toggle('aviso-erro', !ver.ok);
-      if (ver.ok) {
-        const host = (() => {
-          try {
-            return new URL(ver.urlBase).host;
-          } catch {
-            return ver.urlBase;
-          }
-        })();
-        elStatus.textContent = `Assinatura Ed25519 válida · ${host} · chave ${ver.impressao}`;
-      } else {
-        elStatus.textContent = ver.erro;
-      }
-    }
-    if (ver.ok && ver.nomeSugerido && inpNome && !inpNome.value.trim()) {
-      inpNome.placeholder = ver.nomeSugerido;
-    }
-    return ver;
-  };
-
-  document.getElementById('inp-convite')?.addEventListener('input', (ev) => {
-    atualizarStatusConvite(ev.target?.value || '').catch(() => {});
-  });
 
   // Parear
   document.getElementById('form-parear')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const conviteBruto = (document.getElementById('inp-convite')?.value || '').trim();
     const urlBase = document.getElementById('inp-url')?.value || '';
     const codigo = document.getElementById('inp-codigo')?.value || '';
     const nome = document.getElementById('inp-nome')?.value || '';
 
-    let payloadParear = null;
-    if (conviteBruto) {
-      const ver = await atualizarStatusConvite(conviteBruto);
-      if (!ver?.ok) {
-        mostrarAviso(ver?.erro || 'Link ou chave criptografada inválida.', 'erro');
-        return;
-      }
-      payloadParear = {
-        tipo: 'ORQ_PAREAR',
-        convite: conviteBruto,
-        nome,
-      };
-    } else {
-      const vUrl = validarUrlBase(urlBase);
-      if (!vUrl.ok) {
-        mostrarAviso(vUrl.erro, 'erro');
-        return;
-      }
-      const codNorm = normalizarCodigoPareamento(codigo);
-      if (!codNorm) {
-        mostrarAviso('Cole o link/chave criptografado ou informe um código CPC-/CHR-.', 'erro');
-        return;
-      }
-      payloadParear = {
-        tipo: 'ORQ_PAREAR',
-        urlBase: vUrl.url,
-        codigo: codNorm,
-        nome,
-      };
+    const vUrl = validarUrlBase(urlBase);
+    if (!vUrl.ok) {
+      mostrarAviso(vUrl.erro, 'erro');
+      return;
+    }
+    const codNorm = normalizarCodigoPareamento(codigo);
+    if (!codNorm) {
+      mostrarAviso('Informe um código válido no formato CHR-XXXX-XXXX.', 'erro');
+      return;
     }
 
     const btn = document.getElementById('btn-parear');
     if (btn) btn.disabled = true;
     mostrarAviso('');
     try {
-      const res = await ponte.enviar(payloadParear);
+      const res = await ponte.enviar({
+        tipo: 'ORQ_PAREAR',
+        urlBase: vUrl.url,
+        codigo: codNorm,
+        nome,
+      });
       if (!res?.ok) {
         mostrarAviso(res?.erro?.mensagem || 'Não foi possível parear a extensão.', 'erro');
         return;
-      }
-      const inpConvite = document.getElementById('inp-convite');
-      if (inpConvite) inpConvite.value = '';
-      const elStatus = document.getElementById('convite-status');
-      if (elStatus) {
-        elStatus.hidden = true;
-        elStatus.textContent = '';
       }
       const inpCodigo = document.getElementById('inp-codigo');
       if (inpCodigo) inpCodigo.value = '';
@@ -1157,200 +787,6 @@ function vincularEventos() {
     const valor =
       bruto === 'somente_leitura' || bruto === 'tudo_exceto_pagamento' ? bruto : 'perguntar';
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { muse_aprovacao: valor } });
-    await carregarEstado();
-  });
-
-  const abrirAbaMuse = async () => {
-    const res = await ponte.enviar({ tipo: 'ORQ_ABRIR_MUSE' });
-    if (!res?.ok) {
-      mostrarAviso(res?.erro?.mensagem || 'Não foi possível abrir o Muse AI.', 'erro');
-      return;
-    }
-    await carregarEstado();
-  };
-
-  document.getElementById('btn-abrir-muse')?.addEventListener('click', abrirAbaMuse);
-  document.getElementById('btn-abrir-muse-aba')?.addEventListener('click', abrirAbaMuse);
-
-  document.getElementById('btn-ajustar-muse')?.addEventListener('click', () => {
-    selecionarAba('muse');
-  });
-
-  document.getElementById('sel-paleta')?.addEventListener('change', async (ev) => {
-    const valor = ev.target?.value === 'oldschool' ? 'oldschool' : 'grade';
-    aplicarTema(estadoAtual?.cfg?.tema || 'sistema', valor);
-    await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { paleta: valor } });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-auto-aprovar')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_auto_aprovar: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-expandir-pendentes')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_expandir_pendentes: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-sempre-permitir')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_preferir_sempre_permitir: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-som-concluir')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_som_concluir: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-som-aprovar')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_som_aprovar: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-interface')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_interface_ativa: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-horarios')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_mostrar_horarios: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('chk-muse-canais-final')?.addEventListener('change', async (ev) => {
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_CONFIG',
-      parcial: { muse_canais_no_final: Boolean(ev.target?.checked) },
-    });
-    await carregarEstado();
-  });
-
-  document.getElementById('btn-testar-som-muse')?.addEventListener('click', () => {
-    if (!tocarSomPreviewMuse()) {
-      mostrarAviso('Áudio do navegador indisponível neste momento.', 'erro');
-    }
-  });
-
-  document.getElementById('btn-limpar-log-muse')?.addEventListener('click', async () => {
-    await ponte.enviar({ tipo: 'ORQ_LIMPAR_LOG_MUSE' });
-    await carregarEstado();
-  });
-
-  document.getElementById('form-muse-pasta')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const inpNome = document.getElementById('inp-muse-pasta-nome');
-    const selCor = document.getElementById('sel-muse-pasta-cor');
-    const nome = String(inpNome?.value || '').trim().slice(0, 60);
-    if (!nome) {
-      mostrarAviso('Informe o nome da pasta do Muse AI.', 'erro');
-      return;
-    }
-    mostrarAviso('');
-    const pastas = estadoAtual?.muse?.pastas || { grupos: [], atribuicoes: {} };
-    const grupos = Array.isArray(pastas.grupos) ? [...pastas.grupos] : [];
-    grupos.push({
-      id: `grp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      nome,
-      cor: selCor?.value || 'ultramar',
-      recolhido: false,
-    });
-    await ponte.enviar({
-      tipo: 'ORQ_SALVAR_PASTAS_MUSE',
-      pastas: { grupos, atribuicoes: pastas.atribuicoes || {} },
-    });
-    if (inpNome) inpNome.value = '';
-    await carregarEstado();
-  });
-
-  document.getElementById('btn-exportar-pastas-muse')?.addEventListener('click', () => {
-    const pastas = estadoAtual?.muse?.pastas || { grupos: [], atribuicoes: {} };
-    const gatilhos = estadoAtual?.muse?.gatilhos || [];
-    const conteudo = JSON.stringify({ ...pastas, gatilhos, versao: 1 }, null, 2);
-    const blob = new Blob([conteudo], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `corppane-muse-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
-
-  document.getElementById('btn-importar-pastas-muse')?.addEventListener('click', () => {
-    document.getElementById('inp-importar-pastas-muse')?.click();
-  });
-
-  document.getElementById('inp-importar-pastas-muse')?.addEventListener('change', async (ev) => {
-    const arq = ev.target?.files?.[0];
-    if (!arq) return;
-    try {
-      const bruto = JSON.parse(await arq.text());
-      if (bruto && typeof bruto === 'object') {
-        await ponte.enviar({ tipo: 'ORQ_SALVAR_PASTAS_MUSE', pastas: bruto });
-        const listaG = Array.isArray(bruto.gatilhos)
-          ? bruto.gatilhos
-          : Array.isArray(bruto.snippets)
-            ? bruto.snippets
-            : null;
-        if (listaG) {
-          await ponte.enviar({ tipo: 'ORQ_SALVAR_GATILHOS_MUSE', gatilhos: listaG });
-        }
-        mostrarAviso('Backup do Muse AI importado.', 'ok');
-        await carregarEstado();
-      }
-    } catch {
-      mostrarAviso('Arquivo JSON de backup inválido.', 'erro');
-    } finally {
-      ev.target.value = '';
-    }
-  });
-
-  document.getElementById('form-muse-gatilho')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const inpCmd = document.getElementById('inp-muse-gatilho-cmd');
-    const inpAtalho = document.getElementById('inp-muse-gatilho-atalho');
-    const inpTexto = document.getElementById('inp-muse-gatilho-texto');
-    let cmd = String(inpCmd?.value || '').trim().replace(/\s+/g, '');
-    const atalho = String(inpAtalho?.value || '').trim().slice(0, 32);
-    const texto = String(inpTexto?.value || '').trim();
-    if (!texto || (!cmd && !atalho)) {
-      mostrarAviso('Informe /comando ou atalho e o texto do gatilho.', 'erro');
-      return;
-    }
-    if (cmd && !cmd.startsWith('/')) cmd = `/${cmd}`;
-    mostrarAviso('');
-    const atuais = Array.isArray(estadoAtual?.muse?.gatilhos) ? [...estadoAtual.muse.gatilhos] : [];
-    atuais.unshift({
-      id: `gat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      gatilho: cmd.slice(0, 32),
-      atalho,
-      texto: texto.slice(0, 4000),
-    });
-    await ponte.enviar({ tipo: 'ORQ_SALVAR_GATILHOS_MUSE', gatilhos: atuais });
-    if (inpCmd) inpCmd.value = '';
-    if (inpAtalho) inpAtalho.value = '';
-    if (inpTexto) inpTexto.value = '';
     await carregarEstado();
   });
 

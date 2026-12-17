@@ -4,10 +4,6 @@
 // e ponte Side Panel com validação estrita de remetente (sender).
 
 import {
-  CHAVE_MUSE_APROVACOES_LOG,
-  CHAVE_MUSE_COTA_CACHE,
-  CHAVE_MUSE_GATILHOS,
-  CHAVE_MUSE_PASTAS,
   configParaPainel,
   criarArmazenamento,
   filtrarPreferenciasPainel,
@@ -15,8 +11,6 @@ import {
 import { criarClienteProtocolo, VERSAO_EXTENSAO } from './lib/protocolo.js';
 import { PRODUTO } from './lib/produto.js';
 import { criarExecutorAcoes } from './lib/acoes.js';
-import { gerarNonceExtensao, pareceConviteCripto, parsearEVerificarConvite } from './lib/convite.js';
-import { ehUrlMuse, URL_MUSE_INICIAL } from './lib/muse.js';
 import {
   citacaoParaPainel,
   formatarCitacaoParaEnvio,
@@ -396,33 +390,12 @@ export function criarControladorExtensao({
     notificarPainel();
   }
 
-  async function detectarUsoMuse(abas = []) {
-    const temAbaMuse = abas.some((a) => /^https:\/\/(?:[^/]+\.)?muse\.ai(?:\/|$)/i.test(String(a?.url || '')));
-    if (temAbaMuse) return true;
-    try {
-      const [cota, pastas, log, cfg] = await Promise.all([
-        typeof armazenamento.lerCotaMuseCache === 'function' ? armazenamento.lerCotaMuseCache() : null,
-        typeof armazenamento.lerPastasMuse === 'function' ? armazenamento.lerPastasMuse() : null,
-        typeof armazenamento.lerLogAprovacoesMuse === 'function' ? armazenamento.lerLogAprovacoesMuse() : null,
-        typeof armazenamento.lerConfig === 'function' ? armazenamento.lerConfig() : null,
-      ]);
-      const temCota = Boolean(cota && (Number.isFinite(Number(cota.percent_used)) || Number.isFinite(Number(cota.atualizado_em))));
-      const temPastas = Boolean(pastas && ((pastas.grupos && pastas.grupos.length > 0) || Object.keys(pastas.atribuicoes || {}).length > 0));
-      const temLog = Boolean(log && ((log.recentes && log.recentes.length > 0) || Number(log.hoje) > 0));
-      const temAuto = Boolean(cfg && (cfg.muse_auto_aprovar || (cfg.muse_aprovacao && cfg.muse_aprovacao !== 'perguntar')));
-      return temCota || temPastas || temLog || temAuto;
-    } catch {
-      return false;
-    }
-  }
-
   async function coletarPulso(esperaMs = 25_000) {
     let abasTotal = 0;
     let titulo = '';
     let url = '';
-    let abas = [];
     try {
-      abas = (await chromeApi.tabs.query({})) || [];
+      const abas = (await chromeApi.tabs.query({})) || [];
       abasTotal = abas.length;
       const ativa = abas.find((a) => a.active) || abas[0];
       if (ativa) {
@@ -432,14 +405,12 @@ export function criarControladorExtensao({
     } catch {
       // ignora em ambiente mínimo
     }
-    const museDetectado = await detectarUsoMuse(abas);
     return {
       versao: VERSAO_EXTENSAO,
       navegador: detectarNavegador(),
       abas_total: abasTotal,
       aba_ativa_titulo: titulo,
       aba_ativa_url: url,
-      muse_detectado: museDetectado,
       espera_ms: esperaMs,
     };
   }
@@ -627,42 +598,13 @@ export function criarControladorExtensao({
     }
   }
 
-  async function parear({ convite = '', urlBase = '', codigo = '', nome = '' }) {
-    let urlFinal = String(urlBase || '').trim();
-    let codFinal = String(codigo || '').trim();
-    let nomeFinal = String(nome || '').trim();
-    let chaveServ = '';
-
-    const brutoConvite =
-      typeof convite === 'string' && convite.trim()
-        ? convite.trim()
-        : pareceConviteCripto(codFinal)
-          ? codFinal
-          : '';
-    if (brutoConvite) {
-      const verif = await parsearEVerificarConvite(brutoConvite);
-      if (!verif.ok) {
-        return {
-          ok: false,
-          revogado: false,
-          erro: { status: 400, codigo: verif.codigo, mensagem: verif.erro },
-        };
-      }
-      urlFinal = verif.urlBase;
-      codFinal = verif.codigo;
-      chaveServ = verif.chaveServidorB64;
-      if (!nomeFinal && verif.nomeSugerido) nomeFinal = verif.nomeSugerido;
-    }
-
-    const nonceExtensao = gerarNonceExtensao();
+  async function parear({ urlBase, codigo, nome }) {
     const res = await protocolo.parear({
-      urlBase: urlFinal,
-      codigo: codFinal,
-      nome: nomeFinal,
+      urlBase,
+      codigo,
+      nome,
       versao: VERSAO_EXTENSAO,
       navegador: detectarNavegador(),
-      nonceExtensao,
-      chaveServidor: chaveServ || null,
     });
     if (!res.ok) {
       // Em /parear, 401 significa código inválido/expirado (revogado === false).
@@ -675,9 +617,8 @@ export function criarControladorExtensao({
     interromperPoll();
     const modoInicial = ['todas', 'grupo', 'aprovar'].includes(res.sessao?.modo) ? res.sessao.modo : 'todas';
     await armazenamento.salvarConfig({
-      url_base: urlFinal.replace(/\/+$/, ''),
+      url_base: urlBase.trim().replace(/\/+$/, ''),
       token: res.token,
-      chave_servidor: res.chave_servidor || chaveServ || '',
       sessao: res.sessao,
       modo: modoInicial,
       pausada: false,
@@ -692,31 +633,6 @@ export function criarControladorExtensao({
     if (autoPoll) iniciarLoopPoll().catch(() => {});
     // Nunca devolve o token cru nas respostas para o Side Panel.
     return { ok: true, sessao: res.sessao, reutilizou: res.reutilizou };
-  }
-
-  async function abrirMuse() {
-    try {
-      const abas = (await chromeApi.tabs.query({})) || [];
-      const existente = abas.find((t) => ehUrlMuse(t.url || ''));
-      if (existente?.id) {
-        await chromeApi.tabs.update(existente.id, { active: true });
-        if (typeof existente.windowId === 'number' && chromeApi.windows?.update) {
-          await chromeApi.windows.update(existente.windowId, { focused: true }).catch(() => {});
-        }
-        return { ok: true, tab_id: existente.id, reutilizada: true };
-      }
-      const nova = await chromeApi.tabs.create({ url: URL_MUSE_INICIAL, active: true });
-      await executor.garantirGrupoRoxo(nova.id);
-      return { ok: true, tab_id: nova.id, reutilizada: false };
-    } catch (err) {
-      return { ok: false, erro: { mensagem: String(err?.message || err || 'Não foi possível abrir a Muse AI.') } };
-    }
-  }
-
-  async function limparLogMuse() {
-    await armazenamento.limparLogAprovacoesMuse?.();
-    notificarPainel();
-    return { ok: true };
   }
 
   async function pausar() {
@@ -1013,12 +929,7 @@ export function criarControladorExtensao({
   async function obterEstadoCompleto() {
     const cfg = await armazenamento.lerConfig();
     const runtime = await armazenamento.lerEstadoSessao();
-    const cotaMuse = (await armazenamento.lerCotaMuseCache?.()) || null;
-    const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
-    const gatilhosMuse = (await armazenamento.lerGatilhosMuse?.()) || [];
-    const pastasMuse = (await armazenamento.lerPastasMuse?.()) || { grupos: [], atribuicoes: {} };
     let abaAtiva = null;
-    let abaMuse = null;
     let abasGrupo = 0;
     try {
       const abas = (await chromeApi.tabs.query({})) || [];
@@ -1026,7 +937,6 @@ export function criarControladorExtensao({
       if (ativa) {
         abaAtiva = { id: ativa.id, titulo: ativa.title || '', url: ativa.url || '' };
       }
-      abaMuse = abas.find((a) => ehUrlMuse(a.url || '')) || null;
       if (typeof runtime.grupo_id === 'number') {
         abasGrupo = abas.filter((a) => a.groupId === runtime.grupo_id).length;
       }
@@ -1039,22 +949,7 @@ export function criarControladorExtensao({
       citacao_selecionando: runtime.citacao_selecionando?.tab_id ? { tab_id: runtime.citacao_selecionando.tab_id } : null,
       citacao_pendente: citacaoParaPainel(runtime.citacao_pendente),
     };
-    return {
-      cfg: configParaPainel(cfg),
-      runtime: runtimePainel,
-      abaAtiva,
-      abasGrupo,
-      versao: VERSAO_EXTENSAO,
-      muse: {
-        aba_aberta: Boolean(abaMuse),
-        tab_id: abaMuse?.id ?? null,
-        cota: cotaMuse,
-        aprovacoes_hoje: logMuse.hoje || 0,
-        ultimas_aprovacoes: Array.isArray(logMuse.recentes) ? logMuse.recentes.slice(0, 10) : [],
-        gatilhos: gatilhosMuse,
-        pastas: pastasMuse,
-      },
-    };
+    return { cfg: configParaPainel(cfg), runtime: runtimePainel, abaAtiva, abasGrupo, versao: VERSAO_EXTENSAO };
   }
 
   async function tratarMensagem(msg, sender) {
@@ -1113,20 +1008,6 @@ export function criarControladorExtensao({
         return comandarCitacao(String(msg.comando || ''));
       case 'ORQ_CITAR_DESCARTAR':
         return descartarCitacao();
-      case 'ORQ_ABRIR_MUSE':
-        return abrirMuse();
-      case 'ORQ_LIMPAR_LOG_MUSE':
-        return limparLogMuse();
-      case 'ORQ_SALVAR_GATILHOS_MUSE': {
-        const gatilhos = await armazenamento.salvarGatilhosMuse(msg.gatilhos);
-        notificarPainel();
-        return { ok: true, gatilhos };
-      }
-      case 'ORQ_SALVAR_PASTAS_MUSE': {
-        const pastas = await armazenamento.salvarPastasMuse(msg.pastas);
-        notificarPainel();
-        return { ok: true, pastas };
-      }
       case 'ORQ_CITACAO_RESULTADO':
       case 'ORQ_CITACAO_CANCELADA':
         if (aut.origem !== 'aba') {
@@ -1180,18 +1061,6 @@ export function criarControladorExtensao({
           }
         })
         .catch(() => {});
-    });
-
-    chromeApi.storage?.onChanged?.addListener?.((alteracoes, area) => {
-      if (
-        area === 'local' &&
-        (alteracoes?.[CHAVE_MUSE_APROVACOES_LOG] ||
-          alteracoes?.[CHAVE_MUSE_COTA_CACHE] ||
-          alteracoes?.[CHAVE_MUSE_GATILHOS] ||
-          alteracoes?.[CHAVE_MUSE_PASTAS])
-      ) {
-        notificarPainel();
-      }
     });
 
     chromeApi.alarms?.create?.(ALARME_PULSO, { periodInMinutes: 1 });

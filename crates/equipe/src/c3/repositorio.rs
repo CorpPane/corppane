@@ -3006,159 +3006,6 @@ impl RepositorioC3 {
         })
     }
 
-    /// Pré-valida toda a edição combinada da ficha (`C3-19.3` / `C3-17.3`) antes da prova Nível 3,
-    /// incluindo auto-alteração, último admin, combinação papel/escopo e imutabilidade/conflito de e-mail.
-    pub async fn prevalidar_edicao_ficha_pessoa(
-        &self,
-        ator_pessoa: &str,
-        alvo_pessoa: &str,
-        novo_email: Option<&str>,
-        novo_papel: Option<PapelContaS4>,
-    ) -> Result<ContaAuthRegistro, ErroC3> {
-        let ator_norm = normalizar_pessoa(ator_pessoa)?;
-        let alvo_norm = normalizar_pessoa(alvo_pessoa)?;
-        let mut conn = self
-            .nucleo
-            .acquire()
-            .await
-            .map_err(|e| mapear_erro_sqlite(e, "prevalidar_edicao_ficha.acquire"))?;
-        preparar_pragmas_conexao(&mut conn).await?;
-        let (atual, _, _) =
-            validar_edicao_ficha_conn(&mut conn, &ator_norm, &alvo_norm, novo_email, novo_papel)
-                .await?;
-        Ok(atual)
-    }
-
-    /// Aplica e-mail provisório, nome, papel e acessos a apps de `alvo_pessoa` numa única transação
-    /// `BEGIN IMMEDIATE` (`C3-19.3` / `C3-17.3`), devolvendo `(conta, papel_alterado, apps_revogados)`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn editar_ficha_pessoa(
-        &self,
-        ator_pessoa: &str,
-        alvo_pessoa: &str,
-        novo_email: Option<&str>,
-        novo_nome: Option<&str>,
-        novo_papel: Option<PapelContaS4>,
-        novos_apps: Option<&[(String, String)]>,
-        agora_s: i64,
-    ) -> Result<(ContaAuthRegistro, bool, Vec<String>), ErroC3> {
-        validar_timestamp_nao_negativo(agora_s)?;
-        let ator_norm = normalizar_pessoa(ator_pessoa)?;
-        let alvo_norm = normalizar_pessoa(alvo_pessoa)?;
-        let nome_slice = novo_nome.map(str::trim);
-        if let Some(n) = nome_slice
-            && n.is_empty()
-        {
-            return Err(ErroC3::invalido("nome.vazio", "Nome não pode ser vazio."));
-        }
-
-        tx_imediata_c3!(&self.nucleo, "editar_ficha_pessoa", |tx| {
-            let (atual, email_validado, papel_mudou) =
-                validar_edicao_ficha_conn(&mut *tx, &ator_norm, &alvo_norm, novo_email, novo_papel)
-                    .await?;
-
-            let email_final = email_validado.as_deref().unwrap_or(&atual.email);
-            let nome_final = nome_slice.unwrap_or(&atual.nome);
-            let papel_final = papel_mudou.unwrap_or(atual.papel);
-
-            if papel_mudou.is_some() {
-                sqlx::query(
-                    "UPDATE auth_contas \
-                     SET email = ?1, nome = ?2, papel = ?3, \
-                         versao_seguranca = versao_seguranca + 1, atualizado_em = ?4 \
-                     WHERE pessoa = ?5",
-                )
-                .bind(email_final)
-                .bind(nome_final)
-                .bind(papel_para_str(papel_final))
-                .bind(agora_s)
-                .bind(&alvo_norm)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| mapear_erro_sqlite(e, "editar_ficha_pessoa.update_papel"))?;
-
-                let _ =
-                    revogar_credenciais_da_pessoa_tx(&mut *tx, &alvo_norm, None, agora_s).await?;
-            } else if email_validado.is_some() || nome_slice.is_some() {
-                sqlx::query(
-                    "UPDATE auth_contas \
-                     SET email = ?1, nome = ?2, atualizado_em = ?3 \
-                     WHERE pessoa = ?4",
-                )
-                .bind(email_final)
-                .bind(nome_final)
-                .bind(agora_s)
-                .bind(&alvo_norm)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| mapear_erro_sqlite(e, "editar_ficha_pessoa.update"))?;
-            }
-
-            let mut apps_revogados = Vec::new();
-            if let Some(apps) = novos_apps {
-                let atuais: Vec<String> = sqlx::query_scalar(
-                    "SELECT app_slug FROM pessoas_apps_acesso \
-                     WHERE pessoa = ?1 AND papel_app != 'sem_acesso' \
-                     ORDER BY app_slug ASC",
-                )
-                .bind(&alvo_norm)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| mapear_erro_sqlite(e, "editar_ficha_pessoa.listar_apps"))?;
-
-                let novos_ativos: HashSet<String> = apps
-                    .iter()
-                    .filter(|(_, p)| p.trim() != "sem_acesso")
-                    .map(|(s, _)| s.trim().to_ascii_lowercase())
-                    .collect();
-
-                for (app_slug, papel_app) in apps {
-                    let slug = app_slug.trim().to_ascii_lowercase();
-                    sqlx::query(
-                        "INSERT INTO pessoas_apps_acesso (pessoa, app_slug, papel_app, concedido_por, concedido_em, atualizado_em) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
-                         ON CONFLICT(pessoa, app_slug) DO UPDATE SET \
-                            papel_app = excluded.papel_app, \
-                            atualizado_em = excluded.atualizado_em",
-                    )
-                    .bind(&alvo_norm)
-                    .bind(&slug)
-                    .bind(papel_app.trim())
-                    .bind(&ator_norm)
-                    .bind(agora_s)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| mapear_erro_sqlite(e, "editar_ficha_pessoa.upsert_app"))?;
-                }
-
-                for antigo in atuais.into_iter().filter(|s| !novos_ativos.contains(s)) {
-                    sqlx::query(
-                        "INSERT INTO pessoas_apps_acesso (pessoa, app_slug, papel_app, concedido_por, concedido_em, atualizado_em) \
-                         VALUES (?1, ?2, 'sem_acesso', ?3, ?4, ?4) \
-                         ON CONFLICT(pessoa, app_slug) DO UPDATE SET \
-                            papel_app = excluded.papel_app, \
-                            atualizado_em = excluded.atualizado_em",
-                    )
-                    .bind(&alvo_norm)
-                    .bind(&antigo)
-                    .bind(&ator_norm)
-                    .bind(agora_s)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| mapear_erro_sqlite(e, "editar_ficha_pessoa.revogar_app"))?;
-                    apps_revogados.push(antigo);
-                }
-            }
-
-            let atualizada = carregar_conta_tx(&mut *tx, &alvo_norm)
-                .await?
-                .ok_or_else(|| {
-                    ErroC3::indisponivel("conta.leitura_falhou", "Falha ao reler conta.")
-                })?;
-            Ok((atualizada, papel_mudou.is_some(), apps_revogados))
-        })
-    }
-
     // ---------------------------------------------------------------------
     // 3. Convites (`auth_convites`, só SHA-256 + CAS atômico)
     // ---------------------------------------------------------------------
@@ -7466,11 +7313,6 @@ impl RepositorioC3 {
         })?;
         let alvo_limpo = sanitizar_texto_sem_segredos(&entrada.alvo);
 
-        let em_ms = if entrada.em < 100_000_000_000 {
-            entrada.em.saturating_mul(1_000)
-        } else {
-            entrada.em
-        };
         tx_imediata_c3!(pool_ev, "registrar_auditoria", |tx| {
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
@@ -7482,7 +7324,7 @@ impl RepositorioC3 {
             .bind(entrada.acao.trim())
             .bind(&alvo_limpo)
             .bind(&detalhe_json)
-            .bind(em_ms)
+            .bind(entrada.em)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| mapear_erro_sqlite(e, "registrar_auditoria.insert"))?;
@@ -8083,67 +7925,6 @@ async fn carregar_conta_tx(
         .await
         .map_err(|e| mapear_erro_sqlite(e, "carregar_conta"))?;
     row.map(ContaAuthRegistro::try_from).transpose()
-}
-
-async fn validar_edicao_ficha_conn(
-    conn: &mut SqliteConnection,
-    ator_norm: &str,
-    alvo_norm: &str,
-    novo_email: Option<&str>,
-    novo_papel: Option<PapelContaS4>,
-) -> Result<(ContaAuthRegistro, Option<String>, Option<PapelContaS4>), ErroC3> {
-    let atual = carregar_conta_tx(conn, alvo_norm)
-        .await?
-        .ok_or_else(|| ErroC3::nao_encontrado("conta.nao_encontrada", "Conta não encontrada."))?;
-
-    let papel_mudou = novo_papel.filter(|p| *p != atual.papel);
-    if let Some(papel) = papel_mudou {
-        let total_admins = contar_admins_ativos_tx(conn).await?;
-        validar_alteracao_papel_ou_estado(
-            ator_norm,
-            alvo_norm,
-            atual.papel,
-            atual.estado,
-            papel,
-            atual.estado,
-            total_admins,
-        )?;
-        validar_combinacao_papel_escopo(papel, atual.escopo_acesso)?;
-    }
-
-    let email_validado = if let Some(email) = novo_email {
-        let areas_qtd: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM areas_membros WHERE pessoa = ?1")
-                .bind(alvo_norm)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|e| mapear_erro_sqlite(e, "editar_ficha.areas_qtd"))?;
-        let resumo = ContaResumoEmail {
-            pessoa: atual.pessoa.clone(),
-            email: atual.email.clone(),
-            estado: atual.estado,
-            tem_senha: atual.senha_hash.is_some(),
-            areas_vinculadas: usize::try_from(areas_qtd).unwrap_or(0),
-        };
-        let email_limpo = validar_email(email)?;
-        let conflito_qtd: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM auth_contas WHERE lower(email) = ?1 AND pessoa != ?2",
-        )
-        .bind(&email_limpo)
-        .bind(alvo_norm)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| mapear_erro_sqlite(e, "editar_ficha.conflito"))?;
-        Some(validar_edicao_email_conta(
-            &resumo,
-            &email_limpo,
-            conflito_qtd > 0,
-        )?)
-    } else {
-        None
-    };
-
-    Ok((atual, email_validado, papel_mudou))
 }
 
 /// Linhas de `areas_membros` da área (em ordem de `pessoa`) e a [`etag_membros_area`] delas,

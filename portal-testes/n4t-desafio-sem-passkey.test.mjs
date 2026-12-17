@@ -109,8 +109,7 @@ describe('Nível 3 sem Passkey por configuração (dúvida #2380)', () => {
       assert.equal(sessaoAceita('admin_nivel3', ['passkey', 'sessao']), true);
       assert.equal(sessaoAceita('admin_nivel3', ['passkey']), false);
       assert.equal(sessaoAceita('admin_nivel3', undefined), false);
-      assert.equal(sessaoAceita('titular_reauth', ['passkey', 'sessao']), true, 'aceita no titular quando o servidor anuncia sessao');
-      assert.equal(sessaoAceita('titular_reauth', ['passkey']), false, 'recusa no titular quando o servidor não anuncia sessao');
+      assert.equal(sessaoAceita('titular_reauth', ['passkey', 'sessao']), false, 'nunca no titular');
       // O objeto de sempre não muda (o n4t-unidade compara ele inteiro).
       assert.deepEqual(metodosDoDesafio('admin_nivel3', ['passkey', 'sessao']), { passkey: true, senha: false, aparelho: false });
     });

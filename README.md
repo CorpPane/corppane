@@ -91,10 +91,8 @@ Motor numa máquina de verdade: `docs/instalar.md`. Servidor: `docs/servico.md`.
 
 | Arquivo | Assunto |
 |---|---|
-| `ONBOARDING-IA.md` | **Onboarding guiado por IA** — mande apenas este repositório para uma IA instalar tudo passo a passo (local, VPS, Cloudflare Access/Worker, nós, cofres, MCP e Biblioteca) |
-| `docs/biblioteca-apps-plugins.md` | **Biblioteca pública** (`catalogo/biblioteca.json`): Apps isolados vs Plugins do núcleo com revisão obrigatória por IA |
 | `docs/instalar.md` | instalar o motor num nó |
-| `docs/servico.md` | o servidor e sua configuração (incluindo cofres externos Proton Pass, 1Password, LastPass e Bitwarden, MCP externo com `orq_muse` e `/api/v1/config/atualizacoes/aplicar`) |
+| `docs/servico.md` | o servidor e sua configuração |
 | `docs/contrato.md`, `docs/contrato.schema.json` | contrato motor ↔ servidor, versão 1 |
 | `docs/api-v1.schema.json` | API `/api/v1` (gerado por `scripts/esquema-api-v1.mjs`) |
 | `docs/agentes.md` | agentes suportados pela tabela |

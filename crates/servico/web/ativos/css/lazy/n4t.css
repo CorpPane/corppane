@@ -7,8 +7,6 @@
 .n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; }
 .n4t-cab-txt h2, .n4t-cab h2 { margin: 0; }
 .n4t-sub { font-size: var(--t-corpo); margin: 6px 0 8px; }
-/* #104672: título da seção com ação à direita (Ocultar e-mails em Minhas contas). */
-.n4t-sub-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-width: 0; }
 .n4t-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; min-width: 0; }
 .n4t-grade > * { min-width: 0; }
 .n4t-linha { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
@@ -72,40 +70,12 @@
 .n4t-uso progress[data-faixa="atencao"]::-moz-progress-bar { background: var(--vez-led); }
 .n4t-uso progress[data-faixa="critico"]::-webkit-progress-value { background: var(--erro); }
 .n4t-uso progress[data-faixa="critico"]::-moz-progress-bar { background: var(--erro); }
-.n4t-grupos { display: grid; gap: 0; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); overflow: hidden; }
-.n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; }
-.n4t-grupo + .n4t-grupo { border-top: 1px solid var(--linha); }
-.n4t-contas-bloco { display: grid; gap: 0; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); padding: 12px; }
-.n4t-contas-grupo { display: grid; gap: 10px; }
-.n4t-contas-grupo + .n4t-contas-grupo { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--linha); }
-.n4t-contas-sep { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.n4t-grupos { display: grid; gap: 10px; }
+.n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); }
 .n4t-grupo-tit { display: flex; gap: 8px; align-items: center; }
-/* #104674: janela de uso compacta (rótulo, volta e % numa linha, a barra logo abaixo) e trilho à vista
-   no fundo do grupo, que é o mesmo --realce do <progress>. */
-.n4t-uso-compacto { gap: 3px; }
-.n4t-uso-compacto .n4t-uso-cab { flex-wrap: wrap; justify-content: flex-start; gap: 0 8px; }
-.n4t-uso-compacto .n4t-uso-det { color: var(--apagado); }
-.n4t-uso-compacto .n4t-uso-cab .num { margin-left: auto; }
-.n4t-grupo .n4t-uso progress { background: var(--linha); }
-.n4t-grupo .n4t-uso progress::-webkit-progress-bar { background: var(--linha); }
 
 /* ---------- Cartões e itens ---------- */
 .n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; }
-/* #104674: o cartão mais baixo da linha não espalha as linhas (nem as janelas de uso) pela altura. */
-.n4t-conta { align-content: start; }
-.n4t-conta-nome { display: inline-flex; align-items: center; gap: 2px; min-width: 0; margin-right: auto; }
-.n4t-conta-nome > strong { min-width: 0; overflow-wrap: anywhere; }
-/* Os selos quebram juntos: sem espaço ao lado do nome, descem inteiros para a linha de baixo. */
-.n4t-conta-selos { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-.n4t-conta-renomear, .n4t-conta-conferir { margin-block: -4px; color: var(--texto-2); }
-.n4t-conta-renomear { opacity: 0; transition: opacity var(--dur) var(--desliza); }
-.n4t-conta-nome:hover .n4t-conta-renomear, .n4t-conta-renomear:focus-visible { opacity: 1; }
-.n4t-grupo-tit .n4t-conta-conferir { margin-left: auto; }
-.n4t-conta-conferir[aria-busy="true"] svg { animation: n4tGirar .9s linear infinite; }
-@keyframes n4tGirar { to { transform: rotate(360deg); } }
-@media (hover: none), (pointer: coarse) {
-  .n4t-conta-renomear { opacity: 1; }
-}
 .n4t-app-ic { width: 28px; height: 28px; border-radius: var(--raio-1); flex: none; }
 .n4t-perfil { display: inline-flex; gap: 4px; align-items: center; margin-right: 8px; }
 .n4t-ini { display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--marca-suave); color: var(--marca-texto); font-weight: 700; font-size: var(--t-apoio); flex: none; }
@@ -195,12 +165,9 @@
 .n4t-relato { display: grid; gap: 10px; min-width: 0; }
 
 /* ---------- Diálogos ---------- */
-dialog.n4t-dlg .dlg { width: 100%; grid-template-columns: minmax(0, 1fr); }
-dialog.n4t-dlg-largo { width: min(860px, calc(100vw - 24px)); }
-dialog.n4t-dlg-largo .dlg { width: 100%; grid-template-columns: minmax(0, 1fr); }
-dialog.n4t-dlg .form-grade { grid-template-columns: minmax(0, 1fr); min-width: 0; }
-dialog.n4t-dlg .acoes { flex-wrap: wrap; }
-.n4t-secao, [data-mcp-externo] { min-width: 0; max-width: 100%; }
+dialog.n4t-dlg .dlg { width: min(560px, calc(100vw - 24px)); }
+dialog.n4t-dlg-largo .dlg { width: min(860px, calc(100vw - 24px)); }
+dialog.n4t-dlg .form-grade { min-width: 0; }
 
 /* ---------- Contadores nas sub-abas ---------- */
 .n4t-cont { margin-left: 6px; display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--vez); color: var(--vez-sobre); font-size: 13px; font-weight: 700; }
@@ -223,17 +190,15 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
   .n4t-faixa-rede .botao { flex: 1 1 140px; }
 }
 @media (max-width: 720px), (pointer: coarse) {
-  .n4t-seg-op, .n4t-switch, .cfg-passo, .n4t-faixa-rede .botao, .n4t-faixa-cota .botao, .n4t-faixa-login-cli .botao { min-height: 44px; }
-  .n4t-check { min-height: 44px; align-items: center; }
+  .n4t-seg-op, .n4t-switch, .cfg-passo { min-height: 40px; }
+  .n4t-check { min-height: 40px; align-items: center; }
   .n4t-check input { margin-top: 0; }
-  /* Mobile: todo alvo das vistas N4 com 44×44 no mínimo. */
-  :is(#vista-apps, #vista-conexoes, #vista-config) :is(button, select, [role="switch"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"])) { min-height: 44px; min-width: 44px; }
-  :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+  /* Mobile item 2 / W-4: todo alvo das vistas N4 com 40×40 no mínimo. */
+  :is(#vista-apps, #vista-conexoes, #vista-config) :is(button, select, [role="switch"], [role="radio"], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"])) { min-height: 40px; min-width: 40px; }
+  :is(#vista-apps, #vista-conexoes, #vista-config) a[href] { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .n4t-switch-trilho, .n4t-switch-bola, .n4t-conta-renomear { transition: none; }
-  .n4t-conta-conferir[aria-busy="true"] svg { animation: none; }
-  .n4t-conta-conferir[aria-busy="true"] { opacity: .55; }
+  .n4t-switch-trilho, .n4t-switch-bola { transition: none; }
 }
 
 /* Consumo do N3-B embutido em Agentes (W-69): não alarga a coluna no celular. */
@@ -244,22 +209,3 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
 .n4t-fora-onda { display: inline-flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 .n4t-fora-onda .botao:disabled { cursor: not-allowed; opacity: .55; }
 .n4t-fora-onda-motivo { font-size: var(--t-apoio); color: var(--texto-2); }
-
-/* ---------- Rede e borda (layout minimalista e responsivo) ---------- */
-.n4t-rede-resumo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 8px; align-items: stretch; }
-.n4t-rede-resumo .n4t-resumo-item { min-width: 0; align-content: start; gap: 4px; }
-.n4t-rede-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 14px; min-width: 0; }
-.n4t-rede-grid > * { min-width: 0; }
-.n4t-rede-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 10px 12px; min-width: 0; align-items: end; }
-.n4t-rede-barra-filtros { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
-.n4t-rede-barra-filtros .campo { flex: 1 1 200px; min-width: 0; }
-.n4t-rede-soma { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); font-size: var(--t-apoio); }
-.n4t-rede-soma[data-estado="erro"] { border-color: var(--erro); color: var(--erro); }
-.n4t-borda-alvo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px 12px; min-width: 0; }
-.n4t-borda-alvo[hidden] { display: none; }
-.n4t-plano { display: grid; gap: 8px; margin: 0; padding-left: 22px; }
-.n4t-plano li { line-height: 1.45; }
-@media (max-width: 640px) {
-  .n4t-rede-grid, .n4t-rede-form-grid, .n4t-borda-alvo { grid-template-columns: minmax(0, 1fr); }
-  .n4t-rede-barra-filtros .campo { flex-basis: 100%; }
-}

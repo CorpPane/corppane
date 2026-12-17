@@ -295,20 +295,9 @@ pub enum EscalaKaggle {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FonteBoardKaggle {
     pub slug: &'static str,
-    pub titulo: &'static str,
     pub task: Option<&'static str>,
     pub peso: f64,
     pub escala: EscalaKaggle,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FonteBenchmarkInfo {
-    pub slug: String,
-    pub titulo: String,
-    pub url: String,
-    pub peso: f64,
-    pub escala: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -951,39 +940,12 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
         ),
         cm(
             "codex",
-            "gpt-6.3-astra",
-            "GPT-6.3 Astra (Codex)",
-            "persistent",
-            Some(63.5),
-            Some(4.0),
-            Some(16.0),
-        ),
-        cm(
-            "codex",
-            "gpt-6.2-astra",
-            "GPT-6.2 Astra (Codex)",
-            "xhigh",
-            Some(61.0),
-            Some(3.0),
-            Some(12.0),
-        ),
-        cm(
-            "codex",
-            "gpt-6.1-sol",
-            "GPT-6.1 Sol (Codex)",
-            "max",
-            Some(58.0),
-            Some(2.5),
-            Some(10.0),
-        ),
-        cm(
-            "codex",
             "gpt-6-astra",
             "GPT-6 Astra (Codex)",
             "max",
             Some(56.9),
-            Some(3.0),
-            Some(15.0),
+            None,
+            None,
         ),
         cm(
             "codex",
@@ -991,8 +953,8 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "GPT-6.2 Sol (Codex)",
             "xhigh",
             Some(55.7),
-            Some(2.5),
-            Some(10.0),
+            None,
+            None,
         ),
         cm(
             "deepseek",
@@ -1666,7 +1628,7 @@ pub fn resolver_modelo(
     }
 }
 
-/// Orquestrador #104670: os agentes em que a abertura acha conta. É o critério de
+/// Orquestrador 0: os agentes em que a abertura acha conta. É o critério de
 /// `modulo_contas_ativo_para_provedor` (serviço), lido de uma vez para todos os agentes: conta
 /// de verdade (fora a semente `sem_conta`), regra ou padrão de alguém. Com agente fora deste
 /// conjunto o servidor manda `sessao.abrir` sem perfil e o motor recusa ("Sem conta disponível
@@ -1683,7 +1645,7 @@ pub async fn agentes_com_conta(pool: &SqlitePool) -> HashSet<String> {
     lidos.unwrap_or_default().into_iter().collect()
 }
 
-/// Orquestrador #104670: os agentes candidatos deste funcionário (ranking da especialidade,
+/// Orquestrador 0: os agentes candidatos deste funcionário (ranking da especialidade,
 /// padrão e fallback dele) que não têm conta, para entrarem em `limitados` do
 /// [`resolver_modelo`]: a conversa nasce no próximo candidato com conta em vez de falhar na
 /// abertura. Só devolve algo quando pelo menos um candidato tem conta: sem nenhum (instalação
@@ -1718,7 +1680,7 @@ pub fn harness_sem_conta(
         .collect()
 }
 
-/// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador #1636; mesma regra de
+/// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador; mesma regra de
 /// `claudeNoAntigravity` em `lib/benchmarks.ts`): só a mesma linha (Opus ou Sonnet), na versão mais nova que a conta
 /// tem; sem retrato do Antigravity, o id de hoje; conta sem Claude, nada.
 pub fn claude_no_antigravity(op: &OpcoesAgentes, modelo_claude: &str) -> Option<String> {
@@ -1948,24 +1910,6 @@ fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static st
     if contem_seq(&["grok", "4", "7"]) {
         return Some(("grok", "grok-4.7", "high"));
     }
-    if contem_seq(&["gpt", "6.3", "astra"]) || contem_seq(&["gpt-6.3-astra"]) {
-        return Some(("codex", "gpt-6.3-astra", "persistent"));
-    }
-    if contem_seq(&["gpt", "6.2", "astra"]) || contem_seq(&["gpt-6.2-astra"]) {
-        return Some(("codex", "gpt-6.2-astra", "xhigh"));
-    }
-    if contem_seq(&["gpt", "6.2", "sol"]) || contem_seq(&["gpt-6.2-sol"]) {
-        return Some(("codex", "gpt-6.2-sol", "xhigh"));
-    }
-    if contem_seq(&["gpt", "6.1", "sol"]) || contem_seq(&["gpt-6.1-sol"]) {
-        return Some(("codex", "gpt-6.1-sol", "max"));
-    }
-    if (contem_seq(&["gpt", "6", "astra"]) || contem_seq(&["gpt-6-astra"]))
-        && !low.contains("6.2")
-        && !low.contains("6.3")
-    {
-        return Some(("codex", "gpt-6-astra", "max"));
-    }
     None
 }
 
@@ -2041,68 +1985,35 @@ pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<E
 const KAGGLE_FRONTEND_UI: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "swe-bench/swe-bench-multimodal",
-        titulo: "SWE-bench Multimodal",
         task: None,
-        peso: 0.35,
+        peso: 0.60,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "kaggle/landing-page-arena",
-        titulo: "Landing Page Arena",
         task: None,
-        peso: 0.30,
+        peso: 0.40,
         escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "kaggle/svg-arena",
-        titulo: "SVG Arena",
-        task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "google/facts-multimodal",
-        titulo: "FACTS Multimodal",
-        task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Razao,
     },
 ];
 
 const KAGGLE_ARQUITETURA: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "scale-ai/swebenchpro-v2-leaderboard",
-        titulo: "SWE-bench Pro HARD-51",
         task: Some("HARD-51"),
-        peso: 0.30,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "swe-bench/swe-bench-verified",
-        titulo: "SWE-bench Verified",
-        task: None,
-        peso: 0.20,
+        peso: 0.50,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "kaggle/yc-bench",
-        titulo: "YC-Bench",
         task: None,
-        peso: 0.20,
+        peso: 0.30,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "open-benchmarks/scicode",
-        titulo: "SciCode",
         task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "open-benchmarks/gpqa",
-        titulo: "GPQA Diamond",
-        task: None,
-        peso: 0.15,
+        peso: 0.20,
         escala: EscalaKaggle::Razao,
     },
 ];
@@ -2110,37 +2021,20 @@ const KAGGLE_ARQUITETURA: &[FonteBoardKaggle] = &[
 const KAGGLE_BACKEND_SQL: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "scale-ai/swebenchpro-v2-leaderboard",
-        titulo: "SWE-bench Pro HARD-51",
         task: Some("HARD-51"),
-        peso: 0.35,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "swe-bench/swe-bench-verified",
-        titulo: "SWE-bench Verified",
-        task: None,
-        peso: 0.20,
+        peso: 0.55,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "openclaw-foundation/shellbench",
-        titulo: "ShellBench",
         task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "open-benchmarks/livecodebench",
-        titulo: "LiveCodeBench V6",
-        task: Some("LiveCodeBench V6"),
-        peso: 0.15,
+        peso: 0.25,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "open-benchmarks/scicode",
-        titulo: "SciCode",
         task: None,
-        peso: 0.10,
+        peso: 0.20,
         escala: EscalaKaggle::Razao,
     },
 ];
@@ -2148,30 +2042,14 @@ const KAGGLE_BACKEND_SQL: &[FonteBoardKaggle] = &[
 const KAGGLE_REVISAO_CROSS: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "scale-ai/swebenchpro-v2-leaderboard",
-        titulo: "SWE-bench Pro HARD-51",
         task: Some("HARD-51"),
-        peso: 0.30,
+        peso: 0.50,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "deepmind/hfe",
-        titulo: "DeepMind HFE",
         task: None,
-        peso: 0.30,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "swe-bench/swe-bench-verified",
-        titulo: "SWE-bench Verified",
-        task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "google/facts-grounding",
-        titulo: "FACTS Grounding",
-        task: None,
-        peso: 0.20,
+        peso: 0.50,
         escala: EscalaKaggle::Razao,
     },
 ];
@@ -2179,130 +2057,71 @@ const KAGGLE_REVISAO_CROSS: &[FonteBoardKaggle] = &[
 const KAGGLE_COPY_CONTEUDO: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "jobbench/jobbench-v1",
-        titulo: "JobBench v1",
         task: None,
-        peso: 0.45,
+        peso: 0.60,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "kaggle/eli5-arena",
-        titulo: "ELI5 Arena",
         task: None,
         peso: 0.20,
         escala: EscalaKaggle::Elo,
     },
     FonteBoardKaggle {
         slug: "kaggle/corp-speak-arena",
-        titulo: "Corp-Speak Arena",
-        task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "google/facts-parametric",
-        titulo: "FACTS Parametric",
         task: None,
         peso: 0.20,
-        escala: EscalaKaggle::Razao,
+        escala: EscalaKaggle::Elo,
     },
 ];
 
 const KAGGLE_MIDIA_VIDEO: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "heygen/code2video-arena",
-        titulo: "Code2Video Arena",
         task: None,
-        peso: 0.35,
+        peso: 0.50,
         escala: EscalaKaggle::Elo,
     },
     FonteBoardKaggle {
         slug: "kaggle/animated-story-arena",
-        titulo: "Animated Story Arena",
         task: None,
-        peso: 0.30,
+        peso: 0.50,
         escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "kaggle/svg-arena",
-        titulo: "SVG Arena",
-        task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "google/facts-multimodal",
-        titulo: "FACTS Multimodal",
-        task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Razao,
     },
 ];
 
 const KAGGLE_PESQUISA: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
-        slug: "openai/browsecomp",
-        titulo: "BrowseComp",
-        task: None,
-        peso: 0.25,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "google/facts-search",
-        titulo: "FACTS Search",
-        task: None,
-        peso: 0.25,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
         slug: "google/facts",
-        titulo: "Google FACTS",
         task: None,
-        peso: 0.20,
+        peso: 0.60,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "quadrillion-ai/qualsbench",
-        titulo: "QualsBench",
         task: None,
-        peso: 0.15,
+        peso: 0.40,
         escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "openai/simpleqa",
-        titulo: "SimpleQA",
-        task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Razao,
     },
 ];
 
 const KAGGLE_TRIAGEM: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "zapier/automationbench-1-5",
-        titulo: "AutomationBench 1.5",
         task: None,
-        peso: 0.35,
+        peso: 0.40,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "scale-ai/mcp-atlas",
-        titulo: "MCP Atlas",
         task: None,
-        peso: 0.35,
+        peso: 0.40,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "kaggle/osworld-2-1",
-        titulo: "OSWorld 2.1",
         task: None,
-        peso: 0.15,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "open-benchmarks/math-500",
-        titulo: "MATH-500",
-        task: None,
-        peso: 0.15,
+        peso: 0.20,
         escala: EscalaKaggle::Razao,
     },
 ];
@@ -2310,58 +2129,23 @@ const KAGGLE_TRIAGEM: &[FonteBoardKaggle] = &[
 const KAGGLE_GERAL: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "jobbench/jobbench-v1",
-        titulo: "JobBench v1",
         task: None,
-        peso: 0.25,
+        peso: 0.40,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "kaggle/yc-bench",
-        titulo: "YC-Bench",
         task: None,
-        peso: 0.20,
+        peso: 0.30,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "deepmind/hfe",
-        titulo: "DeepMind HFE",
         task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Razao,
-    },
-    FonteBoardKaggle {
-        slug: "kaggle/game-arena",
-        titulo: "Game Arena",
-        task: None,
-        peso: 0.20,
-        escala: EscalaKaggle::Elo,
-    },
-    FonteBoardKaggle {
-        slug: "open-benchmarks/mmlu-pro",
-        titulo: "MMLU-Pro",
-        task: None,
-        peso: 0.15,
+        peso: 0.30,
         escala: EscalaKaggle::Razao,
     },
 ];
-
-pub fn fontes_benchmarks_especialidade(esp: &str) -> Vec<FonteBenchmarkInfo> {
-    boards_kaggle_especialidade(esp)
-        .iter()
-        .map(|b| FonteBenchmarkInfo {
-            slug: b.slug.to_owned(),
-            titulo: b.titulo.to_owned(),
-            url: format!("https://www.kaggle.com/benchmarks/{}", b.slug),
-            peso: b.peso,
-            escala: match b.escala {
-                EscalaKaggle::Elo => "elo",
-                EscalaKaggle::Razao => "razao",
-                EscalaKaggle::Percentual => "percentual",
-            }
-            .to_owned(),
-        })
-        .collect()
-}
 
 pub fn boards_kaggle_especialidade(esp: &str) -> &'static [FonteBoardKaggle] {
     match esp {
@@ -2398,7 +2182,7 @@ fn esforco_do_nome_kaggle(cfg: &str, padrao: &str) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    for nivel in ["persistent", "max", "xhigh", "high", "medium", "low"] {
+    for nivel in ["max", "xhigh", "high", "medium", "low"] {
         if tokens.iter().any(|t| t == nivel) {
             return nivel.to_owned();
         }
@@ -2459,17 +2243,8 @@ pub fn mapear_nome_kaggle(
     if low.contains("grok") && (low.contains("4.7") || low.contains("4-7")) {
         return Some(("grok", "grok-4.7", "high"));
     }
-    if low.contains("gpt-6.3-astra") || low.contains("gpt-6.3 astra") {
-        return Some(("codex", "gpt-6.3-astra", "persistent"));
-    }
-    if low.contains("gpt-6.2-astra") || low.contains("gpt-6.2 astra") {
-        return Some(("codex", "gpt-6.2-astra", "xhigh"));
-    }
     if low.contains("gpt-6.2-sol") || low.contains("gpt-6.2 sol") {
         return Some(("codex", "gpt-6.2-sol", "xhigh"));
-    }
-    if low.contains("gpt-6.1-sol") || low.contains("gpt-6.1 sol") {
-        return Some(("codex", "gpt-6.1-sol", "max"));
     }
     if low.contains("gpt-6-astra") || low.contains("gpt-6 astra") {
         return Some(("codex", "gpt-6-astra", "max"));
@@ -3063,8 +2838,8 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
 
         // Agrega notas do Kaggle para esta especialidade
         let boards_esp = boards_kaggle_especialidade(&esp);
-        // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada, titulos)
-        type AcumKaggle = (f64, f64, f64, f64, usize, EntradaKaggle, Vec<&'static str>);
+        // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada)
+        type AcumKaggle = (f64, f64, f64, f64, usize, EntradaKaggle);
         let mut acum: HashMap<(String, String), AcumKaggle> = HashMap::new();
 
         for b in boards_esp {
@@ -3078,7 +2853,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 modelos_mapeados_globais.insert(par.clone());
                 let entry = acum
                     .entry(par.clone())
-                    .or_insert_with(|| (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new()));
+                    .or_insert_with(|| (0.0, 0.0, 0.0, 0.0, 0, ent.clone()));
                 entry.0 += ent.nota_normalizada * b.peso;
                 entry.1 += b.peso;
                 if let Some(elo) = ent.elo_bruto {
@@ -3087,9 +2862,6 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 }
                 entry.4 += 1;
                 entry.5 = ent.clone();
-                if !entry.6.contains(&b.titulo) {
-                    entry.6.push(b.titulo);
-                }
             }
         }
 
@@ -3097,14 +2869,13 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             continue;
         }
 
-        type ScoreKaggleAgregado = (f64, Option<f64>, usize, EntradaKaggle, String);
+        type ScoreKaggleAgregado = (f64, Option<f64>, usize, EntradaKaggle);
         let mut sk_por_par: HashMap<(String, String), ScoreKaggleAgregado> = HashMap::new();
-        for (par, (sn, sp, se, spe, nb, ent, titulos)) in acum {
+        for (par, (sn, sp, se, spe, nb, ent)) in acum {
             if sp > 0.0 {
                 let sk = sn / sp;
                 let elo = (spe > 0.0).then(|| (se / spe).round());
-                let lista_tit = titulos.join(" · ");
-                sk_por_par.insert(par, (sk, elo, nb, ent, lista_tit));
+                sk_por_par.insert(par, (sk, elo, nb, ent));
             }
         }
 
@@ -3124,7 +2895,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         // Calibra a escala Kaggle (0..100) para a escala de eficiência da casa usando âncora AA/catálogo
         let mut soma_delta = 0.0;
         let mut n_delta = 0usize;
-        for (par, (sk, _, _, _, _)) in &sk_por_par {
+        for (par, (sk, _, _, _)) in &sk_por_par {
             if let Some(s_aa) = score_aa_de(par, None) {
                 soma_delta += s_aa - sk;
                 n_delta += 1;
@@ -3142,12 +2913,12 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             let kag = sk_por_par.get(par);
             let aa_s = score_aa_de(par, fallback_item);
             match (kag, aa_s) {
-                (Some((sk, elo, nb, _, _)), Some(s_aa)) => {
+                (Some((sk, elo, nb, _)), Some(s_aa)) => {
                     let alinhado = (sk + delta).clamp(1.0, 100.0);
                     let comp = ((0.5 * s_aa + 0.5 * alinhado) * 10.0).round() / 10.0;
                     Some((comp, *elo, *nb))
                 }
-                (Some((sk, elo, nb, _, _)), None) => {
+                (Some((sk, elo, nb, _)), None) => {
                     let alinhado = ((sk + delta).clamp(1.0, 100.0) * 10.0).round() / 10.0;
                     Some((alinhado, *elo, *nb))
                 }
@@ -3179,10 +2950,10 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                         item.elo = Some(e);
                     }
                     if nb > 0 {
-                        let (sk_arred, lista_tit) = sk_por_par
+                        let sk_arred = sk_por_par
                             .get(&par)
-                            .map(|(sk, _, _, _, tit)| ((sk * 10.0).round() / 10.0, tit.as_str()))
-                            .unwrap_or((novo_score, "Kaggle"));
+                            .map(|(sk, _, _, _)| (sk * 10.0).round() / 10.0)
+                            .unwrap_or(novo_score);
                         let sufixo_aa = if aa_por_modelo.contains_key(&par) {
                             " + AA ao vivo"
                         } else if cat_por_modelo.get(&par).and_then(|c| c.score).is_some() {
@@ -3190,12 +2961,9 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                         } else {
                             ""
                         };
-                        let rotulo_boards = if lista_tit.is_empty() {
-                            format!("Kaggle ({nb} placar(es), norm. {sk_arred})")
-                        } else {
-                            format!("{lista_tit} ({nb} placar(es), norm. {sk_arred})")
-                        };
-                        item.motivo = format!("{rotulo_boards}{sufixo_aa}: score {novo_score}.");
+                        item.motivo = format!(
+                            "Kaggle ({nb} placar(es), norm. {sk_arred}){sufixo_aa}: score {novo_score}."
+                        );
                     }
                 }
                 item
@@ -3203,7 +2971,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             .collect();
 
         // Inclui candidatos do catálogo que pontuaram bem no Kaggle nessa especialidade e ainda não estavam na lista
-        for (par, (sk, elo, nb, ent, lista_tit)) in &sk_por_par {
+        for (par, (sk, elo, nb, ent)) in &sk_por_par {
             if atualizado
                 .iter()
                 .any(|x| x.harness == par.0 && x.modelo == par.1)
@@ -3217,11 +2985,6 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 continue;
             };
             let sk_arred = (sk * 10.0).round() / 10.0;
-            let rotulo_boards = if lista_tit.is_empty() {
-                format!("Kaggle ({nb} placar(es), norm. {sk_arred})")
-            } else {
-                format!("{lista_tit} ({nb} placar(es), norm. {sk_arred})")
-            };
             atualizado.push(EntradaRanking {
                 harness: cat.harness.clone(),
                 modelo: cat.modelo.clone(),
@@ -3236,7 +2999,9 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 elo: *elo,
                 preco_in: cat.preco_in,
                 preco_out: cat.preco_out,
-                motivo: format!("{rotulo_boards} + catálogo: score {comp}."),
+                motivo: format!(
+                    "Kaggle ({nb} placar(es), norm. {sk_arred}) + catálogo: score {comp}."
+                ),
                 fixado: None,
             });
         }
@@ -4256,55 +4021,9 @@ mod testes_grupo_antigravity {
             "persistent"
         );
     }
-
-    #[test]
-    fn placares_kaggle_expandidos_e_modelos_codex_mapeados() {
-        let slugs = slugs_kaggle_unicos();
-        assert!(
-            slugs.len() >= 25,
-            "esperado >= 25 placares Kaggle únicos, obtido {}",
-            slugs.len()
-        );
-        for &esp in ESPECIALIDADES {
-            let boards = boards_kaggle_especialidade(esp);
-            if boards.is_empty() {
-                continue;
-            }
-            let soma: f64 = boards.iter().map(|b| b.peso).sum();
-            assert!(
-                (soma - 1.0).abs() < 1e-6,
-                "soma dos pesos em {esp} deve ser 1.0 (foi {soma})"
-            );
-            let fontes = fontes_benchmarks_especialidade(esp);
-            assert_eq!(fontes.len(), boards.len());
-            assert!(
-                fontes
-                    .iter()
-                    .all(|f| f.url.starts_with("https://www.kaggle.com/benchmarks/"))
-            );
-        }
-        for (nome, esp_mod, esf) in [
-            ("GPT-6.3 Astra", "gpt-6.3-astra", "persistent"),
-            ("GPT-6.2 Astra", "gpt-6.2-astra", "xhigh"),
-            ("GPT-6.1 Sol", "gpt-6.1-sol", "max"),
-            ("GPT-6.2 Sol", "gpt-6.2-sol", "xhigh"),
-            ("GPT-6 Astra", "gpt-6-astra", "max"),
-        ] {
-            assert_eq!(
-                mapear_nome_kaggle(nome, nome, ""),
-                Some(("codex", esp_mod, esf)),
-                "kaggle {nome}"
-            );
-            assert_eq!(
-                mapear_nome_aa(nome),
-                Some(("codex", esp_mod, esf)),
-                "aa {nome}"
-            );
-        }
-    }
 }
 
-/// Orquestrador #104670: conversa de funcionário não nasce em agente sem conta quando há outro
+/// Orquestrador 0: conversa de funcionário não nasce em agente sem conta quando há outro
 /// candidato com conta.
 #[cfg(test)]
 mod testes_agente_com_conta {

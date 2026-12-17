@@ -282,17 +282,15 @@ export function tabela(rotulo, cabecalhos, linhas, classe = '') {
 }
 
 /** Barra de uso em <progress> com faixa visual (normal, >= 80 atenção, >= 95 crítico). */
-export function barraUso(rotulo, valor, maximo = 100, detalhe, { compacto = false } = {}) {
+export function barraUso(rotulo, valor, maximo = 100, detalhe) {
   const v = Math.max(0, Number(valor) || 0);
   const m = Math.max(1, Number(maximo) || 100);
   const pct = Math.min(100, Math.round((v / m) * 100));
   const faixa = pct >= 95 ? 'critico' : pct >= 80 ? 'atencao' : 'normal';
-  // `compacto` (cartão de conta, #104674): o detalhe vai na linha do rótulo e a barra fica logo
-  // abaixo, sem linha própria para o detalhe entre uma janela e a seguinte.
-  return h(`div.n4t-uso${compacto ? '.n4t-uso-compacto' : ''}`, { 'data-faixa': faixa },
-    h('div.n4t-uso-cab', h('span', rotulo), compacto && detalhe ? h('span.n4t-uso-det', detalhe) : null, h('span.num', `${pct}%`)),
+  return h('div.n4t-uso', { 'data-faixa': faixa },
+    h('div.n4t-uso-cab', h('span', rotulo), h('span.num', `${pct}%`)),
     h('progress.n4t-progresso', { value: String(Math.min(v, m)), max: String(m), 'aria-label': `${rotulo}: ${pct}%`, 'data-faixa': faixa }),
-    detalhe && !compacto ? h('div.apoio', detalhe) : null,
+    detalhe ? h('div.apoio', detalhe) : null,
   );
 }
 
@@ -336,24 +334,22 @@ export function pilhaAgentes(slugs) {
 
 /** Seletor <select> com rótulo. */
 export function seletor(rotulo, opcoes, atual, attrs = {}) {
-  const el = h('select.campo', { 'aria-label': rotulo, ...attrs },
+  return h('select.campo', { 'aria-label': rotulo, ...attrs },
     opcoes.map(([v, t]) => h('option', { value: v, selected: v === atual ? true : undefined }, t)));
-  if (atual !== undefined && atual !== null) el.value = String(atual);
-  return el;
 }
 
 /**
  * Diálogo com formulário. `campos` são nós; `enviar()` devolve true para fechar.
  * Erros S-44 aparecem no próprio diálogo, sem perder o que foi digitado.
  */
-export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false, enviar, classe = '', mostrarCancelar = true }) {
+export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false, enviar, classe = '' }) {
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const btOk = botao(rotuloOk, { classe: perigo ? 'perigo' : 'primario', 'data-acao': 'dialogo-ok' });
   const dlg = abrirDialogo({
     titulo,
     classe: `n4t-dlg${classe ? ' ' + classe : ''}`.replace(/ /g, '.'),
     corpo: [h('div.form-grade', ...[].concat(corpo), erro)],
-    rodape: mostrarCancelar ? [botao('Cancelar', { 'data-acao': 'dialogo-cancelar' }, () => dlg.close()), btOk] : [btOk],
+    rodape: [botao('Cancelar', { 'data-acao': 'dialogo-cancelar' }, () => dlg.close()), btOk],
   });
   btOk.addEventListener('click', async () => {
     btOk.disabled = true;
@@ -508,8 +504,6 @@ const ROTULO_ESTADO_N4 = {
   verificacao_pendente: 'verificação pendente', indisponivel: 'indisponível', ao_vivo: 'ao vivo', aguardando_ajuda: 'aguardando ajuda',
   logado: 'logado', reentrar: 'entrar de novo', conectando: 'conectando', exposto: 'exposto', exposto_por_conteiner: 'exposto por contêiner',
   filtrado: 'filtrado', so_laco: 'só no laço local', ativo: 'ativa', pausado: 'pausada', rodando: 'rodando', encerrada: 'encerrada',
-  revogado: 'revogado', desligado_por_decisao: 'desligado por decisão', sem_entrada: 'sem entrada', entrada_desligada: 'entrada desligada',
-  nao_instalada: 'não instalada', nao_conectado: 'não conectado', nao_conferido: 'não conferido', nao_autenticado: 'não autenticado',
 };
 export function seloEstado(valor) {
   const v = txt(valor);

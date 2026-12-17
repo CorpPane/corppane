@@ -305,31 +305,7 @@ export class MundoN4 {
     this.aparelhoAindaNaoLeu = false;
     this.alteracao = null;
     this.rede = {
-      config: {
-        gestor_detectado: 'ufw',
-        politica_padrao: 'negar entrada',
-        prazo_reversao_s: 90,
-        gestao_firewall: 'ufw',
-        porta_emergencia: 2222,
-        emergencia_origens: ['qualquer'],
-        contagem_ligada: true,
-        intervalo_coleta_s: 15,
-        interface_wan: '',
-        pico_piso_kbit: 10000,
-        escudo_l4: 'observar',
-        escudo_l4_novas_por_min: 120,
-        escudo_l7: 'desligado',
-        escudo_l7_por_min: 300,
-        escudo_l7_por_hora: 3000,
-        cota_mensal_bytes: null,
-        cota_direcao: 'soma',
-        cota_dia_inicio: 1,
-        cota_fuso: 'UTC',
-        cota_acao: 'avisar',
-        cota_limitar_kbit: 1024,
-        politica_versao: 3,
-        etag: 'r1',
-      },
+      config: { gestor_detectado: 'ufw', politica_padrao: 'negar entrada', prazo_reversao_s: 90, gestao_firewall: 'ufw', porta_emergencia: 2222, emergencia_origens: ['qualquer'], escudo_l4: 'observar', escudo_l7: 'desligado', etag: 'r1' },
       portas: [{ id: 'p1', acao: 'abrir', proto: 'tcp', porta_inicio: 443, origens: ['qualquer'], comentario: 'web' }],
       deFora: ['-A DOCKER -p tcp --dport 5432 -j ACCEPT'],
       bloqueios: [{ id: 'b1', cidr: '203.0.113.7/32', camada: 'ambas', origem: 'manual', motivo: 'varredura', expira_em: t + 86400 }],
@@ -343,7 +319,7 @@ export class MundoN4 {
       borda: { tipo: 'nenhuma', host: null, conta: null, zona: null, nome_tunel: null, origem: null, app_access: null, versao: 0, atualizado_em: 0, atualizado_por: null },
     };
     this.contas = [
-      { conta_id: 'ct_pessoal1', escopo_conta: 'pessoal', provedor: 'claude', tipo: 'login_assinatura', apelido: 'Minha Max', identificacao: 'ana@exemplo.com', identificacao_mascarada: 'a***@e***.com', plano_rotulo: 'max', estado_conta: 'ativa', pausada: false, padrao: true, prioridade: 100, perfis: [{ no_id: 'no-estacao', estado_local: 'pronto' }], pode: { usar: true, manter: true, renomear: true, pausar: true, reautenticar: true, remover: true, tornar_padrao: true }, etag: 'e1' },
+      { conta_id: 'ct_pessoal1', escopo_conta: 'pessoal', provedor: 'claude', tipo: 'login_assinatura', apelido: 'Minha Max', identificacao_mascarada: 'a***@e***.com', estado_conta: 'ativa', pausada: false, padrao: true, prioridade: 100, perfis: [{ no_id: 'no-estacao', estado_local: 'pronto' }], pode: { usar: true, manter: true, renomear: true, pausar: true, reautenticar: true, remover: true, tornar_padrao: true }, etag: 'e1' },
       { conta_id: 'ct_time1', escopo_conta: 'time', provedor: 'antigravity', tipo: 'login_assinatura', apelido: 'Time Antigravity', estado_conta: 'verificacao_pendente', motivo_estado: 'O fornecedor pediu verificação do aparelho.', pausada: false, padrao: false, prioridade: 50, quem_usa: 'lista', acessos: ['bia'], perfis: [{ no_id: 'no-estacao', estado_local: 'pronto' }], pode: { usar: true, manter: true, renomear: true, pausar: true, reautenticar: true, remover: true, tornar_padrao: false }, etag: 'e2' },
       { conta_id: 'ct_api1', escopo_conta: 'pessoal', provedor: 'codex', tipo: 'chave_api', apelido: 'Chave reserva', estado_conta: 'login_vencido', motivo_estado: 'A chave foi recusada.', pausada: false, padrao: false, prioridade: 10, chave: { sufixo_mascarado: '••••9f2a', rotacionada_em: iso(t - 86400 * 20) }, perfis: [], pode: { usar: true, manter: true, renomear: true, pausar: true, reautenticar: true, remover: true, tornar_padrao: false }, etag: 'e3' },
     ];
@@ -702,7 +678,7 @@ export class MundoN4 {
     if (c === '/api/v1/rede/ao-vivo') {
       return { status: 200, sse: `event: rede.amostra\ndata: ${JSON.stringify({ hora: iso(t), bps_entrada: 8e6, bps_saida: 2e6 })}\n\n` };
     }
-    if (c === '/api/v1/rede/exposicao') return ok({ verificado_em: iso(t - 600), total_itens: 2, total_expostos: 1, itens: [{ proto: 'tcp', porta: 443, endereco: '0.0.0.0', classificacao: 'esperado', processo: 'caddy' }, { proto: 'tcp', porta: 5432, endereco: '0.0.0.0', classificacao: 'exposto_por_conteiner', processo: 'docker-proxy', diferenca: 'nova' }] });
+    if (c === '/api/v1/rede/exposicao') return ok({ verificado_em: iso(t - 600), itens: [{ proto: 'tcp', porta: 443, endereco: '0.0.0.0', classificacao: 'esperado', processo: 'caddy' }, { proto: 'tcp', porta: 5432, endereco: '0.0.0.0', classificacao: 'exposto_por_conteiner', processo: 'docker-proxy', diferenca: 'nova' }] });
     if (c === '/api/v1/rede/exposicao/verificar') return ok({ verificado_em: iso(t), itens: [], novos: [], firewall_conferido: false, aplicacao: { aplicado: true, pendente: [] } });
     if (c === '/api/v1/rede/borda' || c === '/api/v1/config/rede/borda') {
       const visao = () => ({
@@ -724,35 +700,12 @@ export class MundoN4 {
         return ok({ ...visao(), aplicacao: { aplicado: true, pendente: [] } });
       }
     }
-    if (c === '/api/v1/rede/conexoes') return ok({ conexoes: [{ proto: 'tcp', local: '10.0.0.2:443', remoto: busca.includes('completo=1') ? '198.51.100.77:51234' : '198.51.100.0/24', estado: 'ESTAB', processo: 'caddy' }], fonte: 'proc', truncado: false });
-    if (c === '/api/v1/config/rede' && metodo === 'GET') {
-      return ok({
-        config: this.rede.config,
-        ajudante: true,
-        gestor_detectado: this.rede.config.gestor_detectado,
-        coletor_ligado: true,
-        filtro_l7_ligado: true,
-        interfaces_disponiveis: ['eth0'],
-        interface_wan_detectada: 'eth0',
-        resumo_escudos: {
-          bloqueios_ativos_total: this.rede.bloqueios.length,
-          ativos_manual: this.rede.bloqueios.length,
-          ativos_auto_l7: 0,
-          ativos_auto_l4: 0,
-          eventos_escudo_24h: 0,
-        },
-      });
-    }
+    if (c === '/api/v1/rede/conexoes') return ok({ conexoes: [{ proto: 'tcp', local: '10.0.0.2:443', remoto: '198.51.100.0/24', estado: 'ESTAB', processo: 'caddy' }] });
+    if (c === '/api/v1/config/rede' && metodo === 'GET') return ok(this.rede.config);
     if (c === '/api/v1/config/rede' && metodo === 'PUT') {
       const n3 = b.gestao_firewall || b.porta_emergencia || b.receita || b.escudo_l4 === 'ligado' || b.escudo_l7 === 'ligado';
       if (n3) { const { desafio_id: _d, ...alvo } = b; const e = this.exigirDesafio(b, { acao: 'rede.config.atualizar', alvo }); if (e) return e; }
-      for (const k of [
-        'gestao_firewall', 'escudo_l4', 'escudo_l7', 'porta_emergencia',
-        'contagem_ligada', 'intervalo_coleta_s', 'interface_wan', 'prazo_reversao_s',
-        'escudo_l7_por_min', 'escudo_l7_por_hora', 'escudo_l4_novas_por_min',
-        'cota_mensal_bytes', 'cota_direcao', 'cota_dia_inicio', 'cota_fuso',
-        'cota_acao', 'cota_limitar_kbit', 'pico_piso_kbit',
-      ]) if (b[k] !== undefined) this.rede.config[k] = b[k];
+      for (const k of ['gestao_firewall', 'escudo_l4', 'escudo_l7', 'porta_emergencia']) if (b[k] !== undefined) this.rede.config[k] = b[k];
       this.rede.config.etag = `r${this.seq++}`;
       if (b.gestao_firewall || b.porta_emergencia || b.receita) return this.abrirAlteracao(b.porta_emergencia ? 'emergencia' : b.receita ? 'receita_firewall' : 'gestao', !!b.porta_emergencia);
       return ok({ config: this.rede.config });
@@ -808,17 +761,6 @@ export class MundoN4 {
       this.rede.limites.push(limite);
       return ok({ limite }, 201);
     }
-    if (c === '/api/v1/config/rede/banda/limites' && metodo === 'PATCH') {
-      const id = new URLSearchParams(busca).get('id');
-      if (!id || !ID_REDE_VALIDO.test(id)) return erro(400, 'rede.entrada_invalida', 'Parâmetro id ausente ou inválido.');
-      const idx = this.rede.limites.findIndex((x) => x.id === id);
-      if (idx < 0) return erro(404, 'recurso.nao_encontrado', 'Limite não encontrado.');
-      const v = validarLimite(b, 0); if (v) return v;
-      const atual = this.rede.limites[idx];
-      const limite = { ...atual, alvo_tipo: b.alvo_tipo, alvo_ref: b.alvo_ref, classe: b.classe, teto_saida_kbit: b.teto_saida_kbit ?? null, teto_entrada_kbit: b.teto_entrada_kbit ?? null, cota_mensal_bytes: b.cota_mensal_bytes ?? null, cota_acao: b.cota_acao || 'avisar', cota_limitar_kbit: b.cota_limitar_kbit ?? null, atualizado_em: t };
-      this.rede.limites[idx] = limite;
-      return ok({ limite });
-    }
     if (c === '/api/v1/config/rede/banda/limites' && metodo === 'DELETE') {
       const id = new URLSearchParams(busca).get('id');
       if (!id || !ID_REDE_VALIDO.test(id)) return erro(400, 'rede.entrada_invalida', 'Parâmetro id ausente ou inválido.');
@@ -826,8 +768,7 @@ export class MundoN4 {
       this.rede.limites = this.rede.limites.filter((x) => x.id !== id);
       return ok({ id });
     }
-    if (c === '/api/v1/config/rede/politica') return ok({ versao_aplicada: 3, versoes: [{ versao: 3, hash: 'a1b2c3d4e5f6a7b8', motivo: 'abrir 443', quem: 'ana', quando: t - 3600, aplicada: true }, { versao: 2, hash: '0f0e0d0c0b0a0908', motivo: 'base', quem: 'ana', quando: t - 86400 }] });
-    if (c === '/api/v1/config/rede/unidades' && metodo === 'GET') return ok({ ajudante: false, unidades: [{ unidade: 'orq-servico.service', classe: 'interativo', contagem_ligada: true }, { unidade: 'achados.service', classe: 'servicos', contagem_ligada: true }] });
+    if (c === '/api/v1/config/rede/politica') return ok({ versoes: [{ versao: 3, hash: 'a1b2c3d4e5f6a7b8', motivo: 'abrir 443', autor: 'ana', criado_em: iso(t - 3600), aplicada: true }, { versao: 2, hash: '0f0e0d0c0b0a0908', motivo: 'base', autor: 'ana', criado_em: iso(t - 86400) }] });
     if ((m = /^\/api\/v1\/config\/rede\/alteracoes\/([^/]+)\/(confirmar|cancelar)$/.exec(c))) {
       if (!this.alteracao || this.alteracao.id !== m[1]) return erro(404, 'alteracao.inexistente', 'Sem alteração aberta.');
       if (m[2] === 'confirmar') {
@@ -1176,9 +1117,9 @@ export class MundoN4 {
     if (c === '/api/v1/config/convites' && metodo === 'GET') return ok({ convites: [{ id: 'cv1', email_mascarado: 'c***@e***.com', papel: 'usuario', expira_em: iso(t + 6 * 86400) }] });
     if (c === '/api/v1/config/convites' && metodo === 'POST') { if (b.papel === 'administrador') { const { desafio_id: _d, ...alvo } = b; const e = this.exigirDesafio(b, { acao: 'convites.criar', alvo }); if (e) return e; } return ok({ id: `cv${this.seq++}` }, 201); }
     if (/^\/api\/v1\/config\/convites\/[^/]+(\/reenviar)?$/.test(c)) return ok({});
-    if (c === '/api/v1/config/avisos' && metodo === 'GET') return ok({ ok: true, navegador: false, resumo_email: 'diario', gatilhos: { permissao: { push: true, email: false }, duvida: { push: true } }, silencio: { ligado: true, inicio: '22:00', fim: '07:00', excecoes_criticas: true }, som: { ligado: true, timbre: 'sino' }, etag: 'av1' });
-    if (c === '/api/v1/config/avisos' && metodo === 'PUT') return ok({ ok: true, ...b, etag: 'av2' });
-    if (c === '/api/v1/config/avisos/aparelhos' && metodo === 'POST') return ok({ ok: true, enviado: true, aparelho_id: b.aparelho_id });
+    if (c === '/api/v1/config/avisos' && metodo === 'GET') return ok({ navegador: false, resumo_email: 'diario', gatilhos: { permissao: { push: true, email: false }, duvida: { push: true } }, silencio: { ligado: true, inicio: '22:00', fim: '07:00', excecoes_criticas: true }, som: { ligado: true, timbre: 'sino' }, etag: 'av1' });
+    if (c === '/api/v1/config/avisos' && metodo === 'PUT') return ok({});
+    if (c === '/api/v1/config/avisos/aparelhos') return ok({});
     if (c === '/api/v1/aparelhos' && metodo === 'GET') return ok({ aparelhos: [{ id: 'ap1', nome: 'Pixel da Ana', plataforma: 'android', escopo: 'operacao', ultimo_uso: iso(t - 300) }] });
     if (c === '/api/v1/aparelhos/parear') {
       // CorpoParear: {escopo_sugerido} (o esquema já recusa `escopo` antes de chegar aqui).
@@ -1228,10 +1169,6 @@ export class MundoN4 {
     if (c === '/api/v1/config/roteador' && metodo === 'PUT') return ok({});
     if (c === '/api/v1/config/ditado' && metodo === 'GET') return ok({ motor: 'local', idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', etag: 'di1' });
     if (c === '/api/v1/config/ditado' && metodo === 'PUT') return ok({});
-    if (c === '/api/v1/config/voz' && metodo === 'GET') return ok({ stt: { modo: 'auto', provedor: 'local', modelo: '', chave_configurada: false, chave_sufixo: '', modelo_local_disponivel: true }, tts: { modo: 'navegador', provedor: 'navegador', modelo: '', voz: '', velocidade: 1, chave_configurada: false, chave_sufixo: '' }, idioma: 'pt-BR', pontuacao: true, vocabulario: true, atalho: 'Alt+D', auto_ler_respostas: false, provedores_stt: [], provedores_tts: [], etag: 'vz1' });
-    if (c === '/api/v1/config/voz' && metodo === 'PUT') return ok({ etag: 'vz2' });
-    if (c === '/api/v1/voz/transcrever' && metodo === 'POST') return ok({ texto: 'áudio transcrito', duracao_ms: 1200, motor_usado: 'local', idioma: 'pt-BR' });
-    if (c === '/api/v1/voz/falar' && metodo === 'POST') return ok({ modo: 'navegador', texto: String(b.texto || ''), idioma: 'pt-BR', velocidade: 1, voz: '' });
     // c3_aparencia.rs: `versao` texto (16 hex), pública só ok/paleta/matiz/versao, GET da config para
     // qualquer pessoa logada, PUT só admin e matiz só na grade.
     const apAtual = () => {
@@ -1257,20 +1194,12 @@ export class MundoN4 {
     if (c === '/api/v1/config/instalacao' && metodo === 'GET') return ok({ modo: 'sozinho', organizacao: 'Nerd Teste', endereco: 'https://base.nucleo.teste', escuta_loopback: true, tunel: { ativo: true, tls_ok: true }, copia: { ultima_em: iso(t - 3 * 3600), ok: true, agenda: '03:00', retencao_dias: 14 }, etag: 'in1' });
     if (c === '/api/v1/config/instalacao' && metodo === 'POST') { const e = this.exigirDesafio(b); if (e) return e; return ok({}); }
     if (c === '/api/v1/config/instalacao/copias' && metodo === 'GET') return ok({ copias: [{ id: 'cp1', em: iso(t - 3 * 3600), tamanho: 1.2e9, estado: 'verificada', checksum: 'sha256:ab12' }, ...(this.copiaNova ? [{ id: this.copiaNova, em: iso(t), tamanho: 1.3e9, estado: 'verificada', checksum: 'sha256:cd34' }] : [])] });
-    if (c === '/api/v1/config/backup' && metodo === 'GET') return ok({ configurado: true, config: { endpoint_url: 'https://r2.teste', bucket: 'bkt', prefixo: 'nucleo/', retencao: { diario: 14 } }, horario_cron: '03:00', execucoes: [{ backup_id: 'cp1', tipo: 'agendado', estado: 'concluido', tamanho_cifrado_bytes: 1.2e9, iniciado_em: t - 3 * 3600, concluido_em: t - 3 * 3600 }, ...(this.copiaNova ? [{ backup_id: this.copiaNova, tipo: 'manual', estado: 'concluido', tamanho_cifrado_bytes: 1.3e9, iniciado_em: t, concluido_em: t }] : [])] });
-    if (c === '/api/v1/config/backup' && metodo === 'PUT') { const e = this.exigirDesafio(b); if (e) return e; return ok({ config: { bucket: b.bucket }, horario_cron: b.horario_cron || '0 4 * * *' }); }
-    if (c === '/api/v1/config/backup/agora' && metodo === 'POST') { const e = this.exigirDesafio(b); if (e) return e; this.copiaNova = `cp${this.seq++}`; return ok({ backup_id: this.copiaNova, estado: 'rodando' }, 202); }
     if (c === '/api/v1/config/instalacao/copias' && metodo === 'POST') { this.copiaNova = `cp${this.seq++}`; return ok({ copia_id: this.copiaNova, estado: 'fazendo' }, 202); }
     if (/^\/api\/v1\/config\/instalacao\/(transicao|restaurar|exportar)$/.test(c)) { const e = this.exigirDesafio(b); if (e) return e; return ok({ transicao_id: 'tr1', estado: 'em_andamento' }, 202); }
     if (c === '/api/v1/config/instalacao' && metodo === 'DELETE') { const e = this.exigirDesafio(b); if (e) return e; return b.nome_organizacao === 'Nerd Teste' ? ok({}, 202) : erro(422, 'instalacao.nome', 'Nome errado.'); }
     if (c === '/api/v1/config/atualizacoes' && metodo === 'GET') return ok({ instalada: '0.9.0', disponivel: '0.10.0', canal: 'estavel', mudancas: ['Telas N4', 'Rede da base'], anterior_integra: true, anterior: '0.8.4', maquinas: [{ no_id: 'no-estacao', maquina: 'VPS', versao: '0.9.0', sincronizada: true }, { no_id: 'no-pc', maquina: 'PC', versao: '0.8.4', sincronizada: false }], em_curso: this.atualizacao });
-    if (c === '/api/v1/config/atualizacoes/verificar' && metodo === 'POST') {
-      const extras = Object.keys(b || {});
-      if (extras.length > 0) return erro(400, 'pedido.invalido', `JSON inválido: unknown field \`${extras[0]}\`, there are no fields`);
-      return ok({ ok: true, ha_atualizacao: true, disponivel: { versao: '0.10.0', canal: 'estavel' }, verificado_em: t });
-    }
-    if (c === '/api/v1/config/atualizacoes/aplicar' && metodo === 'POST') return ok({ ok: true, iniciada: false, modo: 'manual', versao_atual: '0.9.0', versao_alvo: '0.10.0', detalhe: 'Pedido de atualização validado e auditado.' });
-    if (c === '/api/v1/config/atualizacoes/voltar' && metodo === 'POST') { const e = this.exigirDesafio(b); if (e) return e; return ok({ estado: 'em_andamento' }, 202); }
+    if (c === '/api/v1/config/atualizacoes/verificar') return ok({});
+    if (/^\/api\/v1\/config\/atualizacoes\/(aplicar|voltar)$/.test(c)) { const e = this.exigirDesafio(b); if (e) return e; return ok({ estado: 'em_andamento' }, 202); }
     if (c === '/api/v1/ajuda/sugestoes' && metodo === 'GET') return ok({ sugestoes: [{ id: 'sg1', texto: 'Modo escuro automático', votos: 3, votei: false }] });
     if (c === '/api/v1/ajuda/sugestoes' && metodo === 'POST') return ok({}, 201);
     if (c === '/api/v1/ajuda/relatos' && metodo === 'POST') { this.relatos.push(b); return ok({ id: `rl${this.seq++}` }, 201); }
@@ -1437,7 +1366,6 @@ export class MundoN4 {
       return ok({ publicado: pubJson(p), pendente_liberacao: p.pendente_liberacao });
     }
     if (c === '/api/v1/habilidades' && metodo === 'GET') return ok({ habilidades: this.habilidades, politica: { pastas_permitidas: ['projetos/'] } });
-    if ((m = /^\/api\/v1\/habilidades\/([^/]+)\/roteiro$/.exec(c)) && metodo === 'GET') return ok({ id: m[1], skill_md: '# Roteiro\n\nPasso 1.‮oculto', roteiro: '# Roteiro\n\nPasso 1.‮oculto', habilidade: { ...this.habilidades.find((x) => x.id === m[1]), roteiro: '# Roteiro\n\nPasso 1.‮oculto' } });
     if ((m = /^\/api\/v1\/habilidades\/([^/]+)$/.exec(c)) && metodo === 'GET') return ok({ habilidade: { ...this.habilidades.find((x) => x.id === m[1]), roteiro: '# Roteiro\n\nPasso 1.‮oculto' } });
     if ((m = /^\/api\/v1\/habilidades\/([^/]+)$/.exec(c)) && metodo === 'PATCH') { const x = this.habilidades.find((y) => y.id === m[1]); if (x && b.ligada !== undefined) x.ligada = b.ligada; return ok({}); }
     if (c === '/api/v1/habilidades/inspecionar') return ok({ inspecao_id: 'ins1', manifesto: { nome: 'nova', descricao: 'Habilidade de terceiro' }, capacidades: ['ler arquivos'], alertas: ['Roda script'], arquivos: ['SKILL.md', 'run.sh'] });
@@ -1476,18 +1404,6 @@ export class MundoN4 {
       this.acessosApp = alvo;
       return ok({ slug: app, pessoas: alvo.pessoas.map((x) => ({ ...x, sessoes_revogadas: 0, bilhetes_revogados: 0 })) });
     }
-    if (c === '/api/v1/biblioteca' && metodo === 'GET') {
-      return ok({
-        ok: true,
-        apps: [
-          { slug: 'bot-ofertas', nome: 'Bot Ofertas', categoria: 'app', resumo: 'Painel isolado de ofertas.', repo: 'https://github.com/CorpPane/app-bot-ofertas', revisao_ia_obrigatoria: true },
-        ],
-        plugins: [
-          { slug: 'plugin-tema', nome: 'Plugin Tema', categoria: 'plugin', resumo: 'Ajuste direto do portal.', repo: 'https://github.com/CorpPane/plugin-tema', revisao_ia_obrigatoria: true },
-        ],
-      });
-    }
-    if (/^\/api\/v1\/apps\/[^/]+\/icone$/.test(c) && metodo === 'GET') return erro(404, 'icone.nao_encontrado', 'Ícone não encontrado.');
     if (/^\/api\/v1\/apps\/[^/]+\/registros$/.test(c)) return ok({ texto: 'iniciou\nouvindo 127.0.0.1:20000​\n' });
 
     // ------------------------------------------------------------------- Conexões
@@ -1616,24 +1532,19 @@ export class MundoN4 {
       this.chavesTrocadas = (this.chavesTrocadas || 0) + 1;
       return ok({ chave: { ...ch } });
     }
-    // c5_cofres.rs testar_cofre + criar_cofre (`CorpoCriarCofre`, deny_unknown_fields).
-    if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)\/testar$/.exec(c)) && metodo === 'POST') {
-      const cofre = this.cofres.find((x) => x.id === decodeURIComponent(m[1]));
-      if (!cofre) return erro(404, 'cofre.inexistente', 'Cofre não encontrado.');
-      return ok({ ok: true, cofre_id: cofre.id, provedor: cofre.provedor, resultado: 'ok', estado: cofre.estado, detalhe: 'Cofre testado.' });
-    }
+    // c5_cofres.rs criar_cofre (`CorpoCriarCofre`, deny_unknown_fields); só local_hkdf grava, externo 501.
     if (c === '/api/v1/conexoes/cofres' && metodo === 'POST') {
       const conhecidas = ['nome', 'provedor', 'escopo', 'prioridade', 'credencial', 'lista_acesso', 'cofres_visiveis', 'desafio_id'];
       if (Object.keys(b).some((k) => !conhecidas.includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
-      if (!['local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden'].includes(b.provedor) || !['pessoal', 'restrito', 'time'].includes(b.escopo)) return erro(400, 'requisicao.invalida', 'provedor ou escopo.');
+      if (!['local_hkdf', 'proton_pass', 'onepassword'].includes(b.provedor) || !['pessoal', 'restrito', 'time'].includes(b.escopo)) return erro(400, 'requisicao.invalida', 'provedor ou escopo.');
       const nome = String(b.nome || '').trim();
       if (!nome || nome.length > 64) return erro(400, 'campo.invalido', 'nome');
       const lista = Array.isArray(b.lista_acesso) ? b.lista_acesso : [];
       if (b.escopo !== 'restrito' && lista.length) return erro(400, 'campo.invalido', 'lista_acesso');
-      if (b.provedor !== 'local_hkdf' && !String(b.credencial || '').trim()) return erro(400, 'cofre.credencial_obrigatoria', 'Cofre externo exige credencial.');
-      if (b.provedor === 'local_hkdf' && b.credencial !== undefined) return erro(400, 'cofre.credencial_inesperada', 'Cofre local não recebe credencial.');
+      if (b.provedor !== 'local_hkdf') return erro(b.credencial ? 501 : 400, b.credencial ? 'servidor.nao_ligado' : 'cofre.credencial_obrigatoria', 'Cofre externo.');
+      if (b.credencial !== undefined) return erro(400, 'cofre.credencial_inesperada', 'Cofre local não recebe credencial.');
       const e = this.exigirDesafio(b, { acao: 'conexoes.cofres.criar', alvo: { nome, provedor: b.provedor, escopo: b.escopo, lista_acesso: lista }, tipo: b.escopo === 'pessoal' ? 'titular' : 'nivel3' }); if (e) return e;
-      const cofre = cofreMeta({ id: `cf_${this.seq++}`, nome, provedor: b.provedor, escopo: b.escopo, dono_pessoa: b.escopo === 'pessoal' ? this.eu.pessoa : undefined, criado_em: t });
+      const cofre = cofreMeta({ id: `cf_${this.seq++}`, nome, escopo: b.escopo, dono_pessoa: b.escopo === 'pessoal' ? this.eu.pessoa : undefined, criado_em: t });
       this.cofres.push(cofre);
       return ok({ cofre }, 201);
     }
@@ -1675,7 +1586,7 @@ export class MundoN4 {
     return ok({ sessao: { ...s } });
   }
 
-  /** c7_extensao.rs `criar_pareamento`: 201 `{ok, codigo, convite, link_conexao, chave_servidor, expira_em (ms), sessao_id}`. */
+  /** c7_extensao.rs `criar_pareamento`: 201 `{ok, codigo, expira_em (ms), sessao_id}`; o código só volta aqui. */
   criarPareamentoExtensao(b) {
     if (b.nome_sugerido !== undefined && (typeof b.nome_sugerido !== 'string' || b.nome_sugerido.trim().length > 80)) return erro(400, 'contrato.campo_invalido', 'nome_sugerido inválido (até 80 caracteres).');
     if (b.sessao_id !== undefined) {
@@ -1684,13 +1595,10 @@ export class MundoN4 {
       if (s.estado === 'revogado') return erro(409, 'extensao.sessao_revogada', 'Sessão da extensão revogada.');
     }
     const n = this.pareamentosExtensao.length + 1;
-    const codigo = `CPC-${String(n).padStart(43, 'A')}`;
-    const convite = `corppane-chrome:1.payload_${n}.sig_${n}`;
-    const link_conexao = `https://portal.exemplo/#${convite}`;
-    const chave_servidor = 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc';
+    const codigo = `CHR-${String(4000 + n).padStart(4, '0')}-${String(7000 + n).padStart(4, '0')}`;
     const expira_em = Date.now() + 600000;
-    this.pareamentosExtensao.push({ codigo, convite, link_conexao, chave_servidor, expira_em, sessao_id: b.sessao_id ?? null });
-    return ok({ codigo, convite, link_conexao, chave_servidor, expira_em, sessao_id: b.sessao_id ?? null }, 201);
+    this.pareamentosExtensao.push({ codigo, expira_em, sessao_id: b.sessao_id ?? null });
+    return ok({ codigo, expira_em, sessao_id: b.sessao_id ?? null }, 201);
   }
 
   /** c7_conexoes.rs `abrir_sessao` (:1171) com `CorpoSessao` (:1146, deny_unknown_fields). */
@@ -1803,8 +1711,8 @@ export function qrFalso(n) {
 /** Rotas que este mundo atende (o resto vai para o servidor simulado). */
 export function ehRotaN4(caminho, metodo = 'GET') {
   if (metodo === 'DELETE' && /^\/api\/v1\/apps\/[^/]+$/.test(caminho)) return true;
-  return /^\/api\/v1\/(rede|config\/(rede|agentes|conta|pessoas|convites|avisos|roteador|ditado|empresa|instalacao|atualizacoes)|agentes\/limites|aparelhos|auth\/(nivel3|titular)\/desafios|ajuda|publicados|habilidades|biblioteca|conexoes)(\/|$)/.test(caminho)
-    || /^\/api\/v1\/apps\/[^/]+\/(chaves|registros|acessos|publicar|parar|apagar\/preparar|icone)$/.test(caminho)
+  return /^\/api\/v1\/(rede|config\/(rede|agentes|conta|pessoas|convites|avisos|roteador|ditado|empresa|instalacao|atualizacoes)|agentes\/limites|aparelhos|auth\/(nivel3|titular)\/desafios|ajuda|publicados|habilidades|conexoes)(\/|$)/.test(caminho)
+    || /^\/api\/v1\/apps\/[^/]+\/(chaves|registros|acessos|publicar|parar|apagar\/preparar)$/.test(caminho)
     || /^\/api\/v1\/apps\/[^/]+\/chaves\/[^/]+$/.test(caminho)
     || (metodo === 'PUT' && /^\/api\/v1\/areas\/[^/]+\/membros$/.test(caminho));
 }

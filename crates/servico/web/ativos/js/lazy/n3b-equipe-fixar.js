@@ -1,5 +1,5 @@
 // Equipe › Modelos e reservas: fixar em 1º um modelo que ainda não está no ranking (pedido do Leo,
-// orquestrador #104667).
+// orquestrador 7).
 // O servidor já aceitava qualquer motor e modelo (PUT /api/v1/equipe/modelos/{slug} com { fixar });
 // a tela só oferecia "Pôr em 1º" nas linhas que já estavam listadas. A lista do diálogo junta o
 // que a instalação conhece: modelos medidos nas contas do agente escolhido, catálogo, rankings e
@@ -76,17 +76,25 @@ export function agentesNasMaquinas(nos = estado.nos) {
  * para a conversa que a equipe abre sozinha: 'sem_conta' (nenhuma conta dele, fora o "uso sem
  * conta"), 'so_chave' (só conta por chave de API, que o servidor nunca escolhe sozinho:
  * resolver_conta_automatica em crates/servico/src/agentes_contas.rs) ou '' (tem conta que entra
- * sozinha, ou a lista não foi lida).
+ * sozinha, ou a lista não foi lida). Exceção (7): modelo `<variante>/…` de uma variante
+ * de chave (ex.: `lyber/…`) abre sozinho na conta de chave dessa variante
+ * (variante_de_chave_do_grupo no servidor), então ela conta como conta que entra.
  */
-export function contaDoMotor(motor, contas) {
+export function contaDoMotor(motor, contas, modelo = '') {
   if (!Array.isArray(contas)) return '';
   const dele = contas.filter((c) => txt(ler(c, 'provedor')) === motor && txt(ler(c, 'tipo')) !== 'sem_conta');
   if (!dele.length) return 'sem_conta';
+  const prefixo = txt(modelo).split('/')[0].toLowerCase();
+  const daVariante = (c) => {
+    const v = txt(ler(c, 'variante')).toLowerCase();
+    return v !== '' && v !== motor && v === prefixo && txt(modelo).includes('/');
+  };
+  if (dele.some((c) => txt(ler(c, 'tipo')) === 'chave_api' && daVariante(c))) return '';
   return dele.every((c) => txt(ler(c, 'tipo')) === 'chave_api') ? 'so_chave' : '';
 }
 const AVISOS_CONTA = Object.freeze({
   sem_conta: 'Nenhuma conta deste agente ao teu alcance (tuas ou do time). Sem conta conectada, as conversas desta especialidade podem não abrir nele.',
-  so_chave: 'Deste agente só há conta por chave de API ao teu alcance. Chave de API só entra quando a pessoa escolhe a conta na conversa: a que a equipe abre sozinha pode nascer nele sem a chave.',
+  so_chave: 'Deste agente só há conta por chave de API ao teu alcance, e este modelo não é da variante dela. Chave de API só entra sozinha no modelo da própria variante (ex.: lyber/…): a conversa que a equipe abre pode nascer nele sem a chave.',
 });
 
 // As duas leituras abaixo nunca recusam: conta fora do alcance, rota ausente ou rede caída só
@@ -137,7 +145,8 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
     buscandoLista.hidden = !buscando.has(motor);
     avisoAgente.hidden = !semAgente(motor);
     // sem o agente na máquina, a conta nem chega a importar: um aviso só
-    const conta = semAgente(motor) ? '' : contaDoMotor(motor, listaContas);
+    const modelo = selModelo.value === OUTRO ? campoId.value : selModelo.value;
+    const conta = semAgente(motor) ? '' : contaDoMotor(motor, listaContas, modelo);
     avisoConta.hidden = !conta;
     avisoConta.setAttribute('data-conta', conta);
     textoConta.textContent = conta ? AVISOS_CONTA[conta] : '';
@@ -171,6 +180,8 @@ export function abrirFixarModelo(v, { esp, rotulo, ranking = [] }) {
     });
   };
   selMotor.addEventListener('change', () => { buscar(selMotor.value); pintarModelos(); });
+  // o aviso de conta depende do modelo (variante da chave): o id digitado também conta
+  campoId.addEventListener('input', () => pintarCampos());
   selModelo.addEventListener('change', () => {
     quisDigitar = selModelo.value === OUTRO;
     pintarCampos();

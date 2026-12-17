@@ -400,8 +400,6 @@ struct CorpoFuncionario {
     aparencia: Option<Value>,
     #[serde(default)]
     versao_base: Option<i64>,
-    #[serde(default)]
-    modelo_agente: Option<String>,
     #[serde(default, deserialize_with = "presente")]
     modelo_catalogo_id: Option<Value>,
 }
@@ -455,21 +453,9 @@ async fn entrada_funcionario(
                 .map_err(|e| invalido("aparencia", &e.to_string()))?,
         )),
     };
-    let modelo_agente = c
-        .modelo_agente
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     Ok(EntradaFuncionario {
-        slug: c
-            .identificador
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()),
-        nome: c
-            .nome
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()),
+        slug: c.identificador.map(|s| s.trim().to_owned()),
+        nome: c.nome.map(|s| s.trim().to_owned()),
         cargo: c.cargo,
         setor_id: vinculo(srv, "setor_id", "setores", c.setor_id).await?,
         startup_id: vinculo(srv, "projeto_id", "startups", c.projeto_id).await?,
@@ -479,7 +465,6 @@ async fn entrada_funcionario(
         esforco,
         instrucoes: c.instrucoes,
         aparencia,
-        modelo_agente,
         ..EntradaFuncionario::default()
     })
 }
@@ -492,16 +477,9 @@ async fn criar_funcionario(
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let c: CorpoFuncionario = json_corpo(&corpo)?;
-    let modelo_id = c
-        .modelo_agente
+    if c.identificador
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if modelo_id.is_none()
-        && c.identificador
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
+        .is_none_or(|s| s.trim().is_empty())
     {
         return Err(invalido("identificador", "obrigatório."));
     }
@@ -514,49 +492,6 @@ async fn criar_funcionario(
         "POST",
         "/api/v1/equipe/funcionarios",
         |ctx| async move {
-            let sem_overrides = c
-                .identificador
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-                && c.nome.is_none()
-                && c.cargo.is_none()
-                && c.setor_id.is_none()
-                && c.projeto_id.is_none()
-                && c.harness.is_none()
-                && c.modelo.is_none()
-                && c.esforco.is_none()
-                && c.modo_padrao.is_none()
-                && c.instrucoes.is_none()
-                && c.aparencia.is_none();
-            if let (Some(mid), true) = (modelo_id.as_deref(), sem_overrides) {
-                if c.modelo_catalogo_id.as_ref().is_some_and(|v| !v.is_null()) {
-                    return Err(invalido(
-                        "modelo_catalogo_id",
-                        "o servidor não guarda de que modelo pronto o funcionário veio; mande só os campos da ficha.",
-                    ));
-                }
-                let (f, criado) = ctx
-                    .st
-                    .nucleo
-                    .equipe
-                    .garantir_agente_dedicado(
-                        &ctx.ch.como_pessoa_equipe(),
-                        mid,
-                        &OpcoesAgentes::default(),
-                        agora_ms(),
-                    )
-                    .await
-                    .map_err(erro)?;
-                let st = if criado {
-                    StatusCode::CREATED
-                } else {
-                    StatusCode::OK
-                };
-                return Ok(resposta(
-                    st,
-                    json!({ "ok": true, "criado": criado, "funcionario": json_texto(&f)? }),
-                ));
-            }
             let ent = entrada_funcionario(&srv2, c).await?;
             let f = ctx
                 .st
@@ -591,15 +526,6 @@ async fn editar_funcionario(
     let c: CorpoFuncionario = json_corpo(&corpo)?;
     if c.identificador.is_some() {
         return Err(invalido("identificador", "não muda depois de criado."));
-    }
-    if c.modelo_agente
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(invalido(
-            "modelo_agente",
-            "modelo_agente só se aplica na criação.",
-        ));
     }
     let srv2 = Arc::clone(&srv);
     let rota = format!("/api/v1/equipe/funcionarios/{chave}");

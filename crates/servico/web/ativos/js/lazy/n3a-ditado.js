@@ -99,7 +99,7 @@ export async function transcrever(blob, mime, { idioma = 'pt-BR', chave = novaCh
     if (estado.areaAtiva) fd.append('area', estado.areaAtiva);
     let resp;
     try {
-      resp = await fetch('/api/v1/ditado/transcrever', { method: 'POST', headers: cabecalhosAuth({ 'Idempotency-Key': chave, 'X-Nucleo-Acao': '1', Accept: 'application/json' }), body: fd, credentials: 'same-origin', cache: 'no-store', signal: sinal });
+      resp = await fetch('/api/v1/ditado/transcrever', { method: 'POST', headers: cabecalhosAuth({ 'Idempotency-Key': chave, Accept: 'application/json' }), body: fd, credentials: 'same-origin', cache: 'no-store', signal: sinal });
     } catch (e) {
       if (e && e.name === 'AbortError') throw e;
       ultimo = new ErroApi(0, null, true);
@@ -131,7 +131,6 @@ export function criarDitado(o) {
     blocos: [],
     bytes: 0,
     mime: '',
-    arquivoAvulso: null,
     inicio: 0,
     rec: null,
     fluxo: null,
@@ -154,12 +153,12 @@ export function criarDitado(o) {
     o.painel.hidden = !est;
     o.painel.setAttribute('data-ditado', est || '');
     o.botao.setAttribute('aria-pressed', est === 'gravando' ? 'true' : 'false');
-    o.botao.setAttribute('aria-label', est === 'gravando' ? 'Parar gravação' : 'Falar (Ctrl+Shift+M)');
+    o.botao.setAttribute('aria-label', est === 'gravando' ? 'Parar ditado' : 'Ditar (Ctrl+Shift+M)');
     if (!est) return limpar(o.painel);
     const txts = {
-      gravando: 'Gravando áudio… fale normalmente.',
-      transcrevendo: 'Transcrevendo áudio…',
-      sem_fala_detectada: 'Não ouvi fala nesse áudio.',
+      gravando: 'Gravando… fale normalmente.',
+      transcrevendo: 'Transcrevendo no servidor…',
+      sem_fala_detectada: 'Não ouvi fala nessa gravação.',
       falhou: `Não deu para transcrever${extra ? `: ${extra}` : ''}.`,
       pronto: 'Texto pronto para revisar.',
     };
@@ -309,14 +308,12 @@ export function criarDitado(o) {
   }
 
   async function enviarParaTranscrever() {
-    const blob = ctl.arquivoAvulso || new Blob(ctl.blocos, { type: ctl.mime });
-    const mimeEnvio = ctl.arquivoAvulso ? (ctl.arquivoAvulso.type || 'audio/webm') : ctl.mime;
+    const blob = new Blob(ctl.blocos, { type: ctl.mime });
     if (!blob.size) return ctl.descartar();
     pintar('transcrevendo');
     try {
-      const r = await transcrever(blob, mimeEnvio);
+      const r = await transcrever(blob, ctl.mime);
       ctl.resultado = r.texto.trim();
-      ctl.arquivoAvulso = null;
       if (!ctl.resultado) {
         pintar('sem_fala_detectada');
         return null;
@@ -329,24 +326,6 @@ export function criarDitado(o) {
       return null;
     }
   }
-
-  /** Transcreve um arquivo de áudio enviado pelo usuário e insere no cursor. */
-  ctl.enviarArquivo = async (arquivo) => {
-    if (!arquivo || !arquivo.size) return null;
-    if (arquivo.size > TAMANHO_MAX) {
-      avisar('O arquivo de áudio passa de 15 MiB.', true);
-      return null;
-    }
-    if (ctl.estado === 'gravando' || ctl.estado === 'transcrevendo') {
-      avisar('Já existe uma transcrição em andamento neste campo.', true);
-      return null;
-    }
-    ctl.cursor = [o.campo.selectionStart, o.campo.selectionEnd, o.campo.value];
-    ctl.arquivoAvulso = arquivo;
-    ctl.mime = arquivo.type || 'audio/webm';
-    ctl.resultado = null;
-    return enviarParaTranscrever();
-  };
 
   /** Insere no cursor (onde estava ao começar, se o campo não mudou; senão, onde está agora). */
   function inserir() {
@@ -380,7 +359,6 @@ export function criarDitado(o) {
     const g = ctl.gravacao;
     ctl.gravacao = null;
     ctl.blocos = [];
-    ctl.arquivoAvulso = null;
     ctl.resultado = null;
     if (g) await idb.apagar(g);
     if (!silencioso || ctl.estado) pintar(null);
@@ -396,42 +374,8 @@ export function criarDitado(o) {
   };
 
   // gravação que sobrou de um recarregamento: oferece transcrever ou descartar
-  if (o.recuperar !== false) recuperar(ctl, pintar);
+  recuperar(ctl, pintar);
   return ctl;
-}
-
-/** Acopla gravação por microfone + envio de arquivo de áudio em qualquer campo (agente ou dúvida). */
-export function ligarAudioNoCampo({ campo, painel, aoInserir, compacto = false, recuperar = false }) {
-  let ctl = null;
-  const btMic = botao(compacto ? '' : 'Voz', {
-    classe: compacto ? 'fantasma icone n3a-ditar' : 'fantasma pequeno n3a-ditar',
-    icone: 'audio',
-    rotuloAria: 'Falar (gravar áudio)',
-    title: 'Gravar áudio pelo microfone',
-    'aria-pressed': 'false',
-    'data-acao': 'ditar',
-  }, () => ctl.alternar());
-  ctl = criarDitado({ campo, botao: btMic, painel, aoInserir, recuperar });
-  const inputArquivo = h('input', {
-    type: 'file',
-    accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac',
-    hidden: true,
-    'aria-hidden': 'true',
-    tabindex: '-1',
-  });
-  inputArquivo.addEventListener('change', () => {
-    const f = inputArquivo.files && inputArquivo.files[0];
-    inputArquivo.value = '';
-    if (f) ctl.enviarArquivo(f);
-  });
-  const btArquivo = botao(compacto ? '' : 'Enviar áudio', {
-    classe: compacto ? 'fantasma icone' : 'fantasma pequeno',
-    icone: 'anexar',
-    rotuloAria: 'Enviar arquivo de áudio para transcrever',
-    title: 'Enviar arquivo de áudio para transcrever',
-    'data-acao': 'enviar-audio',
-  }, () => inputArquivo.click());
-  return { btMic, btArquivo, inputArquivo, ctl };
 }
 
 async function recuperar(ctl, pintar) {

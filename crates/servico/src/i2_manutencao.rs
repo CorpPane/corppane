@@ -415,7 +415,6 @@ async fn subir_todos(srv: &Arc<Srv>, nucleo: &Arc<NucleoDominio>) {
         c11_rede,
         nuvem_rotas,
         colab_rotas,
-        proxies_rotas,
     );
 }
 
@@ -443,7 +442,6 @@ async fn uma_volta(srv: &Arc<Srv>, nucleo: &Arc<NucleoDominio>, agora_ms: i64) {
         c11_rede,
         nuvem_rotas,
         colab_rotas,
-        proxies_rotas,
     );
 }
 

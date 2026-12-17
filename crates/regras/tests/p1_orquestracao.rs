@@ -5,9 +5,9 @@
 //!   `plano_titulo`, `agora_faz`, `cobrancas`, `mae_titulo`);
 //! - `auto_concluir_filha_sem_pendencias` (conclui filha limpa e respeita bloqueios por
 //!   dúvida aberta, entrega pendente, subfilha ativa e pergunta no texto);
-//! - Achado 9: conversa raiz (sem `mae_id`) que um dia recebeu uma troca não é filha e
+//! -, achado 9: conversa raiz (sem `mae_id`) que um dia recebeu uma troca não é filha e
 //!   não conclui sozinha;
-//! - Achado 7: filha marcada `travada` que termina limpa conclui (o retorno dela sai).
+//! -, achado 7: filha marcada `travada` que termina limpa conclui (o retorno dela sai).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;

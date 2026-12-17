@@ -1,7 +1,5 @@
 # Instalar o motor
 
-> **Quer configurar tudo guiado por uma IA?** Envie a URL deste repositório e siga o roteiro de [ONBOARDING-IA.md](../ONBOARDING-IA.md): ele conduz a escolha entre máquina local, VPS, nós extras (inclusive ponte segura no Windows), Cloudflare Tunnel/Access, Worker opcional, cofres externos (`Proton Pass`, `1Password`, `LastPass`, `Bitwarden`), MCP externo (`orq_muse`) e Biblioteca de Apps/Plugins ([biblioteca-apps-plugins.md](biblioteca-apps-plugins.md)).
-
 Guia curto para o primeiro uso real. Tudo roda como o usuário dono do nó, nunca como administrador. O único passo que normalmente pede administrador é o `loginctl enable-linger` do fim, e ele é opcional.
 
 ## 1. O que a máquina precisa
@@ -48,7 +46,7 @@ cat > ~/.config/motor/politica.toml <<'FIM'
 pastas_permitidas = ["/home/ana/projetos/site"]
 agentes_permitidos = ["claude"]
 modos_permitidos = ["pergunta_sempre", "aceita_edicoes"]
-teto_sessoes_acordadas = 0
+teto_sessoes_acordadas = 2
 abrir_sem_limites_impostos = true
 FIM
 chmod 600 ~/.config/motor/politica.toml

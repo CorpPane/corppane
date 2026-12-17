@@ -8,8 +8,8 @@ import {
   contarPendenciasOutrasAreas, contarPendentes, contarAtencaoCaixa, contarSubirEsperando,
   souAdmin, ehSoApps, lerPref, salvarPref,
 } from './estado.js';
-import { revelarEm, segmentar } from './revelar.js';
-import { txt, resumoPasta } from './util.js';
+import { revelarEm } from './revelar.js';
+import { txt } from './util.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,22 +26,6 @@ function textoComM73(classe, valor) {
   const sp = h(`span${classe ? '.' + classe : ''}`);
   revelarEm(sp, txt(valor));
   return sp;
-}
-
-function textoLimpoM73(valor) {
-  return segmentar(txt(valor)).segs.map((x) => (x.t !== undefined ? x.t : x.u)).join('');
-}
-
-export function sessoesTrabalhandoAgora(sessoes) {
-  const lista = sessoes instanceof Map ? [...sessoes.values()] : (Array.isArray(sessoes) ? [...sessoes] : []);
-  return lista
-    .filter((s) => s && (s.estado === 'rodando' || s.estado === 'esperando_permissao'))
-    .sort((a, b) => {
-      const pa = a.estado === 'esperando_permissao' ? 1 : 0;
-      const pb = b.estado === 'esperando_permissao' ? 1 : 0;
-      if (pa !== pb) return pb - pa;
-      return (Date.parse(b.ultima_atividade) || 0) - (Date.parse(a.ultima_atividade) || 0);
-    });
 }
 
 export class Sidebar {
@@ -70,10 +54,8 @@ export class Sidebar {
     this.areaSinal = $('area-sinal');
     this.appsLista = $('rail-apps-lista');
     this.btMaisApps = $('bt-rail-mais-apps');
-    this.vivoSec = $('rail-vivo-sec');
-    this.vivoLista = $('rail-vivo-lista');
-    this.vivoCont = $('rail-vivo-cont');
 
+    // Mobile topo + barra inferior
     this.btMobMenu = $('bt-mob-menu');
     this.mobSinal = $('mob-menu-sinal');
     this.mobAreaCor = $('mob-area-cor');
@@ -91,7 +73,7 @@ export class Sidebar {
     this.aplicarEstadoRail(this.estadoRail, false);
 
     if (this.btRecolher) {
-      this.btRecolher.addEventListener('click', () => (this.gavetaAberta ? this.fecharGaveta(true) : this.alternarRail()));
+      this.btRecolher.addEventListener('click', () => this.alternarRail());
     }
     if (this.btArea) {
       this.btArea.addEventListener('click', () => this.alternarMenuArea());
@@ -127,6 +109,7 @@ export class Sidebar {
       });
     }
 
+    // Barra inferior fixa mobile (56px): Caixa | Por ti | Conversas | Mesa
     const mobMapa = [
       ['mob-nav-caixa', () => this.aoNavegar('caixa')],
       ['mob-nav-porti', () => this.aoNavegar('porti')],
@@ -145,12 +128,12 @@ export class Sidebar {
     });
 
     ouvir('areas-lista', () => this.renderArea());
-    ouvir('area-trocada', () => { this.renderArea(); this.renderVivo(); });
+    ouvir('area-trocada', () => this.renderArea());
     ouvir('orq-estado', () => this.atualizarBadges());
     ouvir('contador', () => this.atualizarBadges());
-    ouvir('sessao', () => this.renderVivo());
-    ouvir('sessoes-lista', () => { this.atualizarBadges(); this.renderVivo(); });
+    ouvir('sessoes-lista', () => this.atualizarBadges());
     ouvir('apps-lista', () => this.renderApps());
+    // W-95: sair / 401 tira da barra o nome da área, o menu de áreas, os apps fixados e os selos.
     ouvir('estado-limpo', () => this.zerar());
   }
 
@@ -158,9 +141,7 @@ export class Sidebar {
     this.fecharMenuArea();
     this.fecharGaveta();
     if (this.menuArea) this.menuArea.replaceChildren();
-    for (const el of [this.areaNome, this.mobAreaNome, this.appsLista, this.vivoLista]) if (el) el.replaceChildren();
-    if (this.vivoSec) this.vivoSec.hidden = true;
-    if (this.vivoCont) this.vivoCont.textContent = '0';
+    for (const el of [this.areaNome, this.mobAreaNome, this.appsLista]) if (el) el.replaceChildren();
     if (this.areaSinal) {
       this.areaSinal.hidden = true;
       this.areaSinal.textContent = '0';
@@ -200,7 +181,6 @@ export class Sidebar {
     if (this.rail) this.rail.classList.toggle('gaveta-aberta', abrir);
     if (this.veu) this.veu.hidden = !abrir;
     if (this.btMobMenu) this.btMobMenu.setAttribute('aria-expanded', abrir ? 'true' : 'false');
-    if (this.btRecolher) this.btRecolher.setAttribute('aria-label', abrir ? 'Fechar menu' : 'Recolher menu');
     if (abrir && this.rail) {
       const primeiro = this.rail.querySelector('button:not([hidden]), a:not([hidden])');
       if (primeiro) primeiro.focus();
@@ -321,53 +301,6 @@ export class Sidebar {
     );
   }
 
-  renderVivo() {
-    if (!this.vivoSec || !this.vivoLista) return;
-    const ativas = sessoesTrabalhandoAgora(estado.sessoes);
-    if (!ativas.length) {
-      this.vivoSec.hidden = true;
-      limpar(this.vivoLista);
-      if (this.vivoCont) this.vivoCont.textContent = '0';
-      return;
-    }
-    this.vivoSec.hidden = false;
-    if (this.vivoCont) this.vivoCont.textContent = String(ativas.length);
-    const vis = ativas.slice(0, 4).map((s) => {
-      const f = s.funcionario;
-      const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
-      const quem = (f && txt(f.nome).trim()) || (sl ? `@${sl}` : '') || txt(s.agente, 'Agente');
-      const oque = txt(s.titulo) || resumoPasta(s.pasta) || txt(s.sessao);
-      const esp = s.estado === 'esperando_permissao';
-      const quemEl = h('span.rail-vivo-quem', textoComM73('', quem), esp ? h('span.rail-vivo-tag', 'aguardando') : null);
-      const oqueEl = textoComM73('rail-vivo-oque', oque);
-      const rot = `${textoLimpoM73(quem)}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
-      const b = h('button.rail-item.rail-vivo-item', {
-        type: 'button',
-        'data-vivo-sessao': txt(s.sessao),
-        title: rot,
-        'aria-label': rot,
-      },
-        h(`span.led.estado-${txt(s.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
-        h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
-      );
-      b.addEventListener('click', () => {
-        this.fecharGaveta();
-        emitir('abrir-sessao', { sessao: s.sessao, origem: b });
-      });
-      return b;
-    });
-    const resto = ativas.length - vis.length;
-    if (resto > 0) {
-      const btMais = h('button.rail-item.rail-mais-apps', { type: 'button' }, `+${resto} em curso`);
-      btMais.addEventListener('click', () => {
-        this.fecharGaveta();
-        this.aoNavegar('conversas', 'ativas');
-      });
-      vis.push(btMais);
-    }
-    limpar(this.vivoLista, vis);
-  }
-
   renderApps() {
     if (!this.appsLista) return;
     const todos = Array.isArray(estado.apps) ? estado.apps : [];
@@ -467,28 +400,25 @@ export class Sidebar {
     const cSino = $('contador-sino');
     if (cSino) {
       cSino.hidden = nAvisos === 0;
-      cSino.textContent = nAvisos > 99 ? '99+' : String(nAvisos);
-    }
-    const btSino = $('bt-sino');
-    if (btSino) {
-      const rotulo = nAvisos ? `Avisos (${nAvisos})` : 'Avisos';
-      btSino.title = rotulo;
-      btSino.setAttribute('aria-label', rotulo);
+      cSino.textContent = String(nAvisos);
     }
     if (this.mobSinal) {
       this.mobSinal.hidden = nPorti === 0 && contarPendenciasOutrasAreas() === 0;
     }
 
+    // Gancho opcional PWA / App Mobile
     if (typeof window !== 'undefined' && window.orquestradorNativo && typeof window.orquestradorNativo.notificarBadge === 'function') {
       try {
         window.orquestradorNativo.notificarBadge(nPorti);
       } catch {
+        // ignora erro da ponte nativa
       }
     } else if (typeof navigator !== 'undefined' && typeof navigator.setAppBadge === 'function') {
       try {
         if (nPorti > 0) navigator.setAppBadge(nPorti).catch(() => {});
         else if (typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => {});
       } catch {
+        // ignora
       }
     }
   }

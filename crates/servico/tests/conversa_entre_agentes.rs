@@ -831,9 +831,9 @@ async fn troca(amb: &Amb, tipo: &str, origem: i64, destino: i64, estado: &str) {
     .unwrap();
 }
 
-/// Cada regra de alcance com o seu caso negativo: outro dono, outra área, parar fora dos
-/// próprios sub chats (o neto vale; ler vale na área inteira), pingue-pongue por par, ciclo de
-/// espera e os tetos de abrir do domínio pela MCP.
+/// Cada regra de alcance com o seu caso negativo: outro dono, outra área, ler/parar fora dos
+/// próprios sub chats (o neto vale), pingue-pongue por par, ciclo de espera e os tetos de abrir
+/// do domínio pela MCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c6_alcance_e_freios_da_conversa_entre_agentes() {
     let amb = subir().await;
@@ -891,9 +891,6 @@ async fn c6_alcance_e_freios_da_conversa_entre_agentes() {
     assert!(r.deu_erro(), "{}", r.texto());
     assert!(r.saida().contains("outra área"), "{}", r.saida());
     assert_eq!(enviados(), antes, "nada saiu");
-    let r = chamar(&amb, TOK_MCP_A, "orq_ler", json!({"conversa": c})).await;
-    assert!(r.deu_erro(), "{}", r.texto());
-    assert!(r.saida().contains("outra área"), "{}", r.saida());
     let r = chamar(&amb, TOK_MCP_A, "orq_conversas", json!({"todas": true})).await;
     let v: Value = serde_json::from_str(&r.saida()).unwrap();
     assert!(
@@ -910,27 +907,16 @@ async fn c6_alcance_e_freios_da_conversa_entre_agentes() {
         .await
         .unwrap();
 
-    // Ler: qualquer conversa do titular na área, sub chat ou não (a solta, que o `todas` lista,
-    // e a mãe, lida pela filha).
-    resposta_do_agente(&amb, &s_c, "no-ana", "RESPOSTA-DA-SOLTA", 77_101).await;
+    // Ler/parar: só sub chat desta (o neto vale); a filha não para a mãe; a solta, ninguém.
+    let r = chamar(&amb, TOK_MCP_B, "orq_parar", json!({"conversa": a})).await;
+    assert!(r.deu_erro(), "{}", r.texto());
+    assert!(
+        r.saida().contains("Só dá pra ler ou parar"),
+        "{}",
+        r.saida()
+    );
     let r = chamar(&amb, TOK_MCP_A, "orq_ler", json!({"conversa": c})).await;
-    assert!(!r.deu_erro(), "a solta da área se lê: {}", r.texto());
-    assert!(r.saida().contains("RESPOSTA-DA-SOLTA"), "{}", r.saida());
-    resposta_do_agente(&amb, &s_a, "no-ana", "RESPOSTA-DA-MAE", 77_102).await;
-    let r = chamar(&amb, TOK_MCP_B, "orq_ler", json!({"conversa": a})).await;
-    assert!(!r.deu_erro(), "a filha lê a mãe: {}", r.texto());
-    assert!(r.saida().contains("RESPOSTA-DA-MAE"), "{}", r.saida());
-
-    // Parar: só sub chat desta (o neto vale); a filha não para a mãe; a solta, ninguém.
-    for (tok, alvo) in [(TOK_MCP_B, a), (TOK_MCP_A, c)] {
-        let r = chamar(&amb, tok, "orq_parar", json!({"conversa": alvo})).await;
-        assert!(r.deu_erro(), "{}", r.texto());
-        assert!(
-            r.saida().contains("Só dá pra parar sub chat"),
-            "{}",
-            r.saida()
-        );
-    }
+    assert!(r.deu_erro(), "{}", r.texto());
     assert!(comandos(&log, "sessao.parar").is_empty());
     let r = chamar(&amb, TOK_MCP_A, "orq_parar", json!({"conversa": d})).await;
     assert!(!r.deu_erro(), "a avó para a neta: {}", r.texto());

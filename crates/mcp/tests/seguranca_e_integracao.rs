@@ -126,7 +126,7 @@ impl PortaDesktopMcp for DesktopMock {
 
 #[tokio::test]
 async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
-    assert_eq!(ACOES_DESKTOP_D17.len(), 11);
+    assert_eq!(ACOES_DESKTOP_D17.len(), 10);
     let srv = ServidorMcp::novo(
         ConfigMcp {
             exigir_validador_conversa: false,
@@ -143,7 +143,6 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         usuario: "ana".to_owned(),
         conversa_id: 15,
         funcionario_id: 2,
-        externo: None,
     };
 
     let chamadas_validas = vec![
@@ -157,10 +156,6 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         json!({ "acao": "sincronia", "operacao": "status" }),
         json!({ "acao": "sessoes" }),
         json!({ "acao": "ler_sessao", "sessaoId": 5 }),
-        json!({ "acao": "tela", "operacao": "capturar" }),
-        json!({ "acao": "tela", "operacao": "clicar", "x": 100, "y": 200 }),
-        json!({ "acao": "tela", "operacao": "digitar", "texto": "oi" }),
-        json!({ "acao": "tela", "operacao": "tecla", "tecla": "Ctrl+Shift+T" }),
     ];
 
     for (idx, args) in chamadas_validas.into_iter().enumerate() {
@@ -192,9 +187,6 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         json!({ "acao": "rodar" }),
         json!({ "acao": "arquivos", "operacao": "apagar_tudo" }),
         json!({ "acao": "ler_sessao" }),
-        json!({ "acao": "tela", "operacao": "invalida" }),
-        json!({ "acao": "tela", "operacao": "digitar" }),
-        json!({ "acao": "tela", "operacao": "mover", "x": 10 }),
     ] {
         let resp = srv
             .atender(
@@ -302,7 +294,6 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
-        externo: None,
     };
     let ctx_bob = ContextoChamadaMcp {
         email: "bob@example.com".to_owned(),
@@ -310,7 +301,6 @@ async fn mcp_autorizacao_anti_idor_anti_spoofing_limites_e_mascaramento_erros() 
         usuario: "bob".to_owned(),
         conversa_id: 10,
         funcionario_id: 2,
-        externo: None,
     };
 
     // Payload acima do teto -> 413 / -32600
@@ -657,7 +647,6 @@ async fn bloco1_fail_closed_default_jsonrpc_estrito_e_protocol_version() {
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
-        externo: None,
     };
 
     // Fail-closed por padrão: tools/call sem ValidadorConversaMcp é recusado
@@ -775,7 +764,6 @@ async fn bloco2_anti_spoofing_ampliado_limites_payload_e_validacao_runtime_26_to
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
-        externo: None,
     };
 
     // 1. Novas chaves bloqueadas (inclusive maiúsculas e aninhadas)
@@ -968,7 +956,6 @@ async fn drive_acoes_nuvem_do_schema_chegam_ao_servico() {
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 1,
-        externo: None,
     };
     let acoes = [
         "nuvem_destinos",

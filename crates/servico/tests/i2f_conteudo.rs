@@ -780,9 +780,15 @@ async fn rotas_nao_ligadas_seguem_em_501() {
     let amb = subir().await;
     let p = amb.porta;
     for (m, c) in [
+        ("GET", "/api/v1/habilidades/integridade"),
+        ("GET", "/api/v1/habilidades/x1/roteiro"),
+        ("DELETE", "/api/v1/habilidades/x1"),
         ("POST", "/api/v1/habilidades/x1/promover"),
         ("GET", "/api/v1/instrucoes/estado"),
         ("POST", "/api/v1/instrucoes/regenerar"),
+        ("GET", "/api/v1/catalogo"),
+        ("GET", "/api/v1/catalogo/itens/x1"),
+        ("GET", "/api/v1/catalogo/perfis"),
         ("POST", "/api/v1/catalogo/aplicar"),
     ] {
         let corpo = if m == "GET" { None } else { Some("{}") };
@@ -792,116 +798,6 @@ async fn rotas_nao_ligadas_seguem_em_501() {
         let r = pedir(p, m, c, &[origem()], corpo).await;
         assert_eq!(r.status, 401, "{m} {c}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn roteiro_integridade_remocao_e_catalogo_embarcado() {
-    let amb = subir().await;
-    let p = amb.porta;
-
-    // 401 sem credencial.
-    for c in [
-        "/api/v1/habilidades/integridade",
-        "/api/v1/habilidades/nucleo-navegador/roteiro",
-        "/api/v1/catalogo",
-        "/api/v1/catalogo/itens/ag_fab_desenvolvedor",
-        "/api/v1/catalogo/perfis",
-    ] {
-        assert_eq!(pedir(p, "GET", c, &[], None).await.status, 401, "{c}");
-    }
-    // `so_apps` e `servico` bloqueados pelo C5-04.
-    assert_eq!(
-        pedir(p, "GET", "/api/v1/catalogo", &[bearer(TOK_SVC)], None)
-            .await
-            .status,
-        403
-    );
-
-    // Roteiro da habilidade de fábrica.
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/habilidades/nucleo-navegador/roteiro",
-        &[bearer(TOK_ADM)],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    let vj = r.json();
-    assert_eq!(vj["slug"], "nucleo-navegador");
-    assert!(vj["skill_md"].as_str().unwrap_or("").contains("Obscura"));
-
-    // Integridade responde 200.
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/habilidades/integridade?id=nucleo-navegador",
-        &[bearer(TOK_ADM)],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    assert_eq!(r.json()["habilidades"][0]["estado"], "integro");
-
-    // Habilidade inexistente ao apagar retorna 404 (e fábrica retorna 403 se existir na tabela).
-    let r = pedir(
-        p,
-        "DELETE",
-        "/api/v1/habilidades/nao-existe-x1",
-        &mutar(TOK_ADM),
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 404, "{}", String::from_utf8_lossy(&r.corpo));
-
-    // Catálogo de agentes (14), detalhe do item e 6 perfis.
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/catalogo?tipo=agente&limite=50",
-        &[bearer(TOK_ADM)],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    let vj = r.json();
-    assert_eq!(vj["itens"].as_array().unwrap().len(), 14);
-    assert!(
-        vj["itens"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|it| it["id"] == "ag_fab_muse" && it["slug"] == "muse")
-    );
-
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/catalogo/itens/ag_fab_desenvolvedor",
-        &[bearer(TOK_ADM)],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    let item = &r.json()["item"];
-    assert!(!item["conteudo"].as_str().unwrap_or("").is_empty());
-    assert!(
-        !item["bloco_defesa_prompt"]
-            .as_str()
-            .unwrap_or("")
-            .is_empty()
-    );
-
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/catalogo/perfis",
-        &[bearer(TOK_ADM)],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    assert_eq!(r.json()["perfis"].as_array().unwrap().len(), 6);
 }
 
 // ------------------------------------------------------------ conclusão idempotente e manutenção

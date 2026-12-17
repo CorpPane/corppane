@@ -64,45 +64,14 @@
 
 /* modelos */
 .mod-topo .n3b-barra strong { margin-right: 4px; }
-.mod-meta-fontes { margin: 0; }
-.mod-campeoes-sec { display: flex; flex-direction: column; gap: 10px; }
-.mod-campeoes-cab { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
-.mod-campeoes-cab h2 { margin: 0; font: 750 17px/1.2 var(--f-titulo); letter-spacing: -0.02em; }
-.mod-campeoes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 215px), 1fr)); gap: 10px; }
-.mod-camp { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-height: 44px; padding: 10px 12px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); color: var(--texto); font: inherit; text-align: left; cursor: pointer; transition: border-color 140ms var(--desliza); }
-.mod-camp:hover { border-color: var(--marca-linha); background: var(--marca-suave); }
-.mod-camp-esp { font-size: var(--t-apoio); color: var(--apagado); }
-.mod-camp-mod { font-size: var(--t-corpo); line-height: 1.25; }
-.mod-camp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: auto; font-size: var(--t-apoio); color: var(--apagado); }
-.mod-card-tit { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
-.mod-card-tit h3 { margin: 0; }
-.mod-lider { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--marca-linha); border-radius: var(--raio-2); background: var(--marca-suave); }
-.mod-lider-cab { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
-.mod-lider-id { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
-.mod-lider-nome { font: 750 16px/1.2 var(--f-titulo); }
-.mod-lider-acoes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.mod-lider-nums { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.mod-motivo { margin: 0; color: var(--texto); }
 .mod-ranking { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.mod-linha { display: grid; grid-template-columns: 34px minmax(0, 1.5fr) auto minmax(165px, 1fr) auto auto; align-items: center; gap: 10px; min-height: 44px; padding: 6px 8px; border-radius: var(--raio-1); }
+.mod-linha { display: grid; grid-template-columns: 34px minmax(0, 1.6fr) 44px minmax(90px, 1fr) auto auto; align-items: center; gap: 10px; min-height: 44px; padding: 6px 8px; border-radius: var(--raio-1); }
 .mod-linha:nth-child(odd) { background: var(--campo); }
 .mod-pos { font: 750 15px var(--f-titulo); color: var(--apagado); }
 .mod-nome { display: flex; flex-direction: column; min-width: 0; }
 .mod-nome .apoio { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mod-nota { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.mod-nota .n3b-prog { width: 72px; flex: 0 0 72px; }
-.mod-nota > span { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mod-lider-nums .mod-nota { flex: 0 1 auto; }
-.mod-lider-nums .mod-nota .n3b-prog { width: 96px; flex: 0 0 96px; }
-.mod-custo { color: var(--apagado); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mod-dif { font-size: var(--t-apoio); color: var(--apagado); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mod-fontes { padding-top: 4px; border-top: 1px solid var(--linha); font-size: var(--t-apoio); }
-.mod-fontes summary { display: flex; align-items: center; min-height: 40px; color: var(--apagado); cursor: pointer; }
-.mod-fontes-lista { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 6px 14px; margin: 4px 0 0; padding: 0; list-style: none; }
-.mod-fonte-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
-.mod-fonte-item a { color: var(--marca-texto); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mod-fonte-item a:hover { text-decoration: underline; }
-.mod-fonte-simples { margin: 0; }
+.mod-nota { display: flex; align-items: center; gap: 6px; }
+.mod-custo { color: var(--apagado); }
 
 /* trocas */
 .troca-par { display: inline-flex; align-items: center; gap: 2px; flex: none; }
@@ -143,10 +112,9 @@
 @media (max-width: 720px), (pointer: coarse) {
   .func-nome, .mem-abrir { min-height: 40px; }
   .ap-op { min-width: 40px; min-height: 40px; }
-  .mod-fontes summary, .mod-fonte-item { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .func, .org-membro, .ap-op, .mod-camp { transition: none; }
+  .func, .org-membro, .ap-op { transition: none; }
   .func:hover { transform: none; }
 }
 

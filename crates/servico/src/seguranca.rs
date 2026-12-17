@@ -667,13 +667,9 @@ fn rota_fatia_upload(m: &Method, caminho: &str) -> bool {
         )
 }
 
-/// I-2h + Voz: `POST /api/v1/ditado/transcrever` e `POST /api/v1/voz/transcrever`.
+/// I-2h: `POST /api/v1/ditado/transcrever`.
 fn rota_ditado(m: &Method, caminho: &str) -> bool {
-    *m == Method::POST
-        && matches!(
-            caminho,
-            "/api/v1/ditado/transcrever" | "/api/v1/voz/transcrever"
-        )
+    *m == Method::POST && caminho == "/api/v1/ditado/transcrever"
 }
 
 /// Z1 (F7, C7:171): `POST .../navegadores/{id}/cookies/importar` (lista de cookies em JSON).
@@ -1713,9 +1709,7 @@ pub fn permissions_policy_microfone() -> &'static str {
 
 /// `Permissions-Policy` das páginas do portal: a de sempre, ou com microfone se a I-2h ligar.
 pub fn permissions_policy_do_portal(srv: &Srv) -> &'static str {
-    if srv.cfg.cadernos.c5_ditado.microfone_no_portal()
-        || srv.voz_ativa.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if srv.cfg.cadernos.c5_ditado.microfone_no_portal() {
         permissions_policy_microfone()
     } else {
         crate::web::PERMISSIONS_POLICY
@@ -2159,7 +2153,7 @@ fn rota_da_extensao_chrome(caminho: &str) -> bool {
             "conexoes",
             "navegadores",
             "extensao",
-            "parear" | "poll" | "caixa" | "equipe"
+            "parear" | "poll" | "caixa"
         ] | [
             "",
             "api",
@@ -2768,7 +2762,6 @@ mod testes {
             poll,
             "/api/v1/conexoes/navegadores/extensao/parear",
             "/api/v1/conexoes/navegadores/extensao/caixa",
-            "/api/v1/conexoes/navegadores/extensao/equipe",
             "/api/v1/conexoes/navegadores/extensao/comandos/c1/responder",
         ] {
             assert!(origem_da_extensao_aceita(&cfg, r, &vazio, &o), "{r}");

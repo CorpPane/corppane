@@ -3633,8 +3633,6 @@ impl ServicoDrive {
 
     /// ZIP de uma pasta só com os arquivos das áreas que o chamador lê (arquivo na pasta que o
     /// Drive ainda não registrou fica de fora para quem não é admin). Conta sem área é recusada.
-    /// Pasta cujo conteúdo pertence só a áreas que o chamador não lê responde "não existe" (404),
-    /// evitando vazar existência de pasta alheia.
     pub async fn compactar_pasta_zip_na_area(
         &self,
         ch: &ChamadorArea,
@@ -3644,40 +3642,17 @@ impl ServicoDrive {
         if matches!(legiveis, AreasLegiveis::Todas) {
             return self.compactar_pasta_zip(pasta_crua);
         }
-        let pasta_rel = if pasta_crua.trim().is_empty() {
-            String::new()
-        } else {
-            self.caminho_do_drive(pasta_crua)?
-        };
-        let prefixo = if pasta_rel.is_empty() {
-            String::new()
-        } else {
-            format!("{pasta_rel}/")
-        };
         let linhas: Vec<(String, Option<String>)> = sqlx::query_as(
             "SELECT caminho, area_id FROM drive_arquivos WHERE apagado_em = 0 AND versao > 0",
         )
         .fetch_all(&self.pool_nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let mut permitidos = HashSet::new();
-        let mut tem_abaixo = false;
-        let mut ocultos_abaixo = 0usize;
-        for (caminho, area) in linhas {
-            if legiveis.permite(area.as_deref()) {
-                if prefixo.is_empty() || caminho.starts_with(&prefixo) {
-                    tem_abaixo = true;
-                }
-                permitidos.insert(caminho);
-            } else if !prefixo.is_empty() && caminho.starts_with(&prefixo) {
-                ocultos_abaixo += 1;
-            }
-        }
-        if !pasta_rel.is_empty() && !tem_abaixo && ocultos_abaixo > 0 {
-            return Err(Recusa::nao_encontrado(format!(
-                "A pasta {pasta_rel} não existe no Drive."
-            )));
-        }
+        let permitidos: HashSet<String> = linhas
+            .into_iter()
+            .filter(|(_, area)| legiveis.permite(area.as_deref()))
+            .map(|(caminho, _)| caminho)
+            .collect();
         self.compactar_interno(pasta_crua, Some(&permitidos))
     }
 

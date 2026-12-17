@@ -1711,7 +1711,6 @@ async fn auditoria_eventos_db_zero_segredos_sessoes_e_ajudante() -> Res {
     let linhas = repo.listar_auditoria(10).await?;
     assert_eq!(linhas.len(), 1);
     let reg = &linhas[0];
-    assert_eq!(reg.em, BASE_TS * 1_000);
     assert_eq!(reg.alvo, "[REDACTED]");
     assert!(!reg.detalhe.contains("MinhaSenhaSuperSecreta123!"));
     assert!(!reg.detalhe.contains("tok_cru_vazamento"));
@@ -4052,112 +4051,5 @@ async fn a4_cas_membros_dentro_da_transacao_recusa_etag_velha_sem_gravar() -> Re
     assert!(!lista2.iter().any(|(p, _)| p == "bob-a4@exemplo.invalid"));
     assert!(lista2.iter().any(|(p, _)| p == "ana-a4@exemplo.invalid"));
     assert_ne!(g2.etag, g1.etag);
-    Ok(())
-}
-
-#[tokio::test]
-async fn bf05_editar_ficha_pessoa_atomica_sem_gravacao_parcial() -> Res {
-    let (_dir, repo) = abrir_repo_temp().await?;
-    let apps_v1 = vec![("app-a".to_owned(), "leitura".to_owned())];
-
-    repo.criar_conta(&NovaContaC3 {
-        pessoa: "adm@exemplo.invalid".to_owned(),
-        email: "adm@exemplo.invalid".to_owned(),
-        nome: "Admin".to_owned(),
-        papel: PapelContaS4::Administrador,
-        escopo_acesso: EscopoAcesso::Completo,
-        estado: EstadoConta::Ativa,
-        origem_auth: "local".to_owned(),
-        senha_hash: Some(HASH_SENHA_1.to_owned()),
-        usuario_so: Some("adm".to_owned()),
-        uid_so: Some(1001),
-        area_ativa_id: None,
-        agora_s: BASE_TS,
-    })
-    .await?;
-    repo.criar_conta(&NovaContaC3 {
-        pessoa: "prov@exemplo.invalid".to_owned(),
-        email: "prov@exemplo.invalid".to_owned(),
-        nome: "Provisório".to_owned(),
-        papel: PapelContaS4::Usuario,
-        escopo_acesso: EscopoAcesso::Completo,
-        estado: EstadoConta::ConvitePendente,
-        origem_auth: "local".to_owned(),
-        senha_hash: None,
-        usuario_so: Some("prov".to_owned()),
-        uid_so: Some(1002),
-        area_ativa_id: None,
-        agora_s: BASE_TS,
-    })
-    .await?;
-    repo.definir_acesso_app(
-        "adm@exemplo.invalid",
-        "app-a",
-        "leitura",
-        "adm@exemplo.invalid",
-        BASE_TS,
-    )
-    .await?;
-
-    // Tentativa de auto-rebaixamento (ou último admin) combinada com nome e apps:
-    // falha fechada sem gravar nome nem apps.
-    let erro_auto = repo
-        .editar_ficha_pessoa(
-            "adm@exemplo.invalid",
-            "adm@exemplo.invalid",
-            None,
-            Some("Admin Mudado"),
-            Some(PapelContaS4::Usuario),
-            Some(&[("app-b".to_owned(), "operador".to_owned())]),
-            BASE_TS + 10,
-        )
-        .await
-        .err()
-        .ok_or("auto-rebaixamento deveria falhar")?;
-    assert_eq!(erro_auto.status, 409);
-
-    let adm_apos = repo
-        .obter_conta("adm@exemplo.invalid")
-        .await?
-        .ok_or("admin sumiu")?;
-    assert_eq!(adm_apos.nome, "Admin");
-    assert_eq!(adm_apos.papel, PapelContaS4::Administrador);
-    let apps_adm = repo.listar_apps_autorizados("adm@exemplo.invalid").await?;
-    assert_eq!(apps_adm.len(), 1);
-    assert_eq!(apps_adm[0].app_slug, "app-a");
-
-    // Pré-validação antes de Nível 3 bloqueia auto-alteração e último admin.
-    let err_pre = repo
-        .prevalidar_edicao_ficha_pessoa(
-            "adm@exemplo.invalid",
-            "adm@exemplo.invalid",
-            None,
-            Some(PapelContaS4::Usuario),
-        )
-        .await
-        .err()
-        .ok_or("prevalidar deveria bloquear")?;
-    assert_eq!(err_pre.status, 409);
-
-    // Edição combinada válida em conta provisória altera tudo numa única transação.
-    let (prov_editado, papel_mudou, revogados) = repo
-        .editar_ficha_pessoa(
-            "adm@exemplo.invalid",
-            "prov@exemplo.invalid",
-            Some("novo-prov@exemplo.invalid"),
-            Some("Provisório Editado"),
-            Some(PapelContaS4::Administrador),
-            Some(&apps_v1),
-            BASE_TS + 20,
-        )
-        .await?;
-    assert!(papel_mudou);
-    assert!(revogados.is_empty());
-    assert_eq!(prov_editado.email, "novo-prov@exemplo.invalid");
-    assert_eq!(prov_editado.nome, "Provisório Editado");
-    assert_eq!(prov_editado.papel, PapelContaS4::Administrador);
-    let apps_prov = repo.listar_apps_autorizados("prov@exemplo.invalid").await?;
-    assert_eq!(apps_prov.len(), 1);
-    assert_eq!(apps_prov[0].app_slug, "app-a");
     Ok(())
 }

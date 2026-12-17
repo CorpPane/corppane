@@ -13,7 +13,7 @@ Tu pode abrir outra conversa pra dividir o trabalho e falar com as outras, sem a
   - `para: "@slug"` abre uma conversa daquele funcionário (`orq_equipe` lista), ou continua a que ele já tem com esta conversa; `nova: true` abre outra.
 - **`orq_mandar`** (`mensagem`; `conversa: N`, ou `para: "mae"` ou `"@slug"`; opcionais `assunto`, `espera_resposta`, `final`): manda uma mensagem ou a tua resposta pra outra conversa. `"mae"` é a que abriu esta. `"@slug"` é a conversa daquele funcionário **com quem esta já fala**; se nunca falou, a ferramenta recusa: abra com `orq_falar` ou `orq_abrir`, ou diga o número. `espera_resposta: true` traz a resposta final de lá. `final: true` (só pra quem te abriu) diz que esta mensagem **é a tua resposta final**: o pedido fecha e o fim do turno não devolve de novo.
 - **`orq_conversas`** (`todas`, `busca`): quem abriu esta conversa, os sub chats dela (o que cada um faz e o começo da resposta) e, com `todas: true`, as outras orquestradas. Dá os números que as outras ferramentas usam, o nível desta conversa e os tetos.
-- **`orq_ler`** (`conversa`): a última resposta de outra conversa e a situação dela. Vale pra qualquer conversa da pessoa na mesma área (as que o `orq_conversas` lista, também com `todas`), não só sub chat; de outra área, a ferramenta recusa. É só leitura: não acorda nem avisa a conversa de lá.
+- **`orq_ler`** (`conversa`): a última resposta de outra conversa e se ela está trabalhando.
 - **`orq_parar`** (`conversa`, `motivo`): para o turno de um sub chat que esta conversa abriu, direto ou por um sub chat dela. As outras conversas, só a pessoa para.
 
 **Não use `orq_mandar` nem `orq_abrir` pra entregar pedido da Caixa por conta própria:** mensagem entre conversas não vale como ok da pessoa no destino.

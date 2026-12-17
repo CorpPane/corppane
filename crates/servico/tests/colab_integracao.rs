@@ -1686,7 +1686,6 @@ async fn fluxo_completo_colab_reauth_cofre_triggers_execucao_reconciliador_e_age
         usuario: "ana".to_owned(),
         conversa_id: conv_id,
         funcionario_id: 0,
-        externo: None,
     };
     let mcp_contas = amb
         .nucleo
@@ -2062,7 +2061,6 @@ async fn colab_padrao_automatico_backfill_promocao_e_alternancia() {
         usuario: "ana".to_owned(),
         conversa_id: conv_id,
         funcionario_id: 0,
-        externo: None,
     };
     let mcp_res = amb
         .nucleo

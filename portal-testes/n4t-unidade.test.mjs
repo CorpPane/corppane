@@ -16,7 +16,6 @@ import { instalarDomFalso } from './dom-falso.mjs';
 import { conferirResposta as respostaNoEsquema, conferirCorpo } from './n3a-contrato.mjs';
 
 const js = (f) => join(WEB, 'ativos', 'js', f);
-const jsUrl = (f) => pathToFileURL(js(f)).href;
 const N4 = ['apps-ext.js', 'conexoes.js', 'config.js', ...readdirSync(join(WEB, 'ativos', 'js', 'lazy')).filter((f) => f.startsWith('n4t-'))];
 
 function comEu(E, eu, fn) {
@@ -27,8 +26,8 @@ function comEu(E, eu, fn) {
 
 describe('N4 rotas e seções', () => {
   test('TW-33/36/58: deep links de Apps, Conexões e Rede por máquina', async () => {
-    const { rotaAtual, SECOES_CONFIG_URL } = await import(jsUrl('main.js'));
-    const { SECOES_CONFIG } = await import(jsUrl('lazy/config.js'));
+    const { rotaAtual, SECOES_CONFIG_URL } = await import(js('main.js'));
+    const { SECOES_CONFIG } = await import(js('lazy/config.js'));
     assert.deepEqual(SECOES_CONFIG_URL, SECOES_CONFIG.map((x) => x[0]));
     const casos = {
       // A subvista crua vai para o lazy (apps-ext.js: internos → apps; conexoes.js: RE_NO e lista fechada).
@@ -68,20 +67,20 @@ describe('N4 rotas e seções', () => {
   });
 
   test('W-67: nó inválido na URL de rede cai em Servidores (RE_NO de conexoes.js; #3991)', async () => {
-    const { rotaSubvistaConexoes } = await import(jsUrl('lazy/conexoes.js'));
+    const { rotaSubvistaConexoes } = await import(js('lazy/conexoes.js'));
     assert.equal(rotaSubvistaConexoes('rede:..'), '/conexoes/servidores');
     assert.equal(rotaSubvistaConexoes('rede:.'), '/conexoes/servidores');
     assert.equal(rotaSubvistaConexoes('rede:no-estacao'), '/conexoes/maquinas/no-estacao/rede');
     assert.equal(rotaSubvistaConexoes('loja'), '/conexoes/servidores', 'subvista desconhecida cai em Servidores');
     assert.equal(rotaSubvistaConexoes('maquinas'), '/conexoes/servidores', 'Máquinas virou atalho de Servidores');
     assert.equal(rotaSubvistaConexoes('parear'), '/conexoes/servidores/parear');
-    const { ROTA_SUBVISTA_APPS } = await import(jsUrl('lazy/apps-ext.js'));
+    const { ROTA_SUBVISTA_APPS } = await import(js('lazy/apps-ext.js'));
     assert.equal(ROTA_SUBVISTA_APPS.apps, '/apps/internos');
   });
 
   test('W-73 / TW-61: cada perfil vê só as seções dele', async () => {
-    const E = await import(jsUrl('estado.js'));
-    const { SECOES_CONFIG, secaoVisivel } = await import(jsUrl('lazy/config.js'));
+    const E = await import(js('estado.js'));
+    const { SECOES_CONFIG, secaoVisivel } = await import(js('lazy/config.js'));
     const ver = (eu) => comEu(E, eu, () => SECOES_CONFIG.map((x) => x[0]).filter(secaoVisivel));
     const admin = ver({ pessoa: 'ana', papel: 'administrador', tipo_ator: 'pessoa', escopo_acesso: 'completo' });
     const membro = ver({ pessoa: 'bia', papel: 'usuario', tipo_ator: 'pessoa', escopo_acesso: 'completo' });
@@ -97,9 +96,9 @@ describe('N4 rotas e seções', () => {
   });
 
   test('podeVerRede / podeVerAgentes recusam so_apps e serviço', async () => {
-    const E = await import(jsUrl('estado.js'));
-    const R = await import(jsUrl('lazy/n4t-rede.js'));
-    const A = await import(jsUrl('lazy/n4t-config-agentes.js'));
+    const E = await import(js('estado.js'));
+    const R = await import(js('lazy/n4t-rede.js'));
+    const A = await import(js('lazy/n4t-config-agentes.js'));
     const casos = [
       [{ papel: 'administrador', tipo_ator: 'pessoa', escopo_acesso: 'completo' }, true, true],
       [{ papel: 'usuario', tipo_ator: 'pessoa', escopo_acesso: 'completo' }, true, false],
@@ -119,7 +118,7 @@ describe('N4 rotas e seções', () => {
 
 describe('N4 regras puras', () => {
   test('C10-14: link de login só https, sem credencial e no host validado', async () => {
-    const { urlLoginSegura } = await import(jsUrl('lazy/n4t-config-agentes.js'));
+    const { urlLoginSegura } = await import(js('lazy/n4t-config-agentes.js'));
     assert.equal(urlLoginSegura('https://claude.ai/oauth?x=1', 'claude.ai'), 'https://claude.ai/oauth?x=1');
     assert.equal(urlLoginSegura('http://claude.ai/oauth', 'claude.ai'), null);
     assert.equal(urlLoginSegura('javascript:alert(1)', null), null);
@@ -129,7 +128,7 @@ describe('N4 regras puras', () => {
   });
 
   test('C11-21.2: bloqueio amplo, longo, permanente ou privado pede Nível 3', async () => {
-    const { bloqueioPedeNivel3 } = await import(jsUrl('lazy/n4t-rede.js'));
+    const { bloqueioPedeNivel3 } = await import(js('lazy/n4t-rede.js'));
     assert.equal(bloqueioPedeNivel3('192.0.2.9/32', 1), false);
     assert.equal(bloqueioPedeNivel3('192.0.2.0/24', 7), false);
     assert.equal(bloqueioPedeNivel3('192.0.0.0/16', 1), true, 'amplo');
@@ -138,7 +137,7 @@ describe('N4 regras puras', () => {
     assert.equal(bloqueioPedeNivel3('10.1.2.3/32', 1), true, 'privado');
     assert.equal(bloqueioPedeNivel3('2001:db8::/48', 1), false);
     assert.equal(bloqueioPedeNivel3('2001:db8::/32', 1), true);
-    const { diasRestantes } = await import(jsUrl('lazy/n4t-rede.js'));
+    const { diasRestantes } = await import(js('lazy/n4t-rede.js'));
     const agora = Math.floor(Date.now() / 1000);
     assert.equal(diasRestantes(undefined), 0, 'sem expira_em = permanente');
     assert.equal(diasRestantes(agora + 3600), 1);
@@ -150,7 +149,7 @@ describe('N4 regras puras', () => {
   test('segmentos: false ou null (cancelou/falhou), direto ou em Promise, volta a seleção', async () => {
     const des = instalarDomFalso();
     try {
-      const { segmentos } = await import(jsUrl('lazy/n4t-comum.js'));
+      const { segmentos } = await import(js('lazy/n4t-comum.js'));
       const sel = (g) => g.querySelector('[aria-checked="true"]').getAttribute('data-valor');
       for (const r of [false, null, Promise.resolve(null), Promise.resolve(false)]) {
         const g = segmentos('x', [['a', 'A'], ['b', 'B']], 'a', () => r);
@@ -168,7 +167,7 @@ describe('N4 regras puras', () => {
   });
 
   test('W-71: relato sai sem segredo, e-mail nem caminho pessoal', async () => {
-    const { sanitizarRelato } = await import(jsUrl('lazy/n4t-config-b.js'));
+    const { sanitizarRelato } = await import(js('lazy/n4t-config-b.js'));
     const t = sanitizarRelato([
       'Authorization: Bearer abcdefghijklmnop1234',
       'chave sk-ant-api03-AAAAAAAAAAAAAAAAAAAA',
@@ -182,7 +181,7 @@ describe('N4 regras puras', () => {
   });
 
   test('W-71: atalhos e licenças batem com o que existe', async () => {
-    const { ATALHOS, LICENCAS } = await import(jsUrl('lazy/n4t-config-b.js'));
+    const { ATALHOS, LICENCAS } = await import(js('lazy/n4t-config-b.js'));
     assert.ok(ATALHOS.length >= 10);
     const main = readFileSync(js('main.js'), 'utf8');
     assert.match(main, /key === 'k'|'k'/i, 'Ctrl+K existe no main');
@@ -301,10 +300,10 @@ describe('N4 orçamento e auditoria', () => {
 
 describe('N4 sair e 401 (W-95 / PS-C2)', () => {
   test('sair zera Apps, Conexões e Configurações N4, sem buscar deslogado, e a 2ª pessoa não vê a 1ª', async () => {
-    const E = await import(jsUrl('estado.js'));
-    const { VistaConexoes } = await import(jsUrl('lazy/conexoes.js'));
-    const { VistaApps } = await import(jsUrl('lazy/apps-ext.js'));
-    const { VistaConfig } = await import(jsUrl('lazy/config.js'));
+    const E = await import(js('estado.js'));
+    const { VistaConexoes } = await import(js('lazy/conexoes.js'));
+    const { VistaApps } = await import(js('lazy/apps-ext.js'));
+    const { VistaConfig } = await import(js('lazy/config.js'));
     const MARCA = { ana: 'ANA-7F3', bia: 'BIA-2C9' };
     let quem = 'ana';
     const mundo = new MundoN4({ credencialId: 'c', rpId: 'localhost' });
@@ -376,7 +375,7 @@ describe('N4 sair e 401 (W-95 / PS-C2)', () => {
 
 describe('Faixa de rede depois de sair e entrar (W-138 / W-95)', () => {
   test('sair desliga a faixa; entrar de novo sem recarregar (import em cache) traz a alteração aberta de volta', async () => {
-    const E = await import(jsUrl('estado.js'));
+    const E = await import(js('estado.js'));
     const mundo = new MundoN4({ credencialId: 'c', rpId: 'localhost' });
     mundo.perfil = 'admin';
     const fetchOrig = globalThis.fetch;
@@ -757,7 +756,7 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
   });
 
   test('telas: corpoBorda manda versao_base e o alvo só nos tipos da Cloudflare; o mundo responde a borda', async () => {
-    const { corpoBorda, ROTA_BORDA, ROTA_BORDA_CONFIG } = await import(jsUrl('lazy/n4t-borda.js'));
+    const { corpoBorda, ROTA_BORDA, ROTA_BORDA_CONFIG } = await import(js('lazy/n4t-borda.js'));
     const v = { host: ' portal.exemplo.com ', nome_tunel: 'portal', origem: '', app_access: '', conta: '', zona: '' };
     assert.deepEqual(corpoBorda('cloudflare_tunel', v, 3, true),
       { tipo: 'cloudflare_tunel', versao_base: 3, host: 'portal.exemplo.com', nome_tunel: 'portal', origem: null, app_access: null, conta: null, zona: null });
@@ -775,29 +774,29 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
   test('a tela N4 não chama mais o formato antigo e os botões sem consumidor ficam fora de onda', () => {
     const ler = (f) => readFileSync(js(`lazy/${f}`), 'utf8');
     const telas = ['n4t-apps.js', 'n4t-config-a.js', 'n4t-config-b.js', 'n4t-conexoes.js', 'n4t-rede.js'].map(ler).join('\n');
-    for (const velho of ["'DELETE', `/api/v1/apps/${id}/chaves`", "`/api/v1/apps/${enc(a.slug || a.id)}`, { desafio_id", "acao: 'iniciar'", "acao: 'novos_codigos'", "acao: 'confirmar'", 'senha: { atual', "acao: 'conectar'", "acao: 'sincronizar'"]) {
+    for (const velho of ["'DELETE', `/api/v1/apps/${id}/chaves`", "`/api/v1/apps/${enc(a.slug || a.id)}`, { desafio_id", "acao: 'iniciar'", "acao: 'novos_codigos'", "acao: 'confirmar'", 'senha: { atual', "'/api/v1/conexoes/chaves', {", "acao: 'conectar'", "acao: 'sincronizar'"]) {
       assert.ok(!telas.includes(velho), `ainda chama ${velho}`);
     }
     const fora = new Set([...telas.matchAll(/nome: '([a-z0-9_]+)'(?:,\s*motivo: [A-Z_]+)?\s*\}\)/g)].map((x) => x[1]));
     const motivoDe = (n) => { const x = new RegExp(`nome: '${n}'(?:,\\s*motivo: ([A-Z_]+))?\\s*\\}\\)`).exec(telas); return x ? x[1] || 'MOTIVO_FORA_DE_ONDA' : null; };
     // : perfil é o escopo_acesso e espera o ajudante.
     assert.equal(motivoDe('pessoa_perfil'), 'MOTIVO_AJUDANTE');
-    for (const n of ['instalacao_exportar', 'instalacao_apagar', 'chave_revogar_agente']) assert.equal(motivoDe(n), 'MOTIVO_EM_BREVE', `${n} fora desta onda: Em breve`);
+    for (const n of ['instalacao_exportar', 'instalacao_apagar', 'chave_revogar_agente', 'cofre_sincronizar', 'cofre_proton_pass', 'cofre_onepassword']) assert.equal(motivoDe(n), 'MOTIVO_EM_BREVE', `${n} fora desta onda: Em breve`);
     // Leo: rota que existe mas dá 501 porque o efeito é do ajudante (c4_apps.rs `sem_ajudante`,
     // c11_rede.rs `duas_fases_sem_ajudante`) diz isso; restaurar (c3_admin.rs) diz o que falta.
     for (const n of ['app_publicar', 'app_apagar', 'app_chave_gravar', 'app_chave_remover', 'rede_porta_abrir', 'rede_porta_remover', 'rede_banda_classes']) assert.equal(motivoDe(n), 'MOTIVO_AJUDANTE', n);
     assert.equal(motivoDe('instalacao_restaurar'), 'MOTIVO_RESTAURAR');
     assert.equal(motivoDe('chave_trocar_externa'), 'MOTIVO_COFRE_EXTERNO', 'só a chave de cofre externo (501) fica desligada');
     // Sem rota (ou fora do): seguem com o motivo padrão.
-    assert.equal(motivoDe('instalacao_endereco'), 'MOTIVO_FORA_DE_ONDA', 'instalacao_endereco');
+    for (const n of ['atualizacao_aplicar', 'instalacao_endereco']) assert.equal(motivoDe(n), 'MOTIVO_FORA_DE_ONDA', n);
     //  N12: mover é real; só a chave de cofre externo (501) fica desligada.
     assert.equal(motivoDe('chave_mover_externa'), 'MOTIVO_COFRE_EXTERNO');
     //  N13: rotas que o Rust não tem.
     for (const n of ['conector_adicionar', 'conector_testar', 'conector_reconectar', 'integracao_adicionar', 'integracao_reconectar', 'integracao_editar', 'integracao_remover']) assert.equal(motivoDe(n), 'MOTIVO_SEM_ROTA', n);
     assert.equal(motivoDe('rede_fechar_exposicao'), 'MOTIVO_AJUDANTE', '#4550: POST /config/rede/portas {acao:"fechar"} dá 501 sem o ajudante');
-    assert.ok(!fora.has('instalacao_copia_agora'), 'backup agora ligado em /api/v1/config/backup/agora');
+    assert.equal(motivoDe('instalacao_copia_agora'), 'MOTIVO_COPIA_AGORA', '#4550: POST /config/backup/agora dá 501');
     for (const n of ['chave_revogar_agente', 'chave_mover_externa', 'instalacao_endereco', 'instalacao_restaurar',
-      'instalacao_exportar', 'instalacao_apagar', 'atualizacao_voltar',
+      'instalacao_exportar', 'instalacao_apagar', 'atualizacao_aplicar', 'atualizacao_voltar', 'instalacao_copia_agora',
       'rede_porta_abrir', 'rede_porta_remover', 'rede_fechar_exposicao', 'rede_banda_classes',
       'pessoa_perfil', 'app_publicar', 'app_apagar', 'app_chave_gravar', 'app_chave_remover']) {
       assert.ok(fora.has(n), `${n} fora de onda`);
@@ -1313,7 +1312,7 @@ describe('T1 (#3971, onda das ações): revogar pessoa, abrir publicado ao públ
   });
 
   test('telas: corpoLimite com as travas do validar_limite_item, prévia do impacto e repetição única do desafio', async () => {
-    const { corpoLimite } = await import(jsUrl('lazy/n4t-rede.js'));
+    const { corpoLimite } = await import(js('lazy/n4t-rede.js'));
     const f = { alvo_tipo: 'app', alvo_ref: ' garimpo ', classe: 'servicos', teto_saida: '1024', teto_entrada: '', cota_gib: '', cota_acao: 'avisar', cota_limitar: '' };
     assert.deepEqual(corpoLimite(f), { alvo_tipo: 'app', alvo_ref: 'garimpo', classe: 'servicos', teto_saida_kbit: 1024, cota_acao: 'avisar' });
     assert.deepEqual(corpoLimite({ ...f, teto_saida: '', cota_gib: '2', cota_acao: 'limitar', cota_limitar: '512' }),
@@ -1327,7 +1326,7 @@ describe('T1 (#3971, onda das ações): revogar pessoa, abrir publicado ao públ
     const { m } = novoMundo();
     assert.equal(m.responderN4({ metodo: 'POST', caminho: '/api/v1/config/rede/banda/limites', busca: '', corpo: corpoLimite(f) }).status, 201, 'o corpo da tela passa no mundo');
 
-    const { resumoImpacto, textoSuspensao, comNivel3Cfg } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { resumoImpacto, textoSuspensao, comNivel3Cfg } = await import(js('lazy/n4t-config-a.js'));
     const imp = resumoImpacto(m.responderN4({ metodo: 'GET', caminho: '/api/v1/config/pessoas/bia/impacto-desativacao', busca: '', corpo: {} }).json);
     assert.ok(imp.linhas[0].includes('2 sessão') && imp.linhas[0].includes('1 aparelho'));
     assert.ok(imp.linhas.some((l) => l.includes('achados')) && imp.linhas.some((l) => l.includes('3 item')));
@@ -1335,7 +1334,7 @@ describe('T1 (#3971, onda das ações): revogar pessoa, abrir publicado ao públ
     assert.deepEqual(resumoImpacto({}).chaves, []);
     assert.match(textoSuspensao('Bia', { cascata: { sessoes_web_derrubadas: 2, pendencias: ['c5:x'] } }), /Bia suspenso: 2 .*c5:x/);
 
-    const { comNivel3, visibilidadeDe } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { comNivel3, visibilidadeDe } = await import(js('lazy/n4t-apps.js'));
     assert.equal(visibilidadeDe({ visibilidade: 'time' }), 'time');
     assert.equal(visibilidadeDe({ visibilidade: 'publico' }), 'publico');
     assert.equal(visibilidadeDe({ quem_ve: 'senha' }), 'time', 'formato antigo não conta');
@@ -1423,7 +1422,7 @@ describe('T2 (#3978, decisão #1620): projetos da pessoa são as áreas', () => 
   });
 
   test('tela: áreas da pessoa e plano de PUT por área (entra, sai, troca de papel, arquivada fica de fora)', async () => {
-    const { areasDaPessoa, planoProjetos, PAPEIS_AREA } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { areasDaPessoa, planoProjetos, PAPEIS_AREA } = await import(js('lazy/n4t-config-a.js'));
     assert.deepEqual(PAPEIS_AREA.map((x) => x[0]), ['operador', 'somente_leitura', 'administrador']);
     const areas = [
       { id: 'trabalho', nome: 'Trabalho', membros: [{ pessoa: 'ana', papel_area: 'administrador' }, { pessoa: 'BIA', papel_area: 'operador' }] },
@@ -1468,7 +1467,7 @@ describe('Publicados (#3989): tela e mundo como c4_apps.rs (slug no caminho, cor
     'slug', 'titulo', 'ultimo_acesso_em', 'visibilidade', 'visibilidade_exibida'];
 
   test('ajudantes da tela: slug, pasta de origem e corpo do POST cabem no CorpoCriarPublicado', async () => {
-    const { slugDeTitulo, RE_SLUG_PUB, origemPub, corpoNovoPublicado, visibilidadeDe } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { slugDeTitulo, RE_SLUG_PUB, origemPub, corpoNovoPublicado, visibilidadeDe } = await import(js('lazy/n4t-apps.js'));
     assert.equal(slugDeTitulo('Proposta Ação — Cliente 2027!'), 'proposta-acao-cliente-2027');
     assert.equal(slugDeTitulo('x'.repeat(40)).length, 32);
     for (const s of ['a', 'proposta-1', '0x']) assert.ok(RE_SLUG_PUB.test(s), s);
@@ -1658,7 +1657,7 @@ describe('Revisão de be9f42c (#4025): releitura da área nos projetos e etag no
   const bia = { pessoa: 'bia', nome: 'Bia' };
 
   test('mudança concorrente entre abrir e confirmar: relê, avisa antes do desafio e o membro da outra aba continua', async () => {
-    const { executarProjetos } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { executarProjetos } = await import(js('lazy/n4t-config-a.js'));
     const { m, pedir, des } = novoMundo();
     const abertas = abrir(m);
     // outra aba inclui o Davi em Clientes depois que o diálogo abriu
@@ -1683,7 +1682,7 @@ describe('Revisão de be9f42c (#4025): releitura da área nos projetos e etag no
   });
 
   test('sem mudança não avisa; recusar o aviso não grava; já como a pessoa quer não grava; erro leva as já gravadas', async () => {
-    const { executarProjetos } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { executarProjetos } = await import(js('lazy/n4t-config-a.js'));
     const { m } = novoMundo();
     let avisos = 0;
     let gravacoes = 0;
@@ -1705,7 +1704,7 @@ describe('Revisão de be9f42c (#4025): releitura da área nos projetos e etag no
   });
 
   test('Publicados: 409 publicado.etag_conflito relê o publicado e a próxima tentativa vai com o etag novo', async () => {
-    const { PainelPublicados } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { PainelPublicados } = await import(js('lazy/n4t-apps.js'));
     const { m, pedir } = novoMundo();
     const lido = pedir('GET', '/api/v1/publicados').json.publicados.find((p) => p.slug === 'proposta');
     m.publicados.find((p) => p.slug === 'proposta').etag = 'p-outra-aba';
@@ -1734,7 +1733,7 @@ describe('T3 (#4034): nome da conta e título/descrição do publicado como o Ru
   }
 
   test('PATCH /config/conta só com nome (1..120, sem controle); etag_base fica fora do esquema; GET no esquema', async () => {
-    const { nomeContaValido, NOME_CONTA_MAX } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { nomeContaValido, NOME_CONTA_MAX } = await import(js('lazy/n4t-config-a.js'));
     assert.equal(NOME_CONTA_MAX, 120);
     assert.equal(nomeContaValido('  Ana Souza '), 'Ana Souza');
     for (const v of ['', '   ', 'a'.repeat(121), 'Ana\u0007']) assert.equal(nomeContaValido(v), null, JSON.stringify(v));
@@ -1756,7 +1755,7 @@ describe('T3 (#4034): nome da conta e título/descrição do publicado como o Ru
   });
 
   test('título 1..80 e descrição até 300 (vazia apaga), sem controle nem invisível; 400 publicado.texto_invalido; não mexe na liberação', async () => {
-    const { textosPublicado, TITULO_PUB_MAX, DESCRICAO_PUB_MAX } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { textosPublicado, TITULO_PUB_MAX, DESCRICAO_PUB_MAX } = await import(js('lazy/n4t-apps.js'));
     assert.equal(TITULO_PUB_MAX, 80);
     assert.equal(DESCRICAO_PUB_MAX, 300);
     assert.deepEqual(textosPublicado('  Proposta nova ', ' Para o cliente '), { titulo: 'Proposta nova', descricao: 'Para o cliente' });
@@ -1794,7 +1793,7 @@ describe('#4064: título de publicado porta exposto e invisíveis do M-73', () =
   }
 
   test('porta com visibilidade gravada publico ou senha: Editar título fora de onda, e o PATCH só de título daria 422', async () => {
-    const { tituloPedeConfirmacao } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { tituloPedeConfirmacao } = await import(js('lazy/n4t-apps.js'));
     const { m, pedir } = novoMundo();
     const por = (s) => m.publicados.find((p) => p.slug === s);
     assert.equal(tituloPedeConfirmacao(por('grafana')), true, 'porta + senha');
@@ -1816,7 +1815,7 @@ describe('#4064: título de publicado porta exposto e invisíveis do M-73', () =
   });
 
   test('U+034F, U+115F, U+1160, U+3164 e U+FFA0 recusados na tela e no mundo, como o Rust', async () => {
-    const { textosPublicado, RE_TEXTO_RUIM_PUB } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { textosPublicado, RE_TEXTO_RUIM_PUB } = await import(js('lazy/n4t-apps.js'));
     const { pedir } = novoMundo();
     let etag = 'p1';
     for (const c of ['\u034F', '\u115F', '\u1160', '\u3164', '\uFFA0']) {
@@ -1860,7 +1859,7 @@ describe('T3 (#4034, A4): CAS das áreas nos projetos', () => {
   const bia = { pessoa: 'bia', nome: 'Bia' };
 
   test('409 depois da prova: relê, pergunta "a área mudou" de novo, pede outra prova e grava sobre a lista atual', async () => {
-    const { executarProjetos } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { executarProjetos } = await import(js('lazy/n4t-config-a.js'));
     const { m, gravar } = novoMundo();
     const abertas = abrir(m);
     const log = [];
@@ -1878,7 +1877,7 @@ describe('T3 (#4034, A4): CAS das áreas nos projetos', () => {
   });
 
   test('409 antes da prova (etag da releitura já velho): não gasta confirmação; recusar o aviso para sem gravar; desiste depois de 3 conflitos', async () => {
-    const { executarProjetos, TENTATIVAS_CAS_AREA } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { executarProjetos, TENTATIVAS_CAS_AREA } = await import(js('lazy/n4t-config-a.js'));
     assert.equal(TENTATIVAS_CAS_AREA, 3);
     const { m, pedir, gravar } = novoMundo();
     // releitura devolve a área e, logo depois, outra aba muda: o PUT chega com etag velho (409 antes da prova)
@@ -1920,7 +1919,7 @@ describe('T3 (#4034, A4): CAS das áreas nos projetos', () => {
   });
 
   test('sem etag_membros na releitura (não administrador ou servidor sem A4): não grava', async () => {
-    const { executarProjetos } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const { executarProjetos } = await import(js('lazy/n4t-config-a.js'));
     const { m } = novoMundo();
     let gravou = false;
     await assert.rejects(executarProjetos(abrir(m), bia, new Map([['clientes', 'operador']]), { reler: async (id) => { const { etag_membros: _e, ...a } = m.detalheArea(id).json.area; return a; }, avisarMudou: async () => true, gravar: async () => { gravou = true; return {}; } }),
@@ -1960,7 +1959,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   }
   const assentar = async () => { for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 1)); };
   async function comTela(perfil, eu, fn) {
-    const E = await import(jsUrl('estado.js'));
+    const E = await import(js('estado.js'));
     const mundo = montar(perfil);
     const desf = instalarDomFalso();
     const avisos = document.createElement('div');
@@ -1974,7 +1973,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   const BIA = { pessoa: 'bia', nome: 'Bia', papel: 'usuario', tipo_ator: 'pessoa', escopo_acesso: 'completo' };
   const SVC = { pessoa: 'svc', nome: 'Robô', papel: 'administrador', tipo_ator: 'servico', escopo_acesso: 'completo' };
   async function painel(Classe, opcoes = {}) {
-    const { limpar } = await import(jsUrl('dom.js'));
+    const { limpar } = await import(js('dom.js'));
     const raiz = document.createElement('section');
     document.body.append(raiz);
     const p = new Classe({ aoMudar: () => limpar(raiz, p.render()), ...opcoes });
@@ -2016,7 +2015,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('Permitir: lista os pedidos de verdade com o resumo exato, responde com Idempotency-Key e some da tela', async () => {
     await comTela('admin', ANA, async ({ m, envios, avisos }) => {
-      const { PainelConectores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelConectores } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelConectores);
       const cartoes = raiz.querySelectorAll('article.n4t-pedido');
       assert.equal(cartoes.length, 2, 'os dois pendentes do mundo');
@@ -2042,7 +2041,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('Negar: diálogo com motivo opcional vai no corpo; resumo velho dá 409, relê e avisa', async () => {
     await comTela('admin', ANA, async ({ m, envios, avisos }) => {
-      const { PainelConectores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelConectores } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelConectores);
       const c42 = raiz.querySelectorAll('article.n4t-pedido').find((c) => c.getAttribute('data-pedido-conector') === '42');
       c42.querySelector('button[data-acao="negar-conector"]').dispatch('click');
@@ -2067,14 +2066,14 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('perfis: serviço não vê a seção; área só leitura mostra o pedido sem botões; contador da aba Conectores', async () => {
     await comTela('servico', SVC, async ({ envios }) => {
-      const { PainelConectores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelConectores } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelConectores);
       assert.equal(raiz.querySelectorAll('section.n4t-pedidos').length, 0);
       assert.equal(envios.length, 0);
     });
     await comTela('membro', BIA, async ({ m }) => {
       m.pedidosConector[0].pode_responder = false;
-      const { PainelConectores, lerContadores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelConectores, lerContadores } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelConectores);
       const [c41, c42] = raiz.querySelectorAll('article.n4t-pedido');
       assert.equal(c41.querySelectorAll('button').length, 0, 'sem escrita na área: sem Permitir nem Negar');
@@ -2109,7 +2108,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('Trocar chave: cartão seguro, desafio do escopo com alvo {chave_id}, PUT com etag_base e a tela mostra o fim novo', async () => {
     await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
-      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves } = await import(js('lazy/n4t-conexoes.js'));
       m.chaves.push(chaveMeta({ id: 'ch_ext1', nome: 'PROTON_TOKEN', escopo: 'pessoal', dono_ou_app_id: 'ana', cofre_id: 'cf_9Lp4pess0002', tipo_valor: 'referencia_externa', sufixo_mascarado: '••••zz', criado_em: 1, rotacionado_em: 1, etag: 'x1' }));
       const pedidosDesafio = [];
       const obter = async (tipo, corpo) => { pedidosDesafio.push({ tipo, ...corpo }); return des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo); };
@@ -2150,7 +2149,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   test('Trocar chave: membro não vê Trocar em chave do time (403 no Rust); vê na pessoal', async () => {
     await comTela('membro', BIA, async ({ m }) => {
       m.chaves.push(chaveMeta({ id: 'ch_pess1', nome: 'MEU_TOKEN', escopo: 'pessoal', dono_ou_app_id: 'bia', cofre_id: 'cf_bia1', sufixo_mascarado: '••••aa', criado_em: 1, rotacionado_em: 1, etag: 'p1' }));
-      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelChaves, { obter: async () => null });
       const por = (n) => raiz.querySelectorAll('article.n4t-chave').find((c) => c.getAttribute('data-chave') === n);
       assert.equal(por('OPENAI_KEY').querySelectorAll('button[data-acao="trocar-chave"]').length, 0);
@@ -2160,7 +2159,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4550 navegador: pedidos de ajuda vêm em `ajudas`; Dispensar em dois cliques chama resolver {acao:"recusar"} e o cartão some', async () => {
     await comTela('admin', ANA, async ({ m, envios, avisos }) => {
-      const { PainelNavegadores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelNavegadores } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelNavegadores);
       const c = raiz.querySelectorAll('article.n4t-pedido').find((x) => x.getAttribute('data-pedido-navegador') === 'aj1');
       assert.ok(c, 'o pedido aberto aparece (antes a tela lia `pedidos_ajuda` e nunca mostrava)');
@@ -2200,7 +2199,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
     for (const [perfil, eu, temAdmin] of [['membro', BIA, false], ['admin', ANA, true]]) {
       await comTela(perfil, eu, async ({ m, des, envios, avisos }) => {
-        const { PainelAvisos } = await import(jsUrl('lazy/n4t-config-a.js'));
+        const { PainelAvisos } = await import(js('lazy/n4t-config-a.js'));
         const provas = [];
         const obter = async (tipo, corpo) => { provas.push({ tipo, ...corpo }); return des('nivel3', corpo.acao_codigo, corpo.alvo); };
         const { p } = await painel(PainelAvisos, { obter });
@@ -2241,7 +2240,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4550/#6352 publicados: Abrir link em página ligada, cópia e ao vivo (lançador real); desligado e programa ficam desligados com motivo', async () => {
     await comTela('admin', ANA, async ({ m }) => {
-      const { PainelPublicados, abreLink } = await import(jsUrl('lazy/n4t-apps.js'));
+      const { PainelPublicados, abreLink } = await import(js('lazy/n4t-apps.js'));
       assert.equal(abreLink({ modo: 'foto', estado: 'ativo' }), true);
       assert.equal(abreLink({ modo: 'foto', estado: 'hibernado' }), true);
       assert.equal(abreLink({ modo: 'foto', estado: 'desligado' }), false);
@@ -2273,7 +2272,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('publicados: Ligar/Desligar de verdade na cópia e no ao vivo, Republicar na cópia (corpo exato do esquema, Nível 3 ao religar exposto); republicar ao vivo e processo seguem desligados', async () => {
     await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
-      const { PainelPublicados } = await import(jsUrl('lazy/n4t-apps.js'));
+      const { PainelPublicados } = await import(js('lazy/n4t-apps.js'));
       m.publicados.push({ ...m.publicados[0], slug: 'catalogo', titulo: 'Catálogo', modo: 'foto', etag: 'f1', visibilidade: 'publico', origem_alterada: true });
       const provas = [];
       const obter = async (tipo, corpo) => { provas.push({ tipo, ...corpo }); return des('nivel3', corpo.acao_codigo, corpo.alvo); };
@@ -2345,7 +2344,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   });
 
   test('o que dá 501 no Rust fica desligado com motivo de produto e sem chamada (backup, portas, banda, apps, publicados)', async () => {
-    const C = await import(jsUrl('lazy/n4t-comum.js'));
+    const C = await import(js('lazy/n4t-comum.js'));
     assert.equal(C.MOTIVO_AJUDANTE, 'Depende do ajudante do sistema, que não está ligado neste servidor.');
     assert.match(C.MOTIVO_RESTAURAR, /não está ligado neste servidor/);
     assert.match(C.MOTIVO_COPIA_AGORA, /não está ligado neste servidor/);
@@ -2372,7 +2371,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   // ------------------------------------------------------------------ (N10–N13)
   test('#4570 N10: cartão de chave lê a projeção do servidor (expira_em, cofre_id → nome, rotacionado_em) e esconde "Onde é usada" sem agentes', async () => {
     await comTela('admin', ANA, async ({ m }) => {
-      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves } = await import(js('lazy/n4t-conexoes.js'));
       const ch = m.chaves[0];
       assert.deepEqual(Object.keys(ch).sort(), ['cofre_id', 'criado_em', 'criado_por', 'dono_ou_app_id', 'escopo', 'etag', 'expira_em', 'finalidade', 'id', 'nome', 'rotacionado_em', 'servico', 'sufixo_mascarado', 'tipo_valor'], 'semente com os campos de ChaveMetadados');
       const { raiz } = await painel(PainelChaves, { obter: async () => null });
@@ -2389,7 +2388,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.match(linha.textContent, /Equipe.*Local.*1/, 'contagem pela lista de chaves');
       // sem expira_em e com rotacionado_em: nada de aviso
       m.chaves[0] = chaveMeta({ ...ch, expira_em: undefined });
-      const { PainelChaves: P2 } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves: P2 } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz: r2 } = await painel(P2, { obter: async () => null });
       const c2 = r2.querySelectorAll('article.n4t-chave').find((c) => c.getAttribute('data-chave') === 'OPENAI_KEY');
       assert.equal(c2.querySelectorAll('p[data-vence="1"]').length, 0);
@@ -2424,7 +2423,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4570 N12 tela: Mover de cofre manda {cofre_id, etag_base, ampliar_acesso, desafio_id} com a prova certa; amplia pede a caixa', async () => {
     await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
-      const { PainelChaves, destinosMover } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves, destinosMover } = await import(js('lazy/n4t-conexoes.js'));
       m.chaves.push(chaveMeta({ id: 'ch_ext1', nome: 'PROTON_TOKEN', escopo: 'pessoal', dono_ou_app_id: 'ana', cofre_id: 'cf_9Lp4pess0002', tipo_valor: 'referencia_externa', sufixo_mascarado: '••••zz', criado_em: 1, rotacionado_em: 1, etag: 'x1' }));
       const pedidosDesafio = [];
       const obter = async (tipo, corpo) => { pedidosDesafio.push({ tipo, ...corpo }); return des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo); };
@@ -2475,7 +2474,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     await comTela('membro', BIA, async ({ m, des, envios }) => {
       m.cofres.push(cofreMeta({ id: 'cf_bia1', nome: 'Meu', escopo: 'pessoal', dono_pessoa: 'bia', criado_em: 1 }));
       m.chaves.push(chaveMeta({ id: 'ch_pess1', nome: 'MEU_TOKEN', escopo: 'pessoal', dono_ou_app_id: 'bia', cofre_id: 'cf_bia1', sufixo_mascarado: '••••aa', criado_em: 1, rotacionado_em: 1, etag: 'p1' }));
-      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelChaves } = await import(js('lazy/n4t-conexoes.js'));
       let r = await painel(PainelChaves, { obter: async () => null });
       const por = (raiz, n) => raiz.querySelectorAll('article.n4t-chave').find((c) => c.getAttribute('data-chave') === n);
       assert.equal(por(r.raiz, 'MEU_TOKEN').querySelectorAll('button[data-acao="mover-chave"]').length, 0, 'só um cofre pessoal: sem destino');
@@ -2498,7 +2497,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4570 N11: compositor grava com CorpoCriarChave {nome, escopo, cofre_id, valor, desafio_id}, prova pelo escopo do cofre, e o valor não fica guardado', async () => {
     await comTela('admin', ANA, async ({ m, des, envios }) => {
-      const { protegerSegredos, cofresGravaveis } = await import(jsUrl('lazy/n3a-compositor.js'));
+      const { protegerSegredos, cofresGravaveis } = await import(js('lazy/n3a-compositor.js'));
       const SEG = 'sk-ant-api03-' + 'q'.repeat(40);
       const pedidosDesafio = [];
       const obter = async (tipo, corpo) => { pedidosDesafio.push({ tipo, ...corpo }); return des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo); };
@@ -2540,7 +2539,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   test('#4570 N13: as 6 ações sem rota no servidor ficam desligadas com motivo e não chamam nada; no mundo, 404 como o Rust', async () => {
     await comTela('admin', ANA, async ({ m, envios }) => {
       m.estadoConector = 'reautenticar';
-      const { PainelConectores, PainelIntegracoes, MOTIVO_SEM_ROTA } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelConectores, PainelIntegracoes, MOTIVO_SEM_ROTA } = await import(js('lazy/n4t-conexoes.js'));
       assert.equal(MOTIVO_SEM_ROTA, 'Este servidor ainda não faz isso.');
       const { raiz: rc } = await painel(PainelConectores);
       const { raiz: ri } = await painel(PainelIntegracoes);
@@ -2563,7 +2562,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       await assentar();
       assert.deepEqual(envios, [], 'nenhum botão sem rota dispara fetch');
       const fonte = readFileSync(js('lazy/n4t-conexoes.js'), 'utf8');
-      for (const rota of ["'/api/v1/conexoes/conectores', {", '/conexoes/conectores/${enc(c.id)}/testar', "mudar('POST', '/api/v1/conexoes/integracoes'", "'PATCH', `/api/v1/conexoes/integracoes", '/reconectar`', "'DELETE', `/api/v1/conexoes/integracoes"]) assert.ok(!fonte.includes(rota), `a tela não chama ${rota}`);
+      for (const rota of ["'/api/v1/conexoes/conectores', {", '/testar`', "mudar('POST', '/api/v1/conexoes/integracoes'", "'PATCH', `/api/v1/conexoes/integracoes", '/reconectar`', "'DELETE', `/api/v1/conexoes/integracoes"]) assert.ok(!fonte.includes(rota), `a tela não chama ${rota}`);
       for (const x of ROTAS_SEM_SERVIDOR) {
         const caminho = x.rx.source.replace(/\\\//g, '/').replace('[^/]+', 'gh').replace(/^\^|\$$/g, '');
         const r = m.responderN4({ metodo: x.metodo, caminho, busca: '', corpo: {} });
@@ -2598,7 +2597,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4595 abrirAoVivo: manda {modo_controle} exato, lê sessao.id, assume por /assumir e devolve com {encerrar:true}', async () => {
     await comTela('admin', ANA, async ({ m, envios }) => {
-      const { abrirAoVivo, corpoSessaoAoVivo } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { abrirAoVivo, corpoSessaoAoVivo } = await import(js('lazy/n4t-conexoes.js'));
       assert.deepEqual(corpoSessaoAoVivo('assumir'), { modo_controle: 'assumido' });
       assert.deepEqual(corpoSessaoAoVivo('ver'), { modo_controle: 'observar' });
       const fetchMundo = globalThis.fetch;
@@ -2631,7 +2630,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
   test('#4595 Navegadores: lê `perfis` e `sessoes` de ver_perfil/ver_sessao; ao vivo, cookies, ligar e limpar ficam desligados sem chamada; Apagar é DELETE /perfis/{id}', async () => {
     await comTela('admin', ANA, async ({ m, envios }) => {
       m.sessoesNav.push({ id: 'sc_x', perfil_id: 'nv1', modo_controle: 'assumido', estado: 'ativa' });
-      const { PainelNavegadores, MOTIVO_PONTE } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelNavegadores, MOTIVO_PONTE } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelNavegadores);
       const cartao = (id) => raiz.querySelectorAll('article').find((x) => x.getAttribute('data-navegador') === id);
       const dev = cartao('nv1');
@@ -2699,10 +2698,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.equal(pedir('POST', `${E}/sessoes/41/revogar`, {}).json.repetido, true);
       const pa = pedir('POST', `${E}/pareamentos`, {});
       assert.equal(pa.status, 201);
-      assert.match(pa.json.codigo, /^CPC-[A-Za-z0-9_-]{43}$/);
-      assert.ok(String(pa.json.convite || '').startsWith('corppane-chrome:1.'));
-      assert.ok(String(pa.json.link_conexao || '').includes('#corppane-chrome:1.'));
-      assert.ok(pa.json.chave_servidor);
+      assert.match(pa.json.codigo, /^CHR-\d{4}-\d{4}$/);
       assert.ok(pa.json.expira_em > Date.now(), 'expira_em em ms');
       assert.equal(pedir('POST', `${N}/sessoes`, {}).status, 501, 'abrir na nuvem: ponte');
       assert.equal(pedir('DELETE', `${N}/sessoes/77`).status, 404);
@@ -2717,7 +2713,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4669 Navegadores: lê extensão e nuvem dos GET próprios; liga modo, perguntar, pausar, revogar, parear e fechar nuvem; abrir e ver na nuvem ficam desligados', async () => {
     await comTela('admin', ANA, async ({ m, envios }) => {
-      const { PainelNavegadores, MOTIVO_PONTE } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelNavegadores, MOTIVO_PONTE } = await import(js('lazy/n4t-conexoes.js'));
       const { raiz } = await painel(PainelNavegadores);
       const lidos = m.log.filter((x) => x.metodo === 'GET').map((x) => x.caminho);
       for (const c of ['/api/v1/conexoes/navegadores/extensao/sessoes', '/api/v1/conexoes/navegadores/nuvem/sessoes', '/api/v1/conexoes/navegadores/nuvem/chaves']) assert.ok(lidos.includes(c), `lê ${c}`);
@@ -2770,7 +2766,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.deepEqual(envios.map((x) => [x.metodo, x.caminho, x.corpo]), [['POST', '/api/v1/conexoes/navegadores/extensao/pareamentos', {}]]);
       assert.ok(envios[0].chave, 'Idempotency-Key (obrigatória no Rust)');
       const dlg = document.body.querySelectorAll('dialog[open]').at(-1);
-      assert.equal(dlg.querySelector('[data-codigo-pareamento]').textContent, m.pareamentosExtensao[0].link_conexao);
+      assert.equal(dlg.querySelector('[data-codigo-pareamento]').textContent, m.pareamentosExtensao[0].codigo);
       dlg.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
       await assentar();
 
@@ -2789,7 +2785,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
 
   test('#4669 Navegadores: membro não lê chaves de nuvem (só administrador) e erro num GET de apoio não derruba a tela', async () => {
     await comTela('membro', BIA, async ({ m }) => {
-      const { PainelNavegadores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const { PainelNavegadores } = await import(js('lazy/n4t-conexoes.js'));
       const antes = m.sessoesNuvem;
       m.sessoesNuvem = { map: () => { throw new Error('quebrou'); } };
       const fetchMundo = globalThis.fetch;
@@ -2804,311 +2800,6 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
         assert.ok(raiz.querySelector('article[data-navegador="nv1"]'), 'o resto da tela segue');
         assert.ok(!raiz.querySelector('p[data-chaves-nuvem]'));
       } finally { globalThis.fetch = fetchMundo; m.sessoesNuvem = antes; }
-    });
-  });
-
-  test('Onda 2: Biblioteca apps/plugins, cofres LastPass/Bitwarden, busca/criação de chave, atualização real e orq_muse', async () => {
-    const { promptRevisaoBiblioteca } = await import(jsUrl('lazy/n4t-apps.js'));
-    const pApp = promptRevisaoBiblioteca({ id: 'bot-ofertas', nome: 'Bot Ofertas', tipo: 'app', repositorio: 'https://github.com/CorpPane/app-bot-ofertas', permissoes: ['ler_ofertas'] });
-    assert.match(pApp, /App isolado/);
-    assert.match(pApp, /Clone ou inspecione o código-fonte do repositório em leitura/i);
-    assert.match(pApp, /Audite permissões/i);
-    const pPlug = promptRevisaoBiblioteca({ id: 'tema', nome: 'Tema', tipo: 'plugin', repositorio: 'https://github.com/CorpPane/plugin-tema', permissoes: ['tema'] });
-    assert.match(pPlug, /Plugin de núcleo/);
-
-    const conexoesFonte = readFileSync(js('lazy/n4t-conexoes.js'), 'utf8');
-    for (const trecho of ['lastpass', 'bitwarden', 'buscar-chave', 'adicionar-chave', 'testar-cofre']) {
-      assert.ok(conexoesFonte.includes(trecho), `n4t-conexoes.js inclui ${trecho}`);
-    }
-    const appsExtFonte = readFileSync(js('lazy/apps-ext.js'), 'utf8');
-    assert.ok(appsExtFonte.includes("'/apps/biblioteca'"), 'apps-ext.js inclui subvista biblioteca');
-    const configBFonte = readFileSync(js('lazy/n4t-config-b.js'), 'utf8');
-    assert.ok(configBFonte.includes('atualizacoes/aplicar'), 'n4t-config-b.js liga atualizar');
-    const mcpFonte = readFileSync(js('lazy/mcp-externo.js'), 'utf8');
-    assert.ok(mcpFonte.includes('orq_muse'), 'mcp-externo.js documenta orq_muse');
-  });
-
-  test('Minhas contas: olho sempre visível, e-mail sem censura por padrão e Claude + Gemini no mesmo bloco com separação', async () => {
-    const { PainelAgentes } = await import(jsUrl('lazy/n4t-config-agentes.js'));
-    await comTela('admin', ANA, async () => {
-      const lims = {
-        contas: [
-          {
-            conta_id: 'ct_cl1', apelido: 'awjj', provedor: 'claude', tipo: 'login_assinatura', escopo_conta: 'pessoal',
-            estado_conta: 'ativa', identificacao: 'leo@claude.teste', identificacao_mascarada: 'l***@c***.teste', etag: 'e1',
-          },
-          {
-            conta_id: 'ct_ag1', apelido: 'agy-6a7c', provedor: 'antigravity', tipo: 'login_assinatura', escopo_conta: 'pessoal',
-            estado_conta: 'verificacao_pendente', identificacao: '', identificacao_mascarada: '', etag: 'e2',
-          },
-        ],
-        agentes: [{ provedor: 'claude', ligado: true, tipos_aceitos: ['login_assinatura'], regra: 'ultima_semana' }],
-        limites: [{ conta_id: 'ct_ag1', grupos: [{ grupo_cota: 'claude_gpt', uso_5h_pct: 10 }, { grupo_cota: 'gemini', uso_5h_pct: 20 }] }],
-        locais: [],
-      };
-      const fetchAntes = globalThis.fetch;
-      globalThis.fetch = async (url) => {
-        const s = String(url);
-        const body = s.includes('/regras') ? { ok: true }
-          : s.includes('/limites') ? { contas: lims.limites }
-          : lims;
-        return new Response(JSON.stringify(body), {
-          status: 200, headers: { 'content-type': 'application/json' },
-        });
-      };
-      try {
-        const { raiz, p } = await painel(PainelAgentes);
-        const olho = raiz.querySelector('button[data-acao="ocultar-emails"]');
-        assert.ok(olho && olho.getAttribute('aria-pressed') === 'false', 'olho visível e desligado por padrão');
-        const cardCl = raiz.querySelector('[data-conta="ct_cl1"]');
-        const cCl = cardCl.querySelector('[data-email]');
-        assert.equal(cCl.getAttribute('data-email'), 'inteiro');
-        assert.equal(cCl.textContent, 'leo@claude.teste');
-        const cardAg = raiz.querySelector('[data-conta="ct_ag1"]');
-        assert.match(cardAg.textContent, /não informado pelo agente/);
-        const caixaGrupos = cardAg.querySelector('.n4t-grupos');
-        assert.ok(caixaGrupos && caixaGrupos.querySelector('[data-grupo="claude_gpt"]') && caixaGrupos.querySelector('[data-grupo="gemini"]'), 'Claude/GPT e Gemini no mesmo bloco de cota');
-        const blocoPessoal = raiz.querySelector('[data-bloco-contas="pessoais"]');
-        assert.ok(blocoPessoal, 'contas pessoais no mesmo bloco');
-        assert.ok(blocoPessoal.querySelector('[data-grupo-provedor="claude"]'));
-        assert.ok(blocoPessoal.querySelector('[data-grupo-provedor="antigravity"]'));
-        olho.dispatch('click');
-        p.render();
-        const r2 = raiz.querySelector('[data-conta="ct_cl1"]').querySelector('[data-email]');
-        assert.equal(r2.getAttribute('data-email'), 'oculto');
-        assert.equal(r2.textContent, 'l***@c***.teste');
-      } finally {
-        globalThis.fetch = fetchAntes;
-      }
-    });
-  });
-
-  test('Voz: painel Voz (AssemblyAI / ElevenLabs / TTS), menu renomeado e áudio nas caixas de dúvida', async () => {
-    const { SECOES_CONFIG } = await import(jsUrl('lazy/config.js'));
-    const secVoz = SECOES_CONFIG.find((x) => x[0] === 'ditado');
-    assert.deepEqual(secVoz, ['ditado', 'Voz']);
-
-    const { PainelVoz } = await import(jsUrl('lazy/n4t-config-a.js'));
-    await comTela('admin', ANA, async () => {
-      const enviosVoz = [];
-      const fetchAntes = globalThis.fetch;
-      globalThis.fetch = async (url, opts = {}) => {
-        const s = String(url);
-        const m = String(opts.method || 'GET').toUpperCase();
-        if (s.includes('/api/v1/config/voz') && m === 'GET') {
-          return new Response(JSON.stringify({
-            ok: true,
-            stt: { modo: 'api', provedor: 'assemblyai', modelo: 'best', chave_configurada: true, chave_sufixo: '…3456', modelo_local_disponivel: false },
-            tts: { modo: 'api', provedor: 'elevenlabs', modelo: 'eleven_multilingual_v2', voz: 'EXAVITQu4vr4xnSDxMaL', velocidade: 1.25, chave_configurada: true, chave_sufixo: '…9876' },
-            idioma: 'pt-BR',
-            pontuacao: true,
-            vocabulario: true,
-            atalho: 'Alt+D',
-            auto_ler_respostas: false,
-            provedores_stt: [
-              { id: 'local', nome: 'Modelo local no servidor' },
-              { id: 'assemblyai', nome: 'AssemblyAI' },
-              { id: 'elevenlabs', nome: 'ElevenLabs (Scribe)' },
-            ],
-            provedores_tts: [
-              { id: 'navegador', nome: 'Voz do navegador' },
-              { id: 'elevenlabs', nome: 'ElevenLabs' },
-            ],
-            etag: 'vz7',
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (s.includes('/api/v1/config/voz') && m === 'PUT') {
-          enviosVoz.push(JSON.parse(opts.body));
-          return new Response(JSON.stringify({ ok: true, etag: 'vz8' }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return fetchAntes(url, opts);
-      };
-      try {
-        const { raiz } = await painel(PainelVoz);
-        assert.match(raiz.textContent, /Voz/);
-        assert.match(raiz.textContent, /…3456/);
-        assert.match(raiz.textContent, /…9876/);
-        assert.ok(raiz.querySelector('select[data-stt-provedor="assemblyai"]'));
-        assert.ok(raiz.querySelector('select[data-tts-provedor="elevenlabs"]'));
-        assert.ok(raiz.querySelector('button[data-acao="testar-voz"]'));
-        assert.ok(raiz.querySelector('button[data-acao="testar-mic"]'));
-        raiz.querySelector('button[data-acao="salvar-ditado"]').dispatch('click');
-        await assentar();
-        assert.equal(enviosVoz.length, 1);
-        assert.equal(enviosVoz[0].stt.provedor, 'assemblyai');
-        assert.equal(enviosVoz[0].tts.provedor, 'elevenlabs');
-      } finally {
-        globalThis.fetch = fetchAntes;
-      }
-    });
-
-    const duvConvFonte = readFileSync(js('lazy/n3a-duvida-conversa.js'), 'utf8');
-    assert.ok(duvConvFonte.includes('ligarAudioNoCampo'), 'dúvida da conversa inclui áudio');
-    assert.ok(duvConvFonte.includes('ouvirTexto'), 'dúvida da conversa inclui botão Ouvir');
-    const portiFonte = readFileSync(js('lazy/n3a-porti.js'), 'utf8');
-    assert.ok(portiFonte.includes('ligarAudioNoCampo'), 'dúvida de Por ti inclui áudio');
-    assert.ok(portiFonte.includes('ouvirTexto'), 'dúvida de Por ti inclui botão Ouvir');
-    const vistasFonte = readFileSync(js('vistas.js'), 'utf8');
-    assert.ok(vistasFonte.includes('duvida-audio') && vistasFonte.includes('duvida-audio-arquivo'), 'cartão de dúvida base inclui microfone e envio de áudio');
-  });
-
-  test('Rede e firewall: contrato cfgRede, 7 abas, salvamento de coletor/cota/limiares, PATCH de limite e uso sem ajudante', async () => {
-    const { cfgRede, PainelRedeAdmin, PainelUsoRede } = await import(jsUrl('lazy/n4t-rede.js'));
-    assert.deepEqual(cfgRede({ ok: true, config: { porta_emergencia: 2222, etag: '' } }), { porta_emergencia: 2222, etag: '' });
-    assert.deepEqual(cfgRede({ porta_emergencia: 2200 }), { porta_emergencia: 2200 });
-
-    await comTela('admin', ANA, async ({ m }) => {
-      const putsRede = [];
-      const fetchAntes = globalThis.fetch;
-      globalThis.fetch = async (url, opts = {}) => {
-        const s = String(url);
-        const metodo = String(opts.method || 'GET').toUpperCase();
-        if (s.includes('/api/v1/config/rede') && metodo === 'PUT' && !s.includes('/borda') && !s.includes('/banda')) {
-          putsRede.push(JSON.parse(opts.body));
-        }
-        return fetchAntes(url, opts);
-      };
-      try {
-        m.rede.config.etag = '';
-        const { raiz, p } = await painel(PainelRedeAdmin);
-        const abas = [...raiz.querySelectorAll('[data-rede-aba]')].map((b) => b.getAttribute('data-rede-aba'));
-        assert.deepEqual(abas, ['firewall', 'trafego', 'bloqueios', 'banda', 'exposicao', 'borda', 'versoes']);
-        assert.ok(raiz.querySelector('.n4t-rede-resumo'), 'faixa de resumo visível no topo');
-        assert.ok(raiz.textContent.includes('2222'), 'lê config.porta_emergencia de { ok, config }');
-
-        // Salvar prazo envia etag_base string mesmo quando vazio ""
-        raiz.querySelector('[data-campo="prazo_reversao_s"]').value = '120';
-        raiz.querySelector('[data-acao="salvar-prazo"]').dispatch('click');
-        await assentar();
-        assert.equal(putsRede[0].prazo_reversao_s, 120);
-        assert.equal(putsRede[0].etag_base, '');
-
-        // Aba Tráfego e cota: coletor + cota + unidades
-        raiz.querySelector('[data-rede-aba="trafego"]').dispatch('click');
-        await assentar();
-        assert.ok(raiz.querySelector('[data-acao="salvar-coletor"]') && raiz.querySelector('[data-acao="salvar-cota"]'));
-        assert.match(raiz.textContent, /orq-servico\.service/);
-        raiz.querySelector('[data-acao="salvar-cota"]').dispatch('click');
-        await assentar();
-        assert.equal(putsRede[1].cota_mensal_bytes, null);
-
-        // Aba Bloqueios e escudos: limiares
-        raiz.querySelector('[data-rede-aba="bloqueios"]').dispatch('click');
-        await assentar();
-        assert.ok(raiz.querySelector('[data-acao="salvar-escudos"]'));
-        raiz.querySelector('[data-campo="escudo_l7_por_min"]').value = '600';
-        raiz.querySelector('[data-acao="salvar-escudos"]').dispatch('click');
-        await assentar();
-        assert.equal(putsRede[2].escudo_l7_por_min, 600);
-
-        // Aba Banda: botão editar-limite chama PATCH ?id=
-        raiz.querySelector('[data-rede-aba="banda"]').dispatch('click');
-        await assentar();
-        const btEd = raiz.querySelector('[data-acao="editar-limite"]');
-        assert.ok(btEd, 'botão Editar limite presente');
-        btEd.dispatch('click');
-        await assentar();
-        const dlg = document.body.querySelectorAll('dialog[open]').slice(-1)[0];
-        dlg.querySelector('[data-campo="teto_saida"]').value = '4096';
-        dlg.querySelector('[data-acao="dialogo-ok"]').dispatch('click');
-        await assentar();
-        assert.equal(m.rede.limites[0].teto_saida_kbit, 4096);
-
-        // Aba Exposição: filtro e toggle IPs completos
-        raiz.querySelector('[data-rede-aba="exposicao"]').dispatch('click');
-        await assentar();
-        assert.match(raiz.textContent, /198\.51\.100\.0\/24/);
-        raiz.querySelector('[data-acao="conexoes-completo"]').dispatch('click');
-        await assentar();
-        assert.match(raiz.textContent, /198\.51\.100\.77:51234/);
-
-        // Aba Versões: lê quem e quando
-        raiz.querySelector('[data-rede-aba="versoes"]').dispatch('click');
-        await assentar();
-        assert.match(raiz.textContent, /Versão aplicada atualmente: v3/);
-        assert.match(raiz.textContent, /abrir 443/);
-
-        p.zerar();
-      } finally {
-        globalThis.fetch = fetchAntes;
-      }
-
-      // PainelUsoRede funciona mesmo quando ajudante === false se contagem_ligada !== false
-      const fetchUsoAntes = globalThis.fetch;
-      globalThis.fetch = async (url, opts = {}) => {
-        if (String(url).includes('/api/v1/rede/estado')) {
-          return new Response(JSON.stringify({ ok: true, ajudante: false, contagem_ligada: true, interface_wan: 'eth0', cota: null }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return fetchUsoAntes(url, opts);
-      };
-      try {
-        const { raiz: rUso, p: pUso } = await painel(PainelUsoRede, { soMeu: false });
-        assert.ok(!/Sem medição de rede aqui/.test(rUso.textContent), 'ajudante: false não bloqueia gráfico do coletor');
-        assert.match(rUso.textContent, /eth0/);
-        pUso.zerar();
-      } finally {
-        globalThis.fetch = fetchUsoAntes;
-      }
-    });
-  });
-
-  test('Atualizações: POST /config/atualizacoes/verificar envia {} sem canal e tela lê payload real do c8_instalacao.rs', async () => {
-    const { PainelAtualizacoes } = await import(jsUrl('lazy/n4t-config-b.js'));
-    await comTela('admin', ANA, async ({ m }) => {
-      assert.equal(
-        m.responderN4({ metodo: 'POST', caminho: '/api/v1/config/atualizacoes/verificar', busca: '', corpo: { canal: 'previa' } }).status,
-        400,
-        'mundo recusa { canal } como CorpoVerificar {} do Rust',
-      );
-      const enviosVerificar = [];
-      const fetchAntes = globalThis.fetch;
-      globalThis.fetch = async (url, opts = {}) => {
-        const s = String(url);
-        const metodo = String(opts.method || 'GET').toUpperCase();
-        if (s.endsWith('/api/v1/config/atualizacoes') && metodo === 'GET') {
-          return new Response(JSON.stringify({
-            ok: true,
-            estado: {
-              registrado: true,
-              canal: 'estavel',
-              versao_atual: '0.9.1',
-              versao_seq_atual: 901,
-              rollback_disponivel: true,
-              ultima_verificacao_em: 1765900000,
-            },
-            versao_binario: '0.9.1',
-            verificacao_configurada: true,
-            disponivel: {
-              versao: '0.9.2',
-              versao_seq: 902,
-              notas: 'Correção do canal\nMelhoria de rede',
-            },
-            nos_versoes: [{ no_id: 'no-estacao', versao: '0.9.1', sincronizado: true }],
-            quarentena: [],
-            ultimas_trocas: [],
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        if (s.endsWith('/api/v1/config/atualizacoes/verificar') && metodo === 'POST') {
-          enviosVerificar.push(JSON.parse(opts.body));
-        }
-        return fetchAntes(url, opts);
-      };
-      try {
-        const { raiz, p } = await painel(PainelAtualizacoes);
-        assert.match(raiz.textContent, /0\.9\.1/);
-        assert.match(raiz.textContent, /0\.9\.2/);
-        assert.match(raiz.textContent, /Estável/);
-        assert.match(raiz.textContent, /Correção do canal/);
-        assert.match(raiz.textContent, /em dia/);
-        assert.ok(raiz.querySelector('[data-acao="voltar-versao"]'), 'lê estado.rollback_disponivel');
-        assert.equal(raiz.querySelector('[data-seg="canal"]'), null, 'não envia canal via /verificar');
-        raiz.querySelector('[data-acao="procurar-atualizacao"]').dispatch('click');
-        await assentar();
-        assert.deepEqual(enviosVerificar, [{}], 'POST /atualizacoes/verificar envia {} vazio');
-        p.zerar();
-      } finally {
-        globalThis.fetch = fetchAntes;
-      }
     });
   });
 });

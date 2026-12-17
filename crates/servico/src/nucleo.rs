@@ -555,11 +555,7 @@ async fn middleware_c8(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let caminho_req = if req.uri().path() == "/mcp" {
-        "/mcp".to_owned()
-    } else {
-        format!("/api/orq{}", req.uri().path())
-    };
+    let caminho_req = format!("/api/orq{}", req.uri().path());
     let mut r = match crate::seguranca::resolver_ip_cliente(&st.srv, &par, req.headers()) {
         Ok(ip_cliente) => {
             req.extensions_mut()
@@ -625,14 +621,6 @@ pub fn rotas(srv: Arc<Srv>, nucleo: Arc<NucleoDominio>) -> Router {
         .layer(middleware::from_fn_with_state(st.clone(), middleware_c8))
         .with_state(st);
     Router::new().nest("/api/orq", interno)
-}
-
-/// Monta o endpoint Streamable HTTP `/mcp` na raiz do app, sem exigir cookie de sessão web.
-pub fn rotas_mcp_raiz(srv: Arc<Srv>, nucleo: Arc<NucleoDominio>) -> Router {
-    let st = EstadoOrq { srv, nucleo };
-    rotas_mcp::rotas()
-        .layer(middleware::from_fn_with_state(st.clone(), middleware_c8))
-        .with_state(st)
 }
 
 /// Helper para extrair JSON validado ou devolver 400 limpo.

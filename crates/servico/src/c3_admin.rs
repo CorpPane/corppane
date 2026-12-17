@@ -336,20 +336,6 @@ enum Preparo<'a> {
     Seguir(Box<Mutacao<'a>>),
 }
 
-struct ReplayIdempotencia {
-    status: StatusCode,
-    corpo: Value,
-    ator_pessoa: String,
-    chave: String,
-    corpo_sha256: String,
-    pasta_dados: std::path::PathBuf,
-}
-
-enum PreparoRaw<'a> {
-    Repetido(ReplayIdempotencia),
-    Seguir(Box<Mutacao<'a>>),
-}
-
 fn preparar_mutacao<'a>(
     srv: &'a Srv,
     ident: &Identidade,
@@ -358,22 +344,6 @@ fn preparar_mutacao<'a>(
     rota: String,
     corpo: &Bytes,
 ) -> Result<Preparo<'a>, ErroApi> {
-    match preparar_mutacao_raw(srv, ident, cab, metodo, rota, corpo)? {
-        PreparoRaw::Repetido(r) => Ok(Preparo::Repetido(
-            (r.status, axum::Json(r.corpo)).into_response(),
-        )),
-        PreparoRaw::Seguir(m) => Ok(Preparo::Seguir(m)),
-    }
-}
-
-fn preparar_mutacao_raw<'a>(
-    srv: &'a Srv,
-    ident: &Identidade,
-    cab: &HeaderMap,
-    metodo: &'static str,
-    rota: String,
-    corpo: &Bytes,
-) -> Result<PreparoRaw<'a>, ErroApi> {
     let (ator, nucleo) = exigir_admin_pessoa(srv, ident)?;
     exigir_acao(cab)?;
     let chave = exigir_chave_idempotencia(cab)?;
@@ -388,16 +358,9 @@ fn preparar_mutacao_raw<'a>(
     )? {
         let val: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "ok": true }));
         let status = StatusCode::from_u16(st).unwrap_or(StatusCode::OK);
-        return Ok(PreparoRaw::Repetido(ReplayIdempotencia {
-            status,
-            corpo: val,
-            ator_pessoa: ator.pessoa,
-            chave,
-            corpo_sha256,
-            pasta_dados: nucleo.pasta_dados.clone(),
-        }));
+        return Ok(Preparo::Repetido((status, axum::Json(val)).into_response()));
     }
-    Ok(PreparoRaw::Seguir(Box::new(Mutacao {
+    Ok(Preparo::Seguir(Box::new(Mutacao {
         srv,
         nucleo,
         ator,
@@ -1343,72 +1306,6 @@ async fn configurar_backup(
     responder(configurar_backup_interno(&srv, &ident, &cred, &cab, &corpo).await)
 }
 
-const AVISO_CHAVE_MESTRA: &str = "Guarde esta chave fora deste servidor: ela aparece só agora e, sem ela, nenhum \
-backup pode ser restaurado.";
-const TTL_CHAVE_MESTRA_IDEMPOTENCIA_S: i64 = 86_400;
-const MAX_CHAVES_MESTRA_CACHE: usize = 64;
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct ChaveMestraIdem {
-    pasta_dados: std::path::PathBuf,
-    pessoa: String,
-    metodo: &'static str,
-    rota: String,
-    chave: String,
-    corpo_sha256: String,
-}
-
-struct EntradaChaveMestraIdem {
-    chave_mestra: zeroize::Zeroizing<String>,
-    expira_em: i64,
-}
-
-fn cache_chaves_mestra_idempotencia()
--> &'static std::sync::Mutex<HashMap<ChaveMestraIdem, EntradaChaveMestraIdem>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<ChaveMestraIdem, EntradaChaveMestraIdem>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn guardar_chave_mestra_idempotencia(
-    chave_idem: ChaveMestraIdem,
-    chave_mestra: zeroize::Zeroizing<String>,
-    agora_s: i64,
-) {
-    let mut g = cache_chaves_mestra_idempotencia()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.retain(|_, v| v.expira_em > agora_s);
-    if g.len() >= MAX_CHAVES_MESTRA_CACHE {
-        g.clear();
-    }
-    g.insert(
-        chave_idem,
-        EntradaChaveMestraIdem {
-            chave_mestra,
-            expira_em: agora_s.saturating_add(TTL_CHAVE_MESTRA_IDEMPOTENCIA_S),
-        },
-    );
-}
-
-fn recuperar_chave_mestra_idempotencia(
-    chave_idem: &ChaveMestraIdem,
-    agora_s: i64,
-) -> Option<zeroize::Zeroizing<String>> {
-    let mut g = cache_chaves_mestra_idempotencia()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.retain(|_, v| v.expira_em > agora_s);
-    g.get(chave_idem).map(|e| e.chave_mestra.clone())
-}
-
-fn resolver_prefixo_backup(pedido: Option<&str>, anterior: Option<&str>) -> String {
-    pedido
-        .map(str::to_owned)
-        .unwrap_or_else(|| anterior.map_or_else(|| "nucleo/".to_owned(), str::to_owned))
-}
-
 async fn configurar_backup_interno(
     srv: &Srv,
     ident: &Identidade,
@@ -1417,25 +1314,9 @@ async fn configurar_backup_interno(
     corpo: &Bytes,
 ) -> Result<Response, ErroApi> {
     let rota = "/api/v1/config/backup".to_owned();
-    let m = match preparar_mutacao_raw(srv, ident, cab, "PUT", rota.clone(), corpo)? {
-        PreparoRaw::Repetido(mut rep) => {
-            let chave_idem = ChaveMestraIdem {
-                pasta_dados: rep.pasta_dados.clone(),
-                pessoa: rep.ator_pessoa.clone(),
-                metodo: "PUT",
-                rota: rota.clone(),
-                chave: rep.chave.clone(),
-                corpo_sha256: rep.corpo_sha256.clone(),
-            };
-            if let Some(t) =
-                recuperar_chave_mestra_idempotencia(&chave_idem, crate::util::agora_unix())
-            {
-                rep.corpo["chave_backup_mestra"] = Value::String(t.as_str().to_owned());
-                rep.corpo["aviso"] = Value::String(AVISO_CHAVE_MESTRA.to_owned());
-            }
-            return Ok((rep.status, axum::Json(rep.corpo)).into_response());
-        }
-        PreparoRaw::Seguir(m) => m,
+    let m = match preparar_mutacao(srv, ident, cab, "PUT", rota, corpo)? {
+        Preparo::Repetido(r) => return Ok(r),
+        Preparo::Seguir(m) => m,
     };
     let (desafio_id, mapa) = objeto_corpo(corpo)?;
     let pedido: CorpoConfigBackup = tipado(&mapa)?;
@@ -1474,10 +1355,10 @@ async fn configurar_backup_interno(
             |c| c.horario_cron.clone(),
         ),
     };
-    let prefixo = resolver_prefixo_backup(
-        pedido.prefixo.as_deref(),
-        anterior.as_ref().map(|c| c.prefixo.as_str()),
-    );
+    let prefixo = pedido
+        .prefixo
+        .clone()
+        .unwrap_or_else(|| "nucleo/".to_owned());
 
     // O alvo da prova leva só o que não é segredo.
     let _prova = consumir_nivel3(
@@ -1557,9 +1438,8 @@ async fn configurar_backup_interno(
         "horario_cron": horario,
         "chave_backup_mestra_gerada": chave_nova.is_some(),
     });
-    // A chave mestra nunca vai para o banco (`idempotencia_http` guarda apenas a base), mas
-    // fica em `Zeroizing<String>` na memória ligada à chave de idempotência para o replay (BF-07).
-    let agora_s = crate::util::agora_unix();
+    // A repetição pela mesma chave de idempotência devolve a resposta sem a chave mestra: ela
+    // nunca vai para o banco.
     comandos::salvar_idempotencia_http(
         m.srv,
         &m.ator.pessoa,
@@ -1571,21 +1451,13 @@ async fn configurar_backup_interno(
         &base.to_string(),
     );
     let mut resposta = base;
-    if let Some(t) = chave_nova {
-        guardar_chave_mestra_idempotencia(
-            ChaveMestraIdem {
-                pasta_dados: m.nucleo.pasta_dados.clone(),
-                pessoa: m.ator.pessoa.clone(),
-                metodo: m.metodo,
-                rota: m.rota.clone(),
-                chave: m.chave.clone(),
-                corpo_sha256: m.corpo_sha256.clone(),
-            },
-            t.clone(),
-            agora_s,
-        );
+    if let Some(t) = &chave_nova {
         resposta["chave_backup_mestra"] = Value::String(t.as_str().to_owned());
-        resposta["aviso"] = Value::String(AVISO_CHAVE_MESTRA.to_owned());
+        resposta["aviso"] = Value::String(
+            "Guarde esta chave fora deste servidor: ela aparece só agora e, sem ela, nenhum \
+             backup pode ser restaurado."
+                .to_owned(),
+        );
     }
     Ok((StatusCode::OK, axum::Json(resposta)).into_response())
 }
@@ -1983,127 +1855,6 @@ async fn ajudante_isolamento_interno(
         ModoIsolamentoPedido::AplicarHidepid => "aplicar_hidepid",
     };
 
-    if matches!(pedido.modo, ModoIsolamentoPedido::Verificar)
-        && let Some(cli) =
-            crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)
-    {
-        let prova = consumir_nivel3(
-            srv,
-            m.nucleo,
-            &m.ator,
-            cred,
-            "ajudante.isolamento",
-            &json!({ "modo": modo }),
-            desafio_id.as_deref(),
-        )
-        .await?;
-
-        let agora = crate::util::agora_unix();
-        let id_op = crate::util::novo_id("iso").map_err(|e| ErroApi::interno(&e))?;
-        let req = nucleo_equipe::c3::ajudante::RequisicaoAjudante {
-            v: nucleo_equipe::c3::ajudante::VERSAO_PROTOCOLO_AJUDANTE,
-            id_operacao: id_op,
-            origem_autorizacao:
-                nucleo_equipe::c3::ajudante::OrigemAutorizacaoAjudante::Nivel3Direto,
-            convite_id: None,
-            solicitante_pessoa: Some(m.ator.pessoa.clone()),
-            desafio_n3_hash: Some(prova.acao_hash.clone()),
-            acao: nucleo_equipe::c3::ajudante::AcaoAjudante::IsolamentoConferir {
-                modo: nucleo_equipe::c3::ajudante::ModoIsolamento::Verificar,
-            },
-        };
-        let ctx = nucleo_equipe::c3::ajudante::ContextoValidacaoAjudante {
-            uid_servico_autorizado: rustix::process::getuid().as_raw(),
-            allowlist_pacotes: vec![],
-            apps_autorizados_pasta: vec![],
-            versao_nucleo_atual: env!("CARGO_PKG_VERSION").to_owned(),
-            versoes_mantidas_rollback: vec![],
-            agora_s: agora,
-            ultimo_warp_reinicio_em: None,
-            ultimo_warp_recadastro_em: None,
-            alteracao_rede_aberta_n3: false,
-            bloqueios_auto_na_hora: 0,
-            total_bloqueios_ativos: 0,
-        };
-        let resp = crate::ajudante_cliente::pedir_com_trilha(
-            &cli,
-            &m.nucleo.c3,
-            &req,
-            &ctx,
-            Some(&prova.desafio_id),
-            agora,
-        )
-        .await
-        .map_err(|e| {
-            use crate::ajudante_cliente::{ErroClienteAjudante, ErroPedidoAjudante};
-            match e {
-                ErroPedidoAjudante::Cliente(
-                    ErroClienteAjudante::Ausente
-                    | ErroClienteAjudante::NaoLigado
-                    | ErroClienteAjudante::Prazo,
-                ) => ErroApi::novo(
-                    503,
-                    "ajudante.indisponivel",
-                    "Ajudante não conectado neste nó.",
-                    true,
-                ),
-                ErroPedidoAjudante::Repetido => ErroApi::novo(
-                    409,
-                    "ajudante.repetido",
-                    "Operação do ajudante repetida.",
-                    false,
-                ),
-                _ => ErroApi::novo(
-                    502,
-                    "ajudante.falha",
-                    "Falha ao executar conferência de isolamento no ajudante.",
-                    true,
-                ),
-            }
-        })?;
-        match resp {
-            nucleo_equipe::c3::ajudante_fio::RespostaAjudante::Concluida {
-                dados: nucleo_equipe::c3::ajudante_fio::DadosOperacao::Isolamento(isolamento),
-                duracao_ms,
-                ..
-            } => {
-                let corpo_ok = json!({
-                    "ok": true,
-                    "modo": modo,
-                    "duracao_ms": duracao_ms,
-                    "isolamento": isolamento,
-                });
-                comandos::salvar_idempotencia_http(
-                    m.srv,
-                    &m.ator.pessoa,
-                    m.metodo,
-                    &m.rota,
-                    &m.chave,
-                    &m.corpo_sha256,
-                    200,
-                    &corpo_ok.to_string(),
-                );
-                return Ok((StatusCode::OK, axum::Json(corpo_ok)).into_response());
-            }
-            nucleo_equipe::c3::ajudante_fio::RespostaAjudante::NaoImplementada { .. } => {
-                return Err(ErroApi::novo(
-                    503,
-                    "ajudante.indisponivel",
-                    "Ajudante ainda não suporta esta conferência.",
-                    true,
-                ));
-            }
-            _ => {
-                return Err(ErroApi::novo(
-                    502,
-                    "ajudante.falha",
-                    "O ajudante recusou ou falhou na conferência de isolamento.",
-                    true,
-                ));
-            }
-        }
-    }
-
     // Z6: sem efeito escrito (501 logo abaixo): só as travas, sem pedir nem queimar a prova.
     travas_sem_efeito(
         m.nucleo,
@@ -2117,44 +1868,4 @@ async fn ajudante_isolamento_interno(
 
     // `isolamento_conferir` roda no ajudante (processo com privilégio).
     Err(ajudante_nao_ligado())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod testes {
-    use super::*;
-
-    #[test]
-    fn bf23_resolver_prefixo_herda_anterior_quando_omitido() {
-        assert_eq!(
-            resolver_prefixo_backup(None, Some("equipe-a/")),
-            "equipe-a/"
-        );
-        assert_eq!(
-            resolver_prefixo_backup(Some("novo/"), Some("equipe-a/")),
-            "novo/"
-        );
-        assert_eq!(resolver_prefixo_backup(None, None), "nucleo/");
-    }
-
-    #[test]
-    fn bf07_chave_mestra_zeroizing_replay_e_expiracao() {
-        let pasta = std::path::PathBuf::from("/tmp/bf07-teste");
-        let segredo = zeroize::Zeroizing::new("CHAVE-MESTRA-EXEMPLO".to_owned());
-        let chave = ChaveMestraIdem {
-            pasta_dados: pasta,
-            pessoa: "adm@exemplo.com".to_owned(),
-            metodo: "PUT",
-            rota: "/api/v1/config/backup".to_owned(),
-            chave: "idem-1".to_owned(),
-            corpo_sha256: "sha-1".to_owned(),
-        };
-        guardar_chave_mestra_idempotencia(chave.clone(), segredo, 1_700_000_000);
-        let rec = recuperar_chave_mestra_idempotencia(&chave, 1_700_000_100)
-            .expect("replay dentro do TTL devolve chave");
-        assert_eq!(rec.as_str(), "CHAVE-MESTRA-EXEMPLO");
-
-        let exp = recuperar_chave_mestra_idempotencia(&chave, 1_700_100_000);
-        assert!(exp.is_none());
-    }
 }

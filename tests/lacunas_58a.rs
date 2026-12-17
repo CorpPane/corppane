@@ -157,10 +157,9 @@ acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-turno" }, { tipo = "text
         )
         .await;
     assert_eq!(rinj["ok"], true, "{rinj}");
-    assert_eq!(rinj["resultado"]["situacao"], "entregue_agora");
+    assert_eq!(rinj["resultado"]["situacao"], "injetado_no_turno");
     assert_eq!(rinj["resultado"]["turno"], turno_ativo);
     assert_eq!(rinj["resultado"]["prioridade"], "entrar_ja");
-    assert_eq!(rinj["resultado"]["injetado"], true);
     // A injeção chegou ao agente: o turno pode terminar.
     a.esperar(15 * S, "injeção no agente", || {
         a.registro_agente()

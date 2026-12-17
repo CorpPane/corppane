@@ -1292,7 +1292,17 @@ pub(crate) async fn autorizados(
         return Err(ErroApi::proibido("Só pessoa muda autorizados."));
     }
     let d = corpo(&b)?;
-    let lista = parsear_autorizados(&d)?;
+    let lista: Option<Vec<String>> = d["autorizados"].as_array().map(|l| {
+        l.iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    });
+    let Some(lista) = lista.filter(|l| l.iter().all(|p| util::pessoa_valida(p)) && l.len() <= 1000)
+    else {
+        return Err(ErroApi::invalido(
+            "autorizados: lista de identificadores de pessoa.",
+        ));
+    };
     let n = ler_no(&srv, &no)?;
     if n.dono != a.pessoa && !a.admin() {
         return Err(ErroApi::proibido(
@@ -2785,28 +2795,67 @@ pub(crate) async fn enviar_na_sessao(
     // com `estado = "erro"`, o nó acorda o agente e pede `credencial.emitir` antes
     // de emitir `sessao.estado = "ocupada"`. Sem limpar `"erro"` antes do envio,
     // `ferramentas::emitir` recusa com `sem abertura em voo` (`ferramentas.credencial_indisponivel`).
-    // Não altera `"fechada"` e não limpa `"erro"` em replay idempotente (BF-06).
-    let retomada_de_erro =
-        preparar_retomada_erro(srv, &a.pessoa, c, "sessao.enviar", &sess, &dados).map_err(caixa)?;
-    let mut v = match finalizar_retomada_erro(
+    // Não altera `"fechada"`.
+    let retomada_de_erro = if sess["estado"].as_str() == Some("erro") {
+        let s_tx = s.to_owned();
+        let no_tx = no.clone();
+        let dono_tx = sess["dono_sessao"].as_str().map(str::to_owned);
+        srv.banco
+            .transacao(move |tx| {
+                let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                    return Ok(None);
+                };
+                if cur["no"] != no_tx.as_str()
+                    || cur["dono_sessao"].as_str() != dono_tx.as_deref()
+                    || cur["estado"].as_str() != Some("erro")
+                {
+                    return Ok(None);
+                }
+                let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
+                cur["estado"] = json!("livre");
+                banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+                Ok(Some(ultimo_evento_antes))
+            })
+            .map_err(|e| caixa(ErroApi::interno(&e)))?
+    } else {
+        None
+    };
+    let mut v = match executar_com_visto_ate(
         srv,
-        s,
+        a,
+        "sessao.enviar",
+        c,
         &no,
-        retomada_de_erro,
-        executar_com_visto_ate(
-            srv,
-            a,
-            "sessao.enviar",
-            c,
-            &no,
-            "sessao.enviar",
-            dados,
-            Some(d),
-        )
-        .await,
-    ) {
+        "sessao.enviar",
+        dados,
+        Some(d),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(r) => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro
+                && r.status() != StatusCode::ACCEPTED
+            {
+                let s_tx = s.to_owned();
+                let no_tx = no.clone();
+                let _ = srv.banco.transacao(move |tx| {
+                    let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                        return Ok(());
+                    };
+                    if cur["no"] == no_tx.as_str()
+                        && cur["estado"].as_str() == Some("livre")
+                        && cur.get("ultimo_evento_id") == ultimo_evento_antes.as_ref()
+                    {
+                        cur["estado"] = json!("erro");
+                        banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+                    }
+                    Ok(())
+                });
+            }
+            // Recusa definitiva depois da entrega (`visto_ate`, conflito, recusa do nó): o que
+            // este pedido gravou no nó some. Em `202` e `5xx` o nó ainda pode ter aceitado o
+            // pedido, então o arquivo fica.
             if r.status().is_client_error() {
                 crate::anexo_entrega::desfazer_entrega(srv, &no, s, &criados_no_no).await;
             }
@@ -3030,18 +3079,7 @@ pub(crate) async fn comando_fila(
             false,
         ));
     }
-    let retomada_de_erro = if acao == "soltar" {
-        preparar_retomada_erro(&srv, &a.pessoa, &c, nome, &sess, &dados)?
-    } else {
-        None
-    };
-    match finalizar_retomada_erro(
-        &srv,
-        &s,
-        &no,
-        retomada_de_erro,
-        executar(&srv, &a, nome, &c, &no, nome, dados).await,
-    ) {
+    match executar(&srv, &a, nome, &c, &no, nome, dados).await {
         Ok(v) => Ok(resposta_ok(&v)),
         Err(r) => Ok(*r),
     }
@@ -4428,192 +4466,9 @@ async fn limpeza(State(srv): State<Arc<Srv>>, Extension(ident): Extension<Identi
     ok(json!({"ok": true, "limpeza": r}))
 }
 
-fn parsear_autorizados(d: &Value) -> Result<Vec<String>, ErroApi> {
-    let Some(itens) = d["autorizados"].as_array() else {
-        return Err(ErroApi::invalido(
-            "autorizados: lista de identificadores de pessoa.",
-        ));
-    };
-    let mut lista = Vec::with_capacity(itens.len());
-    for item in itens {
-        let Some(p) = item.as_str() else {
-            return Err(ErroApi::invalido(
-                "autorizados: todos os elementos devem ser identificadores de pessoa válidos.",
-            ));
-        };
-        if !util::pessoa_valida(p) {
-            return Err(ErroApi::invalido(
-                "autorizados: lista de identificadores de pessoa.",
-            ));
-        }
-        lista.push(p.to_owned());
-    }
-    if lista.len() > 1000 {
-        return Err(ErroApi::invalido(
-            "autorizados: lista de identificadores de pessoa.",
-        ));
-    }
-    Ok(lista)
-}
-
-/// Limpa `estado = "erro"` para `"livre"` antes de retomar uma sessão via `sessao.enviar` ou
-/// `fila.soltar`, permitindo `credencial.emitir` durante a reabertura sem abrir brecha para
-/// `"fechada"` nem mexer no estado em replays idempotentes.
-fn preparar_retomada_erro(
-    srv: &Srv,
-    pessoa: &str,
-    c: &HeaderMap,
-    cmd_nome: &str,
-    sess: &Value,
-    dados: &Value,
-) -> Result<Option<Option<Value>>, ErroApi> {
-    if sess["estado"].as_str() != Some("erro") {
-        return Ok(None);
-    }
-    let no = sess["no"].as_str().unwrap_or_default();
-    let s = sess["sessao"].as_str().unwrap_or_default();
-    if no.is_empty() || s.is_empty() {
-        return Ok(None);
-    }
-    let cliente_idem = c.get("idempotency-key").and_then(|v| v.to_str().ok());
-    let em_replay_idem = if let Some(cli) = cliente_idem
-        && motor_contrato::contrato::comando(cmd_nome).is_some_and(|x| x.muda_estado)
-    {
-        let corpo_sha = util::sha256_hex(dados.to_string().as_bytes());
-        let k = comandos::chave(srv, pessoa, cmd_nome, Some(cli), no, cmd_nome)?;
-        comandos::verificar_idempotencia_http(srv, pessoa, "POST", cmd_nome, &k, &corpo_sha)?
-            .is_some()
-    } else {
-        false
-    };
-    if em_replay_idem {
-        return Ok(None);
-    }
-    let s_tx = s.to_owned();
-    let no_tx = no.to_owned();
-    let dono_tx = sess["dono_sessao"].as_str().map(str::to_owned);
-    srv.banco
-        .transacao(move |tx| {
-            let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
-                return Ok(None);
-            };
-            if cur["no"] != no_tx.as_str()
-                || cur["dono_sessao"].as_str() != dono_tx.as_deref()
-                || cur["estado"].as_str() != Some("erro")
-            {
-                return Ok(None);
-            }
-            let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
-            cur["estado"] = json!("livre");
-            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
-            Ok(Some(ultimo_evento_antes))
-        })
-        .map_err(|e| ErroApi::interno(&e))
-}
-
-fn finalizar_retomada_erro(
-    srv: &Srv,
-    s: &str,
-    no: &str,
-    retomada_de_erro: Option<Option<Value>>,
-    resultado: Result<Value, Box<Response>>,
-) -> Result<Value, Box<Response>> {
-    match resultado {
-        Ok(v) => {
-            if v.get("repetida").and_then(Value::as_bool) == Some(true)
-                && let Some(ultimo_evento_antes) = retomada_de_erro
-            {
-                reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
-            }
-            Ok(v)
-        }
-        Err(r) => {
-            if let Some(ultimo_evento_antes) = retomada_de_erro
-                && r.status() != StatusCode::ACCEPTED
-            {
-                reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
-            }
-            Err(r)
-        }
-    }
-}
-
-fn reverter_retomada_erro(srv: &Srv, s: &str, no: &str, ultimo_evento_antes: Option<Value>) {
-    reverter_retomada_erro_no_banco(&srv.banco, s, no, ultimo_evento_antes);
-}
-
-fn reverter_retomada_erro_no_banco(
-    banco_dados: &banco::Banco,
-    s: &str,
-    no: &str,
-    ultimo_evento_antes: Option<Value>,
-) {
-    let s_tx = s.to_owned();
-    let no_tx = no.to_owned();
-    let _ = banco_dados.transacao(move |tx| {
-        let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
-            return Ok(());
-        };
-        if cur["no"] == no_tx.as_str()
-            && cur["estado"].as_str() == Some("livre")
-            && cur.get("ultimo_evento_id") == ultimo_evento_antes.as_ref()
-        {
-            cur["estado"] = json!("erro");
-            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
-        }
-        Ok(())
-    });
-}
-
 #[cfg(test)]
 mod testes {
     use super::*;
-
-    #[test]
-    fn bf17_parsear_autorizados_recusa_nao_string_sem_descartar() {
-        let ok =
-            parsear_autorizados(&json!({ "autorizados": ["ana@exemplo.com", "bob@exemplo.com"] }))
-                .unwrap();
-        assert_eq!(ok.len(), 2);
-
-        for invalido in [
-            json!({ "autorizados": ["ana@exemplo.com", 123] }),
-            json!({ "autorizados": [null] }),
-            json!({ "autorizados": ["ana@exemplo.com", { "pessoa": "bob" }] }),
-            json!({ "autorizados": "ana@exemplo.com" }),
-        ] {
-            let err = parsear_autorizados(&invalido).unwrap_err();
-            assert_eq!(err.status, StatusCode::BAD_REQUEST);
-        }
-    }
-
-    #[test]
-    fn bf06_reverter_retomada_erro_preserva_erro_no_banco() {
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let b = banco::Banco::abrir(dir.path()).unwrap();
-        b.transacao(|tx| {
-            banco::gravar(
-                tx,
-                SESSOES,
-                "ses-bf06",
-                &json!({
-                    "id": "ses-bf06",
-                    "no": "no-1",
-                    "estado": "livre",
-                    "ultimo_evento_id": 7
-                }),
-            )
-        })
-        .unwrap();
-        reverter_retomada_erro_no_banco(&b, "ses-bf06", "no-1", Some(json!(7)));
-        let lida: Value = b.ler(SESSOES, "ses-bf06").unwrap().unwrap();
-        assert_eq!(lida["estado"], json!("erro"));
-    }
 
     #[test]
     fn recusa_de_bilhete_no_journal_sem_sobra() {

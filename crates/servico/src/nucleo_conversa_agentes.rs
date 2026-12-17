@@ -342,10 +342,8 @@ impl FerramentasConversa {
         if alvo.id == origem.id {
             return Err(Recusa::entrada_invalida("Essa é esta própria conversa."));
         }
-        // #4332 C6: mesma área. Ler não muda nada lá, então vale para qualquer conversa do
-        // titular na área (as que o `conversas` lista, com ou sem `todas`), como no
-        // Orquestrador de origem; só o `parar` fica restrito aos sub chats desta.
-        self.equipe.exigir_alcance(&origem, &alvo, false).await?;
+        //  C6: mesma área e só sub chat desta (a pessoa lê e para qualquer uma na tela).
+        self.equipe.exigir_alcance(&origem, &alvo, true).await?;
         let motor = self.motor()?;
         let ultima = motor.ler_subchat(&alvo.email, &sessao).await?;
         let resumo: String = sqlx::query_scalar("SELECT resumo FROM conversas WHERE id = ?")
@@ -380,7 +378,7 @@ impl FerramentasConversa {
         if alvo.id == origem.id {
             return Err(Recusa::entrada_invalida("Essa é esta própria conversa."));
         }
-        // #4332 C6: mesma área e só sub chat desta (a pessoa para qualquer uma na tela).
+        //  C6: mesma área e só sub chat desta (a pessoa lê e para qualquer uma na tela).
         self.equipe.exigir_alcance(&origem, &alvo, true).await?;
         let motivo = cortar_chars(&texto(args, "motivo"), 200, true);
         self.motor()?

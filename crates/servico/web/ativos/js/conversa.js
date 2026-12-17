@@ -102,6 +102,7 @@ export class Conversa {
     this.montarCasca();
   }
 
+  // ---------- Estrutura ----------
   montarCasca() {
     const s = this.sessao;
     this.avatar = criarAvatar(txt(this.info.agente) || s, this.info.estado || 'livre', 'm', undefined, { animar: this.info.estado !== 'fechada' });
@@ -285,6 +286,7 @@ export class Conversa {
     this.elMeta.textContent = meta;
     definirEstadoAvatar(this.avatar, st, { animar: st !== 'fechada' });
     const fechada = st === 'fechada';
+    // C-F6: `somente_leitura` na área: a conversa se lê, mas não recebe mensagem nem comando.
     const soLeitura = !podeEscrever();
     this.compositor.hidden = fechada || soLeitura;
     this.leitura.hidden = !fechada && !soLeitura;
@@ -503,6 +505,7 @@ export class Conversa {
     }
   }
 
+  // ---------- Compositor (W-23) ----------
   montarCompositor() {
     this.texto = h('textarea.comp-texto', { rows: '1', placeholder: 'Mensagem para o agente', 'aria-label': 'Mensagem', 'aria-autocomplete': 'list', 'aria-controls': `cmds-${this.sessao}` });
     this.menuCmd = h('ul.comandos-menu', { id: `cmds-${this.sessao}`, role: 'listbox', hidden: true, 'aria-label': 'Comandos do agente' });
@@ -620,6 +623,8 @@ export class Conversa {
     try {
       const r = await int.executar(`/api/v1/sessoes/${enc(this.sessao)}/mensagens`, { metodo: 'POST', corpo: json });
       if (!r) return;
+      // W-24, C-22: o que a pessoa digitou ou anexou com o envio em voo fica
+      // na caixa; só sai o que foi mandado (texto igual e os mesmos anexos).
       if (this.texto.value === texto) this.texto.value = '';
       const enviados = new Set(anexosEnviados);
       this.anexos = this.anexos.filter((a) => !enviados.has(a));
@@ -629,6 +634,7 @@ export class Conversa {
       this.renderAnexos();
       if (this.envio === envio) this.envio = null;
       if (this.n3a) this.n3a.enviado(this);
+      // 202 (EmAndamento) vem sem envelope; 200 traz { ok, resultado, repetida? }
       const res = resultadoDe(r.dados);
       if (r.status === 202 || r.dados.em_andamento) avisar('Pedido aceito pelo nó; acompanhando a conclusão ao vivo.');
       else if (res.situacao === 'na_fila') avisar(`Pedido na fila${Number.isInteger(res.posicao) ? ` (posição ${res.posicao})` : ''}.`);
@@ -657,10 +663,7 @@ export class Conversa {
   atualizarAjustes() {
     const an = this.info.anuncio || {};
     const modos = Array.isArray(an.modos) ? an.modos.filter((m) => m && typeof m.id === 'string') : [];
-    preencherSelect(this.selModo, modos.map((m) => {
-      const n = txt(m.nome) || m.id, c = ROTULO_CLASSE_MODO[m.classe] || txt(m.classe);
-      return { valor: m.id, nome: c && c !== n ? `${n} · ${c}` : n };
-    }),
+    preencherSelect(this.selModo, modos.map((m) => ({ valor: m.id, nome: `${txt(m.nome) || m.id}${m.classe ? ` · ${ROTULO_CLASSE_MODO[m.classe] || m.classe}` : ''}` })),
       this.info.modo && this.info.modo.id, 'Modo');
     const opcoes = Array.isArray(an.opcoes) ? an.opcoes : [];
     const op = (cat) => opcoes.find((o) => o && o.categoria === cat && Array.isArray(o.valores));
@@ -696,6 +699,7 @@ export class Conversa {
     }
   }
 
+  // ---------- Fila (W-24) ----------
   renderFila(forcar = false) {
     const f = this.fila || { parada: false, itens: [] };
     const itens = Array.isArray(f.itens) ? f.itens : [];
@@ -777,29 +781,37 @@ export class Conversa {
       else if (acao === 'promover') r = await int.executar(`${base}/${enc(it.item)}/promover`, { metodo: 'POST', corpo: {} });
       else r = await int.executar(`${base}/soltar`, { metodo: 'POST', corpo: {} });
       if (r && r.status === 202) avisar('Comando aceito pelo nó; aguardando a fila atualizar.');
+      // edição aceita: encerra a edição inline deste item
       if (acao === 'editar' && it && this.edicao && this.edicao.item === it.item) this.edicao = null;
+      // a fila chega por fila.mudou; consulta a projeção para não depender só dele
       const { dados } = await api.fila(this.sessao);
       if (dados && Array.isArray(dados.itens)) this.fila = { parada: !!dados.parada, motivo_espera: dados.motivo_espera, itens: dados.itens };
       this.renderFila(true);
     } catch (e) {
       if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo || 'erro'})`, true);
+      // falha: a edição inline (se houver) continua com o texto digitado
       this.renderFila(true);
     }
   }
 
+  // ---------- Hidratação e fluxo (W-21) ----------
   async abrir() {
     this.lt.setAttribute('aria-busy', 'true');
     limpar(this.lt, h('div.esqueleto', { 'aria-busy': 'true', 'aria-label': 'Carregando' }, h('div.esqueleto-item'), h('div.esqueleto-item.alto'), h('div.esqueleto-item')));
     let retratoAplicado = false;
     try {
+      // TW-15: retrato e 1ª página de eventos saem juntos (Promise.all). O
+      // erro do retrato tem precedência (403/404 da sessão chegam iguais).
       const [ret, pag] = await Promise.all([
         api.sessao(this.sessao),
         api.eventos(this.sessao, 0, LIMITE_PAGINA).catch((erro) => ({ erro })),
       ]);
       if (this.destruida) return;
       if (pag.erro) throw pag.erro;
+      // api-v1: { ok, sessao: { ..., permissoes_pendentes } }
       const det = retratoDe(ret.dados);
       const pagina1 = pag.dados;
+      // TW-15: cabeçalho e fila são desenhados uma vez só, em renderInicial()
       this.aplicarDetalhe(det, { renderizar: false });
       retratoAplicado = true;
       let desde = 0;
@@ -824,6 +836,7 @@ export class Conversa {
     } catch (e) {
       if (this.destruida) return;
       this.lt.removeAttribute('aria-busy');
+      // falha depois do retrato (ex.: 2ª página): o cabeçalho ainda mostra a sessão
       if (retratoAplicado) {
         this.atualizarCabecalho();
         this.renderFila();
@@ -842,6 +855,7 @@ export class Conversa {
     if (det.uso && Number.isFinite(det.uso.contexto_usado)) this.uso = det.uso;
     if (det.plano && Array.isArray(det.plano.passos)) this.plano = det.plano;
     if (Array.isArray(det.comandos)) this.comandos = det.comandos;
+    // api-v1 (Sessao): permissoes_pendentes; `permissoes` só como nome antigo
     const pendentes = Array.isArray(det.permissoes_pendentes) ? det.permissoes_pendentes : Array.isArray(det.permissoes) ? det.permissoes : [];
     for (const p of pendentes) registrarPermissao({ sessao: this.sessao, no: det.no, ...p });
     atualizarSessao(this.sessao, pick(this.info, ['titulo', 'estado', 'agente', 'pasta', 'no', 'modelo', 'equipe', 'gasto']));
@@ -907,6 +921,7 @@ export class Conversa {
       const { dados } = await api.sessao(this.sessao);
       if (!this.destruida) this.aplicarDetalhe(retratoDe(dados));
     } catch {
+      // a retomada do fluxo continua; o retrato vem na próxima
     }
   }
 
@@ -918,6 +933,7 @@ export class Conversa {
     for (const d of this.desligar) d();
   }
 
+  // ---------- Aplicação de eventos ----------
   /** Aplica um envelope S-41. Deduplicação idempotente por evento_id (W-21). */
   aplicar(env, aoVivo) {
     if (!env || typeof env !== 'object') return;
@@ -975,6 +991,7 @@ export class Conversa {
         const chave = `pedido:${turno}`;
         const ped = d.pedido || {};
         if (this.porChave.has(chave)) {
+          // balão já criado por mensagem.pedaco (de: pedido): não duplica (W-22)
           const it = this.porChave.get(chave);
           it.origem = d.origem;
           it.anexos = ped.anexos;
@@ -1002,6 +1019,7 @@ export class Conversa {
         const tipo = d.de === 'raciocinio' ? 'raciocinio' : 'prosa';
         const ultimo = this.itens[this.itens.length - 1];
         const mesmaMsg = ultimo && ultimo.tipo === tipo && ultimo.turno === turno && (!d.mensagem || !ultimo.mensagem || ultimo.mensagem === d.mensagem);
+        // : raciocínio vazio (bloco só com assinatura) não abre "Raciocínio" sem nada dentro
         if (!mesmaMsg && tipo === 'raciocinio' && !txt(d.texto).trim()) break;
         if (mesmaMsg) {
           ultimo.texto += txt(d.texto);
@@ -1048,6 +1066,7 @@ export class Conversa {
         this.encerrarCursores(turno, aoVivo);
         if (this.turnoAtivo === turno) this.turnoAtivo = null;
         const tk = d.tokens && Number.isFinite(d.tokens.total) ? d.tokens.total : null;
+        // TW-15: só os dados brutos; o texto sai em montarItem()
         this.novoItem({ tipo: 'divisor', turno, motivo: d.motivo, tokens: tk, cache: d.tokens, hora: env.hora }, aoVivo);
         if (aoVivo && this.fluxo) this.recarregarRetrato();
         break;
@@ -1064,6 +1083,7 @@ export class Conversa {
         this.novoItem({ tipo: 'faixa', classe: 'vez', titulo: 'Limite atingido', texto: [`tipo ${txt(d.tipo)}`, `perfil ${txt(d.perfil)}`, d.janela ? `janela ${txt(d.janela)}` : '', d.volta_em ? `volta por volta de ${dataHora(d.volta_em)}` : ''].filter(Boolean).join(' · ') }, aoVivo);
         break;
       case 'conta.estado':
+        // verificação pendente: um cartão por conta, posto, atualizado e retirado pelo lazy
         this.n3aFaz((m) => m.contaEstado(this, d));
         if (d.verificacao_pendente === true) break;
         if (d.autenticado === false || d.falta_login === true) {
@@ -1092,7 +1112,7 @@ export class Conversa {
         break;
       }
       case 'aviso':
-        this.novoItem({ tipo: 'faixa', classe: '', titulo: `Aviso${d.tipo ? ` (${txt(d.tipo).replace(/_/g, ' ')})` : ''}`, texto: `${txt(d.texto)}${Number.isInteger(d.posicao) ? ` · posição ${d.posicao}` : ''}`, revelar: true }, aoVivo);
+        this.novoItem({ tipo: 'faixa', classe: '', titulo: `Aviso${d.tipo ? ` (${txt(d.tipo)})` : ''}`, texto: `${txt(d.texto)}${Number.isInteger(d.posicao) ? ` · posição ${d.posicao}` : ''}`, revelar: true }, aoVivo);
         break;
       case 'lacuna':
         this.novoItem({ tipo: 'lacuna', texto: `Intervalo omitido: ${milhar(Number(d.pedacos) || 0)} pedaços de texto (${milhar(Number(d.bytes) || 0)} bytes) entre ${horaCurta(d.de_hora)} e ${horaCurta(d.ate_hora)}${d.motivo === 'disco_cheio' ? ' · disco cheio no nó' : ''}.` }, aoVivo);
@@ -1167,10 +1187,12 @@ export class Conversa {
       this.cabSujo = false;
       this.atualizarCabecalho();
     }
+    // a fila só é redesenhada quando fila.mudou chegou, nunca a cada mensagem.pedaco
     if (this.filaSuja) {
       this.filaSuja = false;
       this.renderFila();
     }
+    // rolagem da pessoa ainda não medida neste quadro: mede antes de decidir
     if (novos && this.rolagemAgendada) this.medirRolagem();
     if (novos) {
       if (this.noFim) this.rolarAoFim(false);
@@ -1210,6 +1232,7 @@ export class Conversa {
     this.lt.scrollTop = antesTopo + (this.lt.scrollHeight - antesAltura);
   }
 
+  // ---------- Montagem de itens ----------
   montarItem(it) {
     let el;
     switch (it.tipo) {
@@ -1225,6 +1248,7 @@ export class Conversa {
         el = h('details.raciocinio', h('summary', 'Raciocínio'), it.elTexto);
         break;
       case 'ferramenta':
+        // renderFerramenta(null, …) já monta o conteúdo completo: sem 2ª passada
         it.el = renderFerramenta(null, it, { sessao: this.sessao });
         return it.el;
       case 'permissao': {
@@ -1253,7 +1277,7 @@ export class Conversa {
         break;
       case 'erro':
         el = h('div.faixa.erro', { role: 'alert' }, h('span.faixa-tit', it.texto), it.codigo ? h('span.codigo', it.codigo) : null,
-          botao(it.pode_repetir ? 'Tentar de novo' : 'Retentar', { classe: 'pequeno', 'data-acao': 'retentar-erro' }, () => this.acaoFila('soltar')));
+          it.pode_repetir ? botao('Tentar de novo', { classe: 'pequeno' }, () => this.acaoFila('soltar')) : null);
         break;
       case 'cartao_app': {
         el = h('div.cartao-app34-host');
@@ -1297,6 +1321,7 @@ export class Conversa {
     }
   }
 
+  // ---------- Rolagem inteligente (W-21) ----------
   distanciaDoFim() {
     return this.lt.scrollHeight - this.lt.scrollTop - this.lt.clientHeight;
   }
@@ -1326,6 +1351,7 @@ export class Conversa {
     const topo = this.lt.scrollHeight;
     if (suave && !reduzido && !instantaneo && typeof this.lt.scrollTo === 'function') {
       this.lt.scrollTo({ top: topo, behavior: 'smooth' });
+      // a rolagem suave mira a altura estimada; corrige ao terminar
       const depois = () => this.grudarNoFim();
       if ('onscrollend' in this.lt) this.lt.addEventListener('scrollend', depois, { once: true });
       else setTimeout(depois, 600);
@@ -1354,6 +1380,7 @@ export class Conversa {
     raf(passo);
   }
 
+  // ---------- Faixa de permissão fora de vista (W-22) ----------
   atualizarFaixaPermissao() {
     const pend = pendentesDaSessao(this.sessao);
     let fora = 0;

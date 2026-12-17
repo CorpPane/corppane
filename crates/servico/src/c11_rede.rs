@@ -1010,27 +1010,6 @@ async fn estado(
     resposta(estado_impl(&srv, &ident, &cred).await)
 }
 
-async fn detectar_estado_ajudante_rede(srv: &Srv) -> (bool, Value, Option<String>) {
-    let mut ajudante_ok = false;
-    let mut gestor_detectado = Value::Null;
-    let mut rota_padrao = None;
-    if let Some(cli) =
-        crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)
-        && cli.consultar_estado().await.is_ok()
-    {
-        ajudante_ok = true;
-        if let Some(nucleo_equipe::c3::ajudante_fio::DadosOperacao::RedeEstado(est)) =
-            consultar_rede_ajudante(srv, nucleo_equipe::c3::ajudante::EscopoRedeLer::Estado).await
-        {
-            if est.tabela_orq_presente {
-                gestor_detectado = json!("nftables");
-            }
-            rota_padrao = est.rota_padrao_v4;
-        }
-    }
-    (ajudante_ok, gestor_detectado, rota_padrao)
-}
-
 async fn estado_impl(
     srv: &Srv,
     ident: &Identidade,
@@ -1054,41 +1033,21 @@ async fn estado_impl(
         .map_err(erro_c11)?
         .map(|a| alteracao_json(&a));
     let cota = cota_json(&ctx.nucleo, &cfg, agora).await;
-    let (interfaces_disponiveis, interface_wan_detectada) =
-        crate::rede_coletor::listar_interfaces_proc(srv);
-    let (ajudante_ok, gestor_detectado, rota_ajudante) = detectar_estado_ajudante_rede(srv).await;
-    let interface_wan = if !cfg.interface_wan.is_empty() {
-        cfg.interface_wan.clone()
-    } else if let Some(rota) = rota_ajudante {
-        rota
-    } else {
-        interface_wan_detectada.clone().unwrap_or_default()
-    };
-    let resumo_escudos = repo
-        .obter_resumo_escudos(agora)
-        .await
-        .ok()
-        .and_then(|r| serde_json::to_value(r).ok())
-        .unwrap_or(Value::Null);
     Ok(ok_json(json!({
         "ok": true,
         "contagem_ligada": cfg.contagem_ligada,
-        "coletor_ligado": srv.cfg.cadernos.c11_rede.coletor,
-        "filtro_l7_ligado": crate::rede_aplicacao::FILTRO_L7_LIGADO,
-        "interface_wan": interface_wan,
-        "interfaces_disponiveis": interfaces_disponiveis,
-        "interface_wan_detectada": interface_wan_detectada,
+        "interface_wan": cfg.interface_wan,
         "gestao_firewall": cfg.gestao_firewall,
-        "gestor_detectado": gestor_detectado,
+        // Sem `ajudante`: gestor, portas descobertas e deriva não são medidos (C11-14.1, C11-15.3).
+        "gestor_detectado": Value::Null,
         "portas_emergencia": [cfg.porta_emergencia],
         "banda_ligada": cfg.banda_ligada,
         "escudo_l7": cfg.escudo_l7,
         "escudo_l4": cfg.escudo_l4,
-        "resumo_escudos": resumo_escudos,
         "alteracao_aberta": aberta,
         "cota": cota,
         "deriva": Value::Null,
-        "ajudante": ajudante_ok,
+        "ajudante": false,
         "etag": cfg.etag,
     })))
 }
@@ -1430,116 +1389,15 @@ async fn ao_vivo(
 
 // ------------------------------------------------------------ rede/conexoes e exposição
 
-async fn consultar_rede_ajudante(
-    srv: &Srv,
-    escopo: nucleo_equipe::c3::ajudante::EscopoRedeLer,
-) -> Option<nucleo_equipe::c3::ajudante_fio::DadosOperacao> {
-    let cli =
-        crate::ajudante_cliente::ClienteAjudante::de_config(&srv.cfg.cadernos.c3_admin.ajudante)?;
-    let req = nucleo_equipe::c3::ajudante::RequisicaoAjudante {
-        v: nucleo_equipe::c3::ajudante::VERSAO_PROTOCOLO_AJUDANTE,
-        id_operacao: util::novo_id("rede").ok()?,
-        origem_autorizacao: nucleo_equipe::c3::ajudante::OrigemAutorizacaoAjudante::ColetaRede,
-        convite_id: None,
-        solicitante_pessoa: None,
-        desafio_n3_hash: None,
-        acao: nucleo_equipe::c3::ajudante::AcaoAjudante::RedeLer { escopo },
-    };
-    match cli.pedir(&req).await {
-        Ok(nucleo_equipe::c3::ajudante_fio::RespostaAjudante::Concluida { dados, .. }) => {
-            Some(dados)
-        }
-        _ => None,
-    }
-}
-
-fn estado_conexao_ajudante(e: nucleo_equipe::c3::ajudante_fio::EstadoConexaoRede) -> &'static str {
-    use nucleo_equipe::c3::ajudante_fio::EstadoConexaoRede as E;
-    match e {
-        E::Estabelecida => "ESTAB",
-        E::SynEnviado => "SYN_SENT",
-        E::SynRecebido => "SYN_RECV",
-        E::FinWait1 => "FIN_WAIT1",
-        E::FinWait2 => "FIN_WAIT2",
-        E::TimeWait => "TIME_WAIT",
-        E::Fechada => "CLOSE",
-        E::CloseWait => "CLOSE_WAIT",
-        E::LastAck => "LAST_ACK",
-        E::Escuta => "LISTEN",
-        E::Fechando => "CLOSING",
-        E::Outro => "OUTRO",
-    }
-}
-
 async fn conexoes(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
-    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     resposta(
         async {
-            let ctx = preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConexoesExposicao).await?;
-            let completo = match q.get("completo").map(String::as_str) {
-                None | Some("") | Some("0") | Some("false") => false,
-                Some("1") | Some("true") => true,
-                Some(_) => return Err(erro_entrada("completo deve ser 0 ou 1.")),
-            };
-            if completo {
-                util::registrar(&format!("rede.conexoes.completo: {}", ctx.rede.pessoa));
-            }
-            if let Some(nucleo_equipe::c3::ajudante_fio::DadosOperacao::RedeConexoes(cr)) =
-                consultar_rede_ajudante(&srv, nucleo_equipe::c3::ajudante::EscopoRedeLer::Conexoes)
-                    .await
-            {
-                let conexoes: Vec<Value> = cr
-                    .itens
-                    .into_iter()
-                    .map(|c| {
-                        let proto = match c.proto {
-                            nucleo_equipe::c3::ajudante_fio::ProtocoloRede::Tcp => "tcp",
-                            nucleo_equipe::c3::ajudante_fio::ProtocoloRede::Udp => "udp",
-                        };
-                        let remoto = if c.remoto.is_unspecified() && c.remoto_porta == 0 {
-                            "—".to_owned()
-                        } else if completo {
-                            crate::rede_coletor::formatar_ip_porta(c.remoto, c.remoto_porta)
-                        } else {
-                            crate::rede_coletor::mascarar_ip_remoto(c.remoto)
-                        };
-                        json!({
-                            "proto": proto,
-                            "local": format!(":{}", c.local_porta),
-                            "remoto": remoto,
-                            "estado": estado_conexao_ajudante(c.estado),
-                            "processo": Value::Null,
-                        })
-                    })
-                    .collect();
-                return Ok::<Response, ErroApi>(ok_json(json!({
-                    "ok": true,
-                    "conexoes": conexoes,
-                    "completo": completo,
-                    "truncado": cr.truncado,
-                    "fonte": "ajudante",
-                })));
-            }
-            match crate::rede_coletor::ler_conexoes_proc(&srv, completo).await {
-                Ok((conexoes, truncado)) => Ok::<Response, ErroApi>(ok_json(json!({
-                    "ok": true,
-                    "conexoes": conexoes,
-                    "completo": completo,
-                    "truncado": truncado,
-                    "fonte": "proc",
-                }))),
-                Err(_) => Ok::<Response, ErroApi>(ok_json(json!({
-                    "ok": true,
-                    "conexoes": [],
-                    "completo": completo,
-                    "truncado": false,
-                    "fonte": "indisponivel",
-                }))),
-            }
+            preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConexoesExposicao).await?;
+            Err::<Response, ErroApi>(sem_ajudante("A tabela de conexões"))
         }
         .await,
     )
@@ -1559,15 +1417,6 @@ async fn exposicao(
                 .listar_ultima_exposicao()
                 .await
                 .map_err(erro_c11)?;
-            let total_expostos = itens
-                .iter()
-                .filter(|i| {
-                    matches!(
-                        i.situacao,
-                        SituacaoExposicao::Exposto | SituacaoExposicao::ExpostoPorConteiner
-                    )
-                })
-                .count();
             let novos: Vec<&str> = itens
                 .iter()
                 .filter(|i| i.novo)
@@ -1577,14 +1426,11 @@ async fn exposicao(
                 .iter()
                 .map(|i| item_exposicao_json(&i.item_chave, i.situacao, i.novo))
                 .collect();
-            let total_itens = itens.len();
             Ok::<Response, ErroApi>(ok_json(json!({
                 "ok": true,
                 "verificado_em": verificado_em,
                 "itens": itens,
                 "novos": novos,
-                "total_itens": total_itens,
-                "total_expostos": total_expostos,
                 "firewall_conferido": false,
             })))
         }
@@ -1691,28 +1537,8 @@ async fn config_ler(
     resposta(
         async {
             let ctx = preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConfigAdmin).await?;
-            let repo = &ctx.nucleo.c11;
-            let cfg = repo.obter_config().await.map_err(erro_c11)?;
-            let (ajudante_ok, gestor_detectado, _) = detectar_estado_ajudante_rede(&srv).await;
-            let (interfaces_disponiveis, interface_wan_detectada) =
-                crate::rede_coletor::listar_interfaces_proc(&srv);
-            let resumo_escudos = repo
-                .obter_resumo_escudos(agora_s())
-                .await
-                .ok()
-                .and_then(|r| serde_json::to_value(r).ok())
-                .unwrap_or(Value::Null);
-            Ok::<Response, ErroApi>(ok_json(json!({
-                "ok": true,
-                "config": linha_json(&cfg)?,
-                "ajudante": ajudante_ok,
-                "gestor_detectado": gestor_detectado,
-                "coletor_ligado": srv.cfg.cadernos.c11_rede.coletor,
-                "filtro_l7_ligado": crate::rede_aplicacao::FILTRO_L7_LIGADO,
-                "interfaces_disponiveis": interfaces_disponiveis,
-                "interface_wan_detectada": interface_wan_detectada,
-                "resumo_escudos": resumo_escudos,
-            })))
+            let cfg = ctx.nucleo.c11.obter_config().await.map_err(erro_c11)?;
+            Ok::<Response, ErroApi>(ok_json(json!({ "ok": true, "config": linha_json(&cfg)? })))
         }
         .await,
     )
@@ -1935,26 +1761,15 @@ async fn bloqueios_listar(
                         .ok_or_else(|| erro_entrada("camada deve ser l4, l7 ou ambas."))?,
                 ),
             };
-            let agora = agora_s();
             let linhas = ctx
                 .nucleo
                 .c11
-                .listar_bloqueios_ativos(agora, camada, 2_000)
+                .listar_bloqueios_ativos(agora_s(), camada, 2_000)
                 .await
                 .map_err(erro_c11)?;
-            let resumo_escudos = ctx
-                .nucleo
-                .c11
-                .obter_resumo_escudos(agora)
-                .await
-                .ok()
-                .and_then(|r| serde_json::to_value(r).ok())
-                .unwrap_or(Value::Null);
-            Ok::<Response, ErroApi>(ok_json(json!({
-                "ok": true,
-                "bloqueios": linhas_json(&linhas)?,
-                "resumo_escudos": resumo_escudos,
-            })))
+            Ok::<Response, ErroApi>(ok_json(
+                json!({ "ok": true, "bloqueios": linhas_json(&linhas)? }),
+            ))
         }
         .await,
     )
@@ -2758,49 +2573,8 @@ async fn unidades_ler(
 ) -> Response {
     resposta(
         async {
-            let ctx = preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConfigAdmin).await?;
-            let ajudante = match crate::ajudante_cliente::ClienteAjudante::de_config(
-                &srv.cfg.cadernos.c3_admin.ajudante,
-            ) {
-                Some(cli) => cli.consultar_estado().await.is_ok(),
-                None => false,
-            };
-            let mut vistas = BTreeSet::new();
-            let mut unidades = Vec::new();
-            let mut empurrar = |nome: &str, classe: &str| {
-                let limpo = nome.trim();
-                if !limpo.is_empty() && vistas.insert(limpo.to_owned()) {
-                    unidades.push(json!({
-                        "unidade": limpo,
-                        "classe": classe,
-                        "contagem_ligada": true,
-                    }));
-                }
-            };
-            empurrar(&srv.cfg.cadernos.c11_rede.unidade_servico, "interativo");
-            if let Some(borda) = &srv.cfg.cadernos.c11_rede.unidade_tunel_borda {
-                empurrar(borda, "interativo");
-            }
-            if let Ok(limites) = ctx.nucleo.c11.listar_limites_banda().await {
-                use nucleo_regras::c11::banda_e_contagem::{AlvoLimiteTipo, ClasseBanda};
-                for l in limites {
-                    if l.alvo_tipo == AlvoLimiteTipo::Unidade {
-                        let classe_str = match l.classe {
-                            ClasseBanda::Interativo => "interativo",
-                            ClasseBanda::Servicos => "servicos",
-                            ClasseBanda::Agentes => "agentes",
-                            ClasseBanda::Outros => "outros",
-                            ClasseBanda::Pesado => "pesado",
-                        };
-                        empurrar(&l.alvo_ref, classe_str);
-                    }
-                }
-            }
-            Ok::<Response, ErroApi>(ok_json(json!({
-                "ok": true,
-                "ajudante": ajudante,
-                "unidades": unidades,
-            })))
+            preparar(&srv, &ident, &cred, OperacaoHttpRede::LerConfigAdmin).await?;
+            Err::<Response, ErroApi>(sem_ajudante("A lista de unidades"))
         }
         .await,
     )

@@ -735,8 +735,8 @@ impl Tabela {
                     }
                 }
             }
-            if let Some(ref f) = e.sessao.flag_pasta_adicional
-                && (!f.starts_with('-')
+            if let Some(ref f) = e.sessao.flag_pasta_adicional {
+                if !f.starts_with('-')
                     || f.len() < 2
                     || f.chars().any(char::is_whitespace)
                     || matches!(
@@ -745,9 +745,10 @@ impl Tabela {
                             | "--allow-dangerously-skip-permissions"
                             | "--yolo"
                             | "--trust"
-                    ))
-            {
-                return errado(format!("{}: flag_pasta_adicional inválida ({f:?})", e.id));
+                    )
+                {
+                    return errado(format!("{}: flag_pasta_adicional inválida ({f:?})", e.id));
+                }
             }
             if let Some(ref f) = e.sessao.flag_sem_permissao {
                 if !f.starts_with('-') || f.len() < 2 || f.chars().any(char::is_whitespace) {
@@ -1342,7 +1343,8 @@ mod testes {
     fn variante_fora_do_remover_e_recusada() {
         // Leo: tirar LYBER_API_KEY do `remover` de qualquer entrada do opencode
         // recusa a tabela (a chave de fora passaria ao agente).
-        let linha = "  \"LYBER_API_KEY\",                # Leo: só a do perfil (variante lyber)\n";
+        let linha =
+            "  \"LYBER_API_KEY\",                # Leo #5852: só a do perfil (variante lyber)\n";
         assert_eq!(TABELA_EMBUTIDA.matches(linha).count(), 2);
         let sem_v1 = TABELA_EMBUTIDA.replacen(linha, "", 1);
         let erro = Tabela::ler(&sem_v1).err().map(|e| e.to_string());
@@ -1523,7 +1525,6 @@ mod testes {
         assert!(t.entrada("opencode", "1.20.0").is_none());
 
         let g = t.entrada("grok", "1.0.92").expect("grok na tabela");
-        assert!(t.entrada("grok", "1.0.104").is_some());
         assert_eq!(g.argumentos, ["agent", "--no-leader", "stdio"]);
         assert!(
             !g.argumentos
@@ -1548,40 +1549,9 @@ mod testes {
                 .iter()
                 .any(|v| v == "GROK_AUTO_PERMISSION_MODE")
         );
-        assert!(g.desligada.is_none(), "grok habilitado no catálogo");
-        assert!(g.suporta_repasse(), "grok aceita repasse xAI");
-        assert!(t.entrada("grok", "1.2.0").is_none());
-
-        let cx = t.entrada("codex", "0.16.0").expect("codex na tabela");
-        assert_eq!(cx.executavel, "codex-acp");
-        assert_eq!(cx.classe_do_modo("default"), ClasseModo::PerguntaSempre);
-        assert_eq!(
-            cx.credenciais.pasta_config_variavel.as_deref(),
-            Some("CODEX_HOME")
-        );
-        assert_eq!(
-            cx.credenciais.chave_api_variavel.as_deref(),
-            Some("OPENAI_API_KEY")
-        );
-        assert!(cx.desligada.is_none());
-        assert!(cx.suporta_repasse());
-        assert!(!cx.capacidades.rotinas_suportadas);
-
-        let gm = t.entrada("gemini", "0.71.1").expect("gemini na tabela");
-        assert_eq!(gm.executavel, "gemini");
-        assert_eq!(gm.argumentos, ["--acp", "--approval-mode", "default"]);
-        assert_eq!(gm.classe_do_modo("default"), ClasseModo::PerguntaSempre);
-        assert_eq!(
-            gm.credenciais.pasta_config_variavel.as_deref(),
-            Some("GEMINI_CLI_HOME")
-        );
-        assert_eq!(
-            gm.credenciais.chave_api_variavel.as_deref(),
-            Some("GEMINI_API_KEY")
-        );
-        assert!(gm.desligada.is_none());
-        assert!(gm.suporta_repasse());
-        assert!(!gm.capacidades.rotinas_suportadas);
+        assert!(g.desligada.is_some(), "o Grok fica desligado até medir");
+        assert!(t.entrada("grok", "1.1.0").is_none());
+        assert!(!t.conhece("codex"), "o Codex só entra medido");
     }
 
     #[test]
@@ -1634,7 +1604,7 @@ mod testes {
         assert!(Tabela::ler(&ruim).is_err());
         // Entrada desligada sem motivo.
         let ruim =
-            TABELA_EMBUTIDA.replacen("id = \"grok\"\n", "id = \"grok\"\ndesligada = \" \"\n", 1);
+            TABELA_EMBUTIDA.replacen("desligada = \"o modo", "desligada = \" \"\n# \"o modo", 1);
         assert!(Tabela::ler(&ruim).is_err());
         // flag_pasta_adicional inválida ou tentando disfarçar bypass.
         for ruim_flag in [

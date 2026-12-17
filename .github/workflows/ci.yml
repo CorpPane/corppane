@@ -152,16 +152,7 @@ jobs:
       - name: Portal (unidade, sem navegador)
         run: node --test portal-testes/*.test.mjs
       - name: Desktop, celular e extensão
-        run: |
-          set -euo pipefail
-          arqs=()
-          for f in desktop-testes/*.test.mjs mobile-testes/*.test.mjs extensao-testes/*.test.mjs; do
-            case "$f" in
-              extensao-testes/citar-navegador.test.mjs|extensao-testes/muse.test.mjs|extensao-testes/visual-sidepanel.test.mjs) continue ;;
-            esac
-            arqs+=("$f")
-          done
-          node --test "${arqs[@]}"
+        run: node --test desktop-testes/*.test.mjs mobile-testes/*.test.mjs extensao-testes/*.test.mjs
       - name: Testes dos scripts
         run: node --test scripts/*.test.mjs
       # Os testes de ponta a ponta com navegador (portal-testes/e2e-*.mjs,
@@ -200,29 +191,3 @@ jobs:
         run: node scripts/validar-esquema-api-v1.mjs
       - name: Habilidades de fábrica
         run: node scripts/validar-habilidades-fabrica.mjs
-
-  ci-ok:
-    name: CI completo
-    needs: [fmt, clippy, testes-rust, testes-node, conferencias]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Conferir todos os jobs obrigatórios
-        env:
-          R_FMT: ${{ needs.fmt.result }}
-          R_CLIPPY: ${{ needs.clippy.result }}
-          R_RUST: ${{ needs.testes-rust.result }}
-          R_NODE: ${{ needs.testes-node.result }}
-          R_CONF: ${{ needs.conferencias.result }}
-        run: |
-          set -euo pipefail
-          for j in FMT CLIPPY RUST NODE CONF; do
-            var="R_$j"
-            val="${!var:-}"
-            echo "$j=$val"
-            if [ "$val" != "success" ]; then
-              echo "ERRO: job $j não terminou com success (status=$val)" >&2
-              exit 1
-            fi
-          done

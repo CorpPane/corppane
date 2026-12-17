@@ -71,16 +71,6 @@ jobs:
           set -euo pipefail
           cd mobile
           npm ci --ignore-scripts
-          if [ ! -d ios ]; then
-            echo "AVISO: mobile/ios ausente; gerando base Capacitor (requer arquivos nativos endurecidos em seguida)." >&2
-            npx cap add ios
-          fi
-          for arq in ios/App/Package.swift ios/App/ExportOptions.plist ios/App/App/Orquestrador.entitlements ios/App/App/OrquestradorBridgePlugin.swift; do
-            if [ ! -f "$arq" ]; then
-              echo "ERRO CM-44: artefato nativo iOS obrigatório ausente: mobile/$arq" >&2
-              exit 1
-            fi
-          done
           npx cap sync ios
 
       - name: Aplicar host da instalação em Associated Domains (Orquestrador.entitlements)
@@ -160,20 +150,17 @@ jobs:
           IOS_APPSTORE_ISSUER_ID: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.appstoreconnect/private_keys"
-          printf "%s" "$IOS_APPSTORE_KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
-          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          mkdir -p "$RUNNER_TEMP/private_keys"
+          printf "%s" "$IOS_APPSTORE_KEY_P8" > "$RUNNER_TEMP/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
           xcrun altool --upload-app \
             -f "$RUNNER_TEMP/export/App.ipa" \
             -t ios \
             --apiKey "$IOS_APPSTORE_KEY_ID" \
             --apiIssuer "$IOS_APPSTORE_ISSUER_ID"
-          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          rm -rf "$RUNNER_TEMP/private_keys"
 
-      - name: Limpar Keychain e chave efêmera
+      - name: Limpar Keychain efêmero
         if: always()
-        env:
-          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
         run: |
-          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8" 2>/dev/null || true
           security delete-keychain "$RUNNER_TEMP/orq-signing.keychain-db" 2>/dev/null || true

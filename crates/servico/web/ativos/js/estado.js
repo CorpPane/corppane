@@ -50,9 +50,9 @@ const CHAVES_EXATAS = new Set([
   'nucleo.lat',
   'nucleo.latW',
   'portal.vistaConversa',
-  'portal.ocultarEmails',
 ]);
 const RE_CHAVE_ABAS = /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
+// W-95 / PS-C2: pasta lembrada por pessoa e área, nunca global.
 const RE_CHAVE_PASTAS = /^portal\.pastas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_CONV_PREFS = /^nucleo\.conv\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_ESPACOS = /^nucleo\.espacos\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
@@ -121,6 +121,7 @@ export function removerPref(chave) {
   try {
     if (typeof localStorage !== 'undefined') localStorage.removeItem(chave);
   } catch {
+    // navegação privada: ignora
   }
 }
 
@@ -138,6 +139,7 @@ export function limparArmazenamentoSessao() {
     }
     for (const k of apagar) localStorage.removeItem(k);
   } catch {
+    // navegação privada
   }
 }
 
@@ -265,6 +267,7 @@ export function revogarBlobs() {
     try {
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u);
     } catch {
+      // ignora
     }
   }
   estado.blobsAtivos.clear();
@@ -315,6 +318,7 @@ export function areaAtual() {
 export function podeEscrever() {
   if (ehSoApps()) return false;
   const a = estado.areas.find((x) => x.id === estado.areaAtiva);
+  // O papel vem da área; a exigência de pessoa logada fica em cada ação (W-95).
   return !(a && (a.somente_leitura === true || a.arquivada === true));
 }
 
@@ -348,16 +352,19 @@ export function contarPendenciasOutrasAreas() {
   return n;
 }
 
-function zerarArea() {
+/** PS-C2: aborta requisições em voo, limpa caches em memória e incrementa geração. */
+export function iniciarTrocaArea(novaArea) {
   estado.geracaoArea += 1;
   if (estado.controladorArea) {
     try {
       estado.controladorArea.abort();
     } catch {
+      // ignora
     }
   }
   estado.controladorArea = novoControlador();
   revogarBlobs();
+  if (typeof novaArea === 'string' && novaArea.trim()) estado.areaAtiva = novaArea.trim();
   estado.sessoes.clear();
   estado.sessoesSituacao = 'carregando';
   estado.sessoesErro = null;
@@ -367,39 +374,55 @@ function zerarArea() {
   estado.orqEstado = null;
   estado.orqDuvidas = [];
   estado.orqAvisos = [];
-  respostaDuvida.clear();
   estado.equipesPendentes.clear();
   estado.conversasFixadas.clear();
   estado.conversasNaoLidas.clear();
   estado.telasApp.clear();
-}
-
-/** PS-C2: aborta requisições em voo, limpa caches em memória e incrementa geração. */
-export function iniciarTrocaArea(novaArea) {
-  zerarArea();
-  if (typeof novaArea === 'string' && novaArea.trim()) estado.areaAtiva = novaArea.trim();
   emitir('area-trocada', { area: estado.areaAtiva, geracao: estado.geracaoArea });
   return estado.geracaoArea;
 }
 
 export function limparEstado() {
-  zerarArea();
+  estado.geracaoArea += 1;
+  if (estado.controladorArea) {
+    try {
+      estado.controladorArea.abort();
+    } catch {
+      // ignora
+    }
+  }
+  estado.controladorArea = novoControlador();
+  revogarBlobs();
   estado.eu = null;
   estado.areaAtiva = 'trabalho';
   estado.areas = [];
+  estado.sessoes.clear();
+  estado.sessoesSituacao = 'carregando';
+  estado.sessoesErro = null;
+  estado.permissoes.clear();
+  estado.permissoesSituacao = 'carregando';
+  estado.permissoesErro = null;
   estado.nos = [];
   estado.nosSituacao = 'carregando';
   estado.nosErro = null;
   estado.pareamentos = [];
   estado.codigoPareamento = null;
   estado.sessaoAberta = null;
+  estado.orqEstado = null;
   estado.orqDisponivel = true;
+  estado.orqDuvidas = [];
+  estado.orqAvisos = [];
   estado.apps = [];
   estado.appsFixados = [];
   estado.origensAppsPermitidas = [];
+  estado.telasApp.clear();
   estado.maiorEventoGlobal = 0;
   estado.cursorGlobal = '';
+  estado.equipesPendentes.clear();
   estado.modoEquipeSessao.clear();
+  estado.conversasFixadas.clear();
+  estado.conversasNaoLidas.clear();
+  // W-95 (sair / 401): as vistas sob demanda zeram o que guardam em memória, sem buscar nada de novo.
   emitir('estado-limpo', { geracao: estado.geracaoArea });
 }
 
@@ -453,6 +476,7 @@ export function pendente(reg) {
   return reg.situacao === 'pendente' || reg.situacao === 'enviando' || reg.situacao === 'divergente' || reg.situacao === 'aguardando';
 }
 
+// Leo: só `aberta` (ou sem estado) espera a pessoa; `entregue` não.
 export const respostaDuvida = new Map();
 export function duvidaAberta(d) {
   if (!d || d.respondida) return false;
@@ -574,6 +598,7 @@ export function salvarPastaNo(no, pasta, area = estado.areaAtiva) {
       salvarPref(k, JSON.stringify(mapa));
     }
   } catch {
+    // ignora
   }
 }
 
@@ -604,6 +629,7 @@ export function carregarPrefsConversas(area = estado.areaAtiva) {
     if (Array.isArray(d.fixadas)) for (const id of d.fixadas) if (typeof id === 'string' && id) estado.conversasFixadas.add(id);
     if (Array.isArray(d.naoLidas)) for (const id of d.naoLidas) if (typeof id === 'string' && id) estado.conversasNaoLidas.add(id);
   } catch {
+    // ignora JSON corrompido
   }
   emitir('sessao-prefs');
 }

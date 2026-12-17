@@ -3172,48 +3172,24 @@ async fn r2_achado10_e_11_dnd_retomada_calcula_sha256_total_e_previne_troca_toct
     );
 
     // Achado #11a: trocar o caminho por outro arquivo após registro NÃO altera o descritor aberto!
-    // No Windows, `share_mode(1)` (`FILE_SHARE_READ`) impede remoção/sobrescrita enquanto o arquivo
-    // está registrado; no Unix, o descritor aberto mantém o conteúdo original mesmo após `unlink`/symlink.
     let substituto = dir.path().join("substituto.bin");
     fs::write(&substituto, b"CONTEUDO_ATACANTE_DIFFERENTE")?;
+    fs::remove_file(&arq)?;
     #[cfg(unix)]
-    {
-        fs::remove_file(&arq)?;
-        std::os::unix::fs::symlink(&substituto, &arq)?;
-    }
-    #[cfg(windows)]
-    {
-        assert!(
-            fs::remove_file(&arq).is_err(),
-            "FILE_SHARE_READ no Windows deve bloquear remoção enquanto registrado"
-        );
-    }
+    std::os::unix::fs::symlink(&substituto, &arq)?;
     let chunk_orig = reg.ler_chunk_por_id(id, 0, 64)?;
     assert_eq!(chunk_orig.dados, &conteudo[..64]);
 
-    // Achado #11b: truncar in-place um arquivo cujo descritor está aberto -> detectado com 409 (Unix)
-    // ou bloqueado pelo `FILE_SHARE_READ` na abertura da escrita (Windows).
+    // Achado #11b: truncar in-place um arquivo cujo descritor está aberto -> detectado com 409
     let arq_mut = dir.path().join("mutavel.bin");
     fs::write(&arq_mut, b"0123456789abcdef")?;
     let lote_mut = reg.registrar_lote_hdrop(std::slice::from_ref(&arq_mut))?;
-    #[cfg(unix)]
-    {
-        fs::write(&arq_mut, b"curto")?;
-        let Err(e_mod) = reg.ler_chunk_por_id(&lote_mut[0].arquivo_local_id, 0, 16) else {
-            return Err("arquivo com tamanho alterado deveria falhar com 409".into());
-        };
-        assert_eq!(e_mod.status, 409);
-        assert_eq!(e_mod.codigo, "dnd.arquivo_modificado");
-    }
-    #[cfg(windows)]
-    {
-        assert!(
-            fs::write(&arq_mut, b"curto").is_err(),
-            "FILE_SHARE_READ no Windows deve bloquear sobrescrita enquanto registrado"
-        );
-        let chunk_intacto = reg.ler_chunk_por_id(&lote_mut[0].arquivo_local_id, 0, 16)?;
-        assert_eq!(chunk_intacto.dados, b"0123456789abcdef");
-    }
+    fs::write(&arq_mut, b"curto")?;
+    let Err(e_mod) = reg.ler_chunk_por_id(&lote_mut[0].arquivo_local_id, 0, 16) else {
+        return Err("arquivo com tamanho alterado deveria falhar com 409".into());
+    };
+    assert_eq!(e_mod.status, 409);
+    assert_eq!(e_mod.codigo, "dnd.arquivo_modificado");
 
     Ok(())
 }

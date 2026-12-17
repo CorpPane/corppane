@@ -201,32 +201,20 @@ export class PainelComputadores {
       return;
     }
     if (!this.estaVivo(ger)) return;
-    const d = obj(dados);
-    const codigo = txt(d.codigo);
-    const convite = txt(d.convite);
-    const link = txt(d.link_conexao);
-    const principal = link || convite || codigo;
-    const chaveSrv = txt(d.chave_servidor);
-    if (!principal) {
+    const codigo = txt(obj(dados).codigo);
+    if (!codigo) {
       avisar('O servidor não devolveu o código de pareamento.', true);
       return;
     }
-    const ehCripto = Boolean(link || convite);
     dialogoForm({
       titulo: 'Parear a extensão do Chrome',
       rotuloOk: 'Pronto',
       corpo: [
-        h('p', ehCripto
-          ? 'Na extensão CorpPane Chrome, cole o link ou chave de conexão abaixo. Já inclui endereço do servidor, segredo de 256 bits e assinatura Ed25519. Uso único.'
-          : 'Na extensão do Chrome, abra Parear e digite este código. Ele vale para um único pareamento.'),
+        h('p', 'Na extensão do Chrome, abra Parear e digite este código. Ele vale para um único pareamento.'),
         h('p.apoio', 'Ainda sem a extensão? Baixe o .zip, descompacte e carregue em chrome://extensions com o Modo do desenvolvedor ligado.'),
-        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
-        chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
-        h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
-        h('div.acoes',
-          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, avisar)),
-          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, avisar)) : null,
-        ),
+        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '' }, codigo),
+        h('p.apoio', 'Vale até ', quando(dados.expira_em), '.'),
+        botao('Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(codigo, avisar)),
       ],
       enviar: async () => true,
     });
@@ -366,7 +354,7 @@ export class PainelComputadores {
       h('ol.n4t-comp-passos',
         h('li', 'Clique em ', h('strong', 'Baixar extensão (.zip)'), ' e descompacte a pasta no computador.'),
         h('li', 'Abra ', h('code', 'chrome://extensions'), ', ative o ', h('strong', 'Modo do desenvolvedor'), ' e escolha ', h('strong', 'Carregar sem compactação'), '.'),
-        h('li', 'Clique em ', h('strong', 'Gerar link de conexão'), ' e cole o link criptografado (ou código manual) na extensão.'),
+        h('li', 'Clique em ', h('strong', 'Gerar código de pareamento'), ' e informe o código ', h('code', 'CHR-XXXX-XXXX'), ' na extensão.'),
       ),
       h('div.acoes',
         botao('Baixar extensão (.zip)', {
@@ -374,7 +362,7 @@ export class PainelComputadores {
           icone: 'baixar',
           'data-acao': 'comp-baixar-extensao',
         }, () => this.baixarExtensao()),
-        botao('Gerar link de conexão', {
+        botao('Gerar código de pareamento', {
           classe: 'pequeno',
           icone: 'chave',
           'data-acao': 'comp-parear-extensao',

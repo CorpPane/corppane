@@ -509,8 +509,8 @@ pub(crate) async fn montar_conta_json(
     let row = sqlx::query(
         "SELECT c.conta_id, c.escopo_conta, c.dono_pessoa, c.provedor, c.tipo, c.variante, \
                 c.apelido, c.quem_usa, c.estado_conta, c.motivo_estado, c.pausada, c.ciclo, \
-                c.identificacao_mascarada, c.identificacao, c.impressao_identidade, c.plano_rotulo, \
-                c.prioridade, c.sessoes_acordadas_max, c.risco_aceito_em, c.etag, \
+                c.identificacao_mascarada, c.impressao_identidade, c.plano_rotulo, c.prioridade, \
+                c.sessoes_acordadas_max, c.risco_aceito_em, c.etag, \
                 k.sufixo_mascarado, k.rotacionado_em \
            FROM agentes_contas c \
            LEFT JOIN chaves_cofre k ON k.id = c.chave_cofre_id \
@@ -560,9 +560,6 @@ pub(crate) async fn montar_conta_json(
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
     let id_masc_db: String = r
         .try_get("identificacao_mascarada")
-        .map_err(|e| ErroApi::interno(&e.to_string()))?;
-    let id_inteira_db: Option<String> = r
-        .try_get("identificacao")
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
     let imp_id: Option<String> = r
         .try_get("impressao_identidade")
@@ -624,14 +621,11 @@ pub(crate) async fn montar_conta_json(
     // Privacidade estrita (`C10-09.3` e `C10-34`):
     // - Membro em conta do time: `identificacao_mascarada = ""`, sem lista de acessos e só nós dele.
     // - Admin em `?escopo=instalacao` vendo pessoal de outrem: `identificacao_mascarada = ""`.
-    // - Leo #104672: o e-mail inteiro (`identificacao`) segue a mesma regra; vazio enquanto a
-    //   conferência da conta não trouxe o rótulo.
-    let (identificacao_visivel, identificacao_inteira) =
-        if eh_dono_pessoal || (escopo_conta == "time" && viewer_admin) {
-            (id_masc_db, id_inteira_db.unwrap_or_default())
-        } else {
-            (String::new(), String::new())
-        };
+    let identificacao_visivel = if eh_dono_pessoal || (escopo_conta == "time" && viewer_admin) {
+        id_masc_db
+    } else {
+        String::new()
+    };
 
     let perfis_rows = sqlx::query(
         "SELECT f.no_id, f.estado_local, f.motivo_local, f.conferido_em, n.dono_pessoa \
@@ -702,7 +696,6 @@ pub(crate) async fn montar_conta_json(
         "variante": variante,
         "apelido": apelido,
         "identificacao_mascarada": identificacao_visivel,
-        "identificacao": identificacao_inteira,
         "plano_rotulo": plano_rotulo,
         "estado_conta": estado_conta,
         "motivo_estado": motivo_estado,
@@ -903,21 +896,22 @@ pub async fn listar_contas(
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-        let (ligado, motivo_desligado, tipos_aceitos, forma_login) =
-            if let Some(e) = cat.entrada(prov) {
-                if e.desligada.is_some() {
-                    (
-                        false,
-                        Some("entrada_desligada"),
-                        e.tipos_c10(),
-                        e.forma_login(),
-                    )
-                } else {
-                    (true, None, e.tipos_c10(), e.forma_login())
-                }
+        let (ligado, motivo_desligado, tipos_aceitos, forma_login) = if prov == "gemini" {
+            (false, Some("desligado_por_decisao"), vec![], None)
+        } else if let Some(e) = cat.entrada(prov) {
+            if e.desligada.is_some() {
+                (
+                    false,
+                    Some("entrada_desligada"),
+                    e.tipos_c10(),
+                    e.forma_login(),
+                )
             } else {
-                (false, Some("sem_entrada"), vec![], None)
-            };
+                (true, None, e.tipos_c10(), e.forma_login())
+            }
+        } else {
+            (false, Some("sem_entrada"), vec![], None)
+        };
 
         // M9 (revisão R1) / C10-22.4: exatamente os 6 valores fechados:
         // `nao_instalado`, `conectado_propria`, `conectado_time`, `login_vencido`,

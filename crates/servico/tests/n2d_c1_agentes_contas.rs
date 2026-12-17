@@ -924,10 +924,6 @@ async fn tc10_06_e_34_conta_do_time_alcance_e_perda_de_alcance() {
         .unwrap();
     assert!(ct_visto.get("acessos").is_none());
     assert_eq!(ct_visto["identificacao_mascarada"], "");
-    assert_eq!(
-        ct_visto["identificacao"], "",
-        "#104672: membro não vê o e-mail da conta do time"
-    );
     assert_eq!(ct_visto["perfis"].as_array().unwrap().len(), 0);
 
     // 4. Ana pede materialização no próprio nó -> nasce `aguardando_administrador`;
@@ -1345,7 +1341,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
     assert_eq!(r.status, 422);
     assert_eq!(r.codigo(), "conta.tipo_desligado");
 
-    // 2. gemini sem prova de isolamento no nó -> 422 conta.provedor_desligado (isolamento_nao_provado).
+    // 2. gemini -> 422 conta.provedor_desligado (desligado_por_decisao).
     let r = req(
         amb.porta,
         "POST",
@@ -1361,7 +1357,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
     assert_eq!(r.codigo(), "conta.provedor_desligado");
     assert_eq!(
         r.json()["erro"]["detalhes"]["motivo"],
-        "isolamento_nao_provado"
+        "desligado_por_decisao"
     );
 
     // 3. `claude` sem prova de isolamento no nó -> 422 isolamento_nao_provado.
@@ -4305,33 +4301,6 @@ async fn r3_c1_c2_a1_a2_m3_m4_b2_b4_r23_regressao_c1() {
         est_pos_conf1, "pronto",
         "R2-1: conferência após login não pode gerar falso identidade_divergente"
     );
-    // Leo #104672: o rótulo da conferência fica inteiro em `identificacao` e a projeção da conta
-    // devolve para o dono, ao lado da máscara.
-    let ident_lg1: Option<String> =
-        sqlx::query_scalar("SELECT identificacao FROM agentes_contas WHERE conta_id = ?1")
-            .bind(&ct_lg1)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(ident_lg1.as_deref(), Some("login_real@empresa.invalid"));
-    let r_ver = req(
-        amb.porta,
-        "GET",
-        "/api/v1/config/agentes/contas",
-        TOK_ANA,
-        None,
-    )
-    .await;
-    assert_eq!(r_ver.status, 200, "{}", r_ver.texto());
-    let ct_ver = r_ver.json()["contas"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["conta_id"] == ct_lg1.as_str())
-        .cloned()
-        .unwrap();
-    assert_eq!(ct_ver["identificacao"], "login_real@empresa.invalid");
-    assert_eq!(ct_ver["identificacao_mascarada"], "l•••@e•••");
 
     // 2º login com o MESMO `rotulo` (colisão C10-16.6) -> `estado = 'falhou'` (NÃO `'concluido'`),
     // `motivo_fim = 'conta_ja_conectada'`, envia `perfil.remover` e limpa a conta duplicada.
@@ -9066,252 +9035,4 @@ async fn lyber13_conferir_sem_resposta_do_no_nao_vira_202() {
     .await;
     assert_eq!(r.status, 202, "{}", r.texto());
     assert_eq!(contar("ok").await, 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn contas_gemini_grok_e_codex_chave_api_e_assinatura() {
-    let amb = Ambiente::novo().await;
-    amb.registrar_no("no-ana", "ana@exemplo.com", &[], None, handler_ok)
-        .await;
-
-    // 1. GET /contas lista gemini, grok e codex como ligados.
-    let r_list = req(
-        amb.porta,
-        "GET",
-        "/api/v1/config/agentes/contas",
-        TOK_ANA,
-        None,
-    )
-    .await;
-    assert_eq!(r_list.status, 200);
-    let ags = r_list.json()["agentes"].as_array().unwrap().clone();
-    for prov in ["gemini", "grok", "codex"] {
-        let ent = ags.iter().find(|x| x["provedor"] == prov).expect(prov);
-        assert_eq!(ent["ligado"], true, "{prov} ligado: {ent}");
-    }
-
-    // 2. Prefixos inválidos são recusados com 422 conta.chave_formato_invalido.
-    for (prov, bad) in [
-        ("gemini", "sk-gemini-ruim-1234567890"),
-        ("grok", "sk-grok-ruim-1234567890"),
-        ("codex", "AIzaCodexRuim1234567890"),
-    ] {
-        let r_bad = req(
-            amb.porta,
-            "POST",
-            "/api/v1/config/agentes/contas",
-            TOK_ANA,
-            Some(&json!({
-                "provedor": prov,
-                "tipo": "chave_api",
-                "escopo_conta": "pessoal",
-                "apelido": format!("Bad {prov}"),
-                "no_id": "no-ana",
-                "chave": { "valor": bad },
-                "cobranca": { "ciente": true, "aviso_versao": servico::agentes_contas::AVISO_COBRANCA_VERSAO }
-            })),
-        )
-        .await;
-        assert_eq!(r_bad.status, 422, "{prov} bad: {}", r_bad.texto());
-        assert_eq!(r_bad.codigo(), "conta.chave_formato_invalido");
-    }
-
-    // 3. Chaves válidas criam contas ativas (201) para os três provedores.
-    for (prov, good) in [
-        ("gemini", "AIzaSyGeminiChaveValida1234567890"),
-        ("grok", "xai-GrokChaveValida1234567890"),
-        ("codex", "sk-proj-CodexChaveValida1234567890"),
-    ] {
-        let r_ok = req(
-            amb.porta,
-            "POST",
-            "/api/v1/config/agentes/contas",
-            TOK_ANA,
-            Some(&json!({
-                "provedor": prov,
-                "tipo": "chave_api",
-                "escopo_conta": "pessoal",
-                "apelido": format!("API {prov}"),
-                "no_id": "no-ana",
-                "chave": { "valor": good },
-                "cobranca": { "ciente": true, "aviso_versao": servico::agentes_contas::AVISO_COBRANCA_VERSAO }
-            })),
-        )
-        .await;
-        assert_eq!(r_ok.status, 201, "{prov} ok: {}", r_ok.texto());
-        assert_eq!(r_ok.json()["conta"]["provedor"], prov);
-        assert_eq!(r_ok.json()["conta"]["estado_conta"], "ativa");
-        assert!(!r_ok.texto().contains(good));
-    }
-
-    // 4. Após aprovar prova de isolamento, assinatura (202) inicia para gemini, grok e codex.
-    for prov in ["gemini", "grok", "codex"] {
-        amb.aprovar_isolamento_no("no-ana", prov).await;
-        let r_sig = req(
-            amb.porta,
-            "POST",
-            "/api/v1/config/agentes/contas",
-            TOK_ANA,
-            Some(&json!({
-                "provedor": prov,
-                "tipo": "login_assinatura",
-                "escopo_conta": "pessoal",
-                "apelido": format!("Assinatura {prov}"),
-                "no_id": "no-ana"
-            })),
-        )
-        .await;
-        assert_eq!(r_sig.status, 202, "{prov} sig: {}", r_sig.texto());
-        assert_eq!(r_sig.json()["ok"], true);
-        assert!(r_sig.json()["conta_id"].as_str().is_some());
-        let lid = r_sig.json()["login"]["login_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_eq!(r_sig.json()["login"]["finalidade"], "conectar");
-        let r_canc = req(
-            amb.porta,
-            "POST",
-            &format!("/api/v1/config/agentes/contas/logins/{lid}/cancelar"),
-            TOK_ANA,
-            Some(&json!({})),
-        )
-        .await;
-        assert_eq!(r_canc.status, 200, "cancelar {prov}: {}", r_canc.texto());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn consumo_processa_dados_tokens_do_turno_fim_e_reconstroi_linhas_zeradas() {
-    let amb = Ambiente::novo().await;
-    amb.srv
-        .banco
-        .gravar(
-            SESSOES,
-            "s_cons_real_1",
-            &json!({
-                "sessao": "s_cons_real_1",
-                "no": "no-adm",
-                "dono_sessao": "ana@exemplo.com",
-                "agente": "claude",
-                "modelo": "claude-opus-5-5",
-                "estado": "livre",
-                "gasto_estado": {
-                    "modelo_turno_atual": "claude-opus-5-5",
-                    "turnos_recentes": [{
-                        "turno": "t_1",
-                        "modelo": "claude-opus-5-5",
-                        "tokens_entrada": 146,
-                        "tokens_saida": 4000,
-                        "tokens_cache_lida": 1000000,
-                        "tokens_cache_gravada": 50000,
-                        "tokens_total": 1054146,
-                        "custo_micros": 5450000,
-                        "origem_custo": "informado",
-                        "fim_em": util::agora_unix()
-                    }]
-                }
-            }),
-        )
-        .unwrap();
-
-    // 1. Formato real emitido pelo motor: `dados.tokens` (sem `dados.uso`).
-    let ev_real = json!({
-        "nome": "turno.fim",
-        "sessao": "s_cons_real_1",
-        "turno": "t_1",
-        "dados": {
-            "motivo": "fim",
-            "turno": "t_1",
-            "tokens": {
-                "entrada": 146,
-                "saida": 4000,
-                "cache_lida": 1000000,
-                "cache_gravada": 50000,
-                "total": 1054146
-            }
-        }
-    });
-    processar_eventos_lote_no(&amb.srv, "no-adm", &[ev_real]).await;
-
-    let r = req(
-        amb.porta,
-        "GET",
-        "/api/v1/config/agentes/consumo?agrupar=modelo",
-        TOK_ANA,
-        None,
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.texto());
-    assert_eq!(r.json()["total"]["turnos"], 1);
-    assert_eq!(r.json()["total"]["tokens_entrada"], 146);
-    assert_eq!(r.json()["total"]["tokens_saida"], 4000);
-    assert_eq!(r.json()["total"]["tokens_cache_lida"], 1000000);
-    assert_eq!(r.json()["total"]["tokens_cache_gravada"], 50000);
-    assert_eq!(r.json()["linhas"][0]["chave"], "claude-opus-5-5");
-
-    // 2. Backfill automático: simula linha antiga zerada com modelo = '' no dia anterior e verifica reconstrução.
-    let ontem = servico::agentes_contas::dia_utc_de_unix(util::agora_unix() - 86_400);
-    let ts_ontem = util::agora_unix() - 86_400;
-    amb.srv
-        .banco
-        .gravar(
-            SESSOES,
-            "s_cons_backfill",
-            &json!({
-                "sessao": "s_cons_backfill",
-                "no": "no-adm",
-                "dono_sessao": "ana@exemplo.com",
-                "agente": "antigravity",
-                "modelo": "gemini-4-neon",
-                "estado": "livre",
-                "gasto_estado": {
-                    "turnos_recentes": [{
-                        "turno": "t_old",
-                        "modelo": "gemini-4-neon",
-                        "tokens_entrada": 2000,
-                        "tokens_saida": 500,
-                        "tokens_cache_lida": 0,
-                        "tokens_cache_gravada": 0,
-                        "tokens_total": 2500,
-                        "custo_micros": 13500,
-                        "origem_custo": "estimado",
-                        "fim_em": ts_ontem
-                    }]
-                }
-            }),
-        )
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO agentes_consumo_diario \
-         (dia, pessoa, provedor, conta_id, modelo, funcionario, moeda, \
-          turnos, sessoes, tokens_entrada, tokens_saida, tokens_cache_lida, \
-          tokens_cache_gravada, custo_micros, atualizado_em) \
-         VALUES (?1, 'ana@exemplo.com', 'antigravity', '', '', '', '', 3, 1, 0, 0, 0, 0, 0, ?2)",
-    )
-    .bind(&ontem)
-    .bind(ts_ontem)
-    .execute(amb.srv.banco.pool_nucleo())
-    .await
-    .unwrap();
-    amb.srv.agentes.invalidar_cache_consumo();
-
-    let r2 = req(
-        amb.porta,
-        "GET",
-        "/api/v1/config/agentes/consumo?agrupar=modelo",
-        TOK_ANA,
-        None,
-    )
-    .await;
-    assert_eq!(r2.status, 200, "{}", r2.texto());
-    let j2 = r2.json();
-    let modelos: Vec<&str> = j2["linhas"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|x| x["chave"].as_str())
-        .collect();
-    assert!(modelos.contains(&"gemini-4-neon"), "linhas={modelos:?}");
-    assert!(!modelos.contains(&""), "linha zerada sem modelo deve sumir");
 }

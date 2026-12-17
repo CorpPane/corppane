@@ -799,17 +799,6 @@ async fn listar_rotinas(
     ))
 }
 
-fn parsear_cursor_execucao(raw: &str) -> Result<(i64, String), ErroApi> {
-    let Some((ts_str, id_str)) = raw.trim().split_once(':') else {
-        return Err(ErroApi::invalido("Cursor de paginação inválido."));
-    };
-    let Ok(inicio_em) = ts_str.parse::<i64>() else {
-        return Err(ErroApi::invalido("Cursor de paginação inválido."));
-    };
-    let id = id_c6(id_str)?.to_owned();
-    Ok((inicio_em, id))
-}
-
 async fn listar_execucoes_rotina(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -821,27 +810,15 @@ async fn listar_execucoes_rotina(
     let id = id_c6(&id)?;
     let item = item_visivel(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
     let limite = limite_de(&q, 50, 200);
-    let cursor = q
-        .get("cursor")
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| parsear_cursor_execucao(s))
-        .transpose()?;
-    let (execucoes, proximo) = nucleo
+    let execucoes = nucleo
         .c6
-        .listar_execucoes_item_paginado(
-            &item.id,
-            limite,
-            cursor.as_ref().map(|(ts, eid)| (*ts, eid.as_str())),
-        )
+        .listar_execucoes_item(&item.id, limite)
         .await
         .map_err(erro_c6)?;
-    let proximo_cursor = match proximo {
-        Some((ts, eid)) => Value::String(format!("{ts}:{eid}")),
-        None => Value::Null,
-    };
+    // S-43 (cursor) ainda não existe no repositório: a página é só a primeira (`limite`).
     Ok(resposta(
         StatusCode::OK,
-        json!({ "ok": true, "execucoes": execucoes, "proximo_cursor": proximo_cursor }),
+        json!({ "ok": true, "execucoes": execucoes, "proximo_cursor": Value::Null }),
     ))
 }
 
@@ -891,10 +868,10 @@ async fn logs_script(
     };
     let log = nucleo
         .c6
-        .obter_log_execucao_do_item(&execucao_id, &item.id, &ator.pessoa, ator.admin())
+        .obter_log_execucao(&execucao_id, &ator.pessoa, ator.admin())
         .await
         .map_err(erro_c6)?;
-    // Defesa em profundidade: `?execucao_id=` de outro item não vaza log por esta rota.
+    // `?execucao_id=` de outro item não vaza log por esta rota.
     if log.item_id != item.id {
         return Err(ErroApi::novo(
             404,
@@ -1768,17 +1745,15 @@ fn conferir_etag(item: &ItemAgendaRegistro, etag: &str) -> Result<(), ErroApi> {
     }
 }
 
-/// `remover_item` devolve `false` se o item sumiu entre a leitura e a transação,
-/// ou `409 agenda.etag_divergente` se a `etag` mudou dentro da transação (BF-16).
+/// `remover_item` devolve `false` se o item sumiu entre a leitura e a transação.
 async fn remover_item_conferido(
     nucleo: &NucleoDominio,
     item: &ItemAgendaRegistro,
-    etag_base: &str,
     ator: &Ator,
 ) -> Res {
     let removido = nucleo
         .c6
-        .remover_item(&item.id, Some(etag_base), &ator.pessoa, agora_ms() / 1000)
+        .remover_item(&item.id, &ator.pessoa, agora_ms() / 1000)
         .await
         .map_err(erro_c6)?;
     if !removido {
@@ -1813,7 +1788,7 @@ async fn remover_rotina(
     let etag = etag_do_pedido(&headers, &q)?;
     let item = item_visivel_escrita(nucleo, &ator, id, FonteAgenda::RotinaAgente).await?;
     conferir_etag(&item, &etag)?;
-    remover_item_conferido(nucleo, &item, &etag, &ator).await
+    remover_item_conferido(nucleo, &item, &ator).await
 }
 
 /// Miolo de pausar/ligar um item do C6, comum à rota e ao operador local
@@ -2048,7 +2023,7 @@ async fn remover_script(
     )
     .await?;
     conferir_etag(&item, &etag)?;
-    remover_item_conferido(nucleo, &item, &etag, &ator).await
+    remover_item_conferido(nucleo, &item, &ator).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -3144,7 +3119,7 @@ mod testes {
 
     use super::{
         ACAO_APROVAR_ROTINA, ACAO_APROVAR_SCRIPT, conferir_config_saida, erro_do_webhook,
-        parsear_cursor_execucao, separar_corpo_regra,
+        separar_corpo_regra,
     };
 
     #[test]
@@ -3243,17 +3218,5 @@ mod testes {
             conferir_config_saida(&json!({ "url": "https://exemplo.com/g", "segredo": "curto" }))
                 .is_err()
         );
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn bf16_cursor_execucao_valido_e_invalido() {
-        let (ts, id) = parsear_cursor_execucao("1700000000:agexec_log_0001").unwrap();
-        assert_eq!(ts, 1_700_000_000);
-        assert_eq!(id, "agexec_log_0001");
-        assert!(parsear_cursor_execucao("sem-dois-pontos").is_err());
-        assert!(parsear_cursor_execucao("abc:agexec_log_0001").is_err());
-        assert!(parsear_cursor_execucao("1700000000:").is_err());
-        assert!(parsear_cursor_execucao("1700000000:a b").is_err());
     }
 }

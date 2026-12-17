@@ -4,7 +4,7 @@
 //! consumo agregado) e `/api/v1/sessoes/{sessao}/conta` (`CADERNO-10` v1.6 `C10-29`..`C10-32`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -18,12 +18,12 @@ use crate::agentes_contas::{
     AVISO_RISCO_TIME_VERSAO, AVISO_TROCA_AUTO_VERSAO, GuardaAberturaChaveEmVoo,
     ResultadoIsolamento, aplicar_resultado_conferencia_no_banco, assegurar_perfil_chave_api_no_no,
     assegurar_perfil_sem_conta_no_no, auditar_agentes, avaliar_isolamento_conferencia,
-    classificar_origem_consumo, dia_utc_de_unix, emitir_evento_conta_alterada,
-    emitir_evento_provedor, encaminhar_no, erro_campo_invalido, erro_com_detalhes,
-    estado_provedor_no_no, exigir_pessoa_completa, exigir_prova_agentes,
-    garantir_linhas_cota_da_conta, garantir_no_em_nos_usuarios_so, marcar_provedor_desligado_no_no,
-    nome_perfil_para_conta, novo_etag, novo_id_c10, recomputar_estado_conta,
-    tentar_concluir_remocao_conta, traduzir_erro_sql, validar_campos_permitidos,
+    dia_utc_de_unix, emitir_evento_conta_alterada, emitir_evento_provedor, encaminhar_no,
+    erro_campo_invalido, erro_com_detalhes, estado_provedor_no_no, exigir_pessoa_completa,
+    exigir_prova_agentes, garantir_linhas_cota_da_conta, garantir_no_em_nos_usuarios_so,
+    marcar_provedor_desligado_no_no, nome_perfil_para_conta, novo_etag, novo_id_c10,
+    recomputar_estado_conta, tentar_concluir_remocao_conta, traduzir_erro_sql,
+    validar_campos_permitidos,
 };
 use crate::agentes_rotas::{
     checar_idempotencia, erro_429_retry, json_resp, ler_corpo_json, montar_conta_json,
@@ -2979,296 +2979,6 @@ pub async fn definir_fila(
 // 26. GET /api/v1/config/agentes/consumo
 // =========================================================================
 
-fn pastas_backfill_consumo_feitas() -> &'static Mutex<HashSet<String>> {
-    static FEITAS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    FEITAS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Reconstrói linhas diárias zeradas (`modelo = ''` com tokens = 0) a partir do
-/// `gasto_estado.turnos_recentes` já persistido em `servico_sessoes` (uma vez por banco).
-async fn reconstruir_consumo_diario_de_sessoes(srv: &Srv) {
-    let chave_pasta = srv.cfg.pasta_dados.to_string_lossy().into_owned();
-    {
-        if let Ok(g) = pastas_backfill_consumo_feitas().lock()
-            && g.contains(&chave_pasta)
-        {
-            return;
-        }
-    }
-    let pool = srv.banco.pool_nucleo();
-    let ha_zeradas: i64 = sqlx::query_scalar(
-        "SELECT EXISTS( \
-           SELECT 1 FROM agentes_consumo_diario \
-            WHERE modelo = '' AND turnos > 0 \
-              AND tokens_entrada = 0 AND tokens_saida = 0 \
-              AND tokens_cache_lida = 0 AND tokens_cache_gravada = 0 \
-         )",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
-
-    if ha_zeradas == 0 {
-        return;
-    }
-    if let Ok(mut g) = pastas_backfill_consumo_feitas().lock() {
-        g.insert(chave_pasta);
-    }
-
-    let Ok(sess_rows) = sqlx::query(
-        "SELECT s.sessao_id, s.dono_sessao, s.dados_json, s.atualizado_em \
-           FROM servico_sessoes s \
-           JOIN auth_contas a ON a.pessoa = s.dono_sessao \
-          WHERE s.dados_json LIKE '%gasto_estado%'",
-    )
-    .fetch_all(pool)
-    .await
-    else {
-        return;
-    };
-    if sess_rows.is_empty() {
-        return;
-    }
-
-    let mut contas_conv: HashMap<String, String> = HashMap::new();
-    if let Ok(c_rows) = sqlx::query(
-        "SELECT sessao_id, conta_id FROM agentes_contas_conversas WHERE conta_id IS NOT NULL",
-    )
-    .fetch_all(pool)
-    .await
-    {
-        for r in c_rows {
-            if let (Ok(sid), Ok(cid)) = (
-                r.try_get::<String, _>("sessao_id"),
-                r.try_get::<String, _>("conta_id"),
-            ) {
-                contas_conv.insert(sid, cid);
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct RecAcum {
-        turnos: i64,
-        sessoes: HashSet<String>,
-        tok_in: i64,
-        tok_out: i64,
-        tok_cl: i64,
-        tok_cg: i64,
-        custo_micros: i64,
-    }
-
-    let mut diarios: HashMap<(String, String, String, String, String, String, String), RecAcum> =
-        HashMap::new();
-    let mut por_origem: HashMap<(String, String, String, String, String), RecAcum> = HashMap::new();
-    let mut dias_reconstruidos: HashSet<(String, String)> = HashSet::new();
-
-    for r in sess_rows {
-        let Ok(sessao_id) = r.try_get::<String, _>("sessao_id") else {
-            continue;
-        };
-        let Ok(pessoa) = r.try_get::<String, _>("dono_sessao") else {
-            continue;
-        };
-        let Ok(raw_json) = r.try_get::<String, _>("dados_json") else {
-            continue;
-        };
-        let atualizado_em: i64 = r.try_get("atualizado_em").unwrap_or(0);
-        let Ok(s_val) = serde_json::from_str::<Value>(&raw_json) else {
-            continue;
-        };
-        let provedor = s_val["agente"].as_str().unwrap_or("").trim().to_owned();
-        if !provedor_valido(&provedor) {
-            continue;
-        }
-        let funcionario = s_val["delegacao"]["para"]
-            .as_str()
-            .or_else(|| s_val["delegacao"]["funcionario"].as_str())
-            .or_else(|| s_val["funcionario"].as_str())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(64)
-            .collect::<String>();
-        let origem = classificar_origem_consumo(Some(&s_val), &Value::Null).to_owned();
-        let conta_id = contas_conv.get(&sessao_id).cloned().unwrap_or_default();
-        let fallback_mod = s_val["modelo"].as_str().unwrap_or("").trim();
-
-        let Some(turnos) = s_val["gasto_estado"]["turnos_recentes"].as_array() else {
-            continue;
-        };
-        for tr in turnos {
-            let t_in = tr["tokens_entrada"].as_i64().unwrap_or(0).max(0);
-            let t_out = tr["tokens_saida"].as_i64().unwrap_or(0).max(0);
-            let t_cl = tr["tokens_cache_lida"].as_i64().unwrap_or(0).max(0);
-            let t_cg = tr["tokens_cache_gravada"].as_i64().unwrap_or(0).max(0);
-            let custo = tr["custo_micros"].as_i64().unwrap_or(0).max(0);
-            if t_in == 0 && t_out == 0 && t_cl == 0 && t_cg == 0 && custo == 0 {
-                continue;
-            }
-            let ts = tr["fim_em"]
-                .as_i64()
-                .filter(|&v| v > 0)
-                .unwrap_or(atualizado_em);
-            if ts <= 0 {
-                continue;
-            }
-            let dia = dia_utc_de_unix(ts);
-            let modelo = tr["modelo"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_mod)
-                .chars()
-                .take(96)
-                .collect::<String>();
-            let moeda = if custo > 0 && tr["origem_custo"].as_str() == Some("informado") {
-                "USD".to_owned()
-            } else {
-                String::new()
-            };
-            let custo_inf = if moeda == "USD" { custo } else { 0 };
-
-            dias_reconstruidos.insert((dia.clone(), pessoa.clone()));
-            let d_ent = diarios
-                .entry((
-                    dia.clone(),
-                    pessoa.clone(),
-                    provedor.clone(),
-                    conta_id.clone(),
-                    modelo.clone(),
-                    funcionario.clone(),
-                    moeda,
-                ))
-                .or_default();
-            d_ent.turnos += 1;
-            d_ent.sessoes.insert(sessao_id.clone());
-            d_ent.tok_in += t_in;
-            d_ent.tok_out += t_out;
-            d_ent.tok_cl += t_cl;
-            d_ent.tok_cg += t_cg;
-            d_ent.custo_micros += custo_inf;
-
-            let o_ent = por_origem
-                .entry((
-                    dia,
-                    pessoa.clone(),
-                    origem.clone(),
-                    provedor.clone(),
-                    modelo,
-                ))
-                .or_default();
-            o_ent.turnos += 1;
-            o_ent.sessoes.insert(sessao_id.clone());
-            o_ent.tok_in += t_in;
-            o_ent.tok_out += t_out;
-            o_ent.tok_cl += t_cl;
-            o_ent.tok_cg += t_cg;
-            o_ent.custo_micros += custo_inf;
-        }
-    }
-
-    if dias_reconstruidos.is_empty() {
-        return;
-    }
-    let agora = util::agora_unix();
-    let Ok(mut tx) = pool.begin().await else {
-        return;
-    };
-    for (dia, pessoa) in &dias_reconstruidos {
-        let _ = sqlx::query(
-            "DELETE FROM agentes_consumo_diario \
-              WHERE dia = ?1 AND pessoa = ?2 AND modelo = '' \
-                AND tokens_entrada = 0 AND tokens_saida = 0 \
-                AND tokens_cache_lida = 0 AND tokens_cache_gravada = 0",
-        )
-        .bind(dia)
-        .bind(pessoa)
-        .execute(&mut *tx)
-        .await;
-        let _ = sqlx::query(
-            "DELETE FROM agentes_consumo_origem_diario \
-              WHERE dia = ?1 AND pessoa = ?2 AND modelo = '' \
-                AND tokens_entrada = 0 AND tokens_saida = 0 \
-                AND tokens_cache_lida = 0 AND tokens_cache_gravada = 0",
-        )
-        .bind(dia)
-        .bind(pessoa)
-        .execute(&mut *tx)
-        .await;
-    }
-    for ((dia, pessoa, provedor, conta_id, modelo, funcionario, moeda), ac) in diarios {
-        let _ = sqlx::query(
-            "INSERT INTO agentes_consumo_diario \
-             (dia, pessoa, provedor, conta_id, modelo, funcionario, moeda, \
-              turnos, sessoes, tokens_entrada, tokens_saida, tokens_cache_lida, \
-              tokens_cache_gravada, custo_micros, atualizado_em) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
-             ON CONFLICT(dia, pessoa, provedor, conta_id, modelo, funcionario, moeda) DO UPDATE SET \
-                 turnos = MAX(agentes_consumo_diario.turnos, excluded.turnos), \
-                 sessoes = MAX(agentes_consumo_diario.sessoes, excluded.sessoes), \
-                 tokens_entrada = MAX(agentes_consumo_diario.tokens_entrada, excluded.tokens_entrada), \
-                 tokens_saida = MAX(agentes_consumo_diario.tokens_saida, excluded.tokens_saida), \
-                 tokens_cache_lida = MAX(agentes_consumo_diario.tokens_cache_lida, excluded.tokens_cache_lida), \
-                 tokens_cache_gravada = MAX(agentes_consumo_diario.tokens_cache_gravada, excluded.tokens_cache_gravada), \
-                 custo_micros = MAX(agentes_consumo_diario.custo_micros, excluded.custo_micros), \
-                 atualizado_em = excluded.atualizado_em",
-        )
-        .bind(&dia)
-        .bind(&pessoa)
-        .bind(&provedor)
-        .bind(&conta_id)
-        .bind(&modelo)
-        .bind(&funcionario)
-        .bind(&moeda)
-        .bind(ac.turnos)
-        .bind(i64::try_from(ac.sessoes.len()).unwrap_or(i64::MAX))
-        .bind(ac.tok_in)
-        .bind(ac.tok_out)
-        .bind(ac.tok_cl)
-        .bind(ac.tok_cg)
-        .bind(ac.custo_micros)
-        .bind(agora)
-        .execute(&mut *tx)
-        .await;
-    }
-    for ((dia, pessoa, origem, provedor, modelo), ac) in por_origem {
-        let _ = sqlx::query(
-            "INSERT INTO agentes_consumo_origem_diario \
-             (dia, pessoa, origem, provedor, modelo, \
-              turnos, sessoes, tokens_entrada, tokens_saida, tokens_cache_lida, \
-              tokens_cache_gravada, custo_micros, atualizado_em) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
-             ON CONFLICT(dia, pessoa, origem, provedor, modelo) DO UPDATE SET \
-                 turnos = MAX(agentes_consumo_origem_diario.turnos, excluded.turnos), \
-                 sessoes = MAX(agentes_consumo_origem_diario.sessoes, excluded.sessoes), \
-                 tokens_entrada = MAX(agentes_consumo_origem_diario.tokens_entrada, excluded.tokens_entrada), \
-                 tokens_saida = MAX(agentes_consumo_origem_diario.tokens_saida, excluded.tokens_saida), \
-                 tokens_cache_lida = MAX(agentes_consumo_origem_diario.tokens_cache_lida, excluded.tokens_cache_lida), \
-                 tokens_cache_gravada = MAX(agentes_consumo_origem_diario.tokens_cache_gravada, excluded.tokens_cache_gravada), \
-                 custo_micros = MAX(agentes_consumo_origem_diario.custo_micros, excluded.custo_micros), \
-                 atualizado_em = excluded.atualizado_em",
-        )
-        .bind(&dia)
-        .bind(&pessoa)
-        .bind(&origem)
-        .bind(&provedor)
-        .bind(&modelo)
-        .bind(ac.turnos)
-        .bind(i64::try_from(ac.sessoes.len()).unwrap_or(i64::MAX))
-        .bind(ac.tok_in)
-        .bind(ac.tok_out)
-        .bind(ac.tok_cl)
-        .bind(ac.tok_cg)
-        .bind(ac.custo_micros)
-        .bind(agora)
-        .execute(&mut *tx)
-        .await;
-    }
-    let _ = tx.commit().await;
-    srv.agentes.invalidar_cache_consumo();
-}
-
 /// X5: valida estritamente o formato canônico `YYYY-MM-DD` (10 bytes ASCII com zeros à esquerda,
 /// compatível com comparação lexicográfica SQLite em `agentes_consumo_diario.dia`).
 fn parse_data_ymd(s: &str) -> Option<time::Date> {
@@ -3361,7 +3071,6 @@ pub async fn obter_consumo(
     }
 
     let pool = srv.banco.pool_nucleo();
-    reconstruir_consumo_diario_de_sessoes(&srv).await;
     let tabela_precos = crate::gasto::TabelaPrecos::carregar_do_banco(pool).await;
 
     #[derive(Default)]

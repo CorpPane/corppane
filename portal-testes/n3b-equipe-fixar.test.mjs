@@ -1,5 +1,5 @@
 // Equipe › Modelos e reservas: "Fixar outro modelo" (modelo fora do ranking posto em 1º pela tela).
-// Rodar pela fila: node scripts/suite-gate.mjs -- node --test portal-testes/n3b-equipe-fixar.test.mjs
+// Rodar: node --test portal-testes/n3b-equipe-fixar.test.mjs
 // DOM falso (sem innerHTML nem element.style: qualquer uso quebra o teste) e fetch simulado.
 
 import { test, describe, before, after, beforeEach } from 'node:test';
@@ -326,6 +326,12 @@ describe('Equipe › Modelos: fixar outro modelo', () => {
     assert.equal(F.contaDoMotor('opencode', [{ provedor: 'opencode', tipo: 'chave_api' }, { provedor: 'opencode', tipo: 'login_assinatura' }]), '');
     assert.equal(F.contaDoMotor('claude', [{ provedor: 'claude', tipo: 'token_longo' }]), '');
     assert.equal(F.contaDoMotor('claude', [{ provedor: 'claude' }]), '', 'conta sem o tipo conta como conta');
+    // 7: modelo da variante da chave abre sozinho na conta dela
+    const lyber = [{ provedor: 'opencode', tipo: 'chave_api', variante: 'lyber' }, { provedor: 'opencode', tipo: 'sem_conta' }];
+    assert.equal(F.contaDoMotor('opencode', lyber, ID_1214), '');
+    assert.equal(F.contaDoMotor('opencode', lyber, 'opencode/big-pickle'), 'so_chave');
+    assert.equal(F.contaDoMotor('opencode', lyber, 'lyber'), 'so_chave', 'sem a barra não é modelo da variante');
+    assert.equal(F.contaDoMotor('opencode', [{ provedor: 'opencode', tipo: 'chave_api', variante: 'opencode' }], 'opencode/big-pickle'), 'so_chave', 'grupo do próprio agente não conta');
   });
 
   test('aviso de conta: agente sem conta, agente só com chave de API, e silêncio quando a lista não veio', async () => {
@@ -361,6 +367,10 @@ describe('Equipe › Modelos: fixar outro modelo', () => {
     assert.equal(d.avisoConta.getAttribute('data-conta'), 'so_chave');
     assert.match(d.avisoConta.textContent, /só há conta por chave de API/);
     assert.ok(d.opcoes(d.modelo).includes(ID_1214), 'o aviso não tira o modelo da lista');
+    d.escolher(d.modelo, ID_1214);
+    assert.equal(d.avisoConta.hidden, true, 'modelo lyber/… entra sozinho na conta Lyber');
+    d.escolher(d.modelo, 'opencode/big-pickle');
+    assert.equal(d.avisoConta.getAttribute('data-conta'), 'so_chave');
 
     d.escolher(d.motor, 'claude');
     assert.equal(d.avisoConta.hidden, true, 'agente com conta que entra sozinha');

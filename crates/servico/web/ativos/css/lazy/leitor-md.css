@@ -222,14 +222,6 @@
   border-style: dashed;
 }
 
-.n3a-arq-acoes {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  vertical-align: middle;
-  margin-left: 3px;
-}
-
 .n3a-arq-bt {
   display: inline-flex;
   align-items: center;
@@ -241,19 +233,6 @@
   color: var(--texto);
   font: inherit;
   cursor: pointer;
-}
-
-.n3a-arq-bt-baixar,
-.n3a-arq-bt-copiar {
-  justify-content: center;
-  padding: 2px 3px;
-  color: var(--texto-2, var(--texto));
-}
-
-.n3a-arq-bt-baixar .icone-svg,
-.n3a-arq-bt-copiar .icone-svg {
-  width: 14px;
-  height: 14px;
 }
 
 .n3a-arq-bt-abrir {

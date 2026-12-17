@@ -65,11 +65,10 @@ pub fn ferramenta_do_modulo(
             "drive"
         }
         ("wiki", m) => {
-            // `salvarPagina` / `escrever` -> `escrever`; `listar` -> `projetos` (BF-21).
+            // `salvarPagina` / `escrever` do script: a ação de escrita da `orq_wiki` (
+            // item 5) é `escrever` (`caminho`, `conteudo`, `nota?`, `projeto?`).
             if matches!(m, "salvar_pagina" | "escrever") {
                 args.insert("acao".to_owned(), Value::String("escrever".to_owned()));
-            } else if m == "listar" {
-                args.insert("acao".to_owned(), Value::String("projetos".to_owned()));
             }
             args = com_acao(args);
             "wiki"
@@ -82,31 +81,12 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "fiscal_subidas"
         }
-        ("computador", m) => {
-            if m != "acao" {
-                args = com_acao(args);
-            }
-            "computador"
-        }
-        ("chrome", m) => {
-            if m != "acao" {
-                args = com_acao(args);
-            }
-            "chrome"
-        }
-        ("desktop", m) => {
-            if m != "acao" {
-                args = com_acao(args);
-            }
-            "desktop"
-        }
+        ("computador", _) => "computador",
+        ("chrome", _) => "chrome",
+        ("desktop", _) => "desktop",
         ("colab", _) => {
             args = com_acao(args);
             "colab"
-        }
-        ("proxies", _) => {
-            args = com_acao(args);
-            "proxies"
         }
         _ => return None,
     };
@@ -153,7 +133,6 @@ impl DespachanteCodeMode for DespachanteCodeModeMcp {
                 usuario,
                 conversa_id: conversa.id,
                 funcionario_id: conversa.funcionario_id.unwrap_or(0),
-                externo: None,
             };
             let texto = mcp
                 .chamar_ferramenta(&ctx, canonica, Value::Object(args))
@@ -364,12 +343,5 @@ mod testes {
         assert_eq!(avisos.len(), 1);
         assert_eq!(avisos[0].chave, "conector-pedido-1");
         assert_eq!(avisos[0].email, "ana@exemplo.invalid");
-    }
-
-    #[test]
-    fn bf21_ferramenta_wiki_listar_mapeia_para_projetos() {
-        let (ferr, args) = ferramenta_do_modulo("wiki", "listar", Map::new()).unwrap();
-        assert_eq!(ferr, "wiki");
-        assert_eq!(args.get("acao").and_then(Value::as_str), Some("projetos"));
     }
 }

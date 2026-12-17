@@ -22,8 +22,6 @@ import {
 } from './n3a-lembrete.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
-import { ligarAudioNoCampo } from './n3a-ditado.js';
-import { ouvirTexto } from './n3a-narrador.js';
 
 export const RECARGA_MS = 10000;
 export const LIMITE_AVISOS = 50;
@@ -692,14 +690,6 @@ export function ligar(v) {
       const li = cartaoOrqOrig(d);
       const art = li && li.querySelector ? li.querySelector('article[data-duvida]') : null;
       if (!art) return li;
-      const sessaoId = resolverSessaoDaDuvida(d);
-      if (sessaoId && !art.querySelector('[data-abrir-sessao]')) {
-        art.append(h('div.acoes', botao('Abrir conversa', {
-          classe: 'fantasma pequeno',
-          icone: 'conversas',
-          'data-abrir-sessao': sessaoId,
-        }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))));
-      }
       const acoesEl = art.querySelector('.duv-acoes');
       const campo = acoesEl && acoesEl.querySelector('input.campo');
       const btResp = acoesEl && acoesEl.querySelector('button.primario');
@@ -1165,30 +1155,12 @@ function secaoDuvidas(v, compacta) {
     h('ul.lista', lista.map((d) => h('li.porti-item', cartaoDuvida(v, d)))));
 }
 
-/** Resolve o id de sessão/conversa para abrir o chat de uma dúvida (`d.sessao` ou `d.conversa_id`). */
-export function resolverSessaoDaDuvida(d, sessoes = [...estado.sessoes.values()], orqEstado = estado.orqEstado) {
-  if (!d || typeof d !== 'object') return '';
-  if (typeof d.sessao === 'string' && d.sessao.trim()) return d.sessao.trim();
-  const cidRaw = d.conversa_id ?? d.conversaId;
-  const cid = cidRaw !== undefined && cidRaw !== null ? String(cidRaw).trim() : '';
-  if (!cid || cid === '0') return '';
-  const listaSessoes = Array.isArray(sessoes) ? sessoes : [];
-  const sesMatch = listaSessoes.find((s) => entregaLigaSessao({ conversa_id: cid }, s));
-  if (sesMatch && sesMatch.sessao) return String(sesMatch.sessao).trim();
-  const convs = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas : [];
-  const convMatch = convs.find((c) => c && String(c.id) === cid && typeof c.sessao === 'string' && c.sessao.trim());
-  if (convMatch) return convMatch.sessao.trim();
-  return cid;
-}
-
 function cartaoDuvida(v, d) {
   st0(v).cartoes ||= new Map();
   const chave = `d:${d.id}`;
-  const sessaoId = resolverSessaoDaDuvida(d);
-  const assinatura = `${assin(d)}|${sessaoId}`;
   const antigo = v.n3a.cartoes.get(chave);
   // anti-clobbering: o cartão (com o que já foi digitado) é reaproveitado entre recargas
-  if (antigo && antigo.assin === assinatura) return antigo.el;
+  if (antigo && antigo.assin === assin(d)) return antigo.el;
   const campo = h('input.campo', { type: 'text', maxlength: '20000', placeholder: 'Responder…', 'aria-label': `Resposta para a dúvida ${txt(d.titulo || d.pergunta)}` });
   if (antigo) campo.value = antigo.campo.value;
   const erro = h('div.alerta', { role: 'alert', hidden: true });
@@ -1275,8 +1247,6 @@ function cartaoDuvida(v, d) {
     ctxEl = h('div.duv-contexto.n3a-contexto');
     renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
   }
-  const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
-  const audioCtl = souPessoa() ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false }) : null;
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
       criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
@@ -1285,18 +1255,16 @@ function cartaoDuvida(v, d) {
         h('div.perm-sessao',
           d.agente ? h('span.selo.vez', 'Dúvida') : null,
           d.origem ? h('span.selo', txt(d.origem)) : null,
-          d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null)),
-      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
+          d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null))),
     pergEl,
     ctxEl,
     opsEl,
     slotDesfazer,
-    souPessoa() ? elAudio : null,
-    souPessoa() ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.btArquivo, audioCtl.inputArquivo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
+    souPessoa() ? h('div.acoes.duv-acoes', campo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
     erro,
-    sessaoId ? h('div.acoes', botao('Abrir conversa', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))) : null,
+    d.sessao ? h('div.acoes', botao('Abrir conversa', { classe: 'fantasma pequeno', 'data-abrir-sessao': txt(d.sessao) }, (e) => emitir('abrir-sessao', { sessao: d.sessao, origem: e.currentTarget }))) : null,
   );
-  v.n3a.cartoes.set(chave, { el, campo, assin: assinatura });
+  v.n3a.cartoes.set(chave, { el, campo, assin: assin(d) });
   return el;
 }
 

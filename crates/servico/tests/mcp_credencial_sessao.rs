@@ -479,11 +479,8 @@ async fn credencial_de_sessao_abre_o_mcp_e_recusa_a_invalida() {
     );
 }
 
-async fn configurar_retomada_erro() -> (
-    Amb,
-    Arc<Mutex<Option<Value>>>,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_ou_outro_no() {
     use std::sync::atomic::AtomicBool;
 
     let amb = subir(true).await;
@@ -535,7 +532,7 @@ async fn configurar_retomada_erro() -> (
                     let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                     json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"sessao": format!("s-ana-{n}")}})
                 }
-                "sessao.enviar" | "fila.soltar" => {
+                "sessao.enviar" => {
                     if recusar_no.load(Ordering::SeqCst) {
                         json!({"v": 1, "tipo": "resposta", "id": id, "ok": false, "erro": {"codigo": "no.falha", "mensagem": "falha simulada", "pode_repetir": false}})
                     } else {
@@ -557,7 +554,7 @@ async fn configurar_retomada_erro() -> (
                             }),
                         );
                         *emissao_no.lock().unwrap() = Some(r_cred);
-                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"situacao": "andando"}})
+                        json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {"situacao": "enviado"}})
                     }
                 }
                 _ => json!({"v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": {}}),
@@ -572,14 +569,6 @@ async fn configurar_retomada_erro() -> (
         .abrir_conversa(pedido_abrir(&amb))
         .await
         .expect("abre a conversa");
-    (amb, ultima_emissao, recusar_envio)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_ou_outro_no() {
-    use std::sync::atomic::Ordering;
-
-    let (amb, ultima_emissao, recusar_envio) = configurar_retomada_erro().await;
 
     // Simula a sessão caindo em `estado = "erro"`.
     let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
@@ -691,176 +680,4 @@ async fn retomar_sessao_em_erro_emite_credencial_sem_abrir_brecha_para_fechada_o
     assert_ne!(st, 200, "falha simulada no nó: {resp}");
     let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
     assert_eq!(s_falha["estado"], "erro", "falha no envio restaura erro");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retomar_sessao_em_erro_por_fila_soltar_emite_credencial_e_reverte_se_falhar() {
-    use std::sync::atomic::Ordering;
-
-    let (amb, ultima_emissao, recusar_envio) = configurar_retomada_erro().await;
-
-    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    s_val["estado"] = json!("erro");
-    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
-
-    let (st, resp) = post_http(
-        &amb,
-        "/v1/sessoes/s-ana-1/fila/soltar",
-        "tok-rwire-ana-0123456789abcdef",
-        &json!({}),
-    )
-    .await;
-    assert_eq!(st, 200, "fila/soltar em erro: {resp}");
-
-    let r_cred = ultima_emissao
-        .lock()
-        .unwrap()
-        .take()
-        .expect("nó pediu credencial ao soltar fila");
-    assert_eq!(
-        r_cred["ok"], true,
-        "credencial emitida ao soltar fila de sessão em erro: {r_cred}"
-    );
-    let cred_nova = r_cred["resultado"]["credencial"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (st_mcp, v_mcp) = mcp(&amb, &cred_nova, &chamada("orq_conversas")).await;
-    assert_eq!(st_mcp, 200, "{v_mcp}");
-    assert_ne!(v_mcp["result"]["isError"], json!(true), "{v_mcp}");
-
-    // Sessão fechada continua bloqueada.
-    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    s_val["estado"] = json!("fechada");
-    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
-    *ultima_emissao.lock().unwrap() = None;
-    let _ = post_http(
-        &amb,
-        "/v1/sessoes/s-ana-1/fila/soltar",
-        "tok-rwire-ana-0123456789abcdef",
-        &json!({}),
-    )
-    .await;
-    let s_apos: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    assert_eq!(s_apos["estado"], "fechada", "fechada não pode virar livre");
-    let r_fechada = ultima_emissao
-        .lock()
-        .unwrap()
-        .take()
-        .expect("nó tentou emitir");
-    assert_eq!(r_fechada["ok"], false, "fechada não emite: {r_fechada}");
-
-    // Falha não-202 no nó restaura `estado = "erro"`.
-    let mut s_val: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    s_val["estado"] = json!("erro");
-    amb.srv.banco.gravar(SESSOES, "s-ana-1", &s_val).unwrap();
-    recusar_envio.store(true, Ordering::SeqCst);
-    let (st_f, resp_f) = post_http(
-        &amb,
-        "/v1/sessoes/s-ana-1/fila/soltar",
-        "tok-rwire-ana-0123456789abcdef",
-        &json!({}),
-    )
-    .await;
-    assert_ne!(st_f, 200, "falha simulada no nó em fila/soltar: {resp_f}");
-    let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
-    assert_eq!(s_falha["estado"], "erro", "falha no fila/soltar restaura erro");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_sessao_aberta() {
-    use servico::ferramentas::{EmVoo, Pedido, emitir, fim_da_abertura};
-
-    let amb = subir(true).await;
-    travar(&amb.srv.ferramentas_em_voo).insert(
-        "no-ana".to_owned(),
-        EmVoo {
-            pessoa: ANA.to_owned(),
-            servidores: vec![Pedido {
-                nome: "orquestrador".to_owned(),
-                url: URL_ORQ.to_owned(),
-                ferramentas: vec!["orq_conversas".to_owned(), "orq_regras".to_owned()],
-            }],
-            sessao: None,
-        },
-    );
-
-    assert!(
-        amb.srv
-            .banco
-            .ler::<Value>(SESSOES, "s-em-voo-1")
-            .unwrap()
-            .is_none(),
-        "sessão ainda não pode existir em SESSOES durante abertura em voo"
-    );
-
-    let r_cred = emitir(
-        &amb.srv,
-        "no-ana",
-        &json!({
-            "v": 1,
-            "tipo": "pedido",
-            "id": "p-cred-voo",
-            "nome": "credencial.emitir",
-            "dados": {
-                "sessao": "s-em-voo-1",
-                "servidor_ferramentas": "orquestrador",
-                "url": URL_ORQ,
-                "ferramentas": ["orq_conversas", "orq_regras"]
-            }
-        }),
-    );
-    assert_eq!(r_cred["ok"], true, "emite credencial provisória: {r_cred}");
-    let cred_voo = r_cred["resultado"]["credencial"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let (st_init, v_init) = mcp(
-        &amb,
-        &cred_voo,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2025-03-26"}
-        }),
-    )
-    .await;
-    assert_eq!(st_init, 200, "initialize em voo deve responder 200: {v_init}");
-
-    let (st_list, v_list) = mcp(
-        &amb,
-        &cred_voo,
-        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-    )
-    .await;
-    assert_eq!(st_list, 200, "tools/list em voo deve responder 200: {v_list}");
-    let tools = v_list["result"]["tools"]
-        .as_array()
-        .expect("result.tools array");
-    assert!(
-        tools.iter().any(|t| t["name"] == "orq_conversas"),
-        "tools/list deve incluir orq_conversas: {v_list}"
-    );
-
-    // Sem conversa_id (> 0) ainda recusa tools/call.
-    let (st_call, v_call) = mcp(&amb, &cred_voo, &chamada("orq_conversas")).await;
-    assert!(
-        st_call != 200 || v_call["result"]["isError"] == json!(true) || v_call.get("error").is_some(),
-        "tools/call em voo sem conversa_id deve ser recusado: st={st_call} {v_call}"
-    );
-
-    // Quando a abertura em voo falha/é encerrada sem gravar sessão, a credencial é revogada (401).
-    fim_da_abertura(&amb.srv, "no-ana", None);
-    let (st_apos, v_apos) = mcp(
-        &amb,
-        &cred_voo,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}),
-    )
-    .await;
-    assert_eq!(
-        st_apos, 401,
-        "credencial provisória após fim_da_abertura(None) deve dar 401: {v_apos}"
-    );
 }

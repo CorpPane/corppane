@@ -137,7 +137,7 @@ use crate::autenticacao::Ator;
 use crate::config::Papel;
 use crate::i2_comum::{
     agora_ms, com_idempotencia, erro_c5, erro_nao_ligado, exigir_acao, exigir_chave_idempotencia,
-    exigir_humano, exigir_nivel3, exigir_titular, resumo_corpo_idempotencia,
+    exigir_humano, exigir_nivel3, exigir_titular, nao_ligado, resumo_corpo_idempotencia,
 };
 use crate::i2_manutencao::cutucar_dreno;
 use crate::nucleo::NucleoDominio;
@@ -214,11 +214,9 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/conexoes/chaves/pedidos/{id}/dispensar",
             post(dispensar_pedido),
         )
-        // INT-02: resumo dos cofres, chaves e proxies conectados neste núcleo.
-        .route(
-            "/api/v1/conexoes/integracoes/estado",
-            get(estado_integracoes),
-        )
+        // INT-02 sem fonte no C5 (o estado real dos conectores é do `ServicoConectores` legado):
+        // fica no esqueleto até a Z/I-3 decidir a fonte.
+        .route("/api/v1/conexoes/integracoes/estado", get(nao_ligado))
         .route("/api/v1/areas/{area}/chaves/soltas", get(chaves_soltas))
         .route(
             "/api/v1/areas/{area}/integracoes/descoberta",
@@ -495,7 +493,6 @@ fn nao_ligado_com_prova(prova: Prova, motivo: &str) -> ErroApi {
 const ACAO_COFRE_CRIAR: &str = "conexoes.cofres.criar";
 const ACAO_COFRE_REMOVER: &str = "conexoes.cofres.remover";
 const ACAO_COFRE_ACESSOS: &str = "conexoes.cofres.acessos";
-const ACAO_COFRE_CREDENCIAL: &str = "conexoes.cofres.credencial";
 const ACAO_CHAVE_CRIAR: &str = "conexoes.chaves.criar";
 const ACAO_CHAVE_REMOVER: &str = "conexoes.chaves.remover";
 const ACAO_CHAVE_TROCAR: &str = "conexoes.chaves.trocar";
@@ -567,50 +564,6 @@ fn exigir_admin_para(ator: &Ator, eh_pessoal: bool) -> Result<Prova, ErroApi> {
 }
 
 const MOTIVO_COFRE_EXTERNO: &str = "cofre_externo: o teste contra o provedor (C5-40.2) não roda nesta rota; nada é chamado fora do servidor";
-
-fn cli_provedor_externo(provedor: ProvedorCofre) -> Option<&'static str> {
-    match provedor {
-        ProvedorCofre::LocalHkdf => None,
-        ProvedorCofre::ProtonPass => Some("pass-cli"),
-        ProvedorCofre::OnePassword => Some("op"),
-        ProvedorCofre::LastPass => Some("lpass"),
-        ProvedorCofre::Bitwarden => Some("bw"),
-    }
-}
-
-fn executavel_em_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| {
-        if dir.join(bin).is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            if dir.join(format!("{bin}.exe")).is_file()
-                || dir.join(format!("{bin}.cmd")).is_file()
-                || dir.join(format!("{bin}.bat")).is_file()
-            {
-                return true;
-            }
-        }
-        false
-    })
-}
-
-fn escopo_hkdf_do_cofre(cofre: &CofreMetadados) -> EscopoCofre {
-    match cofre.escopo {
-        EscopoCofreC5::Pessoal => {
-            EscopoCofre::Pessoa(cofre.dono_pessoa.clone().unwrap_or_default())
-        }
-        EscopoCofreC5::Time => EscopoCofre::Time(cofre.id.clone()),
-        EscopoCofreC5::Restrito => EscopoCofre::Personalizado {
-            escopo: "cofre_restrito".to_owned(),
-            id: cofre.id.clone(),
-        },
-    }
-}
 
 // ------------------------------------------------------------ pedido e resposta
 
@@ -782,9 +735,8 @@ struct CorpoCriarCofre {
 }
 
 /// `POST /conexoes/cofres`. Prova: `conexoes.cofres.criar`, `alvo`
-/// `{ nome (aparado), provedor, escopo, lista_acesso }`. Aceita cofre local (`local_hkdf`)
-/// e cofres externos (`proton_pass`, `onepassword`, `lastpass`, `bitwarden`) cifrando a
-/// credencial com a chave-mestra HKDF do servidor.
+/// `{ nome (aparado), provedor, escopo, lista_acesso }`. Só `local_hkdf` grava; cofre externo
+/// segue `501` (teste real contra o provedor, `C5-40.2`), antes de pedir a prova.
 async fn criar_cofre(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -830,10 +782,7 @@ async fn criar_cofre(
             }
             false
         }
-        ProvedorCofre::ProtonPass
-        | ProvedorCofre::OnePassword
-        | ProvedorCofre::LastPass
-        | ProvedorCofre::Bitwarden => {
+        ProvedorCofre::ProtonPass | ProvedorCofre::OnePassword => {
             let Some(cr) = credencial.as_deref() else {
                 return Err(ErroApi::novo(
                     400,
@@ -846,7 +795,11 @@ async fn criar_cofre(
             true
         }
     };
+    drop(credencial);
     let prova = exigir_admin_para(&q.ator, escopo == EscopoCofreC5::Pessoal)?;
+    if externo {
+        return Err(nao_ligado_com_prova(prova, MOTIVO_COFRE_EXTERNO));
+    }
     // O corpo pode trazer credencial (recusada acima só no local): resumo por HMAC (M14).
     let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
     let alvo = json!({
@@ -882,7 +835,7 @@ async fn criar_cofre(
                 provedor,
                 escopo,
                 prioridade: prioridade.unwrap_or(PRIORIDADE_COFRE_PADRAO),
-                credencial: credencial.as_deref().map(|s| s.as_str().to_owned()),
+                credencial: None,
                 cofres_visiveis,
                 lista_acesso,
             };
@@ -895,7 +848,7 @@ async fn criar_cofre(
                     reauth,
                     &q.nucleo.cofre,
                     &pedido,
-                    externo.then_some(true),
+                    None,
                     agora_s(),
                 )
                 .await
@@ -988,72 +941,8 @@ async fn testar_cofre(
         ));
     }
     match cofre.provedor {
-        ProvedorCofre::ProtonPass
-        | ProvedorCofre::OnePassword
-        | ProvedorCofre::LastPass
-        | ProvedorCofre::Bitwarden => {
-            let c = &q.nucleo.cofre;
-            let cred_enc: Option<Option<String>> =
-                sqlx::query_scalar("SELECT credencial_enc FROM cofres_externos WHERE id = ?1")
-                    .bind(&cofre.id)
-                    .fetch_optional(srv.banco.pool_nucleo())
-                    .await
-                    .map_err(|_| ErroApi::interno("Falha ao ler credencial cifrada do cofre."))?;
-            let escopo = escopo_hkdf_do_cofre(&cofre);
-            let credencial_legivel = c.pronto()
-                && cred_enc
-                    .flatten()
-                    .and_then(|enc| c.abrir_no_escopo(&escopo, &enc))
-                    .is_some_and(|aberto| !aberto.trim().is_empty());
-            let cli = cli_provedor_externo(cofre.provedor).unwrap_or("");
-            let cli_encontrado = !cli.is_empty() && executavel_em_path(cli);
-            let ok = c.pronto() && credencial_legivel && cli_encontrado;
-            let testado_em = agora_s();
-            let gravado = q
-                .nucleo
-                .c5
-                .marcar_teste_cofre(&q.ctx, &q.ator.pessoa, &cofre.id, ok, testado_em)
-                .await;
-            if !c.pronto() {
-                if let Err(e) = &gravado {
-                    util::registrar(&format!(
-                        "aviso: c5_cofres: marcar_teste_cofre falhou em cofre externo: \
-                         cofre_id={} status={} codigo={}",
-                        cofre.id, e.status, e.codigo
-                    ));
-                }
-                return Err(ErroApi::novo(
-                    503,
-                    "cofre.chave_mestra_indisponivel",
-                    "Chave mestra HKDF indisponível para abrir credencial do cofre.",
-                    true,
-                ));
-            }
-            gravado.map_err(erro_c5)?;
-            let estado = if ok { "ativo" } else { "erro" };
-            let detalhe = if !credencial_legivel {
-                "Credencial cifrada ausente ou ilegível para este cofre.".to_owned()
-            } else if !cli_encontrado {
-                format!(
-                    "Credencial validada no HKDF, mas o CLI \"{cli}\" não foi encontrado no PATH deste servidor."
-                )
-            } else {
-                format!("Credencial validada e CLI \"{cli}\" disponível no servidor.")
-            };
-            Ok(resposta(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "cofre_id": cofre.id,
-                    "provedor": cofre.provedor.as_str(),
-                    "resultado": if ok { "ok" } else { "erro" },
-                    "estado": estado,
-                    "cli": cli,
-                    "cli_encontrado": cli_encontrado,
-                    "detalhe": detalhe,
-                    "testado_em": testado_em,
-                }),
-            ))
+        ProvedorCofre::ProtonPass | ProvedorCofre::OnePassword => {
+            Err(erro_nao_ligado().com_detalhes(json!({ "motivo": MOTIVO_COFRE_EXTERNO })))
         }
         ProvedorCofre::LocalHkdf => {
             // Teste do cofre local: a chave-mestra cifra e abre uma sonda no escopo do cofre.
@@ -1203,11 +1092,12 @@ struct CorpoCredencial {
     credencial: String,
     etag_base: String,
     #[serde(default)]
+    #[allow(dead_code)]
     desafio_id: Option<String>,
 }
 
-/// `PUT /conexoes/cofres/{id}/credencial`: rotaciona a credencial cifrada em HKDF de cofre
-/// externo (`proton_pass`, `onepassword`, `lastpass`, `bitwarden`). Prova: `conexoes.cofres.credencial`.
+/// `PUT /conexoes/cofres/{id}/credencial`: só existe em cofre externo, e o teste contra o
+/// provedor (`C5-40.2`) não roda nesta rota → `501`, antes de pedir a prova.
 async fn trocar_credencial_cofre(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1217,15 +1107,11 @@ async fn trocar_credencial_cofre(
     corpo: Bytes,
 ) -> Result<Response, ErroApi> {
     let q = quem_muta(&srv, &ident, &cred, &cab).await?;
-    let chave = exigir_chave_idempotencia(&cab)?;
-    let CorpoCredencial {
-        credencial: raw_credencial,
-        etag_base,
-        desafio_id,
-    } = corpo_sem_eco(&corpo)?;
-    let credencial = Zeroizing::new(raw_credencial);
+    exigir_chave_idempotencia(&cab)?;
+    let c: CorpoCredencial = corpo_sem_eco(&corpo)?;
+    let credencial = Zeroizing::new(c.credencial);
     valor_segredo(&credencial)?;
-    let etag = texto_curto(&etag_base, "etag_base", 128)?;
+    texto_curto(&c.etag_base, "etag_base", 128)?;
     let cofre = cofre_visivel(&q, &id).await?;
     if cofre.provedor == ProvedorCofre::LocalHkdf {
         return Err(ErroApi::novo(
@@ -1236,54 +1122,8 @@ async fn trocar_credencial_cofre(
         ));
     }
     let prova = exigir_admin_para(&q.ator, cofre.escopo == EscopoCofreC5::Pessoal)?;
-    let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
-    let alvo = json!({ "cofre_id": cofre.id });
-    let pessoa = q.ator.pessoa.clone();
-    let rota = format!("/api/v1/conexoes/cofres/{}/credencial", cofre.id);
-    let srv_r: &Srv = &srv;
-    let cred_r = &cred;
-    com_idempotencia(
-        srv_r,
-        &pessoa,
-        "PUT",
-        &rota,
-        &chave,
-        &resumo,
-        || async move {
-            let mut q = q;
-            let reauth = provar(
-                srv_r,
-                &mut q,
-                cred_r,
-                prova,
-                ACAO_COFRE_CREDENCIAL,
-                &alvo,
-                desafio_id.as_deref(),
-            )
-            .await?;
-            let atualizado = q
-                .nucleo
-                .c5
-                .rotacionar_credencial_cofre(
-                    &q.ctx,
-                    &q.ator.pessoa,
-                    reauth,
-                    &q.nucleo.cofre,
-                    &cofre.id,
-                    &credencial,
-                    &etag,
-                    true,
-                    agora_s(),
-                )
-                .await
-                .map_err(erro_c5)?;
-            Ok(resposta(
-                StatusCode::OK,
-                json!({ "ok": true, "cofre": atualizado }),
-            ))
-        },
-    )
-    .await
+    // `rotacionar_credencial_cofre(…, teste_provedor_ok, …)` espera o teste externo.
+    Err(nao_ligado_com_prova(prova, MOTIVO_COFRE_EXTERNO))
 }
 
 // ------------------------------------------------------------ chaves
@@ -2610,63 +2450,6 @@ fn locais_json(locais: &[(String, usize)]) -> Vec<Value> {
         .iter()
         .map(|(c, l)| json!({ "caminho": c, "linha": l }))
         .collect()
-}
-
-/// `GET /api/v1/conexoes/integracoes/estado`: resumo dos cofres, chaves e proxies visíveis.
-async fn estado_integracoes(
-    State(srv): State<Arc<Srv>>,
-    Extension(ident): Extension<Identidade>,
-    Extension(cred): Extension<Credencial>,
-    cab: HeaderMap,
-) -> Result<Response, ErroApi> {
-    ident.ator()?;
-    let (q, _) = quem(&srv, &ident, &cred, &cab, None).await?;
-    conferir(&q.ctx, TipoOperacaoC5::Leitura, false)?;
-    let cofres = q
-        .nucleo
-        .c5
-        .listar_cofres_visiveis(&q.ctx, &q.ator.pessoa)
-        .await
-        .map_err(erro_c5)?;
-    let chaves = q
-        .nucleo
-        .c5
-        .listar_chaves_visiveis(&q.ctx, &q.ator.pessoa)
-        .await
-        .map_err(erro_c5)?;
-    let proxies_ativos: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM proxies_conectados WHERE habilitado = 1")
-            .fetch_one(q.nucleo.pool_nucleo())
-            .await
-            .unwrap_or(0);
-    let res = json!({
-        "ok": true,
-        "cofres_qtd": cofres.len(),
-        "chaves_qtd": chaves.len(),
-        "proxies_ativos_qtd": proxies_ativos,
-        "integracoes": [
-            {
-                "id": "cofre_local",
-                "nome": "Cofre de segredos",
-                "estado": "ativo",
-                "total": cofres.len(),
-            },
-            {
-                "id": "chaves_servico",
-                "nome": "Chaves cadastradas",
-                "estado": if chaves.is_empty() { "vazio" } else { "ativo" },
-                "total": chaves.len(),
-            },
-            {
-                "id": "proxies",
-                "nome": "Proxies conectados",
-                "estado": if proxies_ativos > 0 { "ativo" } else { "sem_proxies" },
-                "total": proxies_ativos,
-            },
-        ],
-        "atualizado_em": agora_s(),
-    });
-    Ok(resposta(StatusCode::OK, res))
 }
 
 /// Área (C5-04 passo 6: membro sem área → 403 sem oráculo) e a varredura dela.

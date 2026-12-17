@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       canal:
-        description: Canal de release (estavel ou previa)
+        description: Canal de release (estavel ou beta)
         required: true
-        default: previa
+        default: beta
         type: choice
         options:
-          - previa
+          - beta
           - estavel
       versao:
         description: Versao SemVer explicita do release (ex. 0.1.0)
@@ -72,25 +72,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Configurar Node 22
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: "22"
-
       - name: Configurar Rust 1.99.1 (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # pinned SHA
         with:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
-
-      - name: Instalar e fixar ferramentas (cargo-deny, tauri-cli, vpk, minisign)
-        run: |
-          set -euo pipefail
-          cargo install --locked cargo-deny --version 0.20.2
-          cargo install --locked tauri-cli --version 2.7.1
-          dotnet tool install --global vpk --version 0.0.1298
-          choco install minisign -y
-          echo "${HOME}/.dotnet/tools" >> "${GITHUB_PATH}"
 
       - name: Auditar licencas via cargo-deny (CM-48)
         run: |
@@ -129,19 +115,11 @@ jobs:
           fi
 
       - name: Compilar bundle Tauri 2 MSVC e validar teto do binario (<= 35 MB)
-        env:
-          NOVA_SEQ: ${{ inputs.versao_seq }}
         run: |
           set -euo pipefail
           if [ ! -f desktop/src/main.rs ]; then
             echo "Build Tauri 2 MSVC aguardando ligacao D2-C pos-G0 em desktop/src/main.rs."
             exit 0
-          fi
-          SEQ_ANTERIOR="$(tr -d '[:space:]' < desktop/ci/ultima-versao-seq.txt)"
-          if [ -n "${NOVA_SEQ:-}" ]; then
-            export CORPPANE_VERSAO_SEQ="${NOVA_SEQ}"
-          else
-            export CORPPANE_VERSAO_SEQ="$((SEQ_ANTERIOR + 1))"
           fi
           (cd desktop && cargo tauri build --no-bundle --target x86_64-pc-windows-msvc -- --locked)
           BIN="desktop/target/x86_64-pc-windows-msvc/release/orquestrador-desktop.exe"
@@ -206,9 +184,6 @@ jobs:
           NOVA_SEQ: ${{ inputs.versao_seq }}
           VERSAO_RELEASE: ${{ inputs.versao }}
           CANAL_RELEASE: ${{ inputs.canal }}
-          MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBKEY || secrets.MINISIGN_PUBKEY }}
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           set -euo pipefail
           if [ ! -f desktop/src/main.rs ]; then
@@ -219,68 +194,22 @@ jobs:
             echo "Etapa D2-C pos-G0 pendente (desktop/src/main.rs ainda nao ligado)."
             exit 0
           fi
-          if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
-            echo "Build de verificacao (push); empacotamento Velopack e assinatura Minisign rodam em workflow_dispatch."
-            exit 0
-          fi
           # Fail-closed (CM-44.2): com main.rs presente, chave publica Minisign e obrigatoria.
           if [ -z "${MINISIGN_PUBKEY:-}" ]; then
             echo "ERRO: MINISIGN_PUBKEY ausente em build de release com desktop/src/main.rs (CM-44.2)!" >&2
             exit 1
           fi
-          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
-            echo "ERRO: MINISIGN_SECRET_KEY ausente em workflow_dispatch de release (CM-44.2)!" >&2
-            exit 1
-          fi
-          # 1. Valida SemVer explicito, canal (estavel/previa) e versao_seq estritamente crescente contra arquivo versionado.
+          # 1. Valida SemVer explicito e versao_seq estritamente crescente contra arquivo versionado.
           test -f desktop/ci/ultima-versao-seq.txt
           ANTERIOR_SEQ="$(tr -d '[:space:]' < desktop/ci/ultima-versao-seq.txt)"
           printf '%s\n' "${ANTERIOR_SEQ}" | grep -qE '^[0-9]+$'
           printf '%s\n' "${NOVA_SEQ:-}" | grep -qE '^[1-9][0-9]*$'
           test "${NOVA_SEQ}" -gt "${ANTERIOR_SEQ}"
           printf '%s\n' "${VERSAO_RELEASE:-}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-          if [ "${CANAL_RELEASE:-}" != "estavel" ] && [ "${CANAL_RELEASE:-}" != "previa" ]; then
-            echo "ERRO: canal invalido '${CANAL_RELEASE:-}'; esperado estavel ou previa." >&2
-            exit 1
-          fi
-          # 2. Monta dist-release/ e assina manifesto e executavel.
-          rm -rf dist-release dist-velopack
-          mkdir -p dist-release dist-velopack
-          cp "desktop/target/x86_64-pc-windows-msvc/release/orquestrador-desktop.exe" "dist-release/orquestrador-desktop.exe"
-          export BIN_SHA256
-          BIN_SHA256="$(sha256sum dist-release/orquestrador-desktop.exe | awk '{print $1}')"
-          node -e "const fs = require('fs'); fs.writeFileSync('dist-release/manifesto-desktop.json', JSON.stringify({ produto: 'corppane-desktop', versao: process.env.VERSAO_RELEASE, versao_seq: Number(process.env.NOVA_SEQ), canal: process.env.CANAL_RELEASE, sha256: process.env.BIN_SHA256 }, null, 2) + '\n');"
-          KEY_TEMP="${RUNNER_TEMP}/minisign-release.key"
-          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "${KEY_TEMP}"
-          trap 'rm -f "${KEY_TEMP}"' EXIT
-          assinar_minisig() {
-            local arq="$1"
-            local comentario="$2"
-            if [ -n "${MINISIGN_PASSWORD:-}" ]; then
-              printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -S -s "${KEY_TEMP}" -m "${arq}" -t "${comentario}"
-            else
-              minisign -S -s "${KEY_TEMP}" -m "${arq}" -t "${comentario}"
-            fi
-          }
-          MAN_SHA256="$(sha256sum dist-release/manifesto-desktop.json | awk '{print $1}')"
-          assinar_minisig "dist-release/manifesto-desktop.json" "produto=corppane-desktop versao=${VERSAO_RELEASE} versao_seq=${NOVA_SEQ} canal=${CANAL_RELEASE} sha256=${MAN_SHA256}"
-          assinar_minisig "dist-release/orquestrador-desktop.exe" "produto=corppane-desktop versao=${VERSAO_RELEASE} versao_seq=${NOVA_SEQ} canal=${CANAL_RELEASE} sha256=${BIN_SHA256}"
-          # 3. Verifica assinatura Minisign do manifesto e do executavel ANTES de acionar o Velopack.
+          # 2. Verifica assinatura Minisign do manifesto e do executavel ANTES de acionar o Velopack.
           minisign -Vm dist-release/manifesto-desktop.json -P "${MINISIGN_PUBKEY}"
           minisign -Vm dist-release/orquestrador-desktop.exe -P "${MINISIGN_PUBKEY}"
-          # 4. Somente apos Minisign + anti-downgrade aprovados invoca vpk pack com --channel.
+          # 3. Somente apos Minisign + anti-downgrade aprovados invoca vpk pack.
           # Identificador do app mora so no tauri.conf.json (ate o Leo fixar o definitivo).
           PACK_ID="$(node -p "require('./desktop/tauri.conf.json').identifier")"
-          vpk pack --packId "${PACK_ID}" --packVersion "${VERSAO_RELEASE}" --packDir dist-release --mainExe orquestrador-desktop.exe --channel "${CANAL_RELEASE}" --outputDir dist-velopack
-          # 5. Gera e verifica .nupkg.minisig com comentario confiavel canonico.
-          shopt -s nullglob
-          NUPKGS=(dist-velopack/*.nupkg)
-          if [ "${#NUPKGS[@]}" -eq 0 ]; then
-            echo "ERRO: vpk pack nao gerou nenhum arquivo .nupkg em dist-velopack/" >&2
-            exit 1
-          fi
-          for nupkg in "${NUPKGS[@]}"; do
-            NUPKG_SHA256="$(sha256sum "${nupkg}" | awk '{print $1}')"
-            assinar_minisig "${nupkg}" "produto=corppane-desktop versao=${VERSAO_RELEASE} versao_seq=${NOVA_SEQ} canal=${CANAL_RELEASE} sha256=${NUPKG_SHA256}"
-            minisign -Vm "${nupkg}" -x "${nupkg}.minisig" -P "${MINISIGN_PUBKEY}"
-          done
+          vpk pack --packId "${PACK_ID}" --packVersion "${VERSAO_RELEASE}" --packDir dist-release --mainExe orquestrador-desktop.exe

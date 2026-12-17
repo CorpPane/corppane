@@ -286,7 +286,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     // I-2d (`c4_apps.rs`): C4 administração de apps, atalhos e publicados.
     ("GET", "/api/v1/apps/manifestos"),
     ("GET", "/api/v1/apps/{app}"),
-    ("GET", "/api/v1/apps/{app}/icone"),
     ("DELETE", "/api/v1/apps/{app}"),
     ("POST", "/api/v1/apps/{app}/publicar"),
     ("POST", "/api/v1/apps/{app}/parar"),
@@ -301,7 +300,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/apps/atalhos"),
     ("PATCH", "/api/v1/apps/atalhos/{id}"),
     ("DELETE", "/api/v1/apps/atalhos/{id}"),
-    ("GET", "/api/v1/biblioteca"),
     ("GET", "/api/v1/publicados"),
     ("POST", "/api/v1/publicados"),
     ("PATCH", "/api/v1/publicados/{slug}"),
@@ -578,7 +576,6 @@ pub const ROTAS: &[(&str, &str)] = &[
         "/api/v1/conexoes/navegadores/extensao/sessoes/{id}/revogar",
     ),
     ("POST", "/api/v1/conexoes/navegadores/extensao/caixa"),
-    ("GET", "/api/v1/conexoes/navegadores/extensao/equipe"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/comandos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/pareamentos"),
     ("POST", "/api/v1/conexoes/navegadores/extensao/parear"),
@@ -648,7 +645,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/config/instalacao"),
     ("GET", "/api/v1/config/atualizacoes"),
     ("POST", "/api/v1/config/atualizacoes/verificar"),
-    ("POST", "/api/v1/config/atualizacoes/aplicar"),
     // Equipe › Modelos e benchmarks (Kaggle Benchmarks + Artificial Analysis)
     ("POST", "/api/v1/equipe/modelos/sincronizar"),
     // CADERNO-13 · S2-WIRE: Servidores SSH remotos (`servidores_rotas::ROTAS_SERVIDORES`).
@@ -700,9 +696,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/push/inscricoes/{id}"),
     ("GET", "/api/v1/push/preferencias"),
     ("PUT", "/api/v1/push/preferencias"),
-    ("GET", "/api/v1/config/avisos"),
-    ("PUT", "/api/v1/config/avisos"),
-    ("POST", "/api/v1/config/avisos/aparelhos"),
     ("GET", "/api/v1/sincronizar/delta"),
     ("GET", "/api/v1/midias/{id}"),
     ("HEAD", "/api/v1/midias/{id}"),
@@ -778,31 +771,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/colab/execucoes"),
     ("GET", "/api/v1/conexoes/colab/execucoes/{id}"),
     ("POST", "/api/v1/conexoes/colab/execucoes/{id}/cancelar"),
-    // CorpPane MCP Externo — Fase 1 (`mcp_externo.rs`): tokens gerenciáveis `cp_mcp_...`.
-    ("GET", "/api/v1/mcp/tokens"),
-    ("POST", "/api/v1/mcp/tokens"),
-    ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
-    // Proxies conectados (`proxies_rotas.rs`): listagem, CRUD, sondas e túneis para agentes.
-    ("GET", "/api/v1/conexoes/proxies"),
-    ("POST", "/api/v1/conexoes/proxies"),
-    ("PATCH", "/api/v1/conexoes/proxies/{id}"),
-    ("DELETE", "/api/v1/conexoes/proxies/{id}"),
-    ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
-    ("POST", "/api/v1/conexoes/proxies/testar-todos"),
-    ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
-    // Configurações globais de sistema e ajuda (`config_sistema.rs`).
-    ("GET", "/api/v1/config/roteador"),
-    ("PUT", "/api/v1/config/roteador"),
-    ("GET", "/api/v1/config/empresa"),
-    ("PUT", "/api/v1/config/empresa"),
-    ("GET", "/api/v1/ajuda/sugestoes"),
-    ("POST", "/api/v1/ajuda/sugestoes"),
-    ("POST", "/api/v1/ajuda/relatos"),
-    // Voz (STT local/API + TTS navegador/API, `voz.rs`).
-    ("GET", "/api/v1/config/voz"),
-    ("PUT", "/api/v1/config/voz"),
-    ("POST", "/api/v1/voz/transcrever"),
-    ("POST", "/api/v1/voz/falar"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1116,10 +1084,6 @@ pub fn rotas() -> Router<Arc<Srv>> {
         // Ideias, Rotinas Prontas e Brainstorming Personalizado.
         .merge(crate::c5_ideias::rotas())
         .merge(crate::nuvem_rotas::rotas())
-        .merge(crate::mcp_externo::rotas_api_v1())
-        .merge(crate::proxies_rotas::rotas())
-        .merge(crate::config_sistema::rotas())
-        .merge(crate::voz::rotas())
 }
 
 // ------------------------------------------------------------ formato

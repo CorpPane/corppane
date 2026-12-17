@@ -9,7 +9,7 @@
 //   com noopener noreferrer. Nada de token, chave ou e-mail inteiro passa pela tela.
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, souAdmin, ehSoApps, lerPref, salvarPref, removerPref } from '../estado.js';
+import { estado, souAdmin, ehSoApps } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
@@ -17,7 +17,7 @@ import {
   tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
-import { comSimbolo, nomeDoAgente } from './simbolos-agentes.js';
+import { comSimbolo } from './simbolos-agentes.js';
 import { blocoGithub } from './login-cli.js';
 
 const ROTA = '/api/v1/config/agentes';
@@ -31,8 +31,6 @@ const ESTRATEGIAS_FILA = [
 ];
 const ROT_GRUPO = {
   padrao: 'cota única',
-  codex: 'Codex',
-  grok: 'Grok',
   gemini: 'Gemini',
   claude_gpt: 'Claude/GPT',
   google_ai_plan: 'Google AI Ultra (piloto)',
@@ -40,28 +38,8 @@ const ROT_GRUPO = {
   opencode: 'OpenCode',
   lyber: 'Lyber',
 };
-const DICA_CHAVE_API = {
-  claude: 'Formato esperado: chave Anthropic começando com sk-ant-…',
-  codex: 'Formato esperado: chave OpenAI começando com sk-…',
-  grok: 'Formato esperado: chave xAI começando com xai-…',
-  gemini: 'Formato esperado: chave Google AI / Gemini começando com AIza…',
-  opencode: 'Chave da variante selecionada (Gemini começa com AIza…).',
-};
 const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
-const ROTULO_MOTIVO = {
-  desligado_por_decisao: 'desligado por decisão',
-  sem_entrada: 'sem entrada',
-  entrada_desligada: 'entrada desligada',
-  nao_instalada: 'não instalada',
-  nao_conectado: 'não conectado',
-  nao_conferido: 'não conferido',
-  nao_autenticado: 'não autenticado',
-};
-const rotuloMotivo = (v) => {
-  const s = txt(v);
-  return ROTULO_MOTIVO[s] || s.replace(/_/g, ' ').replace(/\bnao\b/gi, 'não');
-};
 
 function rotuloTipoConta(c) {
   if (c.tipo === 'sem_conta') return 'grátis';
@@ -71,28 +49,6 @@ function rotuloTipoConta(c) {
   }
   return c.provedor === 'opencode' ? 'Google AI Ultra (piloto)' : 'assinatura';
 }
-
-// #104672: rótulo do plano que o agente informa (`plano_rotulo`, ex.: `max` do `claude auth status`).
-const ROT_PLANO = { max: 'Max', pro: 'Pro', plus: 'Plus', team: 'Team', business: 'Business', enterprise: 'Enterprise', free: 'Grátis', ultra: 'Ultra' };
-export function rotuloPlano(plano) {
-  const p = txt(plano).trim();
-  if (!p) return '';
-  return ROT_PLANO[p.toLowerCase()] || p.charAt(0).toUpperCase() + p.slice(1);
-}
-
-/** #104672: e-mail mascarado na tela (modo "ocultar e-mails"), igual ao `mascarar_identificacao` do servidor. */
-export function mascararEmail(valor) {
-  const v = txt(valor).trim();
-  if (!v) return '';
-  const i = v.indexOf('@');
-  if (i < 0) return `${[...v].slice(0, 3).join('')}•••`;
-  const l = [...v.slice(0, i)][0] || '';
-  const d = [...v.slice(i + 1)][0] || '';
-  return l && d ? `${l}•••@${d}•••` : l ? `${l}•••@•••` : '•••@•••';
-}
-
-/** Preferência deste navegador: e-mails das contas ocultos (para mostrar a tela a alguém). */
-const PREF_OCULTAR_EMAILS = 'portal.ocultarEmails';
 
 export const podeVerAgentes = () => !!estado.eu && !ehSoApps() && estado.eu.tipo_ator === 'pessoa';
 const souAdminPessoa = () => podeVerAgentes() && souAdmin();
@@ -112,7 +68,6 @@ export class PainelAgentes {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.porConsumo = 'funcionario';
-    this.ocultarEmails = lerPref(PREF_OCULTAR_EMAILS) === '1';
     this.logins = new Map(); // login_id → { login, ctl }
     this.rec = new Recurso(async (s) => {
       const q = souAdminPessoa() ? '?escopo=instalacao' : '';
@@ -152,9 +107,8 @@ export class PainelAgentes {
         blocoGithub({ aoMudar: this.aoMudar, admin }),
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
-        h('section', { 'aria-label': 'Minhas contas' },
-          h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.length ? this.botaoOcultarEmails() : null),
-          pessoais.length ? this.blocoContasPessoais(pessoais, limites, d) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
+        h('section', { 'aria-label': 'Minhas contas' }, h('h2.n4t-sub', 'Minhas contas'),
+          pessoais.length ? h('div.n4t-grade', pessoais.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
         h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
           time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
         this.blocoLocais(d),
@@ -168,41 +122,13 @@ export class PainelAgentes {
     });
   }
 
-  blocoContasPessoais(pessoais, limites, d) {
-    const ORDEM = ['claude', 'antigravity', 'codex', 'grok', 'gemini', 'opencode', 'lyber'];
-    const ROTULO_BLOCO = {
-      claude: 'Claude',
-      antigravity: 'Antigravity (Gemini e Claude)',
-      codex: 'Codex',
-      grok: 'Grok',
-      gemini: 'Gemini API',
-      opencode: 'OpenCode',
-      lyber: 'Lyber',
-    };
-    const porProv = new Map();
-    for (const c of pessoais) {
-      const p = txt(c.provedor, 'outro');
-      if (!porProv.has(p)) porProv.set(p, []);
-      porProv.get(p).push(c);
-    }
-    const chaves = [...porProv.keys()].sort((a, b) => {
-      const ia = ORDEM.indexOf(a);
-      const ib = ORDEM.indexOf(b);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
-    });
-    return h('div.n4t-contas-bloco', { 'data-bloco-contas': 'pessoais' },
-      chaves.map((prov) => h('div.n4t-contas-grupo', { 'data-grupo-provedor': prov },
-        chaves.length > 1 ? h('div.n4t-contas-sep', comSimbolo(prov, h('span.selo', ROTULO_BLOCO[prov] || prov)), h('span.apoio', `${porProv.get(prov).length} conta${porProv.get(prov).length > 1 ? 's' : ''}`)) : null,
-        h('div.n4t-grade', porProv.get(prov).map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))))));
-  }
-
   blocoAgentes(agentes) {
     if (!agentes.length) return null;
-    // #104672: sem a coluna "Contas pessoais" (quantas e o teto): conta conectada não tem limite.
-    return tabela('Agentes', ['Agente', 'Estado', 'Formas aceitas', 'Regra'], agentes.map((a) => h('tr', { 'data-agente': txt(a.provedor) },
+    return tabela('Agentes', ['Agente', 'Estado', 'Formas aceitas', 'Contas pessoais', 'Regra'], agentes.map((a) => h('tr', { 'data-agente': txt(a.provedor) },
       h('td', comSimbolo(txt(a.provedor), h('strong', txt(a.provedor)))),
-      h('td', a.ligado === false ? [seloEstado('desligado'), ' ', seguro(rotuloMotivo(a.motivo_desligado))] : seloEstado(txt(a.estado_agente, 'ligado'))),
+      h('td', a.ligado === false ? [seloEstado('desligado'), ' ', seguro(a.motivo_desligado)] : seloEstado(txt(a.estado_agente, 'ligado'))),
       h('td', lista(a.tipos_aceitos).map((t) => (t === 'chave_api' ? 'chave de API' : t === 'sem_conta' ? 'grátis' : 'assinatura')).join(', ')),
+      h('td.num', `${num(a.pessoais_qtd)} de ${num(a.teto_pessoais)}`),
       h('td', txt((REGRAS.find((r) => r[0] === a.regra) || [])[1], '—')))));
   }
 
@@ -215,41 +141,34 @@ export class PainelAgentes {
     const restritos = lista(obj(lim).modelos_restritos);
     const est = ESTADOS_CONTA.includes(c.estado_conta) ? c.estado_conta : txt(c.estado_conta, 'ativa');
     const perfis = lista(c.perfis);
-    // #104674: Renomear é o lápis que aparece com o mouse no nome (no toque fica sempre à vista) e
-    // Conferir é só o símbolo, na linha do consumo; sem consumo, fica no fim do cabeçalho.
-    const conferir = this.botaoConferir(id);
     return h('article.cartao.orq-card.n4t-conta', { 'data-conta': id, 'data-estado-conta': est },
       h('div.orq-card-cab',
-        h('span.n4t-conta-nome',
-          h('strong', seguro(c.apelido, id)),
-          pode.renomear ? botao('', { classe: 'fantasma pequeno icone n4t-conta-renomear', icone: 'editar', rotuloAria: 'Renomear conta', title: 'Renomear', 'data-acao': 'renomear-conta' }, () => this.renomear(c)) : null),
-        h('span.n4t-conta-selos',
-          comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
-          h('span.selo', rotuloTipoConta(c)),
-          c.padrao ? h('span.selo.marca', 'padrão') : null,
-          seloEstado(c.pausada ? 'pausada' : est),
-          grupos.length ? null : conferir),
+        h('strong', seguro(c.apelido, id)),
+        comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
+        h('span.selo', rotuloTipoConta(c)),
+        c.padrao ? h('span.selo.marca', 'padrão') : null,
+        seloEstado(c.pausada ? 'pausada' : est),
       ),
       c.provedor === 'opencode' && c.tipo === 'login_assinatura'
         ? h('p.apoio', 'Piloto Google AI Ultra (até 09/01/2027): reautentica a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso).')
         : null,
-      c.motivo_estado ? h('p.apoio', 'Motivo: ', seguro(rotuloMotivo(c.motivo_estado))) : null,
+      c.motivo_estado ? h('p.apoio', 'Motivo: ', seguro(c.motivo_estado)) : null,
       h('dl.n4t-meta',
-        this.linhaEmail(c),
-        rotuloPlano(c.plano_rotulo)
-          ? h('div', h('dt', 'Plano'), h('dd', { 'data-plano': txt(c.plano_rotulo) }, seguro(rotuloPlano(c.plano_rotulo))))
-          : c.tipo === 'login_assinatura' ? h('div', h('dt', 'Plano'), h('dd.apoio', { 'data-plano': '' }, 'não informado pelo agente')) : null,
+        c.identificacao_mascarada ? h('div', h('dt', 'Conta'), h('dd.mono', seguro(c.identificacao_mascarada))) : null,
+        c.plano_rotulo ? h('div', h('dt', 'Plano'), h('dd', seguro(c.plano_rotulo))) : null,
         obj(c.chave).sufixo_mascarado ? h('div', h('dt', 'Chave'), h('dd.mono', txt(c.chave.sufixo_mascarado), ' · trocada em ', quando(c.chave.rotacionada_em))) : null,
         perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span.mono', seguro(p.no_id)), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
         ehTime && c.quem_usa ? h('div', h('dt', 'Quem usa'), h('dd', c.quem_usa === 'todos' ? 'todos' : lista(c.acessos).map((x) => txt(x)).join(', ') || 'ninguém')) : null,
       ),
-      grupos.length ? h('div.n4t-grupos', grupos.map((g, i) => this.faixaGrupo(g, i === 0 ? conferir : null))) : null,
+      grupos.length ? h('div.n4t-grupos', grupos.map((g) => this.faixaGrupo(g))) : null,
       restritos.length ? h('p.apoio', 'Modelos restritos: ', restritos.map((m) => `${txt(m.modelo)} (${txt(m.motivo).replace(/_/g, ' ')})`).join(', ')) : null,
       h('div.acoes',
         est === 'verificacao_pendente' && pode.manter !== false ? botao('Já verifiquei', { classe: 'primario pequeno', 'data-acao': 'verificacao-concluida' }, () => this.acaoSimples(id, 'verificacao-concluida', 'Conferindo a conta.')) : null,
         (est === 'login_vencido' || est === 'indisponivel') && pode.reautenticar ? botao('Reautenticar', { classe: 'primario pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d)) : null,
         pode.pausar ? botao(c.pausada ? 'Ativar' : 'Pausar', { classe: 'pequeno', 'data-acao': c.pausada ? 'ativar-conta' : 'pausar-conta' }, () => this.patch(c, { pausada: !c.pausada })) : null,
         pode.tornar_padrao && c.tipo !== 'chave_api' ? botao(c.padrao ? 'Deixar de ser padrão' : 'Tornar padrão', { classe: 'pequeno', 'data-acao': 'tornar-padrao' }, () => this.patch(c, { padrao: !c.padrao })) : null,
+        pode.renomear ? botao('Renomear', { classe: 'pequeno', icone: 'editar', 'data-acao': 'renomear-conta' }, () => this.renomear(c)) : null,
+        botao('Conferir agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'conferir-conta' }, () => this.acaoSimples(id, 'conferir', 'Conferindo.')),
         c.tipo === 'chave_api' && pode.manter ? botao('Trocar chave', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'trocar-chave-conta' }, () => this.trocarChave(c, d)) : null,
         ehTime && souAdminPessoa() ? botao('Quem usa', { classe: 'pequeno', 'data-acao': 'acessos-conta' }, () => this.acessos(c)) : null,
         pode.manter && c.tipo !== 'chave_api' ? botao('Materializar no computador', { classe: 'pequeno', 'data-acao': 'materializar' }, () => this.fluxoNo(c, 'materializar', d)) : null,
@@ -259,61 +178,19 @@ export class PainelAgentes {
     );
   }
 
-  /** `extra`: o símbolo de Conferir, na linha do título do primeiro grupo (#104674). */
-  faixaGrupo(g, extra = null) {
+  faixaGrupo(g) {
     const nome = ROT_GRUPO[g.grupo_cota] || txt(g.grupo_cota, 'cota');
     const volta = (t) => (t ? `volta ${quando(t)}` : '');
     const ehPoolMensal = g.grupo_cota === 'google_ai_plan';
-    const compacto = { compacto: true };
     return h('div.n4t-grupo', { 'data-grupo': txt(g.grupo_cota), 'data-estado-grupo': txt(g.estado_grupo) },
-      h('div.n4t-grupo-tit', h('strong', nome), g.estado_grupo && g.estado_grupo !== 'livre' ? h('span.selo.vez', txt(g.estado_grupo).replace(/_/g, ' ')) : null, extra),
+      h('div.n4t-grupo-tit', h('strong', nome), g.estado_grupo && g.estado_grupo !== 'livre' ? h('span.selo.vez', txt(g.estado_grupo).replace(/_/g, ' ')) : null),
       ...(ehPoolMensal
-        ? [barraUso('Franquia mensal', g.uso_semanal_pct ?? g.uso_5h_pct, 100, volta(g.volta_semanal_em || g.volta_5h_em), compacto)]
+        ? [barraUso('Franquia mensal', g.uso_semanal_pct ?? g.uso_5h_pct, 100, volta(g.volta_semanal_em || g.volta_5h_em))]
         : [
-          barraUso('Janela de 5 h', g.uso_5h_pct, 100, volta(g.volta_5h_em), compacto),
-          barraUso('Semanal', g.uso_semanal_pct, 100, volta(g.volta_semanal_em), compacto),
+          barraUso('Janela de 5 h', g.uso_5h_pct, 100, volta(g.volta_5h_em)),
+          barraUso('Semanal', g.uso_semanal_pct, 100, volta(g.volta_semanal_em)),
         ]),
     );
-  }
-
-  /** Conferir agora, só o símbolo: gira enquanto o pedido está no ar e não dispara de novo. */
-  botaoConferir(id) {
-    const b = botao('', { classe: 'fantasma pequeno icone n4t-conta-conferir', icone: 'recarregar', rotuloAria: 'Conferir agora', title: 'Conferir agora', 'data-acao': 'conferir-conta' }, async () => {
-      if (b.getAttribute('aria-busy') === 'true') return;
-      b.setAttribute('aria-busy', 'true');
-      try { await this.acaoSimples(id, 'conferir', 'Conferindo.'); } finally { b.removeAttribute('aria-busy'); }
-    });
-    return b;
-  }
-
-  /**
-   * #104672: e-mail da conta. `identificacao` (inteiro) vem só para o dono e, na conta do time, para o
-   * administrador; sem ela fica a `identificacao_mascarada`. O modo "ocultar e-mails" mascara todos.
-   */
-  linhaEmail(c) {
-    const inteiro = txt(c.identificacao).trim();
-    const masc = txt(c.identificacao_mascarada).trim();
-    if (!inteiro && !masc) {
-      return c.tipo === 'login_assinatura'
-        ? h('div', h('dt', 'Conta'), h('dd.apoio.n4t-email', { 'data-email': '' }, 'não informado pelo agente'))
-        : null;
-    }
-    const oculto = this.ocultarEmails || !inteiro;
-    const valor = this.ocultarEmails ? (masc || mascararEmail(inteiro)) : (inteiro || masc);
-    return h('div', h('dt', 'Conta'), h('dd.n4t-email', { 'data-email': oculto ? 'oculto' : 'inteiro' }, seguro(valor)));
-  }
-
-  botaoOcultarEmails() {
-    const oculto = this.ocultarEmails;
-    return botao(oculto ? 'Mostrar e-mails' : 'Ocultar e-mails', {
-      classe: 'fantasma pequeno', icone: 'olho', 'aria-pressed': oculto ? 'true' : 'false', 'data-acao': 'ocultar-emails',
-      title: oculto ? 'Mostrar o e-mail das contas' : 'Ocultar o e-mail de todas as contas (fica guardado neste navegador)',
-    }, () => {
-      this.ocultarEmails = !this.ocultarEmails;
-      if (this.ocultarEmails) salvarPref(PREF_OCULTAR_EMAILS, '1');
-      else removerPref(PREF_OCULTAR_EMAILS);
-      this.aoMudar();
-    });
   }
 
   // ---------- Mutações ----------
@@ -446,17 +323,11 @@ export class PainelAgentes {
     const admin = souAdminPessoa();
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
-    const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
-    const semProvaSet = new Set(lista(d.provedores_sem_prova_no_no).map((x) => `${txt(x.provedor)}:${txt(x.no_id)}`));
     let provedor = txt(ligados[0].provedor);
     let tipo = 'login_assinatura';
     let escopo = 'pessoal';
     const nos = nosDaPessoa(null, d);
-    const selProv = seletor('Agente', ligados.map((a) => {
-      const p = txt(a.provedor);
-      const nome = nomeDoAgente(p);
-      return [p, nome === p ? p : `${nome} (${p})`];
-    }), provedor);
+    const selProv = seletor('Agente', ligados.map((a) => [txt(a.provedor), txt(a.provedor)]), provedor);
     const selNo = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
     const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
     const selVariante = seletor('Provedor da chave', [
@@ -466,57 +337,31 @@ export class PainelAgentes {
     ], 'gemini');
     const blocoVariante = h('label.rotulo', { hidden: true, 'data-bloco': 'variante' }, 'Provedor da chave', selVariante);
     const seg = campoSegredo('Chave de API');
-    const dicaChave = h('p.apoio', { hidden: true, 'data-bloco': 'dica-chave' });
     const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
-    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, dicaChave, avisoCobranca(ciente));
-    const blocoSemProva = h('p.apoio', { hidden: true, 'data-bloco': 'aviso-prova' },
-      'Assinatura neste agente pede "Rodar prova de isolamento" na máquina escolhida antes de conectar. Com chave de API já entra direto.');
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, avisoCobranca(ciente));
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
     const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
-    const segTipo = segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta');
     const atualizarVisibilidade = () => {
-      const info = porProv.get(provedor) || {};
-      const aceitos = lista(info.tipos_aceitos);
-      const aceitaAssinatura = !aceitos.length || aceitos.includes('login_assinatura');
-      const aceitaChave = !aceitos.length || aceitos.includes('chave_api');
-      const btAssin = segTipo.querySelector('[data-valor="login_assinatura"]');
-      const btChave = segTipo.querySelector('[data-valor="chave_api"]');
-      if (btAssin) btAssin.hidden = !aceitaAssinatura;
-      if (btChave) btChave.hidden = !aceitaChave;
-      if (tipo === 'chave_api' && !aceitaChave && aceitaAssinatura) {
-        tipo = 'login_assinatura';
-        if (btAssin) btAssin.setAttribute('aria-checked', 'true');
-        if (btChave) btChave.setAttribute('aria-checked', 'false');
-      } else if (tipo === 'login_assinatura' && !aceitaAssinatura && aceitaChave) {
-        tipo = 'chave_api';
-        if (btAssin) btAssin.setAttribute('aria-checked', 'false');
-        if (btChave) btChave.setAttribute('aria-checked', 'true');
-      }
       blocoChave.hidden = tipo !== 'chave_api';
       blocoVariante.hidden = !(tipo === 'chave_api' && provedor === 'opencode');
-      const dica = DICA_CHAVE_API[provedor] || '';
-      dicaChave.textContent = dica;
-      dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
-      blocoSemProva.hidden = !(tipo === 'login_assinatura' && semProvaSet.has(`${provedor}:${selNo.value}`));
     };
     selProv.addEventListener('change', () => { provedor = selProv.value; atualizarVisibilidade(); });
-    selNo.addEventListener('change', () => atualizarVisibilidade());
     atualizarVisibilidade();
     dialogoForm({
       titulo: 'Adicionar conta',
       rotuloOk: 'Conectar',
       corpo: [
         h('label.rotulo', 'Agente', selProv),
-        h('label.rotulo', 'Forma', segTipo),
+        h('label.rotulo', 'Forma', segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta')),
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
         h('label.rotulo', 'Apelido', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
-        blocoSemProva, blocoPiloto, blocoChave, blocoRisco,
+        blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
         if (!apelido.value.trim()) throw 'Informe um apelido.';
@@ -741,7 +586,7 @@ export class PainelAgentes {
       h('h2', 'Agentes desligados numa máquina'),
       h('p.apoio', 'A prova de isolamento reprovou. Rode a prova de novo; liberar é do administrador, só depois de uma prova aprovada.'),
       tabela('Provedores desligados', ['Agente', 'Máquina', 'Motivo', 'Desde', 'Ações'], l.map((p) => h('tr', { 'data-provedor-desligado': `${txt(p.provedor)}:${txt(p.no_id)}` },
-        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)), h('td', rotuloMotivo(p.motivo)), h('td', quando(p.desligado_em)),
+        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)), h('td', txt(p.motivo).replace(/_/g, ' ')), h('td', quando(p.desligado_em)),
         h('td', h('div.acoes',
           this.botaoProvar(p),
           souAdminPessoa() && p.prova_ok_em ? botao('Liberar provedor', { classe: 'primario pequeno', 'data-acao': 'liberar-provedor' }, async () => {
@@ -764,7 +609,7 @@ export class PainelAgentes {
       h('h2', 'Resíduos de credencial'),
       h('p.apoio', 'Perfis que não saíram de uma máquina. Confira na máquina e declare resolvido.'),
       tabela('Resíduos', ['Conta', 'Máquina', 'Motivo', 'Desde', ''], l.map((r) => h('tr', { 'data-residuo': `${txt(r.conta_id)}:${txt(r.no_id)}` },
-        h('td', seguro(txt(obj(contas.get(txt(r.conta_id))).apelido, r.conta_id))), h('td.mono', seguro(r.no_id)), h('td', rotuloMotivo(r.motivo_local)), h('td', quando(r.desde)),
+        h('td', seguro(txt(obj(contas.get(txt(r.conta_id))).apelido, r.conta_id))), h('td.mono', seguro(r.no_id)), h('td', txt(r.motivo_local).replace(/_/g, ' ')), h('td', quando(r.desde)),
         h('td', botao('Declarar resolvido', { classe: 'pequeno', 'data-acao': 'resolver-residuo' }, async () => {
           const c = obj(contas.get(txt(r.conta_id)));
           try {

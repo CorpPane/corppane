@@ -6,7 +6,7 @@
 // a paleta / e @, anexos por referência, Agendar, Ditar e a interceptação de segredo (CONV-24).
 // CSP C-8 / Trusted Types: só h() e textContent; nenhum estilo inline.
 
-import { h, botao, limpar, icone } from '../dom.js';
+import { h, botao, limpar } from '../dom.js';
 import { api, chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
@@ -224,14 +224,7 @@ export function ligar(c) {
   ligarAnexosDoHistorico(c);
 
   // botões novos do compositor
-  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'audio', rotuloAria: 'Falar (Ctrl+Shift+M)', title: 'Falar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
-  c.inputAudioComp = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
-  c.inputAudioComp.addEventListener('change', async () => {
-    const f = c.inputAudioComp.files && c.inputAudioComp.files[0];
-    c.inputAudioComp.value = '';
-    if (f) (await garantirDitado(c)).enviarArquivo(f);
-  });
-  c.btEnviarAudio = botao('Enviar áudio', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => c.inputAudioComp.click());
+  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'audio', rotuloAria: 'Ditar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
   c.btAgendar = botao('', { classe: 'fantasma icone', icone: 'relogio', rotuloAria: 'Agendar este pedido', 'data-acao': 'agendar' }, () => agendar(c));
   c.btSegredo = botao('', { classe: 'fantasma icone', icone: 'cadeado', rotuloAria: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', title: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', 'data-acao': 'inserir-segredo' }, () => dialogoSegredo({ campo: c.texto }));
   c.estrategia = estrategiaPadrao(c);
@@ -240,7 +233,7 @@ export function ligar(c) {
   c.elDitado = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   // linha própria de ferramentas: a grade anexar | campo | [parar] | enviar fica intacta
   const linha = c.compositor.querySelector('.comp-linha');
-  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btEnviarAudio, c.btAgendar, c.btSegredo, c.btEstrategia, c.inputAudioComp);
+  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btAgendar, c.btSegredo, c.btEstrategia);
   if (linha) linha.after(c.n3aFerr);
   else c.compositor.append(c.n3aFerr);
   inserirAntes(c.compositor, c.elDitado, c.compositor.firstChild);
@@ -1694,13 +1687,13 @@ function criarChipArquivo(info, rotulo) {
       title: `Baixar ${info.nome}`,
       'aria-label': `Baixar ${info.nome}`,
       on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
-    }, icone('baixar'));
+    }, 'Baixar');
     const btCopiar = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
       type: 'button',
       title: `Copiar caminho: ${info.caminhoCompleto}`,
       'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
       on: { click: () => copiarTextoComFeedback(btCopiar, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
-    }, icone('copiar'));
+    }, 'Copiar');
     return h('span.n3a-arq-chip', {
       'data-caminho-completo': info.caminhoCompleto,
       'data-area': info.areaId,
@@ -1713,7 +1706,7 @@ function criarChipArquivo(info, rotulo) {
     title: `Copiar caminho: ${info.caminhoCompleto}`,
     'aria-label': `Copiar caminho: ${info.caminhoCompleto}`,
     on: { click: () => copiarTextoComFeedback(btCopiarFora, info.caminhoCompleto, `Caminho copiado: ${info.nome}`) },
-  }, icone('copiar'));
+  }, 'Copiar caminho');
   return h('span.n3a-arq-chip.fora-area', {
     title: info.caminhoCompleto,
     'data-caminho-completo': info.caminhoCompleto,
@@ -1850,7 +1843,7 @@ export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
     const prox = code.nextElementSibling || (() => {
       const ch = code.parentNode && code.parentNode.children;
       if (!ch) return null;
-      const idx = [...ch].indexOf(code);
+      const idx = ch.indexOf(code);
       return idx >= 0 ? ch[idx + 1] || null : null;
     })();
     const jaTemAcoes = code.hasAttribute('data-arq-resolvido')
@@ -1861,20 +1854,19 @@ export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
         garantirCssLeitorMd();
         code.setAttribute('data-arq-resolvido', '1');
         code.setAttribute('aria-label', `Abrir no leitor: ${completo}`);
-        const btCopiarCode = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
-          type: 'button',
-          title: `Copiar caminho: ${completo}`,
-          'aria-label': `Copiar caminho: ${completo}`,
-          on: { click: () => copiarTextoComFeedback(btCopiarCode, completo, `Caminho copiado: ${curto}`) },
-        }, icone('copiar'));
         const acoes = h('span.n3a-arq-acoes',
           h('button.n3a-arq-bt.n3a-arq-bt-baixar', {
             type: 'button',
             title: `Baixar ${info.nome}`,
             'aria-label': `Baixar ${info.nome}`,
             on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
-          }, icone('baixar')),
-          btCopiarCode,
+          }, 'Baixar'),
+          h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
+            type: 'button',
+            title: `Copiar caminho: ${completo}`,
+            'aria-label': `Copiar caminho: ${completo}`,
+            on: { click: () => copiarTextoComFeedback(code, completo, `Caminho copiado: ${curto}`) },
+          }, 'Copiar'),
         );
         if (typeof code.after === 'function') code.after(acoes);
         else if (code.parentNode) code.parentNode.append(acoes);

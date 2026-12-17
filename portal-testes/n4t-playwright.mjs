@@ -218,6 +218,7 @@ async function principal() {
     rede_porta_abrir: 'Depende do ajudante do sistema, que não está ligado neste servidor.', rede_porta_remover: 'Depende do ajudante do sistema, que não está ligado neste servidor.', rede_banda_classes: 'Depende do ajudante do sistema, que não está ligado neste servidor.',
     instalacao_restaurar: 'Restaurar depende do serviço de cópias, que não está ligado neste servidor.',
     instalacao_exportar: 'Em breve.', instalacao_apagar: 'Em breve.', chave_revogar_agente: 'Em breve.',
+    cofre_sincronizar: 'Em breve.', cofre_proton_pass: 'Em breve.', cofre_onepassword: 'Em breve.',
     // Página (cópia e ao vivo) abre de verdade; o Abrir link desligado que sobra é o de programa/serviço.
     publicado_abrir: 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.',
     rede_fechar_exposicao: 'Depende do ajudante do sistema, que não está ligado neste servidor.',
@@ -592,16 +593,11 @@ async function principal() {
     const pd = ultimo(obs, /conexoes\/chaves\/ch_4Kd8time0001$/, 'DELETE');
     v.ok(pd && Object.keys(pd.corpo).join() === 'desafio_id', 'DELETE /conexoes/chaves/{id} só com desafio_id');
     v.ok(!mundo.chaves.some((x) => x.id === 'ch_4Kd8time0001'), 'mundo apagou pela prova de escopo time (Nível 3, alvo { chave_id })');
-    await page.locator('[data-acao="testar-cofre"]').first().click();
-    await esperar(300);
-    const pt = ultimo(obs, /\/api\/v1\/conexoes\/cofres\/[^/]+\/testar$/, 'POST');
-    v.ok(!!pt, 'POST /conexoes/cofres/{id}/testar executado');
+    await foraDeOnda(v, page, obs, 'cofre_sincronizar');
     await page.locator('[data-acao="conectar-cofre"]').click();
     const dc = page.locator('dialog[open]').last();
     await dc.locator('input[aria-label="Nome do cofre"]').fill('  Projetos  ');
-    for (const ac of ['cofre-proton-pass', 'cofre-onepassword', 'cofre-lastpass', 'cofre-bitwarden']) {
-      v.ok(await dc.locator(`[data-acao="${ac}"]`).isEnabled(), `${ac} habilitado`);
-    }
+    await foraDeOnda(v, page, obs, 'cofre_proton_pass', dc);
     await dc.locator('[data-acao="dialogo-ok"]').click();
     await confirmarDesafio(page);
     await esperar(400);
@@ -674,49 +670,11 @@ async function principal() {
     v.ok(faixa === 'critico', `97% marcado crítico (${faixa})`);
     v.ok(await page.locator('[data-agente="gemini"]').count() === 0, 'nenhum provedor gemini à parte');
     v.ok(/O fornecedor pediu verificação/.test(await page.locator('[data-conta="ct_time1"]').innerText()), 'motivo do estado');
-    // #104674: Renomear é o lápis no nome (só com o mouse em cima) e Conferir é o símbolo na linha do consumo.
-    const lapis = page.locator('[data-conta="ct_pessoal1"] .n4t-conta-nome [data-acao="renomear-conta"]');
-    v.ok(await lapis.count() === 1, 'Renomear no nome da conta');
-    await page.mouse.move(1, 1);
-    await esperar(300);
-    const opFora = await lapis.evaluate((el) => getComputedStyle(el).opacity);
-    await page.locator('[data-conta="ct_pessoal1"] .n4t-conta-nome strong').hover();
-    await esperar(300);
-    const opSobre = await lapis.evaluate((el) => getComputedStyle(el).opacity);
-    v.ok(opFora === '0' && opSobre === '1', `lápis só com o mouse no nome (fora ${opFora}, em cima ${opSobre})`);
-    v.ok(await page.locator('[data-conta="ct_time1"] [data-grupo="gemini"] .n4t-grupo-tit [data-acao="conferir-conta"]').count() === 1, 'Conferir na linha do primeiro grupo de cota');
-    v.ok(await page.locator('[data-conta="ct_api1"] .orq-card-cab [data-acao="conferir-conta"]').count() === 1, 'sem consumo, Conferir no cabeçalho');
-    v.ok(await page.locator('.n4t-conta .acoes :is([data-acao="renomear-conta"], [data-acao="conferir-conta"])').count() === 0, 'Renomear e Conferir fora da fila de botões');
-    v.ok(await page.locator('[data-conta="ct_time1"] .n4t-grupo .n4t-uso > .apoio').count() === 0, 'volta na linha da janela, sem linha própria');
-    v.ok(await page.locator('[data-conta="ct_pessoal1"]').evaluate((el) => getComputedStyle(el).alignContent) === 'start', 'cartão mais baixo da linha não espalha as linhas');
     await page.locator('[data-conta="ct_time1"] [data-acao="verificacao-concluida"]').click();
     await esperar(400);
     const vc = ultimo(obs, /contas\/ct_time1\/verificacao-concluida$/, 'POST');
     v.ok(vc && Object.keys(vc.corpo).length === 0, 'Já verifiquei: verificacao-concluida sem prova (agentes_rotas.rs:6540)');
     v.ok(await page.locator('[data-conta="ct_api1"] [data-acao="tornar-padrao"]').count() === 0, 'chave de API sem Tornar padrão');
-  });
-
-  await rel.passo('TW-38.email', 'Config › Agentes (#104672): e-mail inteiro com Ocultar e-mails guardado no navegador, plano e tabela sem a coluna do teto', async (v) => {
-    await ir(page, '/config/agentes', '[data-conta="ct_pessoal1"]');
-    const email = page.locator('[data-conta="ct_pessoal1"] [data-email]');
-    v.ok(await email.getAttribute('data-email') === 'inteiro' && (await email.innerText()).trim() === 'ana@exemplo.com', 'e-mail inteiro para o dono');
-    v.ok((await page.locator('[data-conta="ct_pessoal1"] [data-plano="max"]').innerText()).trim() === 'Max', 'plano max → Max');
-    v.ok(/não informado/.test(await page.locator('[data-conta="ct_time1"] [data-plano=""]').innerText()), 'assinatura sem plano informado diz isso');
-    v.ok(await page.locator('[data-conta="ct_api1"] [data-plano]').count() === 0, 'chave de API sem linha de plano');
-    const cabs = await page.locator('table:has([data-agente]) th').allInnerTexts();
-    v.ok(!cabs.some((t) => /Contas pessoais/.test(t)) && !/\bde 3\b/.test(await page.locator('table:has([data-agente])').innerText()), `tabela de agentes sem quantas/teto: ${cabs.join(' | ')}`);
-    const ocultar = page.locator('[data-acao="ocultar-emails"]');
-    v.ok(await ocultar.getAttribute('aria-pressed') === 'false', 'Ocultar e-mails começa desligado');
-    await ocultar.click();
-    await page.locator('[data-conta="ct_pessoal1"] [data-email="oculto"]').waitFor();
-    v.ok((await page.locator('[data-conta="ct_pessoal1"] [data-email]').innerText()).trim() === 'a***@e***.com', 'oculto mostra a máscara do servidor');
-    v.ok(!(await page.locator('section[aria-label="Minhas contas"]').innerText()).includes('ana@exemplo.com'), 'nenhum e-mail inteiro com o modo ligado');
-    await page.reload();
-    await page.locator('[data-conta="ct_pessoal1"] [data-email]').waitFor();
-    v.ok(await page.locator('[data-conta="ct_pessoal1"] [data-email]').getAttribute('data-email') === 'oculto', 'modo guardado no navegador depois de recarregar');
-    await page.locator('[data-acao="ocultar-emails"][aria-pressed="true"]').click();
-    await page.locator('[data-conta="ct_pessoal1"] [data-email="inteiro"]').waitFor();
-    v.ok(await page.evaluate(() => localStorage.getItem('portal.ocultarEmails')) === null, 'Mostrar e-mails apaga a preferência');
   });
 
   await rel.passo('TW-38.2', 'Config › Agentes: pausar (N1) e renomear (N2) sem reautenticar; remover pede titular', async (v) => {
@@ -916,10 +874,7 @@ async function principal() {
     v.ok(/Ainda não disponível no núcleo novo\./.test(await page.locator('section[aria-label="Modo"]').innerText()), 'motivo da troca de modo');
     for (const n of ['instalacao_endereco', 'instalacao_restaurar', 'instalacao_copia_agora', 'instalacao_exportar', 'instalacao_apagar']) await foraDeOnda(v, page, obs, n);
     await ir(page, '/config/atualizacoes', '[data-acao="aplicar-atualizacao"]');
-    v.ok(await page.locator('[data-acao="aplicar-atualizacao"]').isEnabled(), 'aplicar-atualizacao habilitado');
-    await page.locator('[data-acao="aplicar-atualizacao"]').click();
-    await esperar(300);
-    v.ok(!!ultimo(obs, /\/api\/v1\/config\/atualizacoes\/aplicar$/, 'POST'), 'POST /config/atualizacoes/aplicar executado');
+    await foraDeOnda(v, page, obs, 'atualizacao_aplicar');
     await foraDeOnda(v, page, obs, 'atualizacao_voltar');
     await fetch(`${alvoIp}/_sim/evento`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: 'atualizacao.etapa', global: true, dados: { etapa: 'copia', estado: 'andando', pct: 40 } }) });
     await page.waitForFunction(() => document.querySelector('[data-etapa="copia"] progress')?.value === 40, null, { timeout: 8000 });
@@ -959,7 +914,7 @@ async function principal() {
 
   await rel.passo('TW-59', 'Config › Rede e firewall: 6 abas, regras nossas/de fora, porta proibida, bloqueio, banda, exposição', async (v) => {
     await ir(page, '/config/rede', '[data-rede-aba="firewall"]');
-    v.ok(await page.locator('[data-rede-aba]').count() === 7, '7 abas (com Tráfego e Borda)');
+    v.ok(await page.locator('[data-rede-aba]').count() === 6, '6 abas (com Borda)');
     v.ok(/orq:p1/.test(await page.locator('section[aria-label="Regras nossas"]').innerText()), 'regra nossa marcada orq:<id>');
     v.ok(/DOCKER/.test(await page.locator('section[aria-label="Regras de fora"]').first().innerText()), 'regra de fora só leitura');
     await foraDeOnda(v, page, obs, 'rede_porta_abrir');
@@ -1151,7 +1106,7 @@ async function principal() {
   // TW-40: responsividade, CSP, alvos e prints em 360/390/1440, claro e escuro
   // =========================================================================================
   const ROTAS = [
-    ['apps-internos', '/apps/internos'], ['apps-publicados', '/apps/publicados'], ['apps-habilidades', '/apps/habilidades'], ['apps-biblioteca', '/apps/biblioteca'],
+    ['apps-internos', '/apps/internos'], ['apps-publicados', '/apps/publicados'], ['apps-habilidades', '/apps/habilidades'],
     ['conexoes-conectores', '/conexoes/conectores'], ['conexoes-integracoes', '/conexoes/integracoes'], ['conexoes-navegadores', '/conexoes/navegadores'], ['conexoes-chaves', '/conexoes/chaves'],
     ['conexoes-rede', '/conexoes/maquinas/no-estacao/rede'],
     ['config-agentes', '/config/agentes'], ['config-pessoas', '/config/pessoas'], ['config-avisos', '/config/avisos'], ['config-trabalho', '/config/trabalho'],

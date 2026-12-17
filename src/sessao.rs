@@ -605,20 +605,13 @@ impl AgenteVivo {
         }
     }
 
-    async fn responder_permissao(
-        &self,
-        id: &IdPermissao,
-        opcao: &str,
-        metadados: Option<Value>,
-    ) -> Result<Option<&'static str>, Erro> {
+    fn responder_permissao(&self, id: &IdPermissao, opcao: &str, metadados: Option<Value>) {
         match (&self.transporte, id) {
             (TransporteAgente::Direto { con, .. }, IdPermissao::Direto(rpc)) => {
                 con.responder_permissao(rpc, opcao);
-                Ok(None)
             }
             (TransporteAgente::DiretoInterno { con, .. }, IdPermissao::DiretoInterno(rpc)) => {
                 con.responder_permissao(rpc, opcao);
-                Ok(None)
             }
             (TransporteAgente::Anfitriao { cliente, .. }, IdPermissao::Anfitriao(iid)) => {
                 let rx = cliente.responder_permissao(
@@ -626,20 +619,11 @@ impl AgenteVivo {
                     json!({"outcome": {"outcome": "selected", "optionId": opcao}}),
                     metadados,
                 );
-                match tokio::time::timeout(Duration::from_secs(5), rx).await {
-                    Ok(Ok(Ok(v))) => match v["situacao"].as_str() {
-                        Some("enviada") | None => Ok(None),
-                        Some("ja_respondida") => Ok(Some("ja_respondida")),
-                        Some(_) => Ok(Some("sessao_reiniciou")),
-                    },
-                    Ok(Ok(Err(e))) => Err(erro_ag(contrato::AGENTE_MORREU, e.mensagem)),
-                    Ok(Err(_)) | Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "O anfitrião não confirmou o envio da resposta de permissão.",
-                    )),
-                }
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
             }
-            _ => Ok(Some("sessao_reiniciou")),
+            _ => {}
         }
     }
 
@@ -665,72 +649,32 @@ impl AgenteVivo {
         }
     }
 
-    async fn enviar_injetado(
+    fn enviar_injetado(
         &self,
         turno_id: &str,
         sessao_acp: &str,
         blocos: &[acp::BlocoPedido],
         meta: &Value,
-    ) -> Result<(), Erro> {
-        const PRAZO_INJECAO: Duration = Duration::from_secs(10);
+    ) {
         match &self.transporte {
             TransporteAgente::Direto { con, .. } => {
                 let rx = con.pedido(sessao_acp, blocos, meta);
-                match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(e))) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        format!("O agente recusou a injeção no turno: {}", e.mensagem),
-                    )),
-                    Ok(Err(_)) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        "A conexão com o agente fechou antes de confirmar a injeção.",
-                    )),
-                    Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "Tempo esgotado aguardando confirmação da injeção no turno.",
-                    )),
-                }
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
             }
             TransporteAgente::DiretoInterno { con, .. } => {
                 let b = blocos_para_interno(blocos);
                 let rx = con.pedido(sessao_acp, &b, meta);
-                match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(e))) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        format!("O agente recusou a injeção no turno: {}", e.mensagem),
-                    )),
-                    Ok(Err(_)) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        "A conexão com o agente fechou antes de confirmar a injeção.",
-                    )),
-                    Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "Tempo esgotado aguardando confirmação da injeção no turno.",
-                    )),
-                }
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
             }
             TransporteAgente::Anfitriao { cliente, .. } => {
                 let rx = cliente.enviar_prompt(turno_id, sessao_acp, blocos, meta, true);
-                match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(e))) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        format!(
-                            "O anfitrião/agente recusou a injeção no turno: {}",
-                            e.mensagem
-                        ),
-                    )),
-                    Ok(Err(_)) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        "O anfitrião fechou antes de confirmar a injeção.",
-                    )),
-                    Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "Tempo esgotado aguardando confirmação da injeção no turno.",
-                    )),
-                }
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
             }
         }
     }
@@ -1005,7 +949,7 @@ pub fn montar_argumentos_extras_sessao(
     if let Some(ref flag_dir) = entrada.sessao.flag_pasta_adicional {
         let mut vistas: Vec<&Path> = Vec::new();
         for p in pastas_permitidas {
-            if p.as_path() == pasta_sessao || vistas.contains(&p.as_path()) {
+            if p.as_path() == pasta_sessao || vistas.iter().any(|v| *v == p.as_path()) {
                 continue;
             }
             vistas.push(p.as_path());
@@ -2320,7 +2264,15 @@ fn categoria_do_recurso(recurso: &str) -> &'static str {
     }
 }
 
-fn validar_opcao(ag: &AgenteVivo, recurso: &str, valor: &str) -> Result<acp::OpcaoConfig, Erro> {
+/// Fixa o modelo ou o esforço pela opção de configuração da sessão no ACP
+/// (`session/set_config_option`). Como no M-19, valor que o agente não
+/// oferece é recusado, e o motor não escolhe outro.
+async fn fixar_opcao(
+    ag: &mut AgenteVivo,
+    sessao_acp: &str,
+    recurso: &str,
+    valor: &str,
+) -> Result<(), Erro> {
     let Some(o) = acp::opcao_da_categoria(&ag.opcoes, categoria_do_recurso(recurso)) else {
         let mut e = erro_ag(
             contrato::AGENTE_RECURSO_NAO_SUPORTADO,
@@ -2339,19 +2291,6 @@ fn validar_opcao(ag: &AgenteVivo, recurso: &str, valor: &str) -> Result<acp::Opc
         );
         return Err(e);
     }
-    Ok(o)
-}
-
-/// Fixa o modelo ou o esforço pela opção de configuração da sessão no ACP
-/// (`session/set_config_option`). Como no M-19, valor que o agente não
-/// oferece é recusado, e o motor não escolhe outro.
-async fn fixar_opcao(
-    ag: &mut AgenteVivo,
-    sessao_acp: &str,
-    recurso: &str,
-    valor: &str,
-) -> Result<(), Erro> {
-    let o = validar_opcao(ag, recurso, valor)?;
     if o.atual.as_deref() == Some(valor) {
         return Ok(());
     }
@@ -2397,28 +2336,6 @@ async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
     }
 }
 
-async fn aplicar_modelo_e_esforco_opcoes(
-    ag: &mut AgenteVivo,
-    sessao_acp: &str,
-    modelo: Option<&str>,
-    esforco: Option<&str>,
-) -> Result<(), Erro> {
-    // BF-13/BF-27: pré-valida ambos antes de enviar qualquer mudança ao agente.
-    if let Some(m) = modelo {
-        let _ = validar_opcao(ag, "modelo", m)?;
-    }
-    if let Some(e) = esforco {
-        let _ = validar_opcao(ag, "esforco", e)?;
-    }
-    if let Some(m) = modelo {
-        fixar_opcao(ag, sessao_acp, "modelo", m).await?;
-    }
-    if let Some(e) = esforco {
-        fixar_opcao(ag, sessao_acp, "esforco", e).await?;
-    }
-    Ok(())
-}
-
 /// Fixa modelo e esforço pedidos e confere que o modo continua o da sessão
 /// (M-78: a troca de modelo não pode mudar o modo).
 async fn fixar_modelo_e_esforco(
@@ -2428,7 +2345,12 @@ async fn fixar_modelo_e_esforco(
     esforco: Option<&str>,
     modo: &str,
 ) -> Result<(), Erro> {
-    aplicar_modelo_e_esforco_opcoes(ag, sessao_acp, modelo, esforco).await?;
+    if let Some(m) = modelo {
+        fixar_opcao(ag, sessao_acp, "modelo", m).await?;
+    }
+    if let Some(e) = esforco {
+        fixar_opcao(ag, sessao_acp, "esforco", e).await?;
+    }
     // Leo: no modo sem permissão do motor, o agente fica no modo base.
     let modo_ag = ag.entrada.modo_no_agente(modo).to_owned();
     if (modelo.is_some() || esforco.is_some())
@@ -2444,22 +2366,6 @@ async fn fixar_modelo_e_esforco(
         }
     }
     Ok(())
-}
-
-/// M-18, M-19, M-78: na partida/retomada fixa modelo e esforço ANTES do modo,
-/// evitando `config_option_update` atrasado de `setSessionMode` sobrescrever modelo/esforço.
-async fn fixar_modo_modelo_e_esforco_na_partida(
-    ag: &mut AgenteVivo,
-    sa: &acp::SessaoAgente,
-    classe: ClasseModo,
-    id_pedido: Option<&str>,
-    modelo: Option<&str>,
-    esforco: Option<&str>,
-) -> Result<Modo, Erro> {
-    let modo = validar_modo_pedido(ag, sa, classe, id_pedido)?;
-    aplicar_modelo_e_esforco_opcoes(ag, &sa.id, modelo, esforco).await?;
-    aplicar_modo_na_partida(ag, sa, &modo).await?;
-    Ok(modo)
 }
 
 /// Busca eventual metadado nativo de grupo de cota de um valor de opção de modelo no JSON cru.
@@ -2545,8 +2451,9 @@ fn opcoes_para_contrato(ag: &AgenteVivo) -> (Value, Vec<String>) {
     opcoes_para_contrato_de(&ag.entrada, &ag.opcoes)
 }
 
-fn validar_modo_pedido(
-    ag: &AgenteVivo,
+/// M-18, M-19, M-78: fixa o modo pedido antes de qualquer pedido.
+async fn fixar_modo(
+    ag: &mut AgenteVivo,
     sa: &acp::SessaoAgente,
     classe: ClasseModo,
     id_pedido: Option<&str>,
@@ -2576,49 +2483,17 @@ fn validar_modo_pedido(
             "O agente não oferece o modo pedido.",
         ));
     }
+    // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
+    if sa.modo_atual.as_deref() != Some(id.as_str())
+        && sa.modo_atual.as_deref() != Some(ag.entrada.modo_no_agente(&id))
+        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &id).await
+    {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_NAO_FIXADO,
+            "O agente não confirmou o modo pedido.",
+        ));
+    }
     Ok(Modo { classe, id })
-}
-
-async fn aplicar_modo_na_partida(
-    ag: &mut AgenteVivo,
-    sa: &acp::SessaoAgente,
-    modo: &Modo,
-) -> Result<(), Erro> {
-    let atual = acp::opcao_da_categoria(&ag.opcoes, "mode")
-        .and_then(|o| o.atual)
-        .or_else(|| sa.modo_atual.clone());
-    // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
-    if atual.as_deref() != Some(modo.id.as_str())
-        && atual.as_deref() != Some(ag.entrada.modo_no_agente(&modo.id))
-        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &modo.id).await
-    {
-        return Err(erro_ag(
-            contrato::AGENTE_MODO_NAO_FIXADO,
-            "O agente não confirmou o modo pedido.",
-        ));
-    }
-    Ok(())
-}
-
-/// M-18, M-19, M-78: fixa o modo pedido.
-async fn fixar_modo(
-    ag: &mut AgenteVivo,
-    sa: &acp::SessaoAgente,
-    classe: ClasseModo,
-    id_pedido: Option<&str>,
-) -> Result<Modo, Erro> {
-    let modo = validar_modo_pedido(ag, sa, classe, id_pedido)?;
-    // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
-    if sa.modo_atual.as_deref() != Some(modo.id.as_str())
-        && sa.modo_atual.as_deref() != Some(ag.entrada.modo_no_agente(&modo.id))
-        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &modo.id).await
-    {
-        return Err(erro_ag(
-            contrato::AGENTE_MODO_NAO_FIXADO,
-            "O agente não confirmou o modo pedido.",
-        ));
-    }
-    Ok(modo)
 }
 
 /// Pede ao agente o modo `modo`: `session/set_mode`, ou, quando o modo é
@@ -2893,14 +2768,13 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         e.detalhes = Some(json!({"motivo": m.isolamento.motivo()}));
         return Err(e);
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let Some(guarda_vaga) = m.reservar_vaga(&id) else {
+    if !m.ha_vaga("") {
         return Err(Erro::da_politica(
             contrato::POLITICA_TETO_SESSOES,
             "Teto de sessões acordadas (com o agente de pé) ao mesmo tempo.",
             "teto_sessoes_acordadas",
         ));
-    };
+    }
     let p = m.segredos.perfil(&perfil).ok_or_else(|| {
         erro_ag(
             contrato::PERFIL_NAO_ENCONTRADO,
@@ -2964,7 +2838,12 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
             "A tabela de agentes não tem um modo dessa classe para este agente.",
         ));
     }
-    let guarda_abertura = m.reservar_abertura_perfil(&perfil)?;
+    if m.perfil_em_manutencao(&perfil) {
+        return Err(Erro::novo(
+            contrato::PERFIL_EM_MANUTENCAO,
+            "O perfil está em manutenção (login, importação ou remoção em andamento).",
+        ));
+    }
     if let Err(e) = m.segredos.conferir_permissoes_raiz_perfil(&perfil) {
         m.emitir(vec![EventoNovo::novo(
             "erro",
@@ -3086,6 +2965,7 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         }
     }
     let [modelo, esforco] = pedidos_opcao;
+    let id = uuid::Uuid::new_v4().to_string();
     let mut d = DadosSessao {
         sessao: id.clone(),
         agente: agente.clone(),
@@ -3143,22 +3023,27 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
     let (mut ag, sa, ultimo_ev) = subir_agente(&m, &d, true)
         .await
         .map_err(|e| falhou(&m, e))?;
-    let modo = match fixar_modo_modelo_e_esforco_na_partida(
-        &mut ag,
-        &sa,
-        classe,
-        id_modo.as_deref(),
-        modelo.as_deref(),
-        esforco.as_deref(),
-    )
-    .await
-    {
+    let modo = match fixar_modo(&mut ag, &sa, classe, id_modo.as_deref()).await {
         Ok(x) => x,
         Err(e) => {
             ag.encerrar_definitivo(&m.pastas, &id).await;
             return Err(falhou(&m, e));
         }
     };
+    // Modelo e esforço pelas opções de configuração do ACP, antes do
+    // primeiro pedido, conferindo que o modo não mudou (M-78).
+    if let Err(e) = fixar_modelo_e_esforco(
+        &mut ag,
+        &sa.id,
+        modelo.as_deref(),
+        esforco.as_deref(),
+        &modo.id,
+    )
+    .await
+    {
+        ag.encerrar_definitivo(&m.pastas, &id).await;
+        return Err(falhou(&m, e));
+    }
     aguardar_mcp_antigravity_se_preciso(&d).await;
     d.modo = modo;
     d.sessao_acp = Some(sa.id.clone());
@@ -3223,7 +3108,7 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         ag.encerrar_definitivo(&m.pastas, &id).await;
         return Err(falhou(&m, e.para_contrato()));
     }
-    m.confirmar_vaga_perfil(guarda_vaga, Some(&d.perfil));
+    m.marcar_viva_perfil(&id, Some(&d.perfil));
     let mut res =
         json!({"sessao": id, "anuncio": anuncio, "modo": d.modo, "config_imposta": config_imposta});
     if let Some(x) = &d.modelo {
@@ -3233,7 +3118,6 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         res["esforco"] = json!(x);
     }
     let tx = iniciar_ator(m.clone(), d, Some(ag));
-    drop(guarda_abertura);
     if let Some(pp) = dados.get("primeiro_pedido").filter(|v| !v.is_null()) {
         let mut pd = pp.clone();
         pd["sessao"] = json!(id);
@@ -4276,12 +4160,9 @@ async fn construir_adotado(
         let mut mq = MaquinaTurnoReal::nova(m.cfg.turno_real);
         mq.restaurar_persistido(
             &d.turno_real,
-            perms.len(),
-            perguntas_vivas.len(),
             agora_i.into_std(),
             time::OffsetDateTime::now_utc(),
         );
-        d.turno_real = mq.exportar_persistido();
         Some(mq)
     } else {
         None
@@ -4925,9 +4806,8 @@ impl Sessao {
             }
             Msg::Fechar { r } => {
                 let res = self.fechar().await;
-                let fechou = res.is_ok();
                 let _ = r.send(res);
-                return fechou;
+                return true;
             }
             Msg::FilaEditar { dados, chave, r } => {
                 let res = self.fila_editar(&dados, chave);
@@ -4938,10 +4818,6 @@ impl Sessao {
                 let _ = r.send(res);
             }
             Msg::FilaSoltar { r } => {
-                let d_antes = self.d.clone();
-                let aviso_retido_antes = self.aviso_retido;
-                let aviso_vaga_antes = self.aviso_vaga;
-                let estava_erro_ou_interrompida = self.d.estado == "erro" || self.d.interrompida;
                 self.d.fila_parada = false;
                 self.d.motivo_espera = None;
                 self.aviso_retido = false;
@@ -4961,49 +4837,12 @@ impl Sessao {
                         None,
                         json!({"estado": destino, "motivo": "retomada_apos_limite"}),
                     ));
-                } else if estava_erro_ou_interrompida && self.d.fila.is_empty() {
-                    // BF-13/BF-27: fila.soltar em sessão erro/interrompida com fila vazia
-                    // limpa `interrompida` e acorda o agente (ou entra em `dormindo` por vaga).
-                    self.d.interrompida = false;
-                    if self.ag.is_some() {
-                        evs.extend(self.mudar_estado("livre"));
-                    }
                 }
                 let n = self.d.fila.len();
                 evs.push(self.ev_fila());
-                let res = match self.gravar_ou_desfazer(evs, |_| Ok(())) {
-                    Ok(()) => {
-                        if estava_erro_ou_interrompida
-                            && self.d.fila.is_empty()
-                            && self.ag.is_none()
-                        {
-                            if let Some(guarda_vaga) = self.m.reservar_vaga(&self.d.sessao) {
-                                let _ = self.acordar_com_vaga(guarda_vaga).await;
-                            } else {
-                                self.d.motivo_espera = Some("teto_sessoes".into());
-                                self.aviso_vaga = true;
-                                self.m.esperar_vaga(&self.d.sessao);
-                                let mut evs_vaga: Vec<EventoNovo> =
-                                    self.mudar_estado("dormindo").into_iter().collect();
-                                evs_vaga.push(self.ev_fila());
-                                evs_vaga.push(self.m.aviso(
-                                    Some(&self.d.sessao),
-                                    "nao_pode_acordar",
-                                    "A sessão não pode acordar agora: teto de sessões acordadas.",
-                                    json!({"posicao": 1, "detalhes": {"motivo": "teto_sessoes"}}),
-                                ));
-                                let _ = self.gravar(evs_vaga);
-                            }
-                        }
-                        Ok(json!({"situacao": "andando", "itens": n}))
-                    }
-                    Err(e) => {
-                        self.d = d_antes;
-                        self.aviso_retido = aviso_retido_antes;
-                        self.aviso_vaga = aviso_vaga_antes;
-                        Err(e)
-                    }
-                };
+                let res = self
+                    .gravar(evs)
+                    .map(|_| json!({"situacao": "andando", "itens": n}));
                 let _ = r.send(res);
             }
             Msg::Responder {
@@ -5012,7 +4851,7 @@ impl Sessao {
                 quem,
                 r,
             } => {
-                let res = self.responder(&pedido, &opcao, quem).await;
+                let res = self.responder(&pedido, &opcao, quem);
                 let _ = r.send(res);
             }
             Msg::ResponderPergunta { dados, r } => {
@@ -5078,6 +4917,9 @@ impl Sessao {
         }
         if self.m.arm.retencao().degrau >= 1 {
             return Some("eventos_retidos");
+        }
+        if self.ag.is_none() && !self.m.ha_vaga(&self.d.sessao) {
+            return Some("teto_sessoes");
         }
         None
     }
@@ -5265,7 +5107,7 @@ impl Sessao {
                 }
             });
             if let Some(turno_id) = turno_ativo
-                && let Some(ag) = self.ag.as_ref()
+                && self.ag.is_some()
                 && suporta_mid_turn
                 && self.perms.is_empty()
                 && item.modo.is_none()
@@ -5276,17 +5118,7 @@ impl Sessao {
                 if let Some(o) = meta.as_object_mut() {
                     o.insert("prioridade".into(), json!("entrar_ja"));
                 }
-                // BF-12: aguarda a confirmação nos 3 transportes antes de gravar/responder sucesso.
-                ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
-                    .await?;
-                // BF-31: mantém `situacao` dentro do conjunto fechado do contrato (`entregue_agora | na_fila`).
-                let r = json!({
-                    "situacao": "entregue_agora",
-                    "item": item.item,
-                    "turno": turno_id,
-                    "prioridade": "entrar_ja",
-                    "injetado": true,
-                });
+                let r = json!({"situacao": "injetado_no_turno", "item": item.item, "turno": turno_id, "prioridade": "entrar_ja"});
                 let ev = self.ev(
                     "sessao.info",
                     json!({"entrar_ja": {"item": item.item, "turno": turno_id, "origem": item.origem}}),
@@ -5296,6 +5128,9 @@ impl Sessao {
                     Some((k, rg)) => t.comando(k, rg),
                     None => Ok(()),
                 })?;
+                if let Some(ag) = &self.ag {
+                    ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta);
+                }
                 self.atividade = Instant::now();
                 return Ok(r);
             }
@@ -5610,30 +5445,8 @@ impl Sessao {
                 }
                 return;
             }
-            if self.ag.is_none() {
-                let Some(guarda_vaga) = self.m.reservar_vaga(&self.d.sessao) else {
-                    if self.d.motivo_espera.as_deref() != Some("teto_sessoes") {
-                        self.d.motivo_espera = Some("teto_sessoes".into());
-                        let mut evs = vec![self.ev_fila()];
-                        if !self.aviso_vaga {
-                            self.aviso_vaga = true;
-                            self.m.esperar_vaga(&self.d.sessao);
-                            evs.push(self.m.aviso(
-                                Some(&self.d.sessao),
-                                "nao_pode_acordar",
-                                "A sessão não pode acordar agora: teto de sessões acordadas.",
-                                json!({"posicao": 1, "detalhes": {"motivo": "teto_sessoes"}}),
-                            ));
-                        }
-                        let _ = self.gravar(evs);
-                    } else {
-                        self.m.esperar_vaga(&self.d.sessao);
-                    }
-                    return;
-                };
-                if !self.acordar_com_vaga(guarda_vaga).await {
-                    return;
-                }
+            if self.ag.is_none() && !self.acordar().await {
+                return;
             }
             if !self.perms.is_empty() {
                 return;
@@ -5689,9 +5502,8 @@ impl Sessao {
     }
 
     /// Acorda a sessão (M-24): sobe o agente e retoma a sessão no modo dela
-    /// (M-78), conferindo de novo a pasta e a política (M-12), mantendo a vaga
-    /// reservada por `GuardaVagaSessao` até a confirmação ou liberação em erro/cancelamento (BF-04).
-    async fn acordar_com_vaga(&mut self, guarda_vaga: crate::nucleo::GuardaVagaSessao) -> bool {
+    /// (M-78), conferindo de novo a pasta e a política (M-12).
+    async fn acordar(&mut self) -> bool {
         // P-22: na retomada ou na recarga, a sessão volta ao modo de antes do
         // "permitir sempre", não ao que ele ligou.
         let mut evs_modo = Vec::new();
@@ -5727,17 +5539,28 @@ impl Sessao {
                 Ok(()) => match subir_agente(&self.m, &self.d, false).await {
                     Err(e) => Err(e),
                     Ok((mut ag, sa, ultimo_ev)) => {
-                        match fixar_modo_modelo_e_esforco_na_partida(
+                        let r = match fixar_modo(
                             &mut ag,
                             &sa,
                             self.d.modo.classe,
                             Some(&self.d.modo.id),
-                            self.d.modelo.as_deref(),
-                            self.d.esforco.as_deref(),
                         )
                         .await
                         {
                             Ok(_) => {
+                                fixar_modelo_e_esforco(
+                                    &mut ag,
+                                    &sa.id,
+                                    self.d.modelo.as_deref(),
+                                    self.d.esforco.as_deref(),
+                                    &self.d.modo.id,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match r {
+                            Ok(()) => {
                                 aguardar_mcp_antigravity_se_preciso(&self.d).await;
                                 Ok((ag, ultimo_ev))
                             }
@@ -5768,7 +5591,7 @@ impl Sessao {
                 .then(|| Instant::now() + uso::INTERVALO_LEITURA_USO);
                 self.ag = Some(ag);
                 self.m
-                    .confirmar_vaga_perfil(guarda_vaga, Some(&self.d.perfil));
+                    .marcar_viva_perfil(&self.d.sessao, Some(&self.d.perfil));
                 self.d.interrompida = false;
                 self.atividade = Instant::now();
                 let mut evs = evs_modo;
@@ -5919,13 +5742,13 @@ impl Sessao {
         self.d.modo_antes_do_sempre = None;
         let ev = self.ev("sessao.info", json!({"modo": novo, "quem_mudou": quem}));
         self.gravar(vec![ev])?;
-        self.aprovar_pendentes_sem_permissao().await;
+        self.aprovar_pendentes_sem_permissao();
         Ok(novo)
     }
 
     /// Leo: ao entrar no modo sem permissão, os pedidos que esperavam uma pessoa são
     /// aprovados pelo motor, como os que chegarem depois (`nova_permissao`).
-    async fn aprovar_pendentes_sem_permissao(&mut self) {
+    fn aprovar_pendentes_sem_permissao(&mut self) {
         if self.d.modo.classe != ClasseModo::SemPermissao
             || !self.m.politica().modo_permitido(ClasseModo::SemPermissao)
         {
@@ -5938,7 +5761,7 @@ impl Sessao {
             .filter_map(|(k, p)| opcao_de_permitir(&p.opcoes).map(|(o, _)| (k.clone(), o)))
             .collect();
         for (pedido, opcao) in alvos {
-            let _ = self.responder(&pedido, &opcao, json!("motor")).await;
+            let _ = self.responder(&pedido, &opcao, json!("motor"));
         }
     }
 
@@ -5954,13 +5777,6 @@ impl Sessao {
         let md = d.get("modo").filter(|v| !v.is_null());
         if md.is_none() && pedidos.is_empty() {
             return Err(campo("/modo"));
-        }
-        // BF-13/BF-27: pré-valida `modelo` e `esforco` antes de aplicar qualquer alteração
-        // ao agente (inclusive `modo` ou `modelo` antes de um `esforco` inválido).
-        if let Some(ag) = self.ag.as_ref() {
-            for (c, v) in &pedidos {
-                let _ = validar_opcao(ag, c, v)?;
-            }
         }
         if let Some(md) = md {
             self.trocar_modo_pedido(md, "servidor").await?;
@@ -6042,28 +5858,25 @@ impl Sessao {
             ));
         }
         if self.em_turno_real()
-            || self.segundo_plano_interno_ativo()
             || self.d.estado == "rodando"
             || self.d.estado == "esperando_permissao"
         {
             let mut e = Erro::novo(
                 contrato::SESSAO_EM_TURNO,
-                if self.segundo_plano_interno_ativo() && !self.em_turno_real() {
-                    "Não é possível trocar de perfil com ferramenta em segundo plano em andamento; aguarde concluir ou pare a sessão."
-                } else {
-                    "Não é possível trocar de perfil com um turno em andamento; aguarde ou pare o turno."
-                },
+                "Não é possível trocar de perfil com um turno em andamento; aguarde ou pare o turno.",
             );
-            e.detalhes = Some(json!({
-                "estado": self.d.estado,
-                "segundo_plano_interno": self.segundo_plano_interno_ativo(),
-            }));
+            e.detalhes = Some(json!({ "estado": self.d.estado }));
             return Err(e);
         }
         let pol = self.m.politica();
         pol.exigir_valida()?;
         let novo_nome = texto(d, "perfil")?;
-        let _guarda_abertura = self.m.reservar_abertura_perfil(novo_nome)?;
+        if self.m.perfil_em_manutencao(novo_nome) {
+            return Err(Erro::novo(
+                contrato::PERFIL_EM_MANUTENCAO,
+                "O perfil escolhido está em manutenção (login, importação ou remoção em andamento).",
+            ));
+        }
         let Some(p) = self.m.segredos.perfil(novo_nome) else {
             return Err(Erro::novo(
                 contrato::PERFIL_NAO_ENCONTRADO,
@@ -6236,17 +6049,21 @@ impl Sessao {
     /// do processo que chegou a subir é encerrada.
     async fn subir_no_modo_da_sessao(&self) -> Result<(AgenteVivo, u64), Erro> {
         let (mut ag, sa, ultimo_ev) = subir_agente(&self.m, &self.d, false).await?;
-        match fixar_modo_modelo_e_esforco_na_partida(
-            &mut ag,
-            &sa,
-            self.d.modo.classe,
-            Some(&self.d.modo.id),
-            self.d.modelo.as_deref(),
-            self.d.esforco.as_deref(),
-        )
-        .await
-        {
+        let r = match fixar_modo(&mut ag, &sa, self.d.modo.classe, Some(&self.d.modo.id)).await {
             Ok(_) => {
+                fixar_modelo_e_esforco(
+                    &mut ag,
+                    &sa.id,
+                    self.d.modelo.as_deref(),
+                    self.d.esforco.as_deref(),
+                    &self.d.modo.id,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => {
                 aguardar_mcp_antigravity_se_preciso(&self.d).await;
                 Ok((ag, ultimo_ev))
             }
@@ -6288,9 +6105,9 @@ impl Sessao {
             if d.get("acordar").and_then(Value::as_bool) == Some(true)
                 && self.d.estado == "dormindo"
                 && self.ag.is_none()
-                && let Some(guarda_vaga) = self.m.reservar_vaga(&self.d.sessao)
+                && self.m.ha_vaga(&self.d.sessao)
             {
-                acordou = self.acordar_com_vaga(guarda_vaga).await;
+                acordou = self.acordar().await;
             }
             Ok(json!({
                 "observando": true,
@@ -6707,36 +6524,20 @@ impl Sessao {
     }
 
     async fn fechar(&mut self) -> Resultado {
-        let d_antes = self.d.clone();
-        let mut evs = Vec::new();
-        let mut regs_ped: Vec<(String, Value)> = Vec::new();
-        let mut regs_perg: Vec<(String, Value)> = Vec::new();
-        let turno_id = self.turno.as_ref().map(|t| t.id.clone());
-
-        for pid in self.perms.keys() {
-            evs.push(EventoNovo::novo(
-                "permissao.encerrada",
-                Some(&self.d.sessao),
-                turno_id.as_deref(),
-                json!({"pedido": pid, "motivo": "turno_cancelado", "quem": "motor"}),
-            ));
-            if let Ok(Some(mut p)) = self.m.arm.pedido(pid) {
-                p["estado"] = json!("turno_cancelado");
-                regs_ped.push((pid.clone(), p));
-            }
+        if let Some(t) = self.turno.as_mut() {
+            t.cancelado = true;
         }
-        for (qid, q) in &self.perguntas {
-            evs.push(EventoNovo::novo(
-                "pergunta.respondida",
-                Some(&self.d.sessao),
-                q.turno.as_deref(),
-                json!({"pergunta": qid, "motivo": "sessao_fechada", "quem": "motor"}),
-            ));
-            if let Ok(Some(mut reg)) = self.m.arm.pergunta(qid) {
-                reg["estado"] = json!("sessao_fechada");
-                regs_perg.push((qid.clone(), reg));
-            }
-        }
+        let lista: Vec<(String, &str)> = self
+            .perms
+            .drain()
+            .map(|(k, _)| (k, "turno_cancelado"))
+            .collect();
+        self.encerrar_pedidos(lista, None);
+        let perg_ids: Vec<String> = self.perguntas.keys().cloned().collect();
+        self.encerrar_perguntas(perg_ids, "sessao_fechada");
+        self.segundo_plano_ate = None;
+        self.segundo_plano_inicio = None;
+        self.m.marcar_segundo_plano(&self.d.sessao, false);
         if let Some(sp) = self.d.segundo_plano.as_mut() {
             sp.ativo = false;
             sp.expira_em = None;
@@ -6747,73 +6548,37 @@ impl Sessao {
             sp.expira_em = None;
             sp.expira_ms = 0;
         }
-        self.d.turno_real = EstadoPersistidoTurno::default();
-        if let Some(ref tid) = turno_id {
-            evs.push(EventoNovo::novo(
-                "turno.fim",
-                Some(&self.d.sessao),
-                Some(tid),
-                json!({"turno": tid, "motivo": "cancelado"}),
-            ));
-        }
-        self.d.turno = None;
-        self.d.turno_prompt = None;
-        self.d.hibernada_em = None;
-        self.d.pid = None;
-        self.d.host_ns = None;
-        self.d.pid_anfitriao = None;
-        self.d.ultimo_ev_host = 0;
-        evs.extend(self.mudar_estado("fechada"));
-
-        // BF-13/BF-27: persiste de forma durável ANTES de derrubar o agente ou encerrar o ator.
-        if let Err(e) = self.gravar_ou_desfazer(evs, |t| {
-            for (pid, p) in &regs_ped {
-                t.pedido(pid, p)?;
-            }
-            for (qid, q) in &regs_perg {
-                t.pergunta(qid, q)?;
-            }
-            Ok(())
-        }) {
-            self.d = d_antes;
-            return Err(e);
-        }
-
-        if let Some(t) = self.turno.as_mut() {
-            t.cancelado = true;
-        }
-        let perms_drain: Vec<(String, IdPermissao)> =
-            self.perms.drain().map(|(k, p)| (k, p.id_rpc)).collect();
-        if let Some(ag) = &self.ag {
-            for (pid, id_rpc) in perms_drain {
-                ag.permissao_cancelada(
-                    &id_rpc,
-                    Some(json!({"pedido": pid, "motivo": "turno_cancelado", "quem": "motor"})),
-                );
-            }
-        }
-        self.perguntas.clear();
-        self.segundo_plano_ate = None;
-        self.segundo_plano_inicio = None;
-        self.m.marcar_segundo_plano(&self.d.sessao, false);
         if let Some(ref mut mq) = self.maquina {
             let _ = mq.ao_agente_morrer();
+            self.sincronizar_estado_maquina();
         }
         for p in self.parar_segundo_plano.drain(..) {
             let _ = p.send(Ok(
                 json!({"situacao": "sem_turno", "itens_na_fila": self.d.fila.len()}),
             ));
         }
-        if let Some(t) = self.turno.take() {
-            for p in t.parar {
-                let _ = p.send(Ok(json!({"situacao": "cancelado", "turno": t.id, "itens_na_fila": self.d.fila.len()})));
-            }
-        }
-        self.observada_ate = None;
         self.derrubar_agente().await;
         log_sessao::limpar_log_sessao(&self.m.pastas.dados, &self.d.sessao);
         // Revisão 8: os anexos que a pessoa enviou somem com a sessão.
         crate::anexos::limpar_sessao(Path::new(&self.d.pasta), &self.d.sessao);
+        let mut evs = Vec::new();
+        if let Some(t) = self.turno.take() {
+            evs.push(EventoNovo::novo(
+                "turno.fim",
+                Some(&self.d.sessao),
+                Some(&t.id),
+                json!({"turno": t.id, "motivo": "cancelado"}),
+            ));
+            for p in t.parar {
+                let _ = p.send(Ok(json!({"situacao": "cancelado", "turno": t.id, "itens_na_fila": self.d.fila.len()})));
+            }
+        }
+        self.d.turno = None;
+        self.d.turno_prompt = None;
+        self.d.hibernada_em = None;
+        self.observada_ate = None;
+        evs.extend(self.mudar_estado("fechada"));
+        self.gravar(evs)?;
         revogar_credenciais(&self.m, &self.d.sessao);
         crate::ponte::parar(&self.m, &self.d.sessao);
         Ok(json!({"situacao": "fechada"}))
@@ -6846,13 +6611,12 @@ impl Sessao {
                 "Item não está na fila.",
             ));
         };
-        let texto_anterior = self.d.fila[i].texto.clone();
         self.d.fila[i].texto = self
             .m
             .mascara
             .texto(novo)
             .unwrap_or_else(|| novo.to_owned());
-        let v = serde_json::to_value(&self.d).unwrap_or(Value::Null);
+        let v = serde_json::to_value(&self.d).expect("serializa");
         let it = fila_para_contrato(&v)["itens"][i].clone();
         let r = json!({"item": it});
         let conteudo = chave
@@ -6861,13 +6625,10 @@ impl Sessao {
             .map(|x| x.conteudo);
         let reg = Self::reg_resultado(chave.as_deref(), "fila.editar", conteudo, &r);
         let ev = self.ev_fila();
-        if let Err(e) = self.gravar_ou_desfazer(vec![ev], |t| match &reg {
+        self.gravar_com(vec![ev], |t| match &reg {
             Some((k, rg)) => t.comando(k, rg),
             None => Ok(()),
-        }) {
-            self.d.fila[i].texto = texto_anterior;
-            return Err(e);
-        }
+        })?;
         Ok(r)
     }
 
@@ -6879,7 +6640,7 @@ impl Sessao {
                 "Item não está na fila.",
             ));
         };
-        let item_removido = self.d.fila.remove(i);
+        self.d.fila.remove(i);
         let r = json!({"tirado": item});
         let conteudo = chave
             .as_deref()
@@ -6887,17 +6648,14 @@ impl Sessao {
             .map(|x| x.conteudo);
         let reg = Self::reg_resultado(chave.as_deref(), "fila.tirar", conteudo, &r);
         let ev = self.ev_fila();
-        if let Err(e) = self.gravar_ou_desfazer(vec![ev], |t| match &reg {
+        self.gravar_com(vec![ev], |t| match &reg {
             Some((k, rg)) => t.comando(k, rg),
             None => Ok(()),
-        }) {
-            self.d.fila.insert(i, item_removido);
-            return Err(e);
-        }
+        })?;
         Ok(r)
     }
 
-    async fn responder(&mut self, pedido: &str, opcao: &str, quem: Value) -> Resultado {
+    fn responder(&mut self, pedido: &str, opcao: &str, quem: Value) -> Resultado {
         let Some(p) = self.perms.remove(pedido) else {
             let motivo = match self
                 .m
@@ -6942,24 +6700,11 @@ impl Sessao {
             }
         }
         let tipo_nome = tipo.map(TipoOpcao::no_contrato);
-        // BF-13/BF-27: aguarda o retorno do anfitrião/transporte ANTES de gravar `respondida`.
-        match ag
-            .responder_permissao(
-                &p.id_rpc,
-                opcao,
-                Some(json!({"pedido": pedido, "motivo": "respondida", "opcao": opcao, "tipo_opcao": tipo_nome, "quem": quem})),
-            )
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(motivo)) => {
-                return Ok(json!({"situacao": "sem_efeito", "motivo": motivo}));
-            }
-            Err(e) => {
-                self.perms.insert(pedido.to_owned(), p);
-                return Err(e);
-            }
-        }
+        ag.responder_permissao(
+            &p.id_rpc,
+            opcao,
+            Some(json!({"pedido": pedido, "motivo": "respondida", "opcao": opcao, "tipo_opcao": tipo_nome, "quem": quem})),
+        );
         match tipo {
             Some(TipoOpcao::NegarUmaVez) | Some(TipoOpcao::NegarSempre) => {
                 self.negadas.insert(p.chamada.clone());
@@ -8331,33 +8076,13 @@ impl Sessao {
                 "quem": "motor",
                 "regra": REGRA_SEM_PERMISSAO,
             });
-            let resp_ag = ag
-                .responder_permissao(&id, &opcao_id, Some(d.clone()))
-                .await;
-            match resp_ag {
-                Ok(None) => {
-                    if let Some(ref mut mq) = self.maquina {
-                        mq.ao_interacao_encerrada(false, std::time::Instant::now());
-                    }
-                    reg["estado"] = json!("respondida");
-                    reg["regra"] = json!(REGRA_SEM_PERMISSAO);
-                    evs.push(self.ev("permissao.encerrada", d));
-                }
-                Ok(Some("ja_respondida")) => {}
-                Ok(Some(_)) | Err(_) => {
-                    self.perms.insert(
-                        pedido.clone(),
-                        PermViva {
-                            id_rpc: id,
-                            chamada,
-                            opcoes,
-                            vence: Instant::now() + prazo,
-                            tipo,
-                        },
-                    );
-                    evs.extend(self.mudar_estado("esperando_permissao"));
-                }
+            ag.responder_permissao(&id, &opcao_id, Some(d.clone()));
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
             }
+            reg["estado"] = json!("respondida");
+            reg["regra"] = json!(REGRA_SEM_PERMISSAO);
+            evs.push(self.ev("permissao.encerrada", d));
         } else if t.pedidos > self.m.cfg.teto_pedidos_por_turno {
             // M-75: nega pelo teto e avisa.
             let negar = opcoes
@@ -8369,9 +8094,7 @@ impl Sessao {
                 d["tipo_opcao"] = json!("negar_uma_vez");
             }
             match negar {
-                Some(o) => {
-                    let _ = ag.responder_permissao(&id, &o.id, Some(d.clone())).await;
-                }
+                Some(o) => ag.responder_permissao(&id, &o.id, Some(d.clone())),
                 None => ag.permissao_cancelada(&id, Some(d.clone())),
             }
             self.negadas.insert(chamada);
@@ -8410,48 +8133,28 @@ impl Sessao {
                 "quem": "motor",
                 "regra": REGRA_MEMORIA_CLAUDE,
             });
-            let resp_ag = ag
-                .responder_permissao(&id, &opcao_id, Some(d.clone()))
-                .await;
-            match resp_ag {
-                Ok(None) => {
-                    if let Some(ref mut mq) = self.maquina {
-                        mq.ao_interacao_encerrada(false, std::time::Instant::now());
-                    }
-                    reg["estado"] = json!("respondida");
-                    reg["regra"] = json!(REGRA_MEMORIA_CLAUDE);
-                    reg["caminhos_canonicos"] = json!(caminhos_str);
-                    evs.push(self.ev("permissao.encerrada", d));
-                    evs.push(self.m.aviso(
-                        Some(&self.d.sessao),
-                        "outro",
-                        "Escrita na memória do Claude auto-aprovada dentro da cerca canônica.",
-                        json!({
-                            "detalhes": {
-                                "codigo": REGRA_MEMORIA_CLAUDE,
-                                "pedido": pedido,
-                                "turno": turno,
-                                "chamada": chamada,
-                                "caminhos": caminhos_str,
-                            }
-                        }),
-                    ));
-                }
-                Ok(Some("ja_respondida")) => {}
-                Ok(Some(_)) | Err(_) => {
-                    self.perms.insert(
-                        pedido.clone(),
-                        PermViva {
-                            id_rpc: id,
-                            chamada,
-                            opcoes,
-                            vence: Instant::now() + prazo,
-                            tipo,
-                        },
-                    );
-                    evs.extend(self.mudar_estado("esperando_permissao"));
-                }
+            ag.responder_permissao(&id, &opcao_id, Some(d.clone()));
+            if let Some(ref mut mq) = self.maquina {
+                mq.ao_interacao_encerrada(false, std::time::Instant::now());
             }
+            reg["estado"] = json!("respondida");
+            reg["regra"] = json!(REGRA_MEMORIA_CLAUDE);
+            reg["caminhos_canonicos"] = json!(caminhos_str);
+            evs.push(self.ev("permissao.encerrada", d));
+            evs.push(self.m.aviso(
+                Some(&self.d.sessao),
+                "outro",
+                "Escrita na memória do Claude auto-aprovada dentro da cerca canônica.",
+                json!({
+                    "detalhes": {
+                        "codigo": REGRA_MEMORIA_CLAUDE,
+                        "pedido": pedido,
+                        "turno": turno,
+                        "chamada": chamada,
+                        "caminhos": caminhos_str,
+                    }
+                }),
+            ));
         } else {
             self.perms.insert(
                 pedido.clone(),
@@ -8503,9 +8206,7 @@ impl Sessao {
                     meta["tipo_opcao"] = json!("negar_uma_vez");
                 }
                 match &negar {
-                    Some(o) => {
-                        let _ = ag.responder_permissao(&p.id_rpc, &o.id, Some(meta)).await;
-                    }
+                    Some(o) => ag.responder_permissao(&p.id_rpc, &o.id, Some(meta)),
                     None => ag.permissao_cancelada(&p.id_rpc, Some(meta)),
                 }
             }
@@ -8593,6 +8294,7 @@ impl Sessao {
         if self.ag.is_none() || self.m.saindo() {
             return;
         }
+        let morto_por_nos = motivo.is_some();
         if let Some(ref mut mq) = self.maquina {
             let _ = mq.ao_agente_morrer();
         }
@@ -8644,10 +8346,9 @@ impl Sessao {
         evs.extend(self.mudar_estado("erro"));
         evs.push(self.ev_fila());
         let _ = self.gravar(evs);
-        // BF-03: sempre revoga credenciais, para pontes e limpa o mapa da sessão quando
-        // o agente morre (inclusive quando `motivo = Some(...)`).
-        revogar_credenciais(&self.m, &self.d.sessao);
-        crate::ponte::parar(&self.m, &self.d.sessao);
+        if !morto_por_nos {
+            revogar_credenciais(&self.m, &self.d.sessao);
+        }
     }
 
     async fn fim_do_turno(&mut self, r: Result<Value, ErroTurnoRpc>) {
@@ -9210,11 +8911,10 @@ impl Sessao {
         let mut evs = Vec::new();
         // M-74: chamada negada que avança.
         let avancou = matches!(f.estado, Some("rodando") | Some("concluida"))
-            || (!matches!(f.estado, Some("falhou") | Some("pendente"))
-                && f.conteudo
-                    .iter()
-                    .flatten()
-                    .any(|c| matches!(c, Conteudo::Diff { .. }) && !f.nova));
+            || f.conteudo
+                .iter()
+                .flatten()
+                .any(|c| matches!(c, Conteudo::Diff { .. }) && !f.nova);
         let negada_avancou = self.negadas.contains(&f.chamada)
             && avancou
             && self.turno.as_ref().is_some_and(|t| !t.cancelado);
@@ -9746,7 +9446,7 @@ mod testes {
         let (extras_auto, com_bypass_auto) = montar_argumentos_extras_sessao(
             ag,
             &subpasta,
-            std::slice::from_ref(&raiz_pol),
+            &[raiz_pol.clone()],
             ClasseModo::Automatico,
             true,
         );
@@ -9760,7 +9460,7 @@ mod testes {
         let (extras_bloq, com_bypass_bloq) = montar_argumentos_extras_sessao(
             ag,
             &subpasta,
-            std::slice::from_ref(&raiz_pol),
+            &[raiz_pol.clone()],
             ClasseModo::SemPermissao,
             false,
         );
@@ -9774,7 +9474,7 @@ mod testes {
         let (extras_raiz, com_bypass_raiz) = montar_argumentos_extras_sessao(
             ag,
             &raiz_pol,
-            std::slice::from_ref(&raiz_pol),
+            &[raiz_pol.clone()],
             ClasseModo::Automatico,
             true,
         );
@@ -9857,432 +9557,5 @@ mod testes {
         ));
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    type PendentesHostTeste =
-        Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, acp::ErroRpc>>>>>;
-
-    fn agente_anfitriao_teste(
-        m: &Motor,
-    ) -> (
-        AgenteVivo,
-        mpsc::UnboundedReceiver<String>,
-        PendentesHostTeste,
-    ) {
-        let (cliente, rx_cli, pendentes) = anfitriao::ClienteAnfitriao::de_teste();
-        let (_tx_ev, rx_ev) = mpsc::unbounded_channel();
-        let mut entrada = m.tabela.agentes[0].clone();
-        entrada.capacidades.injecao_no_turno = true;
-        let ag = AgenteVivo {
-            transporte: TransporteAgente::Anfitriao {
-                cliente,
-                rx: rx_ev,
-                pid_anfitriao: -1,
-                host_ns: "0123456789abcdef0123456789abcdef".into(),
-            },
-            pid: -1,
-            anuncio: acp::Anuncio {
-                protocolo: 1,
-                agente: json!({"name": "teste", "version": "1.0"}),
-                capacidades: json!({}),
-                metodos_autenticacao: json!([]),
-                carrega_sessao: false,
-                retoma_sessao: false,
-                instrucoes: false,
-                resultado: json!({}),
-            },
-            entrada,
-            modos: vec![acp::Modo {
-                id: "default".into(),
-                nome: "default".into(),
-                descricao: None,
-            }],
-            opcoes: json!([
-                {
-                    "id": "model",
-                    "name": "Modelo",
-                    "type": "select",
-                    "category": "model",
-                    "currentValue": "m1",
-                    "options": [
-                        {"value": "m1", "name": "M1"},
-                        {"value": "m2", "name": "M2"}
-                    ]
-                },
-                {
-                    "id": "effort",
-                    "name": "Esforço",
-                    "type": "select",
-                    "category": "thought_level",
-                    "currentValue": "baixo",
-                    "options": [
-                        {"value": "baixo", "name": "Baixo"},
-                        {"value": "alto", "name": "Alto"}
-                    ]
-                }
-            ]),
-            modo_inicial: Some("default".into()),
-            modo_por_opcao: None,
-            com_flag_sem_permissao: false,
-            log_sessao: None,
-            _repasse: None,
-        };
-        (ag, rx_cli, pendentes)
-    }
-
-    #[tokio::test]
-    async fn bf02_trocar_perfil_recusa_com_segundo_plano_interno_ativo() {
-        let (raiz, m) = motor_de_teste("bf02");
-        let mut s = sessao_de_teste(m.clone());
-        s.d.estado = "livre".into();
-        s.d.segundo_plano_interno = Some(contrato::EstadoSegundoPlano {
-            ativo: true,
-            iniciado_em: Some(hora_agora()),
-            expira_em: None,
-            iniciado_ms: agora_ms(),
-            expira_ms: agora_ms() + 60_000,
-            teto_s: contrato::TETO_SEGUNDO_PLANO_SEGS,
-            motivo: Some("comando_promovido".into()),
-            origem: Some("motor".into()),
-        });
-        let err = s.trocar_perfil(&json!({"perfil": "p2"})).await.unwrap_err();
-        assert_eq!(err.codigo, contrato::SESSAO_EM_TURNO.codigo);
-        assert_eq!(
-            err.detalhes
-                .as_ref()
-                .and_then(|d| d["segundo_plano_interno"].as_bool()),
-            Some(true)
-        );
-        drop(s);
-        drop(m);
-        let _ = std::fs::remove_dir_all(raiz);
-    }
-
-    #[tokio::test]
-    async fn bf03_agente_caiu_com_motivo_revoga_credenciais_e_para_pontes() {
-        let (raiz, m) = motor_de_teste("bf03");
-        let mut s = sessao_de_teste(m.clone());
-        let (ag, rx_cli, _pend) = agente_anfitriao_teste(&m);
-        drop(rx_cli);
-        s.ag = Some(ag);
-        s.d.estado = "livre".into();
-        m.marcar_viva_perfil(&s.d.sessao, Some(&s.d.perfil));
-        m.credenciais.lock().unwrap().insert(
-            (s.d.sessao.clone(), "srv".into()),
-            CredFerramentas {
-                valor: "seg".into(),
-                id: "cid-1".into(),
-                url: "https://localhost/mcp".into(),
-                ferramentas: vec!["f1".into()],
-                expira_ms: agora_ms() + 60_000,
-            },
-        );
-
-        s.agente_caiu(Some((contrato::AGENTE_MORREU, "encerrado pelo M-74")))
-            .await;
-
-        assert!(s.ag.is_none());
-        assert_eq!(s.d.estado, "erro");
-        assert!(
-            m.credenciais.lock().unwrap().is_empty(),
-            "credenciais da sessão devem ser limpas mesmo quando motivo = Some"
-        );
-        drop(s);
-        drop(m);
-        let _ = std::fs::remove_dir_all(raiz);
-    }
-
-    #[tokio::test]
-    async fn bf12_e_bf31_entrar_ja_aguarda_confirmacao_e_alinha_situacao() {
-        let (raiz, m) = motor_de_teste("bf12-bf31");
-        let mut s = sessao_de_teste(m.clone());
-        let (ag, mut rx_cli, pendentes) = agente_anfitriao_teste(&m);
-        s.ag = Some(ag);
-        s.d.estado = "rodando".into();
-        s.d.sessao_acp = Some("acp-1".into());
-        s.d.turno = Some("t-1".into());
-        s.turno = Some(TurnoVivo {
-            id: "t-1".into(),
-            resposta: None,
-            pedidos: 0,
-            aviso_teto: false,
-            cancelado: false,
-            parar: Vec::new(),
-        });
-
-        // 1. Falha de confirmação no transporte -> retorna erro e não emite sessao.info.
-        let p_recusa = pendentes.clone();
-        let h_recusa = tokio::spawn(async move {
-            let txt = rx_cli.recv().await.unwrap();
-            let v: Value = serde_json::from_str(&txt).unwrap();
-            let req_id = v["req_id"].as_u64().unwrap();
-            let tx = p_recusa.lock().unwrap().remove(&req_id).unwrap();
-            let _ = tx.send(Err(acp::ErroRpc {
-                codigo: -32002,
-                mensagem: "ocupado".into(),
-            }));
-            rx_cli
-        });
-        let err = s
-            .enviar(
-                json!({"texto": "urgente", "origem": "pessoa", "prioridade": "entrar_ja"}),
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.codigo, contrato::AGENTE_MORREU.codigo);
-        let mut rx_cli = h_recusa.await.unwrap();
-        assert!(s.retidos_disco.is_empty());
-
-        // 2. Aceite no transporte -> retorna `situacao: "entregue_agora"` (conjunto fechado do contrato).
-        let p_ok = pendentes.clone();
-        let h_ok = tokio::spawn(async move {
-            let txt = rx_cli.recv().await.unwrap();
-            let v: Value = serde_json::from_str(&txt).unwrap();
-            let req_id = v["req_id"].as_u64().unwrap();
-            let tx = p_ok.lock().unwrap().remove(&req_id).unwrap();
-            let _ = tx.send(Ok(json!({"stopReason": "end_turn"})));
-            rx_cli
-        });
-        let res = s
-            .enviar(
-                json!({"texto": "urgente-ok", "origem": "pessoa", "prioridade": "entrar_ja"}),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(res["situacao"], "entregue_agora");
-        assert_eq!(res["turno"], "t-1");
-        assert_eq!(res["prioridade"], "entrar_ja");
-        assert_eq!(res["injetado"], true);
-        let _rx_cli = h_ok.await.unwrap();
-
-        drop(s);
-        drop(m);
-        let _ = std::fs::remove_dir_all(raiz);
-    }
-
-    #[tokio::test]
-    async fn bf13_bf27_fila_editar_tirar_fechar_soltar_definir_e_responder() {
-        let (raiz, m) = motor_de_teste("bf13-27");
-        let mut s = sessao_de_teste(m.clone());
-        let (ag, mut rx_cli, pendentes) = agente_anfitriao_teste(&m);
-        s.ag = Some(ag);
-        s.d.estado = "livre".into();
-        s.d.sessao_acp = Some("acp-1".into());
-        s.d.modelo = Some("m1".into());
-        s.d.esforco = Some("baixo".into());
-        s.d.fila = vec![
-            ItemFila {
-                item: "i-1".into(),
-                texto: "orig-1".into(),
-                anexos: json!([]),
-                origem: "pessoa".into(),
-                criado_em: hora_agora(),
-                modo: None,
-                prioridade: contrato::PrioridadeEnvio::Normal,
-            },
-            ItemFila {
-                item: "i-2".into(),
-                texto: "orig-2".into(),
-                anexos: json!([]),
-                origem: "pessoa".into(),
-                criado_em: hora_agora(),
-                modo: None,
-                prioridade: contrato::PrioridadeEnvio::Normal,
-            },
-        ];
-
-        // 1. `sessao.definir`: esforço inválido bloqueia antes de enviar `modelo` ao agente.
-        let err_def = s
-            .definir(&json!({"modelo": "m2", "esforco": "inexistente"}))
-            .await
-            .unwrap_err();
-        assert_eq!(err_def.codigo, contrato::AGENTE_OPCAO_INDISPONIVEL.codigo);
-        assert!(
-            rx_cli.try_recv().is_err(),
-            "não pode enviar troca de modelo ao agente quando esforço é inválido"
-        );
-        assert_eq!(s.d.modelo.as_deref(), Some("m1"));
-
-        // 2. `fila.editar` e `fila.tirar`: falhou gravação -> desfaz em memória sem reter fila.mudou.
-        m.arm.falhar_escritas.store(true, Ordering::SeqCst);
-        assert!(
-            s.fila_editar(&json!({"item": "i-1", "texto": "alterado"}), None)
-                .is_err()
-        );
-        assert_eq!(s.d.fila[0].texto, "orig-1");
-        assert!(s.retidos_disco.is_empty());
-
-        assert!(s.fila_tirar(&json!({"item": "i-1"}), None).is_err());
-        assert_eq!(s.d.fila.len(), 2);
-        assert_eq!(s.d.fila[0].item, "i-1");
-        assert!(s.retidos_disco.is_empty());
-
-        // 3. `sessao.fechar`: se gravação falhar, mantém agente vivo e sinaliza não sair do loop.
-        let (rtx, rrx) = oneshot::channel();
-        let encerrar_ator = s.tratar_msg(Msg::Fechar { r: rtx }).await;
-        assert!(!encerrar_ator, "ator deve continuar vivo se fechar falhou");
-        assert!(rrx.await.unwrap().is_err());
-        assert!(s.ag.is_some());
-        assert_eq!(s.d.estado, "livre");
-
-        // 4. `responder_permissao`: aguarda retorno do anfitrião antes de gravar `respondida`.
-        m.arm.falhar_escritas.store(false, Ordering::SeqCst);
-        m.arm.reabrir().unwrap();
-        let pedido_ini =
-            json!({"pedido": "p-1", "sessao": "s-teste", "turno": "t-1", "estado": "pendente"});
-        s.gravar_com(Vec::new(), |t| t.pedido("p-1", &pedido_ini))
-            .unwrap();
-        s.perms.insert(
-            "p-1".into(),
-            PermViva {
-                id_rpc: IdPermissao::Anfitriao("ns:1".into()),
-                chamada: "bash".into(),
-                opcoes: vec![acp::Opcao {
-                    id: "allow".into(),
-                    nome: "Permitir".into(),
-                    tipo: Some(TipoOpcao::PermitirUmaVez),
-                }],
-                vence: Instant::now() + Duration::from_secs(60),
-                tipo: "executar",
-            },
-        );
-        let p_err = pendentes.clone();
-        let h_err = tokio::spawn(async move {
-            let txt = rx_cli.recv().await.unwrap();
-            let v: Value = serde_json::from_str(&txt).unwrap();
-            let req_id = v["req_id"].as_u64().unwrap();
-            let tx = p_err.lock().unwrap().remove(&req_id).unwrap();
-            let _ = tx.send(Err(acp::ErroRpc {
-                codigo: -32000,
-                mensagem: "falha no host".into(),
-            }));
-            rx_cli
-        });
-        assert!(
-            s.responder("p-1", "allow", json!({"pessoa": "leo"}))
-                .await
-                .is_err()
-        );
-        let mut rx_cli = h_err.await.unwrap();
-        assert!(s.perms.contains_key("p-1"));
-        assert_eq!(m.arm.pedido("p-1").unwrap().unwrap()["estado"], "pendente");
-
-        let p_ok = pendentes.clone();
-        let h_ok = tokio::spawn(async move {
-            let txt = rx_cli.recv().await.unwrap();
-            let v: Value = serde_json::from_str(&txt).unwrap();
-            let req_id = v["req_id"].as_u64().unwrap();
-            let tx = p_ok.lock().unwrap().remove(&req_id).unwrap();
-            let _ = tx.send(Ok(json!({"situacao": "enviada", "ev_id": 1})));
-            rx_cli
-        });
-        let r_ok = s
-            .responder("p-1", "allow", json!({"pessoa": "leo"}))
-            .await
-            .unwrap();
-        assert_eq!(r_ok["situacao"], "aceita");
-        assert_eq!(
-            m.arm.pedido("p-1").unwrap().unwrap()["estado"],
-            "respondida"
-        );
-        let _rx_cli = h_ok.await.unwrap();
-
-        // 5. `fila.soltar` em sessão erro/interrompida com fila vazia limpa `interrompida` e sai de `erro`.
-        s.d.fila.clear();
-        s.d.estado = "erro".into();
-        s.d.interrompida = true;
-        s.d.fila_parada = true;
-        let (stx, srx) = oneshot::channel();
-        let _ = s.tratar_msg(Msg::FilaSoltar { r: stx }).await;
-        let r_soltar = srx.await.unwrap().unwrap();
-        assert_eq!(r_soltar["situacao"], "andando");
-        assert!(!s.d.fila_parada);
-        assert!(!s.d.interrompida);
-        assert_eq!(s.d.estado, "livre");
-        assert!(s.d.motivo_espera.is_none());
-
-        drop(s);
-        drop(m);
-        let _ = std::fs::remove_dir_all(raiz);
-    }
-
-    #[tokio::test]
-    async fn m74_falhou_com_diff_nao_dispara_chamada_negada_avancou_mas_rodando_sim() {
-        let (raiz, m) = motor_de_teste("m74-diff");
-        let mut s = sessao_de_teste(m.clone());
-        s.d.estado = "rodando".into();
-        s.turno = Some(TurnoVivo {
-            id: "t-m74".into(),
-            resposta: None,
-            pedidos: 0,
-            aviso_teto: false,
-            cancelado: false,
-            parar: Vec::new(),
-        });
-        s.negadas.insert("c-falhou".into());
-        s.negadas.insert("c-rodando".into());
-
-        // Chamada negada que termina em `falhou` trazendo Diff (ex.: timeout/cancelamento tardio)
-        // não deve disparar `sessao.chamada_negada_avancou` nem cancelar o turno.
-        s.ferramenta(acp::Ferramenta {
-            chamada: "c-falhou".into(),
-            nova: false,
-            titulo: Some("Editar arquivo".into()),
-            tipo: Some("editar"),
-            estado: Some("falhou"),
-            locais: Vec::new(),
-            conteudo: Some(vec![acp::Conteudo::Diff {
-                caminho: "src/a.ts".into(),
-                antigo: Some("a".into()),
-                novo: "b".into(),
-            }]),
-        })
-        .await;
-        assert!(
-            !s.turno.as_ref().unwrap().cancelado,
-            "estado=falhou com Diff não deve cancelar o turno por M-74"
-        );
-        let (evs_antes, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
-        assert!(
-            !evs_antes
-                .iter()
-                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
-                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
-            "não deve emitir sessao.chamada_negada_avancou em falha"
-        );
-
-        // Quando a chamada negada avança de verdade (`rodando` com Diff), M-74 dispara normalmente.
-        s.ferramenta(acp::Ferramenta {
-            chamada: "c-rodando".into(),
-            nova: false,
-            titulo: Some("Editar arquivo".into()),
-            tipo: Some("editar"),
-            estado: Some("rodando"),
-            locais: Vec::new(),
-            conteudo: Some(vec![acp::Conteudo::Diff {
-                caminho: "src/b.ts".into(),
-                antigo: Some("a".into()),
-                novo: "b".into(),
-            }]),
-        })
-        .await;
-        assert!(
-            s.turno.as_ref().unwrap().cancelado,
-            "estado=rodando após negação deve cancelar o turno por M-74"
-        );
-        let (evs_depois, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
-        assert!(
-            evs_depois
-                .iter()
-                .any(|e| e.get("dados").and_then(|d| d.get("codigo")).and_then(Value::as_str)
-                    == Some(contrato::SESSAO_CHAMADA_NEGADA_AVANCOU.codigo)),
-            "deve emitir sessao.chamada_negada_avancou quando avança de verdade"
-        );
-
-        drop(s);
-        drop(m);
-        let _ = std::fs::remove_dir_all(raiz);
     }
 }

@@ -71,23 +71,9 @@ const SUBVISTAS_PORTI = [
   ['respondidas', 'Respondidas'],
 ];
 
-export function rotularEspecialista(el, s) {
-  const f = s && s.funcionario;
-  const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
-  const nm = f ? txt(f.nome).trim() : '';
-  const r = nm || (sl ? `@${sl}` : '');
-  el.hidden = !r;
-  if (!r) return '';
-  const sub = sl && nm && nm.toLowerCase() !== sl.toLowerCase() ? `@${sl}` : '';
-  limpar(el, h('span.esp-nome', r), sub ? h('span.esp-slug.mono', sub) : null);
-  el.setAttribute('title', f.cargo ? `${r} · ${f.cargo}` : r);
-  return r;
-}
-
 export function textoBusca(s) {
   const eq = s && s.equipe && typeof s.equipe === 'object' ? s.equipe : null;
-  const f = s && s.funcionario;
-  const extras = f ? [f.nome, f.slug, f.cargo] : [];
+  const extras = [];
   if (eq && eq.mae) extras.push(eq.mae.slug, eq.mae.nome);
   if (eq && Array.isArray(eq.delegados)) {
     for (const d of eq.delegados) if (d) extras.push(d.slug, d.nome, d.assunto);
@@ -130,11 +116,11 @@ export function cartaoDaOrigem(origem, raiz = document) {
   return reserva;
 }
 
+// Leo: `.agente-nome` com o modelo curto e o id inteiro na dica.
 export function rotularAgente(el, s) {
   const r = rotuloAgenteModelo(s.agente, s.modelo);
   el.textContent = r.texto;
   for (const a of ['title', 'aria-label']) if (r.dica) el.setAttribute(a, r.dica); else el.removeAttribute(a);
-  return el;
 }
 
 export class VistaConversas {
@@ -200,6 +186,7 @@ export class VistaConversas {
     ouvir('contador', () => this.agendar());
     ouvir('areas-lista', () => this.render());
     ouvir('sessao-prefs', () => this.render());
+    // W-95: sair / 401 apaga cartões, busca e filtros (títulos e pastas da pessoa anterior).
     ouvir('estado-limpo', () => {
       clearTimeout(this.ag);
       this.ag = null;
@@ -236,6 +223,7 @@ export class VistaConversas {
   }
 
   render() {
+    // C-F6: `somente_leitura` não abre conversa nova (o servidor recusa também, C-B3).
     this.btNova.hidden = !podeEscrever();
     const nos = new Set([...estado.sessoes.values()].map((s) => s.no).filter(Boolean));
     for (const n of estado.nos) if (n && n.no) nos.add(n.no);
@@ -280,6 +268,7 @@ export class VistaConversas {
     for (const [id] of this.cartoes) if (!estado.sessoes.has(id)) this.cartoes.delete(id);
     const itens = vis.map((s) => this.cartao(s).li);
     if (this.lista.parentNode !== this.corpo) limpar(this.corpo, this.lista);
+    // TW-14: manter identidade dos <li> para não perder foco
     if (!mesmosFilhos(this.lista, itens)) this.lista.replaceChildren(...itens);
     for (const [id, c] of this.cartoes) if (!ids.has(id)) c.li.remove();
     this.marcarAberta();
@@ -288,7 +277,7 @@ export class VistaConversas {
   cartao(s) {
     let c = this.cartoes.get(s.sessao);
     if (!c) {
-      const av = criarAvatar((s.funcionario && s.funcionario.slug) || txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado !== 'fechada' });
+      const av = criarAvatar(txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado !== 'fechada' });
       const tit = h('span.cs-titulo');
       const hora = h('time.cs-hora');
       const led = h('span.led', { 'aria-hidden': 'true' });
@@ -375,6 +364,7 @@ export class VistaConversas {
   }
 }
 
+// Compatibilidade com testes unitários N1
 export { VistaConversas as VistaSessoes };
 
 export class VistaPorTi {
@@ -408,6 +398,7 @@ export class VistaPorTi {
     );
 
     limpar(raiz, h('div.vista-cab', h('h1', 'Por ti')), barraAbas, this.corpo);
+    // W-95: sair / 401 apaga os cartões (pedidos, dúvidas e conversas paradas da pessoa anterior).
     ouvir('estado-limpo', () => {
       clearTimeout(this.ag);
       this.ag = null;
@@ -416,6 +407,7 @@ export class VistaPorTi {
       limpar(this.corpo);
       for (const [, obj] of this.abas) obj.cont.textContent = '0';
     });
+    // PS-C2: os cartões de permissão são da área; na troca saem junto com os registros.
     ouvir('area-trocada', () => {
       this.cartoes.clear();
       this.lista.replaceChildren();
@@ -446,27 +438,6 @@ export class VistaPorTi {
     if (this.enriquecerDuvida) this.enriquecerDuvida(pergunta, textoPerg);
     else revelarEm(pergunta, textoPerg);
     const campo = h('input.campo', { type: 'text', placeholder: 'Responder diretamente…', 'aria-label': `Resposta para dúvida #${id}` });
-    const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
-    let audioCtl = null;
-    const btAudio = botao('', { classe: 'fantasma icone', icone: 'audio', rotuloAria: 'Responder por voz ou áudio', 'data-acao': 'duvida-audio' }, async () => {
-      if (!audioCtl) {
-        const m = await import('./lazy/n3a-ditado.js');
-        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
-      }
-      audioCtl.alternar();
-    });
-    const inArq = h('input', { type: 'file', accept: 'audio/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
-    inArq.addEventListener('change', async () => {
-      const f = inArq.files && inArq.files[0];
-      inArq.value = '';
-      if (!f) return;
-      if (!audioCtl) {
-        const m = await import('./lazy/n3a-ditado.js');
-        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
-      }
-      audioCtl.enviarArquivo(f);
-    });
-    const btArq = botao('', { classe: 'fantasma icone', icone: 'anexar', rotuloAria: 'Enviar arquivo de áudio', 'data-acao': 'duvida-audio-arquivo' }, () => inArq.click());
     const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then((m) => (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render()));
     const ops = opcoesDaDuvida(d.opcoes);
     const eco = duvMod && duvMod.ecoRespostaDuvida(d);
@@ -482,7 +453,6 @@ export class VistaPorTi {
             d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null,
           ),
         ),
-        botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(textoPerg))),
       ),
       pergunta,
       eco,
@@ -490,12 +460,8 @@ export class VistaPorTi {
         ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
         : null,
       escreve || eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
-      escreve ? elAudio : null,
       escreve ? h('div.acoes.duv-acoes',
         campo,
-        btAudio,
-        btArq,
-        inArq,
         botao('Responder', { classe: 'primario pequeno' }, () => enviar()),
         botao('Descartar', { classe: 'fantasma pequeno' }, async () => {
           try {
@@ -542,13 +508,7 @@ export class VistaPorTi {
           ),
         ),
       ),
-      h('div.acoes',
-        botao('Abrir conversa', { classe: 'primario pequeno', 'data-abrir-sessao': s.sessao }, (e) => emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget })),
-        podeEscrever() ? botao('Retentar', { classe: 'pequeno', 'data-acao': 'retentar-sessao', 'data-retentar-sessao': s.sessao }, async (e) => {
-          const bt = e.currentTarget;
-          bt.disabled = true;
-          try { await api.soltarFila(s.sessao); avisar('Retomada enviada.'); } catch (err) { avisar(mensagemAmigavel(err), true); } finally { bt.disabled = false; }
-        }) : null),
+      h('div.acoes', botao('Abrir conversa', { classe: 'primario pequeno', 'data-abrir-sessao': s.sessao }, (e) => emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget }))),
     ));
   }
 
@@ -568,6 +528,7 @@ export class VistaPorTi {
     const avisos = Array.isArray(estado.orqAvisos) ? estado.orqAvisos : [];
     const respondidas = perms.filter((r) => !pendente(r)).sort((a, b) => (Date.parse(b.decididaEm) || 0) - (Date.parse(a.decididaEm) || 0));
 
+    // Atualiza contadores
     const conts = {
       tudo: soPendentes.length + paradas.length + duvidas.length,
       permissoes: soPendentes.length,
@@ -624,6 +585,7 @@ export class VistaPorTi {
       return;
     }
 
+    // Sub-vistas 'tudo' e 'permissoes'
     const mostrarExtras = this.subvista === 'tudo';
     const temPendente = pendentes.some(pendente);
     const partes = [];

@@ -97,18 +97,12 @@ export function segundoPasso(form, alerta, d, iniciar) {
     alerta.hidden = true;
     bt.disabled = true;
     let travado = false;
-    let verificado = false;
     try {
       await chamar('/api/v1/sessao-web/dois-passos/verificar', { metodo: 'POST', corpo: corpoVerificar(d.desafio_id, c) });
-      verificado = true;
       clearInterval(relogio);
       clearTimeout(vence);
       await iniciar();
     } catch (err) {
-      if (verificado) {
-        voltar(`Código confirmado, mas não foi possível abrir a sessão: ${textoErro(err)}`);
-        return;
-      }
       const st = err instanceof ErroApi ? err.status : 0;
       if (st === 429) { travado = true; travar(err.esperarS); return; }
       if (st === 409 || st === 410) { voltar('O pedido de entrada venceu ou foi encerrado. Entre de novo com a senha.'); return; }

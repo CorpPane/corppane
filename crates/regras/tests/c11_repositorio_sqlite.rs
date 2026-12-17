@@ -6508,29 +6508,6 @@ async fn r8_3_emitir_resumo_diario_escudo_devolve_totais_selados_apos_linha_tard
     assert!(auds[0].detalhe.contains("total_bloqueios=2"));
 }
 
-#[tokio::test]
-async fn bf10_c11_registro_em_escrito_e_consultado_em_milissegundos() {
-    let (_dir, repo) = criar_repo_standalone().await;
-    let agora_s = 1_700_100_000i64;
-    repo.registrar_auditoria(
-        "adm@exemplo.invalid",
-        "rede.escudo",
-        "escudo_observar",
-        "198.51.100.10/32",
-        "teste ms",
-        agora_s,
-    )
-    .await
-    .unwrap();
-
-    let auds = repo.listar_auditoria_rede(10).await.unwrap();
-    assert_eq!(auds.len(), 1);
-    assert_eq!(auds[0].em, agora_s * 1_000);
-
-    let resumo = repo.obter_resumo_escudos(agora_s + 100).await.unwrap();
-    assert_eq!(resumo.eventos_escudo_24h, 1);
-}
-
 /// Recria `registro` (e os gatilhos dos cadernos sobre ela) no `eventos.db` oficial depois que o
 /// teste a derruba para simular indisponibilidade: reaplica o SQL oficial da `001` e da migração
 /// consolidada dos cadernos (ambos idempotentes), já que o DDL embutido recusa banco oficial.

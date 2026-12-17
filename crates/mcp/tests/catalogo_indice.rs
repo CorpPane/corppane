@@ -37,7 +37,6 @@ fn ctx() -> ContextoChamadaMcp {
         usuario: "ana".to_owned(),
         conversa_id: 10,
         funcionario_id: 2,
-        externo: None,
     }
 }
 

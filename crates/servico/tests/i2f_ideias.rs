@@ -6,9 +6,7 @@
 
 mod i2_comum;
 
-use i2_comum::{
-    TOK_ADM, TOK_ANA, TOK_BOB, TOK_SO_APPS, TOK_SVC, acao, bearer, origem, pedir, subir,
-};
+use i2_comum::{TOK_ADM, TOK_ANA, TOK_BOB, TOK_SO_APPS, TOK_SVC, acao, bearer, origem, pedir, subir};
 use nucleo_mcp::mcp::ContextoChamadaMcp;
 use serde_json::{Value, json};
 
@@ -26,34 +24,13 @@ async fn listar_ideias_auth_isolamento_e_catalogo_40_fabrica() {
     assert_eq!(r.status, 401);
 
     // 403 para so_apps e servico
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/ideias",
-        &[bearer(TOK_SO_APPS), origem()],
-        None,
-    )
-    .await;
+    let r = pedir(p, "GET", "/api/v1/ideias", &[bearer(TOK_SO_APPS), origem()], None).await;
     assert_eq!(r.status, 403, "{:?}", r.json());
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/ideias",
-        &[bearer(TOK_SVC), origem()],
-        None,
-    )
-    .await;
+    let r = pedir(p, "GET", "/api/v1/ideias", &[bearer(TOK_SVC), origem()], None).await;
     assert_eq!(r.status, 403, "{:?}", r.json());
 
     // 200 para bob: catálogo completo de fábrica (26 empresa + 14 pessoal = 40)
-    let r = pedir(
-        p,
-        "GET",
-        "/api/v1/ideias",
-        &[bearer(TOK_BOB), origem()],
-        None,
-    )
-    .await;
+    let r = pedir(p, "GET", "/api/v1/ideias", &[bearer(TOK_BOB), origem()], None).await;
     assert_eq!(r.status, 200, "{:?}", r.json());
     let v = r.json();
     assert_eq!(v["ok"], true);
@@ -78,11 +55,7 @@ async fn listar_ideias_auth_isolamento_e_catalogo_40_fabrica() {
     assert_eq!(r.status, 200);
     let itens = r.json()["itens"].as_array().unwrap().clone();
     assert!(!itens.is_empty());
-    assert!(
-        itens
-            .iter()
-            .all(|i| i["esfera"] == "pessoal" && i["tipo"] == "pedido")
-    );
+    assert!(itens.iter().all(|i| i["esfera"] == "pessoal" && i["tipo"] == "pedido"));
 
     // Rota SPA /ideias serve index.html para navegador (Accept: text/html) e 404 JSON sem Accept HTML
     let r_api = pedir(p, "GET", "/ideias", &[bearer(TOK_BOB)], None).await;
@@ -192,10 +165,7 @@ async fn crud_ideia_404_sem_oraculo_fabrica_imutavel_m73_e_idempotencia() {
     )
     .await;
     assert_eq!(r_ok.status, 200, "{:?}", r_ok.json());
-    assert_eq!(
-        r_ok.json()["item"]["titulo"],
-        "Planejar minha semana revisado"
-    );
+    assert_eq!(r_ok.json()["item"]["titulo"], "Planejar minha semana revisado");
     let novo_etag = r_ok.json()["item"]["etag"].as_str().unwrap().to_owned();
 
     // 5. M-73: bloqueia caractere bidi
@@ -255,11 +225,17 @@ async fn instalar_reconciliar_dispensar_e_prompts_incluir_ideias() {
     )
     .await;
     let itens = r.json()["itens"].as_array().unwrap().clone();
-    let fab_pedido = itens.iter().find(|i| i["tipo"] == "pedido").unwrap()["id"]
+    let fab_pedido = itens
+        .iter()
+        .find(|i| i["tipo"] == "pedido")
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let fab_ag = itens.iter().find(|i| i["tipo"] == "agendamento").unwrap()["id"]
+    let fab_ag = itens
+        .iter()
+        .find(|i| i["tipo"] == "agendamento")
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -290,16 +266,9 @@ async fn instalar_reconciliar_dispensar_e_prompts_incluir_ideias() {
     assert_eq!(r_prm.status, 200, "{:?}", r_prm.json());
     let vp = r_prm.json();
     let itens_prm = vp["itens"].as_array().unwrap();
-    assert_eq!(
-        itens_prm.len(),
-        1,
-        "itens deve conter apenas prompts_prontos"
-    );
+    assert_eq!(itens_prm.len(), 1, "itens deve conter apenas prompts_prontos");
     let paleta = vp["prompts"].as_array().unwrap();
-    assert!(
-        paleta.len() > 1,
-        "paleta deve incluir ideias de tipo pedido"
-    );
+    assert!(paleta.len() > 1, "paleta deve incluir ideias de tipo pedido");
     assert!(
         paleta.iter().any(|x| x["origem"] == "ideia"),
         "paleta deve marcar entradas vindas de ideias"
@@ -354,10 +323,7 @@ async fn instalar_reconciliar_dispensar_e_prompts_incluir_ideias() {
     .await;
     assert_eq!(r_des.status, 200, "{:?}", r_des.json());
     assert_eq!(r_des.json()["item"]["instalada"], false);
-    assert_eq!(
-        r_des.json()["vinculos_removidos"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(r_des.json()["vinculos_removidos"].as_array().unwrap().len(), 1);
 
     // Dispensar e restaurar
     let r_disp = pedir(
@@ -523,7 +489,6 @@ async fn brainstorming_rate_limit_rodadas_e_mcp_orq_ideias_isolado() {
         usuario: "bob".to_owned(),
         conversa_id: conv_bob,
         funcionario_id: 0,
-        externo: None,
     };
     let ctx_soapps = ContextoChamadaMcp {
         email: "soapps@exemplo.invalid".to_owned(),
@@ -531,7 +496,6 @@ async fn brainstorming_rate_limit_rodadas_e_mcp_orq_ideias_isolado() {
         usuario: "soapps".to_owned(),
         conversa_id: conv_soapps,
         funcionario_id: 0,
-        externo: None,
     };
 
     // tools/list expõe `orq_ideias`
@@ -793,38 +757,10 @@ async fn regressoes_r1_http_sse_e_mcp() {
     .await
     .unwrap();
     for (slug, titulo, area_id, acesso, estado, porta) in [
-        (
-            "app-vis-r1",
-            "App Visivel",
-            "trabalho",
-            "area",
-            "no_ar",
-            32101i64,
-        ),
-        (
-            "app-adm-r1",
-            "App So Admin",
-            "trabalho",
-            "somente_admins",
-            "no_ar",
-            32102,
-        ),
-        (
-            "app-rasc-r1",
-            "App Rascunho",
-            "trabalho",
-            "area",
-            "rascunho",
-            32103,
-        ),
-        (
-            "app-neg-r1",
-            "App Negado",
-            "trabalho",
-            "area",
-            "no_ar",
-            32104,
-        ),
+        ("app-vis-r1", "App Visivel", "trabalho", "area", "no_ar", 32101i64),
+        ("app-adm-r1", "App So Admin", "trabalho", "somente_admins", "no_ar", 32102),
+        ("app-rasc-r1", "App Rascunho", "trabalho", "area", "rascunho", 32103),
+        ("app-neg-r1", "App Negado", "trabalho", "area", "no_ar", 32104),
     ] {
         sqlx::query(
             "INSERT INTO apps_hospedados \
@@ -866,7 +802,6 @@ async fn regressoes_r1_http_sse_e_mcp() {
         usuario: "bob".to_owned(),
         conversa_id: conv_bob,
         funcionario_id: 0,
-        externo: None,
     };
 
     let r_ctx = amb
@@ -955,17 +890,12 @@ async fn regressoes_r1_http_sse_e_mcp() {
                     assert_eq!(quem_ev, "bob");
                     viu_brainstorming_pessoa = true;
                 }
-                other => {
-                    panic!("ideia.brainstorming não pode ir fora de Publico::Pessoa: {other:?}")
-                }
+                other => panic!("ideia.brainstorming não pode ir fora de Publico::Pessoa: {other:?}"),
             }
         }
         if av.nome == "ideia.alterada" && av.dados["acao"] == "propostas" {
             match av.publico {
-                servico::Publico::Area {
-                    ref area,
-                    pessoa: None,
-                } => {
+                servico::Publico::Area { ref area, pessoa: None } => {
                     assert_eq!(area, "trabalho");
                     assert_eq!(av.dados["esfera"], "empresa");
                     assert_eq!(av.dados["qtd_empresa"], 1);
@@ -1018,10 +948,7 @@ async fn regressoes_r1_http_sse_e_mcp() {
         "POST",
         "/api/v1/ideias/brainstorming",
         &mutar(TOK_BOB),
-        Some(
-            &json!({ "esfera": "pessoal", "area": "area-leitura-r1", "foco": "foco pessoal" })
-                .to_string(),
-        ),
+        Some(&json!({ "esfera": "pessoal", "area": "area-leitura-r1", "foco": "foco pessoal" }).to_string()),
     )
     .await;
     assert_eq!(r_br_p.status, 503, "{:?}", r_br_p.json());
@@ -1073,10 +1000,7 @@ async fn regressoes_r1_http_sse_e_mcp() {
     .await;
     assert_eq!(r_get_arq.status, 200, "{:?}", r_get_arq.json());
     assert_eq!(r_get_arq.json()["item"]["editavel"], false);
-    assert_eq!(
-        r_get_arq.json()["item"]["acoes_permitidas"]["instalar"],
-        false
-    );
+    assert_eq!(r_get_arq.json()["item"]["acoes_permitidas"]["instalar"], false);
 
     // M4 em área arquivada: dispensar ideia pessoal passando area arquivada continua 200 OK
     let r_disp_p = pedir(
@@ -1100,30 +1024,10 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
 
     // ---- Achado #2: rotinas_so em orq_ideias(acao="contexto") NÃO vaza rotinas cross-user nem de outra área ----
     for (email, slug, nome, area_trab) in [
-        (
-            "bob@exemplo.invalid",
-            "rot-bob-trab",
-            "Rotina do Bob na Trabalho",
-            "trabalho",
-        ),
-        (
-            "bob@exemplo.invalid",
-            "rot-bob-global",
-            "Rotina Global do Bob",
-            "",
-        ),
-        (
-            "adm@exemplo.invalid",
-            "rot-adm-privada",
-            "Rotina Secreta do Adm",
-            "trabalho",
-        ),
-        (
-            "bob@exemplo.invalid",
-            "rot-bob-outra",
-            "Rotina do Bob Outra Area",
-            "area-outra-1784",
-        ),
+        ("bob@exemplo.invalid", "rot-bob-trab", "Rotina do Bob na Trabalho", "trabalho"),
+        ("bob@exemplo.invalid", "rot-bob-global", "Rotina Global do Bob", ""),
+        ("adm@exemplo.invalid", "rot-adm-privada", "Rotina Secreta do Adm", "trabalho"),
+        ("bob@exemplo.invalid", "rot-bob-outra", "Rotina do Bob Outra Area", "area-outra-1784"),
     ] {
         sqlx::query(
             "INSERT INTO rotinas_so (email, slug, nome, descricao, cron, area_trabalho, criado_em, atualizado_em) \
@@ -1153,7 +1057,6 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
         usuario: "bob".to_owned(),
         conversa_id: conv_bob,
         funcionario_id: 0,
-        externo: None,
     };
 
     let r_ctx = amb
@@ -1175,15 +1078,9 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
     let txt_ctx = r_ctx["result"]["content"][0]["text"].as_str().unwrap();
     assert!(txt_ctx.contains("rot-bob-trab"), "{txt_ctx}");
     assert!(txt_ctx.contains("rot-bob-global"), "{txt_ctx}");
-    assert!(
-        !txt_ctx.contains("rot-adm-privada"),
-        "vazou rotina privada do adm: {txt_ctx}"
-    );
+    assert!(!txt_ctx.contains("rot-adm-privada"), "vazou rotina privada do adm: {txt_ctx}");
     assert!(!txt_ctx.contains("Rotina Secreta do Adm"), "{txt_ctx}");
-    assert!(
-        !txt_ctx.contains("rot-bob-outra"),
-        "vazou rotina de outra área: {txt_ctx}"
-    );
+    assert!(!txt_ctx.contains("rot-bob-outra"), "vazou rotina de outra área: {txt_ctx}");
 
     // ---- Achado #5 (via MCP JSON-RPC): atualizar slug_paleta, rejeitar inválido/M-73 e limpar ----
     let r_prop = amb
@@ -1295,10 +1192,7 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
     )
     .await;
     assert_eq!(r_get_apos_bad.status, 200);
-    assert_eq!(
-        r_get_apos_bad.json()["item"]["slug_paleta"],
-        "atalho-mcp-ok"
-    );
+    assert_eq!(r_get_apos_bad.json()["item"]["slug_paleta"], "atalho-mcp-ok");
 
     // Limpa com null explícito
     let r_upd_null = amb
@@ -1325,7 +1219,8 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
         .unwrap();
     assert_ne!(r_upd_null["result"]["isError"], true, "{r_upd_null}");
     let v_upd_null: Value =
-        serde_json::from_str(r_upd_null["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        serde_json::from_str(r_upd_null["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
     assert!(v_upd_null["item"]["slug_paleta"].is_null());
 
     // ---- Achado #4 (C-B3 + cota 5/h): brainstorming pessoal em área ativa somente_leitura ----
@@ -1444,16 +1339,9 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
     assert_eq!(r_rods.status, 200);
     let rods = r_rods.json()["rodadas"].as_array().unwrap().clone();
     let falhadas: Vec<&Value> = rods.iter().filter(|r| r["estado"] == "falhou").collect();
-    assert_eq!(
-        falhadas.len(),
-        3,
-        "esperava 3 rodadas falhadas 503: {rods:?}"
-    );
+    assert_eq!(falhadas.len(), 3, "esperava 3 rodadas falhadas 503: {rods:?}");
     for rod in &falhadas {
-        assert!(
-            rod["area_id"].is_null(),
-            "rodada pessoal deve manter area_id=null: {rod}"
-        );
+        assert!(rod["area_id"].is_null(), "rodada pessoal deve manter area_id=null: {rod}");
     }
     let cota_usada_bob: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM ideias_rodadas WHERE pessoa = 'bob' AND estado != 'falhou'",

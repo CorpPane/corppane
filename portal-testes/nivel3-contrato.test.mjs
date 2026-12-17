@@ -14,14 +14,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { WEB } from './medir.mjs';
 
 const RAIZ = join(WEB, '..', '..', '..');
 const LAZY = join(WEB, 'ativos', 'js', 'lazy');
-const ler = (r) => readFileSync(join(RAIZ, r), 'utf8').replace(/\r\n/g, '\n');
-const impLazy = (f) => import(pathToFileURL(join(LAZY, f)).href);
+const ler = (r) => readFileSync(join(RAIZ, r), 'utf8');
 const { equal: eq, deepEqual: deq, ok } = assert;
 
 // R1-5: cada fonte é lida dentro do teste que a usa (arquivo ausente reprova só quem depende dele).
@@ -35,9 +33,9 @@ const C3 = memo(() => ler('crates/servico/src/c3_pessoas.rs'));
 const VERIF = memo(() => ler('crates/clientes-nativos/src/verificadores.rs'));
 const N3_KT = memo(() => fatia(KT(), 'fun confirmarNivel3', '/** Sec-W1'));
 const N3_SW = memo(() => fatia(SW(), 'private func confirmarNivel3', 'MARK: - Isolamento'));
-const DSK_SESSAO = memo(() => ler('crates/desktop-core/src/sessao_cliente.rs'));
-const DSK_N3 = memo(() => ler('crates/desktop-core/src/pareamento_nivel3.rs'));
-const DSK_TESTES = memo(() => ler('crates/desktop-core/tests/desktop_core.rs'));
+const DSK_SESSAO = memo(() => ler('crates/nucleo-redesenho/src/desktop_core/sessao_cliente.rs'));
+const DSK_N3 = memo(() => ler('crates/nucleo-redesenho/src/desktop_core/pareamento_nivel3.rs'));
+const DSK_TESTES = memo(() => ler('crates/nucleo-redesenho/tests/desktop_core.rs'));
 const N3_DSK = memo(() => fatia(DSK_N3(), 'pub async fn confirmar_nivel3(', '/// Comportamento após erro'));
 
 // O mesmo algoritmo de montar_mensagem_nivel3_aparelho, escrito aqui sem olhar as cascas.
@@ -151,7 +149,7 @@ function canalFalso() {
 const esp = () => new Promise((r) => setImmediate(r));
 
 test('R5-3: duas tentativas do mesmo desafio têm tentativas diferentes; o cancelamento leva a da que desistiu', async () => {
-  const { transporteIos } = await impLazy('nativo.js');
+  const { transporteIos } = await import(join(LAZY, 'nativo.js'));
   const pedidos = [];
   const ouv = {};
   const g = {
@@ -183,7 +181,7 @@ test('R5-3: duas tentativas do mesmo desafio têm tentativas diferentes; o cance
 });
 
 test('R5-4: Android — iniciarNativo manda a sonda antes de qualquer chamada da tela; com biometria_nivel3 desligada o Nível 3 não chama a casca', async () => {
-  const M = await impLazy('nativo.js');
+  const M = await import(join(LAZY, 'nativo.js'));
   const c = canalFalso();
   const g = {
     Capacitor: { isNativePlatform: () => true, getPlatform: () => 'android', Plugins: {} },
@@ -209,7 +207,7 @@ test('R5-4: Android — iniciarNativo manda a sonda antes de qualquer chamada da
 });
 
 test('R5-4: depois da sonda respondida com ponte_id, o Nível 3 que desiste manda o cancelamento', async () => {
-  const { transporteAndroid } = await impLazy('nativo.js');
+  const { transporteAndroid } = await import(join(LAZY, 'nativo.js'));
   const c = canalFalso();
   const stO = globalThis.setTimeout;
   const timers = [];
@@ -235,7 +233,7 @@ test('R5-4: depois da sonda respondida com ponte_id, o Nível 3 que desiste mand
 function apiComPonte(ponte, passkeys = []) {
   globalThis.window = { orquestradorNativo: ponte };
   const corpos = [];
-  return impLazy('servidores-api.js').then((A) => Object.assign(A.criarApiServidores({
+  return import(join(LAZY, 'servidores-api.js')).then((A) => Object.assign(A.criarApiServidores({
     fetchImpl: async (_u, o) => (corpos.push(JSON.parse(o.body)), { status: 201, ok: true, headers: { get: () => 'application/json' }, json: async () => ({ desafio_id: 'des_n3_000001' }) }),
     // Passkey do navegador (n4t-desafio) trocada no teste: guarda o pedido e devolve outro desafio
     confirmarPasskey: async (acao, alvo) => (passkeys.push([acao, alvo]), 'des_passkey_01'),
@@ -279,7 +277,7 @@ test('R5-2 e R5-1 (tela): canal travado vira aviso de recarregar; capacidade des
 
 // ---------- R1: metodos_aceitos, s baixo, SFTP e regex do Swift ----------
 test('R1-1: as cascas leem metodos_aceitos e, sem "aparelho", não geram chave nem abrem a biometria', () => {
-  ok(/"metodos_aceitos": metodos_aceitos\(srv, tipo, acao\.as_deref\(\)\.unwrap_or_default\(\)\)/.test(C3()), 'servidor anuncia metodos_aceitos no GET');
+  ok(/"metodos_aceitos": metodos_aceitos\(srv, tipo\)/.test(C3()), 'servidor anuncia metodos_aceitos no GET');
   ok(/if srv\.cfg\.cadernos\.c3_pessoas\.nivel3_por_aparelho \{\s*m\.push\("aparelho"\)/.test(C3()), '"aparelho" só com a flag');
   const kt = N3_KT();
   const iKt = kt.indexOf('Nivel3Contrato.aceitaAparelho(');
@@ -316,7 +314,7 @@ test('B-3 (#4165): ttl_acima_120s segue para a Passkey — motivo do mobile e re
   try {
     // A forma que chega à tela: o desktop_core recusa com ErroDesktop {codigo:"nivel3.ttl_acima_120s"}
     // (o Tauri rejeita o invoke com esse objeto); o mobile responde {ok:false, motivo:"x"} sem prefixo.
-    ok(/"nivel3\.ttl_acima_120s"/.test(DSK_N3()) && /pub codigo: String,/.test(ler('crates/desktop-core/src/lib.rs')));
+    ok(/"nivel3\.ttl_acima_120s"/.test(DSK_N3()) && /pub codigo: String,/.test(ler('crates/nucleo-redesenho/src/desktop_core/mod.rs')));
     const casos = [
       [async () => ({ ok: false, cancelado: false, motivo: 'ttl_acima_120s' }), true],
       [async () => ({ ok: false, cancelado: false, motivo: 'nivel3.ttl_acima_120s' }), true],

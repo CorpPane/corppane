@@ -21,8 +21,11 @@ use servico::config::AreaConfig;
 
 const DOMINIO_PUB: &str = "pub.exemplo-pub.invalid";
 
-/// Rotas que seguem em `501 servidor.nao_ligado` (ajudante, snapshot).
-const AINDA_501: &[(&str, &str)] = &[];
+/// Rotas que seguem em `501 servidor.nao_ligado` (ajudante, snapshot). Z7: as de Nível 3 e o
+/// `DELETE /publicados/{slug}` saíram daqui (cobertas em `z7_c4.rs`); `POST /publicados/{slug}/ligar`
+/// e `POST /publicados/{slug}/republicar` saíram nas fatias da cópia (cobertas em
+/// `c4_ligar_republicar.rs`).
+const AINDA_501: &[(&str, &str)] = &[("GET", "/api/v1/apps/{app}/registros")];
 
 fn idem(n: &str) -> (&'static str, String) {
     ("Idempotency-Key", format!("i2d-{n}-0123456789"))
@@ -244,35 +247,6 @@ async fn i2d_publicacoes_e_chaves_so_nomes_para_quem_administra() {
             .await
             .status,
         404
-    );
-
-    assert_eq!(
-        ler(&a, TOK_ANA, "/api/v1/apps/demo/registros").await.status,
-        403
-    );
-    assert_eq!(
-        ler(&a, TOK_SVC, "/api/v1/apps/demo/registros").await.status,
-        403
-    );
-    assert_eq!(
-        ler(&a, TOK_ADM, "/api/v1/apps/nao-existe/registros")
-            .await
-            .status,
-        404
-    );
-    let r = ler(&a, TOK_ADM, "/api/v1/apps/demo/registros?linhas=50").await;
-    assert_eq!(r.status, 200, "{:?}", r.json());
-    let vj = r.json();
-    assert_eq!(vj["ok"], true);
-    assert_eq!(vj["slug"], "demo");
-    assert!(vj["linhas"].is_array());
-    assert!(vj["texto"].is_string());
-    let r = ler(&a, TOK_ADM, "/api/v1/apps/demo/registros?formato=texto").await;
-    assert_eq!(r.status, 200);
-    let ct = r.h("content-type").unwrap_or_default();
-    assert!(
-        ct.starts_with("text/plain"),
-        "esperava text/plain, veio {ct}"
     );
 
     assert_eq!(
@@ -1085,67 +1059,4 @@ async fn i2d_publicado_de_outra_area_nao_vaza_para_quem_nao_e_membro() {
     }
     let lista = ler(&a, TOK_ADM, "/api/v1/publicados").await;
     assert!(String::from_utf8_lossy(&lista.corpo).contains("so-da-outra"));
-}
-
-#[tokio::test]
-async fn i2d_biblioteca_separa_apps_e_plugins_e_marca_instalados() {
-    let a = subir().await;
-    com_app_demo(&a).await;
-
-    let so = ler(&a, TOK_SO_APPS, "/api/v1/biblioteca").await;
-    assert_eq!(so.status, 403);
-    assert_eq!(so.codigo(), "acesso.somente_apps");
-
-    let r = ler(&a, TOK_ADM, "/api/v1/biblioteca").await;
-    assert_eq!(r.status, 200, "{:?}", r.json());
-    let j = r.json();
-    assert_eq!(j["ok"], true);
-    let apps = j["apps"].as_array().expect("apps array");
-    let plugins = j["plugins"].as_array().expect("plugins array");
-    assert!(!apps.is_empty());
-    assert!(!plugins.is_empty());
-    assert!(
-        apps.iter()
-            .all(|i| i["tipo"] == "app" && i["revisao_ia_obrigatoria"] == true)
-    );
-    assert!(
-        plugins
-            .iter()
-            .all(|i| i["tipo"] == "plugin" && i["revisao_ia_obrigatoria"] == true)
-    );
-}
-
-#[tokio::test]
-async fn i2d_app_icone_le_svg_confinado_e_404_quando_ausente() {
-    let a = subir().await;
-    com_app_demo(&a).await;
-    com_app(&a, "restrito", "somente_admins", 18432).await;
-
-    let sem = ler(&a, TOK_ADM, "/api/v1/apps/demo/icone").await;
-    assert_eq!(sem.status, 404);
-
-    let pasta_demo = a.raiz_trabalho.join("apps/demo");
-    std::fs::create_dir_all(&pasta_demo).unwrap();
-    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>";
-    std::fs::write(pasta_demo.join("icone.svg"), svg).unwrap();
-
-    let pasta_restrito = a.raiz_trabalho.join("apps/restrito");
-    std::fs::create_dir_all(&pasta_restrito).unwrap();
-    std::fs::write(pasta_restrito.join("icone.svg"), svg).unwrap();
-
-    let ok = ler(&a, TOK_ADM, "/api/v1/apps/demo/icone").await;
-    assert_eq!(ok.status, 200);
-    assert_eq!(ok.h("content-type"), Some("image/svg+xml; charset=utf-8"));
-    assert_eq!(ok.h("x-content-type-options"), Some("nosniff"));
-    assert_eq!(String::from_utf8_lossy(&ok.corpo), svg);
-
-    // `so_apps` sem concessão recebe 403; Bob não administra o app restrito: 404 uniforme.
-    assert_eq!(
-        ler(&a, TOK_SO_APPS, "/api/v1/apps/demo/icone").await.status,
-        403
-    );
-    assert_eq!(
-        ler(&a, TOK_BOB, "/api/v1/apps/restrito/icone").await.status,
-        404
-    );
 }

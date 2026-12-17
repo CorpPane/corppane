@@ -14,7 +14,7 @@
 //!   Nível 3 central do C3 e, sem `NucleoDominio` neste banco, falha fechado (`503`); o fluxo com a
 //!   prova central e o método `aparelho` está em `m1_wire_1ba.rs` (WIRE-1b-a).
 //! - Legado `orq_at_` sem DPoP: só com `permitir_token_pessoa_teste`.
-//! - `Service-Worker-Allowed: /` só em `/ativos/<versao>/js/lazy/n3a-sw.js`.
+//! -: `Service-Worker-Allowed: /` só em `/ativos/<versao>/js/lazy/n3a-sw.js`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

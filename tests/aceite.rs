@@ -1323,7 +1323,7 @@ async fn t10_dormir_e_acordar() {
         !a.agente_recebeu("session/resume").is_empty(),
         "não retomou a sessão no agente"
     );
-    // Mesmo com teto_sessoes_acordadas = 1 na política legada, múltiplas sessões acordam sem teto.
+    // Variante sem vaga (M-25): teto de 1 sessão rodando, outra ocupada.
     a.politica(&format!(
         "pastas_permitidas = [{:?}]\n{}",
         a.projeto.display().to_string(),
@@ -1339,14 +1339,14 @@ async fn t10_dormir_e_acordar() {
     a.config_local(CONFIG_PADRAO);
     let s2 = a.abrir(json!({})).await;
     a.enviar(&s2, "lento").await;
-    let r = a.enviar(&s, "sem teto").await;
-    let sem_teto = a
-        .evento(5 * S, "acordou sem teto", |e| {
-            e["nome"] == "turno.inicio" && e["sessao"] == s && e["dados"]["item"] == r["item"]
+    let r = a.enviar(&s, "sem vaga").await;
+    assert_eq!(r["situacao"], "na_fila");
+    let aviso = a
+        .evento(5 * S, "nao_pode_acordar", |e| {
+            e["nome"] == "aviso" && e["sessao"] == s && e["dados"]["tipo"] == "nao_pode_acordar"
         })
         .await;
-    a.fim_de_turno(&s, sem_teto["turno"].as_str().unwrap())
-        .await;
+    assert_eq!(aviso["dados"]["posicao"], 1);
 }
 
 // ------------------------------------------------------------- prioridade 4
@@ -1646,15 +1646,16 @@ fn config(extra: &str) -> String {
 
 // ------------------------------------------------------------- complementos
 
-/// Teste 6, variante sem teto fixo (M-58, P-2): a árvore do agente que
-/// sobrou do motor morto é encerrada e a sessão sem turno não trava por vaga.
+/// Teste 6, variante sem turno aberto (M-25, M-58, P-2): o pedido que
+/// esperava vaga anda sozinho depois do reinício; a árvore do agente que
+/// sobrou do motor morto é encerrada.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t06_variante_sem_turno_aberto() {
     let mut a = Ambiente::novo("t06b").await;
     a.politica(&format!(
         "pastas_permitidas = [{:?}]\n{}",
         a.projeto.display().to_string(),
-        POLITICA_PADRAO
+        POLITICA_PADRAO.replace("teto_sessoes_acordadas = 4", "teto_sessoes_acordadas = 1")
     ));
     a.config_local(&config("dormir_apos_s = 1\n"));
     a.roteiro("ficar_apos_eof = true\n[[passo]]\nquando = \"lento\"\nacoes = [ { tipo = \"esperar\", ms = 60000 } ]\n");
@@ -1666,6 +1667,14 @@ async fn t06_variante_sem_turno_aberto() {
     .await;
     let sb = a.abrir(json!({})).await;
     a.enviar(&sb, "lento").await;
+    let item = a.enviar(&sa, "esperando vaga").await["item"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.evento(5 * S, "nao_pode_acordar", |e| {
+        e["nome"] == "aviso" && e["sessao"] == sa && e["dados"]["tipo"] == "nao_pode_acordar"
+    })
+    .await;
     let pid_b = a
         .registro_agente()
         .iter()
@@ -1674,22 +1683,19 @@ async fn t06_variante_sem_turno_aberto() {
         .unwrap()["pid"]
         .as_i64()
         .unwrap();
-    let item = a.enviar(&sa, "acorda em paralelo").await["item"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let ini_a = a
-        .evento(5 * S, "A acordou sem teto", |e| {
-            e["nome"] == "turno.inicio" && e["sessao"] == sa && e["dados"]["item"] == item.as_str()
-        })
-        .await;
-    a.fim_de_turno(&sa, ini_a["turno"].as_str().unwrap()).await;
     a.matar_motor().await;
     assert!(
         std::fs::metadata(format!("/proc/{pid_b}")).is_ok(),
         "o agente de B devia ter sobrado ao motor morto"
     );
     a.subir().await;
+    // Ninguém mandou comando: a fila de A anda sozinha.
+    let ini = a
+        .evento(15 * S, "item de A entregue", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item.as_str()
+        })
+        .await;
+    a.fim_de_turno(&sa, ini["turno"].as_str().unwrap()).await;
     a.evento(5 * S, "B interrompida", |e| {
         e["nome"] == "erro"
             && e["sessao"] == sb

@@ -63,8 +63,7 @@ async fn http_req(
     let mut s = TcpStream::connect(("127.0.0.1", porta))
         .await
         .expect("conectar servidor teste");
-    let mut req =
-        format!("{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
+    let mut req = format!("{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
     for (k, v) in cab {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -209,7 +208,11 @@ async fn subir() -> Ambiente {
     let porta = listener.local_addr().unwrap().port();
     let ouvinte = servico::ouvinte::Ouvinte::claro(listener).expect("ouvinte claro");
     tokio::spawn(async move {
-        let _ = axum::serve(ouvinte, app.into_make_service_with_connect_info::<Par>()).await;
+        let _ = axum::serve(
+            ouvinte,
+            app.into_make_service_with_connect_info::<Par>(),
+        )
+        .await;
     });
 
     let agora = servico::nucleo::agora_ms();
@@ -271,7 +274,6 @@ async fn subir() -> Ambiente {
             usuario: "ana".to_owned(),
             conversa_id,
             funcionario_id: 1,
-            externo: None,
         },
         porta,
         no1_id,
@@ -353,12 +355,7 @@ async fn estado_compacto_abaixo_de_16kb_mesmo_com_sessoes_e_tarefas_grandes() {
     );
     assert_eq!(estado["total"], 2);
     assert_eq!(estado["online"], 2);
-    assert!(
-        estado["pastaEntradas"]
-            .as_str()
-            .unwrap()
-            .contains("entradas")
-    );
+    assert!(estado["pastaEntradas"].as_str().unwrap().contains("entradas"));
     assert!(estado["pastaSaidas"].as_str().unwrap().contains("saidas"));
     assert!(estado.get("sessoes").is_none());
 }
@@ -491,7 +488,10 @@ async fn arquivos_ponte_download_range_upload_sha256_e_bloqueios() {
         amb.porta,
         "GET",
         &format!("/api/orq/no/arquivos/{entrada_id}"),
-        &[("x-orq-desktop-token", TOKEN_NO_1), ("range", "bytes=0-9")],
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("range", "bytes=0-9"),
+        ],
         None,
     )
     .await;
@@ -590,70 +590,4 @@ async fn arquivos_ponte_download_range_upload_sha256_e_bloqueios() {
     let cam_vps = fj["caminhoVps"].as_str().unwrap();
     assert_eq!(fs::read(cam_vps).unwrap(), saida_bytes);
     assert!(tar_id > 0 && amb.no2_id > 0);
-}
-
-#[tokio::test]
-async fn tela_mcp_despacha_pc_tela_e_devolve_json() {
-    let amb = subir().await;
-    let pool = amb.nucleo.pool_nucleo().clone();
-
-    tokio::spawn(async move {
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let row: Option<(i64, String)> = sqlx::query_as(
-                "SELECT id, pedido FROM desktop_tarefas WHERE estado = 'pendente' ORDER BY id DESC LIMIT 1",
-            )
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-            if let Some((id, pedido)) = row {
-                assert!(
-                    pedido.starts_with("pc_tela:"),
-                    "esperado prefixo pc_tela:, veio: {pedido}"
-                );
-                let cmd: Value =
-                    serde_json::from_str(pedido.trim_start_matches("pc_tela:")).unwrap();
-                assert_eq!(cmd["operacao"], "capturar");
-                assert_eq!(cmd["max_largura"], 640);
-                let agora = servico::nucleo::agora_ms();
-                let res_json = json!({
-                    "ok": true,
-                    "formato": "jpeg",
-                    "largura": 640,
-                    "altura": 360
-                })
-                .to_string();
-                sqlx::query(
-                    "UPDATE desktop_tarefas SET estado = 'concluida', resultado = ?1, fim_em = ?2 WHERE id = ?3",
-                )
-                .bind(res_json)
-                .bind(agora)
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-                break;
-            }
-        }
-    });
-
-    let res = chamar_mcp_desktop(
-        &amb,
-        json!({
-            "acao": "tela",
-            "no": "principal1",
-            "operacao": "capturar",
-            "max_largura": 640,
-            "esperarSeg": 5,
-        }),
-    )
-    .await
-    .expect("desktop tela capturar ok");
-
-    assert_eq!(res["ok"], true);
-    assert_eq!(res["operacao"], "capturar");
-    assert_eq!(res["estado"], "concluida");
-    assert_eq!(res["resultado"]["ok"], true);
-    assert_eq!(res["resultado"]["formato"], "jpeg");
-    assert_eq!(res["resultado"]["largura"], 640);
 }

@@ -285,7 +285,6 @@ export function ligarTopoConversa(c) {
     if (c.destruida) { sair(); return; }
     atualizarDuvidaConversa(duvida, conversaIdDe(c));
   });
-  if (Array.isArray(c.desligar)) c.desligar.push(sair);
   atualizarTopoConversa(c);
   return true;
 }

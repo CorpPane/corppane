@@ -306,11 +306,6 @@ pub struct ConfigC3Pessoas {
     /// sessao_sem_passkey_config`.
     #[serde(default)]
     pub nivel3_sem_passkey: Vec<String>,
-    /// Ações de reautenticação do titular (`titular_reauth`) que confirmam só com a sessão já
-    /// logada, sem Passkey nem senha+TOTP (mesmas regras de casamento exato ou prefixo `.` de
-    /// `nivel3_sem_passkey`). Vazia por padrão.
-    #[serde(default)]
-    pub titular_sem_passkey: Vec<String>,
 }
 
 /// `[cadernos.c3_pessoas.atestacao_android]`: o que o verificador de produção do Android aceita.
@@ -420,64 +415,53 @@ impl Default for ConfigC3Pessoas {
             nivel3_por_aparelho: false,
             atestacao_android: ConfigAtestacaoAndroid::default(),
             nivel3_sem_passkey: Vec::new(),
-            titular_sem_passkey: Vec::new(),
         }
     }
 }
 
-/// Teto de itens em `nivel3_sem_passkey` e `titular_sem_passkey`.
+/// Teto de itens em `nivel3_sem_passkey` (a lista é curta: uma por ação liberada).
 const NIVEL3_SEM_PASSKEY_MAX: usize = 64;
-
-fn lista_sem_passkey_aceita(lista: &[String], acao_codigo: &str) -> bool {
-    let acao = acao_codigo.trim();
-    !acao.is_empty()
-        && lista.iter().any(|item| {
-            if item.ends_with('.') {
-                acao.len() > item.len() && acao.starts_with(item.as_str())
-            } else {
-                acao == item
-            }
-        })
-}
-
-fn conferir_lista_sem_passkey(campo: &str, lista: &[String]) -> Result<(), String> {
-    if lista.len() > NIVEL3_SEM_PASSKEY_MAX {
-        return Err(format!(
-            "{campo}: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
-        ));
-    }
-    for item in lista {
-        let valido = !item.is_empty()
-            && item != "."
-            && item.len() <= 64
-            && item.bytes().all(|c| {
-                c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || c == b'_'
-                    || c == b'.'
-                    || c == b'-'
-            });
-        if !valido {
-            return Err(format!(
-                "{campo}: item {item:?} inválido (só [a-z0-9_.-], até 64, sem item \
-                 vazio nem \".\" sozinho; terminado em \".\" vale como prefixo)"
-            ));
-        }
-    }
-    Ok(())
-}
 
 impl ConfigC3Pessoas {
     /// A ação `acao_codigo` de um desafio `admin_nivel3` confirma só com a sessão
     /// (`nivel3_sem_passkey`): item exato, ou prefixo quando o item termina em `.`.
     pub fn nivel3_sem_passkey_aceita(&self, acao_codigo: &str) -> bool {
-        lista_sem_passkey_aceita(&self.nivel3_sem_passkey, acao_codigo)
+        let acao = acao_codigo.trim();
+        !acao.is_empty()
+            && self.nivel3_sem_passkey.iter().any(|item| {
+                if item.ends_with('.') {
+                    acao.len() > item.len() && acao.starts_with(item.as_str())
+                } else {
+                    acao == item
+                }
+            })
     }
 
-    /// A ação `acao_codigo` de um desafio `titular_reauth` confirma só com a sessão
-    /// (`titular_sem_passkey`): item exato, ou prefixo quando o item termina em `.`.
-    pub fn titular_sem_passkey_aceita(&self, acao_codigo: &str) -> bool {
-        lista_sem_passkey_aceita(&self.titular_sem_passkey, acao_codigo)
+    fn conferir_nivel3_sem_passkey(&self) -> Result<(), String> {
+        if self.nivel3_sem_passkey.len() > NIVEL3_SEM_PASSKEY_MAX {
+            return Err(format!(
+                "nivel3_sem_passkey: no máximo {NIVEL3_SEM_PASSKEY_MAX} itens"
+            ));
+        }
+        for item in &self.nivel3_sem_passkey {
+            let valido = !item.is_empty()
+                && item != "."
+                && item.len() <= 64
+                && item.bytes().all(|c| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || c == b'_'
+                        || c == b'.'
+                        || c == b'-'
+                });
+            if !valido {
+                return Err(format!(
+                    "nivel3_sem_passkey: item {item:?} inválido (só [a-z0-9_.-], até 64, sem item \
+                     vazio nem \".\" sozinho; terminado em \".\" vale como prefixo)"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Conferência na subida (`Config::conferir`).
@@ -486,8 +470,7 @@ impl ConfigC3Pessoas {
             return Err("limite_convites_por_ip_15min deve ficar entre 1 e 10000".to_owned());
         }
         self.atestacao_android.conferir()?;
-        conferir_lista_sem_passkey("nivel3_sem_passkey", &self.nivel3_sem_passkey)?;
-        conferir_lista_sem_passkey("titular_sem_passkey", &self.titular_sem_passkey)?;
+        self.conferir_nivel3_sem_passkey()?;
         // N3 (parecer R1 da atestação): ligado sem política, o método `aparelho` seria anunciado
         // e nenhum aparelho conseguiria atestar (cada Nível 3 no Android geraria uma chave à toa
         // antes de cair na Passkey). A subida recusa.
@@ -1394,23 +1377,12 @@ async fn editar_pessoa(
         conferir_apps(apps)?;
     }
     let nucleo = m.nucleo;
+    let conta = conta_ou_404(nucleo, &pessoa).await?;
     if pedido.areas.is_some() {
         return Err(nao_ligado_parcial(
             "Vínculo de áreas pela ficha ainda não ligado; use PUT /api/v1/areas/{id}/membros.",
         ));
     }
-    let c3 = &nucleo.c3;
-    // BF-05: validar existência, imutabilidade de e-mail, auto-alteração, último admin e
-    // combinação papel/escopo ANTES de exigir/consumir a prova Nível 3 e antes de gravar.
-    let conta = c3
-        .prevalidar_edicao_ficha_pessoa(
-            &m.ator.pessoa,
-            &pessoa,
-            pedido.email.as_deref(),
-            pedido.papel,
-        )
-        .await
-        .map_err(erro_c3)?;
     if pedido
         .escopo_acesso
         .is_some_and(|e| e != conta.escopo_acesso)
@@ -1419,69 +1391,97 @@ async fn editar_pessoa(
             "Troca de escopo_acesso exige o ajudante (C3-18.3), ainda não ligado.",
         ));
     }
+    if pedido.email.is_some()
+        && (conta.estado != EstadoConta::ConvitePendente || conta.senha_hash.is_some())
+    {
+        return Err(ErroApi::novo(
+            409,
+            "conta.email_imutavel",
+            "O e-mail só muda em conta provisória sem senha.",
+            false,
+        ));
+    }
 
     // Z6 (N4): prova de Nível 3 central, uso único.
     m.nivel3(&cred, ACAO_EDITAR, &alvo_com(&m.corpo, "pessoa", &pessoa))
         .await?;
 
     let agora = util::agora_unix();
-    let sessoes_antes = if pedido.papel.is_some_and(|p| p != conta.papel) {
-        sessoes_web_ativas(nucleo, &pessoa).await
-    } else {
-        Vec::new()
-    };
-    let apps_pares: Option<Vec<(String, String)>> = pedido.apps.as_ref().map(|apps| {
-        apps.iter()
-            .map(|a| (a.app_slug.clone(), a.papel_app.clone()))
-            .collect()
-    });
-    let (conta, papel_alterado, apps_revogados) = c3
-        .editar_ficha_pessoa(
-            &m.ator.pessoa,
-            &pessoa,
-            pedido.email.as_deref(),
-            nome.as_deref(),
-            pedido.papel,
-            apps_pares.as_deref(),
-            agora,
-        )
-        .await
-        .map_err(erro_c3)?;
-
-    let cascata_papel = if papel_alterado {
-        cascata(
+    let c3 = &nucleo.c3;
+    if let Some(email) = &pedido.email {
+        c3.editar_email_conta_provisoria(&pessoa, email, agora)
+            .await
+            .map_err(erro_c3)?;
+    }
+    if let Some(n) = &nome {
+        sqlx::query("UPDATE auth_contas SET nome = ?1, atualizado_em = ?2 WHERE pessoa = ?3")
+            .bind(n)
+            .bind(agora)
+            .bind(&pessoa)
+            .execute(c3.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("editar nome: {e}")))?;
+    }
+    let mut cascata_papel = Value::Null;
+    if let Some(papel) = pedido.papel.filter(|p| *p != conta.papel) {
+        let sessoes = sessoes_web_ativas(nucleo, &pessoa).await;
+        c3.alterar_papel_ou_estado_conta(&m.ator.pessoa, &pessoa, papel, conta.estado, agora)
+            .await
+            .map_err(erro_c3)?;
+        cascata_papel = cascata(
             &srv,
             nucleo,
             &m.ator.pessoa,
             &pessoa,
-            &sessoes_antes,
+            &sessoes,
             NivelCascata::Leve,
             agora,
         )
-        .await
-    } else {
-        Value::Null
-    };
-    for slug in apps_revogados {
-        if let Err(e) = nucleo
-            .c4
-            .revogar_sessoes_e_bilhetes(
-                &EscopoRevogacaoSessoes::PorAppEPessoa {
-                    app_slug: slug.clone(),
-                    pessoa: pessoa.clone(),
-                },
+        .await;
+    }
+    if let Some(apps) = &pedido.apps {
+        let atuais = c3.listar_apps_autorizados(&pessoa).await.map_err(erro_c3)?;
+        let novos: HashSet<String> = apps
+            .iter()
+            .filter(|a| a.papel_app.trim() != "sem_acesso")
+            .map(|a| a.app_slug.trim().to_owned())
+            .collect();
+        for a in apps {
+            c3.definir_acesso_app(&pessoa, &a.app_slug, &a.papel_app, &m.ator.pessoa, agora)
+                .await
+                .map_err(erro_c3)?;
+        }
+        for antigo in atuais.iter().filter(|a| !novos.contains(&a.app_slug)) {
+            c3.definir_acesso_app(
+                &pessoa,
+                &antigo.app_slug,
+                "sem_acesso",
                 &m.ator.pessoa,
                 agora,
             )
             .await
-        {
-            util::registrar(&format!(
-                "c3_pessoas: revogar app {slug} de {pessoa}: {}",
-                e.codigo
-            ));
+            .map_err(erro_c3)?;
+            if let Err(e) = nucleo
+                .c4
+                .revogar_sessoes_e_bilhetes(
+                    &EscopoRevogacaoSessoes::PorAppEPessoa {
+                        app_slug: antigo.app_slug.clone(),
+                        pessoa: pessoa.clone(),
+                    },
+                    &m.ator.pessoa,
+                    agora,
+                )
+                .await
+            {
+                util::registrar(&format!(
+                    "c3_pessoas: revogar app {} de {pessoa}: {}",
+                    antigo.app_slug, e.codigo
+                ));
+            }
         }
     }
 
+    let conta = conta_ou_404(nucleo, &pessoa).await?;
     let resp = json!({ "ok": true, "pessoa": conta_json(&conta), "cascata": cascata_papel });
     m.concluir(&resp);
     Ok(ok_json(resp))
@@ -2487,17 +2487,10 @@ fn metodos_aceitos(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> Vec<&
     m
 }
 
-/// Método `sessao`: `admin_nivel3` (`nivel3_sem_passkey`) ou `titular_reauth`
-/// (`titular_sem_passkey`), só para ações liberadas na configuração.
+/// Método `sessao`: só `admin_nivel3` e só ação liberada na configuração.
 fn sessao_aceita(srv: &Srv, tipo: TipoDesafioConfirmacao, acao: &str) -> bool {
-    match tipo {
-        TipoDesafioConfirmacao::AdminNivel3 => {
-            srv.cfg.cadernos.c3_pessoas.nivel3_sem_passkey_aceita(acao)
-        }
-        TipoDesafioConfirmacao::TitularReauth => {
-            srv.cfg.cadernos.c3_pessoas.titular_sem_passkey_aceita(acao)
-        }
-    }
+    tipo == TipoDesafioConfirmacao::AdminNivel3
+        && srv.cfg.cadernos.c3_pessoas.nivel3_sem_passkey_aceita(acao)
 }
 
 /// Valor de `metodo` na trilha `nivel3_confirmado` da confirmação só pela sessão.
@@ -3159,12 +3152,7 @@ async fn confirmar_desafio(
                 return Err(recusa_metodo_sessao());
             }
             so_pela_sessao = true;
-            match tipo {
-                TipoDesafioConfirmacao::AdminNivel3 => MetodoConfirmacao::SessaoSemPasskeyConfig,
-                TipoDesafioConfirmacao::TitularReauth => {
-                    MetodoConfirmacao::SessaoSemPasskeyTitularConfig
-                }
-            }
+            MetodoConfirmacao::SessaoSemPasskeyConfig
         }
         _ => {
             return Err(invalido(

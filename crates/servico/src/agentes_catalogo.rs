@@ -305,6 +305,13 @@ impl CatalogoAgentes {
                 "O tipo token_longo está desligado nesta versão (C10-11).",
             ));
         }
+        if provedor == "gemini" {
+            return Err((
+                "conta.provedor_desligado",
+                "desligado_por_decisao",
+                "O provedor gemini está desligado por decisão nesta versão (#1014).",
+            ));
+        }
         let Some(e) = self.entradas.get(provedor) else {
             return Err((
                 "conta.provedor_desligado",
@@ -460,36 +467,5 @@ mod testes {
             cat.conferir_provedor_e_tipo("opencode", "chave_api", false)
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn catalogo_habilita_codex_grok_e_gemini() {
-        let cat = CatalogoAgentes::global();
-        for prov in ["codex", "grok", "gemini"] {
-            let ent = cat.entrada(prov).expect(prov);
-            assert!(ent.desligada.is_none(), "{prov} habilitado");
-            assert!(
-                !cat.rotinas_suportadas(prov),
-                "H12: {prov} sem rotinas fail-closed"
-            );
-            assert!(
-                cat.destino_repasse(prov).is_some(),
-                "{prov} possui destino_repasse"
-            );
-            assert!(
-                cat.conferir_provedor_e_tipo(prov, "chave_api", false)
-                    .is_ok(),
-                "{prov} aceita chave_api direto"
-            );
-            let err_sem_prova = cat
-                .conferir_provedor_e_tipo(prov, "login_assinatura", false)
-                .expect_err("assinatura sem prova exige isolamento no nó");
-            assert_eq!(err_sem_prova.1, "isolamento_nao_provado");
-            assert!(
-                cat.conferir_provedor_e_tipo(prov, "login_assinatura", true)
-                    .is_ok(),
-                "{prov} aceita login_assinatura com prova de isolamento"
-            );
-        }
     }
 }

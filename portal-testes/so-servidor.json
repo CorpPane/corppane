@@ -166,10 +166,6 @@
       "dono": "c11_rede"
     },
     {
-      "op": "GET /api/v1/config/rede/unidades",
-      "dono": "c11_rede"
-    },
-    {
       "op": "GET /api/v1/rede/exposicao",
       "dono": "c11_rede"
     },
@@ -295,10 +291,6 @@
     },
     {
       "op": "GET /api/v1/apps/manifestos",
-      "dono": "c4_apps"
-    },
-    {
-      "op": "GET /api/v1/biblioteca",
       "dono": "c4_apps"
     },
     {
@@ -475,10 +467,6 @@
     },
     {
       "op": "PUT /api/v1/conexoes/cofres/{id}/acessos",
-      "dono": "c5_cofres"
-    },
-    {
-      "op": "PUT /api/v1/conexoes/cofres/{id}/credencial",
       "dono": "c5_cofres"
     },
     {
@@ -794,10 +782,6 @@
       "dono": "c7_extensao"
     },
     {
-      "op": "GET /api/v1/conexoes/navegadores/extensao/equipe",
-      "dono": "c7_extensao"
-    },
-    {
       "op": "GET /api/v1/conexoes/navegadores/extensao/pacote.zip",
       "dono": "c7_extensao"
     },
@@ -866,10 +850,6 @@
       "dono": "c8_instalacao"
     },
     {
-      "op": "POST /api/v1/config/atualizacoes/aplicar",
-      "dono": "c8_instalacao"
-    },
-    {
       "op": "POST /api/v1/config/atualizacoes/verificar",
       "dono": "c8_instalacao"
     },
@@ -924,26 +904,6 @@
     {
       "op": "PUT /api/v1/conexoes/colab/padrao",
       "dono": "colab_rotas"
-    },
-    {
-      "op": "GET /api/v1/ajuda/sugestoes",
-      "dono": "config_sistema"
-    },
-    {
-      "op": "GET /api/v1/config/roteador",
-      "dono": "config_sistema"
-    },
-    {
-      "op": "POST /api/v1/ajuda/relatos",
-      "dono": "config_sistema"
-    },
-    {
-      "op": "POST /api/v1/ajuda/sugestoes",
-      "dono": "config_sistema"
-    },
-    {
-      "op": "PUT /api/v1/config/roteador",
-      "dono": "config_sistema"
     },
     {
       "op": "DELETE /api/v1/nos/{no}/areas/{area}",
@@ -1098,10 +1058,6 @@
       "dono": "m1_push"
     },
     {
-      "op": "GET /api/v1/config/avisos",
-      "dono": "m1_push"
-    },
-    {
       "op": "GET /api/v1/push/preferencias",
       "dono": "m1_push"
     },
@@ -1110,32 +1066,12 @@
       "dono": "m1_push"
     },
     {
-      "op": "POST /api/v1/config/avisos/aparelhos",
-      "dono": "m1_push"
-    },
-    {
       "op": "POST /api/v1/push/inscricoes",
-      "dono": "m1_push"
-    },
-    {
-      "op": "PUT /api/v1/config/avisos",
       "dono": "m1_push"
     },
     {
       "op": "PUT /api/v1/push/preferencias",
       "dono": "m1_push"
-    },
-    {
-      "op": "GET /api/v1/mcp/tokens",
-      "dono": "mcp_externo"
-    },
-    {
-      "op": "POST /api/v1/mcp/tokens",
-      "dono": "mcp_externo"
-    },
-    {
-      "op": "POST /api/v1/mcp/tokens/{id}/revogar",
-      "dono": "mcp_externo"
     },
     {
       "op": "GET /api/v1/por-ti/duvidas",
@@ -1208,34 +1144,6 @@
     {
       "op": "POST /api/v1/nuvem/destinos/{id}/testar",
       "dono": "nuvem_rotas"
-    },
-    {
-      "op": "DELETE /api/v1/conexoes/proxies/{id}",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "DELETE /api/v1/conexoes/proxies/tuneis/{tunel_id}",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "GET /api/v1/conexoes/proxies",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "PATCH /api/v1/conexoes/proxies/{id}",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies/{id}/testar",
-      "dono": "proxies_rotas"
-    },
-    {
-      "op": "POST /api/v1/conexoes/proxies/testar-todos",
-      "dono": "proxies_rotas"
     },
     {
       "op": "DELETE /api/v1/servidores/{id}",
@@ -1340,22 +1248,6 @@
     {
       "op": "POST /api/v1/areas/{area}/terminal/sessoes/{id}/sinal",
       "dono": "terminal"
-    },
-    {
-      "op": "GET /api/v1/config/voz",
-      "dono": "voz"
-    },
-    {
-      "op": "POST /api/v1/voz/falar",
-      "dono": "voz"
-    },
-    {
-      "op": "POST /api/v1/voz/transcrever",
-      "dono": "voz"
-    },
-    {
-      "op": "PUT /api/v1/config/voz",
-      "dono": "voz"
     }
   ]
 }

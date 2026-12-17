@@ -82,7 +82,7 @@ fn procurar<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, Recusa> {
     let opcoes = UpdateOptions {
         AllowVersionDowngrade: false,
         ExplicitChannel: None,
-        MaximumDeltasBeforeFallback: -1,
+        MaximumDeltasBeforeFallback: 0,
     };
     let um =
         UpdateManager::new(HttpSource::new(FEED), Some(opcoes), None).map_err(erro_velopack)?;
@@ -114,14 +114,10 @@ fn procurar<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, Recusa> {
             "atualizacao.tamanho_excedido: pacote excede 64 MiB",
         ));
     }
-    let pacote = std::fs::read(&pacote_caminho).map_err(|e| {
-        let _ = std::fs::remove_file(&pacote_caminho);
-        Recusa::erro_interno(format!("atualizacao.pacote_ausente: {e}"))
-    })?;
-    let assinatura = velopack::download::download_url_as_string(&url_assinatura).map_err(|e| {
-        let _ = std::fs::remove_file(&pacote_caminho);
-        erro_velopack(e)
-    })?;
+    let pacote = std::fs::read(&pacote_caminho)
+        .map_err(|e| Recusa::erro_interno(format!("atualizacao.pacote_ausente: {e}")))?;
+    let assinatura =
+        velopack::download::download_url_as_string(&url_assinatura).map_err(erro_velopack)?;
 
     let esperado = EsperadoPacote {
         produto: PRODUTO,

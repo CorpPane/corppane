@@ -77,16 +77,6 @@ jobs:
           set -euo pipefail
           cd mobile
           npm ci --ignore-scripts
-          if [ ! -d android ]; then
-            echo "AVISO: mobile/android ausente; gerando base Capacitor (requer arquivos nativos endurecidos em seguida)." >&2
-            npx cap add android
-          fi
-          for arq in android/app/build.gradle android/app/src/main/AndroidManifest.xml android/app/src/main/java/com/orquestrador/mobile/OrquestradorBridgePlugin.kt; do
-            if [ ! -f "$arq" ]; then
-              echo "ERRO CM-44: artefato nativo Android obrigatório ausente: mobile/$arq" >&2
-              exit 1
-            fi
-          done
           npx cap sync android
 
       - name: Instalar Android SDK Platform 36 (targetSdk 36)

@@ -286,6 +286,7 @@ fn igual_tempo_constante(a: &[u8], b: &[u8]) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod testes {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn valida_binario_0555_e_rejeita_adulteracao_permissao_e_symlink() {
@@ -295,48 +296,27 @@ mod testes {
 
         let bin = tmp.join("cli-falsa");
         std::fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
-        }
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let hash = sha256_arquivo_hex(&bin).unwrap();
         assert!(verificar_executavel_pinado(&bin, &hash, Some(&bin)).is_ok());
 
-        let outro = tmp.join("cli-outra");
-        let err_cam = verificar_executavel_pinado(&bin, &hash, Some(&outro)).unwrap_err();
-        assert_eq!(err_cam.motivo, "caminho_divergente");
+        // Permissão frouxa (gravável 0o755) falha antes de qualquer spawn.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = verificar_executavel_pinado(&bin, &hash, None).unwrap_err();
+        assert_eq!(err.motivo, "permissao_insegura");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Permissão frouxa (gravável 0o755) falha antes de qualquer spawn.
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = verificar_executavel_pinado(&bin, &hash, None).unwrap_err();
-            assert_eq!(err.motivo, "permissao_insegura");
-
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        // Adulterar 1 byte (e voltar para 0o555 no Unix) falha por SHA-256.
+        // Adulterar 1 byte e voltar para 0o555 falha por SHA-256.
         std::fs::write(&bin, b"#!/bin/sh\necho oK\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
-        }
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
         let err = verificar_executavel_pinado(&bin, &hash, None).unwrap_err();
         assert_eq!(err.motivo, "sha256_divergente");
 
-        #[cfg(unix)]
-        {
-            // Symlink é recusado por O_NOFOLLOW.
-            let link = tmp.join("cli-link");
-            std::os::unix::fs::symlink(&bin, &link).unwrap();
-            let err = verificar_executavel_pinado(&link, &hash, None).unwrap_err();
-            assert_eq!(err.motivo, "abertura_recusada");
-        }
+        // Symlink é recusado por O_NOFOLLOW.
+        let link = tmp.join("cli-link");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let err = verificar_executavel_pinado(&link, &hash, None).unwrap_err();
+        assert_eq!(err.motivo, "abertura_recusada");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -514,7 +514,7 @@ END;
 CREATE TABLE IF NOT EXISTS cofres_externos (
     id                      TEXT PRIMARY KEY,
     nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 64),
-    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden')),
+    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword')),
     escopo                  TEXT NOT NULL CHECK (escopo IN ('pessoal', 'restrito', 'time')),
     dono_pessoa             TEXT,
     prioridade              INTEGER NOT NULL DEFAULT 100,
@@ -575,14 +575,6 @@ CREATE TABLE IF NOT EXISTS chaves_cofre (
     criado_em           INTEGER NOT NULL,
     rotacionado_em      INTEGER NOT NULL,
     etag                TEXT NOT NULL,
-    tipo                TEXT NOT NULL DEFAULT 'api'
-        CHECK (tipo IN ('senha', 'env', 'api', 'oauth')),
-    uso                 TEXT NOT NULL DEFAULT 'intermediado'
-        CHECK (uso IN ('intermediado', 'processo')),
-    alvos_json          TEXT NOT NULL DEFAULT '[]'
-        CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
-               AND json_array_length(alvos_json) <= 16),
-    area_id             TEXT CHECK (area_id IS NULL OR length(area_id) BETWEEN 1 AND 64),
     UNIQUE (nome, escopo, dono_ou_app_id),
     CHECK (escopo != 'time'     OR dono_ou_app_id = '_'),
     CHECK (escopo != 'restrito' OR dono_ou_app_id = cofre_id),
@@ -1036,7 +1028,7 @@ END;
 CREATE TABLE IF NOT EXISTS cofres_externos (
     id                      TEXT PRIMARY KEY,
     nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 64),
-    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden')),
+    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword')),
     escopo                  TEXT NOT NULL CHECK (escopo IN ('pessoal', 'restrito', 'time')),
     dono_pessoa             TEXT,
     prioridade              INTEGER NOT NULL DEFAULT 100,
@@ -1097,14 +1089,6 @@ CREATE TABLE IF NOT EXISTS chaves_cofre (
     criado_em           INTEGER NOT NULL,
     rotacionado_em      INTEGER NOT NULL,
     etag                TEXT NOT NULL,
-    tipo                TEXT NOT NULL DEFAULT 'api'
-        CHECK (tipo IN ('senha', 'env', 'api', 'oauth')),
-    uso                 TEXT NOT NULL DEFAULT 'intermediado'
-        CHECK (uso IN ('intermediado', 'processo')),
-    alvos_json          TEXT NOT NULL DEFAULT '[]'
-        CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
-               AND json_array_length(alvos_json) <= 16),
-    area_id             TEXT CHECK (area_id IS NULL OR length(area_id) BETWEEN 1 AND 64),
     UNIQUE (nome, escopo, dono_ou_app_id),
     CHECK (escopo != 'time'     OR dono_ou_app_id = '_'),
     CHECK (escopo != 'restrito' OR dono_ou_app_id = cofre_id),
@@ -2890,10 +2874,6 @@ pub enum ProvedorCofre {
     ProtonPass,
     #[serde(rename = "onepassword")]
     OnePassword,
-    #[serde(rename = "lastpass")]
-    LastPass,
-    #[serde(rename = "bitwarden")]
-    Bitwarden,
 }
 
 impl ProvedorCofre {
@@ -2902,8 +2882,6 @@ impl ProvedorCofre {
             Self::LocalHkdf => "local_hkdf",
             Self::ProtonPass => "proton_pass",
             Self::OnePassword => "onepassword",
-            Self::LastPass => "lastpass",
-            Self::Bitwarden => "bitwarden",
         }
     }
 
@@ -2912,8 +2890,6 @@ impl ProvedorCofre {
             "local_hkdf" => Ok(Self::LocalHkdf),
             "proton_pass" => Ok(Self::ProtonPass),
             "onepassword" => Ok(Self::OnePassword),
-            "lastpass" => Ok(Self::LastPass),
-            "bitwarden" => Ok(Self::Bitwarden),
             _ => Err(ErroC5::interno(
                 "cofre.provedor_corrompido",
                 "Provedor de cofre persistido inválido.",
@@ -10881,10 +10857,7 @@ impl RepositorioC5 {
 
         let (credencial_enc, estado, ultimo_teste_em) = match pedido.provedor {
             ProvedorCofre::LocalHkdf => (None, EstadoCofreC5::Ativo, Some(agora_s)),
-            ProvedorCofre::ProtonPass
-            | ProvedorCofre::OnePassword
-            | ProvedorCofre::LastPass
-            | ProvedorCofre::Bitwarden => {
+            ProvedorCofre::ProtonPass | ProvedorCofre::OnePassword => {
                 let Some(cred) = pedido.credencial.as_deref() else {
                     return Err(ErroC5::invalido(
                         "cofre.credencial_obrigatoria",
@@ -11077,14 +11050,11 @@ impl RepositorioC5 {
                         c.cofres_visiveis_json, c.ultimo_teste_em, c.ultimo_erro_sanitizado, \
                         c.etag, c.criado_em, c.atualizado_em \
                    FROM cofres_externos c \
-                  WHERE (c.escopo = 'pessoal' AND lower(c.dono_pessoa) = lower(?1)) \
-                     OR (c.escopo = 'time' AND ( \
-                            NOT EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = c.id) \
-                            OR EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = c.id AND lower(a.pessoa) = lower(?1)) \
-                        )) \
+                  WHERE (c.escopo = 'pessoal' AND c.dono_pessoa = ?1) \
+                     OR c.escopo = 'time' \
                      OR (c.escopo = 'restrito' AND EXISTS ( \
                             SELECT 1 FROM cofres_acessos a \
-                             WHERE a.cofre_id = c.id AND lower(a.pessoa) = lower(?1))) \
+                             WHERE a.cofre_id = c.id AND a.pessoa = ?1)) \
                   ORDER BY CASE c.escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 ELSE 2 END ASC, \
                            c.prioridade ASC, c.id ASC",
             )
@@ -12077,14 +12047,11 @@ impl RepositorioC5 {
                         k.sufixo_mascarado, k.servico, k.finalidade, k.expira_em, k.criado_por, \
                         k.criado_em, k.rotacionado_em, k.etag \
                    FROM chaves_cofre k \
-                  WHERE (k.escopo = 'pessoal' AND lower(k.dono_ou_app_id) = lower(?1)) \
-                     OR (k.escopo = 'time' AND ( \
-                            NOT EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = k.cofre_id) \
-                            OR EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = k.cofre_id AND lower(a.pessoa) = lower(?1)) \
-                        )) \
+                  WHERE (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?1) \
+                     OR k.escopo = 'time' \
                      OR (k.escopo = 'restrito' AND EXISTS ( \
                             SELECT 1 FROM cofres_acessos a \
-                             WHERE a.cofre_id = k.cofre_id AND lower(a.pessoa) = lower(?1))) \
+                             WHERE a.cofre_id = k.cofre_id AND a.pessoa = ?1)) \
                   ORDER BY k.nome ASC, k.escopo ASC, k.id ASC",
             )
             .bind(pessoa_atual)
@@ -12189,69 +12156,40 @@ impl RepositorioC5 {
             .map_err(|e| mapear_erro_sqlx("resolver chave restrita membro", e))?
         };
 
-        // 3. Time (`cofre_visivel_para_ator` para escopo `time`: admin, lista vazia, ou membro em `cofres_acessos`)
+        // 3. Time
         let time_opt: Option<LinhaChaveResolucao> = if pessoal.is_some() || restrita.is_some() {
             None
-        } else if eh_admin {
-            sqlx::query_as(
-                "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.cofre_id, k.tipo_valor, k.valor_enc \
-                   FROM chaves_cofre k \
-                   JOIN cofres_externos c ON c.id = k.cofre_id \
-                  WHERE k.nome = ?1 AND k.escopo = 'time' AND k.dono_ou_app_id = '_' \
-                    AND (k.expira_em IS NULL OR k.expira_em > ?2) \
-                  ORDER BY c.prioridade ASC, c.id ASC \
-                  LIMIT 1",
-            )
-            .bind(&nome_ok)
-            .bind(agora_s)
-            .fetch_optional(&self.pool_nucleo)
-            .await
-            .map_err(|e| mapear_erro_sqlx("resolver chave time admin", e))?
         } else {
             sqlx::query_as(
-                "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.cofre_id, k.tipo_valor, k.valor_enc \
-                   FROM chaves_cofre k \
-                   JOIN cofres_externos c ON c.id = k.cofre_id \
-                  WHERE k.nome = ?1 AND k.escopo = 'time' AND k.dono_ou_app_id = '_' \
-                    AND (k.expira_em IS NULL OR k.expira_em > ?3) \
-                    AND ( \
-                        NOT EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = c.id) \
-                        OR EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = c.id AND lower(a.pessoa) = lower(?2)) \
-                    ) \
-                  ORDER BY c.prioridade ASC, c.id ASC \
+                "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc \
+                   FROM chaves_cofre \
+                  WHERE nome = ?1 AND escopo = 'time' AND dono_ou_app_id = '_' \
+                    AND (expira_em IS NULL OR expira_em > ?2) \
                   LIMIT 1",
             )
             .bind(&nome_ok)
-            .bind(&pessoa_ok)
             .bind(agora_s)
             .fetch_optional(&self.pool_nucleo)
             .await
-            .map_err(|e| mapear_erro_sqlx("resolver chave time membro", e))?
+            .map_err(|e| mapear_erro_sqlx("resolver chave time", e))?
         };
 
         let escolhida = pessoal.or(restrita).or(time_opt);
         let Some(row) = escolhida else {
             // Se não-admin não resolveu, mas existe chave ativa (não expirada) em cofre restrito
-            // (ou de time com lista de acesso restrita) sem permissão do ator, retorna 403 (`C5-42.3`
-            // exit 3). Para administrador ou chave já expirada, retorna 404.
+            // sem permissão do ator, retorna 403 (`C5-42.3` exit 3). Para administrador ou chave
+            // restrita já expirada, retorna 404.
             let existe_restrita_bloqueada: Option<i64> = if eh_admin {
                 None
             } else {
                 sqlx::query_scalar(
-                    "SELECT 1 FROM chaves_cofre k \
-                      WHERE k.nome = ?1 \
-                        AND (k.expira_em IS NULL OR k.expira_em > ?2) \
-                        AND ( \
-                            k.escopo = 'restrito' \
-                            OR (k.escopo = 'time' \
-                                AND EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = k.cofre_id) \
-                                AND NOT EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = k.cofre_id AND lower(a.pessoa) = lower(?3))) \
-                        ) \
+                    "SELECT 1 FROM chaves_cofre \
+                      WHERE nome = ?1 AND escopo = 'restrito' \
+                        AND (expira_em IS NULL OR expira_em > ?2) \
                       LIMIT 1",
                 )
                 .bind(&nome_ok)
                 .bind(agora_s)
-                .bind(&pessoa_ok)
                 .fetch_optional(&self.pool_nucleo)
                 .await
                 .map_err(|e| mapear_erro_sqlx("verificar chave restrita", e))?

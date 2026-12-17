@@ -53,7 +53,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.drive.ler(caminho: string, versao?: number): Promise<{ caminho: string; noDisco: string | null; texto: string | null; aviso?: string }>\n",
     "orq.drive.versoes(caminho: string): Promise<unknown>\n",
     "orq.drive.salvar(caminho: string, texto: string, nota?: string): Promise<unknown>\n",
-    "orq.wiki.projetos() | orq.wiki.listar(opcoes?) | orq.wiki.ler(caminho, projeto?) | orq.wiki.buscar(consulta, opcoes?)\n",
+    "orq.wiki.projetos() | orq.wiki.criarProjeto(args) | orq.wiki.listar(projeto?, opcoes?) | orq.wiki.ler(caminho, projeto?) | orq.wiki.buscar(consulta, opcoes?)\n",
     "orq.wiki.grafo(opcoes?) | orq.wiki.adicionarFonte(args) | orq.wiki.capturarUrl(url, opcoes?) | orq.wiki.salvarPagina(caminho, conteudo, opcoes?) | orq.wiki.escrever(caminho, conteudo, opcoes?) | orq.wiki.apagarPagina(caminho, projeto?)\n",
     "orq.wiki.ingerir(caminhoOuOpcoes?, opcoes?) | orq.wiki.ingestaoAtualizar(idOuArgs, opcoes?) | orq.wiki.revisoes(opcoes?) | orq.wiki.criarRevisao(args) | orq.wiki.resolverRevisao(id, opcoes?) | orq.wiki.lint(opcoes?) | orq.wiki.revarrer(projeto?)\n",
     "orq.rotinas.listar(filtro?: string): Promise<string>\n",
@@ -62,8 +62,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
     "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string>\n",
-    "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
-    "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tela(opOuArgs: \"estado\"|\"capturar\"|\"janelas\"|\"focar\"|\"abrir_app\"|\"mover\"|\"clicar\"|\"arrastar\"|\"rolar\"|\"digitar\"|\"tecla\"|\"area_transferencia\" | object) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
+    "orq.chrome(acaoOuOpcoes: \"estado\"|\"abas\"|\"cookies\" | object): Promise<string>\n",
+    "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
     "orq.atualizar(args: { resumo: string; situacao: \"trabalhando\"|\"esperando\"|\"concluida\"; area?: string; espera?: string; item?: number }): Promise<unknown>\n",
     "orq.perguntar(perguntaOuOpcoes: string | { pergunta: string; opcoes?: string[]; anexos?: Array<string | object>; item?: number }): Promise<unknown>\n",
     "orq.entregar(args: { produto: string; repo: string; branch: string; sha: string; muda: string; alvo: string; sobe: \"release\"|\"dona\"; testes?: string; migracao?: string; item?: number }): Promise<unknown>\n",
@@ -73,8 +73,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.executar(args: { servidor: string; comando: string; cwd?: string; timeout_s?: number; descricao?: string }): Promise<unknown> // escrita depois de dado externo volta { pendente: true, pedido_permissao }\n",
     "orq.servidor.tarefa(args: { servidor: string; acao: \"iniciar\"|\"ver\"|\"parar\"|\"listar\"; comando?: string; tarefa_id?: string; estado?: string; cursor?: string }): Promise<unknown>\n",
     "orq.servidor.arquivos(args: { servidor: string; acao: \"listar\"|\"stat\"|\"ler\"|\"escrever\"|\"baixar\"|\"enviar\"; caminho: string; conteudo?: string; sobrescrever?: boolean; limite_bytes?: number }): Promise<unknown>\n",
-    "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>\n",
-    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id)"
+    "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>"
 );
 
 fn construir_preludio_sdk() -> String {
@@ -162,15 +161,6 @@ globalThis.orq = Object.freeze({{
     parar: (args) => __pedir('colab', 'parar', typeof args === 'string' ? {{ execucao_id: args }} : (args ?? {{}})),
     baixar: (args) => __pedir('colab', 'baixar', args ?? {{}}),
   }}),
-  proxies: Object.freeze({{
-    listar: (filtros = {{}}) => __pedir('proxies', 'listar', filtros ?? {{}}),
-    status: (proxy) => __pedir('proxies', 'status', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
-    testar: (proxy) => __pedir('proxies', 'testar', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
-    requisitar: (args) => __pedir('proxies', 'requisitar', typeof args === 'string' ? {{ url: args }} : (args ?? {{}})),
-    abrir_tunel: (args = {{}}) => __pedir('proxies', 'abrir_tunel', typeof args === 'string' ? {{ proxy: args }} : (args ?? {{}})),
-    listar_tuneis: () => __pedir('proxies', 'listar_tuneis', {{}}),
-    fechar_tunel: (tunelId) => __pedir('proxies', 'fechar_tunel', typeof tunelId === 'string' ? {{ tunel_id: tunelId }} : (tunelId ?? {{}})),
-  }}),
   memoria: Object.freeze({{
     buscar: (c, escopo, escopo_id) => __pedir('memoria', 'buscar', typeof c === 'string' ? {{ consulta: c, ...(escopo ? {{ escopo }} : {{}}), ...(escopo_id ? {{ escopo_id }} : {{}}) }} : (c ?? {{}})),
     abrir: (id) => __pedir('memoria', 'abrir', typeof id === 'number' ? {{ id }} : (id ?? {{}})),
@@ -188,7 +178,8 @@ globalThis.orq = Object.freeze({{
   }}),
   wiki: Object.freeze({{
     projetos: () => __pedir('wiki', 'projetos', {{}}),
-    listar: (projeto, opcoes = {{}}) => __pedir('wiki', 'projetos', typeof projeto === 'string' ? {{ ...(opcoes ?? {{}}), projeto }} : (projeto ?? {{}})),
+    criarProjeto: (args) => __pedir('wiki', 'criar_projeto', args ?? {{}}),
+    listar: (projeto, opcoes = {{}}) => __pedir('wiki', 'listar', typeof projeto === 'string' ? {{ ...(opcoes ?? {{}}), projeto }} : (projeto ?? {{}})),
     ler: (caminho, projeto) => __pedir('wiki', 'ler', typeof caminho === 'string' ? {{ caminho, ...(projeto ? {{ projeto }} : {{}}) }} : (caminho ?? {{}})),
     buscar: (consulta, opcoes = {{}}) => __pedir('wiki', 'buscar', typeof consulta === 'string' ? {{ ...(opcoes ?? {{}}), consulta }} : (consulta ?? {{}})),
     grafo: (opcoes = {{}}) => __pedir('wiki', 'grafo', opcoes ?? {{}}),
@@ -221,34 +212,12 @@ globalThis.orq = Object.freeze({{
     cobrar: (args) => __pedir('fiscal', 'cobrar', args ?? {{}}),
   }}),
   computador: (args = {{ acao: 'estado' }}) => __pedir('computador', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
-  chrome: Object.freeze(Object.assign(
-    (args = {{ acao: 'estado' }}) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
-    {{
-      estado: (args = {{}}) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'estado' }}),
-      listarAbas: (args = {{}}) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'listar_abas' }}),
-      abrir: (urlOuArgs = {{}}) => __pedir('chrome', 'acao', typeof urlOuArgs === 'string' ? {{ acao: 'abrir', url: urlOuArgs }} : {{ ...(urlOuArgs ?? {{}}), acao: 'abrir' }}),
-      navegar: (urlOuArgs) => __pedir('chrome', 'acao', typeof urlOuArgs === 'string' ? {{ acao: 'navegar', url: urlOuArgs }} : {{ ...(urlOuArgs ?? {{}}), acao: 'navegar' }}),
-      ativarAba: (tabIdOuArgs) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'ativar_aba', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'ativar_aba' }}),
-      fecharAba: (tabIdOuArgs) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'fechar_aba', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'fechar_aba' }}),
-      ler: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'ler', tabId: args }} : {{ ...(args ?? {{}}), acao: 'ler' }}),
-      print: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'print', tabId: args }} : {{ ...(args ?? {{}}), acao: 'print' }}),
-      clicar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'clicar', seletor: args }} : {{ ...(args ?? {{}}), acao: 'clicar' }}),
-      digitar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'digitar', texto: args }} : {{ ...(args ?? {{}}), acao: 'digitar' }}),
-      preencher: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'preencher' }}),
-      selecionar: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'selecionar' }}),
-      tecla: (teclaOuArgs) => __pedir('chrome', 'acao', typeof teclaOuArgs === 'string' ? {{ acao: 'tecla', tecla: teclaOuArgs }} : {{ ...(teclaOuArgs ?? {{}}), acao: 'tecla' }}),
-      rolar: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'rolar', dy: args }} : {{ ...(args ?? {{}}), acao: 'rolar' }}),
-      esperar: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'esperar', ms: args }} : {{ ...(args ?? {{}}), acao: 'esperar' }}),
-      avaliar: (exprOuArgs) => __pedir('chrome', 'acao', typeof exprOuArgs === 'string' ? {{ acao: 'avaliar', expressao: exprOuArgs }} : {{ ...(exprOuArgs ?? {{}}), acao: 'avaliar' }}),
-      limparDestaques: (tabIdOuArgs = {{}}) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'limpar_destaques', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'limpar_destaques' }}),
-    }},
-  )),
+  chrome: (args = {{ acao: 'estado' }}) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
   desktop: Object.freeze(Object.assign(
     (args = {{ acao: 'estado' }}) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
     {{
       estado: () => __pedir('desktop', 'acao', {{ acao: 'estado' }}),
       rodar: (args) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: 'rodar', comando: args }} : {{ ...(args ?? {{}}), acao: 'rodar' }}),
-      tela: (opOuArgs = {{}}) => __pedir('desktop', 'acao', typeof opOuArgs === 'string' ? {{ acao: 'tela', operacao: opOuArgs }} : {{ ...(opOuArgs ?? {{}}), acao: 'tela' }}),
       tarefa: (idOuArgs) => __pedir('desktop', 'acao', typeof idOuArgs === 'number' ? {{ acao: 'tarefa', tarefa: idOuArgs }} : {{ ...(idOuArgs ?? {{}}), acao: 'tarefa' }}),
       cancelar: (id) => __pedir('desktop', 'acao', typeof id === 'number' ? {{ acao: 'cancelar', tarefa: id }} : {{ ...(id ?? {{}}), acao: 'cancelar' }}),
       arquivos: (args = {{}}) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: 'arquivos', operacao: args }} : {{ ...(args ?? {{}}), acao: 'arquivos' }}),
@@ -1768,7 +1737,6 @@ fn eh_acao_leitura_desktop(acao: &str, op: &str) -> bool {
     matches!(acao, "estado" | "tarefa" | "sessoes" | "ler_sessao")
         || (acao == "sincronia" && (op.is_empty() || op == "status"))
         || (acao == "arquivos" && (op.is_empty() || op == "preparar" || op == "status"))
-        || (acao == "tela" && matches!(op, "" | "estado" | "janelas" | "capturar" | "print"))
 }
 
 fn decodificar_json_ou_mensagem(val: Value) -> Value {
@@ -1805,7 +1773,6 @@ mod tests_muse {
             "nova_conversa",
             "enviar",
             "aprovar",
-            "aprovar_todos",
             "recusar",
             "parar",
             "",
@@ -1816,13 +1783,5 @@ mod tests_muse {
                 "muse:{op_escrita} deve exigir ausência de contaminação (fail-closed)"
             );
         }
-    }
-
-    #[test]
-    fn bf21_wiki_sdk_nao_anuncia_criar_projeto_e_mapeia_listar_para_projetos() {
-        let sdk = construir_preludio_sdk();
-        assert!(!sdk.contains("criarProjeto"));
-        assert!(!sdk.contains("criar_projeto"));
-        assert!(sdk.contains("listar: (projeto, opcoes = {}) => __pedir('wiki', 'projetos'"));
     }
 }

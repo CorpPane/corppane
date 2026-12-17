@@ -171,7 +171,7 @@ use nucleo_agenda::c6::execucao::{
     validar_env_nao_secreto, validar_executavel_argv,
 };
 use nucleo_agenda::c6::fontes_e_bastidores::{QuandoAgenda, validar_slug_agenda};
-use nucleo_agenda::c6::redacao::{RedatorSegredos, detectar_sinais_m73, remover_controles_e_ansi};
+use nucleo_agenda::c6::redacao::RedatorSegredos;
 use nucleo_agenda::c6::repositorio::{
     ProvaPublicacaoAppC6, SpecAppTimerPublicacaoC6, calcular_proximo_disparo_cron,
 };
@@ -214,19 +214,16 @@ use crate::autenticacao::Ator;
 use crate::i2_comum::{
     CODIGO_NAO_LIGADO, ComRegra, ProvaUsada, com_idempotencia, erro_c4, erro_c6, exigir_acao,
     exigir_admin_pessoa, exigir_chave_idempotencia, exigir_humano, exigir_nivel3, json_corpo,
+    nao_ligado,
 };
 use crate::nucleo::NucleoDominio;
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, comandos, util};
 
-const MAX_ICONE_APP_BYTES: usize = 256 * 1024;
-const BIBLIOTECA_JSON_EMBUTIDA: &str = include_str!("../../../catalogo/biblioteca.json");
-
 /// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco I-2d de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/apps/manifestos"),
     ("GET", "/api/v1/apps/{app}"),
-    ("GET", "/api/v1/apps/{app}/icone"),
     ("DELETE", "/api/v1/apps/{app}"),
     ("POST", "/api/v1/apps/{app}/publicar"),
     ("POST", "/api/v1/apps/{app}/parar"),
@@ -241,7 +238,6 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/apps/atalhos"),
     ("PATCH", "/api/v1/apps/atalhos/{id}"),
     ("DELETE", "/api/v1/apps/atalhos/{id}"),
-    ("GET", "/api/v1/biblioteca"),
     ("GET", "/api/v1/publicados"),
     ("POST", "/api/v1/publicados"),
     ("PATCH", "/api/v1/publicados/{slug}"),
@@ -263,7 +259,6 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
     Router::new()
         .route("/api/v1/apps/manifestos", get(listar_manifestos))
         .route("/api/v1/apps/{app}", get(obter_app).delete(apagar_app))
-        .route("/api/v1/apps/{app}/icone", get(obter_icone_app))
         .route("/api/v1/apps/{app}/publicar", post(publicar_app))
         .route("/api/v1/apps/{app}/parar", post(parar_app))
         .route(
@@ -272,7 +267,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         )
         .route("/api/v1/apps/{app}/acessos", put(definir_acessos_app))
         .route("/api/v1/apps/{app}/publicacoes", get(listar_publicacoes))
-        .route("/api/v1/apps/{app}/registros", get(listar_registros_app))
+        .route("/api/v1/apps/{app}/registros", get(nao_ligado))
         .route(
             "/api/v1/apps/{app}/chaves",
             get(listar_chaves_app).post(gravar_chave_app),
@@ -289,7 +284,6 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/apps/atalhos/{id}",
             patch(alterar_atalho).delete(remover_atalho),
         )
-        .route("/api/v1/biblioteca", get(listar_biblioteca))
         .route(
             "/api/v1/publicados",
             get(listar_publicados).post(criar_publicado),
@@ -937,247 +931,6 @@ async fn obter_app(
     ))
 }
 
-fn validar_rel_icone_app(bruto: &str) -> Option<String> {
-    let limpa = bruto.trim().trim_start_matches("./").trim_matches('/');
-    if limpa.is_empty() || limpa.len() > 240 || limpa.contains('\\') {
-        return None;
-    }
-    if limpa
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return None;
-    }
-    Some(limpa.to_owned())
-}
-
-fn tipo_midia_icone(caminho_rel: &str, bytes: &[u8]) -> &'static str {
-    let lower = caminho_rel.to_ascii_lowercase();
-    if lower.ends_with(".svg") || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        "image/svg+xml; charset=utf-8"
-    } else if lower.ends_with(".png") || bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".ico") {
-        "image/x-icon"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn ler_icone_confinado_sync(
-    raiz_area: &Path,
-    pasta_rel: &str,
-    candidatos: &[String],
-) -> Result<Option<(String, Vec<u8>)>, ErroApi> {
-    let raiz_real = match std::fs::canonicalize(raiz_area) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ErroApi::interno(&format!("c4 icone raiz: {e}"))),
-    };
-    if crate::config::caminho_raiz_proibido(&raiz_real) {
-        return Err(ErroApi::proibido(
-            "Raiz da área recusada pela política de segurança.",
-        ));
-    }
-    #[cfg(unix)]
-    let raiz_fd = openat(
-        CWD,
-        &raiz_real,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .map_err(|e| ErroApi::interno(&format!("c4 abrir raiz icone: {e}")))?;
-
-    for cand in candidatos {
-        let rel = if cand.starts_with(&format!("{pasta_rel}/")) {
-            cand.clone()
-        } else {
-            format!("{pasta_rel}/{cand}")
-        };
-        #[cfg(unix)]
-        let arq_opt = match openat2_confinado(
-            &raiz_fd,
-            &rel,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            RESOLVE_CONFINADO_APP,
-        ) {
-            Ok(fd) => Some(std::fs::File::from(fd)),
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => None,
-            Err(_) => None,
-        };
-        #[cfg(not(unix))]
-        let arq_opt = std::fs::File::open(raiz_real.join(&rel)).ok();
-        let Some(arq) = arq_opt else {
-            continue;
-        };
-        let Ok(meta) = arq.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        let limite = u64::try_from(MAX_ICONE_APP_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        if arq.take(limite).read_to_end(&mut buf).is_err()
-            || buf.is_empty()
-            || buf.len() > MAX_ICONE_APP_BYTES
-        {
-            continue;
-        }
-        return Ok(Some((rel, buf)));
-    }
-    Ok(None)
-}
-
-async fn obter_icone_app(
-    State(srv): State<Arc<Srv>>,
-    Extension(ident): Extension<Identidade>,
-    AxumPath(app): AxumPath<String>,
-) -> Result<Response, ErroApi> {
-    let (ator, nucleo) = exigir_humano(&srv, &ident)?;
-    let slug = exigir_slug(&app)?;
-    match nucleo
-        .c4
-        .resolver_acesso_app_efetivo(&slug, &ator.pessoa)
-        .await
-    {
-        Ok(_) => {}
-        Err(e)
-            if !ator.admin()
-                && matches!(e.status, 403 | 404)
-                && e.codigo != ERRO_ACESSO_SOMENTE_APPS =>
-        {
-            return Err(app_nao_encontrado());
-        }
-        Err(e) => return Err(erro_c4(e)),
-    }
-    let Some(a) = nucleo.c4.obter_app(&slug).await.map_err(erro_c4)? else {
-        return Err(ErroApi::nao_encontrado(
-            "Ícone não encontrado para este app.",
-        ));
-    };
-    let Some(area_id) = a.area_id.as_deref() else {
-        return Err(ErroApi::nao_encontrado(
-            "Ícone não encontrado para este app.",
-        ));
-    };
-    let Some(raiz) = nucleo.areas_srv.caminho_area_sync(area_id) else {
-        return Err(ErroApi::nao_encontrado(
-            "Ícone não encontrado para este app.",
-        ));
-    };
-    let pasta_rel = validar_pasta_rel_app(&a.pasta_rel)?;
-    let mut candidatos = Vec::new();
-    if let Some(rel) = a.icone_rel.as_deref().and_then(validar_rel_icone_app) {
-        candidatos.push(rel);
-    }
-    for padrao in [
-        "icone.svg",
-        "icon.svg",
-        "icone.png",
-        "icon.png",
-        "favicon.svg",
-    ] {
-        candidatos.push(padrao.to_owned());
-    }
-    let achado = tokio::task::spawn_blocking(move || {
-        ler_icone_confinado_sync(Path::new(&raiz), &pasta_rel, &candidatos)
-    })
-    .await
-    .map_err(|_| ErroApi::interno("c4 tarefa de ícone interrompida"))??;
-    let Some((rel, bytes)) = achado else {
-        return Err(ErroApi::nao_encontrado(
-            "Ícone não encontrado para este app.",
-        ));
-    };
-    let ct = HeaderValue::from_static(tipo_midia_icone(&rel, &bytes));
-    let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(resp)
-}
-
-async fn listar_biblioteca(
-    State(srv): State<Arc<Srv>>,
-    Extension(ident): Extension<Identidade>,
-) -> Result<Response, ErroApi> {
-    let (ator, nucleo) = exigir_humano(&srv, &ident)?;
-    if eh_so_apps(nucleo, &ator.pessoa).await? {
-        return Err(somente_apps());
-    }
-    let catalogo: Value = serde_json::from_str(BIBLIOTECA_JSON_EMBUTIDA)
-        .map_err(|_| ErroApi::interno("biblioteca.json inválido"))?;
-    let versao_catalogo = catalogo
-        .get("versao_catalogo")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-    let nota = catalogo
-        .get("nota")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    let mut slugs_instalados: HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT slug FROM apps_hospedados")
-            .fetch_all(nucleo.c4.nucleo())
-            .await
-            .map_err(|e| erro_sqlx("listar apps instalados", e))?
-            .into_iter()
-            .collect();
-    let manuais: Vec<String> = sqlx::query_scalar("SELECT slug FROM apps_manuais WHERE ativo = 1")
-        .fetch_all(nucleo.c4.nucleo())
-        .await
-        .map_err(|e| erro_sqlx("listar apps manuais", e))?;
-    slugs_instalados.extend(manuais);
-
-    let mut itens = Vec::new();
-    let mut apps = Vec::new();
-    let mut plugins = Vec::new();
-    if let Some(arr) = catalogo.get("itens").and_then(Value::as_array) {
-        for item in arr {
-            let Some(mut obj) = item.as_object().cloned() else {
-                continue;
-            };
-            let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-            let slug = obj
-                .get("pasta_sugerida")
-                .and_then(Value::as_str)
-                .and_then(|s| s.rsplit('/').next())
-                .unwrap_or(id);
-            let instalado = slugs_instalados.contains(id) || slugs_instalados.contains(slug);
-            obj.insert("instalado".to_owned(), Value::Bool(instalado));
-            let eh_plugin = obj.get("tipo").and_then(Value::as_str) == Some("plugin");
-            let v = Value::Object(obj);
-            if eh_plugin {
-                plugins.push(v.clone());
-            } else {
-                apps.push(v.clone());
-            }
-            itens.push(v);
-        }
-    }
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "versao_catalogo": versao_catalogo,
-            "nota": nota,
-            "apps": apps,
-            "plugins": plugins,
-            "itens": itens,
-            "total": apps.len() + plugins.len(),
-        }),
-    ))
-}
-
 #[derive(Deserialize)]
 struct QueryPublicacoes {
     #[serde(default)]
@@ -1209,141 +962,6 @@ async fn listar_publicacoes(
             "estado": a.estado,
             "versao_ativa": a.versao_ativa,
             "publicacoes": lista.iter().map(publicacao_json).collect::<Vec<_>>(),
-        }),
-    ))
-}
-
-#[derive(Deserialize)]
-struct QueryRegistrosApp {
-    #[serde(default)]
-    linhas: Option<usize>,
-    #[serde(default)]
-    formato: Option<String>,
-}
-
-const TETO_BYTES_LOG_APP: u64 = 64 * 1024;
-
-fn ler_cauda_arquivo_registros(caminho: &Path) -> Vec<String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let Ok(meta) = std::fs::symlink_metadata(caminho) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-        return Vec::new();
-    }
-    let Ok(mut arq) = std::fs::File::open(caminho) else {
-        return Vec::new();
-    };
-    let inicio = meta.len().saturating_sub(TETO_BYTES_LOG_APP);
-    if inicio > 0 && arq.seek(SeekFrom::Start(inicio)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::new();
-    if arq.take(TETO_BYTES_LOG_APP).read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    let bruto = String::from_utf8_lossy(&buf);
-    let linhas = bruto.lines().map(str::to_owned).collect::<Vec<_>>();
-    if inicio > 0 && linhas.len() > 1 {
-        linhas.into_iter().skip(1).collect()
-    } else {
-        linhas
-    }
-}
-
-async fn listar_registros_app(
-    State(srv): State<Arc<Srv>>,
-    Extension(ident): Extension<Identidade>,
-    AxumPath(app): AxumPath<String>,
-    Query(q): Query<QueryRegistrosApp>,
-) -> Result<Response, ErroApi> {
-    let (_ator, nucleo) = exigir_admin_pessoa(&srv, &ident)?;
-    let slug = exigir_slug(&app)?;
-    let Some(a) = nucleo.c4.obter_app(&slug).await.map_err(erro_c4)? else {
-        return Err(app_nao_encontrado());
-    };
-    let max_linhas = q.linhas.unwrap_or(200).clamp(1, 2000);
-    let mut brutas: Vec<String> = Vec::new();
-
-    if let Ok(pubs) = nucleo.c4.listar_publicacoes_app(&slug, 20).await {
-        for p in pubs.into_iter().rev() {
-            let ts = unix_para_iso(p.iniciado_em);
-            let mut cab = format!("[{ts}] publicacao v{} ({})", p.versao_num, p.estado);
-            if !p.motivo_sanitizado.trim().is_empty() {
-                cab.push_str(&format!(" — {}", p.motivo_sanitizado.trim()));
-            }
-            brutas.push(cab);
-            for l in p.cauda_log_sanitizada.lines() {
-                let lt = l.trim();
-                if !lt.is_empty() {
-                    brutas.push(lt.to_owned());
-                }
-            }
-        }
-    }
-
-    let filtro_alvo = format!("app:{slug}%");
-    let filtro_det = format!("%{slug}%");
-    if let Ok(evs) = sqlx::query_as::<_, (String, String, String, String, i64)>(
-        "SELECT via, acao, alvo, detalhe, em \
-           FROM registro \
-          WHERE alvo = ?1 OR alvo LIKE ?2 OR detalhe LIKE ?3 \
-          ORDER BY id DESC LIMIT ?4",
-    )
-    .bind(&slug)
-    .bind(&filtro_alvo)
-    .bind(&filtro_det)
-    .bind(max_linhas as i64)
-    .fetch_all(nucleo.pool_eventos())
-    .await
-    {
-        for (via, acao, alvo, det, em) in evs.into_iter().rev() {
-            let mut linha = format!("[{}] {via} {acao} {alvo}", unix_para_iso(em));
-            if !det.trim().is_empty() {
-                linha.push_str(&format!(" — {}", det.trim()));
-            }
-            brutas.push(linha);
-        }
-    }
-
-    let caminho_log = srv
-        .cfg
-        .pasta_dados
-        .join("apps")
-        .join(&a.slug)
-        .join("registros.log");
-    let cauda_arq = tokio::task::spawn_blocking(move || ler_cauda_arquivo_registros(&caminho_log))
-        .await
-        .unwrap_or_default();
-    brutas.extend(cauda_arq);
-
-    let inicio = brutas.len().saturating_sub(max_linhas);
-    let linhas: Vec<String> = brutas[inicio..]
-        .iter()
-        .map(|l| nucleo_segredo::tapar(&remover_controles_e_ansi(l), &[]))
-        .collect();
-    let texto = linhas.join("\n");
-    if q.formato.as_deref() == Some("texto") {
-        return Ok((
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            )],
-            texto,
-        )
-            .into_response());
-    }
-    let sinais_texto = detectar_sinais_m73(&texto);
-    Ok(json_resp(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "slug": a.slug,
-            "linhas": linhas,
-            "texto": texto,
-            "sinais_texto": sinais_texto,
         }),
     ))
 }
@@ -2812,12 +2430,11 @@ async fn alterar_publicado(
         titulo: c.titulo,
         descricao: c.descricao,
     };
-    let mut linha = nucleo
+    let linha = nucleo
         .c4
         .atualizar_publicado_com_textos(&slug, &alteracao, &textos, agora_s())
         .await
         .map_err(erro_c4)?;
-    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(&srv);
     // A aprovação muda (o C4 a zera): a lista de domínios próprios da ponte também.
     crate::c4_ponte::invalidar_dominios();
@@ -2906,13 +2523,11 @@ async fn emitir_bilhete_publicado_dentro(
         epoca_seguranca_global: srv.banco.epoca_seguranca_global().unwrap_or(1).max(1),
         ttl_s: None,
     };
-    let agora = agora_s();
     let emitido = nucleo
         .c4
-        .emitir_bilhete(&entrada, agora)
+        .emitir_bilhete(&entrada, agora_s())
         .await
         .map_err(erro_c4)?;
-    registrar_acesso_publicado(nucleo, &p.slug, agora).await;
     let mut r = json_resp(
         StatusCode::OK,
         json!({
@@ -5377,12 +4992,11 @@ async fn efeito_liberar(
         desafio_id.as_deref(),
     )
     .await?;
-    let mut linha = nucleo
+    let linha = nucleo
         .c4
         .liberar_publicado_pub15(slug, &config_hash, &ator.pessoa, agora_s())
         .await
         .map_err(erro_c4)?;
-    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(srv);
     // Liberado, o domínio próprio entra na porta de Host da ponte.
     crate::c4_ponte::invalidar_dominios();
@@ -5582,12 +5196,11 @@ async fn efeito_dominio(
         etag_base,
         etag: util::novo_id("et").map_err(|e| ErroApi::interno(&e))?,
     };
-    let mut linha = nucleo
+    let linha = nucleo
         .c4
         .atualizar_publicado(&atual.slug, &alteracao, agora_s())
         .await
         .map_err(erro_c4)?;
-    limpar_erro_publicado(nucleo, &mut linha).await;
     crate::i2_manutencao::cutucar_dreno(srv);
     // A porta de `Host` da ponte reconhece o domínio próprio pelo cache de domínios (M23/M25).
     crate::c4_ponte::invalidar_dominios();
@@ -5888,7 +5501,7 @@ async fn efetivar_ligar_publicado(
 ) -> Result<Value, ErroApi> {
     let agora = agora_s();
     let etag_novo = util::novo_id("et").map_err(|e| ErroApi::interno(&e))?;
-    let mut r = nucleo
+    let r = nucleo
         .c4
         .alternar_ligado_publicado(
             &atual.slug,
@@ -5900,9 +5513,6 @@ async fn efetivar_ligar_publicado(
         )
         .await
         .map_err(erro_c4)?;
-    if ligado {
-        limpar_erro_publicado(nucleo, &mut r.linha).await;
-    }
     if r.mudou {
         crate::i2_manutencao::cutucar_dreno(srv);
         crate::c4_ponte::invalidar_dominios();
@@ -6099,21 +5709,14 @@ async fn efetivar_republicar_publicado(
 ) -> Result<Value, ErroApi> {
     let vizinhos: Vec<String> =
         serde_json::from_str(&atual.arquivos_permitidos_json).unwrap_or_default();
-    let foto = match crate::c4_estatico::preparar_foto(
+    let foto = crate::c4_estatico::preparar_foto(
         srv,
         Path::new(raiz_area),
         &atual.slug,
         &atual.origem_rel,
         &vizinhos,
     )
-    .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            gravar_erro_publicado(nucleo, &atual.slug, &e.mensagem).await;
-            return Err(e);
-        }
-    };
+    .await?;
     let agora = agora_s();
     let etag_novo = match util::novo_id("et") {
         Ok(e) => e,
@@ -6122,7 +5725,7 @@ async fn efetivar_republicar_publicado(
             return Err(ErroApi::interno(&e));
         }
     };
-    let mut r = match nucleo
+    let r = match nucleo
         .c4
         .substituir_foto_publicado(
             &atual.slug,
@@ -6143,13 +5746,9 @@ async fn efetivar_republicar_publicado(
             } else {
                 crate::c4_estatico::desfazer_foto(foto).await;
             }
-            if e.status != 409 {
-                gravar_erro_publicado(nucleo, &atual.slug, &e.mensagem).await;
-            }
             return Err(erro_c4(e));
         }
     };
-    limpar_erro_publicado(nucleo, &mut r.linha).await;
     crate::c4_estatico::apagar_foto_antiga(&foto, &r.sha_anterior).await;
     let ignorados = foto.ignorados;
     drop(foto);
@@ -6298,50 +5897,6 @@ async fn auditoria_pos_commit(
     }
 }
 
-async fn registrar_acesso_publicado(nucleo: &NucleoDominio, slug: &str, agora: i64) {
-    if let Err(e) = sqlx::query(
-        "UPDATE publicados \
-            SET acessos_total = acessos_total + 1, ultimo_acesso_em = ?1 \
-          WHERE slug = ?2",
-    )
-    .bind(agora)
-    .bind(slug)
-    .execute(nucleo.c4.nucleo())
-    .await
-    {
-        util::registrar(&format!("c4_apps: registrar acesso publicado {slug}: {e}"));
-    }
-}
-
-async fn gravar_erro_publicado(nucleo: &NucleoDominio, slug: &str, bruto: &str) {
-    let sanitizado = nucleo_subir::c4::publicados::sanitizar_erro_publicado(bruto);
-    if let Err(e) = sqlx::query("UPDATE publicados SET erro_sanitizado = ?1 WHERE slug = ?2")
-        .bind(&sanitizado)
-        .bind(slug)
-        .execute(nucleo.c4.nucleo())
-        .await
-    {
-        util::registrar(&format!("c4_apps: gravar erro publicado {slug}: {e}"));
-    }
-}
-
-async fn limpar_erro_publicado(nucleo: &NucleoDominio, linha: &mut PublicadoLinha) {
-    if !linha.erro_sanitizado.is_empty() {
-        if let Err(e) = sqlx::query("UPDATE publicados SET erro_sanitizado = '' WHERE slug = ?1")
-            .bind(&linha.slug)
-            .execute(nucleo.c4.nucleo())
-            .await
-        {
-            util::registrar(&format!(
-                "c4_apps: limpar erro publicado {}: {e}",
-                linha.slug
-            ));
-            return;
-        }
-        linha.erro_sanitizado.clear();
-    }
-}
-
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -6356,64 +5911,5 @@ mod testes {
         assert!(!slug_valido("A"));
         assert!(!slug_valido("a.b"));
         assert!(!slug_valido(&"a".repeat(33)));
-    }
-
-    #[tokio::test]
-    #[allow(clippy::unwrap_used)]
-    async fn bf24_acessos_e_erro_sanitizado_publicado_no_nucleo() {
-        let dir = tempfile::tempdir().unwrap();
-        let bancos = nucleo_fundacao::esquema::abrir_conjunto_bancos(dir.path())
-            .await
-            .unwrap();
-        let agora = 1_700_000_000i64;
-        sqlx::query(
-            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, \
-                senha_hash, criado_em, atualizado_em) \
-             VALUES ('ana', 'ana@exemplo.invalid', 'Ana', 'usuario', 'completo', 'ativa', 'local', \
-                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1)",
-        )
-        .bind(agora)
-        .execute(&bancos.nucleo.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO areas (id, nome, descricao, dono_pessoa, raiz_rel, criado_em, atualizado_em, etag) \
-             VALUES ('area-bf24', 'Area BF24', '', 'ana', 'areas/bf24', ?1, ?1, 'et-area')",
-        )
-        .bind(agora)
-        .execute(&bancos.nucleo.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO publicados (slug, titulo, descricao, modo, area_id, origem_rel, config_hash_sha256, criado_por, criado_em, atualizado_em, etag) \
-             VALUES ('pub-bf24', 'Pub', '', 'foto', 'area-bf24', 'site/index.html', '0000000000000000000000000000000000000000000000000000000000000000', 'ana', ?1, ?1, 'et-1')",
-        )
-        .bind(agora)
-        .execute(&bancos.nucleo.pool)
-        .await
-        .unwrap();
-
-        let sanitizado = nucleo_subir::c4::publicados::sanitizar_erro_publicado(
-            "falha em /srv/dados/segredo\nlinha2",
-        );
-        sqlx::query(
-            "UPDATE publicados SET acessos_total = acessos_total + 1, ultimo_acesso_em = ?1, erro_sanitizado = ?2 WHERE slug = 'pub-bf24'",
-        )
-        .bind(agora + 5)
-        .bind(&sanitizado)
-        .execute(&bancos.nucleo.pool)
-        .await
-        .unwrap();
-
-        let (acessos, ult, erro): (i64, Option<i64>, String) = sqlx::query_as(
-            "SELECT acessos_total, ultimo_acesso_em, erro_sanitizado FROM publicados WHERE slug = 'pub-bf24'",
-        )
-        .fetch_one(&bancos.nucleo.pool)
-        .await
-        .unwrap();
-        assert_eq!(acessos, 1);
-        assert_eq!(ult, Some(agora + 5));
-        assert!(!erro.contains("/srv/"));
-        assert!(erro.contains("[redigido]"));
     }
 }

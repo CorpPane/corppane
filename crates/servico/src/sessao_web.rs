@@ -747,16 +747,6 @@ impl EstadoWeb {
     }
 }
 
-fn incluir_origem_host_hospedagem(origens: &mut Vec<String>, host_hospedagem: Option<&str>) {
-    let Some(host) = host_hospedagem.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let orig = format!("https://{}", host.to_ascii_lowercase());
-    if crate::config::origem_app_valida(&orig) && !origens.contains(&orig) {
-        origens.push(orig);
-    }
-}
-
 /// Nome do cookie de sessão de navegador que o portal lê e grava. Com TLS próprio, e também com
 /// a hospedagem no mesmo eTLD+1 (`mesmo_site_aceito`), só `__Host-motor_web`: host-only,
 /// `Secure` e sem `Domain`, um host irmão (app ou publicado) não o planta com
@@ -1360,17 +1350,12 @@ pub async fn atual(
             origens_apps_permitidas.push(limpa);
         }
     }
-    if let Some(n) = srv.nucleo()
-        && let Ok(Some(hc)) = n.c4.obter_hospedagem_config().await
-    {
-        incluir_origem_host_hospedagem(&mut origens_apps_permitidas, hc.host_hospedagem.as_deref());
-    }
     let nav_ativo = nucleo_ativo && !eh_so_apps && srv.cfg.navegador.ativo();
     let term_ativo = nucleo_ativo
         && !eh_so_apps
         && srv.cfg.terminal.habilitado
         && (!srv.cfg.terminal.exigir_admin || a.admin());
-    let apps_ativo = nucleo_ativo && srv.cfg.apps.ativo(&origens_apps_permitidas);
+    let apps_ativo = nucleo_ativo && srv.cfg.apps.ativo(&srv.cfg.origens_apps_permitidas);
     //  (telas): as rotas de plugins valem para pessoa de conta completa (serviço e `so_apps`
     // recebem `403` nelas). Não diz se a chave geral está ligada: isso vem no `GET /plugins`.
     let plugins_ativo = nucleo_ativo && a.humano() && escopo_acesso == "completo";
@@ -1818,73 +1803,39 @@ mod testes {
             .unwrap();
         let e = Arc::new(EstadoWeb::default());
         let resumo = enfeite().to_owned();
-        let (saturadas, feitas) = rt.block_on(async {
-            // 1. Satura explicitamente todas as vagas reais do semáforo para garantir
-            // `Verificacao::Saturado` sem depender da velocidade da CPU.
-            let vagas_ocupadas = e
-                .argon
-                .clone()
-                .acquire_many_owned(ARGON_VAGAS as u32)
-                .await
-                .unwrap();
-            let mut hs_sat = Vec::new();
-            for _ in 0..4 {
+        let saidas: Vec<Verificacao> = rt.block_on(async {
+            let mut h = Vec::new();
+            for _ in 0..24 {
                 let (e, r) = (e.clone(), resumo.clone());
-                hs_sat.push(tokio::spawn(async move {
+                h.push(tokio::spawn(async move {
                     e.verificar(r, "senha-errada-123".into()).await.unwrap()
                 }));
             }
-            let mut out_sat = Vec::new();
-            for h in hs_sat {
-                out_sat.push(h.await.unwrap());
+            let mut v = Vec::new();
+            for x in h {
+                v.push(x.await.unwrap());
             }
-            drop(vagas_ocupadas);
-
-            // 2. Rajada paralela com vagas livres: todas executam respeitando o teto
-            // `1..=ARGON_VAGAS`.
-            let barreira = Arc::new(tokio::sync::Barrier::new(ARGON_VAGAS * 4));
-            let mut hs_ok = Vec::new();
-            for _ in 0..(ARGON_VAGAS * 4) {
-                let (e, r, b) = (e.clone(), resumo.clone(), barreira.clone());
-                hs_ok.push(tokio::spawn(async move {
-                    b.wait().await;
-                    e.verificar(r, "senha-errada-123".into()).await.unwrap()
-                }));
-            }
-            let mut out_ok = Vec::new();
-            for h in hs_ok {
-                out_ok.push(h.await.unwrap());
-            }
-            (out_sat, out_ok)
+            v
         });
-        let saturado = saturadas
+        let saturado = saidas
             .iter()
             .filter(|v| **v == Verificacao::Saturado)
             .count();
-        let feitas = feitas
+        let feitas = saidas
             .iter()
             .filter(|v| **v == Verificacao::NaoConfere)
             .count();
-        assert_eq!(
-            saturado, 4,
-            "esperava todas saturadas com vagas ocupadas: {saturadas:?}"
+        assert!(
+            saturado > 0,
+            "nenhuma recusada por falta de vaga: {saidas:?}"
         );
-        assert_eq!(feitas, ARGON_VAGAS * 4);
+        assert!(feitas >= ARGON_VAGAS, "{saidas:?}");
         let pico = e.argon_pico.load(Ordering::SeqCst);
         assert!(
             (1..=ARGON_VAGAS).contains(&pico),
             "pico de {pico} derivações em paralelo"
         );
         assert_eq!(e.argon_em_curso.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn bf26_incluir_origem_host_hospedagem_na_sessao() {
-        let mut origs = Vec::new();
-        incluir_origem_host_hospedagem(&mut origs, Some("App.Exemplo.Invalid"));
-        incluir_origem_host_hospedagem(&mut origs, Some("app.exemplo.invalid"));
-        incluir_origem_host_hospedagem(&mut origs, None);
-        assert_eq!(origs, vec!["https://app.exemplo.invalid".to_owned()]);
     }
 
     fn banco_de_teste(nome: &str) -> banco::Banco {

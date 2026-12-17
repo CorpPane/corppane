@@ -4,9 +4,8 @@
 // - Trata 401 extensao.token_revogado, 409 extensao.sessao_revogada e { substituido: true }.
 
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
-import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.4.6';
+export const VERSAO_EXTENSAO = '0.4.3';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
@@ -48,13 +47,7 @@ export const ROTAS_EXTENSAO = Object.freeze({
 
 export function normalizarCodigoPareamento(cru) {
   if (typeof cru !== 'string') return null;
-  const aparado = cru.trim();
-  if (aparado.length === 47 && aparado.slice(0, 4).toUpperCase() === 'CPC-') {
-    const corpo = aparado.slice(4);
-    if (/^[A-Za-z0-9_-]{43}$/.test(corpo)) return `CPC-${corpo}`;
-    return null;
-  }
-  const limpo = aparado.toUpperCase();
+  const limpo = cru.trim().toUpperCase();
   if (limpo.length < 8 || limpo.length > 24) return null;
   if (!(limpo.startsWith('CHR-') || limpo.startsWith('ORQ-'))) return null;
   if (!/^[A-Z0-9-]+$/.test(limpo)) return null;
@@ -198,41 +191,25 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
   }
 
   return {
-    async parear({
-      urlBase,
-      codigo,
-      nome = '',
-      versao = VERSAO_EXTENSAO,
-      navegador = 'Chrome',
-      nonceExtensao = null,
-      chaveServidor = null,
-    }) {
+    async parear({ urlBase, codigo, nome = '', versao = VERSAO_EXTENSAO, navegador = 'Chrome' }) {
       const codNorm = normalizarCodigoPareamento(codigo);
       if (!codNorm) {
         return {
           ok: false,
           revogado: false,
-          erro: {
-            status: 400,
-            codigo: 'extensao.codigo_invalido',
-            mensagem: 'Código ou link de pareamento inválido.',
-          },
+          erro: { status: 400, codigo: 'extensao.codigo_invalido', mensagem: 'Código de pareamento inválido (use CHR-XXXX-XXXX).' },
         };
-      }
-      const corpo = {
-        codigo: codNorm,
-        nome: String(nome || '').trim().slice(0, 80),
-        versao: String(versao || VERSAO_EXTENSAO).slice(0, 32),
-        navegador: String(navegador || 'Chrome').slice(0, 64),
-      };
-      if (typeof nonceExtensao === 'string' && nonceExtensao.trim()) {
-        corpo.nonce_extensao = nonceExtensao.trim();
       }
       const res = await requisitar({
         urlBase,
         rota: ROTAS_EXTENSAO.parear,
         metodo: 'POST',
-        corpo,
+        corpo: {
+          codigo: codNorm,
+          nome: String(nome || '').trim().slice(0, 80),
+          versao: String(versao || VERSAO_EXTENSAO).slice(0, 32),
+          navegador: String(navegador || 'Chrome').slice(0, 64),
+        },
       });
       if (!res.ok) return res;
 
@@ -246,40 +223,11 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
           erro: { status: 502, codigo: 'extensao.resposta_invalida', mensagem: 'Resposta de pareamento sem token válido.' },
         };
       }
-      const tokenLimpo = token.trim();
-      const chaveResposta = typeof payload?.chave_servidor === 'string' ? payload.chave_servidor.trim() : '';
-      if (chaveServidor) {
-        const prova = typeof payload?.prova_servidor === 'string' ? payload.prova_servidor.trim() : '';
-        const chaveBate = chaveResposta === chaveServidor;
-        const provaOk =
-          chaveBate &&
-          Boolean(corpo.nonce_extensao) &&
-          Boolean(prova) &&
-          (await verificarProvaServidor({
-            chaveServidorB64: chaveServidor,
-            codigo: codNorm,
-            nonceExtensao: corpo.nonce_extensao,
-            token: tokenLimpo,
-            provaServidorB64: prova,
-          }));
-        if (!provaOk) {
-          return {
-            ok: false,
-            revogado: false,
-            erro: {
-              status: 502,
-              codigo: 'extensao.prova_servidor_invalida',
-              mensagem: 'A assinatura do servidor não confere com o link de conexão. Pareamento abortado.',
-            },
-          };
-        }
-      }
       return {
         ok: true,
-        token: tokenLimpo,
+        token: token.trim(),
         sessao,
         reutilizou: Boolean(payload.reutilizou),
-        chave_servidor: chaveResposta || chaveServidor || '',
       };
     },
 
@@ -292,7 +240,6 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
         abas_total: Math.max(0, Number.parseInt(String(pulso.abas_total ?? 0), 10) || 0),
         aba_ativa_titulo: String(pulso.aba_ativa_titulo || '').slice(0, 240),
         aba_ativa_url: sanitizarUrlParaTelemetria(pulso.aba_ativa_url || ''),
-        muse_detectado: Boolean(pulso.muse_detectado),
         espera_ms: esperaMs,
       };
       const res = await requisitar({

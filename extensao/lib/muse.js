@@ -28,23 +28,13 @@ export const OPERACOES_MUSE = Object.freeze([
   'esperar',
   'expandir_pendente',
   'aprovar',
-  'aprovar_todos',
   'recusar',
   'parar',
   'cota',
 ]);
 
 export const OPERACOES_MUSE_ESCRITA = Object.freeze(
-  new Set([
-    'abrir',
-    'abrir_conversa',
-    'nova_conversa',
-    'enviar',
-    'aprovar',
-    'aprovar_todos',
-    'recusar',
-    'parar',
-  ]),
+  new Set(['abrir', 'abrir_conversa', 'nova_conversa', 'enviar', 'aprovar', 'recusar', 'parar']),
 );
 
 export const LIMITES_MUSE = Object.freeze({
@@ -589,55 +579,15 @@ export function fnMuseLerEstado() {
     document.querySelector('textarea:not([readonly])') ||
     document.querySelector('[contenteditable="true"][role="textbox"]') ||
     document.querySelector('[contenteditable="true"]');
-  const composerDisponivel = Boolean(composer && visivel(composer));
-
-  const botoesAuth = Array.from(document.querySelectorAll('button, a')).some(
-    (el) =>
-      visivel(el) &&
-      /\b(?:sign\s*in|log\s*in|continue\s+with|entrar|fazer\s+login|conectar\s+conta)\b/i.test(
-        String(el.textContent || el.getAttribute('aria-label') || ''),
-      ),
-  );
-  const temInputSenha = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => visivel(el));
-  const pathLogin = /^\/(?:login|signin|auth|oauth)\b/i.test(String(location.pathname || ''));
-  const precisaLogin = !composerDisponivel && rows.length === 0 && (pathLogin || temInputSenha || botoesAuth);
-
-  const raizMain = document.querySelector('main, [role="main"]') || document.body;
-  const seletoresMsg = [
-    '[data-testid="hatch-message"]',
-    '[data-testid*="message-row" i]',
-    '[data-testid*="chat-message" i]',
-    '[data-message-author-role]',
-    'article',
-    '[role="article"]',
-  ];
-  let nosMsg = [];
-  for (const sel of seletoresMsg) {
-    const encontrados = Array.from(raizMain.querySelectorAll(sel)).filter((n) => visivel(n));
-    if (encontrados.length > 0) {
-      nosMsg = encontrados;
-      break;
-    }
-  }
-  const ultimaMsg = nosMsg.length > 0 ? nosMsg[nosMsg.length - 1] : null;
-  const ultimaMensagemResumo = ultimaMsg
-    ? String(ultimaMsg.innerText || ultimaMsg.textContent || '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 400)
-    : '';
 
   return {
     url: String(location.href || '').slice(0, 2048),
     titulo_pagina: String(document.title || '').slice(0, 200),
     conversa_ativa: conversaAtiva,
-    composer_disponivel: composerDisponivel,
-    precisa_login: precisaLogin,
+    composer_disponivel: Boolean(composer && visivel(composer)),
     gerando,
     nao_lidas: naoLidas,
     total_conversas_visiveis: rows.length,
-    mensagens_total: nosMsg.length,
-    ultima_mensagem_resumo: ultimaMensagemResumo,
     aprovacoes_pendentes: cartoes,
     pendentes_recolhidos: pendentesRecolhidos,
     cota,
@@ -898,44 +848,12 @@ export function fnMuseLerMensagens(limite, maxCharsMsg, maxCharsTotal) {
   const aprovacoes = document.querySelectorAll(
     '[data-testid="hatch-inline-approval-card"]:not([data-hatch-background-approval-surface="true"])',
   ).length;
-  const pendentesRecolhidos = Array.from(
-    document.querySelectorAll(
-      'section[data-pel-impression="status_pending_approvals_impression"] [data-pel-impression="status_collapsed_approval_impression"] button[data-pel-click="status_approval_expand_click"][aria-expanded="false"]',
-    ),
-  ).filter((b) => visivel(b) && !b.disabled).length;
-
-  let conversaAtiva = null;
-  for (const row of document.querySelectorAll('[data-testid="hatch-thread-row"]')) {
-    const cls = String(row.className || '');
-    if (
-      /(?:^|\s)bg-fill-secondary-elevated(?:\/|\s|$)/.test(cls) ||
-      row.getAttribute('aria-current') === 'page'
-    ) {
-      const spanTit = row.querySelector('span[title]');
-      conversaAtiva = {
-        id: String(row.dataset.museThreadId || ''),
-        titulo: String(spanTit?.getAttribute('title') || spanTit?.textContent || row.textContent || '')
-          .trim()
-          .slice(0, 200),
-      };
-      break;
-    }
-  }
-
-  const ultimaMsg = mensagens.length ? mensagens[mensagens.length - 1] : null;
-  const ultimaMensagemResumo = ultimaMsg
-    ? String(ultimaMsg.texto || '').replace(/\s+/g, ' ').trim().slice(0, 220)
-    : '';
 
   return {
     total: mensagens.length,
-    mensagens_total: mensagens.length,
-    ultima_mensagem_resumo: ultimaMensagemResumo,
     truncado,
     gerando,
-    conversa_ativa: conversaAtiva,
     aprovacoes_pendentes: aprovacoes,
-    pendentes_recolhidos: pendentesRecolhidos,
     mensagens,
   };
 }
@@ -1138,11 +1056,10 @@ export function fnMuseInspecionarCartaoAprovacao(indiceAlvo = 0) {
 }
 
 /**
- * Executa clique de aprovação ou recusa no cartão, conferindo anti-TOCTOU contra `textoEsperado`.
- * Por padrão aciona apenas o botão primário de uso único; `tentarSemprePermitir` (opt-in explícito)
- * tenta o item "Sempre permitir" do dropdown do cartão com fallback seguro para o botão primário.
+ * Executa clique único de aprovação ou recusa no cartão, conferindo anti-TOCTOU contra `textoEsperado`.
+ * Nunca aciona o menu "Sempre permitir" para evitar concessões persistentes invisíveis.
  */
-export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado, tentarSemprePermitir = false) {
+export function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado) {
   const visivel = (el) => {
     if (!el || !el.isConnected) return false;
     const r = el.getBoundingClientRect();
@@ -1172,30 +1089,6 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
   }
 
   if (modoAcao === 'aprovar') {
-    if (tentarSemprePermitir === true) {
-      const gatilhoMenu = card.querySelector('[aria-haspopup="menu"]');
-      if (gatilhoMenu && visivel(gatilhoMenu) && !gatilhoMenu.disabled) {
-        gatilhoMenu.dispatchEvent(
-          new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }),
-        );
-        gatilhoMenu.click();
-        await new Promise((r) => setTimeout(r, 140));
-        const reSempre = /always\s+allow|sempre\s+permitir|permitir\s+sempre/i;
-        const itemSempre = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) =>
-          reSempre.test(String(el.textContent || '')),
-        );
-        if (itemSempre && visivel(itemSempre)) {
-          itemSempre.click();
-          return {
-            ok: true,
-            acao_cartao: 'aprovado_sempre',
-            rotulo: String(itemSempre.textContent || 'Sempre permitir').trim().slice(0, 80),
-          };
-        }
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        await new Promise((r) => setTimeout(r, 60));
-      }
-    }
     const primario = card.querySelector('[data-hatch-approval-primary-action="true"]');
     if (!primario || primario.disabled || !visivel(primario)) {
       return { ok: false, erro: 'Botão primário de aprovação indisponível neste cartão.' };

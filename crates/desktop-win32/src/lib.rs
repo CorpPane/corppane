@@ -136,97 +136,6 @@ pub fn caminho_explorer_aceito(caminho: &Path) -> Result<(), ErroWin32> {
     }
 }
 
-/// Botão do mouse para controle Win32.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BotaoMouse {
-    Esquerdo,
-    Direito,
-    Meio,
-}
-
-/// Normaliza coordenadas virtuais `(x, y)` (inclusive negativas em múltiplos monitores)
-/// para o intervalo `0..=65535` usado por `SendInput` (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`).
-pub fn normalizar_coordenada_virtual(
-    x: i32,
-    y: i32,
-    orig_x: i32,
-    orig_y: i32,
-    larg: i32,
-    alt: i32,
-) -> Result<(i32, i32), ErroWin32> {
-    if larg <= 0 || alt <= 0 {
-        return Err(ErroWin32::EntradaInvalida("dimensões de tela inválidas"));
-    }
-    let den_x = f64::from((larg - 1).max(1));
-    let den_y = f64::from((alt - 1).max(1));
-    let nx = ((f64::from(x - orig_x) * 65_535.0) / den_x).round();
-    let ny = ((f64::from(y - orig_y) * 65_535.0) / den_y).round();
-    Ok(((nx as i32).clamp(0, 65_535), (ny as i32).clamp(0, 65_535)))
-}
-
-/// Resolve um nome legível de tecla (`Ctrl`, `Enter`, `F5`, `A`, `0`, setas) para código `VK_*`.
-pub fn resolver_tecla_vk(nome: &str) -> Option<u16> {
-    let limpa = nome.trim();
-    if limpa.is_empty() {
-        return None;
-    }
-    match limpa.to_ascii_lowercase().as_str() {
-        "ctrl" | "control" => return Some(0x11),
-        "alt" => return Some(0x12),
-        "shift" => return Some(0x10),
-        "win" | "meta" | "cmd" => return Some(0x5B),
-        "enter" | "return" => return Some(0x0D),
-        "tab" => return Some(0x09),
-        "escape" | "esc" => return Some(0x1B),
-        "backspace" => return Some(0x08),
-        "delete" | "del" => return Some(0x2E),
-        "space" | "espaco" => return Some(0x20),
-        "insert" => return Some(0x2D),
-        "home" => return Some(0x24),
-        "end" => return Some(0x23),
-        "pageup" => return Some(0x21),
-        "pagedown" => return Some(0x22),
-        "up" | "arrowup" => return Some(0x26),
-        "down" | "arrowdown" => return Some(0x28),
-        "left" | "arrowleft" => return Some(0x25),
-        "right" | "arrowright" => return Some(0x27),
-        _ => {}
-    }
-    if let Some(rest) = limpa.strip_prefix(['f', 'F'])
-        && let Ok(n) = rest.parse::<u16>()
-        && (1..=24).contains(&n)
-    {
-        return Some(0x6F + n);
-    }
-    let bytes = limpa.as_bytes();
-    if bytes.len() == 1 {
-        let up = bytes[0].to_ascii_uppercase();
-        if up.is_ascii_uppercase() || up.is_ascii_digit() {
-            return Some(u16::from(up));
-        }
-    }
-    None
-}
-
-/// Faz parse de um atalho como `"Ctrl+Shift+T"` em códigos `VK_*` na ordem de pressionamento.
-pub fn parsear_atalho_teclas(combo: &str) -> Result<Vec<u16>, ErroWin32> {
-    let partes: Vec<&str> = combo
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if partes.is_empty() || partes.len() > 8 {
-        return Err(ErroWin32::EntradaInvalida("atalho de teclas inválido"));
-    }
-    let mut out = Vec::with_capacity(partes.len());
-    for p in partes {
-        let vk = resolver_tecla_vk(p)
-            .ok_or(ErroWin32::EntradaInvalida("tecla desconhecida no atalho"))?;
-        out.push(vk);
-    }
-    Ok(out)
-}
-
 /// Nome de executável aceito como nome de valor de registro (`orquestrador-desktop.exe`).
 pub fn nome_exe_aceito(nome: &OsStr) -> Option<String> {
     let nome = nome.to_str()?;
@@ -456,30 +365,5 @@ mod testes {
             argumentos_webview2_por_politica(OsStr::new("a.exe")),
             Err(ErroWin32::SoNoWindows)
         );
-    }
-
-    #[test]
-    fn normaliza_coordenadas_em_multiplos_monitores_incluindo_negativos() {
-        assert_eq!(
-            normalizar_coordenada_virtual(-3840, -156, -3840, -156, 6400, 2160),
-            Ok((0, 0))
-        );
-        assert_eq!(
-            normalizar_coordenada_virtual(2559, 2003, -3840, -156, 6400, 2160),
-            Ok((65_535, 65_535))
-        );
-        assert!(normalizar_coordenada_virtual(0, 0, 0, 0, 0, 1080).is_err());
-    }
-
-    #[test]
-    fn parseia_atalhos_e_teclas_especiais() {
-        assert_eq!(parsear_atalho_teclas("Enter"), Ok(vec![0x0D]));
-        assert_eq!(
-            parsear_atalho_teclas("Ctrl+Shift+T"),
-            Ok(vec![0x11, 0x10, u16::from(b'T')])
-        );
-        assert_eq!(parsear_atalho_teclas("Alt+F4"), Ok(vec![0x12, 0x73]));
-        assert!(parsear_atalho_teclas("").is_err());
-        assert!(parsear_atalho_teclas("Ctrl+TeclaInexistente").is_err());
     }
 }

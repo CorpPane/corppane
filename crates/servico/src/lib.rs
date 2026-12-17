@@ -98,7 +98,6 @@ pub mod colab_rotas;
 pub mod comandos;
 pub mod config;
 pub mod config_cadernos;
-pub mod config_sistema;
 pub mod consumo_importar;
 pub mod convite;
 pub mod desktop_arquivos;
@@ -121,7 +120,6 @@ pub mod m1_delta;
 pub mod m1_midias;
 pub mod m1_primeira_entrada;
 pub mod m1_push;
-pub mod mcp_externo;
 pub mod modo_reconciliar;
 pub mod n3a_por_ti;
 pub mod navegador;
@@ -133,7 +131,6 @@ pub(crate) mod operador_agenda;
 pub mod operador_local;
 pub mod ouvinte;
 pub mod projecao;
-pub mod proxies_rotas;
 pub mod rede_aplicacao;
 pub mod rede_coletor;
 pub mod rede_filtro_l7;
@@ -148,7 +145,6 @@ pub mod subir_v1;
 pub mod terminal;
 pub mod teto_script;
 pub mod util;
-pub mod voz;
 pub mod web;
 
 use std::collections::{HashMap, HashSet};
@@ -368,8 +364,6 @@ pub struct Srv {
     pub historico_carga: Mutex<HashMap<String, distribuicao::Historico>>,
     /// D5 (achado 5): travas da decisão por abertura lógica, em fatias fixas.
     pub travas_decisao: [tokio::sync::Mutex<()>; TRAVAS_DECISAO],
-    /// Voz: ativo em tempo de execução quando `config_voz_json` habilita entrada por voz.
-    pub voz_ativa: AtomicBool,
 }
 
 /// Fatias das travas de decisão da distribuição (`Srv::trava_de_decisao`).
@@ -551,7 +545,6 @@ impl Srv {
             coletor_rede: Arc::default(),
             borda_access: Arc::default(),
             turnstile: Arc::default(),
-            voz_ativa: AtomicBool::new(false),
         }))
     }
 
@@ -840,19 +833,14 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
     // Google Colab GPU/TPU efêmera: executor headless, reconciliador anti-órfão e
     // vínculo tardio das portas MCP (`orq_colab`) e Code Mode (`orq.colab.*`).
     colab_rotas::iniciar(&srv);
-    // Proxies conectados, sondas e túneis loopback para os agentes.
-    proxies_rotas::iniciar(&srv);
     if let Some(ref n) = dominio {
         let _ = n.vinculo_servidores.set(Arc::downgrade(&srv));
         let _ = n.vinculo_colab.set(Arc::downgrade(&srv));
-        let _ = n.vinculo_proxies.set(Arc::downgrade(&srv));
     }
     let base = api::rotas(srv.clone());
     let porta = srv.clone();
     let app = match dominio {
-        Some(n) => base
-            .merge(nucleo::rotas(srv.clone(), Arc::clone(&n)))
-            .merge(nucleo::rotas_mcp_raiz(srv, n)),
+        Some(n) => base.merge(nucleo::rotas(srv, n)),
         None => base,
     };
     // : `/api/orq/*` é mesclado depois do `seguranca::filtro` e não passa por ele; a porta

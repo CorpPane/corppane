@@ -263,10 +263,6 @@
   }
 }
 
-@media (max-width: 720px), (pointer: coarse) {
-  .n3a-conv-mais { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .n3a-lemb-preset {
     transition: none;

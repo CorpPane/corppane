@@ -103,6 +103,7 @@ export function criarIframeAppIsolado(urlSegura, titulo) {
   ifr.setAttribute('sandbox', SANDBOX_APP_ISOLADO);
   ifr.setAttribute('referrerpolicy', 'no-referrer');
   ifr.setAttribute('title', txt(titulo, 'Aplicação isolada'));
+  // Sem atributo allow, sem allow-top-navigation*
   ifr.src = urlSegura;
   return ifr;
 }
@@ -141,13 +142,14 @@ export class GerenciadorAbas {
     this.maximizadoId = null;
     this.painelFoco = 'p1';
     this.historico = []; // últimas abas visitadas para retorno ao fechar
-    this.fechadas = [];
     this.uid = 1;
     this.iframesApp = new Map(); // aba.id -> HTMLElement (destruído na troca de área, PS-C2)
     this.corposArquivo = new Map(); // aba.id -> HTMLElement (destruído ao fechar aba ou trocar área, PS-C2)
     this.corposNav = new Map();
     this.corposTerm = new Map();
     this.popListaAberto = null;
+    // B-7: de que área são as abas na tela. Entre a limpeza e a restauração não há área:
+    // nesse meio (troca rápida A→B→C) `salvar()` não grava a lista vazia por cima da de B.
     this.areaCarregada = null;
 
     this.preparar();
@@ -218,6 +220,7 @@ export class GerenciadorAbas {
       this.garantirSplit('h');
       alvo = this.paineis[1] || this.paineis[0];
     } else if (this.paineis.length > 1) {
+      // PLT-TELA-04: abertura contextual no painel que já possui o mesmo tipo
       const afin = this.paineis.find((p) => !p.recolhido && p.abas.some((a) => a.tipo === def.tipo));
       if (afin) alvo = afin;
     }
@@ -292,7 +295,6 @@ export class GerenciadorAbas {
       if (!ok) return false;
     }
 
-    if (aba.tipo !== 'nova') this.fechadas = [...this.fechadas.slice(-14), { ...aba }];
     p.abas.splice(idx, 1);
     this.descartarRecursosAba(aba);
     this.historico = this.historico.filter((x) => x !== aba.id);
@@ -306,6 +308,7 @@ export class GerenciadorAbas {
         this.fecharPainel(p.id);
         return true;
       }
+      // Garante ao menos a aba Caixa
       this.abrir({ tipo: 'orq', vista: 'caixa', chave: 'orq:caixa', titulo: 'Caixa' }, { focar: true, persistir: true });
       return true;
     }
@@ -548,11 +551,6 @@ export class GerenciadorAbas {
     if (a) this.ativar(a.id, p.id, true);
   }
 
-  reabrirUltima() {
-    const s = this.fechadas.pop();
-    return s ? this.abrir(s) : null;
-  }
-
   navegarRelativo(delta) {
     const p = this.painel();
     if (!p.abas.length) return;
@@ -592,6 +590,7 @@ export class GerenciadorAbas {
 
   /** Salva apenas metadados não sensíveis por (pessoa, area) — PS-C2. */
   salvar() {
+    // B-7: só grava as abas que estão na tela e são da área ativa.
     if (!this.areaCarregada || this.areaCarregada !== estado.areaAtiva) return;
     const pessoa = estado.eu && estado.eu.pessoa;
     const k = chaveAbasArea(pessoa, estado.areaAtiva);
@@ -665,9 +664,11 @@ export class GerenciadorAbas {
 
     const aplicou = salvo && this.aplicarArranjo(salvo, false);
     if (!aplicou) {
+      // Decisão: entra direto na Caixa
       this.abrir({ tipo: 'orq', vista: 'caixa', chave: 'orq:caixa', titulo: 'Caixa' }, { focar: true, persistir: false });
     }
 
+    // Se a URL explícita pediu outra vista/rota ou arquivo direto, foca ela agora (sem empilhar no histórico)
     if (rotaInicial && rotaInicial.caminho) {
       const cam = rotaInicial.caminho;
       this.abrir({
@@ -1019,6 +1020,7 @@ export class GerenciadorAbas {
   montarCorpoAba(aba) {
     if (!aba) return h('div.vazio', h('p.apoio', 'Nenhuma aba aberta.'));
 
+    // Aba "Nova aba" — lançador rápido
     if (aba.tipo === 'nova') {
       const atalhos = [
         ['caixa', 'Caixa (Orquestração)', 'caixa', () => this.abrir({ tipo: 'orq', vista: 'caixa', chave: 'orq:caixa', titulo: 'Caixa' })],
@@ -1069,6 +1071,7 @@ export class GerenciadorAbas {
       }
     }
 
+    // Aba de vista conhecida (Caixa, Por ti, Subir, Equipe, Agenda, Conversas, Drive & Wiki, Arquivos, Apps, Conexões, Config)
     if (aba.vista) {
       const el = this.obterElementoVista(aba.vista);
       if (el) {
@@ -1077,6 +1080,7 @@ export class GerenciadorAbas {
       }
     }
 
+    // Aba de conversa (mostra resumo/atalho enquanto conversa está acoplada no painel #conversa)
     if (aba.tipo === 'conversa' && aba.sessao) {
       return h('div.vista',
         h('div.cartao.em-breve',
@@ -1230,6 +1234,7 @@ export class GerenciadorAbas {
 
   render() {
     if (!this.raiz) return;
+    // Devolve vistas temporariamente ao depósito para evitar perda de DOM vivo ao re-renderizar
     const deposito = $('vistas-deposito');
     if (deposito) {
       for (const v of this.raiz.querySelectorAll('.vista[id^="vista-"]')) {

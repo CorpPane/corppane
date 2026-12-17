@@ -236,12 +236,6 @@ describe('W-15 / C-28 · revelação de caracteres ocultos M-73 (revelar.js)', (
     assert.equal(contarOcultos(textoDeTerminal('a\u202Eb\r\n')), 1);
     assert.equal(textoDeTerminal(null), '');
     assert.equal(textoDeTerminal(undefined), '');
-    assert.equal(textoDeTerminal('\uFEFF# x'), '# x');
-    assert.equal(contarOcultos(textoDeTerminal('\uFEFF# x')), 0);
-    assert.equal(textoDeTerminal('desc```console\n\uFEFF# x\n'), 'desc```console\n# x\n');
-    assert.equal(contarOcultos(textoDeTerminal('desc```console\n\uFEFF# x\n')), 0);
-    assert.equal(contarOcultos(textoDeTerminal('a\uFEFFb')), 1);
-    assert.equal(contarOcultos(textoDeTerminal('\uFEFF\uFEFFx')), 1);
   });
 
   test('#5828: modelo curto e rótulo de agente com os ids da produção', () => {
@@ -612,9 +606,9 @@ describe('W-1 / W-2 / TW-2 · paleta Old School claro/escuro e contraste WCAG 2.
       assert.match(CSS, new RegExp(`${k}:\\s*${v};`), k);
     }
     assert.match(CSS, /--desliza:\s*cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
-    assert.match(CSS, /@media \(max-width: 720px\), \(pointer: coarse\)\s*\{\s*:root\s*\{\s*--alt:\s*4[04]px;\s*--alt-p:\s*4[04]px;/);
+    assert.match(CSS, /@media \(max-width: 720px\), \(pointer: coarse\)\s*\{\s*:root\s*\{\s*--alt:\s*40px;\s*--alt-p:\s*40px;/);
     assert.match(CSS, /@media \(max-width: 720px\)\s*\{\s*:root\s*\{\s*--t-h1:\s*23px;\s*--t-corpo:\s*15px;/);
-    assert.match(CSS, /input, select, textarea, \.campo[^{]*\{\s*font-size:\s*16px;/);
+    assert.match(CSS, /input, select, textarea, \.campo\s*\{\s*font-size:\s*16px;/);
     assert.match(CSS, /:focus-visible\s*\{\s*outline:\s*2px solid var\(--foco\);\s*outline-offset:\s*2px;/);
     assert.match(CSS, /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*animation-duration:\s*0\.001ms !important;[^}]*animation-iteration-count:\s*1 !important;/);
     assert.match(CSS, /field-sizing:\s*content/);
@@ -3079,11 +3073,6 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       assert.equal((await ana('PUT', '/api/v1/config/aparencia', { paleta: 'sepia', matiz: 30 }, cabAcao)).status, 400);
       assert.equal((await bia('PUT', '/api/v1/config/aparencia', { paleta: 'grade', matiz: 30 }, cabAcao)).status, 403);
       assert.equal((await chamarSim('GET', '/api/v1/publico/aparencia')).json.versao, apNova.json.versao);
-      // Empresa (/api/v1/config/empresa): GET qualquer pessoa, PUT apenas administrador
-      const empAntes = await bia('GET', '/api/v1/config/empresa');
-      assert.equal(empAntes.status, 200);
-      assert.equal((await bia('PUT', '/api/v1/config/empresa', { nome: 'X', fuso: 'America/Sao_Paulo', idioma: 'pt-BR', primeiro_dia: 'domingo' }, cabAcao)).status, 403);
-      assert.equal((await ana('PUT', '/api/v1/config/empresa', { nome: 'Empresa Nova', fuso: 'America/Sao_Paulo', idioma: 'pt-BR', primeiro_dia: 'domingo' }, cabAcao)).status, 200);
       // Rotas exclusivas do servidor Rust: portal-testes/so-servidor.json, gerado por
       // `node scripts/validar-esquema-api-v1.mjs --gerar-so-servidor` (dono = módulo de crates/servico/src)
       const SO_SERVIDOR_LISTA = JSON.parse(readFileSync(new URL('./so-servidor.json', import.meta.url), 'utf8')).operacoes;

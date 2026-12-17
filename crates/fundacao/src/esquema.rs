@@ -824,92 +824,7 @@ pub const SQL_NUCLEO_NUVEM_CHAVE_UNICA: &str = include_str!(concat!(
     arquivo_migracao_nuvem_chave_unica_nucleo!()
 ));
 
-// Tokens gerenciáveis para MCP externo (`mcp_tokens_externos`).
-macro_rules! arquivo_migracao_mcp_externo_nucleo {
-    () => {
-        "110-mcp-externo-tokens.sql"
-    };
-}
-/// Versão (`user_version`) da tabela `mcp_tokens_externos` em `nucleo.db`.
-pub const VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO: u32 = 110;
-pub const NOME_MIGRACAO_MCP_EXTERNO_NUCLEO: &str = arquivo_migracao_mcp_externo_nucleo!();
-pub const SQL_NUCLEO_MCP_EXTERNO: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_mcp_externo_nucleo!()
-));
-
-// Habilitar provedor Gemini nas contas de agente.
-macro_rules! arquivo_migracao_habilitar_gemini_nucleo {
-    () => {
-        "111-habilitar-gemini-contas.sql"
-    };
-}
-/// Versão (`user_version`) da liberação Gemini em `nucleo.db`.
-pub const VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO: u32 = 111;
-pub const NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO: &str = arquivo_migracao_habilitar_gemini_nucleo!();
-pub const SQL_NUCLEO_HABILITAR_GEMINI: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_habilitar_gemini_nucleo!()
-));
-
-// Catálogo de proxies conectados, sondas e usos (`proxies_conectados`, `proxies_usos_hist`).
-macro_rules! arquivo_migracao_proxies_nucleo {
-    () => {
-        "112-proxies-conectados.sql"
-    };
-}
-/// Versão (`user_version`) das tabelas de proxies conectados em `nucleo.db`.
-pub const VERSAO_MIGRACAO_PROXIES_NUCLEO: u32 = 112;
-pub const NOME_MIGRACAO_PROXIES_NUCLEO: &str = arquivo_migracao_proxies_nucleo!();
-pub const SQL_NUCLEO_PROXIES: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_proxies_nucleo!()
-));
-
-// E-mail inteiro da conta de agente (Leo #104672): coluna `identificacao` em `agentes_contas`.
-macro_rules! arquivo_migracao_contas_identificacao_nucleo {
-    () => {
-        "113-agentes-contas-identificacao.sql"
-    };
-}
-/// Versão (`user_version`) da coluna `agentes_contas.identificacao` em `nucleo.db`.
-pub const VERSAO_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO: u32 = 113;
-pub const NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO: &str =
-    arquivo_migracao_contas_identificacao_nucleo!();
-pub const SQL_NUCLEO_CONTAS_IDENTIFICACAO: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_contas_identificacao_nucleo!()
-));
-
-// Ampliação dos provedores de cofres externos (`lastpass` e `bitwarden`) em `cofres_externos`.
-macro_rules! arquivo_migracao_cofres_provedores_nucleo {
-    () => {
-        "114-cofres-externos-provedores.sql"
-    };
-}
-/// Versão (`user_version`) da ampliação de provedores em `cofres_externos` (`nucleo.db`).
-pub const VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO: u32 = 114;
-pub const NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO: &str =
-    arquivo_migracao_cofres_provedores_nucleo!();
-pub const SQL_NUCLEO_COFRES_PROVEDORES: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_cofres_provedores_nucleo!()
-));
-
-macro_rules! arquivo_migracao_config_avisos_nucleo {
-    () => {
-        "115-config-avisos-pessoa.sql"
-    };
-}
-/// Versão (`user_version`) da tabela `config_avisos_pessoa` (`/config/avisos`).
-pub const VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO: u32 = 115;
-pub const NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO: &str = arquivo_migracao_config_avisos_nucleo!();
-pub const SQL_NUCLEO_CONFIG_AVISOS: &str = include_str!(concat!(
-    "../migracoes/nucleo/",
-    arquivo_migracao_config_avisos_nucleo!()
-));
-
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO;
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -962,10 +877,6 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO,
     NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO,
     NOME_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO,
-    NOME_MIGRACAO_MCP_EXTERNO_NUCLEO,
-    NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
-    NOME_MIGRACAO_PROXIES_NUCLEO,
-    NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1207,36 +1118,6 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO,
         nome: NOME_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO,
         sql: SQL_NUCLEO_NUVEM_CHAVE_UNICA,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO,
-        nome: NOME_MIGRACAO_MCP_EXTERNO_NUCLEO,
-        sql: SQL_NUCLEO_MCP_EXTERNO,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
-        nome: NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
-        sql: SQL_NUCLEO_HABILITAR_GEMINI,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_PROXIES_NUCLEO,
-        nome: NOME_MIGRACAO_PROXIES_NUCLEO,
-        sql: SQL_NUCLEO_PROXIES,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
-        nome: NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
-        sql: SQL_NUCLEO_CONTAS_IDENTIFICACAO,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
-        nome: NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
-        sql: SQL_NUCLEO_COFRES_PROVEDORES,
-    },
-    MigracaoSql {
-        versao: VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO,
-        nome: NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
-        sql: SQL_NUCLEO_CONFIG_AVISOS,
     },
 ];
 
@@ -1572,46 +1453,6 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         "index",
         "idx_nuvem_vinculos_destino_chave",
     ),
-    // Tokens gerenciáveis para MCP externo (`mcp_tokens_externos`, 110).
-    sentinela(
-        VERSAO_MIGRACAO_MCP_EXTERNO_NUCLEO,
-        "table",
-        "mcp_tokens_externos",
-    ),
-    // Liberação do provedor Gemini nas contas de agente (`v_ag_contas_gemini_habilitado`, 111).
-    sentinela(
-        VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO,
-        "view",
-        "v_ag_contas_gemini_habilitado",
-    ),
-    // Catálogo de proxies conectados e histórico (`proxies_conectados`, 112).
-    sentinela(
-        VERSAO_MIGRACAO_PROXIES_NUCLEO,
-        "table",
-        "proxies_conectados",
-    ),
-    // E-mail inteiro da conta de agente (#104672): coluna `identificacao` em `agentes_contas` (113).
-    // O trecho tem o espaço: `identificacao_mascarada TEXT` (050) não casa com ele.
-    SentinelaMigracao {
-        versao: VERSAO_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
-        tipo: "table",
-        nome: "agentes_contas",
-        trecho: Some("identificacao TEXT"),
-    },
-    // Provedores LastPass e Bitwarden no CHECK de `cofres_externos` (114).
-    SentinelaMigracao {
-        versao: VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
-        tipo: "table",
-        nome: "cofres_externos",
-        trecho: Some("'bitwarden'"),
-    },
-    // Preferências da tela `/config/avisos` (115).
-    SentinelaMigracao {
-        versao: VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO,
-        tipo: "table",
-        nome: "config_avisos_pessoa",
-        trecho: None,
-    },
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.

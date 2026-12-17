@@ -14,8 +14,6 @@
 mod atualizador;
 mod ipc_comandos;
 mod janela;
-#[allow(dead_code)]
-mod no_ponte;
 
 use std::process::ExitCode;
 
@@ -65,10 +63,7 @@ fn argumentos_da_politica() -> Vec<String> {
 
 fn main() -> ExitCode {
     // Primeiro de tudo (Velopack): trata os ganchos de instalação/atualização e pode sair.
-    // Sem auto-aplicação na partida: pacotes só aplicam após aprovação pela barreira Minisign.
-    velopack::VelopackApp::build()
-        .set_auto_apply_on_startup(false)
-        .run();
+    velopack::VelopackApp::build().run();
     if let Err(motivo) = guarda_de_partida() {
         eprintln!("CorpPane recusou abrir (CM-44): {motivo}");
         return ExitCode::from(3);

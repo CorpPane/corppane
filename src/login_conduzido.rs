@@ -1997,10 +1997,6 @@ pub async fn conferir_perfil_completo(
         }
     }
 
-    if perfil.agente == "antigravity" && res.rotulo_cru.is_none() {
-        res.rotulo_cru = ler_email_token_antigravity(&pasta_cfg);
-    }
-
     if let Some(ref rot) = res.rotulo_cru {
         res.impressao = Some(resumo::impressao_identidade_conta(
             &m.chave_resumo,
@@ -3533,45 +3529,4 @@ mod testes {
         let sinais_err = a.alimentar(b"This URL belongs to a different sign-in\r\n");
         assert!(sinais_err.contains(&SinalLogin::CodigoRecusado));
     }
-
-    #[test]
-    fn extrai_id_token_email_antigravity_sem_ler_tokens() {
-        let base = std::env::temp_dir().join(format!(
-            "corppane-agy-email-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(1)
-        ));
-        let cfg = base.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&cfg).expect("mkdir");
-        std::fs::write(
-            cfg.join("antigravity-oauth-token"),
-            r#"{"token":{"access_token":"ya29.segredo","refresh_token":"1//segredo"},"id_token_email":"Leo.Dev@Exemplo.com"}"#,
-        )
-        .expect("write");
-        assert_eq!(
-            ler_email_token_antigravity(&base).as_deref(),
-            Some("Leo.Dev@Exemplo.com")
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
-fn ler_email_token_antigravity(pasta_cfg: &Path) -> Option<String> {
-    let arq = pasta_cfg.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    let raw = std::fs::read_to_string(arq).ok()?;
-    if raw.len() > 64 * 1024 {
-        return None;
-    }
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let email = v.get("id_token_email")?.as_str()?.trim();
-    if email.is_empty()
-        || email.len() > 120
-        || !email.contains('@')
-        || email.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(email.to_owned())
 }

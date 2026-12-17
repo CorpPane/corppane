@@ -115,24 +115,10 @@ export function ligar(v) {
   v.elCompor.append(v.arquivoN3a);
   ligarSoltar(v.elCompor, v.campoTexto, (fs) => anexar(v, fs));
 
-  v.btDitar = botao('Voz', { classe: 'fantasma pequeno n3a-ditar', icone: 'audio', 'aria-pressed': 'false', 'data-acao': 'ditar', title: 'Falar (Ctrl+Shift+M)' }, () => ditar(v));
+  v.btDitar = botao('Ditar', { classe: 'fantasma pequeno n3a-ditar', icone: 'audio', 'aria-pressed': 'false', 'data-acao': 'ditar', title: 'Ditar (Ctrl+Shift+M)' }, () => ditar(v));
   v.btAnexar.after(v.btDitar);
-  v.inputAudioCaixa = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
-  v.inputAudioCaixa.addEventListener('change', async () => {
-    const f = v.inputAudioCaixa.files && v.inputAudioCaixa.files[0];
-    v.inputAudioCaixa.value = '';
-    if (!f) return;
-    if (!v.ditado) {
-      const m = await import('./n3a-ditado.js');
-      v.ditado = m.criarDitado({ campo: v.campoTexto, botao: v.btDitar, painel: v.elDitado, aoInserir: () => { v.ditadoAux = true; } });
-    }
-    v.ditado.enviarArquivo(f);
-  });
-  v.btEnviarAudio = botao('Enviar áudio', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => v.inputAudioCaixa.click());
-  v.elCompor.append(v.inputAudioCaixa);
-  v.btDitar.after(v.btEnviarAudio);
   v.btSegredo = botao('Segredo', { classe: 'fantasma pequeno', icone: 'cadeado', 'data-acao': 'inserir-segredo', title: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)' }, () => dialogoSegredo({ campo: v.campoTexto }));
-  v.btEnviarAudio.after(v.btSegredo);
+  v.btDitar.after(v.btSegredo);
   v.btIdeias = botao('Ideias', { classe: 'fantasma pequeno n3a-ideias', icone: 'ideias', 'data-acao': 'abrir-ideias', title: 'Explorar ideias, prompts e rotinas prontas' }, () => emitir('navegar', { vista: 'ideias' }));
   v.btIdeias.hidden = ehSoApps();
   v.btSegredo.after(v.btIdeias);

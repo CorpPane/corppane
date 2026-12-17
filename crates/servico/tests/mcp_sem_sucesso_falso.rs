@@ -122,7 +122,6 @@ async fn subir() -> Ambiente {
         usuario: "ana".to_owned(),
         conversa_id: conversa,
         funcionario_id: 0,
-        externo: None,
     };
     Ambiente {
         _dir: dir,

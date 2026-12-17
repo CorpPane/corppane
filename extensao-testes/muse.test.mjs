@@ -9,9 +9,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 import {
@@ -85,7 +82,7 @@ test('funções puras muse.js: origem estrita, classificação de cartões, pol�
   assert.equal(ilimitada.unlimited, true);
   assert.equal(ilimitada.percent_used, 0);
   assert.equal(extrairCotaDeTextoMuse('texto comum sem cota'), null);
-  assert.equal(OPERACOES_MUSE.length, 14);
+  assert.equal(OPERACOES_MUSE.length, 13);
 });
 
 function criarChromeMockMuse(abasIniciais, handlersScript) {
@@ -485,8 +482,6 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
 
   const msgs = await rodarInjetada(fnMuseLerMensagens, [10, 2000, 10000]);
   assert.equal(msgs.total, 2);
-  assert.equal(msgs.mensagens_total, 2);
-  assert.match(msgs.ultima_mensagem_resumo, /Resumo pronto/);
   assert.equal(msgs.mensagens[1].autor, 'assistant');
 
   // 4) MutationObserver em fnMuseEsperarEvento dispara imediatamente ao concluir geração
@@ -605,7 +600,6 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
   });
 
   const estFila = await rodarInjetada(fnMuseLerEstado, []);
-  assert.equal(estFila.precisa_login, false);
   assert.equal(estFila.pendentes_recolhidos.length, 1);
   assert.equal(estFila.aprovacoes_pendentes.length, 1);
   assert.equal(classificarCartaoAprovacaoMuse(estFila.aprovacoes_pendentes[0].texto_acao), 'escrita');
@@ -614,240 +608,7 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
   assert.equal(expRes.ok, true);
   assert.equal(expRes.expandido, true);
 
-  // 7) Opt-in tentarSemprePermitir aciona opção "Sempre permitir" quando disponível no menu
-  await page.evaluate(() => {
-    const zona = document.getElementById('zona-aprovacao');
-    const cardMenu = document.createElement('div');
-    cardMenu.setAttribute('data-testid', 'hatch-inline-approval-card');
-    const hdr = document.createElement('h3');
-    hdr.textContent = 'Ler arquivos do projeto';
-    const btnOk = document.createElement('button');
-    btnOk.setAttribute('data-hatch-approval-primary-action', 'true');
-    btnOk.textContent = 'Permitir';
-    const btnMenu = document.createElement('button');
-    btnMenu.setAttribute('aria-haspopup', 'menu');
-    btnMenu.textContent = 'Opções';
-    btnMenu.addEventListener('click', () => {
-      const menu = document.createElement('div');
-      menu.setAttribute('role', 'menu');
-      const item = document.createElement('div');
-      item.setAttribute('role', 'menuitem');
-      item.textContent = 'Sempre permitir nesta conversa';
-      item.addEventListener('click', () => window.__eventosTeste.push('sempre-permitir-acionado'));
-      menu.appendChild(item);
-      document.body.appendChild(menu);
-    });
-    cardMenu.append(hdr, btnOk, btnMenu);
-    zona.append(cardMenu);
-  });
-  const estComMenu = await rodarInjetada(fnMuseLerEstado, []);
-  const ultimoIdx = estComMenu.aprovacoes_pendentes.length - 1;
-  const inspMenu = await rodarInjetada(fnMuseInspecionarCartaoAprovacao, [ultimoIdx]);
-  const resSempre = await rodarInjetada(fnMuseClicarAprovacao, [ultimoIdx, 'aprovar', inspMenu.texto, true]);
-  assert.equal(resSempre.ok, true);
-  assert.equal(resSempre.acao_cartao, 'aprovado_sempre');
-
   const evFinais = await page.evaluate(() => window.__eventosTeste);
   assert.ok(evFinais.includes('expandiu-pendente-0'));
-  assert.ok(evFinais.includes('sempre-permitir-acionado'));
   assert.equal(evFinais.includes('clicou-historico-proibido'), false);
-});
-
-test('muse: operaçoes e persistência de log/cota (aprovar_todos e armazenamento)', async () => {
-  const { OPERACOES_MUSE, OPERACOES_MUSE_ESCRITA } = await import('../extensao/lib/muse.js');
-  assert.ok(OPERACOES_MUSE.includes('aprovar_todos'));
-  assert.ok(OPERACOES_MUSE_ESCRITA.has('aprovar_todos'));
-
-  const { criarArmazenamento } = await import('../extensao/lib/armazenamento.js');
-  const local = {};
-  const arm = criarArmazenamento({
-    storage: {
-      local: {
-        async get(k) {
-          const out = {};
-          for (const chave of Array.isArray(k) ? k : [k]) {
-            if (chave in local) out[chave] = structuredClone(local[chave]);
-          }
-          return out;
-        },
-        async set(obj) {
-          Object.assign(local, structuredClone(obj));
-        },
-      },
-    },
-  });
-
-  await arm.salvarConfig({
-    muse_auto_aprovar: true,
-    muse_expandir_pendentes: true,
-    muse_preferir_sempre_permitir: true,
-  });
-  const cfg = await arm.lerConfig();
-  assert.equal(cfg.muse_auto_aprovar, true);
-  assert.equal(cfg.muse_expandir_pendentes, true);
-  assert.equal(cfg.muse_preferir_sempre_permitir, true);
-
-  await arm.registrarAprovacaoMuse({ titulo: 'Ler agenda', acao: 'Permitir', classificacao: 'leitura', origem: 'agente' });
-  await arm.salvarCotaMuseCache({ restante_pct: 75, plano: 'Pro' });
-  const cotaLida = await arm.lerCotaMuseCache();
-  const logLido = await arm.lerLogAprovacoesMuse();
-  assert.equal(logLido.hoje, 1);
-  assert.equal(logLido.recentes.length, 1);
-  assert.equal(cotaLida.restante_pct, 75);
-
-  await arm.limparLogAprovacoesMuse();
-  const logLimpo = await arm.lerLogAprovacoesMuse();
-  assert.equal(logLimpo.recentes.length, 0);
-  assert.equal(logLimpo.hoje, 0);
-});
-
-test('muse: pastas coloridas, gatilhos /, backup estilo Muse PRO e paleta grade padrão', async () => {
-  const { criarArmazenamento, CORES_PASTA_MUSE } = await import('../extensao/lib/armazenamento.js');
-  const local = {};
-  const arm = criarArmazenamento({
-    storage: {
-      local: {
-        async get(k) {
-          const out = {};
-          for (const chave of Array.isArray(k) ? k : [k]) {
-            if (chave in local) out[chave] = structuredClone(local[chave]);
-          }
-          return out;
-        },
-        async set(obj) {
-          Object.assign(local, structuredClone(obj));
-        },
-      },
-    },
-  });
-
-  const cfgInicial = await arm.lerConfig();
-  assert.equal(cfgInicial.paleta, 'grade');
-  assert.equal(cfgInicial.muse_interface_ativa, true);
-  assert.equal(cfgInicial.muse_mostrar_horarios, true);
-  assert.equal(cfgInicial.muse_canais_no_final, true);
-  assert.equal(cfgInicial.muse_som_concluir, true);
-  assert.equal(cfgInicial.muse_som_aprovar, true);
-
-  // Importação direta no formato de backup do Muse PRO (`groups` + `assignments` + hex)
-  const pastasSalvas = await arm.salvarPastasMuse({
-    groups: [
-      { id: 'g1', name: 'Campanhas', color: '#3F5FD9' },
-      { id: 'g2', name: 'Suporte', color: '#10B981' },
-    ],
-    assignments: {
-      '11111111-1111-4111-8111-111111111111': 'g1',
-      'invalido-sem-grupo': 'nao-existe',
-    },
-  });
-  assert.equal(pastasSalvas.grupos.length, 2);
-  assert.ok(CORES_PASTA_MUSE.includes(pastasSalvas.grupos[0].cor));
-  assert.equal(pastasSalvas.grupos[0].cor, 'ultramar');
-  assert.equal(pastasSalvas.grupos[1].cor, 'verde');
-  assert.deepEqual(pastasSalvas.atribuicoes, { '11111111-1111-4111-8111-111111111111': 'g1' });
-
-  const gatilhosSalvos = await arm.salvarGatilhosMuse([
-    { trigger: 'resumo', hotkey: 'Alt+1', text: 'Resuma em 3 tópicos.' },
-    { trigger: '/sem-texto', text: '   ' },
-  ]);
-  assert.equal(gatilhosSalvos.length, 1);
-  assert.equal(gatilhosSalvos[0].gatilho, '/resumo');
-  assert.equal(gatilhosSalvos[0].atalho, 'Alt+1');
-
-  const gatilhosLidos = await arm.lerGatilhosMuse();
-  const pastasLidas = await arm.lerPastasMuse();
-  assert.equal(gatilhosLidos.length, 1);
-  assert.equal(pastasLidas.grupos.length, 2);
-});
-
-test('Playwright (regressão anti-travamento): content-muse.js sem varredura global de div, zero loop no observer e cede ao Muse PRO no DOM', async (t) => {
-  const dirExt = join(dirname(fileURLToPath(import.meta.url)), '..', 'extensao');
-  const srcIsolado = readFileSync(join(dirExt, 'content-muse.js'), 'utf8');
-
-  assert.equal(/querySelectorAll\s*\(\s*['"]section,\s*div['"]\s*\)/.test(srcIsolado), false, 'proibido varrer todos os divs');
-  assert.match(srcIsolado, /attributeFilter:\s*\[\s*'disabled'\s*,\s*'aria-expanded'\s*\]/, 'observer deve filtrar atributos específicos');
-
-  const divs = Array.from({ length: 1500 }, (_, i) => `<div class="n${i}"></div>`).join('');
-  const rows = Array.from({ length: 10 }, (_, i) => `<div data-testid="hatch-thread-row" data-muse-thread-id="00000000-0000-4000-8000-${String(i).padStart(12, '0')}"><span title="Chat ${i}">Chat ${i}</span></div>`).join('');
-  const html = `<!doctype html><html><body><aside id="nav"><div id="lista-threads">${rows}</div><section><div><h3>Canais</h3></div></section></aside><main>${divs}</main></body></html>`;
-
-  const server = http.createServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(html);
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => server.close(r)));
-
-  const browser = await chromium.launch({ headless: true });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
-
-  // Mock mínimo de chrome.runtime + storage com pastas ativas
-  await page.addScriptTag({
-    content: `
-      window.chrome = {
-        runtime: { id: 'ext-teste' },
-        storage: {
-          local: {
-            async get() {
-              return {
-                muse_interface_ativa: true,
-                muse_canais_no_final: true,
-                muse_pastas: { grupos: [{ id: 'g1', nome: 'Vendas', cor: 'ultramar' }], atribuicoes: {} },
-              };
-            },
-            async set() {},
-          },
-          onChanged: { addListener() {} },
-        },
-      };
-      window.__barraMutacoes = 0;
-    `,
-  });
-
-  const t0 = Date.now();
-  await page.addScriptTag({ content: srcIsolado });
-  await page.waitForSelector('#cp-muse-barra-pastas', { timeout: 2000 });
-  const durMs = Date.now() - t0;
-  assert.ok(durMs < 1500, `inicialização deve ser rápida (<1500ms), levou ${durMs}ms`);
-
-  // Dispara rajada de mutações de classe e atributos não observados na página
-  const estavel = await page.evaluate(async () => {
-    const barraAntes = document.getElementById('cp-muse-barra-pastas');
-    let mutacoesNaBarra = 0;
-    const obsBarra = new MutationObserver(() => { mutacoesNaBarra += 1; });
-    obsBarra.observe(barraAntes, { childList: true, subtree: true, attributes: true });
-    for (let i = 0; i < 40; i += 1) {
-      document.body.setAttribute('data-tick', String(i));
-      const d = document.querySelector('main > div');
-      if (d) d.classList.toggle('piscar');
-    }
-    await new Promise((r) => setTimeout(r, 450));
-    obsBarra.disconnect();
-    return {
-      mesmaReferencia: document.getElementById('cp-muse-barra-pastas') === barraAntes,
-      mutacoesNaBarra,
-      secaoMarcada: document.querySelectorAll('.cp-muse-secao-canais').length,
-      ativa: document.documentElement.classList.contains('cp-muse-ativa'),
-    };
-  });
-  assert.equal(estavel.mesmaReferencia, true, 'barra não pode ser recriada sem alteração nas pastas');
-  assert.equal(estavel.mutacoesNaBarra, 0, 'zero mutações em loop na barra durante atividade da página');
-  assert.equal(estavel.secaoMarcada, 1);
-  assert.equal(estavel.ativa, true);
-
-  // Quando Muse PRO (#mg-groups-root) entra no DOM, CorpPane cede a interface sem conflito
-  const cedeu = await page.evaluate(async () => {
-    const fakePro = document.createElement('div');
-    fakePro.id = 'mg-groups-root';
-    document.body.appendChild(fakePro);
-    await new Promise((r) => setTimeout(r, 450));
-    return {
-      ativa: document.documentElement.classList.contains('cp-muse-ativa'),
-      temBarra: Boolean(document.getElementById('cp-muse-barra-pastas')),
-    };
-  });
-  assert.equal(cedeu.ativa, false);
-  assert.equal(cedeu.temBarra, false);
 });
