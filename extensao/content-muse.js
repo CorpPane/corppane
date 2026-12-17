@@ -36,10 +36,15 @@
   const SELETOR_PENDENTE_RECOLHIDO =
     '[data-pel-impression="status_collapsed_approval_impression"] button[data-pel-click="status_approval_expand_click"][aria-expanded="false"]';
 
-  const RE_BLOQUEIO_PAGAMENTO =
-    /\b(?:checkout|payment|purchase|buy|pay|billing|invoice|wire|subscription|credit\s+card|debit\s+card|pagar|pagamento|compra|comprar|cart[aã]o|pix|cobrar|cobran[cç]a|fatura|transferir|transfer[eê]ncia|assinatura|delete\s+account|excluir\s+conta|apagar\s+conta|close\s+account|encerrar\s+conta)\b/i;
+  const RE_TERMOS_FINANCEIROS_DUROS =
+    /(?:\b(?:checkout|payment|payments|pay|paying|paid|purchase|purchases|purchasing|buy|buying|billing|invoice|invoices|wire|subscription|subscriptions|subscribe|subscribing|assinar|assinando|assinatura|upgrade|upgrading|renew|renewal|renewing|renovar|renovacao|trial|plan|plano|stripe|paypal|boleto|ted|pix|wallet|carteira|charge|charging|charged|cobrar|cobranca|cobrando|refund|reembolso|reembolsar|credit\s+card|debit\s+card|cartao(?:\s+de\s+(?:credito|debito))?|pagar|pagando|pagamento|comprar|comprando|fatura|transferir|transferindo|transferencia|(?:delete|deactivate|terminate|remove|cancel|close)\s+(?:my\s+|the\s+|this\s+|your\s+)?(?:account|workspace|org|organization)|(?:excluir|apagar|desativar|cancelar|remover|encerrar)\s+(?:a\s+|esta\s+|minha\s+|sua\s+)?(?:conta|workspace|organizacao))\b|(?:r\$|\$|€|£)\s*\d|\b\d+(?:[.,]\d+)?\s*(?:usd|brl|reais)\b|\busd\b)/i;
+  const RE_BLOQUEIO_PAGAMENTO = new RegExp(`${RE_TERMOS_FINANCEIROS_DUROS.source}|\\bcompra\\b`, 'i');
+  const RE_CABECALHO_DM_SOCIAL =
+    /(?:mensagens\s+do\s+instagram|instagram\s+messages|enviar\s+(?:esta\s+|uma\s+)?mensagem\s+no\s+(?:instagram|whatsapp|telegram)|send\s+(?:this\s+|a\s+)?(?:dm|message)\s+(?:on|via|in)\s+(?:instagram|whatsapp|telegram))/i;
   const RE_ACAO_ESCRITA =
     /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+  const RE_ACAO_LEITURA =
+    /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
   const RE_SEMPRE_PERMITIR = /always\s+allow|sempre\s+permitir|permitir\s+sempre/i;
 
   let prefs = {
@@ -116,11 +121,29 @@
     return r.width > 0 && r.height > 0;
   }
 
-  function classificarTexto(textoCru) {
-    const texto = String(textoCru || '').replace(/\s+/g, ' ').trim();
-    if (RE_BLOQUEIO_PAGAMENTO.test(texto)) return 'bloqueado_pagamento';
+  function normalizarTextoClassificacao(textoCru) {
+    return String(textoCru || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function classificarTexto(textoCru, opts = {}) {
+    const texto = normalizarTextoClassificacao(textoCru);
+    const cabecalho = normalizarTextoClassificacao(opts?.cabecalho || '');
+    if (RE_BLOQUEIO_PAGAMENTO.test(texto)) {
+      const cabecalhoSocial = cabecalho || texto.slice(0, 140);
+      const ehDmSocialSemFinanceiroDuro =
+        RE_CABECALHO_DM_SOCIAL.test(cabecalhoSocial) &&
+        !RE_BLOQUEIO_PAGAMENTO.test(cabecalho) &&
+        !RE_TERMOS_FINANCEIROS_DUROS.test(texto);
+      if (!ehDmSocialSemFinanceiroDuro) return 'bloqueado_pagamento';
+      return 'escrita';
+    }
     if (texto.length < 3 || RE_ACAO_ESCRITA.test(texto)) return 'escrita';
-    return 'leitura';
+    if (RE_ACAO_LEITURA.test(texto)) return 'leitura';
+    return 'escrita';
   }
 
   function podeAutoAprovar(classificacao) {
@@ -132,7 +155,7 @@
     return false;
   }
 
-  function textoAcaoDoCartao(card, primario) {
+  function cabecalhoAcaoDoCartao(card, primario) {
     const partes = [];
     const aria = card.getAttribute('aria-label');
     if (aria) partes.push(aria);
@@ -140,12 +163,20 @@
     if (cab) {
       partes.push(cab.textContent || '');
     } else {
-      const clone = card.cloneNode(true);
-      clone.querySelectorAll('[data-testid="hatch-approval-request-preview"]').forEach((el) => el.remove());
-      partes.push(clone.textContent || '');
+      const h = card.querySelector('h1, h2, h3, h4, strong');
+      if (h) partes.push(h.textContent || '');
     }
     if (primario?.textContent) partes.push(primario.textContent);
-    return partes.join(' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+    return partes.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function textoAcaoDoCartao(card, primario) {
+    const partes = [];
+    const aria = card.getAttribute('aria-label');
+    if (aria) partes.push(aria);
+    partes.push(card.textContent || '');
+    if (primario?.textContent) partes.push(primario.textContent);
+    return partes.join(' ').replace(/\s+/g, ' ').trim();
   }
 
   function registrarAprovacaoNoStorage(titulo, acao, classificacao) {
@@ -246,7 +277,9 @@
         if (!primario || primario.disabled || !visivel(primario)) continue;
 
         const textoAcao = textoAcaoDoCartao(card, primario);
-        const classificacao = classificarTexto(textoAcao);
+        const cabecalhoAcao = cabecalhoAcaoDoCartao(card, primario);
+        const textoEsperadoCard = normalizarTextoClassificacao(card.textContent || '');
+        const classificacao = classificarTexto(textoAcao, { cabecalho: cabecalhoAcao });
         if (!podeAutoAprovar(classificacao)) continue;
 
         cartoesTratados.add(card);
@@ -257,7 +290,7 @@
             .replace(/\s+/g, ' ')
             .trim() || 'Ação na Meta Muse AI';
 
-        if (prefs.preferirSemprePermitir) {
+        if (prefs.preferirSemprePermitir && classificacao === 'leitura') {
           const gatilho = card.querySelector('[aria-haspopup="menu"]');
           if (gatilho && visivel(gatilho) && !gatilho.disabled) {
             gatilho.dispatchEvent(
@@ -265,6 +298,12 @@
             );
             gatilho.click();
             await new Promise((r) => setTimeout(r, 140));
+            const textoAtualCard = normalizarTextoClassificacao(card.textContent || '');
+            if (!card.isConnected || textoAtualCard !== textoEsperadoCard) {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              await new Promise((r) => setTimeout(r, 60));
+              continue;
+            }
             const itemSempre = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) =>
               RE_SEMPRE_PERMITIR.test(String(el.textContent || '')),
             );
@@ -281,7 +320,8 @@
           }
         }
 
-        if (primario.isConnected && !primario.disabled) {
+        const textoAtualAntesClique = normalizarTextoClassificacao(card.textContent || '');
+        if (card.isConnected && !primario.disabled && textoAtualAntesClique === textoEsperadoCard) {
           const rotulo = String(primario.textContent || 'Permitir').trim();
           primario.click();
           await registrarAprovacaoNoStorage(titulo, rotulo, classificacao);

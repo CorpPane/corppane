@@ -343,6 +343,12 @@ export function criarControladorExtensao({
     if (!entrada) return false;
     clearTimeout(entrada.timer);
     aprovacoesEmEspera.delete(id);
+    const cfgAtual = await armazenamento.lerConfig();
+    if (cfgAtual.pausada) {
+      await atualizarListaAprovacoes({ aviso_aprovacao: '' });
+      entrada.resolve({ decisao: 'negar', cancelado: true, motivo: 'pausado' });
+      return false;
+    }
     if (typeof entrada.item?.expira_em === 'number' && Date.now() >= entrada.item.expira_em) {
       await atualizarListaAprovacoes({
         aviso_aprovacao: `Pedido de aprovação expirado (${entrada.item.acao}).`,

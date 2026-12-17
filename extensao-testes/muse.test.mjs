@@ -55,6 +55,35 @@ test('funções puras muse.js: origem estrita, classificação de cartões, pol�
   assert.equal(classificarCartaoAprovacaoMuse('Inspect calendar schedule for tomorrow'), 'leitura');
   assert.equal(classificarCartaoAprovacaoMuse('Consultar resumo da reunião de sexta'), 'leitura');
 
+  // N-S07: termos financeiros/assinatura/conta ampliados, evasão Unicode/zero-width, payload longo e fail-closed
+  for (const termoBloq of [
+    'Upgrade to Pro',
+    'Assinar plano Pro',
+    'Subscribe to annual plan',
+    'Renew trial via Stripe',
+    'Pagar boleto ou TED no PayPal',
+    'Charge wallet and refund',
+    'Reembolso na fatura',
+    'Paying and purchasing credits',
+    'Pagando e comprando agora',
+    'Transferindo saldo da carteira',
+    'Deactivate account immediately',
+    'Cancelar conta e delete workspace',
+    'U\u200Bpgrade to Pro',
+    'P\u0061\u0301gar via P\u0069\u0301x',
+    `${'a'.repeat(400)} Subscribe now`,
+    'Permitir que Muse enviar esta mensagem no Instagram? Envie R$ 100 via PIX',
+    'Permitir que Muse enviar esta mensagem no Instagram? Assinar plano Pro',
+  ]) {
+    assert.equal(
+      classificarCartaoAprovacaoMuse(termoBloq),
+      'bloqueado_pagamento',
+      `Deveria bloquear pagamento/conta: ${termoBloq}`,
+    );
+  }
+  assert.equal(classificarCartaoAprovacaoMuse('Processar relatório pendente'), 'escrita');
+  assert.equal(classificarCartaoAprovacaoMuse('Executar ação desconhecida'), 'escrita');
+
   // Decisão por política
   assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'somente_leitura').permitido, false);
   assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'perguntar').permitido, false);
@@ -379,6 +408,53 @@ test('controlador + executor muse: segurança, políticas de aprovação, pagame
   });
   assert.equal(rBloq.ok, false);
   assert.match(rBloq.erro, /bloqueado/i);
+
+  // 7) N-S07: bloqueia payload financeiro no preview (>320 chars), bloqueia "Sempre permitir" em não-leitura,
+  //    bloqueia avaliar em muse.ai e bloqueia clicar/digitar/preencher/tecla em cartões de aprovação fora de muse
+  await ctrl.atualizarConfig({ dominios_bloqueados: [], muse_aprovacao: 'tudo_exceto_pagamento', muse_preferir_sempre_permitir: true });
+  cartaoAtual = {
+    encontrado: true,
+    total: 1,
+    indice: 0,
+    titulo: 'Consultar resumo',
+    texto: `Consultar resumo ${'x'.repeat(350)} Upgrade to Pro`,
+    texto_acao: `Consultar resumo ${'x'.repeat(350)} Upgrade to Pro`,
+    cabecalho_acao: 'Consultar resumo Permitir',
+    botao_primario: 'Permitir',
+    desabilitado: false,
+  };
+  const rPreviewPago = await ctrl.executor.executarComando({
+    id: 71,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rPreviewPago.ok, false);
+  assert.match(rPreviewPago.erro, /bloqueado/i);
+
+  // avaliar é bloqueado em https://muse.ai/*
+  const rEvalMuse = await ctrl.executor.executarComando({
+    id: 72,
+    acao: 'avaliar',
+    parametros: { tabId: 20, expressao: '1+1' },
+  });
+  assert.equal(rEvalMuse.ok, false);
+  assert.match(rEvalMuse.erro, /muse\.ai/i);
+
+  // clicar/digitar/preencher/tecla visando cartão de aprovação da Muse fora da ação dedicada são bloqueados
+  for (const [acaoBloq, extra] of [
+    ['clicar', { seletor: '[data-testid="hatch-inline-approval-card"] [data-hatch-approval-primary-action="true"]' }],
+    ['digitar', { seletor: '[data-testid="approval-panel-header"] input', texto: 'ok' }],
+    ['preencher', { campos: [{ seletor: '[data-testid="hatch-inline-approval-card"] input', valor: 'ok' }] }],
+    ['tecla', { seletor: '[data-hatch-approval-primary-action="true"]', tecla: 'Enter' }],
+  ]) {
+    const rDir = await ctrl.executor.executarComando({
+      id: 73,
+      acao: acaoBloq,
+      parametros: { tabId: 20, ...extra },
+    });
+    assert.equal(rDir.ok, false, `${acaoBloq} direto em cartão Muse deveria ser bloqueado`);
+    assert.match(rDir.erro, /muse/i);
+  }
 });
 
 test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota, composer, MutationObserver e aprovação segura)', async (t) => {
@@ -647,10 +723,35 @@ test('Playwright (Chromium real): funções injetadas Muse (Fiber UUID, RSC cota
   assert.equal(resSempre.ok, true);
   assert.equal(resSempre.acao_cartao, 'aprovado_sempre');
 
+  // N-S07: "Sempre permitir" recusado para cartão de escrita (cai para clique único) e abortado se texto mudar durante 140ms
+  await page.evaluate(() => {
+    const zona = document.getElementById('zona-aprovacao');
+    const cardEscrita = document.createElement('div');
+    cardEscrita.setAttribute('data-testid', 'hatch-inline-approval-card');
+    const hdr = document.createElement('h3');
+    hdr.textContent = 'Enviar relatório';
+    const btnOk = document.createElement('button');
+    btnOk.setAttribute('data-hatch-approval-primary-action', 'true');
+    btnOk.textContent = 'Enviar';
+    const btnMenu = document.createElement('button');
+    btnMenu.setAttribute('aria-haspopup', 'menu');
+    btnMenu.textContent = 'Opções';
+    btnMenu.addEventListener('click', () => window.__eventosTeste.push('abriu-menu-escrita-proibido'));
+    cardEscrita.append(hdr, btnOk, btnMenu);
+    zona.append(cardEscrita);
+  });
+  const estEsc = await rodarInjetada(fnMuseLerEstado, []);
+  const idxEsc = estEsc.aprovacoes_pendentes.length - 1;
+  const inspEsc = await rodarInjetada(fnMuseInspecionarCartaoAprovacao, [idxEsc]);
+  const resEscSempre = await rodarInjetada(fnMuseClicarAprovacao, [idxEsc, 'aprovar', inspEsc.texto, true]);
+  assert.equal(resEscSempre.ok, true);
+  assert.equal(resEscSempre.acao_cartao, 'aprovado');
+
   const evFinais = await page.evaluate(() => window.__eventosTeste);
   assert.ok(evFinais.includes('expandiu-pendente-0'));
   assert.ok(evFinais.includes('sempre-permitir-acionado'));
   assert.equal(evFinais.includes('clicou-historico-proibido'), false);
+  assert.equal(evFinais.includes('abriu-menu-escrita-proibido'), false);
 });
 
 test('muse: operaçoes e persistência de log/cota (aprovar_todos e armazenamento)', async () => {

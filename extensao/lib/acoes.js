@@ -110,6 +110,29 @@ export const MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
 export const TIMEOUT_TRANSFER_MS = 95_000;
 export const MAX_SALTOS_REDIRECT = 5;
 
+const RE_SELETOR_APROVACAO_MUSE =
+  /hatch-inline-approval-card|hatch-approval-primary-action|hatch-approval-request-preview|approval-panel|status_pending_approvals_impression|status_collapsed_approval_impression|status_approval_expand_click/i;
+
+function garantirNaoAlvoAprovacaoMuseParams(aba, params) {
+  if (!ehUrlMuse(aba?.url || '')) return;
+  const candidatos = [
+    params?.seletor,
+    params?.selector,
+    params?.texto,
+    params?.text,
+  ];
+  if (Array.isArray(params?.campos)) {
+    for (const c of params.campos) {
+      candidatos.push(c?.seletor, c?.selector);
+    }
+  }
+  for (const val of candidatos) {
+    if (typeof val === 'string' && RE_SELETOR_APROVACAO_MUSE.test(val)) {
+      throw new Error('Interação direta em cartões de aprovação da Meta Muse AI é bloqueada. Use a ação dedicada muse.');
+    }
+  }
+}
+
 function extrairTabIdParam(params) {
   const cru = params?.tabId ?? params?.tab_id;
   if (cru === undefined || cru === null || cru === '') return null;
@@ -214,6 +237,11 @@ function fnLocalizarAlvo(seletor, textoAlvo, x, y) {
     }
     return { ok: false, erro: 'Elemento não encontrado na página.' };
   }
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
+    return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
+  }
   el.setAttribute('data-orq-destaque', '1');
   if (!temPonto && typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -244,6 +272,11 @@ function fnFocarCampoParaDigitacao(seletor) {
   const el = seletor ? document.querySelector(seletor) : document.activeElement;
   if (!el || el === document.body) {
     return { ok: false, erro: `Campo não encontrado: ${seletor || '(foco atual)'}` };
+  }
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
+    return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
   }
   el.setAttribute('data-orq-destaque', '1');
   if (typeof el.scrollIntoView === 'function') {
@@ -435,6 +468,11 @@ function fnDestacarEClicar(seletor, textoAlvo, x, y) {
     el = document.elementFromPoint(x, y);
   }
   if (!el) return { ok: false, erro: 'Elemento não encontrado na página.' };
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
+    return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
+  }
   el.setAttribute('data-orq-destaque', '1');
   if (typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -475,11 +513,16 @@ function fnDigitarOuPreencher(itens, limparAntes, enviarEnter) {
     }
   };
 
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
   const preenchidos = [];
   for (const item of itens) {
     const el = item.seletor ? document.querySelector(item.seletor) : document.activeElement;
     if (!el || el === document.body) {
       return { ok: false, erro: `Campo não encontrado: ${item.seletor || '(foco atual)'}` };
+    }
+    if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
+      return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
     }
     el.setAttribute('data-orq-destaque', '1');
     if (typeof el.focus === 'function') el.focus();
@@ -522,8 +565,23 @@ function fnSelecionar(seletor, valor, rotulo) {
   return { ok: true, valor: escolhida.value, rotulo: String(escolhida.textContent || '').trim() };
 }
 
+function fnVerificarFocoCartaoMuse() {
+  const alvo = document.activeElement;
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (alvo && typeof alvo.closest === 'function' && alvo.closest(selMuseBloq)) {
+    return { bloqueado: true };
+  }
+  return { bloqueado: false };
+}
+
 function fnEnviarTecla(tecla, modificadores) {
   const alvo = document.activeElement || document.body || document.documentElement;
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (alvo && typeof alvo.closest === 'function' && alvo.closest(selMuseBloq)) {
+    return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
+  }
   const opts = {
     key: String(tecla || 'Enter'),
     code: String(tecla || 'Enter'),
@@ -1043,14 +1101,17 @@ export function criarExecutorAcoes({
     cfg,
     prazoRestanteMs = null,
     decorridoMs = 0,
+    dominio = '',
   ) {
     if (cfg.modo !== 'aprovar') return false;
     const mutavel = ACOES_MUTAVEIS.has(acao) || (acao === 'cookies' && params?.apenasMetadados === false);
     if (!mutavel || !solicitarAprovacao) return false;
 
+    const dominioFinal = String(dominio || extrairHost(params?.url || '') || '').trim();
     const decisao = await solicitarAprovacao({
       tipo: 'acao_mutavel',
       acao,
+      dominio: dominioFinal,
       contexto,
       resumo: String(params?.url || params?.seletor || params?.tecla || acao).slice(0, 140),
       prazo_restante_ms: prazoRestanteMs,
@@ -1066,6 +1127,91 @@ export function criarExecutorAcoes({
       throw new Error(`Ação "${acao}" negada no modo de aprovação humana.`);
     }
     return true;
+  }
+
+  function extrairOrigemEHost(url) {
+    try {
+      const u = new URL(String(url || ''));
+      return { origin: u.origin.toLowerCase(), host: u.hostname.toLowerCase() };
+    } catch {
+      return { origin: '', host: '' };
+    }
+  }
+
+  async function revalidarAbaAposAprovacao(abaInicial, _cfgInicial, opts = {}) {
+    const cfgAtual = await armazenamento.lerConfig();
+    if (cfgAtual.pausada) {
+      throw new Error('Extensão pausada pela pessoa durante a aprovação.');
+    }
+    if (!abaInicial?.id) {
+      throw new Error('Aba original indisponível após aprovação.');
+    }
+    let abaAtual;
+    try {
+      abaAtual = await chromeApi.tabs.get(abaInicial.id);
+    } catch {
+      abaAtual = null;
+    }
+    if (!abaAtual) {
+      throw new Error('A aba alvo foi fechada durante a aprovação (abortado por segurança).');
+    }
+
+    const urlAntes = String(abaInicial.url || '').trim();
+    const urlDepois = String(abaAtual.url || '').trim();
+    if (!urlAntes || !urlDepois) {
+      throw new Error('URL da aba ausente durante revalidação pós-aprovação.');
+    }
+    const origAntes = extrairOrigemEHost(urlAntes);
+    const origDepois = extrairOrigemEHost(urlDepois);
+    if (origAntes.origin !== origDepois.origin || origAntes.host !== origDepois.host) {
+      throw new Error('A URL ou origem da aba mudou durante a aprovação (abortado por segurança).');
+    }
+    if (origDepois.origin === 'null' && urlDepois !== 'about:blank') {
+      throw new Error('Origem opaca não permitida após aprovação.');
+    }
+
+    if (
+      origDepois.host &&
+      cfgAtual.dominios_bloqueados.length > 0 &&
+      hostCasaComDominios(origDepois.host, cfgAtual.dominios_bloqueados)
+    ) {
+      throw new Error(`Domínio bloqueado pelas configurações da pessoa: ${origDepois.host}`);
+    }
+
+    if (cfgAtual.modo === 'grupo') {
+      const estadoAtual = await armazenamento.lerEstadoSessao();
+      const grupoId = estadoAtual.grupo_id;
+      if (typeof grupoId !== 'number' || abaAtual.groupId !== grupoId) {
+        throw new Error(`Modo grupo ativo: a aba deixou o grupo roxo ${PRODUTO} durante a aprovação.`);
+      }
+    }
+
+    if (opts.exigirMuse && !ehUrlMuse(urlDepois)) {
+      throw new Error('A aba deixou https://muse.ai/* durante a aprovação (abortado por segurança).');
+    }
+
+    if (opts.bloquearAvaliarMensageiro) {
+      const hostMens = hostEmMensageiroProtegido(origDepois.host, cfgAtual);
+      if (hostMens) {
+        throw new Error(
+          `Executar JavaScript (avaliar) é bloqueado em mensageiros pessoais protegidos (${hostMens}). Use leitura (ler/print) ou peça ação humana (ajuda).`,
+        );
+      }
+      if (ehUrlMuse(urlDepois)) {
+        throw new Error('Executar JavaScript (avaliar) é bloqueado em https://muse.ai/*. Use a ação dedicada muse.');
+      }
+    }
+
+    if (opts.exigirMensageiroSeNovo && !opts.aprovouMensageiro) {
+      const hostMensNovo = hostEmMensageiroProtegido(origDepois.host, cfgAtual);
+      if (hostMensNovo) {
+        throw new Error(
+          `A aba passou a exigir proteção de mensageiro (${hostMensNovo}) durante a aprovação.`,
+        );
+      }
+    }
+
+    return { aba: abaAtual, cfg: cfgAtual };
   }
 
   async function validarDestinoNavegacaoOuErro(urlCru, cfg) {
@@ -1232,46 +1378,143 @@ export function criarExecutorAcoes({
     throw new Error('Redirecionamento bloqueado em transferir_arquivo: limite de saltos excedido.');
   }
 
+  async function lerCorpoComTeto(resp, maxBytes = MAX_TRANSFER_BYTES) {
+    const contentLength = Number(resp.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await resp.body?.cancel?.().catch(() => {});
+      throw new Error('Arquivo excede o teto de download (25 MiB).');
+    }
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error('Arquivo excede o teto de download (25 MiB).');
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      const out = new Uint8Array(total);
+      let pos = 0;
+      for (const ch of chunks) {
+        out.set(ch, pos);
+        pos += ch.byteLength;
+      }
+      return out.buffer;
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      throw new Error('Arquivo excede o teto de download (25 MiB).');
+    }
+    return buf;
+  }
+
   /**
-   * Pré-valida redirecionamentos e DNS para `baixar` usando `fetch(..., { redirect: 'manual' })`
-   * até o teto de `MAX_SALTOS_REDIRECT` saltos antes de chamar `chrome.downloads.download`.
+   * Baixa em passo único via `GET` (`credentials: 'omit'`, `redirect: 'manual'`) validando
+   * cada salto e `resp.url` contra SSRF, `dominios_bloqueados`, modo grupo, mensageiros
+   * protegidos e `perguntar_dominio_novo` antes de entregar `data:` URL ao `chrome.downloads`.
    */
-  async function resolverUrlDownloadSeguro(urlInicial, cfg) {
+  async function baixarArquivoSeguroPassoUnico(urlInicial, cfgInicial, params, contexto, estadoAprov) {
+    let cfgAtual = cfgInicial;
+    const validarAlvoHop = async (urlCru, prefixoErro) => {
+      const vHop = validarUrlNavegacao(urlCru, cfgAtual.allowlist_transfer);
+      if (!vHop.ok) {
+        throw new Error(`${prefixoErro}: ${vHop.erro}`);
+      }
+      if (cfgAtual.dominios_bloqueados.length > 0 && hostCasaComDominios(vHop.host, cfgAtual.dominios_bloqueados)) {
+        throw new Error(`${prefixoErro}: domínio bloqueado (${vHop.host}).`);
+      }
+      if (cfgAtual.modo === 'grupo') {
+        const hostsGrupo = await obterHostsExatosDoGrupoRoxo(cfgAtual);
+        const hostHop = normalizarDominio(vHop.host);
+        if (hostsGrupo.size === 0 || !hostHop || !hostsGrupo.has(hostHop)) {
+          throw new Error(`${prefixoErro}: "${vHop.host}" fora do host exato das abas do grupo roxo ${PRODUTO}.`);
+        }
+      }
+      const dnsHop = await validarDnsUrl(vHop.url, {
+        allowlistTransfer: cfgAtual.allowlist_transfer,
+        resolverDns,
+        fetchImpl,
+      });
+      if (!dnsHop.ok) {
+        throw new Error(`${prefixoErro}: ${dnsHop.erro}`);
+      }
+      const mensHop = hostEmMensageiroProtegido(vHop.host, cfgAtual);
+      if (mensHop && !estadoAprov.mensageirosAprovados.has(mensHop)) {
+        if (
+          await verificarAprovacaoMensageiroProtegido(
+            'baixar',
+            vHop.host,
+            { ...params, url: dnsHop.url },
+            contexto,
+            cfgAtual,
+            estadoAprov.obterPrazoRestante(),
+            estadoAprov.obterDecorridoMs(),
+          )
+        ) {
+          estadoAprov.marcarAprovacao();
+        }
+        estadoAprov.mensageirosAprovados.add(mensHop);
+      }
+      if (vHop.dominioRaiz && !estadoAprov.dominiosAprovados.has(vHop.dominioRaiz)) {
+        if (
+          await verificarDominioNovoSeNecessario(
+            vHop.dominioRaiz,
+            'baixar',
+            contexto,
+            cfgAtual,
+            estadoAprov.obterPrazoRestante(),
+            estadoAprov.obterDecorridoMs(),
+          )
+        ) {
+          estadoAprov.marcarAprovacao();
+          cfgAtual = await armazenamento.lerConfig();
+          if (cfgAtual.pausada) {
+            throw new Error('Extensão pausada pela pessoa.');
+          }
+        }
+        estadoAprov.dominiosAprovados.add(vHop.dominioRaiz);
+      }
+      return dnsHop.url;
+    };
+
     let urlAtual = urlInicial;
     for (let salto = 0; salto <= MAX_SALTOS_REDIRECT; salto++) {
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), TIMEOUT_TRANSFER_MS) : null;
       let resp;
       try {
         resp = await fetchImpl(urlAtual, {
-          method: 'HEAD',
+          method: 'GET',
           credentials: 'omit',
           redirect: 'manual',
           signal: ctrl?.signal,
         });
-        if (resp.status === 405 || resp.status === 501) {
-          resp = await fetchImpl(urlAtual, {
-            method: 'GET',
-            credentials: 'omit',
-            redirect: 'manual',
-            signal: ctrl?.signal,
-          });
-          await resp.body?.cancel?.().catch(() => {});
-        }
       } catch (err) {
         if (err?.name === 'AbortError' || ctrl?.signal?.aborted) {
-          throw new Error('Tempo esgotado ao validar URL de download.');
+          throw new Error('Tempo esgotado ao baixar arquivo em baixar.');
         }
-        throw new Error(`Falha de rede ao validar URL de download: ${err?.message || 'erro desconhecido'}`);
+        throw new Error(`Falha de rede ao baixar arquivo: ${err?.message || 'erro desconhecido'}`);
       } finally {
         if (timer) clearTimeout(timer);
       }
 
       if (resp.type === 'opaqueredirect' || resp.redirected) {
+        await resp.body?.cancel?.().catch(() => {});
         throw new Error('Redirecionamento bloqueado em baixar: não foi possível inspecionar o destino.');
       }
 
       if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel?.().catch(() => {});
         if (salto >= MAX_SALTOS_REDIRECT) {
           throw new Error('Redirecionamento bloqueado em baixar: limite de saltos excedido.');
         }
@@ -1285,42 +1528,36 @@ export function criarExecutorAcoes({
         } catch {
           throw new Error('Redirecionamento bloqueado em baixar: URL de destino inválida.');
         }
-        const vProx = validarUrlNavegacao(proxUrl, cfg.allowlist_transfer);
-        if (!vProx.ok) {
-          throw new Error(`Redirecionamento bloqueado em baixar: ${vProx.erro}`);
+        cfgAtual = await armazenamento.lerConfig();
+        if (cfgAtual.pausada) {
+          throw new Error('Extensão pausada pela pessoa.');
         }
-        if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(vProx.host, cfg.dominios_bloqueados)) {
-          throw new Error(`Redirecionamento bloqueado em baixar: domínio bloqueado (${vProx.host}).`);
-        }
-        const dnsProx = await validarDnsUrl(vProx.url, {
-          allowlistTransfer: cfg.allowlist_transfer,
-          resolverDns,
-          fetchImpl,
-        });
-        if (!dnsProx.ok) {
-          throw new Error(`Redirecionamento bloqueado em baixar: ${dnsProx.erro}`);
-        }
-        urlAtual = dnsProx.url;
+        urlAtual = await validarAlvoHop(proxUrl, 'Redirecionamento bloqueado em baixar');
         continue;
       }
 
+      let urlFinalValidada = urlAtual;
       if (resp.url) {
-        const vFinal = validarUrlNavegacao(resp.url, cfg.allowlist_transfer);
-        if (!vFinal.ok) {
-          throw new Error(`Destino final bloqueado em baixar: ${vFinal.erro}`);
+        cfgAtual = await armazenamento.lerConfig();
+        if (cfgAtual.pausada) {
+          await resp.body?.cancel?.().catch(() => {});
+          throw new Error('Extensão pausada pela pessoa.');
         }
-        const dnsFinal = await validarDnsUrl(vFinal.url, {
-          allowlistTransfer: cfg.allowlist_transfer,
-          resolverDns,
-          fetchImpl,
-        });
-        if (!dnsFinal.ok) {
-          throw new Error(`Destino final bloqueado em baixar: ${dnsFinal.erro}`);
-        }
-        return dnsFinal.url;
+        urlFinalValidada = await validarAlvoHop(resp.url, 'Destino final bloqueado em baixar');
       }
 
-      return urlAtual;
+      if (!resp.ok) {
+        await resp.body?.cancel?.().catch(() => {});
+        throw new Error(`Falha ao baixar arquivo (HTTP ${resp.status}).`);
+      }
+
+      const buf = await lerCorpoComTeto(resp, MAX_TRANSFER_BYTES);
+      const mimeBruto = String(resp.headers?.get?.('content-type') || 'application/octet-stream').split(';')[0].trim();
+      const mime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mimeBruto)
+        ? mimeBruto
+        : 'application/octet-stream';
+      const b64 = arrayBufferParaBase64(buf);
+      return { urlFinalValidada, dataUrl: `data:${mime};base64,${b64}` };
     }
 
     throw new Error('Redirecionamento bloqueado em baixar: limite de saltos excedido.');
@@ -1504,7 +1741,7 @@ export function criarExecutorAcoes({
       return { ok: false, dados: {}, erro: `Ação de Chrome não reconhecida: "${acao}".` };
     }
 
-    const cfg = await armazenamento.lerConfig();
+    let cfg = await armazenamento.lerConfig();
     if (cfg.pausada && acao !== 'estado') {
       return { ok: false, dados: {}, erro: 'Extensão pausada pela pessoa.' };
     }
@@ -1520,6 +1757,9 @@ export function criarExecutorAcoes({
       prazoRestanteBruto !== null && Number.isFinite(prazoRestanteBruto) ? prazoRestanteBruto : null;
     const inicioExecucaoMs = Date.now();
     let houveAprovacao = false;
+    const marcarAprovacao = () => {
+      houveAprovacao = true;
+    };
     const obterDecorridoMs = () => (houveAprovacao ? Math.max(0, Date.now() - inicioExecucaoMs) : 0);
     const obterPrazoRestante = () => {
       if (prazoRestanteInicial === null) return null;
@@ -1527,16 +1767,76 @@ export function criarExecutorAcoes({
       return Math.max(0, prazoRestanteInicial - obterDecorridoMs());
     };
 
+    const exigirAprovacaoERevalidar = async (acaoAprov, abaIni, optsAprov = {}) => {
+      let esperou = false;
+      let aprovouMens = false;
+      if (
+        optsAprov.verificarMensageiro !== false &&
+        (await verificarAprovacaoMensageiroProtegido(
+          acaoAprov,
+          extrairHost(abaIni.url || ''),
+          params,
+          contexto,
+          cfg,
+          obterPrazoRestante(),
+          obterDecorridoMs(),
+        ))
+      ) {
+        marcarAprovacao();
+        esperou = true;
+        aprovouMens = true;
+      }
+      if (
+        !aprovouMens &&
+        optsAprov.verificarModoAprovar !== false &&
+        (await verificarAprovacaoModoAprovar(
+          acaoAprov,
+          params,
+          contexto,
+          cfg,
+          obterPrazoRestante(),
+          obterDecorridoMs(),
+          extrairHost(abaIni.url || ''),
+        ))
+      ) {
+        marcarAprovacao();
+        esperou = true;
+      }
+      if (!esperou) return abaIni;
+      const reval = await revalidarAbaAposAprovacao(abaIni, cfg, {
+        ...(optsAprov.optsRevalidacao || {}),
+        aprovouMensageiro: aprovouMens,
+        exigirMensageiroSeNovo: optsAprov.verificarMensageiro !== false && !aprovouMens,
+      });
+      cfg = reval.cfg;
+      return reval.aba;
+    };
+
     try {
-      // `avaliar` e ações de escrita em mensageiro protegido checam primeiro a regra de mensageiro
-      // (para bloquear `avaliar` antes de qualquer aprovação e destacar o cartão vermelho mesmo em `modo: aprovar`).
+      // Ações ligadas a uma aba deferem `modo: aprovar` para resolver a aba antes do cartão
+      // e revalidar origem/host/bloqueio/grupo após a espera da aprovação humana (anti-TOCTOU).
+      const acoesDeferidas = new Set([
+        'navegar',
+        'ativar_aba',
+        'fechar_aba',
+        'clicar',
+        'digitar',
+        'preencher',
+        'selecionar',
+        'tecla',
+        'rolar',
+        'avaliar',
+        'transferir_arquivo',
+        'baixar',
+        'muse',
+      ]);
       const deferirModoAprovar =
-        acao === 'avaliar' ||
-        acao === 'muse' ||
+        acoesDeferidas.has(acao) ||
         (cfg.modo === 'aprovar' &&
           Array.isArray(cfg.mensageiros_protegidos) &&
           cfg.mensageiros_protegidos.length > 0 &&
-          (ACOES_ESCRITA_MENSAGEIRO.has(acao) || (acao === 'cookies' && params?.apenasMetadados === false)));
+          acao === 'cookies' &&
+          params?.apenasMetadados === false);
       if (
         !deferirModoAprovar &&
         (await verificarAprovacaoModoAprovar(acao, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
@@ -1671,6 +1971,22 @@ export function criarExecutorAcoes({
 
         case 'navegar': {
           const v = await validarDestinoNavegacaoOuErro(params.url, cfg);
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          let esperouNav = false;
+          if (
+            await verificarAprovacaoModoAprovar(
+              'navegar',
+              params,
+              contexto,
+              cfg,
+              obterPrazoRestante(),
+              obterDecorridoMs(),
+              v.host,
+            )
+          ) {
+            houveAprovacao = true;
+            esperouNav = true;
+          }
           if (
             await verificarDominioNovoSeNecessario(
               v.dominioRaiz,
@@ -1682,8 +1998,13 @@ export function criarExecutorAcoes({
             )
           ) {
             houveAprovacao = true;
+            esperouNav = true;
           }
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          if (esperouNav) {
+            const reval = await revalidarAbaAposAprovacao(aba, cfg, { aprovouMensageiro: true });
+            aba = reval.aba;
+            cfg = reval.cfg;
+          }
           violacoesSsrfAba.delete(aba.id);
           const grupoId = await garantirGrupoRoxo(aba.id);
           const monitor = await prepararMonitorCdpNavegacao(aba.id, cfg);
@@ -1712,7 +2033,8 @@ export function criarExecutorAcoes({
         }
 
         case 'ativar_aba': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          aba = await exigirAprovacaoERevalidar('ativar_aba', aba, { verificarMensageiro: false });
           await chromeApi.tabs.update(aba.id, { active: true });
           if (params.focar_janela === true && aba.windowId !== undefined && chromeApi.windows?.update) {
             await chromeApi.windows.update(aba.windowId, { focused: true });
@@ -1724,7 +2046,8 @@ export function criarExecutorAcoes({
         }
 
         case 'fechar_aba': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          aba = await exigirAprovacaoERevalidar('fechar_aba', aba, { verificarMensageiro: false });
           await desanexarDebugger(aba.id);
           monitoramentoNavegacao.delete(aba.id);
           violacoesSsrfAba.delete(aba.id);
@@ -1778,19 +2101,10 @@ export function criarExecutorAcoes({
         }
 
         case 'clicar': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoMensageiroProtegido('clicar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('clicar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          aba = await exigirAprovacaoERevalidar('clicar', aba);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'clicar', contexto });
@@ -1854,19 +2168,10 @@ export function criarExecutorAcoes({
         }
 
         case 'digitar': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoMensageiroProtegido('digitar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('digitar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          aba = await exigirAprovacaoERevalidar('digitar', aba);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'digitar', contexto });
@@ -1904,19 +2209,10 @@ export function criarExecutorAcoes({
         }
 
         case 'preencher': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoMensageiroProtegido('preencher', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('preencher', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          aba = await exigirAprovacaoERevalidar('preencher', aba);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
           if (notificarOverlay) {
             await notificarOverlay(aba.id, { estado: 'executando', acao: 'preencher', contexto });
@@ -1961,19 +2257,8 @@ export function criarExecutorAcoes({
         }
 
         case 'selecionar': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoMensageiroProtegido('selecionar', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('selecionar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          aba = await exigirAprovacaoERevalidar('selecionar', aba);
           await garantirGrupoRoxo(aba.id);
           const seletor = String(params.seletor ?? params.selector ?? '');
           if (!seletor) throw new Error('Informe o seletor do campo <select>.');
@@ -1987,18 +2272,15 @@ export function criarExecutorAcoes({
         }
 
         case 'tecla': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoMensageiroProtegido('tecla', extrairHost(aba.url || ''), params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
-          }
-          if (
-            !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('tecla', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
-          ) {
-            houveAprovacao = true;
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          aba = await exigirAprovacaoERevalidar('tecla', aba);
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          if (ehUrlMuse(aba.url || '')) {
+            const focoCartao = await executarNaPagina(aba.id, fnVerificarFocoCartaoMuse, []);
+            if (focoCartao?.bloqueado) {
+              throw new Error('Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.');
+            }
           }
           await garantirGrupoRoxo(aba.id);
           const tecla = String(params.tecla ?? params.key ?? 'Enter');
@@ -2009,11 +2291,15 @@ export function criarExecutorAcoes({
             return { ok: true, dados: { tab_id: aba.id, tecla, via: 'cdp', confiavel: true, modifiers: info.modifiers } };
           }
           const res = await executarNaPagina(aba.id, fnEnviarTecla, [tecla, params.modificadores || {}]);
+          if (res && res.ok === false) {
+            throw new Error(res.erro || 'Falha ao enviar tecla.');
+          }
           return { ok: true, dados: { tab_id: aba.id, tecla: res?.tecla || tecla, via: 'dom', confiavel: false } };
         }
 
         case 'rolar': {
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          aba = await exigirAprovacaoERevalidar('rolar', aba, { verificarMensageiro: false });
           await garantirGrupoRoxo(aba.id);
           const seletor = params.seletor ?? params.selector ?? null;
           const dx = Number(params.dx ?? 0) || 0;
@@ -2086,16 +2372,22 @@ export function criarExecutorAcoes({
 
         case 'avaliar': {
           // Execução estritamente via CDP Runtime.evaluate na aba alvo (sem execução dinâmica local).
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          if (ehUrlMuse(aba.url || '')) {
+            throw new Error(
+              'Executar JavaScript (avaliar) é bloqueado em https://muse.ai/*. Use a ação dedicada muse.',
+            );
+          }
           const hostMens = hostEmMensageiroProtegido(extrairHost(aba.url || ''), cfg);
           if (hostMens) {
             throw new Error(
               `Executar JavaScript (avaliar) é bloqueado em mensageiros pessoais protegidos (${hostMens}). Use leitura (ler/print) ou peça ação humana (ajuda).`,
             );
           }
-          if (await verificarAprovacaoModoAprovar('avaliar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs())) {
-            houveAprovacao = true;
-          }
+          aba = await exigirAprovacaoERevalidar('avaliar', aba, {
+            verificarMensageiro: false,
+            optsRevalidacao: { bloquearAvaliarMensageiro: true },
+          });
           await garantirGrupoRoxo(aba.id);
           const expressao = String(params.expressao ?? params.codigo ?? '').trim();
           if (!expressao) throw new Error('Informe a expressão para avaliar na página.');
@@ -2256,23 +2548,46 @@ export function criarExecutorAcoes({
 
         case 'transferir_arquivo': {
           // C7-20.2 / C7-22.1: allowlist_transfer nasce vazia []; recusa qualquer redirect (a URL deve ser a final).
-          const v = validarUrlTransferencia(params.url, cfg.allowlist_transfer);
+          let v = validarUrlTransferencia(params.url, cfg.allowlist_transfer);
           if (!v.ok) throw new Error(v.erro);
-          const aba = await resolverAbaAlvo(params, cfg, true);
+          let aba = await resolverAbaAlvo(params, cfg, true);
           const hostMensXfer = hostEmMensageiroProtegido(extrairHost(aba.url || ''), cfg)
             || hostEmMensageiroProtegido(extrairHost(v.url), cfg);
+          let esperouXfer = false;
+          let aprovouMensXfer = false;
           if (
             !houveAprovacao &&
             hostMensXfer &&
             (await verificarAprovacaoMensageiroProtegido('transferir_arquivo', hostMensXfer, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
           ) {
             houveAprovacao = true;
+            esperouXfer = true;
+            aprovouMensXfer = true;
           }
           if (
             !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('transferir_arquivo', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+            (await verificarAprovacaoModoAprovar(
+              'transferir_arquivo',
+              params,
+              contexto,
+              cfg,
+              obterPrazoRestante(),
+              obterDecorridoMs(),
+              extrairHost(aba.url || ''),
+            ))
           ) {
             houveAprovacao = true;
+            esperouXfer = true;
+          }
+          if (esperouXfer) {
+            const reval = await revalidarAbaAposAprovacao(aba, cfg, {
+              aprovouMensageiro: aprovouMensXfer,
+              exigirMensageiroSeNovo: !aprovouMensXfer,
+            });
+            aba = reval.aba;
+            cfg = reval.cfg;
+            v = validarUrlTransferencia(params.url, cfg.allowlist_transfer);
+            if (!v.ok) throw new Error(v.erro);
           }
           await garantirGrupoRoxo(aba.id);
           const ctrl = new AbortController();
@@ -2316,17 +2631,23 @@ export function criarExecutorAcoes({
               throw new Error(`Modo grupo ativo: download de "${v.host}" fora do host exato das abas do grupo roxo ${PRODUTO}.`);
             }
           }
+          const mensageirosAprovados = new Set();
+          const dominiosAprovados = new Set();
+          const mensInicial = hostEmMensageiroProtegido(v.host, cfg);
           if (
             !houveAprovacao &&
+            mensInicial &&
             (await verificarAprovacaoMensageiroProtegido('baixar', v.host, params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
           ) {
             houveAprovacao = true;
+            mensageirosAprovados.add(mensInicial);
           }
           if (
             !houveAprovacao &&
-            (await verificarAprovacaoModoAprovar('baixar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+            (await verificarAprovacaoModoAprovar('baixar', params, contexto, cfg, obterPrazoRestante(), obterDecorridoMs(), v.host))
           ) {
             houveAprovacao = true;
+            if (mensInicial) mensageirosAprovados.add(mensInicial);
           }
           if (
             await verificarDominioNovoSeNecessario(
@@ -2339,16 +2660,31 @@ export function criarExecutorAcoes({
             )
           ) {
             houveAprovacao = true;
+            cfg = await armazenamento.lerConfig();
+            if (cfg.pausada) throw new Error('Extensão pausada pela pessoa.');
           }
+          if (v.dominioRaiz) dominiosAprovados.add(v.dominioRaiz);
           if (!chromeApi?.downloads?.download) {
             throw new Error('API chrome.downloads indisponível.');
           }
-          const urlFinalDownload = await resolverUrlDownloadSeguro(v.url, cfg);
+          const { urlFinalValidada, dataUrl } = await baixarArquivoSeguroPassoUnico(
+            v.url,
+            cfg,
+            params,
+            contexto,
+            {
+              obterPrazoRestante,
+              obterDecorridoMs,
+              marcarAprovacao,
+              mensageirosAprovados,
+              dominiosAprovados,
+            },
+          );
           const filename = sanitizarNomeArquivoDownload(params.arquivo || params.filename);
-          const opcoes = { url: urlFinalDownload, saveAs: false };
+          const opcoes = { url: dataUrl, saveAs: false };
           if (filename) opcoes.filename = filename;
           const downloadId = await chromeApi.downloads.download(opcoes);
-          return { ok: true, dados: { download_id: downloadId, url: urlFinalDownload, arquivo: filename || null } };
+          return { ok: true, dados: { download_id: downloadId, url: urlFinalValidada, arquivo: filename || null } };
         }
 
         case 'limpar_destaques': {
@@ -2400,7 +2736,7 @@ export function criarExecutorAcoes({
 
             if (
               cfg.modo === 'aprovar' &&
-              (await verificarAprovacaoModoAprovar('abrir', { url: URL_MUSE_INICIAL }, contexto, cfg, obterPrazoRestante(), obterDecorridoMs()))
+              (await verificarAprovacaoModoAprovar('abrir', { url: URL_MUSE_INICIAL }, contexto, cfg, obterPrazoRestante(), obterDecorridoMs(), HOST_MUSE))
             ) {
               houveAprovacao = true;
             }
@@ -2441,9 +2777,11 @@ export function criarExecutorAcoes({
             };
           }
 
-          const aba = await resolverAbaMuse(params, cfg, true);
+          let aba = await resolverAbaMuse(params, cfg, true);
 
           if (OPERACOES_MUSE_ESCRITA.has(operacao) && operacao !== 'aprovar') {
+            let esperouMuse = false;
+            let aprovouMensMuse = false;
             if (
               hostEmMensageiroProtegido(HOST_MUSE, cfg) &&
               (await verificarAprovacaoMensageiroProtegido(
@@ -2457,6 +2795,8 @@ export function criarExecutorAcoes({
               ))
             ) {
               houveAprovacao = true;
+              esperouMuse = true;
+              aprovouMensMuse = true;
             }
             if (
               !houveAprovacao &&
@@ -2468,9 +2808,20 @@ export function criarExecutorAcoes({
                 cfg,
                 obterPrazoRestante(),
                 obterDecorridoMs(),
+                HOST_MUSE,
               ))
             ) {
               houveAprovacao = true;
+              esperouMuse = true;
+            }
+            if (esperouMuse) {
+              const reval = await revalidarAbaAposAprovacao(aba, cfg, {
+                exigirMuse: true,
+                aprovouMensageiro: aprovouMensMuse,
+                exigirMensageiroSeNovo: !aprovouMensMuse,
+              });
+              aba = reval.aba;
+              cfg = reval.cfg;
             }
           }
 
@@ -2493,7 +2844,9 @@ export function criarExecutorAcoes({
             const logMuse = (await armazenamento.lerLogAprovacoesMuse?.()) || { hoje: 0, recentes: [] };
             const aprovacoes = Array.isArray(est?.aprovacoes_pendentes)
               ? est.aprovacoes_pendentes.map((c) => {
-                  const classificacao = classificarCartaoAprovacaoMuse(c.texto_acao || c.texto);
+                  const classificacao = classificarCartaoAprovacaoMuse(c.texto || c.texto_acao, {
+                    cabecalho: c.cabecalho_acao || c.titulo,
+                  });
                   return {
                     ...c,
                     classificacao,
@@ -2503,7 +2856,9 @@ export function criarExecutorAcoes({
               : [];
             const pendentesRecolhidos = Array.isArray(est?.pendentes_recolhidos)
               ? est.pendentes_recolhidos.map((p) => {
-                  const classificacao = classificarCartaoAprovacaoMuse(p.texto_acao || p.titulo);
+                  const classificacao = classificarCartaoAprovacaoMuse(p.texto_acao || p.titulo, {
+                    cabecalho: p.titulo,
+                  });
                   return {
                     ...p,
                     classificacao,
@@ -2637,7 +2992,9 @@ export function criarExecutorAcoes({
             if (cartao.desabilitado) {
               throw new Error('O botão de aprovação da Meta Muse AI está desabilitado no momento.');
             }
-            const classificacao = classificarCartaoAprovacaoMuse(cartao.texto_acao || cartao.texto);
+            const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
+              cabecalho: cartao.cabecalho_acao || cartao.titulo,
+            });
             const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
             if (!decisao.permitido) {
               throw new Error(decisao.motivo);
@@ -2654,9 +3011,18 @@ export function criarExecutorAcoes({
                 obterDecorridoMs(),
               );
               houveAprovacao = true;
+              const reval = await revalidarAbaAposAprovacao(aba, cfg, {
+                exigirMuse: true,
+                aprovouMensageiro: true,
+              });
+              aba = reval.aba;
+              cfg = reval.cfg;
             }
             const tentarSempre = Boolean(
-              cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false && !exigeHumano,
+              cfg.muse_preferir_sempre_permitir &&
+                params.sempre_permitir !== false &&
+                !exigeHumano &&
+                classificacao === 'leitura',
             );
             const res = await executarNaPagina(aba.id, fnMuseClicarAprovacao, [
               cartao.indice,
@@ -2724,7 +3090,9 @@ export function criarExecutorAcoes({
                 cursor += 1;
                 continue;
               }
-              const classificacao = classificarCartaoAprovacaoMuse(cartao.texto_acao || cartao.texto);
+              const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
+                cabecalho: cartao.cabecalho_acao || cartao.titulo,
+              });
               const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
               if (!decisao.permitido) {
                 bloqueados.push({
@@ -2753,7 +3121,7 @@ export function criarExecutorAcoes({
                 cartao.indice,
                 'aprovar',
                 cartao.texto,
-                tentarSempre,
+                tentarSempre && classificacao === 'leitura',
               ]);
               if (res?.ok) {
                 await armazenamento.registrarAprovacaoMuse?.({

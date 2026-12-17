@@ -2175,3 +2175,98 @@ test('poll envia muse_detectado=false sem uso de Muse e true quando há aba muse
   assert.equal(corposPoll.at(-1)?.muse_detectado, true);
   assert.ok(origHandler);
 });
+
+test('N-S09 (regressão TOCTOU): mudança de origem/URL, bloqueio ou saída do grupo durante aprovação aborta execução', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const chromeApi = criarMockChrome({
+    abasIniciais: [
+      { id: 1, windowId: 1, active: true, title: 'Loja', url: 'https://loja.exemplo.org/checkout', groupId: -1 },
+      { id: 2, windowId: 1, active: false, title: 'Muse', url: 'https://muse.ai/c/123', groupId: -1 },
+    ],
+  });
+  let acoesExecutadasNaPagina = 0;
+  const origExec = chromeApi.scripting.executeScript.bind(chromeApi.scripting);
+  chromeApi.scripting.executeScript = async (opts) => {
+    const n = opts?.func?.name || '';
+    if (
+      ['fnDestacarEClicar', 'fnLocalizarAlvo', 'fnFocarCampoParaDigitacao', 'fnDigitarOuPreencher', 'fnSelecionar', 'fnEnviarTecla', 'fnAplicarArquivoEmInput', 'fnMuseEnviarMensagem'].includes(n)
+    ) {
+      acoesExecutadasNaPagina += 1;
+    }
+    return origExec(opts);
+  };
+  let evalsExecutados = 0;
+  const origSend = chromeApi.debugger.sendCommand.bind(chromeApi.debugger);
+  chromeApi.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.evaluate') evalsExecutados += 1;
+    return origSend(target, method, params);
+  };
+
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: resolverDnsTestePublico,
+    fetchImpl: fetchTesteComMockExemplo,
+    autoPoll: false,
+  });
+  t.after(() => ctrl.pausar());
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'TOCTOU' });
+  await ctrl.atualizarConfig({
+    modo: 'aprovar',
+    perguntar_dominio_novo: false,
+    allowlist_transfer: [`127.0.0.1:${srv.port}`],
+  });
+
+  const aguardarCartao = async () => {
+    for (let i = 0; i < 80; i++) {
+      const st = await ctrl.armazenamento.lerEstadoSessao();
+      if (st.aprovacoes_pendentes.length > 0) return st.aprovacoes_pendentes[0];
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return null;
+  };
+
+  for (const [idx, [acao, params]] of [
+    ['clicar', { tabId: 1, seletor: '#comprar' }],
+    ['digitar', { tabId: 1, seletor: '#campo', texto: 'segredo' }],
+    ['preencher', { tabId: 1, campos: [{ seletor: '#campo', valor: 'segredo' }] }],
+    ['selecionar', { tabId: 1, seletor: '#uf', valor: 'SP' }],
+    ['tecla', { tabId: 1, tecla: 'Enter' }],
+    ['avaliar', { tabId: 1, expressao: 'document.cookie' }],
+    ['transferir_arquivo', { tabId: 1, url: `${srv.urlBase}/arquivos/relatorio.txt`, seletor: '#anexo' }],
+  ].entries()) {
+    chromeApi._tabs.get(1).url = 'https://loja.exemplo.org/checkout';
+    const prom = ctrl.executor.executarComando({ id: 2000 + idx, acao, parametros: params, contexto: 'Teste TOCTOU' });
+    const card = await aguardarCartao();
+    assert.ok(card, `Deveria abrir cartão para ${acao}`);
+    assert.equal(card.dominio, 'loja.exemplo.org', `Cartão de ${acao} deve incluir dominio da aba`);
+
+    // Navega a aba para outro host enquanto o humano aprova
+    chromeApi._tabs.get(1).url = 'https://banco.exemplo.org/transferencia';
+    await ctrl.resolverAprovacao(card.id, 'desta_vez');
+    const res = await prom;
+    assert.equal(res.ok, false, `${acao} deve abortar quando origem da aba muda`);
+    assert.match(res.erro, /mudou durante a aprovação/i);
+  }
+
+  // muse: sair de https://muse.ai/* durante aprovação também aborta
+  chromeApi._tabs.get(2).url = 'https://muse.ai/c/123';
+  const promMuse = ctrl.executor.executarComando({
+    id: 2050,
+    acao: 'muse',
+    parametros: { tabId: 2, operacao: 'enviar', texto: 'oi' },
+    contexto: 'Muse TOCTOU',
+  });
+  const cardMuse = await aguardarCartao();
+  assert.ok(cardMuse);
+  assert.equal(cardMuse.dominio, 'muse.ai');
+  chromeApi._tabs.get(2).url = 'https://evil.exemplo.org/';
+  await ctrl.resolverAprovacao(cardMuse.id, 'desta_vez');
+  const resMuse = await promMuse;
+  assert.equal(resMuse.ok, false);
+  assert.match(resMuse.erro, /mudou durante a aprovação|muse\.ai/i);
+
+  assert.equal(acoesExecutadasNaPagina, 0, 'Nenhuma ação de página pode rodar após TOCTOU');
+  assert.equal(evalsExecutados, 0, 'Nenhum Runtime.evaluate pode rodar após TOCTOU');
+});

@@ -80,31 +80,39 @@ fn dentro_de_raiz(candidato: &Path, raiz: &Path) -> bool {
 /// Prefixo de comandos de controle visual/mouse/teclado executados sem `cwd` shell.
 pub const PREFIXO_COMANDO_TELA: &str = "pc_tela:";
 
-/// Valida uma tarefa remota contra o piso de id legado e a política `pastas_permitidas`.
-pub fn validar_tarefa_local(
+const OPERACOES_TELA_PERMITIDAS: &[&str] = &[
+    "estado",
+    "capturar",
+    "print",
+    "janelas",
+    "focar",
+    "abrir_app",
+    "mover",
+    "clicar",
+    "arrastar",
+    "rolar",
+    "digitar",
+    "tecla",
+    "area_transferencia",
+];
+
+const SHELLS_LOLBINS_BLOQUEADOS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "mshta",
+    "wscript",
+    "cscript",
+    "rundll32",
+    "regsvr32",
+];
+
+fn validar_caminho_em_pastas(
     cfg: &ConfigPonteNo,
-    tarefa: &TarefaPendenteNo,
+    bruto: &str,
 ) -> Result<PathBuf, MotivoIgnorarTarefa> {
-    if tarefa.id < ID_MINIMO_TAREFA_SEGURA {
-        return Err(MotivoIgnorarTarefa::LegadoProtegido);
-    }
-    let cwd_bruto = tarefa.cwd.trim();
-    if cwd_bruto.is_empty() {
-        if tarefa
-            .comando
-            .trim_start()
-            .starts_with(PREFIXO_COMANDO_TELA)
-        {
-            return cfg
-                .pastas_permitidas
-                .first()
-                .cloned()
-                .ok_or(MotivoIgnorarTarefa::CwdVazio);
-        }
-        return Err(MotivoIgnorarTarefa::CwdVazio);
-    }
-    let caminho = Path::new(cwd_bruto);
-    if !caminho_absoluto_valido(cwd_bruto) || contem_travessia(caminho) {
+    let caminho = Path::new(bruto);
+    if !caminho_absoluto_valido(bruto) || contem_travessia(caminho) || bruto.contains("//") {
         return Err(MotivoIgnorarTarefa::CwdInvalido);
     }
     let permitida = cfg
@@ -117,6 +125,145 @@ pub fn validar_tarefa_local(
     Ok(caminho.to_path_buf())
 }
 
+fn eh_esquema_url(bruto: &str) -> bool {
+    if bruto.contains("://") {
+        return true;
+    }
+    if let Some((antes, _)) = bruto.split_once(':') {
+        return antes.len() >= 2 && antes.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
+    }
+    false
+}
+
+fn validar_app_pc_tela(cfg: &ConfigPonteNo, app_bruto: &str) -> Result<(), MotivoIgnorarTarefa> {
+    let app = app_bruto.trim();
+    if app.is_empty() || app.len() > 500 || app.contains('\0') {
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    if eh_esquema_url(app)
+        || app.starts_with("\\\\")
+        || app.starts_with("//")
+        || app.contains("//")
+        || app.split(['\\', '/']).any(|seg| seg == "..")
+    {
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    let ultimo = app
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let sem_ext = ultimo
+        .rsplit_once('.')
+        .map(|(base, ext)| {
+            if matches!(
+                ext,
+                "exe" | "com" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "hta" | "lnk" | "pif" | "scr" | "msi"
+            ) {
+                base
+            } else {
+                ultimo.as_str()
+            }
+        })
+        .unwrap_or(ultimo.as_str());
+    if ultimo.is_empty()
+        || SHELLS_LOLBINS_BLOQUEADOS.contains(&ultimo.as_str())
+        || SHELLS_LOLBINS_BLOQUEADOS.contains(&sem_ext)
+    {
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    if !app.contains('\\') && !app.contains('/') && !app.contains(':') {
+        if app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        {
+            return Ok(());
+        }
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    validar_caminho_em_pastas(cfg, app).map(|_| ())
+}
+
+fn validar_payload_pc_tela(cfg: &ConfigPonteNo, comando: &str) -> Result<(), MotivoIgnorarTarefa> {
+    let resto = comando
+        .trim_start()
+        .strip_prefix(PREFIXO_COMANDO_TELA)
+        .ok_or(MotivoIgnorarTarefa::CwdInvalido)?
+        .trim();
+    if resto.is_empty() {
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(resto).map_err(|_| MotivoIgnorarTarefa::CwdInvalido)?;
+    let obj = val.as_object().ok_or(MotivoIgnorarTarefa::CwdInvalido)?;
+    let op = obj
+        .get("operacao")
+        .and_then(|v| v.as_str())
+        .unwrap_or("estado")
+        .trim()
+        .to_ascii_lowercase();
+    if !OPERACOES_TELA_PERMITIDAS.contains(&op.as_str()) {
+        return Err(MotivoIgnorarTarefa::CwdInvalido);
+    }
+    if let Some(cwd_val) = obj.get("cwd").and_then(|v| v.as_str()) {
+        let cwd_trim = cwd_val.trim();
+        if !cwd_trim.is_empty() {
+            validar_caminho_em_pastas(cfg, cwd_trim)?;
+        }
+    }
+    if let Some(saida_val) = obj.get("arquivo_saida").and_then(|v| v.as_str()) {
+        let saida_trim = saida_val.trim();
+        if !saida_trim.is_empty() {
+            let lower = saida_trim.to_ascii_lowercase();
+            if !(lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+                return Err(MotivoIgnorarTarefa::CwdInvalido);
+            }
+            validar_caminho_em_pastas(cfg, saida_trim)?;
+        }
+    }
+    if op == "abrir_app" {
+        let app = obj
+            .get("app")
+            .and_then(|v| v.as_str())
+            .ok_or(MotivoIgnorarTarefa::CwdInvalido)?;
+        validar_app_pc_tela(cfg, app)?;
+    }
+    Ok(())
+}
+
+/// Valida uma tarefa remota contra o piso de id legado e a política `pastas_permitidas`.
+pub fn validar_tarefa_local(
+    cfg: &ConfigPonteNo,
+    tarefa: &TarefaPendenteNo,
+) -> Result<PathBuf, MotivoIgnorarTarefa> {
+    if tarefa.id < ID_MINIMO_TAREFA_SEGURA {
+        return Err(MotivoIgnorarTarefa::LegadoProtegido);
+    }
+    let eh_pc_tela = tarefa
+        .comando
+        .trim_start()
+        .starts_with(PREFIXO_COMANDO_TELA);
+    if eh_pc_tela {
+        if cfg.pastas_permitidas.is_empty() {
+            return Err(MotivoIgnorarTarefa::CwdVazio);
+        }
+        validar_payload_pc_tela(cfg, &tarefa.comando)?;
+    }
+    let cwd_bruto = tarefa.cwd.trim();
+    if cwd_bruto.is_empty() {
+        if eh_pc_tela {
+            return cfg
+                .pastas_permitidas
+                .first()
+                .cloned()
+                .ok_or(MotivoIgnorarTarefa::CwdVazio);
+        }
+        return Err(MotivoIgnorarTarefa::CwdVazio);
+    }
+    validar_caminho_em_pastas(cfg, cwd_bruto)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,9 +271,9 @@ mod tests {
     fn cfg_padrao() -> ConfigPonteNo {
         ConfigPonteNo {
             pastas_permitidas: vec![
-                PathBuf::from("E:\\Nerd-ofertas-SO"),
+                PathBuf::from("C:\\Projetos\\workspace"),
                 PathBuf::from("C:\\wt"),
-                PathBuf::from("E:\\Obliterado"),
+                PathBuf::from("D:\\Repos"),
             ],
         }
     }
@@ -170,7 +317,7 @@ mod tests {
 
         let fora = TarefaPendenteNo {
             id: 902,
-            cwd: "C:\\Users\\leonardo\\Desktop".to_owned(),
+            cwd: "C:\\Users\\usuario\\Desktop".to_owned(),
             comando: "echo ok".to_owned(),
         };
         assert_eq!(
@@ -200,7 +347,7 @@ mod tests {
         };
         assert_eq!(
             validar_tarefa_local(&cfg, &ok_tela),
-            Ok(PathBuf::from("E:\\Nerd-ofertas-SO"))
+            Ok(PathBuf::from("C:\\Projetos\\workspace"))
         );
 
         let legado_tela = TarefaPendenteNo {
@@ -211,6 +358,50 @@ mod tests {
         assert_eq!(
             validar_tarefa_local(&cfg, &legado_tela),
             Err(MotivoIgnorarTarefa::LegadoProtegido)
+        );
+    }
+
+    #[test]
+    fn valida_cwd_e_bloqueia_binario_arbitrario_em_pc_tela() {
+        let cfg = cfg_padrao();
+        let cwd_fora = TarefaPendenteNo {
+            id: 951,
+            cwd: "C:\\Users\\usuario\\Desktop".to_owned(),
+            comando: "pc_tela:{\"operacao\":\"estado\"}".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &cwd_fora),
+            Err(MotivoIgnorarTarefa::ForaDasPastasPermitidas)
+        );
+
+        let shell_lolbin = TarefaPendenteNo {
+            id: 952,
+            cwd: String::new(),
+            comando: "pc_tela:{\"operacao\":\"abrir_app\",\"app\":\"cmd.exe\"}".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &shell_lolbin),
+            Err(MotivoIgnorarTarefa::CwdInvalido)
+        );
+
+        let injecao_shell = TarefaPendenteNo {
+            id: 953,
+            cwd: String::new(),
+            comando: "pc_tela:{\"operacao\":\"estado\"} && calc.exe".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &injecao_shell),
+            Err(MotivoIgnorarTarefa::CwdInvalido)
+        );
+
+        let binario_fora = TarefaPendenteNo {
+            id: 954,
+            cwd: String::new(),
+            comando: "pc_tela:{\"operacao\":\"abrir_app\",\"app\":\"C:\\\\Windows\\\\System32\\\\calc.exe\"}".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &binario_fora),
+            Err(MotivoIgnorarTarefa::ForaDasPastasPermitidas)
         );
     }
 }

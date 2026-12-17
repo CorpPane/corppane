@@ -1,0 +1,92 @@
+# Nó Processador Linux no PC Windows (`motor` via Docker Desktop / WSL2)
+
+Este guia descreve como conectar um PC Windows potente (como `PRINCIPAL1`) como **nó processador oficial do motor (`servico_nos`)** rodando em container Linux via Docker Desktop + WSL2, permitindo dividir sessões de IA entre a VPS e o PC quando `[distribuicao] ligada = true`.
+
+## Visão geral da arquitetura
+
+No Windows, o conector `deploy/no-windows/no-conector.mjs` atende `desktop_nos` (comandos pontuais, controle visual Win32 e ponte leve/pesada), além de publicar no heartbeat o estado de `capacidades.processador_ia`.
+
+Já as sessões completas de agentes (`claude`, `opencode`, `codex`, `gemini`) rodam pelo binário `motor` em Linux (`crates/servico` + `src/`). No PC Windows, isso é entregue por:
+
+- `deploy/no-windows/Dockerfile.motor-pc`: imagem Debian Bookworm slim multi-stage com o binário `motor`, Node.js 22 LTS, Git, GitHub CLI (`gh`), `@agentclientprotocol/claude-agent-acp`, `@anthropic-ai/claude-code` e OpenCode (quando disponível), rodando como usuário não-root `corppane` (`UID 10001`), sem segredos embutidos.
+- `deploy/no-windows/iniciar-no-processador.ps1`: script PowerShell 5.1 que valida o Docker Desktop, compila a imagem, grava `politica.toml` dentro do volume persistente `corppane-motor-pc-estado` com permissões `0700`/`0600` (exigidas por M-69), executa o pareamento e sobe o container `corppane-no-pc` com `--restart unless-stopped`.
+
+> Por que a `politica.toml` fica no volume Linux e não montada direto do Windows?
+> O motor exige (M-69) que `politica.toml` e sua pasta pai pertençam ao dono do processo e não sejam graváveis por grupo/outros. Montagens de arquivo do Windows no Docker aparecem como `0777`, o que faria o motor recusar a política e operar no modo fechado.
+
+## Pré-requisitos no Windows
+
+1. **Docker Desktop** instalado com backend **WSL2** ativo e em execução (`docker info` funcionando).
+2. **Workspaces locais** existentes (ex.: `E:\Nerd-ofertas-SO` e `C:\wt`).
+3. **Código ou convite de pareamento** gerado na tela do portal (nós do motor).
+
+## Passo 1 — Subir e parear o nó processador no PC
+
+Na raiz do repositório, execute em PowerShell 5.1:
+
+```powershell
+.\deploy\no-windows\iniciar-no-processador.ps1 `
+  -UrlServidor "wss://servidor.exemplo:8443" `
+  -CodigoPareamento "SEU-CODIGO-DE-PAREAMENTO"
+```
+
+Ou usando a string de convite (`corppane-convite:...`):
+
+```powershell
+.\deploy\no-windows\iniciar-no-processador.ps1 `
+  -CodigoPareamento "corppane-convite:..."
+```
+
+### Parâmetros principais
+
+| Parâmetro | Padrão | Descrição |
+|---|---|---|
+| `-UrlServidor` | `""` | Endereço `wss://` (ou `https://`, convertido para `wss://`) do servidor de nós |
+| `-CodigoPareamento` | `""` | Código de pareamento ou `corppane-convite:...` (omitir para apenas atualizar política/subir container já pareado) |
+| `-NomeNo` | `"pc-principal-win"` | Hostname/nome lógico do nó registrado no servidor |
+| `-PastasPermitidas` | `@("E:\Nerd-ofertas-SO", "C:\wt")` | Pastas Windows montadas em `/workspaces/<nome>` e liberadas na `politica.toml` |
+| `-MaxSessoesAcordadas` | `24` | Teto gravado na `politica.toml` (`0` = sem teto fixo) |
+| `-MemoriaNoMb` | `32768` | Limite de memória do container (`--memory`) e `teto_memoria_no_mb` |
+| `-MemoriaSessaoMb` | `4096` | `teto_memoria_sessao_mb` na política |
+| `-PermitirLoginNoAgente` | desligado | Libera `permitir_login_no_agente = true` na política local |
+| `-SoloBuild` | desligado | Compila apenas a imagem `corppane-motor-pc:local` sem alterar volume ou container |
+
+## Passo 2 — Ligar o nó às áreas e ativar distribuição no servidor
+
+1. Confira no container se o nó está pareado e com política válida:
+
+   ```powershell
+   docker exec corppane-no-pc motor estado
+   docker logs -f corppane-no-pc
+   ```
+
+2. No portal (ou API `PUT /api/v1/nos/{no}/areas/{area}`), vincule o nó `pc-principal-win` às áreas desejadas informando a raiz **dentro do container**, por exemplo:
+
+   - Área principal: `/workspaces/Nerd-ofertas-SO`
+   - Worktrees: `/workspaces/wt`
+
+3. No `servico.toml` do servidor (VPS), habilite a distribuição multi-nó:
+
+   ```toml
+   [distribuicao]
+   ligada = true
+   max_nos_por_abertura = 3
+   ```
+
+   Reinicie o serviço na VPS para aplicar. A partir daí, novas aberturas escolhem automaticamente o nó com maior folga (ou redistribuem quando o nó de afinidade/casa estiver saturado ou offline), fazendo fallback automático caso um nó recuse antes da criação da sessão (`recusa_certa`).
+
+## Passo 3 — Conector Windows + painel Computadores
+
+Se o `no-conector.mjs` estiver rodando no host Windows, ele detecta automaticamente (com cache curto de 30 s) as CLIs de IA instaladas (`claude`, `codex`, `gemini`, `opencode`, `antigravity`), o estado do Docker/WSL e se o container `corppane-no-pc` está ativo, enviando `capacidades.processador_ia` no heartbeat.
+
+Na sub-aba **Conexões › Computadores** do portal, o cartão do PC exibe o selo de disponibilidade do nó processador e as CLIs detectadas.
+
+## Credenciais de agentes no nó do PC
+
+- **Contas `chave_api` (recomendado)**: com `permitir_perfis_geridos = true` habilitado pelo script, o servidor entrega a chave por sessão sem gravar segredos na imagem.
+- **Login no próprio agente (opcional)**: habilite `-PermitirLoginNoAgente` e realize o login dentro do volume persistente:
+
+  ```powershell
+  docker exec -it corppane-no-pc motor perfil criar assinatura --agente claude --tipo login_no_agente
+  docker exec -it corppane-no-pc motor perfil login assinatura
+  ```

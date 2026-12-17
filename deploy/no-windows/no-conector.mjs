@@ -1,6 +1,6 @@
 // Conector de heartbeat e executor seguro do nó Windows (comandos + controle real de tela, mouse e teclado).
 // Lê as credenciais e pastas permitidas em modo somente leitura do desktop.db local sem gravar ou logar segredos.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,7 +9,12 @@ import { fileURLToPath } from "node:url";
 
 export const ID_MINIMO_SEGURO = 865;
 export const PREFIXO_PC_TELA = "pc_tela:";
-export const VERSAO_CONECTOR = "0.6.0-ponte-gui";
+export const VERSAO_CONECTOR = "0.7.0-processador-ia";
+export const CONTAINER_MOTOR_PC_PADRAO = "corppane-no-pc";
+export const CLIS_IA_CONHECIDAS = Object.freeze(["claude", "codex", "gemini", "opencode", "antigravity"]);
+const CLIS_BASE_CONHECIDAS = Object.freeze(["node", "python", "cargo", "git", "pwsh"]);
+const TTL_DETECCAO_MS = 30_000;
+const TIMEOUT_DETECCAO_MS = 2_000;
 export const OPERACOES_TELA_PERMITIDAS = Object.freeze([
   "estado",
   "capturar",
@@ -75,17 +80,40 @@ function lerConfigArquivo() {
   }
 }
 
+function validarUrlNo(cru) {
+  const texto = String(cru || "").trim();
+  if (!texto) return null;
+  let u;
+  try {
+    u = new URL(texto);
+  } catch {
+    return null;
+  }
+  if (u.username || u.password || u.search || u.hash) return null;
+  const permitirHttpLocal = process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL === "1";
+  const host = u.hostname.toLowerCase();
+  const ehLoopbackLocal = host === "127.0.0.1" || host === "[::1]";
+  if (u.protocol === "https:") return u;
+  if (u.protocol === "http:" && permitirHttpLocal && ehLoopbackLocal) return u;
+  return null;
+}
+
 export function resolverUrlBaseNo({ configJson = {}, envUrl = "", remotoUrlBanco = "" } = {}) {
-  const candidato = String(envUrl || configJson.url_base || "").trim().replace(/\/+$/, "");
-  if (candidato) {
-    return candidato.endsWith("/api/orq/no") ? candidato : `${candidato}/api/orq/no`;
+  const brutoEnv = String(envUrl || "").trim();
+  const brutoCfg = String(configJson?.url_base || "").trim();
+  const brutoDireto = brutoEnv || brutoCfg;
+  if (brutoDireto) {
+    const u = validarUrlNo(brutoDireto);
+    if (!u) return "";
+    const caminho = u.pathname.replace(/\/+$/, "");
+    const base = `${u.origin}${caminho}`;
+    return base.endsWith("/api/orq/no") ? base : `${base}/api/orq/no`;
   }
   const remoto = String(remotoUrlBanco || "").trim();
   if (remoto) {
-    try {
-      const u = new URL(remoto);
-      return `${u.origin}/api/orq/no`;
-    } catch {}
+    const u = validarUrlNo(remoto);
+    if (!u) return "";
+    return `${u.origin}/api/orq/no`;
   }
   return "";
 }
@@ -147,14 +175,121 @@ function cabecalhosNo(creds) {
   };
 }
 
+const RE_PREFIXO_DRIVE_WIN = /^[a-zA-Z]:[\\/]/;
+const RE_ESQUEMA_URL = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const RE_ESQUEMA_URI = /^[a-zA-Z]{2,}:/;
+const RE_NOME_SIMPLES_APP = /^[a-zA-Z0-9._-]+$/;
+const SHELLS_LOLBINS_BLOQUEADOS = new Set([
+  "cmd",
+  "powershell",
+  "pwsh",
+  "mshta",
+  "wscript",
+  "cscript",
+  "rundll32",
+  "regsvr32",
+]);
+
 function normalizarWin(p) {
-  return path.resolve(String(p || "")).replace(/[\\/]+$/, "").toLowerCase();
+  return path.win32.resolve(String(p || "")).replace(/[\\/]+$/, "").toLowerCase();
 }
 
 function contemCaminhoPai(bruto) {
   return String(bruto || "")
     .split(/[\\/]+/)
     .some((seg) => seg === "..");
+}
+
+function ehCaminhoWindowsValido(bruto) {
+  const s = String(bruto || "").trim();
+  if (!s || s.includes("\0") || s.startsWith("\\\\") || s.startsWith("//") || contemCaminhoPai(s)) {
+    return false;
+  }
+  return RE_PREFIXO_DRIVE_WIN.test(s);
+}
+
+function dentroDeRaizWin(candidato, raiz) {
+  if (!ehCaminhoWindowsValido(candidato) || !ehCaminhoWindowsValido(raiz)) return false;
+  const candNorm = normalizarWin(candidato);
+  const raizNorm = normalizarWin(raiz);
+  const rel = path.win32.relative(raizNorm, candNorm);
+  return rel === "" || (!rel.startsWith("..") && !path.win32.isAbsolute(rel));
+}
+
+function dentroDeRaizesWin(candidato, raizes) {
+  return (raizes || []).some((raiz) => dentroDeRaizWin(candidato, raiz));
+}
+
+function dentroDeDirPrintsTmp(caminhoBruto, tmpdir = os.tmpdir()) {
+  const s = String(caminhoBruto || "").trim();
+  if (!s || s.includes("\0") || s.startsWith("\\\\") || s.includes("//") || contemCaminhoPai(s)) {
+    return false;
+  }
+  const dirPrints = path.resolve(tmpdir, "corppane-prints");
+  if (RE_PREFIXO_DRIVE_WIN.test(dirPrints)) {
+    return dentroDeRaizWin(s, dirPrints) && normalizarWin(s) !== normalizarWin(dirPrints);
+  }
+  if (!s.startsWith("/")) return false;
+  const candPosix = path.posix.resolve(s);
+  const raizPosix = path.posix.resolve(dirPrints);
+  const rel = path.posix.relative(raizPosix, candPosix);
+  return Boolean(rel) && !rel.startsWith("..") && !path.posix.isAbsolute(rel);
+}
+
+function validarArquivoSaidaTela(bruto, pastasPermitidas = null, tmpdir = os.tmpdir()) {
+  const s = String(bruto || "").trim();
+  if (!s || s.includes("\0") || s.startsWith("\\\\") || s.includes("//") || contemCaminhoPai(s)) {
+    return { ok: false, erro: "arquivo_saida inválido (UNC, // ou .. bloqueado)." };
+  }
+  if (!/\.(?:jpe?g)$/i.test(s)) {
+    return { ok: false, erro: "arquivo_saida deve terminar em .jpg ou .jpeg." };
+  }
+  const emTmpPrints = dentroDeDirPrintsTmp(s, tmpdir);
+  if (!emTmpPrints && !ehCaminhoWindowsValido(s)) {
+    return { ok: false, erro: "arquivo_saida deve ser um caminho absoluto válido." };
+  }
+  if (Array.isArray(pastasPermitidas) && !emTmpPrints && !dentroDeRaizesWin(s, pastasPermitidas)) {
+    return { ok: false, erro: "arquivo_saida fora das pastas permitidas." };
+  }
+  return { ok: true, valor: s };
+}
+
+function extrairBaseExecutavel(appBruto) {
+  const segs = String(appBruto || "").trim().split(/[\\/]+/);
+  const ultimo = (segs[segs.length - 1] || "").trim().toLowerCase();
+  const semExt = ultimo.replace(/\.(?:exe|com|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|pif|scr|msi)$/i, "");
+  return { ultimo, semExt };
+}
+
+function validarAppAbrirApp(bruto, pastasPermitidas = null) {
+  const app = String(bruto || "").trim();
+  if (!app || app.length > 500 || app.includes("\0")) {
+    return { ok: false, erro: "Operação abrir_app requer app válido (1..500 chars)." };
+  }
+  if (RE_ESQUEMA_URL.test(app) || RE_ESQUEMA_URI.test(app)) {
+    return { ok: false, erro: "URLs e esquemas de URI são bloqueados em abrir_app." };
+  }
+  if (app.startsWith("\\\\") || app.startsWith("//") || app.includes("//") || contemCaminhoPai(app)) {
+    return { ok: false, erro: "Caminhos UNC ou travessia '..' são bloqueados em abrir_app." };
+  }
+  const { ultimo, semExt } = extrairBaseExecutavel(app);
+  if (!ultimo || SHELLS_LOLBINS_BLOQUEADOS.has(ultimo) || SHELLS_LOLBINS_BLOQUEADOS.has(semExt)) {
+    return { ok: false, erro: `Shell ou utilitário bloqueado em abrir_app: ${semExt || ultimo}.` };
+  }
+  const temSeparadorOuDrive = app.includes("\\") || app.includes("/") || app.includes(":");
+  if (!temSeparadorOuDrive) {
+    if (!RE_NOME_SIMPLES_APP.test(app)) {
+      return { ok: false, erro: "Nome simples inválido em abrir_app." };
+    }
+    return { ok: true, valor: app };
+  }
+  if (!ehCaminhoWindowsValido(app)) {
+    return { ok: false, erro: "Caminho inválido em abrir_app." };
+  }
+  if (Array.isArray(pastasPermitidas) && !dentroDeRaizesWin(app, pastasPermitidas)) {
+    return { ok: false, erro: "Caminho de app fora das pastas permitidas." };
+  }
+  return { ok: true, valor: app };
 }
 
 function lerSpecContexto(tarefa) {
@@ -166,7 +301,9 @@ function lerSpecContexto(tarefa) {
   }
 }
 
-export function normalizarPayloadTela(bruto) {
+export function normalizarPayloadTela(bruto, opts = {}) {
+  const pastasPermitidas = Array.isArray(opts?.pastasPermitidas) ? opts.pastasPermitidas : null;
+  const tmpdir = opts?.tmpdir || os.tmpdir();
   let obj = bruto;
   if (typeof bruto === "string") {
     const jsonCru = bruto.startsWith(PREFIXO_PC_TELA) ? bruto.slice(PREFIXO_PC_TELA.length).trim() : bruto.trim();
@@ -189,6 +326,23 @@ export function normalizarPayloadTela(bruto) {
   for (const k of camposNum) {
     if (typeof obj[k] === "number" && Number.isFinite(obj[k])) limpo[k] = Math.round(obj[k]);
   }
+  const limitesCampos = [
+    ["largura", 1, 7680],
+    ["altura", 1, 4320],
+    ["max_largura", 160, 3840],
+    ["qualidade", 30, 95],
+    ["passos", 2, 60],
+    ["cliques", 1, 3],
+    ["limite", 1, 100],
+  ];
+  for (const [campo, min, max] of limitesCampos) {
+    if (limpo[campo] !== undefined && (limpo[campo] < min || limpo[campo] > max)) {
+      return { ok: false, erro: `Campo ${campo} fora do intervalo permitido (${min}..=${max}).` };
+    }
+  }
+  if (limpo.largura !== undefined && limpo.altura !== undefined && limpo.largura * limpo.altura > 33_177_600) {
+    return { ok: false, erro: "Área largura * altura excede o teto permitido (33177600)." };
+  }
   if (obj.monitor === "todos" || (typeof obj.monitor === "number" && Number.isFinite(obj.monitor))) {
     limpo.monitor = obj.monitor === "todos" ? "todos" : Math.round(obj.monitor);
   }
@@ -206,8 +360,32 @@ export function normalizarPayloadTela(bruto) {
   if (op === "tecla" && (!limpo.tecla || !limpo.tecla.trim())) {
     return { ok: false, erro: "Operação tecla requer tecla não vazia." };
   }
-  if (op === "abrir_app" && (!limpo.app || !limpo.app.trim())) {
-    return { ok: false, erro: "Operação abrir_app requer app não vazio." };
+  if (op === "abrir_app") {
+    const appCheck = validarAppAbrirApp(limpo.app, pastasPermitidas);
+    if (!appCheck.ok) return { ok: false, erro: appCheck.erro };
+    limpo.app = appCheck.valor;
+  }
+  if (limpo.cwd !== undefined) {
+    const cwdTrim = limpo.cwd.trim();
+    if (!cwdTrim) {
+      delete limpo.cwd;
+    } else if (!ehCaminhoWindowsValido(cwdTrim)) {
+      return { ok: false, erro: "cwd inválido em pc_tela." };
+    } else if (pastasPermitidas && !dentroDeRaizesWin(cwdTrim, pastasPermitidas)) {
+      return { ok: false, erro: "cwd fora das pastas permitidas em pc_tela." };
+    } else {
+      limpo.cwd = path.win32.resolve(cwdTrim);
+    }
+  }
+  if (limpo.arquivo_saida !== undefined) {
+    const saidaTrim = limpo.arquivo_saida.trim();
+    if (!saidaTrim) {
+      delete limpo.arquivo_saida;
+    } else {
+      const saidaCheck = validarArquivoSaidaTela(saidaTrim, pastasPermitidas, tmpdir);
+      if (!saidaCheck.ok) return { ok: false, erro: saidaCheck.erro };
+      limpo.arquivo_saida = saidaCheck.valor;
+    }
   }
   return { ok: true, payload: limpo };
 }
@@ -215,6 +393,7 @@ export function normalizarPayloadTela(bruto) {
 export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
   const existsSync = deps.existsSync || fs.existsSync;
   const statSync = deps.statSync || fs.statSync;
+  const tmpdir = deps.tmpdir || os.tmpdir();
   const id = Number(tarefa?.id || 0);
   if (!Number.isFinite(id) || id < ID_MINIMO_SEGURO) {
     return { ok: false, motivo: `legado_protegido_id_${id}` };
@@ -238,9 +417,22 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
   const categoria = String(spec.categoria || tarefa?.esforco || "leve") === "pesado" ? "pesado" : "leve";
 
   if (comando.startsWith(PREFIXO_PC_TELA)) {
-    const telaCheck = normalizarPayloadTela(comando);
+    if (!Array.isArray(pastasPermitidas) || pastasPermitidas.length === 0) {
+      return { ok: false, motivo: "pastas_permitidas_vazias" };
+    }
+    const telaCheck = normalizarPayloadTela(comando, { pastasPermitidas, tmpdir });
     if (!telaCheck.ok) {
       return { ok: false, motivo: `pc_tela_invalido:${telaCheck.erro}` };
+    }
+    for (const cwdCand of [tarefa?.cwd, spec.cwd, telaCheck.payload.cwd]) {
+      const cwdStr = String(cwdCand || "").trim();
+      if (!cwdStr) continue;
+      if (!ehCaminhoWindowsValido(cwdStr)) {
+        return { ok: false, motivo: "cwd_invalido" };
+      }
+      if (!dentroDeRaizesWin(cwdStr, pastasPermitidas)) {
+        return { ok: false, motivo: "cwd_fora_pastas_permitidas" };
+      }
     }
     return {
       ok: true,
@@ -256,7 +448,7 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
   if (!cwdBruto) {
     const fallback = (pastasPermitidas || []).find((p) => {
       try {
-        return Boolean(p) && existsSync(p) && statSync(p).isDirectory();
+        return Boolean(p) && ehCaminhoWindowsValido(p) && existsSync(p) && statSync(p).isDirectory();
       } catch {
         return false;
       }
@@ -267,17 +459,11 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
     cwdBruto = fallback;
   }
 
-  if (contemCaminhoPai(cwdBruto) || !path.isAbsolute(cwdBruto) || cwdBruto.startsWith("\\\\")) {
+  if (!ehCaminhoWindowsValido(cwdBruto)) {
     return { ok: false, motivo: "cwd_invalido" };
   }
-  const cwdResolvido = path.resolve(cwdBruto);
-  const cwdNorm = normalizarWin(cwdResolvido);
-  const permitida = (pastasPermitidas || []).some((raiz) => {
-    if (!raiz || !path.isAbsolute(raiz)) return false;
-    const raizNorm = normalizarWin(raiz);
-    const rel = path.relative(raizNorm, cwdNorm);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-  });
+  const cwdResolvido = path.win32.resolve(cwdBruto);
+  const permitida = dentroDeRaizesWin(cwdResolvido, pastasPermitidas);
   if (!permitida) {
     return { ok: false, motivo: "cwd_fora_pastas_permitidas" };
   }
@@ -288,22 +474,232 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
   return { ok: true, tipo: "comando", id, categoria, cwd: cwdResolvido, comando, timeoutMs };
 }
 
-export function montarCapacidadesHeartbeat(pastasPermitidas, ativos = []) {
+let cacheDeteccao = null;
+
+export function limparCacheDeteccao() {
+  cacheDeteccao = null;
+}
+
+function executarProbe(execFileFn, cmd, args, timeoutMs = TIMEOUT_DETECCAO_MS) {
+  return new Promise((resolve) => {
+    try {
+      execFileFn(cmd, args, { windowsHide: true, timeout: timeoutMs }, (err, stdout) => {
+        if (err) {
+          resolve({ ok: false, stdout: String(stdout || "") });
+          return;
+        }
+        resolve({ ok: true, stdout: String(stdout || "") });
+      });
+    } catch {
+      resolve({ ok: false, stdout: "" });
+    }
+  });
+}
+
+export function montarProcessadorIa({
+  containerAtivo = false,
+  containerNome = CONTAINER_MOTOR_PC_PADRAO,
+  clisDisponiveis = [],
+  cpusLogicos = os.cpus().length,
+  ramLivreMb = Math.round(os.freemem() / 1_048_576),
+  dockerDisponivel = null,
+} = {}) {
+  const nome = String(containerNome || CONTAINER_MOTOR_PC_PADRAO).trim() || CONTAINER_MOTOR_PC_PADRAO;
+  const clis = Array.isArray(clisDisponiveis)
+    ? [...new Set(clisDisponiveis.map((c) => String(c || "").trim()).filter(Boolean))]
+    : [];
+  const cpus = Number.isFinite(Number(cpusLogicos)) ? Math.max(1, Math.round(Number(cpusLogicos))) : 1;
+  const ram = Number.isFinite(Number(ramLivreMb)) ? Math.max(0, Math.round(Number(ramLivreMb))) : 0;
+  const ativo = Boolean(containerAtivo);
+  const dockerOk = dockerDisponivel === null ? true : Boolean(dockerDisponivel);
+  return {
+    ativo,
+    container_nome: nome,
+    clis_disponiveis: clis,
+    cpus_logicos: cpus,
+    ram_livre_mb: ram,
+    distribuicao_pronta: ativo && dockerOk,
+  };
+}
+
+export function validarParametrosNoProcessador({
+  urlServidor = "",
+  codigoPareamento = "",
+  nomeNo = "pc-principal-win",
+  pastasPermitidas = ["E:\\Nerd-ofertas-SO", "C:\\wt"],
+  maxSessoesAcordadas = 24,
+  memoriaNoMb = 32768,
+} = {}) {
+  const nome = String(nomeNo || "").trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(nome)) {
+    return { ok: false, erro: "NomeNo inválido: use 1..63 caracteres alfanuméricos, '.', '_' ou '-'." };
+  }
+  const maxSessoes = Number(maxSessoesAcordadas);
+  if (!Number.isInteger(maxSessoes) || maxSessoes < 0 || maxSessoes > 256) {
+    return { ok: false, erro: "MaxSessoesAcordadas deve ser um inteiro entre 0 e 256." };
+  }
+  const memMb = Number(memoriaNoMb);
+  if (!Number.isInteger(memMb) || memMb < 512 || memMb > 524_288) {
+    return { ok: false, erro: "MemoriaNoMb deve ser um inteiro entre 512 e 524288." };
+  }
+  const listaBruta = Array.isArray(pastasPermitidas)
+    ? pastasPermitidas
+    : String(pastasPermitidas || "").split(/[,;]+/);
+  const pastasHost = listaBruta.map((p) => String(p || "").trim()).filter(Boolean);
+  if (pastasHost.length === 0) {
+    return { ok: false, erro: "Informe ao menos uma pasta permitida." };
+  }
+  const usados = new Set();
+  const montagens = [];
+  for (const hostPath of pastasHost) {
+    if (!ehCaminhoWindowsValido(hostPath)) {
+      return { ok: false, erro: `Pasta permitida inválida: ${hostPath}` };
+    }
+    const baseNome = path.win32.basename(hostPath).replace(/[^a-zA-Z0-9._-]/g, "_") || "workspace";
+    let destino = `/workspaces/${baseNome}`;
+    let idx = 2;
+    while (usados.has(destino.toLowerCase())) {
+      destino = `/workspaces/${baseNome}-${idx++}`;
+    }
+    usados.add(destino.toLowerCase());
+    montagens.push({ host: path.win32.resolve(hostPath), container: destino });
+  }
+
+  const codigo = String(codigoPareamento || "").trim();
+  const ehConvite = codigo.startsWith("corppane-convite:");
+  let urlWss = "";
+  const urlBruta = String(urlServidor || "").trim();
+  if (urlBruta) {
+    let u;
+    try {
+      u = new URL(urlBruta);
+    } catch {
+      return { ok: false, erro: "UrlServidor inválida." };
+    }
+    if ((u.protocol !== "wss:" && u.protocol !== "https:") || u.username || u.password || u.search || u.hash) {
+      return { ok: false, erro: "UrlServidor deve usar wss:// ou https:// sem credenciais, query ou hash." };
+    }
+    u.protocol = "wss:";
+    urlWss = u.toString().replace(/\/+$/, "");
+  } else if (codigo && !ehConvite) {
+    return { ok: false, erro: "UrlServidor é obrigatória quando CodigoPareamento não é um convite." };
+  }
+
+  return {
+    ok: true,
+    config: {
+      nomeNo: nome,
+      urlWss,
+      codigoPareamento: codigo,
+      ehConvite,
+      maxSessoesAcordadas: maxSessoes,
+      memoriaNoMb: memMb,
+      montagens,
+      pastasContainer: montagens.map((m) => m.container),
+    },
+  };
+}
+
+export async function detectarAmbienteProcessador({
+  execFileFn = null,
+  containerNome = process.env.CORPPANE_CONTAINER_MOTOR_PC || CONTAINER_MOTOR_PC_PADRAO,
+  platform = process.platform,
+  ttlMs = TTL_DETECCAO_MS,
+  agoraMs = Date.now(),
+  forcar = false,
+} = {}) {
+  const nomeAlvo = String(containerNome || CONTAINER_MOTOR_PC_PADRAO).trim() || CONTAINER_MOTOR_PC_PADRAO;
+  const usarCache = execFileFn === null && !forcar && cacheDeteccao && cacheDeteccao.containerNome === nomeAlvo && agoraMs < cacheDeteccao.expiraEm;
+  if (usarCache) {
+    return cacheDeteccao.dados;
+  }
+
+  const probe = execFileFn || execFile;
+  const cmdWhich = platform === "win32" ? "where" : "which";
+  const checksClis = await Promise.all(
+    CLIS_IA_CONHECIDAS.map(async (cli) => {
+      const r = await executarProbe(probe, cmdWhich, [cli]);
+      return r.ok && r.stdout.trim().length > 0 ? cli : null;
+    }),
+  );
+  const clisDisponiveis = checksClis.filter(Boolean);
+
+  const [dockerInfo, wslRes] = await Promise.all([
+    executarProbe(probe, "docker", ["info", "--format", "{{.ServerVersion}}"]),
+    platform === "win32"
+      ? executarProbe(probe, "wsl.exe", ["--status"])
+      : Promise.resolve({ ok: false, stdout: "" }),
+  ]);
+
+  const dockerAtivo = dockerInfo.ok && dockerInfo.stdout.trim().length > 0;
+  let dockerContainers = 0;
+  let containerAtivo = false;
+  if (dockerAtivo) {
+    const psRes = await executarProbe(probe, "docker", ["ps", "--format", "{{.Names}}"]);
+    if (psRes.ok) {
+      const nomes = psRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      dockerContainers = nomes.length;
+      containerAtivo = nomes.includes(nomeAlvo);
+    }
+  }
+
+  const dados = {
+    clisDisponiveis,
+    dockerAtivo,
+    dockerContainers,
+    wslAtivo: platform === "win32" ? wslRes.ok : false,
+    containerAtivo,
+    containerNome: nomeAlvo,
+    detectadoEm: agoraMs,
+  };
+  if (execFileFn === null) {
+    cacheDeteccao = {
+      containerNome: nomeAlvo,
+      expiraEm: agoraMs + Math.max(1_000, Number(ttlMs) || TTL_DETECCAO_MS),
+      dados,
+    };
+  }
+  return dados;
+}
+
+export function montarCapacidadesHeartbeat(pastasPermitidas, ativos = [], deteccao = null) {
   let rodandoPesadas = 0;
   let rodandoLeves = 0;
   for (const t of ativos) {
     if (t?.categoria === "pesado") rodandoPesadas++;
     else rodandoLeves++;
   }
+  const cpusLogicos = os.cpus().length;
+  const ramTotalMb = Math.round(os.totalmem() / 1_048_576);
+  const ramLivreMb = Math.round(os.freemem() / 1_048_576);
+  const clisIa = Array.isArray(deteccao?.clisDisponiveis) ? deteccao.clisDisponiveis : [];
+  const clis = [...new Set([...CLIS_BASE_CONHECIDAS, ...clisIa])];
+  const docker = deteccao ? Boolean(deteccao.dockerAtivo) : true;
+  const processadorIa = montarProcessadorIa({
+    containerAtivo: Boolean(deteccao?.containerAtivo),
+    containerNome: deteccao?.containerNome || CONTAINER_MOTOR_PC_PADRAO,
+    clisDisponiveis: clisIa,
+    cpusLogicos,
+    ramLivreMb,
+    dockerDisponivel: deteccao ? Boolean(deteccao.dockerAtivo) : null,
+  });
+
   return {
-    modelos: ["claude", "codex", "gemini"],
-    clis: ["node", "python", "cargo", "git", "pwsh"],
+    modelos: clisIa.length > 0 ? clisIa : ["claude", "codex", "gemini"],
+    clis,
     chrome: true,
-    docker: true,
+    docker,
+    ...(deteccao && Number.isFinite(Number(deteccao.dockerContainers))
+      ? { dockerContainers: Number(deteccao.dockerContainers) }
+      : {}),
+    ...(deteccao && typeof deteccao.wslAtivo === "boolean" ? { wsl: deteccao.wslAtivo } : {}),
     pastas: Array.isArray(pastasPermitidas) ? pastasPermitidas.length : 0,
-    cpusLogicos: os.cpus().length,
-    ramTotalMb: Math.round(os.totalmem() / 1_048_576),
-    ramLivreMb: Math.round(os.freemem() / 1_048_576),
+    cpusLogicos,
+    ramTotalMb,
+    ramLivreMb,
     ferramentas: ["comando", "tela", "mouse", "teclado", "janelas", "capturar", "area_transferencia"],
     ponte: {
       ativa: true,
@@ -315,25 +711,57 @@ export function montarCapacidadesHeartbeat(pastasPermitidas, ativos = []) {
       filaLocal: 0,
       prioridadeBaixa: false,
     },
+    processador_ia: processadorIa,
   };
 }
 
-class WorkerTelaWin32 {
-  constructor(caminhoScript) {
+export function matarArvoreProcessos(proc) {
+  if (!proc) return;
+  const pid = Number(proc.pid);
+  if (process.platform === "win32" && Number.isInteger(pid) && pid > 0) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      });
+      killer.on("exit", (code) => {
+        if (code !== 0) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {}
+        }
+      });
+      return;
+    } catch {}
+  }
+  try {
+    proc.kill("SIGKILL");
+  } catch {}
+}
+
+export class WorkerTelaWin32 {
+  constructor(caminhoScript, spawnFn = spawn) {
     this.caminhoScript = caminhoScript;
+    this.spawnFn = spawnFn;
     this.proc = null;
     this.buffer = "";
     this.fila = Promise.resolve();
     this.emEspera = null;
+    this.itensPorId = new Map();
   }
 
   iniciarSePreciso() {
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return;
-    if (!fs.existsSync(this.caminhoScript)) {
+    if (this.spawnFn === spawn && !fs.existsSync(this.caminhoScript)) {
       throw new Error(`Helper Win32 não encontrado em ${this.caminhoScript}`);
     }
     this.buffer = "";
-    const proc = spawn(
+    const proc = this.spawnFn(
       "powershell.exe",
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", this.caminhoScript],
       {
@@ -377,38 +805,93 @@ class WorkerTelaWin32 {
     });
   }
 
-  executar(payload, timeoutMs = TIMEOUT_TELA_MS) {
-    const tarefa = this.fila.then(
-      () =>
-        new Promise((resolve, reject) => {
-          try {
-            this.iniciarSePreciso();
-          } catch (err) {
-            reject(err);
-            return;
-          }
-          const proc = this.proc;
-          const timer = setTimeout(() => {
-            if (this.emEspera?.resolve === resolve) {
-              this.emEspera = null;
+  cancelar(id, motivo = "Execução cancelada pelo servidor.") {
+    const ctrl = this.itensPorId.get(id);
+    if (!ctrl) return false;
+    ctrl.rejeitar?.(motivo);
+    return true;
+  }
+
+  executar(payload, timeoutMs = TIMEOUT_TELA_MS, id = null) {
+    const chave = id !== null && id !== undefined ? id : null;
+    const ctrl = { cancelada: false, rejeitar: null };
+    if (chave !== null) {
+      this.itensPorId.set(chave, ctrl);
+    }
+
+    const tarefa = new Promise((resolve, reject) => {
+      ctrl.rejeitar = (motivo) => {
+        if (ctrl.cancelada) return;
+        ctrl.cancelada = true;
+        if (chave !== null && this.itensPorId.get(chave) === ctrl) {
+          this.itensPorId.delete(chave);
+        }
+        reject(new Error(motivo || "Execução cancelada."));
+      };
+
+      this.fila = this.fila.then(
+        () =>
+          new Promise((resolveFila) => {
+            if (ctrl.cancelada) {
+              resolveFila();
+              return;
             }
             try {
-              proc?.kill();
-            } catch {}
-            this.proc = null;
-            reject(new Error(`Tempo esgotado na ação pc_tela (${Math.round(timeoutMs / 1000)}s).`));
-          }, timeoutMs);
-          this.emEspera = { resolve, reject, timer };
-          proc.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", (err) => {
-            if (err && this.emEspera?.resolve === resolve) {
-              this.emEspera = null;
-              clearTimeout(timer);
+              this.iniciarSePreciso();
+            } catch (err) {
+              if (chave !== null && this.itensPorId.get(chave) === ctrl) {
+                this.itensPorId.delete(chave);
+              }
               reject(err);
+              resolveFila();
+              return;
             }
-          });
-        }),
-    );
-    this.fila = tarefa.catch(() => {});
+            const proc = this.proc;
+            let finalizado = false;
+            const terminar = (fn, arg) => {
+              if (finalizado) return;
+              finalizado = true;
+              clearTimeout(timer);
+              if (this.emEspera?.ctrl === ctrl) {
+                this.emEspera = null;
+              }
+              if (chave !== null && this.itensPorId.get(chave) === ctrl) {
+                this.itensPorId.delete(chave);
+              }
+              fn(arg);
+              resolveFila();
+            };
+
+            const timer = setTimeout(() => {
+              const estavaAtiva = this.emEspera?.ctrl === ctrl;
+              if (this.proc === proc) this.proc = null;
+              terminar(reject, new Error(`Tempo esgotado na ação pc_tela (${Math.round(timeoutMs / 1000)}s).`));
+              if (estavaAtiva) matarArvoreProcessos(proc);
+            }, timeoutMs);
+
+            ctrl.rejeitar = (motivo) => {
+              if (ctrl.cancelada) return;
+              ctrl.cancelada = true;
+              const estavaAtiva = this.emEspera?.ctrl === ctrl;
+              if (estavaAtiva && this.proc === proc) this.proc = null;
+              terminar(reject, new Error(motivo || "Execução cancelada."));
+              if (estavaAtiva) matarArvoreProcessos(proc);
+            };
+
+            this.emEspera = {
+              ctrl,
+              resolve: (val) => terminar(resolve, val),
+              reject: (err) => terminar(reject, err),
+              timer,
+            };
+            proc.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", (err) => {
+              if (err) {
+                terminar(reject, err);
+              }
+            });
+          }),
+      );
+    });
     return tarefa;
   }
 }
@@ -421,6 +904,7 @@ async function reportarTarefa(cfg, id, corpo) {
     method: "POST",
     headers: cabecalhosNo(cfg.creds),
     body: JSON.stringify(corpo),
+    redirect: "error",
     signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) {
@@ -431,7 +915,16 @@ async function reportarTarefa(cfg, id, corpo) {
 async function executarTelaValidada(cfg, v, aoConcluir) {
   if (emExecucao.has(v.id)) return;
   const inicio = Date.now();
-  const entrada = { child: null, categoria: v.categoria, cancelada: false, expirou: false };
+  const entrada = {
+    child: null,
+    categoria: v.categoria,
+    cancelada: false,
+    expirou: false,
+    cancelar: () => {
+      entrada.cancelada = true;
+      workerTela.cancelar(v.id, "Execução cancelada pelo servidor.");
+    },
+  };
   emExecucao.set(v.id, entrada);
   registrar(`TELA tarefa id=${v.id} op=${v.payloadTela.operacao}`);
   void reportarTarefa(cfg, v.id, {
@@ -441,7 +934,7 @@ async function executarTelaValidada(cfg, v, aoConcluir) {
   }).catch(() => {});
 
   try {
-    const res = await workerTela.executar(v.payloadTela, v.timeoutMs);
+    const res = await workerTela.executar(v.payloadTela, v.timeoutMs, v.id);
     const duracaoMs = Date.now() - inicio;
     const ok = Boolean(res?.ok);
     const jsonTexto = JSON.stringify(res);
@@ -463,10 +956,13 @@ async function executarTelaValidada(cfg, v, aoConcluir) {
     });
   } catch (err) {
     const duracaoMs = Date.now() - inicio;
-    const msg = String(err?.message || err || "Erro no controle visual do PC.");
-    registrar(`ERR TELA id=${v.id} ${msg}`);
+    const estado = entrada.cancelada ? "cancelada" : "falhou";
+    const msg = entrada.cancelada
+      ? "Execução cancelada pelo servidor."
+      : String(err?.message || err || "Erro no controle visual do PC.");
+    registrar(`ERR TELA id=${v.id} estado=${estado} ${msg}`);
     await reportarTarefa(cfg, v.id, {
-      estado: "falhou",
+      estado,
       erro: msg,
       duracao_ms: duracaoMs,
       codigo_saida: 1,
@@ -507,16 +1003,23 @@ function executarTarefaValidada(cfg, v, aoConcluir) {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  const entrada = { child, categoria: v.categoria, cancelada: false, expirou: false };
+  const entrada = {
+    child,
+    categoria: v.categoria,
+    cancelada: false,
+    expirou: false,
+    cancelar: () => {
+      entrada.cancelada = true;
+      matarArvoreProcessos(child);
+    },
+  };
   emExecucao.set(v.id, entrada);
   registrar(`RUN tarefa id=${v.id} cwd=${v.cwd}`);
   void reportarTarefa(cfg, v.id, { estado: "rodando", progresso: "Executando no nó Windows", pct: 10 }).catch(() => {});
 
   const timer = setTimeout(() => {
     entrada.expirou = true;
-    try {
-      child.kill();
-    } catch {}
+    matarArvoreProcessos(child);
   }, v.timeoutMs);
 
   child.stdout?.on("data", acumular);
@@ -564,11 +1067,12 @@ function executarTarefaValidada(cfg, v, aoConcluir) {
 }
 
 async function enviarHeartbeat(cfg, aoConcluirTarefa) {
+  const deteccao = await detectarAmbienteProcessador().catch(() => null);
   const payload = {
     versao: VERSAO_CONECTOR,
     so: "windows",
     arquitetura: os.arch() === "arm64" ? "arm64" : "x64",
-    capacidades: montarCapacidadesHeartbeat(cfg.pastasPermitidas, Array.from(emExecucao.values())),
+    capacidades: montarCapacidadesHeartbeat(cfg.pastasPermitidas, Array.from(emExecucao.values()), deteccao),
     em_execucao: Array.from(emExecucao.keys()),
   };
 
@@ -576,6 +1080,7 @@ async function enviarHeartbeat(cfg, aoConcluirTarefa) {
     method: "POST",
     headers: cabecalhosNo(cfg.creds),
     body: JSON.stringify(payload),
+    redirect: "error",
     signal: AbortSignal.timeout(12_000),
   });
 
@@ -593,9 +1098,13 @@ async function enviarHeartbeat(cfg, aoConcluirTarefa) {
     const ativo = emExecucao.get(Number(idCancel));
     if (ativo) {
       ativo.cancelada = true;
-      try {
-        ativo.child?.kill();
-      } catch {}
+      if (typeof ativo.cancelar === "function") {
+        try {
+          ativo.cancelar();
+        } catch {}
+      } else {
+        matarArvoreProcessos(ativo.child);
+      }
     }
   }
 

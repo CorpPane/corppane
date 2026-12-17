@@ -58,11 +58,30 @@ export const LIMITES_MUSE = Object.freeze({
   padraoEsperaMs: 15_000,
 });
 
-const RE_BLOQUEIO_PAGAMENTO =
-  /\b(?:checkout|payment|purchase|buy|pay|billing|invoice|wire|subscription|credit\s+card|debit\s+card|pagar|pagamento|compra|comprar|cart[aã]o|pix|cobrar|cobran[cç]a|fatura|transferir|transfer[eê]ncia|assinatura|delete\s+account|excluir\s+conta|apagar\s+conta|close\s+account|encerrar\s+conta)\b/i;
+const RE_TERMOS_FINANCEIROS_DUROS =
+  /(?:\b(?:checkout|payment|payments|pay|paying|paid|purchase|purchases|purchasing|buy|buying|billing|invoice|invoices|wire|subscription|subscriptions|subscribe|subscribing|assinar|assinando|assinatura|upgrade|upgrading|renew|renewal|renewing|renovar|renovacao|trial|plan|plano|stripe|paypal|boleto|ted|pix|wallet|carteira|charge|charging|charged|cobrar|cobranca|cobrando|refund|reembolso|reembolsar|credit\s+card|debit\s+card|cartao(?:\s+de\s+(?:credito|debito))?|pagar|pagando|pagamento|comprar|comprando|fatura|transferir|transferindo|transferencia|(?:delete|deactivate|terminate|remove|cancel|close)\s+(?:my\s+|the\s+|this\s+|your\s+)?(?:account|workspace|org|organization)|(?:excluir|apagar|desativar|cancelar|remover|encerrar)\s+(?:a\s+|esta\s+|minha\s+|sua\s+)?(?:conta|workspace|organizacao))\b|(?:r\$|\$|€|£)\s*\d|\b\d+(?:[.,]\d+)?\s*(?:usd|brl|reais)\b|\busd\b)/i;
+
+const RE_BLOQUEIO_PAGAMENTO = new RegExp(
+  `${RE_TERMOS_FINANCEIROS_DUROS.source}|\\bcompra\\b`,
+  'i',
+);
+
+const RE_CABECALHO_DM_SOCIAL =
+  /(?:mensagens\s+do\s+instagram|instagram\s+messages|enviar\s+(?:esta\s+|uma\s+)?mensagem\s+no\s+(?:instagram|whatsapp|telegram)|send\s+(?:this\s+|a\s+)?(?:dm|message)\s+(?:on|via|in)\s+(?:instagram|whatsapp|telegram))/i;
 
 const RE_ACAO_ESCRITA =
   /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+
+const RE_ACAO_LEITURA =
+  /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
+
+function normalizarTextoClassificacaoMuse(textoCru) {
+  return String(textoCru || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 /** Confere estritamente se a URL pertence à origem https://muse.ai. */
 export function ehUrlMuse(urlCru) {
@@ -89,17 +108,28 @@ export function normalizarPoliticaAprovacaoMuse(cru) {
 }
 
 /**
- * Classifica o texto de um cartão de aprovação da Meta Muse AI:
- * - `bloqueado_pagamento`: compra/pagamento/PIX/cobrança/exclusão de conta (sempre bloqueado);
- * - `escrita`: ações de mutação, envio, publicação, execução ou texto insuficiente (fail-closed);
- * - `leitura`: apenas inspeção/leitura sem termos sensíveis.
+ * Classifica o texto de um cartão de aprovação da Meta Muse AI (fail-closed `'escrita'` por padrão):
+ * - `bloqueado_pagamento`: compra/pagamento/assinatura/upgrade/PIX/cobrança/exclusão de conta (sempre bloqueado);
+ * - `escrita`: ações de mutação, envio, publicação, execução ou sem verbo de leitura explícito;
+ * - `leitura`: exclusivamente allowlist de verbos de leitura sem termos de escrita ou pagamento.
  */
-export function classificarCartaoAprovacaoMuse(textoCru) {
-  const texto = String(textoCru || '').replace(/\s+/g, ' ').trim();
-  if (RE_BLOQUEIO_PAGAMENTO.test(texto)) return 'bloqueado_pagamento';
-  if (texto.length < 3) return 'escrita';
-  if (RE_ACAO_ESCRITA.test(texto)) return 'escrita';
-  return 'leitura';
+export function classificarCartaoAprovacaoMuse(textoCru, opts = {}) {
+  const texto = normalizarTextoClassificacaoMuse(textoCru);
+  const cabecalho = normalizarTextoClassificacaoMuse(opts?.cabecalho || '');
+  if (RE_BLOQUEIO_PAGAMENTO.test(texto)) {
+    const cabecalhoSocial = cabecalho || texto.slice(0, 140);
+    const ehDmSocialSemFinanceiroDuro =
+      RE_CABECALHO_DM_SOCIAL.test(cabecalhoSocial) &&
+      !RE_BLOQUEIO_PAGAMENTO.test(cabecalho) &&
+      !RE_TERMOS_FINANCEIROS_DUROS.test(texto);
+    if (!ehDmSocialSemFinanceiroDuro) {
+      return 'bloqueado_pagamento';
+    }
+    return 'escrita';
+  }
+  if (texto.length < 3 || RE_ACAO_ESCRITA.test(texto)) return 'escrita';
+  if (RE_ACAO_LEITURA.test(texto)) return 'leitura';
+  return 'escrita';
 }
 
 /** Decide se um cartão classificado pode prosseguir direto, pede aprovação humana ou é bloqueado. */
@@ -1353,7 +1383,7 @@ export function fnMuseLerEstado() {
     }
   }
 
-  const extrairTextoAcaoCartao = (card, primario) => {
+  const extrairCabecalhoAcaoCartao = (card, primario) => {
     const partes = [];
     const aria = card.getAttribute('aria-label');
     if (aria) partes.push(aria);
@@ -1361,12 +1391,11 @@ export function fnMuseLerEstado() {
     if (cabecalho) {
       partes.push(cabecalho.textContent || '');
     } else {
-      const clone = card.cloneNode(true);
-      clone.querySelectorAll('[data-testid="hatch-approval-request-preview"]').forEach((el) => el.remove());
-      partes.push(clone.textContent || '');
+      const h = card.querySelector('h1, h2, h3, h4, strong');
+      if (h) partes.push(h.textContent || '');
     }
     if (primario?.textContent) partes.push(primario.textContent);
-    return partes.join(' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+    return partes.join(' ').replace(/\s+/g, ' ').trim();
   };
 
   const cartoes = Array.from(
@@ -1384,16 +1413,16 @@ export function fnMuseLerEstado() {
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 160);
-      const texto = String(card.textContent || '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 600);
-      const textoAcao = extrairTextoAcaoCartao(card, primario);
+      const texto = String(card.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = String(card.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const textoAcao = [aria, texto].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      const cabecalhoAcao = extrairCabecalhoAcaoCartao(card, primario);
       return {
         indice,
         titulo: titulo || 'Solicitação na Meta Muse AI',
         texto,
         texto_acao: textoAcao || texto,
+        cabecalho_acao: cabecalhoAcao || titulo,
         botao_primario: String(primario?.textContent || '').trim().slice(0, 80),
         desabilitado: Boolean(!primario || primario.disabled),
         tem_menu_sempre: Boolean(card.querySelector('[aria-haspopup="menu"]')),
@@ -1958,23 +1987,20 @@ export function fnMuseInspecionarCartaoAprovacao(indiceAlvo = 0) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 160);
-  const texto = String(card.textContent || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
-  const partesAcao = [];
+  const texto = String(card.textContent || '').replace(/\s+/g, ' ').trim();
+  const partesCab = [];
   const aria = card.getAttribute('aria-label');
-  if (aria) partesAcao.push(aria);
+  if (aria) partesCab.push(aria);
   const cabecalho = card.querySelector('[data-testid="approval-panel-header"]');
   if (cabecalho) {
-    partesAcao.push(cabecalho.textContent || '');
+    partesCab.push(cabecalho.textContent || '');
   } else {
-    const clone = card.cloneNode(true);
-    clone.querySelectorAll('[data-testid="hatch-approval-request-preview"]').forEach((el) => el.remove());
-    partesAcao.push(clone.textContent || '');
+    const h = card.querySelector('h1, h2, h3, h4, strong');
+    if (h) partesCab.push(h.textContent || '');
   }
-  if (primario?.textContent) partesAcao.push(primario.textContent);
-  const textoAcao = partesAcao.join(' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+  if (primario?.textContent) partesCab.push(primario.textContent);
+  const cabecalhoAcao = partesCab.join(' ').replace(/\s+/g, ' ').trim();
+  const textoAcao = [aria, texto].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
 
   return {
     encontrado: true,
@@ -1983,6 +2009,7 @@ export function fnMuseInspecionarCartaoAprovacao(indiceAlvo = 0) {
     titulo: titulo || 'Solicitação na Meta Muse AI',
     texto,
     texto_acao: textoAcao || texto,
+    cabecalho_acao: cabecalhoAcao || titulo,
     botao_primario: String(primario?.textContent || '').trim().slice(0, 80),
     desabilitado: Boolean(!primario || primario.disabled),
   };
@@ -1991,13 +2018,29 @@ export function fnMuseInspecionarCartaoAprovacao(indiceAlvo = 0) {
 /**
  * Executa clique de aprovação ou recusa no cartão, conferindo anti-TOCTOU contra `textoEsperado`.
  * Por padrão aciona apenas o botão primário de uso único; `tentarSemprePermitir` (opt-in explícito)
- * tenta o item "Sempre permitir" do dropdown do cartão com fallback seguro para o botão primário.
+ * só é permitido em cartões `'leitura'` e revalida o cartão após a abertura do menu.
  */
 export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado, tentarSemprePermitir = false) {
   const visivel = (el) => {
     if (!el || !el.isConnected) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
+  };
+  const ehTextoSomenteLeitura = (bruto) => {
+    const norm = String(bruto || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (norm.length < 3) return false;
+    const reBloq =
+      /(?:\b(?:checkout|payment|payments|pay|paying|paid|purchase|purchases|purchasing|buy|buying|billing|invoice|invoices|wire|subscription|subscriptions|subscribe|subscribing|assinar|assinando|assinatura|upgrade|upgrading|renew|renewal|renewing|renovar|renovacao|trial|plan|plano|stripe|paypal|boleto|ted|pix|wallet|carteira|charge|charging|charged|cobrar|cobranca|cobrando|refund|reembolso|reembolsar|credit\s+card|debit\s+card|cartao(?:\s+de\s+(?:credito|debito))?|pagar|pagando|pagamento|compra|comprar|comprando|fatura|transferir|transferindo|transferencia|(?:delete|deactivate|terminate|remove|cancel|close)\s+(?:my\s+|the\s+|this\s+|your\s+)?(?:account|workspace|org|organization)|(?:excluir|apagar|desativar|cancelar|remover|encerrar)\s+(?:a\s+|esta\s+|minha\s+|sua\s+)?(?:conta|workspace|organizacao))\b|(?:r\$|\$|€|£)\s*\d|\b\d+(?:[.,]\d+)?\s*(?:usd|brl|reais)\b|\busd\b)/i;
+    const reEsc =
+      /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+    const reLei =
+      /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
+    if (reBloq.test(norm) || reEsc.test(norm)) return false;
+    return reLei.test(norm);
   };
   const cartoes = Array.from(
     document.querySelectorAll(
@@ -2011,11 +2054,9 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
     return { ok: false, erro: 'Cartão de aprovação não está mais visível na Meta Muse AI.' };
   }
 
-  const textoAtual = String(card.textContent || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
-  if (textoEsperado && textoAtual !== textoEsperado) {
+  const textoAtual = String(card.textContent || '').replace(/\s+/g, ' ').trim();
+  const esperadoNorm = textoEsperado ? String(textoEsperado).replace(/\s+/g, ' ').trim() : '';
+  if (esperadoNorm && textoAtual !== esperadoNorm) {
     return {
       ok: false,
       erro: 'O cartão de aprovação mudou antes da confirmação (abortado por segurança).',
@@ -2023,7 +2064,7 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
   }
 
   if (modoAcao === 'aprovar') {
-    if (tentarSemprePermitir === true) {
+    if (tentarSemprePermitir === true && ehTextoSomenteLeitura(textoAtual)) {
       const gatilhoMenu = card.querySelector('[aria-haspopup="menu"]');
       if (gatilhoMenu && visivel(gatilhoMenu) && !gatilhoMenu.disabled) {
         gatilhoMenu.dispatchEvent(
@@ -2031,6 +2072,14 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
         );
         gatilhoMenu.click();
         await new Promise((r) => setTimeout(r, 140));
+        const textoApos = String(card.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!card.isConnected || textoApos !== (esperadoNorm || textoAtual)) {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          return {
+            ok: false,
+            erro: 'O cartão de aprovação mudou antes da confirmação (abortado por segurança).',
+          };
+        }
         const reSempre = /always\s+allow|sempre\s+permitir|permitir\s+sempre/i;
         const itemSempre = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) =>
           reSempre.test(String(el.textContent || '')),

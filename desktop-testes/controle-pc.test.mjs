@@ -1,17 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
   ID_MINIMO_SEGURO,
+  matarArvoreProcessos,
   montarCapacidadesHeartbeat,
   normalizarPayloadTela,
   resolverUrlBaseNo,
   validarTarefaLocal,
+  WorkerTelaWin32,
 } from "../deploy/no-windows/no-conector.mjs";
 
 const DIR_TESTES = path.dirname(fileURLToPath(import.meta.url));
@@ -98,7 +102,7 @@ test("no-conector.mjs: validarTarefaLocal aceita __pc_processamento__, pc_tela e
   );
   assert.equal(semCwd.ok, true);
   assert.equal(semCwd.tipo, "comando");
-  assert.equal(semCwd.cwd, path.resolve("C:\\Projetos"));
+  assert.equal(semCwd.cwd, path.win32.resolve("C:\\Projetos"));
   assert.equal(semCwd.timeoutMs, 60_000);
 
   // 3. Bloqueia travessia e pasta fora da lista
@@ -166,6 +170,271 @@ test("no-conector.mjs: normalizarPayloadTela e montarCapacidadesHeartbeat em cam
     resolverUrlBaseNo({ remotoUrlBanco: "https://painel.exemplo.invalid/app" }),
     "https://painel.exemplo.invalid/api/orq/no",
   );
+});
+
+test("N-S06: resolverUrlBaseNo exige https, rejeita credenciais/query/hash e restringe http local a opt-in loopback", (t) => {
+  const prevOptIn = process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL;
+  delete process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL;
+  t.after(() => {
+    if (prevOptIn === undefined) delete process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL;
+    else process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL = prevOptIn;
+  });
+
+  // Recusa http sem opt-in, mesmo loopback
+  assert.equal(resolverUrlBaseNo({ envUrl: "http://127.0.0.1:8787" }), "");
+  assert.equal(resolverUrlBaseNo({ configJson: { url_base: "http://[::1]:8787" } }), "");
+  assert.equal(resolverUrlBaseNo({ remotoUrlBanco: "http://painel.exemplo.invalid/app" }), "");
+
+  // Recusa username, password, search, hash e URL malformada
+  assert.equal(resolverUrlBaseNo({ envUrl: "https://user" + ":pass@painel.exemplo.invalid" }), "");
+  assert.equal(resolverUrlBaseNo({ envUrl: "https://painel.exemplo.invalid/?x=1" }), "");
+  assert.equal(resolverUrlBaseNo({ envUrl: "https://painel.exemplo.invalid/#frag" }), "");
+  assert.equal(resolverUrlBaseNo({ envUrl: "nao-e-url" }), "");
+
+  // Com opt-in explícito, aceita apenas 127.0.0.1 e [::1], nunca host remoto ou localhost
+  process.env.CORPPANE_NO_PERMITIR_HTTP_LOCAL = "1";
+  assert.equal(
+    resolverUrlBaseNo({ envUrl: "http://127.0.0.1:8787" }),
+    "http://127.0.0.1:8787/api/orq/no",
+  );
+  assert.equal(
+    resolverUrlBaseNo({ configJson: { url_base: "http://[::1]:8787/api/orq/no" } }),
+    "http://[::1]:8787/api/orq/no",
+  );
+  assert.equal(resolverUrlBaseNo({ envUrl: "http://painel.exemplo.invalid" }), "");
+  assert.equal(resolverUrlBaseNo({ envUrl: "http://localhost:8787" }), "");
+});
+
+test("N-S10: pc_tela valida pastasPermitidas, arquivo_saida, cwd e bloqueia LOLBins/URLs/UNC em abrir_app", () => {
+  const pastas = ["C:\\Projetos", "C:\\wt"];
+
+  // Não pula pastasPermitidas em pc_tela
+  assert.equal(
+    validarTarefaLocal(
+      { id: 910, modelo_local: "__pc_processamento__", cwd: "", pedido: 'pc_tela:{"operacao":"estado"}' },
+      [],
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validarTarefaLocal(
+      { id: 911, modelo_local: "__pc_processamento__", cwd: "C:\\Windows", pedido: 'pc_tela:{"operacao":"estado"}' },
+      pastas,
+    ).motivo,
+    "cwd_fora_pastas_permitidas",
+  );
+  assert.equal(
+    validarTarefaLocal(
+      {
+        id: 912,
+        modelo_local: "__pc_processamento__",
+        cwd: "",
+        pedido: 'pc_tela:{"operacao":"estado","cwd":"C:\\\\Users\\\\outro"}',
+      },
+      pastas,
+    ).ok,
+    false,
+  );
+
+  // arquivo_saida: aceita pasta permitida e tmpdir/corppane-prints .jpg/.jpeg; recusa fora, .., //, UNC e extensão inválida
+  const printTmp = path.join(os.tmpdir(), "corppane-prints", "captura-1.jpeg");
+  assert.equal(
+    validarTarefaLocal(
+      {
+        id: 913,
+        modelo_local: "__pc_processamento__",
+        cwd: "",
+        pedido: `pc_tela:${JSON.stringify({ operacao: "capturar", arquivo_saida: printTmp })}`,
+      },
+      pastas,
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validarTarefaLocal(
+      {
+        id: 914,
+        modelo_local: "__pc_processamento__",
+        cwd: "",
+        pedido: `pc_tela:${JSON.stringify({ operacao: "capturar", arquivo_saida: "C:\\Projetos\\tela.jpg" })}`,
+      },
+      pastas,
+    ).ok,
+    true,
+  );
+  for (const saidaRuim of [
+    "C:\\Windows\\tela.jpg",
+    "C:\\Projetos\\..\\Windows\\tela.jpg",
+    "\\\\srv\\share\\tela.jpg",
+    "C:\\Projetos//tela.jpg",
+    "C:\\Projetos\\tela.exe",
+  ]) {
+    assert.equal(
+      validarTarefaLocal(
+        {
+          id: 915,
+          modelo_local: "__pc_processamento__",
+          cwd: "",
+          pedido: `pc_tela:${JSON.stringify({ operacao: "capturar", arquivo_saida: saidaRuim })}`,
+        },
+        pastas,
+      ).ok,
+      false,
+      `Deveria recusar arquivo_saida: ${saidaRuim}`,
+    );
+  }
+
+  // abrir_app: bloqueia URLs, UNC, LOLBins e caminhos fora de pastasPermitidas
+  for (const appRuim of [
+    "https://exemplo.invalid/a.exe",
+    "file:///C:/Windows/win.ini",
+    "ms-msdt:algo",
+    "\\\\srv\\share\\evil.exe",
+    "cmd",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh",
+    "mshta",
+    "wscript.exe",
+    "cscript",
+    "rundll32",
+    "regsvr32",
+    "C:\\Windows\\System32\\cmd.exe",
+    "C:\\Windows\\System32\\calc.exe",
+  ]) {
+    assert.equal(
+      validarTarefaLocal(
+        {
+          id: 916,
+          modelo_local: "__pc_processamento__",
+          cwd: "",
+          pedido: `pc_tela:${JSON.stringify({ operacao: "abrir_app", app: appRuim })}`,
+        },
+        pastas,
+      ).ok,
+      false,
+      `Deveria recusar abrir_app: ${appRuim}`,
+    );
+  }
+
+  // Permite nome simples seguro e caminho dentro de pastasPermitidas + cwd permitido
+  assert.equal(
+    validarTarefaLocal(
+      {
+        id: 917,
+        modelo_local: "__pc_processamento__",
+        cwd: "",
+        pedido: 'pc_tela:{"operacao":"abrir_app","app":"notepad.exe","cwd":"C:\\\\Projetos"}',
+      },
+      pastas,
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validarTarefaLocal(
+      {
+        id: 918,
+        modelo_local: "__pc_processamento__",
+        cwd: "",
+        pedido: 'pc_tela:{"operacao":"abrir_app","app":"C:\\\\wt\\\\ferramenta.exe"}',
+      },
+      pastas,
+    ).ok,
+    true,
+  );
+});
+
+test("N-S13: normalizarPayloadTela impõe tetos estritos de captura e entrada", () => {
+  // Limites válidos exatos
+  assert.equal(
+    normalizarPayloadTela({ operacao: "capturar", largura: 7680, altura: 4320, max_largura: 3840, qualidade: 95 }).ok,
+    true,
+  );
+  assert.equal(
+    normalizarPayloadTela({ operacao: "arrastar", x: 0, y: 0, para_x: 100, para_y: 100, passos: 60 }).ok,
+    true,
+  );
+  assert.equal(normalizarPayloadTela({ operacao: "clicar", cliques: 3 }).ok, true);
+  assert.equal(normalizarPayloadTela({ operacao: "janelas", limite: 100 }).ok, true);
+
+  // Violações
+  const invalidos = [
+    { operacao: "capturar", largura: 0, altura: 100 },
+    { operacao: "capturar", largura: 7681, altura: 100 },
+    { operacao: "capturar", largura: 100, altura: 4321 },
+    { operacao: "capturar", largura: 7680, altura: 4321 },
+    { operacao: "capturar", max_largura: 159 },
+    { operacao: "capturar", max_largura: 3841 },
+    { operacao: "capturar", qualidade: 29 },
+    { operacao: "capturar", qualidade: 96 },
+    { operacao: "arrastar", passos: 1 },
+    { operacao: "arrastar", passos: 61 },
+    { operacao: "clicar", cliques: 0 },
+    { operacao: "clicar", cliques: 4 },
+    { operacao: "janelas", limite: 0 },
+    { operacao: "janelas", limite: 101 },
+  ];
+  for (const payload of invalidos) {
+    assert.equal(normalizarPayloadTela(payload).ok, false, `Deveria recusar: ${JSON.stringify(payload)}`);
+  }
+});
+
+test("N-F05: WorkerTelaWin32 suporta cancelamento em fila e ação ativa + matarArvoreProcessos", async () => {
+  const procs = [];
+  const spawnMock = () => {
+    const proc = new EventEmitter();
+    proc.pid = 0; // força caminho kill("SIGKILL") sem chamar taskkill real
+    proc.killed = false;
+    proc.exitCode = null;
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.kill = (sig) => {
+      proc.killed = true;
+      proc.exitCode = 1;
+      proc._killedWith = sig;
+      proc.emit("exit", 1);
+      return true;
+    };
+    procs.push(proc);
+    return proc;
+  };
+
+  const w = new WorkerTelaWin32("mock.ps1", spawnMock);
+
+  // Enfileira 1 (ativa), 2 (na fila, será cancelada antes de rodar) e 3 (na fila, deve rodar depois)
+  const p1 = w.executar({ operacao: "estado" }, 5000, 101);
+  const p2 = w.executar({ operacao: "estado" }, 5000, 102);
+  const p3 = w.executar({ operacao: "estado" }, 5000, 103);
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(procs.length, 1);
+
+  // Cancela p2 enquanto ainda está na fila
+  assert.equal(w.cancelar(102, "Cancelada na fila"), true);
+  await assert.rejects(p2, /Cancelada na fila/);
+
+  // Cancela p1 enquanto está ativa -> mata o processo e desbloqueia p3
+  assert.equal(w.cancelar(101, "Cancelada ativa"), true);
+  await assert.rejects(p1, /Cancelada ativa/);
+  assert.equal(procs[0].killed, true);
+  assert.equal(procs[0]._killedWith, "SIGKILL");
+
+  // p3 inicia em novo processo e responde normalmente
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(procs.length, 2);
+  procs[1].stdout.write(`${JSON.stringify({ ok: true, etapa: 3 })}\n`);
+  const res3 = await p3;
+  assert.deepEqual(res3, { ok: true, etapa: 3 });
+
+  // matarArvoreProcessos fallback direto quando pid ausente
+  let sinal = null;
+  matarArvoreProcessos({
+    kill(s) {
+      sinal = s;
+    },
+  });
+  assert.equal(sinal, "SIGKILL");
 });
 
 test("controle-pc-win32.ps1 (ao vivo no Windows): estado, janelas, captura JPEG e movimento real do cursor", {

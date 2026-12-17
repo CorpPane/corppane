@@ -500,3 +500,86 @@ test('Achado #8: abrir, navegar e ler bloqueiam DNS privado, CDP redirectRespons
   const rLerAllow = await ctrl.executor.executarComando({ id: 18, acao: 'ler', parametros: { tabId: 1 }, contexto: '' });
   assert.equal(rLerAllow.ok, true);
 });
+
+test('M05/S4 (regressão): baixar usa passo único GET (sem HEAD) e bloqueia divergência HEAD 200 vs GET 302 para 127.0.0.1', async (t) => {
+  const metodosVistos = [];
+  const srv = http.createServer((req, res) => {
+    metodosVistos.push(`${req.method} ${req.url}`);
+    if (req.url === '/divergente') {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end();
+        return;
+      }
+      res.writeHead(302, { Location: 'http://127.0.0.1:8080/admin' });
+      res.end();
+      return;
+    }
+    if (req.url === '/seguro.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('conteudo-seguro');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  const { port } = srv.address();
+  const baseLocal = `http://127.0.0.1:${port}`;
+
+  const chromeApi = criarChromeSsrfMock({
+    abasIniciais: [{ id: 1, windowId: 1, active: true, title: 'Aba 1', url: 'https://app.exemplo.org/', groupId: -1 }],
+  });
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: async () => ['93.184.216.34'],
+    fetchImpl: async (url, opts) => {
+      const u = new URL(String(url));
+      if (u.hostname === 'm05.exemplo.org') {
+        const r = await globalThis.fetch(`${baseLocal}${u.pathname}`, opts);
+        if (u.pathname === '/seguro.txt') {
+          const buf = await r.arrayBuffer();
+          return new Response(buf, { status: r.status, headers: r.headers });
+        }
+        return r;
+      }
+      return globalThis.fetch(url, opts);
+    },
+    autoPoll: false,
+  });
+  await ctrl.atualizarConfig({
+    url_base: 'https://orq.exemplo.org',
+    modo: 'todas',
+    perguntar_dominio_novo: false,
+  });
+
+  // Servidor responde 200 em HEAD e 302 -> 127.0.0.1:8080/admin em GET:
+  // baixar faz apenas GET e bloqueia o redirecionamento privado sem chamar chrome.downloads.download
+  const rDiv = await ctrl.executor.executarComando({
+    id: 50,
+    acao: 'baixar',
+    parametros: { url: 'https://m05.exemplo.org/divergente' },
+    contexto: '',
+  });
+  assert.equal(rDiv.ok, false);
+  assert.match(rDiv.erro, /Redirecionamento bloqueado|R12/i);
+  assert.equal(chromeApi._downloads.length, 0);
+  assert.equal(metodosVistos.some((m) => m.startsWith('HEAD ')), false, 'baixar não pode mais usar HEAD');
+  assert.deepEqual(metodosVistos, ['GET /divergente']);
+
+  // Download seguro em passo único entrega data URL ao chrome.downloads.download e retorna URL final validada
+  const rOk = await ctrl.executor.executarComando({
+    id: 51,
+    acao: 'baixar',
+    parametros: { url: 'https://m05.exemplo.org/seguro.txt', arquivo: 'seguro.txt' },
+    contexto: '',
+  });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.dados.url, 'https://m05.exemplo.org/seguro.txt');
+  assert.equal(chromeApi._downloads.length, 1);
+  assert.equal(
+    chromeApi._downloads[0].url,
+    `data:text/plain;base64,${Buffer.from('conteudo-seguro').toString('base64')}`,
+  );
+});

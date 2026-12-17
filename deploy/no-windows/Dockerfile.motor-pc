@@ -1,0 +1,122 @@
+# Nó processador Linux oficial do CorpPane para rodar no PC Windows via Docker Desktop (WSL2).
+# Compila o binário `motor` em Debian Bookworm slim e entrega um runtime enxuto sem segredos embutidos.
+#
+# Build a partir da raiz do repositório:
+#   docker build -f deploy/no-windows/Dockerfile.motor-pc -t corppane-motor-pc:local .
+
+FROM debian:bookworm-slim AS construtor
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      git \
+      pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CARGO_HOME=/cargo \
+    RUSTUP_HOME=/rustup \
+    PATH=/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 \
+    && rm -f /tmp/rustup-init.sh \
+    && rustc --version
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY src ./src
+COPY dados ./dados
+COPY crates ./crates
+
+RUN cargo build --release --locked --bin motor \
+    && strip /src/target/release/motor
+
+FROM debian:bookworm-slim AS runtime
+
+ARG NODE_VERSAO=22.14.0
+ARG CLAUDE_ACP_VERSAO=0.112.0
+ARG INSTALAR_OPENCODE=1
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gnupg \
+      procps \
+      ripgrep \
+      xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node.js 22 LTS oficial (x64/arm64) sem scripts externos
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "${arch}" in \
+      amd64) node_arch="x64" ;; \
+      arm64) node_arch="arm64" ;; \
+      *) echo "Arquitetura não suportada: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSAO}/node-v${NODE_VERSAO}-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
+    rm -f /tmp/node.tar.xz; \
+    node --version && npm --version
+
+# GitHub CLI (`gh`) pelo repositório oficial Debian da GitHub
+RUN set -eux; \
+    mkdir -p -m 755 /etc/apt/keyrings; \
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
+    chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list; \
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh; \
+    rm -rf /var/lib/apt/lists/*; \
+    gh --version
+
+# Adaptador ACP do Claude + CLI oficial Claude Code em prefixo dedicado (M-63)
+RUN set -eux; \
+    mkdir -p /usr/local/lib/motor-clis/bin; \
+    cd /usr/local/lib/motor-clis; \
+    printf 'ignore-scripts=true\nsave-exact=true\nfund=false\naudit=false\n' > .npmrc; \
+    npm init -y >/dev/null; \
+    npm install --ignore-scripts --save-exact "@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSAO}"; \
+    npm install --ignore-scripts "@anthropic-ai/claude-code"; \
+    ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude-agent-acp /usr/local/lib/motor-clis/bin/claude-agent-acp; \
+    ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude /usr/local/lib/motor-clis/bin/claude; \
+    npm cache clean --force
+
+# OpenCode opcional (best-effort quando disponível sem quebrar o build)
+RUN if [ "${INSTALAR_OPENCODE}" = "1" ]; then \
+      (curl -fsSL https://opencode.ai/install | OPENCODE_INSTALL_DIR=/usr/local/lib/motor-clis/bin bash) \
+      || echo "aviso: opencode não instalado automaticamente durante o build"; \
+    fi
+
+COPY --from=construtor /src/target/release/motor /usr/local/bin/motor
+RUN chmod 0755 /usr/local/bin/motor
+
+# Usuário não-root e diretórios com permissões 0700 exigidas pelo M-69/M-66
+RUN groupadd --gid 10001 corppane \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash corppane \
+    && mkdir -p \
+      /var/lib/corppane-motor/config/motor \
+      /var/lib/corppane-motor/dados \
+      /tmp/corppane-run \
+      /workspaces \
+    && chown -R corppane:corppane /var/lib/corppane-motor /tmp/corppane-run /workspaces \
+    && chmod 0700 /var/lib/corppane-motor /var/lib/corppane-motor/config /var/lib/corppane-motor/config/motor /var/lib/corppane-motor/dados /tmp/corppane-run \
+    && chmod 0755 /workspaces
+
+ENV HOME=/home/corppane \
+    XDG_CONFIG_HOME=/var/lib/corppane-motor/config \
+    XDG_DATA_HOME=/var/lib/corppane-motor/dados \
+    XDG_RUNTIME_DIR=/tmp/corppane-run \
+    PATH=/usr/local/lib/motor-clis/bin:/usr/local/bin:/usr/bin:/bin \
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_UPDATES=1
+
+USER corppane
+WORKDIR /workspaces
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD pgrep -x motor >/dev/null && /usr/local/bin/motor estado >/dev/null
+
+ENTRYPOINT ["/usr/local/bin/motor"]
+CMD ["executar"]

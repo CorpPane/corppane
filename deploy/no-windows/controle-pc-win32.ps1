@@ -374,6 +374,33 @@ namespace CorpPaneWin32 {
         }
 
         public static Dictionary<string, object> Capturar(int x, int y, int w, int h, int maxLargura, int qualidade, string arquivoSaida, int maxBytesB64) {
+            if (!string.IsNullOrWhiteSpace(arquivoSaida)) {
+                string saidaTrim = arquivoSaida.Trim();
+                if (saidaTrim.StartsWith("\\\\") || saidaTrim.StartsWith("//") || saidaTrim.Contains("//")) {
+                    throw new ArgumentException("arquivoSaida UNC ou com // não permitido.");
+                }
+                foreach (string seg in saidaTrim.Split(new[] { '\\', '/' })) {
+                    if (seg == "..") {
+                        throw new ArgumentException("arquivoSaida com travessia '..' não permitido.");
+                    }
+                }
+                string ext = Path.GetExtension(saidaTrim).ToLowerInvariant();
+                if (ext != ".jpg" && ext != ".jpeg") {
+                    throw new ArgumentException("arquivoSaida deve terminar em .jpg ou .jpeg.");
+                }
+                arquivoSaida = saidaTrim;
+            }
+            RECT vs = LimitesVirtuais();
+            int cx1 = Math.Max(vs.Left, Math.Min(vs.Right - 1, x));
+            int cy1 = Math.Max(vs.Top, Math.Min(vs.Bottom - 1, y));
+            int cx2 = Math.Max(cx1 + 1, Math.Min(vs.Right, x + Math.Max(1, w)));
+            int cy2 = Math.Max(cy1 + 1, Math.Min(vs.Bottom, y + Math.Max(1, h)));
+            x = cx1;
+            y = cy1;
+            w = Math.Max(1, Math.Min(7680, cx2 - cx1));
+            h = Math.Max(1, Math.Min(4320, cy2 - cy1));
+            if (maxLargura > 3840) maxLargura = 3840;
+
             using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
                 using (var g = Graphics.FromImage(bmp)) {
                     g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
@@ -381,7 +408,7 @@ namespace CorpPaneWin32 {
                 Bitmap alvo = bmp;
                 bool alocouAlvo = false;
                 if (maxLargura > 0 && bmp.Width > maxLargura) {
-                    int novoH = Math.Max(1, (int)Math.Round((double)bmp.Height * maxLargura / bmp.Width));
+                    int novoH = Math.Min(4320, Math.Max(1, (int)Math.Round((double)bmp.Height * maxLargura / bmp.Width)));
                     alvo = new Bitmap(maxLargura, novoH, PixelFormat.Format24bppRgb);
                     alocouAlvo = true;
                     using (var g2 = Graphics.FromImage(alvo)) {
@@ -576,9 +603,27 @@ function Executar-Acao($req) {
       if (-not $app -or $app.Length -gt 500) {
         return [ordered]@{ ok = $false; erro = "Informe app (1..500 chars) para abrir_app." }
       }
+      if ($app -match '^[a-zA-Z][a-zA-Z0-9+.-]*://' -or $app -match '^[a-zA-Z]{2,}:') {
+        return [ordered]@{ ok = $false; erro = "URLs e esquemas de URI são bloqueados em abrir_app." }
+      }
+      if ($app.StartsWith("\\") -or $app.StartsWith("//") -or $app.Contains("//") -or (($app -split '[\\/]+') -contains '..')) {
+        return [ordered]@{ ok = $false; erro = "Caminho UNC ou travessia '..' bloqueado em abrir_app." }
+      }
+      $nomeArq = ([System.IO.Path]::GetFileName($app)).Trim().ToLowerInvariant()
+      $baseNome = [System.IO.Path]::GetFileNameWithoutExtension($nomeArq)
+      $bloqueados = @("cmd", "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32")
+      if (($bloqueados -contains $nomeArq) -or ($bloqueados -contains $baseNome)) {
+        return [ordered]@{ ok = $false; erro = "Shell ou utilitário bloqueado em abrir_app: $baseNome" }
+      }
+      if ($req.cwd) {
+        $cwdStr = ([string]$req.cwd).Trim()
+        if ($cwdStr.StartsWith("\\") -or $cwdStr.StartsWith("//") -or (($cwdStr -split '[\\/]+') -contains '..')) {
+          return [ordered]@{ ok = $false; erro = "cwd inválido em abrir_app." }
+        }
+      }
       $psi = New-Object System.Diagnostics.ProcessStartInfo
       $psi.FileName = $app
-      $psi.UseShellExecute = $true
+      $psi.UseShellExecute = $false
       if ($req.argumentos) { $psi.Arguments = [string]$req.argumentos }
       if ($req.cwd) { $psi.WorkingDirectory = [string]$req.cwd }
       $proc = [System.Diagnostics.Process]::Start($psi)
