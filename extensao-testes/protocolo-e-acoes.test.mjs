@@ -21,7 +21,7 @@ import {
   TIMEOUT_APROVACAO_PADRAO_MS,
   TIMEOUT_APROVACAO_TRANSFER_MS,
 } from '../extensao/background.js';
-import { ACOES_CHROME } from '../extensao/lib/acoes.js';
+import { ACOES_CHROME, normalizarTeclaCdp } from '../extensao/lib/acoes.js';
 import { MAX_PRINT_BYTES, normalizarCodigoPareamento, validarUrlRascunho } from '../extensao/lib/protocolo.js';
 
 const EXT_ID = 'ext-orq-v03-teste';
@@ -206,6 +206,17 @@ function criarMockChrome({
         const nome = func?.name || '';
         if (nome === 'fnLerPagina') {
           return [{ result: { titulo: aba?.title || '', url: aba?.url || '', selecao: 'trecho', texto: 'Conteúdo de teste', truncado: false, links: [] } }];
+        }
+        if (nome === 'fnLocalizarAlvo') {
+          const x = typeof args[2] === 'number' ? Math.round(args[2]) : 120;
+          const y = typeof args[3] === 'number' ? Math.round(args[3]) : 240;
+          return [{ result: { ok: true, tag: 'button', texto: 'Comprar', caixa: { x, y, width: 80, height: 32 }, focavel: true, ehCampo: false } }];
+        }
+        if (nome === 'fnFocarCampoParaDigitacao') {
+          return [{ result: { ok: true, tag: 'input', contentEditable: false, caixa: { x: 180, y: 260 } } }];
+        }
+        if (nome === 'fnObterPontoRolagem') {
+          return [{ result: { ok: true, x: typeof args[1] === 'number' ? Math.round(args[1]) : 400, y: typeof args[2] === 'number' ? Math.round(args[2]) : 300, scroll_x: 0, scroll_y: 420 } }];
         }
         if (nome === 'fnDestacarEClicar') {
           return [{ result: { ok: true, tag: 'button', texto: 'Comprar', caixa: { x: 120, y: 240 } } }];
@@ -1972,4 +1983,150 @@ test('mensageiros protegidos (#4488): bloqueia avaliar (JS), exige aprovação e
     parametros: { tabId: 1, expressao: '1+1' },
   });
   assert.equal(rEvalLiberado.ok, true);
+});
+
+test('entrada real via CDP (isTrusted): clique esquerdo/direito/duplo, hover, arrastar, digitar/preencher, combos de tecla e mouseWheel', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+  const chromeApi = criarMockChrome();
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: resolverDnsTestePublico,
+    fetchImpl: fetchTesteComMockExemplo,
+    autoPoll: false,
+  });
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'CDP Real' });
+  await ctrl.atualizarConfig({ modo: 'todas', perguntar_dominio_novo: false, usar_debugger: true });
+
+  // 1. normalizarTeclaCdp: combinações e teclas especiais
+  const combo = normalizarTeclaCdp('Ctrl+Shift+T');
+  assert.equal(combo.modifiers, 2 | 8);
+  assert.equal(combo.key, 'T');
+  assert.equal(combo.code, 'KeyT');
+  const enter = normalizarTeclaCdp('Enter');
+  assert.equal(enter.windowsVirtualKeyCode, 13);
+  assert.equal(enter.modifiers, 0);
+
+  // 2. clicar real CDP (duplo clique direito por seletor)
+  chromeApi._comandosDebugger.length = 0;
+  const rDup = await ctrl.executor.executarComando({
+    id: 1001,
+    acao: 'clicar',
+    parametros: { tabId: 1, seletor: '#comprar', botao: 'direito', duplo: true },
+  });
+  assert.equal(rDup.ok, true);
+  assert.equal(rDup.dados.via, 'cdp');
+  assert.equal(rDup.dados.confiavel, true);
+  assert.equal(rDup.dados.botao, 'right');
+  assert.equal(rDup.dados.cliques, 2);
+  const tiposMouseDup = chromeApi._comandosDebugger
+    .filter((c) => c.method === 'Input.dispatchMouseEvent')
+    .map((c) => `${c.params.type}:${c.params.button}:${c.params.clickCount || 0}`);
+  assert.deepEqual(tiposMouseDup, [
+    'mouseMoved:none:0',
+    'mousePressed:right:1',
+    'mouseReleased:right:1',
+    'mousePressed:right:2',
+    'mouseReleased:right:2',
+  ]);
+
+  // 3. hover (apenas_mover) e arrastar_para
+  chromeApi._comandosDebugger.length = 0;
+  const rHover = await ctrl.executor.executarComando({
+    id: 1002,
+    acao: 'clicar',
+    parametros: { tabId: 1, x: 300, y: 150, apenas_mover: true },
+  });
+  assert.equal(rHover.ok, true);
+  assert.equal(rHover.dados.clicado, false);
+  assert.equal(rHover.dados.modo, 'mover');
+  assert.equal(chromeApi._comandosDebugger.filter((c) => c.method === 'Input.dispatchMouseEvent').length, 1);
+
+  chromeApi._comandosDebugger.length = 0;
+  const rDrag = await ctrl.executor.executarComando({
+    id: 1003,
+    acao: 'clicar',
+    parametros: { tabId: 1, x: 10, y: 20, arrastar_para: { x: 210, y: 120 } },
+  });
+  assert.equal(rDrag.ok, true);
+  assert.equal(rDrag.dados.modo, 'arrastar');
+  const dragEvs = chromeApi._comandosDebugger.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  assert.equal(dragEvs[0].params.type, 'mouseMoved');
+  assert.equal(dragEvs[1].params.type, 'mousePressed');
+  assert.equal(dragEvs.at(-1).params.type, 'mouseReleased');
+  assert.equal(dragEvs.at(-1).params.x, 210);
+  assert.equal(dragEvs.at(-1).params.y, 120);
+
+  // 4. digitar real com limpar + quebra de linha + enviar
+  chromeApi._comandosDebugger.length = 0;
+  const rDig = await ctrl.executor.executarComando({
+    id: 1004,
+    acao: 'digitar',
+    parametros: { tabId: 1, seletor: '#busca', texto: 'olá\nmundo', limpar: true, enviar: true },
+  });
+  assert.equal(rDig.ok, true);
+  assert.equal(rDig.dados.via, 'cdp');
+  assert.equal(rDig.dados.confiavel, true);
+  const inseridos = chromeApi._comandosDebugger
+    .filter((c) => c.method === 'Input.insertText')
+    .map((c) => c.params.text);
+  assert.deepEqual(inseridos, ['olá', 'mundo']);
+  const teclasDig = chromeApi._comandosDebugger
+    .filter((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'rawKeyDown')
+    .map((c) => `${c.params.key}:${c.params.modifiers}`);
+  assert.deepEqual(teclasDig, ['a:2', 'Backspace:0', 'Enter:8', 'Enter:0']);
+
+  // 5. preencher múltiplo real via CDP
+  chromeApi._comandosDebugger.length = 0;
+  const rPre = await ctrl.executor.executarComando({
+    id: 1005,
+    acao: 'preencher',
+    parametros: {
+      tabId: 1,
+      campos: [
+        { seletor: '#nome', valor: 'Leo' },
+        { seletor: '#email', valor: 'leo@exemplo.org' },
+      ],
+      enviar: true,
+    },
+  });
+  assert.equal(rPre.ok, true);
+  assert.equal(rPre.dados.via, 'cdp');
+  assert.equal(rPre.dados.preenchidos.length, 2);
+
+  // 6. tecla combo e mouseWheel
+  chromeApi._comandosDebugger.length = 0;
+  const rTecla = await ctrl.executor.executarComando({
+    id: 1006,
+    acao: 'tecla',
+    parametros: { tabId: 1, tecla: 'Alt+ArrowLeft' },
+  });
+  assert.equal(rTecla.ok, true);
+  assert.equal(rTecla.dados.via, 'cdp');
+  assert.equal(rTecla.dados.modifiers, 1);
+
+  chromeApi._comandosDebugger.length = 0;
+  const rRolar = await ctrl.executor.executarComando({
+    id: 1007,
+    acao: 'rolar',
+    parametros: { tabId: 1, dy: 650 },
+  });
+  assert.equal(rRolar.ok, true);
+  assert.equal(rRolar.dados.via, 'cdp');
+  const wheel = chromeApi._comandosDebugger.find(
+    (c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel',
+  );
+  assert.ok(wheel && wheel.params.deltaY === 650);
+
+  // 7. fallback explícito para DOM com real: false
+  chromeApi._comandosDebugger.length = 0;
+  const rDom = await ctrl.executor.executarComando({
+    id: 1008,
+    acao: 'clicar',
+    parametros: { tabId: 1, seletor: '#comprar', real: false },
+  });
+  assert.equal(rDom.ok, true);
+  assert.equal(rDom.dados.via, 'dom');
+  assert.equal(rDom.dados.confiavel, false);
+  assert.equal(chromeApi._comandosDebugger.length, 0);
 });

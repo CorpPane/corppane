@@ -62,8 +62,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
     "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string>\n",
-    "orq.chrome(acaoOuOpcoes: \"estado\"|\"abas\"|\"cookies\" | object): Promise<string>\n",
-    "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
+    "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
+    "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tela(opOuArgs: \"estado\"|\"capturar\"|\"janelas\"|\"focar\"|\"abrir_app\"|\"mover\"|\"clicar\"|\"arrastar\"|\"rolar\"|\"digitar\"|\"tecla\"|\"area_transferencia\" | object) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
     "orq.atualizar(args: { resumo: string; situacao: \"trabalhando\"|\"esperando\"|\"concluida\"; area?: string; espera?: string; item?: number }): Promise<unknown>\n",
     "orq.perguntar(perguntaOuOpcoes: string | { pergunta: string; opcoes?: string[]; anexos?: Array<string | object>; item?: number }): Promise<unknown>\n",
     "orq.entregar(args: { produto: string; repo: string; branch: string; sha: string; muda: string; alvo: string; sobe: \"release\"|\"dona\"; testes?: string; migracao?: string; item?: number }): Promise<unknown>\n",
@@ -221,12 +221,34 @@ globalThis.orq = Object.freeze({{
     cobrar: (args) => __pedir('fiscal', 'cobrar', args ?? {{}}),
   }}),
   computador: (args = {{ acao: 'estado' }}) => __pedir('computador', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
-  chrome: (args = {{ acao: 'estado' }}) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
+  chrome: Object.freeze(Object.assign(
+    (args = {{ acao: 'estado' }}) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
+    {{
+      estado: (args = {{}}) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'estado' }}),
+      listarAbas: (args = {{}}) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'listar_abas' }}),
+      abrir: (urlOuArgs = {{}}) => __pedir('chrome', 'acao', typeof urlOuArgs === 'string' ? {{ acao: 'abrir', url: urlOuArgs }} : {{ ...(urlOuArgs ?? {{}}), acao: 'abrir' }}),
+      navegar: (urlOuArgs) => __pedir('chrome', 'acao', typeof urlOuArgs === 'string' ? {{ acao: 'navegar', url: urlOuArgs }} : {{ ...(urlOuArgs ?? {{}}), acao: 'navegar' }}),
+      ativarAba: (tabIdOuArgs) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'ativar_aba', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'ativar_aba' }}),
+      fecharAba: (tabIdOuArgs) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'fechar_aba', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'fechar_aba' }}),
+      ler: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'ler', tabId: args }} : {{ ...(args ?? {{}}), acao: 'ler' }}),
+      print: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'print', tabId: args }} : {{ ...(args ?? {{}}), acao: 'print' }}),
+      clicar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'clicar', seletor: args }} : {{ ...(args ?? {{}}), acao: 'clicar' }}),
+      digitar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'digitar', texto: args }} : {{ ...(args ?? {{}}), acao: 'digitar' }}),
+      preencher: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'preencher' }}),
+      selecionar: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'selecionar' }}),
+      tecla: (teclaOuArgs) => __pedir('chrome', 'acao', typeof teclaOuArgs === 'string' ? {{ acao: 'tecla', tecla: teclaOuArgs }} : {{ ...(teclaOuArgs ?? {{}}), acao: 'tecla' }}),
+      rolar: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'rolar', dy: args }} : {{ ...(args ?? {{}}), acao: 'rolar' }}),
+      esperar: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'esperar', ms: args }} : {{ ...(args ?? {{}}), acao: 'esperar' }}),
+      avaliar: (exprOuArgs) => __pedir('chrome', 'acao', typeof exprOuArgs === 'string' ? {{ acao: 'avaliar', expressao: exprOuArgs }} : {{ ...(exprOuArgs ?? {{}}), acao: 'avaliar' }}),
+      limparDestaques: (tabIdOuArgs = {{}}) => __pedir('chrome', 'acao', typeof tabIdOuArgs === 'number' ? {{ acao: 'limpar_destaques', tabId: tabIdOuArgs }} : {{ ...(tabIdOuArgs ?? {{}}), acao: 'limpar_destaques' }}),
+    }},
+  )),
   desktop: Object.freeze(Object.assign(
     (args = {{ acao: 'estado' }}) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
     {{
       estado: () => __pedir('desktop', 'acao', {{ acao: 'estado' }}),
       rodar: (args) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: 'rodar', comando: args }} : {{ ...(args ?? {{}}), acao: 'rodar' }}),
+      tela: (opOuArgs = {{}}) => __pedir('desktop', 'acao', typeof opOuArgs === 'string' ? {{ acao: 'tela', operacao: opOuArgs }} : {{ ...(opOuArgs ?? {{}}), acao: 'tela' }}),
       tarefa: (idOuArgs) => __pedir('desktop', 'acao', typeof idOuArgs === 'number' ? {{ acao: 'tarefa', tarefa: idOuArgs }} : {{ ...(idOuArgs ?? {{}}), acao: 'tarefa' }}),
       cancelar: (id) => __pedir('desktop', 'acao', typeof id === 'number' ? {{ acao: 'cancelar', tarefa: id }} : {{ ...(id ?? {{}}), acao: 'cancelar' }}),
       arquivos: (args = {{}}) => __pedir('desktop', 'acao', typeof args === 'string' ? {{ acao: 'arquivos', operacao: args }} : {{ ...(args ?? {{}}), acao: 'arquivos' }}),
@@ -1746,6 +1768,7 @@ fn eh_acao_leitura_desktop(acao: &str, op: &str) -> bool {
     matches!(acao, "estado" | "tarefa" | "sessoes" | "ler_sessao")
         || (acao == "sincronia" && (op.is_empty() || op == "status"))
         || (acao == "arquivos" && (op.is_empty() || op == "preparar" || op == "status"))
+        || (acao == "tela" && matches!(op, "" | "estado" | "janelas" | "capturar" | "print"))
 }
 
 fn decodificar_json_ou_mensagem(val: Value) -> Value {

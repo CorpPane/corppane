@@ -39,7 +39,7 @@ pub const MAX_PAYLOAD_MCP_BYTES: usize = 512 * 1024;
 pub const MAX_LER_SESSAO_PC_CHARS: usize = 24_000;
 pub const PROTOCOLO_MCP_PADRAO: &str = "2025-06-18";
 
-/// As 10 ações oficiais da ferramenta `desktop` (**D17**).
+/// As 11 ações oficiais da ferramenta `desktop` (**D17** + `tela`).
 pub const ACOES_DESKTOP_D17: &[&str] = &[
     "estado",
     "rodar",
@@ -51,6 +51,7 @@ pub const ACOES_DESKTOP_D17: &[&str] = &[
     "sincronia",
     "sessoes",
     "ler_sessao",
+    "tela",
 ];
 
 pub const OPERACOES_BROWSER_DESKTOP: &[&str] = &[
@@ -64,6 +65,22 @@ pub const OPERACOES_BROWSER_DESKTOP: &[&str] = &[
     "rolar",
     "print",
     "abas",
+];
+
+pub const OPERACOES_TELA_DESKTOP: &[&str] = &[
+    "estado",
+    "capturar",
+    "print",
+    "janelas",
+    "focar",
+    "abrir_app",
+    "mover",
+    "clicar",
+    "arrastar",
+    "rolar",
+    "digitar",
+    "tecla",
+    "area_transferencia",
 ];
 
 pub const OPERACOES_ARQUIVOS_DESKTOP: &[&str] = &["preparar", "enviar", "baixar"];
@@ -539,6 +556,44 @@ pub struct DefinicaoFerramentaMcp {
     pub description: String,
     pub input_schema: Value,
     pub annotations: AnotacoesFerramenta,
+}
+
+fn schema_objeto_com_blocos(
+    blocos: &[Value],
+    required: &[&str],
+    additional_properties: bool,
+) -> Value {
+    let mut props = Map::new();
+    for b in blocos {
+        if let Some(obj) = b.as_object() {
+            for (k, v) in obj {
+                props.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": required,
+        "additionalProperties": additional_properties
+    })
+}
+
+fn props_entrada_mouse_teclado() -> Value {
+    json!({
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "para_x": { "type": "integer" },
+        "para_y": { "type": "integer" },
+        "botao": { "type": "string", "enum": ["esquerdo", "direito", "meio", "left", "right", "middle"] },
+        "cliques": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "duplo": { "type": "boolean" },
+        "dx": { "type": "integer" },
+        "dy": { "type": "integer" },
+        "texto": { "type": "string", "maxLength": 16000 },
+        "tecla": { "type": "string", "maxLength": 64 },
+        "enviar": { "type": "boolean" }
+    })
 }
 
 fn def_tool(
@@ -1710,52 +1765,76 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "chrome",
-            "Opera a extensão Chrome conectada da pessoa (25 ações; cookies apenas metadados, conteúdo cercado como dado). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "acao": { "type": "string", "enum": ACOES_CHROME },
-                    "sessao": { "type": "string", "maxLength": 80 },
-                    "url": { "type": "string", "maxLength": 2000 },
-                    "tabId": { "type": "integer" },
-                    "seletor": { "type": "string", "maxLength": 400 },
-                    "texto": { "type": "string", "maxLength": 16000 },
-                    "motivo": { "type": "string", "maxLength": 500 },
-                    "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
-                    "codigo": { "type": "string", "maxLength": 8000 },
-                    "operacao": {
-                        "type": "string",
-                        "enum": [
-                            "estado",
-                            "abrir",
-                            "listar_conversas",
-                            "abrir_conversa",
-                            "nova_conversa",
-                            "enviar",
-                            "ler_mensagens",
-                            "esperar",
-                            "expandir_pendente",
-                            "aprovar",
-                            "aprovar_todos",
-                            "recusar",
-                            "parar",
-                            "cota"
-                        ]
-                    },
-                    "conversa_id": { "type": "string", "maxLength": 120 },
-                    "titulo": { "type": "string", "maxLength": 200 },
-                    "limite": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "indice": { "type": "integer", "minimum": 0, "maximum": 64 },
-                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 25000 },
-                    "atualizar_cota": { "type": "boolean" },
-                    "observar_nao_lida": { "type": "boolean" },
-                    "expandir_pendente": { "type": "boolean" },
-                    "sempre_permitir": { "type": "boolean" },
-                    "ativa": { "type": "boolean" }
-                },
-                "required": ["acao"],
-                "additionalProperties": true
-            }),
+            "Opera a extensão Chrome conectada da pessoa (25 ações; cookies apenas metadados, conteúdo cercado como dado). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), e interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`) e `rolar` (`mouseWheel`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
+            schema_objeto_com_blocos(
+                &[
+                    json!({
+                        "acao": { "type": "string", "enum": ACOES_CHROME },
+                        "sessao": { "type": "string", "maxLength": 80 },
+                        "url": { "type": "string", "maxLength": 2000 },
+                        "tabId": { "type": "integer" },
+                        "seletor": { "type": "string", "maxLength": 400 },
+                        "valor": { "type": "string", "maxLength": 16000 },
+                        "rotulo": { "type": "string", "maxLength": 200 },
+                        "campos": {
+                            "type": "array",
+                            "maxItems": 30,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "seletor": { "type": "string", "maxLength": 400 },
+                                    "valor": { "type": "string", "maxLength": 16000 }
+                                },
+                                "required": ["seletor", "valor"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "arrastar_para": {
+                            "type": "object",
+                            "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } }
+                        },
+                        "mover": { "type": "boolean" },
+                        "apenas_mover": { "type": "boolean" },
+                        "real": { "type": "boolean" },
+                        "modificadores": {
+                            "type": "object",
+                            "properties": {
+                                "ctrl": { "type": "boolean" },
+                                "alt": { "type": "boolean" },
+                                "shift": { "type": "boolean" },
+                                "meta": { "type": "boolean" }
+                            },
+                            "additionalProperties": false
+                        },
+                        "limpar": { "type": "boolean" },
+                        "tecla_a_tecla": { "type": "boolean" },
+                        "atraso_ms": { "type": "integer", "minimum": 0, "maximum": 120 },
+                        "para": { "type": "string", "enum": ["topo", "fim"] },
+                        "pagina_inteira": { "type": "boolean" },
+                        "aguardar": { "type": "boolean" },
+                        "ms": { "type": "integer", "minimum": 0, "maximum": 25000 }
+                    }),
+                    json!({
+                        "motivo": { "type": "string", "maxLength": 500 },
+                        "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
+                        "codigo": { "type": "string", "maxLength": 8000 },
+                        "operacao": { "type": "string", "enum": OPERACOES_MUSE },
+                        "conversa_id": { "type": "string", "maxLength": 120 },
+                        "titulo": { "type": "string", "maxLength": 200 },
+                        "limite": { "type": "integer", "minimum": 1, "maximum": 60 },
+                        "indice": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 25000 },
+                        "atualizar_cota": { "type": "boolean" },
+                        "observar_nao_lida": { "type": "boolean" },
+                        "expandir_pendente": { "type": "boolean" },
+                        "sempre_permitir": { "type": "boolean" },
+                        "ativa": { "type": "boolean" }
+                    }),
+                    props_entrada_mouse_teclado(),
+                ],
+                &["acao"],
+                true,
+            ),
             false,
             false,
             false,
@@ -1763,67 +1842,87 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "desktop",
-            "Opera o nó Desktop no PC da pessoa (D17 — 10 ações: estado, rodar, tarefa, cancelar, arquivos, executar, browser, sincronia, sessoes, ler_sessao).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "acao": { "type": "string", "enum": ACOES_DESKTOP_D17 },
-                    "no": { "type": "string", "maxLength": 50 },
-                    "titulo": { "type": "string", "maxLength": 180 },
-                    "pedido": { "type": "string", "maxLength": 15000 },
-                    "comando": { "type": "string", "maxLength": 15000 },
-                    "categoria": { "type": "string", "enum": ["pesado", "leve"] },
-                    "timeoutSeg": { "type": "integer", "minimum": 10, "maximum": 7200 },
-                    "prioridadeBaixa": { "type": "boolean" },
-                    "dockerImagem": { "type": "string", "maxLength": 190 },
-                    "entradas": {
-                        "type": "array",
-                        "maxItems": 20,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "origem": { "type": "string", "maxLength": 500 },
-                                "destino": { "type": "string", "maxLength": 500 },
-                                "extrair": { "type": "boolean" }
-                            },
-                            "required": ["origem"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "saidas": {
-                        "type": "array",
-                        "maxItems": 20,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "origem": { "type": "string", "maxLength": 500 },
-                                "nome": { "type": "string", "maxLength": 200 }
-                            },
-                            "required": ["origem"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "esperarSeg": { "type": "integer", "minimum": 0, "maximum": 120 },
-                    "tarefa": { "type": "integer", "minimum": 1 },
-                    "origem": { "type": "string", "maxLength": 500 },
-                    "extrair": { "type": "boolean" },
-                    "funcionario": { "type": "string", "maxLength": 60 },
-                    "modeloLocal": { "type": "string", "maxLength": 120 },
-                    "esforco": { "type": "string", "maxLength": 32 },
-                    "cwd": { "type": "string", "maxLength": 400 },
-                    "sessaoId": { "type": "integer", "minimum": 1 },
-                    "sessaoLocalId": { "type": "integer", "minimum": 1 },
-                    "busca": { "type": "string", "maxLength": 120 },
-                    "limite": { "type": "integer", "minimum": 1, "maximum": 50 },
-                    "agente": { "type": "string", "maxLength": 50 },
-                    "operacao": { "type": "string", "enum": ["abrir", "fechar", "navegar", "snapshot", "clicar", "preencher", "tecla", "rolar", "print", "abas", "status", "sincronizar", "clonar_vps", "preparar", "enviar", "baixar"] },
-                    "alvo": { "type": "string", "maxLength": 4000 },
-                    "valor": { "type": "string", "maxLength": 4000 },
-                    "headless": { "type": "boolean" }
-                },
-                "required": ["acao"],
-                "additionalProperties": false
-            }),
+            "Opera o nó Desktop no PC da pessoa (D17 + controle de tela: estado, rodar, tarefa, cancelar, arquivos, executar, browser, sincronia, sessoes, ler_sessao, tela). Com acao=\"tela\", controla tela (capturar/print, estado), mouse real Win32 (mover, clicar, arrastar, rolar), teclado real Win32 (digitar Unicode, tecla/atalhos), janelas (janelas, focar, abrir_app) e area_transferencia.",
+            schema_objeto_com_blocos(
+                &[
+                    json!({
+                        "acao": { "type": "string", "enum": ACOES_DESKTOP_D17 },
+                        "no": { "type": "string", "maxLength": 50 },
+                        "titulo": { "type": "string", "maxLength": 180 },
+                        "pedido": { "type": "string", "maxLength": 15000 },
+                        "comando": { "type": "string", "maxLength": 15000 },
+                        "categoria": { "type": "string", "enum": ["pesado", "leve"] },
+                        "timeoutSeg": { "type": "integer", "minimum": 10, "maximum": 7200 },
+                        "prioridadeBaixa": { "type": "boolean" },
+                        "dockerImagem": { "type": "string", "maxLength": 190 },
+                        "esperarSeg": { "type": "integer", "minimum": 0, "maximum": 120 },
+                        "tarefa": { "type": "integer", "minimum": 1 },
+                        "origem": { "type": "string", "maxLength": 500 },
+                        "extrair": { "type": "boolean" },
+                        "funcionario": { "type": "string", "maxLength": 60 },
+                        "modeloLocal": { "type": "string", "maxLength": 120 },
+                        "esforco": { "type": "string", "maxLength": 32 },
+                        "cwd": { "type": "string", "maxLength": 400 }
+                    }),
+                    json!({
+                        "entradas": {
+                            "type": "array",
+                            "maxItems": 20,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "origem": { "type": "string", "maxLength": 500 },
+                                    "destino": { "type": "string", "maxLength": 500 },
+                                    "extrair": { "type": "boolean" }
+                                },
+                                "required": ["origem"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "saidas": {
+                            "type": "array",
+                            "maxItems": 20,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "origem": { "type": "string", "maxLength": 500 },
+                                    "nome": { "type": "string", "maxLength": 200 }
+                                },
+                                "required": ["origem"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "sessaoId": { "type": "integer", "minimum": 1 },
+                        "sessaoLocalId": { "type": "integer", "minimum": 1 },
+                        "busca": { "type": "string", "maxLength": 120 },
+                        "limite": { "type": "integer", "minimum": 1, "maximum": 100 },
+                        "agente": { "type": "string", "maxLength": 50 },
+                        "operacao": { "type": "string", "enum": ["abrir", "fechar", "navegar", "snapshot", "clicar", "preencher", "tecla", "rolar", "print", "abas", "status", "sincronizar", "clonar_vps", "preparar", "enviar", "baixar", "estado", "capturar", "janelas", "focar", "abrir_app", "mover", "arrastar", "digitar", "area_transferencia"] },
+                        "alvo": { "type": "string", "maxLength": 4000 },
+                        "valor": { "type": "string", "maxLength": 4000 },
+                        "headless": { "type": "boolean" }
+                    }),
+                    json!({
+                        "largura": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                        "altura": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                        "max_largura": { "type": "integer", "minimum": 160, "maximum": 3840 },
+                        "qualidade": { "type": "integer", "minimum": 30, "maximum": 95 },
+                        "monitor": { "type": "string", "maxLength": 16 },
+                        "janela_ativa": { "type": "boolean" },
+                        "passos": { "type": "integer", "minimum": 2, "maximum": 60 },
+                        "hwnd": { "type": "integer" },
+                        "processo": { "type": "string", "maxLength": 120 },
+                        "app": { "type": "string", "maxLength": 500 },
+                        "argumentos": { "type": "string", "maxLength": 1000 },
+                        "modo": { "type": "string", "enum": ["ler", "escrever"] },
+                        "arquivo_saida": { "type": "string", "maxLength": 500 },
+                        "sem_base64": { "type": "boolean" }
+                    }),
+                    props_entrada_mouse_teclado(),
+                ],
+                &["acao"],
+                false,
+            ),
             false,
             false,
             false,
@@ -2317,6 +2416,73 @@ fn validar_args_desktop_d17(args: &Map<String, Value>) -> Result<String, Recusa>
                 return Err(Recusa::entrada_invalida(
                     "Passe \"pedido\" (1..15000 chars) ao chamar desktop com acao=\"executar\".",
                 ));
+            }
+        }
+        "tela" => {
+            let op = args
+                .get("operacao")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("estado");
+            if !OPERACOES_TELA_DESKTOP.contains(&op) {
+                return Err(Recusa::entrada_invalida(format!(
+                    "Operação de tela no desktop inválida: \"{op}\"."
+                )));
+            }
+            match op {
+                "digitar" => {
+                    let txt = args.get("texto").and_then(Value::as_str).unwrap_or("");
+                    if txt.is_empty() || txt.chars().count() > 16_000 {
+                        return Err(Recusa::entrada_invalida(
+                            "Passe \"texto\" (1..16000 chars) para desktop(acao=\"tela\", operacao=\"digitar\").",
+                        ));
+                    }
+                }
+                "tecla" => {
+                    let t = args
+                        .get("tecla")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if t.is_empty() {
+                        return Err(Recusa::entrada_invalida(
+                            "Passe \"tecla\" para desktop(acao=\"tela\", operacao=\"tecla\").",
+                        ));
+                    }
+                }
+                "abrir_app" => {
+                    let app = args
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if app.is_empty() {
+                        return Err(Recusa::entrada_invalida(
+                            "Passe \"app\" para desktop(acao=\"tela\", operacao=\"abrir_app\").",
+                        ));
+                    }
+                }
+                "mover" => {
+                    if args.get("x").and_then(Value::as_i64).is_none()
+                        || args.get("y").and_then(Value::as_i64).is_none()
+                    {
+                        return Err(Recusa::entrada_invalida(
+                            "Passe inteiros \"x\" e \"y\" para desktop(acao=\"tela\", operacao=\"mover\").",
+                        ));
+                    }
+                }
+                "arrastar" => {
+                    if args.get("x").and_then(Value::as_i64).is_none()
+                        || args.get("y").and_then(Value::as_i64).is_none()
+                        || args.get("para_x").and_then(Value::as_i64).is_none()
+                        || args.get("para_y").and_then(Value::as_i64).is_none()
+                    {
+                        return Err(Recusa::entrada_invalida(
+                            "Passe \"x\", \"y\", \"para_x\" e \"para_y\" para arrastar.",
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}

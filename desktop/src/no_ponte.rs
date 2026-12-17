@@ -77,6 +77,9 @@ fn dentro_de_raiz(candidato: &Path, raiz: &Path) -> bool {
     c.starts_with(&format!("{r}{sep}"))
 }
 
+/// Prefixo de comandos de controle visual/mouse/teclado executados sem `cwd` shell.
+pub const PREFIXO_COMANDO_TELA: &str = "pc_tela:";
+
 /// Valida uma tarefa remota contra o piso de id legado e a política `pastas_permitidas`.
 pub fn validar_tarefa_local(
     cfg: &ConfigPonteNo,
@@ -87,6 +90,17 @@ pub fn validar_tarefa_local(
     }
     let cwd_bruto = tarefa.cwd.trim();
     if cwd_bruto.is_empty() {
+        if tarefa
+            .comando
+            .trim_start()
+            .starts_with(PREFIXO_COMANDO_TELA)
+        {
+            return cfg
+                .pastas_permitidas
+                .first()
+                .cloned()
+                .ok_or(MotivoIgnorarTarefa::CwdVazio);
+        }
         return Err(MotivoIgnorarTarefa::CwdVazio);
     }
     let caminho = Path::new(cwd_bruto);
@@ -174,5 +188,29 @@ mod tests {
             comando: "cargo --version".to_owned(),
         };
         assert!(validar_tarefa_local(&cfg, &tarefa).is_ok());
+    }
+
+    #[test]
+    fn aceita_pc_tela_com_cwd_vazio_e_mantem_bloqueio_legado() {
+        let cfg = cfg_padrao();
+        let ok_tela = TarefaPendenteNo {
+            id: 950,
+            cwd: String::new(),
+            comando: "pc_tela:{\"operacao\":\"capturar\"}".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &ok_tela),
+            Ok(PathBuf::from("E:\\Nerd-ofertas-SO"))
+        );
+
+        let legado_tela = TarefaPendenteNo {
+            id: 864,
+            cwd: String::new(),
+            comando: "pc_tela:{\"operacao\":\"capturar\"}".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &legado_tela),
+            Err(MotivoIgnorarTarefa::LegadoProtegido)
+        );
     }
 }

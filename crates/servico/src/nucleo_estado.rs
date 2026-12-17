@@ -1202,7 +1202,8 @@ impl NucleoDominio {
         let vinculo_servidores: crate::servidores_rotas::VinculoSrv =
             Arc::new(std::sync::OnceLock::new());
         let vinculo_colab: crate::colab_rotas::VinculoSrv = Arc::new(std::sync::OnceLock::new());
-        let vinculo_proxies: crate::proxies_rotas::VinculoSrv = Arc::new(std::sync::OnceLock::new());
+        let vinculo_proxies: crate::proxies_rotas::VinculoSrv =
+            Arc::new(std::sync::OnceLock::new());
         // F3: `orq.*` dentro do script vai às mesmas ferramentas do MCP; o `ServidorMcp` nasce
         // mais abaixo e é ligado aqui depois (vínculo fraco, sem ciclo).
         let vinculo_mcp: crate::nucleo::codemode_host::VinculoMcp =
@@ -2417,6 +2418,71 @@ fn formatar_resposta_rodar(
     }
 }
 
+fn construir_comando_pc_tela(args: &Value) -> Result<(String, String), Recusa> {
+    let op = pegar_str(args, &["operacao"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("estado")
+        .to_owned();
+    let mut payload = serde_json::Map::new();
+    payload.insert("operacao".to_owned(), Value::String(op.clone()));
+    for k in [
+        "x",
+        "y",
+        "para_x",
+        "para_y",
+        "largura",
+        "altura",
+        "max_largura",
+        "qualidade",
+        "cliques",
+        "dx",
+        "dy",
+        "hwnd",
+        "limite",
+        "passos",
+    ] {
+        if let Some(v) = args.get(k).and_then(Value::as_i64) {
+            payload.insert(k.to_owned(), json!(v));
+        }
+    }
+    if let Some(mon) = args.get("monitor") {
+        if let Some(s) = mon.as_str().map(str::trim) {
+            if s.eq_ignore_ascii_case("todos") {
+                payload.insert("monitor".to_owned(), Value::String("todos".to_owned()));
+            } else if let Ok(idx) = s.parse::<i64>() {
+                payload.insert("monitor".to_owned(), json!(idx));
+            }
+        } else if let Some(idx) = mon.as_i64() {
+            payload.insert("monitor".to_owned(), json!(idx));
+        }
+    }
+    for k in ["janela_ativa", "duplo", "enviar", "sem_base64"] {
+        if let Some(v) = args.get(k).and_then(Value::as_bool) {
+            payload.insert(k.to_owned(), json!(v));
+        }
+    }
+    for k in [
+        "botao",
+        "texto",
+        "tecla",
+        "titulo",
+        "processo",
+        "app",
+        "argumentos",
+        "modo",
+        "arquivo_saida",
+        "cwd",
+    ] {
+        if let Some(v) = args.get(k).and_then(Value::as_str) {
+            payload.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+    }
+    let json_cmd = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao serializar comando pc_tela: {e}")))?;
+    Ok((op, format!("pc_tela:{json_cmd}")))
+}
+
 impl PortaDesktopMcp for PortaDesktopMcpReal {
     fn executar_acao<'a>(
         &'a self,
@@ -2714,6 +2780,65 @@ impl PortaDesktopMcp for PortaDesktopMcpReal {
                     let tar = aguardar_tarefa_desktop(&self.desktop, &ctx.email, tar, esperar_seg)
                         .await?;
                     Ok(serde_json::to_string(&tar).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "tela" => {
+                    let (op, comando) = construir_comando_pc_tela(&args)?;
+                    let esperar_seg = pegar_i64(&args, &["esperarSeg", "esperar_seg"])
+                        .unwrap_or(15)
+                        .clamp(0, 60) as u64;
+                    let req = PedidoProcessamento {
+                        no_id: pegar_i64(&args, &["noId", "no_id"]),
+                        no_slug: pegar_str(&args, &["no", "noSlug", "no_slug"])
+                            .map(ToOwned::to_owned),
+                        titulo: Some(
+                            pegar_str(&args, &["titulo"])
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("Controle PC: {op}")),
+                        ),
+                        comando,
+                        cwd: pegar_str(&args, &["cwd"]).unwrap_or("").to_owned(),
+                        categoria: "leve".to_owned(),
+                        timeout_seg: 30,
+                        prioridade_baixa: Some(false),
+                        docker_imagem: String::new(),
+                        entradas: Vec::new(),
+                        saidas: Vec::new(),
+                        env: None,
+                        rotina_id: None,
+                        rotina_chave: None,
+                        conversa_origem_id: (ctx.conversa_id > 0).then_some(ctx.conversa_id),
+                        exigir_online: true,
+                    };
+                    let tar = self
+                        .desktop
+                        .despachar_processamento(&ctx.email, Some(&ctx.usuario), "chat", req, t)
+                        .await?;
+                    let tar = aguardar_tarefa_desktop(&self.desktop, &ctx.email, tar, esperar_seg)
+                        .await?;
+                    if tar.estado == "concluida" {
+                        let parsed = serde_json::from_str::<Value>(&tar.resultado)
+                            .unwrap_or_else(|_| Value::String(tar.resultado.clone()));
+                        Ok(json!({
+                            "ok": true,
+                            "operacao": op,
+                            "tarefaId": tar.id,
+                            "noId": tar.no_id,
+                            "estado": tar.estado,
+                            "resultado": parsed,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(json!({
+                            "ok": false,
+                            "operacao": op,
+                            "tarefaId": tar.id,
+                            "noId": tar.no_id,
+                            "estado": tar.estado,
+                            "progresso": if tar.progresso.is_empty() { Value::Null } else { Value::String(tar.progresso) },
+                            "erro": if tar.erro.is_empty() { Value::Null } else { Value::String(tar.erro) },
+                        })
+                        .to_string())
+                    }
                 }
                 //  C1: ação sem execução ligada neste servidor é erro explícito; nunca um
                 // `ok` falso que faz o agente achar que fez.

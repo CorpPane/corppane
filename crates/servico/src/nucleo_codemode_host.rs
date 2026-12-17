@@ -82,9 +82,24 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "fiscal_subidas"
         }
-        ("computador", _) => "computador",
-        ("chrome", _) => "chrome",
-        ("desktop", _) => "desktop",
+        ("computador", m) => {
+            if m != "acao" {
+                args = com_acao(args);
+            }
+            "computador"
+        }
+        ("chrome", m) => {
+            if m != "acao" {
+                args = com_acao(args);
+            }
+            "chrome"
+        }
+        ("desktop", m) => {
+            if m != "acao" {
+                args = com_acao(args);
+            }
+            "desktop"
+        }
         ("colab", _) => {
             args = com_acao(args);
             "colab"

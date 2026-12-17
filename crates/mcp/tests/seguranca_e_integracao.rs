@@ -126,7 +126,7 @@ impl PortaDesktopMcp for DesktopMock {
 
 #[tokio::test]
 async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
-    assert_eq!(ACOES_DESKTOP_D17.len(), 10);
+    assert_eq!(ACOES_DESKTOP_D17.len(), 11);
     let srv = ServidorMcp::novo(
         ConfigMcp {
             exigir_validador_conversa: false,
@@ -157,6 +157,10 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         json!({ "acao": "sincronia", "operacao": "status" }),
         json!({ "acao": "sessoes" }),
         json!({ "acao": "ler_sessao", "sessaoId": 5 }),
+        json!({ "acao": "tela", "operacao": "capturar" }),
+        json!({ "acao": "tela", "operacao": "clicar", "x": 100, "y": 200 }),
+        json!({ "acao": "tela", "operacao": "digitar", "texto": "oi" }),
+        json!({ "acao": "tela", "operacao": "tecla", "tecla": "Ctrl+Shift+T" }),
     ];
 
     for (idx, args) in chamadas_validas.into_iter().enumerate() {
@@ -188,6 +192,9 @@ async fn d17_desktop_10_acoes_completas_e_validacao_estrita() {
         json!({ "acao": "rodar" }),
         json!({ "acao": "arquivos", "operacao": "apagar_tudo" }),
         json!({ "acao": "ler_sessao" }),
+        json!({ "acao": "tela", "operacao": "invalida" }),
+        json!({ "acao": "tela", "operacao": "digitar" }),
+        json!({ "acao": "tela", "operacao": "mover", "x": 10 }),
     ] {
         let resp = srv
             .atender(
