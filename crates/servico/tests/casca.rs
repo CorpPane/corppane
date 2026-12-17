@@ -3211,7 +3211,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/apps-ext.js",
-        "7ce09a22ccb3ae41387c83e0cbed2d3e15e5789a0aeb12a098629b754e5d971b",
+        "34b8d6fa85364be896f7db0ea9c1c6a894d2ec1fecfcfe9d75bdcfe648040aaa",
     ),
     (
         "ativos/js/lazy/apps-palco.js",
@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/mcp-externo.js",
-        "6229ab35df988ffa3111b7f0f6827a1c6101e523ce7f6ff33c5a5be045ed5418",
+        "021bac1743801a23991ea0b3fff52b8f520eac145a60e3ca92b96548c2b7559d",
     ),
     (
         "ativos/js/lazy/menuContexto.js",
@@ -3403,7 +3403,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-apps.js",
-        "0c8ced2ad785ccdab7eb4cb5af5d0287b91e3e7f4a1b9f9a25ef5c6034c7de15",
+        "9e88242cc40b050b19116096e5c358ee413349389e8d82cdc652d96f15a84139",
     ),
     (
         "ativos/js/lazy/n4t-borda.js",
@@ -3419,7 +3419,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "39040f255a974a07c17747ad5ea00afda324f1e14f3ec2b844907816d4beeffe",
+        "f353808c7a403a4a40d67fbc7d93e3f8980af560be4bd0d8d92d279c483de0df",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",
@@ -3431,7 +3431,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
-        "6690cbd3b4773e5daf7aee720cbda20ae0da6fa3f801a7e289907fdf922fe07f",
+        "796c6ff6f96118672afd25ff2cf8d60ab672915c3ee9fe9baa855e50c008e148",
     ),
     (
         "ativos/js/lazy/n4t-desafio.js",
@@ -3555,7 +3555,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "bce8698217d1d90fded3e017f6a81fb28e4151f6f92b7eeffab0c6a3ae034093",
+        "763603871f8f907eb41ee5735893299bccd93633a0034fa9bc0bf07b2b2ba4a3",
     ),
     (
         "ativos/js/multiAgente.js",

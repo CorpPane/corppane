@@ -475,8 +475,7 @@ export class PainelAtualizacoes {
           h('label.rotulo', 'Canal', segmentos('Canal de atualização', [['estavel', 'Estável'], ['previa', 'Prévia']], txt(d.canal, 'estavel'), (v) => (admin ? this.verificar(v).then(() => true) : false), 'canal')),
           lista(d.mudancas).length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', lista(d.mudancas).slice(0, 60).map((m) => h('li', seguro(m))))) : null,
           admin ? h('div.acoes',
-            // Aplicar e voltar versão (`atualizacao_*`) não têm consumidor no núcleo novo: fora de onda (ROTAS §1).
-            novo && !emCurso ? botaoForaDeOnda(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', acao: 'aplicar-atualizacao', nome: 'atualizacao_aplicar' }) : null,
+            novo && !emCurso ? botao(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', 'data-acao': 'aplicar-atualizacao' }, () => this.aplicar(disp)) : null,
             d.anterior_integra && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
         emCurso ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualização em andamento' },
           h('h2', 'Atualizando'),
@@ -497,6 +496,14 @@ export class PainelAtualizacoes {
 
   async verificar(canal) {
     try { await mudar('POST', `${C}/atualizacoes/verificar`, { canal: canal || undefined }); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+  }
+
+  async aplicar(versao) {
+    try {
+      const { dados } = await mudar('POST', `${C}/atualizacoes/aplicar`, versao ? { versao: String(versao) } : {});
+      avisar(txt(dados && (dados.detalhe || dados.instrucao), 'Solicitação de atualização registrada.'));
+      this.rec.carregar(true);
+    } catch (e) { avisar(textoErro(e), true); }
   }
 }
 

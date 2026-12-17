@@ -846,8 +846,7 @@ macro_rules! arquivo_migracao_habilitar_gemini_nucleo {
 }
 /// Versão (`user_version`) da liberação Gemini em `nucleo.db`.
 pub const VERSAO_MIGRACAO_HABILITAR_GEMINI_NUCLEO: u32 = 111;
-pub const NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO: &str =
-    arquivo_migracao_habilitar_gemini_nucleo!();
+pub const NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO: &str = arquivo_migracao_habilitar_gemini_nucleo!();
 pub const SQL_NUCLEO_HABILITAR_GEMINI: &str = include_str!(concat!(
     "../migracoes/nucleo/",
     arquivo_migracao_habilitar_gemini_nucleo!()
@@ -882,7 +881,22 @@ pub const SQL_NUCLEO_CONTAS_IDENTIFICACAO: &str = include_str!(concat!(
     arquivo_migracao_contas_identificacao_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO;
+// Ampliação dos provedores de cofres externos (`lastpass` e `bitwarden`) em `cofres_externos`.
+macro_rules! arquivo_migracao_cofres_provedores_nucleo {
+    () => {
+        "114-cofres-externos-provedores.sql"
+    };
+}
+/// Versão (`user_version`) da ampliação de provedores em `cofres_externos` (`nucleo.db`).
+pub const VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO: u32 = 114;
+pub const NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO: &str =
+    arquivo_migracao_cofres_provedores_nucleo!();
+pub const SQL_NUCLEO_COFRES_PROVEDORES: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_cofres_provedores_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1200,6 +1214,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
         nome: NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
         sql: SQL_NUCLEO_CONTAS_IDENTIFICACAO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
+        nome: NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
+        sql: SQL_NUCLEO_COFRES_PROVEDORES,
     },
 ];
 
@@ -1560,6 +1579,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         tipo: "table",
         nome: "agentes_contas",
         trecho: Some("identificacao TEXT"),
+    },
+    // Provedores LastPass e Bitwarden no CHECK de `cofres_externos` (114).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
+        tipo: "table",
+        nome: "cofres_externos",
+        trecho: Some("'bitwarden'"),
     },
 ];
 

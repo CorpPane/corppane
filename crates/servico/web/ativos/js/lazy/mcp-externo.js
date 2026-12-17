@@ -21,7 +21,7 @@ const ESCOPOS_ORDEM = [
   ['conhecimento', 'Conhecimento', 'Salvar e editar no Drive, Wiki e Memórias'],
   ['entregas', 'Entregas', 'Declarar entregas, registrar subidas e cobrar'],
   ['agenda', 'Agenda', 'Agendar mensagens, propor rotinas e ideias'],
-  ['execucao', 'Execução (Nível 3)', 'Shell, desktop, navegador, Colab, código e conectores diretos'],
+  ['execucao', 'Execução (Nível 3)', 'Shell, orq_desktop, orq_chrome, orq_muse, orq_proxies, orq_nuvem, Colab, código e conectores diretos'],
 ];
 
 const CHAVES_ESCOPO = ESCOPOS_ORDEM.map(([k]) => k);
@@ -93,6 +93,7 @@ export class PainelMcpExterno {
       h('div.acoes',
         botao('Copiar endpoint', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-endpoint-mcp' }, () => copiarTexto(url, avisar)),
       ),
+      h('p.apoio', 'Ferramentas externas liberadas conforme escopos: ', h('code', 'orq_muse'), ' (Meta Muse AI), ', h('code', 'orq_chrome'), ', ', h('code', 'orq_proxies'), ', ', h('code', 'orq_nuvem'), ' e ', h('code', 'orq_desktop'), '.'),
       h('p.apoio', 'Copiar configuração pronta (substitua o token após gerar):'),
       botoesCopiaClientes(url),
     );
@@ -171,7 +172,7 @@ export class PainelMcpExterno {
     const avisoExecucao = h(
       'p.alerta',
       { role: 'alert', hidden: true, 'data-aviso-execucao': '' },
-      'Atenção: o escopo execucao libera shell, desktop, navegador, Colab, código e conectores diretos para agentes externos e exige confirmação Nível 3 de administrador.',
+      'Atenção: o escopo execucao libera shell, orq_desktop, orq_chrome, orq_muse, orq_proxies, orq_nuvem, Colab, código e conectores diretos para agentes externos e exige confirmação Nível 3 de administrador.',
     );
 
     const checks = ESCOPOS_ORDEM.map(([chave, rotulo, desc]) => {

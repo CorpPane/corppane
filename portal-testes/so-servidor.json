@@ -294,6 +294,10 @@
       "dono": "c4_apps"
     },
     {
+      "op": "GET /api/v1/biblioteca",
+      "dono": "c4_apps"
+    },
+    {
       "op": "GET /api/v1/publicados",
       "dono": "c4_apps"
     },
@@ -467,6 +471,10 @@
     },
     {
       "op": "PUT /api/v1/conexoes/cofres/{id}/acessos",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/cofres/{id}/credencial",
       "dono": "c5_cofres"
     },
     {
@@ -851,6 +859,10 @@
     },
     {
       "op": "GET /api/v1/config/instalacao",
+      "dono": "c8_instalacao"
+    },
+    {
+      "op": "POST /api/v1/config/atualizacoes/aplicar",
       "dono": "c8_instalacao"
     },
     {

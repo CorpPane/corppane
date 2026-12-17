@@ -539,24 +539,24 @@ async fn cofres_testar_criar_e_externo_sem_gravar() {
     )
     .await;
     assert_eq!(r.status, 403);
-    // Cofre do time: membro 403; administrador 501 (o teste externo não roda aqui).
+    // Cofre do time: membro 403; administrador recebe status estruturado do teste (200).
     let testar_time = format!("/api/v1/conexoes/cofres/{}/testar", cofre_time.id);
     let r = pedir(p, "POST", &testar_time, &mutar(TOK_BOB), None).await;
     assert_eq!(r.status, 403, "{}", texto(&r));
     let r = pedir(p, "POST", &testar_time, &mutar(TOK_ADM), None).await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
-    assert!(
-        r.json()["erro"]["detalhes"]["motivo"]
-            .as_str()
-            .unwrap()
-            .starts_with("cofre_externo")
-    );
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(r.json()["provedor"], "onepassword");
+    assert_eq!(r.json()["cli"], "op");
+    assert!(matches!(
+        r.json()["resultado"].as_str(),
+        Some("ok" | "erro")
+    ));
     sem_segredo(&r);
 
     let contar = |r: &Resp| ids_em(&r.json(), "cofres").len();
     let antes = contar(&pedir(p, "GET", "/api/v1/conexoes/cofres", &ler(TOK_ADM), None).await);
 
-    // Criar cofre externo: 501 sem gravar e sem eco da credencial.
+    // Criar cofre externo sem `desafio_id`: exige Nível 3 (403), sem gravar e sem eco da credencial.
     let externo = json!({ "nome": "novo-1password", "provedor": "onepassword", "escopo": "time",
         "credencial": CRED_NOVA })
     .to_string();
@@ -569,12 +569,49 @@ async fn cofres_testar_criar_e_externo_sem_gravar() {
         Some(&externo),
     )
     .await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
-    assert_eq!(
-        r.json()["erro"]["detalhes"]["prova_exigida"],
-        "nivel3_admin"
-    );
+    assert_eq!(r.status, 403, "{}", texto(&r));
+    assert_eq!(r.codigo(), "auth.nivel3_obrigatorio");
     sem_segredo(&r);
+
+    // Com Nível 3 confirmado, cria cofres externos (onepassword, lastpass, bitwarden) sem eco.
+    for (i, (nome, prov)) in [
+        ("novo-1password", "onepassword"),
+        ("cofre-lastpass", "lastpass"),
+        ("cofre-bitwarden", "bitwarden"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let alvo_ext = json!({
+            "nome": *nome,
+            "provedor": *prov,
+            "escopo": "time",
+            "lista_acesso": [],
+        });
+        let des = n3_adm(&env, "conexoes.cofres.criar", &alvo_ext).await;
+        let corpo_ext = json!({
+            "nome": *nome,
+            "provedor": *prov,
+            "escopo": "time",
+            "credencial": CRED_NOVA,
+            "desafio_id": des,
+        })
+        .to_string();
+        let r = pedir(
+            p,
+            "POST",
+            rota,
+            &mutar_idem(TOK_ADM, &format!("k-c1-ok-{i}")),
+            Some(&corpo_ext),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", texto(&r));
+        assert_eq!(r.json()["cofre"]["provedor"], *prov);
+        sem_segredo(&r);
+    }
+    let depois_ext = contar(&pedir(p, "GET", "/api/v1/conexoes/cofres", &ler(TOK_ADM), None).await);
+    assert_eq!(depois_ext, antes + 3);
+    let antes = depois_ext;
     // Membro criando cofre do time: 403, sem eco.
     let r = pedir(
         p,
@@ -679,8 +716,8 @@ async fn cofres_testar_criar_e_externo_sem_gravar() {
     assert_eq!(r.status, 403, "{}", texto(&r));
     assert_eq!(r.codigo(), "auth.nivel3_obrigatorio");
 
-    // Credencial: cofre local não tem (400); externo vai a 501 sem eco.
-    let cred = json!({ "credencial": CRED_NOVA, "etag_base": "\"x\"" }).to_string();
+    // Credencial: cofre local não tem (400); externo exige Nível 3 (403) e rotaciona com prova (200).
+    let cred = json!({ "credencial": CRED_NOVA, "etag_base": cofre_time.etag }).to_string();
     let r = pedir(
         p,
         "PUT",
@@ -699,7 +736,32 @@ async fn cofres_testar_criar_e_externo_sem_gravar() {
         Some(&cred),
     )
     .await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
+    assert_eq!(r.status, 403, "{}", texto(&r));
+    assert_eq!(r.codigo(), "auth.nivel3_obrigatorio");
+    sem_segredo(&r);
+
+    let des_cred = n3_adm(
+        &env,
+        "conexoes.cofres.credencial",
+        &json!({ "cofre_id": cofre_time.id }),
+    )
+    .await;
+    let cred_ok = json!({
+        "credencial": CRED_NOVA,
+        "etag_base": cofre_time.etag,
+        "desafio_id": des_cred,
+    })
+    .to_string();
+    let r = pedir(
+        p,
+        "PUT",
+        &format!("/api/v1/conexoes/cofres/{}/credencial", cofre_time.id),
+        &mutar_idem(TOK_ADM, "k-r3"),
+        Some(&cred_ok),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_ne!(r.json()["cofre"]["etag"], cofre_time.etag);
     sem_segredo(&r);
 }
 

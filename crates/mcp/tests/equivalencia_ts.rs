@@ -614,7 +614,7 @@ async fn mcp_jsonrpc_ciclo_26_ferramentas_e_integracao_chrome_real() {
         .await;
     assert_eq!(ping.status, 200);
 
-    // tools/list -> 26 ferramentas
+    // tools/list -> 26 ferramentas + muse (chrome ligado)
     let list = srv
         .atender(
             &ctx,
@@ -626,7 +626,7 @@ async fn mcp_jsonrpc_ciclo_26_ferramentas_e_integracao_chrome_real() {
             .as_array()
             .unwrap()
             .len(),
-        26
+        27
     );
 
     // tools/call -> chrome(acao="estado") bate no ServicoChrome real!

@@ -14,6 +14,8 @@
 mod atualizador;
 mod ipc_comandos;
 mod janela;
+#[allow(dead_code)]
+mod no_ponte;
 
 use std::process::ExitCode;
 

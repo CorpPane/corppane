@@ -2787,8 +2787,7 @@ pub(crate) async fn enviar_na_sessao(
     // `ferramentas::emitir` recusa com `sem abertura em voo` (`ferramentas.credencial_indisponivel`).
     // Não altera `"fechada"` e não limpa `"erro"` em replay idempotente (BF-06).
     let retomada_de_erro =
-        preparar_retomada_erro(srv, &a.pessoa, c, "sessao.enviar", &sess, &dados)
-            .map_err(caixa)?;
+        preparar_retomada_erro(srv, &a.pessoa, c, "sessao.enviar", &sess, &dados).map_err(caixa)?;
     let mut v = match finalizar_retomada_erro(
         srv,
         s,

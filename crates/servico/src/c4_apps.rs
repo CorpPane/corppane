@@ -219,10 +219,14 @@ use crate::nucleo::NucleoDominio;
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, comandos, util};
 
+const MAX_ICONE_APP_BYTES: usize = 256 * 1024;
+const BIBLIOTECA_JSON_EMBUTIDA: &str = include_str!("../../../catalogo/biblioteca.json");
+
 /// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco I-2d de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/apps/manifestos"),
     ("GET", "/api/v1/apps/{app}"),
+    ("GET", "/api/v1/apps/{app}/icone"),
     ("DELETE", "/api/v1/apps/{app}"),
     ("POST", "/api/v1/apps/{app}/publicar"),
     ("POST", "/api/v1/apps/{app}/parar"),
@@ -237,6 +241,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/apps/atalhos"),
     ("PATCH", "/api/v1/apps/atalhos/{id}"),
     ("DELETE", "/api/v1/apps/atalhos/{id}"),
+    ("GET", "/api/v1/biblioteca"),
     ("GET", "/api/v1/publicados"),
     ("POST", "/api/v1/publicados"),
     ("PATCH", "/api/v1/publicados/{slug}"),
@@ -258,6 +263,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
     Router::new()
         .route("/api/v1/apps/manifestos", get(listar_manifestos))
         .route("/api/v1/apps/{app}", get(obter_app).delete(apagar_app))
+        .route("/api/v1/apps/{app}/icone", get(obter_icone_app))
         .route("/api/v1/apps/{app}/publicar", post(publicar_app))
         .route("/api/v1/apps/{app}/parar", post(parar_app))
         .route(
@@ -283,6 +289,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/apps/atalhos/{id}",
             patch(alterar_atalho).delete(remover_atalho),
         )
+        .route("/api/v1/biblioteca", get(listar_biblioteca))
         .route(
             "/api/v1/publicados",
             get(listar_publicados).post(criar_publicado),
@@ -926,6 +933,247 @@ async fn obter_app(
             "origem": "manual",
             "papel_app": papel_app,
             "palco_liberado": false,
+        }),
+    ))
+}
+
+fn validar_rel_icone_app(bruto: &str) -> Option<String> {
+    let limpa = bruto.trim().trim_start_matches("./").trim_matches('/');
+    if limpa.is_empty() || limpa.len() > 240 || limpa.contains('\\') {
+        return None;
+    }
+    if limpa
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(limpa.to_owned())
+}
+
+fn tipo_midia_icone(caminho_rel: &str, bytes: &[u8]) -> &'static str {
+    let lower = caminho_rel.to_ascii_lowercase();
+    if lower.ends_with(".svg") || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        "image/svg+xml; charset=utf-8"
+    } else if lower.ends_with(".png") || bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn ler_icone_confinado_sync(
+    raiz_area: &Path,
+    pasta_rel: &str,
+    candidatos: &[String],
+) -> Result<Option<(String, Vec<u8>)>, ErroApi> {
+    let raiz_real = match std::fs::canonicalize(raiz_area) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ErroApi::interno(&format!("c4 icone raiz: {e}"))),
+    };
+    if crate::config::caminho_raiz_proibido(&raiz_real) {
+        return Err(ErroApi::proibido(
+            "Raiz da área recusada pela política de segurança.",
+        ));
+    }
+    #[cfg(unix)]
+    let raiz_fd = openat(
+        CWD,
+        &raiz_real,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| ErroApi::interno(&format!("c4 abrir raiz icone: {e}")))?;
+
+    for cand in candidatos {
+        let rel = if cand.starts_with(&format!("{pasta_rel}/")) {
+            cand.clone()
+        } else {
+            format!("{pasta_rel}/{cand}")
+        };
+        #[cfg(unix)]
+        let arq_opt = match openat2_confinado(
+            &raiz_fd,
+            &rel,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            RESOLVE_CONFINADO_APP,
+        ) {
+            Ok(fd) => Some(std::fs::File::from(fd)),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => None,
+            Err(_) => None,
+        };
+        #[cfg(not(unix))]
+        let arq_opt = std::fs::File::open(raiz_real.join(&rel)).ok();
+        let Some(arq) = arq_opt else {
+            continue;
+        };
+        let Ok(meta) = arq.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let limite = u64::try_from(MAX_ICONE_APP_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+        if arq.take(limite).read_to_end(&mut buf).is_err()
+            || buf.is_empty()
+            || buf.len() > MAX_ICONE_APP_BYTES
+        {
+            continue;
+        }
+        return Ok(Some((rel, buf)));
+    }
+    Ok(None)
+}
+
+async fn obter_icone_app(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    AxumPath(app): AxumPath<String>,
+) -> Result<Response, ErroApi> {
+    let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+    let slug = exigir_slug(&app)?;
+    match nucleo
+        .c4
+        .resolver_acesso_app_efetivo(&slug, &ator.pessoa)
+        .await
+    {
+        Ok(_) => {}
+        Err(e)
+            if !ator.admin()
+                && matches!(e.status, 403 | 404)
+                && e.codigo != ERRO_ACESSO_SOMENTE_APPS =>
+        {
+            return Err(app_nao_encontrado());
+        }
+        Err(e) => return Err(erro_c4(e)),
+    }
+    let Some(a) = nucleo.c4.obter_app(&slug).await.map_err(erro_c4)? else {
+        return Err(ErroApi::nao_encontrado(
+            "Ícone não encontrado para este app.",
+        ));
+    };
+    let Some(area_id) = a.area_id.as_deref() else {
+        return Err(ErroApi::nao_encontrado(
+            "Ícone não encontrado para este app.",
+        ));
+    };
+    let Some(raiz) = nucleo.areas_srv.caminho_area_sync(area_id) else {
+        return Err(ErroApi::nao_encontrado(
+            "Ícone não encontrado para este app.",
+        ));
+    };
+    let pasta_rel = validar_pasta_rel_app(&a.pasta_rel)?;
+    let mut candidatos = Vec::new();
+    if let Some(rel) = a.icone_rel.as_deref().and_then(validar_rel_icone_app) {
+        candidatos.push(rel);
+    }
+    for padrao in [
+        "icone.svg",
+        "icon.svg",
+        "icone.png",
+        "icon.png",
+        "favicon.svg",
+    ] {
+        candidatos.push(padrao.to_owned());
+    }
+    let achado = tokio::task::spawn_blocking(move || {
+        ler_icone_confinado_sync(Path::new(&raiz), &pasta_rel, &candidatos)
+    })
+    .await
+    .map_err(|_| ErroApi::interno("c4 tarefa de ícone interrompida"))??;
+    let Some((rel, bytes)) = achado else {
+        return Err(ErroApi::nao_encontrado(
+            "Ícone não encontrado para este app.",
+        ));
+    };
+    let ct = HeaderValue::from_static(tipo_midia_icone(&rel, &bytes));
+    let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn listar_biblioteca(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+) -> Result<Response, ErroApi> {
+    let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+    if eh_so_apps(nucleo, &ator.pessoa).await? {
+        return Err(somente_apps());
+    }
+    let catalogo: Value = serde_json::from_str(BIBLIOTECA_JSON_EMBUTIDA)
+        .map_err(|_| ErroApi::interno("biblioteca.json inválido"))?;
+    let versao_catalogo = catalogo
+        .get("versao_catalogo")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let nota = catalogo
+        .get("nota")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let mut slugs_instalados: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT slug FROM apps_hospedados")
+            .fetch_all(nucleo.c4.nucleo())
+            .await
+            .map_err(|e| erro_sqlx("listar apps instalados", e))?
+            .into_iter()
+            .collect();
+    let manuais: Vec<String> = sqlx::query_scalar("SELECT slug FROM apps_manuais WHERE ativo = 1")
+        .fetch_all(nucleo.c4.nucleo())
+        .await
+        .map_err(|e| erro_sqlx("listar apps manuais", e))?;
+    slugs_instalados.extend(manuais);
+
+    let mut itens = Vec::new();
+    let mut apps = Vec::new();
+    let mut plugins = Vec::new();
+    if let Some(arr) = catalogo.get("itens").and_then(Value::as_array) {
+        for item in arr {
+            let Some(mut obj) = item.as_object().cloned() else {
+                continue;
+            };
+            let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            let slug = obj
+                .get("pasta_sugerida")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or(id);
+            let instalado = slugs_instalados.contains(id) || slugs_instalados.contains(slug);
+            obj.insert("instalado".to_owned(), Value::Bool(instalado));
+            let eh_plugin = obj.get("tipo").and_then(Value::as_str) == Some("plugin");
+            let v = Value::Object(obj);
+            if eh_plugin {
+                plugins.push(v.clone());
+            } else {
+                apps.push(v.clone());
+            }
+            itens.push(v);
+        }
+    }
+    Ok(json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "versao_catalogo": versao_catalogo,
+            "nota": nota,
+            "apps": apps,
+            "plugins": plugins,
+            "itens": itens,
+            "total": apps.len() + plugins.len(),
         }),
     ))
 }

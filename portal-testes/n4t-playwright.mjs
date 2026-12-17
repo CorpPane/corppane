@@ -218,7 +218,6 @@ async function principal() {
     rede_porta_abrir: 'Depende do ajudante do sistema, que não está ligado neste servidor.', rede_porta_remover: 'Depende do ajudante do sistema, que não está ligado neste servidor.', rede_banda_classes: 'Depende do ajudante do sistema, que não está ligado neste servidor.',
     instalacao_restaurar: 'Restaurar depende do serviço de cópias, que não está ligado neste servidor.',
     instalacao_exportar: 'Em breve.', instalacao_apagar: 'Em breve.', chave_revogar_agente: 'Em breve.',
-    cofre_sincronizar: 'Em breve.', cofre_proton_pass: 'Em breve.', cofre_onepassword: 'Em breve.',
     // Página (cópia e ao vivo) abre de verdade; o Abrir link desligado que sobra é o de programa/serviço.
     publicado_abrir: 'Programa e serviço dependem do ajudante do sistema, que não está ligado neste servidor.',
     rede_fechar_exposicao: 'Depende do ajudante do sistema, que não está ligado neste servidor.',
@@ -593,11 +592,16 @@ async function principal() {
     const pd = ultimo(obs, /conexoes\/chaves\/ch_4Kd8time0001$/, 'DELETE');
     v.ok(pd && Object.keys(pd.corpo).join() === 'desafio_id', 'DELETE /conexoes/chaves/{id} só com desafio_id');
     v.ok(!mundo.chaves.some((x) => x.id === 'ch_4Kd8time0001'), 'mundo apagou pela prova de escopo time (Nível 3, alvo { chave_id })');
-    await foraDeOnda(v, page, obs, 'cofre_sincronizar');
+    await page.locator('[data-acao="testar-cofre"]').first().click();
+    await esperar(300);
+    const pt = ultimo(obs, /\/api\/v1\/conexoes\/cofres\/[^/]+\/testar$/, 'POST');
+    v.ok(!!pt, 'POST /conexoes/cofres/{id}/testar executado');
     await page.locator('[data-acao="conectar-cofre"]').click();
     const dc = page.locator('dialog[open]').last();
     await dc.locator('input[aria-label="Nome do cofre"]').fill('  Projetos  ');
-    await foraDeOnda(v, page, obs, 'cofre_proton_pass', dc);
+    for (const ac of ['cofre-proton-pass', 'cofre-onepassword', 'cofre-lastpass', 'cofre-bitwarden']) {
+      v.ok(await dc.locator(`[data-acao="${ac}"]`).isEnabled(), `${ac} habilitado`);
+    }
     await dc.locator('[data-acao="dialogo-ok"]').click();
     await confirmarDesafio(page);
     await esperar(400);
@@ -912,7 +916,10 @@ async function principal() {
     v.ok(/Ainda não disponível no núcleo novo\./.test(await page.locator('section[aria-label="Modo"]').innerText()), 'motivo da troca de modo');
     for (const n of ['instalacao_endereco', 'instalacao_restaurar', 'instalacao_copia_agora', 'instalacao_exportar', 'instalacao_apagar']) await foraDeOnda(v, page, obs, n);
     await ir(page, '/config/atualizacoes', '[data-acao="aplicar-atualizacao"]');
-    await foraDeOnda(v, page, obs, 'atualizacao_aplicar');
+    v.ok(await page.locator('[data-acao="aplicar-atualizacao"]').isEnabled(), 'aplicar-atualizacao habilitado');
+    await page.locator('[data-acao="aplicar-atualizacao"]').click();
+    await esperar(300);
+    v.ok(!!ultimo(obs, /\/api\/v1\/config\/atualizacoes\/aplicar$/, 'POST'), 'POST /config/atualizacoes/aplicar executado');
     await foraDeOnda(v, page, obs, 'atualizacao_voltar');
     await fetch(`${alvoIp}/_sim/evento`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: 'atualizacao.etapa', global: true, dados: { etapa: 'copia', estado: 'andando', pct: 40 } }) });
     await page.waitForFunction(() => document.querySelector('[data-etapa="copia"] progress')?.value === 40, null, { timeout: 8000 });
@@ -1144,7 +1151,7 @@ async function principal() {
   // TW-40: responsividade, CSP, alvos e prints em 360/390/1440, claro e escuro
   // =========================================================================================
   const ROTAS = [
-    ['apps-internos', '/apps/internos'], ['apps-publicados', '/apps/publicados'], ['apps-habilidades', '/apps/habilidades'],
+    ['apps-internos', '/apps/internos'], ['apps-publicados', '/apps/publicados'], ['apps-habilidades', '/apps/habilidades'], ['apps-biblioteca', '/apps/biblioteca'],
     ['conexoes-conectores', '/conexoes/conectores'], ['conexoes-integracoes', '/conexoes/integracoes'], ['conexoes-navegadores', '/conexoes/navegadores'], ['conexoes-chaves', '/conexoes/chaves'],
     ['conexoes-rede', '/conexoes/maquinas/no-estacao/rede'],
     ['config-agentes', '/config/agentes'], ['config-pessoas', '/config/pessoas'], ['config-avisos', '/config/avisos'], ['config-trabalho', '/config/trabalho'],

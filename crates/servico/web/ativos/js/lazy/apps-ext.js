@@ -1,19 +1,25 @@
-// Vista Apps (W-60.3, W-62..W-64): exatamente 3 sub-vistas, Apps (/apps/internos),
-// Publicados (/apps/publicados) e Habilidades (/apps/habilidades), sem loja externa.
+// Vista Apps (W-60.3, W-62..W-64): Apps (/apps/internos), Publicados (/apps/publicados),
+// Habilidades (/apps/habilidades) e Biblioteca (/apps/biblioteca).
 // Abertura de app em aba isolada segue EM-T6/PS-C5 via callback aoAbrirApp do gerenciador de abas.
 
 import { h, limpar } from '../dom.js';
 import { estado, ouvir, vistaVisivel } from '../estado.js';
-import { PainelAppsInternos, PainelPublicados, PainelHabilidades } from './n4t-apps.js';
+import { PainelAppsInternos, PainelPublicados, PainelHabilidades, PainelBiblioteca } from './n4t-apps.js';
 
 export const SUBVISTAS_APPS = [
   ['apps', 'Apps'],
   ['publicados', 'Publicados'],
   ['habilidades', 'Habilidades'],
+  ['biblioteca', 'Biblioteca'],
 ];
 
 /** Caminho canônico de cada sub-vista (W-62..W-64). */
-export const ROTA_SUBVISTA_APPS = { apps: '/apps/internos', publicados: '/apps/publicados', habilidades: '/apps/habilidades' };
+export const ROTA_SUBVISTA_APPS = {
+  apps: '/apps/internos',
+  publicados: '/apps/publicados',
+  habilidades: '/apps/habilidades',
+  biblioteca: '/apps/biblioteca',
+};
 
 export class VistaApps {
   constructor(raiz, { aoAbrirApp, aoNovoPedido, aoAbrirPasta, aoRecarregarApps } = {}) {
@@ -25,6 +31,7 @@ export class VistaApps {
     this.internos = new PainelAppsInternos({ aoAbrirApp, aoNovoPedido, aoMudar: () => { if (aoRecarregarApps) aoRecarregarApps(); else redesenhar(); } });
     this.publicados = new PainelPublicados({ aoMudar: redesenhar, aoAbrirPasta });
     this.habilidades = new PainelHabilidades({ aoMudar: redesenhar, aoNovoPedido });
+    this.biblioteca = new PainelBiblioteca({ aoMudar: redesenhar, aoNovoPedido });
 
     const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Apps' },
       SUBVISTAS_APPS.map(([id, rot]) => {
@@ -51,12 +58,14 @@ export class VistaApps {
     ouvir('area-trocada', () => {
       this.publicados.zerar();
       this.habilidades.zerar();
+      this.biblioteca.zerar();
       redesenhar();
     });
     // W-95: sair / 401 apaga o que estava desenhado.
     ouvir('estado-limpo', () => {
       this.publicados.zerar();
       this.habilidades.zerar();
+      this.biblioteca.zerar();
       limpar(this.corpo);
     });
     ouvir('n4t-evento', (ev) => {
@@ -82,7 +91,13 @@ export class VistaApps {
 
   render() {
     if (!vistaVisivel(this.raiz)) return;
-    const painel = this.subvista === 'publicados' ? this.publicados : this.subvista === 'habilidades' ? this.habilidades : this.internos;
+    const painel = this.subvista === 'publicados'
+      ? this.publicados
+      : this.subvista === 'habilidades'
+        ? this.habilidades
+        : this.subvista === 'biblioteca'
+          ? this.biblioteca
+          : this.internos;
     limpar(this.corpo, painel.render());
   }
 }

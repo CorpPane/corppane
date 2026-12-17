@@ -27,7 +27,7 @@ use nucleo_fundacao::Recusa;
 use nucleo_fundacao::topicos::{
     TOPICO_DA_FERRAMENTA, TOPICOS, com_topico_com_prefixo, onde_ficam, regras_embutidas,
 };
-use nucleo_navegadores::chrome::{ACOES_CHROME, ServicoChrome};
+use nucleo_navegadores::chrome::{ACOES_CHROME, OPERACOES_MUSE, ServicoChrome};
 use nucleo_navegadores::nuvem::{
     EntradaAbrirNavegador, EntradaCriarTarefa, ServicoNuvem, remover_tag_ponto_fixo,
 };
@@ -746,6 +746,42 @@ pub fn catalogo_ferramentas_shell_rapido(prefixo: &str) -> Vec<DefinicaoFerramen
             false,
         ),
     ]
+}
+
+/// Nome canônico da ferramenta dedicada à Meta Muse AI (`orq_muse`), fora das 26 e fora
+/// de `FERRAMENTAS_SO_NO_CODIGO`: aparece em `tools/list` quando `ServicosMcp::chrome` está ligado.
+pub const FERRAMENTAS_MUSE: [&str; 1] = ["muse"];
+
+/// Catálogo estrito da ferramenta `muse` (`orq_muse`), esquema plano sem `anyOf`/`oneOf`.
+pub fn catalogo_ferramentas_muse(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    vec![def_tool(
+        prefixo,
+        "muse",
+        "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada da pessoa, com atalho direto para as 14 operações (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).",
+        json!({
+            "type": "object",
+            "properties": {
+                "operacao": { "type": "string", "enum": OPERACOES_MUSE },
+                "sessao": { "type": "string", "maxLength": 80 },
+                "conversa_id": { "type": "string", "maxLength": 120 },
+                "titulo": { "type": "string", "maxLength": 200 },
+                "texto": { "type": "string", "maxLength": 16000 },
+                "indice": { "type": "integer", "minimum": 0, "maximum": 64 },
+                "limite": { "type": "integer", "minimum": 1, "maximum": 60 },
+                "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 25000 },
+                "atualizar_cota": { "type": "boolean" },
+                "observar_nao_lida": { "type": "boolean" },
+                "expandir_pendente": { "type": "boolean" },
+                "sempre_permitir": { "type": "boolean" },
+                "ativa": { "type": "boolean" }
+            },
+            "required": ["operacao"],
+            "additionalProperties": true
+        }),
+        false,
+        false,
+        false,
+    )]
 }
 
 /// Nomes canônicos das ferramentas de Ideias, Rotinas Prontas e Brainstorming,
@@ -2324,6 +2360,9 @@ impl ServidorMcp {
         if self.servicos.proxies.is_some() {
             v.extend(catalogo_ferramentas_proxies(&self.cfg.prefixo_ferramenta));
         }
+        if self.servicos.chrome.is_some() {
+            v.extend(catalogo_ferramentas_muse(&self.cfg.prefixo_ferramenta));
+        }
         if self.cfg.regras_embutidas {
             v.extend(catalogo_ferramentas_regras(&self.cfg.prefixo_ferramenta));
         }
@@ -2741,6 +2780,35 @@ impl ServidorMcp {
             return Ok(mascarar_segredos_mcp(&saida));
         }
 
+        if FERRAMENTAS_MUSE.contains(&nome_canonico) {
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            let Some(ref chr) = self.servicos.chrome else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let mut params = args_obj.clone();
+            params.insert("acao".to_owned(), Value::String("muse".to_owned()));
+            let pessoa = ctx.pessoa_chat();
+            let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+            let resp = chr
+                .chamar_acao(
+                    &pessoa,
+                    "muse",
+                    Value::Object(params),
+                    sessao_alvo,
+                    Some(ctx.conversa_id),
+                    None,
+                )
+                .await?;
+            if let Some(cercado) = resp.texto_cercado {
+                return Ok(cercado);
+            }
+            return Ok(serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned()));
+        }
+
         if FERRAMENTAS_COLAB.contains(&nome_canonico) {
             let Some(ref porta) = self.servicos.colab else {
                 return Err(self.erro_ferramenta_desconhecida(nome_req));
@@ -2752,6 +2820,35 @@ impl ServidorMcp {
             }
             let saida = porta.chamar(nome_canonico, ctx, args).await?;
             return Ok(mascarar_segredos_mcp(&saida));
+        }
+
+        if FERRAMENTAS_MUSE.contains(&nome_canonico) {
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            let Some(ref chr) = self.servicos.chrome else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let mut params = args_obj.clone();
+            params.insert("acao".to_owned(), Value::String("muse".to_owned()));
+            let pessoa = ctx.pessoa_chat();
+            let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+            let resp = chr
+                .chamar_acao(
+                    &pessoa,
+                    "muse",
+                    Value::Object(params),
+                    sessao_alvo,
+                    Some(ctx.conversa_id),
+                    None,
+                )
+                .await?;
+            if let Some(cercado) = resp.texto_cercado {
+                return Ok(cercado);
+            }
+            return Ok(serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned()));
         }
 
         if FERRAMENTAS_IDEIAS.contains(&nome_canonico) {
@@ -2768,6 +2865,35 @@ impl ServidorMcp {
             return Ok(mascarar_segredos_mcp(&saida));
         }
 
+        if FERRAMENTAS_MUSE.contains(&nome_canonico) {
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            let Some(ref chr) = self.servicos.chrome else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let mut params = args_obj.clone();
+            params.insert("acao".to_owned(), Value::String("muse".to_owned()));
+            let pessoa = ctx.pessoa_chat();
+            let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+            let resp = chr
+                .chamar_acao(
+                    &pessoa,
+                    "muse",
+                    Value::Object(params),
+                    sessao_alvo,
+                    Some(ctx.conversa_id),
+                    None,
+                )
+                .await?;
+            if let Some(cercado) = resp.texto_cercado {
+                return Ok(cercado);
+            }
+            return Ok(serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned()));
+        }
+
         if FERRAMENTAS_PROXIES.contains(&nome_canonico) {
             let Some(ref porta) = self.servicos.proxies else {
                 return Err(self.erro_ferramenta_desconhecida(nome_req));
@@ -2779,6 +2905,35 @@ impl ServidorMcp {
             }
             let saida = porta.chamar(nome_canonico, ctx, args).await?;
             return Ok(mascarar_segredos_mcp(&saida));
+        }
+
+        if FERRAMENTAS_MUSE.contains(&nome_canonico) {
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            let Some(ref chr) = self.servicos.chrome else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let mut params = args_obj.clone();
+            params.insert("acao".to_owned(), Value::String("muse".to_owned()));
+            let pessoa = ctx.pessoa_chat();
+            let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+            let resp = chr
+                .chamar_acao(
+                    &pessoa,
+                    "muse",
+                    Value::Object(params),
+                    sessao_alvo,
+                    Some(ctx.conversa_id),
+                    None,
+                )
+                .await?;
+            if let Some(cercado) = resp.texto_cercado {
+                return Ok(cercado);
+            }
+            return Ok(serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned()));
         }
 
         if !TOPICO_DA_FERRAMENTA
@@ -3166,7 +3321,7 @@ pub fn ferramenta_permitida_externo(nome_canonico: &str, ext: &ContextoExternoMc
         }
         "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
         | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
-        | "computador" | "nuvem" | "colab" | "codigo" | "usar" => {
+        | "muse" | "computador" | "nuvem" | "colab" | "codigo" | "usar" => {
             ext.tem_escopo(EscopoMcpExterno::Execucao)
         }
         _ => false,
@@ -3225,7 +3380,9 @@ pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<Escop
         },
         "shell_executar" | "shell_lote" | "shell_sessao" | "servidor_executar"
         | "servidor_tarefa" | "servidor_arquivos" | "servidor_tunel" | "desktop" | "chrome"
-        | "computador" | "nuvem" | "colab" | "codigo" | "usar" => Some(EscopoMcpExterno::Execucao),
+        | "muse" | "computador" | "nuvem" | "colab" | "codigo" | "usar" => {
+            Some(EscopoMcpExterno::Execucao)
+        }
         _ => None,
     }
 }
@@ -3621,6 +3778,7 @@ mod testes_mcp_externo {
         for proibido in [
             "orq_desktop",
             "orq_chrome",
+            "orq_muse",
             "orq_shell_executar",
             "orq_shell_lote",
             "orq_shell_sessao",
@@ -3650,6 +3808,14 @@ mod testes_mcp_externo {
         assert!(nomes_exec.contains(&"orq_desktop".to_owned()));
         assert!(nomes_exec.contains(&"c_slack_postar".to_owned()));
         assert!(!nomes_exec.contains(&"orq_regras".to_owned()));
+        if let Some(ref ext) = ctx_exec.externo {
+            assert!(ferramenta_permitida_externo("muse", ext));
+        }
+        assert_eq!(
+            escopo_exigido_externo("muse", &json!({ "operacao": "estado" })),
+            Some(EscopoMcpExterno::Execucao)
+        );
+        assert!(!catalogo_ferramentas_muse("orq_").is_empty());
     }
 
     #[tokio::test]

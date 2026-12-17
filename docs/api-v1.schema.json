@@ -30238,16 +30238,6 @@
               }
             }
           },
-          "501": {
-            "description": "servidor.nao_ligado: cofre externo (provedor != local_hkdf): 501 antes da prova",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
           "503": {
             "description": "S-44: servidor.indisponivel",
             "content": {
@@ -30469,16 +30459,6 @@
               }
             }
           },
-          "501": {
-            "description": "servidor.nao_ligado: em parte dos casos (motivo em detalhes.motivo)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
           "503": {
             "description": "S-44: cofre.chave_mestra_indisponivel, servidor.indisponivel",
             "content": {
@@ -30646,6 +30626,16 @@
         ],
         "x-nucleo-z8": {},
         "responses": {
+          "200": {
+            "description": "Credencial rotacionada e cifrada em HKDF",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
           "400": {
             "description": "S-44: cofre.credencial_inesperada, entrada.campo_invalido, pedido.invalido",
             "content": {
@@ -30686,8 +30676,8 @@
               }
             }
           },
-          "501": {
-            "description": "servidor.nao_ligado: hoje sempre, depois das conferências do handler (servidor.nao_ligado: troca de credencial de cofre externo: 501 antes da prova)",
+          "409": {
+            "description": "cofre.conflito_versao / idempotência",
             "content": {
               "application/json": {
                 "schema": {
@@ -30707,7 +30697,36 @@
             }
           }
         },
-        "description": "Hoje: o handler responde 501 servidor.nao_ligado (depois da autenticação e das conferências que já faz). O que está em x-contrato-futuro, e os cabeçalhos e o corpo que o handler ainda não confere, são o contrato do caderno para quando a rota ligar."
+        "description": "Hoje: o handler responde 501 servidor.nao_ligado (depois da autenticação e das conferências que já faz). O que está em x-contrato-futuro, e os cabeçalhos e o corpo que o handler ainda não confere, são o contrato do caderno para quando a rota ligar.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "credencial",
+                  "etag_base"
+                ],
+                "properties": {
+                  "credencial": {
+                    "type": "string"
+                  },
+                  "etag_base": {
+                    "type": "string"
+                  },
+                  "desafio_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/conexoes/chaves": {
@@ -72421,6 +72440,272 @@
           },
           "503": {
             "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/apps/{app}/icone": {
+      "get": {
+        "summary": "Ícone confinado (SVG/PNG/WebP/ICO) de um app hospedado autorizado",
+        "parameters": [
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bytes da imagem do ícone",
+            "content": {
+              "image/svg+xml": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.somente_apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/biblioteca": {
+      "get": {
+        "summary": "Catálogo da Biblioteca oficial separado entre Apps (isolados) e Plugins (revisão obrigatória por IA)",
+        "responses": {
+          "200": {
+            "description": "Catálogo biblioteca",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "apps",
+                    "plugins",
+                    "itens"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "apps": {
+                      "type": "array"
+                    },
+                    "plugins": {
+                      "type": "array"
+                    },
+                    "itens": {
+                      "type": "array"
+                    },
+                    "total": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.somente_apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/atualizacoes/aplicar": {
+      "post": {
+        "summary": "Aplica ou solicita aplicação de atualização já verificada e disponível em atualizacao_estado",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "versao": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Atualização auditada (modo manual com instrução)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Atualizador acionado em segundo plano (modo script)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "pedido.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido / acesso.somente_apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "atualizacao.sem_novidade / atualizacao.versao_divergente / idempotência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
             "content": {
               "application/json": {
                 "schema": {

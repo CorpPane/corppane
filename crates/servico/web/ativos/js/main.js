@@ -755,7 +755,7 @@ async function garantirVistaLazy(chave) {
     if (!raiz) return null;
     vistasLazyMod = vistasLazyMod || await import('./lazy/vistas-lazy.js');
     const inst = await vistasLazyMod.instanciarVistaLazy(chave, raiz, {
-      aoAbrirApp: (app) => abrirApp(app),
+      aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
       aoNovaSessao: (_el, no) => abrirDialogoNovaSessao(no),
       obterAbas: () => abas,
@@ -1409,7 +1409,7 @@ function prepararCasca() {
     aoTrocarArea: (id) => trocarArea(id),
     aoNovaArea: () => navegar('config', true, 'areas'),
     aoGerenciarAreas: () => navegar('config', true, 'areas'),
-    aoAbrirApp: (app) => abrirApp(app),
+    aoAbrirApp: (app, dividir) => abrirApp(app, dividir),
     aoLancarApps: () => navegar('apps', true, 'apps'),
     aoAlternarPainelLat: (modo) => {
       if (painelLat) painelLat.alternar(modo);

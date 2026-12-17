@@ -599,7 +599,85 @@ pub struct MigracaoSql<'a> {
 
 const VERSAO_MIGRACAO_049: u32 = 49;
 const VERSAO_MIGRACAO_050: u32 = 50;
+const VERSAO_MIGRACAO_114: u32 = 114;
 const MARCADOR_SECAO_6_1_C: &str = "-- @SECAO_6_1_C_POS_ORFAS";
+
+const DDL_COFRES_EXTERNOS_NOVA_114: &str = "CREATE TABLE cofres_externos_nova (
+    id                      TEXT PRIMARY KEY,
+    nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 64),
+    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden')),
+    escopo                  TEXT NOT NULL CHECK (escopo IN ('pessoal', 'restrito', 'time')),
+    dono_pessoa             TEXT,
+    prioridade              INTEGER NOT NULL DEFAULT 100,
+    credencial_enc          TEXT,
+    estado                  TEXT NOT NULL DEFAULT 'nao_testado'
+                            CHECK (estado IN ('ativo', 'erro', 'nao_testado')),
+    cofres_visiveis_json    TEXT NOT NULL DEFAULT '[]',
+    ultimo_teste_em         INTEGER,
+    ultimo_erro_sanitizado  TEXT,
+    criado_por              TEXT NOT NULL,
+    criado_em               INTEGER NOT NULL,
+    atualizado_em           INTEGER NOT NULL,
+    etag                    TEXT NOT NULL,
+    CHECK ((escopo = 'pessoal' AND dono_pessoa IS NOT NULL) OR (escopo IN ('restrito', 'time') AND dono_pessoa IS NULL)),
+    CHECK (provedor = 'local_hkdf' OR credencial_enc IS NOT NULL)
+);";
+
+const DDL_POS_RECONSTRUCAO_COFRES_114: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_cofres_limite_restritos
+BEFORE INSERT ON cofres_externos
+WHEN NEW.escopo = 'restrito'
+ AND (SELECT COUNT(*) FROM cofres_externos WHERE escopo = 'restrito') >= 20
+BEGIN
+    SELECT RAISE(ABORT, 'cofre.limite_restritos');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_cofres_limite_restritos_upd
+BEFORE UPDATE OF escopo ON cofres_externos
+WHEN OLD.escopo != 'restrito'
+ AND NEW.escopo = 'restrito'
+ AND (SELECT COUNT(*) FROM cofres_externos WHERE escopo = 'restrito') >= 20
+BEGIN
+    SELECT RAISE(ABORT, 'cofre.limite_restritos');
+END;
+
+CREATE INDEX IF NOT EXISTS idx_cofres_escopo_prio ON cofres_externos(escopo, prioridade);
+CREATE INDEX IF NOT EXISTS idx_cofres_dono        ON cofres_externos(dono_pessoa) WHERE dono_pessoa IS NOT NULL;
+";
+
+const DDL_TRG_CHAVES_COERENCIA_114: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_chaves_coerencia_ins
+BEFORE INSERT ON chaves_cofre
+WHEN NOT EXISTS (
+    SELECT 1 FROM cofres_externos c
+     WHERE c.id = NEW.cofre_id
+       AND ((NEW.escopo = 'pessoal'  AND c.escopo = 'pessoal'  AND c.dono_pessoa = NEW.dono_ou_app_id)
+         OR (NEW.escopo = 'restrito' AND c.escopo = 'restrito')
+         OR (NEW.escopo = 'time'     AND c.escopo = 'time')
+         OR (NEW.escopo = 'app'      AND c.escopo = 'time' AND c.provedor = 'local_hkdf'))
+       AND ((NEW.tipo_valor = 'secreto_local'      AND c.provedor = 'local_hkdf')
+         OR (NEW.tipo_valor = 'referencia_externa' AND c.provedor != 'local_hkdf'))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'chave.cofre_incompativel');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chaves_coerencia_upd
+BEFORE UPDATE OF escopo, dono_ou_app_id, cofre_id, tipo_valor ON chaves_cofre
+WHEN NOT EXISTS (
+    SELECT 1 FROM cofres_externos c
+     WHERE c.id = NEW.cofre_id
+       AND ((NEW.escopo = 'pessoal'  AND c.escopo = 'pessoal'  AND c.dono_pessoa = NEW.dono_ou_app_id)
+         OR (NEW.escopo = 'restrito' AND c.escopo = 'restrito')
+         OR (NEW.escopo = 'time'     AND c.escopo = 'time')
+         OR (NEW.escopo = 'app'      AND c.escopo = 'time' AND c.provedor = 'local_hkdf'))
+       AND ((NEW.tipo_valor = 'secreto_local'      AND c.provedor = 'local_hkdf')
+         OR (NEW.tipo_valor = 'referencia_externa' AND c.provedor != 'local_hkdf'))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'chave.cofre_incompativel');
+END;
+";
 
 const DDL_AGENDA_ESPERAS_LIMITE_NOVA_V15: &str = "CREATE TABLE agenda_esperas_limite_nova (
     id                  TEXT PRIMARY KEY CHECK (length(id) BETWEEN 8 AND 64),
@@ -2025,6 +2103,256 @@ pub(crate) async fn verificar_orfas_agentes_cotas_estado(
     Ok(())
 }
 
+/// Reconstrói `cofres_externos` na migração 114 para incluir `'lastpass'` e `'bitwarden'`
+/// no `CHECK` de `provedor`, preservando FKs em `cofres_acessos` e `chaves_cofre`.
+async fn aplicar_migracao_114(
+    conn: &mut SqliteConnection,
+    mig: &MigracaoSql<'_>,
+) -> Result<(), Recusa> {
+    let ddl_cofres: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cofres_externos'",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        Recusa::erro_interno(format!(
+            "migração {} falhou ao inspecionar cofres_externos: {e}",
+            mig.nome
+        ))
+    })?;
+
+    let precisa_rebuild = ddl_cofres
+        .as_deref()
+        .is_some_and(|ddl| !ddl.contains("'bitwarden'"));
+
+    if precisa_rebuild {
+        sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA foreign_keys = OFF"))
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!(
+                    "migração {} falhou ao suspender foreign_keys: {e}",
+                    mig.nome
+                ))
+            })?;
+        let fk_estado: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!(
+                    "migração {} falhou ao verificar PRAGMA foreign_keys: {e}",
+                    mig.nome
+                ))
+            })?;
+        if fk_estado != 0 {
+            let _ = sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA foreign_keys = ON"))
+                .await;
+            return Err(Recusa::erro_interno(format!(
+                "migração {}: PRAGMA foreign_keys permaneceu {fk_estado} após OFF",
+                mig.nome
+            )));
+        }
+
+        let res: Result<(), Recusa> = async {
+            let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} falhou ao iniciar transação: {e}",
+                        mig.nome
+                    ))
+                })?;
+
+            let aplicacao: Result<(), Recusa> = async {
+                let conn: &mut SqliteConnection = &mut tx;
+                let tem_chaves_cofre = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chaves_cofre'",
+                )
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} inspecionar chaves_cofre falhou: {e}",
+                        mig.nome
+                    ))
+                })?
+                .flatten()
+                .is_some();
+
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    sqlx::raw_sql(
+                        "DROP TRIGGER IF EXISTS trg_chaves_coerencia_ins; \
+                         DROP TRIGGER IF EXISTS trg_chaves_coerencia_upd; \
+                         DROP TRIGGER IF EXISTS trg_cofres_limite_restritos; \
+                         DROP TRIGGER IF EXISTS trg_cofres_limite_restritos_upd;",
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} remover gatilhos pré-rebuild falhou: {e}",
+                        mig.nome
+                    ))
+                })?;
+
+                sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(DDL_COFRES_EXTERNOS_NOVA_114))
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!(
+                            "migração {} criar cofres_externos_nova falhou: {e}",
+                            mig.nome
+                        ))
+                    })?;
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    sqlx::raw_sql(
+                        "INSERT INTO cofres_externos_nova \
+                         (id, nome, provedor, escopo, dono_pessoa, prioridade, credencial_enc, \
+                          estado, cofres_visiveis_json, ultimo_teste_em, ultimo_erro_sanitizado, \
+                          criado_por, criado_em, atualizado_em, etag) \
+                         SELECT id, nome, provedor, escopo, dono_pessoa, prioridade, credencial_enc, \
+                                estado, cofres_visiveis_json, ultimo_teste_em, ultimo_erro_sanitizado, \
+                                criado_por, criado_em, atualizado_em, etag \
+                           FROM cofres_externos",
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} copiar cofres_externos falhou: {e}",
+                        mig.nome
+                    ))
+                })?;
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    sqlx::raw_sql(
+                        "DROP TABLE cofres_externos; \
+                         ALTER TABLE cofres_externos_nova RENAME TO cofres_externos;",
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} trocar cofres_externos falhou: {e}",
+                        mig.nome
+                    ))
+                })?;
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    sqlx::raw_sql(DDL_POS_RECONSTRUCAO_COFRES_114),
+                )
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} recriar índices/gatilhos falhou: {e}",
+                        mig.nome
+                    ))
+                })?;
+
+                if tem_chaves_cofre {
+                    sqlx::Executor::execute(
+                        &mut *conn,
+                        sqlx::raw_sql(DDL_TRG_CHAVES_COERENCIA_114),
+                    )
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!(
+                            "migração {} recriar gatilhos chaves_cofre falhou: {e}",
+                            mig.nome
+                        ))
+                    })?;
+                }
+
+                let fk_errs =
+                    sqlx::Executor::fetch_all(&mut *conn, sqlx::raw_sql("PRAGMA foreign_key_check"))
+                        .await
+                        .map_err(|e| {
+                            Recusa::erro_interno(format!(
+                                "migração {} foreign_key_check falhou: {e}",
+                                mig.nome
+                            ))
+                        })?;
+                if !fk_errs.is_empty() {
+                    return Err(Recusa::erro_interno(format!(
+                        "migração {} falhou em foreign_key_check ({} violações)",
+                        mig.nome,
+                        fk_errs.len()
+                    )));
+                }
+                let ic: String = sqlx::query("PRAGMA integrity_check")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .and_then(|r| r.try_get(0))
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!(
+                            "migração {} integrity_check falhou: {e}",
+                            mig.nome
+                        ))
+                    })?;
+                if ic != "ok" {
+                    return Err(Recusa::erro_interno(format!(
+                        "migração {} falhou em integrity_check: {ic}",
+                        mig.nome
+                    )));
+                }
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    sqlx::raw_sql(&format!("PRAGMA user_version = {}", mig.versao)),
+                )
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "migração {} user_version falhou: {e}",
+                        mig.nome
+                    ))
+                })?;
+                Ok(())
+            }
+            .await;
+
+            match aplicacao {
+                Ok(()) => tx.commit().await.map_err(|e| {
+                    Recusa::erro_interno(format!("migração {} COMMIT falhou: {e}", mig.nome))
+                }),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+
+        let reativar_fk =
+            sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA foreign_keys = ON")).await;
+        res?;
+        reativar_fk.map_err(|e| {
+            Recusa::erro_interno(format!(
+                "migração {} falhou ao religar foreign_keys: {e}",
+                mig.nome
+            ))
+        })?;
+        return Ok(());
+    }
+
+    let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "migração {} falhou ao iniciar transação: {e}",
+                mig.nome
+            ))
+        })?;
+    sqlx::Executor::execute(
+        &mut *tx,
+        sqlx::raw_sql(&format!("PRAGMA user_version = {}", mig.versao)),
+    )
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("migração {} user_version falhou: {e}", mig.nome)))?;
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("migração {} COMMIT falhou: {e}", mig.nome)))
+}
+
 /// Aplica a migração `050-agentes-contas-e-limites.sql` com:
 /// - guarda pré-escrita de linhas órfãs (`TC10-37` / `C10-33.2` / `C6-29.2`) ANTES de qualquer `COMMIT`;
 /// - guarda `C8-26.4` (12 passos) caso `agenda_esperas_limite` pré-exista sem `'limitado_modelo'`/`modelo`;
@@ -2244,6 +2572,10 @@ async fn aplicar_migracoes_lista(
         }
         if mig.versao == VERSAO_MIGRACAO_050 {
             aplicar_migracao_050(&mut *conn, mig).await?;
+            continue;
+        }
+        if mig.versao == VERSAO_MIGRACAO_114 {
+            aplicar_migracao_114(&mut *conn, mig).await?;
             continue;
         }
         // Forma pós-migração já completa (guarda de forma): grava a versão e só a parte de dados

@@ -36,6 +36,7 @@ use servico::c8_instalacao::{
 const INSTALACAO: &str = "/api/v1/config/instalacao";
 const ATUALIZACOES: &str = "/api/v1/config/atualizacoes";
 const VERIFICAR: &str = "/api/v1/config/atualizacoes/verificar";
+const APLICAR: &str = "/api/v1/config/atualizacoes/aplicar";
 const FEED: &str = "https://releases.exemplo.com.br/estavel/release-manifest.json";
 
 fn idem(n: &str) -> (&'static str, String) {
@@ -51,6 +52,17 @@ async fn verificar(a: &Ambiente, tok: &str, chave: &str, corpo: &str) -> Resp {
         a.porta,
         "POST",
         VERIFICAR,
+        &[bearer(tok), origem(), acao(), idem(chave)],
+        Some(corpo),
+    )
+    .await
+}
+
+async fn aplicar(a: &Ambiente, tok: &str, chave: &str, corpo: &str) -> Resp {
+    pedir(
+        a.porta,
+        "POST",
+        APLICAR,
         &[bearer(tok), origem(), acao(), idem(chave)],
         Some(corpo),
     )
@@ -286,7 +298,7 @@ fn assert_erro(r: &Resp, status: u16, codigo: &str) {
 
 #[test]
 fn rotas_do_modulo() {
-    assert_eq!(ROTAS.len(), 3);
+    assert_eq!(ROTAS.len(), 4);
     let todas: Vec<_> = servico::api_v1::ROTAS.to_vec();
     for r in ROTAS {
         assert!(todas.contains(r), "{r:?} fora de api_v1::ROTAS");
@@ -857,4 +869,46 @@ async fn falha_de_rede_impoe_intervalo_curto() {
     let espera: i64 = r.h("retry-after").unwrap().parse().unwrap();
     assert!((1..=30).contains(&espera), "{espera}");
     assert_eq!(feed.n(), buscas, "o 429 não vai ao feed");
+}
+
+#[tokio::test]
+async fn aplicar_atualizacao_valida_papeis_estado_e_audita() {
+    let chave = ChaveTeste::nova(9);
+    let seq_nova = VERSAO_SEQ_BINARIO + 10;
+    let (m, sig) = publicado(&chave, "99.0.0", seq_nova, b"Ed");
+    let (a, _feed) = subir_com_feed_intervalo(m, sig, 0).await;
+
+    assert_erro(
+        &aplicar(&a, TOK_BOB, "ap-bob", "{}").await,
+        403,
+        "acesso.proibido",
+    );
+    assert_erro(
+        &aplicar(&a, TOK_SO_APPS, "ap-soapps", "{}").await,
+        403,
+        "acesso.somente_apps",
+    );
+    assert_eq!(aplicar(&a, TOK_SVC, "ap-svc", "{}").await.status, 403);
+
+    // Sem verificação prévia: 409 atualizacao.sem_novidade.
+    assert_erro(
+        &aplicar(&a, TOK_ADM, "ap-sem-v", "{}").await,
+        409,
+        "atualizacao.sem_novidade",
+    );
+
+    // Após verificar com versão nova disponível:
+    let rv = verificar(&a, TOK_ADM, "ap-ver", "{}").await;
+    assert_eq!(rv.status, 200, "{}", String::from_utf8_lossy(&rv.corpo));
+    assert_erro(
+        &aplicar(&a, TOK_ADM, "ap-div", r#"{"versao":"1.2.3"}"#).await,
+        409,
+        "atualizacao.versao_divergente",
+    );
+    let ra = aplicar(&a, TOK_ADM, "ap-ok", r#"{"versao":"99.0.0"}"#).await;
+    assert_eq!(ra.status, 200, "{}", String::from_utf8_lossy(&ra.corpo));
+    let v = ra.json();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["versao_alvo"], "99.0.0");
+    assert_eq!(v["modo"], "manual");
 }

@@ -1202,7 +1202,8 @@ export class MundoN4 {
     if (c === '/api/v1/config/instalacao' && metodo === 'DELETE') { const e = this.exigirDesafio(b); if (e) return e; return b.nome_organizacao === 'Nerd Teste' ? ok({}, 202) : erro(422, 'instalacao.nome', 'Nome errado.'); }
     if (c === '/api/v1/config/atualizacoes' && metodo === 'GET') return ok({ instalada: '0.9.0', disponivel: '0.10.0', canal: 'estavel', mudancas: ['Telas N4', 'Rede da base'], anterior_integra: true, anterior: '0.8.4', maquinas: [{ no_id: 'no-estacao', maquina: 'VPS', versao: '0.9.0', sincronizada: true }, { no_id: 'no-pc', maquina: 'PC', versao: '0.8.4', sincronizada: false }], em_curso: this.atualizacao });
     if (c === '/api/v1/config/atualizacoes/verificar') return ok({});
-    if (/^\/api\/v1\/config\/atualizacoes\/(aplicar|voltar)$/.test(c)) { const e = this.exigirDesafio(b); if (e) return e; return ok({ estado: 'em_andamento' }, 202); }
+    if (c === '/api/v1/config/atualizacoes/aplicar' && metodo === 'POST') return ok({ ok: true, iniciada: false, modo: 'manual', versao_atual: '0.9.0', versao_alvo: '0.10.0', detalhe: 'Pedido de atualização validado e auditado.' });
+    if (c === '/api/v1/config/atualizacoes/voltar' && metodo === 'POST') { const e = this.exigirDesafio(b); if (e) return e; return ok({ estado: 'em_andamento' }, 202); }
     if (c === '/api/v1/ajuda/sugestoes' && metodo === 'GET') return ok({ sugestoes: [{ id: 'sg1', texto: 'Modo escuro automático', votos: 3, votei: false }] });
     if (c === '/api/v1/ajuda/sugestoes' && metodo === 'POST') return ok({}, 201);
     if (c === '/api/v1/ajuda/relatos' && metodo === 'POST') { this.relatos.push(b); return ok({ id: `rl${this.seq++}` }, 201); }
@@ -1408,6 +1409,18 @@ export class MundoN4 {
       this.acessosApp = alvo;
       return ok({ slug: app, pessoas: alvo.pessoas.map((x) => ({ ...x, sessoes_revogadas: 0, bilhetes_revogados: 0 })) });
     }
+    if (c === '/api/v1/biblioteca' && metodo === 'GET') {
+      return ok({
+        ok: true,
+        apps: [
+          { slug: 'bot-ofertas', nome: 'Bot Ofertas', categoria: 'app', resumo: 'Painel isolado de ofertas.', repo: 'https://github.com/CorpPane/app-bot-ofertas', revisao_ia_obrigatoria: true },
+        ],
+        plugins: [
+          { slug: 'plugin-tema', nome: 'Plugin Tema', categoria: 'plugin', resumo: 'Ajuste direto do portal.', repo: 'https://github.com/CorpPane/plugin-tema', revisao_ia_obrigatoria: true },
+        ],
+      });
+    }
+    if (/^\/api\/v1\/apps\/[^/]+\/icone$/.test(c) && metodo === 'GET') return erro(404, 'icone.nao_encontrado', 'Ícone não encontrado.');
     if (/^\/api\/v1\/apps\/[^/]+\/registros$/.test(c)) return ok({ texto: 'iniciou\nouvindo 127.0.0.1:20000​\n' });
 
     // ------------------------------------------------------------------- Conexões
@@ -1536,19 +1549,24 @@ export class MundoN4 {
       this.chavesTrocadas = (this.chavesTrocadas || 0) + 1;
       return ok({ chave: { ...ch } });
     }
-    // c5_cofres.rs criar_cofre (`CorpoCriarCofre`, deny_unknown_fields); só local_hkdf grava, externo 501.
+    // c5_cofres.rs testar_cofre + criar_cofre (`CorpoCriarCofre`, deny_unknown_fields).
+    if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)\/testar$/.exec(c)) && metodo === 'POST') {
+      const cofre = this.cofres.find((x) => x.id === decodeURIComponent(m[1]));
+      if (!cofre) return erro(404, 'cofre.inexistente', 'Cofre não encontrado.');
+      return ok({ ok: true, cofre_id: cofre.id, provedor: cofre.provedor, resultado: 'ok', estado: cofre.estado, detalhe: 'Cofre testado.' });
+    }
     if (c === '/api/v1/conexoes/cofres' && metodo === 'POST') {
       const conhecidas = ['nome', 'provedor', 'escopo', 'prioridade', 'credencial', 'lista_acesso', 'cofres_visiveis', 'desafio_id'];
       if (Object.keys(b).some((k) => !conhecidas.includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
-      if (!['local_hkdf', 'proton_pass', 'onepassword'].includes(b.provedor) || !['pessoal', 'restrito', 'time'].includes(b.escopo)) return erro(400, 'requisicao.invalida', 'provedor ou escopo.');
+      if (!['local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden'].includes(b.provedor) || !['pessoal', 'restrito', 'time'].includes(b.escopo)) return erro(400, 'requisicao.invalida', 'provedor ou escopo.');
       const nome = String(b.nome || '').trim();
       if (!nome || nome.length > 64) return erro(400, 'campo.invalido', 'nome');
       const lista = Array.isArray(b.lista_acesso) ? b.lista_acesso : [];
       if (b.escopo !== 'restrito' && lista.length) return erro(400, 'campo.invalido', 'lista_acesso');
-      if (b.provedor !== 'local_hkdf') return erro(b.credencial ? 501 : 400, b.credencial ? 'servidor.nao_ligado' : 'cofre.credencial_obrigatoria', 'Cofre externo.');
-      if (b.credencial !== undefined) return erro(400, 'cofre.credencial_inesperada', 'Cofre local não recebe credencial.');
+      if (b.provedor !== 'local_hkdf' && !String(b.credencial || '').trim()) return erro(400, 'cofre.credencial_obrigatoria', 'Cofre externo exige credencial.');
+      if (b.provedor === 'local_hkdf' && b.credencial !== undefined) return erro(400, 'cofre.credencial_inesperada', 'Cofre local não recebe credencial.');
       const e = this.exigirDesafio(b, { acao: 'conexoes.cofres.criar', alvo: { nome, provedor: b.provedor, escopo: b.escopo, lista_acesso: lista }, tipo: b.escopo === 'pessoal' ? 'titular' : 'nivel3' }); if (e) return e;
-      const cofre = cofreMeta({ id: `cf_${this.seq++}`, nome, escopo: b.escopo, dono_pessoa: b.escopo === 'pessoal' ? this.eu.pessoa : undefined, criado_em: t });
+      const cofre = cofreMeta({ id: `cf_${this.seq++}`, nome, provedor: b.provedor, escopo: b.escopo, dono_pessoa: b.escopo === 'pessoal' ? this.eu.pessoa : undefined, criado_em: t });
       this.cofres.push(cofre);
       return ok({ cofre }, 201);
     }
@@ -1718,8 +1736,8 @@ export function qrFalso(n) {
 /** Rotas que este mundo atende (o resto vai para o servidor simulado). */
 export function ehRotaN4(caminho, metodo = 'GET') {
   if (metodo === 'DELETE' && /^\/api\/v1\/apps\/[^/]+$/.test(caminho)) return true;
-  return /^\/api\/v1\/(rede|config\/(rede|agentes|conta|pessoas|convites|avisos|roteador|ditado|empresa|instalacao|atualizacoes)|agentes\/limites|aparelhos|auth\/(nivel3|titular)\/desafios|ajuda|publicados|habilidades|conexoes)(\/|$)/.test(caminho)
-    || /^\/api\/v1\/apps\/[^/]+\/(chaves|registros|acessos|publicar|parar|apagar\/preparar)$/.test(caminho)
+  return /^\/api\/v1\/(rede|config\/(rede|agentes|conta|pessoas|convites|avisos|roteador|ditado|empresa|instalacao|atualizacoes)|agentes\/limites|aparelhos|auth\/(nivel3|titular)\/desafios|ajuda|publicados|habilidades|biblioteca|conexoes)(\/|$)/.test(caminho)
+    || /^\/api\/v1\/apps\/[^/]+\/(chaves|registros|acessos|publicar|parar|apagar\/preparar|icone)$/.test(caminho)
     || /^\/api\/v1\/apps\/[^/]+\/chaves\/[^/]+$/.test(caminho)
     || (metodo === 'PUT' && /^\/api\/v1\/areas\/[^/]+\/membros$/.test(caminho));
 }

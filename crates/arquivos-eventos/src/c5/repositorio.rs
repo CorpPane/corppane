@@ -514,7 +514,7 @@ END;
 CREATE TABLE IF NOT EXISTS cofres_externos (
     id                      TEXT PRIMARY KEY,
     nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 64),
-    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword')),
+    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden')),
     escopo                  TEXT NOT NULL CHECK (escopo IN ('pessoal', 'restrito', 'time')),
     dono_pessoa             TEXT,
     prioridade              INTEGER NOT NULL DEFAULT 100,
@@ -1036,7 +1036,7 @@ END;
 CREATE TABLE IF NOT EXISTS cofres_externos (
     id                      TEXT PRIMARY KEY,
     nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 64),
-    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword')),
+    provedor                TEXT NOT NULL CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword', 'lastpass', 'bitwarden')),
     escopo                  TEXT NOT NULL CHECK (escopo IN ('pessoal', 'restrito', 'time')),
     dono_pessoa             TEXT,
     prioridade              INTEGER NOT NULL DEFAULT 100,
@@ -2890,6 +2890,10 @@ pub enum ProvedorCofre {
     ProtonPass,
     #[serde(rename = "onepassword")]
     OnePassword,
+    #[serde(rename = "lastpass")]
+    LastPass,
+    #[serde(rename = "bitwarden")]
+    Bitwarden,
 }
 
 impl ProvedorCofre {
@@ -2898,6 +2902,8 @@ impl ProvedorCofre {
             Self::LocalHkdf => "local_hkdf",
             Self::ProtonPass => "proton_pass",
             Self::OnePassword => "onepassword",
+            Self::LastPass => "lastpass",
+            Self::Bitwarden => "bitwarden",
         }
     }
 
@@ -2906,6 +2912,8 @@ impl ProvedorCofre {
             "local_hkdf" => Ok(Self::LocalHkdf),
             "proton_pass" => Ok(Self::ProtonPass),
             "onepassword" => Ok(Self::OnePassword),
+            "lastpass" => Ok(Self::LastPass),
+            "bitwarden" => Ok(Self::Bitwarden),
             _ => Err(ErroC5::interno(
                 "cofre.provedor_corrompido",
                 "Provedor de cofre persistido inválido.",
@@ -10873,7 +10881,10 @@ impl RepositorioC5 {
 
         let (credencial_enc, estado, ultimo_teste_em) = match pedido.provedor {
             ProvedorCofre::LocalHkdf => (None, EstadoCofreC5::Ativo, Some(agora_s)),
-            ProvedorCofre::ProtonPass | ProvedorCofre::OnePassword => {
+            ProvedorCofre::ProtonPass
+            | ProvedorCofre::OnePassword
+            | ProvedorCofre::LastPass
+            | ProvedorCofre::Bitwarden => {
                 let Some(cred) = pedido.credencial.as_deref() else {
                     return Err(ErroC5::invalido(
                         "cofre.credencial_obrigatoria",

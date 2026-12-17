@@ -1,0 +1,7 @@
+-- Migração 114 em nucleo.db: amplia provedores de cofres externos (`lastpass` e `bitwarden`).
+--
+-- A tabela `cofres_externos` (migração 050) tinha `CHECK (provedor IN ('local_hkdf', 'proton_pass', 'onepassword'))`.
+-- Como o SQLite exige `PRAGMA foreign_keys = OFF` fora da transação para reconstruir uma tabela
+-- referenciada sem violar FKs nem cascatas (`cofres_acessos` `ON DELETE CASCADE`, `chaves_cofre`
+-- `ON DELETE RESTRICT`), esta migração é aplicada por código em `crates/fundacao/src/banco.rs`
+-- (`aplicar_migracao_114`), espelhando o padrão da 050.

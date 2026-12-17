@@ -100,9 +100,11 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/config/instalacao"),
     ("GET", "/api/v1/config/atualizacoes"),
     ("POST", "/api/v1/config/atualizacoes/verificar"),
+    ("POST", "/api/v1/config/atualizacoes/aplicar"),
 ];
 
 const ROTA_VERIFICAR: &str = "/api/v1/config/atualizacoes/verificar";
+const ROTA_APLICAR: &str = "/api/v1/config/atualizacoes/aplicar";
 
 /// Versão deste binário (a "instalada" enquanto o instalador não grava `atualizacao_estado`).
 pub const VERSAO_BINARIO: &str = env!("CARGO_PKG_VERSION");
@@ -451,6 +453,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/config/instalacao", get(instalacao))
         .route("/api/v1/config/atualizacoes", get(atualizacoes))
         .route("/api/v1/config/atualizacoes/verificar", post(verificar))
+        .route("/api/v1/config/atualizacoes/aplicar", post(aplicar))
 }
 
 fn resposta(r: Result<Response, ErroApi>) -> Response {
@@ -1440,6 +1443,151 @@ async fn verificar_efeito(
             Err(e)
         }
     }
+}
+
+// ------------------------------------------------------------ POST /config/atualizacoes/aplicar
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CorpoAplicar {
+    versao: Option<String>,
+}
+
+async fn aplicar(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    match aplicar_impl(&srv, &ident, &cred, &cab, &corpo).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+fn localizar_script_atualizacao() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CORPPANE_ATUALIZAR_SCRIPT") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let padrao = PathBuf::from("/opt/corppane/scripts/atualizar.sh");
+    if padrao.is_file() {
+        return Some(padrao);
+    }
+    None
+}
+
+async fn aplicar_impl(
+    srv: &Srv,
+    ident: &Identidade,
+    cred: &Credencial,
+    cab: &HeaderMap,
+    corpo: &Bytes,
+) -> Result<Response, ErroApi> {
+    let ator = exigir_admin_completo(srv, ident).await?;
+    exigir_acao(cab)?;
+    if cred.escopo_aparelho.as_deref() == Some("leitura") {
+        return Err(ErroApi::proibido(
+            "Aparelho de leitura não pode aplicar atualizações.",
+        ));
+    }
+    let pedido: CorpoAplicar = if corpo.iter().all(u8::is_ascii_whitespace) {
+        CorpoAplicar::default()
+    } else {
+        json_corpo(corpo)?
+    };
+    let chave = exigir_chave_idempotencia(cab)?;
+    let resumo = util::sha256_hex(corpo);
+    let pessoa_ator = ator.pessoa.clone();
+    com_idempotencia(srv, &pessoa_ator, "POST", ROTA_APLICAR, &chave, &resumo, || async move {
+        let pool = srv.banco.pool_nucleo();
+        let linha = ler_estado(pool).await?;
+        let (versao_atual, seq_atual, disponivel, seq_disp) = match linha {
+            Some((_, v_at, s_at, _, _, _, v_disp, s_disp, _, _, _, _, _)) => {
+                (v_at, s_at, v_disp, s_disp)
+            }
+            None => (
+                VERSAO_BINARIO.to_owned(),
+                VERSAO_SEQ_BINARIO,
+                None,
+                None,
+            ),
+        };
+        let (Some(alvo_versao), Some(alvo_seq)) = (disponivel, seq_disp) else {
+            return Err(ErroApi::novo(
+                409,
+                "atualizacao.sem_novidade",
+                "Nenhuma atualização disponível para aplicar; verifique novamente.",
+                false,
+            ));
+        };
+        if alvo_seq <= seq_atual || alvo_seq <= VERSAO_SEQ_BINARIO {
+            return Err(ErroApi::novo(
+                409,
+                "atualizacao.sem_novidade",
+                "Este servidor já está na versão mais recente.",
+                false,
+            ));
+        }
+        if let Some(ref pedida) = pedido.versao
+            && pedida.trim() != alvo_versao
+        {
+            return Err(ErroApi::novo(
+                409,
+                "atualizacao.versao_divergente",
+                "A versão solicitada não confere com a última versão verificada.",
+                true,
+            ));
+        }
+
+        let agora = util::agora_unix();
+        let repo = RepositorioAtualizacaoP11::novo(
+            pool.clone(),
+            srv.banco.pool_eventos().clone(),
+        );
+        auditar(&repo, &ator, &alvo_versao, "ok", "aplicar_solicitado", agora).await;
+
+        if let Some(script) = localizar_script_atualizacao() {
+            let spawn = tokio::process::Command::new(&script)
+                .arg("--versao")
+                .arg(&alvo_versao)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Err(e) = spawn {
+                return Err(ErroApi::interno(&format!(
+                    "c8 iniciar script de atualização: {e}"
+                )));
+            }
+            return Ok((
+                StatusCode::ACCEPTED,
+                axum::Json(json!({
+                    "ok": true,
+                    "iniciada": true,
+                    "modo": "script",
+                    "versao_atual": versao_atual,
+                    "versao_alvo": alvo_versao,
+                    "detalhe": "Atualizador acionado em segundo plano; acompanhe a saúde do serviço.",
+                })),
+            )
+                .into_response());
+        }
+
+        Ok(ok_json(json!({
+            "ok": true,
+            "iniciada": false,
+            "modo": "manual",
+            "versao_atual": versao_atual,
+            "versao_alvo": alvo_versao,
+            "instrucao": "Execute git pull && cargo build --release e reinicie o serviço corppane-servico, ou defina CORPPANE_ATUALIZAR_SCRIPT.",
+            "detalhe": "Pedido de atualização validado e auditado; script automático não configurado neste servidor.",
+        })))
+    })
+    .await
 }
 
 #[cfg(test)]

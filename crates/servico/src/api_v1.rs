@@ -286,6 +286,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     // I-2d (`c4_apps.rs`): C4 administração de apps, atalhos e publicados.
     ("GET", "/api/v1/apps/manifestos"),
     ("GET", "/api/v1/apps/{app}"),
+    ("GET", "/api/v1/apps/{app}/icone"),
     ("DELETE", "/api/v1/apps/{app}"),
     ("POST", "/api/v1/apps/{app}/publicar"),
     ("POST", "/api/v1/apps/{app}/parar"),
@@ -300,6 +301,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/apps/atalhos"),
     ("PATCH", "/api/v1/apps/atalhos/{id}"),
     ("DELETE", "/api/v1/apps/atalhos/{id}"),
+    ("GET", "/api/v1/biblioteca"),
     ("GET", "/api/v1/publicados"),
     ("POST", "/api/v1/publicados"),
     ("PATCH", "/api/v1/publicados/{slug}"),
@@ -646,6 +648,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/config/instalacao"),
     ("GET", "/api/v1/config/atualizacoes"),
     ("POST", "/api/v1/config/atualizacoes/verificar"),
+    ("POST", "/api/v1/config/atualizacoes/aplicar"),
     // Equipe › Modelos e benchmarks (Kaggle Benchmarks + Artificial Analysis)
     ("POST", "/api/v1/equipe/modelos/sincronizar"),
     // CADERNO-13 · S2-WIRE: Servidores SSH remotos (`servidores_rotas::ROTAS_SERVIDORES`).
