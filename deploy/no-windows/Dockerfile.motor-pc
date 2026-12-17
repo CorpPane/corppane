@@ -94,17 +94,18 @@ RUN chmod 0755 /usr/local/bin/motor
 
 # Usuário não-root e diretórios com permissões 0700 exigidas pelo M-69/M-66
 RUN groupadd --gid 10001 corppane \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash corppane \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/corppane-motor/home --create-home --shell /bin/bash corppane \
     && mkdir -p \
       /var/lib/corppane-motor/config/motor \
       /var/lib/corppane-motor/dados \
+      /var/lib/corppane-motor/home \
       /tmp/corppane-run \
       /workspaces \
     && chown -R corppane:corppane /var/lib/corppane-motor /tmp/corppane-run /workspaces \
-    && chmod 0700 /var/lib/corppane-motor /var/lib/corppane-motor/config /var/lib/corppane-motor/config/motor /var/lib/corppane-motor/dados /tmp/corppane-run \
+    && chmod 0700 /var/lib/corppane-motor /var/lib/corppane-motor/config /var/lib/corppane-motor/config/motor /var/lib/corppane-motor/dados /var/lib/corppane-motor/home /tmp/corppane-run \
     && chmod 0755 /workspaces
 
-ENV HOME=/home/corppane \
+ENV HOME=/var/lib/corppane-motor/home \
     XDG_CONFIG_HOME=/var/lib/corppane-motor/config \
     XDG_DATA_HOME=/var/lib/corppane-motor/dados \
     XDG_RUNTIME_DIR=/tmp/corppane-run \

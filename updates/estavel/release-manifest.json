@@ -1,0 +1,31 @@
+{
+  "formato_versao": 1,
+  "produto": "orquestrador-nucleo",
+  "versao": "0.1.0",
+  "versao_seq": 100,
+  "canal": "estavel",
+  "publicado_em": 1797546117,
+  "expira_em": 1800138117,
+  "min_versao_upgrade": "0.1.0",
+  "contrato_motor_min": 1,
+  "contrato_motor_max": 1,
+  "migracao_nucleo_max": 115,
+  "migracao_eventos_max": 14,
+  "notas_resumo": "CorpPane 0.1.0 (build 2bbd4b60)",
+  "chaves_revogadas": [],
+  "artefatos": [
+    {
+      "alvo": "linux-x86_64-base",
+      "formato": "tar.zst",
+      "arquivo": "corppane-0.1.0-linux-x86_64.tar.zst",
+      "url_rel": "pacotes/corppane-0.1.0-linux-x86_64.tar.zst",
+      "tamanho_bytes": 29000000,
+      "sha256": "5b14dccbf4316064c13b79d14b2cb73817ea22c339e67ee3bd0d06ed6b2b83a9",
+      "binario_principal_bytes": 29000000,
+      "papeis_incluidos": [
+        "servico",
+        "motor"
+      ]
+    }
+  ]
+}
