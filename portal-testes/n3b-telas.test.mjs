@@ -354,6 +354,7 @@ describe('Consumo, Máquinas e Busca', () => {
     assert.ok(raiz.querySelector('tr[data-chave="rotina"]'));
     assert.ok(raiz.querySelector('tr[data-chave="subchat"]'));
     assert.ok(raiz.querySelector('tr[data-dia="2026-12-15"]'));
+    assert.match(raiz.textContent, /210\s*mil/, 'tokens totais incluem cache gravado e lido');
     assert.match(raiz.textContent, /cache escrito/i);
     assert.match(raiz.textContent, /US\$\s*2,50/);
 

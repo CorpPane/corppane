@@ -6015,25 +6015,77 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
     // 1. Contabiliza consumo diário em `agentes_consumo_diario` + `agentes_consumo_sessoes` (`C10-23`, `TC10-29`).
     let dia = dia_utc_de_unix(agora);
     let uso = &dados["uso"];
-    let tok_in = uso["entrada"].as_i64().unwrap_or(0).max(0);
-    let tok_out = uso["saida"].as_i64().unwrap_or(0).max(0);
-    let tok_cl = uso["cache_lida"].as_i64().unwrap_or(0).max(0);
-    let tok_cg = uso["cache_gravada"].as_i64().unwrap_or(0).max(0);
+    let tokens = dados
+        .get("tokens")
+        .and_then(crate::gasto::normalizar_tokens_turno)
+        .or_else(|| {
+            dados
+                .get("uso")
+                .and_then(crate::gasto::normalizar_tokens_turno)
+        })
+        .unwrap_or_default();
+    let tok_in = i64::try_from(tokens.entrada).unwrap_or(i64::MAX);
+    let tok_out = i64::try_from(tokens.saida).unwrap_or(i64::MAX);
+    let tok_cl = i64::try_from(tokens.cache_lida).unwrap_or(i64::MAX);
+    let tok_cg = i64::try_from(tokens.cache_gravada).unwrap_or(i64::MAX);
+
+    let sess_val = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
+    let turno_id_ev = dados["turno"]
+        .as_str()
+        .or_else(|| ev["turno"].as_str())
+        .unwrap_or("")
+        .trim();
+    let turno_sess = sess_val
+        .as_ref()
+        .and_then(|s| s.get("gasto_estado"))
+        .and_then(|g| g.get("turnos_recentes"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if !turno_id_ev.is_empty() {
+                arr.iter()
+                    .rev()
+                    .find(|t| t["turno"].as_str().unwrap_or("") == turno_id_ev)
+            } else {
+                arr.last()
+            }
+        });
     let custo_micros = uso["custo_usd"]
         .as_f64()
-        .map(|u| (u.max(0.0) * 1_000_000.0).round() as i64)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .map(|u| (u * 1_000_000.0).round() as i64)
+        .or_else(|| {
+            crate::gasto::ler_custo_usd_micros(&dados["custo"])
+                .map(|m| m.min(i64::MAX as u64) as i64)
+        })
+        .or_else(|| {
+            turno_sess
+                .and_then(|t| t["custo_micros"].as_i64())
+                .filter(|&c| c > 0)
+        })
         .unwrap_or(0);
     let moeda = if custo_micros > 0 { "USD" } else { "" };
     let modelo = uso["modelo"]
         .as_str()
         .or_else(|| dados["modelo"].as_str())
+        .or_else(|| turno_sess.and_then(|t| t["modelo"].as_str()))
+        .or_else(|| {
+            sess_val
+                .as_ref()
+                .and_then(|s| s.get("gasto_estado"))
+                .and_then(|g| g.get("modelo_turno_atual"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            sess_val
+                .as_ref()
+                .and_then(|s| s.get("modelo").and_then(Value::as_str))
+        })
         .unwrap_or("")
+        .trim()
         .chars()
         .take(96)
         .collect::<String>();
     let conta_chave = conta_id_opt.as_deref().unwrap_or("");
-
-    let sess_val = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
     let funcionario = sess_val
         .as_ref()
         .and_then(|s| {
@@ -7038,12 +7090,18 @@ mod testes_variante_de_chave {
             "opencode",
             Some("lyber/deepseek-v4.1-flash-1214-abliterated"),
         );
-        assert_eq!(variante_de_chave_do_grupo("opencode", &grupo), Some("lyber"));
+        assert_eq!(
+            variante_de_chave_do_grupo("opencode", &grupo),
+            Some("lyber")
+        );
 
         let generico = cat.resolver_grupo_cota("opencode", Some("opencode/big-pickle"));
         assert_eq!(variante_de_chave_do_grupo("opencode", &generico), None);
         assert_eq!(variante_de_chave_do_grupo("opencode", "google_api"), None);
-        assert_eq!(variante_de_chave_do_grupo("opencode", "google_ai_plan"), None);
+        assert_eq!(
+            variante_de_chave_do_grupo("opencode", "google_ai_plan"),
+            None
+        );
         assert_eq!(variante_de_chave_do_grupo("opencode", ""), None);
         assert_eq!(variante_de_chave_do_grupo("antigravity", "gemini"), None);
         assert_eq!(variante_de_chave_do_grupo("claude", "lyber"), None);

@@ -1117,9 +1117,9 @@ export class MundoN4 {
     if (c === '/api/v1/config/convites' && metodo === 'GET') return ok({ convites: [{ id: 'cv1', email_mascarado: 'c***@e***.com', papel: 'usuario', expira_em: iso(t + 6 * 86400) }] });
     if (c === '/api/v1/config/convites' && metodo === 'POST') { if (b.papel === 'administrador') { const { desafio_id: _d, ...alvo } = b; const e = this.exigirDesafio(b, { acao: 'convites.criar', alvo }); if (e) return e; } return ok({ id: `cv${this.seq++}` }, 201); }
     if (/^\/api\/v1\/config\/convites\/[^/]+(\/reenviar)?$/.test(c)) return ok({});
-    if (c === '/api/v1/config/avisos' && metodo === 'GET') return ok({ navegador: false, resumo_email: 'diario', gatilhos: { permissao: { push: true, email: false }, duvida: { push: true } }, silencio: { ligado: true, inicio: '22:00', fim: '07:00', excecoes_criticas: true }, som: { ligado: true, timbre: 'sino' }, etag: 'av1' });
-    if (c === '/api/v1/config/avisos' && metodo === 'PUT') return ok({});
-    if (c === '/api/v1/config/avisos/aparelhos') return ok({});
+    if (c === '/api/v1/config/avisos' && metodo === 'GET') return ok({ ok: true, navegador: false, resumo_email: 'diario', gatilhos: { permissao: { push: true, email: false }, duvida: { push: true } }, silencio: { ligado: true, inicio: '22:00', fim: '07:00', excecoes_criticas: true }, som: { ligado: true, timbre: 'sino' }, etag: 'av1' });
+    if (c === '/api/v1/config/avisos' && metodo === 'PUT') return ok({ ok: true, ...b, etag: 'av2' });
+    if (c === '/api/v1/config/avisos/aparelhos' && metodo === 'POST') return ok({ ok: true, enviado: true, aparelho_id: b.aparelho_id });
     if (c === '/api/v1/aparelhos' && metodo === 'GET') return ok({ aparelhos: [{ id: 'ap1', nome: 'Pixel da Ana', plataforma: 'android', escopo: 'operacao', ultimo_uso: iso(t - 300) }] });
     if (c === '/api/v1/aparelhos/parear') {
       // CorpoParear: {escopo_sugerido} (o esquema já recusa `escopo` antes de chegar aqui).

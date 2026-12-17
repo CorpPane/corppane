@@ -2827,4 +2827,59 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     const mcpFonte = readFileSync(js('lazy/mcp-externo.js'), 'utf8');
     assert.ok(mcpFonte.includes('orq_muse'), 'mcp-externo.js documenta orq_muse');
   });
+
+  test('Minhas contas: olho sempre visível, e-mail sem censura por padrão e Claude + Gemini no mesmo bloco com separação', async () => {
+    const { PainelAgentes } = await import(jsUrl('lazy/n4t-config-agentes.js'));
+    await comTela('admin', ANA, async () => {
+      const lims = {
+        contas: [
+          {
+            conta_id: 'ct_cl1', apelido: 'awjj', provedor: 'claude', tipo: 'login_assinatura', escopo_conta: 'pessoal',
+            estado_conta: 'ativa', identificacao: 'leo@claude.teste', identificacao_mascarada: 'l***@c***.teste', etag: 'e1',
+          },
+          {
+            conta_id: 'ct_ag1', apelido: 'agy-6a7c', provedor: 'antigravity', tipo: 'login_assinatura', escopo_conta: 'pessoal',
+            estado_conta: 'verificacao_pendente', identificacao: '', identificacao_mascarada: '', etag: 'e2',
+          },
+        ],
+        agentes: [{ provedor: 'claude', ligado: true, tipos_aceitos: ['login_assinatura'], regra: 'ultima_semana' }],
+        limites: [{ conta_id: 'ct_ag1', grupos: [{ grupo_cota: 'claude_gpt', uso_5h_pct: 10 }, { grupo_cota: 'gemini', uso_5h_pct: 20 }] }],
+        locais: [],
+      };
+      const fetchAntes = globalThis.fetch;
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        const body = s.includes('/regras') ? { ok: true }
+          : s.includes('/limites') ? { contas: lims.limites }
+          : lims;
+        return new Response(JSON.stringify(body), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      };
+      try {
+        const { raiz, p } = await painel(PainelAgentes);
+        const olho = raiz.querySelector('button[data-acao="ocultar-emails"]');
+        assert.ok(olho && olho.getAttribute('aria-pressed') === 'false', 'olho visível e desligado por padrão');
+        const cardCl = raiz.querySelector('[data-conta="ct_cl1"]');
+        const cCl = cardCl.querySelector('[data-email]');
+        assert.equal(cCl.getAttribute('data-email'), 'inteiro');
+        assert.equal(cCl.textContent, 'leo@claude.teste');
+        const cardAg = raiz.querySelector('[data-conta="ct_ag1"]');
+        assert.match(cardAg.textContent, /não informado pelo agente/);
+        const caixaGrupos = cardAg.querySelector('.n4t-grupos');
+        assert.ok(caixaGrupos && caixaGrupos.querySelector('[data-grupo="claude_gpt"]') && caixaGrupos.querySelector('[data-grupo="gemini"]'), 'Claude/GPT e Gemini no mesmo bloco de cota');
+        const blocoPessoal = raiz.querySelector('[data-bloco-contas="pessoais"]');
+        assert.ok(blocoPessoal, 'contas pessoais no mesmo bloco');
+        assert.ok(blocoPessoal.querySelector('[data-grupo-provedor="claude"]'));
+        assert.ok(blocoPessoal.querySelector('[data-grupo-provedor="antigravity"]'));
+        olho.dispatch('click');
+        p.render();
+        const r2 = raiz.querySelector('[data-conta="ct_cl1"]').querySelector('[data-email]');
+        assert.equal(r2.getAttribute('data-email'), 'oculto');
+        assert.equal(r2.textContent, 'l***@c***.teste');
+      } finally {
+        globalThis.fetch = fetchAntes;
+      }
+    });
+  });
 });

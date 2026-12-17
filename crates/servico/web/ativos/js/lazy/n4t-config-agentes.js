@@ -153,8 +153,8 @@ export class PainelAgentes {
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
         h('section', { 'aria-label': 'Minhas contas' },
-          h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.some((c) => txt(c.identificacao)) ? this.botaoOcultarEmails() : null),
-          pessoais.length ? h('div.n4t-grade', pessoais.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
+          h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.length ? this.botaoOcultarEmails() : null),
+          pessoais.length ? this.blocoContasPessoais(pessoais, limites, d) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
         h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
           time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
         this.blocoLocais(d),
@@ -166,6 +166,34 @@ export class PainelAgentes {
         this.blocoConsumo(),
       ];
     });
+  }
+
+  blocoContasPessoais(pessoais, limites, d) {
+    const ORDEM = ['claude', 'antigravity', 'codex', 'grok', 'gemini', 'opencode', 'lyber'];
+    const ROTULO_BLOCO = {
+      claude: 'Claude',
+      antigravity: 'Antigravity (Gemini e Claude)',
+      codex: 'Codex',
+      grok: 'Grok',
+      gemini: 'Gemini API',
+      opencode: 'OpenCode',
+      lyber: 'Lyber',
+    };
+    const porProv = new Map();
+    for (const c of pessoais) {
+      const p = txt(c.provedor, 'outro');
+      if (!porProv.has(p)) porProv.set(p, []);
+      porProv.get(p).push(c);
+    }
+    const chaves = [...porProv.keys()].sort((a, b) => {
+      const ia = ORDEM.indexOf(a);
+      const ib = ORDEM.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+    });
+    return h('div.n4t-contas-bloco', { 'data-bloco-contas': 'pessoais' },
+      chaves.map((prov) => h('div.n4t-contas-grupo', { 'data-grupo-provedor': prov },
+        chaves.length > 1 ? h('div.n4t-contas-sep', comSimbolo(prov, h('span.selo', ROTULO_BLOCO[prov] || prov)), h('span.apoio', `${porProv.get(prov).length} conta${porProv.get(prov).length > 1 ? 's' : ''}`)) : null,
+        h('div.n4t-grade', porProv.get(prov).map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))))));
   }
 
   blocoAgentes(agentes) {
@@ -265,9 +293,13 @@ export class PainelAgentes {
   linhaEmail(c) {
     const inteiro = txt(c.identificacao).trim();
     const masc = txt(c.identificacao_mascarada).trim();
-    if (!inteiro && !masc) return null;
+    if (!inteiro && !masc) {
+      return c.tipo === 'login_assinatura'
+        ? h('div', h('dt', 'Conta'), h('dd.apoio.n4t-email', { 'data-email': '' }, 'não informado pelo agente'))
+        : null;
+    }
     const oculto = this.ocultarEmails || !inteiro;
-    const valor = oculto ? masc || mascararEmail(inteiro) : inteiro;
+    const valor = this.ocultarEmails ? (masc || mascararEmail(inteiro)) : (inteiro || masc);
     return h('div', h('dt', 'Conta'), h('dd.n4t-email', { 'data-email': oculto ? 'oculto' : 'inteiro' }, seguro(valor)));
   }
 

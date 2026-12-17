@@ -72,8 +72,13 @@
 .n4t-uso progress[data-faixa="atencao"]::-moz-progress-bar { background: var(--vez-led); }
 .n4t-uso progress[data-faixa="critico"]::-webkit-progress-value { background: var(--erro); }
 .n4t-uso progress[data-faixa="critico"]::-moz-progress-bar { background: var(--erro); }
-.n4t-grupos { display: grid; gap: 10px; }
-.n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); }
+.n4t-grupos { display: grid; gap: 0; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--realce); overflow: hidden; }
+.n4t-grupo { display: grid; gap: 6px; padding: 8px 10px; }
+.n4t-grupo + .n4t-grupo { border-top: 1px solid var(--linha); }
+.n4t-contas-bloco { display: grid; gap: 0; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); padding: 12px; }
+.n4t-contas-grupo { display: grid; gap: 10px; }
+.n4t-contas-grupo + .n4t-contas-grupo { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--linha); }
+.n4t-contas-sep { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .n4t-grupo-tit { display: flex; gap: 8px; align-items: center; }
 /* #104674: janela de uso compacta (rótulo, volta e % numa linha, a barra logo abaixo) e trilho à vista
    no fundo do grupo, que é o mesmo --realce do <progress>. */

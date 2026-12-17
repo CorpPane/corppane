@@ -896,7 +896,20 @@ pub const SQL_NUCLEO_COFRES_PROVEDORES: &str = include_str!(concat!(
     arquivo_migracao_cofres_provedores_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO;
+macro_rules! arquivo_migracao_config_avisos_nucleo {
+    () => {
+        "115-config-avisos-pessoa.sql"
+    };
+}
+/// Versão (`user_version`) da tabela `config_avisos_pessoa` (`/config/avisos`).
+pub const VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO: u32 = 115;
+pub const NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO: &str = arquivo_migracao_config_avisos_nucleo!();
+pub const SQL_NUCLEO_CONFIG_AVISOS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_config_avisos_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1219,6 +1232,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
         nome: NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
         sql: SQL_NUCLEO_COFRES_PROVEDORES,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO,
+        nome: NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
+        sql: SQL_NUCLEO_CONFIG_AVISOS,
     },
 ];
 
@@ -1586,6 +1604,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         tipo: "table",
         nome: "cofres_externos",
         trecho: Some("'bitwarden'"),
+    },
+    // Preferências da tela `/config/avisos` (115).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO,
+        tipo: "table",
+        nome: "config_avisos_pessoa",
+        trecho: None,
     },
 ];
 

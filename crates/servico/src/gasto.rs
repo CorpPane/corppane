@@ -407,7 +407,7 @@ pub fn micros_para_usd(micros: u64) -> f64 {
     (micros as f64) / MICROS_POR_USD
 }
 
-fn ler_custo_usd_micros(custo: &Value) -> Option<u64> {
+pub(crate) fn ler_custo_usd_micros(custo: &Value) -> Option<u64> {
     if !custo.is_object() {
         return None;
     }

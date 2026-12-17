@@ -128,15 +128,31 @@ export class VistaConsumo {
   renderLimites(d) {
     const contas = listaDe(d, 'contas');
     const resumo = listaDe(d, 'resumo_por_grupo');
+    const resumoPorProv = [];
+    const mapaProv = new Map();
+    for (const g of resumo) {
+      const p = txt(g.provedor, 'outro');
+      let ent = mapaProv.get(p);
+      if (!ent) {
+        ent = { provedor: p, grupos: [] };
+        mapaProv.set(p, ent);
+        resumoPorProv.push(ent);
+      }
+      ent.grupos.push(g);
+    }
     const esperas = num(d.esperas_ativas_qtd);
     if (!contas.length) {
       return h('div.n3b-vazio', h('h2', 'Nenhuma conta de agente ligada'), h('p.apoio', 'Ligue uma conta de agente pra ver os limites aqui.'),
         typeof this.opcoes.aoLigarConta === 'function' ? botao('Ligar uma conta', { classe: 'pequeno' }, () => this.opcoes.aoLigarConta()) : null);
     }
     return h('div.n3b-corpo',
-      resumo.length ? h('div.n3b-grade.n3b-cons-resumo', resumo.map((g) => h('div.cartao.n3b-cartao', { 'data-grupo': `${txt(g.provedor)}:${txt(g.grupo_cota)}` },
-        comSimbolo(txt(g.provedor), h('strong', `${txt(g.provedor)} · ${txt(g.grupo_cota)}`)),
-        h('span.apoio', `${num(g.contas_livres)} de ${num(g.contas_total)} contas livres`)))) : null,
+      resumoPorProv.length ? h('div.n3b-grade.n3b-cons-resumo', resumoPorProv.map((pr) => h('div.cartao.n3b-cartao',
+        { 'data-grupo': pr.grupos.map((g) => `${txt(g.provedor)}:${txt(g.grupo_cota)}`).join(',') },
+        comSimbolo(pr.provedor, h('strong', pr.provedor)),
+        h('div.n3b-cons-grupos', pr.grupos.map((g) => h('div.n3b-cons-grupo',
+          { 'data-grupo': `${txt(g.provedor)}:${txt(g.grupo_cota)}` },
+          h('strong', txt(g.grupo_cota)),
+          h('span.apoio', `${num(g.contas_livres)} de ${num(g.contas_total)} contas livres`))))))) : null,
       esperas ? h('div.n3b-faixa.vez', `${esperas} pedido${esperas > 1 ? 's' : ''} esperando a cota voltar.`) : null,
       h('div.n3b-lista', contas.map((c) => h('article.cartao.n3b-cartao.n3b-cons-conta', { 'data-conta': txt(c.conta_id) },
         h('div.n3b-cartao-cab',
@@ -144,7 +160,7 @@ export class VistaConsumo {
           comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
           h('span.selo', txt(c.escopo) === 'time' ? 'do time' : 'pessoal'),
           txt(c.estado_conta) && txt(c.estado_conta) !== 'ativa' ? h('span.selo.erro', txt(c.estado_conta).replace(/_/g, ' ')) : null),
-        listaDe(c, 'grupos').map((g) => {
+        listaDe(c, 'grupos').length ? h('div.n3b-cons-grupos', listaDe(c, 'grupos').map((g) => {
           const dest = txt(g.destaque_sobra);
           const sobraAtual = g.sobra_atual_pct != null ? Math.round(num(g.sobra_atual_pct)) : null;
           const sobraPrev = g.sobra_prevista_pct != null ? Math.round(num(g.sobra_prevista_pct)) : null;
@@ -167,7 +183,7 @@ export class VistaConsumo {
               ritmo != null ? h('span.apoio', `Ritmo: ${ritmo}% da semana`) : null,
               h('span.apoio', g.previsao_fim_em ? `Previsão de fim: ${quando(g.previsao_fim_em)}` : 'Previsão: não acaba antes'),
               sobraAtual != null ? h('span.apoio', sobraPrev != null ? `Sobra na renovação: ${sobraAtual}% agora (${sobraPrev}% prevista)` : `Sobra na renovação: ${sobraAtual}%`) : null) : null);
-        }),
+        })) : null,
         listaDe(c, 'semanas_anteriores').length ? h('details.n3b-cons-semanas',
           h('summary.apoio', `Semanas anteriores (${listaDe(c, 'semanas_anteriores').length})`),
           h('div.n3b-lista-compacta', listaDe(c, 'semanas_anteriores').map((s) => {
@@ -187,7 +203,10 @@ export class VistaConsumo {
     const t = d.total || {};
     const custoApi = custoTotal(d.custos);
     const custo = custoTotal(d.custos, t);
-    const totTok = num(t.tokens_entrada) + num(t.tokens_saida);
+    const somaTok = (x) => num(x.tokens_entrada) + num(x.tokens_saida) + num(x.tokens_cache_gravada) + num(x.tokens_cache_lida);
+    const totTok = somaTok(t);
+    const maxDiaUsd = Math.max(0, ...porDia.map((x) => custoLinhaUsd(x) || 0));
+    const maxDiaTok = Math.max(0, ...porDia.map((x) => somaTok(x)));
     return h('div.n3b-corpo',
       h('div.n3b-barra',
         segmentado('Janela', JANELAS, this.janela, (j) => { this.janela = j; this.render(); }),
@@ -212,7 +231,7 @@ export class VistaConsumo {
           h('th.n3b-col-autor', 'Participação'),
           h('th.num', 'Conversas'))),
         h('tbody', linhas.map((l) => {
-          const tok = num(l.tokens_entrada) + num(l.tokens_saida);
+          const tok = somaTok(l);
           const ch = txt(l.chave);
           const usdL = custoLinhaUsd(l);
           const celChave = this.agrupar === 'funcionario' && ch
@@ -241,16 +260,23 @@ export class VistaConsumo {
             h('th.num', 'Cache escrito'),
             h('th.num', 'Cache lido'),
             h('th.num', 'Chamadas'),
+            h('th.n3b-col-autor', 'Volume'),
             h('th.num', 'US$'))),
           h('tbody', porDia.map((dia) => {
-            const tokD = num(dia.tokens_entrada) + num(dia.tokens_saida);
+            const tokD = somaTok(dia);
             const usdD = custoLinhaUsd(dia);
+            const relDia = maxDiaUsd > 0 && usdD != null
+              ? Math.round((usdD * 100) / maxDiaUsd)
+              : maxDiaTok > 0
+                ? Math.round((tokD * 100) / maxDiaTok)
+                : 0;
             return h('tr', { 'data-dia': txt(dia.dia) },
               h('td.mono', txt(dia.dia)),
               h('td.num', tokensCurto(tokD)),
               h('td.num', tokensCurto(num(dia.tokens_cache_gravada))),
               h('td.num', tokensCurto(num(dia.tokens_cache_lida))),
               h('td.num', String(num(dia.turnos))),
+              h('td.n3b-col-autor', barra(relDia, 100, `${relDia}%`)),
               h('td.num', usdD != null ? (dolar(usdD) || 'US$ 0,00') : '—'));
           }))))) : null);
   }

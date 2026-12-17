@@ -72716,6 +72716,470 @@
           }
         }
       }
+    },
+    "/api/v1/config/avisos": {
+      "get": {
+        "summary": "W-68.2: lê preferências completas de avisos da pessoa (/config/avisos).",
+        "x-fatia": "M1-WIRE-2a",
+        "x-arquivo": "crates/servico/src/m1_push.rs",
+        "x-quem": "login (pessoa: sessão de navegador ou aparelho com DPoP)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "navegador": {
+                      "type": "boolean"
+                    },
+                    "resumo_email": {
+                      "type": "string",
+                      "enum": [
+                        "nunca",
+                        "diario",
+                        "semanal"
+                      ]
+                    },
+                    "gatilhos": {
+                      "type": "object"
+                    },
+                    "silencio": {
+                      "type": "object",
+                      "properties": {
+                        "ligado": {
+                          "type": "boolean"
+                        },
+                        "inicio": {
+                          "type": "string"
+                        },
+                        "fim": {
+                          "type": "string"
+                        },
+                        "excecoes_criticas": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    "som": {
+                      "type": "object",
+                      "properties": {
+                        "ligado": {
+                          "type": "boolean"
+                        },
+                        "timbre": {
+                          "type": "string",
+                          "enum": [
+                            "sino",
+                            "gota",
+                            "madeira"
+                          ]
+                        }
+                      }
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Esta rota exige sessão de pessoa.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "W-68.2: grava preferências completas de avisos com CAS em etag_base e sincroniza push_preferencias.",
+        "x-fatia": "M1-WIRE-2a",
+        "x-arquivo": "crates/servico/src/m1_push.rs",
+        "x-quem": "login (pessoa: sessão de navegador ou aparelho com DPoP)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "silencio",
+                  "som"
+                ],
+                "properties": {
+                  "ok": {
+                    "type": "boolean"
+                  },
+                  "navegador": {
+                    "type": "boolean"
+                  },
+                  "resumo_email": {
+                    "type": "string",
+                    "enum": [
+                      "nunca",
+                      "diario",
+                      "semanal"
+                    ]
+                  },
+                  "gatilhos": {
+                    "type": "object"
+                  },
+                  "silencio": {
+                    "type": "object",
+                    "properties": {
+                      "ligado": {
+                        "type": "boolean"
+                      },
+                      "inicio": {
+                        "type": "string"
+                      },
+                      "fim": {
+                        "type": "string"
+                      },
+                      "excecoes_criticas": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "som": {
+                    "type": "object",
+                    "properties": {
+                      "ligado": {
+                        "type": "boolean"
+                      },
+                      "timbre": {
+                        "type": "string",
+                        "enum": [
+                          "sino",
+                          "gota",
+                          "madeira"
+                        ]
+                      }
+                    }
+                  },
+                  "etag": {
+                    "type": "string"
+                  },
+                  "etag_base": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "navegador": {
+                      "type": "boolean"
+                    },
+                    "resumo_email": {
+                      "type": "string",
+                      "enum": [
+                        "nunca",
+                        "diario",
+                        "semanal"
+                      ]
+                    },
+                    "gatilhos": {
+                      "type": "object"
+                    },
+                    "silencio": {
+                      "type": "object",
+                      "properties": {
+                        "ligado": {
+                          "type": "boolean"
+                        },
+                        "inicio": {
+                          "type": "string"
+                        },
+                        "fim": {
+                          "type": "string"
+                        },
+                        "excecoes_criticas": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    "som": {
+                      "type": "object",
+                      "properties": {
+                        "ligado": {
+                          "type": "boolean"
+                        },
+                        "timbre": {
+                          "type": "string",
+                          "enum": [
+                            "sino",
+                            "gota",
+                            "madeira"
+                          ]
+                        }
+                      }
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "campo.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Esta rota exige sessão de pessoa.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflito.etag",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "pedido.grande_demais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/avisos/aparelhos": {
+      "post": {
+        "summary": "W-68.2: envia teste de aviso para um aparelho pareado da própria pessoa.",
+        "x-fatia": "M1-WIRE-2a",
+        "x-arquivo": "crates/servico/src/m1_push.rs",
+        "x-quem": "login (pessoa: sessão de navegador ou aparelho com DPoP)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "acao",
+                  "aparelho_id"
+                ],
+                "properties": {
+                  "acao": {
+                    "type": "string",
+                    "enum": [
+                      "teste"
+                    ]
+                  },
+                  "aparelho_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "enviado": {
+                      "type": "boolean"
+                    },
+                    "aparelho_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "campo.invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Esta rota exige sessão de pessoa.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "aparelho.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "pedido.grande_demais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

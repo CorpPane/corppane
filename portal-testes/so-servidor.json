@@ -1074,6 +1074,10 @@
       "dono": "m1_push"
     },
     {
+      "op": "GET /api/v1/config/avisos",
+      "dono": "m1_push"
+    },
+    {
       "op": "GET /api/v1/push/preferencias",
       "dono": "m1_push"
     },
@@ -1082,7 +1086,15 @@
       "dono": "m1_push"
     },
     {
+      "op": "POST /api/v1/config/avisos/aparelhos",
+      "dono": "m1_push"
+    },
+    {
       "op": "POST /api/v1/push/inscricoes",
+      "dono": "m1_push"
+    },
+    {
+      "op": "PUT /api/v1/config/avisos",
       "dono": "m1_push"
     },
     {
