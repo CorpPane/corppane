@@ -669,6 +669,18 @@ button, input, select, textarea {
   font-weight: 500;
 }
 
+.aviso-inline.ok {
+  border-color: var(--ok-linha);
+  background: var(--ok-suave);
+  color: var(--ok-texto);
+}
+
+.aviso-inline.erro {
+  border-color: var(--erro-linha);
+  background: var(--erro-suave);
+  color: var(--erro-texto);
+}
+
 .aviso-ajuda {
   display: flex;
   flex-direction: column;

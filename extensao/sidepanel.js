@@ -24,6 +24,7 @@ let avatarFuncCanvas = null;
 let timerAnimacao = null;
 let quadroAvatar = 0;
 let chaveCitacaoMostrada = '';
+let sincronizandoCotaMuse = false;
 
 function obterPonte() {
   if (typeof window !== 'undefined' && window.__ORQ_BRIDGE__) {
@@ -522,12 +523,17 @@ function renderizarMuseAjustes(cfg, muse) {
 
   const prog = document.getElementById('muse-cota-barra');
   const elCotaDet = document.getElementById('muse-cota-detalhe');
+  const btnSincronizar = document.getElementById('btn-sincronizar-muse');
   const cotaTxt = formatarCotaMuse(muse?.cota);
   if (prog) {
     prog.value = extrairPctCotaMuse(muse?.cota);
   }
   if (elCotaDet) {
     elCotaDet.textContent = cotaTxt || 'Abra muse.ai para sincronizar a cota';
+  }
+  if (btnSincronizar && !sincronizandoCotaMuse) {
+    btnSincronizar.disabled = false;
+    btnSincronizar.textContent = 'Sincronizar agora';
   }
 
   const chkAuto = document.getElementById('chk-muse-auto-aprovar');
@@ -1169,8 +1175,70 @@ function vincularEventos() {
     await carregarEstado();
   };
 
+  const mostrarAvisoCotaMuse = (texto, tipo = 'aviso') => {
+    const el = document.getElementById('muse-cota-aviso');
+    if (!el) return;
+    if (!texto) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'aviso-inline';
+      return;
+    }
+    el.textContent = texto;
+    el.className = tipo === 'ok' ? 'aviso-inline ok' : tipo === 'erro' ? 'aviso-inline erro' : 'aviso-inline';
+    el.hidden = false;
+  };
+
   document.getElementById('btn-abrir-muse')?.addEventListener('click', abrirAbaMuse);
   document.getElementById('btn-abrir-muse-aba')?.addEventListener('click', abrirAbaMuse);
+
+  document.getElementById('btn-sincronizar-muse')?.addEventListener('click', async () => {
+    if (sincronizandoCotaMuse) return;
+    const btn = document.getElementById('btn-sincronizar-muse');
+    sincronizandoCotaMuse = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Sincronizando...';
+    }
+    mostrarAvisoCotaMuse('');
+    try {
+      const res = await ponte.enviar({ tipo: 'ORQ_SINCRONIZAR_COTA_MUSE' });
+      if (!res?.ok) {
+        const msg =
+          res?.mensagem ||
+          res?.erro?.mensagem ||
+          'Não foi possível sincronizar a cota do Muse AI.';
+        const tipoAviso = res?.motivo === 'sem_aba_muse' || res?.motivo === 'cota_nao_detectada' ? 'aviso' : 'erro';
+        mostrarAvisoCotaMuse(msg, tipoAviso);
+        return;
+      }
+      if (res.cota && estadoAtual) {
+        estadoAtual = {
+          ...estadoAtual,
+          muse: {
+            ...(estadoAtual.muse || {}),
+            aba_aberta: true,
+            tab_id: res.tab_id ?? estadoAtual.muse?.tab_id ?? null,
+            cota: res.cota,
+          },
+        };
+        renderizarMusePainel(estadoAtual.cfg, estadoAtual.muse);
+        renderizarMuseAjustes(estadoAtual.cfg, estadoAtual.muse);
+      }
+      await carregarEstado();
+      mostrarAvisoCotaMuse('Cota do Muse AI sincronizada.', 'ok');
+    } catch (err) {
+      mostrarAvisoCotaMuse(String(err?.message || err || 'Erro ao sincronizar a cota do Muse AI.'), 'erro');
+    } finally {
+      sincronizandoCotaMuse = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        btn.textContent = 'Sincronizar agora';
+      }
+    }
+  });
 
   document.getElementById('btn-ajustar-muse')?.addEventListener('click', () => {
     selecionarAba('muse');

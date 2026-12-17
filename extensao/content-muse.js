@@ -679,17 +679,121 @@
     }, 260);
   }
 
+  function lerCotaDataset() {
+    const raw = document.documentElement?.dataset?.corppaneMuseCota;
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function solicitarExtracaoCotaMain(timeoutMs = 1800) {
+    return new Promise((resolve) => {
+      const requestId = `muse_ext_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let finalizado = false;
+      let timer = null;
+
+      const encerrar = (resultado) => {
+        if (finalizado) return;
+        finalizado = true;
+        if (timer) clearTimeout(timer);
+        window.removeEventListener('message', aoMensagem);
+        resolve(resultado);
+      };
+
+      const aoMensagem = (ev) => {
+        if (ev.source !== window || !ev.data || typeof ev.data !== 'object') return;
+        if (ev.data.tipo !== 'ORQ_MUSE_COTA_EXTRAIDA') return;
+        if (ev.data.requestId && ev.data.requestId !== requestId) return;
+        const cota = ev.data.cota && typeof ev.data.cota === 'object' ? ev.data.cota : null;
+        encerrar({ ok: Boolean(cota), cota, timedOut: false });
+      };
+
+      window.addEventListener('message', aoMensagem);
+      timer = setTimeout(() => {
+        const cotaCache = lerCotaDataset();
+        encerrar({
+          ok: Boolean(cotaCache),
+          cota: cotaCache || null,
+          timedOut: !cotaCache,
+        });
+      }, timeoutMs);
+
+      const origemDestino =
+        typeof window.location !== 'undefined' && window.location.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : '*';
+      try {
+        window.postMessage({ tipo: 'ORQ_MUSE_EXTRAIR_AGORA', requestId }, origemDestino);
+      } catch {
+        encerrar({ ok: false, cota: null, timedOut: false });
+      }
+    });
+  }
+
   window.addEventListener('corppane-muse:cota-atualizada', (ev) => {
-    if (ev?.detail) salvarCotaCache(ev.detail);
+    if (ev?.detail) {
+      salvarCotaCache(ev.detail);
+      if (contextoValido() && typeof chrome.runtime?.sendMessage === 'function') {
+        try {
+          Promise.resolve(
+            chrome.runtime.sendMessage({ tipo: 'ORQ_MUSE_COTA_EXTRAIDA', cota: ev.detail }),
+          ).catch(() => {});
+        } catch {
+          // ignora em ambiente de teste sem sendMessage
+        }
+      }
+    }
   });
 
-  const cotaInicial = document.documentElement?.dataset?.corppaneMuseCota;
+  const cotaInicial = lerCotaDataset();
   if (cotaInicial) {
-    try {
-      salvarCotaCache(JSON.parse(cotaInicial));
-    } catch {
-      // ignora
-    }
+    salvarCotaCache(cotaInicial);
+  }
+
+  if (contextoValido() && typeof chrome.runtime?.onMessage?.addListener === 'function') {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || typeof msg !== 'object' || msg.tipo !== 'ORQ_MUSE_EXTRAIR_AGORA') {
+        return false;
+      }
+      solicitarExtracaoCotaMain(1800)
+        .then(async (res) => {
+          if (res.cota) {
+            salvarCotaCache(res.cota);
+            if (typeof chrome.runtime?.sendMessage === 'function') {
+              try {
+                await Promise.resolve(
+                  chrome.runtime.sendMessage({ tipo: 'ORQ_MUSE_COTA_EXTRAIDA', cota: res.cota }),
+                );
+              } catch {
+                // sendResponse segue retornando a cota para o caller
+              }
+            }
+            sendResponse({ ok: true, cota: res.cota });
+            return;
+          }
+          sendResponse({
+            ok: false,
+            motivo: res.timedOut ? 'timeout_extracao' : 'cota_nao_detectada',
+            cota: null,
+            mensagem: res.timedOut
+              ? 'Tempo esgotado ao extrair cota da aba muse.ai.'
+              : 'Nenhuma cota detectada na aba muse.ai.',
+          });
+        })
+        .catch(() => {
+          sendResponse({
+            ok: false,
+            motivo: 'falha_extracao',
+            cota: null,
+            mensagem: 'Falha ao extrair cota na aba muse.ai.',
+          });
+        });
+      return true;
+    });
   }
 
   if (contextoValido()) {

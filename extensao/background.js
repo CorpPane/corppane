@@ -16,7 +16,7 @@ import { criarClienteProtocolo, VERSAO_EXTENSAO } from './lib/protocolo.js';
 import { PRODUTO } from './lib/produto.js';
 import { criarExecutorAcoes } from './lib/acoes.js';
 import { gerarNonceExtensao, pareceConviteCripto, parsearEVerificarConvite } from './lib/convite.js';
-import { ehUrlMuse, URL_MUSE_INICIAL } from './lib/muse.js';
+import { ehUrlMuse, fnMuseExtrairCotaMain, normalizarCotaMuse, URL_MUSE_INICIAL } from './lib/muse.js';
 import {
   citacaoParaPainel,
   formatarCitacaoParaEnvio,
@@ -192,9 +192,16 @@ export function criarControladorExtensao({
     }
 
     // Mensagem vinda de uma aba web (content script): aceita EXCLUSIVAMENTE Pausar e Parar,
-    // e o retorno da citação, que o despacho ainda confere contra a seleção aberta.
+    // retorno da citação (conferido contra a seleção aberta) e cota vinda exclusivamente de muse.ai.
     if (sender.tab) {
       if (ACOES_PERMITIDAS_DE_ABA.has(msg.tipo) || RETORNOS_CITACAO_DE_ABA.has(msg.tipo)) {
+        return { ok: true, origem: 'aba' };
+      }
+      if (
+        msg.tipo === 'ORQ_MUSE_COTA_EXTRAIDA' &&
+        /^https:\/\/(?:[^/]+\.)?muse\.ai(?:\/|$)/i.test(String(sender.tab?.url || '').trim()) &&
+        (sender.frameId === undefined || sender.frameId === 0)
+      ) {
         return { ok: true, origem: 'aba' };
       }
       return {
@@ -719,6 +726,135 @@ export function criarControladorExtensao({
     return { ok: true };
   }
 
+  function ehUrlMuseOuSubdominio(url) {
+    return /^https:\/\/(?:[^/]+\.)?muse\.ai(?:\/|$)/i.test(String(url || '').trim());
+  }
+
+  async function persistirESincronizarCotaMuse(cotaBruta, tabId = null) {
+    const cota = normalizarCotaMuse(cotaBruta);
+    if (!cota) {
+      return {
+        ok: false,
+        motivo: 'cota_nao_detectada',
+        mensagem: 'Nenhuma cota detectada na aba muse.ai. Abra a página de uso ou aguarde carregar e tente novamente.',
+      };
+    }
+
+    try {
+      await armazenamento.salvarCotaMuseCache?.(cota);
+      notificarPainel();
+    } catch (err) {
+      return {
+        ok: false,
+        motivo: 'erro_persistencia',
+        mensagem: String(err?.message || err || 'Falha ao salvar a cota do Muse AI localmente.'),
+      };
+    }
+
+    const cfg = await armazenamento.lerConfig();
+    let servidorSincronizado = false;
+    if (cfg.url_base && cfg.token) {
+      if (pollGeracaoAtiva === 0) {
+        try {
+          const pulso = await coletarPulso(50);
+          const syncRes = await protocolo.poll({
+            urlBase: cfg.url_base,
+            token: cfg.token,
+            pulso,
+          });
+          if (!syncRes.ok) {
+            if (syncRes.revogado) {
+              await tratarRevogacao(syncRes.erro?.mensagem);
+            }
+            return {
+              ok: false,
+              motivo: 'erro_servidor',
+              cota,
+              tab_id: tabId,
+              mensagem: syncRes.erro?.mensagem || 'Falha ao sincronizar com o servidor CorpPane.',
+            };
+          }
+          servidorSincronizado = true;
+        } catch (err) {
+          return {
+            ok: false,
+            motivo: 'erro_servidor',
+            cota,
+            tab_id: tabId,
+            mensagem: String(err?.message || err || 'Falha de rede ao sincronizar com o servidor CorpPane.'),
+          };
+        }
+      } else {
+        servidorSincronizado = true;
+      }
+    }
+
+    return {
+      ok: true,
+      cota,
+      tab_id: tabId,
+      servidor_sincronizado: servidorSincronizado,
+    };
+  }
+
+  async function sincronizarCotaMuse() {
+    let abas = [];
+    try {
+      abas = (await chromeApi.tabs.query({ url: ['https://muse.ai/*', 'https://*.muse.ai/*'] })) || [];
+    } catch {
+      abas = (await chromeApi.tabs.query({})) || [];
+    }
+    const abasMuse = abas.filter((t) => t?.id && ehUrlMuseOuSubdominio(t.url || ''));
+    const abaMuse = abasMuse.find((t) => t.active) || abasMuse[0] || null;
+    if (!abaMuse) {
+      return {
+        ok: false,
+        motivo: 'sem_aba_muse',
+        mensagem: 'Abra muse.ai em uma aba logada para sincronizar a cota.',
+      };
+    }
+
+    let respExtracao = null;
+    let precisaFallback = false;
+    try {
+      respExtracao = await chromeApi.tabs.sendMessage(abaMuse.id, { tipo: 'ORQ_MUSE_EXTRAIR_AGORA' });
+      if (!respExtracao || (!respExtracao.cota && respExtracao.motivo === 'timeout_extracao')) {
+        precisaFallback = true;
+      }
+    } catch {
+      precisaFallback = true;
+    }
+
+    let cotaBruta = respExtracao?.cota || null;
+    if (precisaFallback) {
+      if (!chromeApi?.scripting?.executeScript) {
+        return {
+          ok: false,
+          motivo: 'falha_extracao',
+          mensagem: 'Não foi possível extrair a cota da aba muse.ai.',
+        };
+      }
+      try {
+        const execRes = await chromeApi.scripting.executeScript({
+          target: { tabId: abaMuse.id },
+          world: 'MAIN',
+          func: fnMuseExtrairCotaMain,
+          args: [],
+        });
+        const resultado = execRes?.[0]?.result;
+        cotaBruta = resultado?.cota || (resultado && typeof resultado.percent_used === 'number' ? resultado : null);
+      } catch (err) {
+        return {
+          ok: false,
+          motivo: 'falha_extracao',
+          mensagem: String(err?.message || err || 'Não foi possível acessar a aba muse.ai para ler a cota.'),
+        };
+      }
+    }
+
+    return persistirESincronizarCotaMuse(cotaBruta, abaMuse.id);
+  }
+
   async function pausar() {
     await armazenamento.salvarConfig({ pausada: true });
     interromperPoll();
@@ -1115,6 +1251,20 @@ export function criarControladorExtensao({
         return descartarCitacao();
       case 'ORQ_ABRIR_MUSE':
         return abrirMuse();
+      case 'ORQ_SINCRONIZAR_COTA_MUSE':
+        return sincronizarCotaMuse();
+      case 'ORQ_MUSE_COTA_EXTRAIDA': {
+        if (aut.origem !== 'aba') {
+          return { ok: false, erro: { codigo: 'extensao.remetente_nao_autorizado', mensagem: 'Cota Muse só vem da aba muse.ai.' } };
+        }
+        const cotaLimpa = normalizarCotaMuse(msg.cota);
+        if (!cotaLimpa) {
+          return { ok: false, motivo: 'cota_invalida', mensagem: 'Dados de cota inválidos.' };
+        }
+        await armazenamento.salvarCotaMuseCache?.(cotaLimpa);
+        notificarPainel();
+        return { ok: true, cota: cotaLimpa };
+      }
       case 'ORQ_LIMPAR_LOG_MUSE':
         return limparLogMuse();
       case 'ORQ_SALVAR_GATILHOS_MUSE': {
