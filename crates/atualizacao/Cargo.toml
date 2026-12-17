@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [dependencies]
 # Versão fixa: a 0.3.0 (09/2026) não tem dependência nenhuma; a 0.3.1/0.3.2 (10/12/2026)
 # trouxeram SLH-DSA e SHA-256 próprios, que não usamos. Subir só com revisão.
-minisign-verify = "=0.3.0"
+minisign-verify = "=0.3.2"
 base64 = "0.22.1"
 serde_json = "1.0.140"
 nucleo-recusa = { path = "../recusa" }
