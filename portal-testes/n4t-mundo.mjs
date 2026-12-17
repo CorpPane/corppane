@@ -1264,7 +1264,11 @@ export class MundoN4 {
     if (/^\/api\/v1\/config\/instalacao\/(transicao|restaurar|exportar)$/.test(c)) { const e = this.exigirDesafio(b); if (e) return e; return ok({ transicao_id: 'tr1', estado: 'em_andamento' }, 202); }
     if (c === '/api/v1/config/instalacao' && metodo === 'DELETE') { const e = this.exigirDesafio(b); if (e) return e; return b.nome_organizacao === 'Nerd Teste' ? ok({}, 202) : erro(422, 'instalacao.nome', 'Nome errado.'); }
     if (c === '/api/v1/config/atualizacoes' && metodo === 'GET') return ok({ instalada: '0.9.0', disponivel: '0.10.0', canal: 'estavel', mudancas: ['Telas N4', 'Rede da base'], anterior_integra: true, anterior: '0.8.4', maquinas: [{ no_id: 'no-estacao', maquina: 'VPS', versao: '0.9.0', sincronizada: true }, { no_id: 'no-pc', maquina: 'PC', versao: '0.8.4', sincronizada: false }], em_curso: this.atualizacao });
-    if (c === '/api/v1/config/atualizacoes/verificar') return ok({});
+    if (c === '/api/v1/config/atualizacoes/verificar' && metodo === 'POST') {
+      const extras = Object.keys(b || {});
+      if (extras.length > 0) return erro(400, 'pedido.invalido', `JSON inválido: unknown field \`${extras[0]}\`, there are no fields`);
+      return ok({ ok: true, ha_atualizacao: true, disponivel: { versao: '0.10.0', canal: 'estavel' }, verificado_em: t });
+    }
     if (c === '/api/v1/config/atualizacoes/aplicar' && metodo === 'POST') return ok({ ok: true, iniciada: false, modo: 'manual', versao_atual: '0.9.0', versao_alvo: '0.10.0', detalhe: 'Pedido de atualização validado e auditado.' });
     if (c === '/api/v1/config/atualizacoes/voltar' && metodo === 'POST') { const e = this.exigirDesafio(b); if (e) return e; return ok({ estado: 'em_andamento' }, 202); }
     if (c === '/api/v1/ajuda/sugestoes' && metodo === 'GET') return ok({ sugestoes: [{ id: 'sg1', texto: 'Modo escuro automático', votos: 3, votei: false }] });

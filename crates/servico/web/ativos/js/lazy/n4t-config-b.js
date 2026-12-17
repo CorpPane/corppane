@@ -459,24 +459,39 @@ export class PainelAtualizacoes {
     this.rec.carregar();
     const admin = souAdminPessoaCfg();
     return this.rec.render((d) => {
+      const est = obj(d.estado);
       const etapas = this.etapas || Object.fromEntries(lista(obj(d.em_curso).etapas).map((e) => [txt(e.id), { estado: txt(e.estado), pct: Number(e.pct) || 0 }]));
       const emCurso = Object.keys(etapas).length > 0;
-      const instalada = txt(d.instalada || d.versao_binario);
-      const disp = obj(d.disponivel).versao || d.disponivel;
-      const novo = disp && disp !== instalada;
+      const instalada = txt(d.instalada || est.versao_atual || d.versao_binario);
+      const dispObj = d.disponivel && typeof d.disponivel === 'object' ? obj(d.disponivel) : {};
+      const disp = txt(dispObj.versao || (typeof d.disponivel === 'string' ? d.disponivel : ''));
+      const novo = !!disp && disp !== instalada;
+      const canal = txt(est.canal || d.canal, 'estavel');
+      const canalRotulo = canal === 'previa' ? 'Prévia (previa · configurado em servico.toml)' : 'Estável (estavel · configurado em servico.toml)';
+      const rollbackOk = !!(d.anterior_integra || est.rollback_disponivel);
+      const notasTxt = txt(dispObj.notas);
+      const mudancas = lista(d.mudancas).length
+        ? lista(d.mudancas)
+        : (notasTxt ? notasTxt.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : []);
       const maquinas = lista(d.maquinas).length ? lista(d.maquinas) : lista(d.nos_versoes);
+      const trocas = lista(d.ultimas_trocas);
+      const quarentena = lista(d.quarentena);
       return [
         cabSecao('Atualizações', 'Toda versão nova é conferida pela assinatura antes de entrar.',
-          botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar(d.canal))),
+          admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
+        d.verificacao_configurada === false
+          ? h('p.alerta', { role: 'note' }, 'Feed e chaves Minisign não configurados neste servidor ([cadernos.c8_instalacao] em servico.toml).')
+          : null,
         h('section.cartao.cfg-bloco', { 'aria-label': 'Versão' },
           h('dl.n4t-meta',
             h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instalada, '—'))),
-            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova'))),
-          h('label.rotulo', 'Canal', segmentos('Canal de atualização', [['estavel', 'Estável'], ['previa', 'Prévia']], txt(d.canal, 'estavel'), (v) => (admin ? this.verificar(v).then(() => true) : false), 'canal')),
-          lista(d.mudancas).length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', lista(d.mudancas).slice(0, 60).map((m) => h('li', seguro(m))))) : null,
+            h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova')),
+            h('div', h('dt', 'Canal'), h('dd', canalRotulo)),
+            est.ultima_verificacao_em ? h('div', h('dt', 'Última verificação'), h('dd', quando(est.ultima_verificacao_em))) : null),
+          mudancas.length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', mudancas.slice(0, 60).map((m) => h('li', seguro(m))))) : null,
           admin ? h('div.acoes',
             novo && !emCurso ? botao(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', 'data-acao': 'aplicar-atualizacao' }, () => this.aplicar(disp)) : null,
-            d.anterior_integra && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
+            rollbackOk && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
         emCurso ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualização em andamento' },
           h('h2', 'Atualizando'),
           h('ol.n4t-etapas', ETAPAS_ATUALIZACAO.map(([id, rot]) => {
@@ -488,14 +503,31 @@ export class PainelAtualizacoes {
           h('p.apoio', 'Conversas em andamento são retomadas sozinhas depois.')) : null,
         maquinas.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões por máquina' },
           h('h2', 'Versões por máquina'),
-          tabela('Versões por máquina', ['Máquina', 'Versão', ''], maquinas.map((m) => h('tr', { 'data-versao-no': txt(m.no_id) },
-            h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', m.sincronizada ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')))))) : null,
+          tabela('Versões por máquina', ['Máquina', 'Versão', ''], maquinas.map((m) => {
+            const emDia = Boolean(m.sincronizado ?? m.sincronizada);
+            return h('tr', { 'data-versao-no': txt(m.no_id) },
+              h('td', seguro(nomeDoNo(m.no_id, m.maquina), m.no_id)), h('td.mono', seguro(m.versao, '—')), h('td', emDia ? h('span.selo.ok', 'em dia') : h('span.selo.vez', 'atrasada')));
+          }))) : null,
+        quarentena.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Versões em quarentena' },
+          h('h2', 'Versões em quarentena'),
+          tabela('Versões em quarentena', ['Versão', 'Motivo', 'Bloqueada em'], quarentena.map((q) => h('tr',
+            h('td.mono', seguro(q.versao)), h('td', seguro(q.motivo, '—')), h('td', quando(q.bloqueada_em)))))) : null,
+        trocas.length ? h('section.cartao.cfg-bloco', { 'aria-label': 'Últimas atualizações' },
+          h('h2', 'Histórico de trocas'),
+          tabela('Histórico de trocas', ['Origem', 'Alvo', 'Estado', 'Quando'], trocas.map((tr) => h('tr',
+            h('td.mono', seguro(tr.versao_origem, '—')), h('td.mono', seguro(tr.versao_alvo, '—')), h('td', seloEstado(tr.estado)), h('td', quando(tr.iniciada_em)))))) : null,
       ];
     });
   }
 
-  async verificar(canal) {
-    try { await mudar('POST', `${C}/atualizacoes/verificar`, { canal: canal || undefined }); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+  async verificar() {
+    try {
+      const { dados } = await mudar('POST', `${C}/atualizacoes/verificar`, {});
+      const ha = !!(dados && dados.ha_atualizacao);
+      const nova = txt(obj(dados && dados.disponivel).versao);
+      avisar(ha && nova ? `Atualização ${nova} disponível.` : 'Nenhuma atualização mais nova encontrada.');
+      this.rec.carregar(true);
+    } catch (e) { avisar(textoErro(e), true); }
   }
 
   async aplicar(versao) {

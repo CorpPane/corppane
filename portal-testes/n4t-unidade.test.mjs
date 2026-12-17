@@ -3051,4 +3051,64 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       }
     });
   });
+
+  test('Atualizações: POST /config/atualizacoes/verificar envia {} sem canal e tela lê payload real do c8_instalacao.rs', async () => {
+    const { PainelAtualizacoes } = await import(jsUrl('lazy/n4t-config-b.js'));
+    await comTela('admin', ANA, async ({ m }) => {
+      assert.equal(
+        m.responderN4({ metodo: 'POST', caminho: '/api/v1/config/atualizacoes/verificar', busca: '', corpo: { canal: 'previa' } }).status,
+        400,
+        'mundo recusa { canal } como CorpoVerificar {} do Rust',
+      );
+      const enviosVerificar = [];
+      const fetchAntes = globalThis.fetch;
+      globalThis.fetch = async (url, opts = {}) => {
+        const s = String(url);
+        const metodo = String(opts.method || 'GET').toUpperCase();
+        if (s.endsWith('/api/v1/config/atualizacoes') && metodo === 'GET') {
+          return new Response(JSON.stringify({
+            ok: true,
+            estado: {
+              registrado: true,
+              canal: 'estavel',
+              versao_atual: '0.9.1',
+              versao_seq_atual: 901,
+              rollback_disponivel: true,
+              ultima_verificacao_em: 1765900000,
+            },
+            versao_binario: '0.9.1',
+            verificacao_configurada: true,
+            disponivel: {
+              versao: '0.9.2',
+              versao_seq: 902,
+              notas: 'Correção do canal\nMelhoria de rede',
+            },
+            nos_versoes: [{ no_id: 'no-estacao', versao: '0.9.1', sincronizado: true }],
+            quarentena: [],
+            ultimas_trocas: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (s.endsWith('/api/v1/config/atualizacoes/verificar') && metodo === 'POST') {
+          enviosVerificar.push(JSON.parse(opts.body));
+        }
+        return fetchAntes(url, opts);
+      };
+      try {
+        const { raiz, p } = await painel(PainelAtualizacoes);
+        assert.match(raiz.textContent, /0\.9\.1/);
+        assert.match(raiz.textContent, /0\.9\.2/);
+        assert.match(raiz.textContent, /Estável/);
+        assert.match(raiz.textContent, /Correção do canal/);
+        assert.match(raiz.textContent, /em dia/);
+        assert.ok(raiz.querySelector('[data-acao="voltar-versao"]'), 'lê estado.rollback_disponivel');
+        assert.equal(raiz.querySelector('[data-seg="canal"]'), null, 'não envia canal via /verificar');
+        raiz.querySelector('[data-acao="procurar-atualizacao"]').dispatch('click');
+        await assentar();
+        assert.deepEqual(enviosVerificar, [{}], 'POST /atualizacoes/verificar envia {} vazio');
+        p.zerar();
+      } finally {
+        globalThis.fetch = fetchAntes;
+      }
+    });
+  });
 });
