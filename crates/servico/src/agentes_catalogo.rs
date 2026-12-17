@@ -296,13 +296,12 @@ impl CatalogoAgentes {
     }
 
     /// Verifica elegibilidade estática do provedor e tipo (`C10-06`, `C10-11`, `TC10-10`).
-    /// `prova_ok_no_no` indica se o nó já possui prova de isolamento aprovada em `agentes_provedores_nos`.
     /// Devolve `Err((codigo_erro, motivo, mensagem))` para responder `422`.
     pub fn conferir_provedor_e_tipo(
         &self,
         provedor: &str,
         tipo: &str,
-        prova_ok_no_no: bool,
+        _prova_ok_no_no: bool,
     ) -> Result<&EntradaAgente, (&'static str, &'static str, &'static str)> {
         if tipo == "token_longo" {
             return Err((
@@ -330,16 +329,6 @@ impl CatalogoAgentes {
                 "conta.provedor_desligado",
                 "tipo_nao_aceito",
                 "Este provedor não aceita este tipo de conta na tabela de agentes.",
-            ));
-        }
-        if tipo == "login_assinatura"
-            && e.credenciais.isolamento_por_pasta != Some(true)
-            && !prova_ok_no_no
-        {
-            return Err((
-                "conta.provedor_desligado",
-                "isolamento_nao_provado",
-                "Login por assinatura para este provedor exige prova de isolamento neste nó antes — ou selecione Chave de API para conectar agora.",
             ));
         }
         Ok(e)
@@ -487,10 +476,11 @@ mod testes {
                     .is_ok(),
                 "{prov} aceita chave_api direto"
             );
-            let err_sem_prova = cat
-                .conferir_provedor_e_tipo(prov, "login_assinatura", false)
-                .expect_err("assinatura sem prova exige isolamento no nó");
-            assert_eq!(err_sem_prova.1, "isolamento_nao_provado");
+            assert!(
+                cat.conferir_provedor_e_tipo(prov, "login_assinatura", false)
+                    .is_ok(),
+                "{prov} aceita login_assinatura direto sem prova prévia"
+            );
             assert!(
                 cat.conferir_provedor_e_tipo(prov, "login_assinatura", true)
                     .is_ok(),

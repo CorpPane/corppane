@@ -2144,20 +2144,12 @@ async fn sem_linha_do_provedor(amb: &Ambiente) {
 
 const PROVAR: &[&str] = &["--provedor", "claude", "--no", "no-adm"];
 
-/// : sem linha em `agentes_provedores_nos`, conta por assinatura do Claude não entra;
-/// `provedor provar` (ensaio não grava) aprovada grava `prova_ok_em` e destrava a importação.
+/// `provedor provar`: ensaio não grava em `agentes_provedores_nos`; prova aprovada grava `ligado` +
+/// `prova_ok_em`, audita `prova_isolamento` e permite importar conta por assinatura.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provedor_provar_aprovada_destrava_e_ensaio_nao_grava() {
     let amb = ambiente().await;
     sem_linha_do_provedor(&amb).await;
-
-    let r = operar(
-        &amb,
-        &opcoes(&amb, &["conta", "importar"], "adm@exemplo.com", IMPORTAR),
-    )
-    .await;
-    assert_eq!(r["ok"], false, "{r}");
-    assert_eq!(r["erro"]["codigo"], "conta.provedor_desligado", "{r}");
 
     let r = operar(&amb, &{
         let mut c = PROVAR.to_vec();

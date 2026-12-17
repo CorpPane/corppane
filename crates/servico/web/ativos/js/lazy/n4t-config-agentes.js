@@ -9,7 +9,7 @@
 //   com noopener noreferrer. Nada de token, chave ou e-mail inteiro passa pela tela.
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, souAdmin, ehSoApps, lerPref, salvarPref, removerPref } from '../estado.js';
+import { estado, souAdmin, ehSoApps, nomeMaquina, lerPref, salvarPref, removerPref } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
@@ -258,7 +258,7 @@ export class PainelAgentes {
           ? h('div', h('dt', 'Plano'), h('dd', { 'data-plano': txt(c.plano_rotulo) }, seguro(rotuloPlano(c.plano_rotulo))))
           : c.tipo === 'login_assinatura' ? h('div', h('dt', 'Plano'), h('dd.apoio', { 'data-plano': '' }, 'não informado pelo agente')) : null,
         obj(c.chave).sufixo_mascarado ? h('div', h('dt', 'Chave'), h('dd.mono', txt(c.chave.sufixo_mascarado), ' · trocada em ', quando(c.chave.rotacionada_em))) : null,
-        perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span.mono', seguro(p.no_id)), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
+        perfis.length ? h('div', h('dt', 'Máquinas'), h('dd', perfis.map((p) => h('span.n4t-perfil', h('span', { title: txt(p.no_id) }, seguro(nomeMaquina(p.no_id))), ' ', seloEstado(p.estado_local === 'pronto' ? 'ativa' : txt(p.estado_local)))))) : null,
         ehTime && c.quem_usa ? h('div', h('dt', 'Quem usa'), h('dd', c.quem_usa === 'todos' ? 'todos' : lista(c.acessos).map((x) => txt(x)).join(', ') || 'ninguém')) : null,
       ),
       grupos.length ? h('div.n4t-grupos', grupos.map((g, i) => this.faixaGrupo(g, i === 0 ? conferir : null))) : null,
@@ -468,7 +468,6 @@ export class PainelAgentes {
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
     const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
-    const semProvaSet = new Set(lista(d.provedores_sem_prova_no_no).map((x) => `${txt(x.provedor)}:${txt(x.no_id)}`));
     let provedor = provedorInicial && porProv.has(provedorInicial) ? provedorInicial : txt(ligados[0].provedor);
     let tipo = 'login_assinatura';
     let tipoManual = false;
@@ -479,7 +478,7 @@ export class PainelAgentes {
       const nome = nomeDoAgente(p);
       return [p, nome === p ? p : `${nome} (${p})`];
     }), provedor);
-    const selNo = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
+    const selNo = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), nos[0] || '');
     const apelido = h('input.campo', {
       type: 'text',
       value: '',
@@ -500,7 +499,6 @@ export class PainelAgentes {
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
     const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, dicaChave, avisoCobranca(ciente));
-    const blocoSemProva = h('div.n4t-aviso-prova', { hidden: true, 'data-bloco': 'aviso-prova' });
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
@@ -511,10 +509,8 @@ export class PainelAgentes {
       const aceitos = lista(info.tipos_aceitos);
       const aceitaAssinatura = !aceitos.length || aceitos.includes('login_assinatura');
       const aceitaChave = !aceitos.length || aceitos.includes('chave_api');
-      const semProva = semProvaSet.has(`${provedor}:${selNo.value}`);
       if (!tipoManual) {
-        if (semProva && aceitaChave) tipo = 'chave_api';
-        else if (aceitaAssinatura) tipo = 'login_assinatura';
+        if (aceitaAssinatura) tipo = 'login_assinatura';
         else if (aceitaChave) tipo = 'chave_api';
       }
       const btAssin = segTipo.querySelector('[data-valor="login_assinatura"]');
@@ -531,17 +527,6 @@ export class PainelAgentes {
       dicaChave.textContent = dica;
       dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
-      const mostraAvisoProva = tipo === 'login_assinatura' && semProva;
-      blocoSemProva.hidden = !mostraAvisoProva;
-      if (mostraAvisoProva) {
-        const btProvar = this.botaoProvar({ provedor, no_id: selNo.value });
-        btProvar.textContent = 'Rodar prova de isolamento neste nó';
-        limpar(blocoSemProva,
-          h('p.apoio', 'Assinatura neste agente pede "Rodar prova de isolamento" na máquina escolhida antes de conectar. Com chave de API já entra direto.'),
-          h('div.acoes', btProvar));
-      } else {
-        limpar(blocoSemProva);
-      }
     };
     selProv.addEventListener('change', () => { provedor = selProv.value; tipoManual = false; atualizarVisibilidade(); });
     selNo.addEventListener('change', () => { tipoManual = false; atualizarVisibilidade(); });
@@ -555,7 +540,7 @@ export class PainelAgentes {
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
         h('label.rotulo', 'Apelido (opcional)', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
-        blocoSemProva, blocoPiloto, blocoChave, blocoRisco,
+        blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
         if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
@@ -625,7 +610,7 @@ export class PainelAgentes {
     const codigo = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '2048', 'aria-label': 'Código de retorno' });
     const fechar = () => { if (reg.timer) clearInterval(reg.timer); this.logins.delete(id); this.aoMudar(); };
     return h('section.cartao.n4t-login', { 'aria-label': 'Login em andamento', 'data-login': id, 'data-estado-login': txt(l.estado) },
-      h('div.orq-card-cab', comSimbolo(txt(l.provedor), h('strong', `Login de ${txt(l.provedor)}`)), h('span.mono.apoio', seguro(l.no_id)), seloEstado(txt(l.estado))),
+      h('div.orq-card-cab', comSimbolo(txt(l.provedor), h('strong', `Login de ${txt(l.provedor)}`)), h('span.apoio', { title: txt(l.no_id) }, seguro(nomeMaquina(l.no_id))), seloEstado(txt(l.estado))),
       !fim && l.expira_em ? h('p.apoio', 'Vence em ', contagem(l.expira_em), '.') : null,
       l.estado === 'aguardando_administrador' ? h('p.apoio', 'Esperando um administrador assumir este pedido.') : null,
       url ? h('p', h('a.botao.primario.pequeno', { href: url, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', 'data-acao': 'abrir-login' }, `Abrir ${txt(l.host_endereco)}`)) : null,
@@ -669,7 +654,7 @@ export class PainelAgentes {
     return h('section.n4t-pedidos', { 'aria-label': 'Pedidos de conta do time' },
       h('h2', `Contas do time esperando condução (${pedidos.length})`),
       ...pedidos.map((p) => h('article.cartao.orq-card', { 'data-pedido-login': txt(p.login_id) },
-        h('p', seguro(`${txt(p.pessoa, 'alguém')} pediu ${txt(p.finalidade).replace(/_/g, ' ')} de ${txt(p.provedor)} em `), h('span.mono', seguro(p.no_id))),
+        h('p', seguro(`${txt(p.pessoa, 'alguém')} pediu ${txt(p.finalidade).replace(/_/g, ' ')} de ${txt(p.provedor)} em `), h('span', { title: txt(p.no_id) }, seguro(nomeMaquina(p.no_id)))),
         h('div.acoes', botao('Assumir', { classe: 'primario pequeno', 'data-acao': 'assumir-login' }, async () => {
           try {
             const r = await provaAg('admin_nivel3', 'agente_login.assumir', { login_id: txt(p.login_id) },
@@ -689,7 +674,7 @@ export class PainelAgentes {
       h('h2', 'Perfis que já estão nas máquinas'),
       locais.length
         ? h('ul.lista', locais.map((p) => h('li.n4t-linha', { 'data-perfil-local': `${txt(p.no_id)}:${txt(p.perfil)}` },
-          h('span', comSimbolo(txt(p.agente), h('strong', txt(p.agente))), ' · ', h('span.mono', seguro(p.perfil)), ' em ', h('span.mono', seguro(p.no_id))),
+          h('span', comSimbolo(txt(p.agente), h('strong', txt(p.agente))), ' · ', h('span.mono', seguro(p.perfil)), ' em ', h('span', { title: txt(p.no_id) }, seguro(nomeMaquina(p.no_id)))),
           botao('Adotar perfil local', { classe: 'pequeno', 'data-acao': 'adotar-perfil' }, () => this.adotar(p)))))
         : h('p.apoio', 'Nenhum perfil solto nas tuas máquinas.'),
       admin ? h('div.acoes', botao('Importar de pasta', { classe: 'pequeno', 'data-acao': 'importar-pasta' }, () => this.importar(d))) : null,
@@ -729,7 +714,7 @@ export class PainelAgentes {
     const ag = lista(d.agentes).filter((a) => a.ligado !== false);
     const prov = seletor('Agente', ag.map((a) => [txt(a.provedor), txt(a.provedor)]), txt((ag[0] || {}).provedor));
     const nos = nosDaPessoa(null, d);
-    const no = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
+    const no = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), nos[0] || '');
     const caminho = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Caminho absoluto da pasta na máquina' });
     const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
     dialogoForm({
@@ -770,7 +755,7 @@ export class PainelAgentes {
       h('h2', 'Agentes que pedem prova numa máquina'),
       h('p.apoio', 'Conta por assinatura só entra depois que a prova de isolamento passar nesta máquina.'),
       tabela('Agentes sem prova', ['Agente', 'Máquina', 'Ações'], l.map((p) => h('tr', { 'data-provedor-sem-prova': `${txt(p.provedor)}:${txt(p.no_id)}` },
-        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)),
+        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td', { title: txt(p.no_id) }, seguro(nomeMaquina(p.no_id))),
         h('td', h('div.acoes', this.botaoProvar(p)))))));
   }
 
@@ -781,7 +766,7 @@ export class PainelAgentes {
       h('h2', 'Agentes desligados numa máquina'),
       h('p.apoio', 'A prova de isolamento reprovou. Rode a prova de novo; liberar é do administrador, só depois de uma prova aprovada.'),
       tabela('Provedores desligados', ['Agente', 'Máquina', 'Motivo', 'Desde', 'Ações'], l.map((p) => h('tr', { 'data-provedor-desligado': `${txt(p.provedor)}:${txt(p.no_id)}` },
-        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td.mono', seguro(p.no_id)), h('td', rotuloMotivo(p.motivo)), h('td', quando(p.desligado_em)),
+        h('td', comSimbolo(txt(p.provedor), txt(p.provedor))), h('td', { title: txt(p.no_id) }, seguro(nomeMaquina(p.no_id))), h('td', rotuloMotivo(p.motivo)), h('td', quando(p.desligado_em)),
         h('td', h('div.acoes',
           this.botaoProvar(p),
           souAdminPessoa() && p.prova_ok_em ? botao('Liberar provedor', { classe: 'primario pequeno', 'data-acao': 'liberar-provedor' }, async () => {
@@ -804,7 +789,7 @@ export class PainelAgentes {
       h('h2', 'Resíduos de credencial'),
       h('p.apoio', 'Perfis que não saíram de uma máquina. Confira na máquina e declare resolvido.'),
       tabela('Resíduos', ['Conta', 'Máquina', 'Motivo', 'Desde', ''], l.map((r) => h('tr', { 'data-residuo': `${txt(r.conta_id)}:${txt(r.no_id)}` },
-        h('td', seguro(txt(obj(contas.get(txt(r.conta_id))).apelido, r.conta_id))), h('td.mono', seguro(r.no_id)), h('td', rotuloMotivo(r.motivo_local)), h('td', quando(r.desde)),
+        h('td', seguro(txt(obj(contas.get(txt(r.conta_id))).apelido, r.conta_id))), h('td', { title: txt(r.no_id) }, seguro(nomeMaquina(r.no_id))), h('td', rotuloMotivo(r.motivo_local)), h('td', quando(r.desde)),
         h('td', botao('Declarar resolvido', { classe: 'pequeno', 'data-acao': 'resolver-residuo' }, async () => {
           const c = obj(contas.get(txt(r.conta_id)));
           try {
@@ -968,13 +953,20 @@ const MSG_PROVA_AG = {
   'auth.desafio_acao_divergente': 'A confirmação não corresponde a esta ação. Feche e faça de novo pela tela.',
   'auth.dominio_desafio_invalido': 'A confirmação foi feita em outra instalação do núcleo. Faça de novo por esta tela.',
   'servidor.indisponivel': 'O núcleo está indisponível agora. Tente de novo em instantes.',
+  'agente.nao_instalado': 'O CLI deste agente não está instalado nesta máquina.',
+  'agente.indisponivel': 'O CLI deste agente não respondeu nesta máquina.',
+  'cli.integridade_violada': 'O CLI deste agente falhou na verificação de integridade nesta máquina.',
   'provedor.liberacao_invalida': 'A liberação não vale mais: rode a prova de isolamento de novo antes de liberar.',
 };
 
 /** Mensagem clara para os erros da prova das contas de agente; o resto segue o `textoErro` comum. */
 export function textoErroAg(e) {
-  const m = e && (MSG_PROVA_AG[e.codigo] || (e.status === 503 ? MSG_PROVA_AG['servidor.indisponivel'] : ''));
-  return m ? `${m} (${e.codigo})` : textoErro(e);
+  const cod = e && e.codigo;
+  if (cod && MSG_PROVA_AG[cod]) return `${MSG_PROVA_AG[cod]} (${cod})`;
+  if (e && e.status === 503 && (!cod || cod === 'servidor.indisponivel') && !txt(e.mensagem)) {
+    return `${MSG_PROVA_AG['servidor.indisponivel']} (${cod || 'servidor.indisponivel'})`;
+  }
+  return textoErro(e);
 }
 
 /**
@@ -1027,7 +1019,7 @@ function escolherNo(nos, titulo) {
   return new Promise((ok) => {
     if (nos.length === 1) { ok(nos[0]); return; }
     if (!nos.length) { avisar('Nenhuma máquina tua conectada.', true); ok(null); return; }
-    const sel = seletor('Máquina', nos.map((n) => [n, n]), nos[0]);
+    const sel = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), nos[0]);
     let escolhido = null;
     const dlg = dialogoForm({ titulo, rotuloOk: 'Continuar', corpo: [h('label.rotulo', 'Máquina', sel)], enviar: async () => { escolhido = sel.value; } });
     dlg.addEventListener('close', () => ok(escolhido));

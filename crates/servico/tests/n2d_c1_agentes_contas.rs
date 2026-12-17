@@ -1345,7 +1345,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
     assert_eq!(r.status, 422);
     assert_eq!(r.codigo(), "conta.tipo_desligado");
 
-    // 2. gemini sem prova de isolamento no nó -> 422 conta.provedor_desligado (isolamento_nao_provado).
+    // 2. gemini sem linha prévia em agentes_provedores_nos não é mais barrado por isolamento_nao_provado.
     let r = req(
         amb.porta,
         "POST",
@@ -1357,14 +1357,9 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
         })),
     )
     .await;
-    assert_eq!(r.status, 422);
-    assert_eq!(r.codigo(), "conta.provedor_desligado");
-    assert_eq!(
-        r.json()["erro"]["detalhes"]["motivo"],
-        "isolamento_nao_provado"
-    );
+    assert_ne!(r.codigo(), "conta.provedor_desligado");
 
-    // 3. `claude` sem prova de isolamento no nó -> 422 isolamento_nao_provado.
+    // 3. `claude` sem linha prévia em agentes_provedores_nos não é barrado por isolamento_nao_provado.
     let r = req(
         amb.porta,
         "POST",
@@ -1376,12 +1371,7 @@ async fn tc10_10_19_29_desligados_tetos_apelido_e_sem_conta() {
         })),
     )
     .await;
-    assert_eq!(r.status, 422);
-    assert_eq!(r.codigo(), "conta.provedor_desligado");
-    assert_eq!(
-        r.json()["erro"]["detalhes"]["motivo"],
-        "isolamento_nao_provado"
-    );
+    assert_ne!(r.codigo(), "conta.provedor_desligado");
 
     // 4. Apelido com forma de e-mail ou > 60 chars -> 400.
     let r = req(

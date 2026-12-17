@@ -23,7 +23,7 @@ import {
   RAIAS_QUADRO, sessaoPodeContinuar, classificarRaiaQuadro, agruparQuadro, montarListaEnviados,
 } from '../crates/servico/web/ativos/js/lazy/caixa-quadro.js';
 import { coletarModelosRoteador, PainelTrabalho, PainelDitado } from '../crates/servico/web/ativos/js/lazy/n4t-config-a.js';
-import { PainelAgentes } from '../crates/servico/web/ativos/js/lazy/n4t-config-agentes.js';
+import { PainelAgentes, textoErroAg } from '../crates/servico/web/ativos/js/lazy/n4t-config-agentes.js';
 import { PainelConectores } from '../crates/servico/web/ativos/js/lazy/n4t-conexoes.js';
 
 const clicar = (el) => el.dispatch('click');
@@ -390,14 +390,14 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
 });
 
 describe('Onda 3 · Melhorias em /config/agentes (n4t-config-agentes.js)', () => {
-  test('+ Adicionar conta por provedor/vazio, apelido opcional, Atualizar e-mail e semProvaSet -> chave_api + provar', async () => {
+  test('+ Adicionar conta por provedor/vazio, apelido opcional, Atualizar e-mail, assinatura padrão em codex e nome da máquina', async () => {
     const des = instalarDomFalso();
     const fetchOrig = globalThis.fetch;
     const chamadas = [];
     try {
       limparEstado();
       estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
-      estado.nos = [{ no: 'no-1', dono: 'leo', estado_conexao: 'conectado' }];
+      estado.nos = [{ no: 'no-1', nome: 'srv800068', dono: 'leo', estado_conexao: 'conectado' }];
 
       let contasMock = [
         {
@@ -471,25 +471,22 @@ describe('Onda 3 · Melhorias em /config/agentes (n4t-config-agentes.js)', () =>
       const btRapidoCodex = [...raiz.querySelectorAll('[data-acao="adicionar-conta-rapido"]')].find((b) => b.getAttribute('data-provedor') === 'codex');
       assert.ok(btRapidoCodex, 'estado vazio exibe botão rápido por provedor');
 
-      // 3. Abrir fluxo com codex (que está em semProvaSet no no-1) pré-seleciona chave_api e permite apelido vazio
+      // 3. Abrir fluxo com codex pré-seleciona assinatura (sem prova prévia), mostra nome da máquina e permite apelido vazio
       clicar(btRapidoCodex);
       await assentar(10);
       const dlg = document.body.querySelectorAll('dialog[open]').slice(-1)[0];
       assert.ok(dlg, 'diálogo aberto');
       const segTipoDlg = dlg.querySelector('[data-seg="tipo-conta"]');
-      assert.equal(segTipoDlg.querySelector('[data-valor="chave_api"]').getAttribute('aria-checked'), 'true', 'semProvaSet pré-seleciona chave_api');
+      assert.equal(segTipoDlg.querySelector('[data-valor="login_assinatura"]').getAttribute('aria-checked'), 'true', 'codex pré-seleciona login_assinatura');
+      assert.equal(dlg.querySelector('[data-bloco="aviso-prova"]'), null, 'sem bloco de prova prévia');
+      const selMaq = dlg.querySelector('select[aria-label="Máquina"]');
+      assert.ok(selMaq, 'seletor de máquina presente');
+      assert.equal(selMaq.value, 'no-1');
+      assert.equal(selMaq.querySelector('option').textContent, 'srv800068');
       const inpApelido = dlg.querySelector('input[aria-label="Apelido"]');
       assert.match(inpApelido.getAttribute('placeholder'), /Opcional/i);
 
-      // Trocar manualmente para assinatura mostra botão inline de rodar prova
-      clicar(segTipoDlg.querySelector('[data-valor="login_assinatura"]'));
-      const btProvarInline = dlg.querySelector('[data-bloco="aviso-prova"]').querySelector('[data-acao="provar-provedor"]');
-      assert.ok(btProvarInline, 'aviso de assinatura renderiza botão inline de prova de isolamento');
-      clicar(btProvarInline);
-      await assentar(20);
-      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url.includes('/provedores/codex/provar') && c.corpo.no_id === 'no-1'), 'provar enviado com no_id');
-
-      // Voltar para chave_api e enviar sem apelido
+      // Trocar manualmente para chave_api e enviar sem apelido
       clicar(segTipoDlg.querySelector('[data-valor="chave_api"]'));
       dlg.querySelector('input[type="password"]').value = 'sk-openai-teste-1234';
       dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]').checked = true;
@@ -509,6 +506,15 @@ describe('Onda 3 · Melhorias em /config/agentes (n4t-config-agentes.js)', () =>
       limparEstado();
       des();
     }
+  });
+
+  test('textoErroAg distingue agente.nao_instalado (503) de servidor.indisponivel', () => {
+    const errAg = textoErroAg({ status: 503, codigo: 'agente.nao_instalado', mensagem: 'CLI ausente' });
+    assert.equal(errAg, 'O CLI deste agente não está instalado nesta máquina. (agente.nao_instalado)');
+    assert.doesNotMatch(errAg, /núcleo está indisponível/i);
+
+    const errSrv = textoErroAg({ status: 503, codigo: 'servidor.indisponivel' });
+    assert.equal(errSrv, 'O núcleo está indisponível agora. Tente de novo em instantes. (servidor.indisponivel)');
   });
 });
 

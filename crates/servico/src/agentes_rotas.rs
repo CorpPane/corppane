@@ -1051,43 +1051,10 @@ pub async fn listar_contas(
         }));
     }
 
-    // Provedores que pedem prova de isolamento: nos nós ativos da própria pessoa (só o
-    // dono roda a prova), provedor ligado na tabela que aceita assinatura sem
-    // `isolamento_por_pasta` medido e ainda sem linha em `agentes_provedores_nos`. Sem isso a tela
-    // nunca mostraria "Rodar prova" para quem nunca foi provado.
-    let com_linha: HashSet<(String, String)> =
-        sqlx::query_as::<_, (String, String)>("SELECT no_id, provedor FROM agentes_provedores_nos")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| ErroApi::interno(&e.to_string()))?
-            .into_iter()
-            .collect();
-    let catalogo = CatalogoAgentes::global();
-    let pedem_prova: Vec<&str> = catalogo
-        .todos_provedores()
-        .iter()
-        .copied()
-        .filter(|p| {
-            catalogo.entrada(p).is_some_and(|e| {
-                e.desligada.is_none()
-                    && e.aceita_tipo_c10("login_assinatura")
-                    && e.credenciais.isolamento_por_pasta != Some(true)
-            })
-        })
-        .collect();
-    let mut sem_prova = Vec::new();
-    let nos_proprios: Vec<(String, No)> =
-        srv.banco.listar(NOS).map_err(|e| ErroApi::interno(&e))?;
-    for (_, n) in nos_proprios {
-        if n.estado != "ativo" || n.dono != ctx.pessoa {
-            continue;
-        }
-        for p in &pedem_prova {
-            if !com_linha.contains(&(n.no.clone(), (*p).to_owned())) {
-                sem_prova.push(json!({ "no_id": n.no, "provedor": p }));
-            }
-        }
-    }
+    // O portal preserva o campo `provedores_sem_prova_no_no` no contrato como lista vazia: não
+    // exigimos mais prova de isolamento prévia antes de conectar por assinatura (provas reprovadas
+    // continuam bloqueando via `provedores_desligados_no_no`).
+    let sem_prova: Vec<Value> = Vec::new();
 
     // Resíduos (`estado_local IN ('removendo', 'ausente')`).
     let res_rows = if ctx.admin {

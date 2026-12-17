@@ -3471,7 +3471,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "80c155736a16be567c2e963c9a0aea1c5acf06a94e91ef8de83d82393e5c85f6",
+        "9155062941d803aaa8cac15fa5c52dedcdfe1bb6dd80eff4d7ea23aaf5ae48f0",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
