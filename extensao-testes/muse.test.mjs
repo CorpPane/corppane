@@ -9,6 +9,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 import {
@@ -755,4 +758,96 @@ test('muse: pastas coloridas, gatilhos /, backup estilo Muse PRO e paleta grade 
   const pastasLidas = await arm.lerPastasMuse();
   assert.equal(gatilhosLidos.length, 1);
   assert.equal(pastasLidas.grupos.length, 2);
+});
+
+test('Playwright (regressão anti-travamento): content-muse.js sem varredura global de div, zero loop no observer e cede ao Muse PRO no DOM', async (t) => {
+  const dirExt = join(dirname(fileURLToPath(import.meta.url)), '..', 'extensao');
+  const srcIsolado = readFileSync(join(dirExt, 'content-muse.js'), 'utf8');
+
+  assert.equal(/querySelectorAll\s*\(\s*['"]section,\s*div['"]\s*\)/.test(srcIsolado), false, 'proibido varrer todos os divs');
+  assert.match(srcIsolado, /attributeFilter:\s*\[\s*'disabled'\s*,\s*'aria-expanded'\s*\]/, 'observer deve filtrar atributos específicos');
+
+  const divs = Array.from({ length: 1500 }, (_, i) => `<div class="n${i}"></div>`).join('');
+  const rows = Array.from({ length: 10 }, (_, i) => `<div data-testid="hatch-thread-row" data-muse-thread-id="00000000-0000-4000-8000-${String(i).padStart(12, '0')}"><span title="Chat ${i}">Chat ${i}</span></div>`).join('');
+  const html = `<!doctype html><html><body><aside id="nav"><div id="lista-threads">${rows}</div><section><div><h3>Canais</h3></div></section></aside><main>${divs}</main></body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
+
+  // Mock mínimo de chrome.runtime + storage com pastas ativas
+  await page.addScriptTag({
+    content: `
+      window.chrome = {
+        runtime: { id: 'ext-teste' },
+        storage: {
+          local: {
+            async get() {
+              return {
+                muse_interface_ativa: true,
+                muse_canais_no_final: true,
+                muse_pastas: { grupos: [{ id: 'g1', nome: 'Vendas', cor: 'ultramar' }], atribuicoes: {} },
+              };
+            },
+            async set() {},
+          },
+          onChanged: { addListener() {} },
+        },
+      };
+      window.__barraMutacoes = 0;
+    `,
+  });
+
+  const t0 = Date.now();
+  await page.addScriptTag({ content: srcIsolado });
+  await page.waitForSelector('#cp-muse-barra-pastas', { timeout: 2000 });
+  const durMs = Date.now() - t0;
+  assert.ok(durMs < 1500, `inicialização deve ser rápida (<1500ms), levou ${durMs}ms`);
+
+  // Dispara rajada de mutações de classe e atributos não observados na página
+  const estavel = await page.evaluate(async () => {
+    const barraAntes = document.getElementById('cp-muse-barra-pastas');
+    let mutacoesNaBarra = 0;
+    const obsBarra = new MutationObserver(() => { mutacoesNaBarra += 1; });
+    obsBarra.observe(barraAntes, { childList: true, subtree: true, attributes: true });
+    for (let i = 0; i < 40; i += 1) {
+      document.body.setAttribute('data-tick', String(i));
+      const d = document.querySelector('main > div');
+      if (d) d.classList.toggle('piscar');
+    }
+    await new Promise((r) => setTimeout(r, 450));
+    obsBarra.disconnect();
+    return {
+      mesmaReferencia: document.getElementById('cp-muse-barra-pastas') === barraAntes,
+      mutacoesNaBarra,
+      secaoMarcada: document.querySelectorAll('.cp-muse-secao-canais').length,
+      ativa: document.documentElement.classList.contains('cp-muse-ativa'),
+    };
+  });
+  assert.equal(estavel.mesmaReferencia, true, 'barra não pode ser recriada sem alteração nas pastas');
+  assert.equal(estavel.mutacoesNaBarra, 0, 'zero mutações em loop na barra durante atividade da página');
+  assert.equal(estavel.secaoMarcada, 1);
+  assert.equal(estavel.ativa, true);
+
+  // Quando Muse PRO (#mg-groups-root) entra no DOM, CorpPane cede a interface sem conflito
+  const cedeu = await page.evaluate(async () => {
+    const fakePro = document.createElement('div');
+    fakePro.id = 'mg-groups-root';
+    document.body.appendChild(fakePro);
+    await new Promise((r) => setTimeout(r, 450));
+    return {
+      ativa: document.documentElement.classList.contains('cp-muse-ativa'),
+      temBarra: Boolean(document.getElementById('cp-muse-barra-pastas')),
+    };
+  });
+  assert.equal(cedeu.ativa, false);
+  assert.equal(cedeu.temBarra, false);
 });

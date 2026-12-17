@@ -69,6 +69,9 @@
   const pendentesTentados = new WeakMap();
   let escaneando = false;
   let timerDebounce = null;
+  let timerInterface = null;
+  let assinaturaBarraPastas = '';
+  let obs = null;
   let filaEscritaLog = Promise.resolve();
 
   function tocarSomSuave(tipo) {
@@ -346,26 +349,55 @@
     return primeira.parentElement;
   }
 
+  function museProAtivaNoDom() {
+    return Boolean(
+      document.getElementById('mg-groups-root') ||
+        document.querySelector('.mg-header-add-btn, .mg-folder-header'),
+    );
+  }
+
+  function definirClasse(el, nome, ligar) {
+    if (!el || el.classList.contains(nome) === Boolean(ligar)) return;
+    el.classList.toggle(nome, Boolean(ligar));
+  }
+
+  function definirAtributoData(el, chave, valor) {
+    if (!el) return;
+    if (valor) {
+      if (el.dataset[chave] !== valor) el.dataset[chave] = valor;
+    } else if (chave in el.dataset) {
+      delete el.dataset[chave];
+    }
+  }
+
   function aplicarInterfaceMuse() {
     const root = document.documentElement;
     if (!root) return;
-    const ativa = prefs.interfaceAtiva && !prefs.bloqueada && !window.__museGroupsLoaded;
-    root.classList.toggle('cp-muse-ativa', ativa);
-    root.classList.toggle('cp-muse-horarios', Boolean(ativa && prefs.mostrarHorarios));
-    root.classList.toggle('cp-muse-canais-final', Boolean(ativa && prefs.canaisNoFinal));
+    const ativa = prefs.interfaceAtiva && !prefs.bloqueada && !museProAtivaNoDom();
+    definirClasse(root, 'cp-muse-ativa', ativa);
+    definirClasse(root, 'cp-muse-horarios', Boolean(ativa && prefs.mostrarHorarios));
+    definirClasse(root, 'cp-muse-canais-final', Boolean(ativa && prefs.canaisNoFinal));
 
-    // Marcar seção Canais (WhatsApp) sem alterar a estrutura React
-    for (const sec of document.querySelectorAll('section, div')) {
-      const h3 = sec.querySelector(':scope > h3, :scope > button > h3, :scope > div > h3');
-      if (h3 && /^\s*canais\s*$/i.test(String(h3.textContent || ''))) {
-        sec.classList.toggle('cp-muse-secao-canais', Boolean(ativa && prefs.canaisNoFinal));
+    // Marcar seção Canais (WhatsApp) buscando apenas h3 em vez de varrer todos os divs
+    const marcarCanais = Boolean(ativa && prefs.canaisNoFinal);
+    for (const h3 of document.querySelectorAll('h3')) {
+      if (!/^\s*canais\s*$/i.test(String(h3.textContent || ''))) continue;
+      const sec = h3.closest('section') || h3.parentElement?.closest('section, div') || h3.parentElement;
+      if (sec) definirClasse(sec, 'cp-muse-secao-canais', marcarCanais);
+    }
+    if (!marcarCanais) {
+      for (const marcada of document.querySelectorAll('.cp-muse-secao-canais')) {
+        marcada.classList.remove('cp-muse-secao-canais');
       }
     }
 
     const barraExistente = document.getElementById('cp-muse-barra-pastas');
     if (!ativa || !pastasMuse.grupos.length) {
       if (barraExistente) barraExistente.remove();
-      for (const row of document.querySelectorAll('[data-testid="hatch-thread-row"]')) {
+      assinaturaBarraPastas = '';
+      for (const row of document.querySelectorAll(
+        '[data-testid="hatch-thread-row"].cp-muse-oculta, [data-testid="hatch-thread-row"].cp-muse-thread-com-pasta, [data-testid="hatch-thread-row"][data-cor]',
+      )) {
         row.classList.remove('cp-muse-oculta', 'cp-muse-thread-com-pasta');
         row.removeAttribute('data-cor');
         row.querySelector('.cp-muse-btn-atribuir')?.remove();
@@ -375,41 +407,45 @@
 
     const cont = encontrarBarraLateral();
     if (cont) {
-      let barra = barraExistente;
-      if (!barra) {
-        barra = document.createElement('div');
-        barra.id = 'cp-muse-barra-pastas';
-        barra.className = 'cp-muse-barra-pastas';
-        cont.prepend(barra);
-      }
-      barra.textContent = '';
-
-      const criarChip = (id, rotulo, cor) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'cp-muse-pasta-chip';
-        if (filtroPastaAtivo === id) btn.classList.add('ativa');
-        if (cor) btn.dataset.cor = cor;
-        if (cor) {
-          const dot = document.createElement('span');
-          dot.className = 'cp-muse-pasta-ponto';
-          btn.appendChild(dot);
+      const novaAssinatura = JSON.stringify([pastasMuse.grupos, filtroPastaAtivo]);
+      if (!barraExistente || barraExistente.parentElement !== cont || novaAssinatura !== assinaturaBarraPastas) {
+        let barra = barraExistente;
+        if (!barra) {
+          barra = document.createElement('div');
+          barra.id = 'cp-muse-barra-pastas';
+          barra.className = 'cp-muse-barra-pastas';
         }
-        const txt = document.createElement('span');
-        txt.textContent = rotulo;
-        btn.appendChild(txt);
-        btn.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          filtroPastaAtivo = filtroPastaAtivo === id ? '' : id;
-          aplicarInterfaceMuse();
-        });
-        return btn;
-      };
+        if (barra.parentElement !== cont) cont.prepend(barra);
+        barra.textContent = '';
 
-      barra.appendChild(criarChip('', 'Todas', ''));
-      for (const g of pastasMuse.grupos) {
-        barra.appendChild(criarChip(g.id, g.nome, g.cor));
+        const criarChip = (id, rotulo, cor) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'cp-muse-pasta-chip';
+          if (filtroPastaAtivo === id) btn.classList.add('ativa');
+          if (cor) btn.dataset.cor = cor;
+          if (cor) {
+            const dot = document.createElement('span');
+            dot.className = 'cp-muse-pasta-ponto';
+            btn.appendChild(dot);
+          }
+          const txt = document.createElement('span');
+          txt.textContent = rotulo;
+          btn.appendChild(txt);
+          btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            filtroPastaAtivo = filtroPastaAtivo === id ? '' : id;
+            executarCicloInterface();
+          });
+          return btn;
+        };
+
+        barra.appendChild(criarChip('', 'Todas', ''));
+        for (const g of pastasMuse.grupos) {
+          barra.appendChild(criarChip(g.id, g.nome, g.cor));
+        }
+        assinaturaBarraPastas = novaAssinatura;
       }
     }
 
@@ -419,14 +455,9 @@
       const grupoId = chave ? pastasMuse.atribuicoes[chave] || '' : '';
       const grupo = grupoId ? mapaGrupos.get(grupoId) : null;
 
-      if (grupo) {
-        row.classList.add('cp-muse-thread-com-pasta');
-        row.dataset.cor = grupo.cor;
-      } else {
-        row.classList.remove('cp-muse-thread-com-pasta');
-        row.removeAttribute('data-cor');
-      }
-      row.classList.toggle('cp-muse-oculta', Boolean(filtroPastaAtivo && grupoId !== filtroPastaAtivo));
+      definirClasse(row, 'cp-muse-thread-com-pasta', Boolean(grupo));
+      definirAtributoData(row, 'cor', grupo ? grupo.cor : '');
+      definirClasse(row, 'cp-muse-oculta', Boolean(filtroPastaAtivo && grupoId !== filtroPastaAtivo));
 
       if (!chave) continue;
       let btn = row.querySelector('.cp-muse-btn-atribuir');
@@ -447,18 +478,19 @@
           else delete novasAtr[chave];
           pastasMuse = { ...pastasMuse, atribuicoes: novasAtr };
           await chrome.storage.local.set({ [CHAVE_PASTAS]: pastasMuse }).catch(() => {});
-          aplicarInterfaceMuse();
+          executarCicloInterface();
         });
         row.appendChild(btn);
       }
       if (grupo) {
-        btn.classList.add('tem-pasta');
-        btn.dataset.cor = grupo.cor;
-        btn.textContent = grupo.nome.slice(0, 1).toUpperCase();
+        definirClasse(btn, 'tem-pasta', true);
+        definirAtributoData(btn, 'cor', grupo.cor);
+        const letra = grupo.nome.slice(0, 1).toUpperCase();
+        if (btn.textContent !== letra) btn.textContent = letra;
       } else {
-        btn.classList.remove('tem-pasta');
-        btn.removeAttribute('data-cor');
-        btn.textContent = '+';
+        definirClasse(btn, 'tem-pasta', false);
+        definirAtributoData(btn, 'cor', '');
+        if (btn.textContent !== '+') btn.textContent = '+';
       }
     }
   }
@@ -615,15 +647,36 @@
     }
   }, true);
 
-  function agendarEscaneamento() {
-    aplicarInterfaceMuse();
-    monitorarSomConclusao();
+  function executarCicloInterface() {
+    try {
+      aplicarInterfaceMuse();
+      if (prefs.somConcluir && !prefs.bloqueada && !prefs.pausada) {
+        monitorarSomConclusao();
+      }
+    } finally {
+      obs?.takeRecords();
+    }
+  }
+
+  function agendarEscaneamento(imediato = false) {
+    if (imediato) {
+      if (timerInterface) {
+        clearTimeout(timerInterface);
+        timerInterface = null;
+      }
+      executarCicloInterface();
+    } else if (!timerInterface) {
+      timerInterface = setTimeout(() => {
+        timerInterface = null;
+        executarCicloInterface();
+      }, 320);
+    }
     if (!autoAprovacaoAtiva()) return;
     if (timerDebounce) clearTimeout(timerDebounce);
     timerDebounce = setTimeout(() => {
       timerDebounce = null;
       escanearAprovacoes();
-    }, 220);
+    }, 260);
   }
 
   window.addEventListener('corppane-muse:cota-atualizada', (ev) => {
@@ -647,15 +700,20 @@
         Boolean(alteracoes[CHAVE_GATILHOS]) ||
         Boolean(alteracoes[CHAVE_PASTAS])
       ) {
-        carregarPreferencias().then(() => agendarEscaneamento());
+        carregarPreferencias().then(() => agendarEscaneamento(true));
       }
     });
   }
 
-  const obs = new MutationObserver(() => agendarEscaneamento());
+  obs = new MutationObserver(() => agendarEscaneamento(false));
   if (document.body) {
-    obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'aria-expanded'],
+    });
   }
 
-  carregarPreferencias().then(() => agendarEscaneamento());
+  carregarPreferencias().then(() => agendarEscaneamento(true));
 })();
