@@ -766,3 +766,101 @@ async fn retomar_sessao_em_erro_por_fila_soltar_emite_credencial_e_reverte_se_fa
     let s_falha: Value = amb.srv.banco.ler(SESSOES, "s-ana-1").unwrap().unwrap();
     assert_eq!(s_falha["estado"], "erro", "falha no fila/soltar restaura erro");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_sessao_aberta() {
+    use servico::ferramentas::{EmVoo, Pedido, emitir, fim_da_abertura};
+
+    let amb = subir(true).await;
+    travar(&amb.srv.ferramentas_em_voo).insert(
+        "no-ana".to_owned(),
+        EmVoo {
+            pessoa: ANA.to_owned(),
+            servidores: vec![Pedido {
+                nome: "orquestrador".to_owned(),
+                url: URL_ORQ.to_owned(),
+                ferramentas: vec!["orq_conversas".to_owned(), "orq_regras".to_owned()],
+            }],
+            sessao: None,
+        },
+    );
+
+    assert!(
+        amb.srv
+            .banco
+            .ler::<Value>(SESSOES, "s-em-voo-1")
+            .unwrap()
+            .is_none(),
+        "sessão ainda não pode existir em SESSOES durante abertura em voo"
+    );
+
+    let r_cred = emitir(
+        &amb.srv,
+        "no-ana",
+        &json!({
+            "v": 1,
+            "tipo": "pedido",
+            "id": "p-cred-voo",
+            "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "s-em-voo-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": ["orq_conversas", "orq_regras"]
+            }
+        }),
+    );
+    assert_eq!(r_cred["ok"], true, "emite credencial provisória: {r_cred}");
+    let cred_voo = r_cred["resultado"]["credencial"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_init, v_init) = mcp(
+        &amb,
+        &cred_voo,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"}
+        }),
+    )
+    .await;
+    assert_eq!(st_init, 200, "initialize em voo deve responder 200: {v_init}");
+
+    let (st_list, v_list) = mcp(
+        &amb,
+        &cred_voo,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(st_list, 200, "tools/list em voo deve responder 200: {v_list}");
+    let tools = v_list["result"]["tools"]
+        .as_array()
+        .expect("result.tools array");
+    assert!(
+        tools.iter().any(|t| t["name"] == "orq_conversas"),
+        "tools/list deve incluir orq_conversas: {v_list}"
+    );
+
+    // Sem conversa_id (> 0) ainda recusa tools/call.
+    let (st_call, v_call) = mcp(&amb, &cred_voo, &chamada("orq_conversas")).await;
+    assert!(
+        st_call != 200 || v_call["result"]["isError"] == json!(true) || v_call.get("error").is_some(),
+        "tools/call em voo sem conversa_id deve ser recusado: st={st_call} {v_call}"
+    );
+
+    // Quando a abertura em voo falha/é encerrada sem gravar sessão, a credencial é revogada (401).
+    fim_da_abertura(&amb.srv, "no-ana", None);
+    let (st_apos, v_apos) = mcp(
+        &amb,
+        &cred_voo,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}),
+    )
+    .await;
+    assert_eq!(
+        st_apos, 401,
+        "credencial provisória após fim_da_abertura(None) deve dar 401: {v_apos}"
+    );
+}

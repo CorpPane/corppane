@@ -2397,14 +2397,11 @@ async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
     }
 }
 
-/// Fixa modelo e esforço pedidos e confere que o modo continua o da sessão
-/// (M-78: a troca de modelo não pode mudar o modo).
-async fn fixar_modelo_e_esforco(
+async fn aplicar_modelo_e_esforco_opcoes(
     ag: &mut AgenteVivo,
     sessao_acp: &str,
     modelo: Option<&str>,
     esforco: Option<&str>,
-    modo: &str,
 ) -> Result<(), Erro> {
     // BF-13/BF-27: pré-valida ambos antes de enviar qualquer mudança ao agente.
     if let Some(m) = modelo {
@@ -2419,6 +2416,19 @@ async fn fixar_modelo_e_esforco(
     if let Some(e) = esforco {
         fixar_opcao(ag, sessao_acp, "esforco", e).await?;
     }
+    Ok(())
+}
+
+/// Fixa modelo e esforço pedidos e confere que o modo continua o da sessão
+/// (M-78: a troca de modelo não pode mudar o modo).
+async fn fixar_modelo_e_esforco(
+    ag: &mut AgenteVivo,
+    sessao_acp: &str,
+    modelo: Option<&str>,
+    esforco: Option<&str>,
+    modo: &str,
+) -> Result<(), Erro> {
+    aplicar_modelo_e_esforco_opcoes(ag, sessao_acp, modelo, esforco).await?;
     // Leo: no modo sem permissão do motor, o agente fica no modo base.
     let modo_ag = ag.entrada.modo_no_agente(modo).to_owned();
     if (modelo.is_some() || esforco.is_some())
@@ -2434,6 +2444,22 @@ async fn fixar_modelo_e_esforco(
         }
     }
     Ok(())
+}
+
+/// M-18, M-19, M-78: na partida/retomada fixa modelo e esforço ANTES do modo,
+/// evitando `config_option_update` atrasado de `setSessionMode` sobrescrever modelo/esforço.
+async fn fixar_modo_modelo_e_esforco_na_partida(
+    ag: &mut AgenteVivo,
+    sa: &acp::SessaoAgente,
+    classe: ClasseModo,
+    id_pedido: Option<&str>,
+    modelo: Option<&str>,
+    esforco: Option<&str>,
+) -> Result<Modo, Erro> {
+    let modo = validar_modo_pedido(ag, sa, classe, id_pedido)?;
+    aplicar_modelo_e_esforco_opcoes(ag, &sa.id, modelo, esforco).await?;
+    aplicar_modo_na_partida(ag, sa, &modo).await?;
+    Ok(modo)
 }
 
 /// Busca eventual metadado nativo de grupo de cota de um valor de opção de modelo no JSON cru.
@@ -2519,9 +2545,8 @@ fn opcoes_para_contrato(ag: &AgenteVivo) -> (Value, Vec<String>) {
     opcoes_para_contrato_de(&ag.entrada, &ag.opcoes)
 }
 
-/// M-18, M-19, M-78: fixa o modo pedido antes de qualquer pedido.
-async fn fixar_modo(
-    ag: &mut AgenteVivo,
+fn validar_modo_pedido(
+    ag: &AgenteVivo,
     sa: &acp::SessaoAgente,
     classe: ClasseModo,
     id_pedido: Option<&str>,
@@ -2551,17 +2576,49 @@ async fn fixar_modo(
             "O agente não oferece o modo pedido.",
         ));
     }
+    Ok(Modo { classe, id })
+}
+
+async fn aplicar_modo_na_partida(
+    ag: &mut AgenteVivo,
+    sa: &acp::SessaoAgente,
+    modo: &Modo,
+) -> Result<(), Erro> {
+    let atual = acp::opcao_da_categoria(&ag.opcoes, "mode")
+        .and_then(|o| o.atual)
+        .or_else(|| sa.modo_atual.clone());
     // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
-    if sa.modo_atual.as_deref() != Some(id.as_str())
-        && sa.modo_atual.as_deref() != Some(ag.entrada.modo_no_agente(&id))
-        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &id).await
+    if atual.as_deref() != Some(modo.id.as_str())
+        && atual.as_deref() != Some(ag.entrada.modo_no_agente(&modo.id))
+        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &modo.id).await
     {
         return Err(erro_ag(
             contrato::AGENTE_MODO_NAO_FIXADO,
             "O agente não confirmou o modo pedido.",
         ));
     }
-    Ok(Modo { classe, id })
+    Ok(())
+}
+
+/// M-18, M-19, M-78: fixa o modo pedido.
+async fn fixar_modo(
+    ag: &mut AgenteVivo,
+    sa: &acp::SessaoAgente,
+    classe: ClasseModo,
+    id_pedido: Option<&str>,
+) -> Result<Modo, Erro> {
+    let modo = validar_modo_pedido(ag, sa, classe, id_pedido)?;
+    // Leo: o modo sem permissão do motor já vale se o agente está no modo base dele.
+    if sa.modo_atual.as_deref() != Some(modo.id.as_str())
+        && sa.modo_atual.as_deref() != Some(ag.entrada.modo_no_agente(&modo.id))
+        && !pedir_modo(ag, &sa.id, sa.modo_por_opcao.as_deref(), &modo.id).await
+    {
+        return Err(erro_ag(
+            contrato::AGENTE_MODO_NAO_FIXADO,
+            "O agente não confirmou o modo pedido.",
+        ));
+    }
+    Ok(modo)
 }
 
 /// Pede ao agente o modo `modo`: `session/set_mode`, ou, quando o modo é
@@ -3086,27 +3143,22 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
     let (mut ag, sa, ultimo_ev) = subir_agente(&m, &d, true)
         .await
         .map_err(|e| falhou(&m, e))?;
-    let modo = match fixar_modo(&mut ag, &sa, classe, id_modo.as_deref()).await {
+    let modo = match fixar_modo_modelo_e_esforco_na_partida(
+        &mut ag,
+        &sa,
+        classe,
+        id_modo.as_deref(),
+        modelo.as_deref(),
+        esforco.as_deref(),
+    )
+    .await
+    {
         Ok(x) => x,
         Err(e) => {
             ag.encerrar_definitivo(&m.pastas, &id).await;
             return Err(falhou(&m, e));
         }
     };
-    // Modelo e esforço pelas opções de configuração do ACP, antes do
-    // primeiro pedido, conferindo que o modo não mudou (M-78).
-    if let Err(e) = fixar_modelo_e_esforco(
-        &mut ag,
-        &sa.id,
-        modelo.as_deref(),
-        esforco.as_deref(),
-        &modo.id,
-    )
-    .await
-    {
-        ag.encerrar_definitivo(&m.pastas, &id).await;
-        return Err(falhou(&m, e));
-    }
     aguardar_mcp_antigravity_se_preciso(&d).await;
     d.modo = modo;
     d.sessao_acp = Some(sa.id.clone());
@@ -5675,28 +5727,17 @@ impl Sessao {
                 Ok(()) => match subir_agente(&self.m, &self.d, false).await {
                     Err(e) => Err(e),
                     Ok((mut ag, sa, ultimo_ev)) => {
-                        let r = match fixar_modo(
+                        match fixar_modo_modelo_e_esforco_na_partida(
                             &mut ag,
                             &sa,
                             self.d.modo.classe,
                             Some(&self.d.modo.id),
+                            self.d.modelo.as_deref(),
+                            self.d.esforco.as_deref(),
                         )
                         .await
                         {
                             Ok(_) => {
-                                fixar_modelo_e_esforco(
-                                    &mut ag,
-                                    &sa.id,
-                                    self.d.modelo.as_deref(),
-                                    self.d.esforco.as_deref(),
-                                    &self.d.modo.id,
-                                )
-                                .await
-                            }
-                            Err(e) => Err(e),
-                        };
-                        match r {
-                            Ok(()) => {
                                 aguardar_mcp_antigravity_se_preciso(&self.d).await;
                                 Ok((ag, ultimo_ev))
                             }
@@ -6195,21 +6236,17 @@ impl Sessao {
     /// do processo que chegou a subir é encerrada.
     async fn subir_no_modo_da_sessao(&self) -> Result<(AgenteVivo, u64), Erro> {
         let (mut ag, sa, ultimo_ev) = subir_agente(&self.m, &self.d, false).await?;
-        let r = match fixar_modo(&mut ag, &sa, self.d.modo.classe, Some(&self.d.modo.id)).await {
+        match fixar_modo_modelo_e_esforco_na_partida(
+            &mut ag,
+            &sa,
+            self.d.modo.classe,
+            Some(&self.d.modo.id),
+            self.d.modelo.as_deref(),
+            self.d.esforco.as_deref(),
+        )
+        .await
+        {
             Ok(_) => {
-                fixar_modelo_e_esforco(
-                    &mut ag,
-                    &sa.id,
-                    self.d.modelo.as_deref(),
-                    self.d.esforco.as_deref(),
-                    &self.d.modo.id,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-        match r {
-            Ok(()) => {
                 aguardar_mcp_antigravity_se_preciso(&self.d).await;
                 Ok((ag, ultimo_ev))
             }

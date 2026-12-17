@@ -236,6 +236,12 @@ describe('W-15 / C-28 · revelação de caracteres ocultos M-73 (revelar.js)', (
     assert.equal(contarOcultos(textoDeTerminal('a\u202Eb\r\n')), 1);
     assert.equal(textoDeTerminal(null), '');
     assert.equal(textoDeTerminal(undefined), '');
+    assert.equal(textoDeTerminal('\uFEFF# x'), '# x');
+    assert.equal(contarOcultos(textoDeTerminal('\uFEFF# x')), 0);
+    assert.equal(textoDeTerminal('desc```console\n\uFEFF# x\n'), 'desc```console\n# x\n');
+    assert.equal(contarOcultos(textoDeTerminal('desc```console\n\uFEFF# x\n')), 0);
+    assert.equal(contarOcultos(textoDeTerminal('a\uFEFFb')), 1);
+    assert.equal(contarOcultos(textoDeTerminal('\uFEFF\uFEFFx')), 1);
   });
 
   test('#5828: modelo curto e rótulo de agente com os ids da produção', () => {

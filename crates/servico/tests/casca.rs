@@ -3571,7 +3571,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/revelar.js",
-        "2ff37de39f0ad142eeb522065fcb2777124cd72ec97baae1a4718d7fae478d95",
+        "f6ea84248fa852d5a852257c6a5eee3d8676a8bdd45cbc2e039651fbaadd0330",
     ),
     (
         "ativos/js/sidebar.js",

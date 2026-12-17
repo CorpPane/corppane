@@ -142,12 +142,27 @@ pub fn autenticar_credencial_orquestrador(srv: &Srv, credencial: &str) -> Option
     {
         return None;
     }
-    let s: Value = srv.banco.ler(SESSOES, &c.sessao).ok().flatten()?;
-    if s["no"] != c.no.as_str()
-        || s["dono_sessao"] != c.pessoa.as_str()
-        || matches!(s["estado"].as_str(), Some("fechada" | "erro"))
-    {
-        return None;
+    match srv.banco.ler::<Value>(SESSOES, &c.sessao).ok().flatten() {
+        Some(s) => {
+            if s["no"] != c.no.as_str()
+                || s["dono_sessao"] != c.pessoa.as_str()
+                || matches!(s["estado"].as_str(), Some("fechada" | "erro"))
+            {
+                return None;
+            }
+        }
+        // Enquanto o `sessao.abrir` não grava `SESSOES[sessao]`, o cliente MCP do agente
+        // já envia `initialize` e `tools/list`; aceita a credencial provisória se a
+        // abertura em voo desse nó estiver vinculada à mesma sessão e à mesma pessoa.
+        None => {
+            let em_voo_ok = c.provisoria
+                && travar(&srv.ferramentas_em_voo).get(&c.no).is_some_and(|a| {
+                    a.pessoa == c.pessoa && a.sessao.as_deref() == Some(c.sessao.as_str())
+                });
+            if !em_voo_ok {
+                return None;
+            }
+        }
     }
     Some(ChamadaDaSessao {
         pessoa: c.pessoa,

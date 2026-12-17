@@ -220,14 +220,32 @@ pub fn tipos_de_sinal(s: &str) -> Vec<&'static str> {
     t
 }
 
-/// M-73 em texto de terminal (Leo): CRLF e o `\r` sozinho da barra de progresso
-/// são quebra de linha e não se sinalizam; os outros controles (sino, ESC, C1) seguem marcados.
+/// M-73 em texto de terminal (Leo): CRLF, o `\r` sozinho da barra de progresso e um
+/// único BOM UTF-8 (`U+FEFF`) no início do texto ou de uma linha não se sinalizam;
+/// `U+FEFF` no meio da linha, repetido (`\u{FEFF}\u{FEFF}`) ou outros controles seguem marcados.
 pub fn tipos_de_sinal_terminal(s: &str) -> Vec<&'static str> {
-    if s.contains('\r') {
-        tipos_de_sinal(&s.replace('\r', "\n"))
-    } else {
-        tipos_de_sinal(s)
+    if !s.contains('\r') && !s.contains('\u{FEFF}') {
+        return tipos_de_sinal(s);
     }
+    let norm = if s.contains('\r') {
+        s.replace('\r', "\n")
+    } else {
+        s.to_owned()
+    };
+    if !norm.contains('\u{FEFF}') {
+        return tipos_de_sinal(&norm);
+    }
+    let mut limpo = String::with_capacity(norm.len());
+    let mut inicio_linha = true;
+    for ch in norm.chars() {
+        if ch == '\u{FEFF}' && inicio_linha {
+            inicio_linha = false;
+            continue;
+        }
+        inicio_linha = ch == '\n';
+        limpo.push(ch);
+    }
+    tipos_de_sinal(&limpo)
 }
 
 /// Campo de texto de terminal: `cauda`/`prefixo` de um bloco `saida_comando`.
@@ -416,5 +434,15 @@ mod testes {
         assert_eq!(tipos_de_sinal_terminal("a\r\nb"), Vec::<&str>::new());
         assert_eq!(tipos_de_sinal_terminal("a\rb"), Vec::<&str>::new());
         assert_eq!(tipos_de_sinal_terminal("a\r\u{1b}[2Kb"), vec!["controle"]);
+        assert_eq!(tipos_de_sinal_terminal("\u{FEFF}# Muse PRO"), Vec::<&str>::new());
+        assert_eq!(
+            tipos_de_sinal_terminal("desc```console\n\u{FEFF}# Muse PRO\n"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(tipos_de_sinal_terminal("a\u{FEFF}b"), vec!["largura_zero"]);
+        assert_eq!(
+            tipos_de_sinal_terminal("\u{FEFF}\u{FEFF}x"),
+            vec!["largura_zero"]
+        );
     }
 }
