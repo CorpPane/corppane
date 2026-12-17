@@ -14,9 +14,11 @@
 //! Fontes: MCP-http, MCP-aut (PROVENANCE.md).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::sistema::ponte::{Atual as Local, PonteLocal};
 use serde_json::{Value, json};
@@ -137,17 +139,214 @@ async fn aguardar_ferramentas_prontas_com_folga(
     }
 }
 
+/// Teto conservador abaixo do `SUN_LEN` POSIX (~104-108 bytes).
+const TETO_CAMINHO_SOQUETE: usize = 92;
+
+/// Variável opcional passada ao agente para preservar o diretório temporário base da ponte
+/// mesmo quando o perfil redefine `TMPDIR`.
+pub const ENV_PONTE_TMP: &str = "MOTOR_PONTE_TMP";
+
+fn len_caminho_bytes(p: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().len()
+    }
+    #[cfg(not(unix))]
+    {
+        p.as_os_str().len()
+    }
+}
+
+fn hex_curto_12(partes: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in partes {
+        h.update(p);
+        h.update([0]);
+    }
+    let dig = h.finalize();
+    let mut s = String::with_capacity(12);
+    for b in &dig[..6] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn base_curta_soquetes() -> PathBuf {
+    let uid = {
+        #[cfg(target_os = "linux")]
+        {
+            crate::caminhos::uid()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0u32
+        }
+    };
+    let tmp = std::env::var_os(ENV_PONTE_TMP)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let base = tmp.join(format!("cp-p-{uid}"));
+    #[cfg(unix)]
+    {
+        // Garante caber em `SUN_LEN` mesmo se `TMPDIR` apontar para um caminho longo.
+        if len_caminho_bytes(&base) + 32 > TETO_CAMINHO_SOQUETE {
+            return PathBuf::from("/tmp").join(format!("cp-p-{uid}"));
+        }
+    }
+    base
+}
+
+fn pasta_sessao_curta(pastas: &Pastas, sessao: &str) -> PathBuf {
+    #[cfg(unix)]
+    let exec_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        pastas.execucao.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let exec_bytes = pastas.execucao.to_string_lossy().into_owned().into_bytes();
+
+    #[cfg(unix)]
+    let id_sessao = hex_curto_12(&[exec_bytes, sessao.as_bytes()]);
+    #[cfg(not(unix))]
+    let id_sessao = hex_curto_12(&[&exec_bytes, sessao.as_bytes()]);
+
+    base_curta_soquetes().join(id_sessao)
+}
+
+#[cfg(unix)]
+fn garantir_dir_privado_sem_symlink(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "caminho da ponte inseguro (symlink ou não é diretório): {}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    // Abre com O_NOFOLLOW para confirmar dono e ajustar 0o700 sem seguir symlink.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = f.metadata()?;
+    #[cfg(target_os = "linux")]
+    if meta.uid() != crate::caminhos::uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "diretório da ponte pertence a outro usuário: {}",
+                dir.display()
+            ),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validar_pai_e_soquete_cliente(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let Some(pai) = p.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho do soquete sem diretório pai",
+        ));
+    };
+    let fd_pai = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(pai)?;
+    let meta_pai = fd_pai.metadata()?;
+    #[cfg(target_os = "linux")]
+    if meta_pai.uid() != crate::caminhos::uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "diretório do soquete pertence a outro usuário",
+        ));
+    }
+    if meta_pai.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "diretório do soquete com permissões abertas",
+        ));
+    }
+    let meta_sock = std::fs::symlink_metadata(p)?;
+    if meta_sock.file_type().is_symlink() || !meta_sock.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "soquete da ponte é symlink ou tipo inválido",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if meta_sock.uid() != crate::caminhos::uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "soquete da ponte pertence a outro usuário",
+        ));
+    }
+    Ok(())
+}
+
 pub fn caminho_soquete(pastas: &Pastas, sessao: &str, servidor: &str) -> PathBuf {
-    pastas.soquetes(sessao).join(format!("{servidor}.sock"))
+    let padrao = pastas.soquetes(sessao).join(format!("{servidor}.sock"));
+    if len_caminho_bytes(&padrao) <= TETO_CAMINHO_SOQUETE {
+        return padrao;
+    }
+    let id_srv = hex_curto_12(&[servidor.as_bytes()]);
+    pasta_sessao_curta(pastas, sessao).join(format!("{id_srv}.sock"))
 }
 
 /// Liga a ponte de um servidor de ferramentas de uma sessão.
 pub fn iniciar(m: Arc<Motor>, sessao: &str, servidor: &str) -> std::io::Result<()> {
-    caminhos::criar_pasta_privada(&m.pastas.execucao)?;
-    caminhos::criar_pasta_privada(&m.pastas.execucao.join("s"))?;
-    let pasta = m.pastas.soquetes(sessao);
-    caminhos::criar_pasta_privada(&pasta)?;
+    let padrao = m.pastas.soquetes(sessao).join(format!("{servidor}.sock"));
     let p = caminho_soquete(&m.pastas, sessao, servidor);
+    if p == padrao {
+        caminhos::criar_pasta_privada(&m.pastas.execucao)?;
+        caminhos::criar_pasta_privada(&m.pastas.execucao.join("s"))?;
+        caminhos::criar_pasta_privada(&m.pastas.soquetes(sessao))?;
+    } else {
+        let sessao_dir = pasta_sessao_curta(&m.pastas, sessao);
+        #[cfg(unix)]
+        {
+            if let Some(base) = sessao_dir.parent() {
+                garantir_dir_privado_sem_symlink(base)?;
+            }
+            garantir_dir_privado_sem_symlink(&sessao_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            caminhos::criar_pasta_privada(&sessao_dir)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_socket())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "destino do soquete da ponte é symlink ou tipo inválido",
+            ));
+        }
+    }
     let ouvinte = Local::ouvir(&p)?;
     let chave = (sessao.to_owned(), servidor.to_owned());
     let (tx_pronta, rx_pronta) = watch::channel(None);
@@ -198,6 +397,7 @@ pub fn parar(m: &Motor, sessao: &str) {
         }
     }
     let _ = std::fs::remove_dir_all(m.pastas.soquetes(sessao));
+    let _ = std::fs::remove_dir_all(pasta_sessao_curta(&m.pastas, sessao));
 }
 
 /// M-80: renova na metade da validade e revoga a anterior.
@@ -399,7 +599,10 @@ fn mensagens_da_resposta(r: &http::Resposta) -> Vec<Value> {
 
 /// `motor ponte-mcp --sessao S --servidor N`: copia stdio ↔ ponto local.
 pub fn rodar_cliente(pastas: &Pastas, sessao: &str, servidor: &str) -> std::io::Result<()> {
-    Local::rodar_cliente(&caminho_soquete(pastas, sessao, servidor))
+    let p = caminho_soquete(pastas, sessao, servidor);
+    #[cfg(unix)]
+    validar_pai_e_soquete_cliente(&p)?;
+    Local::rodar_cliente(&p)
 }
 
 #[cfg(test)]
@@ -506,5 +709,31 @@ mod testes {
         assert!(ok);
 
         limpar_prontidao(outro);
+    }
+
+    #[test]
+    fn caminho_soquete_respeita_teto_sun_len() {
+        let curto = Pastas {
+            config: PathBuf::from("/tmp/c"),
+            dados: PathBuf::from("/tmp/d"),
+            execucao: PathBuf::from("/tmp/r"),
+        };
+        let p_curto = caminho_soquete(&curto, "s1", "ferr");
+        assert_eq!(p_curto, PathBuf::from("/tmp/r/s/s1/ferr.sock"));
+
+        let longo = Pastas {
+            config: PathBuf::from("/home/runner/work/corppane/corppane/target/tmp/aceite-t16/cfg"),
+            dados: PathBuf::from("/home/runner/work/corppane/corppane/target/tmp/aceite-t16/dados"),
+            execucao: PathBuf::from(
+                "/home/runner/work/corppane/corppane/target/tmp/aceite-t16/run",
+            ),
+        };
+        let p_longo = caminho_soquete(&longo, "0196f8e2-9c31-7b4d-8e52-abcdef012345", "ferr");
+        assert!(
+            len_caminho_bytes(&p_longo) <= TETO_CAMINHO_SOQUETE,
+            "caminho longo excedeu teto: {}",
+            p_longo.display()
+        );
+        assert!(p_longo.to_string_lossy().ends_with(".sock"));
     }
 }

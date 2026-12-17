@@ -3407,6 +3407,55 @@ async fn rodar_fluxo_pty(
     let _ = fim_tx.send(true);
 }
 
+fn ler_email_config_claude(pasta_cfg: &Path) -> Option<String> {
+    for rel in [".claude.json", ".claude/.claude.json"] {
+        let arq = pasta_cfg.join(rel);
+        let Ok(raw) = std::fs::read_to_string(arq) else {
+            continue;
+        };
+        if raw.len() > 128 * 1024 {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(email) = v
+            .get("oauthAccount")
+            .and_then(|o| o.get("emailAddress"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !email.is_empty()
+            && email.len() <= 120
+            && email.contains('@')
+            && !email.chars().any(char::is_control)
+        {
+            return Some(email.to_owned());
+        }
+    }
+    None
+}
+
+fn ler_email_token_antigravity(pasta_cfg: &Path) -> Option<String> {
+    let arq = pasta_cfg.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let raw = std::fs::read_to_string(arq).ok()?;
+    if raw.len() > 64 * 1024 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let email = v.get("id_token_email")?.as_str()?.trim();
+    if email.is_empty()
+        || email.len() > 120
+        || !email.contains('@')
+        || email.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(email.to_owned())
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -3581,53 +3630,4 @@ mod testes {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
-}
-
-fn ler_email_config_claude(pasta_cfg: &Path) -> Option<String> {
-    for rel in [".claude.json", ".claude/.claude.json"] {
-        let arq = pasta_cfg.join(rel);
-        let Ok(raw) = std::fs::read_to_string(arq) else {
-            continue;
-        };
-        if raw.len() > 128 * 1024 {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(email) = v
-            .get("oauthAccount")
-            .and_then(|o| o.get("emailAddress"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-        else {
-            continue;
-        };
-        if !email.is_empty()
-            && email.len() <= 120
-            && email.contains('@')
-            && !email.chars().any(char::is_control)
-        {
-            return Some(email.to_owned());
-        }
-    }
-    None
-}
-
-fn ler_email_token_antigravity(pasta_cfg: &Path) -> Option<String> {
-    let arq = pasta_cfg.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    let raw = std::fs::read_to_string(arq).ok()?;
-    if raw.len() > 64 * 1024 {
-        return None;
-    }
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let email = v.get("id_token_email")?.as_str()?.trim();
-    if email.is_empty()
-        || email.len() > 120
-        || !email.contains('@')
-        || email.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(email.to_owned())
 }

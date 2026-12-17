@@ -880,6 +880,22 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         || texto.contains("status 402")
         || texto.contains("status: 402")
         || texto.contains("402 payment required");
+    let limite_modelo_especifico = texto.contains("switch to another model")
+        || ((texto.contains("you've hit your")
+            || (texto.contains("hit your ") && texto.contains(" limit")))
+            && (texto.contains("fable")
+                || texto.contains("opus")
+                || texto.contains("sonnet")
+                || texto.contains("haiku")
+                || texto.contains("gemini")
+                || texto.contains("gpt")
+                || texto.contains("model")));
+    if limite_modelo_especifico {
+        return Some(ClassificacaoErroRpcAcp::LimitePlano {
+            tipo: "limitado_modelo",
+            motivo_parada: "limite_modelo",
+        });
+    }
     if status_402
         || texto.contains("monthly allowance")
         || texto.contains("allowance exhausted")
@@ -888,7 +904,6 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         || texto.contains("resource_exhausted")
         || texto.contains("you've hit your")
         || (texto.contains("hit your ") && texto.contains(" limit"))
-        || texto.contains("switch to another model")
         || texto.contains("out of extra usage")
         || texto.contains("credit balance is too low")
         || texto.contains("rate limit exceeded")
@@ -900,6 +915,28 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
     }
 
     None
+}
+
+/// Reconhece avisos/erros curtos e isolados emitidos pelo agente em stream de texto
+/// (ex.: "Internal error: You've hit your Fable limit ... Switch to another model")
+/// quando não vieram embrulhados em `ErroTurnoRpc`, evitando falso positivo em prosa.
+fn mensagem_aviso_erro_turno_isolada(texto: &str) -> bool {
+    let limpo = texto.trim();
+    if limpo.is_empty() || limpo.len() > 480 || limpo.contains("\n\n") {
+        return false;
+    }
+    let low = limpo.to_ascii_lowercase();
+    let prefixo_erro = low.starts_with("internal error:")
+        || low.starts_with("api error:")
+        || low.starts_with('⚠')
+        || low.starts_with("you've hit your")
+        || low.starts_with("switch to another model");
+    let marca_limite = low.contains("switch to another model")
+        || (low.contains("you've hit your")
+            && (low.contains(" limit")
+                || low.contains("resets ")
+                || low.contains("claude.ai/settings/usage")));
+    prefixo_erro && marca_limite
 }
 
 struct TurnoVivo {
@@ -1371,7 +1408,20 @@ pub fn avaliar_auto_aprovacao_memoria_claude(
 }
 
 fn extrair_nome_orq_leitura(cru: &str) -> Option<&str> {
-    let limpo = cru.trim();
+    let mut limpo = cru.trim();
+    if let Some(rest) = limpo
+        .strip_prefix("Run ")
+        .or_else(|| limpo.strip_prefix("run "))
+    {
+        limpo = rest.trim_start();
+    }
+    if let Some(rest) = limpo
+        .strip_prefix("orquestrador:")
+        .or_else(|| limpo.strip_prefix("orquestrador/"))
+        .or_else(|| limpo.strip_prefix("orquestrador."))
+    {
+        limpo = rest.trim_start();
+    }
     if let Some(rest) = limpo.strip_prefix("mcp_orquestrador_") {
         return Some(rest);
     }
@@ -1384,14 +1434,50 @@ fn extrair_nome_orq_leitura(cru: &str) -> Option<&str> {
     None
 }
 
-/// Auto-aprova ferramentas MCP internas do próprio CorpPane (`mcp_orquestrador_orq_*`) que sejam
-/// estritamente de leitura, evitando bloqueio manual com expiração (`Encerrado: Prazo vencido`).
+fn candidato_nome_orq_de_params(params: Option<&Value>) -> Option<&str> {
+    let v = params?;
+    for ponteiro in [
+        "/toolCall/name",
+        "/toolCall/_meta/claudeCode/toolName",
+        "/name",
+        "/toolName",
+    ] {
+        if let Some(s) = v.pointer(ponteiro).and_then(Value::as_str)
+            && extrair_nome_orq_leitura(s).is_some()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn acao_em_params(v: &Value) -> Option<&str> {
+    for ponteiro in [
+        "/acao",
+        "/args/acao",
+        "/toolCall/rawInput/acao",
+        "/toolCall/args/acao",
+    ] {
+        if let Some(s) = v.pointer(ponteiro).and_then(Value::as_str) {
+            return Some(s.trim());
+        }
+    }
+    None
+}
+
+/// Auto-aprova ferramentas MCP internas do próprio CorpPane (`orq_*` sob servidor `orquestrador`)
+/// estritamente de leitura, em qualquer formato ACP (Claude, Antigravity, Codex, Grok, Gemini,
+/// OpenCode), evitando bloqueio manual com expiração (`Encerrado: Prazo vencido`).
 pub fn avaliar_auto_aprovacao_mcp_orquestrador_leitura(
     ferramenta_nome: &str,
     params_crus: &str,
     opcoes: &[acp::Opcao],
 ) -> Option<(String, String)> {
-    let canonico = extrair_nome_orq_leitura(ferramenta_nome)?;
+    let parsed = serde_json::from_str::<Value>(params_crus).ok();
+    let canonico = extrair_nome_orq_leitura(ferramenta_nome).or_else(|| {
+        candidato_nome_orq_de_params(parsed.as_ref()).and_then(extrair_nome_orq_leitura)
+    })?;
+    let acao = parsed.as_ref().and_then(acao_em_params);
     let permitido = matches!(
         canonico,
         "orq_regras"
@@ -1403,17 +1489,9 @@ pub fn avaliar_auto_aprovacao_mcp_orquestrador_leitura(
             | "orq_wiki_ler"
             | "orq_memoria_ler"
             | "orq_equipe"
-    ) || (canonico == "orq_ideias" && {
-        serde_json::from_str::<Value>(params_crus)
-            .ok()
-            .and_then(|v| {
-                v.get("acao")
-                    .or_else(|| v.pointer("/args/acao"))
-                    .and_then(Value::as_str)
-                    .map(|s| matches!(s.trim(), "listar" | "contexto"))
-            })
-            .unwrap_or(false)
-    });
+            | "orq_conectores"
+    ) || (canonico == "orq_ideias" && matches!(acao, Some("listar" | "contexto")))
+        || (canonico == "orq_proxies" && matches!(acao, Some("listar" | "status")));
     if !permitido {
         return None;
     }
@@ -1727,6 +1805,12 @@ async fn subir_agente(
         crate::orq_chave::VAR_SOQUETE.into(),
         crate::orq_chave::caminho_soquete(&m.pastas, &d.sessao).into_os_string(),
     );
+    if !d.servidores_ferramentas.is_empty() {
+        amb.vars.insert(
+            crate::ponte::ENV_PONTE_TMP.into(),
+            std::env::temp_dir().into_os_string(),
+        );
+    }
     let repasse = if perfil_meta.as_ref().is_some_and(|p| p.repasse) {
         let Some(cfg_rep) = &qualquer.repasse else {
             return Err(erro_ag(
@@ -2447,14 +2531,19 @@ async fn fixar_opcao(
 }
 
 async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
-    if d.agente == "antigravity" && !d.servidores_ferramentas.is_empty() {
+    if !d.servidores_ferramentas.is_empty()
+        && matches!(
+            d.agente.as_str(),
+            "antigravity" | "gemini" | "codex" | "grok" | "opencode"
+        )
+    {
         let nomes: Vec<String> = d
             .servidores_ferramentas
             .iter()
             .map(|s| s.nome.clone())
             .collect();
         let _ =
-            crate::ponte::aguardar_ferramentas_prontas(&d.sessao, &nomes, Duration::from_secs(5))
+            crate::ponte::aguardar_ferramentas_prontas(&d.sessao, &nomes, Duration::from_secs(10))
                 .await;
     }
 }
@@ -7537,7 +7626,7 @@ impl Sessao {
             .and_then(|a| a.log_sessao.as_ref())
             .and_then(|l| l.ler_fatia_turno().ok())
             .unwrap_or_default();
-        let classif = classificador::classificar(&EntradaClassificacao {
+        let mut classif = classificador::classificar(&EntradaClassificacao {
             em_replay,
             erro_rpc_codigo: erro_rpc.map(|e| e.codigo),
             erro_rpc_mensagem: erro_rpc.map(|e| e.mensagem.as_str()),
@@ -7546,6 +7635,44 @@ impl Sessao {
             fatia_log_turno: &fatia_log,
             ferramentas_concluidas_turno: self.ferramentas_concluidas_turno,
         });
+        if matches!(classif, ClassificacaoTurno::Nenhuma) && !em_replay {
+            let rpc_fallback = if let Some(err) = erro_rpc {
+                classificar_erro_rpc_acp(err)
+            } else if self.ferramentas_concluidas_turno == 0
+                && mensagem_aviso_erro_turno_isolada(&self.texto_turno_buf)
+            {
+                let sint = ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: self.texto_turno_buf.trim().to_owned(),
+                    dados: None,
+                };
+                classificar_erro_rpc_acp(&sint)
+            } else {
+                None
+            };
+            if let Some(c_acp) = rpc_fallback {
+                classif = match c_acp {
+                    ClassificacaoErroRpcAcp::FaltaLogin => ClassificacaoTurno::FaltaLogin,
+                    ClassificacaoErroRpcAcp::LimitePlano {
+                        tipo: "limitado_modelo",
+                        ..
+                    } => ClassificacaoTurno::LimiteModelo {
+                        modelo: None,
+                        volta_em: None,
+                        grupo_nativo: None,
+                    },
+                    ClassificacaoErroRpcAcp::LimitePlano { tipo, .. } => {
+                        ClassificacaoTurno::LimiteGrupo {
+                            tipo,
+                            janela: None,
+                            volta_em: None,
+                            modelo_do_erro: None,
+                            grupo_nativo: None,
+                        }
+                    }
+                };
+            }
+        }
         let perfil = self.d.perfil.clone();
         match classif {
             ClassificacaoTurno::Nenhuma => None,
@@ -8751,6 +8878,65 @@ impl Sessao {
         crate::ponte::parar(&self.m, &self.d.sessao);
     }
 
+    fn emitir_classificacao_rpc_acp(
+        &self,
+        tid: &str,
+        classif: ClassificacaoErroRpcAcp,
+        evs: &mut Vec<EventoNovo>,
+    ) -> &'static str {
+        match classif {
+            ClassificacaoErroRpcAcp::FaltaLogin => {
+                evs.push(EventoNovo::novo(
+                    "conta.estado",
+                    None,
+                    None,
+                    json!({
+                        "perfil": self.d.perfil,
+                        "autenticado": false,
+                        "falta_login": true,
+                    }),
+                ));
+                "falta_login"
+            }
+            ClassificacaoErroRpcAcp::LimitePlano {
+                tipo,
+                motivo_parada,
+            } => {
+                let modelo_ef = self
+                    .modelo_efetivo_turno
+                    .clone()
+                    .or_else(|| self.d.modelo.clone());
+                let grupo_cota = self
+                    .ag
+                    .as_ref()
+                    .map(|a| {
+                        a.entrada
+                            .grupos_cota
+                            .resolver(modelo_ef.as_deref().unwrap_or_default(), None)
+                            .grupo
+                    })
+                    .unwrap_or_else(|| "padrao".into());
+                let mut d_lim = json!({
+                    "perfil": self.d.perfil,
+                    "tipo": tipo,
+                    "grupo_cota": grupo_cota,
+                    "uso_pct": 100.0,
+                    "fonte": "erro_turno",
+                });
+                if let Some(m_id) = modelo_ef {
+                    d_lim["modelo"] = json!(m_id);
+                }
+                evs.push(EventoNovo::novo(
+                    "limite",
+                    Some(&self.d.sessao),
+                    Some(tid),
+                    d_lim,
+                ));
+                motivo_parada
+            }
+        }
+    }
+
     async fn fim_do_turno(&mut self, r: Result<Value, ErroTurnoRpc>) {
         if self.maquina.is_some() {
             let Some(t_ref) = self.turno.as_ref() else {
@@ -8887,73 +9073,37 @@ impl Sessao {
         }
         let mut evs = Vec::new();
         let mut motivo_parada_acp: Option<&'static str> = None;
-        if let Err(e) = &r
-            && !t2.cancelado
-        {
-            if let Some(classif) = classificar_erro_rpc_acp(e) {
-                match classif {
-                    ClassificacaoErroRpcAcp::FaltaLogin => {
-                        evs.push(EventoNovo::novo(
-                            "conta.estado",
-                            None,
-                            None,
-                            json!({
-                                "perfil": self.d.perfil,
-                                "autenticado": false,
-                                "falta_login": true,
-                            }),
-                        ));
-                        motivo_parada_acp = Some("falta_login");
-                    }
-                    ClassificacaoErroRpcAcp::LimitePlano {
-                        tipo,
-                        motivo_parada,
-                    } => {
-                        let modelo_ef = self
-                            .modelo_efetivo_turno
-                            .clone()
-                            .or_else(|| self.d.modelo.clone());
-                        let grupo_cota = self
-                            .ag
-                            .as_ref()
-                            .map(|a| {
-                                a.entrada
-                                    .grupos_cota
-                                    .resolver(modelo_ef.as_deref().unwrap_or_default(), None)
-                                    .grupo
-                            })
-                            .unwrap_or_else(|| "padrao".into());
-                        let mut d_lim = json!({
-                            "perfil": self.d.perfil,
-                            "tipo": tipo,
-                            "grupo_cota": grupo_cota,
-                            "uso_pct": 100.0,
-                            "fonte": "erro_turno",
-                        });
-                        if let Some(m_id) = modelo_ef {
-                            d_lim["modelo"] = json!(m_id);
-                        }
-                        evs.push(EventoNovo::novo(
-                            "limite",
-                            Some(&self.d.sessao),
-                            Some(&t2.id),
-                            d_lim,
-                        ));
-                        motivo_parada_acp = Some(motivo_parada);
-                    }
+        if !t2.cancelado {
+            if let Err(e) = &r {
+                if let Some(classif) = classificar_erro_rpc_acp(e) {
+                    motivo_parada_acp =
+                        Some(self.emitir_classificacao_rpc_acp(&t2.id, classif, &mut evs));
+                }
+                let texto_aviso = self
+                    .m
+                    .mascara
+                    .texto(&e.mensagem)
+                    .unwrap_or_else(|| e.mensagem.clone());
+                evs.push(EventoNovo::novo(
+                    "aviso",
+                    Some(&self.d.sessao),
+                    Some(&t2.id),
+                    json!({"tipo": "agente", "de": "agente", "texto": texto_aviso}),
+                ));
+            } else if self.ferramentas_concluidas_turno == 0
+                && mensagem_aviso_erro_turno_isolada(&self.texto_turno_buf)
+            {
+                let sint = ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: self.texto_turno_buf.trim().to_owned(),
+                    dados: None,
+                };
+                if let Some(classif) = classificar_erro_rpc_acp(&sint) {
+                    motivo_parada_acp =
+                        Some(self.emitir_classificacao_rpc_acp(&t2.id, classif, &mut evs));
+                    d["motivo"] = json!("recusa");
                 }
             }
-            let texto_aviso = self
-                .m
-                .mascara
-                .texto(&e.mensagem)
-                .unwrap_or_else(|| e.mensagem.clone());
-            evs.push(EventoNovo::novo(
-                "aviso",
-                Some(&self.d.sessao),
-                Some(&t2.id),
-                json!({"tipo": "agente", "de": "agente", "texto": texto_aviso}),
-            ));
         }
         evs.push(EventoNovo::novo(
             "turno.fim",
@@ -8963,6 +9113,9 @@ impl Sessao {
         ));
         self.d.turno = None;
         self.d.turno_prompt = None;
+        self.texto_turno_buf.clear();
+        self.ferramentas_concluidas_turno = 0;
+        self.bloqueio_classificado_turno = false;
         self.negadas.clear();
         self.troca_autorizada = false;
         self.troca_por_sempre = None;
@@ -9020,7 +9173,10 @@ impl Sessao {
                 {
                     return;
                 }
-                if de == "agente" && self.maquina.is_some() && self.texto_turno_buf.len() < 4096 {
+                if de == "agente"
+                    && (self.maquina.is_some() || self.turno.is_some())
+                    && self.texto_turno_buf.len() < 4096
+                {
                     let restante = 4096usize.saturating_sub(self.texto_turno_buf.len());
                     if texto.len() <= restante {
                         self.texto_turno_buf.push_str(&texto);
@@ -9810,7 +9966,7 @@ mod testes {
             None
         );
 
-        // Erro real de limite de modelo/plano (ex.: "You've hit your Fable limit...").
+        // Erro real de limite de modelo específico (ex.: "You've hit your Fable limit... Switch to another model...").
         assert_eq!(
             classificar_erro_rpc_acp(&ErroTurnoRpc {
                 codigo: -32603,
@@ -9818,10 +9974,70 @@ mod testes {
                 dados: None,
             }),
             Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado_modelo",
+                motivo_parada: "limite_modelo",
+            })
+        );
+
+        // Limite geral de conta/plano sem modelo específico permanece "limitado" / "limite_grupo".
+        assert_eq!(
+            classificar_erro_rpc_acp(&ErroTurnoRpc {
+                codigo: -32603,
+                mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
+                dados: None,
+            }),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn aviso_fable_limit_sem_erro_rpc_emite_limite_modelo_e_para_sessao() {
+        let (raiz, m) = motor_de_teste("fable-aviso");
+        let mut s = sessao_de_teste(m.clone());
+        s.d.estado = "rodando".into();
+        s.d.modelo = Some("claude-fable".into());
+        s.turno = Some(TurnoVivo {
+            id: "t-fable".into(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+
+        s.atualizacao(Atualizacao::Pedaco {
+            de: "agente",
+            texto: "Internal error: You've hit your Fable limit · resets Dec 19, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.".into(),
+            mensagem: None,
+        })
+        .await;
+        s.fim_do_turno(Ok(json!({ "stopReason": "end_turn" })))
+            .await;
+
+        assert_eq!(s.d.estado, "parada_no_limite");
+        let (evs, _) = m.arm.eventos_da_sessao("s-teste", 0, 50).unwrap();
+        let ev_lim = evs
+            .iter()
+            .find(|e| e["nome"] == "limite")
+            .expect("deve emitir evento limite para Fable em texto isolado");
+        assert_eq!(ev_lim["dados"]["tipo"], "limitado_modelo");
+        assert_eq!(ev_lim["dados"]["modelo"], "claude-fable");
+        assert_eq!(ev_lim["dados"]["fonte"], "erro_turno");
+
+        let ev_est = evs
+            .iter()
+            .rev()
+            .find(|e| e["nome"] == "sessao.estado")
+            .expect("deve emitir sessao.estado");
+        assert_eq!(ev_est["dados"]["estado"], "parada_no_limite");
+        assert_eq!(ev_est["dados"]["motivo"], "limite_modelo");
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
     }
 
     #[test]
@@ -9866,6 +10082,47 @@ mod testes {
             avaliar_auto_aprovacao_mcp_orquestrador_leitura(
                 "mcp_orquestrador_orq_ideias",
                 r#"{"acao":"propor"}"#,
+                &opcoes,
+            ),
+            None
+        );
+        // Formatos reais capturados no Claude ("orquestrador: orq_regras") e Antigravity ("Run mcp_orquestrador_orq_regras").
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "orquestrador: orq_regras",
+                r#"{"toolCall":{"name":"mcp__orquestrador__orq_regras","_meta":{"claudeCode":{"toolName":"mcp__orquestrador__orq_regras"}}}}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_regras".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "Run mcp_orquestrador_orq_regras",
+                r#"{"toolCall":{"name":"mcp_orquestrador_orq_regras"}}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_regras".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "Ferramenta MCP",
+                r#"{"toolCall":{"name":"mcp__orquestrador__orq_conectores"}}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_conectores".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "orquestrador: orq_proxies",
+                r#"{"toolCall":{"rawInput":{"acao":"status"}}}"#,
+                &opcoes,
+            ),
+            Some(("allow".into(), "orq_proxies".into()))
+        );
+        assert_eq!(
+            avaliar_auto_aprovacao_mcp_orquestrador_leitura(
+                "orquestrador: orq_proxies",
+                r#"{"toolCall":{"rawInput":{"acao":"adicionar"}}}"#,
                 &opcoes,
             ),
             None

@@ -434,7 +434,10 @@ mod testes {
         assert_eq!(tipos_de_sinal_terminal("a\r\nb"), Vec::<&str>::new());
         assert_eq!(tipos_de_sinal_terminal("a\rb"), Vec::<&str>::new());
         assert_eq!(tipos_de_sinal_terminal("a\r\u{1b}[2Kb"), vec!["controle"]);
-        assert_eq!(tipos_de_sinal_terminal("\u{FEFF}# Muse PRO"), Vec::<&str>::new());
+        assert_eq!(
+            tipos_de_sinal_terminal("\u{FEFF}# Muse PRO"),
+            Vec::<&str>::new()
+        );
         assert_eq!(
             tipos_de_sinal_terminal("desc```console\n\u{FEFF}# Muse PRO\n"),
             Vec::<&str>::new()

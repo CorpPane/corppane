@@ -79,11 +79,14 @@ fn portas_escuta_da_sessao(lider: i32) -> Vec<u16> {
     portas
 }
 
-async fn http_get_cru(porta: u16, caminho: &str, auth: Option<&str>) -> Result<String, std::io::Error> {
+async fn http_get_cru(
+    porta: u16,
+    caminho: &str,
+    auth: Option<&str>,
+) -> Result<String, std::io::Error> {
     let mut stream = TcpStream::connect(("127.0.0.1", porta)).await?;
-    let mut req = format!(
-        "GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n"
-    );
+    let mut req =
+        format!("GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n");
     if let Some(a) = auth {
         req.push_str(&format!("Authorization: {a}\r\n"));
     }
@@ -258,7 +261,8 @@ async fn opencode_acp_real_retorna_401_sem_senha_e_funciona_em_acp() -> Res {
                     "esperado 401 sem senha em {ep} (porta {porta}), recebido: {primeira_linha}"
                 );
                 assert!(
-                    resp.to_ascii_lowercase().contains("www-authenticate: basic"),
+                    resp.to_ascii_lowercase()
+                        .contains("www-authenticate: basic"),
                     "esperado desafio WWW-Authenticate Basic em {ep}"
                 );
             }

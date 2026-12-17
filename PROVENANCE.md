@@ -163,6 +163,7 @@ Todos escritos para este projeto, sem dependência externa além do Node.js e da
 - `scripts/fumaca-pilha.sh`
 - `scripts/gate-p10.mjs`
 - `scripts/gerar-aparencia.mjs`
+- `scripts/gerar-chaves-minisign-e-feed.mjs`
 - `scripts/gerar-icones-extensao.mjs`
 - `scripts/gerar-icones-pwa.mjs`
 - `scripts/gerar-paletas.mjs`

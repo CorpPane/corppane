@@ -963,14 +963,16 @@ async fn agentes_contas_auditoria_aceita_medicao_uso() -> Result<(), Box<dyn std
     .await?;
     assert_eq!(acao, "medicao_uso");
 
-    let err = sqlx::query(
+    let Err(err) = sqlx::query(
         "INSERT INTO agentes_contas_auditoria \
          (pessoa, tipo_ator, acao, conta_id, provedor, no_id, resultado, detalhe, em) \
          VALUES ('sistema', 'sistema', 'invalida_xyz', 'ct_medicao_2', 'claude', 'no-teste', 'ok', 'uso_5h_pct=0', 1765900000)",
     )
     .execute(pool)
     .await
-    .expect_err("acao fora da lista CHECK deve falhar");
+    else {
+        return Err("acao fora da lista CHECK deve falhar".into());
+    };
     assert!(err.to_string().contains("CHECK constraint"), "{err}");
 
     Ok(())

@@ -82,6 +82,7 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trg_ag_aud_append_only_del
 BEFORE DELETE ON agentes_contas_auditoria
+WHEN OLD.em > CAST(strftime('%s', 'now') AS INTEGER) - 31536000
 BEGIN
     SELECT RAISE(ABORT, 'auditoria_contas.append_only');
 END;
