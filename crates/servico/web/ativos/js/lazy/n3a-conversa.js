@@ -23,6 +23,7 @@ import { ligarNarrador } from './n3a-narrador.js';
 import { atualizarBadgeEquipeEsperando } from './n3a-conversa-folha.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { ligarCasca } from './n3a-lembrete.js';
+import { ehFerramentaNavegador, renderCartaoBrowser } from './browser-cartao.js';
 
 export const ESTRATEGIAS = ['entrar_ja', 'enfileirar'];
 export const MAX_FILA = 20;
@@ -140,6 +141,37 @@ export async function ativarAnexoDoHistorico(c, alvo) {
   return abrirVisualizador(itens, comMidia.indexOf(a));
 }
 
+function ligarCartaoBrowser(c) {
+  if (c.n3aBrowserLigado) return;
+  c.n3aBrowserLigado = true;
+  const ctx = () => ({ sessao: c.sessao, area: c.info && c.info.area });
+  const transformar = (it) => {
+    if (!it || it.tipo !== 'ferramenta' || !ehFerramentaNavegador(it.dados)) return false;
+    const novo = renderCartaoBrowser(it.el, it, ctx());
+    if (it.el && it.el !== novo && typeof it.el.replaceWith === 'function') it.el.replaceWith(novo);
+    it.el = novo;
+    return true;
+  };
+  if (typeof c.montarItem === 'function') {
+    const montarBase = c.montarItem.bind(c);
+    c.montarItem = (it) => {
+      if (it && it.tipo === 'ferramenta' && ehFerramentaNavegador(it.dados)) {
+        it.el = renderCartaoBrowser(null, it, ctx());
+        return it.el;
+      }
+      return montarBase(it);
+    };
+  }
+  if (typeof c.atualizarItem === 'function') {
+    const atualizarBase = c.atualizarItem.bind(c);
+    c.atualizarItem = (it) => {
+      if (transformar(it)) return it.el;
+      return atualizarBase(it);
+    };
+  }
+  for (const it of c.itens || []) transformar(it);
+}
+
 function ligarAnexosDoHistorico(c) {
   if (c.n3aSelos || typeof c.atualizarItem !== 'function') return;
   c.n3aSelos = true;
@@ -222,16 +254,16 @@ export function ligar(c) {
   };
   ligarSoltar(c.compositor, c.texto, (fs) => anexar(c, fs));
   ligarAnexosDoHistorico(c);
+  ligarCartaoBrowser(c);
 
   // botões novos do compositor
-  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'audio', rotuloAria: 'Falar (Ctrl+Shift+M)', title: 'Falar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
+  c.btDitar = botao('', { classe: 'fantasma icone n3a-ditar', icone: 'microfone', rotuloAria: 'Falar (Ctrl+Shift+M)', title: 'Falar (Ctrl+Shift+M)', 'aria-pressed': 'false', 'data-acao': 'ditar' }, () => ditar(c));
   c.inputAudioComp = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
   c.inputAudioComp.addEventListener('change', async () => {
     const f = c.inputAudioComp.files && c.inputAudioComp.files[0];
     c.inputAudioComp.value = '';
     if (f) (await garantirDitado(c)).enviarArquivo(f);
   });
-  c.btEnviarAudio = botao('Enviar áudio', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => c.inputAudioComp.click());
   c.btAgendar = botao('', { classe: 'fantasma icone', icone: 'relogio', rotuloAria: 'Agendar este pedido', 'data-acao': 'agendar' }, () => agendar(c));
   c.btSegredo = botao('', { classe: 'fantasma icone', icone: 'cadeado', rotuloAria: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', title: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)', 'data-acao': 'inserir-segredo' }, () => dialogoSegredo({ campo: c.texto }));
   c.estrategia = estrategiaPadrao(c);
@@ -240,7 +272,7 @@ export function ligar(c) {
   c.elDitado = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   // linha própria de ferramentas: a grade anexar | campo | [parar] | enviar fica intacta
   const linha = c.compositor.querySelector('.comp-linha');
-  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btEnviarAudio, c.btAgendar, c.btSegredo, c.btEstrategia, c.inputAudioComp);
+  c.n3aFerr = h('div.n3a-comp-ferr', c.btDitar, c.btAgendar, c.btSegredo, c.btEstrategia, c.inputAudioComp);
   if (linha) linha.after(c.n3aFerr);
   else c.compositor.append(c.n3aFerr);
   inserirAntes(c.compositor, c.elDitado, c.compositor.firstChild);
@@ -275,6 +307,10 @@ export function ligar(c) {
     dialogoConta(c);
   });
   inserirAntes(c.menu, c.btMenuConta, c.btMenuParar);
+  inserirAntes(c.menu, botao('Enviar arquivo de áudio…', { classe: 'fantasma', role: 'menuitem', icone: 'microfone', 'data-acao': 'enviar-audio-menu' }, () => {
+    c.fecharMenu();
+    c.inputAudioComp.click();
+  }), c.btMenuParar);
   inserirAntes(c.menu, botao('Espaços de trabalho…', { classe: 'fantasma', role: 'menuitem', 'data-acao': 'espacos' }, () => {
     c.fecharMenu();
     emitir('espacos');
@@ -428,6 +464,7 @@ async function garantirDitado(c) {
       campo: c.texto,
       botao: c.btDitar,
       painel: c.elDitado,
+      aoArquivo: () => c.inputAudioComp.click(),
       aoInserir: () => {
         c.ditadoAux = true;
       },

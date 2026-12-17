@@ -1,0 +1,102 @@
+/* Cartão visual minimalista de Browser ao vivo na conversa (lazy, CSP C-8). */
+.browser-cartao {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  min-width: 0;
+  max-width: 100%;
+  --browser-selo-bg: rgba(37, 99, 235, 0.12);
+  --browser-selo-cor: #2563eb;
+}
+
+:root[data-tema="escuro"] .browser-cartao {
+  --browser-selo-bg: rgba(96, 165, 250, 0.18);
+  --browser-selo-cor: #60a5fa;
+}
+
+.browser-cartao-cab {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.browser-cartao-selo {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--browser-selo-bg);
+  color: var(--browser-selo-cor);
+}
+
+.browser-cartao-selo .icone-svg {
+  width: 18px;
+  height: 18px;
+}
+
+.browser-cartao-titulos {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.browser-cartao-topo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.browser-cartao-titulo {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--texto);
+  line-height: 1.3;
+}
+
+.browser-cartao-sub {
+  font-size: 13px;
+  color: var(--texto-2);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-cartao-previa {
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+  overflow: hidden;
+}
+
+.browser-cartao-img {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  object-fit: cover;
+  object-position: top center;
+}
+
+.browser-cartao-bt {
+  width: 100%;
+  border-radius: 999px;
+  justify-content: center;
+  min-height: 36px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.browser-cartao[data-browser-estado="falhou"] {
+  border-color: var(--erro-linha);
+}
+
+.browser-cartao-erro {
+  font-size: 13px;
+  color: var(--erro-texto);
+}

@@ -1,0 +1,269 @@
+/* Alternador Lista | Quadro | Enviados, Kanban de 5 raias, ações de retomada e lista Enviados.
+   Usa exclusivamente tokens da paleta, sem transição genérica nem estilo em linha. */
+
+/* ---------- escolhas avançadas dentro do painel Opções ---------- */
+.compor-opcoes .caixa-orq-escolhas {
+  grid-column: 1 / -1;
+}
+
+.compor [data-acao="compor-opcoes"][data-tem-opcoes="1"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+.caixa-modos {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  justify-self: start;
+}
+
+.caixa-modo-bt {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: calc(var(--raio-1) - 2px);
+  background: transparent;
+  color: var(--texto-2);
+  font-family: var(--f-texto);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.caixa-modo-bt:hover {
+  color: var(--texto);
+  background: var(--realce);
+}
+
+.caixa-modo-bt[aria-selected="true"] {
+  background: var(--painel);
+  color: var(--marca-texto);
+  box-shadow: var(--sombra-cartao);
+}
+
+.caixa-modo-bt:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: 1px;
+}
+
+.caixa-pedido-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 6px 12px 10px;
+  border-top: 1px dashed var(--linha);
+}
+
+/* ---------- Quadro Kanban (5 raias) ---------- */
+.caixa-quadro {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(220px, 1fr));
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  min-width: 0;
+}
+
+.quadro-raia {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--campo);
+  min-width: 0;
+}
+
+.quadro-raia-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.quadro-raia-cab h3 {
+  margin: 0;
+  font-size: var(--t-apoio);
+  font-weight: 700;
+  color: var(--texto);
+}
+
+.quadro-cont {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--painel);
+  border: 1px solid var(--linha);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--texto-2);
+}
+
+.quadro-cards {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quadro-vazio {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+}
+
+.quadro-card {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.quadro-card-item {
+  padding: 10px;
+}
+
+.quadro-card-corpo {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-family: var(--f-texto);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.quadro-card-corpo:hover {
+  background: var(--realce);
+}
+
+.quadro-card-corpo:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: -2px;
+}
+
+.quadro-card-topo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quadro-card-id {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: var(--t-apoio);
+}
+
+.quadro-card-tit {
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  color: var(--texto);
+  overflow-wrap: anywhere;
+}
+
+.quadro-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--texto-2);
+}
+
+.quadro-card-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px 8px;
+  border-top: 1px dashed var(--linha);
+}
+
+.quadro-card-item .quadro-card-acoes {
+  padding: 6px 0 0;
+  border-top: 0;
+}
+
+/* ---------- Lista Enviados ---------- */
+.caixa-enviados-lista {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.caixa-enviado {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.caixa-enviado-topo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.caixa-enviado-esp {
+  font-weight: 600;
+  font-size: var(--t-apoio);
+}
+
+.caixa-enviado-conv {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.caixa-enviado-hora {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.caixa-enviado-texto {
+  margin: 0;
+  font-size: var(--t-texto);
+  overflow-wrap: anywhere;
+}
+
+.caixa-enviado-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 900px) {
+  .caixa-quadro {
+    grid-template-columns: repeat(5, minmax(240px, 84vw));
+  }
+}
+
+@media (max-width: 640px) {
+  .caixa-modo-bt,
+  .caixa-pedido-acoes .botao,
+  .quadro-card-acoes .botao,
+  .caixa-enviado-acoes .botao {
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caixa-quadro {
+    scroll-behavior: auto;
+  }
+}

@@ -431,8 +431,8 @@ label.rotulo { display: grid; gap: 4px; font-size: var(--t-apoio); color: var(--
 .rail-rodape .pessoa-bt { width: 100%; justify-content: flex-start; gap: 8px; padding: 0 6px; border-radius: var(--raio-1); }
 .rail-rodape .pessoa-nome { font-size: var(--t-apoio); font-weight: 600; }
 .rail-rodape .menu-pessoa { bottom: calc(100% + 6px); top: auto; left: 0; right: auto; z-index: 70; }
-#bt-sino { position: relative; overflow: visible; flex: none; }
-.sino-cont { position: absolute; top: -5px; right: -5px; margin: 0; min-width: 18px; height: 18px; padding: 0 5px; transform: scale(0.8); transform-origin: top right; pointer-events: none; }
+#bt-sino { position: relative; overflow: visible; flex: none; margin-right: 4px; }
+.sino-cont { position: absolute; top: -2px; right: -2px; margin: 0; min-width: 18px; height: 18px; padding: 0 5px; transform: scale(0.8); transform-origin: top right; pointer-events: none; background: var(--vez); color: var(--vez-sobre); font-weight: 700; }
 
 .topo-maq-wrap { position: relative; flex: none; }
 .ind-nos .curto { display: none; }
@@ -993,7 +993,7 @@ textarea.compor-texto:focus { outline: none; box-shadow: none; }
 }
 .agora-ag-cont { color: var(--texto-2); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .agora-titulo { font-weight: 650; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.agora-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; max-width: 100%; font-size: var(--t-apoio); color: var(--apagado); }
+.agora-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; max-width: 100%; overflow: hidden; font-size: var(--t-apoio); color: var(--apagado); }
 .agora-meta > .mono, .pedido-meta > .mono { min-width: 0; overflow-wrap: anywhere; }
 
 @container coluna (max-width: 720px) {
@@ -1026,7 +1026,7 @@ textarea.compor-texto:focus { outline: none; box-shadow: none; }
   font-weight: 650; color: var(--texto);
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.pedido-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; max-width: 100%; font-size: var(--t-apoio); color: var(--apagado); }
+.pedido-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; max-width: 100%; overflow: hidden; font-size: var(--t-apoio); color: var(--apagado); }
 
 /* ---------- Lista de sessões / conversas (W-16, W-37) ---------- */
 .lista { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
@@ -2057,7 +2057,7 @@ button.ma-chip:hover { background: var(--realce); border-color: var(--foco); }
 /* ---------- Gasto por pedido e por tarefa (tokens + US$) ---------- */
 .gasto-chip {
   display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 4px;
-  max-width: 100%; min-width: 0; padding: 2px 9px; border-radius: 12px;
+  max-width: 100%; min-width: 0; overflow: hidden; padding: 2px 9px; border-radius: 12px;
   border: 1px solid var(--linha-botao); background: var(--campo); color: var(--texto-2);
   font-size: var(--t-apoio); font-weight: 600; line-height: 1.4;
   white-space: normal; overflow-wrap: anywhere; text-align: left;

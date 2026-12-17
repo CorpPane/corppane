@@ -95,6 +95,8 @@ export class Conversa {
     this.contextoTelaAnexado = null;
     this.envio = null;
     this.subvista = 'conversa';
+    this.subvistaTipo = '';
+    this.subvistaCtl = null;
     this.modoEquipe = estado.modoEquipeSessao.get(sessao) || 'recolhida';
     this.equipeAssin = '';
     this.equipeModoDesenhado = '';
@@ -228,46 +230,40 @@ export class Conversa {
     this.caixaLt.hidden = !ehConv;
     this.rodape.hidden = !ehConv;
     this.painelSub.hidden = ehConv;
-    if (!ehConv) this.renderSubvista();
+    if (ehConv) this.desmontarSubvista();
+    else this.renderSubvista();
+  }
+
+  desmontarSubvista() {
+    if (this.subvistaCtl && typeof this.subvistaCtl.destruir === 'function') this.subvistaCtl.destruir();
+    this.subvistaCtl = null;
+    this.subvistaTipo = '';
   }
 
   renderSubvista() {
     const fers = this.itens.filter((it) => it && it.tipo === 'ferramenta' && it.dados);
     if (this.subvista === 'mudancas') {
-      const mud = fers.filter((it) => it.dados.tipo === 'editar' || (Array.isArray(it.dados.conteudo) && it.dados.conteudo.some((c) => c && c.tipo === 'dif')));
+      this.desmontarSubvista();
+      const mud = fers.filter((it) => it.dados.tipo === 'editar' || (Array.isArray(it.dados.conteudo) && it.dados.conteudo.some((c) => c && (c.tipo === 'mudanca' || c.tipo === 'dif'))));
       if (!mud.length) {
         limpar(this.painelSub, h('div.em-breve.cartao', h('h2', 'Nenhuma mudança registrada'), h('p', 'Edições e diffs executados nesta conversa aparecem aqui conforme o agente altera arquivos.')));
         return;
       }
-      limpar(this.painelSub, h('div.lista', mud.map((it) => renderFerramenta(it.dados))));
+      limpar(this.painelSub, h('div.lista', mud.map((it) => renderFerramenta(null, it, { sessao: this.sessao }))));
       return;
     }
-    if (this.subvista === 'terminal') {
-      const cmds = fers.filter((it) => it.dados.tipo === 'executar');
-      if (!cmds.length) {
-        limpar(this.painelSub, h('div.em-breve.cartao', h('span.selo.marca', 'Etapa N3'), h('h2', 'Nenhum comando executado'), h('p', 'Comandos executados pelo agente nesta conversa aparecem aqui. Terminal interativo entra na etapa N3.')));
+    if (this.subvista === 'terminal' || this.subvista === 'pasta') {
+      if (this.subvistaTipo === this.subvista && this.subvistaCtl) {
+        if (typeof this.subvistaCtl.atualizar === 'function') this.subvistaCtl.atualizar(this);
         return;
       }
-      limpar(this.painelSub, h('div.lista', cmds.map((it) => renderFerramenta(it.dados))));
-      return;
-    }
-    if (this.subvista === 'pasta') {
-      const caminhos = new Set();
-      for (const it of fers) {
-        for (const c of Array.isArray(it.dados.caminhos) ? it.dados.caminhos : []) {
-          if (c && typeof c.caminho === 'string') caminhos.add(c.caminho);
-        }
-      }
-      limpar(this.painelSub,
-        h('section.cartao.cvp-pasta-info',
-          h('h2', 'Pasta da conversa'),
-          h('p.mono', txt(this.info.pasta, '—')),
-          caminhos.size
-            ? h('div', h('h3', 'Caminhos tocados nesta conversa'), h('ul.perm-caminhos', [...caminhos].map((c) => h('li', c))))
-            : h('p.apoio', 'Nenhum arquivo lido ou editado ainda.'),
-        ),
-        h('div.em-breve.cartao', h('span.selo.marca', 'Etapa N3'), h('h2', 'Navegador de arquivos'), h('p', 'A árvore interativa da pasta de trabalho entra na etapa N3.')),
-      );
+      this.desmontarSubvista();
+      const alvo = this.subvista;
+      import('./lazy/conversa-subabas.js').then((m) => {
+        if (this.destruida || this.subvista !== alvo) return;
+        this.subvistaTipo = alvo;
+        this.subvistaCtl = m.montarSubvistaConversa(alvo, this, this.painelSub);
+      });
     }
   }
 
@@ -912,6 +908,7 @@ export class Conversa {
 
   fechar() {
     this.destruida = true;
+    this.desmontarSubvista();
     if (this.fluxo) this.fluxo.parar();
     if (this.io) this.io.disconnect();
     this.fecharMenu();

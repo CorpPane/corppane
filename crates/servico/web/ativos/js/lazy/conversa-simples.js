@@ -12,6 +12,7 @@ import { h, limpar, icone } from '../dom.js';
 import { revelarEm } from '../revelar.js';
 import { tipoVisual } from '../ferramenta.js';
 import { txt } from '../util.js';
+import { ehFerramentaNavegador } from './browser-cartao.js';
 
 /** Quantos grupos de ação a faixa mostra (o resto vira "+N ações"). */
 export const GRUPOS_NA_FAIXA = 2;
@@ -209,8 +210,10 @@ export function pedeAtencao(it) {
   if (!it || it.tipo !== 'ferramenta') return false;
   const d = it.dados || {};
   if (d.estado === 'falhou') return true;
+  if (ehFerramentaNavegador(d)) return true;
+  if (it.el && it.el.classList && it.el.classList.contains('browser-cartao')) return true;
   // o alerta já renderizado (sinais_texto que contam, caracteres invisíveis revelados)
-  return Boolean(it.el && typeof it.el.querySelector === 'function' && it.el.querySelector('.perm-nota.alerta'));
+  return Boolean(it.el && typeof it.el.querySelector === 'function' && (it.el.querySelector('.perm-nota.alerta') || it.el.querySelector('.browser-cartao')));
 }
 
 function textoMais(n) {

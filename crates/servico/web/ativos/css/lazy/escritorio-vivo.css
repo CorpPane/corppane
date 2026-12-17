@@ -1,0 +1,146 @@
+/* Faixa "Escritório ao vivo" na Caixa.
+   Usa exclusivamente tokens da paleta (claro/escuro), sem transição genérica nem estilo em linha. */
+
+.escritorio-vivo {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  min-width: 0;
+}
+
+.escritorio-vivo-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.escritorio-vivo-cab h2 {
+  margin: 0;
+  font-size: var(--t-texto);
+}
+
+.escritorio-vivo-pulso {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--apagado);
+  flex: none;
+}
+
+.escritorio-vivo[data-ativos]:not([data-ativos="0"]) .escritorio-vivo-pulso {
+  background: var(--ok);
+}
+
+.escritorio-vivo-resumo {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+}
+
+.escritorio-vivo-faixa {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  min-width: 0;
+}
+
+.escritorio-vivo-vazio {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+}
+
+.escritorio-vivo-card {
+  flex: 0 0 min(290px, 84%);
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  min-height: 44px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  color: var(--texto);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--f-texto);
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.escritorio-vivo-card:hover {
+  background: var(--realce);
+  border-color: var(--linha-botao);
+}
+
+.escritorio-vivo-card:focus-visible {
+  outline: 2px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.escritorio-vivo-card[data-estado="esperando_permissao"] {
+  background: var(--vez-suave);
+  border-color: var(--vez-linha);
+}
+
+.escritorio-vivo-card-topo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.escritorio-vivo-id {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.escritorio-vivo-nome-linha {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.escritorio-vivo-nome {
+  font-size: var(--t-apoio);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.escritorio-vivo-funcao {
+  font-size: 12px;
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.escritorio-vivo-tarefa {
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .escritorio-vivo-card {
+    flex: 0 0 min(260px, 86%);
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .escritorio-vivo-card {
+    transition: none;
+  }
+}

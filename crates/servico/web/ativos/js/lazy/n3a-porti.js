@@ -6,7 +6,8 @@
 // CSP C-8 / Trusted Types: só h() e textContent.
 
 import { h, botao, limpar } from '../dom.js';
-import { chamar, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
+import { chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
+import { rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista } from '../vistas.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel } from '../estado.js';
@@ -24,6 +25,53 @@ import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
+
+const okConcluidos = new Set();
+
+function duvidasVisiveis(st) {
+  return (st && st.dados && Array.isArray(st.dados.duvidas) ? st.dados.duvidas : [])
+    .filter((d) => d && !d.respondida && !duvidasDescartadas.has(String(d.id)));
+}
+
+function resolverUrlConcluirOk(it) {
+  if (!it) return '';
+  const ses = it.sessao ? estado.sessoes.get(it.sessao) : null;
+  const cidRaw = (it.entrega && it.entrega.conversa_id)
+    ?? (it.sessaoObj && it.sessaoObj.orq && it.sessaoObj.orq.conversa_id)
+    ?? (ses && ses.orq && ses.orq.conversa_id);
+  const cid = cidRaw !== undefined && cidRaw !== null ? String(cidRaw).trim() : '';
+  if (/^\d+$/.test(cid) && cid !== '0') return `/api/orq/conversas/${enc(cid)}/concluir`;
+  if (it.sessao) return `/api/v1/sessoes/${enc(it.sessao)}/concluir`;
+  return '';
+}
+
+async function concluirEsperandoOk(v, it, urlConcluir) {
+  if (!it || !urlConcluir) return;
+  okConcluidos.add(it.chave);
+  v.render();
+  emitir('contador');
+  const marcarOk = () => {
+    if (it.sessaoObj && it.sessaoObj.orq) it.sessaoObj.orq.esperando_ok = false;
+    const ses = it.sessao ? estado.sessoes.get(it.sessao) : null;
+    if (ses && ses.orq) ses.orq.esperando_ok = false;
+    avisar('Conversa concluída.');
+    emitir('orq-estado');
+    emitir('contador');
+  };
+  try {
+    await chamar(urlConcluir, { metodo: 'POST', corpo: {}, chave: novaChave() });
+    marcarOk();
+  } catch (e) {
+    if (e && (e.status === 404 || e.status === 409)) {
+      marcarOk();
+      return;
+    }
+    okConcluidos.delete(it.chave);
+    v.render();
+    emitir('contador');
+    avisar(mensagemAmigavel(e), 'erro');
+  }
+}
 
 export const RECARGA_MS = 10000;
 export const LIMITE_AVISOS = 50;
@@ -641,6 +689,12 @@ export function ligar(v) {
   };
   const renderOrig = v.render.bind(v);
   v.render = () => {
+    const doc = typeof document !== 'undefined' ? document : null;
+    const focoAntes = doc && doc.activeElement && v.corpo && typeof v.corpo.contains === 'function' && v.corpo.contains(doc.activeElement)
+      ? doc.activeElement
+      : null;
+    const selIni = focoAntes && typeof focoAntes.selectionStart === 'number' ? focoAntes.selectionStart : null;
+    const selFim = focoAntes && typeof focoAntes.selectionEnd === 'number' ? focoAntes.selectionEnd : null;
     if (v.subvista === 'envios') {
       // a base não conhece Envios: a contagem dela roda, mas o corpo é só nosso
       const sub = v.subvista;
@@ -650,6 +704,12 @@ export function ligar(v) {
       limpar(v.corpo);
     } else renderOrig();
     depoisDoRender(v);
+    if (focoAntes && focoAntes.isConnected && doc && doc.activeElement !== focoAntes && typeof focoAntes.focus === 'function') {
+      focoAntes.focus({ preventScroll: true });
+      if (selIni !== null && selFim !== null && typeof focoAntes.setSelectionRange === 'function') {
+        try { focoAntes.setSelectionRange(selIni, selFim); } catch { /* campo sem seleção */ }
+      }
+    }
   };
   ouvir('n3a-porti', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
@@ -673,6 +733,7 @@ export function ligar(v) {
   };
   ouvir('estado-limpo', () => {
     cancelarDesfazeres();
+    okConcluidos.clear();
     limparEnvios();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
@@ -681,6 +742,7 @@ export function ligar(v) {
   });
   ouvir('area-trocada', () => {
     cancelarDesfazeres();
+    okConcluidos.clear();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
     Object.assign(st, novoEstado());
@@ -692,6 +754,8 @@ export function ligar(v) {
       const li = cartaoOrqOrig(d);
       const art = li && li.querySelector ? li.querySelector('article[data-duvida]') : null;
       if (!art) return li;
+      if (art.getAttribute('data-n3a-duvida-wrap') === '1') return li;
+      art.setAttribute('data-n3a-duvida-wrap', '1');
       const sessaoId = resolverSessaoDaDuvida(d);
       if (sessaoId && !art.querySelector('[data-abrir-sessao]')) {
         art.append(h('div.acoes', botao('Abrir conversa', {
@@ -741,11 +805,22 @@ export function ligar(v) {
                 await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo: { resposta: opTexto }, chave: `orq-duv-${d.id}-${Date.now()}` });
                 d.respondida = true;
                 d.estado = 'respondida';
+                rascunhosDuvida.delete(String(d.id));
                 avisar('Dúvida respondida.');
                 emitir('orq-estado');
                 emitir('contador');
                 v.render();
               } catch (e) {
+                if (e && e.status === 409) {
+                  d.respondida = true;
+                  d.estado = 'respondida';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar('Dúvida já respondida.');
+                  emitir('orq-estado');
+                  emitir('contador');
+                  v.render();
+                  return;
+                }
                 for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
                 travarLivre(false);
                 avisar(mensagemAmigavel(e), true);
@@ -790,7 +865,7 @@ function depoisDoRender(v) {
     const partes = [];
     const secOk = secaoEsperandoOk(v);
     if (secOk) partes.push(secOk);
-    if (st.dados.duvidas.length) partes.push(secaoDuvidas(v, true));
+    if (duvidasVisiveis(st).length) partes.push(secaoDuvidas(v, true));
     const envs = st.dados.envios.filter(pendenteEnvio);
     if (envs.length) partes.push(secaoEnvios(v, true));
     if (partes.length) anexarSecao(v, h('div.n3a-porti-tudo', partes));
@@ -807,7 +882,7 @@ export function marcarVistos(v) {
   const st = v.n3a;
   const sub = v.subvista;
   const itens = [];
-  if (sub === 'duvidas' || sub === 'tudo') for (const d of st.dados.duvidas) if (d && !d.respondida) itens.push(['duvida', d.id]);
+  if (sub === 'duvidas' || sub === 'tudo') for (const d of duvidasVisiveis(st)) itens.push(['duvida', d.id]);
   if (sub === 'envios' || sub === 'tudo') for (const e of st.dados.envios.filter(pendenteEnvio)) itens.push(['entrega', e.id]);
   if (sub === 'permissoes' || sub === 'tudo') for (const el of v.corpo.querySelectorAll('[data-pedido]')) itens.push(['permissao', el.getAttribute('data-pedido')]);
   let n = 0;
@@ -918,7 +993,7 @@ function secaoEsperandoOk(v) {
     orqEstado: estado.orqEstado,
     sessoes: [...estado.sessoes.values()],
     enviosPendentes: v.n3a.dados.envios.filter(pendenteEnvio),
-  });
+  }).filter((it) => !okConcluidos.has(it.chave));
   if (!itens.length) return null;
   return h('section.n3a-porti-sec.n3a-ok-sec', { 'aria-label': 'Esperando teu ok', 'data-secao-porti': 'esperando-ok' },
     h('h2', 'Esperando teu ok'),
@@ -936,6 +1011,13 @@ function secaoEsperandoOk(v) {
           classe: it.sessao ? 'pequeno' : 'primario pequeno',
           'data-acao': 'ok-ver-subir',
         }, () => emitir('navegar', { vista: 'subir' })));
+      }
+      const urlConcluir = resolverUrlConcluirOk(it);
+      if (urlConcluir) {
+        acoes.push(botao('Concluir', {
+          classe: 'fantasma pequeno',
+          'data-acao': 'ok-concluir',
+        }, () => concluirEsperandoOk(v, it, urlConcluir)));
       }
       return h('li.porti-item',
         h('article.cartao.n3a-ok-card', { 'data-tom': it.tom, 'data-esperando-ok-item': it.chave },
@@ -963,7 +1045,7 @@ export function totalNaoLidosServidor(st) {
 
 function contadores(v) {
   const st = v.n3a;
-  const nDuv = st.dados.duvidas.filter((d) => d && !d.respondida).length;
+  const nDuv = duvidasVisiveis(st).length;
   const totalServidor = totalNaoLidosServidor(st);
   const nAv = totalServidor === null
     ? st.dados.avisos.filter((a) => a && !a.lido && !a.lido_em).length
@@ -974,7 +1056,7 @@ function contadores(v) {
     orqEstado: estado.orqEstado,
     sessoes: [...estado.sessoes.values()],
     enviosPendentes: envPendentes,
-  }).length;
+  }).filter((it) => !okConcluidos.has(it.chave)).length;
   const somar = (id, n) => {
     const a = v.abas.get(id);
     if (!a) return;
@@ -1159,7 +1241,7 @@ function estadoCarga(v, k, vazioTit, vazioTxt) {
 // ---------------------------------------------------------------------------
 function secaoDuvidas(v, compacta) {
   const st = v.n3a;
-  const lista = st.dados.duvidas.filter((d) => d && !d.respondida);
+  const lista = duvidasVisiveis(st);
   if (!lista.length) return compacta ? null : estadoCarga(v, 'duvidas', '', '');
   return h('section.n3a-porti-sec', { 'aria-label': 'Dúvidas dos agentes (núcleo)' },
     h('ul.lista', lista.map((d) => h('li.porti-item', cartaoDuvida(v, d)))));
@@ -1184,13 +1266,23 @@ export function resolverSessaoDaDuvida(d, sessoes = [...estado.sessoes.values()]
 function cartaoDuvida(v, d) {
   st0(v).cartoes ||= new Map();
   const chave = `d:${d.id}`;
+  const rascunhoChave = String(d.id);
   const sessaoId = resolverSessaoDaDuvida(d);
+  const antigaOuRespondida = Boolean(d.respondida || (d.estado && d.estado !== 'aberta'));
   const assinatura = `${assin(d)}|${sessaoId}`;
   const antigo = v.n3a.cartoes.get(chave);
-  // anti-clobbering: o cartão (com o que já foi digitado) é reaproveitado entre recargas
-  if (antigo && antigo.assin === assinatura) return antigo.el;
+  const temFoco = typeof document !== 'undefined' && document.activeElement && antigo && antigo.el && typeof antigo.el.contains === 'function' && antigo.el.contains(document.activeElement);
+  // anti-clobbering: o cartão (com o que já foi digitado e o foco) é reaproveitado entre recargas
+  if (antigo && (temFoco || antigo.assin === assinatura)) {
+    if (!temFoco && rascunhosDuvida.has(rascunhoChave) && antigo.campo.value !== rascunhosDuvida.get(rascunhoChave)) {
+      antigo.campo.value = rascunhosDuvida.get(rascunhoChave);
+    }
+    return antigo.el;
+  }
   const campo = h('input.campo', { type: 'text', maxlength: '20000', placeholder: 'Responder…', 'aria-label': `Resposta para a dúvida ${txt(d.titulo || d.pergunta)}` });
-  if (antigo) campo.value = antigo.campo.value;
+  if (rascunhosDuvida.has(rascunhoChave)) campo.value = rascunhosDuvida.get(rascunhoChave);
+  else if (antigo) campo.value = antigo.campo.value;
+  campo.addEventListener('input', () => rascunhosDuvida.set(rascunhoChave, campo.value));
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const int = new Intencao();
   const responder = async (corpoExtra) => {
@@ -1202,10 +1294,23 @@ function cartaoDuvida(v, d) {
       const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
         d.respondida = true;
+        rascunhosDuvida.delete(rascunhoChave);
+        v.n3a.cartoes.delete(chave);
         avisar('Dúvida respondida.');
         v.render();
       }
     } catch (e) {
+      if (e && e.status === 409) {
+        d.respondida = true;
+        d.estado = 'respondida';
+        rascunhosDuvida.delete(rascunhoChave);
+        v.n3a.cartoes.delete(chave);
+        avisar('Dúvida já respondida.');
+        emitir('orq-estado');
+        emitir('contador');
+        v.render();
+        return;
+      }
       if (!(e instanceof ErroApi && e.status === 401)) mostrar(erro, `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`);
     }
   };
@@ -1276,7 +1381,24 @@ function cartaoDuvida(v, d) {
     renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
   }
   const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
-  const audioCtl = souPessoa() ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false }) : null;
+  const audioCtl = souPessoa() && !antigaOuRespondida ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false, aoInserir: () => rascunhosDuvida.set(rascunhoChave, campo.value) }) : null;
+  const btDescartar = souPessoa()
+    ? botao(antigaOuRespondida ? 'Apagar' : 'Descartar', {
+      classe: 'fantasma pequeno',
+      'data-acao': 'duvida-descartar',
+    }, () => descartarDuvidaOtimista(d, {
+      preferirV1: true,
+      aoMudar: () => {
+        v.n3a.cartoes.delete(chave);
+        v.render();
+      },
+    }))
+    : null;
+  const acoesRodape = [];
+  if (sessaoId) {
+    acoesRodape.push(botao('Abrir conversa', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget })));
+  }
+  if (antigaOuRespondida && btDescartar) acoesRodape.push(btDescartar);
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
       criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
@@ -1286,15 +1408,19 @@ function cartaoDuvida(v, d) {
           d.agente ? h('span.selo.vez', 'Dúvida') : null,
           d.origem ? h('span.selo', txt(d.origem)) : null,
           d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null)),
-      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
+      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
     pergEl,
     ctxEl,
-    opsEl,
+    antigaOuRespondida ? null : opsEl,
     slotDesfazer,
-    souPessoa() ? elAudio : null,
-    souPessoa() ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.btArquivo, audioCtl.inputArquivo, btResponder) : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
+    souPessoa() && !antigaOuRespondida ? elAudio : null,
+    souPessoa()
+      ? (antigaOuRespondida
+        ? null
+        : h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, btResponder, btDescartar))
+      : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
     erro,
-    sessaoId ? h('div.acoes', botao('Abrir conversa', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))) : null,
+    acoesRodape.length ? h('div.acoes', acoesRodape) : null,
   );
   v.n3a.cartoes.set(chave, { el, campo, assin: assinatura });
   return el;

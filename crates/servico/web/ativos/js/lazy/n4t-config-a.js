@@ -3,7 +3,7 @@
 // (pareamento QR em <canvas> + SAS digitado, EM-N4 W-68.2), Roteador e permissões, Ditado.
 // A tela só chama a API: papel, 2FA e Nível 3 se conferem no servidor; aqui só se esconde o que não cabe.
 
-import { h, botao, limpar } from '../dom.js';
+import { h, botao, limpar, icone } from '../dom.js';
 import { estado, souAdmin, ehSoApps, rotuloNo } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
@@ -13,6 +13,8 @@ import {
   botaoForaDeOnda, MOTIVO_AJUDANTE,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
+
+const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
 
 /**
  * Erros do pareamento (m1_aparelhos.rs + clientes-nativos/pareamento.rs, main a95fd11) em texto claro.
@@ -1067,6 +1069,56 @@ const MODOS = [
   ['sem_permissao', 'Sem pedir permissão'],
 ];
 
+export function coletarModelosRoteador(r, orqEstado = estado.orqEstado, nos = estado.nos) {
+  const mapa = new Map();
+  const adicionar = (valor, nome) => {
+    const v = txt(valor).trim();
+    if (!v) return;
+    const n = txt(nome).trim();
+    if (!mapa.has(v)) {
+      mapa.set(v, n && n !== v ? `${n} (${v})` : v);
+    } else if (n && n !== v && mapa.get(v) === v) {
+      mapa.set(v, `${n} (${v})`);
+    }
+  };
+  for (const m of lista(r && r.modelos_disponiveis)) {
+    if (typeof m === 'string') adicionar(m, m);
+    else if (m && typeof m === 'object') adicionar(m.valor || m.id, m.nome || m.rotulo);
+  }
+  const ops = orqEstado && orqEstado.roteador && orqEstado.roteador.opcoes;
+  if (ops && typeof ops === 'object') {
+    for (const m of lista(ops.modelos_roteador || ops.modelosRoteador)) {
+      if (typeof m === 'string') adicionar(m, m);
+      else if (m && typeof m === 'object') adicionar(m.valor || m.id, m.nome || m.rotulo);
+    }
+    for (const m of lista(ops.modelos_tarefa || ops.modelosTarefa)) {
+      if (typeof m === 'string') adicionar(m, m);
+      else if (m && typeof m === 'object') adicionar(m.valor || m.id, m.nome || m.rotulo);
+    }
+  }
+  for (const no of lista(nos)) {
+    for (const ag of lista(obj(no && no.ultimo_estado).agentes)) {
+      const agId = txt(ag && (ag.agente || ag.provedor)).trim();
+      for (const m of lista(ag && ag.modelos)) {
+        if (typeof m === 'string') {
+          const s = m.trim();
+          if (!s) continue;
+          const val = !s.includes('/') && agId && agId !== 'claude' ? `${agId}/${s}` : s;
+          adicionar(val, s);
+        } else if (m && typeof m === 'object') {
+          const raw = txt(m.valor || m.id || m.modelo).trim();
+          if (!raw) continue;
+          const val = !raw.includes('/') && agId && agId !== 'claude' ? `${agId}/${raw}` : raw;
+          adicionar(val, txt(m.nome || m.rotulo || raw));
+        }
+      }
+    }
+  }
+  const atual = txt(r && r.modelo).trim();
+  if (atual) adicionar(atual, atual);
+  return [...mapa.entries()];
+}
+
 export class PainelTrabalho {
   constructor({ aoMudar }) {
     carregarCssN4();
@@ -1079,12 +1131,13 @@ export class PainelTrabalho {
     this.rec.carregar();
     const admin = souAdminPessoaCfg();
     return this.rec.render((d) => {
-      const r = { modelo: '', incluir_fora_caixa: false, segundo_plano: true, ...obj(d.roteador) };
+      const r = { modelo: '', incluir_fora_caixa: false, segundo_plano: true, carregar_config_do_projeto: false, ...obj(d.roteador) };
       const rec = { retomar_apos_min: 30, lembrete_fechamento: true, contingencia_cota: true, ...obj(d.recuperacao) };
       let modo = MODOS.some((m) => m[0] === d.classe_modo) ? d.classe_modo : 'pergunta_sempre';
       const limites = lista(d.limites_maquina).map((l) => ({ ...l, max_sessoes: Number(l.max_sessoes) || 1 }));
       const travado = !admin;
-      const selModelo = seletor('Modelo de triagem', lista(r.modelos_disponiveis).map((m) => [txt(m), txt(m)]), txt(r.modelo), { disabled: travado ? true : undefined });
+      const opcoesModelo = coletarModelosRoteador(r, estado.orqEstado, estado.nos);
+      const selModelo = seletor('Modelo de triagem', opcoesModelo, txt(r.modelo), { disabled: travado ? true : undefined });
       selModelo.addEventListener('change', () => { r.modelo = selModelo.value; });
       const sw = (rot, alvo, chave, id) => h('div.n4t-linha', h('span', rot), interruptor(rot, !!alvo[chave], (v) => { alvo[chave] = v; }, { id, desligado: travado }));
       const retomar = h('input.campo.num', { type: 'number', min: '5', max: '1440', value: String(rec.retomar_apos_min), 'aria-label': 'Retomar após (minutos)', disabled: travado ? true : undefined });
@@ -1104,7 +1157,9 @@ export class PainelTrabalho {
           h('h2', 'Roteador'),
           h('label.rotulo', 'Modelo leve de triagem', selModelo),
           sw('Incluir conversas criadas fora da Caixa', r, 'incluir_fora_caixa', 'fora-caixa'),
-          sw('Entregar em segundo plano, sem janela aberta', r, 'segundo_plano', 'segundo-plano')),
+          sw('Entregar em segundo plano, sem janela aberta', r, 'segundo_plano', 'segundo-plano'),
+          sw('Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas de projeto (áreas confiáveis)', r, 'carregar_config_do_projeto', 'config-projeto'),
+          h('p.apoio', { role: 'note' }, 'Por segurança (M-55), começa desligado e deve ser ligado só em pastas confiáveis.')),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Permissão padrão' },
           h('h2', 'Permissão padrão de novas conversas'),
           grupoModo,
@@ -1119,7 +1174,7 @@ export class PainelTrabalho {
           limites.length ? h('ul.lista', limites.map((l) => this.linhaLimite(l, travado))) : h('p.apoio', 'Nenhuma máquina conectada.')),
         travado ? null : h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-roteador' }, async () => {
           try {
-            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
+            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano, carregar_config_do_projeto: !!r.carregar_config_do_projeto }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
             avisar('Salvo.');
             this.rec.carregar(true);
           } catch (e) { avisar(textoErro(e), true); if (e && e.status === 409) this.rec.carregar(true); }
@@ -1169,6 +1224,8 @@ const PROVS_TTS_FALLBACK = [
 ];
 const VELS_VOZ = [['0.75', '0,75×'], ['1', '1×'], ['1.25', '1,25×'], ['1.5', '1,5×'], ['2', '2×']];
 
+let vozMultiP;
+
 export class PainelDitado {
   constructor({ aoMudar }) {
     carregarCssN4();
@@ -1179,6 +1236,9 @@ export class PainelDitado {
     this.etagRascunho = '';
     this.segStt = null;
     this.segTts = null;
+    this.montarVozMulti = null;
+    this.esperandoVozMulti = false;
+    this.vozMultiEstado = null;
   }
 
   zerar() {
@@ -1188,11 +1248,31 @@ export class PainelDitado {
     this.etagRascunho = '';
     this.segStt = null;
     this.segTts = null;
+    this.vozMultiEstado = null;
+    if (this._segSttMap) this._segSttMap.clear();
+    if (this._segTtsMap) this._segTtsMap.clear();
   }
 
   render() {
+    if (vozMultiP === undefined) {
+      vozMultiP = import('./n4t-config-voz.js')
+        .then((m) => (m && typeof m.montarPainelVozMulti === 'function' ? m.montarPainelVozMulti : null))
+        .catch(() => null);
+    }
+    if (!this.montarVozMulti && !this.esperandoVozMulti) {
+      this.esperandoVozMulti = true;
+      vozMultiP.then((fn) => { if (fn) { this.montarVozMulti = fn; this.aoMudar(); } });
+    }
     this.rec.carregar();
     return this.rec.render((d) => {
+      if (this.montarVozMulti) {
+        try {
+          const multi = this.montarVozMulti(this, d);
+          if (multi) return multi;
+        } catch {
+          this.montarVozMulti = null;
+        }
+      }
       const etag = txt(d.etag, 'vz1');
       const sttSrv = obj(d.stt);
       const ttsSrv = obj(d.tts);
@@ -1264,8 +1344,8 @@ export class PainelDitado {
       atalho.addEventListener('change', () => { cfg.atalho = atalho.value.trim(); });
 
       const canvas = h('canvas.n4t-medidor', { width: '280', height: '24', role: 'img', 'aria-label': 'Nível do microfone' });
-      const btMic = botao('Testar microfone', { classe: 'pequeno', icone: 'audio', 'data-acao': 'testar-mic' }, () => (this.mic ? this.pararMic(btMic) : this.testarMic(canvas, btMic)));
-      const btTestarVoz = botao('Testar voz', { classe: 'pequeno', icone: 'audio', 'data-acao': 'testar-voz' }, async () => {
+      const btMic = botao('Testar microfone', { classe: 'pequeno', icone: iconeSeguro('microfone'), 'data-acao': 'testar-mic' }, () => (this.mic ? this.pararMic(btMic) : this.testarMic(canvas, btMic)));
+      const btTestarVoz = botao('Testar voz', { classe: 'pequeno', icone: iconeSeguro('altoFalante'), 'data-acao': 'testar-voz' }, async () => {
         try {
           const m = await import('./n3a-narrador.js');
           await m.ouvirTexto('Voz do CorpPane configurada e pronta para uso.', { velocidade: Number(cfg.tts.velocidade) || 1, voz: cfg.tts.voz });

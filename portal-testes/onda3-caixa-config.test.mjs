@@ -1,0 +1,736 @@
+// Testes unitários e de integração DOM da Onda 3 (Caixa + Config):
+// - Unificação do botão de áudio na Caixa (n3a-caixa.js)
+// - Seletor completo de modelos no roteador (caixa-orq.js e n4t-config-a.js) + elEscolhas em Opções
+// - Escritório ao vivo, Cotas mostrador, Caixa Quadro (5 raias, Continuar, Enviados)
+// - Melhorias em /config/agentes (n4t-config-agentes.js)
+// - Auditoria CSP C-8 / Trusted Types e teto de tamanho lazy (<= 60 KiB)
+
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+
+import { instalarDomFalso } from './dom-falso.mjs';
+import { WEB } from './medir.mjs';
+import { estado, limparEstado, ouvir } from '../crates/servico/web/ativos/js/estado.js';
+import { VistaCaixa } from '../crates/servico/web/ativos/js/caixa.js';
+import { envolverCaixa } from '../crates/servico/web/ativos/js/lazy/n3a-caixa.js';
+import { normalizarOpcoesRoteador } from '../crates/servico/web/ativos/js/lazy/caixa-orq.js';
+import { agentesAtivosEscritorio } from '../crates/servico/web/ativos/js/lazy/escritorio-vivo.js';
+import { resumirCotasPainel } from '../crates/servico/web/ativos/js/lazy/cotas-mostrador.js';
+import {
+  RAIAS_QUADRO, sessaoPodeContinuar, classificarRaiaQuadro, agruparQuadro, montarListaEnviados,
+} from '../crates/servico/web/ativos/js/lazy/caixa-quadro.js';
+import { coletarModelosRoteador, PainelTrabalho, PainelDitado } from '../crates/servico/web/ativos/js/lazy/n4t-config-a.js';
+import { PainelAgentes } from '../crates/servico/web/ativos/js/lazy/n4t-config-agentes.js';
+import { PainelConectores } from '../crates/servico/web/ativos/js/lazy/n4t-conexoes.js';
+
+const clicar = (el) => el.dispatch('click');
+const mudar = (el) => el.dispatch('change');
+const assentar = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+describe('Onda 3 · Modelos do roteador (caixa-orq.js e n4t-config-a.js)', () => {
+  test('normalizarOpcoesRoteador preserva A3 em null e mescla todos os modelos quando servidor envia catálogo', () => {
+    const semServidor = normalizarOpcoesRoteador(null, [{ valor: 'codex/gpt-5.4', nome: 'Codex' }]);
+    assert.deepEqual(semServidor.modelosRoteador.map((m) => m.valor), ['jev', 'haiku', 'sonnet', 'opus']);
+    assert.equal(semServidor.modelosRoteador.some((m) => m.valor.includes('/')), false);
+
+    const comCatalogo = normalizarOpcoesRoteador({
+      roteador: {
+        opcoes: {
+          modelos_roteador: [{ valor: 'jev', nome: 'JEV' }, { valor: 'haiku', nome: 'Haiku' }],
+          modelos_tarefa: [
+            { valor: 'haiku', nome: 'Haiku' },
+            { valor: 'codex/gpt-5.4', nome: 'Codex · GPT-5.4' },
+            { valor: 'grok/grok-4', nome: 'Grok 4' },
+          ],
+        },
+      },
+    }, [
+      { valor: 'grok/grok-4', nome: 'Grok 4' },
+      { valor: 'antigravity/gemini-2.5-pro', nome: 'Gemini 2.5 Pro' },
+    ]);
+    assert.deepEqual(
+      comCatalogo.modelosRoteador.map((m) => m.valor),
+      ['jev', 'haiku', 'codex/gpt-5.4', 'grok/grok-4', 'antigravity/gemini-2.5-pro'],
+    );
+  });
+
+  test('coletarModelosRoteador une modelos_disponiveis, opcoes do roteador, modelos sondados nos nós e r.modelo customizado', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.orqEstado = {
+        roteador: {
+          opcoes: {
+            modelos_roteador: [{ valor: 'jev', nome: 'JEV' }, { valor: 'haiku', nome: 'Claude Haiku' }],
+            modelos_tarefa: [{ valor: 'codex/gpt-5.4', nome: 'Codex · GPT-5.4' }],
+          },
+        },
+      };
+      estado.nos = [{
+        no: 'no-1',
+        ultimo_estado: {
+          agentes: [
+            { agente: 'claude', modelos: ['opus', 'haiku'] },
+            { agente: 'grok', modelos: ['grok-4', { valor: 'grok/grok-mini', nome: 'Grok Mini' }] },
+          ],
+        },
+      }];
+      const lista = coletarModelosRoteador({ modelo: 'custom/meu-modelo', modelos_disponiveis: ['haiku', 'sonnet'] });
+      const valores = lista.map(([v]) => v);
+      assert.deepEqual(valores, ['haiku', 'sonnet', 'jev', 'codex/gpt-5.4', 'opus', 'grok/grok-4', 'grok/grok-mini', 'custom/meu-modelo']);
+      assert.equal(new Set(valores).size, valores.length, 'sem duplicatas');
+
+      globalThis.fetch = async (url) => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => (String(url).includes('/roteador')
+          ? { ok: true, roteador: { modelo: 'custom/meu-modelo', modelos_disponiveis: ['haiku', 'sonnet'], incluir_fora_caixa: false, segundo_plano: true }, classe_modo: 'pergunta_sempre', recuperacao: { retomar_apos_min: 30, lembrete_fechamento: true, contingencia_cota: true }, limites_maquina: [], etag: 'r1' }
+          : { ok: true, etag: 'vz1', stt: { modo: 'auto', provedor: 'local' }, tts: { modo: 'navegador', provedor: 'navegador' } }),
+      });
+
+      const painel = new PainelTrabalho({ aoMudar() {} });
+      painel.render();
+      await assentar();
+      const nos = painel.render();
+      const el = document.createElement('div');
+      el.append(...nos);
+      const opts = [...el.querySelector('select[aria-label="Modelo de triagem"]').querySelectorAll('option')].map((o) => o.value);
+      assert.ok(opts.includes('codex/gpt-5.4'));
+      assert.ok(opts.includes('grok/grok-4'));
+      assert.ok(opts.includes('custom/meu-modelo'));
+
+      // PainelDitado mantém fallback seguro se n4t-config-voz.js não existir no worktree
+      const voz = new PainelDitado({ aoMudar() {} });
+      voz.render();
+      await assentar();
+      const nosVoz = voz.render();
+      assert.ok(Array.isArray(nosVoz) && nosVoz.length > 0, 'fallback do painel Voz funciona sem n4t-config-voz.js');
+      voz.zerar();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+});
+
+describe('Onda 3 · Funções puras (escritorio-vivo, cotas-mostrador, caixa-quadro)', () => {
+  test('agentesAtivosEscritorio filtra rodando e esperando_permissao e ordena Por ti primeiro', () => {
+    const ativos = agentesAtivosEscritorio([
+      { sessao: 's-livre', agente: 'claude', estado: 'livre', titulo: 'Parada' },
+      { sessao: 's-rod', agente: 'codex', estado: 'rodando', titulo: 'Build', ultima_atividade: '2026-12-17T10:00:00Z', funcionario: { slug: 'backend', nome: 'Marina', cargo: 'Backend' } },
+      { sessao: 's-perm', agente: 'claude', estado: 'esperando_permissao', titulo: 'Deploy', ultima_atividade: '2026-12-17T09:00:00Z', funcionario: { slug: 'infra', nome: 'Carlos', especialidade: 'Infraestrutura' } },
+    ]);
+    assert.deepEqual(ativos.map((a) => a.sessao), ['s-perm', 's-rod']);
+    assert.equal(ativos[0].cargo, 'Infraestrutura');
+    assert.equal(ativos[1].nome, 'Marina');
+    assert.equal(ativos[1].tarefa, 'Build');
+  });
+
+  test('resumirCotasPainel consolida janelas 5h/semanal, sem_cota_total e troca automática', () => {
+    const agora = Date.UTC(2026, 11, 17, 12, 0, 0);
+    const r = resumirCotasPainel({
+      contas: [
+        {
+          conta_id: 'ct-1',
+          apelido: 'Claude Pro',
+          provedor: 'claude',
+          estado_conta: 'ativa',
+          grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 35.4, uso_semanal_pct: 70.8, volta_5h_em: Math.floor(agora / 1000) + 1800, livre: true }],
+        },
+        {
+          conta_id: 'ct-2',
+          apelido: 'Codex Reserva',
+          provedor: 'codex',
+          estado_conta: 'ativa',
+          grupos: [{ grupo_cota: 'codex', uso_5h_pct: 100, uso_semanal_pct: 90, volta_5h_em: Math.floor(agora / 1000) + 3600, livre: false }],
+        },
+      ],
+      resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_livres: 1, contas_total: 1 }],
+      esperas_ativas_qtd: 2,
+      sem_cota_total: false,
+    }, { troca_automatica: true, itens: [{ conta_id: 'ct-1', entra: true }, { conta_id: 'ct-2', entra: true }] }, agora);
+
+    assert.equal(r.contas.length, 2);
+    assert.equal(r.contas[0].uso5h, 35);
+    assert.equal(r.contas[0].usoSem, 71);
+    assert.equal(r.contas[0].livre, true);
+    assert.equal(r.contas[1].livre, false);
+    assert.equal(r.trocaAutomatica, true);
+    assert.equal(r.elegiveisTroca, 2);
+    assert.equal(r.esperasAtivas, 2);
+  });
+
+  test('caixa-quadro classifica 5 raias, detecta sessaoPodeContinuar e monta Enviados cronologicamente', () => {
+    assert.deepEqual(RAIAS_QUADRO.map(([id]) => id), ['fila', 'rodando', 'porti', 'parou', 'concluidos']);
+
+    assert.equal(sessaoPodeContinuar({ estado: 'erro' }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'cancelada' }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'interrompida' }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'livre', interrompida: true }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'fechada', falhou: true }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'fechada', erro: 'timeout' }), true);
+    assert.equal(sessaoPodeContinuar({ estado: 'fechada' }), false);
+    assert.equal(sessaoPodeContinuar({ estado: 'rodando' }), false);
+
+    assert.equal(classificarRaiaQuadro({ estado: 'livre' }, 0), 'fila');
+    assert.equal(classificarRaiaQuadro({ estado: 'rodando' }, 0), 'rodando');
+    assert.equal(classificarRaiaQuadro({ estado: 'esperando_permissao' }, 0), 'porti');
+    assert.equal(classificarRaiaQuadro({ estado: 'rodando' }, 2), 'porti');
+    assert.equal(classificarRaiaQuadro({ estado: 'erro' }, 0), 'parou');
+    assert.equal(classificarRaiaQuadro({ estado: 'fechada' }, 0), 'concluidos');
+
+    const sessoes = [
+      { sessao: 's-1', agente: 'claude', estado: 'rodando', titulo: 'Implementar quadro', ultima_atividade: '2026-12-17T10:00:00Z' },
+      { sessao: 's-2', agente: 'codex', estado: 'erro', titulo: 'Corrigir build', ultima_atividade: '2026-12-17T09:00:00Z' },
+    ];
+    const tBase = Date.parse('2026-12-17T11:00:00Z');
+    const orq = {
+      itens: [
+        { id: 10, texto: 'Pedido novo na fila', estado: 'pendente', quem: '@front-ui', criado_em: tBase },
+        { id: 11, texto: 'Pedido com falha', estado: 'erro', quem: '@backend', erro: 'Sem conta', criado_em: tBase + 500_000 },
+      ],
+    };
+    const mapa = agruparQuadro(sessoes, orq, { quem: '', busca: '', pendentesFn: () => 0 });
+    assert.equal(mapa.get('rodando').length, 1);
+    assert.equal(mapa.get('parou').length, 2); // s-2 + item 11
+    assert.equal(mapa.get('fila').length, 1); // item 10
+
+    const enviados = montarListaEnviados(orq, sessoes, []);
+    assert.equal(enviados[0].itemId, 11);
+    assert.equal(enviados[0].podeRotear, true);
+    assert.equal(enviados[0].podeDescartar, true);
+    assert.equal(enviados[1].itemId, 10);
+    assert.equal(enviados[1].podeDescartar, false);
+  });
+});
+
+describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao vivo, Cotas, Quadro/Continuar/Enviados)', () => {
+  test('monta todos os widgets na Caixa, unifica botão de áudio, move elEscolhas para Opções e executa Continuar/Quadro/Enviados', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    const abertas = [];
+    const navegacoes = [];
+    const soltarOuvir1 = ouvir('abrir-sessao', (ev) => abertas.push(ev.sessao));
+    const soltarOuvir2 = ouvir('navegar', (ev) => navegacoes.push(ev));
+
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', somente_leitura: false, arquivada: false }];
+      estado.nos = [{
+        no: 'no-leo', maquina: 'vps-leo', dono: 'leo', estado_conexao: 'conectado', autorizados: [],
+        ultimo_estado: { agentes: [{ agente: 'claude', instalado: true }], perfis: [], politica: { valida: true, pastas_permitidas: ['/srv/trabalho'] } },
+      }];
+      estado.sessoesSituacao = 'ok';
+      estado.sessoes.set('s-ativa', {
+        sessao: 's-ativa', agente: 'claude', estado: 'rodando', titulo: 'Refatorar API',
+        no: 'no-leo', pasta: '/srv/trabalho', ultima_atividade: '2026-12-17T12:00:00Z',
+        funcionario: { slug: 'backend', nome: 'Marina Costa', cargo: 'Backend' },
+      });
+      estado.sessoes.set('s-erro', {
+        sessao: 's-erro', agente: 'codex', estado: 'erro', titulo: 'Rodar migração',
+        no: 'no-leo', pasta: '/srv/trabalho', ultima_atividade: '2026-12-17T11:00:00Z',
+        conversa_id: 77,
+      });
+
+      let orqItens = [
+        { id: 90, texto: 'Ajustar layout', estado: 'erro', erro: 'Timeout', quem: '@backend', funcionario_slug: 'backend', funcionario_nome: 'Marina Costa', conversa_id: 77, conversa_titulo: 'Rodar migração' },
+        { id: 91, texto: 'Subir release', estado: 'pendente', quem: '@backend', funcionario_slug: 'backend', funcionario_nome: 'Marina Costa' },
+      ];
+
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const metodo = (init.method || 'GET').toUpperCase();
+        const corpo = init.body ? JSON.parse(init.body) : null;
+        chamadas.push({ metodo, url: u, corpo });
+        const mk = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u === '/api/orq/equipe') return mk({ funcionarios: [{ id: 10, slug: 'backend', nome: 'Marina Costa', cargo: 'Backend', ativo: true }] });
+        if (u.startsWith('/api/orq/estado')) return mk({ eu: { modelo: 'jev', permissao: 'auto' }, roteador: { ligado: true }, itens: orqItens });
+        if (u === '/api/orq/desktop/resumo') return mk({ nos: [] });
+        if (u === '/api/v1/config/agentes/contas') {
+          return mk({
+            contas: [{ conta_id: 'c1', apelido: 'Claude Pro', provedor: 'claude', estado_conta: 'ativa', padrao: true, pode: { usar: true } }],
+            fila: { troca_automatica: true, itens: [{ conta_id: 'c1', entra: true }] },
+          });
+        }
+        if (u === '/api/v1/agentes/limites') {
+          return mk({
+            ok: true,
+            contas: [{
+              conta_id: 'c1', apelido: 'Claude Pro', provedor: 'claude', estado_conta: 'ativa',
+              grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 40, uso_semanal_pct: 65, livre: true }],
+            }],
+            resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_livres: 1, contas_total: 1 }],
+            sem_cota_total: false,
+          });
+        }
+        if (u === '/api/v1/sessoes/s-erro/fila/soltar' && metodo === 'POST') return mk({ ok: true });
+        if (u === '/api/v1/sessoes/s-erro/mensagens' && metodo === 'POST') return mk({ ok: true });
+        if (u === '/api/orq/itens/90/destinar' && metodo === 'POST') return mk({ ok: true });
+        if (u === '/api/orq/itens/90/descartar' && metodo === 'POST') {
+          orqItens = orqItens.filter((x) => x.id !== 90);
+          return mk({ ok: true });
+        }
+        return mk({});
+      };
+
+      envolverCaixa();
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.render();
+      await vc.n3aP;
+      await assentar(40);
+
+      // 1. Apenas UM botão de áudio na barra principal; btArquivoAudio acessível ao abrir painel de áudio
+      assert.ok(vc.btDitar, 'btDitar presente');
+      assert.equal(vc.btEnviarAudio, undefined, 'btEnviarAudio duplicado removido');
+      assert.equal(vc.elCompor.querySelectorAll('[data-acao="enviar-audio"]').length, 0, 'enviar-audio fora da barra principal');
+      clicar(vc.btDitar);
+      await assentar(20);
+      assert.equal(vc.elDitado.hidden, false, 'elDitado abriu');
+      assert.ok(vc.elDitado.querySelector('[data-acao="enviar-audio"]'), 'botão compacto de enviar áudio dentro de elDitado');
+
+      // 2. elEscolhas está dentro de painelOpcoes (oculto por padrão, visível ao clicar em Opções)
+      assert.equal(vc.caixaOrq.elementos.elEscolhas.parentNode, vc.painelOpcoes, 'elEscolhas movido para dentro de painelOpcoes');
+      assert.equal(vc.painelOpcoes.hidden, true, 'painelOpcoes fechado inicialmente');
+      clicar(vc.btOpcoes);
+      assert.equal(vc.painelOpcoes.hidden, false, 'painelOpcoes abre ao clicar Opções');
+      vc.caixaOrq.elementos.selFunc.value = '10';
+      mudar(vc.caixaOrq.elementos.selFunc);
+      assert.equal(vc.btOpcoes.getAttribute('data-tem-opcoes'), '1');
+
+      // 3. Escritório ao vivo
+      const escCards = raiz.querySelectorAll('.escritorio-vivo-card');
+      assert.equal(escCards.length, 1);
+      assert.match(escCards[0].textContent, /Marina Costa/);
+      assert.match(escCards[0].textContent, /Backend/);
+      assert.match(escCards[0].textContent, /Refatorar API/);
+      clicar(escCards[0]);
+      assert.ok(abertas.includes('s-ativa'), 'clique no Escritório ao vivo abre conversa');
+
+      // 4. Mostrador de cotas
+      const cotasSec = raiz.querySelector('[data-cotas-mostrador="1"]');
+      assert.equal(cotasSec.hidden, false);
+      assert.match(cotasSec.textContent, /Claude Pro/);
+      assert.match(cotasSec.textContent, /40%/);
+      assert.match(cotasSec.textContent, /65%/);
+      assert.match(cotasSec.textContent, /Troca automática/);
+      clicar(cotasSec.querySelector('[data-acao="abrir-config-agentes"]'));
+      assert.deepEqual(navegacoes.pop(), { vista: 'config', subvista: 'agentes' });
+
+      // 5. Botão Continuar na Lista + Quadro 5 raias + filtro sincronizado + Enviados
+      const liErroLista = vc.lista.querySelector('button[data-sessao="s-erro"]').closest('.pedido-env');
+      const btContLista = liErroLista && liErroLista.querySelector('[data-acao="continuar-sessao"]');
+      assert.ok(btContLista, 'botão Continuar aparece no card em erro na visão Lista');
+
+      // Muda para Quadro (5 raias)
+      clicar(raiz.querySelector('[data-modo-caixa="quadro"]'));
+      const raias = [...raiz.querySelectorAll('.quadro-raia')];
+      assert.equal(raias.length, 5);
+      assert.deepEqual(raias.map((r) => r.getAttribute('data-raia')), ['fila', 'rodando', 'porti', 'parou', 'concluidos']);
+      const btContQuadro = raiz.querySelector('.quadro-raia[data-raia="parou"]').querySelector('[data-acao="continuar-sessao"]');
+      assert.ok(btContQuadro, 'botão Continuar aparece na raia Parou ou erro do Quadro');
+
+      // Filtro sincronizado
+      vc.campoBusca.value = 'Refatorar';
+      vc.campoBusca.dispatch('input');
+      assert.equal(raiz.querySelector('.quadro-raia[data-raia="rodando"]').querySelectorAll('.quadro-card').length, 1);
+      assert.equal(raiz.querySelector('.quadro-raia[data-raia="parou"]').querySelectorAll('.quadro-card').length, 0);
+      vc.campoBusca.value = '';
+      vc.campoBusca.dispatch('input');
+
+      // Clica Continuar no Quadro -> soltarFila + POST /mensagens
+      clicar(btContQuadro);
+      await assentar(30);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/v1/sessoes/s-erro/fila/soltar'), 'chamou soltarFila');
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/v1/sessoes/s-erro/mensagens'), 'enviou retomada em /mensagens');
+
+      // Visão Enviados
+      clicar(raiz.querySelector('[data-modo-caixa="enviados"]'));
+      const envItens = raiz.querySelectorAll('.caixa-enviado');
+      assert.ok(envItens.length >= 2, 'Enviados lista itens roteados');
+      const btAbrir = raiz.querySelector('.caixa-enviado').querySelector('[data-acao="abrir-conversa"]');
+      assert.ok(btAbrir);
+      const btRotear = raiz.querySelector('.caixa-enviado').querySelector('[data-acao="rotear-de-novo"]');
+      assert.ok(btRotear);
+      clicar(btRotear);
+      await assentar(20);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/orq/itens/90/destinar'));
+
+      const btDescartar = raiz.querySelector('.caixa-enviado').querySelector('[data-acao="descartar-item"]');
+      assert.ok(btDescartar);
+      clicar(btDescartar);
+      await assentar(25);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/orq/itens/90/descartar'));
+
+      // zerar limpa tudo
+      vc.zerar();
+      assert.equal(vc.caixaQuadro.modo(), 'lista');
+      assert.equal(cotasSec.hidden, true);
+      assert.equal(vc.btOpcoes.getAttribute('data-tem-opcoes'), '0');
+      raiz.remove();
+    } finally {
+      soltarOuvir1();
+      soltarOuvir2();
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+});
+
+describe('Onda 3 · Melhorias em /config/agentes (n4t-config-agentes.js)', () => {
+  test('+ Adicionar conta por provedor/vazio, apelido opcional, Atualizar e-mail e semProvaSet -> chave_api + provar', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.nos = [{ no: 'no-1', dono: 'leo', estado_conexao: 'conectado' }];
+
+      let contasMock = [
+        {
+          conta_id: 'ct-1',
+          apelido: 'Claude 1',
+          provedor: 'claude',
+          tipo: 'login_assinatura',
+          escopo_conta: 'pessoal',
+          estado_conta: 'ativa',
+          identificacao: '',
+          identificacao_mascarada: 'l•••@g•••',
+          pode: { manter: true, renomear: true, pausar: true, remover: true },
+          etag: 'e1',
+        },
+      ];
+      const agentesMock = [
+        { provedor: 'claude', ligado: true, tipos_aceitos: ['login_assinatura', 'chave_api'], regra: 'so_propria' },
+        { provedor: 'codex', ligado: true, tipos_aceitos: ['login_assinatura', 'chave_api'], regra: 'so_propria' },
+      ];
+
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const metodo = (init.method || 'GET').toUpperCase();
+        const corpo = init.body ? JSON.parse(init.body) : null;
+        chamadas.push({ metodo, url: u, corpo });
+        const mk = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u.includes('/api/v1/config/agentes/contas') && metodo === 'GET') {
+          return mk({
+            ok: true,
+            contas: contasMock,
+            agentes: agentesMock,
+            provedores_sem_prova_no_no: [{ provedor: 'codex', no_id: 'no-1' }],
+            avisos_vigentes: { cobranca: 'v1', risco_time: 'r1' },
+          });
+        }
+        if (u.includes('/api/v1/agentes/limites')) return mk({ contas: [] });
+        if (u.includes('/api/v1/config/agentes/regras')) return mk({ regras: [] });
+        if (u.includes('/api/v1/config/agentes/consumo')) return mk({ linhas: [], total: {} });
+        if (u.endsWith('/conferir') && metodo === 'POST') return mk({ ok: true });
+        if (u.endsWith('/provar') && metodo === 'POST') return mk({ ok: true });
+        if (u.endsWith('/api/v1/config/agentes/contas') && metodo === 'POST') return mk({ ok: true, conta_id: 'ct-nova' }, 201);
+        return mk({ ok: true });
+      };
+
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const p = new PainelAgentes({
+        aoMudar() {
+          const nos = p.render();
+          raiz.replaceChildren(...(Array.isArray(nos) ? nos : [nos]).filter(Boolean));
+        },
+      });
+      p.aoMudar();
+      await assentar(40);
+      p.aoMudar();
+
+      // 1. Botão "+ Adicionar conta" no grupo de provedor e "Atualizar e-mail" em linhaEmail
+      const btProv = raiz.querySelector('[data-grupo-provedor="claude"]').querySelector('[data-acao="adicionar-conta-provedor"]');
+      assert.ok(btProv, 'botão + Adicionar conta presente no bloco do provedor');
+      const btAtualizarEmail = raiz.querySelector('[data-acao="atualizar-email"]');
+      assert.ok(btAtualizarEmail, 'botão Atualizar e-mail presente quando identificacao vazia e mascarada presente');
+      clicar(btAtualizarEmail);
+      await assentar(20);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url.includes('/ct-1/conferir')), 'Atualizar e-mail chama /conferir');
+
+      // 2. Estado vazio exibe botões rápidos por provedor
+      contasMock = [];
+      p.recarregar();
+      await assentar(30);
+      p.aoMudar();
+      const btRapidoCodex = [...raiz.querySelectorAll('[data-acao="adicionar-conta-rapido"]')].find((b) => b.getAttribute('data-provedor') === 'codex');
+      assert.ok(btRapidoCodex, 'estado vazio exibe botão rápido por provedor');
+
+      // 3. Abrir fluxo com codex (que está em semProvaSet no no-1) pré-seleciona chave_api e permite apelido vazio
+      clicar(btRapidoCodex);
+      await assentar(10);
+      const dlg = document.body.querySelectorAll('dialog[open]').slice(-1)[0];
+      assert.ok(dlg, 'diálogo aberto');
+      const segTipoDlg = dlg.querySelector('[data-seg="tipo-conta"]');
+      assert.equal(segTipoDlg.querySelector('[data-valor="chave_api"]').getAttribute('aria-checked'), 'true', 'semProvaSet pré-seleciona chave_api');
+      const inpApelido = dlg.querySelector('input[aria-label="Apelido"]');
+      assert.match(inpApelido.getAttribute('placeholder'), /Opcional/i);
+
+      // Trocar manualmente para assinatura mostra botão inline de rodar prova
+      clicar(segTipoDlg.querySelector('[data-valor="login_assinatura"]'));
+      const btProvarInline = dlg.querySelector('[data-bloco="aviso-prova"]').querySelector('[data-acao="provar-provedor"]');
+      assert.ok(btProvarInline, 'aviso de assinatura renderiza botão inline de prova de isolamento');
+      clicar(btProvarInline);
+      await assentar(20);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url.includes('/provedores/codex/provar') && c.corpo.no_id === 'no-1'), 'provar enviado com no_id');
+
+      // Voltar para chave_api e enviar sem apelido
+      clicar(segTipoDlg.querySelector('[data-valor="chave_api"]'));
+      dlg.querySelector('input[type="password"]').value = 'sk-openai-teste-1234';
+      dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]').checked = true;
+      clicar(dlg.querySelector('[data-acao="dialogo-ok"]'));
+      await assentar(25);
+      assert.equal(dlg.querySelector('[role="alert"]').textContent, '');
+      const postConta = chamadas.find((c) => c.metodo === 'POST' && c.url.endsWith('/api/v1/config/agentes/contas'));
+      assert.ok(postConta, 'POST /contas aceito sem apelido obrigatório');
+      assert.equal('apelido' in postConta.corpo, false, 'apelido vazio não é enviado');
+      assert.equal(postConta.corpo.tipo, 'chave_api');
+      assert.equal(postConta.corpo.provedor, 'codex');
+
+      p.zerar();
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+});
+
+describe('Onda 3 · Config do projeto no Roteador e nível sem especialista nos Conectores', () => {
+  test('PainelTrabalho exibe interruptor carregar_config_do_projeto (padrão desligado, nota M-55) e envia no PUT /api/v1/config/roteador', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    let estadoRoteador = {
+      ok: true,
+      roteador: { modelo: 'jev', incluir_fora_caixa: false, segundo_plano: true },
+      classe_modo: 'pergunta_sempre',
+      recuperacao: { retomar_apos_min: 30, lembrete_fechamento: true, contingencia_cota: true },
+      limites_maquina: [],
+      etag: 'r-1',
+    };
+
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const metodo = (init.method || 'GET').toUpperCase();
+        const corpo = init.body ? JSON.parse(init.body) : null;
+        chamadas.push({ metodo, url: u, corpo });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => (metodo === 'GET' ? estadoRoteador : { ok: true }),
+        };
+      };
+
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const desenhar = () => {
+        const nos = painel.render();
+        raiz.replaceChildren(...(Array.isArray(nos) ? nos : [nos]).filter(Boolean));
+      };
+      const painel = new PainelTrabalho({ aoMudar: desenhar });
+      desenhar();
+      await assentar(30);
+      desenhar();
+
+      const swProj = raiz.querySelector('[data-switch="config-projeto"]');
+      assert.ok(swProj, 'interruptor config-projeto presente no cartão Roteador');
+      assert.equal(swProj.getAttribute('aria-checked'), 'false', 'começa desligado por padrão');
+      assert.match(raiz.textContent, /M-55/);
+      assert.match(raiz.textContent, /pastas confiáveis/);
+
+      clicar(raiz.querySelector('[data-acao="salvar-roteador"]'));
+      await assentar(25);
+      const put1 = chamadas.filter((c) => c.metodo === 'PUT' && c.url.endsWith('/api/v1/config/roteador')).at(-1);
+      assert.ok(put1, 'PUT /api/v1/config/roteador disparado');
+      assert.equal(put1.corpo.roteador.carregar_config_do_projeto, false);
+
+      clicar(raiz.querySelector('[data-switch="config-projeto"]'));
+      await assentar(10);
+      assert.equal(raiz.querySelector('[data-switch="config-projeto"]').getAttribute('aria-checked'), 'true');
+      clicar(raiz.querySelector('[data-acao="salvar-roteador"]'));
+      await assentar(25);
+      const put2 = chamadas.filter((c) => c.metodo === 'PUT' && c.url.endsWith('/api/v1/config/roteador')).at(-1);
+      assert.equal(put2.corpo.roteador.carregar_config_do_projeto, true);
+
+      estadoRoteador = {
+        ...estadoRoteador,
+        roteador: { ...estadoRoteador.roteador, carregar_config_do_projeto: true },
+        etag: 'r-2',
+      };
+      painel.zerar();
+      desenhar();
+      await assentar(30);
+      desenhar();
+      assert.equal(raiz.querySelector('[data-switch="config-projeto"]').getAttribute('aria-checked'), 'true', 'lê true do GET');
+
+      painel.zerar();
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+
+  test('PainelConectores exibe seletor "Conversas gerais (sem especialista)" e envia nivel_sem_funcionario no PUT /permissoes', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    const conectoresMock = [
+      {
+        id: 'bot-afiliado',
+        nome: 'Bot do Afiliado',
+        estado: 'ligado',
+        escopo: 'equipe',
+        chave_nome: 'k1',
+        etag: 'c-1',
+        permissoes: { dev: 'leitura' },
+        nivel_sem_funcionario: null,
+      },
+      {
+        id: 'github',
+        nome: 'GitHub',
+        estado: 'ligado',
+        escopo: 'equipe',
+        chave_nome: 'k2',
+        etag: 'c-2',
+        permissoes: { dev: 'leitura_escrita' },
+        nivel_sem_funcionario: '',
+      },
+    ];
+
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const metodo = (init.method || 'GET').toUpperCase();
+        const corpo = init.body ? JSON.parse(init.body) : null;
+        chamadas.push({ metodo, url: u, corpo });
+        const mk = (obj) => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u === '/api/v1/conexoes/conectores') {
+          return mk({ ok: true, conectores: conectoresMock, funcionarios: [{ slug: 'dev', nome: 'Dev' }] });
+        }
+        if (u === '/api/v1/conexoes/conectores/usos') return mk({ ok: true, usos: [] });
+        if (u === '/api/v1/conexoes/conectores/pedidos') return mk({ ok: true, pedidos: [] });
+        return mk({ ok: true });
+      };
+
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const painel = new PainelConectores({
+        aoMudar() {
+          const nos = painel.render();
+          raiz.replaceChildren(...(Array.isArray(nos) ? nos : [nos]).filter(Boolean));
+        },
+      });
+      painel.aoMudar();
+      await assentar(30);
+      painel.aoMudar();
+
+      // Conector 1: nivel_sem_funcionario null -> 'nao', envia 'nao' ao salvar sem alterar
+      const tr1 = raiz.querySelector('tr[data-conector="bot-afiliado"]');
+      const bt1 = tr1 && tr1.querySelector('[data-acao="quem-usa-conector"]');
+      assert.ok(bt1, 'botão Quem usa presente');
+      clicar(bt1);
+      await assentar(10);
+      const dlg1 = document.body.querySelectorAll('dialog[open]').at(-1);
+      assert.ok(dlg1, 'diálogo Quem usa aberto');
+      const sel1 = dlg1.querySelector('select[aria-label="Conversas gerais (sem especialista)"]');
+      assert.ok(sel1, 'seletor Conversas gerais (sem especialista) presente');
+      assert.deepEqual([...sel1.querySelectorAll('option')].map((o) => o.value), ['nao', 'leitura', 'pede_aprovacao', 'leitura_escrita']);
+      assert.equal(sel1.value, 'nao', 'null tratado como nao');
+      assert.match(dlg1.textContent, /Bot do Afiliado/);
+
+      clicar(dlg1.querySelector('[data-acao="dialogo-ok"]'));
+      await assentar(25);
+      const put1 = chamadas.find((c) => c.metodo === 'PUT' && c.url === '/api/v1/conexoes/conectores/bot-afiliado/permissoes');
+      assert.ok(put1, 'PUT permissoes enviado para bot-afiliado');
+      assert.equal(put1.corpo.nivel_sem_funcionario, 'nao');
+      assert.deepEqual(put1.corpo.permissoes, { dev: 'leitura' });
+
+      // Conector 2: string vazia -> 'nao'; trocar para 'pede_aprovacao' e salvar
+      const tr2 = raiz.querySelector('tr[data-conector="github"]');
+      const bt2 = tr2 && tr2.querySelector('[data-acao="quem-usa-conector"]');
+      clicar(bt2);
+      await assentar(10);
+      const dlg2 = document.body.querySelectorAll('dialog[open]').at(-1);
+      const sel2 = dlg2.querySelector('select[aria-label="Conversas gerais (sem especialista)"]');
+      assert.equal(sel2.value, 'nao', 'string vazia tratada como nao');
+      sel2.value = 'pede_aprovacao';
+      mudar(sel2);
+      clicar(dlg2.querySelector('[data-acao="dialogo-ok"]'));
+      await assentar(25);
+      const put2 = chamadas.find((c) => c.metodo === 'PUT' && c.url === '/api/v1/conexoes/conectores/github/permissoes');
+      assert.ok(put2, 'PUT permissoes enviado para github');
+      assert.equal(put2.corpo.nivel_sem_funcionario, 'pede_aprovacao');
+
+      painel.zerar();
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+});
+
+describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
+  const arquivosJs = [
+    'lazy/n3a-caixa.js',
+    'lazy/caixa-orq.js',
+    'lazy/escritorio-vivo.js',
+    'lazy/cotas-mostrador.js',
+    'lazy/caixa-quadro.js',
+    'lazy/n4t-config-a.js',
+    'lazy/n4t-config-agentes.js',
+    'lazy/n4t-conexoes.js',
+  ];
+  const arquivosCss = [
+    'css/lazy/escritorio-vivo.css',
+    'css/lazy/cotas-mostrador.css',
+    'css/lazy/caixa-quadro.css',
+  ];
+
+  for (const rel of arquivosJs) {
+    test(`${rel}: zero innerHTML/.style/eval/console e <= 60 KiB gzip`, () => {
+      const p = join(WEB, 'ativos', 'js', rel);
+      const src = readFileSync(p, 'utf8');
+      assert.doesNotMatch(src, /\.innerHTML|outerHTML|insertAdjacentHTML|\.style\b(?!sheet)|\beval\(|new Function\(|console\./);
+      assert.ok(gzipSync(src).length <= 60 * 1024, `${rel} gzip <= 60 KiB`);
+      if (['lazy/escritorio-vivo.js', 'lazy/cotas-mostrador.js', 'lazy/caixa-quadro.js'].includes(rel)) {
+        assert.ok(statSync(p).size <= 60 * 1024, `${rel} bruto <= 60 KiB`);
+      }
+    });
+  }
+
+  for (const rel of arquivosCss) {
+    test(`${rel}: sem transition: all e <= 60 KiB gzip`, () => {
+      const p = join(WEB, 'ativos', rel);
+      const src = readFileSync(p, 'utf8');
+      assert.doesNotMatch(src, /transition:\s*all/);
+      assert.ok(gzipSync(src).length <= 60 * 1024, `${rel} gzip <= 60 KiB`);
+    });
+  }
+});

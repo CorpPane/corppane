@@ -3,7 +3,7 @@
 // /caixa?compartilhado=1), que entra no campo para revisão e nunca é enviado sozinho.
 // CSP C-8 / Trusted Types: só h() e textContent.
 
-import { h, botao } from '../dom.js';
+import { h, botao, limpar, icone } from '../dom.js';
 import { avisar } from '../dialogos.js';
 import { estado, emitir, logado, podeEscrever, ehSoApps, vistaVisivel } from '../estado.js';
 import { VistaCaixa } from '../caixa.js';
@@ -12,6 +12,11 @@ import { txt } from '../util.js';
 import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoSegredo, ligarAlertaSegredo, garantirCss, inserirAntes } from './n3a-compositor.js';
 import { ligarCaixaOrq } from './caixa-orq.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
+import { ligarEscritorioVivo } from './escritorio-vivo.js';
+import { ligarCotasMostrador } from './cotas-mostrador.js';
+import { ligarCaixaQuadro } from './caixa-quadro.js';
+
+const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
 
 /**
  * Envolve VistaCaixa.prototype sem acrescentar 1 byte à Faixa 1 (caixa.js):
@@ -115,7 +120,7 @@ export function ligar(v) {
   v.elCompor.append(v.arquivoN3a);
   ligarSoltar(v.elCompor, v.campoTexto, (fs) => anexar(v, fs));
 
-  v.btDitar = botao('Voz', { classe: 'fantasma pequeno n3a-ditar', icone: 'audio', 'aria-pressed': 'false', 'data-acao': 'ditar', title: 'Falar (Ctrl+Shift+M)' }, () => ditar(v));
+  v.btDitar = botao('Voz', { classe: 'fantasma pequeno n3a-ditar', icone: iconeSeguro('microfone'), 'aria-pressed': 'false', 'data-acao': 'ditar', title: 'Falar (Ctrl+Shift+M)' }, () => ditar(v));
   v.btAnexar.after(v.btDitar);
   v.inputAudioCaixa = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
   v.inputAudioCaixa.addEventListener('change', async () => {
@@ -128,14 +133,17 @@ export function ligar(v) {
     }
     v.ditado.enviarArquivo(f);
   });
-  v.btEnviarAudio = botao('Enviar áudio', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => v.inputAudioCaixa.click());
+  v.btArquivoAudio = botao('Enviar arquivo', { classe: 'fantasma pequeno n3a-ditado-arquivo', icone: 'anexar', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => v.inputAudioCaixa.click());
   v.elCompor.append(v.inputAudioCaixa);
-  v.btDitar.after(v.btEnviarAudio);
   v.btSegredo = botao('Segredo', { classe: 'fantasma pequeno', icone: 'cadeado', 'data-acao': 'inserir-segredo', title: 'Guardar ou citar segredo do cofre (Ctrl+Shift+K)' }, () => dialogoSegredo({ campo: v.campoTexto }));
-  v.btEnviarAudio.after(v.btSegredo);
+  v.btDitar.after(v.btSegredo);
   v.btIdeias = botao('Ideias', { classe: 'fantasma pequeno n3a-ideias', icone: 'ideias', 'data-acao': 'abrir-ideias', title: 'Explorar ideias, prompts e rotinas prontas' }, () => emitir('navegar', { vista: 'ideias' }));
   v.btIdeias.hidden = ehSoApps();
   v.btSegredo.after(v.btIdeias);
+
+  ligarEscritorioVivo(v);
+  ligarCotasMostrador(v);
+  ligarCaixaQuadro(v);
 
   // Atalho sutil no estado vazio da Caixa sem engordar a Faixa 1 (caixa.js).
   const decorarVazio = () => {
@@ -150,11 +158,22 @@ export function ligar(v) {
     v.renderLista = (...args) => {
       const r = origRenderLista(...args);
       decorarVazio();
+      if (v.escritorioVivo) v.escritorioVivo.atualizar();
+      if (v.caixaQuadro) v.caixaQuadro.render();
       return r;
     };
   }
   decorarVazio();
   v.elDitado = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
+  const origReplaceDitado = v.elDitado.replaceChildren.bind(v.elDitado);
+  v.elDitado.replaceChildren = (...filhos) => {
+    origReplaceDitado(...filhos);
+    if (!v.elDitado.hidden && v.elDitado.childNodes.length > 0 && v.elDitado.getAttribute('data-ditado') !== 'transcrevendo') {
+      const acoes = v.elDitado.querySelector('.acoes');
+      const alvo = acoes || v.elDitado;
+      if (v.btArquivoAudio && v.btArquivoAudio.parentNode !== alvo) alvo.append(v.btArquivoAudio);
+    }
+  };
   inserirAntes(v.campoTexto.parentNode, v.elDitado, v.campoTexto);
   v.n3aAlertaSegredo = ligarAlertaSegredo(v.campoTexto, v.campoTexto.parentNode, { antesDe: v.elDitado });
 
@@ -162,7 +181,12 @@ export function ligar(v) {
   v.n3a = {
     preparar,
     enviado,
-    sincronizar: () => orq.sincronizar(),
+    sincronizar: () => {
+      orq.sincronizar();
+      if (v.escritorioVivo) v.escritorioVivo.atualizar();
+      if (v.cotasMostrador) v.cotasMostrador.carregar(false);
+      if (v.caixaQuadro) v.caixaQuadro.render();
+    },
     enviar: () => orq.enviar(),
     zerar: () => {
       limparN3aCaixa(v);
@@ -171,11 +195,16 @@ export function ligar(v) {
     atualizarBotao: () => orq.atualizarBotao(),
     contaSelecionada: () => orq.contaSelecionada(),
   };
+  if (v.escritorioVivo) v.escritorioVivo.atualizar();
+  if (v.caixaQuadro) v.caixaQuadro.render();
   lerCompartilhado(v);
 }
 
 export function sincronizar(v) {
   if (v && v.caixaOrq) v.caixaOrq.sincronizar();
+  if (v && v.escritorioVivo) v.escritorioVivo.atualizar();
+  if (v && v.cotasMostrador) v.cotasMostrador.carregar(false);
+  if (v && v.caixaQuadro) v.caixaQuadro.render();
 }
 
 export function anexar(v, arquivos) {
@@ -192,7 +221,22 @@ async function ditar(v) {
     const m = await import('./n3a-ditado.js');
     v.ditado = m.criarDitado({ campo: v.campoTexto, botao: v.btDitar, painel: v.elDitado, aoInserir: () => { v.ditadoAux = true; } });
   }
-  v.ditado.alternar();
+  await v.ditado.alternar();
+  if (!v.ditado.estado && v.elDitado && v.elDitado.hidden) {
+    v.elDitado.hidden = false;
+    v.elDitado.setAttribute('data-ditado', 'arquivo');
+    limpar(v.elDitado,
+      h('span.n3a-ditado-rot', 'Envie um arquivo de áudio para transcrever:'),
+      h('div.acoes',
+        v.btArquivoAudio,
+        botao('Fechar', { classe: 'fantasma pequeno', 'data-acao': 'ditado-fechar' }, () => {
+          v.elDitado.hidden = true;
+          v.elDitado.removeAttribute('data-ditado');
+          limpar(v.elDitado);
+        }),
+      ),
+    );
+  }
 }
 
 export function agendar(v) {
@@ -260,8 +304,12 @@ function limparN3aCaixa(v) {
   }
   if (v.elDitado) {
     v.elDitado.hidden = true;
+    v.elDitado.removeAttribute('data-ditado');
     v.elDitado.textContent = '';
   }
+  if (v.escritorioVivo) v.escritorioVivo.zerar();
+  if (v.cotasMostrador) v.cotasMostrador.zerar();
+  if (v.caixaQuadro) v.caixaQuadro.zerar();
   if (v.campoTexto && typeof v.campoTexto.removeAttribute === 'function') {
     v.campoTexto.removeAttribute('data-compartilhado');
   }

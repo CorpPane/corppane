@@ -8,7 +8,7 @@ import { h, botao, limpar } from '../dom.js';
 import { revelarEm } from '../revelar.js';
 import { estado, duvidaAberta, podeEscrever, respostaDuvida, emitir } from '../estado.js';
 import { opcoesDaDuvida } from '../vistas.js';
-import { api, mensagemAmigavel } from '../api.js';
+import { api, chamar, enc, novaChave, mensagemAmigavel } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
@@ -40,10 +40,70 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
     emitir('orq-estado');
     emitir('contador');
   } catch (e) {
-    respostaDuvida.delete(id);
-    avisar(mensagemAmigavel(e), 'erro');
+    if (e && e.status === 409) {
+      respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+      d.respondida = true;
+      d.estado = 'respondida';
+      avisar('Dúvida já respondida.');
+      emitir('orq-estado');
+      emitir('contador');
+    } else {
+      respostaDuvida.delete(id);
+      avisar(mensagemAmigavel(e), 'erro');
+    }
   }
   refazer();
+}
+
+export async function descartarDuvidaNaTela(d, { aoMudar, preferirV1 = false } = {}, descartadas = null, rascunhos = null) {
+  if (!d || d.id === undefined || d.id === null) return;
+  const idStr = String(d.id);
+  if (descartadas) descartadas.add(idStr);
+  if (rascunhos) rascunhos.delete(idStr);
+  const viaOrq = () => api.orqDescartarDuvida(d.id);
+  const corpoV1 = d.resumo ? { resumo: d.resumo, ...(d.visto_ate_evento_id ? { visto_ate_evento_id: d.visto_ate_evento_id } : {}), origem_entrada: 'app' } : {};
+  const viaV1 = () => chamar(`/api/v1/por-ti/duvidas/${enc(d.id)}/descartar`, { metodo: 'POST', corpo: corpoV1, chave: novaChave() });
+  try {
+    try {
+      await (preferirV1 ? viaV1() : viaOrq());
+    } catch (e) {
+      if (e && e.status === 404) await (preferirV1 ? viaOrq() : viaV1());
+      else throw e;
+    }
+    d.estado = 'descartada';
+    avisar('Dúvida descartada.');
+    emitir('orq-estado');
+    emitir('contador');
+  } catch (e) {
+    if (e && (e.status === 404 || e.status === 409)) {
+      d.estado = e.status === 409 ? 'respondida' : 'descartada';
+      if (e.status === 409) d.respondida = true;
+      avisar(e.status === 409 ? 'Dúvida já respondida.' : 'Dúvida descartada.');
+      emitir('orq-estado');
+      emitir('contador');
+      return;
+    }
+    if (descartadas) descartadas.delete(idStr);
+    if (typeof aoMudar === 'function') aoMudar();
+    emitir('contador');
+    avisar(mensagemAmigavel(e), 'erro');
+  }
+}
+
+export async function acionarAudioDuvida({ ctlRef, campo, botao: bt, painel, inArq, arquivo, chave, rascunhos }) {
+  if (!ctlRef.ctl) {
+    const m = await import('./n3a-ditado.js');
+    ctlRef.ctl = m.criarDitado({
+      campo,
+      botao: bt,
+      painel,
+      recuperar: false,
+      aoArquivo: () => inArq.click(),
+      aoInserir: () => { if (rascunhos) rascunhos.set(chave, campo.value); },
+    });
+  }
+  if (arquivo) return ctlRef.ctl.enviarArquivo(arquivo);
+  return ctlRef.ctl.alternar();
 }
 
 /** Dúvidas abertas da conversa `conversaId`, da mais antiga para a mais nova. */
@@ -81,7 +141,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
   return h('article.cartao.permissao.duvida', { 'data-duvida': String(id), 'aria-busy': eco ? 'true' : 'false' },
     h('div.perm-cab',
       h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),
-      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
+      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
     pergunta,
     eco,
     escreve && ops.length
@@ -89,7 +149,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
       : null,
     escreve ? elAudio : null,
     escreve
-      ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.btArquivo, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
+      ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
       : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
   );
 }

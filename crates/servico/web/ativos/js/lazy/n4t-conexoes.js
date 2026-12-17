@@ -218,18 +218,38 @@ export class PainelConectores {
 
   quemUsa(c, funcionarios) {
     const perm = { ...obj(c.permissoes) };
+    const nivelValido = (v) => (NIVEIS.some(([k]) => k === v) ? v : 'nao');
+    let nivelSemFuncionario = nivelValido(txt(c.nivel_sem_funcionario).trim());
+    const linhaSemFunc = h('div.n4t-linha', { 'data-sem-funcionario': '1' },
+      h('div',
+        h('span', 'Conversas gerais (sem especialista)'),
+        h('p.apoio', 'Conversas sem especialista escolhido (ou herdando padrão) recebem conectores liberados aqui (ex.: Bot do Afiliado).'),
+      ),
+      seletor('Conversas gerais (sem especialista)', NIVEIS, nivelSemFuncionario, {
+        'data-nivel-sem-funcionario': '1',
+        on: { change: (e) => { nivelSemFuncionario = nivelValido(e.target.value); } },
+      }),
+    );
     const linhas = lista(funcionarios).map((f) => {
       const slug = txt(f.slug);
       return h('div.n4t-linha', { 'data-funcionario': slug },
         h('span', iniciais(slug), ' ', seguro(`@${slug}`)),
-        seletor(`Nível de @${slug}`, NIVEIS, txt(perm[slug], 'nao'), { 'data-nivel': slug, on: { change: (e) => { perm[slug] = e.target.value; } } }),
+        seletor(`Nível de @${slug}`, NIVEIS, nivelValido(txt(perm[slug]).trim()), { 'data-nivel': slug, on: { change: (e) => { perm[slug] = e.target.value; } } }),
       );
     });
     dialogoForm({
       titulo: `Quem usa ${txt(c.nome)}`,
-      corpo: [h('p.apoio', 'Escreve com aprovação: toda escrita cai em Conectores esperando o teu ok.'), linhas.length ? h('div.lista', linhas) : h('p.apoio', 'Nenhum funcionário cadastrado.')],
+      corpo: [
+        h('p.apoio', 'Escreve com aprovação: toda escrita cai em Conectores esperando o teu ok.'),
+        linhaSemFunc,
+        linhas.length ? h('div.lista', linhas) : h('p.apoio', 'Nenhum funcionário cadastrado.'),
+      ],
       enviar: async () => {
-        await mudar('PUT', `/api/v1/conexoes/conectores/${enc(c.id)}/permissoes`, { permissoes: perm, etag_base: c.etag || undefined });
+        await mudar('PUT', `/api/v1/conexoes/conectores/${enc(c.id)}/permissoes`, {
+          permissoes: perm,
+          nivel_sem_funcionario: nivelSemFuncionario || 'nao',
+          etag_base: c.etag || undefined,
+        });
         avisar('Níveis atualizados.');
         this.rec.carregar(true);
       },

@@ -1,0 +1,119 @@
+/* Mostrador compacto de cotas de IA na Caixa.
+   Usa exclusivamente tokens da paleta, sem estilo em linha nem transição genérica. */
+
+.cotas-mostrador {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  min-width: 0;
+}
+
+.cotas-mostrador-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.cotas-mostrador-cab h2 {
+  margin: 0;
+  font-size: var(--t-texto);
+}
+
+.cotas-mostrador-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cotas-mostrador-grade {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cotas-conta {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  min-width: 0;
+}
+
+.cotas-conta[data-livre="0"] {
+  border-color: var(--vez-linha);
+  background: var(--vez-suave);
+}
+
+.cotas-conta-topo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cotas-conta-nome {
+  font-size: var(--t-apoio);
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.cotas-janelas {
+  display: grid;
+  gap: 4px;
+}
+
+.cotas-janela {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--texto-2);
+}
+
+.cotas-lbl {
+  font-weight: 600;
+}
+
+.cotas-barra {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--marca);
+}
+
+.cotas-conta[data-livre="0"] .cotas-barra {
+  accent-color: var(--vez);
+}
+
+.cotas-volta,
+.cotas-vazio {
+  margin: 0;
+  font-size: 12px;
+  color: var(--texto-2);
+}
+
+@media (max-width: 640px) {
+  .cotas-mostrador-acoes .botao {
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cotas-mostrador {
+    scroll-behavior: auto;
+  }
+}

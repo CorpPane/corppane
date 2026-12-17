@@ -145,6 +145,7 @@ export class PainelAgentes {
       const admin = souAdminPessoa();
       const pessoais = contas.filter((c) => c.escopo_conta !== 'time');
       const time = contas.filter((c) => c.escopo_conta === 'time');
+      const ligados = agentes.filter((a) => a && a.ligado !== false);
       return [
         cabSecao('Contas de agentes', 'Cada agente usa uma conta tua ou do time. Assinatura é o jeito padrão: o login é conduzido na máquina, sem senha nem token no navegador.',
           botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
@@ -154,7 +155,18 @@ export class PainelAgentes {
         this.blocoAgentes(agentes),
         h('section', { 'aria-label': 'Minhas contas' },
           h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.length ? this.botaoOcultarEmails() : null),
-          pessoais.length ? this.blocoContasPessoais(pessoais, limites, d) : h('p.apoio', 'Nenhuma conta pessoal ainda.')),
+          pessoais.length
+            ? this.blocoContasPessoais(pessoais, limites, d, agentes)
+            : h('div.n4t-contas-vazio',
+              h('p.apoio', 'Nenhuma conta pessoal ainda.'),
+              ligados.length ? h('div.acoes', ligados.map((a) => {
+                const prov = txt(a.provedor);
+                return botao(`+ ${nomeDoAgente(prov)}`, {
+                  classe: 'pequeno',
+                  'data-acao': 'adicionar-conta-rapido',
+                  'data-provedor': prov,
+                }, () => this.adicionar(agentes, d, prov));
+              })) : null)),
         h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
           time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
         this.blocoLocais(d),
@@ -168,7 +180,7 @@ export class PainelAgentes {
     });
   }
 
-  blocoContasPessoais(pessoais, limites, d) {
+  blocoContasPessoais(pessoais, limites, d, agentes = lista(d && d.agentes)) {
     const ORDEM = ['claude', 'antigravity', 'codex', 'grok', 'gemini', 'opencode', 'lyber'];
     const ROTULO_BLOCO = {
       claude: 'Claude',
@@ -179,6 +191,7 @@ export class PainelAgentes {
       opencode: 'OpenCode',
       lyber: 'Lyber',
     };
+    const ligadosSet = new Set(lista(agentes).filter((a) => a && a.ligado !== false).map((a) => txt(a.provedor)));
     const porProv = new Map();
     for (const c of pessoais) {
       const p = txt(c.provedor, 'outro');
@@ -192,7 +205,12 @@ export class PainelAgentes {
     });
     return h('div.n4t-contas-bloco', { 'data-bloco-contas': 'pessoais' },
       chaves.map((prov) => h('div.n4t-contas-grupo', { 'data-grupo-provedor': prov },
-        chaves.length > 1 ? h('div.n4t-contas-sep', comSimbolo(prov, h('span.selo', ROTULO_BLOCO[prov] || prov)), h('span.apoio', `${porProv.get(prov).length} conta${porProv.get(prov).length > 1 ? 's' : ''}`)) : null,
+        h('div.n4t-contas-sep',
+          comSimbolo(prov, h('span.selo', ROTULO_BLOCO[prov] || prov)),
+          h('span.apoio', `${porProv.get(prov).length} conta${porProv.get(prov).length > 1 ? 's' : ''}`),
+          ligadosSet.has(prov)
+            ? botao('+ Adicionar conta', { classe: 'fantasma pequeno', 'data-acao': 'adicionar-conta-provedor', 'data-provedor': prov }, () => this.adicionar(agentes, d, prov))
+            : null),
         h('div.n4t-grade', porProv.get(prov).map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))))));
   }
 
@@ -300,7 +318,10 @@ export class PainelAgentes {
     }
     const oculto = this.ocultarEmails || !inteiro;
     const valor = this.ocultarEmails ? (masc || mascararEmail(inteiro)) : (inteiro || masc);
-    return h('div', h('dt', 'Conta'), h('dd.n4t-email', { 'data-email': oculto ? 'oculto' : 'inteiro' }, seguro(valor)));
+    const btAtualizar = !this.ocultarEmails && !inteiro && masc
+      ? [' ', botao('Atualizar e-mail', { classe: 'fantasma pequeno', 'data-acao': 'atualizar-email' }, () => this.acaoSimples(txt(c.conta_id), 'conferir', 'Conferindo e-mail...'))]
+      : [];
+    return h('div', h('dt', 'Conta'), h('dd.n4t-email', { 'data-email': oculto ? 'oculto' : 'inteiro' }, seguro(valor), ...btAtualizar));
   }
 
   botaoOcultarEmails() {
@@ -442,14 +463,15 @@ export class PainelAgentes {
   }
 
   // ---------- Adicionar conta ----------
-  adicionar(agentes, d) {
+  adicionar(agentes, d, provedorInicial = '') {
     const admin = souAdminPessoa();
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
     const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
     const semProvaSet = new Set(lista(d.provedores_sem_prova_no_no).map((x) => `${txt(x.provedor)}:${txt(x.no_id)}`));
-    let provedor = txt(ligados[0].provedor);
+    let provedor = provedorInicial && porProv.has(provedorInicial) ? provedorInicial : txt(ligados[0].provedor);
     let tipo = 'login_assinatura';
+    let tipoManual = false;
     let escopo = 'pessoal';
     const nos = nosDaPessoa(null, d);
     const selProv = seletor('Agente', ligados.map((a) => {
@@ -458,7 +480,14 @@ export class PainelAgentes {
       return [p, nome === p ? p : `${nome} (${p})`];
     }), provedor);
     const selNo = seletor('Máquina', nos.map((n) => [n, n]), nos[0] || '');
-    const apelido = h('input.campo', { type: 'text', maxlength: '64', autocomplete: 'off', 'aria-label': 'Apelido' });
+    const apelido = h('input.campo', {
+      type: 'text',
+      value: '',
+      maxlength: '64',
+      autocomplete: 'off',
+      placeholder: 'Opcional (ex.: claude 1, ou e-mail automático)',
+      'aria-label': 'Apelido',
+    });
     const selVariante = seletor('Provedor da chave', [
       ['gemini', 'Gemini API (GEMINI_API_KEY · Paid Terms / créditos Ultra)'],
       ['opencode', 'OpenCode (OPENCODE_API_KEY)'],
@@ -471,41 +500,51 @@ export class PainelAgentes {
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
     const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, dicaChave, avisoCobranca(ciente));
-    const blocoSemProva = h('p.apoio', { hidden: true, 'data-bloco': 'aviso-prova' },
-      'Assinatura neste agente pede "Rodar prova de isolamento" na máquina escolhida antes de conectar. Com chave de API já entra direto.');
+    const blocoSemProva = h('div.n4t-aviso-prova', { hidden: true, 'data-bloco': 'aviso-prova' });
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
     const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
-    const segTipo = segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipo = v; atualizarVisibilidade(); }, 'tipo-conta');
+    const segTipo = segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipoManual = true; tipo = v; atualizarVisibilidade(); }, 'tipo-conta');
     const atualizarVisibilidade = () => {
       const info = porProv.get(provedor) || {};
       const aceitos = lista(info.tipos_aceitos);
       const aceitaAssinatura = !aceitos.length || aceitos.includes('login_assinatura');
       const aceitaChave = !aceitos.length || aceitos.includes('chave_api');
+      const semProva = semProvaSet.has(`${provedor}:${selNo.value}`);
+      if (!tipoManual) {
+        if (semProva && aceitaChave) tipo = 'chave_api';
+        else if (aceitaAssinatura) tipo = 'login_assinatura';
+        else if (aceitaChave) tipo = 'chave_api';
+      }
       const btAssin = segTipo.querySelector('[data-valor="login_assinatura"]');
       const btChave = segTipo.querySelector('[data-valor="chave_api"]');
       if (btAssin) btAssin.hidden = !aceitaAssinatura;
       if (btChave) btChave.hidden = !aceitaChave;
-      if (tipo === 'chave_api' && !aceitaChave && aceitaAssinatura) {
-        tipo = 'login_assinatura';
-        if (btAssin) btAssin.setAttribute('aria-checked', 'true');
-        if (btChave) btChave.setAttribute('aria-checked', 'false');
-      } else if (tipo === 'login_assinatura' && !aceitaAssinatura && aceitaChave) {
-        tipo = 'chave_api';
-        if (btAssin) btAssin.setAttribute('aria-checked', 'false');
-        if (btChave) btChave.setAttribute('aria-checked', 'true');
-      }
+      if (tipo === 'chave_api' && !aceitaChave && aceitaAssinatura) tipo = 'login_assinatura';
+      else if (tipo === 'login_assinatura' && !aceitaAssinatura && aceitaChave) tipo = 'chave_api';
+      if (btAssin) btAssin.setAttribute('aria-checked', tipo === 'login_assinatura' ? 'true' : 'false');
+      if (btChave) btChave.setAttribute('aria-checked', tipo === 'chave_api' ? 'true' : 'false');
       blocoChave.hidden = tipo !== 'chave_api';
       blocoVariante.hidden = !(tipo === 'chave_api' && provedor === 'opencode');
       const dica = DICA_CHAVE_API[provedor] || '';
       dicaChave.textContent = dica;
       dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
-      blocoSemProva.hidden = !(tipo === 'login_assinatura' && semProvaSet.has(`${provedor}:${selNo.value}`));
+      const mostraAvisoProva = tipo === 'login_assinatura' && semProva;
+      blocoSemProva.hidden = !mostraAvisoProva;
+      if (mostraAvisoProva) {
+        const btProvar = this.botaoProvar({ provedor, no_id: selNo.value });
+        btProvar.textContent = 'Rodar prova de isolamento neste nó';
+        limpar(blocoSemProva,
+          h('p.apoio', 'Assinatura neste agente pede "Rodar prova de isolamento" na máquina escolhida antes de conectar. Com chave de API já entra direto.'),
+          h('div.acoes', btProvar));
+      } else {
+        limpar(blocoSemProva);
+      }
     };
-    selProv.addEventListener('change', () => { provedor = selProv.value; atualizarVisibilidade(); });
-    selNo.addEventListener('change', () => atualizarVisibilidade());
+    selProv.addEventListener('change', () => { provedor = selProv.value; tipoManual = false; atualizarVisibilidade(); });
+    selNo.addEventListener('change', () => { tipoManual = false; atualizarVisibilidade(); });
     atualizarVisibilidade();
     dialogoForm({
       titulo: 'Adicionar conta',
@@ -514,17 +553,18 @@ export class PainelAgentes {
         h('label.rotulo', 'Agente', selProv),
         h('label.rotulo', 'Forma', segTipo),
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
-        h('label.rotulo', 'Apelido', apelido),
+        h('label.rotulo', 'Apelido (opcional)', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
         blocoSemProva, blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
-        if (!apelido.value.trim()) throw 'Informe um apelido.';
         if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
         if (tipo === 'chave_api' && !ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
         if (tipo === 'login_assinatura' && provedor === 'opencode' && !cientePiloto.checked) throw 'Confirme ciência das regras do piloto Google AI Ultra.';
         if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
-        const corpo = { provedor, tipo, escopo_conta: escopo, apelido: apelido.value.trim(), no_id: selNo.value };
+        const corpo = { provedor, tipo, escopo_conta: escopo, no_id: selNo.value };
+        const ap = txt(apelido.value).trim();
+        if (ap) corpo.apelido = ap;
         if (escopo === 'time') {
           corpo.quem_usa = 'lista';
           corpo.acessos = [];

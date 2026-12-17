@@ -16,10 +16,6 @@ export function esqueleto(n = 3, alto = false) {
     Array.from({ length: n }, () => h(`div.esqueleto-item${alto ? '.alto' : ''}`)));
 }
 
-/**
- * Campos do login por conta (C-11; api-v1 `sessao-web/entrar`: senha 12..128).
- * `pessoa` até 128 caracteres.
- */
 export const LIMITES_CONTA = { pessoaMax: 128, senhaMin: 12, senhaMax: 128 };
 export function camposConta() {
   const L = LIMITES_CONTA;
@@ -29,12 +25,21 @@ export function camposConta() {
   };
 }
 
-let duvMod = null; //
+export const rascunhosDuvida = new Map();
+export const duvidasDescartadas = new Set();
 
-/**
- * Opções de uma dúvida: no N2 vêm como texto JSON (`DuvidaDados.opcoes`, regras/fluxo.rs);
- * a lista pronta também vale. Só textos, no máximo 8.
- */
+export function descartarDuvidaOtimista(d, o = {}) {
+  if (!d || d.id == null) return;
+  const id = String(d.id);
+  duvidasDescartadas.add(id);
+  rascunhosDuvida.delete(id);
+  o.aoMudar?.();
+  emitir('contador');
+  return import('./lazy/n3a-duvida-conversa.js').then((m) => m.descartarDuvidaNaTela(d, o, duvidasDescartadas, rascunhosDuvida));
+}
+
+let duvMod = null;
+
 export function opcoesDaDuvida(v) {
   let lista = v;
   if (typeof v === 'string') {
@@ -104,7 +109,6 @@ export function ordenarSessoes(lista) {
   });
 }
 
-/** Os filhos de `pai` são exatamente `nos`, mesma identidade e ordem? */
 export function mesmosFilhos(pai, nos) {
   const atuais = pai.childNodes;
   if (atuais.length !== nos.length) return false;
@@ -112,11 +116,6 @@ export function mesmosFilhos(pai, nos) {
   return true;
 }
 
-/**
- * TW-14: a origem do foco saiu da árvore (re-render da lista, resultado de
- * busca já fechado). Se ela era de uma sessão, devolve o cartão atual dessa
- * sessão. Compara o atributo em vez de montar seletor com o identificador.
- */
 export function cartaoDaOrigem(origem, raiz = document) {
   const el = origem && typeof origem.closest === 'function' ? origem.closest('[data-sessao]') : null;
   const id = el && el.getAttribute('data-sessao');
@@ -383,6 +382,7 @@ export class VistaPorTi {
     this.aoRecarregar = aoRecarregar;
     this.subvista = 'tudo';
     this.cartoes = new Map();
+    this.duvEls = new Map();
     this.corpo = h('div');
     this.lista = h('ul.lista', { 'aria-label': 'Itens esperando por ti' });
 
@@ -412,12 +412,16 @@ export class VistaPorTi {
       clearTimeout(this.ag);
       this.ag = null;
       this.cartoes.clear();
+      this.duvEls.clear();
+      rascunhosDuvida.clear();
+      duvidasDescartadas.clear();
       this.lista.replaceChildren();
       limpar(this.corpo);
-      for (const [, obj] of this.abas) obj.cont.textContent = '0';
+      for (const [, o] of this.abas) o.cont.textContent = '0';
     });
     ouvir('area-trocada', () => {
       this.cartoes.clear();
+      this.duvEls.clear();
       this.lista.replaceChildren();
     });
     ouvir('areas-lista', () => this.render());
@@ -441,76 +445,50 @@ export class VistaPorTi {
 
   cartaoDuvida(d) {
     const id = d.id;
-    const textoPerg = txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição');
-    const pergunta = h('div.duv-pergunta');
-    if (this.enriquecerDuvida) this.enriquecerDuvida(pergunta, textoPerg);
-    else revelarEm(pergunta, textoPerg);
-    const campo = h('input.campo', { type: 'text', placeholder: 'Responder diretamente…', 'aria-label': `Resposta para dúvida #${id}` });
-    const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
-    let audioCtl = null;
-    const btAudio = botao('', { classe: 'fantasma icone', icone: 'audio', rotuloAria: 'Responder por voz ou áudio', 'data-acao': 'duvida-audio' }, async () => {
-      if (!audioCtl) {
-        const m = await import('./lazy/n3a-ditado.js');
-        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
-      }
-      audioCtl.alternar();
-    });
-    const inArq = h('input', { type: 'file', accept: 'audio/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
-    inArq.addEventListener('change', async () => {
-      const f = inArq.files && inArq.files[0];
-      inArq.value = '';
-      if (!f) return;
-      if (!audioCtl) {
-        const m = await import('./lazy/n3a-ditado.js');
-        audioCtl = m.criarDitado({ campo, botao: btAudio, painel: elAudio, recuperar: false });
-      }
-      audioCtl.enviarArquivo(f);
-    });
-    const btArq = botao('', { classe: 'fantasma icone', icone: 'anexar', rotuloAria: 'Enviar arquivo de áudio', 'data-acao': 'duvida-audio-arquivo' }, () => inArq.click());
-    const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then((m) => (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render()));
+    const k = String(id);
     const ops = opcoesDaDuvida(d.opcoes);
-    const eco = duvMod && duvMod.ecoRespostaDuvida(d);
-    const escreve = podeEscrever() && !eco;
-    return h('li.porti-item', h('article.cartao.permissao.duvida', { 'data-duvida': String(id) },
-      h('div.perm-cab',
-        criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm'),
-        h('div.perm-id',
-          h('div.perm-titulo', `Dúvida #${id}`),
-          h('div.perm-sessao',
-            d.funcionario ? h('span.agente-nome', txt(d.funcionario)) : null,
-            d.area || d.area_trabalho ? h('span.selo', txt(d.area || d.area_trabalho)) : null,
-            d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null,
-          ),
-        ),
-        botao('Ouvir', { classe: 'fantasma pequeno', icone: 'audio', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(textoPerg))),
-      ),
-      pergunta,
-      eco,
-      escreve && ops.length
-        ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
-        : null,
-      escreve || eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
+    const eco = duvMod?.ecoRespostaDuvida(d);
+    const antiga = !!(d.respondida || (d.estado && d.estado !== 'aberta'));
+    const escreve = podeEscrever() && !eco && !antiga;
+    const assin = JSON.stringify([id, d.pergunta, d.texto, d.titulo, d.opcoes, d.estado, d.respondida, !!eco, escreve]);
+    const ant = this.duvEls.get(k);
+    const focado = typeof document !== 'undefined' && document.activeElement && ant?.el?.contains?.(document.activeElement);
+    if (ant && (focado || ant.assin === assin)) {
+      if (!focado && rascunhosDuvida.has(k)) ant.campo.value = rascunhosDuvida.get(k);
+      return ant.el;
+    }
+    const perg = txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição');
+    const pEl = h('div.duv-pergunta');
+    if (this.enriquecerDuvida) this.enriquecerDuvida(pEl, perg);
+    else revelarEm(pEl, perg);
+    const campo = h('input.campo', { type: 'text', placeholder: 'Responder diretamente…', 'aria-label': `Resposta para dúvida #${id}` });
+    if (rascunhosDuvida.has(k)) campo.value = rascunhosDuvida.get(k);
+    campo.addEventListener('input', () => rascunhosDuvida.set(k, campo.value));
+    const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
+    const ctlRef = { ctl: null };
+    const inArq = h('input', { type: 'file', accept: 'audio/*', hidden: true });
+    const audio = (arquivo) => import('./lazy/n3a-duvida-conversa.js').then((m) => (duvMod = m).acionarAudioDuvida({ ctlRef, campo, botao: btAudio, painel: elAudio, inArq, arquivo, chave: k, rascunhos: rascunhosDuvida }));
+    const btAudio = botao('', { classe: 'fantasma icone', icone: 'microfone', rotuloAria: 'Responder por voz ou áudio', 'data-acao': 'duvida-audio' }, () => audio());
+    inArq.addEventListener('change', () => { const f = inArq.files?.[0]; inArq.value = ''; if (f) audio(f); });
+    const btArq = botao('', { classe: 'fantasma icone', icone: 'anexar', hidden: true, 'data-acao': 'duvida-audio-arquivo' }, () => inArq.click());
+    const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then(async (m) => {
+      await (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render());
+      if (d.respondida) { rascunhosDuvida.delete(k); this.duvEls.delete(k); }
+    });
+    const btDesc = botao(antiga ? 'Apagar' : 'Descartar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-descartar' }, () => descartarDuvidaOtimista(d, { aoMudar: () => { this.duvEls.delete(k); this.render(); } }));
+    const li = h('li.porti-item', h('article.cartao.permissao.duvida', { 'data-duvida': k },
+      h('div.perm-cab', criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm'),
+        h('div.perm-id', h('div.perm-titulo', `Dúvida #${id}`),
+          h('div.perm-sessao', d.funcionario ? h('span.agente-nome', txt(d.funcionario)) : null, d.area || d.area_trabalho ? h('span.selo', txt(d.area || d.area_trabalho)) : null, d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null)),
+        botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(perg)))),
+      pEl, eco,
+      escreve && ops.length ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op)))) : null,
+      escreve || eco || antiga ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
       escreve ? elAudio : null,
-      escreve ? h('div.acoes.duv-acoes',
-        campo,
-        btAudio,
-        btArq,
-        inArq,
-        botao('Responder', { classe: 'primario pequeno' }, () => enviar()),
-        botao('Descartar', { classe: 'fantasma pequeno' }, async () => {
-          try {
-            await api.orqDescartarDuvida(id);
-            d.estado = 'descartada';
-            avisar('Dúvida descartada.');
-            emitir('orq-estado');
-            emitir('contador');
-            this.render();
-          } catch (e) {
-            avisar(mensagemAmigavel(e), 'erro');
-          }
-        }),
-      ) : null,
+      escreve ? h('div.acoes.duv-acoes', campo, btAudio, btArq, inArq, botao('Responder', { classe: 'primario pequeno' }, () => enviar()), btDesc) : (!eco && podeEscrever() ? h('div.acoes', btDesc) : null),
     ));
+    this.duvEls.set(k, { el: li, campo, assin });
+    return li;
   }
 
   agendar() {
@@ -553,6 +531,19 @@ export class VistaPorTi {
   }
 
   render() {
+    const doc = typeof document !== 'undefined' ? document : null;
+    const f = doc && doc.activeElement && this.corpo?.contains?.(doc.activeElement) ? doc.activeElement : null;
+    const s0 = f?.selectionStart ?? null;
+    const s1 = f?.selectionEnd ?? null;
+    try { this._renderConteudo(); } finally {
+      if (f?.isConnected && doc.activeElement !== f && f.focus) {
+        f.focus({ preventScroll: true });
+        if (s0 !== null && s1 !== null && f.setSelectionRange) try { f.setSelectionRange(s0, s1); } catch {}
+      }
+    }
+  }
+
+  _renderConteudo() {
     const perms = [...estado.permissoes.values()];
     const pendentes = perms.filter((r) => pendente(r) || (this.subvista !== 'respondidas' && this.cartoes.has(r.p.pedido)));
     pendentes.sort((a, b) => {
@@ -564,7 +555,7 @@ export class VistaPorTi {
     const soPendentes = perms.filter(pendente);
     const paradas = ordenarSessoes([...estado.sessoes.values()].filter(sessaoParada));
     const duvidas = (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
-      .filter(duvidaAberta);
+      .filter((d) => duvidaAberta(d) && !duvidasDescartadas.has(String(d.id)));
     const avisos = Array.isArray(estado.orqAvisos) ? estado.orqAvisos : [];
     const respondidas = perms.filter((r) => !pendente(r)).sort((a, b) => (Date.parse(b.decididaEm) || 0) - (Date.parse(a.decididaEm) || 0));
 
@@ -587,42 +578,11 @@ export class VistaPorTi {
       return;
     }
 
-    if (this.subvista === 'duvidas') {
-      if (duvidas.length) {
-        limpar(this.corpo, h('ul.lista', { 'aria-label': 'Dúvidas abertas' }, duvidas.map((d) => this.cartaoDuvida(d))));
-        return;
-      }
-      limpar(this.corpo, estadoVazio('porti-duvidas', 'Nenhuma dúvida esperando por ti', 'Perguntas enviadas pelos funcionários via orq_perguntar (/api/orq/estado) aparecem aqui para decisão humana.'));
-      return;
-    }
-    if (this.subvista === 'avisos') {
-      if (avisos.length) {
-        limpar(this.corpo, h('ul.lista', { 'aria-label': 'Avisos do sistema' }, avisos.map((a) => {
-          const sp = h('strong');
-          revelarEm(sp, txt(a.titulo || a.mensagem, 'Aviso'));
-          return h('li.porti-item', h('article.cartao', sp, a.detalhe ? h('p.apoio', txt(a.detalhe)) : null));
-        })));
-        return;
-      }
-      limpar(this.corpo, estadoVazio('porti-avisos', 'Nenhum aviso novo', 'Alertas operacionais, falhas de rotina e avisos de outras áreas aparecem aqui.'));
-      return;
-    }
-    if (this.subvista === 'paradas') {
-      if (!paradas.length) {
-        limpar(this.corpo, estadoVazio('porti-paradas', 'Nenhuma conversa parada', 'Conversas com erro, interrompidas ou paradas no limite aparecem aqui.'));
-        return;
-      }
-      limpar(this.corpo, h('ul.lista', { 'aria-label': 'Conversas paradas' }, paradas.map((s) => this.cartaoParada(s))));
-      return;
-    }
-    if (this.subvista === 'respondidas') {
-      if (!respondidas.length) {
-        limpar(this.corpo, estadoVazio('porti-resp', 'Nenhuma decisão registrada ainda', 'As permissões decididas nesta sessão aparecem aqui para consulta rápida.'));
-        return;
-      }
-      limpar(this.corpo, h('ul.lista', { 'aria-label': 'Permissões respondidas' }, respondidas.map((r) => h('li.porti-item', criarCartaoPermissao(r, 'porti')))));
-      return;
-    }
+    const vazio = (id, t, f) => limpar(this.corpo, estadoVazio(id, t, f));
+    if (this.subvista === 'duvidas') return duvidas.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Dúvidas abertas' }, duvidas.map((d) => this.cartaoDuvida(d)))) : vazio('porti-duvidas', 'Nenhuma dúvida esperando por ti', 'Perguntas enviadas pelos funcionários via orq_perguntar (/api/orq/estado) aparecem aqui para decisão humana.');
+    if (this.subvista === 'avisos') return avisos.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Avisos do sistema' }, avisos.map((a) => { const sp = h('strong'); revelarEm(sp, txt(a.titulo || a.mensagem, 'Aviso')); return h('li.porti-item', h('article.cartao', sp, a.detalhe ? h('p.apoio', txt(a.detalhe)) : null)); }))) : vazio('porti-avisos', 'Nenhum aviso novo', 'Alertas operacionais, falhas de rotina e avisos de outras áreas aparecem aqui.');
+    if (this.subvista === 'paradas') return paradas.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Conversas paradas' }, paradas.map((s) => this.cartaoParada(s)))) : vazio('porti-paradas', 'Nenhuma conversa parada', 'Conversas com erro, interrompidas ou paradas no limite aparecem aqui.');
+    if (this.subvista === 'respondidas') return respondidas.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Permissões respondidas' }, respondidas.map((r) => h('li.porti-item', criarCartaoPermissao(r, 'porti'))))) : vazio('porti-resp', 'Nenhuma decisão registrada ainda', 'As permissões decididas nesta sessão aparecem aqui para consulta rápida.');
 
     const mostrarExtras = this.subvista === 'tudo';
     const temPendente = pendentes.some(pendente);
@@ -650,7 +610,6 @@ export class VistaPorTi {
     limpar(this.corpo, ...partes);
   }
 
-  /** Ao sair da aba, cartões já resolvidos deixam a fila pendente. */
   podar() {
     for (const [pedido, el] of this.cartoes) {
       const r = estado.permissoes.get(pedido);

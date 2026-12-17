@@ -168,6 +168,7 @@ export function criarDitado(o) {
     if (est === 'gravando') bts.push(botao('Parar', { classe: 'pequeno', 'data-acao': 'ditado-parar' }, () => parar()));
     if (est === 'falhou') bts.push(botao('Tentar novamente', { classe: 'primario pequeno', 'data-acao': 'ditado-repetir' }, () => enviarParaTranscrever()));
     if (est === 'pronto' && ctl.resultado !== null) bts.push(botao('Inserir no campo', { classe: 'primario pequeno', 'data-acao': 'ditado-inserir' }, () => inserir()));
+    if (typeof o.aoArquivo === 'function' && est !== 'transcrevendo') bts.push(botao('Enviar arquivo', { classe: 'fantasma pequeno', 'data-acao': 'ditado-arquivo' }, () => o.aoArquivo()));
     if (est !== 'transcrevendo') bts.push(botao('Descartar', { classe: 'fantasma pequeno', 'data-acao': 'ditado-descartar' }, () => ctl.descartar()));
     limpar(acoes, bts);
     const previa = est === 'pronto' && ctl.resultado ? h('p.n3a-ditado-previa') : null;
@@ -405,13 +406,12 @@ export function ligarAudioNoCampo({ campo, painel, aoInserir, compacto = false, 
   let ctl = null;
   const btMic = botao(compacto ? '' : 'Voz', {
     classe: compacto ? 'fantasma icone n3a-ditar' : 'fantasma pequeno n3a-ditar',
-    icone: 'audio',
+    icone: 'microfone',
     rotuloAria: 'Falar (gravar áudio)',
     title: 'Gravar áudio pelo microfone',
     'aria-pressed': 'false',
     'data-acao': 'ditar',
   }, () => ctl.alternar());
-  ctl = criarDitado({ campo, botao: btMic, painel, aoInserir, recuperar });
   const inputArquivo = h('input', {
     type: 'file',
     accept: 'audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac',
@@ -419,6 +419,7 @@ export function ligarAudioNoCampo({ campo, painel, aoInserir, compacto = false, 
     'aria-hidden': 'true',
     tabindex: '-1',
   });
+  ctl = criarDitado({ campo, botao: btMic, painel, aoInserir, recuperar, aoArquivo: () => inputArquivo.click() });
   inputArquivo.addEventListener('change', () => {
     const f = inputArquivo.files && inputArquivo.files[0];
     inputArquivo.value = '';
@@ -427,6 +428,9 @@ export function ligarAudioNoCampo({ campo, painel, aoInserir, compacto = false, 
   const btArquivo = botao(compacto ? '' : 'Enviar áudio', {
     classe: compacto ? 'fantasma icone' : 'fantasma pequeno',
     icone: 'anexar',
+    hidden: true,
+    'aria-hidden': 'true',
+    tabindex: '-1',
     rotuloAria: 'Enviar arquivo de áudio para transcrever',
     title: 'Enviar arquivo de áudio para transcrever',
     'data-acao': 'enviar-audio',

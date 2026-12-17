@@ -139,8 +139,24 @@ function normalizarListaOpcoes(lista, padrao) {
 
 /** Mescla opções do servidor (`orqEstado.roteador.opcoes`), padrões da casa e modelos sondados no nó. */
 export function normalizarOpcoesRoteador(orqEstado, modelosNo = []) {
-  const ops = (orqEstado && orqEstado.roteador && orqEstado.roteador.opcoes) || {};
-  const modelosRoteador = normalizarListaOpcoes(ops.modelos_roteador || ops.modelosRoteador || ops.modelos, MODELOS_ROTEADOR_PADRAO);
+  const temOps = Boolean(orqEstado && orqEstado.roteador && orqEstado.roteador.opcoes && typeof orqEstado.roteador.opcoes === 'object');
+  const ops = temOps ? orqEstado.roteador.opcoes : {};
+  const baseRoteador = normalizarListaOpcoes(ops.modelos_roteador || ops.modelosRoteador || ops.modelos, MODELOS_ROTEADOR_PADRAO);
+  let modelosRoteador = baseRoteador;
+  if (temOps) {
+    const vistosRot = new Set(baseRoteador.map((x) => x.valor));
+    modelosRoteador = [...baseRoteador];
+    for (const m of normalizarListaOpcoes(ops.modelos_tarefa || ops.modelosTarefa, [])) {
+      if (!m || !m.valor || vistosRot.has(m.valor)) continue;
+      vistosRot.add(m.valor);
+      modelosRoteador.push(m);
+    }
+    for (const m of Array.isArray(modelosNo) ? modelosNo : []) {
+      if (!m || !m.valor || vistosRot.has(m.valor)) continue;
+      vistosRot.add(m.valor);
+      modelosRoteador.push({ valor: m.valor, nome: txt(m.nome || m.valor), dica: '', pergunta: false });
+    }
+  }
   const baseTarefa = normalizarListaOpcoes(ops.modelos_tarefa || ops.modelosTarefa || ops.modelos, MODELOS_TAREFA_PADRAO);
   const vistos = new Set(baseTarefa.map((x) => x.valor));
   const modelosTarefa = [...baseTarefa];
@@ -397,6 +413,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     funcionarios: [],
     desktopNos: [],
     contas: [],
+    fila: null,
     museDisp: null,
     museChecadoChave: '',
     carregando: false,
@@ -449,13 +466,17 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
 
   const elEscolhas = h('div.caixa-orq-escolhas', { hidden: true }, wrapFunc, wrapOnde, wrapModelo);
   if (elControles) {
-    // Ordem do Orquestrador + ações N3-A: Anexar, Ditar, Segredo, Ideias, [@ | Onde | Modelo/Esforço/Forçar], Agendar, Opções
+    // Barra principal minimalista: Anexar, Ditar, Segredo, Ideias, Agendar, Opções
     if (v.btAnexar) inserirAntes(elControles, v.btAnexar, v.btOpcoes);
     if (v.btDitar) inserirAntes(elControles, v.btDitar, v.btOpcoes);
     if (v.btSegredo) inserirAntes(elControles, v.btSegredo, v.btOpcoes);
     if (v.btIdeias) inserirAntes(elControles, v.btIdeias, v.btOpcoes);
-    inserirAntes(elControles, elEscolhas, v.btOpcoes);
     if (v.btAgendar) inserirAntes(elControles, v.btAgendar, v.btOpcoes);
+  }
+  if (v.painelOpcoes) {
+    inserirAntes(v.painelOpcoes, elEscolhas, v.painelOpcoes.firstChild || null);
+  } else if (elControles) {
+    inserirAntes(elControles, elEscolhas, v.btOpcoes);
   }
 
   // --- Conta (EP10-09 Fase B) e Pasta opcional dedicada do modo roteado (sem herdar auto-preenchimento de preencherNo) ---
@@ -594,10 +615,35 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   }
 
   function modelosSondadosNo() {
-    if (!v.selModelo) return [];
-    return [...v.selModelo.querySelectorAll('option')]
-      .map((o) => ({ valor: o.value, nome: o.textContent || o.value }))
-      .filter((o) => o.valor);
+    const vistos = new Set();
+    const out = [];
+    const add = (valor, nome) => {
+      const val = txt(valor).trim();
+      if (!val || vistos.has(val)) return;
+      vistos.add(val);
+      out.push({ valor: val, nome: txt(nome || val) });
+    };
+    if (v.selModelo) {
+      for (const o of v.selModelo.querySelectorAll('option')) {
+        if (o.value) add(o.value, o.textContent || o.value);
+      }
+    }
+    for (const no of Array.isArray(estado.nos) ? estado.nos : []) {
+      const ags = no && no.ultimo_estado && Array.isArray(no.ultimo_estado.agentes) ? no.ultimo_estado.agentes : [];
+      for (const ag of ags) {
+        const agId = txt(ag && (ag.agente || ag.provedor)).trim();
+        for (const m of Array.isArray(ag && ag.modelos) ? ag.modelos : []) {
+          if (typeof m === 'string') {
+            const s = m.trim();
+            if (s) add(!s.includes('/') && agId && agId !== 'claude' ? `${agId}/${s}` : s, s);
+          } else if (m && typeof m === 'object') {
+            const raw = txt(m.valor || m.id || m.modelo).trim();
+            if (raw) add(!raw.includes('/') && agId && agId !== 'claude' ? `${agId}/${raw}` : raw, txt(m.nome || m.rotulo || raw));
+          }
+        }
+      }
+    }
+    return out;
   }
 
   function opcoesAtuais() {
@@ -618,6 +664,21 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     st.ultimoSlugAvatar = f.slug;
     avFunc.hidden = false;
     limpar(avFunc, criarAvatar(f.slug, 'livre', 'xs'));
+  }
+
+  function atualizarIndicadorOpcoes() {
+    if (!v.btOpcoes) return;
+    let qtd = 0;
+    if (selFunc.value) qtd++;
+    if (selOnde.value) qtd++;
+    if (selModeloTarefa.value) qtd++;
+    if (selEsforcoTarefa.value) qtd++;
+    if (chkForcar.checked) qtd++;
+    if (selConta.value) qtd++;
+    if (String(campoPastaRoteada.value || '').trim()) qtd++;
+    if (v.selModo && v.selModo.value && v.selModo.value !== 'pergunta_sempre') qtd++;
+    definirRotuloBotao(v.btOpcoes, qtd ? `Opções (${qtd})` : 'Opções');
+    v.btOpcoes.setAttribute('data-tem-opcoes', qtd ? '1' : '0');
   }
 
   function pintarForcar() {
@@ -956,7 +1017,11 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarAjustes(opts);
     atualizarItensRoteados();
     atualizarBotao();
+    atualizarIndicadorOpcoes();
     atualizarSugestaoMuse();
+    if (v.escritorioVivo) v.escritorioVivo.atualizar(st.funcionarios);
+    if (v.cotasMostrador) v.cotasMostrador.atualizarFila(st.fila);
+    if (v.caixaQuadro) v.caixaQuadro.render();
   }
 
   // --- Persistência de configurações no servidor (/api/orq/configurar) ---
@@ -1157,6 +1222,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       if (cnts && Array.isArray(cnts.contas)) {
         st.contas = cnts.contas;
       }
+      st.fila = cnts && cnts.fila && typeof cnts.fila === 'object' ? cnts.fila : null;
       if (!(st.orqEstado && typeof st.orqEstado.fuso === 'string' && st.orqEstado.fuso.trim())) {
         await garantirFusoEmpresa(sinal);
         if (!aindaValido(ger, area)) return;
@@ -1437,12 +1503,14 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
         v.aoTrocarNo();
       }
     }
+    atualizarIndicadorOpcoes();
   });
 
   selModeloTarefa.addEventListener('change', () => {
     const prevModelo = txt(st.orqEstado && st.orqEstado.eu && st.orqEstado.eu.modelo_tarefa);
     const prevEsforco = txt(st.orqEstado && st.orqEstado.eu && st.orqEstado.eu.esforco_tarefa);
     atualizarRotulosModeloEsforco();
+    atualizarIndicadorOpcoes();
     if (emModoRoteado() && temRoteadorConfig(st.orqEstado)) {
       salvarConfig(
         { modelo_tarefa: selModeloTarefa.value, esforco_tarefa: selEsforcoTarefa.value },
@@ -1454,6 +1522,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   selEsforcoTarefa.addEventListener('change', () => {
     const prevEsforco = txt(st.orqEstado && st.orqEstado.eu && st.orqEstado.eu.esforco_tarefa);
     pintarForcar();
+    atualizarIndicadorOpcoes();
     if (emModoRoteado() && temRoteadorConfig(st.orqEstado)) {
       salvarConfig(
         { esforco_tarefa: selEsforcoTarefa.value },
@@ -1465,7 +1534,12 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   chkForcar.addEventListener('change', () => {
     st.forcarModelo = chkForcar.checked;
     pintarForcar();
+    atualizarIndicadorOpcoes();
   });
+
+  selConta.addEventListener('change', () => atualizarIndicadorOpcoes());
+  campoPastaRoteada.addEventListener('input', () => atualizarIndicadorOpcoes());
+  if (v.selModo) v.selModo.addEventListener('change', () => atualizarIndicadorOpcoes());
 
   v.campoTexto.addEventListener('input', () => {
     if (!selFunc.value) {
@@ -1530,6 +1604,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     st.funcionarios = [];
     st.desktopNos = [];
     st.contas = [];
+    st.fila = null;
     st.museDisp = null;
     st.museChecadoChave = '';
     st.carregando = false;
@@ -1590,6 +1665,10 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     enviar,
     zerar,
     atualizarBotao,
+    rotearDeNovo,
+    descartarItem,
+    orqEstado: () => st.orqEstado,
+    funcionarios: () => st.funcionarios,
     contaSelecionada: () => selConta.value || '',
     emModoRoteado,
     elementos: {

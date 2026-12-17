@@ -23,63 +23,18 @@ function pararAudioApi() {
   try { if (a.ctx) a.ctx.close(); } catch { /* ignora */ }
 }
 
-async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', aoFim, aoErro, g = globalThis } = {}) {
-  pararAudioApi();
-  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-  const reg = { ctl, src: null, ctx: null };
-  audioAtivo = reg;
-  const res = await fetch('/api/v1/voz/falar', {
-    method: 'POST',
-    headers: cabecalhosAuth({ 'Content-Type': 'application/json', 'X-Nucleo-Acao': '1' }),
-    body: JSON.stringify({ texto, ...(voz ? { voz } : {}), velocidade }),
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal: ctl ? ctl.signal : undefined,
-  });
-  if (audioAtivo !== reg) return;
-  const ct = String(res.headers.get('content-type') || '').toLowerCase();
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    const msg = (err && err.erro && err.erro.mensagem) || 'Não foi possível gerar a voz.';
-    if (aoErro) aoErro(msg);
-    else avisar(msg, true);
-    return;
-  }
-  if (ct.startsWith('audio/')) {
-    const buf = await res.arrayBuffer();
-    if (audioAtivo !== reg) return;
-    const AC = g.AudioContext || g.webkitAudioContext;
-    if (!AC) {
-      if (aoErro) aoErro('Reprodução de áudio indisponível neste navegador.');
-      return;
-    }
-    const ctx = new AC();
-    reg.ctx = ctx;
-    const decodificado = await ctx.decodeAudioData(buf);
-    if (audioAtivo !== reg) return;
-    const src = ctx.createBufferSource();
-    src.buffer = decodificado;
-    src.playbackRate.value = Number(velocidade) || 1;
-    src.connect(ctx.destination);
-    reg.src = src;
-    src.onended = () => {
-      if (audioAtivo === reg) {
-        audioAtivo = null;
-        try { ctx.close(); } catch { /* ignora */ }
-        if (aoFim) aoFim();
-      }
-    };
-    src.start(0);
-    return;
-  }
-  const dados = await res.json().catch(() => null);
-  if (audioAtivo === reg) audioAtivo = null;
-  const synth = g.speechSynthesis;
-  const Utterance = g.SpeechSynthesisUtterance;
-  if (dados && dados.modo === 'navegador' && synth && typeof Utterance === 'function') {
-    const utt = new Utterance(String(dados.texto || texto));
-    utt.lang = String(dados.idioma || 'pt-BR');
-    utt.rate = Number(dados.velocidade || velocidade) || 1;
+function lerCabecalho(res, nome) {
+  if (!res || !res.headers || typeof res.headers.get !== 'function') return '';
+  return String(res.headers.get(nome) || res.headers.get(nome.toLowerCase()) || '').trim();
+}
+
+function falarViaNavegador(texto, { idioma = 'pt-BR', velocidade = 1, aoFim, g = globalThis, provedor = 'navegador', fallback = false } = {}) {
+  const synth = g && g.speechSynthesis;
+  const Utterance = g && g.SpeechSynthesisUtterance;
+  if (synth && typeof Utterance === 'function') {
+    const utt = new Utterance(String(texto));
+    utt.lang = String(idioma || 'pt-BR');
+    utt.rate = Number(velocidade) || 1;
     if (typeof synth.getVoices === 'function') {
       const v = escolherVozPtBr(synth.getVoices());
       if (v) utt.voice = v;
@@ -88,14 +43,125 @@ async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', aoFim, 
     utt.onerror = () => { if (aoFim) aoFim(); };
     try { synth.cancel(); } catch { /* ignora */ }
     synth.speak(utt);
-  } else if (aoFim) aoFim();
+    return { modo: 'navegador', provedor, fallback };
+  }
+  if (aoFim) aoFim();
+  return { modo: 'navegador', provedor, fallback, indisponivel: true };
+}
+
+export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', aoFim, aoErro, g = globalThis } = {}) {
+  pararAudioApi();
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const reg = { ctl, src: null, ctx: null };
+  audioAtivo = reg;
+
+  const tentarFallbackNavegador = (msgErro) => {
+    if (audioAtivo === reg) audioAtivo = null;
+    if (narradorSuportado(g)) {
+      avisar('Voz do servidor indisponível; usando voz do navegador.');
+      return falarViaNavegador(texto, { velocidade, aoFim, g, provedor: 'navegador', fallback: true });
+    }
+    if (aoErro) aoErro(msgErro);
+    else avisar(msgErro, true);
+    return { modo: 'erro', provedor: '', fallback: false, erro: msgErro };
+  };
+
+  const chamarFetch = g && typeof g.fetch === 'function'
+    ? g.fetch.bind(g)
+    : (typeof fetch === 'function' ? fetch : null);
+  if (!chamarFetch) {
+    return tentarFallbackNavegador('Requisição de voz indisponível.');
+  }
+
+  let res;
+  try {
+    res = await chamarFetch('/api/v1/voz/falar', {
+      method: 'POST',
+      headers: cabecalhosAuth({ 'Content-Type': 'application/json', 'X-Nucleo-Acao': '1' }),
+      body: JSON.stringify({ texto, ...(voz ? { voz } : {}), velocidade }),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: ctl ? ctl.signal : undefined,
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return { modo: 'cancelado', provedor: '', fallback: false };
+    if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
+    return tentarFallbackNavegador('Não foi possível conectar ao serviço de voz.');
+  }
+
+  if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
+  const provedorHeader = lerCabecalho(res, 'X-Voz-Provedor');
+  const fallbackHeader = lerCabecalho(res, 'X-Voz-Fallback');
+  const usouFallbackApi = fallbackHeader === '1' || /^true$/i.test(fallbackHeader);
+  const ct = lerCabecalho(res, 'content-type').toLowerCase();
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    const cod = err && err.erro && err.erro.codigo;
+    const msg = (err && err.erro && err.erro.mensagem) || 'Não foi possível gerar a voz.';
+    if (res.status === 409 && cod === 'voz.tts_desligado') {
+      if (audioAtivo === reg) audioAtivo = null;
+      if (aoErro) aoErro(msg);
+      else avisar(msg, true);
+      return { modo: 'desligado', provedor: '', fallback: false, erro: msg };
+    }
+    return tentarFallbackNavegador(msg);
+  }
+
+  if (ct.startsWith('audio/')) {
+    try {
+      const buf = await res.arrayBuffer();
+      if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
+      const AC = g.AudioContext || g.webkitAudioContext;
+      if (!AC) {
+        return tentarFallbackNavegador('Reprodução de áudio indisponível neste navegador.');
+      }
+      const ctx = new AC();
+      reg.ctx = ctx;
+      const decodificado = await ctx.decodeAudioData(buf);
+      if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
+      const src = ctx.createBufferSource();
+      src.buffer = decodificado;
+      src.playbackRate.value = Number(velocidade) || 1;
+      src.connect(ctx.destination);
+      reg.src = src;
+      src.onended = () => {
+        if (audioAtivo === reg) {
+          audioAtivo = null;
+          try { ctx.close(); } catch { /* ignora */ }
+          if (aoFim) aoFim();
+        }
+      };
+      src.start(0);
+      return { modo: 'api', provedor: provedorHeader || 'api', fallback: usouFallbackApi };
+    } catch {
+      if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
+      return tentarFallbackNavegador('Falha ao decodificar o áudio da API.');
+    }
+  }
+
+  const dados = await res.json().catch(() => null);
+  if (audioAtivo === reg) audioAtivo = null;
+  const prov = provedorHeader || String((dados && dados.provedor) || 'navegador');
+  if (dados && dados.modo === 'navegador') {
+    return falarViaNavegador(String(dados.texto || texto), {
+      idioma: dados.idioma || 'pt-BR',
+      velocidade: dados.velocidade || velocidade,
+      aoFim,
+      g,
+      provedor: prov,
+      fallback: usouFallbackApi,
+    });
+  }
+  if (aoFim) aoFim();
+  return { modo: 'navegador', provedor: prov, fallback: usouFallbackApi };
 }
 
 /** Ouve um texto avulso (pergunta de dúvida, teste em Voz) usando API ou navegador. */
-export async function ouvirTexto(texto, { velocidade = velocidadeAtual, voz = '' } = {}) {
+export async function ouvirTexto(texto, { velocidade = velocidadeAtual, voz = '', aoFim, aoErro, g = globalThis } = {}) {
   const limpo = String(texto || '').trim();
-  if (!limpo) return;
-  await tocarViaApiOuNavegador(limpo.slice(0, 4000), { velocidade, voz });
+  if (!limpo) return null;
+  return await tocarViaApiOuNavegador(limpo.slice(0, 4000), { velocidade, voz, aoFim, aoErro, g });
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -325,12 +391,6 @@ function pintarBarra(ctrl) {
 function falarIndiceAtual(g) {
   if (!ativo) return;
   const atual = ativo;
-  const synth = g.speechSynthesis;
-  const Utterance = g.SpeechSynthesisUtterance;
-  if (!synth || typeof Utterance !== 'function') {
-    pararNarrador();
-    return;
-  }
   const it = atual.itens[atual.idx];
   if (!it) {
     pararNarrador();
@@ -359,6 +419,13 @@ function falarIndiceAtual(g) {
     }).catch(() => {
       if (ativo && ativo === atual && ativo.geracao === ger) pararNarrador();
     });
+    return;
+  }
+
+  const synth = g.speechSynthesis;
+  const Utterance = g.SpeechSynthesisUtterance;
+  if (!synth || typeof Utterance !== 'function') {
+    pararNarrador();
     return;
   }
 
