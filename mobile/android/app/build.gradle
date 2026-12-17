@@ -8,10 +8,10 @@ android {
         applicationId = "com.orquestrador.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = (System.getenv("ORQ_ANDROID_VERSION_CODE") ?: "1").toInteger()
-        versionName = System.getenv("ORQ_ANDROID_VERSION_NAME") ?: "0.1.0"
+        versionCode = (System.getenv("ORQ_ANDROID_VERSION_CODE")?.trim() ?: "1").toInteger()
+        versionName = System.getenv("ORQ_ANDROID_VERSION_NAME")?.trim() ?: "0.1.0"
         manifestPlaceholders = [
-            orquestradorHost: System.getenv("ORQ_MOBILE_HOST") ?: "nucleo.exemplo"
+            orquestradorHost: System.getenv("ORQ_MOBILE_HOST")?.trim() ?: "nucleo.exemplo"
         ]
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -44,7 +44,9 @@ android {
             debuggable = false
             minifyEnabled = true
             shrinkResources = true
-            signingConfig = signingConfigs.release
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig = signingConfigs.release
+            }
             buildConfigField "boolean", "WEBVIEW_DEBUG", "false"
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -56,10 +58,14 @@ android {
     }
 }
 
-// CM-44.2: falha o build de lançamento automaticamente se a assinatura estiver ausente.
+// CM-44.2: falha o build de lançamento automaticamente se a assinatura estiver ausente
+// (exceto quando ORQ_ANDROID_ALLOW_UNSIGNED_APK=1 em assembleRelease para geração de APK de verificação;
+// bundleRelease / AAB para Play Store sempre exige assinatura).
 gradle.taskGraph.whenReady { graph ->
-    def isRelease = graph.allTasks.any { it.name.toLowerCase().contains("release") }
-    if (isRelease) {
+    def releaseTasks = graph.allTasks.findAll { it.name.toLowerCase().contains("release") }
+    def isBundleRelease = releaseTasks.any { it.name.toLowerCase().contains("bundle") }
+    def allowUnsignedApk = (System.getenv("ORQ_ANDROID_ALLOW_UNSIGNED_APK")?.trim() == "1") && !isBundleRelease
+    if (!releaseTasks.isEmpty() && !allowUnsignedApk) {
         def req = [
             "ORQ_ANDROID_KEYSTORE_PATH",
             "ORQ_ANDROID_KEYSTORE_PASSWORD",

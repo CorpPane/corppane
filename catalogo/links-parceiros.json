@@ -1,0 +1,1045 @@
+{
+  "versao": 1,
+  "atualizado_em": "2026-12-17",
+  "nota": "Catálogo de serviços externos, provedores e projetos de terceiros citados ou integrados no CorpPane, com controle de links de afiliado/parceiro.",
+  "parceiros": [
+    {
+      "id": "assemblyai",
+      "nome": "AssemblyAI",
+      "categoria": "voz",
+      "url_oficial": "https://www.assemblyai.com",
+      "url_afiliado": "https://assemblyai.cello.so/b73f5cpgioa",
+      "status": "ativo",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js (Configurações › Voz › STT)"
+      ],
+      "onde_link_aparecera": "Configurações › Voz (seletor e ajuda do provedor STT AssemblyAI) e docs/links-parceiros-afiliados.md"
+    },
+    {
+      "id": "elevenlabs",
+      "nome": "ElevenLabs",
+      "categoria": "voz",
+      "url_oficial": "https://elevenlabs.io",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js (Configurações › Voz › STT Scribe e TTS)"
+      ],
+      "onde_link_aparecera": "Configurações › Voz (provedor STT/TTS ElevenLabs) e docs/links-parceiros-afiliados.md"
+    },
+    {
+      "id": "deepgram",
+      "nome": "Deepgram",
+      "categoria": "voz",
+      "url_oficial": "https://deepgram.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js (Configurações › Voz › STT Nova)"
+      ],
+      "onde_link_aparecera": "Configurações › Voz (provedor STT Deepgram, caso programa de parceiros seja ativado)"
+    },
+    {
+      "id": "groq",
+      "nome": "Groq",
+      "categoria": "voz",
+      "url_oficial": "https://groq.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js (Configurações › Voz › STT Whisper Turbo)",
+        "crates/servico/src/c5_cofres.rs",
+        "dados/agentes.toml (GROQ_API_KEY)"
+      ],
+      "onde_link_aparecera": "Configurações › Voz (provedor STT Groq) e Conexões › Chaves (inferência GROQ_)"
+    },
+    {
+      "id": "anthropic-claude",
+      "nome": "Anthropic (Claude / Claude Code)",
+      "categoria": "ia",
+      "url_oficial": "https://www.anthropic.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/src/agentes_catalogo.rs",
+        "crates/servico/src/gasto.rs",
+        "crates/nucleo-redesenho/src/atualizacao_p11/clis.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "docs/contas-compartilhadas.md",
+        "docs/cofre-e-modo-codigo.md",
+        "docs/instalar.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (adicionar conta Claude) e Conexões › Integrações › MCP Externo"
+    },
+    {
+      "id": "openai-codex",
+      "nome": "OpenAI (Codex / Whisper / TTS)",
+      "categoria": "ia",
+      "url_oficial": "https://openai.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/src/agentes_catalogo.rs",
+        "crates/nucleo-redesenho/src/atualizacao_p11/clis.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js",
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "docs/contas-compartilhadas.md",
+        "docs/cofre-e-modo-codigo.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (Codex) e Configurações › Voz (Whisper / TTS)"
+    },
+    {
+      "id": "google-gemini-antigravity",
+      "nome": "Google AI (Gemini / Antigravity / Google AI Ultra)",
+      "categoria": "ia",
+      "url_oficial": "https://ai.google.dev",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/voz.rs",
+        "crates/servico/src/agentes_catalogo.rs",
+        "crates/servico/src/gasto.rs",
+        "crates/motor-provedor-interno/src/classificador.rs",
+        "crates/nucleo-redesenho/src/atualizacao_p11/clis.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-a.js",
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "docs/contas-compartilhadas.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (Gemini / Antigravity) e Configurações › Voz (Gemini STT/TTS)"
+    },
+    {
+      "id": "xai-grok",
+      "nome": "xAI (Grok)",
+      "categoria": "ia",
+      "url_oficial": "https://x.ai",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/src/agentes_catalogo.rs",
+        "crates/servico/src/gasto.rs",
+        "crates/nucleo-redesenho/src/atualizacao_p11/clis.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "docs/contas-compartilhadas.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (adicionar conta Grok)"
+    },
+    {
+      "id": "openrouter",
+      "nome": "OpenRouter",
+      "categoria": "ia",
+      "url_oficial": "https://openrouter.ai",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/mcp/src/jev_orq.rs",
+        "crates/servico/src/c5_cofres.rs",
+        "docs/agentes.md",
+        "docs/integracoes-hermes-openclaw-n8n-paperclip.md"
+      ],
+      "onde_link_aparecera": "Configurações › Roteador (JEV via OpenRouter) e Conexões › Chaves"
+    },
+    {
+      "id": "lyber-ai",
+      "nome": "Lyber AI",
+      "categoria": "ia",
+      "url_oficial": "https://api.lyber.ai/v1",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "docs/agentes.md",
+        "docs/contas-compartilhadas.md",
+        "dados/agentes.toml"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (variante Lyber no OpenCode)"
+    },
+    {
+      "id": "deepseek",
+      "nome": "DeepSeek",
+      "categoria": "ia",
+      "url_oficial": "https://www.deepseek.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/equipe/src/benchmarks.rs",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "PROVENANCE.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes e Benchmarks de modelos"
+    },
+    {
+      "id": "opencode",
+      "nome": "OpenCode (Anomaly)",
+      "categoria": "ia",
+      "url_oficial": "https://opencode.ai",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/agentes_catalogo.rs",
+        "crates/nucleo-redesenho/src/atualizacao_p11/clis.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-config-agentes.js",
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "docs/agentes.md",
+        "docs/cofre-e-modo-codigo.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (provedor OpenCode)"
+    },
+    {
+      "id": "meta-muse-ai",
+      "nome": "Meta Muse AI",
+      "categoria": "ia",
+      "url_oficial": "https://muse.ai",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "extensao/manifest.json",
+        "extensao/background.js",
+        "extensao/content-muse.js",
+        "extensao/content-muse-main.js",
+        "extensao/lib/muse.js",
+        "extensao/lib/acoes.js",
+        "crates/equipe/src/modelos_agente.rs",
+        "crates/mcp/src/mcp.rs",
+        "crates/navegadores/src/chrome.rs",
+        "crates/servico/web/ativos/js/lazy/muse-sugestao.js",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js",
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js",
+        "docs/extensao-muse.md",
+        "ONBOARDING-IA.md",
+        "catalogo/biblioteca.json"
+      ],
+      "onde_link_aparecera": "Extensão Chrome › aba Muse, Conexões › Navegadores e Apps › Biblioteca (Ponte Muse PRO)"
+    },
+    {
+      "id": "google-colab",
+      "nome": "Google Colab",
+      "categoria": "ia",
+      "url_oficial": "https://colab.research.google.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/colab/src/lib.rs",
+        "crates/colab/src/oauth.rs",
+        "crates/servico/src/colab_rotas.rs",
+        "crates/servico/web/ativos/js/lazy/colab-painel.js",
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js"
+      ],
+      "onde_link_aparecera": "Conexões › Colab (execução GPU/TPU)"
+    },
+    {
+      "id": "artificial-analysis",
+      "nome": "Artificial Analysis",
+      "categoria": "ia",
+      "url_oficial": "https://artificialanalysis.ai",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/benchmarks_sync.rs",
+        "crates/equipe/src/benchmarks.rs"
+      ],
+      "onde_link_aparecera": "Configurações / Equipe › Benchmarks de modelos"
+    },
+    {
+      "id": "kaggle-benchmarks",
+      "nome": "Kaggle Benchmarks",
+      "categoria": "ia",
+      "url_oficial": "https://www.kaggle.com/benchmarks",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/benchmarks_sync.rs",
+        "crates/equipe/src/benchmarks.rs"
+      ],
+      "onde_link_aparecera": "Configurações / Equipe › Benchmarks de modelos"
+    },
+    {
+      "id": "huggingface",
+      "nome": "Hugging Face",
+      "categoria": "ia",
+      "url_oficial": "https://huggingface.co",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://huggingface.co/mcp)",
+        "crates/servico/src/c5_cofres.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (catálogo MCP Hugging Face)"
+    },
+    {
+      "id": "cursor",
+      "nome": "Cursor",
+      "categoria": "ia",
+      "url_oficial": "https://cursor.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/web/ativos/js/lazy/mcp-externo.js",
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "Conexões › Integrações › MCP para agentes externos (cliente Cursor)"
+    },
+    {
+      "id": "windsurf",
+      "nome": "Windsurf",
+      "categoria": "ia",
+      "url_oficial": "https://windsurf.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "ONBOARDING-IA.md e Conexões › Integrações › MCP para agentes externos"
+    },
+    {
+      "id": "cloudflare",
+      "nome": "Cloudflare (Tunnel, Access, WAF, Turnstile, R2, DNS, Workers, DoH, MCP)",
+      "categoria": "infra",
+      "url_oficial": "https://www.cloudflare.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/src/borda.rs",
+        "crates/servico/src/borda_cloudflare.rs",
+        "crates/servico/src/borda_access.rs",
+        "crates/servico/src/borda_turnstile.rs",
+        "crates/servico/src/backup_r2_s3.rs",
+        "crates/nuvem-arquivos/src/dominio.rs",
+        "crates/servidores/src/transporte.rs (cloudflared)",
+        "crates/conectores/src/conectores_catalogo.rs (mcp.cloudflare.com, docs.mcp.cloudflare.com, Zero Trust MCP Portal)",
+        "crates/servico/web/ativos/js/lazy/n4t-borda.js",
+        "crates/servico/web/ativos/js/lazy/n4t-config-b.js (Backup R2)",
+        "crates/servico/web/ativos/js/lazy/nuvem-arquivos.js (Cloudflare R2)",
+        "crates/servico/web/ativos/js/lazy/login-cli.js (wrangler)",
+        "extensao/lib/dominios.js (cloudflare-dns.com)",
+        "docs/rede-e-borda.md",
+        "docs/sincronizacao-nuvem.md",
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "Rede › Borda, Configurações › Onde roda (Backup R2), Conexões › Nuvem e Conexões › Conectores"
+    },
+    {
+      "id": "google-drive",
+      "nome": "Google Drive / Google Cloud OAuth & DNS",
+      "categoria": "infra",
+      "url_oficial": "https://drive.google.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/nuvem-arquivos/src/google_drive.rs",
+        "crates/colab/src/oauth.rs",
+        "crates/servico/web/ativos/js/lazy/nuvem-arquivos.js",
+        "extensao/lib/dominios.js (dns.google)",
+        "docs/sincronizacao-nuvem.md"
+      ],
+      "onde_link_aparecera": "Conexões › Nuvem (destino Google Drive)"
+    },
+    {
+      "id": "github",
+      "nome": "GitHub",
+      "categoria": "infra",
+      "url_oficial": "https://github.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/nuvem-arquivos/src/github.rs",
+        "crates/conectores/src/conectores_catalogo.rs (api.githubcopilot.com/mcp/)",
+        "crates/servico/web/ativos/js/lazy/login-cli.js",
+        "crates/servico/web/ativos/js/lazy/nuvem-arquivos.js",
+        "crates/servico/web/ativos/js/lazy/n4t-apps.js",
+        "catalogo/biblioteca.json",
+        "docs/sincronizacao-nuvem.md",
+        "docs/biblioteca-apps-plugins.md",
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "Configurações › Agentes (GitHub nas máquinas), Conexões › Nuvem, Conexões › Conectores e Apps › Biblioteca"
+    },
+    {
+      "id": "supabase",
+      "nome": "Supabase",
+      "categoria": "infra",
+      "url_oficial": "https://supabase.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.supabase.com/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs",
+        "crates/servico/src/c5_cofres.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (catálogo MCP Supabase)"
+    },
+    {
+      "id": "neon",
+      "nome": "Neon",
+      "categoria": "infra",
+      "url_oficial": "https://neon.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.neon.tech/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (catálogo MCP Neon)"
+    },
+    {
+      "id": "aws",
+      "nome": "Amazon Web Services (AWS)",
+      "categoria": "infra",
+      "url_oficial": "https://aws.amazon.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://knowledge-mcp.global.api.aws)",
+        "crates/nuvem-arquivos/src/dominio.rs (S3 SigV4)",
+        "crates/conectores/src/c5_cofres/descoberta.rs",
+        "docs/sincronizacao-nuvem.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (AWS Documentação MCP) e Conexões › Nuvem (S3 compatível)"
+    },
+    {
+      "id": "oracle-cloud",
+      "nome": "Oracle Cloud",
+      "categoria": "infra",
+      "url_oficial": "https://www.oracle.com/cloud/",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/web/ativos/js/lazy/proxies-painel.js (placeholders: Oracle SP / São Paulo · Oracle)"
+      ],
+      "onde_link_aparecera": "Conexões › Proxies (dica/referência de provedor VPS)"
+    },
+    {
+      "id": "firebase-fcm",
+      "nome": "Google Firebase Cloud Messaging (FCM) & Android Key Attestation",
+      "categoria": "infra",
+      "url_oficial": "https://firebase.google.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/clientes-nativos/src/push_fcm.rs",
+        "crates/clientes-nativos/src/atestacao_android.rs",
+        "mobile/android/app/src/main/java/com/orquestrador/mobile/OrquestradorFirebaseMessagingService.kt",
+        "mobile/README.md"
+      ],
+      "onde_link_aparecera": "Documentação Mobile / Avisos e aparelhos (infraestrutura push Android)"
+    },
+    {
+      "id": "apple-apns",
+      "nome": "Apple Push Notification service (APNs) & TestFlight",
+      "categoria": "infra",
+      "url_oficial": "https://developer.apple.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/clientes-nativos/src/push_apns.rs",
+        "mobile/ios/App/NotificationServiceExtension/NotificationServiceExtension.swift",
+        "mobile/ci/mobile-ios-testflight.yml",
+        "mobile/README.md"
+      ],
+      "onde_link_aparecera": "Documentação Mobile / Avisos e aparelhos (infraestrutura push iOS)"
+    },
+    {
+      "id": "microsoft-learn",
+      "nome": "Microsoft Learn",
+      "categoria": "infra",
+      "url_oficial": "https://learn.microsoft.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://learn.microsoft.com/api/mcp)",
+        "docs/windows.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (catálogo MCP Microsoft Learn)"
+    },
+    {
+      "id": "docker",
+      "nome": "Docker",
+      "categoria": "infra",
+      "url_oficial": "https://www.docker.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/ajudante/src/isolamento.rs",
+        "crates/ajudante-fio/src/validadores.rs",
+        "crates/arquivos-eventos/src/c5/arquivos_e_previas.rs",
+        "docs/rede-e-borda.md",
+        "docs/servico.md",
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "ONBOARDING-IA.md e Apps / Publicados (modo contêiner)"
+    },
+    {
+      "id": "proton-pass",
+      "nome": "Proton Pass",
+      "categoria": "cofre",
+      "url_oficial": "https://proton.me/pass",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/servico/src/c5_cofres.rs",
+        "crates/arquivos-eventos/src/c5/repositorio.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Chaves › Conectar ou criar cofre)",
+        "docs/cofre-e-modo-codigo.md",
+        "docs/servico.md",
+        "ONBOARDING-IA.md",
+        "catalogo/biblioteca.json"
+      ],
+      "onde_link_aparecera": "Conexões › Chaves › Conectar cofre externo (Proton Pass) e Onboarding"
+    },
+    {
+      "id": "1password",
+      "nome": "1Password",
+      "categoria": "cofre",
+      "url_oficial": "https://1password.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/servico/src/c5_cofres.rs",
+        "crates/arquivos-eventos/src/c5/repositorio.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Chaves › Conectar ou criar cofre)",
+        "docs/cofre-e-modo-codigo.md",
+        "docs/servico.md",
+        "ONBOARDING-IA.md",
+        "catalogo/biblioteca.json"
+      ],
+      "onde_link_aparecera": "Conexões › Chaves › Conectar cofre externo (1Password) e Onboarding"
+    },
+    {
+      "id": "lastpass",
+      "nome": "LastPass",
+      "categoria": "cofre",
+      "url_oficial": "https://www.lastpass.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/arquivos-eventos/src/c5/repositorio.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Chaves › Conectar ou criar cofre)",
+        "docs/servico.md",
+        "ONBOARDING-IA.md",
+        "catalogo/biblioteca.json"
+      ],
+      "onde_link_aparecera": "Conexões › Chaves › Conectar cofre externo (LastPass) e Onboarding"
+    },
+    {
+      "id": "bitwarden",
+      "nome": "Bitwarden",
+      "categoria": "cofre",
+      "url_oficial": "https://bitwarden.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/arquivos-eventos/src/c5/repositorio.rs",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Chaves › Conectar ou criar cofre)",
+        "docs/servico.md",
+        "ONBOARDING-IA.md",
+        "catalogo/biblioteca.json"
+      ],
+      "onde_link_aparecera": "Conexões › Chaves › Conectar cofre externo (Bitwarden, caso programa comercial seja aderido)"
+    },
+    {
+      "id": "browserbase",
+      "nome": "Browserbase",
+      "categoria": "rede",
+      "url_oficial": "https://www.browserbase.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/navegadores/src/nuvem_provedores.rs (api.browserbase.com)",
+        "crates/navegadores/src/nuvem.rs",
+        "crates/mcp/src/mcp.rs",
+        "crates/fundacao/regras/topicos/nuvem.md",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Navegadores › Na nuvem)"
+      ],
+      "onde_link_aparecera": "Conexões › Navegadores › Na nuvem (cadastro de chave Browserbase)"
+    },
+    {
+      "id": "browser-use",
+      "nome": "Browser Use",
+      "categoria": "rede",
+      "url_oficial": "https://browser-use.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/navegadores/src/nuvem_provedores.rs (api.browser-use.com)",
+        "crates/navegadores/src/nuvem.rs",
+        "crates/fundacao/regras/topicos/nuvem.md",
+        "crates/servico/web/ativos/js/lazy/n4t-conexoes.js (Conexões › Navegadores › Na nuvem)"
+      ],
+      "onde_link_aparecera": "Conexões › Navegadores › Na nuvem (cadastro de chave Browser Use)"
+    },
+    {
+      "id": "cloudflare-warp",
+      "nome": "Cloudflare WARP",
+      "categoria": "rede",
+      "url_oficial": "https://one.one.one.one",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/navegadores/src/c7/obscura_warp.rs",
+        "crates/ajudante/src/servidor.rs",
+        "crates/ajudante-fio/src/protocolo.rs",
+        "crates/servico/web/ativos/js/lazy/proxies-painel.js (origem warp)",
+        "docs/rede-e-borda.md"
+      ],
+      "onde_link_aparecera": "Conexões › Proxies e Rede › Borda (rota de saída WARP)"
+    },
+    {
+      "id": "tailscale",
+      "nome": "Tailscale",
+      "categoria": "rede",
+      "url_oficial": "https://tailscale.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/servico/src/borda.rs (TipoBorda::Tailscale)",
+        "crates/subir/src/c4/dominios_e_proxy.rs (ts.net)",
+        "docs/rede-e-borda.md"
+      ],
+      "onde_link_aparecera": "Rede › Borda (opção Rede privada Tailscale ou VPN)"
+    },
+    {
+      "id": "caddy",
+      "nome": "Caddy",
+      "categoria": "rede",
+      "url_oficial": "https://caddyserver.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/borda.rs (TipoBorda::ProxyProprio)",
+        "docs/rede-e-borda.md"
+      ],
+      "onde_link_aparecera": "Rede › Borda (documentação Proxy próprio)"
+    },
+    {
+      "id": "nginx",
+      "nome": "Nginx",
+      "categoria": "rede",
+      "url_oficial": "https://nginx.org",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/borda.rs (TipoBorda::ProxyProprio)",
+        "docs/rede-e-borda.md",
+        "ONBOARDING-IA.md"
+      ],
+      "onde_link_aparecera": "Rede › Borda e ONBOARDING-IA.md (documentação Proxy próprio)"
+    },
+    {
+      "id": "ipify",
+      "nome": "ipify",
+      "categoria": "rede",
+      "url_oficial": "https://www.ipify.org",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/src/proxies_rotas.rs (https://api.ipify.org?format=json)"
+      ],
+      "onde_link_aparecera": "Conexões › Proxies (sonda padrão de IP de saída)"
+    },
+    {
+      "id": "composio",
+      "nome": "Composio",
+      "categoria": "projetos",
+      "url_oficial": "https://composio.dev",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://connect.composio.dev/mcp)",
+        "crates/servico/src/c5_cofres.rs",
+        "crates/conectores/src/c5_cofres/descoberta.rs",
+        "crates/fundacao/regras/topicos/conectores.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Composio)"
+    },
+    {
+      "id": "zapier",
+      "nome": "Zapier",
+      "categoria": "projetos",
+      "url_oficial": "https://zapier.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.zapier.com/api/v1/connect)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Zapier)"
+    },
+    {
+      "id": "linear",
+      "nome": "Linear",
+      "categoria": "projetos",
+      "url_oficial": "https://linear.app",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.linear.app/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Linear)"
+    },
+    {
+      "id": "postman",
+      "nome": "Postman",
+      "categoria": "projetos",
+      "url_oficial": "https://www.postman.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.postman.com/minimal)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Postman)"
+    },
+    {
+      "id": "stripe",
+      "nome": "Stripe",
+      "categoria": "projetos",
+      "url_oficial": "https://stripe.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.stripe.com)",
+        "crates/servico/src/c5_cofres.rs",
+        "crates/conectores/src/c5_cofres/descoberta.rs",
+        "crates/agenda/src/gatilhos.rs (hmac_stripe)",
+        "crates/fundacao/regras/topicos/conectores.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Stripe)"
+    },
+    {
+      "id": "mercadopago",
+      "nome": "Mercado Pago",
+      "categoria": "projetos",
+      "url_oficial": "https://www.mercadopago.com.br",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.mercadopago.com/mcp)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Mercado Pago)"
+    },
+    {
+      "id": "exa",
+      "nome": "Exa",
+      "categoria": "projetos",
+      "url_oficial": "https://exa.ai",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.exa.ai/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Exa)"
+    },
+    {
+      "id": "tavily",
+      "nome": "Tavily",
+      "categoria": "projetos",
+      "url_oficial": "https://tavily.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.tavily.com/mcp/)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Tavily)"
+    },
+    {
+      "id": "firecrawl",
+      "nome": "Firecrawl",
+      "categoria": "projetos",
+      "url_oficial": "https://www.firecrawl.dev",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.firecrawl.dev/v2/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Firecrawl)"
+    },
+    {
+      "id": "apify",
+      "nome": "Apify",
+      "categoria": "projetos",
+      "url_oficial": "https://apify.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.apify.com)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Apify)"
+    },
+    {
+      "id": "context7",
+      "nome": "Context7 (Upstash)",
+      "categoria": "projetos",
+      "url_oficial": "https://context7.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.context7.com/mcp)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Context7)"
+    },
+    {
+      "id": "deepwiki",
+      "nome": "DeepWiki (Devin / Cognition)",
+      "categoria": "projetos",
+      "url_oficial": "https://deepwiki.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.deepwiki.com/mcp)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP DeepWiki)"
+    },
+    {
+      "id": "intercom",
+      "nome": "Intercom",
+      "categoria": "projetos",
+      "url_oficial": "https://www.intercom.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.intercom.com/mcp)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Intercom)"
+    },
+    {
+      "id": "monday",
+      "nome": "monday.com",
+      "categoria": "projetos",
+      "url_oficial": "https://monday.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.monday.com/mcp)"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP monday.com)"
+    },
+    {
+      "id": "notion",
+      "nome": "Notion",
+      "categoria": "projetos",
+      "url_oficial": "https://www.notion.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.notion.com/mcp)",
+        "crates/servico/src/c5_cofres.rs",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP Notion)"
+    },
+    {
+      "id": "posthog",
+      "nome": "PostHog",
+      "categoria": "projetos",
+      "url_oficial": "https://posthog.com",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": "verificar",
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (https://mcp.posthog.com/mcp)",
+        "crates/conectores/src/c5_cofres/descoberta.rs"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (cartão do modelo MCP PostHog)"
+    },
+    {
+      "id": "n8n",
+      "nome": "n8n",
+      "categoria": "projetos",
+      "url_oficial": "https://n8n.io",
+      "url_afiliado": null,
+      "status": "pendente_link",
+      "tem_programa_afiliado": true,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs (MCP Server Trigger)",
+        "docs/integracoes-hermes-openclaw-n8n-paperclip.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (modelo MCP n8n) e docs/integracoes-hermes-openclaw-n8n-paperclip.md"
+    },
+    {
+      "id": "hermes-agent",
+      "nome": "Hermes Agent (Nous Research)",
+      "categoria": "projetos",
+      "url_oficial": "https://github.com/NousResearch/hermes-agent",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "docs/integracoes-hermes-openclaw-n8n-paperclip.md"
+      ],
+      "onde_link_aparecera": "docs/integracoes-hermes-openclaw-n8n-paperclip.md (especificação ACP)"
+    },
+    {
+      "id": "openclaw",
+      "nome": "OpenClaw",
+      "categoria": "projetos",
+      "url_oficial": "https://openclaw.ai",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "docs/integracoes-hermes-openclaw-n8n-paperclip.md",
+        "crates/equipe/src/benchmarks.rs (openclaw-foundation/shellbench)"
+      ],
+      "onde_link_aparecera": "docs/integracoes-hermes-openclaw-n8n-paperclip.md (especificação ACP/API)"
+    },
+    {
+      "id": "paperclip",
+      "nome": "Paperclip",
+      "categoria": "projetos",
+      "url_oficial": "https://github.com/paperclipai/paperclip",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "docs/integracoes-hermes-openclaw-n8n-paperclip.md"
+      ],
+      "onde_link_aparecera": "docs/integracoes-hermes-openclaw-n8n-paperclip.md (adaptador HTTP/REST)"
+    },
+    {
+      "id": "fastsh",
+      "nome": "fastsh (QwinkleTee/fastsh)",
+      "categoria": "projetos",
+      "url_oficial": "https://github.com/QwinkleTee/fastsh",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/shell-rapido/README.md"
+      ],
+      "onde_link_aparecera": "crates/shell-rapido/README.md e PROVENANCE.md (referência arquitetural)"
+    },
+    {
+      "id": "agent-client-protocol",
+      "nome": "Agent Client Protocol (ACP)",
+      "categoria": "projetos",
+      "url_oficial": "https://agentclientprotocol.com",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "README.md",
+        "crates/motor-acp/",
+        "PROVENANCE.md"
+      ],
+      "onde_link_aparecera": "README.md e documentação técnica do motor ACP"
+    },
+    {
+      "id": "model-context-protocol",
+      "nome": "Model Context Protocol (MCP)",
+      "categoria": "projetos",
+      "url_oficial": "https://modelcontextprotocol.io",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/conectores/src/conectores_catalogo.rs",
+        "crates/mcp/",
+        "PROVENANCE.md"
+      ],
+      "onde_link_aparecera": "Conexões › Conectores (modelo Endereço próprio) e documentação MCP"
+    },
+    {
+      "id": "lobe-icons",
+      "nome": "LobeHub Icons (@lobehub/icons-static-svg)",
+      "categoria": "projetos",
+      "url_oficial": "https://github.com/lobehub/lobe-icons",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/servico/web/ativos/js/lazy/simbolos-agentes.js",
+        "PROVENANCE.md"
+      ],
+      "onde_link_aparecera": "PROVENANCE.md e THIRD-PARTY-NOTICES.md"
+    },
+    {
+      "id": "playwright",
+      "nome": "Playwright",
+      "categoria": "projetos",
+      "url_oficial": "https://playwright.dev",
+      "url_afiliado": null,
+      "status": "sem_programa_conhecido",
+      "tem_programa_afiliado": false,
+      "onde_aparece": [
+        "crates/navegadores/src/cookies_util.rs",
+        "crates/servico/web/ativos/js/lazy/browser-cartao.js",
+        "docs/desenvolvimento.md"
+      ],
+      "onde_link_aparecera": "docs/desenvolvimento.md (testes E2E opcionais)"
+    }
+  ]
+}

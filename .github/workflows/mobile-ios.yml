@@ -1,0 +1,375 @@
+name: Mobile iOS — Verificação, IPA & TestFlight Internal (CM-44 / CM-45)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/**"
+      - "mobile-testes/**"
+      - "crates/servico/web/**"
+      - ".github/workflows/mobile-ios.yml"
+    tags:
+      - "mobile-v*"
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "mobile-testes/**"
+      - "crates/servico/web/**"
+      - ".github/workflows/mobile-ios.yml"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Modo de build iOS"
+        required: true
+        type: choice
+        default: verificacao_sem_upload
+        options:
+          - verificacao_sem_upload
+          - ipa_assinado_sem_upload
+          - testflight_internal
+      host_instalacao:
+        description: "Host HTTPS do núcleo para Associated Domains (obrigatório em IPA/TestFlight)"
+        required: false
+        type: string
+        default: ""
+      build_number:
+        description: "CFBundleVersion (padrão: github.run_number)"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # A cada ~60 dias (<= 75 dias, garantindo renovação antes do limite de 90 dias do TestFlight)
+    - cron: "0 8 1 */2 *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ios-build:
+    name: Build iOS (Xcode 26 + SPM)
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Resolver modo efetivo e validar assinatura/host (CM-44.2)
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_MODO: ${{ inputs.modo }}
+          INPUT_HOST: ${{ inputs.host_instalacao }}
+          VAR_HOST: ${{ vars.HOST_INSTALACAO }}
+          INPUT_BN: ${{ inputs.build_number }}
+          IOS_SIGNING_CERT_P12_B64: ${{ secrets.IOS_SIGNING_CERT_P12_B64 }}
+          IOS_SIGNING_CERT_PASSWORD: ${{ secrets.IOS_SIGNING_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_B64 }}
+          IOS_APPSTORE_KEY_P8: ${{ secrets.IOS_APPSTORE_KEY_P8 }}
+          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+          IOS_APPSTORE_ISSUER_ID: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          HOST_EFETIVO="${INPUT_HOST:-${VAR_HOST:-}}"
+          TEM_SIGN=1
+          FALTANDO_SIGN=()
+          for v in IOS_SIGNING_CERT_P12_B64 IOS_SIGNING_CERT_PASSWORD IOS_PROVISIONING_PROFILE_B64; do
+            if [ -z "${!v:-}" ]; then
+              TEM_SIGN=0
+              FALTANDO_SIGN+=("$v")
+            fi
+          done
+          TEM_ASC=1
+          FALTANDO_ASC=()
+          for v in IOS_APPSTORE_KEY_P8 IOS_APPSTORE_KEY_ID IOS_APPSTORE_ISSUER_ID; do
+            if [ -z "${!v:-}" ]; then
+              TEM_ASC=0
+              FALTANDO_ASC+=("$v")
+            fi
+          done
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODO="$INPUT_MODO"
+          elif [ "$EVENT_NAME" = "schedule" ] || { [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/mobile-v* ]]; }; then
+            if [ "$TEM_SIGN" = "1" ] && [ "$TEM_ASC" = "1" ] && [ -n "$HOST_EFETIVO" ]; then
+              MODO="testflight_internal"
+            elif [ "$TEM_SIGN" = "1" ] && [ -n "$HOST_EFETIVO" ]; then
+              MODO="ipa_assinado_sem_upload"
+              echo "::notice::Segredos App Store Connect ausentes (${FALTANDO_ASC[*]}); gerando IPA assinado sem upload ao TestFlight."
+            else
+              MODO="verificacao_sem_upload"
+              echo "::notice::Segredos Apple/HOST_INSTALACAO ausentes; rodando verificação de build sem assinatura nem upload."
+            fi
+          else
+            MODO="verificacao_sem_upload"
+          fi
+
+          if [ "$MODO" = "testflight_internal" ] || [ "$MODO" = "ipa_assinado_sem_upload" ]; then
+            if [ "$TEM_SIGN" = "0" ]; then
+              echo "ERRO CM-44.2: segredo(s) de assinatura iOS ausente(s): ${FALTANDO_SIGN[*]}" >&2
+              exit 1
+            fi
+            if [ "$MODO" = "testflight_internal" ] && [ "$TEM_ASC" = "0" ]; then
+              echo "ERRO CM-44.2: segredo(s) App Store Connect ausente(s) para TestFlight: ${FALTANDO_ASC[*]}" >&2
+              exit 1
+            fi
+            if [ -z "$HOST_EFETIVO" ]; then
+              echo "ERRO Sec-W6: host_instalacao / vars.HOST_INSTALACAO obrigatório para build assinado/TestFlight." >&2
+              exit 1
+            fi
+            if ! [[ "$HOST_EFETIVO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || [ "$HOST_EFETIVO" = "nucleo.exemplo" ]; then
+              echo "ERRO Sec-W6: HOST_INSTALACAO inválido ou placeholder: $HOST_EFETIVO" >&2
+              exit 1
+            fi
+          elif [ -n "$HOST_EFETIVO" ]; then
+            if ! [[ "$HOST_EFETIVO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+              echo "ERRO Sec-W6: HOST_INSTALACAO inválido: $HOST_EFETIVO" >&2
+              exit 1
+            fi
+          else
+            HOST_EFETIVO="nucleo.exemplo"
+          fi
+
+          BN="${INPUT_BN:-${GITHUB_RUN_NUMBER}}"
+          if ! [[ "$BN" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERRO: build_number inválido (exige inteiro positivo): $BN" >&2
+            exit 1
+          fi
+          VN="$(node -p "require('./mobile/package.json').version")"
+
+          {
+            echo "modo=$MODO"
+            echo "host=$HOST_EFETIVO"
+            echo "build_number=$BN"
+            echo "version_name=$VN"
+          } >> "$GITHUB_OUTPUT"
+          echo "Modo iOS selecionado: $MODO (version=$VN, build=$BN)"
+
+      - name: Empacotar ativos locais da UI e conferir CSP/orçamento C-33
+        run: node mobile/scripts/empacotar-web.mjs
+
+      - name: Rodar suíte mobile-testes e portão de higiene P10/P14
+        run: |
+          set -euo pipefail
+          node --test mobile-testes/*.test.mjs
+          node scripts/gate-p10.mjs --json
+
+      - name: Conferir Xcode 26, resolver SPM e rodar testes Swift (Nivel3ContratoTests)
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          cd mobile/ios/App
+          swift package resolve
+          swift test
+
+      - name: Instalar Capacitor e preparar projeto Xcode iOS
+        run: |
+          set -euo pipefail
+          cd mobile
+          npm ci --ignore-scripts
+          if [ ! -d ios/App/App.xcodeproj ]; then
+            echo "Projeto Xcode iOS ausente; gerando casca Capacitor 8 SPM e reaplicando arquivos endurecidos."
+            mkdir -p "$RUNNER_TEMP/ios-hardened"
+            cp -a ios/. "$RUNNER_TEMP/ios-hardened/"
+            rm -rf ios
+            npx cap add ios
+            cp -a "$RUNNER_TEMP/ios-hardened/." ios/
+          fi
+          for arq in ios/App/Package.swift ios/App/ExportOptions.plist ios/App/App/Orquestrador.entitlements ios/App/App/OrquestradorBridgePlugin.swift; do
+            if [ ! -f "$arq" ]; then
+              echo "ERRO CM-44: artefato nativo iOS obrigatório ausente: mobile/$arq" >&2
+              exit 1
+            fi
+          done
+          npx cap sync ios
+
+      - name: Aplicar host da instalação em Associated Domains (Orquestrador.entitlements)
+        if: steps.cfg.outputs.host != 'nucleo.exemplo'
+        env:
+          HOST_INSTALACAO: ${{ steps.cfg.outputs.host }}
+        run: |
+          set -euo pipefail
+          ENTITLEMENTS="mobile/ios/App/App/Orquestrador.entitlements"
+          /usr/libexec/PlistBuddy -c "Set :com.apple.developer.associated-domains:0 applinks:${HOST_INSTALACAO}" "$ENTITLEMENTS"
+          if grep -q "applinks:nucleo.exemplo" "$ENTITLEMENTS"; then
+            echo "ERRO Sec-W6: placeholder applinks:nucleo.exemplo ainda presente em $ENTITLEMENTS" >&2
+            exit 1
+          fi
+          grep -q "applinks:${HOST_INSTALACAO}" "$ENTITLEMENTS"
+
+      - name: Compilar verificação iOS sem assinatura nem upload (archive sem code sign)
+        if: steps.cfg.outputs.modo == 'verificacao_sem_upload'
+        env:
+          VERSAO_APP: ${{ steps.cfg.outputs.version_name }}
+          BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          XCODE_FLAGS=()
+          if [ -d mobile/ios/App/App.xcworkspace ]; then
+            XCODE_FLAGS=(-workspace mobile/ios/App/App.xcworkspace)
+          else
+            XCODE_FLAGS=(-project mobile/ios/App/App.xcodeproj)
+          fi
+          xcodebuild "${XCODE_FLAGS[@]}" \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/CorpPane.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$VERSAO_APP" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            archive
+          APP_BUNDLE="$RUNNER_TEMP/CorpPane.xcarchive/Products/Applications/App.app"
+          test -d "$APP_BUNDLE"
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" "$APP_BUNDLE/Info.plist" 2>/dev/null | grep -qi "true"; then
+            echo "ERRO Sec-W7: NSAllowsArbitraryLoads não pode ser true em release" >&2
+            exit 1
+          fi
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP_BUNDLE/Info.plist" >/dev/null 2>&1; then
+            echo "ERRO Sec-W6: CFBundleURLTypes com esquema próprio é proibido" >&2
+            exit 1
+          fi
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/corppane-ios-verificacao.xcarchive.tar.gz" CorpPane.xcarchive
+          shasum -a 256 "$RUNNER_TEMP/corppane-ios-verificacao.xcarchive.tar.gz" > "$RUNNER_TEMP/corppane-ios-verificacao.xcarchive.tar.gz.sha256"
+
+      - name: Publicar artefato de verificação iOS sem assinatura
+        if: steps.cfg.outputs.modo == 'verificacao_sem_upload'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-ios-verificacao-xcarchive
+          path: |
+            ${{ runner.temp }}/corppane-ios-verificacao.xcarchive.tar.gz
+            ${{ runner.temp }}/corppane-ios-verificacao.xcarchive.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Instalar certificado de assinatura e perfil em Keychain efêmero
+        if: steps.cfg.outputs.modo == 'ipa_assinado_sem_upload' || steps.cfg.outputs.modo == 'testflight_internal'
+        env:
+          IOS_SIGNING_CERT_P12_B64: ${{ secrets.IOS_SIGNING_CERT_P12_B64 }}
+          IOS_SIGNING_CERT_PASSWORD: ${{ secrets.IOS_SIGNING_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_B64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/orq-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "$IOS_SIGNING_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$IOS_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PATH="$HOME/Library/MobileDevice/Provisioning Profiles/orq.mobileprovision"
+          echo "$IOS_PROVISIONING_PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")"
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          /usr/libexec/PlistBuddy -c "Delete :teamID" mobile/ios/App/ExportOptions.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :teamID string ${TEAM_ID}" mobile/ios/App/ExportOptions.plist
+          /usr/libexec/PlistBuddy -c "Delete :provisioningProfiles" mobile/ios/App/ExportOptions.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles dict" mobile/ios/App/ExportOptions.plist
+          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:com.orquestrador.mobile string ${PROFILE_UUID}" mobile/ios/App/ExportOptions.plist
+          rm -f "$RUNNER_TEMP/profile.plist"
+
+      - name: Compilar e verificar arquivo assinado Release (.xcarchive / .ipa)
+        if: steps.cfg.outputs.modo == 'ipa_assinado_sem_upload' || steps.cfg.outputs.modo == 'testflight_internal'
+        env:
+          VERSAO_APP: ${{ steps.cfg.outputs.version_name }}
+          BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          XCODE_FLAGS=()
+          if [ -d mobile/ios/App/App.xcworkspace ]; then
+            XCODE_FLAGS=(-workspace mobile/ios/App/App.xcworkspace)
+          else
+            XCODE_FLAGS=(-project mobile/ios/App/App.xcodeproj)
+          fi
+          xcodebuild "${XCODE_FLAGS[@]}" \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/Orquestrador.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            MARKETING_VERSION="$VERSAO_APP" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            archive
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Orquestrador.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist mobile/ios/App/ExportOptions.plist
+
+          APP_BUNDLE="$RUNNER_TEMP/Orquestrador.xcarchive/Products/Applications/App.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" "$APP_BUNDLE/Info.plist" 2>/dev/null | grep -qi "true"; then
+            echo "ERRO Sec-W7: NSAllowsArbitraryLoads não pode ser true em release" >&2
+            exit 1
+          fi
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP_BUNDLE/Info.plist" >/dev/null 2>&1; then
+            echo "ERRO Sec-W6: CFBundleURLTypes com esquema próprio é proibido" >&2
+            exit 1
+          fi
+          IPA_FILE="$(find "$RUNNER_TEMP/export" -maxdepth 1 -name '*.ipa' | head -n 1)"
+          test -f "$IPA_FILE"
+          shasum -a 256 "$IPA_FILE" > "${IPA_FILE}.sha256"
+
+      - name: Publicar artefato IPA assinado
+        if: steps.cfg.outputs.modo == 'ipa_assinado_sem_upload' || steps.cfg.outputs.modo == 'testflight_internal'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-ios-signed-ipa
+          path: |
+            ${{ runner.temp }}/export/*.ipa
+            ${{ runner.temp }}/export/*.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enviar para TestFlight Internal Testing
+        if: steps.cfg.outputs.modo == 'testflight_internal'
+        env:
+          IOS_APPSTORE_KEY_P8: ${{ secrets.IOS_APPSTORE_KEY_P8 }}
+          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+          IOS_APPSTORE_ISSUER_ID: ${{ secrets.IOS_APPSTORE_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          IPA_FILE="$(find "$RUNNER_TEMP/export" -maxdepth 1 -name '*.ipa' | head -n 1)"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf "%s" "$IOS_APPSTORE_KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+          xcrun altool --upload-app \
+            -f "$IPA_FILE" \
+            -t ios \
+            --apiKey "$IOS_APPSTORE_KEY_ID" \
+            --apiIssuer "$IOS_APPSTORE_ISSUER_ID"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID}.p8"
+
+      - name: Limpar Keychain, perfil e chave efêmera
+        if: always()
+        env:
+          IOS_APPSTORE_KEY_ID: ${{ secrets.IOS_APPSTORE_KEY_ID }}
+        run: |
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${IOS_APPSTORE_KEY_ID:-}.p8" 2>/dev/null || true
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null || true
+          security delete-keychain "$RUNNER_TEMP/orq-signing.keychain-db" 2>/dev/null || true

@@ -376,6 +376,33 @@ test('Sec-W6 / CM-44 / CM-45 / achado #15: well-known e workflows CI com npm ci,
   assert.match(ciAndroid, /exit 1/);
   assert.match(ciAndroid, /jarsigner -verify/);
   assert.match(ciAndroid, /android:targetSdkVersion="36"/);
+
+  // Artefatos nativos auxiliares e paridade X-Nucleo-Acao
+  assert.equal(existsSync(resolve(RAIZ, 'mobile/ios/App/ExportOptions.plist')), true);
+  assert.equal(existsSync(resolve(RAIZ, 'mobile/android/app/proguard-rules.pro')), true);
+  assert.equal(existsSync(resolve(RAIZ, 'mobile/android/app/src/main/res/values/styles.xml')), true);
+  const bridgeSwift = ler('mobile/ios/App/App/OrquestradorBridgePlugin.swift');
+  const ocorrenciasAcaoSwift = [...bridgeSwift.matchAll(/forHTTPHeaderField:\s*"X-Nucleo-Acao"/g)];
+  assert.ok(ocorrenciasAcaoSwift.length >= 4, 'iOS deve enviar X-Nucleo-Acao: 1 em api.chamar, abrirAppIsolado e sair');
+
+  // Workflows raiz expostos em .github/workflows/
+  const wfAndroid = ler('.github/workflows/mobile-android.yml');
+  const wfIos = ler('.github/workflows/mobile-ios.yml');
+  for (const modo of ['apk_debug', 'apk_release_unsigned', 'aab_play_internal']) {
+    assert.ok(wfAndroid.includes(modo), `mobile-android.yml deve suportar modo ${modo}`);
+  }
+  assert.match(wfAndroid, /mobile-v\*/);
+  assert.match(wfAndroid, /upload-artifact@/);
+  assert.match(wfAndroid, /ORQ_ANDROID_ALLOW_UNSIGNED_APK/);
+  assert.match(wfAndroid, /r0adkll\/upload-google-play@v1/);
+
+  for (const modo of ['verificacao_sem_upload', 'ipa_assinado_sem_upload', 'testflight_internal']) {
+    assert.ok(wfIos.includes(modo), `mobile-ios.yml deve suportar modo ${modo}`);
+  }
+  assert.match(wfIos, /mobile-v\*/);
+  assert.match(wfIos, /upload-artifact@/);
+  assert.match(wfIos, /CODE_SIGNING_ALLOWED=NO/);
+  assert.match(wfIos, /xcrun altool --upload-app/);
 });
 
 test('P10 / P14 / higiene: zero violações de REGRAS_HIGIENE e zero domínios privados em mobile/ e mobile-testes/', () => {

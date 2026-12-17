@@ -1497,6 +1497,10 @@ public class OrquestradorBridgePlugin: CAPPlugin, CAPBridgedPlugin, @unchecked S
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         req.setValue(assinarProvaDpop(htm: metodoHttp, htu: url.absoluteString, tokenVinculado: bearer), forHTTPHeaderField: "DPoP")
+        // Anti-CSRF em camada (Onda 3): toda mutação manda `X-Nucleo-Acao: 1`, como o Android e o portal.
+        if metodoHttp != "GET" && metodoHttp != "HEAD" {
+            req.setValue("1", forHTTPHeaderField: "X-Nucleo-Acao")
+        }
         if let ik = args["idempotency_key"] as? String, !ik.isEmpty {
             req.setValue(ik, forHTTPHeaderField: "Idempotency-Key")
         }
@@ -1853,6 +1857,8 @@ public class OrquestradorBridgePlugin: CAPPlugin, CAPBridgedPlugin, @unchecked S
                 reqPush.httpMethod = "DELETE"
                 reqPush.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
                 reqPush.setValue(assinarProvaDpop(htm: "DELETE", htu: urlPush.absoluteString, tokenVinculado: bearer), forHTTPHeaderField: "DPoP")
+                reqPush.setValue("1", forHTTPHeaderField: "X-Nucleo-Acao")
+                reqPush.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
                 _ = try? await sessaoRede.data(for: reqPush)
             }
             if let urlSair = URL(string: "https://\(host)/api/v1/aparelhos/sair") {
@@ -1860,6 +1866,7 @@ public class OrquestradorBridgePlugin: CAPPlugin, CAPBridgedPlugin, @unchecked S
                 reqSair.httpMethod = "POST"
                 reqSair.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
                 reqSair.setValue(assinarProvaDpop(htm: "POST", htu: urlSair.absoluteString, tokenVinculado: bearer), forHTTPHeaderField: "DPoP")
+                reqSair.setValue("1", forHTTPHeaderField: "X-Nucleo-Acao")
                 _ = try? await sessaoRede.data(for: reqSair)
             }
         }

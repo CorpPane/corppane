@@ -165,15 +165,17 @@ test('W-120.3 / CM-49 / achado #16: empacotarWeb rejeita todos os sinks proibido
     }
   }
 
-  // Symlink proibido
+  // Symlink proibido (usa junction no Windows para não exigir privilégio de administrador)
   const origSym = criarDirTemp('sym');
   const destSym = criarDirTemp('symd');
+  const alvoSym = criarDirTemp('sym-alvo');
   try {
     cpSync(ORIGEM_WEB_PADRAO, origSym, { recursive: true });
-    symlinkSync('/etc/hosts', join(origSym, 'link-proibido.txt'));
+    symlinkSync(alvoSym, join(origSym, 'link-proibido'), process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => empacotarWeb({ origem: origSym, destino: destSym }), /Symlink proibido/);
   } finally {
     rmSync(origSym, { recursive: true, force: true });
     rmSync(destSym, { recursive: true, force: true });
+    rmSync(alvoSym, { recursive: true, force: true });
   }
 });

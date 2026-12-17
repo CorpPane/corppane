@@ -1,0 +1,315 @@
+name: Mobile Android — APK & Google Play Internal (CM-44 / CM-45)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/**"
+      - "mobile-testes/**"
+      - "crates/servico/web/**"
+      - ".github/workflows/mobile-android.yml"
+    tags:
+      - "mobile-v*"
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "mobile-testes/**"
+      - "crates/servico/web/**"
+      - ".github/workflows/mobile-android.yml"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Modo de build Android"
+        required: true
+        type: choice
+        default: apk_debug
+        options:
+          - apk_debug
+          - apk_release_unsigned
+          - aab_play_internal
+      host_instalacao:
+        description: "Host HTTPS do núcleo para Android App Links (obrigatório em aab_play_internal)"
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Version code crescente do Android (padrão: github.run_number)"
+        required: false
+        type: string
+        default: ""
+      version_name:
+        description: "Version name SemVer (padrão: versão de mobile/package.json)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  android-build:
+    name: Build Android (targetSdk 36)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Configurar JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Resolver modo efetivo e validar assinatura/host (CM-44.2)
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_MODO: ${{ inputs.modo }}
+          INPUT_HOST: ${{ inputs.host_instalacao }}
+          VAR_HOST: ${{ vars.HOST_INSTALACAO }}
+          INPUT_VC: ${{ inputs.version_code }}
+          INPUT_VN: ${{ inputs.version_name }}
+          ORQ_ANDROID_KEYSTORE_B64: ${{ secrets.ORQ_ANDROID_KEYSTORE_B64 }}
+          ORQ_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORQ_ANDROID_KEYSTORE_PASSWORD }}
+          ORQ_ANDROID_KEY_ALIAS: ${{ secrets.ORQ_ANDROID_KEY_ALIAS }}
+          ORQ_ANDROID_KEY_PASSWORD: ${{ secrets.ORQ_ANDROID_KEY_PASSWORD }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          HOST_EFETIVO="${INPUT_HOST:-${VAR_HOST:-}}"
+          TEM_SEGREDOS=1
+          FALTANDO=()
+          for v in ORQ_ANDROID_KEYSTORE_B64 ORQ_ANDROID_KEYSTORE_PASSWORD ORQ_ANDROID_KEY_ALIAS ORQ_ANDROID_KEY_PASSWORD GOOGLE_PLAY_SERVICE_ACCOUNT_JSON; do
+            if [ -z "${!v:-}" ]; then
+              TEM_SEGREDOS=0
+              FALTANDO+=("$v")
+            fi
+          done
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODO="$INPUT_MODO"
+          elif [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/mobile-v* ]]; then
+            if [ "$TEM_SEGREDOS" = "1" ] && [ -n "$HOST_EFETIVO" ]; then
+              MODO="aab_play_internal"
+            else
+              MODO="apk_debug"
+              echo "::notice::Tag mobile-v* sem todos os segredos/HOST_INSTALACAO (${FALTANDO[*]:-HOST_INSTALACAO}); gerando apk_debug como artefato sem upload."
+            fi
+          else
+            MODO="apk_debug"
+          fi
+
+          if [ "$MODO" = "aab_play_internal" ]; then
+            if [ "$TEM_SEGREDOS" = "0" ]; then
+              echo "ERRO CM-44.2: segredo(s) obrigatório(s) ausente(s) para aab_play_internal: ${FALTANDO[*]}" >&2
+              exit 1
+            fi
+            if [ -z "$HOST_EFETIVO" ]; then
+              echo "ERRO Sec-W6: host_instalacao / vars.HOST_INSTALACAO obrigatório para aab_play_internal." >&2
+              exit 1
+            fi
+            if ! [[ "$HOST_EFETIVO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || [ "$HOST_EFETIVO" = "nucleo.exemplo" ]; then
+              echo "ERRO Sec-W6: HOST_INSTALACAO inválido ou placeholder: $HOST_EFETIVO" >&2
+              exit 1
+            fi
+          elif [ -n "$HOST_EFETIVO" ]; then
+            if ! [[ "$HOST_EFETIVO" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+              echo "ERRO Sec-W6: HOST_INSTALACAO inválido: $HOST_EFETIVO" >&2
+              exit 1
+            fi
+          else
+            HOST_EFETIVO="nucleo.exemplo"
+          fi
+
+          VC="${INPUT_VC:-${GITHUB_RUN_NUMBER}}"
+          if ! [[ "$VC" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERRO: version_code inválido (exige inteiro positivo): $VC" >&2
+            exit 1
+          fi
+          VN="${INPUT_VN:-$(node -p "require('./mobile/package.json').version")}"
+
+          {
+            echo "modo=$MODO"
+            echo "host=$HOST_EFETIVO"
+            echo "version_code=$VC"
+            echo "version_name=$VN"
+          } >> "$GITHUB_OUTPUT"
+          echo "Modo Android selecionado: $MODO (versionCode=$VC, versionName=$VN)"
+
+      - name: Empacotar ativos locais da UI e conferir CSP/orçamento C-33
+        run: node mobile/scripts/empacotar-web.mjs
+
+      - name: Rodar suíte mobile-testes e portão de higiene P10/P14
+        run: |
+          set -euo pipefail
+          node --test mobile-testes/*.test.mjs
+          node scripts/gate-p10.mjs --json
+
+      - name: Instalar Capacitor e preparar projeto Gradle Android
+        run: |
+          set -euo pipefail
+          cd mobile
+          npm ci --ignore-scripts
+          if [ ! -f android/gradlew ] || [ ! -f android/settings.gradle ]; then
+            echo "Base Gradle Android ausente; gerando casca Capacitor 8 e reaplicando arquivos endurecidos."
+            mkdir -p "$RUNNER_TEMP/android-hardened"
+            cp -a android/. "$RUNNER_TEMP/android-hardened/"
+            rm -rf android
+            npx cap add android
+            cp -a "$RUNNER_TEMP/android-hardened/." android/
+          fi
+          for arq in android/gradlew android/app/build.gradle android/app/proguard-rules.pro android/app/src/main/AndroidManifest.xml android/app/src/main/java/com/orquestrador/mobile/OrquestradorBridgePlugin.kt; do
+            if [ ! -f "$arq" ]; then
+              echo "ERRO CM-44: artefato nativo Android obrigatório ausente: mobile/$arq" >&2
+              exit 1
+            fi
+          done
+          chmod +x android/gradlew
+          npx cap sync android
+
+      - name: Instalar Android SDK Platform 36 (targetSdk 36)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Cache Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/android/app/build.gradle') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Compilar APK Debug (instalável sem segredos)
+        if: steps.cfg.outputs.modo == 'apk_debug'
+        env:
+          ORQ_MOBILE_HOST: ${{ steps.cfg.outputs.host }}
+          ORQ_ANDROID_VERSION_CODE: ${{ steps.cfg.outputs.version_code }}
+          ORQ_ANDROID_VERSION_NAME: ${{ steps.cfg.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          cd mobile/android
+          ./gradlew clean testDebugUnitTest assembleDebug --no-daemon
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          sha256sum "$APK" > "${APK}.sha256"
+
+      - name: Publicar artefato APK Debug
+        if: steps.cfg.outputs.modo == 'apk_debug'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-android-debug-apk
+          path: |
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Compilar APK Release sem assinatura e validar manifesto
+        if: steps.cfg.outputs.modo == 'apk_release_unsigned'
+        env:
+          ORQ_MOBILE_HOST: ${{ steps.cfg.outputs.host }}
+          ORQ_ANDROID_VERSION_CODE: ${{ steps.cfg.outputs.version_code }}
+          ORQ_ANDROID_VERSION_NAME: ${{ steps.cfg.outputs.version_name }}
+          ORQ_ANDROID_ALLOW_UNSIGNED_APK: "1"
+        run: |
+          set -euo pipefail
+          cd mobile/android
+          ./gradlew clean testReleaseUnitTest assembleRelease --no-daemon
+          APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$APK"
+          sha256sum "$APK" > "${APK}.sha256"
+          MERGED_MANIFEST="app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+          grep -q 'android:usesCleartextTraffic="false"' "$MERGED_MANIFEST"
+          grep -q 'android:allowBackup="false"' "$MERGED_MANIFEST"
+          grep -q 'android:targetSdkVersion="36"' "$MERGED_MANIFEST"
+          if grep -q 'android:debuggable="true"' "$MERGED_MANIFEST"; then
+            echo "ERRO Sec-W7: build release não pode ter debuggable=true" >&2
+            exit 1
+          fi
+
+      - name: Publicar artefato APK Release sem assinatura
+        if: steps.cfg.outputs.modo == 'apk_release_unsigned'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-android-release-unsigned-apk
+          path: |
+            mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+            mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Compilar e verificar AAB assinado Release (targetSdk 36)
+        if: steps.cfg.outputs.modo == 'aab_play_internal'
+        env:
+          ORQ_ANDROID_KEYSTORE_B64: ${{ secrets.ORQ_ANDROID_KEYSTORE_B64 }}
+          ORQ_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORQ_ANDROID_KEYSTORE_PASSWORD }}
+          ORQ_ANDROID_KEY_ALIAS: ${{ secrets.ORQ_ANDROID_KEY_ALIAS }}
+          ORQ_ANDROID_KEY_PASSWORD: ${{ secrets.ORQ_ANDROID_KEY_PASSWORD }}
+          ORQ_MOBILE_HOST: ${{ steps.cfg.outputs.host }}
+          ORQ_ANDROID_VERSION_CODE: ${{ steps.cfg.outputs.version_code }}
+          ORQ_ANDROID_VERSION_NAME: ${{ steps.cfg.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          export ORQ_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/orq-upload.keystore"
+          echo "$ORQ_ANDROID_KEYSTORE_B64" | base64 --decode > "$ORQ_ANDROID_KEYSTORE_PATH"
+          chmod 600 "$ORQ_ANDROID_KEYSTORE_PATH"
+          cd mobile/android
+          ./gradlew clean testReleaseUnitTest bundleRelease --no-daemon
+          AAB="app/build/outputs/bundle/release/app-release.aab"
+          test -f "$AAB"
+          jarsigner -verify -verbose -strict "$AAB"
+          sha256sum "$AAB" > "${AAB}.sha256"
+          MERGED_MANIFEST="app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+          grep -q 'android:usesCleartextTraffic="false"' "$MERGED_MANIFEST"
+          grep -q 'android:allowBackup="false"' "$MERGED_MANIFEST"
+          grep -q 'android:targetSdkVersion="36"' "$MERGED_MANIFEST"
+          if grep -q 'android:debuggable="true"' "$MERGED_MANIFEST"; then
+            echo "ERRO Sec-W7: build release não pode ter debuggable=true" >&2
+            exit 1
+          fi
+
+      - name: Publicar artefato AAB assinado
+        if: steps.cfg.outputs.modo == 'aab_play_internal'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corppane-android-play-aab
+          path: |
+            mobile/android/app/build/outputs/bundle/release/app-release.aab
+            mobile/android/app/build/outputs/bundle/release/app-release.aab.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publicar no Google Play Internal Testing (track internal)
+        if: steps.cfg.outputs.modo == 'aab_play_internal'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.orquestrador.mobile
+          releaseFiles: mobile/android/app/build/outputs/bundle/release/app-release.aab
+          track: internal
+          status: completed
+
+      - name: Limpar keystore efêmero
+        if: always()
+        run: rm -f "$RUNNER_TEMP/orq-upload.keystore"

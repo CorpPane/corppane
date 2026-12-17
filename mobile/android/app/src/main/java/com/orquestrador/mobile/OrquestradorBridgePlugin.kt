@@ -1075,7 +1075,13 @@ class OrquestradorBridgePlugin : Plugin() {
             val pushId = cofre.getString(CHAVE_PUSH_INSCRICAO_ID, null)
             if (host != null) {
                 if (!pushId.isNullOrEmpty()) {
-                    executarHttpAutenticado("DELETE", host, "/api/v1/push/inscricoes/$pushId", null)
+                    executarHttpAutenticado(
+                        "DELETE",
+                        host,
+                        "/api/v1/push/inscricoes/$pushId",
+                        null,
+                        idempotencyKey = UUID.randomUUID().toString()
+                    )
                 }
                 executarHttpAutenticado("POST", host, "/api/v1/aparelhos/sair", JSONObject())
             }
