@@ -3388,4 +3388,131 @@ describe('Onda 3 UI: F2 (2FA pendente), F3 (Passkey login), N-F01 (R2 URL), N-F0
       globalThis.fetch = fetchOrig;
     }
   });
+
+  test('Chaves: cartão mostra modo e altera uso para processo sem enviar areaAtiva', async () => {
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    const desafios = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const m = (init && init.method) || 'GET';
+      chamadas.push({ metodo: m, url: u, corpo: init && init.body ? JSON.parse(init.body) : null });
+      if (m === 'GET' && u.endsWith('/chaves')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          chaves: [
+            {
+              id: 'chv_gh1',
+              nome: 'GITHUB_TOKEN',
+              escopo: 'pessoal',
+              dono_ou_app_id: 'leo',
+              cofre_id: 'c-leo',
+              tipo_valor: 'secreto_local',
+              tipo: 'api',
+              uso: 'intermediado',
+              alvos: [],
+              sufixo_mascarado: '1234',
+              servico: 'github',
+              finalidade: 'CLI',
+              criado_por: 'leo',
+              criado_em: 100,
+              rotacionado_em: 100,
+              etag: 'e1',
+            },
+            {
+              id: 'chv_proc',
+              nome: 'OUTRO_TOKEN',
+              escopo: 'pessoal',
+              dono_ou_app_id: 'leo',
+              cofre_id: 'c-leo',
+              tipo_valor: 'secreto_local',
+              tipo: 'env',
+              uso: 'processo',
+              alvos: [],
+              sufixo_mascarado: '9999',
+              servico: 'gh',
+              finalidade: '',
+              criado_por: 'leo',
+              criado_em: 100,
+              rotacionado_em: 100,
+              etag: 'e2',
+            },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (m === 'GET' && u.endsWith('/cofres')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          cofres: [{ id: 'c-leo', nome: 'Cofre Leo', provedor: 'local_hkdf', escopo: 'pessoal', dono_pessoa: 'leo', estado: 'ativo' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (m === 'PUT' && u.endsWith('/api/v1/conexoes/chaves/chv_gh1/modelo')) {
+        return new Response(JSON.stringify({ ok: true, id: 'chv_gh1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, pedidos: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      E.limparEstado();
+      E.estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      E.estado.areaAtiva = 'trabalho';
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const { limpar } = await import(jsUrl('dom.js'));
+      const pc = new PainelChaves({
+        aoMudar: () => limpar(raiz, ...pc.render()),
+        obter: async (tipo, ped) => {
+          desafios.push({ tipo, ped });
+          return 'des-modelo-1';
+        },
+      });
+      limpar(raiz, ...pc.render());
+      await assentar();
+      limpar(raiz, ...pc.render());
+
+      const cardGh = raiz.querySelector('[data-chave="GITHUB_TOKEN"]');
+      const cardProc = raiz.querySelector('[data-chave="OUTRO_TOKEN"]');
+      assert.equal(cardGh.querySelector('[data-uso-chave="intermediado"]').textContent, 'Intermediado');
+      assert.equal(cardProc.querySelector('[data-uso-chave="processo"]').textContent, 'Processo');
+
+      cardGh.querySelector('[data-acao="modelo-chave"]').dispatch('click');
+      const sel = document.body.querySelector('[data-campo="modo-chave"]');
+      const aviso = document.body.querySelector('[data-aviso-processo="1"]');
+      assert.equal(sel.value, 'intermediado');
+      assert.equal(aviso.hidden, true);
+      sel.value = 'processo';
+      sel.dispatch('change');
+      assert.equal(aviso.hidden, false);
+
+      document.body.querySelector('[data-acao="dialogo-ok"]').dispatch('click');
+      await assentar();
+
+      assert.equal(desafios.length, 1);
+      assert.equal(desafios[0].tipo, 'titular_reauth');
+      assert.equal(desafios[0].ped.acao_codigo, 'conexoes.chaves.modelo');
+      assert.deepEqual(desafios[0].ped.alvo, {
+        chave_id: 'chv_gh1',
+        tipo: 'env',
+        uso: 'processo',
+        alvos: [],
+        area_id: null,
+      });
+      const put = chamadas.find((x) => x.metodo === 'PUT' && x.url.endsWith('/api/v1/conexoes/chaves/chv_gh1/modelo'));
+      assert.ok(put, 'chamou PUT /modelo');
+      assert.deepEqual(put.corpo, {
+        tipo: 'env',
+        uso: 'processo',
+        alvos: [],
+        area_id: null,
+        desafio_id: 'des-modelo-1',
+      });
+      pc.zerar();
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.fetch = fetchOrig;
+    }
+  });
 });

@@ -111,6 +111,17 @@ describe('login de CLI: tela', () => {
       assert.deepEqual(JSON.parse(post.init.body), { item: 'GITHUB_TOKEN' });
       const admin = blocoGithub({ aoMudar: () => {}, nos: NOS, admin: true });
       assert.equal(comAttr(admin, 'data-acao', 'entrar-github').length, 2);
+      const btChaves = comAttr(sec, 'data-acao', 'abrir-chaves-cofre');
+      assert.equal(btChaves.length, 1);
+      const navs = [];
+      const { ouvir } = await import('../crates/servico/web/ativos/js/estado.js');
+      const offNav = ouvir('navegar', (d) => navs.push(d));
+      try {
+        btChaves[0].dispatch('click');
+        assert.deepEqual(navs, [{ vista: 'conexoes', subvista: 'chaves' }]);
+      } finally {
+        offNav();
+      }
     } finally {
       rest();
       document.body.replaceChildren();

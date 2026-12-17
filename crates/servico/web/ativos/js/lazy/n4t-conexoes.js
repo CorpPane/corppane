@@ -22,6 +22,22 @@ import {
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 /** c5_cofres.rs MOTIVO_COFRE_EXTERNO: a troca é no provedor (501). */
 const MOTIVO_COFRE_EXTERNO = 'Chave de cofre externo: troque o valor no próprio cofre.';
+const MODOS_CHAVE = Object.freeze({
+  intermediado: { tipo: 'api', uso: 'intermediado', rotulo: 'Intermediado — só no servidor (padrão seguro)' },
+  processo: { tipo: 'env', uso: 'processo', rotulo: 'Processo / CLI (orq-chave e login do GitHub)' },
+  senha: { tipo: 'senha', uso: 'intermediado', rotulo: 'Senha de site (só navegador)' },
+});
+const AVISO_MODO_PROCESSO = "Com modo 'processo', o segredo vai ao comando/CLI no nó (ex.: gh auth login ou orq-chave) e um agente com shell consegue ler o valor.";
+const modoAtualChave = (c) => (txt(c && c.uso) === 'processo' ? 'processo' : (txt(c && c.tipo) === 'senha' ? 'senha' : 'intermediado'));
+const rotuloUsoChave = (c) => (txt(c && c.uso) === 'processo' ? 'Processo' : (txt(c && c.tipo) === 'senha' ? 'Senha' : (txt(c && c.tipo) === 'oauth' ? 'OAuth' : 'Intermediado')));
+const normalizarAlvosChave = (alvos) => {
+  const vistos = new Set();
+  for (const a of lista(alvos)) {
+    const t = txt(a);
+    if (t) vistos.add(t);
+  }
+  return [...vistos].sort();
+};
 const souAdminPessoa = () => souAdmin() && souPessoa();
 const CAMINHO_PEDIDOS_CONECTOR = '/api/v1/conexoes/conectores/pedidos';
 /** Ações que o servidor ainda não oferece (c7_conectores.rs ROTAS: sem criar/testar conector nem
@@ -880,6 +896,17 @@ export class PainelChaves {
     const seg = campoSegredo('Valor / segredo');
     const servInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '80', placeholder: 'Ex.: openai, stripe, cloudflare', 'aria-label': 'Serviço (opcional)' });
     const finInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '240', placeholder: 'Uso da chave (opcional)', 'aria-label': 'Finalidade (opcional)' });
+    let modoUso = 'intermediado';
+    const avisoProc = h('p.alerta', { hidden: true, 'data-aviso-processo': '1' }, AVISO_MODO_PROCESSO);
+    const selModo = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modoUso, {
+      'data-campo': 'modo-chave',
+      on: {
+        change: (e) => {
+          modoUso = e.target.value;
+          avisoProc.hidden = modoUso !== 'processo';
+        },
+      },
+    });
     dialogoForm({
       titulo: 'Adicionar chave no cofre',
       rotuloOk: 'Guardar chave',
@@ -888,6 +915,8 @@ export class PainelChaves {
         h('label.rotulo', 'Nome', nomeInp),
         h('label.rotulo', 'Cofre', selCofre),
         seg.el,
+        h('label.rotulo', 'Modo de uso', selModo),
+        avisoProc,
         h('label.rotulo', 'Serviço', servInp),
         h('label.rotulo', 'Finalidade', finInp),
       ],
@@ -910,7 +939,7 @@ export class PainelChaves {
         const valor = seg.lerEZerar();
         const servico = servInp.value.trim();
         const finalidade = finInp.value.trim();
-        await mudar('POST', '/api/v1/conexoes/chaves', {
+        const criado = await mudar('POST', '/api/v1/conexoes/chaves', {
           nome,
           escopo,
           cofre_id: txt(alvoCofre.id),
@@ -920,7 +949,30 @@ export class PainelChaves {
           ...(finalidade ? { finalidade } : {}),
           desafio_id: desafio,
         });
-        avisar(`${nome} guardada no cofre.`);
+        const novaId = txt(criado && criado.dados && ((criado.dados.chave && criado.dados.chave.id) || criado.dados.id));
+        let avisoModo = null;
+        if (modoUso !== 'intermediado' && novaId) {
+          const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
+          const alvoModelo = { chave_id: novaId, tipo: spec.tipo, uso: spec.uso, alvos: [], area_id: null };
+          try {
+            const desafioModelo = await desafioCofre(escopo, 'conexoes.chaves.modelo', alvoModelo, this.obter);
+            if (!desafioModelo) {
+              avisoModo = [`${nome} guardada em modo intermediado. Use "Modo de uso" no cartão para ajustar.`, true];
+            } else {
+              await mudar('PUT', `/api/v1/conexoes/chaves/${enc(novaId)}/modelo`, {
+                tipo: spec.tipo,
+                uso: spec.uso,
+                alvos: [],
+                area_id: null,
+                desafio_id: desafioModelo,
+              });
+            }
+          } catch {
+            avisoModo = [`${nome} guardada em modo intermediado; ajuste depois em "Modo de uso".`, true];
+          }
+        }
+        if (avisoModo) avisar(avisoModo[0], avisoModo[1]);
+        else avisar(modoUso === 'processo' ? `${nome} guardada no cofre em modo processo.` : `${nome} guardada no cofre.`);
         this.rec.carregar(true);
       },
     });
@@ -984,11 +1036,13 @@ export class PainelChaves {
       : 'Quem usa esta chave para de conseguir usá-la na hora.';
     return h('article.cartao.orq-card.n4t-chave', { 'data-chave': nome, 'data-destaque': this.destaque === nome ? '1' : undefined },
       h('div.orq-card-cab', h('strong.mono', seguro(nome)), h('span.mono.apoio', txt(c.sufixo_mascarado, '••••')),
+        h('span.selo', { 'data-uso-chave': txt(c.uso) || 'intermediado' }, rotuloUsoChave(c)),
         h('span.selo', { 'data-cofre-chave': txt(c.cofre_id) }, cofre ? seguro(cofre.nome) : 'Cofre não listado')),
       venceLogo ? h('p.alerta', { 'data-vence': '1' }, expira * 1000 < Date.now() ? 'Venceu em ' : 'Vence em ', quando(expira), '.') : null,
       h('div.orq-card-meta', temAgentes ? pilhaAgentes(agentes) : null, h('span', 'Trocada em ', quando(c.rotacionado_em))),
       souPessoa() ? h('div.acoes',
         this.botaoTrocar(c),
+        this.botaoModelo(c),
         temAgentes ? botao('Onde é usada', { classe: 'pequeno', 'data-acao': 'onde-chave' }, () => this.onde(c)) : null,
         this.botaoMover(c, cofres),
         botao('Copiar nome', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-nome-chave' }, () => copiarTexto(nome, avisar)),
@@ -1005,6 +1059,57 @@ export class PainelChaves {
         }),
       ) : null,
     );
+  }
+
+  /** Alterar o modo de uso da chave (`PUT /conexoes/chaves/{id}/modelo`): dono na pessoal, Nível 3 nas demais. */
+  botaoModelo(c) {
+    if (!souPessoa()) return null;
+    if (txt(c.escopo) !== 'pessoal' && !souAdminPessoa()) return null;
+    if (txt(c.tipo) === 'oauth') return null;
+    return botao('Modo de uso', { classe: 'pequeno', 'data-acao': 'modelo-chave' }, () => this.editarModelo(c));
+  }
+
+  editarModelo(c) {
+    const id = txt(c.id);
+    const nome = txt(c.nome);
+    if (!id) { avisar('Esta chave veio sem id; recarregue a lista.', true); return; }
+    let modo = modoAtualChave(c);
+    const avisoProc = h('p.alerta', { hidden: modo !== 'processo', 'data-aviso-processo': '1' }, AVISO_MODO_PROCESSO);
+    const sel = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modo, {
+      'data-campo': 'modo-chave',
+      on: {
+        change: (e) => {
+          modo = e.target.value;
+          avisoProc.hidden = modo !== 'processo';
+        },
+      },
+    });
+    dialogoForm({
+      titulo: `Modo de uso · ${nome}`,
+      rotuloOk: 'Aplicar modo',
+      corpo: [
+        h('p.apoio', 'Define se a chave fica só no servidor ou se pode ser entregue a comandos/CLIs autorizados nos nós.'),
+        h('label.rotulo', 'Modo de uso', sel),
+        avisoProc,
+      ],
+      enviar: async () => {
+        const spec = MODOS_CHAVE[modo] || MODOS_CHAVE.intermediado;
+        const alvos = normalizarAlvosChave(c.alvos);
+        const areaId = txt(c.area_id) || null;
+        const alvo = { chave_id: id, tipo: spec.tipo, uso: spec.uso, alvos, area_id: areaId };
+        const desafio = await desafioCofre(txt(c.escopo), 'conexoes.chaves.modelo', alvo, this.obter);
+        if (!desafio) return false;
+        await mudar('PUT', `/api/v1/conexoes/chaves/${enc(id)}/modelo`, {
+          tipo: spec.tipo,
+          uso: spec.uso,
+          alvos,
+          area_id: areaId,
+          desafio_id: desafio,
+        });
+        avisar(`${nome}: modo atualizado para ${modo === 'processo' ? 'processo' : spec.tipo}.`);
+        this.rec.carregar(true);
+      },
+    });
   }
 
   /** Sem destino possível (só um cofre, ou membro sem outro cofre pessoal), o botão nem aparece. */

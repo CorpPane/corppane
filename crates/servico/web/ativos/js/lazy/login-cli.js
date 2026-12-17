@@ -215,7 +215,9 @@ export function blocoGithub({ aoMudar, nos = nosVistos || estado.nos, admin = fa
       h('li', 'No GitHub, crie um token: clássico com os escopos repo e read:org, ou de granularidade fina com acesso aos repositórios.'),
       h('li', 'Grave o token no cofre (Conexões › Chaves) com uso "processo" e liberado para ti. Não cole o token no chat.'),
       h('li', 'Clique em entrar na máquina: o servidor abre o item, o nó entra com gh auth login pela entrada padrão e liga o git (gh auth setup-git).')),
-    h('label.rotulo', 'Nome do item no cofre', campo),
+    h('div.acoes',
+      h('label.rotulo', 'Nome do item no cofre', campo),
+      botao('Abrir Conexões › Chaves', { classe: 'pequeno', 'data-acao': 'abrir-chaves-cofre' }, () => emitir('navegar', { vista: 'conexoes', subvista: 'chaves' }))),
     lista.length
       ? tabela('GitHub por máquina', ['Máquina', 'Estado', 'Conta', ''], linhas)
       : h('p.apoio', 'Nenhuma máquina ao teu alcance.'));

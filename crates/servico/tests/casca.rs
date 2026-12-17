@@ -3307,7 +3307,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/login-cli.js",
-        "94771e483d1c8afc6f42a6c35e47eadda5378a13284a72e8306dbf3e06f80497",
+        "4f463ba0400a9f6c190cc96ad30dfd24e05c4bba3cd859f12c5bc74bbc096785",
     ),
     (
         "ativos/js/lazy/login-dois-passos.js",
@@ -3463,7 +3463,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "1ad185dc41d9f93c689add38db46424bed137124597953ebec47b14b952a01c3",
+        "31095e1af5d0e5e5e51671f708cd60f78cf7b86a40ddd7c6c6758b7bf5b15683",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",

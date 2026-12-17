@@ -3182,6 +3182,11 @@ pub struct ChaveMetadados {
     pub dono_ou_app_id: String,
     pub cofre_id: String,
     pub tipo_valor: TipoValorChave,
+    pub tipo: TipoItemCofre,
+    pub uso: UsoItemCofre,
+    pub alvos: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_id: Option<String>,
     pub sufixo_mascarado: String,
     pub servico: String,
     pub finalidade: String,
@@ -3576,8 +3581,8 @@ async fn ler_chave_meta_na_conexao(
     chave_id: &str,
 ) -> Result<ChaveMetadados, ErroC5> {
     let linha: Option<LinhaChaveMetadados> = sqlx::query_as(
-        "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, \
-                sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
+        "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, alvos_json, \
+                area_id, sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
                 criado_em, rotacionado_em, etag \
            FROM chaves_cofre \
           WHERE id = ?1",
@@ -4889,6 +4894,10 @@ struct LinhaChaveMetadados {
     dono_ou_app_id: String,
     cofre_id: String,
     tipo_valor: String,
+    tipo: String,
+    uso: String,
+    alvos_json: String,
+    area_id: Option<String>,
     sufixo_mascarado: String,
     servico: String,
     finalidade: String,
@@ -4905,6 +4914,10 @@ impl_from_row_sqlite!(LinhaChaveMetadados {
     dono_ou_app_id,
     cofre_id,
     tipo_valor,
+    tipo,
+    uso,
+    alvos_json,
+    area_id,
     sufixo_mascarado,
     servico,
     finalidade,
@@ -4924,6 +4937,10 @@ impl LinhaChaveMetadados {
             dono_ou_app_id: self.dono_ou_app_id,
             cofre_id: self.cofre_id,
             tipo_valor: TipoValorChave::parsear(&self.tipo_valor)?,
+            tipo: TipoItemCofre::parsear(&self.tipo)?,
+            uso: UsoItemCofre::parsear(&self.uso)?,
+            alvos: serde_json::from_str::<Vec<String>>(&self.alvos_json).unwrap_or_default(),
+            area_id: self.area_id,
             sufixo_mascarado: self.sufixo_mascarado,
             servico: self.servico,
             finalidade: self.finalidade,
@@ -11569,9 +11586,9 @@ impl RepositorioC5 {
 
         let removida = tx_imediata!(&self.pool_nucleo, "remover_chave_cofre", async |conn| {
             let linha: Option<LinhaChaveMetadados> = sqlx::query_as(
-                "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, \
-                            sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
-                            criado_em, rotacionado_em, etag \
+                "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
+                            alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
+                            criado_por, criado_em, rotacionado_em, etag \
                        FROM chaves_cofre \
                       WHERE id = ?1",
             )
@@ -11756,6 +11773,10 @@ impl RepositorioC5 {
                 dono_ou_app_id,
                 cofre_id: pedido.cofre_id.clone(),
                 tipo_valor,
+                tipo: TipoItemCofre::Api,
+                uso: UsoItemCofre::Intermediado,
+                alvos: Vec::new(),
+                area_id: None,
                 sufixo_mascarado,
                 servico: pedido.servico.clone(),
                 finalidade: pedido.finalidade.clone(),
@@ -12060,8 +12081,9 @@ impl RepositorioC5 {
 
         let linhas: Vec<LinhaChaveMetadados> = if eh_admin {
             sqlx::query_as(
-                "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, sufixo_mascarado, \
-                        servico, finalidade, expira_em, criado_por, criado_em, rotacionado_em, etag \
+                "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
+                        alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
+                        criado_por, criado_em, rotacionado_em, etag \
                    FROM chaves_cofre \
                   WHERE (escopo = 'pessoal' AND dono_ou_app_id = ?1) \
                      OR escopo IN ('restrito', 'time', 'app') \
@@ -12074,8 +12096,9 @@ impl RepositorioC5 {
         } else {
             sqlx::query_as(
                 "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.cofre_id, k.tipo_valor, \
-                        k.sufixo_mascarado, k.servico, k.finalidade, k.expira_em, k.criado_por, \
-                        k.criado_em, k.rotacionado_em, k.etag \
+                        k.tipo, k.uso, k.alvos_json, k.area_id, k.sufixo_mascarado, k.servico, \
+                        k.finalidade, k.expira_em, k.criado_por, k.criado_em, k.rotacionado_em, \
+                        k.etag \
                    FROM chaves_cofre k \
                   WHERE (k.escopo = 'pessoal' AND lower(k.dono_ou_app_id) = lower(?1)) \
                      OR (k.escopo = 'time' AND ( \
@@ -12761,9 +12784,9 @@ impl RepositorioC5 {
                 };
 
                 let linha_chave: LinhaChaveMetadados = match sqlx::query_as(
-                    "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, \
-                            sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
-                            criado_em, rotacionado_em, etag \
+                    "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
+                            alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
+                            criado_por, criado_em, rotacionado_em, etag \
                        FROM chaves_cofre \
                       WHERE id = ?1",
                 )
