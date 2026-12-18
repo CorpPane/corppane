@@ -1856,6 +1856,10 @@ mod testes {
         let e = t.entrada("deepseek", "0.0.1").expect("deepseek");
         for (modelo, grupo) in [
             ("lyber:kimi-k31-pro-abliterated", "lyber"),
+            ("lyber:cyberseek-1214", "lyber"),
+            ("lyber:deepseek-v4.1-flash-1214-abliterated", "lyber"),
+            ("lyber:ergo-abliterated", "lyber"),
+            ("lyber:qwen4-35b-a3b-abliterated", "lyber"),
             ("lyber:deepseek-v4.1-flash-1017-abliterated", "lyber"),
             ("lyber:hy4-abliterated", "lyber"),
             ("deepseek-official:deepseek-v4-flash", "deepseek"),

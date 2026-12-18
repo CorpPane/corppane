@@ -4,7 +4,11 @@
 # O motor sobe `dsh --profile acp` achando `dsh` pelo PATH do agente. Este arquivo é esse `dsh`:
 #   1. usa o Node da instalação (`<pasta>/node/bin/node`) ou, sem ele, o `node` do PATH. O pacote
 #      pede Node 24.22.3+ (0.3.x), e o Node do sistema pode ser mais velho;
-#   2. liga a rota do Lyber (`lyber.patch.yml`, nesta pasta) quando abre um perfil;
+#   2. liga a rota do Lyber quando abre um perfil: se `LYBER_API_KEY` e `DSH_HOME` estiverem no
+#      ambiente do perfil e `sync-lyber.mjs` estiver instalado ao lado, sincroniza de forma
+#      fail-open (TTL 15 min, timeout 3 s) os modelos ativos da Lyber para o cache gravável do
+#      perfil (`$DSH_HOME/cache/lyber.patch.yml`), mantendo `<pasta>/lyber.patch.yml` somente-leitura
+#      como base e fallback imediato se offline ou sem chave;
 #   3. não lê nem muda nada do ambiente: pasta do perfil (DSH_HOME), modo de permissão e telemetria
 #      já vêm fixados pela tabela do motor.
 # Instalação (root, uma vez por versão): docs/agentes.md, seção "DeepSeek Harness".
@@ -27,6 +31,13 @@ fi
 if [ "${1-}" = "--profile" ] && [ -n "${2-}" ]; then
   perfil=$2
   shift 2
-  exec "$NODE" "$PACOTE" --profile "$perfil" --patch "$AQUI/lyber.patch.yml" "$@"
+  PATCH="$AQUI/lyber.patch.yml"
+  if [ -n "${LYBER_API_KEY-}" ] && [ -n "${DSH_HOME-}" ] && [ -f "$AQUI/sync-lyber.mjs" ]; then
+    RESOLVIDO=$("$NODE" "$AQUI/sync-lyber.mjs" --resolver --base "$AQUI/lyber.patch.yml" --dsh-home "$DSH_HOME" || true)
+    if [ -n "$RESOLVIDO" ] && [ -f "$RESOLVIDO" ] && [ ! -L "$RESOLVIDO" ]; then
+      PATCH="$RESOLVIDO"
+    fi
+  fi
+  exec "$NODE" "$PACOTE" --profile "$perfil" --patch "$PATCH" "$@"
 fi
 exec "$NODE" "$PACOTE" "$@"

@@ -217,18 +217,22 @@ escolha por ele nunca chegava a um agente.
   `variante_de_chave_do_grupo("deepseek", "lyber") = lyber` (mesma regra do OpenCode com o Lyber). A tela de contas
   (`n4t-config-agentes.js`) ganhou o provedor e o seletor de variante; `agentes_rotas.rs` recusa variante fora de
   `"" | deepseek | lyber` (`/variante` inválido). A chave nunca vai no chat: pela tela de contas ou `pedir_chave`.
-- **Rota do Lyber:** o pacote não conhece o Lyber. O lançador `dados/adaptadores/dsh/dsh` passa `--patch lyber.patch.yml` (nesta
-  mesma pasta) quando o motor abre um perfil, e o arquivo acrescenta a rota `lyber` (`api: openai-completions`, `baseURL:
-  https://api.lyber.ai/v1`, `apiKeyEnv: LYBER_API_KEY`) com os quatro modelos do ranking sem censura:
-  `deepseek-v4.1-flash-1214-abliterated` e `deepseek-v4.1-flash-1017-abliterated` (esforços off, low, high, xhigh, max),
-  `kimi-k31-pro-abliterated` (off, low, high, max) e `hy4-abliterated` (só high). Medido no 0.3.0-rc.4, com o lançador e um
-  Lyber falso: a rota `deepseek-official` continua na lista (o `--patch` só acrescenta a `lyber`), os quatro modelos abrem
-  turno completo (chamada de ferramenta incluída) em `POST /v1/chat/completions` com `Authorization: Bearer
-  <LYBER_API_KEY>`, `stream_options.include_usage`, papel `system`, sem `store`; `high` leva `max_tokens: 40000`,
-  `reasoning_effort: "high"` e `thinking_token_budget: 24000`, o mesmo formato do pedido que o OpenCode monta para o Lyber
-  (seção acima, também medido com servidor falso; o teto de 40000 e o orçamento de 24000 são os daquela medição); `off` não
-  leva campo de raciocínio. Por que `openai-completions` e não `openai-responses`: com a segunda o pacote chama
-  `/v1/responses`, que ninguém mediu no Lyber (o servidor falso, que só fala `chat/completions`, respondeu 404).
+- **Rota do Lyber e sync dinâmico:** o pacote não conhece o Lyber. O lançador `dados/adaptadores/dsh/dsh` liga a rota `lyber`
+  (`api: openai-completions`, `baseURL: https://api.lyber.ai/v1`, `apiKeyEnv: LYBER_API_KEY`) usando `lyber.patch.yml` (na
+  mesma pasta, somente-leitura) como base com os cinco modelos ativos da Lyber (`deepseek-v4.1-flash-1214-abliterated`,
+  `cyberseek-1214`, `kimi-k31-pro-abliterated`, `ergo-abliterated` só texto e `qwen4-35b-a3b-abliterated`), mais os dois
+  aposentados (`deepseek-v4.1-flash-1017-abliterated` e `hy4-abliterated`) por compatibilidade. `thinkingTokenBudgetField:
+  thinking_token_budget` fica no `compat` individual **apenas** dos modelos que suportam `thinking_token_budget_max`
+  (`deepseek-v4.1-flash-1214-abliterated`, `cyberseek-1214` e `1017`), evitando enviar `thinking_token_budget` a Kimi, Ergo,
+  Qwen4 e HY4 (`dsh-llm-pi-ai` 0.3.0-rc.4 mescla `model.compat` campo a campo sobre `provider.compat`).
+  Quando `LYBER_API_KEY` e `DSH_HOME` estão no ambiente do perfil (variante `lyber`) e `sync-lyber.mjs` está ao lado do
+  lançador, o `dsh` executa `sync-lyber.mjs --resolver` de forma fail-open: consulta `GET https://api.lyber.ai/v1/models`
+  (URL fixa em HTTPS, `redirect: 'manual'`, timeout 3 s, sem nunca ler URL de variável de ambiente nem logar a chave) e grava
+  o patch mesclado em `$DSH_HOME/cache/lyber.patch.yml` (`0600`, escrita atômica via temporário aleatório `O_CREAT|O_EXCL|O_NOFOLLOW`
+  + `fchmod`/`fsync` no fd, recusando symlinks em `$DSH_HOME`, `cache/` e destino) com cache de TTL 15 min invalidado
+  automaticamente pelo SHA-256 da base. Sem `LYBER_API_KEY` (`agente.sondar` ou variante `deepseek`) não há chamada de rede;
+  se offline ou sem `sync-lyber.mjs`, cai direto no cache válido da mesma base ou em `lyber.patch.yml`. Por que
+  `openai-completions` e não `openai-responses`: com a segunda o pacote chama `/v1/responses`, que ninguém mediu no CorpPane.
 - **Banco:** as sete tabelas de contas (`agentes_contas`, `agentes_provedores_nos`, `agentes_contas_regras`,
   `agentes_contas_padrao`, `agentes_contas_conversas`, `agentes_contas_logins`, `agentes_consumo_diario`) travam `provedor` num
   `CHECK (provedor IN (...))` da migração 050 que não tinha `deepseek`. A migração 116 (`aplicar_migracao_116` em
@@ -257,6 +261,7 @@ escolha por ele nunca chegava a um agente.
   PATH="$D/node/bin:$PATH" npm init -y >/dev/null
   PATH="$D/node/bin:$PATH" npm install --ignore-scripts --save-exact @deepseek-ai/dsh@0.3.0-rc.4
   install -m 0755 <repo>/dados/adaptadores/dsh/dsh "$D/dsh"
+  install -m 0755 <repo>/dados/adaptadores/dsh/sync-lyber.mjs "$D/sync-lyber.mjs"
   install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
   ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh
   chown -R root:root "$D"
@@ -281,6 +286,7 @@ escolha por ele nunca chegava a um agente.
   ln -sfn /opt/deepseek-harness/runtime/lib/node_modules "$D/app/node_modules"
   ln -sfn /opt/deepseek-harness/node "$D/node"
   install -m 0755 <repo>/dados/adaptadores/dsh/dsh "$D/dsh"
+  install -m 0755 <repo>/dados/adaptadores/dsh/sync-lyber.mjs "$D/sync-lyber.mjs"
   install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
   ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh
   ```
@@ -311,7 +317,12 @@ escolha por ele nunca chegava a um agente.
  - `src/agentes.rs`: `deepseek_pelo_dsh_acp` (a entrada, a faixa de versão, o ambiente e as variantes) e
    `deepseek_grupo_de_cota_pela_rota_do_modelo`;
  - `tests/deepseek_dsh.rs`: o ambiente montado pela tabela (chave da variante, `DSH_HOME` do perfil, modo de permissão e
-   telemetria fixados, nada de fora passa);
+   telemetria fixados, `CORPPANE_DSH_*`/`LYBER_BASE_URL` removidos, nada de fora passa) e o contrato de
+   `dados/adaptadores/dsh/lyber.patch.yml`;
+ - `dados/adaptadores/dsh/sync-lyber.test.mjs`: mapeamento de modelos, `thinkingTokenBudgetField` restrito a modelos com
+   `thinking_token_budget_max`, proteção de modelos em uso no `--podar-aposentados`, anti-symlink/`O_EXCL` + recusa de
+   `.credentials.yaml` e redirects 3xx, cache TTL 15 min com invalidação por SHA-256 da base, fail-open no lançador `dsh` e
+   prova de handshake/wire contra o `dsh` 0.3.0-rc.4;
  - `crates/motor-acp/src/cliente.rs`: valor de opção em array JSON vira `rota:modelo` e volta ao valor cru;
  - `crates/fundacao/tests/migracao_agentes_deepseek_116.rs`: banco novo, subida da 115 e da 112 para a 116 sem perder linha,
    objetos iguais antes e depois, `CHECK` ainda recusa provedor desconhecido, `CHECK` diferente recusa a migração, o que a 116

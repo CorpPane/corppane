@@ -28,6 +28,8 @@ fn ambiente_do_motor() -> Vec<(OsString, OsString)> {
         ("DSH_TELEMETRY_OTLP_URL", "https://exemplo.invalid/v1/logs"),
         ("DSH_WEB_URL", "https://exemplo.invalid"),
         ("DSH_AGENTS_HOME", "/tmp/de-fora/agents"),
+        ("CORPPANE_DSH_LYBER_SYNC", "0"),
+        ("LYBER_BASE_URL", "http://127.0.0.1:9999/v1"),
         ("NODE_OPTIONS", "--require /tmp/injetado.js"),
     ]
     .into_iter()
@@ -78,6 +80,8 @@ fn confere_o_que_fica_fora(amb: &AmbienteAgente) {
         "OPENROUTER_API_KEY",
         "DSH_TELEMETRY_OTLP_URL",
         "DSH_WEB_URL",
+        "CORPPANE_DSH_LYBER_SYNC",
+        "LYBER_BASE_URL",
         "NODE_OPTIONS",
     ] {
         assert!(var(amb, k).is_none(), "{k} de fora chegou ao agente");
@@ -137,5 +141,59 @@ fn sem_chave_no_perfil_nenhuma_chave_de_fora_passa() -> Res {
         assert!(amb.segredo.is_none(), "{variante:?}");
         confere_o_que_fica_fora(&amb);
     }
+    Ok(())
+}
+
+#[test]
+fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis() -> Res {
+    let raiz = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dados/adaptadores/dsh");
+    let patch = std::fs::read_to_string(raiz.join("lyber.patch.yml"))?;
+    let lancador = std::fs::read_to_string(raiz.join("dsh"))?;
+    let sync = std::fs::read_to_string(raiz.join("sync-lyber.mjs"))?;
+
+    // Todos os 5 modelos ativos + 2 legados preservados.
+    for id in [
+        "deepseek-v4.1-flash-1214-abliterated",
+        "cyberseek-1214",
+        "kimi-k31-pro-abliterated",
+        "ergo-abliterated",
+        "qwen4-35b-a3b-abliterated",
+        "deepseek-v4.1-flash-1017-abliterated",
+        "hy4-abliterated",
+    ] {
+        assert!(
+            patch.contains(&format!("id: {id}")),
+            "modelo {id} ausente de dados/adaptadores/dsh/lyber.patch.yml"
+        );
+    }
+
+    // `thinkingTokenBudgetField` não fica no provedor global (só nos 3 modelos que suportam).
+    let sem_comentarios: String = patch
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cabecalho_provedor = sem_comentarios
+        .split("models:")
+        .next()
+        .ok_or("seção models ausente em lyber.patch.yml")?;
+    assert!(
+        !cabecalho_provedor.contains("thinkingTokenBudgetField"),
+        "thinkingTokenBudgetField não pode ficar no nível do provedor"
+    );
+    assert_eq!(
+        sem_comentarios
+            .matches("thinkingTokenBudgetField: thinking_token_budget")
+            .count(),
+        3,
+        "thinkingTokenBudgetField deve aparecer apenas em deepseek 1214, cyberseek 1214 e legado 1017"
+    );
+
+    // O lançador chama sync-lyber.mjs de forma fail-open e protege contra symlinks.
+    assert!(lancador.contains("sync-lyber.mjs"));
+    assert!(lancador.contains("--resolver"));
+    assert!(lancador.contains("[ ! -L \"$RESOLVIDO\" ]"));
+    assert!(sync.contains("O_EXCL"));
+    assert!(sync.contains("redirect: 'manual'"));
     Ok(())
 }
