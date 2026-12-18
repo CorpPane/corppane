@@ -325,13 +325,15 @@ impl ServicoConectores {
         Ok(zeroize::Zeroizing::new(aberto.valor.as_str().to_owned()))
     }
 
-    /// Leo: abre um item para o login de uma CLI num nó (`gh auth login --with-token`),
-    /// pedido pela pessoa na tela (Config › Agentes). Mesma regra do `orq-chave`: só item com
-    /// `uso = processo`, liberado para esta pessoa (dela ou por concessão) e sem área ou da área
-    /// geral; auditado sem valor como `processo:<executável>`. Sem conversa e sem funcionário.
+    /// Leo: abre um item para o login humano de uma CLI num nó (`gh auth login --with-token`),
+    /// pedido pela pessoa na tela (Config › Agentes). O dono de item pessoal `api`/`env` (ou
+    /// administrador em item `time`/`restrito` liberado) pode usá-lo mesmo com `uso = intermediado`;
+    /// terceiros continuam precisando de `uso = processo`, e `senha`/`oauth` são sempre recusados.
+    /// Auditado sem valor como `login_cli:<executável>`, sem alterar a trava dos agentes.
     pub async fn abrir_para_cli(
         &self,
         pessoa: &str,
+        eh_admin: bool,
         nome: &str,
         executavel: &str,
     ) -> Result<zeroize::Zeroizing<String>, Recusa> {
@@ -342,13 +344,12 @@ impl ServicoConectores {
         };
         let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
         let aberto = repo
-            .abrir_item_para_saida(
+            .abrir_item_para_login_cli(
                 &self.cofre,
                 &usuario,
+                eh_admin,
                 nome,
-                &SaidaItemCofre::Processo {
-                    executavel: executavel.to_owned(),
-                },
+                executavel,
                 agora_segundos(),
             )
             .await

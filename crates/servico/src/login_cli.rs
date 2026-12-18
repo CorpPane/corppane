@@ -18,8 +18,9 @@
 //! Desliga com `ORQ_LOGINS_CLI=0` (ou `nao`, `desligado`).
 //!
 //! **Entrar com o token do cofre** (`POST /api/v1/nos/{no}/logins-cli/github`, dono do nó ou
-//! administrador, `{ item }`): o servidor abre o item do cofre para a pessoa que clicou (mesma
-//! regra do `orq-chave`: `uso = processo`, liberado para ela, auditado sem valor), guarda o valor
+//! administrador, `{ item }`): o servidor abre o item do cofre para a pessoa que clicou (dono
+//! de item pessoal `api`/`env` ou admin em `time`/`restrito` usa mesmo em `intermediado`;
+//! terceiros exigem `uso = processo`; auditado sem valor em `login_cli`), guarda o valor
 //! num bilhete de uso único em memória (2 min, preso ao nó) e manda `cli.login { cli, bilhete }`.
 //! O nó puxa o valor por `credencial_cli.obter` (o mesmo canal autenticado da credencial de
 //! conta), entra com `gh auth login --with-token` pela entrada padrão, roda `gh auth setup-git` e
@@ -507,7 +508,7 @@ async fn entrar_github(
     }
     let token = nucleo
         .conectores
-        .abrir_para_cli(&ator.pessoa, item, "gh")
+        .abrir_para_cli(&ator.pessoa, ator.admin(), item, "gh")
         .await
         .map_err(|e| {
             ErroApi::novo(

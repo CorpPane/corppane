@@ -3307,7 +3307,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/login-cli.js",
-        "4f463ba0400a9f6c190cc96ad30dfd24e05c4bba3cd859f12c5bc74bbc096785",
+        "d9377af7c2141b42067828c76daf59e0f9e9d796c972be779e06ed99dd59e437",
     ),
     (
         "ativos/js/lazy/login-dois-passos.js",

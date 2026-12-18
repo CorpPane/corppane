@@ -213,7 +213,7 @@ export function blocoGithub({ aoMudar, nos = nosVistos || estado.nos, admin = fa
     cabSecao('GitHub nas máquinas', 'Os agentes usam o gh e o git de cada máquina, como o usuário que roda os agentes. Sem login, clone e push por https falham.'),
     h('ol.apoio.n4t-guia-github',
       h('li', 'No GitHub, crie um token: clássico com os escopos repo e read:org, ou de granularidade fina com acesso aos repositórios.'),
-      h('li', 'Grave o token no cofre (Conexões › Chaves) com uso "processo" e liberado para ti. Não cole o token no chat.'),
+      h('li', 'Grave o token no cofre (Conexões › Chaves) na tua conta pessoal (ou com uso "processo"). Não cole o token no chat.'),
       h('li', 'Clique em entrar na máquina: o servidor abre o item, o nó entra com gh auth login pela entrada padrão e liga o git (gh auth setup-git).')),
     h('div.acoes',
       h('label.rotulo', 'Nome do item no cofre', campo),

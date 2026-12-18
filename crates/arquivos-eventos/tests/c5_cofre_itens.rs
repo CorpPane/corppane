@@ -462,3 +462,104 @@ async fn recifra_em_lotes_para_a_versao_ativa_sem_perder_valor() {
     let r = a.repo.recifrar_lote_c5(&c3, 10).await.unwrap();
     assert_eq!((r.recifrados, r.falhas, r.faltam), (0, 2, 2));
 }
+
+#[tokio::test]
+async fn login_cli_aceita_chave_pessoal_intermediada_do_dono_mas_recusa_terceiro_e_senha() {
+    let a = amb().await;
+    // 1) Chave pessoal api com uso = intermediado da ana: login_cli do próprio dono abre;
+    //    agente autônomo (abrir_item_para_saida) continua recusado com chave.uso_nao_processo.
+    let k = chave(&a, "GH_PESSOAL", EscopoChaveC5::Pessoal).await;
+    let aberto = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("ana", None, "_sem_area"),
+            false,
+            "GH_PESSOAL",
+            "gh",
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(aberto.valor.as_str(), VALOR);
+
+    let r_agente = a
+        .repo
+        .abrir_item_para_saida(
+            &a.cofre,
+            &usuario("ana", None, "_sem_area"),
+            "GH_PESSOAL",
+            &SaidaItemCofre::Processo {
+                executavel: "gh".to_owned(),
+            },
+            AGORA,
+        )
+        .await;
+    assert_eq!(r_agente.unwrap_err().codigo, "chave.uso_nao_processo");
+
+    // 2) Mesma chave pessoal intermediada concedida para bia: bia não é dona nem admin -> recusa.
+    let pedido_bia = PedidoConcessaoCofre {
+        a_quem: AQuemConcessao::Pessoa("bia".to_owned()),
+        area_id: None,
+        expira_em: None,
+    };
+    a.repo
+        .conceder_item("ana", PapelConta::Membro, &k, &pedido_bia, AGORA)
+        .await
+        .unwrap();
+    let r_bia = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("bia", None, "_sem_area"),
+            false,
+            "GH_PESSOAL",
+            "gh",
+            AGORA,
+        )
+        .await;
+    assert_eq!(r_bia.unwrap_err().codigo, "chave.uso_nao_processo");
+
+    // 3) Chave com tipo = Senha: mesmo para o próprio dono, login_cli recusa.
+    let k_senha = chave(&a, "SENHA_PORTAL", EscopoChaveC5::Pessoal).await;
+    a.repo
+        .definir_modelo_item(
+            "ana",
+            PapelConta::Membro,
+            &k_senha,
+            &ModeloItemCofre {
+                tipo: TipoItemCofre::Senha,
+                uso: UsoItemCofre::Intermediado,
+                alvos: vec![],
+                area_id: None,
+            },
+            AGORA,
+        )
+        .await
+        .unwrap();
+    let r_senha = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("ana", None, "_sem_area"),
+            false,
+            "SENHA_PORTAL",
+            "gh",
+            AGORA,
+        )
+        .await;
+    assert_eq!(r_senha.unwrap_err().codigo, "chave.senha_so_no_navegador");
+
+    // 4) Auditoria registra acao = 'login_cli' sem vazar VALOR em nenhum campo.
+    let ev = a.repo.pool_eventos().clone();
+    let (n_aud, com_valor): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(instr(detalhes_json || alvo || motivo, ?1) > 0), 0) \
+           FROM auditoria_c5 WHERE categoria = 'chave' AND acao = 'login_cli'",
+    )
+    .bind(VALOR)
+    .fetch_one(&ev)
+    .await
+    .unwrap();
+    assert_eq!(n_aud, 3);
+    assert_eq!(com_valor, 0);
+}

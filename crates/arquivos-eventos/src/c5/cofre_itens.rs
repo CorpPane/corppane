@@ -784,6 +784,102 @@ impl RepositorioC5 {
         resultado
     }
 
+    /// Abre um item para login humano de CLI em um nó (`POST /api/v1/nos/{no}/logins-cli/github`):
+    /// se `uso != processo`, ainda permite quando quem pediu é o próprio dono de item pessoal
+    /// (`api`/`env`) ou administrador em item `time`/`restrito` liberado; mantém recusa para
+    /// terceiros sem `uso = processo`, além de recusar `senha` e `oauth`. Auditado sem valor.
+    pub async fn abrir_item_para_login_cli(
+        &self,
+        cofre_hkdf: &Cofre,
+        usuario: &UsuarioItemCofre,
+        eh_admin: bool,
+        nome: &str,
+        executavel: &str,
+        agora_s: i64,
+    ) -> Result<ValorItemCofre, ErroC5> {
+        let negar = |codigo: &str, msg: &str| ErroC5::proibido(codigo.to_owned(), msg.to_owned());
+        let resultado = async {
+            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+                return Err(ErroC5::nao_encontrado(
+                    "chave.nao_encontrada",
+                    "Não há item com este nome liberado para esta pessoa.",
+                ));
+            };
+            let item = Self::item_da_linha(&l)?;
+            let escopo = EscopoChaveC5::parsear(&l.2)?;
+            if item.tipo == TipoItemCofre::Senha {
+                return Err(negar(
+                    "chave.senha_so_no_navegador",
+                    "Senha de site só é preenchida pelo servidor no navegador.",
+                ));
+            }
+            if item.tipo == TipoItemCofre::Oauth {
+                return Err(negar(
+                    "chave.oauth_nao_vai_para_cli",
+                    "Item OAuth não é enviado para login de CLI.",
+                ));
+            }
+            if item.uso != UsoItemCofre::Processo {
+                let pessoa_trim = usuario.pessoa.trim();
+                let gestor_direto = (escopo == EscopoChaveC5::Pessoal && l.3 == pessoa_trim)
+                    || (eh_admin && matches!(escopo, EscopoChaveC5::Time | EscopoChaveC5::Restrito));
+                if !gestor_direto {
+                    return Err(negar(
+                        "chave.uso_nao_processo",
+                        "Este item é só intermediado: não vai a processo do agente. O dono pode mudar para \"processo\", com o aviso de que o agente consegue ler.",
+                    ));
+                }
+            }
+            let exe_ok = !executavel.is_empty()
+                && executavel.len() <= 80
+                && !executavel.contains(['/', '\\', ' '])
+                && !contem_controle_ou_m73(executavel);
+            if !exe_ok {
+                return Err(ErroC5::invalido(
+                    "chave.executavel_invalido",
+                    "Informe só o nome do executável.",
+                ));
+            }
+            if TipoValorChave::parsear(&l.4)? != TipoValorChave::SecretoLocal {
+                return Err(ErroC5::novo(
+                    501,
+                    "chave.referencia_externa",
+                    "Item de cofre externo ainda não abre por aqui.",
+                    false,
+                ));
+            }
+            let Some(aberto) = cofre_hkdf.abrir_no_escopo(&escopo_hkdf_chave(escopo, &l.3), &l.5)
+            else {
+                return Err(ErroC5::interno(
+                    "chave.decifragem_falhou",
+                    "Não foi possível decifrar o segredo no escopo autorizado.",
+                ));
+            };
+            Ok(ValorItemCofre {
+                item,
+                valor: Zeroizing::new(aberto),
+            })
+        }
+        .await;
+        let (res_txt, motivo, alvo) = match &resultado {
+            Ok(v) => ("resolvida", String::new(), v.item.chave_id.clone()),
+            Err(e) => ("negada", e.codigo.clone(), nome.trim().to_owned()),
+        };
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: usuario.pessoa.trim().to_owned(),
+            area_id: usuario.area_id.clone(),
+            acao: "login_cli".to_owned(),
+            alvo,
+            motivo,
+            resultado: res_txt.to_owned(),
+            detalhes: json!({ "como": format!("login_cli:{executavel}") }),
+            criado_em: agora_s,
+        })
+        .await;
+        resultado
+    }
+
     /// Abre um item para o cabeçalho de um conector (F8, migração 085): `conector:<slug>` tem de
     /// estar nos alvos do item; `senha` nunca. Não passa pela regra de agente: o conector é da
     /// instalação e quem o usa já passou pelo nível do conector. Auditado sem valor.
