@@ -5505,6 +5505,17 @@ impl ServicoRegras {
     /// `sem_destino` (`REABRIR_MS = 2 h`, sem `MARCA_REABERTO`) e atualizando `ocupados` entre
     /// pessoas na mesma passada para evitar colisão de subida automática no mesmo produto.
     pub async fn fila_do_servidor(&self, t: i64) -> Result<Vec<FilaServidorPessoa>, Recusa> {
+        self.fila_do_servidor_com_janelas(t, &HashSet::new()).await
+    }
+
+    /// Como [`Self::fila_do_servidor`], mas também planeja `autos` e `auto_lotes` para pessoas
+    /// com `subida_auto` ligada e `subida_auto_fora = false` cujo e-mail esteja em `com_janela`
+    /// (janela do portal aberta com fluxo SSE conectado).
+    pub async fn fila_do_servidor_com_janelas(
+        &self,
+        t: i64,
+        com_janela: &HashSet<String>,
+    ) -> Result<Vec<FilaServidorPessoa>, Recusa> {
         let gente_rows = sqlx::query("SELECT * FROM pessoas WHERE entrega_servidor = 1")
             .fetch_all(&self.nucleo)
             .await
@@ -5619,7 +5630,8 @@ impl ServicoRegras {
 
             let mut autos = Vec::new();
             let mut auto_lotes = Vec::new();
-            if !pes.subida_auto.is_empty() && pes.subida_auto_fora {
+            let pode_auto_agora = pes.subida_auto_fora || com_janela.contains(&pes.email);
+            if !pes.subida_auto.is_empty() && pode_auto_agora {
                 if ocupados.is_none() {
                     let oc_rows = sqlx::query(
                         "SELECT DISTINCT produto FROM entregas WHERE estado IN ('aprovada', 'subindo')",
