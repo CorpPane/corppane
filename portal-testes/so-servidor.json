@@ -1342,11 +1342,19 @@
       "dono": "subir_v1"
     },
     {
+      "op": "GET /api/v1/subir/politica",
+      "dono": "subir_v1"
+    },
+    {
       "op": "GET /api/v1/subir/sem-declaracao",
       "dono": "subir_v1"
     },
     {
       "op": "POST /api/v1/subir/sem-declaracao/{conversa}/pedir",
+      "dono": "subir_v1"
+    },
+    {
+      "op": "PUT /api/v1/subir/politica",
       "dono": "subir_v1"
     },
     {
