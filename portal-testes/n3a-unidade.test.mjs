@@ -515,7 +515,7 @@ describe('Conversa · envio seguro e fila (revisão #2809)', () => {
     assert.match(src, /dialogoPlano\(\) \{\n    const passos/);
     assert.match(src, /A conta do agente precisa de login/);
   });
-  test('fila: convidado só mexe no que é seu; "Enviar já" só com entrar_ja anunciado', () => {
+  test('fila: convidado só mexe no que é seu; "Enviar agora" aparece nos itens permitidos', () => {
     const des = instalarDomFalso();
     const eu0 = estado.eu;
     try {
@@ -536,10 +536,9 @@ describe('Conversa · envio seguro e fila (revisão #2809)', () => {
       const acoes = (i) => c.elFila.querySelector('ul.fila-lista').children[i].querySelectorAll('[data-acao]').map((b) => b.getAttribute('data-acao'));
       assert.deepEqual(acoes(0), [], 'item da dona: convidado não edita nem tira');
       assert.deepEqual(acoes(1), [], 'sem autor nem meu: não é tratado como teu');
-      assert.deepEqual(acoes(2), ['editar', 'tirar'], 'meu: sem "Enviar já" sem entrar_ja anunciado');
-      c.n3aJa = true;
-      c.renderFila(true);
-      assert.deepEqual(acoes(2), ['editar', 'promover', 'tirar']);
+      assert.deepEqual(acoes(2), ['editar', 'promover', 'tirar'], 'meu: "Enviar agora" sempre disponível');
+      const btProm = c.elFila.querySelector('ul.fila-lista').children[2].querySelector('[data-acao="promover"]');
+      assert.equal(btProm.textContent, 'Enviar agora');
       c.fechar();
       raiz.remove();
     } finally {

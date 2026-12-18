@@ -3143,6 +3143,7 @@ pub(crate) async fn comando_fila(
         "editar" => ("fila.editar", &["item", "texto"]),
         "tirar" => ("fila.tirar", &["item"]),
         "soltar" => ("fila.soltar", &[]),
+        "promover" => ("fila.promover", &["item"]),
         _ => return Err(ErroApi::nao_encontrado("Ação desconhecida.")),
     };
     let d = corpo(&b)?;
@@ -3153,7 +3154,7 @@ pub(crate) async fn comando_fila(
     // Follow-up (MÉDIO / C10-07.9): `fila.soltar` retoma a fila no nó; bloqueia com 409
     // se o perfil estiver em `erro (identidade_divergente | isolamento_reprovado)` ou o provedor
     // estiver desligado no nó (`fila.editar` e `fila.tirar` seguem permitidos para limpeza).
-    if acao == "soltar" {
+    if matches!(acao.as_str(), "soltar" | "promover") {
         crate::agentes_contas::verificar_sessao_bloqueada_por_conta(
             &srv,
             &s,
@@ -3187,7 +3188,7 @@ pub(crate) async fn comando_fila(
             false,
         ));
     }
-    let retomada_de_erro = if acao == "soltar" {
+    let retomada_de_erro = if matches!(acao.as_str(), "soltar" | "promover") {
         preparar_retomada_erro(&srv, &a.pessoa, &c, nome, &sess, &dados)?
     } else {
         None

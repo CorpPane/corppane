@@ -2419,6 +2419,21 @@ export function criarServidor(opcoes = {}) {
     const s = sessaoDe(res, eu, id);
     if (s && noConectado(res, mundo.nos.get(s.no))) comResultado(res, mundo.soltar(s));
   });
+  rota('POST', '/api/v1/sessoes/([^/]+)/fila/([^/]+)/promover', (req, res, eu, [id, item]) => {
+    const s = sessaoDe(res, eu, id);
+    if (!s || !noConectado(res, mundo.nos.get(s.no))) return;
+    const i = s.fila.itens.findIndex((x) => x.item === item);
+    if (i < 0) return erro(res, 404, 'fila.item_nao_encontrado', 'Item não está na fila.');
+    const [it] = s.fila.itens.splice(i, 1);
+    if (!s.turno && !s.fila.parada) {
+      mundo.publicarFila(s);
+      const turno = mundo.iniciarTurno(s, { texto: it.texto, anexos: it.anexos, origem: it.origem, item: it.item });
+      return comResultado(res, { situacao: 'entregue_agora', item, turno, prioridade: 'entrar_ja' });
+    }
+    s.fila.itens.unshift({ ...it, prioridade: 'furar_fila' });
+    mundo.publicarFila(s);
+    comResultado(res, { situacao: 'na_fila', item, posicao: 1, prioridade: 'furar_fila', fallback_de: 'entrar_ja' });
+  });
   rota('GET', '/api/v1/permissoes', (req, res, eu) => {
     // C-B4: `?area=` autoriza a área e filtra pelas sessões dela.
     const areaPedida = new URL(req.url, 'http://x').searchParams.get('area');

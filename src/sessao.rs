@@ -115,6 +115,11 @@ pub enum Msg {
     FilaSoltar {
         r: oneshot::Sender<Resultado>,
     },
+    FilaPromover {
+        dados: Value,
+        chave: Option<String>,
+        r: oneshot::Sender<Resultado>,
+    },
     Responder {
         pedido: String,
         opcao: String,
@@ -5157,6 +5162,10 @@ impl Sessao {
                 };
                 let _ = r.send(res);
             }
+            Msg::FilaPromover { dados, chave, r } => {
+                let res = self.fila_promover(&dados, chave).await;
+                let _ = r.send(res);
+            }
             Msg::Responder {
                 pedido,
                 opcao,
@@ -6986,6 +6995,199 @@ impl Sessao {
         self.zerar_acks();
         self.matar_em = None;
         self.proxima_leitura_uso = None;
+    }
+
+    async fn fila_promover(&mut self, d: &Value, chave: Option<String>) -> Resultado {
+        let item_id = texto(d, "item")?;
+        let Some(pos) = self.d.fila.iter().position(|x| x.item == item_id) else {
+            return Err(Erro::novo(
+                contrato::FILA_ITEM_NAO_ENCONTRADO,
+                "Item não está na fila.",
+            ));
+        };
+        let conteudo = chave
+            .as_deref()
+            .and_then(|k| self.m.arm.comando(k).ok().flatten())
+            .map(|x| x.conteudo);
+
+        let turno_ativo = self
+            .turno
+            .as_ref()
+            .filter(|t| !t.cancelado)
+            .map(|t| t.id.clone());
+        let suporta_mid_turn = self.ag.as_ref().is_some_and(|ag| {
+            if ag.entrada.usa_adaptador_interno() {
+                ag.entrada.capacidades.injecao_no_turno
+            } else {
+                ag.entrada.capacidades.injecao_no_turno
+                    || ag
+                        .entrada
+                        .fatos_medidos
+                        .get("aceita_pedido_com_turno_rodando")
+                        .and_then(toml::Value::as_bool)
+                        == Some(true)
+            }
+        });
+
+        // Caso 1: turno ativo com agente que aceita injeção mid-turn (`entrar_ja`).
+        if let Some(turno_id) = turno_ativo
+            && let Some(ag) = self.ag.as_ref()
+            && suporta_mid_turn
+            && self.perms.is_empty()
+            && self.d.fila[pos].modo.is_none()
+        {
+            let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+            let item = &self.d.fila[pos];
+            let blocos = Self::montar_blocos_item(item);
+            let mut meta = acp::meta_do_pedido(&item.origem);
+            if let Some(o) = meta.as_object_mut() {
+                o.insert("prioridade".into(), json!("entrar_ja"));
+            }
+            let origem_item = item.origem.clone();
+            // Aguarda confirmação do transporte antes de tirar da fila.
+            ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
+                .await?;
+            let item_removido = self.d.fila.remove(pos);
+            let r = json!({
+                "situacao": "entregue_agora",
+                "item": item_id,
+                "turno": turno_id,
+                "prioridade": "entrar_ja",
+                "injetado": true,
+            });
+            let ev_info = self.ev(
+                "sessao.info",
+                json!({"entrar_ja": {"item": item_id, "turno": turno_id, "origem": origem_item}}),
+            );
+            let ev_fila = self.ev_fila();
+            let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
+            if let Err(e) = self.gravar_ou_desfazer(vec![ev_info, ev_fila], |t| match &reg {
+                Some((k, rg)) => t.comando(k, rg),
+                None => Ok(()),
+            }) {
+                self.d.fila.insert(pos, item_removido);
+                return Err(e);
+            }
+            self.atividade = Instant::now();
+            return Ok(r);
+        }
+
+        // Caso 2: sessão ociosa/parada com agente vivo, sem permissão pendente nem bloqueio de disco/pareamento.
+        let motivo_atual = self.motivo_espera();
+        let bloqueio_duro = matches!(motivo_atual, Some("disco_cheio" | "eventos_retidos"))
+            || self.m.desparelhado.load(Ordering::SeqCst);
+        if !self.em_turno_real() && self.ag.is_some() && self.perms.is_empty() && !bloqueio_duro {
+            let d_antes = self.d.clone();
+            let aviso_retido_antes = self.aviso_retido;
+            let aviso_vaga_antes = self.aviso_vaga;
+            let mut item_removido = self.d.fila.remove(pos);
+            item_removido.prioridade = contrato::PrioridadeEnvio::EntrarJa;
+            self.d.fila_parada = false;
+            self.d.motivo_espera = None;
+            self.aviso_retido = false;
+            self.aviso_vaga = false;
+            self.d.interrompida = false;
+            if self.d.estado == "parada_no_limite" {
+                self.d.estado = "livre".into();
+            }
+            match self
+                .iniciar_turno(item_removido.clone(), true, chave.as_deref(), conteudo)
+                .await
+            {
+                Ok(turno) => {
+                    return Ok(json!({
+                        "situacao": "entregue_agora",
+                        "item": item_id,
+                        "turno": turno,
+                        "prioridade": "entrar_ja",
+                    }));
+                }
+                Err(e) => {
+                    if self.ag.is_some() {
+                        self.d = d_antes;
+                        self.aviso_retido = aviso_retido_antes;
+                        self.aviso_vaga = aviso_vaga_antes;
+                    } else {
+                        self.d
+                            .fila
+                            .insert(pos.min(self.d.fila.len()), item_removido);
+                        let _ = self.gravar(vec![self.ev_fila()]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        // Caso 3: fallback `furar_fila` — move para o índice 0 e, se ocioso, destrava fila parada.
+        let d_antes = self.d.clone();
+        let aviso_retido_antes = self.aviso_retido;
+        let aviso_vaga_antes = self.aviso_vaga;
+        let mut item = self.d.fila.remove(pos);
+        item.prioridade = contrato::PrioridadeEnvio::FurarFila;
+        self.d.fila.insert(0, item);
+        let mut evs = Vec::new();
+        let estava_parada = !self.em_turno_real() && self.d.fila_parada;
+        if estava_parada {
+            self.d.fila_parada = false;
+            self.d.motivo_espera = None;
+            self.aviso_retido = false;
+            self.aviso_vaga = false;
+            if self.d.estado == "parada_no_limite" {
+                let destino = if self.ag.is_some() {
+                    "livre"
+                } else {
+                    "dormindo"
+                };
+                self.d.estado = destino.into();
+                evs.push(EventoNovo::novo(
+                    "sessao.estado",
+                    Some(&self.d.sessao),
+                    None,
+                    json!({"estado": destino, "motivo": "retomada_apos_limite"}),
+                ));
+            }
+        }
+        let mut r = json!({
+            "situacao": "na_fila",
+            "item": item_id,
+            "posicao": 1,
+            "prioridade": "furar_fila",
+            "fallback_de": "entrar_ja",
+        });
+        if let Some(mo) = self.motivo_espera() {
+            r["motivo_espera"] = json!(mo);
+        }
+        evs.push(self.ev_fila());
+        let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
+        if let Err(e) = self.gravar_ou_desfazer(evs, |t| match &reg {
+            Some((k, rg)) => t.comando(k, rg),
+            None => Ok(()),
+        }) {
+            self.d = d_antes;
+            self.aviso_retido = aviso_retido_antes;
+            self.aviso_vaga = aviso_vaga_antes;
+            return Err(e);
+        }
+        if !self.em_turno_real() && self.ag.is_none() && self.motivo_espera().is_none() {
+            if let Some(guarda_vaga) = self.m.reservar_vaga(&self.d.sessao) {
+                let _ = self.acordar_com_vaga(guarda_vaga).await;
+            } else {
+                self.d.motivo_espera = Some("teto_sessoes".into());
+                self.aviso_vaga = true;
+                self.m.esperar_vaga(&self.d.sessao);
+                let mut evs_vaga: Vec<EventoNovo> =
+                    self.mudar_estado("dormindo").into_iter().collect();
+                evs_vaga.push(self.ev_fila());
+                evs_vaga.push(self.m.aviso(
+                    Some(&self.d.sessao),
+                    "nao_pode_acordar",
+                    "A sessão não pode acordar agora: teto de sessões acordadas.",
+                    json!({"posicao": 1, "detalhes": {"motivo": "teto_sessoes"}}),
+                ));
+                let _ = self.gravar(evs_vaga);
+            }
+        }
+        Ok(r)
     }
 
     fn fila_editar(&mut self, d: &Value, chave: Option<String>) -> Resultado {
@@ -10621,6 +10823,139 @@ mod testes {
         assert!(!s.d.interrompida);
         assert_eq!(s.d.estado, "livre");
         assert!(s.d.motivo_espera.is_none());
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test]
+    async fn fila_promover_mid_turn_fallback_parada_e_inexistente() {
+        let (raiz, m) = motor_de_teste("fila-promover");
+        let mut s = sessao_de_teste(m.clone());
+        let (ag, mut rx_cli, pendentes) = agente_anfitriao_teste(&m);
+        s.ag = Some(ag);
+        s.d.sessao_acp = Some("acp-p".into());
+        s.d.estado = "rodando".into();
+        s.d.turno = Some("t-ativo".into());
+        s.turno = Some(TurnoVivo {
+            id: "t-ativo".into(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let mk_item = |id: &str, txt: &str| ItemFila {
+            item: id.into(),
+            texto: txt.into(),
+            anexos: json!([]),
+            origem: "pessoa".into(),
+            criado_em: hora_agora(),
+            modo: None,
+            prioridade: contrato::PrioridadeEnvio::Normal,
+        };
+
+        // 1. Item inexistente -> FILA_ITEM_NAO_ENCONTRADO.
+        let (tx0, rx0) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "nao-existe"}),
+                chave: None,
+                r: tx0,
+            })
+            .await;
+        assert_eq!(
+            rx0.await.unwrap().unwrap_err().codigo,
+            contrato::FILA_ITEM_NAO_ENCONTRADO.codigo
+        );
+
+        // 2. Turno ativo + suporta_mid_turn (padrão do agente_anfitriao_teste) -> injeta e remove da fila.
+        s.d.fila = vec![mk_item("i-1", "primeiro"), mk_item("i-2", "segundo")];
+        let p_ok = pendentes.clone();
+        let h_ok = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_ok.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({"stopReason": "end_turn"})));
+            rx_cli
+        });
+        let (tx1, rx1) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-2"}),
+                chave: None,
+                r: tx1,
+            })
+            .await;
+        let r1 = rx1.await.unwrap().unwrap();
+        assert_eq!(r1["situacao"], "entregue_agora");
+        assert_eq!(r1["item"], "i-2");
+        assert_eq!(r1["turno"], "t-ativo");
+        assert_eq!(r1["prioridade"], "entrar_ja");
+        assert_eq!(r1["injetado"], true);
+        assert_eq!(s.d.fila.len(), 1);
+        assert_eq!(s.d.fila[0].item, "i-1");
+        let mut rx_cli = h_ok.await.unwrap();
+
+        // 3. Turno ativo sem suporte a injeção mid-turn -> fallback `furar_fila` move item #2 para índice 0.
+        s.d.fila = vec![mk_item("i-1", "primeiro"), mk_item("i-2", "segundo")];
+        if let Some(ag) = s.ag.as_mut() {
+            ag.entrada.capacidades.injecao_no_turno = false;
+            ag.entrada
+                .fatos_medidos
+                .remove("aceita_pedido_com_turno_rodando");
+        }
+        let (tx2, rx2) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-2"}),
+                chave: None,
+                r: tx2,
+            })
+            .await;
+        let r2 = rx2.await.unwrap().unwrap();
+        assert_eq!(r2["situacao"], "na_fila");
+        assert_eq!(r2["item"], "i-2");
+        assert_eq!(r2["posicao"], 1);
+        assert_eq!(r2["prioridade"], "furar_fila");
+        assert_eq!(r2["fallback_de"], "entrar_ja");
+        assert_eq!(s.d.fila[0].item, "i-2");
+        assert_eq!(s.d.fila[0].prioridade, contrato::PrioridadeEnvio::FurarFila);
+
+        // 4. Sessão ociosa com fila parada -> destrava e inicia turno imediatamente com o item escolhido.
+        s.turno = None;
+        s.d.turno = None;
+        s.d.estado = "livre".into();
+        s.d.fila_parada = true;
+        s.d.fila = vec![mk_item("i-a", "a"), mk_item("i-b", "b")];
+        let p_start = pendentes.clone();
+        let h_start = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_start.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({"ok": true})));
+            rx_cli
+        });
+        let (tx3, rx3) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-b"}),
+                chave: None,
+                r: tx3,
+            })
+            .await;
+        let r3 = rx3.await.unwrap().unwrap();
+        assert_eq!(r3["situacao"], "entregue_agora");
+        assert_eq!(r3["item"], "i-b");
+        assert_eq!(r3["prioridade"], "entrar_ja");
+        assert!(!s.d.fila_parada);
+        assert_eq!(s.d.estado, "rodando");
+        assert_eq!(s.d.fila.len(), 1);
+        assert_eq!(s.d.fila[0].item, "i-a");
+        let _rx_cli = h_start.await.unwrap();
 
         drop(s);
         drop(m);

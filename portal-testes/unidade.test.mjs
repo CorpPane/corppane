@@ -2941,6 +2941,7 @@ describe('Entrega Tela-2 · api-v1.schema.json (envelopes resultado/sessao, auto
       assert.deepEqual([m1.json.resultado.situacao, m2.json.resultado.situacao, m3.json.resultado.situacao], ['entregue_agora', 'na_fila', 'na_fila']);
       assert.equal((await ana('GET', `/api/v1/sessoes/${s}/fila`)).status, 200);
       assert.equal((await ana('PATCH', `/api/v1/sessoes/${s}/fila/${m2.json.resultado.item}`, { texto: 'segundo editado' })).status, 200);
+      assert.equal((await ana('POST', `/api/v1/sessoes/${s}/fila/${m3.json.resultado.item}/promover`, {})).status, 200);
       assert.equal((await ana('DELETE', `/api/v1/sessoes/${s}/fila/${m3.json.resultado.item}`)).status, 200);
       assert.equal((await ana('POST', `/api/v1/sessoes/${s}/parar`, {})).status, 200);
       assert.equal((await ana('POST', `/api/v1/sessoes/${s}/fila/soltar`, {})).status, 200);

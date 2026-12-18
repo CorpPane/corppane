@@ -732,7 +732,7 @@ export class Conversa {
         h('span.pos', `${it.posicao}.`),
         h('span.txt', txt(it.texto)),
         escreve && autor ? botao('Editar', { classe: 'pequeno', 'data-acao': 'editar' }, () => this.editarItem(li, it)) : null,
-        meu && this.n3aJa ? botao('Enviar já', { classe: 'pequeno', 'data-acao': 'promover' }, () => this.acaoFila('promover', it)) : null,
+        meu ? botao('Enviar agora', { classe: 'primario pequeno', 'data-acao': 'promover' }, () => this.acaoFila('promover', it)) : null,
         meu ? botao('Tirar', { classe: 'pequeno perigo', 'data-acao': 'tirar' }, () => this.acaoFila('tirar', it)) : null,
       );
       ul.append(li);
@@ -773,6 +773,15 @@ export class Conversa {
       else if (acao === 'promover') r = await int.executar(`${base}/${enc(it.item)}/promover`, { metodo: 'POST', corpo: {} });
       else r = await int.executar(`${base}/soltar`, { metodo: 'POST', corpo: {} });
       if (r && r.status === 202) avisar('Comando aceito pelo nó; aguardando a fila atualizar.');
+      else if (acao === 'promover') {
+        const res = resultadoDe(r && r.dados);
+        if (res.situacao === 'entregue_agora') avisar('Mensagem enviada agora.');
+        else if (res.situacao === 'na_fila') {
+          avisar(res.fallback_de === 'entrar_ja'
+            ? 'Colocada em 1º na fila; este agente conclui o turno atual antes da próxima mensagem.'
+            : 'Item movido para o início da fila.');
+        }
+      }
       if (acao === 'editar' && it && this.edicao && this.edicao.item === it.item) this.edicao = null;
       const { dados } = await api.fila(this.sessao);
       if (dados && Array.isArray(dados.itens)) this.fila = { parada: !!dados.parada, motivo_espera: dados.motivo_espera, itens: dados.itens };

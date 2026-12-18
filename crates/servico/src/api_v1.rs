@@ -76,6 +76,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PATCH", "/api/v1/sessoes/{sessao}/fila/{item}"),
     ("DELETE", "/api/v1/sessoes/{sessao}/fila/{item}"),
     ("POST", "/api/v1/sessoes/{sessao}/fila/soltar"),
+    ("POST", "/api/v1/sessoes/{sessao}/fila/{item}/promover"),
     ("GET", "/api/v1/permissoes"),
     ("POST", "/api/v1/permissoes/{pedido}/responder"),
     ("GET", "/api/v1/fluxo"),
@@ -916,6 +917,10 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/sessoes/{s}/fila/{item}",
             axum::routing::patch(editar_item).delete(tirar_item),
+        )
+        .route(
+            "/api/v1/sessoes/{s}/fila/{item}/promover",
+            post(promover_item),
         )
         .route("/api/v1/permissoes", get(permissoes))
         .route("/api/v1/permissoes/{pedido}/responder", post(responder))
@@ -1958,6 +1963,17 @@ async fn soltar(
     Path(s): Path<String>,
 ) -> Response {
     comando_de_fila(srv, c, uri, ident, s, "soltar", Bytes::new()).await
+}
+
+async fn promover_item(
+    srv: State<Arc<Srv>>,
+    c: HeaderMap,
+    uri: Uri,
+    ident: Extension<Identidade>,
+    Path((s, item)): Path<(String, String)>,
+) -> Response {
+    let corpo = com_corpo(json!({"item": item}));
+    comando_de_fila(srv, c, uri, ident, s, "promover", corpo).await
 }
 
 // ------------------------------------------------------------ permissões (C-24)

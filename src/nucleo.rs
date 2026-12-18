@@ -1357,6 +1357,14 @@ impl Motor {
                 .await
             }
             "fila.soltar" => self.para_sessao(d, |r| Msg::FilaSoltar { r }).await,
+            "fila.promover" => {
+                self.para_sessao(d, |r| Msg::FilaPromover {
+                    dados: d.clone(),
+                    chave,
+                    r,
+                })
+                .await
+            }
             "permissao.responder" => self.responder_permissao(d).await,
             "pergunta.responder" => {
                 self.para_sessao(d, |r| Msg::ResponderPergunta {

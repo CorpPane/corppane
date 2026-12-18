@@ -666,6 +666,10 @@ pub const COMANDOS: &[Comando] = &[
         muda_estado: true,
     },
     Comando {
+        nome: "fila.promover",
+        muda_estado: true,
+    },
+    Comando {
         nome: "permissao.responder",
         muda_estado: true,
     },

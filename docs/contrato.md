@@ -293,6 +293,7 @@ Resultado: `eventos` (obrig., os eventos gravados, no mesmo formato da seção 5
 | `fila.editar` | sim | `sessao`, `item`, `texto` | `{ item: item_fila }` |
 | `fila.tirar` | sim | `sessao`, `item` | `{ tirado: id }` |
 | `fila.soltar` | sim | `sessao` | `{ situacao: "andando", itens }`. Também é o comando que retoma a fila de sessão interrompida (M-58) |
+| `fila.promover` | sim | `sessao`, `item` | `{ situacao: "entregue_agora" \| "na_fila", item, turno?, posicao?, prioridade?, injetado?, fallback_de? }`. Promove um item da fila para execução imediata (injeta no turno ativo quando o agente suporta `entrar_ja`, inicia turno se ocioso/fila parada, ou move para 1º da fila com `furar_fila`) |
 
 Item já entregue ao agente não está mais na fila: `fila.item_nao_encontrado`.
 

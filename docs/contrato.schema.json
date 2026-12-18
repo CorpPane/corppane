@@ -21,6 +21,7 @@
     "fila.editar":          { "muda_estado": true,  "dados": "#/$defs/cmd_fila_editar",          "resultado": "#/$defs/res_fila_item" },
     "fila.tirar":           { "muda_estado": true,  "dados": "#/$defs/cmd_fila_item",            "resultado": "#/$defs/res_fila_tirar" },
     "fila.soltar":          { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_fila_soltar" },
+    "fila.promover":        { "muda_estado": true,  "dados": "#/$defs/cmd_fila_item",            "resultado": "#/$defs/res_sessao_enviar" },
     "permissao.responder":  { "muda_estado": true,  "dados": "#/$defs/cmd_permissao_responder",  "resultado": "#/$defs/res_permissao_responder" },
     "pergunta.responder":   { "muda_estado": true,  "dados": "#/$defs/cmd_pergunta_responder",   "resultado": "#/$defs/res_pergunta_responder" },
     "no.estado":            { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/no_estado" },
