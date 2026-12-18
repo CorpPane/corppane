@@ -444,5 +444,7 @@ describe('4. F18: bloco markdown >= 4 linhas remove .com-linhas no modo Formatad
     assert.match(css, /\.cod-md-formatado\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
     assert.match(css, /var\(--f-mono\)/);
     assert.doesNotMatch(css, /var\(--mono\)/);
+    assert.doesNotMatch(css, /\.n3a-arq-chip[^{]*\{[^}]*border-style:\s*dashed/);
+    assert.doesNotMatch(css, /\.n3a-arq-(?:chip|selo)[^{]*\{[^}]*var\(--borda\)/);
   });
 });

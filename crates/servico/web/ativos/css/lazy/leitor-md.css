@@ -218,15 +218,11 @@
   padding: 1px 6px;
   margin: 0 1px;
   border-radius: var(--raio-p, 6px);
-  border: 1px solid var(--borda);
+  border: 1px solid var(--linha);
   background: var(--campo);
   color: var(--texto);
   font-size: 0.92em;
   line-height: 1.4;
-}
-
-.n3a-arq-chip.fora-area {
-  border-style: dashed;
 }
 
 .n3a-arq-acoes {
@@ -292,8 +288,8 @@
   padding: 0 5px;
   border-radius: 4px;
   background: var(--painel);
-  border: 1px solid var(--borda);
-  color: var(--texto-fraco);
+  border: 1px solid var(--linha);
+  color: var(--apagado);
 }
 
 @media (max-width: 640px) {

@@ -3031,7 +3031,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/leitor-md.css",
-        "6112e1889a16ff265f74b7c63a6c15f77068347e2076dd4b6890eece8f45111e",
+        "7560f7b6c176ebdf60f4f795c49c87d982e4bec3180b5764dc33982f88904c92",
     ),
     (
         "ativos/css/lazy/n3a-conversa-folha.css",
