@@ -1967,6 +1967,70 @@ impl ServicoSubida {
         Ok(())
     }
 
+    /// Encerra com `falhou` uma entrega em `aprovada`/`subindo` que sofreu falha permanente ao
+    /// despachar (ex.: sessão sumida ou fechada), liberando `ocupados` do produto, preservando
+    /// `auto_sha` para não tentar o mesmo commit de novo e avisando no sino.
+    pub async fn falhar_despacho_subida(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        motivo: &str,
+        agora_ms: i64,
+    ) -> Result<bool, Recusa> {
+        let _guarda = GuardaEntrega::adquirir(&self.em_operacao_entrega, id)?;
+        let e = self.uma_entrega(&p.email, id).await?;
+        let motivo_base = motivo.trim();
+        let motivo_limpo = corta_utf8(
+            if motivo_base.is_empty() {
+                "Não foi possível enviar a ordem de subida para a conversa."
+            } else {
+                motivo_base
+            },
+            400,
+        );
+        let upd = sqlx::query(
+            "UPDATE entregas \
+                SET estado = 'falhou', \
+                    estado_de = CASE WHEN estado_de = 'auto' THEN 'auto' ELSE 'agente' END, \
+                    resultado = ?, mandada_em = NULL, fim_em = NULL, atualizado_em = ?, \
+                    auto_sha = CASE WHEN auto_sha = '' THEN sha ELSE auto_sha END \
+              WHERE id = ? AND email = ? AND estado IN ('aprovada', 'subindo')",
+        )
+        .bind(&motivo_limpo)
+        .bind(agora_ms)
+        .bind(id)
+        .bind(&p.email)
+        .execute(&self.db)
+        .await
+        .map_err(|err| Recusa::erro_interno(format!("erro ao falhar despacho da subida: {err}")))?;
+        if upd.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.host.confirmar_envio("entrega", id, "cancelado");
+        self.anotar(
+            &p.email,
+            p.via_efetiva(),
+            "subida-falhou",
+            &id.to_string(),
+            &format!(
+                "{} · {}",
+                corta_utf8(&motivo_limpo, 120),
+                rotulo_entrega(&e.produto, &e.branch, &e.sha)
+            ),
+            agora_ms,
+        )
+        .await?;
+        self.host.avisar_sino(AvisoSinoAgenda {
+            email: p.email.clone(),
+            texto: format!("Não subiu: {}", corta_utf8(&e.produto, 60)),
+            detalhe: motivo_limpo,
+            grave: true,
+            caminho: "/#subir".to_owned(),
+            chave: format!("entrega-{}", e.id),
+        });
+        Ok(true)
+    }
+
     /// Aprova um lote de 1 a 8 entregas do mesmo produto para `@release` numa transação atômica.
     pub async fn aprovar_lote(
         &self,
@@ -2444,6 +2508,151 @@ impl ServicoSubida {
         )
         .await?;
         Ok(())
+    }
+
+    /// Reverte um lote de `subindo` de volta para `aprovada` (preservando a aprovação e eventual
+    /// `lotes.sessao` já vinculada) com guarda estrita em `mandado_em`.
+    pub async fn reverter_lote_aprovada(
+        &self,
+        p: &PessoaAgenda,
+        lote_id: i64,
+        mandado_em: i64,
+        agora_ms: i64,
+    ) -> Result<bool, Recusa> {
+        let lr = sqlx::query("SELECT id, email FROM lotes WHERE id = ?")
+            .bind(lote_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|err| Recusa::erro_interno(format!("erro ao consultar lote: {err}")))?
+            .ok_or_else(|| Recusa::nao_encontrado("Subida combinada não encontrada."))?;
+        let l_email: String = lr.try_get("email").unwrap_or_default();
+        if l_email != p.email {
+            return Err(Recusa::proibido("Esse lote pertence a outra pessoa."));
+        }
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
+        let upd = sqlx::query(
+            "UPDATE entregas SET estado = 'aprovada', mandada_em = NULL, atualizado_em = ? \
+              WHERE lote = ? AND email = ? AND estado = 'subindo' AND mandada_em = ?",
+        )
+        .bind(agora_ms)
+        .bind(lote_id)
+        .bind(&p.email)
+        .bind(mandado_em)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| Recusa::erro_interno(format!("erro ao reverter entregas do lote: {err}")))?;
+        sqlx::query(
+            "UPDATE lotes SET mandado_em = NULL WHERE id = ? AND email = ? AND mandado_em = ?",
+        )
+        .bind(lote_id)
+        .bind(&p.email)
+        .bind(mandado_em)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| Recusa::erro_interno(format!("erro ao reverter lote: {err}")))?;
+        tx.commit()
+            .await
+            .map_err(|err| Recusa::erro_interno(format!("erro ao confirmar reversão: {err}")))?;
+        Ok(upd.rows_affected() > 0)
+    }
+
+    /// Encerra com `falhou` todas as entregas em `aprovada`/`subindo` de um lote que sofreu falha
+    /// permanente ao abrir/vincular `@release`, liberando `ocupados` do produto e avisando no sino.
+    pub async fn falhar_despacho_lote(
+        &self,
+        p: &PessoaAgenda,
+        lote_id: i64,
+        motivo: &str,
+        agora_ms: i64,
+    ) -> Result<Vec<i64>, Recusa> {
+        let lr = sqlx::query("SELECT id, email, produto FROM lotes WHERE id = ?")
+            .bind(lote_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|err| Recusa::erro_interno(format!("erro ao consultar lote: {err}")))?
+            .ok_or_else(|| Recusa::nao_encontrado("Subida combinada não encontrada."))?;
+        let l_email: String = lr.try_get("email").unwrap_or_default();
+        if l_email != p.email {
+            return Err(Recusa::proibido("Esse lote pertence a outra pessoa."));
+        }
+        let produto: String = lr.try_get("produto").unwrap_or_default();
+        let motivo_base = motivo.trim();
+        let motivo_limpo = corta_utf8(
+            if motivo_base.is_empty() {
+                "Não foi possível iniciar a subida combinada com @release."
+            } else {
+                motivo_base
+            },
+            400,
+        );
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
+        let rows = sqlx::query(
+            "SELECT id FROM entregas \
+              WHERE lote = ? AND email = ? AND estado IN ('aprovada', 'subindo') \
+              ORDER BY id ASC",
+        )
+        .bind(lote_id)
+        .bind(&p.email)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| Recusa::erro_interno(format!("erro ao listar entregas do lote: {err}")))?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for r in &rows {
+            if let Ok(eid) = r.try_get::<i64, _>("id") {
+                ids.push(eid);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(
+            "UPDATE entregas \
+                SET estado = 'falhou', \
+                    estado_de = CASE WHEN estado_de = 'auto' THEN 'auto' ELSE 'agente' END, \
+                    resultado = ?, mandada_em = NULL, fim_em = NULL, atualizado_em = ?, \
+                    auto_sha = CASE WHEN auto_sha = '' THEN sha ELSE auto_sha END \
+              WHERE lote = ? AND email = ? AND estado IN ('aprovada', 'subindo')",
+        )
+        .bind(&motivo_limpo)
+        .bind(agora_ms)
+        .bind(lote_id)
+        .bind(&p.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| Recusa::erro_interno(format!("erro ao falhar entregas do lote: {err}")))?;
+        tx.commit().await.map_err(|err| {
+            Recusa::erro_interno(format!("erro ao confirmar falha do lote: {err}"))
+        })?;
+
+        for &eid in &ids {
+            self.host.confirmar_envio("entrega", eid, "cancelado");
+        }
+        self.anotar(
+            &p.email,
+            p.via_efetiva(),
+            "subida-lote-falhou",
+            &lote_id.to_string(),
+            &format!("{produto}: {}", corta_utf8(&motivo_limpo, 160)),
+            agora_ms,
+        )
+        .await?;
+        self.host.avisar_sino(AvisoSinoAgenda {
+            email: p.email.clone(),
+            texto: format!("Não subiu: {}", corta_utf8(&produto, 60)),
+            detalhe: motivo_limpo,
+            grave: true,
+            caminho: "/#subir".to_owned(),
+            chave: format!("lote-{lote_id}"),
+        });
+        Ok(ids)
     }
 
     /// Ações manuais da pessoa na aba Subir: `desfazer`, `voltar`, `no-ar`, `dispensar`, `segurar`.
