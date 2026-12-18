@@ -5521,7 +5521,7 @@ impl ServicoRegras {
             let rec_rows = sqlx::query(
                 "SELECT id FROM itens \
                  WHERE email = ? AND estado = 'decidido' AND decidido_em >= ? \
-                 ORDER BY id ASC LIMIT 20",
+                 ORDER BY CASE WHEN origem != 'rotina' THEN 0 ELSE 1 END ASC, id ASC LIMIT 20",
             )
             .bind(&pes.email)
             .bind(t - RECENTE_MS)
@@ -5534,7 +5534,7 @@ impl ServicoRegras {
                  INNER JOIN conversas c ON i.conversa_id = c.id \
                  WHERE i.email = ? AND i.estado = 'decidido' AND i.decidido_em >= ? \
                    AND c.estado = 'arquivada' AND c.sessao IS NULL \
-                 ORDER BY i.id ASC LIMIT 10",
+                 ORDER BY CASE WHEN i.origem != 'rotina' THEN 0 ELSE 1 END ASC, i.id ASC LIMIT 10",
             )
             .bind(&pes.email)
             .bind(t - REABRIR_MS)

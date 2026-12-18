@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -735,10 +735,14 @@ pub struct NucleoDominio {
     roteador_loop_vivo: Arc<AtomicBool>,
     roteador_ultimo_passo_em: Arc<AtomicI64>,
     cutucar_caixa_tx: Arc<tokio::sync::Notify>,
+    cutucar_entrega_tx: Arc<tokio::sync::Notify>,
+    trava_roteamento_caixa: Arc<tokio::sync::Mutex<()>>,
+    trava_entrega_caixa: Arc<tokio::sync::Mutex<()>>,
     backoff_caixa: Mutex<HashMap<i64, BackoffItemCaixa>>,
     adiamento_pendente: Mutex<HashMap<i64, AdiamentoPendente>>,
     rodizio_roteador: AtomicU64,
     orcamento_roteamento_ms: AtomicU64,
+    max_paralelo_roteamento: AtomicUsize,
 }
 
 /// Espera crescente de um item `pendente` adiado (limite de conta, JEV no teto ou fora): 1, 2 e
@@ -750,6 +754,11 @@ pub const ESPERAS_ADIAMENTO_PENDENTE_MS: [i64; 4] = [60_000, 120_000, 300_000, 6
 /// que faltam ficam para o passo seguinte, e a entrega de decididos, os agendados e as rotinas
 /// do mesmo passo não esperam mais que isso (mais um pedido em curso) por causa do roteador.
 pub const ORCAMENTO_ROTEAMENTO_CAIXA_MS: u64 = 30_000;
+/// Quantos itens `pendente` o roteador da Caixa decide em paralelo por onda.
+pub const MAX_ROTEAMENTO_PARALELO_CAIXA: usize = 3;
+/// Quantos itens `decidido` a entrega da Caixa despacha em paralelo por onda
+/// (sempre no máximo um por `conversa_id` na mesma onda).
+pub const MAX_ENTREGAS_PARALELAS_CAIXA: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 struct AdiamentoPendente {
@@ -1362,6 +1371,7 @@ impl NucleoDominio {
         let roteador_loop_vivo = Arc::new(AtomicBool::new(false));
         let roteador_ultimo_passo_em = Arc::new(AtomicI64::new(0));
         let cutucar_caixa_tx = Arc::new(tokio::sync::Notify::new());
+        let cutucar_entrega_tx = Arc::new(tokio::sync::Notify::new());
         let cliente_jev = cfg
             .cliente_jev
             .clone()
@@ -1375,6 +1385,7 @@ impl NucleoDominio {
             areas: Arc::clone(&areas_srv),
             roteador_vivo: Arc::clone(&roteador_loop_vivo),
             cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
+            cutucar_entrega: Arc::clone(&cutucar_entrega_tx),
         });
         let agendados = Arc::new(ServicoAgendados::novo(
             pool_nucleo.clone(),
@@ -1414,6 +1425,7 @@ impl NucleoDominio {
             conector_tls: Arc::new(ConectorTlsPinado::sistema()),
             roteador_vivo: Arc::clone(&roteador_loop_vivo),
             cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
+            cutucar_entrega: Arc::clone(&cutucar_entrega_tx),
         });
         let gatilhos = Arc::new(ServicoGatilhos::novo(
             pool_nucleo.clone(),
@@ -1713,10 +1725,14 @@ impl NucleoDominio {
             roteador_loop_vivo,
             roteador_ultimo_passo_em,
             cutucar_caixa_tx,
+            cutucar_entrega_tx,
+            trava_roteamento_caixa: Arc::new(tokio::sync::Mutex::new(())),
+            trava_entrega_caixa: Arc::new(tokio::sync::Mutex::new(())),
             backoff_caixa: Mutex::new(HashMap::new()),
             adiamento_pendente: Mutex::new(HashMap::new()),
             rodizio_roteador: AtomicU64::new(0),
             orcamento_roteamento_ms: AtomicU64::new(ORCAMENTO_ROTEAMENTO_CAIXA_MS),
+            max_paralelo_roteamento: AtomicUsize::new(MAX_ROTEAMENTO_PARALELO_CAIXA),
         }))
     }
 
@@ -1737,13 +1753,31 @@ impl NucleoDominio {
             .fetch_max(agora, Ordering::AcqRel);
     }
 
-    /// Acorda o loop de roteamento/entrega da Caixa para processar novos itens sem esperar 15 s.
+    /// Acorda os loops de roteamento e entrega da Caixa para processar novos itens sem esperar 15 s.
     pub fn cutucar_caixa(&self) {
         self.cutucar_caixa_tx.notify_one();
+        self.cutucar_entrega_tx.notify_one();
+    }
+
+    /// Acorda apenas o loop de entrega da Caixa (ex.: logo após um item passar a `decidido`).
+    pub fn cutucar_entrega_caixa(&self) {
+        self.cutucar_entrega_tx.notify_one();
     }
 
     pub fn notificador_caixa(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.cutucar_caixa_tx)
+    }
+
+    pub fn notificador_entrega_caixa(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.cutucar_entrega_tx)
+    }
+
+    pub fn trava_roteamento_caixa(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.trava_roteamento_caixa)
+    }
+
+    pub fn trava_entrega_caixa(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.trava_entrega_caixa)
     }
 
     /// Retorna `(ligado, motivo)` do roteador da Caixa para `GET /api/orq/estado`.
@@ -1900,6 +1934,18 @@ impl NucleoDominio {
     pub fn definir_orcamento_roteamento_caixa(&self, orcamento: std::time::Duration) {
         let ms = u64::try_from(orcamento.as_millis()).unwrap_or(u64::MAX);
         self.orcamento_roteamento_ms.store(ms, Ordering::Release);
+    }
+
+    /// Concorrência máxima do roteamento de pendentes por onda
+    /// ([`MAX_ROTEAMENTO_PARALELO_CAIXA`] por padrão).
+    pub fn max_paralelo_roteamento_caixa(&self) -> usize {
+        self.max_paralelo_roteamento.load(Ordering::Acquire).max(1)
+    }
+
+    /// Ajusta a concorrência do roteamento (útil em testes de orçamento/rodízio).
+    pub fn definir_max_paralelo_roteamento_caixa(&self, max_paralelo: usize) {
+        self.max_paralelo_roteamento
+            .store(max_paralelo.max(1), Ordering::Release);
     }
 
     /// Registra contexto de tela opt-in de um app para a pessoa titular (`C4-21.4`).
@@ -3789,6 +3835,7 @@ struct HostAgendaReal {
     areas: Arc<crate::areas::ServicoAreas>,
     roteador_vivo: Arc<AtomicBool>,
     cutucar_caixa: Arc<tokio::sync::Notify>,
+    cutucar_entrega: Arc<tokio::sync::Notify>,
 }
 
 /// Grava no sino central (C6) um aviso da agenda: destinatário é a `pessoa_casca` do e-mail do
@@ -3873,6 +3920,7 @@ impl HostAgendados for HostAgendaReal {
                 .criar_item(pessoa, &ent, vivo, agora_ms())
                 .await?;
             self.cutucar_caixa.notify_one();
+            self.cutucar_entrega.notify_one();
             Ok((item.id, ent.texto))
         })
     }
@@ -4047,6 +4095,7 @@ struct HostGatilhosReal {
     conector_tls: Arc<ConectorTlsPinado>,
     roteador_vivo: Arc<AtomicBool>,
     cutucar_caixa: Arc<tokio::sync::Notify>,
+    cutucar_entrega: Arc<tokio::sync::Notify>,
 }
 
 impl HostGatilhos for HostGatilhosReal {
@@ -4097,6 +4146,7 @@ impl HostGatilhos for HostGatilhosReal {
                 .criar_item(pessoa, &ent, vivo, agora_ms())
                 .await?;
             self.cutucar_caixa.notify_one();
+            self.cutucar_entrega.notify_one();
             Ok(item.id)
         })
     }

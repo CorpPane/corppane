@@ -3,7 +3,7 @@
 //! Executa em tarefa Tokio própria com encerramento gracioso via `watch::Receiver<bool>`,
 //! sem nunca bloquear threads HTTP e sem vazar tarefas no desligamento.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -35,13 +35,17 @@ use tokio::sync::watch;
 use crate::autenticacao::Ator;
 use crate::banco::SESSOES;
 use crate::config::{Papel, TipoAtor};
-use crate::nucleo::estado::{MAX_TENTATIVAS_ENTREGA_CAIXA, NucleoDominio, agora_ms};
+use crate::nucleo::estado::{
+    MAX_ENTREGAS_PARALELAS_CAIXA, MAX_TENTATIVAS_ENTREGA_CAIXA, NucleoDominio, agora_ms,
+};
 use crate::{Srv, api, util};
 
 const MAX_AGENDADOS_POR_PASSO: i64 = 50;
 const MAX_PESSOAS_ROTEAR_POR_PASSO: i64 = 50;
 const MAX_PENDENTES_POR_PESSOA_PASSO: usize = 4;
 const MAX_ENTREGAS_POR_PESSOA_PASSO: usize = 4;
+/// Teto de drenos consecutivos sem dormir quando a Caixa tem fila acumulada.
+const MAX_DRENOS_SEGUIDOS_CAIXA: usize = 16;
 /// : respostas de dúvida levadas por pessoa em um passo.
 const MAX_DUVIDAS_POR_PESSOA_PASSO: usize = 8;
 const RECUPERAR_ENTREGANDO_MS: i64 = 5 * 60 * 1000;
@@ -1309,6 +1313,7 @@ async fn drenar_agendados(
                     Some(pessoa.email.clone()),
                     json!({ "item_id": item, "origem": "agendado" }),
                 );
+                nucleo.cutucar_caixa();
             }
             Ok(ResultadoDisparoAgendado::Lembrar {
                 conversa_id,
@@ -1484,9 +1489,32 @@ pub async fn executar_passo_unico(nucleo: &NucleoDominio, agora: i64) -> Relator
     executar_passo_com_entrega(nucleo, agora, None).await
 }
 
+/// Executa os serviços periódicos do domínio N2 **sem** drenar a fila da Caixa (roteamento
+/// e entrega rodam em tarefas Tokio próprias quando iniciados via [`iniciar_loop_com_entrega`],
+/// evitando que rotinas, retornos ou fila de trocas travem os pedidos da Caixa).
+async fn executar_passo_dominio_sem_caixa(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    enviador: Option<&dyn EnviadorConversa>,
+) -> RelatorioPasso {
+    let mut rel = RelatorioPasso::default();
+
+    // : antes da retomada (que marca `rodando` pelo CAS dela neste mesmo passo), solta o
+    // `rodando` preso de turno sem `turno.fim` (reinício do motor ou do serviço).
+    let srv = nucleo
+        .vinculo_servidores
+        .get()
+        .and_then(std::sync::Weak::upgrade);
+    rel.rodando_soltos = nucleo.situacao.reconciliar_rodando(srv, agora).await;
+
+    drenar_agendados(nucleo, agora, enviador, &mut rel).await;
+    executar_servicos_periodicos_pos_caixa(nucleo, agora, &mut rel).await;
+    rel
+}
+
 /// Executa uma rodada única de todos os serviços periódicos do domínio N2; o agendado de
-/// conversa vencido é entregue pelo `enviador` (G8 parte 2). Usado pelo loop de fundo e
-/// pelos testes com enviador falso.
+/// conversa vencido é entregue pelo `enviador` (G8 parte 2). Usado pelos testes síncronos e
+/// como ponto único de execução determinística (incluindo o dreno da Caixa).
 pub async fn executar_passo_com_entrega(
     nucleo: &NucleoDominio,
     agora: i64,
@@ -1507,9 +1535,18 @@ pub async fn executar_passo_com_entrega(
     // Paridade da Caixa: roteia pendentes e entrega decididos logo após os
     // agendados, para que agendados da Caixa já saiam no mesmo ciclo.
     nucleo.registrar_passo_roteador(agora);
-    drenar_caixa_pendentes(nucleo, agora, &mut rel).await;
-    drenar_caixa_decididos(nucleo, agora, &mut rel).await;
+    drenar_caixa_pendentes_com_trava(nucleo, agora, &mut rel).await;
+    drenar_caixa_decididos_com_trava(nucleo, agora, &mut rel).await;
 
+    executar_servicos_periodicos_pos_caixa(nucleo, agora, &mut rel).await;
+    rel
+}
+
+async fn executar_servicos_periodicos_pos_caixa(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
     match nucleo.rotinas_so.passo(agora).await {
         Ok(()) => rel.rotinas_ok = true,
         Err(e) => rel.erros.push(format!("rotinas_so: {}", e.mensagem)),
@@ -1593,11 +1630,10 @@ pub async fn executar_passo_com_entrega(
             .erros
             .push(format!("situação das sessões: {}", e.mensagem)),
     }
-
-    rel
 }
 
-/// Inicia a tarefa de fundo periódica do domínio N2, sem entrega de agendado de conversa.
+/// Inicia as tarefas de fundo do domínio N2 (roteador da Caixa, entrega da Caixa e passo
+/// periódico do domínio), sem entrega de agendado de conversa.
 /// Encerra imediatamente assim que `parar` sinalizar `true` ou o canal fechar.
 pub fn iniciar_loop(
     nucleo: Arc<NucleoDominio>,
@@ -1607,13 +1643,31 @@ pub fn iniciar_loop(
     iniciar_loop_com_entrega(nucleo, intervalo, parar, None)
 }
 
+async fn drenar_caixa_pendentes_com_trava(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let _trava = nucleo.trava_roteamento_caixa().lock_owned().await;
+    drenar_caixa_pendentes(nucleo, agora, rel).await;
+}
+
+async fn drenar_caixa_decididos_com_trava(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let _trava = nucleo.trava_entrega_caixa().lock_owned().await;
+    drenar_caixa_decididos(nucleo, agora, rel).await;
+}
+
 /// Drena somente a fila da Caixa (roteamento de `pendente` + entrega de `decidido`), usado
-/// pelo cutucão imediato via `Notify` após `POST /api/orq/itens` ou `destinar`.
+/// nos testes e como passo único determinístico da Caixa.
 pub async fn drenar_caixa_passo(nucleo: &NucleoDominio, agora: i64) -> RelatorioPasso {
     let mut rel = RelatorioPasso::default();
     nucleo.registrar_passo_roteador(agora);
-    drenar_caixa_pendentes(nucleo, agora, &mut rel).await;
-    drenar_caixa_decididos(nucleo, agora, &mut rel).await;
+    drenar_caixa_pendentes_com_trava(nucleo, agora, &mut rel).await;
+    drenar_caixa_decididos_com_trava(nucleo, agora, &mut rel).await;
     rel
 }
 
@@ -1629,35 +1683,146 @@ impl Drop for GuardLoopRoteador {
 
 /// Igual a `iniciar_loop`, com o enviador do agendado de conversa (G8 parte 2): no servidor,
 /// `api::EnviadorAgendadoSrv` sobre o `Srv` (`lib.rs`).
+///
+/// Separa em três tarefas Tokio independentes, coordenadas pelo mesmo `parar`:
+/// 1. **Roteador da Caixa**: drena `pendente -> decidido` no cutucão imediato (`Notify`) ou no
+///    intervalo de reserva, sem esperar rotinas/retornos/trocas nem a abertura de sessão no nó;
+/// 2. **Entrega da Caixa**: drena `decidido -> entregue` (e respostas de dúvida) assim que o
+///    roteador decide ou um pedido direto nasce, sem esperar chamadas lentas do roteador;
+/// 3. **Domínio periódico**: agendados, rotinas SO, risco, conectores, retomada, retornos,
+///    esperas, fila de trocas e varredura de situação.
 pub fn iniciar_loop_com_entrega(
     nucleo: Arc<NucleoDominio>,
     intervalo: Duration,
-    mut parar: watch::Receiver<bool>,
+    parar: watch::Receiver<bool>,
     enviador: Option<Arc<dyn EnviadorConversa>>,
 ) -> tokio::task::JoinHandle<()> {
     let passo_seguro = intervalo.max(Duration::from_millis(50));
     // Marca vivo sincronamente antes de retornar o JoinHandle para que chamadas imediatas após
     // o boot já enxerguem `roteador_vivo() == true`.
     nucleo.marcar_loop_roteador(true);
-    let cutucar = nucleo.notificador_caixa();
-    tokio::spawn(async move {
+
+    // 1. Tarefa dedicada ao roteamento de pendentes da Caixa.
+    let nucleo_rot = Arc::clone(&nucleo);
+    let mut parar_rot = parar.clone();
+    let cutucar_rot = nucleo_rot.notificador_caixa();
+    let h_roteador = tokio::spawn(async move {
         let _guard = GuardLoopRoteador {
-            nucleo: Arc::clone(&nucleo),
+            nucleo: Arc::clone(&nucleo_rot),
         };
+        let mut prox_rot = tokio::time::Instant::now() + passo_seguro;
+        loop {
+            if *parar_rot.borrow() {
+                break;
+            }
+            let por_tempo = tokio::select! {
+                _ = tokio::time::sleep_until(prox_rot) => true,
+                _ = cutucar_rot.notified() => false,
+                res = parar_rot.changed() => {
+                    if res.is_err() || *parar_rot.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if *parar_rot.borrow() {
+                break;
+            }
+            for _ in 0..MAX_DRENOS_SEGUIDOS_CAIXA {
+                if *parar_rot.borrow() {
+                    break;
+                }
+                let agora = agora_ms();
+                nucleo_rot.registrar_passo_roteador(agora);
+                let mut rel = RelatorioPasso::default();
+                drenar_caixa_pendentes_com_trava(&nucleo_rot, agora, &mut rel).await;
+                if !rel.erros.is_empty() {
+                    util::registrar(&format!(
+                        "caixa roteador com {} aviso(s): {}",
+                        rel.erros.len(),
+                        rel.erros.join("; ")
+                    ));
+                }
+                let seguir = rel.caixa_roteamento_cortado
+                    || rel.caixa_roteados >= MAX_PENDENTES_POR_PESSOA_PASSO;
+                if !seguir {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            if por_tempo {
+                prox_rot = tokio::time::Instant::now() + passo_seguro;
+            }
+        }
+    });
+
+    // 2. Tarefa dedicada à entrega de itens decididos e respostas de dúvida da Caixa.
+    let nucleo_ent = Arc::clone(&nucleo);
+    let mut parar_ent = parar.clone();
+    let cutucar_ent = nucleo_ent.notificador_entrega_caixa();
+    let h_entregador = tokio::spawn(async move {
+        let mut prox_ent = tokio::time::Instant::now() + passo_seguro;
+        loop {
+            if *parar_ent.borrow() {
+                break;
+            }
+            let por_tempo = tokio::select! {
+                _ = tokio::time::sleep_until(prox_ent) => true,
+                _ = cutucar_ent.notified() => false,
+                res = parar_ent.changed() => {
+                    if res.is_err() || *parar_ent.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if *parar_ent.borrow() {
+                break;
+            }
+            for _ in 0..MAX_DRENOS_SEGUIDOS_CAIXA {
+                if *parar_ent.borrow() {
+                    break;
+                }
+                let mut rel = RelatorioPasso::default();
+                drenar_caixa_decididos_com_trava(&nucleo_ent, agora_ms(), &mut rel).await;
+                if !rel.erros.is_empty() {
+                    util::registrar(&format!(
+                        "caixa entrega com {} aviso(s): {}",
+                        rel.erros.len(),
+                        rel.erros.join("; ")
+                    ));
+                }
+                let seguir = rel.caixa_entregues >= MAX_ENTREGAS_POR_PESSOA_PASSO
+                    || rel.caixa_duvidas_entregues >= MAX_DUVIDAS_POR_PESSOA_PASSO;
+                if !seguir {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            if por_tempo {
+                prox_ent = tokio::time::Instant::now() + passo_seguro;
+            }
+        }
+    });
+
+    // 3. Tarefa periódica do restante do domínio N2 (agendados, rotinas, retornos, trocas…).
+    let mut parar_dom = parar;
+    let h_dominio = tokio::spawn(async move {
         // Condição estável não vai ao log a cada passo: só quando a contagem muda.
         let mut retidos_avisados: u64 = 0;
         let mut prox_passo = tokio::time::Instant::now() + passo_seguro;
         loop {
-            if *parar.borrow() {
+            if *parar_dom.borrow() {
                 break;
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(prox_passo) => {
-                    if *parar.borrow() {
+                    if *parar_dom.borrow() {
                         break;
                     }
                     let rel =
-                        executar_passo_com_entrega(&nucleo, agora_ms(), enviador.as_deref()).await;
+                        executar_passo_dominio_sem_caixa(&nucleo, agora_ms(), enviador.as_deref())
+                            .await;
                     prox_passo = tokio::time::Instant::now() + passo_seguro;
                     if rel.agendados_conversa_retidos != retidos_avisados {
                         retidos_avisados = rel.agendados_conversa_retidos;
@@ -1674,26 +1839,17 @@ pub fn iniciar_loop_com_entrega(
                         ));
                     }
                 }
-                _ = cutucar.notified() => {
-                    if *parar.borrow() {
-                        break;
-                    }
-                    let rel = drenar_caixa_passo(&nucleo, agora_ms()).await;
-                    if !rel.erros.is_empty() {
-                        util::registrar(&format!(
-                            "caixa passo com {} aviso(s): {}",
-                            rel.erros.len(),
-                            rel.erros.join("; ")
-                        ));
-                    }
-                }
-                res = parar.changed() => {
-                    if res.is_err() || *parar.borrow() {
+                res = parar_dom.changed() => {
+                    if res.is_err() || *parar_dom.borrow() {
                         break;
                     }
                 }
             }
         }
+    });
+
+    tokio::spawn(async move {
+        let _ = tokio::join!(h_roteador, h_entregador, h_dominio);
     })
 }
 
@@ -1851,13 +2007,40 @@ fn escada_modelos_roteador(modelo_pessoa: &str) -> Vec<String> {
     out
 }
 
+#[derive(Default)]
+struct ResultadoRoteamentoItem {
+    roteados: usize,
+    erros: usize,
+    erros_log: Vec<String>,
+}
+
+impl ResultadoRoteamentoItem {
+    fn acumular_em(self, rel: &mut RelatorioPasso) {
+        rel.caixa_roteados += self.roteados;
+        rel.caixa_erros += self.erros;
+        rel.erros.extend(self.erros_log);
+    }
+}
+
+struct ItemPendentePlanejado {
+    giro_faixa: usize,
+    pos_pessoa: usize,
+    email: String,
+    pes: Arc<LinhaPessoa>,
+    item: nucleo_regras::fluxo::ItemDados,
+    item_id: i64,
+    area_ef: String,
+}
+
 async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut RelatorioPasso) {
-    // Fila justa por pessoa (nunca um único usuário com itens adiados/travados segura a fila global).
-    let emails_pendentes: Vec<String> = match sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT email \
+    // Fila justa por pessoa, priorizando quem tem pedido manual (`origem != 'rotina'`)
+    // à frente de quem só tem rotinas automáticas pendentes.
+    let email_rows = match sqlx::query(
+        "SELECT email, MIN(CASE WHEN origem != 'rotina' THEN 0 ELSE 1 END) AS prio \
            FROM itens \
           WHERE estado = 'pendente' \
-          ORDER BY email ASC \
+          GROUP BY email \
+          ORDER BY prio ASC, email ASC \
           LIMIT ?1",
     )
     .bind(MAX_PESSOAS_ROTEAR_POR_PASSO)
@@ -1870,18 +2053,60 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             return;
         }
     };
-    if emails_pendentes.is_empty() {
+    if email_rows.is_empty() {
         return;
     }
-    // Orçamento de tempo do roteamento (R2): cada pedido indeciso pode custar o JEV mais
-    // até três chamadas de CLI. Passado o orçamento, o que falta fica para o passo seguinte, e
-    // a entrega de decididos, os agendados e as rotinas deste passo não esperam. O rodízio faz
-    // o passo seguinte começar por quem ficou de fora.
+    let mut emails_manuais: Vec<String> = Vec::new();
+    let mut emails_rotina: Vec<String> = Vec::new();
+    for r in email_rows {
+        let email: String = r.try_get("email").unwrap_or_default();
+        if email.trim().is_empty() {
+            continue;
+        }
+        let prio: i64 = r.try_get("prio").unwrap_or(1);
+        if prio == 0 {
+            emails_manuais.push(email);
+        } else {
+            emails_rotina.push(email);
+        }
+    }
+    if emails_manuais.is_empty() && emails_rotina.is_empty() {
+        return;
+    }
+
+    // Orçamento de tempo do roteamento (R2): passado o orçamento entre ondas, o que falta fica
+    // para o passo seguinte, e o rodízio faz o próximo passo começar por quem ficou de fora.
     let inicio_roteamento = tokio::time::Instant::now();
     let orcamento_roteamento = nucleo.orcamento_roteamento_caixa();
-    let giro = usize::try_from(nucleo.rodizio_roteador()).unwrap_or(0) % emails_pendentes.len();
-    let mut emails_pendentes = emails_pendentes;
-    emails_pendentes.rotate_left(giro);
+    let max_paralelo = nucleo.max_paralelo_roteamento_caixa();
+    let rodizio_base = usize::try_from(nucleo.rodizio_roteador()).unwrap_or(0);
+    let giro_manuais = if emails_manuais.is_empty() {
+        0
+    } else {
+        rodizio_base % emails_manuais.len()
+    };
+    if !emails_manuais.is_empty() {
+        emails_manuais.rotate_left(giro_manuais);
+    }
+    let giro_rotina = if emails_rotina.is_empty() {
+        0
+    } else {
+        rodizio_base % emails_rotina.len()
+    };
+    if !emails_rotina.is_empty() {
+        emails_rotina.rotate_left(giro_rotina);
+    }
+    let emails_pendentes: Vec<(usize, usize, String)> = emails_manuais
+        .into_iter()
+        .enumerate()
+        .map(|(pos, em)| (giro_manuais, pos, em))
+        .chain(
+            emails_rotina
+                .into_iter()
+                .enumerate()
+                .map(|(pos, em)| (giro_rotina, pos, em)),
+        )
+        .collect();
 
     let regras = match nucleo.regras_vivas().await {
         Ok(r) => r,
@@ -1965,13 +2190,13 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
         funcs_prompt,
         startups_jev,
     };
-    let mut tentados_no_passo = 0usize;
-    'pessoas: for (pos_pessoa, email) in emails_pendentes.into_iter().enumerate() {
-        if email.trim().is_empty() {
-            continue;
-        }
+
+    // Planeja os itens pendentes priorizando `origem != 'rotina'` (pedidos manuais) na frente
+    // das rotinas, mantendo FIFO dentro de cada faixa e teto justo por pessoa.
+    let mut candidatos: Vec<ItemPendentePlanejado> = Vec::new();
+    for (giro_faixa, pos_pessoa, email) in emails_pendentes {
         let pes = match carregar_pessoa_linha(nucleo, &email).await {
-            Ok(Some(p)) => p,
+            Ok(Some(p)) => Arc::new(p),
             Ok(None) => {
                 // Evita itens órfãos de e-mail sem linha em `pessoas` presos eternamente em
                 // pendente: vão para `erro` com registro e aviso na tela, como qualquer falha.
@@ -2027,7 +2252,7 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             "SELECT id, area_trabalho \
                FROM itens \
               WHERE email = ?1 AND estado = 'pendente' \
-              ORDER BY criado_em ASC, id ASC \
+              ORDER BY CASE WHEN origem != 'rotina' THEN 0 ELSE 1 END ASC, criado_em ASC, id ASC \
               LIMIT 20",
         )
         .bind(&email)
@@ -2042,9 +2267,9 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             }
         };
 
-        let mut processados_pessoa = 0usize;
+        let mut coletados_pessoa = 0usize;
         for row in pendentes {
-            if processados_pessoa >= MAX_PENDENTES_POR_PESSOA_PASSO {
+            if coletados_pessoa >= MAX_PENDENTES_POR_PESSOA_PASSO {
                 break;
             }
             let item_id: i64 = row.try_get("id").unwrap_or(0);
@@ -2054,15 +2279,6 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             }
             if nucleo.pendente_adiado(item_id, agora) {
                 continue;
-            }
-            // O primeiro pedido do passo sempre é tentado: com a máquina lenta, o preparo não
-            // pode gastar o orçamento sozinho e deixar a fila sem andar.
-            if tentados_no_passo > 0 && inicio_roteamento.elapsed() >= orcamento_roteamento {
-                // Quem já teve pedido roteado neste passo cede a vez no próximo.
-                let proximo = giro + pos_pessoa + usize::from(processados_pessoa > 0);
-                nucleo.definir_rodizio_roteador(u64::try_from(proximo).unwrap_or(0));
-                rel.caixa_roteamento_cortado = true;
-                break 'pessoas;
             }
             let area_ef = if area_raw.trim().is_empty() {
                 nucleo.area_casa.clone()
@@ -2075,26 +2291,86 @@ async fn drenar_caixa_pendentes(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             if item.estado != "pendente" {
                 continue;
             }
-            processados_pessoa += 1;
-            tentados_no_passo += 1;
+            coletados_pessoa += 1;
+            candidatos.push(ItemPendentePlanejado {
+                giro_faixa,
+                pos_pessoa,
+                email: email.clone(),
+                pes: Arc::clone(&pes),
+                item,
+                item_id,
+                area_ef,
+            });
+        }
+    }
 
-            Box::pin(rotear_um_pendente(
+    // Ordenação estável global: todos os pedidos manuais saem antes de qualquer rotina,
+    // preservando o rodízio entre pessoas e FIFO dentro de cada faixa.
+    candidatos.sort_by_key(|c| c.item.origem == "rotina");
+
+    let mut tentados_no_passo = 0usize;
+    let mut emails_servidos: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < candidatos.len() {
+        // A primeira onda do passo sempre é tentada: com a máquina lenta, o preparo não
+        // pode gastar o orçamento sozinho e deixar a fila sem andar.
+        if tentados_no_passo > 0 && inicio_roteamento.elapsed() >= orcamento_roteamento {
+            let prox = &candidatos[idx];
+            // Quem já teve pedido roteado neste passo cede a vez no próximo.
+            let proximo = prox.giro_faixa
+                + prox.pos_pessoa
+                + usize::from(emails_servidos.contains(&prox.email));
+            nucleo.definir_rodizio_roteador(u64::try_from(proximo).unwrap_or(0));
+            rel.caixa_roteamento_cortado = true;
+            break;
+        }
+        let fim = (idx + max_paralelo).min(candidatos.len());
+        let onda = &candidatos[idx..fim];
+        tentados_no_passo += onda.len();
+        for c in onda {
+            emails_servidos.insert(c.email.clone());
+        }
+
+        if onda.len() == 1 {
+            let c = &onda[0];
+            let res = Box::pin(rotear_um_pendente(
                 nucleo,
                 &regras,
                 &diretorio,
                 PendenteARotear {
-                    email: &email,
-                    pes: &pes,
-                    item,
-                    item_id,
-                    area_ef,
+                    email: &c.email,
+                    pes: &c.pes,
+                    item: c.item.clone(),
+                    item_id: c.item_id,
+                    area_ef: c.area_ef.clone(),
                     inicio_roteamento,
                 },
                 agora,
-                rel,
             ))
             .await;
+            res.acumular_em(rel);
+        } else {
+            let futs = onda.iter().map(|c| {
+                Box::pin(rotear_um_pendente(
+                    nucleo,
+                    &regras,
+                    &diretorio,
+                    PendenteARotear {
+                        email: &c.email,
+                        pes: &c.pes,
+                        item: c.item.clone(),
+                        item_id: c.item_id,
+                        area_ef: c.area_ef.clone(),
+                        inicio_roteamento,
+                    },
+                    agora,
+                ))
+            });
+            for res in futures_util::future::join_all(futs).await {
+                res.acumular_em(rel);
+            }
         }
+        idx = fim;
     }
 }
 
@@ -2118,16 +2394,15 @@ struct PendenteARotear<'a> {
 
 /// Roteia um pedido pendente: candidatas, JEV, escada de modelos e aplicação da decisão. É o
 /// corpo por pedido de [`drenar_caixa_pendentes`] em função própria, chamada com `Box::pin`,
-/// para a máquina de estados do passo não crescer com ele. O `continue` do laço de
-/// pedidos virou `return`.
+/// para a máquina de estados do passo não crescer com ele.
 async fn rotear_um_pendente(
     nucleo: &NucleoDominio,
     regras: &nucleo_regras::regras::ServicoRegras,
     diretorio: &DiretorioRoteador,
     alvo: PendenteARotear<'_>,
     agora: i64,
-    rel: &mut RelatorioPasso,
-) {
+) -> ResultadoRoteamentoItem {
+    let mut out = ResultadoRoteamentoItem::default();
     let PendenteARotear {
         email,
         pes,
@@ -2170,9 +2445,9 @@ async fn rotear_um_pendente(
     {
         Ok(rows) => rows,
         Err(e) => {
-            rel.erros
+            out.erros_log
                 .push(format!("caixa item {item_id} candidatas: {e}"));
-            return;
+            return out;
         }
     };
 
@@ -2407,16 +2682,16 @@ async fn rotear_um_pendente(
         agora.saturating_add(i64::try_from(inicio_roteamento.elapsed().as_millis()).unwrap_or(0)),
     );
     if let Err(e) = regras.aplicar_decisao(pes, &entrada_dec, agora).await {
-        rel.erros.push(format!(
+        out.erros_log.push(format!(
             "caixa aplicar_decisao item {item_id}: {}",
             e.mensagem
         ));
-        return;
+        return out;
     }
     if let Ok(atual) = regras.um_item(&email, item_id).await {
         match atual.estado.as_str() {
             "decidido" => {
-                rel.caixa_roteados += 1;
+                out.roteados += 1;
                 nucleo.limpar_backoff_item(item_id);
                 nucleo.emitir_aviso_orq(
                     "item.decidido",
@@ -2430,9 +2705,11 @@ async fn rotear_um_pendente(
                         "quem": atual.quem,
                     }),
                 );
+                // Acorda o entregador dedicado na hora sem esperar o fim da onda de roteamento.
+                nucleo.cutucar_entrega_caixa();
             }
             "erro" => {
-                rel.caixa_erros += 1;
+                out.erros += 1;
                 nucleo.limpar_backoff_item(item_id);
                 nucleo.emitir_aviso_orq(
                     "item.erro",
@@ -2447,6 +2724,7 @@ async fn rotear_um_pendente(
             _ => {}
         }
     }
+    out
 }
 
 async fn vincular_sessao_conversa_caixa(
@@ -2534,8 +2812,7 @@ struct CtxFalhaEntregaCaixa<'a> {
 async fn tratar_falha_passageira_entrega_caixa(
     ctx: &CtxFalhaEntregaCaixa<'_>,
     motivo: &str,
-    rel: &mut RelatorioPasso,
-) {
+) -> bool {
     if let Some((_tentativas, _proximo_em, mudou)) =
         ctx.nucleo
             .registrar_falha_entrega_caixa(ctx.item_id, ctx.agora, motivo)
@@ -2557,6 +2834,7 @@ async fn tratar_falha_passageira_entrega_caixa(
                 }),
             );
         }
+        false
     } else {
         let msg_final = format!(
             "Desistiu após {MAX_TENTATIVAS_ENTREGA_CAIXA} tentativas automáticas: {motivo}"
@@ -2566,7 +2844,6 @@ async fn tratar_falha_passageira_entrega_caixa(
             .falhar_entrega(ctx.pessoa, ctx.item_id, &msg_final, ctx.agora)
             .await;
         notificar_falha_rotina_item(ctx.nucleo, ctx.item_id, &msg_final, ctx.agora).await;
-        rel.caixa_erros += 1;
         ctx.nucleo.emitir_aviso_orq(
             "item.erro",
             ctx.area_ef,
@@ -2578,6 +2855,7 @@ async fn tratar_falha_passageira_entrega_caixa(
                 "passageiro": false,
             }),
         );
+        true
     }
 }
 
@@ -2689,7 +2967,8 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
     }
 
     let inicio_entregas = tokio::time::Instant::now();
-    'pessoas: for fp in fila_pessoas {
+    let mut fila_entrega: Vec<ItemDecididoPlanejado> = Vec::new();
+    for fp in fila_pessoas {
         if inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
             break;
         }
@@ -2709,23 +2988,20 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
             .usuario_dominio()
             .map(str::to_owned)
             .unwrap_or_default();
-        let pessoa = PessoaAgenda {
+        let pessoa = Arc::new(PessoaAgenda {
             email: email.clone(),
             nome: String::new(),
             via: "servidor".to_owned(),
             usuario,
             eh_ponte: false,
-        };
+        });
 
         // : as respostas de dúvida vão antes dos pedidos (são curtas e destravam a conversa).
         entregar_duvidas_respondidas(&regras, entregador, &pessoa, &fp.duvidas, agora, rel).await;
 
-        let mut tentados_pessoa = 0usize;
+        let mut coletados_pessoa = 0usize;
         for item_id in fp.itens {
-            if inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
-                break 'pessoas;
-            }
-            if tentados_pessoa >= MAX_ENTREGAS_POR_PESSOA_PASSO {
+            if coletados_pessoa >= MAX_ENTREGAS_POR_PESSOA_PASSO {
                 break;
             }
             if nucleo.item_em_backoff(item_id, agora) {
@@ -2743,6 +3019,7 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
                 item_atual.area_trabalho.trim().to_owned()
             };
             let origem_item = item_atual.origem.clone();
+            let conversa_id = item_atual.conversa_id;
             let opcoes = match regras.opcoes_item(item_id).await {
                 Ok(op) => op,
                 Err(e) => {
@@ -2751,25 +3028,113 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
                     continue;
                 }
             };
-            tentados_pessoa += 1;
+            coletados_pessoa += 1;
+            fila_entrega.push(ItemDecididoPlanejado {
+                pessoa: Arc::clone(&pessoa),
+                item_id,
+                conversa_id,
+                area_ef,
+                origem_item,
+                opcoes,
+            });
+        }
+    }
 
-            Box::pin(entregar_um_decidido(
+    // Prioriza pedidos manuais à frente de rotinas também na entrega.
+    fila_entrega.sort_by_key(|c| c.origem_item == "rotina");
+    let mut fila_deque: VecDeque<ItemDecididoPlanejado> = fila_entrega.into();
+    let mut ondas_entregues = 0usize;
+    while !fila_deque.is_empty() {
+        if ondas_entregues > 0 && inicio_entregas.elapsed() >= ORCAMENTO_ENTREGAS {
+            break;
+        }
+        // Monta uma onda com até `MAX_ENTREGAS_PARALELAS_CAIXA` itens garantindo no máximo
+        // 1 item em voo por `conversa_id` (evita corrida em `sessao.enviar` / vínculo).
+        let mut onda: Vec<ItemDecididoPlanejado> = Vec::with_capacity(MAX_ENTREGAS_PARALELAS_CAIXA);
+        let mut convs_na_onda: HashSet<i64> = HashSet::new();
+        let mut restantes: VecDeque<ItemDecididoPlanejado> = VecDeque::new();
+        while let Some(cand) = fila_deque.pop_front() {
+            let colide = cand
+                .conversa_id
+                .is_some_and(|cid| convs_na_onda.contains(&cid));
+            if onda.len() < MAX_ENTREGAS_PARALELAS_CAIXA && !colide {
+                if let Some(cid) = cand.conversa_id {
+                    convs_na_onda.insert(cid);
+                }
+                onda.push(cand);
+            } else {
+                restantes.push_back(cand);
+            }
+        }
+        fila_deque = restantes;
+        if onda.is_empty() {
+            break;
+        }
+        ondas_entregues += 1;
+        if onda.len() == 1 {
+            let Some(c) = onda.into_iter().next() else {
+                break;
+            };
+            let res = Box::pin(entregar_um_decidido(
                 nucleo,
                 &regras,
                 entregador,
                 DecididoAEntregar {
-                    pessoa: &pessoa,
-                    item_id,
-                    area_ef,
-                    origem_item,
-                    opcoes,
+                    pessoa: &c.pessoa,
+                    item_id: c.item_id,
+                    area_ef: c.area_ef,
+                    origem_item: c.origem_item,
+                    opcoes: c.opcoes,
                 },
                 agora,
-                rel,
             ))
             .await;
+            res.acumular_em(rel);
+        } else {
+            let futs = onda.iter().map(|c| {
+                Box::pin(entregar_um_decidido(
+                    nucleo,
+                    &regras,
+                    entregador,
+                    DecididoAEntregar {
+                        pessoa: &c.pessoa,
+                        item_id: c.item_id,
+                        area_ef: c.area_ef.clone(),
+                        origem_item: c.origem_item.clone(),
+                        opcoes: c.opcoes.clone(),
+                    },
+                    agora,
+                ))
+            });
+            for res in futures_util::future::join_all(futs).await {
+                res.acumular_em(rel);
+            }
         }
     }
+}
+
+#[derive(Default)]
+struct ResultadoEntregaItemPasso {
+    entregues: usize,
+    erros: usize,
+    erros_log: Vec<String>,
+}
+
+impl ResultadoEntregaItemPasso {
+    fn acumular_em(self, rel: &mut RelatorioPasso) {
+        rel.caixa_entregues += self.entregues;
+        rel.caixa_erros += self.erros;
+        rel.erros.extend(self.erros_log);
+    }
+}
+
+struct ItemDecididoPlanejado {
+    pessoa: Arc<PessoaAgenda>,
+    item_id: i64,
+    conversa_id: Option<i64>,
+    area_ef: String,
+    origem_item: String,
+    opcoes: OpcoesExecucaoItem,
 }
 
 /// : leva à sessão da conversa as respostas de dúvida que a pessoa deu na tela. Antes deste
@@ -2841,15 +3206,15 @@ struct DecididoAEntregar<'a> {
 
 /// Entrega um pedido decidido: pede a ordem às regras, despacha e fecha o estado. É o corpo por
 /// entrega de [`drenar_caixa_decididos`] em função própria, chamada com `Box::pin`, para a
-/// máquina de estados do passo não crescer com ele. O `continue` do laço virou `return`.
+/// máquina de estados do passo não crescer com ele.
 async fn entregar_um_decidido(
     nucleo: &NucleoDominio,
     regras: &nucleo_regras::regras::ServicoRegras,
     entregador: &dyn EntregadorItemCaixa,
     alvo: DecididoAEntregar<'_>,
     agora: i64,
-    rel: &mut RelatorioPasso,
-) {
+) -> ResultadoEntregaItemPasso {
+    let mut out = ResultadoEntregaItemPasso::default();
     let DecididoAEntregar {
         pessoa,
         item_id,
@@ -2878,7 +3243,7 @@ async fn entregar_um_decidido(
                             .await;
                         nucleo.limpar_backoff_item(item_id);
                         notificar_falha_rotina_item(nucleo, item_id, &e2.mensagem, agora).await;
-                        rel.caixa_erros += 1;
+                        out.erros += 1;
                         nucleo.emitir_aviso_orq(
                             "item.erro",
                             &area_ef,
@@ -2889,7 +3254,7 @@ async fn entregar_um_decidido(
                                 "passageiro": false,
                             }),
                         );
-                        return;
+                        return out;
                     }
                 },
                 _ => {
@@ -2898,7 +3263,7 @@ async fn entregar_um_decidido(
                         .await;
                     nucleo.limpar_backoff_item(item_id);
                     notificar_falha_rotina_item(nucleo, item_id, &e.mensagem, agora).await;
-                    rel.caixa_erros += 1;
+                    out.erros += 1;
                     nucleo.emitir_aviso_orq(
                         "item.erro",
                         &area_ef,
@@ -2909,19 +3274,19 @@ async fn entregar_um_decidido(
                             "passageiro": false,
                         }),
                     );
-                    return;
+                    return out;
                 }
             }
         }
         Err(e) => {
-            rel.erros
+            out.erros_log
                 .push(format!("caixa entregar item {item_id}: {}", e.mensagem));
-            return;
+            return out;
         }
     };
 
     let (eh_nova, conv_id, pedido) = match ordem {
-        ResultadoEntregaItem::Esperar => return,
+        ResultadoEntregaItem::Esperar => return out,
         ResultadoEntregaItem::Abrir {
             agente,
             sessao,
@@ -3007,9 +3372,9 @@ async fn entregar_um_decidido(
                 )
                 .await
             {
-                rel.erros.push(format!(
-                            "caixa item {item_id}: sessão {sessao} aberta mas falhou vínculo em conversas: {e}"
-                        ));
+                out.erros_log.push(format!(
+                    "caixa item {item_id}: sessão {sessao} aberta mas falhou vínculo em conversas: {e}"
+                ));
             }
             match regras
                 .marcar_entregue(pessoa, item_id, aviso.as_deref(), agora)
@@ -3017,7 +3382,7 @@ async fn entregar_um_decidido(
             {
                 Ok(_) => {
                     nucleo.limpar_backoff_item(item_id);
-                    rel.caixa_entregues += 1;
+                    out.entregues += 1;
                     nucleo.emitir_aviso_orq(
                         "item.entregue",
                         &area_ef,
@@ -3030,7 +3395,7 @@ async fn entregar_um_decidido(
                     );
                 }
                 Err(e) => {
-                    rel.erros.push(format!(
+                    out.erros_log.push(format!(
                         "caixa item {item_id} entregue na sessão, mas não fechou: {}",
                         e.mensagem
                     ));
@@ -3059,7 +3424,7 @@ async fn entregar_um_decidido(
                 )
                 .await
             {
-                rel.erros.push(format!(
+                out.erros_log.push(format!(
                     "caixa item {item_id}: sessão {sessao} aberta sem pedido e falhou vínculo: {e}"
                 ));
             }
@@ -3074,12 +3439,14 @@ async fn entregar_um_decidido(
                     email: &email,
                     agora,
                 };
-                tratar_falha_passageira_entrega_caixa(&ctx_f, &erro, rel).await;
+                if tratar_falha_passageira_entrega_caixa(&ctx_f, &erro).await {
+                    out.erros += 1;
+                }
             } else {
                 let _ = regras.falhar_entrega(pessoa, item_id, &erro, agora).await;
                 nucleo.limpar_backoff_item(item_id);
                 notificar_falha_rotina_item(nucleo, item_id, &erro, agora).await;
-                rel.caixa_erros += 1;
+                out.erros += 1;
                 nucleo.emitir_aviso_orq(
                     "item.erro",
                     &area_ef,
@@ -3104,7 +3471,7 @@ async fn entregar_um_decidido(
                     let _ = regras.falhar_entrega(pessoa, item_id, &motivo, agora).await;
                     nucleo.limpar_backoff_item(item_id);
                     notificar_falha_rotina_item(nucleo, item_id, &motivo, agora).await;
-                    rel.caixa_erros += 1;
+                    out.erros += 1;
                     nucleo.emitir_aviso_orq(
                         "item.erro",
                         &area_ef,
@@ -3130,13 +3497,15 @@ async fn entregar_um_decidido(
                 email: &email,
                 agora,
             };
-            tratar_falha_passageira_entrega_caixa(&ctx_f, &motivo, rel).await;
+            if tratar_falha_passageira_entrega_caixa(&ctx_f, &motivo).await {
+                out.erros += 1;
+            }
         }
         ResultadoDespachoCaixa::Permanente(motivo) => {
             let _ = regras.falhar_entrega(pessoa, item_id, &motivo, agora).await;
             nucleo.limpar_backoff_item(item_id);
             notificar_falha_rotina_item(nucleo, item_id, &motivo, agora).await;
-            rel.caixa_erros += 1;
+            out.erros += 1;
             nucleo.emitir_aviso_orq(
                 "item.erro",
                 &area_ef,
@@ -3150,6 +3519,7 @@ async fn entregar_um_decidido(
             );
         }
     }
+    out
 }
 
 struct EntregadorCaixaSrv {
