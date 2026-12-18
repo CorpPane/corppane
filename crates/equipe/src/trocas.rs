@@ -1098,9 +1098,10 @@ pub struct PedidoAbrirConversa {
     pub mae_id: Option<i64>,
     pub area: String,
     pub area_trabalho: String,
-    /// Fatia R (R-WIRE): conversa cujo nó a abertura herda quando a sessão dela é do
-    /// servidor. Na delegação é a mãe; na passagem de bastão é a conversa que quebrou (a
-    /// `mae_id` da sucessora é a da antiga, não a antiga).
+    /// Conversa de referência para nó e herança de modo: na delegação é a mãe; em
+    /// `repasse`/`consulta`/`aviso` e `revisao` é a conversa de origem (`no_de`, sem criar
+    /// vínculo `mae_id`); na passagem de bastão é a conversa que quebrou (a `mae_id` da
+    /// sucessora é a da antiga, não a antiga).
     pub no_de: Option<i64>,
     /// : quem pede, com a origem estrutural (o primeiro pedido chega como colega).
     pub de: Option<RemetenteConversa>,
@@ -1112,8 +1113,9 @@ impl PedidoAbrirConversa {
         "colega"
     }
 
-    /// Conversa de referência para nó e herança de modo: na delegação/subchat é a mãe; na
-    /// passagem de bastão é a conversa que quebrou (`no_de`).
+    /// Conversa de referência para nó e herança de modo: na delegação/subchat é a mãe; em
+    /// `repasse`/`consulta`/`aviso`, `revisao` e passagem de bastão é a conversa de origem
+    /// (`no_de`).
     pub fn conversa_origem_heranca(&self) -> Option<i64> {
         self.no_de.or(self.mae_id)
     }
@@ -1621,6 +1623,11 @@ mod testes_pedido_abrir {
         let bastao = base(Some(10), Some(20));
         assert_eq!(bastao.conversa_origem_heranca(), Some(20));
         assert!(!bastao.eh_abertura_filha_da_mae());
+
+        // Repasse / consulta / aviso / revisão: `no_de` aponta para a origem sem vínculo `mae_id`.
+        let repasse = base(None, Some(10));
+        assert_eq!(repasse.conversa_origem_heranca(), Some(10));
+        assert!(!repasse.eh_abertura_filha_da_mae());
 
         let raiz = base(None, None);
         assert_eq!(raiz.conversa_origem_heranca(), None);

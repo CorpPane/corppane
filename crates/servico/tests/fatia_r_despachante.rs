@@ -67,6 +67,10 @@ fn token(t: &str, pessoa: &str) -> Token {
 /// Servidor com a área `trabalho` (ana e bia membros) e o domínio N2 aberto com o despachante
 /// real da equipe, como no `lib.rs`.
 async fn subir() -> Amb {
+    subir_com_areas_extras(&[]).await
+}
+
+async fn subir_com_areas_extras(extras: &[&str]) -> Amb {
     let dir = tempfile::tempdir().unwrap();
     let pasta_srv = dir.path().join("srv");
     std::fs::create_dir_all(&pasta_srv).unwrap();
@@ -76,8 +80,31 @@ async fn subir() -> Amb {
     }
     let raiz = dir.path().join("areas");
     std::fs::create_dir_all(raiz.join("trabalho")).unwrap();
+    for id in extras {
+        std::fs::create_dir_all(raiz.join(id)).unwrap();
+    }
     let raiz = std::fs::canonicalize(&raiz).unwrap();
     let pasta = raiz.join("trabalho").to_string_lossy().into_owned();
+    let mut areas_cfg = vec![AreaConfig {
+        id: "trabalho".to_owned(),
+        nome: "Trabalho".to_owned(),
+        descricao: String::new(),
+        caminho: raiz.join("trabalho"),
+        cor: "azul".to_owned(),
+        arquivada: false,
+        membros: vec![ANA.to_owned(), BIA.to_owned()],
+    }];
+    for id in extras {
+        areas_cfg.push(AreaConfig {
+            id: (*id).to_owned(),
+            nome: (*id).to_owned(),
+            descricao: String::new(),
+            caminho: raiz.join(id),
+            cor: "verde".to_owned(),
+            arquivada: false,
+            membros: vec![ANA.to_owned(), BIA.to_owned()],
+        });
+    }
     let cfg = Config {
         pasta_dados: pasta_srv.clone(),
         endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -110,15 +137,7 @@ async fn subir() -> Amb {
         raiz_areas: Some(raiz.clone()),
         raizes_proibidas_extras: Vec::new(),
         area_padrao: Some("trabalho".to_owned()),
-        area: vec![AreaConfig {
-            id: "trabalho".to_owned(),
-            nome: "Trabalho".to_owned(),
-            descricao: String::new(),
-            caminho: raiz.join("trabalho"),
-            cor: "azul".to_owned(),
-            arquivada: false,
-            membros: vec![ANA.to_owned(), BIA.to_owned()],
-        }],
+        area: areas_cfg,
         navegador: Default::default(),
         terminal: Default::default(),
         apps: Default::default(),
@@ -1465,4 +1484,78 @@ async fn modo_5814_sessao_rebaixada_volta_a_classe_pedida_sem_clique() {
     assert!(falhas.contains_key("ag-trancado"), "{falhas:?}");
     servico::modo_reconciliar::rodada(&amb.srv, &mut falhas).await;
     assert_eq!(comandos(&log, "sessao.definir").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn despachante_repasse_herda_modo_sem_vincular_sessao_mae() {
+    let amb = subir_com_areas_extras(&["outra-area"]).await;
+    let t = servico::nucleo::agora_ms();
+    let log = ligar_no(&amb, "no-repasse", ANA, "s-repasse").await;
+    let outra_pasta = std::path::Path::new(&amb.pasta)
+        .parent()
+        .unwrap()
+        .join("outra-area")
+        .to_string_lossy()
+        .into_owned();
+
+    let orig_sess = "s-orig-bypass";
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            orig_sess,
+            &json!({
+                "sessao": orig_sess,
+                "no": "no-repasse",
+                "dono_sessao": ANA,
+                "area": "trabalho",
+                "titulo": "Chefe Bypass",
+                "agente": "antigravity",
+                "pasta": amb.pasta,
+                "estado": "livre",
+                "modo": { "id": "sem-permissao", "classe": "sem_permissao" },
+                "criada_em": util::agora(),
+                "ultima_atividade": util::agora(),
+            }),
+        )
+        .unwrap();
+    let orig_id = conversa(&amb, orig_sess, None, "", t).await;
+
+    let mut p_claude = pedido_abrir(&amb, "Repasse Claude", None);
+    p_claude.no_de = Some(orig_id);
+    p_claude.agente = "claude".to_owned();
+    let r_claude = amb.desp.abrir_conversa(p_claude).await.unwrap();
+
+    let mut p_ag = pedido_abrir(&amb, "Repasse Antigravity", None);
+    p_ag.no_de = Some(orig_id);
+    p_ag.agente = "antigravity".to_owned();
+    let r_ag = amb.desp.abrir_conversa(p_ag).await.unwrap();
+
+    // Trava 2: repasse para área diferente não herda `sem_permissao`.
+    let mut p_outra_cl = pedido_abrir(&amb, "Repasse Outra Area CL", None);
+    p_outra_cl.no_de = Some(orig_id);
+    p_outra_cl.area_trabalho = "outra-area".to_owned();
+    p_outra_cl.cwd = outra_pasta.clone();
+    p_outra_cl.agente = "claude".to_owned();
+    let _ = amb.desp.abrir_conversa(p_outra_cl).await.unwrap();
+
+    let mut p_outra_ag = pedido_abrir(&amb, "Repasse Outra Area AG", None);
+    p_outra_ag.no_de = Some(orig_id);
+    p_outra_ag.area_trabalho = "outra-area".to_owned();
+    p_outra_ag.cwd = outra_pasta;
+    p_outra_ag.agente = "antigravity".to_owned();
+    let _ = amb.desp.abrir_conversa(p_outra_ag).await.unwrap();
+
+    let aberturas = comandos(&log, "sessao.abrir");
+    assert_eq!(aberturas.len(), 4);
+    assert_eq!(aberturas[0]["dados"]["modo"]["classe"], "sem_permissao");
+    assert_eq!(aberturas[1]["dados"]["modo"]["classe"], "sem_permissao");
+    assert_eq!(aberturas[2]["dados"]["modo"]["classe"], "pergunta_sempre");
+    assert_eq!(aberturas[3]["dados"]["modo"]["classe"], "planejamento");
+
+    for sid in [&r_claude.sessao, &r_ag.sessao] {
+        let s: Value = amb.srv.banco.ler(SESSOES, sid).unwrap().unwrap();
+        assert_eq!(s["modo"]["classe"], "sem_permissao", "{s}");
+        assert!(s.get("mae_sessao").is_none(), "{s}");
+    }
 }

@@ -2684,6 +2684,7 @@ impl ServicoEquipe {
         fio_com_volta: bool,
         fio_fora: &[i64],
         mae_id: Option<i64>,
+        no_de: Option<i64>,
         autor: Option<(&str, &str)>,
         de: Option<RemetenteConversa>,
         agora_ms: i64,
@@ -2793,10 +2794,28 @@ impl ServicoEquipe {
             st.as_ref().map(|s| s.slug.as_str()).unwrap_or("empresa"),
             func.slug
         );
-        let area_trab = st
+        let origem_heranca = no_de.or(mae_id);
+        let mut area_trab = st
             .as_ref()
             .map(|s| s.area_trabalho.clone())
             .unwrap_or_default();
+        if area_trab.trim().is_empty()
+            && let Some(orig_id) = origem_heranca
+        {
+            let area_orig: Option<String> = sqlx::query_scalar(
+                "SELECT area_trabalho FROM conversas WHERE id = ? AND email = ?",
+            )
+            .bind(orig_id)
+            .bind(email)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if let Some(a) = area_orig
+                && !a.trim().is_empty()
+            {
+                area_trab = a.trim().to_owned();
+            }
+        }
 
         let pedido_final = match conv_fio_cheia {
             Some(ref c) => format!(
@@ -2823,7 +2842,7 @@ impl ServicoEquipe {
                 mae_id,
                 area: area.clone(),
                 area_trabalho: area_trab.clone(),
-                no_de: mae_id,
+                no_de: origem_heranca,
                 de: de.clone(),
             })
             .await?;
@@ -3129,6 +3148,7 @@ impl ServicoEquipe {
                 true,
                 &[],
                 None,
+                Some(conv_origem.id),
                 Some((&conv_origem.agente, &conv_origem.modelo_atual)),
                 Some(de_orig.clone()),
                 agora_ms,
@@ -3475,6 +3495,7 @@ impl ServicoEquipe {
                 Some(origem.id),
                 false,
                 &acima,
+                Some(origem.id),
                 Some(origem.id),
                 Some((&origem.agente, &origem.modelo_atual)),
                 Some(de_sub.clone()),
@@ -5585,6 +5606,7 @@ impl ServicoEquipe {
                             true,
                             &[],
                             None,
+                            tr.origem_conversa_id,
                             autor_harness
                                 .as_deref()
                                 .map(|h| (h, autor_modelo.as_deref().unwrap_or(""))),
@@ -5652,6 +5674,7 @@ impl ServicoEquipe {
                             tr.origem_conversa_id,
                             false,
                             &fio_fora,
+                            tr.origem_conversa_id,
                             tr.origem_conversa_id,
                             autor_harness
                                 .as_deref()
@@ -5789,6 +5812,7 @@ impl ServicoEquipe {
                             false,
                             &[],
                             None,
+                            tr.origem_conversa_id,
                             autor_harness
                                 .as_deref()
                                 .map(|h| (h, autor_modelo.as_deref().unwrap_or(""))),

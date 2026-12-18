@@ -13,8 +13,8 @@ use nucleo_arquivos_eventos::escopo::{Escopo, ModoColisao};
 use nucleo_equipe::benchmarks::{
     EntradaBenchmarkManual, EntradaRanking, EscalaKaggle, MAX_LINHAS_KAGGLE,
     MAX_MODELOS_ARTIFICIAL_ANALYSIS, MAX_NOME_MODELO_AA_CHARS, MAX_NOME_MODELO_KAGGLE_CHARS,
-    PerfilBenchmark, ler_opcoes_agentes, ordenar_ranking_por_perfil, parsear_artificial_analysis,
-    parsear_kaggle_leaderboard, slugs_kaggle_unicos,
+    OpcoesAgentes, PerfilBenchmark, ler_opcoes_agentes, ordenar_ranking_por_perfil,
+    parsear_artificial_analysis, parsear_kaggle_leaderboard, slugs_kaggle_unicos,
 };
 use nucleo_equipe::empresa::{
     EntradaConfigEmpresa, EntradaFuncionario, EntradaPessoa, EntradaStartup, MAX_INSTRUCOES_CHARS,
@@ -22,8 +22,8 @@ use nucleo_equipe::empresa::{
 };
 use nucleo_equipe::memorias::{AvisoSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria};
 use nucleo_equipe::trocas::{
-    ConversaAberta, ConversaResumo, DespachanteConversas, EntradaAbrirSubchat, EntradaMandar,
-    FutAbrir, FutEnviar, PedidoAbrirConversa, PedidoEnviarConversa, guardar_escopo,
+    ConversaAberta, ConversaResumo, DespachanteConversas, EntradaAbrirSubchat, EntradaFalar,
+    EntradaMandar, FutAbrir, FutEnviar, PedidoAbrirConversa, PedidoEnviarConversa, guardar_escopo,
     soltar_escopo_da_tarefa,
 };
 use nucleo_fundacao::esquema::{abrir_conjunto_bancos, reconstruir_busca};
@@ -1253,6 +1253,240 @@ async fn sincronizar_benchmarks_kaggle_atualiza_especialidades_e_preserva_travas
         .find(|b| b.especialidade == "sem_censura")
         .ok_or("sem_censura ausente")?;
     assert_eq!(sem.fonte, "lyber_abliterated_2026-11");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repasse_falar_propaga_no_de_e_herda_area_quando_especialista_sem_area_propria() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("agente");
+    let t0 = 1_800_000_000_000i64;
+
+    // 1) Especialista global (sem startup) e especialista em startup sem `area_trabalho` própria
+    svc.salvar_funcionario(
+        &p,
+        &EntradaFuncionario {
+            id: None,
+            slug: Some("arquiteto".into()),
+            nome: Some("Arquiteto".into()),
+            cargo: None,
+            startup_id: None,
+            setor_id: None,
+            papel: Some("executor".into()),
+            especialidade: None,
+            modo_modelo: Some("fixo".into()),
+            harness: Some("antigravity".into()),
+            modelo: Some("gemini-4-neon".into()),
+            esforco: Some("high".into()),
+            conta: None,
+            escopo_escrita: None,
+            fallback_harness: None,
+            fallback_modelo: None,
+            cwd_padrao: Some("/srv/trabalho".into()),
+            usar_worktree: None,
+            nivel_aprovacao: None,
+            revisor_id: None,
+            instrucoes: None,
+            skills: None,
+            aparencia: None,
+            ativo: Some(true),
+            modelo_agente: None,
+        },
+        &OpcoesAgentes::default(),
+        t0,
+    )
+    .await?;
+
+    let st_vazia = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "infra-geral".into(),
+                nome: "Infra Geral".into(),
+                area_trabalho: String::new(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await?;
+    svc.salvar_funcionario(
+        &p,
+        &EntradaFuncionario {
+            id: None,
+            slug: Some("dev-infra".into()),
+            nome: Some("Dev Infra".into()),
+            cargo: None,
+            startup_id: Some(Some(st_vazia.id)),
+            setor_id: None,
+            papel: Some("executor".into()),
+            especialidade: None,
+            modo_modelo: Some("fixo".into()),
+            harness: Some("antigravity".into()),
+            modelo: Some("gemini-4-neon".into()),
+            esforco: Some("high".into()),
+            conta: None,
+            escopo_escrita: None,
+            fallback_harness: None,
+            fallback_modelo: None,
+            cwd_padrao: Some("/srv/trabalho".into()),
+            usar_worktree: None,
+            nivel_aprovacao: None,
+            revisor_id: None,
+            instrucoes: None,
+            skills: None,
+            aparencia: None,
+            ativo: Some(true),
+            modelo_agente: None,
+        },
+        &OpcoesAgentes::default(),
+        t0,
+    )
+    .await?;
+
+    // 2) Startup com `area_trabalho` própria (ex.: `reckup-lead`): mantém isolamento da Trava 2
+    let st_isolada = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "isolada".into(),
+                nome: "Startup Isolada".into(),
+                area_trabalho: "isolada".into(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await?;
+    svc.salvar_funcionario(
+        &p,
+        &EntradaFuncionario {
+            id: None,
+            slug: Some("dev-isolado".into()),
+            nome: Some("Dev Isolado".into()),
+            cargo: None,
+            startup_id: Some(Some(st_isolada.id)),
+            setor_id: None,
+            papel: Some("executor".into()),
+            especialidade: None,
+            modo_modelo: Some("fixo".into()),
+            harness: Some("claude".into()),
+            modelo: Some("sonnet".into()),
+            esforco: Some("medium".into()),
+            conta: None,
+            escopo_escrita: None,
+            fallback_harness: None,
+            fallback_modelo: None,
+            cwd_padrao: Some("/srv/isolada".into()),
+            usar_worktree: None,
+            nivel_aprovacao: None,
+            revisor_id: None,
+            instrucoes: None,
+            skills: None,
+            aparencia: None,
+            ativo: Some(true),
+            modelo_agente: None,
+        },
+        &OpcoesAgentes::default(),
+        t0,
+    )
+    .await?;
+
+    let orig_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, modelo_atual, ultima_atividade, \
+         criado_em, atualizado_em) \
+         VALUES (?, 'antigravity', 'sess-chefe', 'Chefe', 'coordenacao/chefe', 'trabalho', 'ativa', \
+         1, '/srv/trabalho', 'trabalhando', ?, 'app', 'gemini-4-neon', ?, ?, ?) RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&conj.nucleo.pool)
+    .await?;
+
+    let conv_origem = ConversaResumo {
+        id: orig_id,
+        email: p.email.clone(),
+        agente: "antigravity".into(),
+        sessao: Some("sess-chefe".into()),
+        titulo: "Chefe".into(),
+        area: "coordenacao/chefe".into(),
+        area_trabalho: "trabalho".into(),
+        cwd: "/srv/trabalho".into(),
+        estado: "ativa".into(),
+        situacao: "trabalhando".into(),
+        contexto_tokens: Some(0),
+        funcionario_id: None,
+        startup_id: None,
+        mae_id: None,
+        modelo_atual: "gemini-4-neon".into(),
+        escopo: String::new(),
+        ultima_atividade: Some(t0),
+        criado_em: t0,
+    };
+
+    for dest in ["arquiteto", "dev-infra"] {
+        svc.falar_pelo_chat(
+            &p,
+            &conv_origem,
+            &EntradaFalar {
+                para: dest.into(),
+                tipo: "repasse".into(),
+                assunto: format!("Repasse para {dest}"),
+                mensagem: "Executar tarefa em /srv/trabalho sem pedir permissão.".into(),
+                nova: true,
+                arquivos: Vec::new(),
+                recursos: Vec::new(),
+            },
+            t0 + 10,
+        )
+        .await?;
+    }
+
+    let err_isolado = svc
+        .falar_pelo_chat(
+            &p,
+            &conv_origem,
+            &EntradaFalar {
+                para: "dev-isolado".into(),
+                tipo: "repasse".into(),
+                assunto: "Repasse cruzado".into(),
+                mensagem: "Não deve cruzar área isolada.".into(),
+                nova: true,
+                arquivos: Vec::new(),
+                recursos: Vec::new(),
+            },
+            t0 + 20,
+        )
+        .await
+        .err()
+        .ok_or("repasse para área isolada deveria falhar com 403")?;
+    assert_eq!(err_isolado.status, 403);
+
+    let aberturas = desp.aberturas.lock().unwrap().clone();
+    assert_eq!(aberturas.len(), 2);
+
+    assert_eq!(aberturas[0].mae_id, None);
+    assert_eq!(aberturas[0].no_de, Some(orig_id));
+    assert_eq!(aberturas[0].area_trabalho, "trabalho");
+
+    assert_eq!(aberturas[1].mae_id, None);
+    assert_eq!(aberturas[1].no_de, Some(orig_id));
+    assert_eq!(aberturas[1].area_trabalho, "trabalho");
 
     conj.fechar().await;
     Ok(())
