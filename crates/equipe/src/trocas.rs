@@ -11,6 +11,7 @@ use nucleo_arquivos_eventos::escopo::{
     texto_da_colisao, texto_do_escopo,
 };
 use nucleo_arquivos_eventos::texto::{cortar_chars, sem_acento_minusculo};
+use nucleo_fundacao::banco::adquirir_conexao_tx_limpa;
 use nucleo_fundacao::recusa::Recusa;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -1301,8 +1302,10 @@ pub async fn registrar_troca_de_modelo(
         &ev.sessao
     };
 
-    let mut tx = pool
-        .begin()
+    let mut guarda = adquirir_conexao_tx_limpa(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut tx = sqlx::Connection::begin_with(&mut *guarda, "BEGIN IMMEDIATE")
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
@@ -1316,6 +1319,10 @@ pub async fn registrar_troca_de_modelo(
     .await
     .map_err(|e| Recusa::erro_interno(e.to_string()))?
     else {
+        tx.rollback()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        guarda.marcar_limpa_se_fora_tx();
         return Ok(ResultadoTrocaModelo {
             ignorado: true,
             conversa: None,
@@ -1364,6 +1371,7 @@ pub async fn registrar_troca_de_modelo(
         tx.commit()
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        guarda.marcar_limpa_se_fora_tx();
         return Ok(ResultadoTrocaModelo {
             ignorado: false,
             conversa: Some(conv_id),
@@ -1452,6 +1460,7 @@ pub async fn registrar_troca_de_modelo(
                 tx.commit()
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                guarda.marcar_limpa_se_fora_tx();
                 return Ok(ResultadoTrocaModelo {
                     ignorado: false,
                     conversa: Some(ja_id),
@@ -1509,6 +1518,7 @@ pub async fn registrar_troca_de_modelo(
     tx.commit()
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    guarda.marcar_limpa_se_fora_tx();
     Ok(ResultadoTrocaModelo {
         ignorado: false,
         conversa: Some(conv_id),

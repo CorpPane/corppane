@@ -853,20 +853,24 @@ pub struct ServicoEquipe {
     trava_esperas: Mutex<()>,
 }
 
-/// M2: o failover por limite trocou a conta ou o modelo de uma sessão (evento
-/// `limite.troca_aplicada` do servidor), no mesmo agente e na mesma sessão.
+/// M2: o failover por limite trocou a conta, o modelo ou o motor de uma sessão (evento
+/// `limite.troca_aplicada` do servidor). Quando troca de motor, `antes_agente` e
+/// `antes_sessao` identificam a sessão original migrada para a nova.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrocaAplicada {
-    /// Agente (provedor) da sessão.
+    /// Agente (provedor) atual da sessão.
     pub agente: String,
     pub sessao: String,
+    /// Agente e sessão anteriores quando o failover abriu nova sessão noutro motor.
+    pub antes_agente: Option<String>,
+    pub antes_sessao: Option<String>,
     /// Modelo em que a sessão seguiu (`None`: o mesmo, só mudou a conta).
     pub para_modelo: Option<String>,
     /// Apelidos das contas de antes e de agora (vazio: não se sabe).
     pub de_conta: String,
     pub para_conta: String,
     /// Tipo do limite que parou a conversa (`limitado`, `limitado_5h`, `limitado_semanal`,
-    /// `limitado_modelo`, `credito_aparte`).
+    /// `limitado_modelo`, `credito_aparte`, `reserva_outro_agente`).
     pub motivo: String,
 }
 
@@ -898,10 +902,11 @@ pub fn textos_da_troca(ev: &TrocaAplicada, modelo_antes: &str) -> (String, Strin
         .as_deref()
         .map(|m| normalizar_id_modelo(Some(m)))
         .filter(|m| !m.is_empty());
-    let de = nome_do_modelo(&ev.agente, modelo_antes);
+    let agente_antes = ev.antes_agente.as_deref().unwrap_or(&ev.agente);
+    let de = nome_do_modelo(agente_antes, modelo_antes);
     let porque = match ev.motivo.as_str() {
         "credito_aparte" => "ficou sem crédito",
-        "limitado_modelo" => "acabou o limite do modelo",
+        "limitado_modelo" | "reserva_outro_agente" => "acabou o limite do modelo",
         _ => "acabou o limite de uso",
     };
     let so_conta = para_modelo
@@ -919,6 +924,9 @@ pub fn textos_da_troca(ev: &TrocaAplicada, modelo_antes: &str) -> (String, Strin
             format!("na conta {}", ev.para_conta)
         };
         format!("{de}{de_conta} {porque}; seguiu no mesmo modelo {para_conta}, na mesma conversa")
+    } else if ev.antes_agente.as_deref().is_some_and(|a| a != ev.agente) {
+        let para = nome_do_modelo(&ev.agente, para_modelo.as_deref().unwrap_or_default());
+        format!("{de} {porque}; seguiu no {para} (troca automática de motor)")
     } else {
         let para = nome_do_modelo(&ev.agente, para_modelo.as_deref().unwrap_or_default());
         format!("{de} {porque}; seguiu no {para}, na mesma conversa")
@@ -6069,11 +6077,23 @@ impl ServicoEquipe {
         ev: &TrocaAplicada,
         agora_ms: i64,
     ) -> Result<Option<AvisoDeTroca>, Recusa> {
+        let mudou_sessao = ev.antes_sessao.as_deref().is_some_and(|s| s != ev.sessao)
+            || ev.antes_agente.as_deref().is_some_and(|a| a != ev.agente);
+        let busca_agente = if mudou_sessao {
+            ev.antes_agente.as_deref().unwrap_or(&ev.agente)
+        } else {
+            &ev.agente
+        };
+        let busca_sessao = if mudou_sessao {
+            ev.antes_sessao.as_deref().unwrap_or(&ev.sessao)
+        } else {
+            &ev.sessao
+        };
         let antes: Option<(i64, String, String)> = sqlx::query_as(
             "SELECT id, email, modelo_atual FROM conversas WHERE agente = ? AND sessao = ? LIMIT 1",
         )
-        .bind(&ev.agente)
-        .bind(&ev.sessao)
+        .bind(busca_agente)
+        .bind(busca_sessao)
         .fetch_optional(&self.pool_nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -6085,8 +6105,8 @@ impl ServicoEquipe {
             &EventoTrocaModelo {
                 agente: ev.agente.clone(),
                 sessao: ev.sessao.clone(),
-                antes_agente: None,
-                antes_sessao: None,
+                antes_agente: ev.antes_agente.clone(),
+                antes_sessao: ev.antes_sessao.clone(),
                 para_modelo: ev.para_modelo.clone(),
                 cwd: None,
                 titulo: None,
@@ -6097,6 +6117,7 @@ impl ServicoEquipe {
         if r.ignorado {
             return Ok(None);
         }
+        let conv_dest = r.conversa.unwrap_or(conversa);
         let (detalhe, texto) = textos_da_troca(ev, &modelo_antes);
         // : a última troca por limite da conversa, legível depois (a faixa da conversa
         // sobrevive a recarregar a página). A troca seguinte substitui.
@@ -6114,7 +6135,7 @@ impl ServicoEquipe {
              de_conta = excluded.de_conta, para_conta = excluded.para_conta, \
              motivo = excluded.motivo, detalhe = excluded.detalhe, em = excluded.em",
         )
-        .bind(conversa)
+        .bind(conv_dest)
         .bind(cortar_chars(&ev.agente, 32, false))
         .bind(cortar_chars(modelo_antes.trim(), 80, false))
         .bind(cortar_chars(&para_modelo, 80, false))
@@ -6130,13 +6151,13 @@ impl ServicoEquipe {
             &email,
             "servidor",
             "troca-modelo",
-            &conversa.to_string(),
+            &conv_dest.to_string(),
             &detalhe,
             agora_ms,
         )
         .await?;
         Ok(Some(AvisoDeTroca {
-            conversa,
+            conversa: conv_dest,
             detalhe,
             texto,
         }))
@@ -7364,6 +7385,7 @@ mod tests {
             de_conta: "Grok 1".into(),
             para_conta: "Grok 2".into(),
             motivo: "credito_aparte".into(),
+            ..TrocaAplicada::default()
         };
         let (detalhe, _) = textos_da_troca(&ev, "grok-4.7");
         assert_eq!(
@@ -7470,6 +7492,54 @@ mod tests {
             ..ev
         };
         assert_eq!(svc.registrar_troca_aplicada(&fora, t0).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m2_registrar_troca_aplicada_cross_agente_migra_sessao() -> Res {
+        let (_tmp, svc) = criar_servico_teste().await?;
+        let email = "teste@exemplo.com";
+        let t0 = 1_800_000_000_000i64;
+        let conv = conversa_teste(&svc, email, "claude", "s-cl", None, "fable", None).await?;
+        let ev = TrocaAplicada {
+            agente: "antigravity".into(),
+            sessao: "s-ag".into(),
+            antes_agente: Some("claude".into()),
+            antes_sessao: Some("s-cl".into()),
+            para_modelo: Some("gemini-4-neon".into()),
+            motivo: "reserva_outro_agente".into(),
+            ..TrocaAplicada::default()
+        };
+        let aviso = svc
+            .registrar_troca_aplicada(&ev, t0)
+            .await?
+            .ok_or("sem aviso cross-agente")?;
+        assert_eq!(aviso.conversa, conv);
+        assert!(
+            aviso.detalhe.contains("troca automática de motor"),
+            "{}",
+            aviso.detalhe
+        );
+        let (ag, sess, modelo, antes): (String, String, String, String) = sqlx::query_as(
+            "SELECT agente, sessao, modelo_atual, sessoes_antes FROM conversas WHERE id = ?",
+        )
+        .bind(conv)
+        .fetch_one(&svc.pool_nucleo)
+        .await?;
+        assert_eq!(ag, "antigravity");
+        assert_eq!(sess, "s-ag");
+        assert_eq!(modelo, "gemini-4-neon");
+        assert!(antes.contains("s-cl"), "sessoes_antes={antes}");
+        let (de_m, para_m, mot): (String, String, String) = sqlx::query_as(
+            "SELECT de_modelo, para_modelo, motivo FROM conversas_troca_limite WHERE conversa_id = ?",
+        )
+        .bind(conv)
+        .fetch_one(&svc.pool_nucleo)
+        .await?;
+        assert_eq!(
+            (de_m.as_str(), para_m.as_str(), mot.as_str()),
+            ("fable", "gemini-4-neon", "reserva_outro_agente")
+        );
         Ok(())
     }
 

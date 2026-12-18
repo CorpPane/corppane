@@ -5486,3 +5486,292 @@ async fn failover_fable_limitado_modelo_sem_conta_livre_no_modelo_faz_fallback_p
         *comandos_no.lock().unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_segue_ranking_exato_trocando_para_outro_motor_no_limite() {
+    let amb = Ambiente::novo().await;
+    let seq_ag = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seq_ag_c = Arc::clone(&seq_ag);
+    let seq_cl = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seq_cl_c = Arc::clone(&seq_cl);
+    let comandos_no = amb
+        .registrar_no(
+            "no-cross",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    if dados["agente"] == "antigravity" {
+                        let n = seq_ag_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        json!({ "sessao": format!("s-cross-ag-{n}"), "agente": "antigravity" })
+                    } else {
+                        let n = seq_cl_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        json!({ "sessao": format!("s-cross-cl-{n}"), "agente": "claude" })
+                    }
+                }
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "sessao.fechar" => json!({ "ok": true }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_cross_cl",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude Cross",
+        "dono",
+        "no-cross",
+        "p-cross-cl",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_cross_agy",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "antigravity",
+        "AGY Cross",
+        "dono",
+        "no-cross",
+        "p-cross-agy",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 1, 'troca-1', ?1, 'etag-cross', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    // Mesmo com ct_cross_agy marcada `entra = 0` na fila, o fallback cross-motor deve encontrá-la ativa e livre.
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) VALUES \
+         ('ana@exemplo.com', 'ct_cross_cl', 1, 0), \
+         ('ana@exemplo.com', 'ct_cross_agy', 2, 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let reserva_json = json!([
+        { "agente": "antigravity", "modelo": "gemini-4-neon", "esforco": "high" },
+        { "agente": "claude", "modelo": "sonnet", "esforco": "high" }
+    ]);
+
+    // 1) Sessão 1 abre em `claude` (`fable`, `sem_permissao`) com linha correspondente em `conversas`.
+    let r_ab1 = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-cross",
+            "agente": "claude",
+            "conta_id": "ct_cross_cl",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "sem_permissao" },
+            "modelo": "fable",
+            "reserva": reserva_json
+        })),
+    )
+    .await;
+    assert_eq!(r_ab1.status, 200, "{}", r_ab1.texto());
+
+    let agora_ms = agora.saturating_mul(1000);
+    let conv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, modelo_atual, ultima_atividade, \
+         criado_em, atualizado_em) \
+         VALUES ('ana@exemplo.com', 'claude', 's-cross-cl-1', 'Harness DeepSeek no corppane', \
+         'so-infra/dev-infra', 'trabalho', 'ativa', 1, ?1, 'trabalhando', ?2, 'app', 'fable', ?2, ?2, ?2) RETURNING id",
+    )
+    .bind(&amb.pasta_trabalho)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-cross",
+        json!({
+            "nome": "limite",
+            "sessao": "s-cross-cl-1",
+            "dados": {
+                "perfil": "p-cross-cl",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "fable",
+                "volta_em": agora + 7200,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut migrou = false;
+    for _ in 0..120 {
+        let row: (String, Option<String>, String, String) = sqlx::query_as(
+            "SELECT agente, sessao, modelo_atual, sessoes_antes FROM conversas WHERE id = ?1",
+        )
+        .bind(conv_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let (abriu_ag, fechou_cl) = {
+            let log = comandos_no.lock().unwrap();
+            let ab = log.iter().any(|c| {
+                c["nome"] == "sessao.abrir"
+                    && c["dados"]["agente"] == "antigravity"
+                    && c["dados"]["modelo"] == "gemini-4-neon"
+            });
+            let fe = log
+                .iter()
+                .any(|c| c["nome"] == "sessao.fechar" && c["dados"]["sessao"] == "s-cross-cl-1");
+            (ab, fe)
+        };
+        let avisou = amb
+            .srv
+            .banco
+            .eventos_consumo_pessoa_desde("ana@exemplo.com", 0, 300)
+            .unwrap()
+            .iter()
+            .any(|(_, nome, d)| {
+                nome == "limite.troca_aplicada" && d["sessao_id"] == "s-cross-ag-1"
+            });
+        if row.0 == "antigravity"
+            && row.1.as_deref() == Some("s-cross-ag-1")
+            && row.2 == "gemini-4-neon"
+            && row.3.contains("s-cross-cl-1")
+            && abriu_ag
+            && fechou_cl
+            && avisou
+        {
+            migrou = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        migrou,
+        "failover deveria abrir sessão no 1º item da reserva (antigravity/gemini-4-neon) e migrar conversa: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+
+    {
+        let log = comandos_no.lock().unwrap();
+        assert!(
+            !log.iter().any(|c| c["nome"] == "sessao.definir"),
+            "não deveria cair em claude/sonnet enquanto antigravity/gemini-4-neon está livre: {log:?}"
+        );
+        let ag_abrir = log
+            .iter()
+            .find(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "antigravity")
+            .unwrap();
+        assert_eq!(ag_abrir["dados"]["esforco"], "high");
+        assert_eq!(ag_abrir["dados"]["modo"]["classe"], "sem_permissao");
+        assert_eq!(ag_abrir["dados"]["primeiro_pedido"]["origem"], "colega");
+        assert!(
+            log.iter()
+                .any(|c| c["nome"] == "sessao.fechar" && c["dados"]["sessao"] == "s-cross-cl-1")
+        );
+    }
+
+    let evs_p = amb
+        .srv
+        .banco
+        .eventos_consumo_pessoa_desde("ana@exemplo.com", 0, 300)
+        .unwrap();
+    assert!(
+        evs_p.iter().any(|(_, nome, d)| {
+            nome == "limite.troca_aplicada"
+                && d["sessao_id"] == "s-cross-ag-1"
+                && d["sessao_anterior"] == "s-cross-cl-1"
+                && d["provedor"] == "antigravity"
+                && d["modelo"] == "gemini-4-neon"
+                && d["motivo"] == "reserva_outro_agente"
+        }),
+        "esperado evento limite.troca_aplicada com motivo reserva_outro_agente: {evs_p:?}"
+    );
+
+    // 2) Com `ct_cross_agy` limitada em `gemini`, uma nova sessão em `claude/fable` pula
+    // `antigravity/gemini-4-neon` e segue para o 2º item da reserva (`claude/sonnet`).
+    amb.emitir_evento(
+        "no-cross",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-cross-agy",
+                "tipo": "limitado_semanal",
+                "grupo_cota": "gemini",
+                "uso_pct": 100.0,
+                "volta_em": agora + 7200,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let r_ab2 = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-cross",
+            "agente": "claude",
+            "conta_id": "ct_cross_cl",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "sem_permissao" },
+            "modelo": "fable",
+            "reserva": reserva_json
+        })),
+    )
+    .await;
+    assert_eq!(r_ab2.status, 200, "{}", r_ab2.texto());
+
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-cross",
+        json!({
+            "nome": "limite",
+            "sessao": "s-cross-cl-2",
+            "dados": {
+                "perfil": "p-cross-cl",
+                "tipo": "limitado_modelo",
+                "grupo_cota": "padrao",
+                "modelo": "fable",
+                "volta_em": agora + 7200,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut definiu_sonnet = false;
+    for _ in 0..100 {
+        if comandos_no.lock().unwrap().iter().any(|c| {
+            c["nome"] == "sessao.definir"
+                && c["dados"]["sessao"] == "s-cross-cl-2"
+                && c["dados"]["modelo"] == "sonnet"
+        }) {
+            definiu_sonnet = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        definiu_sonnet,
+        "com antigravity limitada, deve cair para o próximo da reserva (claude/sonnet): {:?}",
+        *comandos_no.lock().unwrap()
+    );
+}

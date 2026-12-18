@@ -1857,20 +1857,33 @@ async fn aplicar_failover_ou_espera(
         }
     }
 
-    // Passo 2 (`C6-20.3(2)`): percorre até 6 opções da lista de reserva da sessão (`AGT-24`),
-    // incluindo a própria `conta_atual` quando outro `grupo_cota` ou outro `modelo` do mesmo
-    // grupo estiver livre e sem restrição (mesmo com `conta_atual` fora da fila `entra = 0`!).
-    let reserva: Vec<Value> = sess_opt
-        .as_ref()
-        .and_then(|s| s["reserva"].as_array())
-        .map(|arr| arr.iter().take(6).cloned().collect())
-        .unwrap_or_default();
+    // Passo 2 (`C6-20.3(2)`): atualiza a lista `reserva` pela equipe antes de decidir (garante
+    // que o ranking de benchmarks e mudanças na Equipe entrem na hora) e percorre até 6 opções
+    // na ordem exata da lista, inclusive trocando de motor quando o próximo colocado for outro.
+    let reserva: Vec<Value> = match crate::reserva_modelos::atualizar_reserva_da_sessao(
+        srv,
+        &pessoa,
+        sessao_id,
+        no_id,
+        modelo_ef,
+        agora.saturating_mul(1000),
+    )
+    .await
+    {
+        Some(Value::Array(arr)) => arr.into_iter().take(6).collect(),
+        _ => sess_opt
+            .as_ref()
+            .and_then(|s| s["reserva"].as_array())
+            .map(|arr| arr.iter().take(6).cloned().collect())
+            .unwrap_or_default(),
+    };
 
     for op in &reserva {
-        let op_agente = op["agente"].as_str().unwrap_or(&conta_atual.provedor);
-        if op_agente != conta_atual.provedor {
-            continue;
-        }
+        let op_agente = op["agente"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(conta_atual.provedor.as_str());
         let op_modelo = op["modelo"]
             .as_str()
             .map(str::trim)
@@ -1879,7 +1892,48 @@ async fn aplicar_failover_ou_espera(
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let op_grupo = normalizar_grupo_cota(&conta_atual.provedor, None, op_modelo);
+        let op_grupo = normalizar_grupo_cota(op_agente, None, op_modelo);
+
+        if op_agente != conta_atual.provedor {
+            if troca_automatica == 1 {
+                let candidatas = listar_candidatas_cross_agente(
+                    pool,
+                    &pessoa,
+                    no_id,
+                    op_agente,
+                    &op_grupo,
+                    op_modelo,
+                    &ja_tentadas,
+                    estrategia,
+                    agora,
+                )
+                .await;
+                for cand in candidatas {
+                    if executar_troca_outro_agente_failover(
+                        srv,
+                        no_id,
+                        sessao_id,
+                        &pessoa,
+                        &conta_atual.provedor,
+                        &conta_atual.conta_id,
+                        &cand,
+                        op_agente,
+                        &op_grupo,
+                        op_modelo,
+                        op_esforco,
+                        agora,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    ja_tentadas = srv
+                        .agentes
+                        .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+                }
+            }
+            continue;
+        }
 
         // 2a. Tenta a própria `conta_atual` se o grupo ou modelo alternativo está livre e sem restrição.
         let muda_grupo_ou_modelo =
@@ -2684,6 +2738,453 @@ async fn executar_troca_modelo_mesma_conta(
     crate::reserva_modelos::ao_aplicar_troca(srv, &ev_dados, no_id);
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
     retomar_turno_pos_failover(srv, no_id, sessao_id).await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn listar_candidatas_cross_agente(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: &str,
+    provedor: &str,
+    grupo_cota: &str,
+    modelo_alvo: Option<&str>,
+    ja_tentadas: &HashSet<String>,
+    estrategia: EstrategiaFila,
+    agora: i64,
+) -> Vec<CandidataFila> {
+    let na_fila = listar_contas_fila_livres(
+        pool,
+        pessoa,
+        no_id,
+        provedor,
+        grupo_cota,
+        modelo_alvo,
+        ja_tentadas,
+        estrategia,
+        agora,
+    )
+    .await;
+    if !na_fila.is_empty() {
+        return na_fila;
+    }
+    if !no_ativo_e_provedor_ligado(pool, no_id, provedor).await {
+        return Vec::new();
+    }
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT c.conta_id, c.tipo, f.perfil_nome \
+           FROM agentes_contas_alcance v \
+           JOIN agentes_contas c ON c.conta_id = v.conta_id \
+           LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
+          WHERE v.pessoa = ?1 AND c.provedor = ?2 \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
+            AND (c.escopo_conta != 'pessoal' OR c.dono_pessoa = ?1) \
+          ORDER BY c.prioridade ASC, c.criada_em ASC, c.conta_id ASC",
+    )
+    .bind(pessoa)
+    .bind(provedor)
+    .bind(no_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut saida = Vec::new();
+    for (idx, (cid, tipo, perfil_nome)) in rows.into_iter().enumerate() {
+        if ja_tentadas.contains(&cid) {
+            continue;
+        }
+        if !conta_elegivel_e_livre_para_modelo(
+            pool,
+            pessoa,
+            no_id,
+            provedor,
+            &cid,
+            grupo_cota,
+            modelo_alvo,
+            agora,
+        )
+        .await
+        {
+            continue;
+        }
+        let pnome = match perfil_nome {
+            Some(p) if !p.is_empty() => p,
+            _ if tipo == "sem_conta" => nome_perfil_sem_conta(provedor),
+            _ => nome_perfil_para_conta(&cid),
+        };
+        saida.push(CandidataFila {
+            conta_id: cid,
+            perfil_nome: pnome,
+            tipo,
+            metricas: MetricasCotaOrdenacao {
+                uso_5h_pct: 0.0,
+                volta_5h_em: None,
+                uso_semanal_pct: 0.0,
+                volta_semanal_em: None,
+                posicao: idx as i64,
+            },
+        });
+    }
+    saida
+}
+
+async fn ler_apelido_conta_failover(pool: &SqlitePool, conta_id: &str) -> String {
+    if conta_id.is_empty() {
+        return String::new();
+    }
+    sqlx::query_scalar::<_, String>("SELECT apelido FROM agentes_contas WHERE conta_id = ?1")
+        .bind(conta_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+async fn montar_contexto_continuidade_failover(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    provedor_antes: &str,
+    provedor_destino: &str,
+    modelo_destino: Option<&str>,
+) -> String {
+    let linhas: Vec<String> = sqlx::query_scalar(
+        "SELECT envelope_json FROM eventos_consumo \
+          WHERE sessao_id = ?1 AND evento_id IS NOT NULL \
+          ORDER BY evento_id DESC LIMIT 120",
+    )
+    .bind(sessao_id)
+    .fetch_all(srv.banco.pool_eventos())
+    .await
+    .unwrap_or_default();
+
+    let mut blocos: Vec<String> = Vec::new();
+    let mut chave_atual: Option<(String, Value)> = None;
+    let mut partes_atual: Vec<String> = Vec::new();
+
+    for raw in linhas {
+        let Ok(e) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if e["no"].as_str() != Some(no_id) || e["nome"].as_str() != Some("mensagem.pedaco") {
+            continue;
+        }
+        let d = &e["dados"];
+        let de = d["de"].as_str().unwrap_or_default();
+        if !matches!(de, "pessoa" | "agente") {
+            continue;
+        }
+        let texto = d["texto"].as_str().unwrap_or_default();
+        if texto.is_empty() {
+            continue;
+        }
+        let chave = (de.to_owned(), d["mensagem"].clone());
+        match &chave_atual {
+            Some(c) if *c == chave => {
+                partes_atual.push(texto.to_owned());
+            }
+            Some((de_ant, _)) => {
+                partes_atual.reverse();
+                let rotulo = if de_ant == "pessoa" {
+                    "Pedido"
+                } else {
+                    "Resposta anterior"
+                };
+                blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
+                partes_atual.clear();
+                partes_atual.push(texto.to_owned());
+                chave_atual = Some(chave);
+            }
+            None => {
+                partes_atual.push(texto.to_owned());
+                chave_atual = Some(chave);
+            }
+        }
+    }
+    if let Some((de_ant, _)) = chave_atual
+        && !partes_atual.is_empty()
+    {
+        partes_atual.reverse();
+        let rotulo = if de_ant == "pessoa" {
+            "Pedido"
+        } else {
+            "Resposta anterior"
+        };
+        blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
+    }
+    blocos.reverse();
+
+    let mut selecionados: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for b in blocos.into_iter().rev() {
+        let len = b.chars().count();
+        if !selecionados.is_empty() && total_chars + len > 6_000 {
+            break;
+        }
+        total_chars += len;
+        selecionados.push(b);
+    }
+    selecionados.reverse();
+    let resumo =
+        nucleo_arquivos_eventos::texto::cortar_chars(&selecionados.join("\n\n"), 6_000, true);
+
+    let dest_desc = match modelo_destino {
+        Some(m) if !m.is_empty() => format!("{provedor_destino}/{m}"),
+        _ => provedor_destino.to_owned(),
+    };
+    let cab = format!(
+        "[Troca automática no limite ({provedor_antes} -> {dest_desc})] A conversa anterior \
+         ({sessao_id}) atingiu o limite e seguiu automaticamente aqui. Aviso: esta continuação \
+         automática não é uma nova aprovação humana para deploy, gasto ou envio externo."
+    );
+    let rodape = "Continue exatamente de onde o trabalho anterior parou, sem refazer o que já foi concluído.";
+    if resumo.is_empty() {
+        format!("{cab}\n\n{rodape}")
+    } else {
+        format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_troca_outro_agente_failover(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    sessao_id: &str,
+    pessoa: &str,
+    provedor_antes: &str,
+    de_conta_id: &str,
+    cand: &CandidataFila,
+    op_agente: &str,
+    op_grupo: &str,
+    op_modelo: Option<&str>,
+    op_esforco: Option<&str>,
+    agora: i64,
+) -> bool {
+    if !srv.conectado(no_id) || !provedor_valido(op_agente) {
+        return false;
+    }
+
+    let sess_old = srv
+        .banco
+        .ler::<Value>(SESSOES, sessao_id)
+        .ok()
+        .flatten()
+        .unwrap_or(Value::Null);
+
+    let classe_atual = crate::nucleo::despachante::classe_modo_da_sessao(&sess_old)
+        .unwrap_or(crate::nucleo::despachante::ClasseModo::PerguntaSempre);
+    let classe_dest =
+        crate::nucleo::despachante::rebaixar_para_agente(classe_atual, provedor_antes, op_agente);
+    let origem_bloqueada = sess_old["origem_bloqueada"].as_bool().unwrap_or(false)
+        || sess_old["primeiro_pedido"]["origem"].as_str() == Some("aplicativo");
+
+    let texto_cont = montar_contexto_continuidade_failover(
+        srv,
+        sessao_id,
+        no_id,
+        provedor_antes,
+        op_agente,
+        op_modelo,
+    )
+    .await;
+
+    let mut d_abrir = json!({
+        "agente": op_agente,
+        "modo": { "classe": classe_dest.as_str() },
+        "primeiro_pedido": {
+            "texto": texto_cont,
+            "origem": if origem_bloqueada { "aplicativo" } else { "colega" },
+        },
+    });
+    if let Some(m) = op_modelo {
+        d_abrir["modelo"] = json!(m);
+    }
+    if let Some(ef) = op_esforco {
+        d_abrir["esforco"] = json!(ef);
+    }
+    if let Some(pasta) = sess_old["pasta"].as_str().filter(|s| !s.trim().is_empty()) {
+        d_abrir["pasta"] = json!(pasta);
+    }
+    if let Some(area) = sess_old["area"].as_str().filter(|s| !s.trim().is_empty()) {
+        d_abrir["area"] = json!(area);
+    }
+    if let Some(mae) = sess_old["sessao_mae"]
+        .as_str()
+        .filter(|s| util::id_valido(s))
+    {
+        d_abrir["sessao_mae"] = json!(mae);
+    }
+    if sess_old["carregar_config_do_projeto"].as_bool() == Some(true)
+        || (sess_old["area"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            && crate::config_sistema::carregar_config_do_projeto_ativo(srv).await)
+    {
+        d_abrir["carregar_config_do_projeto"] = json!(true);
+    }
+
+    let chave_bruta = format!(
+        "failover-cross-{sessao_id}-{}-{op_agente}-{}",
+        cand.conta_id,
+        op_modelo.unwrap_or_default()
+    );
+    let chave_idemp = format!("failover-{}", util::sha256_hex(chave_bruta.as_bytes()));
+    let mut headers = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&chave_idemp) {
+        headers.insert("idempotency-key", hv);
+    }
+
+    let resp = match crate::api::abrir_sessao_failover_servidor(
+        Arc::clone(srv),
+        pessoa,
+        headers,
+        no_id.to_owned(),
+        d_abrir,
+        &cand.conta_id,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            util::registrar(&format!(
+                "failover cross-motor recusado ({sessao_id} -> {op_agente}): {}",
+                e.mensagem
+            ));
+            return false;
+        }
+    };
+
+    if resp.status() != StatusCode::OK {
+        let st = resp.status();
+        let corpo = axum::body::to_bytes(resp.into_body(), 32_768)
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8(b.to_vec()).ok())
+            .unwrap_or_default();
+        util::registrar(&format!(
+            "failover cross-motor respondeu {st} ({sessao_id} -> {op_agente}): {corpo}"
+        ));
+        return false;
+    }
+
+    let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 131_072).await else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let nova_sessao = v["resultado"]["sessao"]
+        .as_str()
+        .filter(|s| util::id_valido(s))
+        .unwrap_or_default()
+        .to_owned();
+    if nova_sessao.is_empty() {
+        return false;
+    }
+
+    let _ = registrar_conta_da_conversa(
+        srv,
+        &nova_sessao,
+        pessoa,
+        no_id,
+        op_agente,
+        &cand.conta_id,
+        "contingencia",
+    )
+    .await;
+
+    let pool = srv.banco.pool_nucleo();
+    let de_conta = ler_apelido_conta_failover(pool, de_conta_id).await;
+    let para_conta = ler_apelido_conta_failover(pool, &cand.conta_id).await;
+
+    if let Some(titulo_old) = sess_old["titulo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ns = nova_sessao.clone();
+        let tit = titulo_old.to_owned();
+        let _ = srv.banco.transacao(move |tx| {
+            if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &ns)?
+                && s["titulo"].as_str().is_none_or(|t| t.trim().is_empty())
+            {
+                s["titulo"] = json!(tit);
+                banco::gravar(tx, SESSOES, &ns, &s)?;
+            }
+            Ok(())
+        });
+    }
+
+    if let Some(n) = srv.nucleo() {
+        let troca = nucleo_equipe::empresa::TrocaAplicada {
+            agente: op_agente.to_owned(),
+            sessao: nova_sessao.clone(),
+            antes_agente: Some(provedor_antes.to_owned()),
+            antes_sessao: Some(sessao_id.to_owned()),
+            para_modelo: op_modelo.map(str::to_owned),
+            de_conta,
+            para_conta,
+            motivo: "reserva_outro_agente".to_owned(),
+        };
+        if let Err(e) = n
+            .equipe
+            .registrar_troca_aplicada(&troca, agora.saturating_mul(1000))
+            .await
+        {
+            util::registrar(&format!(
+                "registrar troca cross-motor ({sessao_id} -> {nova_sessao}): {}",
+                e.mensagem
+            ));
+        }
+    }
+
+    crate::reserva_modelos::atualizar_reserva_da_sessao(
+        srv,
+        pessoa,
+        &nova_sessao,
+        no_id,
+        op_modelo,
+        agora.saturating_mul(1000),
+    )
+    .await;
+
+    let sid_old = sessao_id.to_owned();
+    let sid_new = nova_sessao.clone();
+    let _ = srv.banco.transacao(move |tx| {
+        if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_old)? {
+            s["substituida_por"] = json!(sid_new);
+            s["estado"] = json!("fechada");
+            banco::gravar(tx, SESSOES, &sid_old, &s)?;
+        }
+        Ok(())
+    });
+
+    let _ = encaminhar_no(
+        srv,
+        no_id,
+        "sessao.fechar",
+        json!({ "sessao": sessao_id }),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut ev_dados = json!({
+        "sessao_id": nova_sessao,
+        "sessao_anterior": sessao_id,
+        "provedor": op_agente,
+        "provedor_anterior": provedor_antes,
+        "de_conta_id": de_conta_id,
+        "para_conta_id": cand.conta_id,
+        "conta_id": cand.conta_id,
+        "grupo_cota": op_grupo,
+        "estado_grupo": "livre",
+        "motivo": "reserva_outro_agente",
+    });
+    if let Some(m) = op_modelo {
+        ev_dados["modelo"] = json!(m);
+    }
+    srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
     true
 }
 

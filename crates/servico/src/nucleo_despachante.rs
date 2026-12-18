@@ -273,7 +273,7 @@ pub fn normalizar_modo_valor(modo: &mut Value, agente: &str) -> bool {
 
 /// Traduz `classe_alvo` para a maior classe `<= classe_alvo` oferecida por `agente_destino`
 /// em `dados/agentes.toml` (rebaixamento seguro; nunca escala acima de `classe_alvo`).
-fn rebaixar_para_agente(
+pub(crate) fn rebaixar_para_agente(
     classe_alvo: ClasseModo,
     agente_mae: &str,
     agente_destino: &str,

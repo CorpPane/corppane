@@ -245,6 +245,8 @@ pub async fn registrar_e_avisar_troca(
     let troca = TrocaAplicada {
         agente: texto("provedor"),
         sessao: sessao.clone(),
+        antes_agente: None,
+        antes_sessao: None,
         para_modelo: Some(texto("modelo")).filter(|m| !m.is_empty()),
         de_conta: apelido_da_conta(pool, &de).await,
         para_conta: if para == de {
