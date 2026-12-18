@@ -593,7 +593,9 @@ describe('Subir · subida automática (#104930): ligar/desligar, sem ou com migr
     const oculta = document.createElement('section');
     new VistaSubir(oculta).definirSubvista('esperando');
     await assentar();
-    assert.equal(globalThis.fetch.pedidos.length, 0, 'vista fora da tela não busca nada');
+    // (a leitura das startups, GET /api/orq/equipe, é do render do fb5a47e7 e fica de fora desta conta)
+    assert.deepEqual(globalThis.fetch.pedidos.filter((x) => x.caminho.startsWith('/api/v1/subir/')).map((x) => x.caminho), [],
+      'vista fora da tela não busca a política nem o "Sem entrega declarada"');
 
     const raiz = anexar();
     const vs = new VistaSubir(raiz);
@@ -618,7 +620,10 @@ describe('Subir · subida automática (#104930): ligar/desligar, sem ou com migr
 
     // Esperando: a resposta que voava quando a 1ª pessoa saiu não volta pro cache nem pra tela
     const presos = [];
-    globalThis.fetch = () => {
+    // Só a política fica presa; o resto (as startups do fb5a47e7) responde na hora, sem nada.
+    const resto = () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = (url) => {
+      if (!String(url).includes('/api/v1/subir/politica')) return resto();
       const quem = E.estado.eu ? E.estado.eu.pessoa : '';
       const corpo = JSON.stringify({ ok: true, ...POL, modo_automatico: quem === 'ana' ? 'com_migracao' : 'desligada', etag: `da-${quem}` });
       return new Promise((ok) => presos.push(() => ok(new Response(corpo, { status: 200, headers: { 'content-type': 'application/json' } }))));
@@ -723,7 +728,10 @@ describe('Subir · subida automática (#104930): ligar/desligar, sem ou com migr
     logar();
     const presos = [];
     const respostas = [{ modo_automatico: 'desligada', etag: 'antes' }, { modo_automatico: 'com_migracao', etag: 'depois' }];
-    globalThis.fetch = () => {
+    // Só a política fica presa; o resto (as startups do fb5a47e7) responde na hora, sem nada.
+    const resto = () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = (url) => {
+      if (!String(url).includes('/api/v1/subir/politica')) return resto();
       const corpo = JSON.stringify({ ok: true, ...POL, ...respostas[presos.length] });
       return new Promise((ok) => presos.push(() => ok(new Response(corpo, { status: 200, headers: { 'content-type': 'application/json' } }))));
     };
@@ -807,6 +815,82 @@ describe('Subir · subida automática (#104930): ligar/desligar, sem ou com migr
     d3.querySelector('[data-confirmar]').dispatch('click');
     await assentar(16);
     assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'com_migracao', etag_base: 'e5' }]);
+  });
+
+  test('com startups (fb5a47e7): Como sobe redesenha no mesmo nó; o foco fica, o fim do PUT aparece e o filtro vale em "Por startup"', async () => {
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao' });
+    const equipe = {
+      startups: [
+        { id: 3, slug: 'nota', nome: 'Nota', area_trabalho: 'trabalho', repos: ['produtos/nota'], subida_auto: true, ativa: true },
+        { id: 7, slug: 'so-infra', nome: 'SO & Infra', area_trabalho: 'trabalho', repos: ['painel'], subida_auto: false, ativa: true },
+      ],
+    };
+    const { raiz } = await abrir({ ...srv.rotas, 'GET /api/orq/equipe': equipe });
+    const barras = () => raiz.querySelectorAll('.n3b-startup-barra');
+    const porStartup = () => raiz.querySelectorAll('[data-startup-politica]').map((li) => li.getAttribute('data-startup-politica'));
+    const no = () => raiz.querySelector('section.n3b-pol-auto').parentNode;
+    assert.equal(barras().length, 1, 'barra de filtro por startup em Como sobe');
+    assert.deepEqual(porStartup(), ['nota', 'so-infra']);
+    assert.match(raiz.querySelector('[data-startup-politica="nota"]').textContent, /automática/);
+    const corpoComo = no();
+    assert.equal(corpoComo.parentNode.firstChild, barras()[0], 'a barra vem antes do corpo de Como sobe');
+    // Outro aviso do servidor (orq-estado) e o da política redesenham sem tirar o interruptor da tela.
+    interruptor(raiz).focus();
+    E.emitir('orq-estado', {});
+    await assentar();
+    assert.equal(no(), corpoComo, 'o mesmo nó');
+    assert.equal(barras().length, 1);
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco segue no interruptor');
+    srv.pol = { ...srv.pol, modo_automatico: 'com_migracao', etag: 'e8' };
+    avisoPolitica();
+    await assentar(16);
+    assert.equal(selo(raiz), 'Ligada · com migration');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco segue depois de reler');
+    // PUT preso até `soltar()`, pra redesenhar com ele voando.
+    let portao = null;
+    const prender = () => {
+      let ok;
+      portao = new Promise((r) => { ok = r; });
+      return () => { portao = null; ok(); };
+    };
+    const f0 = globalThis.fetch;
+    globalThis.fetch = async (url, opc = {}) => {
+      if ((opc.method || 'GET').toUpperCase() === 'PUT' && portao) await portao;
+      return f0(url, opc);
+    };
+    globalThis.fetch.pedidos = f0.pedidos;
+    // Outro aviso com o PUT voando: o interruptor volta travado e o foco cai; ao terminar, a tela é a do servidor.
+    let soltar = prender();
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    assert.equal(no().getAttribute('aria-busy'), 'true');
+    E.emitir('orq-estado', {});
+    await assentar();
+    assert.equal(interruptor(raiz).disabled, true, 'com o PUT voando, o interruptor redesenhado fica travado');
+    soltar();
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'desligada', etag_base: 'e8' }]);
+    assert.equal(no(), corpoComo);
+    assert.equal(no().getAttribute('aria-busy'), null, 'o corpo na tela sai de ocupado');
+    assert.ok(!interruptor(raiz).disabled, 'o interruptor na tela destrava');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+    assert.equal(selo(raiz), 'Desligada');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco volta ao interruptor');
+    // Filtro trocado com o PUT voando: o fim do PUT redesenha com o filtro de agora, sem trocar o nó.
+    soltar = prender();
+    raiz.querySelector('[data-foco="revisao"]').querySelector('[data-valor="nunca"]').dispatch('click');
+    await assentar();
+    barras()[0].querySelector('button[data-filtro-startup="so-infra"]').dispatch('click');
+    await assentar();
+    assert.deepEqual(porStartup(), ['so-infra']);
+    soltar();
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { revisao_cruzada: 'nunca', etag_base: 'e2' }, 'com o etag que o 1º PUT devolveu');
+    assert.equal(no(), corpoComo);
+    assert.equal(barras().length, 1);
+    assert.equal(barras()[0].querySelector('button[data-filtro-startup="so-infra"]').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(porStartup(), ['so-infra'], '"Por startup" segue o filtro marcado na barra');
+    assert.equal(raiz.querySelector('[data-foco="revisao"]').querySelector('[aria-checked="true"]').getAttribute('data-valor'), 'nunca');
   });
 });
 

@@ -138,8 +138,10 @@ export class VistaSubir {
     this.startups = [];
     this.startupsSit = 'inicial';
     this.startupFiltro = '';
-    // W-95 / PS-C2: política, "Sem entrega declarada" e o que voava somem; a próxima pessoa ou área lê do zero.
+    // W-95 / PS-C2: política, "Sem entrega declarada", o corpo de Como sobe e o que voava somem; a próxima
+    // pessoa ou área lê e desenha do zero.
     this.n3b = null;
+    this.comoCorpo = null;
   }
 
   definirSubvista(id) {
@@ -480,12 +482,15 @@ export class VistaSubir {
     }
 
     // Como sobe (W-61.4): política GET/PUT /api/v1/subir/politica; invariantes só leitura.
-    if (filtroBar) {
-      const comoCorpo = h('div.lista');
-      limpar(this.corpo, filtroBar, comoCorpo);
-      N3.renderComoSobe(this, comoCorpo, { startups, startupFiltro: this.startupFiltro });
-      return;
-    }
-    N3.renderComoSobe(this, this.corpo, { startups, startupFiltro: this.startupFiltro });
+    // O corpo de Como sobe é o mesmo nó de um desenho pro outro (só a barra de startups troca): o aviso do
+    // servidor, o fim do PUT ou as startups que chegam redesenham sem tirar da tela o controle com foco.
+    const como = this.comoCorpo || (this.comoCorpo = h('div.lista'));
+    const velha = como.parentNode === this.corpo && this.corpo.firstChild !== como ? this.corpo.firstChild : null;
+    if (como.parentNode !== this.corpo) limpar(this.corpo, filtroBar, como);
+    else if (velha && filtroBar) velha.replaceWith(filtroBar);
+    else if (velha) velha.remove();
+    else if (filtroBar && typeof como.before === 'function') como.before(filtroBar);
+    else if (filtroBar) limpar(this.corpo, filtroBar, como);
+    N3.renderComoSobe(this, como, { startups, startupFiltro: this.startupFiltro });
   }
 }

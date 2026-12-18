@@ -739,13 +739,15 @@ function confirmarComMigracao(p) {
   });
 }
 
-/** Devolve o foco ao controle equivalente depois de redesenhar (num grupo, à opção marcada). */
+/** Devolve o foco ao controle equivalente depois de redesenhar (num grupo, à opção marcada). True se focou. */
 function focarDeNovo(corpo, chave) {
   const alvo = corpo.querySelector(`[data-foco="${chave}"]`);
   const el = alvo && alvo.getAttribute('role') === 'radiogroup'
     ? alvo.querySelector('[aria-checked="true"]') || alvo.querySelector('button')
     : alvo;
-  if (el && !el.disabled && typeof el.focus === 'function') el.focus();
+  if (!el || el.disabled || typeof el.focus !== 'function') return false;
+  el.focus();
+  return true;
 }
 
 export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } = {}) {
@@ -773,11 +775,12 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
       h('li', 'Uma subida por projeto por vez.'),
       h('li', 'Sobe só da principal, com árvore limpa.'),
       h('li', 'Latência conferida sozinha em +10 min, +75 min e +24 h; reprovou, a volta segue um fluxo controlado.')));
-  // Redesenha só a sub-vista que está na tela: em Esperando muda a faixa; em Como sobe, o corpo.
+  // Redesenha pela vista, que sabe a sub-vista na tela, o filtro e as startups de agora (em Esperando muda a
+  // faixa; em Como sobe, o corpo, sempre o mesmo nó). Sem a vista (o bloco desenhado sozinho), o corpo.
   const redesenhar = () => {
     if (!visivel(vs)) return;
-    if (vs.subvista === 'como-sobe') montar();
-    else if (typeof vs.render === 'function') vs.render();
+    if (typeof vs.render === 'function') vs.render();
+    else if (vs.subvista === 'como-sobe') montar();
   };
   const recarregar = () => {
     const u = vs.n3b || (vs.n3b = {});
@@ -942,9 +945,12 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
 
     const ativo = typeof document !== 'undefined' ? document.activeElement : null;
     const antes = ativo && typeof ativo.closest === 'function' && corpo.contains(ativo) ? ativo.closest('[data-foco]') : null;
-    const chaveFoco = antes ? antes.getAttribute('data-foco') : '';
+    // Redesenhado com um PUT voando (outro aviso do servidor no meio), o controle com foco volta travado e o foco
+    // cai no <body>: fica anotado e volta a ele quando destravar, se a pessoa não foi pra outro lugar.
+    const solto = !ativo || ativo === document.body;
+    const chaveFoco = antes ? antes.getAttribute('data-foco') : solto ? u.focoPendente || '' : '';
     limpar(corpo, auto, revisao, execucao, blocoStartups(), invariantes());
-    if (chaveFoco) focarDeNovo(corpo, chaveFoco);
+    u.focoPendente = chaveFoco && !focarDeNovo(corpo, chaveFoco) && u.salvando ? chaveFoco : '';
   };
   garantirPolitica(vs, redesenhar);
   montar();
