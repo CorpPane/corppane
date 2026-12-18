@@ -1305,22 +1305,44 @@ mod testes {
         assert_eq!(ly["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(ly["options"]["baseURL"], "https://api.lyber.ai/v1");
         assert_eq!(ly["options"]["apiKey"], "{env:LYBER_API_KEY}");
+        let mut chaves_modelos = ly["models"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        chaves_modelos.sort();
         assert_eq!(
-            ly["models"]
-                .as_object()
-                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
-            Some(vec!["deepseek-v4.1-flash-1214-abliterated".to_owned()])
+            chaves_modelos,
+            vec![
+                "cyberseek-1214".to_owned(),
+                "deepseek-v4.1-flash-1214-abliterated".to_owned(),
+                "kimi-k31-pro-abliterated".to_owned(),
+                "qwen4-35b-a3b-abliterated".to_owned(),
+            ]
         );
-        let m = &ly["models"]["deepseek-v4.1-flash-1214-abliterated"];
-        assert_eq!(m["limit"]["output"], 40000);
-        assert_eq!(m["options"]["thinking_token_budget"], 24000);
-        assert_eq!(m["options"]["reasoningEffort"], "high");
-        // O orçamento de raciocínio cabe na saída, com folga para a resposta.
-        let saida = m["limit"]["output"].as_u64().unwrap_or(0);
-        let pensar = m["options"]["thinking_token_budget"]
-            .as_u64()
-            .unwrap_or(u64::MAX);
-        assert!(pensar + 8000 <= saida);
+        // `ergo-abliterated` fica fora do opencode (`qualified_clients: []` na Lyber).
+        assert!(ly["models"].get("ergo-abliterated").is_none());
+
+        // `thinking_token_budget` vai apenas nos dois modelos que aceitam o parâmetro na Lyber.
+        for id in ["deepseek-v4.1-flash-1214-abliterated", "cyberseek-1214"] {
+            let m = &ly["models"][id];
+            assert_eq!(m["limit"]["output"], 40000, "{id}");
+            assert_eq!(m["options"]["thinking_token_budget"], 24000, "{id}");
+            assert_eq!(m["options"]["reasoningEffort"], "high", "{id}");
+            let saida = m["limit"]["output"].as_u64().unwrap_or(0);
+            let pensar = m["options"]["thinking_token_budget"]
+                .as_u64()
+                .unwrap_or(u64::MAX);
+            assert!(pensar + 8000 <= saida, "{id}");
+        }
+        for id in ["kimi-k31-pro-abliterated", "qwen4-35b-a3b-abliterated"] {
+            let m = &ly["models"][id];
+            assert_eq!(m["limit"]["output"], 40000, "{id}");
+            assert_eq!(m["options"]["reasoningEffort"], "high", "{id}");
+            assert!(
+                m["options"].get("thinking_token_budget").is_none(),
+                "{id} não deve enviar thinking_token_budget"
+            );
+        }
         // Teto de saída do opencode acompanha o `limit.output`.
         assert_eq!(
             v1.ambiente

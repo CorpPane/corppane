@@ -515,7 +515,7 @@ pub fn opcoes_roteador_padrao() -> OpcoesRoteadorSaida {
         ("codex", &["low", "medium", "high", "xhigh", "max"][..]),
         ("antigravity", &["low", "medium", "high", "xhigh"][..]),
         ("grok", &["low", "medium", "high", "xhigh"][..]),
-        ("deepseek", &["low", "medium", "high"][..]),
+        ("deepseek", &["low", "medium", "high", "xhigh", "max"][..]),
         ("opencode", &["low", "medium", "high"][..]),
     ] {
         esforcos_por_agente.insert(

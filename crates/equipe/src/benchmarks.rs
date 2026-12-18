@@ -48,6 +48,8 @@ pub const MAX_NOME_MODELO_AA_CHARS: usize = 160;
 pub const MAX_LINHAS_KAGGLE: usize = 2_000;
 pub const MAX_NOME_MODELO_KAGGLE_CHARS: usize = 160;
 pub const URL_BASE_KAGGLE_BENCHMARKS: &str = "https://www.kaggle.com/api/v1/benchmarks";
+pub const URL_CATALOGO_LYBER: &str = "https://api.lyber.ai/v1/catalog";
+pub const MAX_MODELOS_LYBER: usize = 500;
 
 #[inline]
 fn chave_f64_finita(v: f64) -> f64 {
@@ -329,8 +331,43 @@ pub struct ResultadoSincronizacaoCompleta {
     pub boards_com_sucesso: usize,
     pub linhas_lidas_kaggle: usize,
     pub modelos_aa_lidos: usize,
+    #[serde(default)]
+    pub modelos_lyber_lidos: usize,
     pub mapeados: usize,
     pub propostas: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeloLyberCatalogo {
+    pub id: String,
+    pub nome: String,
+    pub ready: bool,
+    pub zdr_elegivel: bool,
+    pub contexto: Option<u64>,
+    pub imagem: bool,
+    pub esforco: String,
+    pub esforco_economico: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preco_out: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoSincronizacaoLyber {
+    pub lidos: usize,
+    pub ativos: usize,
+    pub adicionados: usize,
+    pub atualizados: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoLyber {
+    pub mudou: bool,
+    pub benchmarks: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,7 +792,7 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
             ],
         ),
         "sem_censura" => (
-            "lyber_abliterated_2026-11",
+            "lyber_abliterated_2026-12",
             vec![
                 er(
                     "deepseek",
@@ -767,31 +804,43 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     None,
                     Some(4.0),
                     Some(15.0),
-                    "#1 sem censura em copy PT-BR direta, raciocínio denso, visão (64 tok/img) e único com response_format: json_object (1M ctx, 262k saída).",
+                    "#1 sem censura em copy PT-BR direta, raciocínio denso, visão (64 tok/img) e response_format: json_object (ZDR, 1M ctx, 262k saída).",
                 ),
                 er(
                     "deepseek",
-                    "lyber:deepseek-v4.1-flash-1017-abliterated",
+                    "lyber:cyberseek-1214",
                     "high",
                     "low",
-                    "DeepSeek V4.1 Flash (DSH)",
-                    51.0,
+                    "CyberSeek 1214 (DSH)",
+                    53.0,
                     None,
-                    Some(0.29),
-                    Some(0.99),
-                    "#2 geral e campeão de custo-benefício sem censura ($0.29/$0.99; visão rápida 2,3 s, 1M ctx, 262k saída); usar effort none em lotes HTTP.",
+                    Some(0.33),
+                    Some(1.33),
+                    "Foco em cibersegurança, red team e código sem filtro (Full ZDR, $0.33/$1.33, 1.04M ctx, 262k saída, visão, CVE-Bench 67,5%).",
                 ),
                 er(
                     "deepseek",
-                    "lyber:hy4-abliterated",
+                    "lyber:deepseek-v4.1-flash-1214-abliterated",
                     "high",
-                    "high",
-                    "HY4 Abliterated (DSH)",
-                    48.0,
+                    "low",
+                    "DeepSeek V4.1 Flash 1214 (DSH)",
+                    52.5,
                     None,
-                    Some(1.35),
-                    Some(3.75),
-                    "Reserva só pra raciocínio longo assíncrono (1M ctx, 524k saída, visão em /responses); trava effort em high com overthinking severo (evitar em lote/JSON).",
+                    Some(0.30),
+                    Some(1.20),
+                    "Campeão de custo-benefício sem censura com ZDR ($0.30/$1.20; substitui o aposentado 1017; visão, 1M ctx, 262k saída, thinking_token_budget).",
+                ),
+                er(
+                    "deepseek",
+                    "lyber:ergo-abliterated",
+                    "high",
+                    "high",
+                    "Ergo Abliterated (DSH)",
+                    49.0,
+                    None,
+                    Some(1.10),
+                    Some(3.33),
+                    "Raciocínio longo só texto com ZDR ($1.10/$3.33; 1M ctx, 131k saída; reasoning sempre ligado em high).",
                 ),
                 er(
                     "grok",
@@ -1014,21 +1063,39 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
         ),
         cm(
             "deepseek",
-            "lyber:deepseek-v4.1-flash-1017-abliterated",
-            "DeepSeek V4.1 Flash (DSH)",
+            "lyber:cyberseek-1214",
+            "CyberSeek 1214 (DSH)",
             "high",
-            Some(51.0),
-            Some(0.29),
-            Some(0.99),
+            Some(53.0),
+            Some(0.33),
+            Some(1.33),
         ),
         cm(
             "deepseek",
-            "lyber:hy4-abliterated",
-            "HY4 Abliterated (DSH)",
+            "lyber:deepseek-v4.1-flash-1214-abliterated",
+            "DeepSeek V4.1 Flash 1214 (DSH)",
             "high",
-            Some(48.0),
-            Some(1.35),
-            Some(3.75),
+            Some(52.5),
+            Some(0.30),
+            Some(1.20),
+        ),
+        cm(
+            "deepseek",
+            "lyber:ergo-abliterated",
+            "Ergo Abliterated (DSH)",
+            "high",
+            Some(49.0),
+            Some(1.10),
+            Some(3.33),
+        ),
+        cm(
+            "deepseek",
+            "lyber:qwen4-35b-a3b-abliterated",
+            "Qwen4 35B A3B (DSH · sem ZDR)",
+            "high",
+            Some(44.0),
+            Some(0.04),
+            Some(0.15),
         ),
         cm(
             "opencode",
@@ -1038,6 +1105,42 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             None,
             None,
             None,
+        ),
+        cm(
+            "opencode",
+            "lyber/deepseek-v4.1-flash-1214-abliterated",
+            "DeepSeek V4.1 Flash 1214 (Lyber)",
+            "high",
+            Some(52.5),
+            Some(0.30),
+            Some(1.20),
+        ),
+        cm(
+            "opencode",
+            "lyber/cyberseek-1214",
+            "CyberSeek 1214 (Lyber)",
+            "high",
+            Some(53.0),
+            Some(0.33),
+            Some(1.33),
+        ),
+        cm(
+            "opencode",
+            "lyber/kimi-k31-pro-abliterated",
+            "Kimi K3.1 Pro (Lyber)",
+            "high",
+            Some(54.0),
+            Some(4.0),
+            Some(15.0),
+        ),
+        cm(
+            "opencode",
+            "lyber/qwen4-35b-a3b-abliterated",
+            "Qwen4 35B A3B (Lyber · sem ZDR)",
+            "high",
+            Some(44.0),
+            Some(0.04),
+            Some(0.15),
         ),
     ]
 }
@@ -1453,7 +1556,13 @@ pub fn familia_de(harness: &str, modelo: &str) -> String {
     if m.contains("hy4") {
         return "hy4".to_owned();
     }
-    if m.contains("deepseek") || harness == "deepseek" {
+    if m.contains("qwen") {
+        return "qwen".to_owned();
+    }
+    if m.contains("ergo") {
+        return "ergo".to_owned();
+    }
+    if m.contains("deepseek") || m.contains("cyberseek") || harness == "deepseek" {
         return "deepseek".to_owned();
     }
     if m.is_empty() {
@@ -2917,6 +3026,7 @@ pub async fn garantir_benchmarks(pool: &SqlitePool, agora_ms: i64) -> Result<(),
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
     }
     garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
+    garantir_migracao_lyber_modelos(pool, agora_ms).await?;
     Ok(())
 }
 
@@ -3605,8 +3715,303 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         boards_com_sucesso,
         linhas_lidas_kaggle,
         modelos_aa_lidos: total_aa_lidos,
+        modelos_lyber_lidos: 0,
         mapeados: modelos_mapeados_globais.len(),
         propostas,
+    })
+}
+
+fn id_modelo_lyber_valido(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 72
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+fn micro_usdc_para_usd(v: Option<&serde_json::Value>) -> Option<f64> {
+    let n = v?.as_f64()?;
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    Some(((n / 1_000_000.0) * 1_000_000.0).round() / 1_000_000.0)
+}
+
+/// Parseia o payload de `GET https://api.lyber.ai/v1/catalog` (ou `/v1/models`),
+/// retornando `(total_lidos, modelos_ativos_mapeados)`.
+pub fn parsear_catalogo_lyber(payload: &serde_json::Value) -> (usize, Vec<ModeloLyberCatalogo>) {
+    let Some(lista) = payload.get("data").and_then(|v| v.as_array()) else {
+        return (0, Vec::new());
+    };
+    let limite = lista.len().min(MAX_MODELOS_LYBER);
+    let mut vistos = HashSet::new();
+    let mut ativos = Vec::new();
+    for item in lista.iter().take(limite) {
+        let Some(id_cru) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !id_modelo_lyber_valido(id_cru) || !vistos.insert(id_cru.to_owned()) {
+            continue;
+        }
+        let ly = item.get("lyber").and_then(|v| v.as_object());
+        let ready = ly
+            .and_then(|o| o.get("ready"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !ready {
+            continue;
+        }
+        let offering = ly
+            .and_then(|o| o.get("offering"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let zdr_elegivel = !offering.eq_ignore_ascii_case("self_hosted")
+            && !id_cru.eq_ignore_ascii_case("qwen4-35b-a3b-abliterated");
+
+        let nome_bruto = ly
+            .and_then(|o| o.get("presentation"))
+            .and_then(|p| p.get("display_name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id_cru);
+        let nome = cortar_chars(nome_bruto, MAX_NOME_MODELO_AA_CHARS, false);
+
+        let contexto = item
+            .get("context_length")
+            .and_then(|v| v.as_u64())
+            .filter(|&c| c > 0);
+        let imagem = ly
+            .and_then(|o| o.get("image_input"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| id_cru == "kimi-k31-pro-abliterated");
+
+        let opcoes_esf: Vec<String> = ly
+            .and_then(|o| o.get("reasoning_effort_options"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let esforco = if opcoes_esf.iter().any(|e| e == "high") || opcoes_esf.is_empty() {
+            "high".to_owned()
+        } else {
+            opcoes_esf
+                .iter()
+                .find(|e| ESFORCOS_VALIDOS.contains(&e.as_str()))
+                .cloned()
+                .unwrap_or_else(|| "high".to_owned())
+        };
+        let esforco_economico = if opcoes_esf.iter().any(|e| e == "low") {
+            "low".to_owned()
+        } else {
+            esforco.clone()
+        };
+
+        let billing = item.get("billing");
+        let preco_in =
+            micro_usdc_para_usd(billing.and_then(|b| b.get("input_micro_usdc_per_million_tokens")));
+        let preco_out = micro_usdc_para_usd(
+            billing.and_then(|b| b.get("output_micro_usdc_per_million_tokens")),
+        );
+
+        ativos.push(ModeloLyberCatalogo {
+            id: id_cru.to_owned(),
+            nome,
+            ready,
+            zdr_elegivel,
+            contexto,
+            imagem,
+            esforco,
+            esforco_economico,
+            preco_in,
+            preco_out,
+        });
+    }
+    (limite, ativos)
+}
+
+/// Atualiza a especialidade `sem_censura` em `nucleo.db` a partir do catálogo ao vivo da Lyber:
+/// atualiza preços de modelos Lyber já presentes, adiciona novos modelos `ready` com ZDR
+/// elegível sem derrubar líderes curados nem itens com `fixado: true`, e mantém `grok/grok-4.7`.
+pub async fn sincronizar_catalogo_lyber(
+    pool: &SqlitePool,
+    total_lidos: usize,
+    modelos: &[ModeloLyberCatalogo],
+    agora_ms: i64,
+) -> Result<ResultadoSincronizacaoLyber, Recusa> {
+    garantir_benchmarks(pool, agora_ms).await?;
+    let ativos: Vec<&ModeloLyberCatalogo> = modelos.iter().filter(|m| m.ready).collect();
+    if ativos.is_empty() {
+        return Ok(ResultadoSincronizacaoLyber {
+            lidos: total_lidos,
+            ativos: 0,
+            adicionados: 0,
+            atualizados: 0,
+        });
+    }
+
+    let curado = catalogo_modelos_curado();
+    let padrao_sem = benchmark_padrao("sem_censura").1;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let row =
+        sqlx::query("SELECT fonte, ranking FROM benchmarks WHERE especialidade = 'sem_censura'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let Some(row) = row else {
+        tx.rollback()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        return Ok(ResultadoSincronizacaoLyber {
+            lidos: total_lidos,
+            ativos: ativos.len(),
+            adicionados: 0,
+            atualizados: 0,
+        });
+    };
+
+    let fonte_atual: String = row
+        .try_get("fonte")
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let ranking_raw: String = row
+        .try_get("ranking")
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
+
+    let por_id_dsh: HashMap<String, &ModeloLyberCatalogo> = ativos
+        .iter()
+        .map(|m| (format!("lyber:{}", m.id), *m))
+        .collect();
+    let mut atualizados = 0usize;
+    let mut adicionados = 0usize;
+
+    // 1) Atualiza preços ao vivo dos modelos Lyber já presentes no ranking (incluindo opencode/lyber/*)
+    for item in &mut ranking {
+        let m_opt = if item.harness == "deepseek" {
+            por_id_dsh
+                .get(&normalizar_id_modelo(Some(&item.modelo)))
+                .copied()
+        } else if item.harness == "opencode" {
+            item.modelo
+                .strip_prefix("lyber/")
+                .and_then(|suf| por_id_dsh.get(&format!("lyber:{suf}")).copied())
+        } else {
+            None
+        };
+        if let Some(m) = m_opt {
+            let mut mudou_item = false;
+            if m.preco_in.is_some() && item.preco_in != m.preco_in {
+                item.preco_in = m.preco_in;
+                mudou_item = true;
+            }
+            if m.preco_out.is_some() && item.preco_out != m.preco_out {
+                item.preco_out = m.preco_out;
+                mudou_item = true;
+            }
+            if mudou_item {
+                atualizados += 1;
+            }
+        }
+    }
+
+    // 2) Inclui novos modelos Lyber prontos com ZDR elegível que ainda não estão no ranking
+    let pos_grok = ranking
+        .iter()
+        .position(|x| x.harness == "grok" && x.modelo == "grok-4.7");
+    let mut inserir_em = pos_grok.unwrap_or(ranking.len());
+
+    for m in &ativos {
+        if !m.zdr_elegivel {
+            continue;
+        }
+        let modelo_dsh = format!("lyber:{}", m.id);
+        let ja_existe = ranking.iter().any(|x| {
+            x.harness == "deepseek" && normalizar_id_modelo(Some(&x.modelo)) == modelo_dsh
+        });
+        if ja_existe {
+            continue;
+        }
+        let nova = if let Some(pad) = padrao_sem
+            .iter()
+            .find(|x| x.harness == "deepseek" && x.modelo == modelo_dsh)
+        {
+            let mut e = pad.clone();
+            if m.preco_in.is_some() {
+                e.preco_in = m.preco_in;
+            }
+            if m.preco_out.is_some() {
+                e.preco_out = m.preco_out;
+            }
+            e
+        } else {
+            let cat = curado
+                .iter()
+                .find(|x| x.harness == "deepseek" && x.modelo == modelo_dsh);
+            let nome = cat
+                .map(|c| c.nome.clone())
+                .unwrap_or_else(|| format!("{} (DSH)", m.nome));
+            let score = cat.and_then(|c| c.score).unwrap_or(46.0);
+            let ctx_txt = m
+                .contexto
+                .map(|c| format!("{}k ctx", c / 1000))
+                .unwrap_or_else(|| "1M ctx".to_owned());
+            let visao_txt = if m.imagem { "visão" } else { "só texto" };
+            EntradaRanking {
+                harness: "deepseek".to_owned(),
+                modelo: modelo_dsh,
+                esforco: m.esforco.clone(),
+                esforco_economico: Some(m.esforco_economico.clone()),
+                nome,
+                score,
+                elo: None,
+                preco_in: m.preco_in.or_else(|| cat.and_then(|c| c.preco_in)),
+                preco_out: m.preco_out.or_else(|| cat.and_then(|c| c.preco_out)),
+                motivo: format!(
+                    "Descoberto via catálogo ao vivo da Lyber ({ctx_txt}, {visao_txt}, ZDR)."
+                ),
+                fixado: None,
+            }
+        };
+        ranking.insert(inserir_em, nova);
+        inserir_em += 1;
+        adicionados += 1;
+    }
+
+    let nova_fonte = if fonte_atual.starts_with("manual+") {
+        "manual+lyber_abliterated_live".to_owned()
+    } else {
+        "lyber_abliterated_live".to_owned()
+    };
+
+    if adicionados > 0 || atualizados > 0 || fonte_atual != nova_fonte {
+        let novo_ranking_json =
+            serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE benchmarks SET fonte = ?, ranking = ?, atualizado_em = ? WHERE especialidade = 'sem_censura'",
+        )
+        .bind(&nova_fonte)
+        .bind(&novo_ranking_json)
+        .bind(agora_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(ResultadoSincronizacaoLyber {
+        lidos: total_lidos,
+        ativos: ativos.len(),
+        adicionados,
+        atualizados,
     })
 }
 
@@ -4080,6 +4485,171 @@ pub async fn garantir_migracao_revisao_sem_grok(
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                 Ok(ResultadoMigracaoRevisaoSemGrok {
+                    mudou: false,
+                    benchmarks: 0,
+                })
+            }
+        }
+    };
+    if res.is_ok() {
+        guarda.marcar_limpa_se_fora_tx();
+    }
+    drop(guarda);
+    res
+}
+
+const CHAVE_MIGRACAO_LYBER_MODELOS: &str = "migracao_lyber_modelos_20261218";
+
+/// Migração única e idempotente que atualiza a linha `sem_censura` já persistida em `benchmarks`
+/// trocando os modelos aposentados da Lyber (`1017` e `hy4-abliterated`, salvo se fixados à mão
+/// pelo titular) pela linha ativa (`cyberseek-1214`, `deepseek-v4.1-flash-1214-abliterated`,
+/// `ergo-abliterated`), preservando customizações (`fixado`) e `grok/grok-4.7`.
+pub async fn garantir_migracao_lyber_modelos(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoLyber, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_LYBER_MODELOS)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoLyber {
+            mudou: false,
+            benchmarks: 0,
+        });
+    }
+
+    let pool_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut guarda = GuardaTxImediataBench::nova(pool_conn);
+    let res: Result<ResultadoMigracaoLyber, Recusa> = {
+        let conn = guarda
+            .conn
+            .as_deref_mut()
+            .ok_or_else(|| Recusa::erro_interno("Conexão SQLite ausente.".to_owned()))?;
+        let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let ja_tx: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+                .bind(CHAVE_MIGRACAO_LYBER_MODELOS)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ja_tx.is_some() {
+            tx.rollback()
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(ResultadoMigracaoLyber {
+                mudou: false,
+                benchmarks: 0,
+            })
+        } else {
+            let row = sqlx::query(
+                "SELECT fonte, ranking FROM benchmarks WHERE especialidade = 'sem_censura'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if let Some(row) = row {
+                let fonte_atual: String = row
+                    .try_get("fonte")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let ranking_raw: String = row
+                    .try_get("ranking")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let ranking: Vec<EntradaRanking> =
+                    serde_json::from_str(&ranking_raw).unwrap_or_default();
+                let (fonte_padrao, padrao) = benchmark_padrao("sem_censura");
+
+                let eh_aposentado = |x: &EntradaRanking| {
+                    x.harness == "deepseek"
+                        && matches!(
+                            normalizar_id_modelo(Some(&x.modelo)).as_str(),
+                            "lyber:deepseek-v4.1-flash-1017-abliterated" | "lyber:hy4-abliterated"
+                        )
+                        && x.fixado != Some(true)
+                };
+
+                let mut novo: Vec<EntradaRanking> = ranking
+                    .iter()
+                    .filter(|x| !eh_aposentado(x))
+                    .cloned()
+                    .collect();
+
+                let mut pos_insercao = novo
+                    .iter()
+                    .position(|x| x.harness == "grok" && x.modelo == "grok-4.7")
+                    .unwrap_or(novo.len());
+
+                for item_padrao in &padrao {
+                    let ja_tem = novo.iter().any(|x| {
+                        x.harness == item_padrao.harness
+                            && normalizar_id_modelo(Some(&x.modelo)) == item_padrao.modelo
+                    });
+                    if !ja_tem {
+                        if item_padrao.harness == "grok" {
+                            novo.push(item_padrao.clone());
+                        } else {
+                            novo.insert(pos_insercao, item_padrao.clone());
+                            pos_insercao += 1;
+                        }
+                    }
+                }
+
+                let nova_fonte = if fonte_atual == "lyber_abliterated_2026-11" {
+                    fonte_padrao.to_owned()
+                } else if fonte_atual == "manual+lyber_abliterated_2026-11" {
+                    format!("manual+{fonte_padrao}")
+                } else {
+                    fonte_atual.clone()
+                };
+
+                let mudou = novo != ranking || nova_fonte != fonte_atual;
+                let mut n_benchmarks = 0usize;
+                if mudou {
+                    let novo_ranking_json = serde_json::to_string(&novo)
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    sqlx::query(
+                        "UPDATE benchmarks SET fonte = ?, ranking = ?, atualizado_em = ? \
+                         WHERE especialidade = 'sem_censura'",
+                    )
+                    .bind(&nova_fonte)
+                    .bind(&novo_ranking_json)
+                    .bind(agora_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    n_benchmarks = 1;
+                }
+
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+                     ON CONFLICT(chave) DO NOTHING",
+                )
+                .bind(CHAVE_MIGRACAO_LYBER_MODELOS)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoLyber {
+                    mudou,
+                    benchmarks: n_benchmarks,
+                })
+            } else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoLyber {
                     mudou: false,
                     benchmarks: 0,
                 })
@@ -4759,6 +5329,121 @@ mod testes_agente_com_conta {
         let r = resolver(&f, &rankings, &contas(&["grok", "opencode"]));
         assert_eq!(r.harness, "opencode");
         assert!(r.motivo.contains("fixado na mão"));
+    }
+
+    #[test]
+    fn catalogo_e_familias_lyber_novos_modelos() {
+        let cat = catalogo_modelos_curado();
+        for (h, m) in [
+            ("deepseek", "lyber:kimi-k31-pro-abliterated"),
+            ("deepseek", "lyber:cyberseek-1214"),
+            ("deepseek", "lyber:deepseek-v4.1-flash-1214-abliterated"),
+            ("deepseek", "lyber:ergo-abliterated"),
+            ("deepseek", "lyber:qwen4-35b-a3b-abliterated"),
+            ("opencode", "lyber/deepseek-v4.1-flash-1214-abliterated"),
+            ("opencode", "lyber/cyberseek-1214"),
+            ("opencode", "lyber/kimi-k31-pro-abliterated"),
+            ("opencode", "lyber/qwen4-35b-a3b-abliterated"),
+        ] {
+            assert!(
+                cat.iter().any(|c| c.harness == h && c.modelo == m),
+                "esperado {h}/{m} em catalogo_modelos_curado"
+            );
+        }
+        // qwen4 (sem ZDR) fica no catálogo curado, mas fora do ranking padrão automático de sem_censura
+        let (fonte, sem) = benchmark_padrao("sem_censura");
+        assert_eq!(fonte, "lyber_abliterated_2026-12");
+        assert!(
+            !sem.iter()
+                .any(|e| e.modelo == "lyber:qwen4-35b-a3b-abliterated")
+        );
+        assert!(sem.iter().any(|e| e.modelo == "lyber:cyberseek-1214"));
+        assert!(
+            sem.iter()
+                .any(|e| e.modelo == "lyber:deepseek-v4.1-flash-1214-abliterated")
+        );
+        assert!(sem.iter().any(|e| e.modelo == "lyber:ergo-abliterated"));
+
+        // Famílias cross-model
+        assert_eq!(familia_de("deepseek", "lyber:cyberseek-1214"), "deepseek");
+        assert_eq!(familia_de("opencode", "lyber/cyberseek-1214"), "deepseek");
+        assert_eq!(familia_de("deepseek", "lyber:ergo-abliterated"), "ergo");
+        assert_eq!(
+            familia_de("deepseek", "lyber:qwen4-35b-a3b-abliterated"),
+            "qwen"
+        );
+        assert_eq!(
+            familia_de("opencode", "lyber/qwen4-35b-a3b-abliterated"),
+            "qwen"
+        );
+    }
+
+    #[test]
+    fn parsear_catalogo_lyber_filtra_indisponiveis_e_separa_zdr() -> Result<(), &'static str> {
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "cyberseek-1214",
+                    "name": "CyberSeek 1214",
+                    "context_length": 1040000,
+                    "billing": {
+                        "input_micro_usdc_per_million_tokens": 330000,
+                        "output_micro_usdc_per_million_tokens": 1330000
+                    },
+                    "lyber": {
+                        "ready": true,
+                        "offering": "hosted",
+                        "image_input": true,
+                        "reasoning_effort_options": ["none", "low", "high", "xhigh", "max"]
+                    }
+                },
+                {
+                    "id": "qwen4-35b-a3b-abliterated",
+                    "name": "Qwen4 35B A3B Abliterated",
+                    "context_length": 1048576,
+                    "billing": {
+                        "input_micro_usdc_per_million_tokens": 40000,
+                        "output_micro_usdc_per_million_tokens": 150000
+                    },
+                    "lyber": {
+                        "ready": true,
+                        "offering": "self_hosted",
+                        "image_input": true,
+                        "reasoning_effort_options": ["none", "low", "high", "xhigh"]
+                    }
+                },
+                {
+                    "id": "hy4-flash-abliterated",
+                    "name": "HY4 Flash Abliterated",
+                    "context_length": 1048576,
+                    "lyber": { "ready": false, "offering": "self_hosted" }
+                }
+            ]
+        });
+
+        let (lidos, ativos) = parsear_catalogo_lyber(&payload);
+        assert_eq!(lidos, 3);
+        assert_eq!(ativos.len(), 2);
+        let cs = ativos
+            .iter()
+            .find(|m| m.id == "cyberseek-1214")
+            .ok_or("cyberseek-1214 ausente")?;
+        assert!(cs.zdr_elegivel);
+        assert!(cs.imagem);
+        assert_eq!(cs.preco_in, Some(0.33));
+        assert_eq!(cs.preco_out, Some(1.33));
+        assert_eq!(cs.esforco, "high");
+        assert_eq!(cs.esforco_economico, "low");
+
+        let qw = ativos
+            .iter()
+            .find(|m| m.id == "qwen4-35b-a3b-abliterated")
+            .ok_or("qwen4 ausente")?;
+        assert!(!qw.zdr_elegivel);
+        assert_eq!(qw.preco_in, Some(0.04));
+        assert_eq!(qw.preco_out, Some(0.15));
+        Ok(())
     }
 }
 

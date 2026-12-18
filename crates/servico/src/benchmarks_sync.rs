@@ -18,8 +18,9 @@ use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use nucleo_equipe::benchmarks::{
-    EntradaRanking, ResultadoSincronizacaoCompleta, URL_BASE_KAGGLE_BENCHMARKS,
-    parsear_artificial_analysis, slugs_kaggle_unicos,
+    EntradaRanking, ModeloLyberCatalogo, ResultadoSincronizacaoCompleta,
+    URL_BASE_KAGGLE_BENCHMARKS, URL_CATALOGO_LYBER, parsear_artificial_analysis,
+    parsear_catalogo_lyber, slugs_kaggle_unicos,
 };
 use nucleo_equipe::empresa::PessoaEquipe;
 use nucleo_fundacao::ssrf::{
@@ -90,6 +91,27 @@ async fn buscar_aa_opcional(
     parsear_artificial_analysis(&payload)
 }
 
+async fn buscar_catalogo_lyber_opcional(
+    conector: &ConectorTlsPinado,
+) -> (usize, Vec<ModeloLyberCatalogo>) {
+    let opc = OpcoesBuscaHttp {
+        max_redirects: 3,
+        max_bytes: MAX_CORPO_BENCHMARK_BYTES,
+        timeout_ms: TIMEOUT_BENCHMARK_MS,
+        accept: "application/json".to_owned(),
+        user_agent: USER_AGENT_BENCHMARK.to_owned(),
+    };
+    let Ok(resp) =
+        buscar_http_seguro_com(URL_CATALOGO_LYBER, &opc, &ResolvedorSistema, conector).await
+    else {
+        return (0, Vec::new());
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&resp.corpo) else {
+        return (0, Vec::new());
+    };
+    parsear_catalogo_lyber(&payload)
+}
+
 pub(crate) async fn buscar_e_sincronizar_benchmarks(
     nucleo: &NucleoDominio,
     p: &PessoaEquipe,
@@ -109,20 +131,53 @@ pub(crate) async fn buscar_e_sincronizar_benchmarks(
     }
 
     let aa_key = std::env::var("ARTIFICIAL_ANALYSIS_API_KEY").unwrap_or_default();
-    let (total_aa_lidos, aa_mapeados) = buscar_aa_opcional(&conector, &aa_key).await;
+    let ((total_aa_lidos, aa_mapeados), (total_lyber_lidos, lyber_modelos)) = tokio::join!(
+        buscar_aa_opcional(&conector, &aa_key),
+        buscar_catalogo_lyber_opcional(&conector),
+    );
 
-    if boards_kaggle.is_empty() && aa_mapeados.is_empty() {
+    if boards_kaggle.is_empty() && aa_mapeados.is_empty() && lyber_modelos.is_empty() {
         return Err(ErroApi::novo(
             502,
             "benchmarks.indisponivel",
-            "Não foi possível consultar os placares do Kaggle Benchmarks agora.",
+            "Não foi possível consultar os placares do Kaggle Benchmarks nem o catálogo da Lyber agora.",
             true,
         ));
     }
 
-    nucleo
-        .equipe
-        .sincronizar_benchmarks_kaggle(p, &boards_kaggle, total_aa_lidos, &aa_mapeados, agora_ms)
-        .await
-        .map_err(recusa_para_erro)
+    let mut res = if !boards_kaggle.is_empty() || !aa_mapeados.is_empty() {
+        nucleo
+            .equipe
+            .sincronizar_benchmarks_kaggle(
+                p,
+                &boards_kaggle,
+                total_aa_lidos,
+                &aa_mapeados,
+                agora_ms,
+            )
+            .await
+            .map_err(recusa_para_erro)?
+    } else {
+        ResultadoSincronizacaoCompleta {
+            boards_consultados: slugs.len(),
+            boards_com_sucesso: 0,
+            linhas_lidas_kaggle: 0,
+            modelos_aa_lidos: total_aa_lidos,
+            modelos_lyber_lidos: 0,
+            mapeados: 0,
+            propostas: 0,
+        }
+    };
+
+    if !lyber_modelos.is_empty() {
+        let ly = nucleo
+            .equipe
+            .sincronizar_catalogo_lyber(p, total_lyber_lidos, &lyber_modelos, agora_ms)
+            .await
+            .map_err(recusa_para_erro)?;
+        res.modelos_lyber_lidos = ly.lidos;
+        res.mapeados = res.mapeados.saturating_add(ly.ativos);
+    }
+
+    Ok(res)
 }
