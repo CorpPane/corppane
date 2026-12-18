@@ -366,6 +366,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       const id = btCard && btCard.getAttribute('data-sessao');
       const s = id ? estado.sessoes.get(id) : null;
       const deveMostrar = Boolean(pode && s && sessaoPodeContinuar(s));
+      li.classList.toggle('pedido-com-continuar', deveMostrar);
       let slot = sessoesAcoesLista.get(li);
       if (!deveMostrar) {
         if (slot) slot.hidden = true;
@@ -376,6 +377,9 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
         sessoesAcoesLista.set(li, slot);
         li.append(slot);
       }
+      slot.classList.toggle('vez', Boolean(btCard && btCard.classList.contains('vez')));
+      slot.classList.toggle('erro', Boolean(btCard && btCard.classList.contains('erro')));
+      slot.classList.toggle('aberta', Boolean(btCard && btCard.classList.contains('aberta')));
       slot.hidden = false;
       limpar(slot, criarBotaoContinuar(s));
     }

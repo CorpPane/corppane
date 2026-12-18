@@ -325,6 +325,8 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       const liErroLista = vc.lista.querySelector('button[data-sessao="s-erro"]').closest('.pedido-env');
       const btContLista = liErroLista && liErroLista.querySelector('[data-acao="continuar-sessao"]');
       assert.ok(btContLista, 'botão Continuar aparece no card em erro na visão Lista');
+      assert.equal(liErroLista.classList.contains('pedido-com-continuar'), true, 'card com Continuar recebe classe pedido-com-continuar');
+      assert.equal(liErroLista.querySelector('.caixa-pedido-acoes').classList.contains('erro'), true, 'rodapé de ações espelha estado erro do card');
 
       // Muda para Quadro (5 raias)
       clicar(raiz.querySelector('[data-modo-caixa="quadro"]'));
@@ -729,6 +731,9 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
       const p = join(WEB, 'ativos', rel);
       const src = readFileSync(p, 'utf8');
       assert.doesNotMatch(src, /transition:\s*all/);
+      if (rel === 'css/lazy/caixa-quadro.css') {
+        assert.doesNotMatch(src, /border-top:\s*1px\s+dashed/);
+      }
       assert.ok(gzipSync(src).length <= 60 * 1024, `${rel} gzip <= 60 KiB`);
     });
   }

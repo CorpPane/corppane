@@ -55,10 +55,46 @@
 .caixa-pedido-acoes {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
-  gap: 6px;
-  padding: 6px 12px 10px;
-  border-top: 1px dashed var(--linha);
+  gap: 8px;
+  padding: 7px 14px 9px;
+  border-top: 1px solid var(--linha);
+}
+
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe) .cartao-sessao.pedido {
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow: none;
+}
+
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes {
+  background: var(--painel);
+  border: 1px solid var(--linha);
+  border-left-width: 3px;
+  border-top: 1px solid var(--linha);
+  border-radius: 0 0 var(--raio-2) var(--raio-2);
+}
+
+.pedido-env.n3a-com-mais.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes {
+  margin-right: 44px;
+}
+
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes.vez,
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe):has(.cartao-sessao.pedido.vez) > .caixa-pedido-acoes {
+  background: var(--vez-suave);
+  border-color: var(--vez-linha);
+}
+
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes.erro,
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe):has(.cartao-sessao.pedido.erro) > .caixa-pedido-acoes {
+  border-color: var(--erro-linha);
+}
+
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes.aberta,
+.pedido-env.pedido-com-continuar:not(.pedido-com-equipe):has(.cartao-sessao.pedido.aberta) > .caixa-pedido-acoes {
+  border-left-color: var(--marca);
 }
 
 /* ---------- Quadro Kanban (5 raias) ---------- */
@@ -186,7 +222,7 @@
   flex-wrap: wrap;
   gap: 6px;
   padding: 6px 10px 8px;
-  border-top: 1px dashed var(--linha);
+  border-top: 1px solid var(--linha);
 }
 
 .quadro-card-item .quadro-card-acoes {
@@ -250,6 +286,12 @@
 @media (max-width: 900px) {
   .caixa-quadro {
     grid-template-columns: repeat(5, minmax(240px, 84vw));
+  }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .pedido-env.n3a-com-mais.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes {
+    margin-right: 48px;
   }
 }
 
