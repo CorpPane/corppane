@@ -74,7 +74,9 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.tarefa(args: { servidor: string; acao: \"iniciar\"|\"ver\"|\"parar\"|\"listar\"; comando?: string; tarefa_id?: string; estado?: string; cursor?: string }): Promise<unknown>\n",
     "orq.servidor.arquivos(args: { servidor: string; acao: \"listar\"|\"stat\"|\"ler\"|\"escrever\"|\"baixar\"|\"enviar\"; caminho: string; conteudo?: string; sobrescrever?: boolean; limite_bytes?: number }): Promise<unknown>\n",
     "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>\n",
-    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id)"
+    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id)\n",
+    "orq.muse(opOuArgs) | orq.muse.estado() | orq.muse.abrir() | orq.muse.listarConversas() | orq.muse.enviar(args) | orq.muse.lerMensagens(args?) | orq.muse.cota()\n",
+    "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)"
 );
 
 fn construir_preludio_sdk() -> String {
@@ -170,6 +172,26 @@ globalThis.orq = Object.freeze({{
     abrir_tunel: (args = {{}}) => __pedir('proxies', 'abrir_tunel', typeof args === 'string' ? {{ proxy: args }} : (args ?? {{}})),
     listar_tuneis: () => __pedir('proxies', 'listar_tuneis', {{}}),
     fechar_tunel: (tunelId) => __pedir('proxies', 'fechar_tunel', typeof tunelId === 'string' ? {{ tunel_id: tunelId }} : (tunelId ?? {{}})),
+  }}),
+  muse: Object.freeze(Object.assign(
+    (opOuArgs = {{ operacao: 'estado' }}) => __pedir('muse', 'operacao', typeof opOuArgs === 'string' ? {{ operacao: opOuArgs }} : (opOuArgs ?? {{}})),
+    {{
+      estado: (args = {{}}) => __pedir('muse', 'estado', {{ ...(args ?? {{}}), operacao: 'estado' }}),
+      abrir: (args = {{}}) => __pedir('muse', 'abrir', {{ ...(args ?? {{}}), operacao: 'abrir' }}),
+      listarConversas: (args = {{}}) => __pedir('muse', 'listar_conversas', {{ ...(args ?? {{}}), operacao: 'listar_conversas' }}),
+      abrirConversa: (idOuArgs) => __pedir('muse', 'abrir_conversa', typeof idOuArgs === 'string' ? {{ operacao: 'abrir_conversa', conversa_id: idOuArgs }} : {{ ...(idOuArgs ?? {{}}), operacao: 'abrir_conversa' }}),
+      novaConversa: (args = {{}}) => __pedir('muse', 'nova_conversa', {{ ...(args ?? {{}}), operacao: 'nova_conversa' }}),
+      enviar: (textoOuArgs) => __pedir('muse', 'enviar', typeof textoOuArgs === 'string' ? {{ operacao: 'enviar', texto: textoOuArgs }} : {{ ...(textoOuArgs ?? {{}}), operacao: 'enviar' }}),
+      lerMensagens: (args = {{}}) => __pedir('muse', 'ler_mensagens', {{ ...(args ?? {{}}), operacao: 'ler_mensagens' }}),
+      esperar: (args = {{}}) => __pedir('muse', 'esperar', {{ ...(args ?? {{}}), operacao: 'esperar' }}),
+      cota: (args = {{}}) => __pedir('muse', 'cota', {{ ...(args ?? {{}}), operacao: 'cota' }}),
+    }},
+  )),
+  ideias: Object.freeze({{
+    contexto: (args = {{}}) => __pedir('ideias', 'contexto', args ?? {{}}),
+    listar: (args = {{}}) => __pedir('ideias', 'listar', args ?? {{}}),
+    propor: (args = {{}}) => __pedir('ideias', 'propor', args ?? {{}}),
+    atualizar: (args = {{}}) => __pedir('ideias', 'atualizar', args ?? {{}}),
   }}),
   memoria: Object.freeze({{
     buscar: (c, escopo, escopo_id) => __pedir('memoria', 'buscar', typeof c === 'string' ? {{ consulta: c, ...(escopo ? {{ escopo }} : {{}}), ...(escopo_id ? {{ escopo_id }} : {{}}) }} : (c ?? {{}})),
@@ -1008,6 +1030,43 @@ impl PonteCodeMode {
                         "Escopo MCP externo insuficiente: \"orq.colab\" exige o escopo \"execucao\".",
                     ));
                 }
+                "proxies" => match metodo {
+                    "listar" | "status" | "listar_tuneis" => {
+                        if !tem("leitura") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.proxies\" de leitura exige o escopo \"leitura\".",
+                            ));
+                        }
+                    }
+                    _ => {
+                        if !tem("execucao") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.proxies\" exige o escopo \"execucao\".",
+                            ));
+                        }
+                    }
+                },
+                "muse" if !tem("execucao") => {
+                    return Err(Recusa::proibido(
+                        "Escopo MCP externo insuficiente: \"orq.muse\" exige o escopo \"execucao\".",
+                    ));
+                }
+                "ideias" => match metodo {
+                    "contexto" | "listar" => {
+                        if !tem("leitura") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.ideias\" de leitura exige o escopo \"leitura\".",
+                            ));
+                        }
+                    }
+                    _ => {
+                        if !tem("escrita") {
+                            return Err(Recusa::proibido(
+                                "Escopo MCP externo insuficiente: \"orq.ideias\" de escrita exige o escopo \"escrita\".",
+                            ));
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -1027,6 +1086,9 @@ impl PonteCodeMode {
                 _ => Some("servidor_executar"),
             },
             "colab" => Some("colab"),
+            "proxies" => Some("proxies"),
+            "muse" => Some("muse"),
+            "ideias" => Some("ideias"),
             _ => None,
         };
         if let Some(canonica) = ferramenta_local
@@ -1188,6 +1250,31 @@ impl ChamadorHost for PonteCodeMode {
                 }
                 self.registrar_fonte("desktop".to_owned());
             }
+            "muse" => {
+                let op = args
+                    .get("operacao")
+                    .and_then(Value::as_str)
+                    .unwrap_or(metodo);
+                if eh_acao_escrita_chrome("muse", op) {
+                    self.exigir_sem_contaminacao(&format!("orq.muse({op})"))?;
+                }
+                if op != "estado" && op != "cota" {
+                    self.registrar_fonte("chrome".to_owned());
+                }
+            }
+            "proxies" => {
+                if !matches!(metodo, "listar" | "status" | "listar_tuneis") {
+                    self.exigir_sem_contaminacao(&format!("orq.proxies.{metodo}"))?;
+                }
+                if metodo == "requisitar" {
+                    self.registrar_fonte("proxies:requisitar".to_owned());
+                }
+            }
+            "ideias" => {
+                if !matches!(metodo, "contexto" | "listar") {
+                    self.exigir_sem_contaminacao(&format!("orq.ideias.{metodo}"))?;
+                }
+            }
             // `orq.http`: só leitura (GET) depois de dado externo; a fonte `http:<host>` é marcada
             // na volta (ver `tratar_cofre`). Pedir chave é ação que a pessoa vê: sem contaminação.
             "cofre" => match metodo {
@@ -1231,7 +1318,10 @@ impl ChamadorHost for PonteCodeMode {
                 "fiscal" => self.tratar_fiscal(&metodo, args).await,
                 "computador" => self.tratar_computador(args).await,
                 "chrome" => self.tratar_chrome(args).await,
+                "muse" => self.tratar_muse(&metodo, args).await,
                 "desktop" => self.tratar_desktop(args).await,
+                "proxies" => self.tratar_proxies(&metodo, args).await,
+                "ideias" => self.tratar_ideias(&metodo, args).await,
                 "servidor" => self.tratar_servidor(&metodo, args).await,
                 "colab" => self.tratar_colab(&metodo, args).await,
                 "cofre" => self.tratar_cofre(&metodo, args).await,
@@ -1886,6 +1976,87 @@ impl PonteCodeMode {
                 ChamadaHostModulo {
                     alvo: "desktop".to_owned(),
                     metodo: "acao".to_owned(),
+                    args,
+                },
+                &self.opcoes,
+            )
+            .await?;
+        Ok(decodificar_json_ou_mensagem(val))
+    }
+
+    async fn tratar_muse(
+        &self,
+        metodo: &str,
+        mut args: Map<String, Value>,
+    ) -> Result<Value, Recusa> {
+        let desp = self.exigir_despachante("Módulo Meta Muse AI indisponível.")?;
+        if metodo != "operacao" {
+            args.entry("operacao".to_owned())
+                .or_insert_with(|| Value::String(metodo.to_owned()));
+        }
+        let op = args
+            .get("operacao")
+            .and_then(Value::as_str)
+            .unwrap_or("estado");
+        if op != "estado" && op != "cota" {
+            self.registrar_fonte("chrome".to_owned());
+        }
+        let val = desp
+            .chamar_modulo_com_opcoes(
+                &self.pessoa,
+                &self.conversa,
+                ChamadaHostModulo {
+                    alvo: "muse".to_owned(),
+                    metodo: metodo.to_owned(),
+                    args,
+                },
+                &self.opcoes,
+            )
+            .await?;
+        Ok(decodificar_json_ou_mensagem(val))
+    }
+
+    async fn tratar_proxies(
+        &self,
+        metodo: &str,
+        mut args: Map<String, Value>,
+    ) -> Result<Value, Recusa> {
+        let desp = self.exigir_despachante("Módulo Proxies indisponível.")?;
+        args.entry("acao".to_owned())
+            .or_insert_with(|| Value::String(metodo.to_owned()));
+        if metodo == "requisitar" {
+            self.registrar_fonte("proxies:requisitar".to_owned());
+        }
+        let val = desp
+            .chamar_modulo_com_opcoes(
+                &self.pessoa,
+                &self.conversa,
+                ChamadaHostModulo {
+                    alvo: "proxies".to_owned(),
+                    metodo: metodo.to_owned(),
+                    args,
+                },
+                &self.opcoes,
+            )
+            .await?;
+        Ok(decodificar_json_ou_mensagem(val))
+    }
+
+    async fn tratar_ideias(
+        &self,
+        metodo: &str,
+        mut args: Map<String, Value>,
+    ) -> Result<Value, Recusa> {
+        let desp = self.exigir_despachante("Módulo Ideias indisponível.")?;
+        args.entry("acao".to_owned())
+            .or_insert_with(|| Value::String(metodo.to_owned()));
+        let val = desp
+            .chamar_modulo_com_opcoes(
+                &self.pessoa,
+                &self.conversa,
+                ChamadaHostModulo {
+                    alvo: "ideias".to_owned(),
+                    metodo: metodo.to_owned(),
                     args,
                 },
                 &self.opcoes,

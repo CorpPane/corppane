@@ -15,6 +15,7 @@ import {
 import { criarClienteProtocolo, VERSAO_EXTENSAO } from './lib/protocolo.js';
 import { PRODUTO } from './lib/produto.js';
 import { criarExecutorAcoes } from './lib/acoes.js';
+import { hostCasaComDominios, normalizarDominio } from './lib/dominios.js';
 import { gerarNonceExtensao, pareceConviteCripto, parsearEVerificarConvite } from './lib/convite.js';
 import { ehUrlMuse, fnMuseExtrairCotaMain, normalizarCotaMuse, URL_MUSE_INICIAL } from './lib/muse.js';
 import {
@@ -108,6 +109,7 @@ export function criarControladorExtensao({
 
   const aprovacoesEmEspera = new Map(); // id -> { resolve, item, timer }
   const ultimosOverlaysPorAba = new Map(); // tabId -> payload
+  let overlayAprovacaoTabId = null;
   let overlaysHidratados = false;
   let promessaHidratarOverlays = null;
 
@@ -282,9 +284,81 @@ export function criarControladorExtensao({
     await persistirOverlaysSessao();
   }
 
+  async function atualizarBadgeAprovacoes(qtd) {
+    try {
+      const action = chromeApi?.action;
+      if (!action || typeof action.setBadgeText !== 'function') return;
+      if (qtd > 0) {
+        if (typeof action.setBadgeBackgroundColor === 'function') {
+          await action.setBadgeBackgroundColor({ color: '#d97706' });
+        }
+        if (typeof action.setBadgeTextColor === 'function') {
+          await action.setBadgeTextColor({ color: '#ffffff' });
+        }
+        await action.setBadgeText({ text: String(qtd) });
+      } else {
+        await action.setBadgeText({ text: '' });
+      }
+    } catch {
+      // ignora ambientes sem chrome.action (ex.: testes sem mock de action)
+    }
+  }
+
+  async function limparOverlayAprovacaoSeVazio() {
+    if (aprovacoesEmEspera.size > 0 || !overlayAprovacaoTabId) return;
+    const tabId = overlayAprovacaoTabId;
+    overlayAprovacaoTabId = null;
+    try {
+      const ultimo = ultimosOverlaysPorAba.get(tabId);
+      if (ultimo?.acao === 'aprovacao') {
+        await chromeApi?.tabs?.sendMessage?.(tabId, { tipo: 'ORQ_OVERLAY_REMOVER' });
+        await removerOverlayRegistrado(tabId);
+      }
+    } catch {
+      // aba pode ter fechado
+    }
+  }
+
+  async function alertarAbaAtivaAprovacao(item) {
+    try {
+      if (!aprovacoesEmEspera.has(item.id)) return;
+      const tabsApi = chromeApi?.tabs;
+      if (!tabsApi || typeof tabsApi.query !== 'function') return;
+      const ativas = (await tabsApi.query({ active: true, currentWindow: true })) || [];
+      const aba = ativas[0];
+      if (!aba || !aba.id || !/^https?:\/\//i.test(String(aba.url || ''))) return;
+      const cfg = await armazenamento.lerConfig();
+      if (!aprovacoesEmEspera.has(item.id)) return;
+      let host = normalizarDominio(aba.url || '');
+      if (!host) {
+        try {
+          host = new URL(aba.url).hostname.toLowerCase();
+        } catch {
+          host = '';
+        }
+      }
+      if (host && cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+        return;
+      }
+      const alvo = item.dominio || item.acao;
+      overlayAprovacaoTabId = aba.id;
+      await notificarOverlay(aba.id, {
+        estado: 'ajuda',
+        acao: 'aprovacao',
+        contexto: `Aprovação pendente (${alvo}) — clique no ícone ${PRODUTO} para aprovar.`,
+      });
+    } catch {
+      // best-effort: nunca impede a aprovação no Side Panel
+    }
+  }
+
   async function atualizarListaAprovacoes(extras = {}) {
     const lista = [...aprovacoesEmEspera.values()].map((v) => v.item);
     await armazenamento.salvarEstadoSessao({ aprovacoes_pendentes: lista, ...extras });
+    await atualizarBadgeAprovacoes(lista.length);
+    if (lista.length === 0) {
+      await limparOverlayAprovacaoSeVazio();
+    }
     notificarPainel();
   }
 
@@ -335,6 +409,7 @@ export function criarControladorExtensao({
 
       aprovacoesEmEspera.set(id, { resolve, item, timer });
       atualizarListaAprovacoes({ aviso_aprovacao: '' }).catch(() => {});
+      alertarAbaAtivaAprovacao(item).catch(() => {});
     });
   }
 

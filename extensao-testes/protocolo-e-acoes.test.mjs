@@ -2270,3 +2270,60 @@ test('N-S09 (regressão TOCTOU): mudança de origem/URL, bloqueio ou saída do g
   assert.equal(acoesExecutadasNaPagina, 0, 'Nenhuma ação de página pode rodar após TOCTOU');
   assert.equal(evalsExecutados, 0, 'Nenhum Runtime.evaluate pode rodar após TOCTOU');
 });
+
+test('Aprovação pendente de domínio novo atualiza badge da extensão, alerta aba ativa e limpa ao resolver', async () => {
+  const chromeApi = criarMockChrome({
+    abasIniciais: [
+      { id: 10, windowId: 1, active: true, title: 'CorpPane', url: 'https://corppane.exemplo.org/sessoes/1', groupId: -1 },
+    ],
+  });
+  const badges = [];
+  chromeApi.action = {
+    setBadgeText: async ({ text }) => { badges.push(text); },
+    setBadgeBackgroundColor: async () => {},
+    setBadgeTextColor: async () => {},
+  };
+
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    fetchImpl: fetchTesteComMockExemplo,
+    resolverDns: resolverDnsTestePublico,
+    autoPoll: false,
+    timeoutAprovacaoMs: 2_000,
+  });
+  await ctrl.atualizarConfig({ modo: 'todas', perguntar_dominio_novo: true, dominios_autorizados: [] });
+
+  const prom = ctrl.executor.executarComando({
+    id: 3001,
+    acao: 'abrir',
+    parametros: { url: 'https://app.coolify.exemplo.org/servers' },
+    contexto: 'Conferir backup',
+  });
+
+  let card = null;
+  let overlayEnviado = false;
+  for (let i = 0; i < 80; i++) {
+    const st = await ctrl.armazenamento.lerEstadoSessao();
+    if (st.aprovacoes_pendentes.length > 0) {
+      card = st.aprovacoes_pendentes[0];
+    }
+    overlayEnviado = chromeApi._mensagensAba.some(
+      (m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR' && m.msg?.estado === 'ajuda' && /Aprovação pendente.*exemplo\.org/i.test(m.msg?.contexto || ''),
+    );
+    if (card && overlayEnviado) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(card, 'deve criar aprovação pendente para domínio novo');
+  assert.equal(card.dominio, 'exemplo.org', 'dominioRaiz de app.coolify.exemplo.org deve ser exemplo.org');
+  assert.equal(badges.at(-1), '1', 'badge deve sinalizar 1 aprovação pendente');
+  assert.ok(overlayEnviado, 'aba ativa deve exibir overlay de alerta enquanto aguarda aprovação');
+
+  await ctrl.resolverAprovacao(card.id, 'sempre');
+  const res = await prom;
+  assert.equal(res.ok, true, `abrir após aprovação deve concluir: ${JSON.stringify(res)}`);
+  assert.equal(badges.at(-1), '', 'badge deve limpar após resolver aprovação');
+  assert.ok(
+    chromeApi._mensagensAba.some((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_REMOVER'),
+    'overlay temporário de aprovação na aba ativa deve ser removido ao resolver',
+  );
+});
