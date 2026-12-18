@@ -235,7 +235,10 @@ escolha por ele nunca chegava a um agente.
   `crates/fundacao/src/banco.rs`, texto em `migracoes/nucleo/116-agentes-provedor-deepseek.sql`) põe `'deepseek'` na lista pelo
   procedimento documentado do SQLite (`writable_schema` numa transação, `schema_version` + 1, `integrity_check`), sem
   reconstruir tabela, gatilho, índice nem visão e sem tocar nas linhas. Recusa e não grava nada se o `CHECK` de alguma tabela
-  não for exatamente o da 050. É migração: sobe pela dona. O padrão do gerador do feed
+  não for exatamente o da 050. O arquivo `.sql` traz a mesma troca de texto, e não só comentário: a guarda de forma do
+  executor monta o esquema oficial rodando o SQL de cada migração num banco rascunho, e com o arquivo vazio um banco já
+  migrado e com `user_version` rebaixado (o teste `banco_atual_rebaixado_para_100…` e outros três de `migracao_cadernos`)
+  era recusado como "forma divergente" na hora de reavaliar a 113. É migração: sobe pela dona. O padrão do gerador do feed
   (`VERSAO_ESQUEMA_NUCLEO_PADRAO` em `scripts/gerar-chaves-minisign-e-feed.mjs`) passou a 116; o
   `updates/estavel/release-manifest.json` (assinado, `migracao_nucleo_max: 115`) só muda quando o manifesto for publicado de novo,
   e um manifesto com 115 é recusado pelas máquinas que já estão na 116 (`atualizacao.alvo_incompativel`).

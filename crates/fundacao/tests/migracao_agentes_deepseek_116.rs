@@ -1,11 +1,15 @@
 //! Migração 116 (`116-agentes-provedor-deepseek.sql`, aplicada por código): o provedor `deepseek`
 //! (DeepSeek Harness) entra no `CHECK (provedor IN (...))` das sete tabelas de contas de agentes da
 //! 050 sem reconstruir tabela, gatilho, índice nem visão, e sem tocar nas linhas que já existem.
+//! O mesmo SQL do arquivo é o que a guarda de forma roda no banco rascunho: por isso há provas de
+//! que o banco migrado de verdade e o esquema oficial montado só pelo SQL ficam iguais.
 
-use nucleo_fundacao::abrir_banco_com_migracoes;
 use nucleo_fundacao::esquema::{
-    MIGRACOES_NUCLEO, VERSAO_ESQUEMA_NUCLEO, VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
+    MIGRACOES_NUCLEO, NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO, VERSAO_ESQUEMA_NUCLEO,
+    VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO, abrir_conjunto_bancos,
+    eh_migracao_consolidada_cadernos, objetos_da_migracao,
 };
+use nucleo_fundacao::{MigracaoSql, abrir_banco_com_migracoes};
 use sqlx::{Row, SqlitePool};
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -60,6 +64,21 @@ async fn user_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(pool)
         .await
+}
+
+/// Tudo o que há em `sqlite_master`, com o texto de cada objeto.
+async fn mestre(pool: &SqlitePool) -> Result<Vec<(String, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        .fetch_all(pool)
+        .await
+}
+
+fn anteriores(alvo: u32) -> Vec<MigracaoSql<'static>> {
+    MIGRACOES_NUCLEO
+        .iter()
+        .copied()
+        .filter(|m| m.versao < alvo)
+        .collect()
 }
 
 async fn ddl(pool: &SqlitePool, tabela: &str) -> Result<String, sqlx::Error> {
@@ -205,7 +224,8 @@ async fn banco_da_115_sobe_para_116_sem_perder_nada() -> Res {
     integro(&b.pool).await
 }
 
-/// A guarda recusa em vez de adivinhar quando a tabela não tem o CHECK que a 050 criou.
+/// A guarda de forma recusa antes de gravar qualquer coisa quando a tabela não tem o CHECK que a
+/// 050 criou (o executor da 116 tem a própria conferência, que não chega a rodar neste caminho).
 #[tokio::test]
 async fn tabela_com_check_diferente_recusa_a_migracao() -> Res {
     let tmp = tempfile::tempdir()?;
@@ -238,4 +258,90 @@ async fn tabela_com_check_diferente_recusa_a_migracao() -> Res {
     assert_eq!(user_version(&pool).await?, 115);
     assert!(!ddl(&pool, "agentes_contas").await?.contains("'deepseek'"));
     Ok(())
+}
+
+/// O que a 116 faz, visto pelo SQL do arquivo no banco rascunho da guarda: não cria nada e só
+/// troca o CHECK de provedor das sete tabelas (o esquema oficial depende disso).
+#[tokio::test]
+async fn migracao_116_so_afrouxa_o_check_de_provedor_das_sete_tabelas() -> Res {
+    let mn = MIGRACOES_NUCLEO
+        .iter()
+        .find(|m| m.versao == VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO)
+        .ok_or("a 116 sumiu da lista oficial")?;
+    assert_eq!(mn.nome, NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO);
+    assert_eq!(mn.nome, "116-agentes-provedor-deepseek.sql");
+    assert!(eh_migracao_consolidada_cadernos(mn.nome));
+    let on = objetos_da_migracao(MIGRACOES_NUCLEO, mn).await?;
+    assert!(on.criados.is_empty(), "{:?}", on.criados.keys());
+    let mut esperadas: Vec<String> = TABELAS.iter().map(|t| format!("table:{t}")).collect();
+    esperadas.sort();
+    assert_eq!(on.alterados.keys().cloned().collect::<Vec<_>>(), esperadas);
+    for (chave, (antes, depois)) in &on.alterados {
+        assert!(!antes.contains("deepseek"), "{chave} antes: {antes}");
+        assert!(depois.contains("deepseek"), "{chave} depois: {depois}");
+    }
+    Ok(())
+}
+
+/// Regressão: banco na forma final com `user_version` rebaixado para a 112. A 113 faz
+/// `ALTER TABLE agentes_contas`, e a guarda de forma compara a tabela do banco (já com o CHECK novo)
+/// com a forma final oficial montada só com o SQL das migrações: sem o SQL da 116 trocando o CHECK,
+/// ela recusava com "agentes_contas está em forma divergente da oficial".
+#[tokio::test]
+async fn banco_na_forma_final_rebaixado_para_112_reabre_sem_forma_divergente() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dados");
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    let antes = mestre(&conj.nucleo.pool).await?;
+    sqlx::query("PRAGMA user_version = 112")
+        .execute(&conj.nucleo.pool)
+        .await?;
+    conj.fechar().await;
+
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    let p = &conj.nucleo.pool;
+    assert_eq!(user_version(p).await?, i64::from(VERSAO_ESQUEMA_NUCLEO));
+    assert_eq!(mestre(p).await?, antes);
+    for t in TABELAS {
+        assert!(ddl(p, t).await?.contains(CHECK_NOVO), "{t}");
+    }
+    inserir_pessoa(p, "ana").await?;
+    inserir_regra(p, "ana", "deepseek").await?;
+    integro(p).await
+}
+
+/// Banco que ficou na 112 (com dados) sobe de uma vez pela 113, 114, 115 e 116: a guarda de forma
+/// avalia a 116 com a versão de partida bem atrás, e as linhas de antes seguem lá.
+#[tokio::test]
+async fn banco_da_112_sobe_para_116_de_uma_vez_e_aceita_deepseek() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dados");
+    let an = anteriores(113);
+    let n =
+        abrir_banco_com_migracoes(dir.join("nucleo.db").to_str().ok_or("caminho")?, 2, &an).await?;
+    assert_eq!(user_version(&n.pool).await?, 112);
+    for t in TABELAS {
+        assert!(!ddl(&n.pool, t).await?.contains("'deepseek'"), "{t}");
+    }
+    inserir_pessoa(&n.pool, "ana").await?;
+    inserir_regra(&n.pool, "ana", "claude").await?;
+    inserir_consumo(&n.pool, "ana", "codex").await?;
+    n.pool.close().await;
+
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    let p = &conj.nucleo.pool;
+    assert_eq!(user_version(p).await?, i64::from(VERSAO_ESQUEMA_NUCLEO));
+    for t in TABELAS {
+        assert!(ddl(p, t).await?.contains(CHECK_NOVO), "{t}");
+    }
+    let regras: i64 = sqlx::query_scalar("SELECT count(*) FROM agentes_contas_regras")
+        .fetch_one(p)
+        .await?;
+    let consumo: i64 = sqlx::query_scalar("SELECT count(*) FROM agentes_consumo_diario")
+        .fetch_one(p)
+        .await?;
+    assert_eq!((regras, consumo), (1, 1));
+    inserir_regra(p, "ana", "deepseek").await?;
+    inserir_consumo(p, "ana", "deepseek").await?;
+    integro(p).await
 }

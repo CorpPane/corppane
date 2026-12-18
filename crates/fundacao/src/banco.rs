@@ -2377,6 +2377,13 @@ const CHECK_PROVEDOR_DEPOIS_116: &str =
 /// o texto muda, `schema_version` sobe (as outras conexões releem o esquema), `writable_schema`
 /// desliga e o `integrity_check` confirma antes do COMMIT. Idempotente: tabela que já tem
 /// `'deepseek'` fica como está; tabela ausente ou com CHECK diferente do esperado recusa a migração.
+///
+/// O arquivo `116-agentes-provedor-deepseek.sql` traz a mesma troca de texto, e é ele que o banco
+/// rascunho da guarda de forma executa (`rascunho_ate`/`objetos_da_migracao` rodam só o SQL de cada
+/// migração): sem isso a forma final oficial ficaria com o CHECK antigo e um banco já migrado, de
+/// `user_version` rebaixado, seria recusado como forma divergente quando a 113 fosse reavaliada.
+/// Aqui, em banco real, o SQL do arquivo não roda: esta função confere antes, sobe o
+/// `schema_version` e confere depois. O teste `sql_da_116_diz_o_mesmo_que_o_executor` amarra os dois.
 async fn aplicar_migracao_116(
     conn: &mut SqliteConnection,
     mig: &MigracaoSql<'_>,
@@ -3556,6 +3563,43 @@ mod testes {
         assert!(eh_nome_snapshot_pre_mig(
             "pre-mig-v001-para-v002-20261128T180000Z-1234-0123456789abcdef.db"
         ));
+    }
+
+    /// O executor da 116 (`aplicar_migracao_116`) e o SQL do arquivo (o que a guarda de forma roda
+    /// no banco rascunho) trocam o mesmo texto nas mesmas sete tabelas. Se um lado mudar sem o
+    /// outro, a forma final oficial deixa de bater com a de um banco migrado de verdade.
+    #[test]
+    fn sql_da_116_diz_o_mesmo_que_o_executor() {
+        let sql = crate::esquema::SQL_NUCLEO_AGENTES_DEEPSEEK;
+        // Dentro de um literal `'...'` do SQL, cada aspa simples vai dobrada.
+        let literal = |texto: &str| format!("'{}'", texto.replace('\'', "''"));
+        assert!(
+            sql.contains(&literal(CHECK_PROVEDOR_ANTES_116)),
+            "falta o CHECK antigo no SQL da 116"
+        );
+        assert!(
+            sql.contains(&literal(CHECK_PROVEDOR_DEPOIS_116)),
+            "falta o CHECK novo no SQL da 116"
+        );
+        for &tabela in TABELAS_PROVEDOR_AGENTE_116 {
+            assert!(
+                sql.contains(&literal(tabela)),
+                "{tabela} não está no SQL da 116"
+            );
+        }
+        // O CHECK novo não contém o antigo, então repetir a troca não muda nada.
+        assert!(!CHECK_PROVEDOR_DEPOIS_116.contains(CHECK_PROVEDOR_ANTES_116));
+        // E o SQL não nomeia tabela que o executor não confere.
+        let lista = sql
+            .split("name IN (")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap_or_default();
+        assert_eq!(
+            lista.matches('\'').count(),
+            TABELAS_PROVEDOR_AGENTE_116.len() * 2,
+            "o SQL da 116 nomeia outro número de tabelas: {lista}"
+        );
     }
 
     #[cfg(unix)]
