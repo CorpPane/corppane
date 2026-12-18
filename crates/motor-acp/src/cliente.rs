@@ -694,8 +694,11 @@ impl Conexao {
         if !meta.is_null() {
             p["_meta"] = meta.clone();
         }
-        if let Some(i) = instrucoes {
-            p["systemPrompt"] = json!({"mode": "append", "text": i});
+        if let Some(i) = instrucoes.filter(|s| !s.is_empty()) {
+            p["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": i}],
+            });
         }
         p
     }
@@ -1421,5 +1424,28 @@ mod testes {
             let reaberta = reaberta_res.unwrap();
             assert_eq!(reaberta.id, "sess-1");
         }
+    }
+
+    #[test]
+    fn params_sessao_system_prompt_segue_acp_v1() {
+        let p = params_sessao("/tmp", &[], &Value::Null, Some("Siga o plano."));
+        assert_eq!(
+            p["systemPrompt"],
+            json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": "Siga o plano."}],
+            })
+        );
+        assert!(p["systemPrompt"].get("text").is_none());
+        assert!(
+            params_sessao("/tmp", &[], &Value::Null, None)
+                .get("systemPrompt")
+                .is_none()
+        );
+        assert!(
+            params_sessao("/tmp", &[], &Value::Null, Some(""))
+                .get("systemPrompt")
+                .is_none()
+        );
     }
 }

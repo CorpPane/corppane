@@ -1274,6 +1274,12 @@ impl Agente {
                 self.saida.reg.anotar("sem_login", json!({}));
                 self.erro(&id, -32000, "Authentication required");
             }
+            (Some("session/new" | "session/load" | "session/resume"), Some(id))
+                if p.get("systemPrompt")
+                    .is_some_and(|v| !v.is_null() && !system_prompt_valido(v)) =>
+            {
+                self.erro(&id, -32602, "Invalid params");
+            }
             (Some(metodo @ ("session/new" | "session/load" | "session/resume")), Some(id)) => {
                 let sessao = if metodo == "session/new" {
                     format!(
@@ -1839,6 +1845,24 @@ fn gravar_credencial_falsa(cfg: &ConfigLoginFalso, pasta: Option<&std::ffi::OsSt
             payload.as_bytes(),
         );
     }
+}
+
+fn system_prompt_valido(v: &Value) -> bool {
+    let modo_ok = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| matches!(m, "append" | "override"));
+    let conteudo_ok = v
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocos| {
+            !blocos.is_empty()
+                && blocos.iter().all(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("text")
+                        && b.get("text").and_then(Value::as_str).is_some()
+                })
+        });
+    modo_ok && conteudo_ok
 }
 
 fn rodar_status_falso(reg: &Registro) {
