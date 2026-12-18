@@ -1323,7 +1323,12 @@ async fn abrir_distribuido(
         let no = match dist.proximo().await {
             Ok(Some(no)) => no,
             Ok(None) => return Some(Err(ultima.unwrap_or_else(|| sem_no("")))),
-            Err(SemNo::Recusado(m)) => return Some(Err(sem_no(m))),
+            Err(SemNo::Recusado(m)) => {
+                return Some(Err(Recusa::indisponivel(format!(
+                    "{ERRO_ESCOLHA_SERVIDOR}: {}",
+                    dist.mensagem_recusa_detalhada(m)
+                ))));
+            }
             Err(SemNo::Legado) => return None,
             // Revisão, achados 4 e 5: nunca cai na regra de hoje (abriria noutro nó).
             Err(SemNo::Conflito) => {

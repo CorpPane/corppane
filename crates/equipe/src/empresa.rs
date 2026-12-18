@@ -42,10 +42,10 @@ use crate::benchmarks::{
     PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
     ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado,
     definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
-    garantir_benchmarks, harness_sem_conta, listar_benchmarks, mapa_benchmarks, nivel_esforco,
-    normalizar_id_modelo, ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario,
-    resolver_modelo, resolver_proposta_benchmark, rotulo_especialidade,
-    sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    garantir_benchmarks, harness_sem_conta, limitados_das_contas, listar_benchmarks,
+    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
+    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
+    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,
@@ -2753,7 +2753,8 @@ impl ServicoEquipe {
         let rankings = mapa_benchmarks(&self.pool_nucleo, agora_ms).await?;
         // Orquestrador #104670: agente sem conta não vence a escolha quando outro candidato tem.
         let com_conta = agentes_com_conta(&self.pool_nucleo).await;
-        let sem_conta = harness_sem_conta(&com_conta, &func.modelo_ref(), &rankings);
+        let mut sem_conta = harness_sem_conta(&com_conta, &func.modelo_ref(), &rankings);
+        sem_conta.extend(limitados_das_contas(&self.pool_nucleo, email, agora_ms).await);
         let res_mod = resolver_modelo(
             &func.modelo_ref(),
             &rankings,
@@ -4869,7 +4870,8 @@ impl ServicoEquipe {
                 let rankings = mapa_benchmarks(&self.pool_nucleo, agora_ms).await?;
                 // Orquestrador #104670: como na abertura, agente sem conta não vence a escolha.
                 let com_conta = agentes_com_conta(&self.pool_nucleo).await;
-                let sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
+                let mut sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
+                sem_conta.extend(limitados_das_contas(&self.pool_nucleo, email, agora_ms).await);
                 let r = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,
@@ -6330,12 +6332,14 @@ impl ServicoEquipe {
         // Orquestrador #104670: o modelo efetivo da tela é o de nascimento, que pula agente sem
         // conta quando outro candidato tem.
         let com_conta = agentes_com_conta(&self.pool_nucleo).await;
+        let lim_contas = limitados_das_contas(&self.pool_nucleo, email, agora_ms).await;
         let funcs_view: Vec<FuncionarioEstadoView> = funcs
             .into_iter()
             .map(|f| {
                 let estado =
                     crate::reservas::estado_de(&f, listas.remove(&f.id).unwrap_or_default());
-                let sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
+                let mut sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
+                sem_conta.extend(lim_contas.iter().cloned());
                 let res = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,

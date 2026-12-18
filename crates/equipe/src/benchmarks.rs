@@ -1683,6 +1683,287 @@ pub async fn agentes_com_conta(pool: &SqlitePool) -> HashSet<String> {
     lidos.unwrap_or_default().into_iter().collect()
 }
 
+/// Conta, cota e restrições por modelo que impedem a abertura agora, mapeadas para chaves
+/// entendidas por [`resolver_modelo`] (`"<provedor>"`, `"<provedor>:<modelo>"`,
+/// `"antigravity:claude"`, `"antigravity:gemini"`).
+///
+/// Falha de leitura ou usuário sem registro devolve vazio (não bloqueia a escolha).
+pub async fn limitados_das_contas(
+    pool: &SqlitePool,
+    email: &str,
+    agora_ms: i64,
+) -> HashSet<String> {
+    let mut saida = HashSet::new();
+    let email_trim = email.trim();
+    if email_trim.is_empty() {
+        return saida;
+    }
+    let pessoa: Option<String> =
+        sqlx::query_scalar("SELECT usuario FROM pessoas WHERE lower(email) = lower(?1) LIMIT 1")
+            .bind(email_trim)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(pessoa) = pessoa
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return saida;
+    };
+
+    let agora_s = agora_ms / 1000;
+    let corte_credito = agora_s.saturating_sub(7 * 86_400);
+
+    let regras_rows =
+        sqlx::query("SELECT provedor, regra FROM agentes_contas_regras WHERE pessoa = ?1")
+            .bind(&pessoa)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let mut regras: HashMap<String, String> = HashMap::new();
+    for r in regras_rows {
+        if let (Ok(p), Ok(reg)) = (
+            r.try_get::<String, _>("provedor"),
+            r.try_get::<String, _>("regra"),
+        ) {
+            regras.insert(p, reg);
+        }
+    }
+
+    let Ok(alcance_rows) = sqlx::query(
+        "SELECT c.conta_id, c.provedor, c.escopo_conta, c.tipo, c.estado_conta, c.pausada, c.ciclo, \
+                EXISTS (SELECT 1 FROM agentes_contas_perfis f WHERE f.conta_id = c.conta_id) AS tem_perfil, \
+                EXISTS (SELECT 1 FROM agentes_contas_perfis f WHERE f.conta_id = c.conta_id AND f.estado_local = 'pronto') AS tem_perfil_pronto \
+           FROM agentes_contas_alcance v \
+           JOIN agentes_contas c ON c.conta_id = v.conta_id \
+          WHERE v.pessoa = ?1 \
+            AND NOT (c.escopo_conta = 'pessoal' AND COALESCE(c.dono_pessoa, '') != ?1)",
+    )
+    .bind(&pessoa)
+    .fetch_all(pool)
+    .await
+    else {
+        return saida;
+    };
+    if alcance_rows.is_empty() {
+        return saida;
+    }
+
+    struct ContaAlcanceRow {
+        conta_id: String,
+        escopo_conta: String,
+        tipo: String,
+        estado_conta: String,
+        pausada: i64,
+        ciclo: String,
+        tem_perfil: i64,
+        tem_perfil_pronto: i64,
+    }
+
+    let mut por_provedor: HashMap<String, Vec<ContaAlcanceRow>> = HashMap::new();
+    for r in alcance_rows {
+        let Ok(conta_id) = r.try_get::<String, _>("conta_id") else {
+            continue;
+        };
+        let Ok(provedor) = r.try_get::<String, _>("provedor") else {
+            continue;
+        };
+        let Ok(escopo_conta) = r.try_get::<String, _>("escopo_conta") else {
+            continue;
+        };
+        let Ok(tipo) = r.try_get::<String, _>("tipo") else {
+            continue;
+        };
+        let Ok(estado_conta) = r.try_get::<String, _>("estado_conta") else {
+            continue;
+        };
+        let pausada = r.try_get::<i64, _>("pausada").unwrap_or(0);
+        let Ok(ciclo) = r.try_get::<String, _>("ciclo") else {
+            continue;
+        };
+        let tem_perfil = r.try_get::<i64, _>("tem_perfil").unwrap_or(0);
+        let tem_perfil_pronto = r.try_get::<i64, _>("tem_perfil_pronto").unwrap_or(0);
+        por_provedor
+            .entry(provedor)
+            .or_default()
+            .push(ContaAlcanceRow {
+                conta_id,
+                escopo_conta,
+                tipo,
+                estado_conta,
+                pausada,
+                ciclo,
+                tem_perfil,
+                tem_perfil_pronto,
+            });
+    }
+
+    for (provedor, rows) in por_provedor {
+        let tem_chave_api_ativa = rows.iter().any(|c| {
+            c.tipo == "chave_api"
+                && c.ciclo != "removendo"
+                && c.pausada == 0
+                && c.estado_conta == "ativa"
+        });
+        let auto_rows: Vec<&ContaAlcanceRow> =
+            rows.iter().filter(|c| c.tipo != "chave_api").collect();
+        if auto_rows.is_empty() {
+            continue;
+        }
+        let regra = regras
+            .get(&provedor)
+            .map(String::as_str)
+            .unwrap_or("so_propria");
+        let contas_ok: Vec<&str> = auto_rows
+            .iter()
+            .filter(|c| {
+                let regra_ok = match regra {
+                    "so_propria" => c.escopo_conta == "pessoal" || c.tipo == "sem_conta",
+                    "sempre_time" => c.escopo_conta == "time" || c.tipo == "sem_conta",
+                    _ => true,
+                };
+                let perfil_ok =
+                    c.tipo == "sem_conta" || c.tem_perfil == 0 || c.tem_perfil_pronto != 0;
+                c.ciclo != "removendo"
+                    && c.pausada == 0
+                    && c.estado_conta == "ativa"
+                    && regra_ok
+                    && perfil_ok
+            })
+            .map(|c| c.conta_id.as_str())
+            .collect();
+
+        if contas_ok.is_empty() {
+            if !tem_chave_api_ativa {
+                saida.insert(provedor);
+            }
+            continue;
+        }
+
+        let cotas_rows = sqlx::query(
+            "SELECT conta_id, grupo_cota \
+               FROM agentes_cotas_estado \
+              WHERE provedor = ?1 \
+                AND (estado_grupo = 'credito_aparte' \
+                  OR (estado_grupo IN ('limitado_5h', 'limitado_semanal') \
+                      AND (volta_efetiva_em IS NULL OR volta_efetiva_em > ?2)))",
+        )
+        .bind(&provedor)
+        .bind(agora_s)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let mut grupos_limitados: HashMap<String, HashSet<String>> = HashMap::new();
+        for cr in cotas_rows {
+            if let (Ok(cid), Ok(grp)) = (
+                cr.try_get::<String, _>("conta_id"),
+                cr.try_get::<String, _>("grupo_cota"),
+            ) {
+                grupos_limitados.entry(cid).or_default().insert(grp);
+            }
+        }
+
+        let restr_rows = sqlx::query(
+            "SELECT conta_id, modelo \
+               FROM agentes_modelos_restricoes \
+              WHERE provedor = ?1 \
+                AND ((motivo = 'credito_aparte' AND medido_em > ?2) \
+                  OR (motivo = 'limitado_modelo' AND volta_em > ?3))",
+        )
+        .bind(&provedor)
+        .bind(corte_credito)
+        .bind(agora_s)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let mut restritos_por_modelo: HashMap<String, HashSet<String>> = HashMap::new();
+        for rr in restr_rows {
+            if let (Ok(cid), Ok(mod_cru)) = (
+                rr.try_get::<String, _>("conta_id"),
+                rr.try_get::<String, _>("modelo"),
+            ) {
+                let m_norm = normalizar_id_modelo(Some(&mod_cru));
+                if !m_norm.is_empty() {
+                    restritos_por_modelo.entry(m_norm).or_default().insert(cid);
+                }
+            }
+        }
+
+        if provedor == "antigravity" {
+            for (db_grupo, bench_grupo) in [("claude_gpt", "claude"), ("gemini", "gemini")] {
+                let livres: Vec<&str> = contas_ok
+                    .iter()
+                    .copied()
+                    .filter(|cid| {
+                        grupos_limitados
+                            .get(*cid)
+                            .is_none_or(|gs| !gs.contains(db_grupo) && !gs.contains("desconhecido"))
+                    })
+                    .collect();
+                if livres.is_empty() {
+                    saida.insert(format!("antigravity:{bench_grupo}"));
+                } else {
+                    for (m_norm, contas_restritas) in &restritos_por_modelo {
+                        if grupo_antigravity(m_norm) == Some(bench_grupo)
+                            && livres.iter().all(|c| contas_restritas.contains(*c))
+                        {
+                            saida.insert(format!("antigravity:{m_norm}"));
+                        }
+                    }
+                }
+            }
+            if saida.contains("antigravity:claude") && saida.contains("antigravity:gemini") {
+                saida.insert("antigravity".to_owned());
+            }
+        } else if provedor == "opencode" {
+            let livres: Vec<&str> = contas_ok
+                .iter()
+                .copied()
+                .filter(|cid| {
+                    grupos_limitados
+                        .get(*cid)
+                        .is_none_or(|gs| !gs.contains("padrao") && !gs.contains("desconhecido"))
+                })
+                .collect();
+            if livres.is_empty() && !tem_chave_api_ativa {
+                saida.insert("opencode".to_owned());
+            } else if !livres.is_empty() {
+                for (m_norm, contas_restritas) in &restritos_por_modelo {
+                    if livres.iter().all(|c| contas_restritas.contains(*c)) {
+                        saida.insert(format!("opencode:{m_norm}"));
+                    }
+                }
+            }
+        } else {
+            let livres: Vec<&str> = contas_ok
+                .iter()
+                .copied()
+                .filter(|cid| !grupos_limitados.contains_key(*cid))
+                .collect();
+            if livres.is_empty() && !tem_chave_api_ativa {
+                saida.insert(provedor);
+            } else if !livres.is_empty() {
+                for (m_norm, contas_restritas) in &restritos_por_modelo {
+                    if livres.iter().all(|c| contas_restritas.contains(*c)) {
+                        saida.insert(format!("{provedor}:{m_norm}"));
+                        if provedor == "claude" {
+                            let low = m_norm.to_ascii_lowercase();
+                            for alias in ["fable", "opus", "sonnet", "haiku"] {
+                                if low.contains(alias) {
+                                    saida.insert(format!("claude:{alias}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    saida
+}
+
 /// Orquestrador #104670: os agentes candidatos deste funcionário (ranking da especialidade,
 /// padrão e fallback dele) que não têm conta, para entrarem em `limitados` do
 /// [`resolver_modelo`]: a conversa nasce no próximo candidato com conta em vez de falhar na
@@ -4478,5 +4759,289 @@ mod testes_agente_com_conta {
         let r = resolver(&f, &rankings, &contas(&["grok", "opencode"]));
         assert_eq!(r.harness, "opencode");
         assert!(r.motivo.contains("fixado na mão"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes_limitados_das_contas {
+    use super::*;
+    use nucleo_fundacao::esquema::abrir_conjunto_bancos;
+
+    const EMAIL: &str = "ana@exemplo.com";
+    const PESSOA: &str = "ana";
+    const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    async fn abrir_pool_com_pessoa() -> (tempfile::TempDir, SqlitePool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let conj = abrir_conjunto_bancos(&tmp.path().join("bancos"))
+            .await
+            .unwrap();
+        let pool = conj.nucleo.pool;
+        sqlx::query(
+            "INSERT INTO auth_contas \
+             (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, senha_hash, \
+              versao_seguranca, epoca_aparelhos, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'Ana', 'administrador', 'completo', 'ativa', 'local', \
+                     '$argon2id$v=19$m=19456,t=2,p=1$salteste12345678$hashteste1234567890', \
+                     1, 1, 1700000000, 1700000000)",
+        )
+        .bind(PESSOA)
+        .bind(EMAIL)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em) \
+             VALUES (?1, 'Ana', ?2, 1700000000000, 1700000000000)",
+        )
+        .bind(EMAIL)
+        .bind(PESSOA)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (tmp, pool)
+    }
+
+    async fn inserir_conta(pool: &SqlitePool, conta_id: &str, provedor: &str, identidade: &str) {
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, ciclo, impressao_identidade, \
+              criada_por, desafio_tipo, desafio_hash, etag, criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'pessoal', ?2, ?3, 'login_assinatura', ?1, 'dono', \
+                     'ativa', 0, 'ativa', 'vigente', ?4, \
+                     ?2, 'titular_reauth', ?4, 'etag-teste', 1700000000, 1700000000, 1700000000)",
+        )
+        .bind(conta_id)
+        .bind(PESSOA)
+        .bind(provedor)
+        .bind(identidade)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn limitados_das_contas_bloqueia_so_modelo_restrito_quando_outra_conta_esta_esgotada() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_700_000_000_000i64;
+        let agora_s = agora_ms / 1000;
+
+        inserir_conta(&pool, "ct_teste_awjj", "claude", HASH_A).await;
+        inserir_conta(&pool, "ct_teste_wahyahw", "claude", HASH_B).await;
+        inserir_conta(&pool, "ct_teste_agy", "antigravity", HASH_A).await;
+
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_grupo, \
+              uso_semanal_pct, volta_efetiva_em, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'claude', 'ct_teste_awjj', 'padrao', 'limitado_semanal', 100.0, ?2, ?3, ?3)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s + 3600)
+        .bind(agora_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_grupo, \
+              uso_semanal_pct, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'claude', 'ct_teste_wahyahw', 'padrao', 'aviso_80', 80.0, ?2, ?2)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO agentes_modelos_restricoes \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, modelo, motivo, volta_em, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'claude', 'ct_teste_wahyahw', 'padrao', 'fable', 'limitado_modelo', ?2, ?3, ?3)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s + 1800)
+        .bind(agora_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lim = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(lim.contains("claude:fable"), "{lim:?}");
+        assert!(!lim.contains("claude"), "{lim:?}");
+
+        let rankings: HashMap<String, Vec<EntradaRanking>> = [(
+            "backend_sql".to_owned(),
+            vec![
+                EntradaRanking {
+                    harness: "claude".into(),
+                    modelo: "fable".into(),
+                    esforco: "max".into(),
+                    esforco_economico: Some("high".into()),
+                    nome: "Claude Fable 5.2".into(),
+                    score: 62.9,
+                    elo: None,
+                    preco_in: Some(8.0),
+                    preco_out: Some(40.0),
+                    motivo: "Teste".into(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "antigravity".into(),
+                    modelo: "gemini-4-neon".into(),
+                    esforco: "xhigh".into(),
+                    esforco_economico: Some("high".into()),
+                    nome: "Gemini 4 Neon".into(),
+                    score: 62.4,
+                    elo: None,
+                    preco_in: Some(3.0),
+                    preco_out: Some(15.0),
+                    motivo: "Teste".into(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "claude".into(),
+                    modelo: "opus".into(),
+                    esforco: "max".into(),
+                    esforco_economico: Some("medium".into()),
+                    nome: "Claude Opus 5.5".into(),
+                    score: 59.2,
+                    elo: None,
+                    preco_in: Some(4.0),
+                    preco_out: Some(20.0),
+                    motivo: "Teste".into(),
+                    fixado: None,
+                },
+            ],
+        )]
+        .into();
+        let func_ref = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "backend_sql".into(),
+            papel: String::new(),
+            harness: "claude".into(),
+            modelo: "opus".into(),
+            esforco: "high".into(),
+            conta: String::new(),
+            fallback_harness: "antigravity".into(),
+            fallback_modelo: "gemini-4-hydrogen".into(),
+        };
+
+        let res_manual = resolver_modelo(
+            &func_ref,
+            &rankings,
+            &OpcoesResolverModelo {
+                limitados: Some(&lim),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_manual.harness, "antigravity");
+        assert_eq!(res_manual.modelo, "gemini-4-neon");
+
+        let mut lim_rotina = lim.clone();
+        lim_rotina.insert("antigravity".into());
+        let res_rotina = resolver_modelo(
+            &func_ref,
+            &rankings,
+            &OpcoesResolverModelo {
+                limitados: Some(&lim_rotina),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_rotina.harness, "claude");
+        assert_eq!(res_rotina.modelo, "opus");
+    }
+
+    #[tokio::test]
+    async fn limitados_das_contas_ignora_restricao_expirada() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_700_000_000_000i64;
+        let agora_s = agora_ms / 1000;
+
+        inserir_conta(&pool, "ct_wahyahw", "claude", HASH_A).await;
+        sqlx::query(
+            "INSERT INTO agentes_modelos_restricoes \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, modelo, motivo, volta_em, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'claude', 'ct_wahyahw', 'padrao', 'fable', 'limitado_modelo', ?2, ?3, ?3)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s)
+        .bind(agora_s - 60)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lim = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(lim.is_empty(), "{lim:?}");
+    }
+
+    #[tokio::test]
+    async fn limitados_das_contas_bloqueia_provedor_quando_todas_contas_esgotadas() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_700_000_000_000i64;
+        let agora_s = agora_ms / 1000;
+
+        inserir_conta(&pool, "ct_teste_a", "claude", HASH_A).await;
+        inserir_conta(&pool, "ct_teste_b", "claude", HASH_B).await;
+        for cid in ["ct_teste_a", "ct_teste_b"] {
+            sqlx::query(
+                "INSERT INTO agentes_cotas_estado \
+                 (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_grupo, \
+                  uso_semanal_pct, volta_efetiva_em, medido_em, atualizado_em) \
+                 VALUES ('pessoal', ?1, 'claude', ?2, 'padrao', 'limitado_semanal', 100.0, ?3, ?4, ?4)",
+            )
+            .bind(PESSOA)
+            .bind(cid)
+            .bind(agora_s + 3600)
+            .bind(agora_s)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let lim = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(lim.contains("claude"), "{lim:?}");
+    }
+
+    #[tokio::test]
+    async fn limitados_das_contas_antigravity_por_grupo() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_700_000_000_000i64;
+        let agora_s = agora_ms / 1000;
+
+        inserir_conta(&pool, "ct_teste_agy", "antigravity", HASH_A).await;
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_grupo, \
+              uso_5h_pct, volta_efetiva_em, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'antigravity', 'ct_teste_agy', 'claude_gpt', 'limitado_5h', 100.0, ?2, ?3, ?3)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s + 1800)
+        .bind(agora_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_grupo, \
+              uso_5h_pct, medido_em, atualizado_em) \
+             VALUES ('pessoal', ?1, 'antigravity', 'ct_teste_agy', 'gemini', 'livre', 0.0, ?2, ?2)",
+        )
+        .bind(PESSOA)
+        .bind(agora_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lim = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(lim.contains("antigravity:claude"), "{lim:?}");
+        assert!(!lim.contains("antigravity:gemini"), "{lim:?}");
+        assert!(!lim.contains("antigravity"), "{lim:?}");
     }
 }

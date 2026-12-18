@@ -17,7 +17,8 @@ use nucleo_equipe::bastao::{
 use nucleo_equipe::benchmarks::{
     EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, agentes_com_conta,
     catalogo_modelos_curado, dividir_modelo, esforco_que_cabe, garantir_migracao_revisao_sem_grok,
-    harness_sem_conta, ler_limitados, ler_opcoes_agentes, normalizar_id_modelo, resolver_modelo,
+    harness_sem_conta, ler_limitados, ler_opcoes_agentes, limitados_das_contas,
+    normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::topicos::{
@@ -2813,6 +2814,7 @@ impl ServicoRegras {
             if !vai_para_pc {
                 let com_conta = agentes_com_conta(&self.nucleo).await;
                 limitados.extend(harness_sem_conta(&com_conta, &func_ref, &rankings));
+                limitados.extend(limitados_das_contas(&self.nucleo, &email, t).await);
             }
             let res = resolver_modelo(
                 &func_ref,

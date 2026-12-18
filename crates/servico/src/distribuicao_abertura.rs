@@ -189,6 +189,14 @@ impl<'a> Distribuidor<'a> {
         })
     }
 
+    /// Mensagem da recusa com contexto dos candidatos já juntados (quando disponível).
+    pub fn mensagem_recusa_detalhada(&self, motivo_recusa: &str) -> String {
+        match self.fatos.as_ref() {
+            Some((_, candidatos)) => mensagem_recusa_candidatos(motivo_recusa, candidatos),
+            None => mensagem_recusa(motivo_recusa),
+        }
+    }
+
     /// Nós já tentados nesta abertura, em ordem.
     pub fn tentados(&self) -> &[String] {
         &self.tentados
@@ -1058,7 +1066,14 @@ pub(crate) async fn abrir_pela_rota(
         let no = match dist.proximo().await {
             Ok(Some(no)) => no,
             Ok(None) => return ultima.unwrap_or_else(|| Err(sem_no(""))),
-            Err(SemNo::Recusado(m)) => return Err(sem_no(m)),
+            Err(SemNo::Recusado(m)) => {
+                return Err(ErroApi::novo(
+                    409,
+                    "distribuicao.sem_no",
+                    &dist.mensagem_recusa_detalhada(m),
+                    true,
+                ));
+            }
             Err(SemNo::Conflito) => {
                 return Err(ErroApi::novo(
                     409,
@@ -1102,6 +1117,39 @@ pub fn mensagem_recusa(motivo_recusa: &str) -> String {
         }
         _ => "Nenhum servidor está ligado a esta área para escolha automática. Ligue um servidor em Conexões › Máquinas (botão Áreas) ou escolha o servidor manualmente.".to_owned(),
     }
+}
+
+/// Refina a recusa `escolha_servidor` quando todos os servidores próprios conectados já têm
+/// área e pasta válidas, mas falharam só por falta de conta elegível ou agente instalado.
+pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato]) -> String {
+    if motivo_recusa == motivo::ESCOLHA_SERVIDOR {
+        let proprios: Vec<&Candidato> = candidatos
+            .iter()
+            .filter(|c| c.acesso && c.dono && c.conectado)
+            .collect();
+        if !proprios.is_empty() {
+            let tem_elegivel_conta = proprios.iter().any(|c| {
+                c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && c.conta
+            });
+            let faltou_so_conta = proprios.iter().any(|c| {
+                c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && !c.conta
+            });
+            if faltou_so_conta && !tem_elegivel_conta {
+                return "Nenhuma conta elegível disponível agora para o agente/modelo escolhido (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados).".to_owned();
+            }
+            let tem_elegivel_agente = proprios
+                .iter()
+                .any(|c| c.area != VinculoArea::Nao && c.pasta && c.agente);
+            let faltou_agente = proprios
+                .iter()
+                .any(|c| c.area != VinculoArea::Nao && c.pasta && !c.agente);
+            if faltou_agente && !tem_elegivel_agente {
+                return "O agente escolhido não está instalado ou liberado nos servidores conectados."
+                    .to_owned();
+            }
+        }
+    }
+    mensagem_recusa(motivo_recusa)
 }
 
 #[cfg(test)]
@@ -1525,5 +1573,32 @@ mod testes {
                 motivo: motivo::REDISTRIBUIDO,
             }
         );
+    }
+
+    #[test]
+    fn mensagem_recusa_candidatos_distingue_conta_e_area() {
+        let base = Candidato {
+            no: "srv-1".to_owned(),
+            acesso: true,
+            dono: true,
+            area: VinculoArea::LegadoDoDono,
+            pasta: true,
+            agente: true,
+            conta: false,
+            teto_area_cheio: false,
+            casa: false,
+            conectado: true,
+            carga: EstadoCarga::Livre { folga: 0.9 },
+        };
+        let msg_conta =
+            mensagem_recusa_candidatos(motivo::ESCOLHA_SERVIDOR, std::slice::from_ref(&base));
+        assert!(msg_conta.contains("Nenhuma conta elegível"), "{msg_conta}");
+
+        let mut c1 = base.clone();
+        c1.conta = true;
+        let mut c2 = c1.clone();
+        c2.no = "srv-2".to_owned();
+        let msg_area = mensagem_recusa_candidatos(motivo::ESCOLHA_SERVIDOR, &[c1, c2]);
+        assert!(msg_area.contains("Conexões › Máquinas"), "{msg_area}");
     }
 }
