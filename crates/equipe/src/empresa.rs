@@ -38,14 +38,15 @@ use crate::bastao::{
 use crate::benchmarks::{
     BenchmarkLinha, ContaDaPessoa, ESFORCOS_VALIDOS, ESPECIALIDADES, EntradaBenchmarkManual,
     EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
-    ItemCatalogoConta, ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo,
-    PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
-    ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado,
-    definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
-    garantir_benchmarks, harness_sem_conta, limitados_das_contas, listar_benchmarks,
-    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
-    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
-    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    ItemCatalogoConta, ItemReserva, MAX_RESERVA, ModeloLyberCatalogo, OpcoesAgentes,
+    OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
+    ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber, agentes_com_conta,
+    catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
+    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, limitados_das_contas,
+    listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
+    ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario, resolver_modelo,
+    resolver_proposta_benchmark, rotulo_especialidade, sincronizar_benchmarks_com_dados,
+    sincronizar_benchmarks_kaggle_e_aa, sincronizar_catalogo_lyber,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,
@@ -2041,6 +2042,30 @@ impl ServicoEquipe {
             &format!(
                 "{}/{} placares Kaggle · {} modelos · {} proposta(s)",
                 res.boards_com_sucesso, res.boards_consultados, res.mapeados, res.propostas
+            ),
+            agora_ms,
+        )
+        .await?;
+        Ok(res)
+    }
+
+    pub async fn sincronizar_catalogo_lyber(
+        &self,
+        p: &PessoaEquipe,
+        total_lidos: usize,
+        modelos: &[ModeloLyberCatalogo],
+        agora_ms: i64,
+    ) -> Result<ResultadoSincronizacaoLyber, Recusa> {
+        let res =
+            sincronizar_catalogo_lyber(&self.pool_nucleo, total_lidos, modelos, agora_ms).await?;
+        self.anotar(
+            &p.email,
+            &p.via,
+            "benchmarks-sync-lyber",
+            "sem_censura",
+            &format!(
+                "{} ativos ({} novos · {} preços atualizados)",
+                res.ativos, res.adicionados, res.atualizados
             ),
             agora_ms,
         )
