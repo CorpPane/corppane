@@ -1,13 +1,14 @@
-//! N3B Subir (W-61): "Sem entrega declarada" sob `/api/v1/subir/sem-declaracao`.
+//! N3B Subir (W-61): "Sem entrega declarada" (`/api/v1/subir/sem-declaracao`) e política
+//! "Como sobe" (`/api/v1/subir/politica`).
 //!
-//! Sem armazenamento novo: a lista é a mesma regra S07 (`nucleo_regras::fluxo::
-//! calcular_sem_declarar`) que a aba Subir do `/api/orq/estado` já mostra (`aba = "subir"`),
-//! lida pelo mesmo `ServicoRegras::estado` sobre a área autorizada aqui; pedir é o
-//! `ServicoSubida::pedir_declaracao` do caderno (tela com login, cooldown por CAS em
-//! `conversas.declarar_em`, trilha `pedir-declaracao`) mais a entrega do texto
-//! `TEXTO_DECLARAR` à sessão da conversa pela mesma `api::enviar_na_sessao` da rota de
-//! mensagens; dispensar é o `marcar_conversas_vistas` do caderno de regras (`visto_em = agora`),
-//! que é o que tira a conversa da S07 na fase `pede`.
+//! Sem armazenamento novo:
+//! - "Sem entrega declarada" usa a regra S07 (`nucleo_regras::fluxo::calcular_sem_declarar`)
+//!   lida via `ServicoRegras::estado` (`aba = "subir"`), `ServicoSubida::pedir_declaracao` +
+//!   `api::enviar_na_sessao` e `marcar_conversas_vistas`.
+//! - "Como sobe" (`/api/v1/subir/politica`) lê e atualiza os campos da regra R09 na tabela
+//!   `pessoas` via `ServicoRegras::tocar_pessoa` e `ServicoRegras::configurar`:
+//!   `subida_auto` (`""` | `"sem-migracao"` | `"todas"`), `subida_auto_em`, `subida_auto_fora`,
+//!   `revisao_auto` (`""` | `"migracao"` | `"risco"`) e `subida_release`.
 //!
 //! - `GET /api/v1/subir/sem-declaracao[?area=]`: `200 { ok, area, itens: [{ conversa_id,
 //!   titulo, pedido, fase, ramos, em, pedida_em }] }`, só conversas da própria pessoa.
@@ -23,34 +24,55 @@
 //!   que não é da pessoa dá `404 subir.conversa_nao_encontrada`. Dispensar marca a conversa
 //!   vista (`visto_em = agora`): por isso ela sai também do "Por ti" e do "conferir" até haver
 //!   atividade nova, e não há desfazer dedicado.
+//! - `GET /api/v1/subir/politica`: `200 { ok, modo_automatico, subida_auto_em, sem_janela,
+//!   revisao_cruzada, agente_release, fiscal, agente_release_editavel, fiscal_editavel,
+//!   pode_editar, etag }`.
+//! - `PUT /api/v1/subir/politica`: exige `X-Nucleo-Acao: 1`, pessoa administradora com tela com
+//!   login (`pode_editar`), valida `etag_base` (`409 conflito.versao` em divergência), grava via
+//!   `ServicoRegras::configurar` preservando `subida_auto_em` entre modos ligados (R09) e emite
+//!   aviso de área (`orq.atualizado`).
 //!
 //! Mutações: `X-Nucleo-Acao: 1`, pessoa com tela com login (aparelho `leitura` não muda) e
-//! escrita na área da conversa (C-B2). Cada mutação avisa a área (`orq.atualizado`).
+//! escrita/permissão adequada (C-B2). Cada mutação avisa a área (`orq.atualizado`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use nucleo_regras::regras::OpcoesEstado;
+use nucleo_regras::regras::{EntradaConfig, LinhaPessoa, OpcoesEstado};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 use crate::Srv;
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
-use crate::i2_comum::{agora_ms, chave_idempotencia, com_idempotencia, exigir_acao, exigir_humano};
+use crate::banco::CONTAS;
+use crate::i2_comum::{
+    agora_ms, chave_idempotencia, com_idempotencia, exigir_acao, exigir_humano, json_corpo,
+};
 use crate::nucleo::rotas_api::{ObjetoOrq, area_do_objeto, resolver_area_orq};
 use crate::nucleo::{ChamadorOrq, EstadoOrq, recusa_para_erro};
 use crate::seguranca::{Credencial, Identidade};
+
+const TETO_CORPO_POLITICA: usize = 8 * 1024;
+const MAX_ETAG_BASE: usize = 128;
+/// O motor de diagnóstico do Fiscal de subidas (`ServicoFiscalSubidas`) roda acoplado ao núcleo
+/// do servidor e não tem chave editável por pessoa em `pessoas`.
+const FISCAL_ATIVO_SERVIDOR: bool = true;
 
 /// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/subir/sem-declaracao"),
     ("POST", "/api/v1/subir/sem-declaracao/{conversa}/pedir"),
     ("DELETE", "/api/v1/subir/sem-declaracao/{conversa}"),
+    ("GET", "/api/v1/subir/politica"),
+    ("PUT", "/api/v1/subir/politica"),
 ];
 
 /// Nenhuma rota desta fatia dispensa login.
@@ -62,6 +84,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/subir/sem-declaracao", get(listar))
         .route("/api/v1/subir/sem-declaracao/{conversa}/pedir", post(pedir))
         .route("/api/v1/subir/sem-declaracao/{conversa}", delete(dispensar))
+        .route(
+            "/api/v1/subir/politica",
+            get(obter_politica).put(atualizar_politica),
+        )
 }
 
 type Res = Result<Response, ErroApi>;
@@ -338,9 +364,308 @@ async fn dispensar(
     ))
 }
 
+// ------------------------------------------------------------ Política ("Como sobe")
+
+fn trava_politica() -> &'static tokio::sync::Mutex<()> {
+    static TRAVA: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TRAVA.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn exigir_nao_so_apps(srv: &Srv, ator: &Ator) -> Result<(), ErroApi> {
+    if ator.tem_escopo("so_apps") {
+        return Err(ErroApi::proibido(
+            "Contas com escopo somente apps não acessam a política de subida.",
+        ));
+    }
+    if let Ok(Some(c)) = srv.banco.ler::<Value>(CONTAS, &ator.pessoa)
+        && c.get("escopo_acesso").and_then(Value::as_str) == Some("so_apps")
+    {
+        return Err(ErroApi::proibido(
+            "Contas com escopo somente apps não acessam a política de subida.",
+        ));
+    }
+    Ok(())
+}
+
+fn modo_auto_para_api(dom: &str) -> &'static str {
+    match dom.trim() {
+        "sem-migracao" => "sem_migracao",
+        "todas" => "com_migracao",
+        _ => "desligada",
+    }
+}
+
+fn modo_auto_para_dominio(raw: &str) -> Result<String, ErroApi> {
+    match raw.trim() {
+        "" | "desligada" => Ok(String::new()),
+        "sem_migracao" | "sem-migracao" => Ok("sem-migracao".to_owned()),
+        "com_migracao" | "com-migracao" | "todas" => Ok("todas".to_owned()),
+        _ => Err(ErroApi::novo(
+            400,
+            "contrato.campo_invalido",
+            "Valor inválido para modo_automatico (use desligada, sem_migracao ou com_migracao).",
+            false,
+        )),
+    }
+}
+
+fn revisao_para_api(dom: &str) -> &'static str {
+    match dom.trim() {
+        "" => "nunca",
+        "risco" => "risco_medio_alto",
+        _ => "com_migracao",
+    }
+}
+
+fn revisao_para_dominio(raw: &str) -> Result<String, ErroApi> {
+    match raw.trim() {
+        "" | "nunca" => Ok(String::new()),
+        "com_migracao" | "com-migracao" | "migracao" => Ok("migracao".to_owned()),
+        "risco_medio_alto" | "risco" => Ok("risco".to_owned()),
+        _ => Err(ErroApi::novo(
+            400,
+            "contrato.campo_invalido",
+            "Valor inválido para revisao_cruzada (use nunca, com_migracao ou risco_medio_alto).",
+            false,
+        )),
+    }
+}
+
+fn etag_politica(pes: &LinhaPessoa, fiscal: bool) -> String {
+    let base = format!(
+        "v1|{}|{}|{}|{}|{}|{}",
+        pes.subida_auto,
+        pes.subida_auto_em
+            .map_or_else(|| "none".to_owned(), |v| v.to_string()),
+        if pes.subida_auto_fora { 1 } else { 0 },
+        pes.revisao_auto,
+        if pes.subida_release { 1 } else { 0 },
+        if fiscal { 1 } else { 0 },
+    );
+    let h = crate::util::sha256_hex(base.as_bytes());
+    format!("sp_{}", &h[..20])
+}
+
+fn etag_igual(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn pode_editar_politica(ch: &ChamadorOrq) -> bool {
+    ch.tela_com_login && ch.eh_admin
+}
+
+fn json_politica(pes: &LinhaPessoa, pode_editar: bool) -> Value {
+    let fiscal = FISCAL_ATIVO_SERVIDOR;
+    json!({
+        "ok": true,
+        "modo_automatico": modo_auto_para_api(&pes.subida_auto),
+        "subida_auto_em": pes.subida_auto_em,
+        "sem_janela": pes.subida_auto_fora,
+        "revisao_cruzada": revisao_para_api(&pes.revisao_auto),
+        "agente_release": pes.subida_release,
+        "fiscal": fiscal,
+        "agente_release_editavel": true,
+        "fiscal_editavel": false,
+        "pode_editar": pode_editar,
+        "etag": etag_politica(pes, fiscal),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoPutPolitica {
+    #[serde(default)]
+    modo_automatico: Option<String>,
+    #[serde(default)]
+    sem_janela: Option<bool>,
+    #[serde(default)]
+    revisao_cruzada: Option<String>,
+    #[serde(default)]
+    agente_release: Option<bool>,
+    #[serde(default)]
+    fiscal: Option<bool>,
+    #[serde(default)]
+    etag_base: Option<String>,
+}
+
+async fn obter_politica(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+) -> Res {
+    let quem = quem_humano(&srv, &ident, &cred)?;
+    exigir_nao_so_apps(&srv, &quem.ator)?;
+    let regras = quem
+        .st
+        .nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?;
+    let pes = regras
+        .tocar_pessoa(&quem.ch.como_pessoa_agenda(), agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    Ok(resposta(
+        StatusCode::OK,
+        json_politica(&pes, pode_editar_politica(&quem.ch)),
+    ))
+}
+
+async fn atualizar_politica(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> Res {
+    exigir_acao(&headers)?;
+    let chave = chave_idempotencia(&headers)?;
+    let quem = quem_humano(&srv, &ident, &cred)?;
+    exigir_nao_so_apps(&srv, &quem.ator)?;
+    if corpo.len() > TETO_CORPO_POLITICA {
+        return Err(ErroApi::novo(
+            413,
+            "contrato.corpo_grande",
+            "Corpo acima do limite permitido.",
+            false,
+        ));
+    }
+    if !quem.ch.tela_com_login {
+        return Err(ErroApi::proibido(
+            "Alterar a política de subida exige a tela com login da pessoa.",
+        ));
+    }
+    if !quem.ch.eh_admin {
+        return Err(ErroApi::proibido(
+            "Alterar a política de subida exige papel de administrador.",
+        ));
+    }
+    let req: CorpoPutPolitica = json_corpo(&corpo)?;
+    match chave {
+        Some(k) => {
+            let resumo = crate::util::sha256_hex(&corpo);
+            let quem_r = &quem;
+            com_idempotencia(
+                &srv,
+                &quem.ator.pessoa,
+                "PUT",
+                "/api/v1/subir/politica",
+                &k,
+                &resumo,
+                || async move { aplicar_politica(quem_r, req).await },
+            )
+            .await
+        }
+        None => aplicar_politica(&quem, req).await,
+    }
+}
+
+async fn aplicar_politica(quem: &Quem, req: CorpoPutPolitica) -> Res {
+    let subida_auto_dom = req
+        .modo_automatico
+        .as_deref()
+        .map(modo_auto_para_dominio)
+        .transpose()?;
+    let revisao_dom = req
+        .revisao_cruzada
+        .as_deref()
+        .map(revisao_para_dominio)
+        .transpose()?;
+    if let Some(f) = req.fiscal
+        && f != FISCAL_ATIVO_SERVIDOR
+    {
+        return Err(ErroApi::novo(
+            400,
+            "contrato.campo_somente_leitura",
+            "O fiscal de subidas é mantido pelo servidor e não pode ser alterado por esta rota.",
+            false,
+        ));
+    }
+    let etag_base = match req.etag_base.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.len() > MAX_ETAG_BASE {
+                return Err(ErroApi::novo(
+                    400,
+                    "contrato.campo_invalido",
+                    "etag_base inválido.",
+                    false,
+                ));
+            }
+            Some(t.to_owned())
+        }
+        None => None,
+    };
+
+    let regras = quem
+        .st
+        .nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?;
+    let pessoa = quem.ch.como_pessoa_agenda();
+    let agora = agora_ms();
+
+    let salvo = {
+        let _guarda = trava_politica().lock().await;
+        let atual = regras
+            .tocar_pessoa(&pessoa, agora)
+            .await
+            .map_err(recusa_para_erro)?;
+        let etag_atual = etag_politica(&atual, FISCAL_ATIVO_SERVIDOR);
+        if let Some(ref base) = etag_base
+            && !etag_igual(base, &etag_atual)
+        {
+            return Err(ErroApi::novo(
+                409,
+                "conflito.versao",
+                "A política de subida foi alterada antes desta gravação. Recarregue e tente de novo.",
+                false,
+            )
+            .com_detalhes(json!({ "etag_atual": etag_atual })));
+        }
+        let ent = EntradaConfig {
+            subida_auto: subida_auto_dom,
+            subida_auto_fora: req.sem_janela,
+            subida_release: req.agente_release,
+            revisao_auto: revisao_dom,
+            ..EntradaConfig::default()
+        };
+        regras
+            .configurar(&pessoa, &ent, agora)
+            .await
+            .map_err(recusa_para_erro)?
+    };
+
+    let area_aviso = resolver_area_orq(&quem.st, &quem.ch, None, false)
+        .await
+        .map(|a| a.id)
+        .unwrap_or_else(|_| quem.st.nucleo.area_casa.clone());
+    quem.st.nucleo.emitir_aviso_orq(
+        "subir.politica_atualizada",
+        &area_aviso,
+        Some(quem.ch.email.clone()),
+        json!({
+            "modo_automatico": modo_auto_para_api(&salvo.subida_auto),
+            "subida_auto_em": salvo.subida_auto_em,
+            "sem_janela": salvo.subida_auto_fora,
+            "revisao_cruzada": revisao_para_api(&salvo.revisao_auto),
+            "agente_release": salvo.subida_release,
+        }),
+    );
+
+    Ok(resposta(
+        StatusCode::OK,
+        json_politica(&salvo, pode_editar_politica(&quem.ch)),
+    ))
+}
+
 #[cfg(test)]
 mod testes {
-    use super::id_conversa;
+    use super::{
+        id_conversa, modo_auto_para_api, modo_auto_para_dominio, revisao_para_api,
+        revisao_para_dominio,
+    };
 
     #[test]
     fn id_de_conversa_so_numerico_positivo() {
@@ -357,5 +682,56 @@ mod testes {
         ] {
             assert!(id_conversa(ruim).is_err(), "{ruim:?} devia ser recusado");
         }
+    }
+
+    #[test]
+    fn mapeamento_politica_1_para_1_e_aliases() {
+        assert_eq!(modo_auto_para_api(""), "desligada");
+        assert_eq!(modo_auto_para_api("sem-migracao"), "sem_migracao");
+        assert_eq!(modo_auto_para_api("todas"), "com_migracao");
+
+        assert_eq!(
+            modo_auto_para_dominio("desligada").ok(),
+            Some(String::new())
+        );
+        assert_eq!(modo_auto_para_dominio("").ok(), Some(String::new()));
+        assert_eq!(
+            modo_auto_para_dominio("sem_migracao").ok(),
+            Some("sem-migracao".to_owned())
+        );
+        assert_eq!(
+            modo_auto_para_dominio("sem-migracao").ok(),
+            Some("sem-migracao".to_owned())
+        );
+        assert_eq!(
+            modo_auto_para_dominio("com_migracao").ok(),
+            Some("todas".to_owned())
+        );
+        assert_eq!(
+            modo_auto_para_dominio("todas").ok(),
+            Some("todas".to_owned())
+        );
+        assert!(modo_auto_para_dominio("risco_baixo").is_err());
+
+        assert_eq!(revisao_para_api(""), "nunca");
+        assert_eq!(revisao_para_api("migracao"), "com_migracao");
+        assert_eq!(revisao_para_api("risco"), "risco_medio_alto");
+
+        assert_eq!(revisao_para_dominio("nunca").ok(), Some(String::new()));
+        assert_eq!(revisao_para_dominio("").ok(), Some(String::new()));
+        assert_eq!(
+            revisao_para_dominio("com_migracao").ok(),
+            Some("migracao".to_owned())
+        );
+        assert_eq!(
+            revisao_para_dominio("migracao").ok(),
+            Some("migracao".to_owned())
+        );
+        assert_eq!(
+            revisao_para_dominio("risco_medio_alto").ok(),
+            Some("risco".to_owned())
+        );
+        assert_eq!(revisao_para_dominio("risco").ok(), Some("risco".to_owned()));
+        assert!(revisao_para_dominio("sempre").is_err());
     }
 }
