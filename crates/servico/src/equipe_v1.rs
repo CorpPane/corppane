@@ -18,7 +18,7 @@
 //! | POST | `/api/v1/equipe/funcionarios/{id}/reserva/recalcular` | `{perfil?, versao_base?}` → `{ok, funcionario_id, reserva}` |
 //! | POST/PATCH | `/api/v1/equipe/setores[/{id}]` | `{nome, slug, descricao?, startup_id?}` → `{ok, setor}` |
 //! | POST/PATCH | `/api/v1/equipe/projetos[/{id}]` | `{nome, slug, descricao?, pasta?, repos?, regras?}` → `{ok, projeto}` |
-//! | PUT | `/api/v1/equipe/modelos` | `{perfil?, reserva_no_limite?}` → `{ok, config}` |
+//! | PUT | `/api/v1/equipe/modelos` | `{perfil?, reserva_no_limite?, atualizacao_automatica?}` → `{ok, config}` |
 //! | PUT | `/api/v1/equipe/modelos/{slug}` | `{fixar:{harness, modelo}}` ou `{soltar:true}` → `{ok, especialidade, benchmark}` |
 //! | POST | `/api/v1/equipe/modelos/{slug}/proposta` | `{decisao: aplicar\|ignorar}` → `{ok, especialidade, benchmark}` |
 //! | POST | `/api/v1/equipe/reservas/previa` | `{perfil?, especialidades?, funcionario_ids?, sobrescrever_manual?}` → `{ok, previa}` |
@@ -1010,9 +1010,11 @@ struct CorpoPreferencias {
     perfil: Option<String>,
     #[serde(default)]
     reserva_no_limite: Option<bool>,
+    #[serde(default)]
+    atualizacao_automatica: Option<bool>,
 }
 
-/// `PUT /api/v1/equipe/modelos`: perfil global e a reserva automática no limite.
+/// `PUT /api/v1/equipe/modelos`: perfil global, reserva automática no limite e troca automática pela medição.
 async fn preferencias_modelos(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1023,6 +1025,7 @@ async fn preferencias_modelos(
     let ent = EntradaConfigEmpresa {
         perfil_benchmark: c.perfil.as_deref().map(perfil).transpose()?,
         troca_no_limite: c.reserva_no_limite,
+        troca_automatica_benchmark: c.atualizacao_automatica,
         ..EntradaConfigEmpresa::default()
     };
     mutar(

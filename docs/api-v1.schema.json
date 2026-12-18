@@ -69068,6 +69068,36 @@
                     "propostas": {
                       "type": "integer",
                       "minimum": 0
+                    },
+                    "aplicadas": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "mudancas": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "especialidade": {
+                            "type": "string"
+                          },
+                          "de": {
+                            "type": "string"
+                          },
+                          "para": {
+                            "type": "string"
+                          },
+                          "motivo": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "especialidade",
+                          "de",
+                          "para",
+                          "motivo"
+                        ]
+                      }
                     }
                   },
                   "required": [
@@ -69077,7 +69107,9 @@
                     "linhas_lidas_kaggle",
                     "modelos_aa_lidos",
                     "mapeados",
-                    "propostas"
+                    "propostas",
+                    "aplicadas",
+                    "mudancas"
                   ]
                 }
               }
@@ -70703,7 +70735,7 @@
         "x-fatia": "M-rotas (Equipe N3B; reservas de modelo M4 + M5)",
         "x-arquivo": "crates/servico/src/equipe_v1.rs",
         "x-quem": "login; administrador + tipo_ator == pessoa (mesmas travas de /api/orq/equipe)",
-        "description": "configurar_empresa (perfil_benchmark, troca_no_limite).",
+        "description": "configurar_empresa (perfil_benchmark, troca_no_limite, troca_automatica_benchmark).",
         "parameters": [
           {
             "name": "X-Nucleo-Acao",
@@ -70741,6 +70773,9 @@
                     ]
                   },
                   "reserva_no_limite": {
+                    "type": "boolean"
+                  },
+                  "atualizacao_automatica": {
                     "type": "boolean"
                   }
                 }

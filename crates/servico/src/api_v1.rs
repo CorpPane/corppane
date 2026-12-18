@@ -2060,6 +2060,8 @@ async fn sincronizar_modelos_equipe(
                     "modelos_aa_lidos": r.modelos_aa_lidos,
                     "mapeados": r.mapeados,
                     "propostas": r.propostas,
+                    "aplicadas": r.aplicadas,
+                    "mudancas": r.mudancas,
                 }))
             },
         )

@@ -279,10 +279,23 @@ pub struct EntradaBenchmarkManual {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MudancaBenchmarkAuto {
+    pub especialidade: String,
+    pub de: String,
+    pub para: String,
+    pub motivo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResultadoSincronizacaoBenchmarks {
     pub lidos: usize,
     pub mapeados: usize,
     pub propostas: usize,
+    #[serde(default)]
+    pub aplicadas: usize,
+    #[serde(default)]
+    pub mudancas: Vec<MudancaBenchmarkAuto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +344,10 @@ pub struct ResultadoSincronizacaoCompleta {
     pub modelos_aa_lidos: usize,
     pub mapeados: usize,
     pub propostas: usize,
+    #[serde(default)]
+    pub aplicadas: usize,
+    #[serde(default)]
+    pub mudancas: Vec<MudancaBenchmarkAuto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2994,14 +3011,55 @@ pub async fn definir_benchmark_manual(
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
     if entrada.restaurar {
-        let (fonte, ranking) = benchmark_padrao(especialidade);
-        let ranking_json =
-            serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let row_atual =
+            sqlx::query("SELECT fonte, ranking FROM benchmarks WHERE especialidade = ?")
+                .bind(especialidade)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let fonte_atual: String = row_atual
+            .as_ref()
+            .and_then(|r| r.try_get("fonte").ok())
+            .unwrap_or_default();
+        let ranking_atual: Vec<EntradaRanking> = row_atual
+            .as_ref()
+            .and_then(|r| r.try_get::<String, _>("ranking").ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let (nova_fonte, novo_ranking) =
+            if fonte_atual.contains("kaggle") && !ranking_atual.is_empty() {
+                let mut limpo: Vec<EntradaRanking> = ranking_atual
+                    .into_iter()
+                    .filter(|x| !(x.motivo == "Posto na mão." && x.score <= 0.0))
+                    .map(|mut x| {
+                        x.fixado = None;
+                        x
+                    })
+                    .collect();
+                if limpo.is_empty() {
+                    let (f, r) = benchmark_padrao(especialidade);
+                    (f.to_owned(), r)
+                } else {
+                    ordenar_entradas_por_medicao(especialidade, &mut limpo);
+                    let f = fonte_atual
+                        .strip_prefix("manual+")
+                        .unwrap_or(&fonte_atual)
+                        .to_owned();
+                    (f, limpo)
+                }
+            } else {
+                let (f, r) = benchmark_padrao(especialidade);
+                (f.to_owned(), r)
+            };
+
+        let ranking_json = serde_json::to_string(&novo_ranking)
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         sqlx::query(
             "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? \
              WHERE especialidade = ?",
         )
-        .bind(fonte)
+        .bind(&nova_fonte)
         .bind(&ranking_json)
         .bind(agora_ms)
         .bind(especialidade)
@@ -3051,12 +3109,16 @@ pub async fn definir_benchmark_manual(
         }
     }
 
-    let row_ranking: Option<String> =
-        sqlx::query_scalar("SELECT ranking FROM benchmarks WHERE especialidade = ?")
-            .bind(especialidade)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let row_atual = sqlx::query("SELECT fonte, ranking FROM benchmarks WHERE especialidade = ?")
+        .bind(especialidade)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let fonte_atual: String = row_atual
+        .as_ref()
+        .and_then(|r| r.try_get("fonte").ok())
+        .unwrap_or_default();
+    let row_ranking: Option<String> = row_atual.and_then(|r| r.try_get("ranking").ok());
     let mut ranking: Vec<EntradaRanking> = row_ranking
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| benchmark_padrao(especialidade).1);
@@ -3122,13 +3184,23 @@ pub async fn definir_benchmark_manual(
         ranking.push(item_atual.clone());
     }
 
+    let nova_fonte = if fonte_atual.contains("kaggle") {
+        if fonte_atual.starts_with("manual+") {
+            fonte_atual
+        } else {
+            format!("manual+{fonte_atual}")
+        }
+    } else {
+        "manual+artificial_analysis".to_owned()
+    };
     let ranking_json =
         serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
     sqlx::query(
-        "UPDATE benchmarks SET ranking = ?, proposta = '', fonte = 'manual+artificial_analysis', atualizado_em = ? \
+        "UPDATE benchmarks SET ranking = ?, proposta = '', fonte = ?, atualizado_em = ? \
          WHERE especialidade = ?",
     )
     .bind(&ranking_json)
+    .bind(&nova_fonte)
     .bind(agora_ms)
     .bind(especialidade)
     .execute(&mut *tx)
@@ -3139,6 +3211,97 @@ pub async fn definir_benchmark_manual(
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
     Ok(Some(item_atual))
+}
+
+fn especialidade_usa_elo(esp: &str) -> bool {
+    esp == "frontend_ui" || esp == "pesquisa"
+}
+
+fn ordenar_entradas_por_medicao(esp: &str, lista: &mut [EntradaRanking]) {
+    if especialidade_usa_elo(esp) {
+        lista.sort_by(|a, b| {
+            cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0))
+                .then_with(|| cmp_desc_f64(a.score, b.score))
+        });
+    } else {
+        lista.sort_by(|a, b| {
+            cmp_desc_f64(a.score, b.score)
+                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
+        });
+    }
+}
+
+fn ordenar_preservando_fixados(esp: &str, lista: &mut [EntradaRanking]) {
+    let fixo = |x: &EntradaRanking| u8::from(x.fixado == Some(true));
+    if especialidade_usa_elo(esp) {
+        lista.sort_by(|a, b| {
+            fixo(b)
+                .cmp(&fixo(a))
+                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
+                .then_with(|| cmp_desc_f64(a.score, b.score))
+        });
+    } else {
+        lista.sort_by(|a, b| {
+            fixo(b)
+                .cmp(&fixo(a))
+                .then_with(|| cmp_desc_f64(a.score, b.score))
+                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
+        });
+    }
+}
+
+fn supera_lider_com_margem(esp: &str, melhor: &EntradaRanking, atual: &EntradaRanking) -> bool {
+    if melhor.harness == atual.harness && melhor.modelo == atual.modelo {
+        return false;
+    }
+    if especialidade_usa_elo(esp) {
+        let m_elo = melhor.elo.unwrap_or(0.0);
+        let a_elo = atual.elo.unwrap_or(0.0);
+        if m_elo > 0.0 || a_elo > 0.0 {
+            return m_elo >= a_elo + 15.0
+                || ((m_elo - a_elo).abs() < f64::EPSILON && melhor.score >= atual.score + 3.0);
+        }
+    }
+    melhor.score >= atual.score + 3.0
+}
+
+fn descrever_troca_benchmark(
+    esp: &str,
+    novo: &EntradaRanking,
+    anterior: &EntradaRanking,
+    origem: &str,
+) -> String {
+    if especialidade_usa_elo(esp)
+        && let (Some(ne), Some(ae)) = (novo.elo, anterior.elo)
+        && (ne - ae).abs() >= 1.0
+    {
+        return format!(
+            "{} (Elo {} · {}) passou {} (Elo {} · {}) {}.",
+            novo.nome,
+            ne.round() as i64,
+            novo.score,
+            anterior.nome,
+            ae.round() as i64,
+            anterior.score,
+            origem
+        );
+    }
+    format!(
+        "{} ({}) passou {} ({}) {}.",
+        novo.nome, novo.score, anterior.nome, anterior.score, origem
+    )
+}
+
+async fn ler_troca_automatica_benchmark_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<bool, Recusa> {
+    let val: Option<String> = sqlx::query_scalar(
+        "SELECT valor FROM empresa_config WHERE chave = 'troca_automatica_benchmark' LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(val.is_none_or(|v| v.trim() != "0"))
 }
 
 pub async fn sincronizar_benchmarks_com_dados(
@@ -3157,12 +3320,15 @@ pub async fn sincronizar_benchmarks_com_dados(
         .begin()
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let troca_automatica = ler_troca_automatica_benchmark_tx(&mut tx).await?;
     let rows = sqlx::query("SELECT especialidade, ranking FROM benchmarks")
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
     let mut propostas = 0usize;
+    let mut aplicadas = 0usize;
+    let mut mudancas: Vec<MudancaBenchmarkAuto> = Vec::new();
     for r in rows {
         let esp: String = r
             .try_get("especialidade")
@@ -3170,11 +3336,19 @@ pub async fn sincronizar_benchmarks_com_dados(
         let ranking_raw: String = r
             .try_get("ranking")
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
-        if ranking.is_empty() {
+        let ranking_antes: Vec<EntradaRanking> =
+            serde_json::from_str(&ranking_raw).unwrap_or_default();
+        if ranking_antes.is_empty() {
             continue;
         }
-        let atualizado: Vec<EntradaRanking> = ranking
+        let tem_fixado = ranking_antes.iter().any(|x| x.fixado == Some(true));
+        let lider_anterior = {
+            let mut prev = ranking_antes.clone();
+            ordenar_preservando_fixados(&esp, &mut prev);
+            prev.into_iter().next()
+        };
+
+        let mut atualizado: Vec<EntradaRanking> = ranking_antes
             .into_iter()
             .map(|mut item| {
                 if let Some(novo) = por_modelo.get(&format!("{}:{}", item.harness, item.modelo)) {
@@ -3194,62 +3368,86 @@ pub async fn sincronizar_benchmarks_com_dados(
             })
             .collect();
 
-        let Some(lider_atual) = atualizado.first() else {
+        if (esp == "arquitetura" || esp == "backend_sql")
+            && let Some(topo_aa) = mapeados.first()
+            && !atualizado
+                .iter()
+                .any(|x| x.harness == topo_aa.harness && x.modelo == topo_aa.modelo)
+        {
+            let mut novo = topo_aa.clone();
+            novo.fixado = None;
+            atualizado.push(novo);
+        }
+
+        if troca_automatica {
+            ordenar_preservando_fixados(&esp, &mut atualizado);
+            if !tem_fixado
+                && let (Some(ant), Some(novo)) = (lider_anterior.as_ref(), atualizado.first())
+                && (novo.harness != ant.harness || novo.modelo != ant.modelo)
+            {
+                let motivo = descrever_troca_benchmark(&esp, novo, ant, "no Artificial Analysis");
+                aplicadas += 1;
+                mudancas.push(MudancaBenchmarkAuto {
+                    especialidade: esp.clone(),
+                    de: format!("{}/{}", ant.harness, ant.modelo),
+                    para: format!("{}/{}", novo.harness, novo.modelo),
+                    motivo,
+                });
+            }
+            let novo_ranking_json = serde_json::to_string(&atualizado)
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            sqlx::query(
+                "UPDATE benchmarks SET ranking = ?, proposta = '', atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&novo_ranking_json)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            continue;
+        }
+
+        let Some(lider_atual) = atualizado.first().cloned() else {
             continue;
         };
         let melhor: Option<EntradaRanking> = if esp == "arquitetura" || esp == "backend_sql" {
             mapeados.first().cloned()
         } else {
             let mut copia = atualizado.clone();
-            copia.sort_by(|a, b| cmp_desc_f64(a.score, b.score));
+            ordenar_entradas_por_medicao(&esp, &mut copia);
             copia.into_iter().next()
         };
 
-        let mut prop_json: Option<String> = None;
+        let mut prop_json = String::new();
         if let Some(m) = melhor
-            && (m.harness != lider_atual.harness || m.modelo != lider_atual.modelo)
-            && m.score >= lider_atual.score + 3.0
+            && supera_lider_com_margem(&esp, &m, &lider_atual)
         {
             let pr = PropostaBenchmark {
                 especialidade: esp.clone(),
                 atual: lider_atual.clone(),
                 sugerido: m.clone(),
                 fonte: "artificial_analysis_v2".to_owned(),
-                motivo: format!(
-                    "{} ({}) passou {} ({}) no Artificial Analysis.",
-                    m.nome, m.score, lider_atual.nome, lider_atual.score
-                ),
+                motivo: descrever_troca_benchmark(&esp, &m, &lider_atual, "no Artificial Analysis"),
                 em: agora_ms,
             };
             prop_json =
-                Some(serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?);
+                serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?;
             propostas += 1;
         }
 
         let novo_ranking_json =
             serde_json::to_string(&atualizado).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        if let Some(pj) = prop_json {
-            sqlx::query(
-                "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
-            )
-            .bind(&novo_ranking_json)
-            .bind(&pj)
-            .bind(agora_ms)
-            .bind(&esp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        } else {
-            sqlx::query(
-                "UPDATE benchmarks SET ranking = ?, atualizado_em = ? WHERE especialidade = ?",
-            )
-            .bind(&novo_ranking_json)
-            .bind(agora_ms)
-            .bind(&esp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        }
+        sqlx::query(
+            "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+        )
+        .bind(&novo_ranking_json)
+        .bind(&prop_json)
+        .bind(agora_ms)
+        .bind(&esp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
     }
 
     tx.commit()
@@ -3259,13 +3457,16 @@ pub async fn sincronizar_benchmarks_com_dados(
         lidos: total_lidos,
         mapeados: mapeados.len(),
         propostas,
+        aplicadas,
+        mudancas,
     })
 }
 
 /// Sincroniza os rankings de cada especialidade combinando placares ao vivo do Kaggle
-/// Benchmarks (por especialidade) e Artificial Analysis (quando disponível), gerando
-/// `PropostaBenchmark` quando um modelo supera o líder atual em `>= 3.0` pontos.
-/// `sem_censura` permanece local (`lyber_abliterated`).
+/// Benchmarks (por especialidade) e Artificial Analysis (quando disponível).
+/// Quando `troca_automatica_benchmark` está ligada (padrão), reordena e promove automaticamente
+/// o novo líder nas especialidades sem modelo fixado à mão; quando desligada, grava
+/// `PropostaBenchmark` para aprovação manual. `sem_censura` permanece local (`lyber_abliterated`).
 pub async fn sincronizar_benchmarks_kaggle_e_aa(
     pool: &SqlitePool,
     boards_kaggle: &HashMap<String, serde_json::Value>,
@@ -3313,12 +3514,15 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         .begin()
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let troca_automatica = ler_troca_automatica_benchmark_tx(&mut tx).await?;
     let rows = sqlx::query("SELECT especialidade, fonte, ranking FROM benchmarks")
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
     let mut propostas = 0usize;
+    let mut aplicadas = 0usize;
+    let mut mudancas: Vec<MudancaBenchmarkAuto> = Vec::new();
     let mut modelos_mapeados_globais: HashSet<(String, String)> = aa_mapeados
         .iter()
         .map(|m| (m.harness.clone(), m.modelo.clone()))
@@ -3337,10 +3541,17 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         let ranking_raw: String = r
             .try_get("ranking")
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let ranking: Vec<EntradaRanking> = serde_json::from_str(&ranking_raw).unwrap_or_default();
-        if ranking.is_empty() {
+        let ranking_antes: Vec<EntradaRanking> =
+            serde_json::from_str(&ranking_raw).unwrap_or_default();
+        if ranking_antes.is_empty() {
             continue;
         }
+        let tem_fixado = ranking_antes.iter().any(|x| x.fixado == Some(true));
+        let lider_anterior = {
+            let mut prev = ranking_antes.clone();
+            ordenar_preservando_fixados(&esp, &mut prev);
+            prev.into_iter().next()
+        };
 
         // Agrega notas do Kaggle para esta especialidade
         let boards_esp = boards_kaggle_especialidade(&esp);
@@ -3437,7 +3648,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             }
         };
 
-        let mut atualizado: Vec<EntradaRanking> = ranking
+        let mut atualizado: Vec<EntradaRanking> = ranking_antes
             .into_iter()
             .map(|mut item| {
                 let par = (item.harness.clone(), item.modelo.clone());
@@ -3522,13 +3733,6 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             });
         }
 
-        let Some(lider_atual) = atualizado.first().cloned() else {
-            continue;
-        };
-        let mut copia = atualizado.clone();
-        copia.sort_by(|a, b| cmp_desc_f64(a.score, b.score));
-        let melhor = copia.into_iter().next();
-
         let usa_kaggle = !sk_por_par.is_empty();
         let usa_aa = !aa_mapeados.is_empty();
         let tag_fonte = match (usa_kaggle, usa_aa) {
@@ -3537,64 +3741,89 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             (false, true) => "artificial_analysis_v2",
             (false, false) => fonte_atual.as_str(),
         };
-        let nova_fonte = if fonte_atual.starts_with("manual+") && !tag_fonte.starts_with("manual+")
-        {
+        let nova_fonte = if tem_fixado && !tag_fonte.starts_with("manual+") {
             format!("manual+{tag_fonte}")
+        } else if !tem_fixado {
+            tag_fonte
+                .strip_prefix("manual+")
+                .unwrap_or(tag_fonte)
+                .to_owned()
         } else {
             tag_fonte.to_owned()
         };
+        let origem_texto = if usa_aa {
+            "nos placares Kaggle + AA"
+        } else {
+            "nos placares Kaggle"
+        };
 
-        let mut prop_json: Option<String> = None;
+        if troca_automatica {
+            ordenar_preservando_fixados(&esp, &mut atualizado);
+            if !tem_fixado
+                && let (Some(ant), Some(novo)) = (lider_anterior.as_ref(), atualizado.first())
+                && (novo.harness != ant.harness || novo.modelo != ant.modelo)
+            {
+                let motivo = descrever_troca_benchmark(&esp, novo, ant, origem_texto);
+                aplicadas += 1;
+                mudancas.push(MudancaBenchmarkAuto {
+                    especialidade: esp.clone(),
+                    de: format!("{}/{}", ant.harness, ant.modelo),
+                    para: format!("{}/{}", novo.harness, novo.modelo),
+                    motivo,
+                });
+            }
+            let novo_ranking_json = serde_json::to_string(&atualizado)
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            sqlx::query(
+                "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&nova_fonte)
+            .bind(&novo_ranking_json)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            continue;
+        }
+
+        let Some(lider_atual) = atualizado.first().cloned() else {
+            continue;
+        };
+        let mut copia = atualizado.clone();
+        ordenar_entradas_por_medicao(&esp, &mut copia);
+        let melhor = copia.into_iter().next();
+
+        let mut prop_json = String::new();
         if let Some(m) = melhor
-            && (m.harness != lider_atual.harness || m.modelo != lider_atual.modelo)
-            && m.score >= lider_atual.score + 3.0
+            && supera_lider_com_margem(&esp, &m, &lider_atual)
         {
             let pr = PropostaBenchmark {
                 especialidade: esp.clone(),
                 atual: lider_atual.clone(),
                 sugerido: m.clone(),
                 fonte: tag_fonte.to_owned(),
-                motivo: format!(
-                    "{} ({}) passou {} ({}) nos placares Kaggle{}.",
-                    m.nome,
-                    m.score,
-                    lider_atual.nome,
-                    lider_atual.score,
-                    if usa_aa { " + AA" } else { "" }
-                ),
+                motivo: descrever_troca_benchmark(&esp, &m, &lider_atual, origem_texto),
                 em: agora_ms,
             };
             prop_json =
-                Some(serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?);
+                serde_json::to_string(&pr).map_err(|e| Recusa::erro_interno(e.to_string()))?;
             propostas += 1;
         }
 
         let novo_ranking_json =
             serde_json::to_string(&atualizado).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        if let Some(pj) = prop_json {
-            sqlx::query(
-                "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
-            )
-            .bind(&nova_fonte)
-            .bind(&novo_ranking_json)
-            .bind(&pj)
-            .bind(agora_ms)
-            .bind(&esp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        } else {
-            sqlx::query(
-                "UPDATE benchmarks SET fonte = ?, ranking = ?, atualizado_em = ? WHERE especialidade = ?",
-            )
-            .bind(&nova_fonte)
-            .bind(&novo_ranking_json)
-            .bind(agora_ms)
-            .bind(&esp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        }
+        sqlx::query(
+            "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+        )
+        .bind(&nova_fonte)
+        .bind(&novo_ranking_json)
+        .bind(&prop_json)
+        .bind(agora_ms)
+        .bind(&esp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
     }
 
     tx.commit()
@@ -3607,7 +3836,110 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         modelos_aa_lidos: total_aa_lidos,
         mapeados: modelos_mapeados_globais.len(),
         propostas,
+        aplicadas,
+        mudancas,
     })
+}
+
+/// Reconcilia propostas pendentes quando o modo automático é ligado:
+/// especialidades sem modelo fixado à mão são reordenadas pela medição e promovidas;
+/// especialidades com modelo fixado preservam o fixado e têm a proposta pendente limpa.
+pub async fn reconciliar_propostas_automaticas(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<Vec<MudancaBenchmarkAuto>, Recusa> {
+    garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let rows = sqlx::query(
+        "SELECT especialidade, fonte, ranking, proposta FROM benchmarks WHERE proposta != ''",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+    let mut mudancas = Vec::new();
+    for r in rows {
+        let esp: String = r
+            .try_get("especialidade")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let fonte_atual: String = r
+            .try_get("fonte")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ranking_raw: String = r
+            .try_get("ranking")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let mut ranking: Vec<EntradaRanking> =
+            serde_json::from_str(&ranking_raw).unwrap_or_default();
+        if ranking.is_empty() {
+            sqlx::query(
+                "UPDATE benchmarks SET proposta = '', atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            continue;
+        }
+        let tem_fixado = ranking.iter().any(|x| x.fixado == Some(true));
+        if tem_fixado {
+            sqlx::query(
+                "UPDATE benchmarks SET proposta = '', atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            continue;
+        }
+
+        let anterior = ranking.first().cloned();
+        ordenar_entradas_por_medicao(&esp, &mut ranking);
+        if let (Some(ant), Some(novo)) = (anterior.as_ref(), ranking.first())
+            && (novo.harness != ant.harness || novo.modelo != ant.modelo)
+        {
+            mudancas.push(MudancaBenchmarkAuto {
+                especialidade: esp.clone(),
+                de: format!("{}/{}", ant.harness, ant.modelo),
+                para: format!("{}/{}", novo.harness, novo.modelo),
+                motivo: descrever_troca_benchmark(&esp, novo, ant, "pela medição automática"),
+            });
+        }
+        let nova_fonte = fonte_atual.strip_prefix("manual+").unwrap_or(&fonte_atual);
+        let novo_ranking_json =
+            serde_json::to_string(&ranking).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? WHERE especialidade = ?",
+        )
+        .bind(nova_fonte)
+        .bind(&novo_ranking_json)
+        .bind(agora_ms)
+        .bind(&esp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(mudancas)
+}
+
+/// Timestamp (`atualizado_em` em ms) da sincronização Kaggle mais recente fora `sem_censura`.
+pub async fn ultimo_sync_benchmarks_kaggle_ms(pool: &SqlitePool) -> Result<Option<i64>, Recusa> {
+    let ts: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(atualizado_em) FROM benchmarks \
+         WHERE especialidade != 'sem_censura' AND fonte LIKE '%kaggle%'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    Ok(ts)
 }
 
 pub async fn resolver_proposta_benchmark(
@@ -3661,6 +3993,10 @@ pub async fn resolver_proposta_benchmark(
             .unwrap_or_default()
             .into_iter()
             .filter(|x| !(x.harness == prop.sugerido.harness && x.modelo == prop.sugerido.modelo))
+            .map(|mut x| {
+                x.fixado = None;
+                x
+            })
             .collect();
     let mut lider = prop.sugerido;
     lider.fixado = None;

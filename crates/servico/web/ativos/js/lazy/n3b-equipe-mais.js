@@ -99,6 +99,7 @@ function renderModelos(v) {
   const admin = pode('equipe_modelos');
   const perfil = perfilAtual(cfg);
   const reserva = ler(cfg, 'troca_no_limite', 'reserva_no_limite') === true;
+  const trocaAuto = ler(cfg, 'troca_automatica_benchmark', 'atualizacao_automatica') !== false;
   const salvarPref = async (corpo, chave) => {
     await mandar('PUT', '/api/v1/equipe/modelos', corpo, chave);
     await v.carregarEquipe(true, true);
@@ -107,6 +108,8 @@ function renderModelos(v) {
     if (!admin) return;
     acaoIdem(null, (k) => salvarPref({ perfil: p }, k), { ok: p === 'economia' ? 'Perfil: economia (fixados continuam).' : 'Perfil: desempenho.' })();
   });
+  const chkAuto = h('input', { type: 'checkbox', role: 'switch', checked: trocaAuto, disabled: !admin, 'aria-describedby': 'n3b-auto-ajuda', 'data-acao': 'troca-auto-benchmark' });
+  chkAuto.addEventListener('change', acaoIdem(null, (k) => salvarPref({ atualizacao_automatica: chkAuto.checked }, k), { ok: () => (chkAuto.checked ? 'Atualização automática pela medição ligada.' : 'Atualização automática desligada (mudanças viram proposta).') }));
   const chk = h('input', { type: 'checkbox', role: 'switch', checked: reserva, disabled: !admin, 'aria-describedby': 'n3b-reserva-ajuda', 'data-acao': 'reserva-limite' });
   chk.addEventListener('change', acaoIdem(null, (k) => salvarPref({ reserva_no_limite: chk.checked }, k), { ok: () => (chk.checked ? 'Reserva automática ligada.' : 'Reserva automática desligada.') }));
   const btSync = admin ? botao('Sincronizar Kaggle + AA', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'sincronizar-benchmarks' }) : null;
@@ -115,10 +118,14 @@ function renderModelos(v) {
       const { dados } = await mandar('POST', '/api/v1/equipe/modelos/sincronizar', {}, k);
       await v.carregarEquipe(true, true);
       const nBoards = num(ler(dados, 'boards_com_sucesso', 'boardsComSucesso'));
+      const nApl = num(ler(dados, 'aplicadas'));
       const nProp = num(ler(dados, 'propostas'));
       const nAa = num(ler(dados, 'modelos_aa_lidos', 'modelosAaLidos'));
       const extraAa = nAa > 0 ? ` · ${nAa} modelos AA` : '';
-      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${nProp} proposta${nProp === 1 ? '' : 's'}${extraAa}).`);
+      const resumoMud = nApl > 0
+        ? `${nApl} troca${nApl === 1 ? '' : 's'} automática${nApl === 1 ? '' : 's'}${nProp > 0 ? ` · ${nProp} proposta${nProp === 1 ? '' : 's'}` : ''}`
+        : (nProp > 0 ? `${nProp} proposta${nProp === 1 ? '' : 's'}` : (trocaAuto ? 'rankings já atualizados' : '0 propostas'));
+      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${resumoMud}${extraAa}).`);
     }));
   }
 
@@ -140,6 +147,8 @@ function renderModelos(v) {
       ? 'Economia: destaca o campeão de eficiência (pontuação ÷ custo) em cada especialidade. Fixados à mão continuam no topo.'
       : 'Desempenho: destaca o #1 em pontuação/Elo medidos nos placares de cada especialidade.'),
     resumoFontes ? h('p.apoio.mod-meta-fontes', resumoFontes) : null,
+    h('label.n3b-check', chkAuto, h('span', 'Atualizar modelos automaticamente pela medição')),
+    h('p.apoio', { id: 'n3b-auto-ajuda' }, 'O servidor sincroniza Kaggle + AA periodicamente e promove sozinho o novo 1º nas especialidades soltas. Especialidades com modelo fixado à mão seguem travadas até você soltar.'),
     h('label.n3b-check', chk, h('span', 'Reserva automática no limite')),
     h('p.apoio', { id: 'n3b-reserva-ajuda' }, 'Quando a conta principal bate o limite, a conversa segue no próximo modelo da especialidade, com o histórico. Troca no mesmo motor mantém a sessão; troca de motor continua a conversa noutro agente e a tela avisa.'),
     admin ? null : h('p.apoio', 'Só quem administra muda o perfil e os fixados.'),
@@ -206,6 +215,7 @@ function renderModelos(v) {
     const lider = ranking[0] || null;
     const liderMet = lider ? metricaValor(lider, perfil) : 0;
 
+    const resto = ranking.slice(1);
     let blocoLider = null;
     if (lider) {
       const fixado = ler(lider, 'fixado') === true;
@@ -221,6 +231,26 @@ function renderModelos(v) {
       if (btSoltar) {
         btSoltar.addEventListener('click', acaoIdem(btSoltar, (k) => mandar('PUT', `/api/v1/equipe/modelos/${enc(esp)}`, { soltar: true }, k).then(() => v.carregarEquipe(true, true)), { ok: 'Modelo solto: volta a seguir a medição.' }));
       }
+      const candMed = resto[0] || null;
+      const usaElo = esp === 'frontend_ui' || esp === 'pesquisa';
+      const candElo = candMed ? num(ler(candMed, 'elo'), 0) : 0;
+      const candScore = candMed ? num(ler(candMed, 'score', 'pontuacao')) : 0;
+      const candVal = candMed ? metricaValor(candMed, perfil) : 0;
+      const candSupera = !!(candMed && (perfil === 'economia'
+        ? candVal > val + 0.05
+        : (usaElo
+          ? (candElo > elo || (candElo === elo && candScore > score + 0.05))
+          : candScore > score + 0.05)));
+      const avisoFixado = fixado && trocaAuto && candSupera
+        ? h('p.apoio.mod-motivo', { 'data-aviso-fixado': esp },
+          'Fixado na mão: pela medição, o 1º é ',
+          T(ler(candMed, 'nome'), txt(ler(candMed, 'modelo'))),
+          ' (',
+          perfil === 'economia'
+            ? `Efic. ${fmtNota(candVal)}`
+            : (usaElo && candElo > 0 ? `Elo ${Math.round(candElo)} · Score ${fmtNota(candScore)}` : `Score ${fmtNota(candScore)}`),
+          '). Solte para voltar à troca automática.')
+        : null;
       const rotuloPos = fixado
         ? '1º · Fixado na mão'
         : (perfil === 'economia' ? '1º · Melhor em Economia' : '1º · Melhor em Desempenho');
@@ -246,10 +276,9 @@ function renderModelos(v) {
           h('span.mod-custo.mono', { title: precoTitulo(lider) }, precoCurto(lider)),
         ),
         motivo ? h('p.apoio.mod-motivo', T(motivo)) : null,
+        avisoFixado,
       );
     }
-
-    const resto = ranking.slice(1);
     const linha = (e, idx) => {
       const i = idx + 1;
       const fixado = ler(e, 'fixado') === true;

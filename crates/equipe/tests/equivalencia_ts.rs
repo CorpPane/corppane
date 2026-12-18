@@ -550,7 +550,20 @@ async fn empresa_crud_sem_seed_edicao_parcial_benchmarks_e_migracao_neon() -> Re
     )
     .await?;
 
-    // 6. Sincronizar benchmarks gera proposta >= +3 pts e promove em 1 clique
+    // 6. Sincronizar benchmarks:
+    //    6a) Com troca automática desligada, gera proposta >= +3 pts e promove em 1 clique
+    let cfg_manual = svc
+        .configurar_empresa(
+            &p,
+            &EntradaConfigEmpresa {
+                troca_automatica_benchmark: Some(false),
+                ..EntradaConfigEmpresa::default()
+            },
+            t0 + 1050,
+        )
+        .await?;
+    assert!(!cfg_manual.troca_automatica_benchmark);
+
     let novo_lider = EntradaRanking {
         harness: "antigravity".into(),
         modelo: "gemini-4-neon".into(),
@@ -568,11 +581,35 @@ async fn empresa_crud_sem_seed_edicao_parcial_benchmarks_e_migracao_neon() -> Re
         .sincronizar_benchmarks(&p, 10, &[novo_lider], t0 + 1100)
         .await?;
     assert!(sync.propostas >= 2);
+    assert_eq!(sync.aplicadas, 0);
     let promovido = svc
         .resolver_proposta_benchmark(&p, "backend_sql", true, t0 + 1200)
         .await?
         .ok_or("novo líder esperado")?;
     assert_eq!(promovido.modelo, "gemini-4-neon");
+
+    //    6b) Religar troca automática reconcilia propostas pendentes (arquitetura) e promove sozinho
+    let cfg_auto = svc
+        .configurar_empresa(
+            &p,
+            &EntradaConfigEmpresa {
+                troca_automatica_benchmark: Some(true),
+                ..EntradaConfigEmpresa::default()
+            },
+            t0 + 1250,
+        )
+        .await?;
+    assert!(cfg_auto.troca_automatica_benchmark);
+    let est_pos_auto = svc
+        .estado_empresa(&p.email, &op_conta, false, t0 + 1260)
+        .await?;
+    assert_eq!(est_pos_auto.propostas_pendentes, 0);
+    let b_arq = est_pos_auto
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "arquitetura")
+        .ok_or("arquitetura")?;
+    assert_eq!(b_arq.modelo, "gemini-4-neon");
 
     // 7. Migração única gemini-4-carbon -> gemini-4-neon
     sqlx::query("UPDATE funcionarios SET modelo = 'gemini-4-carbon' WHERE id = ?")

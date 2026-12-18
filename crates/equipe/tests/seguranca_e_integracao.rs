@@ -1257,3 +1257,239 @@ async fn sincronizar_benchmarks_kaggle_atualiza_especialidades_e_preserva_travas
     conj.fechar().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcilia() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("auto");
+    let op = nucleo_equipe::benchmarks::OpcoesAgentes::default();
+    let t0 = 1_797_600_000_000;
+
+    // 1. Troca automática vem ligada por padrão
+    let cfg = svc.ler_config().await?;
+    assert!(
+        cfg.troca_automatica_benchmark,
+        "troca_automatica_benchmark deve nascer ligada por padrão"
+    );
+
+    // 2. Fixa claude/opus em frontend_ui; backend_sql fica solta
+    svc.definir_benchmark_manual(
+        &p,
+        "frontend_ui",
+        &EntradaBenchmarkManual {
+            harness: Some("claude".into()),
+            modelo: Some("opus".into()),
+            promover: true,
+            ..EntradaBenchmarkManual::default()
+        },
+        &op,
+        t0,
+    )
+    .await?;
+
+    // 3. Boards Kaggle:
+    //    - frontend_ui: gpt-6-astra lidera Landing Page Arena (Elo 1680), opus tem Elo 1560,
+    //      gpt-6.3-astra só tem FACTS Multimodal (sem Elo) -> líder real da medição em frontend_ui
+    //      é gpt-6-astra (pelo critério Elo+Score), NÃO gpt-6.3-astra!
+    //    - backend_sql / arquitetura: gemini-4-neon supera fable no SWE-bench Pro HARD-51.
+    let mut boards = std::collections::HashMap::new();
+    boards.insert(
+        "kaggle/landing-page-arena".to_owned(),
+        json!({
+            "rows": [
+                {
+                    "modelVersionSlug": "gpt-6-astra",
+                    "modelVersionName": "GPT-6 Astra",
+                    "modelVersionConfigName": "GPT-6 Astra Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1680.0 } } }]
+                },
+                {
+                    "modelVersionSlug": "claude-opus-5-5-default",
+                    "modelVersionName": "Claude Opus 5.5",
+                    "modelVersionConfigName": "Claude Opus 5.5 Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1560.0 } } }]
+                }
+            ]
+        }),
+    );
+    boards.insert(
+        "google/facts-multimodal".to_owned(),
+        json!({
+            "rows": [
+                {
+                    "modelVersionSlug": "gpt-6.3-astra",
+                    "modelVersionName": "GPT-6.3 Astra",
+                    "modelVersionConfigName": "GPT-6.3 Astra Persistent",
+                    "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.99 } } }]
+                }
+            ]
+        }),
+    );
+    boards.insert(
+        "scale-ai/swebenchpro-v2-leaderboard".to_owned(),
+        json!({
+            "rows": [
+                {
+                    "modelVersionSlug": "gemini-4-neon",
+                    "modelVersionName": "Gemini 4 Neon",
+                    "modelVersionConfigName": "Gemini 4 Neon Xhigh Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.98 } } }]
+                },
+                {
+                    "modelVersionSlug": "claude-fable-5-2-default",
+                    "modelVersionName": "Claude Fable 5.2",
+                    "modelVersionConfigName": "Claude Fable 5.2 Max Reasoning",
+                    "taskResults": [{ "benchmarkTaskName": "HARD-51", "result": { "numericResult": { "value": 0.50 } } }]
+                }
+            ]
+        }),
+    );
+
+    let res = svc
+        .sincronizar_benchmarks_kaggle(&p, &boards, 0, &[], t0 + 100)
+        .await?;
+    assert_eq!(res.propostas, 0, "modo automático não deve gerar propostas");
+    assert!(
+        res.aplicadas >= 1,
+        "especialidades soltas devem trocar automaticamente: {res:?}"
+    );
+    assert!(
+        res.mudancas
+            .iter()
+            .any(|m| m.especialidade == "backend_sql" && m.para == "antigravity/gemini-4-neon"),
+        "backend_sql deve promover antigravity/gemini-4-neon automaticamente: {:?}",
+        res.mudancas
+    );
+
+    let estado = svc.estado_empresa(&p.email, &op, true, t0 + 200).await?;
+    assert_eq!(estado.propostas_pendentes, 0);
+
+    let b_sql = estado
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "backend_sql")
+        .ok_or("backend_sql ausente")?;
+    assert_eq!(b_sql.harness, "antigravity");
+    assert_eq!(b_sql.modelo, "gemini-4-neon");
+    assert!(b_sql.proposta_modelo.is_empty());
+
+    // frontend_ui estava fixada em claude/opus -> preserva fixado, sem proposta bloqueante
+    let front = estado
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui ausente")?;
+    assert_eq!(front.harness, "claude");
+    assert_eq!(front.modelo, "opus");
+    assert_eq!(front.ranking[0].entrada.fixado, Some(true));
+    assert_eq!(front.fonte, "manual+kaggle_benchmarks");
+    assert!(front.proposta_modelo.is_empty());
+
+    // Auditoria de troca automática gravada em eventos.db
+    let n_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM registro WHERE acao = 'benchmark-auto-promovido' AND alvo = 'backend_sql'",
+    )
+    .fetch_one(&conj.eventos.pool)
+    .await?;
+    assert_eq!(n_audit, 1);
+
+    // 4. Soltar frontend_ui mantém os dados do Kaggle e promove gpt-6-astra (Elo 1680) imediatamente
+    svc.definir_benchmark_manual(
+        &p,
+        "frontend_ui",
+        &EntradaBenchmarkManual {
+            restaurar: true,
+            ..EntradaBenchmarkManual::default()
+        },
+        &op,
+        t0 + 300,
+    )
+    .await?;
+    let estado_solto = svc.estado_empresa(&p.email, &op, true, t0 + 310).await?;
+    let front_solto = estado_solto
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui ausente após soltar")?;
+    assert_eq!(front_solto.fonte, "kaggle_benchmarks");
+    assert_eq!(front_solto.harness, "codex");
+    assert_eq!(front_solto.modelo, "gpt-6-astra");
+    assert_eq!(front_solto.ranking[0].entrada.fixado, None);
+
+    // 5. Modo manual: fixa opus de volta em frontend_ui, desliga automático, sincroniza e verifica
+    //    que a proposta gerada é consistente (gpt-6-astra por Elo, NÃO gpt-6.3-astra sem Elo)
+    //    e que aceitar a proposta limpa o fixado antigo!
+    svc.definir_benchmark_manual(
+        &p,
+        "frontend_ui",
+        &EntradaBenchmarkManual {
+            harness: Some("claude".into()),
+            modelo: Some("opus".into()),
+            promover: true,
+            ..EntradaBenchmarkManual::default()
+        },
+        &op,
+        t0 + 400,
+    )
+    .await?;
+    svc.configurar_empresa(
+        &p,
+        &EntradaConfigEmpresa {
+            troca_automatica_benchmark: Some(false),
+            ..EntradaConfigEmpresa::default()
+        },
+        t0 + 410,
+    )
+    .await?;
+    let res_manual = svc
+        .sincronizar_benchmarks_kaggle(&p, &boards, 0, &[], t0 + 500)
+        .await?;
+    assert_eq!(res_manual.aplicadas, 0);
+    assert_eq!(res_manual.propostas, 1);
+
+    let est_prop = svc.estado_empresa(&p.email, &op, true, t0 + 510).await?;
+    let front_prop = est_prop
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui ausente")?;
+    assert_eq!(
+        front_prop.proposta_modelo, "codex/gpt-6-astra",
+        "proposta de frontend_ui deve seguir o critério de Elo da especialidade"
+    );
+
+    svc.resolver_proposta_benchmark(&p, "frontend_ui", true, t0 + 520)
+        .await?;
+    let est_aceita = svc.estado_empresa(&p.email, &op, true, t0 + 530).await?;
+    let front_aceita = est_aceita
+        .benchmarks
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui ausente após aceitar")?;
+    assert_eq!(front_aceita.harness, "codex");
+    assert_eq!(front_aceita.modelo, "gpt-6-astra");
+    assert!(
+        front_aceita
+            .ranking
+            .iter()
+            .all(|e| e.entrada.fixado != Some(true)),
+        "aceitar proposta deve limpar fixado antigo do líder anterior"
+    );
+
+    // 6. ultimo_sync_benchmarks_kaggle_ms retorna timestamp da última sincronização
+    let ultimo = svc.ultimo_sync_benchmarks_kaggle_ms().await?;
+    assert!(ultimo.is_some_and(|ts| ts >= t0 + 500));
+
+    conj.fechar().await;
+    Ok(())
+}

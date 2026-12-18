@@ -1,8 +1,15 @@
 //! Sincronização ao vivo de benchmarks da equipe via Kaggle Benchmarks (`kaggle.com/benchmarks`)
-//! e Artificial Analysis (opcional, se `ARTIFICIAL_ANALYSIS_API_KEY` estiver no ambiente).
+//! e Artificial Analysis (opcional, se `ARTIFICIAL_ANALYSIS_API_KEY` estiver no ambiente),
+//! tanto sob demanda (rotas admin) quanto no laço periódico automático do servidor.
 //!
 //! Todas as requisições externas passam pela guarda SSRF (`nucleo_fundacao::ssrf`) com DNS pinning
 //! e `ConectorTlsPinado::sistema()` (TLS 1.2/1.3 com CAs do sistema).
+//!
+//! Configuração por ambiente do laço periódico:
+//! - `ORQ_BENCHMARKS_SYNC`: `0`, `nao` ou `desligado` desliga (padrão: ligado);
+//! - `ORQ_BENCHMARKS_SYNC_INTERVALO_S` (padrão `21600` = 6 h, mínimo `1800` = 30 min);
+//! - `ORQ_BENCHMARKS_SYNC_JITTER_S` (padrão `900` = 15 min, no máximo o intervalo);
+//! - `ORQ_BENCHMARKS_SYNC_ATRASO_INICIAL_S` (padrão `120` = 2 min após o boot).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
@@ -15,6 +22,9 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use nucleo_equipe::benchmarks::{
@@ -26,14 +36,119 @@ use nucleo_fundacao::ssrf::{
     OpcoesBuscaHttp, OpcoesPostHttp, ResolvedorSistema, buscar_http_seguro_com,
     requisitar_http_seguro_com,
 };
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::api::ErroApi;
+use crate::i2_comum::agora_ms;
 use crate::nucleo::{NucleoDominio, estado::ConectorTlsPinado, recusa_para_erro};
+use crate::{Srv, util};
 
 const TAMANHO_LOTE_KAGGLE: usize = 6;
 const TIMEOUT_BENCHMARK_MS: u64 = 12_000;
 const MAX_CORPO_BENCHMARK_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT_BENCHMARK: &str = "CorpPane-Benchmarks/1.0";
+const RECUO_ERRO_MAX_S: u64 = 1_800;
+
+/// Configuração do laço periódico de sincronização de benchmarks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSyncBenchmarks {
+    pub ligado: bool,
+    pub intervalo_s: u64,
+    pub jitter_s: u64,
+    pub atraso_inicial_s: u64,
+}
+
+impl Default for ConfigSyncBenchmarks {
+    fn default() -> Self {
+        Self {
+            ligado: true,
+            intervalo_s: 21_600,
+            jitter_s: 900,
+            atraso_inicial_s: 120,
+        }
+    }
+}
+
+impl ConfigSyncBenchmarks {
+    /// Lê `ORQ_BENCHMARKS_SYNC*` do ambiente do processo.
+    pub fn do_ambiente() -> Self {
+        Self::de_variaveis(|k| std::env::var(k).ok())
+    }
+
+    /// Monta a configuração a partir de um leitor de variáveis (testável sem mutar env).
+    pub fn de_variaveis(ler: impl Fn(&str) -> Option<String>) -> Self {
+        let padrao = Self::default();
+        let num = |k: &str| ler(k).and_then(|v| v.trim().parse::<u64>().ok());
+        let ligado = ler("ORQ_BENCHMARKS_SYNC").is_none_or(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "nao" | "não" | "desligado" | "false" | "off"
+            )
+        });
+        let intervalo_s = num("ORQ_BENCHMARKS_SYNC_INTERVALO_S")
+            .unwrap_or(padrao.intervalo_s)
+            .max(1_800);
+        let jitter_s = num("ORQ_BENCHMARKS_SYNC_JITTER_S")
+            .unwrap_or(padrao.jitter_s)
+            .min(intervalo_s);
+        let atraso_inicial_s = num("ORQ_BENCHMARKS_SYNC_ATRASO_INICIAL_S")
+            .unwrap_or(padrao.atraso_inicial_s)
+            .min(intervalo_s);
+        Self {
+            ligado,
+            intervalo_s,
+            jitter_s,
+            atraso_inicial_s,
+        }
+    }
+}
+
+fn sorteio() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Se o último sync Kaggle ainda está dentro da janela `intervalo_s`, devolve quanto falta esperar.
+/// `None` significa que já está vencido (ou nunca rodou) e pode sincronizar agora.
+pub fn espera_ate_proximo_sync(
+    ultimo_sync_ms: Option<i64>,
+    agora_ms_val: i64,
+    intervalo_s: u64,
+    jitter_sorteado_s: u64,
+) -> Option<Duration> {
+    let ts = ultimo_sync_ms?;
+    if agora_ms_val < ts {
+        return None;
+    }
+    let idade_s = ((agora_ms_val - ts) / 1_000) as u64;
+    if idade_s >= intervalo_s {
+        return None;
+    }
+    let restante_s = intervalo_s - idade_s;
+    Some(Duration::from_secs(
+        restante_s.saturating_add(jitter_sorteado_s),
+    ))
+}
+
+pub fn formatar_resumo_sync(res: &ResultadoSincronizacaoCompleta) -> String {
+    let muds = if res.mudancas.is_empty() {
+        String::new()
+    } else {
+        let lista: Vec<String> = res
+            .mudancas
+            .iter()
+            .map(|m| format!("{}: {} -> {}", m.especialidade, m.de, m.para))
+            .collect();
+        format!(" ({})", lista.join("; "))
+    };
+    format!(
+        "benchmarks auto-sync: {}/{} placares Kaggle · {} modelos · {} troca(s) automática(s) · {} proposta(s){muds}",
+        res.boards_com_sucesso, res.boards_consultados, res.mapeados, res.aplicadas, res.propostas
+    )
+}
 
 async fn buscar_board_kaggle(
     conector: &ConectorTlsPinado,
@@ -125,4 +240,142 @@ pub(crate) async fn buscar_e_sincronizar_benchmarks(
         .sincronizar_benchmarks_kaggle(p, &boards_kaggle, total_aa_lidos, &aa_mapeados, agora_ms)
         .await
         .map_err(recusa_para_erro)
+}
+
+/// Liga o laço periódico de sincronização de benchmarks Kaggle + AA (nada, se desligado ou sem núcleo).
+/// Na subida, consulta `MAX(atualizado_em)` para não repetir chamadas em restarts seguidos.
+pub fn iniciar(
+    srv: Arc<Srv>,
+    cfg: ConfigSyncBenchmarks,
+    mut parar: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    if !cfg.ligado {
+        util::registrar("benchmarks auto-sync: desligado");
+        return None;
+    }
+    let nucleo = srv.nucleo().cloned()?;
+    Some(tokio::spawn(async move {
+        let inicial = Duration::from_secs(cfg.atraso_inicial_s);
+        tokio::select! {
+            _ = tokio::time::sleep(inicial) => {}
+            _ = parar.changed() => return,
+        }
+        let ator = PessoaEquipe {
+            email: "sistema".to_owned(),
+            nome: "Sistema".to_owned(),
+            via: "auto".to_owned(),
+        };
+        loop {
+            if *parar.borrow() || srv.desligando.load(Ordering::SeqCst) {
+                break;
+            }
+            let jitter = if cfg.jitter_s > 0 {
+                sorteio() % cfg.jitter_s.saturating_add(1)
+            } else {
+                0
+            };
+            let ultimo = nucleo
+                .equipe
+                .ultimo_sync_benchmarks_kaggle_ms()
+                .await
+                .ok()
+                .flatten();
+            if let Some(espera) =
+                espera_ate_proximo_sync(ultimo, agora_ms(), cfg.intervalo_s, jitter)
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(espera) => {}
+                    _ = parar.changed() => break,
+                }
+                continue;
+            }
+            let espera = match buscar_e_sincronizar_benchmarks(&nucleo, &ator, agora_ms()).await {
+                Ok(res) => {
+                    util::registrar(&formatar_resumo_sync(&res));
+                    Duration::from_secs(cfg.intervalo_s.saturating_add(jitter))
+                }
+                Err(e) => {
+                    util::registrar(&format!("benchmarks auto-sync falhou: {}", e.mensagem));
+                    Duration::from_secs(
+                        cfg.intervalo_s.min(RECUO_ERRO_MAX_S).saturating_add(jitter),
+                    )
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(espera) => {}
+                _ = parar.changed() => break,
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes {
+    use super::*;
+    use nucleo_equipe::benchmarks::MudancaBenchmarkAuto;
+
+    fn cfg_de(pares: &[(&str, &str)]) -> ConfigSyncBenchmarks {
+        let m: HashMap<String, String> = pares
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        ConfigSyncBenchmarks::de_variaveis(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn config_env_respeita_padrao_desligar_e_pisos() {
+        assert_eq!(cfg_de(&[]), ConfigSyncBenchmarks::default());
+        assert!(!cfg_de(&[("ORQ_BENCHMARKS_SYNC", "0")]).ligado);
+        assert!(!cfg_de(&[("ORQ_BENCHMARKS_SYNC", "desligado")]).ligado);
+        assert!(cfg_de(&[("ORQ_BENCHMARKS_SYNC", "1")]).ligado);
+        let c = cfg_de(&[
+            ("ORQ_BENCHMARKS_SYNC_INTERVALO_S", "60"),
+            ("ORQ_BENCHMARKS_SYNC_JITTER_S", "99999"),
+            ("ORQ_BENCHMARKS_SYNC_ATRASO_INICIAL_S", "99999"),
+        ]);
+        assert_eq!(c.intervalo_s, 1_800, "piso de 30 min");
+        assert_eq!(c.jitter_s, 1_800, "jitter limitado ao intervalo");
+        assert_eq!(c.atraso_inicial_s, 1_800, "atraso limitado ao intervalo");
+    }
+
+    #[test]
+    fn espera_ate_proximo_sync_pula_quando_recente_e_dispara_quando_vencido() {
+        let agora = 1_800_000_000_000i64;
+        assert_eq!(espera_ate_proximo_sync(None, agora, 21_600, 30), None);
+        // 1 h atrás dentro de janela de 6 h -> espera 5 h + jitter
+        let uma_hora_atras = agora - 3_600 * 1_000;
+        assert_eq!(
+            espera_ate_proximo_sync(Some(uma_hora_atras), agora, 21_600, 45),
+            Some(Duration::from_secs(18_045))
+        );
+        // 7 h atrás -> venceu, roda já
+        let sete_horas_atras = agora - 7 * 3_600 * 1_000;
+        assert_eq!(
+            espera_ate_proximo_sync(Some(sete_horas_atras), agora, 21_600, 45),
+            None
+        );
+    }
+
+    #[test]
+    fn resumo_sync_mostra_trocas_automaticas() {
+        let r = ResultadoSincronizacaoCompleta {
+            boards_consultados: 17,
+            boards_com_sucesso: 17,
+            linhas_lidas_kaggle: 320,
+            modelos_aa_lidos: 0,
+            mapeados: 12,
+            propostas: 0,
+            aplicadas: 1,
+            mudancas: vec![MudancaBenchmarkAuto {
+                especialidade: "backend_sql".to_owned(),
+                de: "claude/opus".to_owned(),
+                para: "claude/fable".to_owned(),
+                motivo: "Claude Fable 5.2 passou Claude Opus 5.5.".to_owned(),
+            }],
+        };
+        let txt = formatar_resumo_sync(&r);
+        assert!(txt.contains("1 troca(s) automática(s)"));
+        assert!(txt.contains("backend_sql: claude/opus -> claude/fable"));
+    }
 }
