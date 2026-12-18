@@ -10,11 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_RESPONSE_BYTES,
   buscarModelosLyber,
   carregarYaml,
   converterModeloLyberParaDsh,
+  ehModeloZdrHosted,
   escreverAtomicoSeguro,
   mapearReasoningEfforts,
+  modeloSemSuporteATools,
   resolverPatchParaLancador,
   sincronizarModelosNoPatchYaml,
 } from './sync-lyber.mjs';
@@ -51,6 +54,7 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1040000,
     lyber: {
       ready: true,
+      offering: 'hosted',
       image_input: true,
       reasoning_effort_options: ['none', 'low', 'high', 'xhigh', 'max'],
       thinking_token_budget_max: 262144,
@@ -64,6 +68,7 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1048576,
     lyber: {
       ready: true,
+      offering: 'hosted',
       image_input: true,
       reasoning_effort_options: ['none', 'low', 'high', 'xhigh', 'max'],
       thinking_token_budget_max: 262144,
@@ -77,6 +82,7 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1048576,
     lyber: {
       ready: true,
+      offering: 'hosted',
       image_input: false,
       reasoning_effort_options: ['high'],
       max_output_tokens: 131072,
@@ -89,16 +95,18 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1048576,
     lyber: {
       ready: false,
+      offering: 'self_hosted',
       image_input: true,
       reasoning_effort_options: ['high'],
     },
   },
   {
     id: 'kimi-k31-pro-abliterated',
-    name: 'Kimi K3.1 Pro',
+    name: 'Kimi K31 Pro',
     context_length: 1048576,
     lyber: {
       ready: true,
+      offering: 'hosted',
       reasoning_effort_options: ['none', 'low', 'high', 'max'],
       max_output_tokens: 262144,
     },
@@ -109,6 +117,7 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1048576,
     lyber: {
       ready: true,
+      offering: 'self_hosted',
       image_input: true,
       video_input: true,
       reasoning_effort_options: ['none', 'low', 'high', 'xhigh'],
@@ -122,6 +131,7 @@ const FIXTURE_LYBER_CATALOG = [
     context_length: 1048576,
     lyber: {
       ready: true,
+      offering: 'hosted',
       image_input: true,
       reasoning_effort_options: ['none', 'low', 'high', 'max'],
       thinking_token_budget_max: 131072,
@@ -617,4 +627,182 @@ test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia t
     srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('revisão #104081: allowlist ZDR, rótulo (sem ZDR), sem raciocínio/tools, preservação de thinkingTokenBudgetField, cache corrompido, streaming 2 MiB e exit imediato', { skip: !YAML_MOD }, async () => {
+  // 1) Allowlist ZDR estrita (`offering === "hosted"`) + rótulo `(sem ZDR)` preservado/acrescentado
+  assert.equal(ehModeloZdrHosted({ id: 'novo-hosted', lyber: { offering: 'hosted' } }), true);
+  assert.equal(ehModeloZdrHosted({ id: 'novo-self', lyber: { offering: 'self_hosted' } }), false);
+  assert.equal(ehModeloZdrHosted({ id: 'novo-sem-offering', lyber: { ready: true } }), false);
+  assert.equal(ehModeloZdrHosted({ id: 'qwen4-35b-a3b-abliterated', lyber: { offering: 'hosted' } }), false);
+
+  const qwenConvertido = converterModeloLyberParaDsh(
+    { id: 'qwen4-35b-a3b-abliterated', name: 'Qwen4 35B', lyber: { ready: true, offering: 'self_hosted', reasoning_effort_options: ['none', 'low', 'high'] } },
+    { id: 'qwen4-35b-a3b-abliterated', name: 'Qwen4 35B A3B Abliterated', contextWindow: 1048576, maxTokens: 40000 },
+  );
+  assert.equal(qwenConvertido.name, 'Qwen4 35B A3B Abliterated (sem ZDR)');
+
+  // 2) Modelos novos sem ZDR ou sem suporte a tools ficam fora da auto-descoberta;
+  //    modelo sem raciocínio (só `none`) não recebe `{ high: 'high' }` fabricado
+  assert.equal(modeloSemSuporteATools({ id: 'sem-tools-a', capabilities: { tools: false } }), true);
+  assert.equal(modeloSemSuporteATools({ id: 'sem-tools-b', lyber: { tool_call: false } }), true);
+  assert.equal(modeloSemSuporteATools({ id: 'com-tools', lyber: { offering: 'hosted' } }), false);
+
+  const baseYaml = fs.readFileSync(BASE_PATCH_REPO, 'utf8');
+  const catalogoMisto = [
+    ...FIXTURE_LYBER_CATALOG,
+    {
+      id: 'novo-self-hosted-barato',
+      name: 'Novo Self Hosted',
+      context_length: 1048576,
+      lyber: { ready: true, offering: 'self_hosted', reasoning_effort_options: ['high'] },
+    },
+    {
+      id: 'novo-sem-offering',
+      name: 'Novo Sem Offering',
+      context_length: 1048576,
+      lyber: { ready: true, reasoning_effort_options: ['high'] },
+    },
+    {
+      id: 'novo-sem-tools',
+      name: 'Novo Sem Tools',
+      context_length: 1048576,
+      capabilities: { tools: false },
+      lyber: { ready: true, offering: 'hosted', reasoning_effort_options: ['high'] },
+    },
+    {
+      id: 'novo-sem-raciocinio',
+      name: 'Novo Direto',
+      context_length: 1048576,
+      lyber: { ready: true, offering: 'hosted', image_input: false, reasoning_effort_options: ['none'] },
+    },
+    {
+      id: 'novo-por-supported-params',
+      name: 'Novo Supported Params',
+      context_length: 1048576,
+      supported_parameters: ['max_tokens', 'thinking_token_budget'],
+      lyber: { ready: true, offering: 'hosted', reasoning_effort_options: ['none', 'high'] },
+    },
+  ];
+  const resMisto = sincronizarModelosNoPatchYaml(baseYaml, catalogoMisto, { yamlMod: YAML_MOD });
+  assert.deepEqual(resMisto.ignoradosSemZdr.sort(), ['novo-self-hosted-barato', 'novo-sem-offering']);
+  assert.deepEqual(resMisto.ignoradosSemTools, ['novo-sem-tools']);
+  assert.ok(resMisto.adicionados.includes('novo-sem-raciocinio'));
+  assert.ok(resMisto.adicionados.includes('novo-por-supported-params'));
+  assert.ok(!resMisto.adicionados.includes('novo-self-hosted-barato'));
+  assert.ok(!resMisto.adicionados.includes('novo-sem-offering'));
+  assert.ok(!resMisto.adicionados.includes('novo-sem-tools'));
+
+  const docMisto = YAML_MOD.parse(resMisto.yaml);
+  const modelosMisto = docMisto.find((i) => i.id === 'llm-pi-ai').config.providers.lyber.models;
+  const modSemRac = modelosMisto.find((m) => m.id === 'novo-sem-raciocinio');
+  assert.equal('reasoningEfforts' in modSemRac, false, 'não deve fabricar reasoningEfforts: { high: high }');
+  const modSupported = modelosMisto.find((m) => m.id === 'novo-por-supported-params');
+  assert.deepEqual(modSupported.compat, { thinkingTokenBudgetField: 'thinking_token_budget' });
+
+  // 3) Preserva `compat.thinkingTokenBudgetField` da base quando API omite, e remove só quando negado explicitamente (0 / false)
+  const existenteComBudget = {
+    id: 'deepseek-v4.1-flash-1214-abliterated',
+    name: 'DeepSeek 1214',
+    contextWindow: 1048576,
+    maxTokens: 40000,
+    compat: { thinkingTokenBudgetField: 'thinking_token_budget' },
+    reasoningEfforts: { off: null, high: 'high' },
+    input: ['text', 'image'],
+  };
+  const semCampoBudget = converterModeloLyberParaDsh(
+    { id: 'deepseek-v4.1-flash-1214-abliterated', lyber: { ready: true, offering: 'hosted', reasoning_effort_options: ['none', 'high'] } },
+    existenteComBudget,
+  );
+  assert.deepEqual(semCampoBudget.compat, { thinkingTokenBudgetField: 'thinking_token_budget' });
+  const comBudgetZero = converterModeloLyberParaDsh(
+    { id: 'deepseek-v4.1-flash-1214-abliterated', lyber: { ready: true, offering: 'hosted', thinking_token_budget_max: 0, reasoning_effort_options: ['none', 'high'] } },
+    existenteComBudget,
+  );
+  assert.equal(comBudgetZero.compat, undefined);
+
+  // 4) Limite de 2 MiB em streaming via resp.body.getReader() cancela antes de acumular tudo em memória
+  let leituras = 0;
+  let cancelado = false;
+  const chunk512k = new Uint8Array(512 * 1024);
+  await assert.rejects(
+    () => buscarModelosLyber({
+      apiKey: 'lyber_stream_test_1234',
+      origem: 'models',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                leituras += 1;
+                return { done: false, value: chunk512k };
+              },
+              async cancel() { cancelado = true; },
+              releaseLock() {},
+            };
+          },
+        },
+      }),
+    }),
+    new RegExp(`excede o teto de ${MAX_RESPONSE_BYTES}`),
+  );
+  assert.equal(cancelado, true);
+  assert.equal(leituras, 5, 'deve abortar assim que ultrapassa 2 MiB (5 x 512 KiB)');
+
+  // 5) Cache regular corrompido (YAML quebrado) não trava na base: busca na rede e sobrescreve atomicamente
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corppane-dsh-corrupt-'));
+  try {
+    const basePatch = path.join(dir, 'lyber.patch.yml');
+    const dshHome = path.join(dir, 'perfil');
+    const cacheDir = path.join(dshHome, 'cache');
+    const cacheFile = path.join(cacheDir, 'lyber.patch.yml');
+    fs.copyFileSync(BASE_PATCH_REPO, basePatch);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cacheFile, ':::yaml_corrompido::: [[[\n', { mode: 0o600 });
+
+    const rRecup = await resolverPatchParaLancador({
+      basePatch,
+      dshHome,
+      apiKey: 'lyber_chave_recup_987654',
+      yamlMod: YAML_MOD,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ object: 'list', data: FIXTURE_LYBER_CATALOG }),
+      }),
+    });
+    assert.equal(rRecup.origem, 'sincronizado');
+    assert.equal(rRecup.patchPath, cacheFile);
+    assert.match(fs.readFileSync(cacheFile, 'utf8'), /deepseek-v5-abliterated/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 6) Timeout real rápido no AbortController + saída imediata após flush no --resolver
+  const srvPendurado = http.createServer(() => {
+    // Nunca responde para provar cancelamento rápido pelo timeoutMs
+  });
+  await new Promise((resolve) => srvPendurado.listen(0, '127.0.0.1', resolve));
+  const { port } = srvPendurado.address();
+  try {
+    const tInicio = Date.now();
+    await assert.rejects(
+      () => buscarModelosLyber({
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'lyber_timeout_1234',
+        origem: 'models',
+        timeoutMs: 250,
+        permitirHttpLocal: true,
+      }),
+      /timeout após 250 ms|aborted/i,
+    );
+    const duracaoMs = Date.now() - tInicio;
+    assert.ok(duracaoMs < 2000, `timeout demorou demais: ${duracaoMs} ms`);
+  } finally {
+    srvPendurado.close();
+  }
+  const syncSrc = fs.readFileSync(SYNC_REPO, 'utf8');
+  assert.match(syncSrc, /process\.stdout\.write\(`\$\{res\.patchPath\}\\n`, \(\) => process\.exit\(0\)\)/);
 });

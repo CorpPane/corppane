@@ -92,7 +92,7 @@
             input:
               - text
           - id: qwen4-35b-a3b-abliterated
-            name: Qwen4 35B A3B Abliterated
+            name: Qwen4 35B A3B Abliterated (sem ZDR)
             contextWindow: 1048576
             maxTokens: 40000
             reasoningEfforts:

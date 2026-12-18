@@ -189,11 +189,17 @@ fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis()
         "thinkingTokenBudgetField deve aparecer apenas em deepseek 1214, cyberseek 1214 e legado 1017"
     );
 
+    assert!(
+        patch.contains("name: Qwen4 35B A3B Abliterated (sem ZDR)"),
+        "qwen4-35b-a3b-abliterated deve indicar (sem ZDR) no nome"
+    );
+
     // O lançador chama sync-lyber.mjs de forma fail-open e protege contra symlinks.
     assert!(lancador.contains("sync-lyber.mjs"));
     assert!(lancador.contains("--resolver"));
     assert!(lancador.contains("[ ! -L \"$RESOLVIDO\" ]"));
     assert!(sync.contains("O_EXCL"));
     assert!(sync.contains("redirect: 'manual'"));
+    assert!(sync.contains("process.exit(0)"));
     Ok(())
 }

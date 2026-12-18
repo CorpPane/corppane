@@ -18,9 +18,11 @@
 // - Nunca toca em `.credentials.yaml`, nunca grava nem loga `LYBER_API_KEY` e nunca polui `stdout`
 //   no modo `--resolver` (imprime só o caminho do patch resolvido; avisos vão para `stderr`).
 //
-// Uso manual (dry-run por padrão, só grava com `--aplicar`):
+// Uso manual (dry-run por padrão, só grava com `--aplicar`; rode SEMPRE como o usuário dono
+// do serviço/perfil, ex. `sudo -u corppane-no-prod ...`, nunca como `root`):
 //   node dados/adaptadores/dsh/sync-lyber.mjs --base dados/adaptadores/dsh/lyber.patch.yml --origem catalog
-//   node dados/adaptadores/dsh/sync-lyber.mjs --base /opt/corppane/adaptadores/dsh-0.3.0-rc.4/lyber.patch.yml \
+//   sudo -u corppane-no-prod node /opt/corppane/adaptadores/dsh-0.3.0-rc.4/sync-lyber.mjs \
+//     --base /opt/corppane/adaptadores/dsh-0.3.0-rc.4/lyber.patch.yml \
 //     --destino "$DSH_HOME/cache/lyber.patch.yml" --aplicar
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -156,7 +158,29 @@ export async function buscarModelosLyber({
       throw new Error(`HTTP ${resp.status} em ${endpoint}`);
     }
     let payload;
-    if (typeof resp.text === 'function') {
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const buf = value instanceof Uint8Array ? value : Buffer.from(value);
+          total += buf.byteLength;
+          if (total > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Resposta excede o teto de ${MAX_RESPONSE_BYTES} bytes.`);
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      const texto = Buffer.concat(chunks, total).toString('utf8');
+      payload = JSON.parse(texto);
+    } else if (typeof resp.text === 'function') {
       const texto = await resp.text();
       if (Buffer.byteLength(texto, 'utf8') > MAX_RESPONSE_BYTES) {
         throw new Error(`Resposta excede o teto de ${MAX_RESPONSE_BYTES} bytes.`);
@@ -165,7 +189,7 @@ export async function buscarModelosLyber({
     } else if (typeof resp.json === 'function') {
       payload = await resp.json();
     } else {
-      throw new Error('Resposta HTTP sem método text()/json().');
+      throw new Error('Resposta HTTP sem método body.getReader()/text()/json().');
     }
     if (!payload || !Array.isArray(payload.data)) {
       throw new Error(`Resposta inesperada de ${endpoint}: esperado campo array "data".`);
@@ -213,6 +237,55 @@ function resolverMaxTokensSeguro(entry, existente, contextWindow) {
   return escolhido;
 }
 
+export function ehModeloZdrHosted(entry) {
+  const id = typeof entry?.id === 'string' ? entry.id.trim().toLowerCase() : '';
+  const offering = String(entry?.lyber?.offering || '').trim().toLowerCase();
+  return offering === 'hosted' && id !== 'qwen4-35b-a3b-abliterated';
+}
+
+export function modeloSemSuporteATools(entry) {
+  const ly = entry?.lyber && typeof entry.lyber === 'object' ? entry.lyber : {};
+  const lyCaps = ly.capabilities && typeof ly.capabilities === 'object' ? ly.capabilities : {};
+  const caps = entry?.capabilities && typeof entry.capabilities === 'object' ? entry.capabilities : {};
+  return (
+    lyCaps.tools === false
+    || lyCaps.tool_use === false
+    || lyCaps.tool_call === false
+    || ly.tools === false
+    || ly.tool_use === false
+    || ly.tool_call === false
+    || caps.tools === false
+    || caps.tool_use === false
+    || caps.tool_call === false
+    || entry?.tools === false
+    || entry?.tool_use === false
+    || entry?.tool_call === false
+  );
+}
+
+function sinalSuporteThinkingBudget(entry) {
+  const ly = entry?.lyber && typeof entry.lyber === 'object' ? entry.lyber : {};
+  if (Number.isInteger(ly.thinking_token_budget_max)) {
+    return ly.thinking_token_budget_max > 0;
+  }
+  if (
+    ly.thinking_token_budget_max === false
+    || ly.supports_thinking_token_budget === false
+    || ly.capabilities?.thinking_token_budget === false
+    || entry?.capabilities?.thinking_token_budget === false
+  ) {
+    return false;
+  }
+  const paramsList = [
+    ...(Array.isArray(entry?.supported_parameters) ? entry.supported_parameters : []),
+    ...(Array.isArray(ly.supported_parameters) ? ly.supported_parameters : []),
+  ];
+  if (paramsList.some((p) => String(p || '').trim() === 'thinking_token_budget')) {
+    return true;
+  }
+  return null;
+}
+
 export function converterModeloLyberParaDsh(entry, existente = null, { api = 'openai-completions' } = {}) {
   if (!entry || typeof entry !== 'object') return null;
   const id = typeof entry.id === 'string' ? entry.id.trim() : '';
@@ -222,7 +295,10 @@ export function converterModeloLyberParaDsh(entry, existente = null, { api = 'op
   const nomeApi = (typeof ly?.presentation?.display_name === 'string' && ly.presentation.display_name.trim())
     || (typeof entry.name === 'string' && entry.name.trim())
     || '';
-  const name = (typeof existente?.name === 'string' && existente.name.trim()) || nomeApi || id;
+  let name = (typeof existente?.name === 'string' && existente.name.trim()) || nomeApi || id;
+  if (!ehModeloZdrHosted(entry) && !/\(sem zdr\)/i.test(name)) {
+    name = `${name} (sem ZDR)`;
+  }
 
   const ctxApi = Number.isInteger(entry.context_length) && entry.context_length > 0 ? entry.context_length : null;
   const ctxExist = Number.isInteger(existente?.contextWindow) && existente.contextWindow > 0 ? existente.contextWindow : null;
@@ -238,14 +314,26 @@ export function converterModeloLyberParaDsh(entry, existente = null, { api = 'op
     input = (existTemImg || MODELOS_VISAO_COMPROVADA.includes(id)) ? ['text', 'image'] : ['text'];
   }
 
-  const effortsApi = mapearReasoningEfforts(ly.reasoning_effort_options);
+  // Não fabricar `{ high: 'high' }` quando a API anuncia modelo sem raciocínio (só `none`/vazio
+  // ou `reasoning === false`); omitir `reasoningEfforts` faz `dsh-llm-pi-ai` resolver `reasoning: false`.
+  const semRaciocinioExplicito = ly.reasoning === false || ly.supports_reasoning === false;
+  const temOpcoesEsforco = Array.isArray(ly.reasoning_effort_options);
+  const effortsApi = temOpcoesEsforco ? mapearReasoningEfforts(ly.reasoning_effort_options) : null;
   const effortsExist = existente?.reasoningEfforts && typeof existente.reasoningEfforts === 'object' && !Array.isArray(existente.reasoningEfforts)
     ? { ...existente.reasoningEfforts }
     : null;
-  const reasoningEfforts = effortsApi ?? effortsExist ?? { high: 'high' };
+  let reasoningEfforts;
+  if (semRaciocinioExplicito) {
+    reasoningEfforts = undefined;
+  } else if (temOpcoesEsforco) {
+    reasoningEfforts = effortsApi ?? undefined;
+  } else {
+    reasoningEfforts = effortsExist ?? undefined;
+  }
 
   const base = existente && typeof existente === 'object' ? { ...existente } : {};
   delete base.compat;
+  delete base.reasoningEfforts;
 
   // Em `openai-completions`, a medição do OpenCode/CorpPane mostrou que `max_tokens` explícito
   // (40000) evita resposta vazia sob raciocínio longo; em `openai-responses` omitimos `maxTokens`.
@@ -255,18 +343,19 @@ export function converterModeloLyberParaDsh(entry, existente = null, { api = 'op
     delete base.maxTokens;
   }
 
-  // `thinkingTokenBudgetField` só vai no compat do modelo quando o modelo anuncia
-  // `thinking_token_budget_max > 0` na Lyber (DeepSeek 1214, CyberSeek 1214 e legado 1017).
-  const suportaThinkingBudget = ehCompletions
-    && Number.isInteger(ly.thinking_token_budget_max)
-    && ly.thinking_token_budget_max > 0;
+  // `thinkingTokenBudgetField`: adiciona quando a API anuncia suporte (`thinking_token_budget_max > 0`
+  // ou `supported_parameters` contém `thinking_token_budget`), remove só quando negado explicitamente
+  // (`0` ou `false`), e preserva da base quando o campo vier ausente.
+  const sinalBudget = ehCompletions ? sinalSuporteThinkingBudget(entry) : false;
   const compatExist = existente?.compat && typeof existente.compat === 'object' && !Array.isArray(existente.compat)
     ? { ...existente.compat }
     : {};
   if (ehCompletions) {
-    if (suportaThinkingBudget) {
+    if (sinalBudget === true) {
       compatExist.thinkingTokenBudgetField = 'thinking_token_budget';
-    } else {
+    } else if (sinalBudget === false) {
+      delete compatExist.thinkingTokenBudgetField;
+    } else if (existente === null) {
       delete compatExist.thinkingTokenBudgetField;
     }
   }
@@ -283,7 +372,9 @@ export function converterModeloLyberParaDsh(entry, existente = null, { api = 'op
   if (Object.keys(compatExist).length > 0) {
     out.compat = compatExist;
   }
-  out.reasoningEfforts = reasoningEfforts;
+  if (reasoningEfforts !== undefined) {
+    out.reasoningEfforts = reasoningEfforts;
+  }
   out.input = input;
   return out;
 }
@@ -374,6 +465,7 @@ export function sincronizarModelosNoPatchYaml(
   {
     yamlMod,
     incluirIndisponiveis = false,
+    incluirSemZdr = false,
     podarAposentados = false,
   } = {},
 ) {
@@ -392,6 +484,8 @@ export function sincronizarModelosNoPatchYaml(
       atualizados: [],
       mantidos: [],
       ignoradosIndisponiveis: [],
+      ignoradosSemZdr: [],
+      ignoradosSemTools: [],
       aposentados: [],
       removidos: [],
       preservadosEmUso: [],
@@ -403,6 +497,8 @@ export function sincronizarModelosNoPatchYaml(
 
   const elegiveis = [];
   const ignoradosIndisponiveis = [];
+  const ignoradosSemZdr = new Set();
+  const ignoradosSemTools = new Set();
   const vistosRemoto = new Set();
   for (const entry of Array.isArray(modelosBrutos) ? modelosBrutos : []) {
     const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
@@ -499,6 +595,16 @@ export function sincronizarModelosNoPatchYaml(
     for (const entry of elegiveis) {
       const id = entry.id.trim();
       if (existentesPorId.has(id)) continue;
+      // Alinhado com benchmarks.rs (#1980): modelos novos sem `offering == "hosted"` (sem ZDR)
+      // não entram automaticamente; modelos novos sem suporte a tools ficam fora do `dsh`.
+      if (!incluirSemZdr && !ehModeloZdrHosted(entry)) {
+        ignoradosSemZdr.add(id);
+        continue;
+      }
+      if (modeloSemSuporteATools(entry)) {
+        ignoradosSemTools.add(id);
+        continue;
+      }
       const convertido = converterModeloLyberParaDsh(entry, null, { api });
       if (!convertido) continue;
       proximos.push(convertido);
@@ -517,6 +623,8 @@ export function sincronizarModelosNoPatchYaml(
       atualizados: [],
       mantidos: [],
       ignoradosIndisponiveis,
+      ignoradosSemZdr: [...ignoradosSemZdr],
+      ignoradosSemTools: [...ignoradosSemTools],
       aposentados: [],
       removidos: [],
       preservadosEmUso: [],
@@ -533,6 +641,8 @@ export function sincronizarModelosNoPatchYaml(
     atualizados: [...atualizados],
     mantidos: [...mantidos],
     ignoradosIndisponiveis,
+    ignoradosSemZdr: [...ignoradosSemZdr],
+    ignoradosSemTools: [...ignoradosSemTools],
     aposentados: [...aposentados],
     removidos: [...removidos],
     preservadosEmUso: [...preservadosEmUso],
@@ -695,31 +805,42 @@ export async function resolverPatchParaLancador({
 
   let cacheTextoExistente = null;
   let cacheValidoMesmaBase = false;
+  let stCache = null;
   try {
-    const stCache = lstatSync(cacheFile);
-    if (stCache.isSymbolicLink() || !stCache.isFile()) {
-      return fallback('cache_inseguro', { erro: `Recusado: cache não é arquivo regular (${cacheFile}).` });
-    }
-    cacheTextoExistente = readFileSync(cacheFile, 'utf8');
-    const meta = lerCabecalhoCache(cacheTextoExistente);
-    if (meta && meta.baseSha256 === baseSha256) {
-      const parsed = yaml.parse(cacheTextoExistente);
-      if (Array.isArray(parsed)) {
-        cacheValidoMesmaBase = true;
-        const idadeMs = nowMs - meta.syncedAt;
-        if (idadeMs >= 0 && idadeMs < ttlS * 1000) {
-          return {
-            patchPath: cacheFile,
-            origem: 'cache_fresco',
-            atualizado: false,
-            motivo: 'ttl_valido',
-          };
-        }
-      }
-    }
+    stCache = lstatSync(cacheFile);
   } catch (err) {
     if (err?.code !== 'ENOENT') {
       return fallback('erro_ler_cache', { erro: sanitizarErroSemChave(err?.message || err, chaveLimpa) });
+    }
+  }
+  if (stCache) {
+    // Recusa dura apenas para symlink ou arquivo não-regular; se for arquivo regular com conteúdo
+    // corrompido ou ilegível, seguimos para a busca na rede para sobrescrevê-lo atomicamente.
+    if (stCache.isSymbolicLink() || !stCache.isFile()) {
+      return fallback('cache_inseguro', { erro: `Recusado: cache não é arquivo regular (${cacheFile}).` });
+    }
+    try {
+      cacheTextoExistente = readFileSync(cacheFile, 'utf8');
+      const meta = lerCabecalhoCache(cacheTextoExistente);
+      if (meta && meta.baseSha256 === baseSha256) {
+        const parsed = yaml.parse(cacheTextoExistente);
+        if (Array.isArray(parsed)) {
+          cacheValidoMesmaBase = true;
+          const idadeMs = nowMs - meta.syncedAt;
+          if (idadeMs >= 0 && idadeMs < ttlS * 1000) {
+            return {
+              patchPath: cacheFile,
+              origem: 'cache_fresco',
+              atualizado: false,
+              motivo: 'ttl_valido',
+            };
+          }
+        }
+      }
+    } catch {
+      // Cache corrompido ou ilegível: ignora e regenera a partir da rede.
+      cacheTextoExistente = null;
+      cacheValidoMesmaBase = false;
     }
   }
 
@@ -755,6 +876,8 @@ export async function resolverPatchParaLancador({
       adicionados: res.adicionados,
       atualizados: res.atualizados,
       ignoradosIndisponiveis: res.ignoradosIndisponiveis,
+      ignoradosSemZdr: res.ignoradosSemZdr,
+      ignoradosSemTools: res.ignoradosSemTools,
     };
   } catch (err) {
     const erro = sanitizarErroSemChave(err?.message || err, chaveLimpa);
@@ -782,6 +905,7 @@ function parseArgs(argv) {
   let baseUrl = DEFAULT_LYBER_BASE_URL;
   let modelosJson = null;
   let incluirIndisponiveis = false;
+  let incluirSemZdr = false;
   let podarAposentados = false;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let ttlS = DEFAULT_TTL_S;
@@ -793,6 +917,7 @@ function parseArgs(argv) {
     else if (a === '--aplicar') aplicar = true;
     else if (a === '--dry-run') aplicar = false;
     else if (a === '--incluir-indisponiveis') incluirIndisponiveis = true;
+    else if (a === '--incluir-sem-zdr') incluirSemZdr = true;
     else if (a === '--podar-aposentados') podarAposentados = true;
     else if (a === '--permitir-http-local') permitirHttpLocal = true;
     else if (a === '--base' && argv[i + 1]) basePatch = argv[++i];
@@ -818,6 +943,7 @@ function parseArgs(argv) {
     baseUrl,
     modelosJson,
     incluirIndisponiveis,
+    incluirSemZdr,
     podarAposentados,
     timeoutMs,
     ttlS,
@@ -850,7 +976,9 @@ if (ehPrincipal) {
     if (res.erro) {
       console.error(`[dsh-lyber-sync] aviso (${res.motivo}): ${res.erro}`);
     }
-    process.stdout.write(`${res.patchPath}\n`);
+    // Encerra imediatamente após o flush para não prender o lançador `dsh` por sockets
+    // pendentes após cancelamento do AbortController (timeout real de ~3 s).
+    process.stdout.write(`${res.patchPath}\n`, () => process.exit(0));
   } else {
     const yamlMod = carregarYaml(opts.dshPkg || localizarPacoteDsh(opts.basePatch));
     const baseTexto = readFileSync(opts.basePatch, 'utf8');
@@ -878,6 +1006,7 @@ if (ehPrincipal) {
     const resSync = sincronizarModelosNoPatchYaml(baseTexto, modelosBrutos, {
       yamlMod,
       incluirIndisponiveis: opts.incluirIndisponiveis,
+      incluirSemZdr: opts.incluirSemZdr,
       podarAposentados: opts.podarAposentados,
     });
     for (const aviso of resSync.avisos) {
@@ -909,6 +1038,8 @@ if (ehPrincipal) {
       atualizados: resSync.atualizados,
       mantidos: resSync.mantidos,
       ignoradosIndisponiveis: resSync.ignoradosIndisponiveis,
+      ignoradosSemZdr: resSync.ignoradosSemZdr,
+      ignoradosSemTools: resSync.ignoradosSemTools,
       aposentados: resSync.aposentados,
       removidos: resSync.removidos,
       preservadosEmUso: resSync.preservadosEmUso,
