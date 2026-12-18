@@ -1,6 +1,59 @@
 /* Subir N3-B (W-61): projetos, verificações, etapas em <progress>, latência e política. */
 .n3b-proj { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .n3b-proj-cab h2 { flex: 0 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.n3b-startup-barra { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.n3b-startup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1px solid var(--linha);
+  border-radius: 999px;
+  background: var(--painel);
+  color: var(--texto);
+  font: inherit;
+  font-size: var(--t-apoio);
+  cursor: pointer;
+}
+.n3b-startup-chip:hover { background: var(--realce); }
+.n3b-startup-chip[aria-pressed="true"] {
+  background: var(--realce);
+  border-color: var(--marca);
+  color: var(--marca-texto);
+  font-weight: 600;
+}
+.n3b-startup {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--linha);
+  min-width: 0;
+}
+.n3b-startup:first-of-type { border-top: 0; padding-top: 0; }
+.n3b-startup-cab h2 { flex: 0 1 auto; min-width: 0; margin: 0; font-size: var(--t-h2); overflow-wrap: anywhere; }
+.n3b-startup .n3b-proj-cab h2 { font-size: var(--t-corpo); color: var(--apagado); }
+.n3b-startups-politica-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.n3b-startups-politica-lista > li {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--linha);
+  min-width: 0;
+}
+.n3b-startups-politica-lista > li:first-child { padding-top: 0; border-top: 0; }
+.n3b-startup-pol-cab { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.n3b-startup-repos { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: var(--t-apoio); color: var(--apagado); min-width: 0; }
+.n3b-startup-selo { flex: none; }
 .n3b-entrega .orq-card-cab { flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
 .n3b-delta .ok { color: var(--ok-texto, var(--ok)); }
 .n3b-delta .erro { color: var(--erro-texto); }
@@ -47,6 +100,7 @@
   .n3b-sem-decl .acoes { flex-wrap: wrap; gap: 8px; }
 }
 @media (max-width: 768px), (pointer: coarse) {
+  .n3b-startup-chip { min-height: 36px; }
   .n3b-sem-decl button.n3b-link-conv,
   .n3b-sem-decl .n3b-link-conv,
   .n3b-entrega .acoes .botao,

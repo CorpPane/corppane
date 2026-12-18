@@ -199,6 +199,84 @@ describe('Subir N3-B (W-61)', () => {
     assert.match(raiz.textContent, /Uma subida por projeto por vez/);
     raiz.remove();
   });
+
+  test('Subir: organiza entregas, lotes, No ar e Como sobe por startup e filtra ao clicar', async () => {
+    const S = await import(js('lazy/n3b-subir.js'));
+    const bruto = {
+      startups: [
+        { id: 3, slug: 'nota-do-afiliado', nome: 'Nota / notas.dev', area_trabalho: 'trabalho', cwd_padrao: '/var/areas/trabalho/produtos/nota-do-afiliado', repos: '["produtos/nota-do-afiliado","produtos/calcula-impostos"]', regras: 'Testar emissor antes.', subida_auto: 1, ativa: 1 },
+        { id: 4, slug: 'historico-precos', nome: 'Histórico de Preços', area_trabalho: 'trabalho', repos: ['produtos/historico-precos', 'produtos/feed-ofertas'], regras: 'Zero SQL cru.', subida_auto: true, ativa: true },
+        { id: 7, slug: 'so-infra', nome: 'SO & Infraestrutura', area_trabalho: 'trabalho', cwd_padrao: '/var/areas/trabalho', repos: ['painel', 'apps/orquestrador', 'agentes'], subida_auto: false, ativa: true },
+        { id: 9, slug: 'inativa', nome: 'Desativada', area_trabalho: 'trabalho', repos: ['produtos/nao-entra'], ativa: 0 },
+      ],
+    };
+    const startups = S.normalizarStartups(bruto, 'trabalho');
+    assert.deepEqual(startups.map((s) => s.slug), ['nota-do-afiliado', 'historico-precos', 'so-infra']);
+    assert.deepEqual(startups[0].repos, ['produtos/nota-do-afiliado', 'produtos/calcula-impostos']);
+    assert.equal(S.resolverStartup({ produto: 'nota-do-afiliado' }, startups).slug, 'nota-do-afiliado');
+    assert.equal(S.resolverStartup({ produto: 'calcula-impostos', repo: 'OrgTeste/calcula-impostos' }, startups).slug, 'nota-do-afiliado');
+    assert.equal(S.resolverStartup({ produto: 'historico-precos', repo: 'OrgTeste/grupo-historico-precos' }, startups).slug, 'historico-precos');
+    assert.equal(S.resolverStartup({ produto: 'orquestrador-desktop' }, startups).slug, 'so-infra');
+    assert.equal(S.resolverStartup({ produto: 'so' }, startups).slug, 'so-infra');
+    assert.equal(S.resolverStartup({ produto: 'projeto-avulso' }, startups).slug, '_outros');
+
+    const entregas = [
+      { id: 10, estado: 'pronta', produto: 'nota-do-afiliado', branch: 'fix/nota', sha: 'aaaaaaaaaaaa' },
+      { id: 11, estado: 'pronta', produto: 'calcula-impostos', branch: 'feat/calc', sha: 'bbbbbbbbbbbb' },
+      { id: 12, estado: 'pronta', produto: 'orquestrador-desktop', branch: 'fix/so', sha: 'cccccccccccc' },
+      { id: 13, estado: 'no_ar', produto: 'historico-precos', repo: 'OrgTeste/grupo-historico-precos', sha: 'dddddddddddd', fim_em: 200 },
+      { id: 14, estado: 'no_ar', produto: 'calcula-impostos', sha: 'eeeeeeeeeeee', fim_em: 100 },
+    ];
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/equipe': bruto,
+      'GET /api/v1/subir/politica': { modo_automatico: 'desligada', revisao_cruzada: 'sempre', etag: 'e1' },
+      'GET /api/v1/subir/sem-declaracao': { itens: [{ conversa_id: 99, titulo: 'Ajuste no calcula-impostos', pedido: 'subir' }] },
+    });
+    E.estado.orqEstado = { entregas };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+
+    const barra = raiz.querySelector('.n3b-startup-barra');
+    assert.ok(barra, 'barra de filtro por startup deve aparecer');
+    assert.deepEqual(
+      raiz.querySelectorAll('section.n3b-startup').map((s) => s.getAttribute('data-startup')),
+      ['nota-do-afiliado', 'so-infra'],
+    );
+    assert.deepEqual(
+      raiz.querySelector('section.n3b-startup[data-startup="nota-do-afiliado"]').querySelectorAll('section.n3b-proj').map((p) => p.getAttribute('data-projeto')),
+      ['calcula-impostos', 'nota-do-afiliado'],
+    );
+    assert.equal(raiz.querySelector('article[data-sem-declaracao="99"]')?.querySelector('.n3b-startup-selo')?.textContent, 'Nota / notas.dev');
+
+    // Filtra para SO & Infraestrutura
+    barra.querySelector('button[data-filtro-startup="so-infra"]').dispatch('click');
+    await assentar();
+    assert.deepEqual(
+      raiz.querySelectorAll('section.n3b-startup').map((s) => s.getAttribute('data-startup')),
+      ['so-infra'],
+    );
+    assert.equal(raiz.querySelectorAll('article[data-sem-declaracao]').length, 0, 'sem declaracao do nota fica oculta no filtro do so-infra');
+
+    // Volta para Todas e testa No ar agrupado por startup
+    raiz.querySelector('.n3b-startup-barra').querySelector('button[data-filtro-startup=""]').dispatch('click');
+    vs.definirSubvista('no-ar');
+    await assentar();
+    assert.deepEqual(
+      raiz.querySelectorAll('section.n3b-startup').map((s) => s.getAttribute('data-startup')),
+      ['historico-precos', 'nota-do-afiliado'],
+    );
+
+    // Como sobe mostra resumo Por startup
+    vs.definirSubvista('como-sobe');
+    await assentar();
+    assert.match(raiz.textContent, /Por startup/);
+    assert.equal(raiz.querySelectorAll('[data-startup-politica]').length, 3);
+    raiz.remove();
+  });
 });
 
 describe('Arquivos N3-B (W-54..W-56)', () => {

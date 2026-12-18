@@ -75,6 +75,9 @@ export class VistaSubir {
     this.fiscal = null;
     this.fiscalSituacao = 'inicial';
     this.fiscalErro = null;
+    this.startups = [];
+    this.startupsSit = 'inicial';
+    this.startupFiltro = '';
     this.corpo = h('div.lista');
     this.abas = new Map();
 
@@ -121,6 +124,9 @@ export class VistaSubir {
     this.fiscal = null;
     this.fiscalSituacao = 'inicial';
     this.fiscalErro = null;
+    this.startups = [];
+    this.startupsSit = 'inicial';
+    this.startupFiltro = '';
   }
 
   definirSubvista(id) {
@@ -150,8 +156,27 @@ export class VistaSubir {
       if (e && e.name === 'AbortError') return;
       if (ehIndisponivel(e)) estado.orqDisponivel = false;
     }
-    await this.carregarFiscal();
+    await Promise.all([this.carregarFiscal(), this.carregarStartups()]);
     this.render();
+  }
+
+  async carregarStartups() {
+    if (!logado()) return;
+    const area = estado.areaAtiva;
+    const ger = estado.geracaoArea;
+    this.startupsSit = 'carregando';
+    try {
+      const { dados } = await api.orqEquipe(sinalAreaAtual());
+      if (!aindaValido(ger, area)) return;
+      this.startups = N3.normalizarStartups(dados, area);
+      this.startupsSit = 'ok';
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (!aindaValido(ger, area)) return;
+      this.startups = [];
+      this.startupsSit = 'ok';
+    }
+    if (this.startups.length && vistaVisivel(this.raiz)) this.render();
   }
 
   async carregarFiscal() {
@@ -334,51 +359,119 @@ export class VistaSubir {
       limpar(this.corpo);
       return;
     }
+    if (this.startupsSit === 'inicial') this.carregarStartups();
     if (this.subvista === 'subindo' && this.fiscalSituacao === 'inicial') this.carregarFiscal();
     const { esperando, subindo, lotes, noAr } = this.extrairDados();
     for (const [id, n] of [['esperando', esperando.length], ['subindo', subindo.length]]) {
       const b = this.abas.get(id);
       if (b) limpar(b, SUBVISTAS.find((x) => x[0] === id)[1], n ? h('span.contador', String(n)) : null);
     }
+
+    const startups = this.startups || [];
+    const temStartups = startups.length > 0;
+    const slugItem = (e) => (N3.resolverStartup(e, startups) || N3.STARTUP_OUTROS).slug;
+    const contar = (lista) => {
+      const m = new Map();
+      for (const it of lista) {
+        const sl = slugItem(it);
+        m.set(sl, (m.get(sl) || 0) + 1);
+      }
+      return m;
+    };
+    const contagens = this.subvista === 'esperando' ? contar(esperando)
+      : this.subvista === 'subindo' ? contar(subindo)
+        : this.subvista === 'no-ar' ? contar(noAr)
+          : new Map();
+    const totalFiltro = this.subvista === 'esperando' ? esperando.length
+      : this.subvista === 'subindo' ? subindo.length
+        : this.subvista === 'no-ar' ? noAr.length : 0;
+
+    if (this.startupFiltro && (!temStartups
+      || (this.startupFiltro === '_outros' ? !contagens.get('_outros') : !startups.some((s) => s.slug === this.startupFiltro)))) {
+      this.startupFiltro = '';
+    }
+    const filtroBar = temStartups
+      ? N3.barraFiltroStartups(startups, contagens, totalFiltro, this.startupFiltro, (slug) => {
+        this.startupFiltro = this.startupFiltro === slug ? '' : slug;
+        this.render();
+      })
+      : null;
+
     if (this.subvista === 'esperando') {
       const pol = this.n3b && this.n3b.politica;
-      const partes = [N3.faixaPolitica(pol)];
-      if (!esperando.length) {
-        partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
+      const esperandoFilt = (temStartups && this.startupFiltro)
+        ? esperando.filter((e) => slugItem(e) === this.startupFiltro)
+        : esperando;
+      const partes = [filtroBar, N3.faixaPolitica(pol)];
+      if (!esperandoFilt.length) {
+        partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', this.startupFiltro ? 'Nenhuma entrega esperando nesta startup.' : 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
+      } else if (temStartups) {
+        for (const gs of N3.agruparPorStartup(esperandoFilt, subindo, startups)) {
+          partes.push(h('section.n3b-startup', { 'data-startup': gs.slug },
+            N3.cabecalhoStartup(gs),
+            ...gs.projetos.map((gp) => h('section.n3b-proj', { 'data-projeto': gp.projeto },
+              N3.cabecalhoProjeto(gp),
+              ...gp.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: gp.emCurso }))))));
+        }
       } else {
-        for (const g of N3.agruparPorProjeto(esperando, subindo)) {
+        for (const g of N3.agruparPorProjeto(esperandoFilt, subindo)) {
           partes.push(h('section.n3b-proj', { 'data-projeto': g.projeto },
             N3.cabecalhoProjeto(g),
             ...g.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: g.emCurso }))));
         }
       }
-      partes.push(N3.blocoSemDeclaracao(this));
+      partes.push(N3.blocoSemDeclaracao(this, { startups, startupFiltro: this.startupFiltro }));
       limpar(this.corpo, ...partes);
       return;
     }
 
     if (this.subvista === 'subindo') {
-      const partes = [this.blocoFiscal()];
-      if (!lotes.length) {
-        partes.push(estadoVazio('lotes-vazio', 'Nenhum lote em subida', 'Quando você aprovar entregas em Esperando, o lote aparece aqui com o estado do Fiscal.'));
+      const lotesFilt = (temStartups && this.startupFiltro)
+        ? lotes.filter((l) => (l.entregas || []).some((e) => slugItem(e) === this.startupFiltro))
+        : lotes;
+      const partes = [filtroBar, this.blocoFiscal()];
+      if (!lotesFilt.length) {
+        partes.push(estadoVazio('lotes-vazio', 'Nenhum lote em subida', this.startupFiltro ? 'Nenhum lote em subida nesta startup.' : 'Quando você aprovar entregas em Esperando, o lote aparece aqui com o estado do Fiscal.'));
+      } else if (temStartups) {
+        for (const gs of N3.agruparLotesPorStartup(lotesFilt, startups)) {
+          partes.push(h('section.n3b-startup', { 'data-startup': gs.slug },
+            N3.cabecalhoStartup({ ...gs, total: gs.lotes.length, emCurso: true }),
+            ...gs.lotes.map((l) => this.cartaoLote(l))));
+        }
       } else {
-        for (const l of lotes) partes.push(this.cartaoLote(l));
+        for (const l of lotesFilt) partes.push(this.cartaoLote(l));
       }
       limpar(this.corpo, ...partes);
       return;
     }
 
     if (this.subvista === 'no-ar') {
-      if (!noAr.length) {
-        limpar(this.corpo, estadoVazio('noar-vazio', 'Nenhuma subida concluída nesta janela', 'Publicações confirmadas no ar ficam registradas aqui com SHA e produto.'));
+      const noArFilt = (temStartups && this.startupFiltro)
+        ? noAr.filter((e) => slugItem(e) === this.startupFiltro)
+        : noAr;
+      if (!noArFilt.length) {
+        limpar(this.corpo, filtroBar, estadoVazio('noar-vazio', 'Nenhuma subida concluída nesta janela', this.startupFiltro ? 'Nenhuma subida concluída nesta startup.' : 'Publicações confirmadas no ar ficam registradas aqui com SHA e produto.'));
         return;
       }
-      const ordem = [...noAr].sort((a, b) => Number(b.fim_em || b.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
+      if (temStartups) {
+        const grupos = N3.agruparPorStartupNoAr(noArFilt, startups);
+        limpar(this.corpo, filtroBar, ...grupos.map((gs) => h('section.n3b-startup', { 'data-startup': gs.slug },
+          N3.cabecalhoStartup(gs),
+          ...gs.entregas.map((e) => N3.enriquecerNoAr(this, e, this.cartaoEntrega(e, false))))));
+        return;
+      }
+      const ordem = [...noArFilt].sort((a, b) => Number(b.fim_em || b.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
       limpar(this.corpo, ...ordem.map((e) => N3.enriquecerNoAr(this, e, this.cartaoEntrega(e, false))));
       return;
     }
 
     // Como sobe (W-61.4): política GET/PUT /api/v1/subir/politica; invariantes só leitura.
-    N3.renderComoSobe(this, this.corpo);
+    if (filtroBar) {
+      const comoCorpo = h('div.lista');
+      limpar(this.corpo, filtroBar, comoCorpo);
+      N3.renderComoSobe(this, comoCorpo, { startups, startupFiltro: this.startupFiltro });
+      return;
+    }
+    N3.renderComoSobe(this, this.corpo, { startups, startupFiltro: this.startupFiltro });
   }
 }

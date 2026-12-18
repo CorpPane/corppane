@@ -32,6 +32,160 @@ export const REVISAO_CRUZADA = [
   ['nunca', 'Nunca'],
 ];
 
+export const STARTUP_OUTROS = Object.freeze({
+  slug: '_outros',
+  nome: 'Outros projetos',
+  repos: [],
+  regras: '',
+  subida_auto: false,
+});
+
+const PREFIXO_AREA_SRV = /^.*\/areas\/[^/]+\//;
+const PREFIXO_REPO_SEG = /^(?:produtos|apps|projetos)\//;
+const ALIASES_SO = new Set([
+  'so',
+  'corppane',
+  'orquestrador',
+  'orquestrador-desktop',
+  'orquestrador-nucleo',
+  'painel',
+  'agentes',
+]);
+
+function parsearReposStartup(v) {
+  if (Array.isArray(v)) return v.map(txt).filter(Boolean);
+  const s = txt(v);
+  if (!s) return [];
+  if (s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) return parsed.map(txt).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  return s.split(',').map((x) => x.trim()).filter(Boolean);
+}
+
+function normChaveRepo(valor) {
+  const s = txt(valor).toLowerCase().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!s) return '';
+  return ('/' + s).replace(PREFIXO_AREA_SRV, '').replace(/^\//, '').replace(PREFIXO_REPO_SEG, '');
+}
+
+function variantesChaveRepo(valor) {
+  const base = normChaveRepo(valor);
+  if (!base) return [];
+  const out = new Set([base]);
+  const partes = base.split('/').filter(Boolean);
+  const ult = partes[partes.length - 1];
+  if (ult) out.add(ult);
+  return [...out];
+}
+
+export function normalizarStartups(dados, areaAtiva = '') {
+  const brutos = listaDe(dados, 'startups', 'projetos');
+  const norm = [];
+  for (const s of brutos) {
+    if (!s || typeof s !== 'object') continue;
+    const ativa = ler(s, 'ativa');
+    if (ativa === false || ativa === 0 || ativa === '0') continue;
+    const slug = txt(ler(s, 'slug'));
+    const nome = txt(ler(s, 'nome'), slug);
+    if (!slug && !nome) continue;
+    const autoVal = ler(s, 'subida_auto');
+    norm.push({
+      id: ler(s, 'id'),
+      slug: slug || nome.toLowerCase(),
+      nome,
+      descricao: txt(ler(s, 'descricao')),
+      area: txt(ler(s, 'area_trabalho', 'area')),
+      pasta: txt(ler(s, 'cwd_padrao', 'pasta')),
+      repos: parsearReposStartup(ler(s, 'repos')),
+      regras: txt(ler(s, 'regras', 'regra_geral')),
+      subida_auto: autoVal === true || Number(autoVal) === 1,
+    });
+  }
+  const area = txt(areaAtiva);
+  if (!area || !norm.some((x) => x.area === area)) return norm;
+  return norm.filter((x) => !x.area || x.area === area);
+}
+
+function startupInfraDe(startups) {
+  return startups.find((s) => s.slug === 'so-infra' || (s.repos || []).some((r) => {
+    const n = normChaveRepo(r);
+    return n === 'orquestrador' || n === 'painel' || n === 'agentes';
+  })) || null;
+}
+
+export function resolverStartup(item, startups) {
+  if (!Array.isArray(startups) || !startups.length) return null;
+  if (!item || typeof item !== 'object') return STARTUP_OUTROS;
+
+  const dir = txt(ler(item, 'startup_id', 'startup_slug', 'startup')).toLowerCase();
+  if (dir) {
+    const achou = startups.find((s) => String(s.id ?? '').toLowerCase() === dir
+      || s.slug.toLowerCase() === dir
+      || s.nome.toLowerCase() === dir);
+    if (achou) return achou;
+  }
+
+  const tokens = new Set();
+  for (const campo of [ler(item, 'produto'), ler(item, 'projeto'), ler(item, 'repo'), ler(item, 'pasta'), ler(item, 'cwd')]) {
+    for (const v of variantesChaveRepo(campo)) tokens.add(v);
+  }
+  if (tokens.size) {
+    const mapaChaves = startups.map((s) => {
+      const chaves = new Set([s.slug.toLowerCase()]);
+      for (const r of s.repos || []) {
+        for (const v of variantesChaveRepo(r)) chaves.add(v);
+      }
+      const pastaBase = normChaveRepo(s.pasta);
+      if (pastaBase && pastaBase !== 'trabalho' && pastaBase !== s.area.toLowerCase()) {
+        for (const v of variantesChaveRepo(pastaBase)) chaves.add(v);
+      }
+      return [s, chaves];
+    });
+    for (const [s, chaves] of mapaChaves) {
+      for (const t of tokens) {
+        if (chaves.has(t)) return s;
+      }
+    }
+    for (const [s, chaves] of mapaChaves) {
+      for (const t of tokens) {
+        for (const c of chaves) {
+          if (c.length >= 6 && t.endsWith(`-${c}`)) return s;
+        }
+      }
+    }
+    for (const t of tokens) {
+      if (ALIASES_SO.has(t)) {
+        const infra = startupInfraDe(startups);
+        if (infra) return infra;
+      }
+    }
+  }
+
+  const texto = `${txt(item.titulo)} ${txt(item.pedido)}`.toLowerCase();
+  if (texto.trim()) {
+    for (const s of startups) {
+      const candidatos = [s.slug.toLowerCase()];
+      for (const r of s.repos || []) {
+        const v = normChaveRepo(r);
+        const ult = v.split('/').pop();
+        if (ult && ult.length >= 3) candidatos.push(ult);
+      }
+      for (const c of candidatos) {
+        if (c.length < 2) continue;
+        const esc = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(^|[^a-z0-9])${esc}($|[^a-z0-9])`, 'i').test(texto)) return s;
+      }
+    }
+  }
+
+  return STARTUP_OUTROS;
+}
+
 export const projetoDe = (e) => txt(ler(e, 'produto', 'projeto', 'repo'), 'sem projeto');
 
 /** Agrupa as entregas prontas por projeto e marca o projeto que já tem subida em curso. */
@@ -44,6 +198,105 @@ export function agruparPorProjeto(esperando, subindo = []) {
     grupos.get(p).entregas.push(e);
   }
   return [...grupos.values()].sort((a, b) => a.projeto.localeCompare(b.projeto, 'pt-BR'));
+}
+
+function ordenarBucketsPorStartup(mapa, startups) {
+  const ordem = new Map(startups.map((s, i) => [s.slug, i]));
+  return [...mapa.values()].sort((a, b) => {
+    if (a.slug === '_outros') return 1;
+    if (b.slug === '_outros') return -1;
+    const ia = ordem.has(a.slug) ? ordem.get(a.slug) : Number.MAX_SAFE_INTEGER;
+    const ib = ordem.has(b.slug) ? ordem.get(b.slug) : Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a.nome.localeCompare(b.nome, 'pt-BR');
+  });
+}
+
+export function agruparPorStartup(esperando, subindo = [], startups = []) {
+  if (!Array.isArray(startups) || !startups.length) return [];
+  const mapa = new Map();
+  for (const e of esperando) {
+    const st = resolverStartup(e, startups) || STARTUP_OUTROS;
+    if (!mapa.has(st.slug)) mapa.set(st.slug, { slug: st.slug, nome: st.nome, startup: st, entregas: [] });
+    mapa.get(st.slug).entregas.push(e);
+  }
+  return ordenarBucketsPorStartup(mapa, startups).map((b) => {
+    const projetos = agruparPorProjeto(b.entregas, subindo);
+    return {
+      slug: b.slug,
+      nome: b.nome,
+      startup: b.startup,
+      total: b.entregas.length,
+      emCurso: projetos.some((p) => p.emCurso),
+      projetos,
+    };
+  });
+}
+
+export function agruparPorStartupNoAr(noAr, startups = []) {
+  if (!Array.isArray(startups) || !startups.length) return [];
+  const mapa = new Map();
+  for (const e of noAr) {
+    const st = resolverStartup(e, startups) || STARTUP_OUTROS;
+    if (!mapa.has(st.slug)) mapa.set(st.slug, { slug: st.slug, nome: st.nome, startup: st, entregas: [] });
+    mapa.get(st.slug).entregas.push(e);
+  }
+  const ordem = new Map(startups.map((s, i) => [s.slug, i]));
+  const buckets = [...mapa.values()].map((b) => {
+    const entregas = [...b.entregas].sort((a, c) => Number(c.fim_em || c.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
+    const topo = entregas[0];
+    const recente = topo ? Number(topo.fim_em || topo.atualizado_em || 0) : 0;
+    return { ...b, entregas, total: entregas.length, recente };
+  });
+  return buckets.sort((a, b) => {
+    if (b.recente !== a.recente) return b.recente - a.recente;
+    if (a.slug === '_outros') return 1;
+    if (b.slug === '_outros') return -1;
+    const ia = ordem.has(a.slug) ? ordem.get(a.slug) : Number.MAX_SAFE_INTEGER;
+    const ib = ordem.has(b.slug) ? ordem.get(b.slug) : Number.MAX_SAFE_INTEGER;
+    return ia - ib;
+  });
+}
+
+export function agruparLotesPorStartup(lotes, startups = []) {
+  if (!Array.isArray(startups) || !startups.length) return [];
+  const mapa = new Map();
+  for (const l of lotes) {
+    const primeira = Array.isArray(l && l.entregas) && l.entregas.length ? l.entregas[0] : null;
+    const st = (primeira && resolverStartup(primeira, startups)) || STARTUP_OUTROS;
+    if (!mapa.has(st.slug)) mapa.set(st.slug, { slug: st.slug, nome: st.nome, startup: st, lotes: [] });
+    mapa.get(st.slug).lotes.push(l);
+  }
+  return ordenarBucketsPorStartup(mapa, startups);
+}
+
+export function barraFiltroStartups(startups, contagensPorSlug, totalGeral, selecionada, aoEscolher) {
+  if (!Array.isArray(startups) || !startups.length) return null;
+  garantirCss('subir');
+  const contagem = (slug) => (contagensPorSlug && typeof contagensPorSlug.get === 'function' ? (contagensPorSlug.get(slug) || 0) : 0);
+  const criarChip = (slug, rotulo, qtd) => {
+    const ativo = selecionada === slug;
+    const bt = h('button.n3b-startup-chip', {
+      type: 'button',
+      'data-filtro-startup': slug,
+      'aria-pressed': ativo ? 'true' : 'false',
+    }, T(rotulo), qtd > 0 ? [' ', h('span.n3b-seg-n', String(qtd))] : null);
+    bt.addEventListener('click', () => aoEscolher(slug));
+    return bt;
+  };
+  const chips = [criarChip('', 'Todas', totalGeral)];
+  for (const s of startups) chips.push(criarChip(s.slug, s.nome, contagem(s.slug)));
+  const nOutros = contagem('_outros');
+  if (nOutros > 0 || selecionada === '_outros') chips.push(criarChip('_outros', STARTUP_OUTROS.nome, nOutros));
+  return h('div.n3b-startup-barra', { role: 'group', 'aria-label': 'Filtrar por startup' }, ...chips);
+}
+
+export function cabecalhoStartup(g) {
+  garantirCss('subir');
+  return h('div.n3b-sec-cab.n3b-startup-cab',
+    h('h2', T(g.nome)),
+    h('span.n3b-seg-n', String(g.total)),
+    g.emCurso ? h('span.selo.vez', 'subida em curso') : null);
 }
 
 /** Índice da etapa ativa (0..4) pelo que a entrega traz (`etapa`) ou pelo estado. */
@@ -150,7 +403,7 @@ async function retirar(vs, e) {
 }
 
 /** Bloco "Sem entrega declarada" (v1, faltando): conversas que pediram subida sem ramo/commit. */
-export function blocoSemDeclaracao(vs) {
+export function blocoSemDeclaracao(vs, { startups = [], startupFiltro = '' } = {}) {
   garantirCss('subir');
   const u = vs.n3b || (vs.n3b = {});
   if (!u.semSit) {
@@ -161,20 +414,28 @@ export function blocoSemDeclaracao(vs) {
       .finally(() => { if (vs.subvista === 'esperando') vs.render(); });
     return null;
   }
-  const itens = u.sem || [];
+  const todos = u.sem || [];
+  const temStartups = Array.isArray(startups) && startups.length > 0;
+  const itens = (temStartups && startupFiltro)
+    ? todos.filter((c) => (resolverStartup(c, startups) || STARTUP_OUTROS).slug === startupFiltro)
+    : todos;
   if (!itens.length) return null;
   return h('section.n3b-sec.n3b-sem-decl', { 'aria-label': 'Sem entrega declarada' },
     h('div.n3b-sec-cab', h('h2', `Sem entrega declarada (${itens.length})`)),
     h('p.apoio', 'Pedir a declaração não sobe nada: só pede à conversa o ramo e o commit.'),
     h('div.lista', itens.map((c) => {
       const id = ler(c, 'conversa_id', 'id');
+      const st = temStartups ? (resolverStartup(c, startups) || STARTUP_OUTROS) : null;
       const bPedir = podeEscrever() ? botao('Solicitar declaração', { classe: 'pequeno' }) : null;
       const bDisp = podeEscrever() ? botao('Dispensar', { classe: 'fantasma pequeno' }) : null;
       const rec = () => { u.semSit = ''; vs.render(); };
       if (bPedir) bPedir.addEventListener('click', acaoIdem(bPedir, (k) => mandar('POST', `/api/v1/subir/sem-declaracao/${enc(id)}/pedir`, {}, k), { ok: 'Pedido mandado à conversa.', depois: rec }));
       if (bDisp) bDisp.addEventListener('click', acaoIdem(bDisp, (k) => mandar('DELETE', `/api/v1/subir/sem-declaracao/${enc(id)}`, {}, k), { ok: 'Dispensado.', depois: rec }));
       return h('article.cartao.n3b-cartao', { 'data-sem-declaracao': txt(id) },
-        h('div.n3b-cartao-cab', h('strong', T(ler(c, 'titulo', 'projeto'), `conversa #${txt(id)}`)), linkConversa(id)),
+        h('div.n3b-cartao-cab',
+          h('strong', T(ler(c, 'titulo', 'projeto'), `conversa #${txt(id)}`)),
+          st && !startupFiltro ? h('span.selo.n3b-startup-selo', T(st.nome)) : null,
+          linkConversa(id)),
         c.pedido ? h('p.n3b-trecho', T(c.pedido)) : null,
         h('div.acoes', bPedir, bDisp));
     })));
@@ -289,10 +550,27 @@ async function reverter(vs, e) {
 
 // ---------- Como sobe ----------
 
-export function renderComoSobe(vs, corpo) {
+export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } = {}) {
   garantirCss('subir');
   const u = vs.n3b || (vs.n3b = {});
   const pode = podeMudarEmpresa() && ehPessoa();
+  const blocoStartups = () => {
+    const lista = Array.isArray(startups) ? startups : [];
+    const vis = startupFiltro ? lista.filter((s) => s.slug === startupFiltro) : lista;
+    if (!vis.length) return null;
+    return h('section.cartao.n3b-cartao.n3b-startups-politica', { 'aria-label': 'Regras por startup' },
+      h('div.n3b-sec-cab',
+        h('h2', 'Por startup'),
+        botao('Ver em Equipe', { classe: 'fantasma pequeno', 'data-acao': 'subir-ir-equipe' }, () => irPara('equipe', 'funcionarios'))),
+      h('ul.n3b-startups-politica-lista', vis.map((s) => h('li', { 'data-startup-politica': s.slug },
+        h('div.n3b-startup-pol-cab',
+          h('strong', T(s.nome)),
+          h(`span.selo${s.subida_auto ? '.ok' : ''}`, s.subida_auto ? 'automática' : 'manual')),
+        s.repos && s.repos.length
+          ? h('div.n3b-startup-repos', s.repos.map((r) => h('span.mono', T(r))))
+          : null,
+        s.regras ? h('p.apoio', T(s.regras)) : null))));
+  };
   const invariantes = () => h('section.cartao.n3b-cartao.n3b-invariantes', { 'aria-label': 'Regras fixas' },
     h('h2', 'Sempre vale'),
     h('ul',
@@ -309,11 +587,12 @@ export function renderComoSobe(vs, corpo) {
       );
       limpar(corpo,
         u.polSit === 'erro'
-          ? blocoErroN3b(u.polErro, () => { u.polSit = ''; renderComoSobe(vs, corpo); }, 'ler a política de subida')
+          ? blocoErroN3b(u.polErro, () => { u.polSit = ''; renderComoSobe(vs, corpo, { startups, startupFiltro }); }, 'ler a política de subida')
           : h('div.n3b-faixa', { 'data-politica-sit': 'faltando' },
             h('span', msgPol),
             btIaPol ? h('div.acoes', btIaPol) : null,
           ),
+        blocoStartups(),
         invariantes());
       return;
     }
@@ -357,6 +636,7 @@ export function renderComoSobe(vs, corpo) {
         h('h2', 'Execução e fiscalização'),
         chave('Agente de release separado da conversa autora', 'agente_release'),
         chave('Fiscal de subidas', 'fiscal', 'acompanha duração contra a mediana e avisa atraso ou trava')),
+      blocoStartups(),
       invariantes(),
     );
   };
