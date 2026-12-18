@@ -318,15 +318,8 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       clicar(escCards[0]);
       assert.ok(abertas.includes('s-ativa'), 'clique no Escritório ao vivo abre conversa');
 
-      // 4. Mostrador de cotas
-      const cotasSec = raiz.querySelector('[data-cotas-mostrador="1"]');
-      assert.equal(cotasSec.hidden, false);
-      assert.match(cotasSec.textContent, /Claude Pro/);
-      assert.match(cotasSec.textContent, /40%/);
-      assert.match(cotasSec.textContent, /65%/);
-      assert.match(cotasSec.textContent, /Troca automática/);
-      clicar(cotasSec.querySelector('[data-acao="abrir-config-agentes"]'));
-      assert.deepEqual(navegacoes.pop(), { vista: 'config', subvista: 'agentes' });
+      // 4. Mostrador de cotas não aparece na Caixa
+      assert.equal(raiz.querySelector('[data-cotas-mostrador="1"]'), null, 'Cotas de IA não deve aparecer na Caixa');
 
       // 5. Botão Continuar na Lista + Quadro 5 raias + filtro sincronizado + Enviados
       const liErroLista = vc.lista.querySelector('button[data-sessao="s-erro"]').closest('.pedido-env');
@@ -376,7 +369,7 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       // zerar limpa tudo
       vc.zerar();
       assert.equal(vc.caixaQuadro.modo(), 'lista');
-      assert.equal(cotasSec.hidden, true);
+      assert.equal(raiz.querySelector('[data-cotas-mostrador="1"]'), null);
       assert.equal(vc.btOpcoes.getAttribute('data-tem-opcoes'), '0');
       raiz.remove();
     } finally {

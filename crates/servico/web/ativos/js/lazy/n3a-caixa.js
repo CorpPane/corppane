@@ -13,7 +13,6 @@ import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoS
 import { ligarCaixaOrq } from './caixa-orq.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarEscritorioVivo } from './escritorio-vivo.js';
-import { ligarCotasMostrador } from './cotas-mostrador.js';
 import { ligarCaixaQuadro } from './caixa-quadro.js';
 
 const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
@@ -142,7 +141,6 @@ export function ligar(v) {
   v.btSegredo.after(v.btIdeias);
 
   ligarEscritorioVivo(v);
-  ligarCotasMostrador(v);
   ligarCaixaQuadro(v);
 
   // Atalho sutil no estado vazio da Caixa sem engordar a Faixa 1 (caixa.js).
@@ -184,7 +182,6 @@ export function ligar(v) {
     sincronizar: () => {
       orq.sincronizar();
       if (v.escritorioVivo) v.escritorioVivo.atualizar();
-      if (v.cotasMostrador) v.cotasMostrador.carregar(false);
       if (v.caixaQuadro) v.caixaQuadro.render();
     },
     enviar: () => orq.enviar(),
@@ -203,7 +200,6 @@ export function ligar(v) {
 export function sincronizar(v) {
   if (v && v.caixaOrq) v.caixaOrq.sincronizar();
   if (v && v.escritorioVivo) v.escritorioVivo.atualizar();
-  if (v && v.cotasMostrador) v.cotasMostrador.carregar(false);
   if (v && v.caixaQuadro) v.caixaQuadro.render();
 }
 
@@ -308,7 +304,6 @@ function limparN3aCaixa(v) {
     v.elDitado.textContent = '';
   }
   if (v.escritorioVivo) v.escritorioVivo.zerar();
-  if (v.cotasMostrador) v.cotasMostrador.zerar();
   if (v.caixaQuadro) v.caixaQuadro.zerar();
   if (v.campoTexto && typeof v.campoTexto.removeAttribute === 'function') {
     v.campoTexto.removeAttribute('data-compartilhado');

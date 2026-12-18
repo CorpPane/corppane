@@ -3331,7 +3331,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-caixa.js",
-        "50e988df4ab9ad243deff966cdc4d6b633bed50056ed29822ba423544b5ef64d",
+        "14c54c1180a928b9c175314ef32d76cc41deaba4b3ba5327a24e4db70c50be4c",
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
