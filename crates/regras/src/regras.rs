@@ -1041,8 +1041,8 @@ impl ServicoRegras {
         };
 
         sqlx::query(
-            "INSERT INTO pessoas (email, nome, usuario, uid, criado_em, visto_em) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO pessoas (email, nome, usuario, uid, modelo, criado_em, visto_em) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?) \
              ON CONFLICT(email) DO UPDATE SET \
                nome = CASE WHEN ? = 'tela' THEN excluded.nome ELSE pessoas.nome END, \
                usuario = COALESCE(excluded.usuario, pessoas.usuario), \
@@ -1051,6 +1051,7 @@ impl ServicoRegras {
         .bind(&email)
         .bind(&nome)
         .bind(&usuario)
+        .bind(MODELO_ROTEADOR_PADRAO)
         .bind(t)
         .bind(t)
         .bind(&p.via)

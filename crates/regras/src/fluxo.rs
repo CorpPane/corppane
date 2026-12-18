@@ -61,6 +61,8 @@ pub const LIMITE_COBRANCAS_TRAVADA: u32 = 4;
 pub const MAX_ANEXOS_ITEM: usize = 10;
 pub const MAX_CONTEXTO_TELA_BYTES: usize = 32 * 1024;
 pub const FUSO_EMPRESA_PADRAO: &str = "America/Sao_Paulo";
+/// Modelo padrão do roteador da Caixa (#102380): Helium Low no Antigravity via `revisor.perguntar`.
+pub const MODELO_ROTEADOR_PADRAO: &str = "antigravity/gemini-helium-low";
 
 fn usize_eh_zero(n: &usize) -> bool {
     *n == 0
@@ -459,11 +461,17 @@ pub fn opcoes_roteador_padrao() -> OpcoesRoteadorSaida {
         }
     }
 
-    let mut modelos_roteador = vec![OpcaoValorNome {
-        valor: "jev".to_owned(),
-        nome: "JEV (sem modelo)".to_owned(),
-    }];
-    let mut vistos_rot = HashSet::from(["jev".to_owned()]);
+    let mut modelos_roteador = vec![
+        OpcaoValorNome {
+            valor: "jev".to_owned(),
+            nome: "JEV (sem modelo)".to_owned(),
+        },
+        OpcaoValorNome {
+            valor: MODELO_ROTEADOR_PADRAO.to_owned(),
+            nome: "Gemini Helium (Low)".to_owned(),
+        },
+    ];
+    let mut vistos_rot = HashSet::from(["jev".to_owned(), MODELO_ROTEADOR_PADRAO.to_owned()]);
     for valor_alvo in [
         "haiku",
         "sonnet",
@@ -2879,6 +2887,10 @@ mod testes_caixa_paridade {
             Ok("claude-haiku-4-5")
         );
         assert!(validar_modelo_roteador("codex/gpt-5.4").is_ok());
+        assert_eq!(
+            validar_modelo_roteador("antigravity/gemini-helium-low").as_deref(),
+            Ok("antigravity/gemini-helium-low")
+        );
         assert!(validar_modelo_roteador("antigravity/gemini-3-flash").is_ok());
         assert!(validar_modelo_roteador("").is_err());
         assert!(validar_modelo_roteador("desconhecido/foo").is_err());
@@ -2945,6 +2957,12 @@ mod testes_caixa_paridade {
         assert_eq!(
             ops.modelos_roteador.first().map(|m| m.valor.as_str()),
             Some("jev")
+        );
+        assert!(
+            ops.modelos_roteador
+                .iter()
+                .any(|m| m.valor == MODELO_ROTEADOR_PADRAO),
+            "modelos_roteador deve listar o padrão Helium ({MODELO_ROTEADOR_PADRAO})"
         );
         assert!(
             ops.modelos_roteador

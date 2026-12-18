@@ -1980,10 +1980,10 @@ fn motivo_sem_modelo(estado_jev: &str, tem_porta: bool, falhas: usize) -> &'stat
     }
 }
 
-/// Degraus de reserva depois do modelo da pessoa: o opus numa conta Claude do time.
-/// O `antigravity/gemini-4-hydrogen-*` entra aqui quando o Antigravity tiver modo sem
-/// ferramenta provado (laudo de 14/12/2026: a CLI 1.5.25 não tem; `search_web` não se desliga).
-pub const DEGRAUS_RESERVA_ROTEADOR: &[&str] = &["opus"];
+/// Degraus de reserva depois do modelo da pessoa (#102380): Helium Low no Antigravity primeiro
+/// (10 contas, ~2 s via `revisor.perguntar`), com Opus numa conta Claude do time de reserva final.
+pub const DEGRAUS_RESERVA_ROTEADOR: &[&str] =
+    &[nucleo_regras::fluxo::MODELO_ROTEADOR_PADRAO, "opus"];
 
 /// A escada: o modelo da pessoa (`agente/modelo` ou modelo do Claude) como 1º degrau, depois a
 /// reserva. `jev` nunca é degrau; repetido (mesmo agente e modelo) entra uma vez.
@@ -4295,28 +4295,42 @@ mod testes_reserva_no {
     use super::*;
 
     #[test]
-    fn escada_poe_o_modelo_da_pessoa_na_frente_e_o_opus_de_reserva() {
-        assert_eq!(escada_modelos_roteador("opus"), vec!["opus"]);
-        assert_eq!(escada_modelos_roteador("claude/opus"), vec!["claude/opus"]);
+    fn escada_poe_o_modelo_da_pessoa_na_frente_e_helium_e_opus_de_reserva() {
+        assert_eq!(
+            escada_modelos_roteador("antigravity/gemini-helium-low"),
+            vec!["antigravity/gemini-helium-low", "opus"]
+        );
+        assert_eq!(
+            escada_modelos_roteador("opus"),
+            vec!["opus", "antigravity/gemini-helium-low"]
+        );
+        assert_eq!(
+            escada_modelos_roteador("claude/opus"),
+            vec!["claude/opus", "antigravity/gemini-helium-low"]
+        );
         assert_eq!(
             escada_modelos_roteador(" claude/OPUS "),
-            vec!["claude/OPUS"]
+            vec!["claude/OPUS", "antigravity/gemini-helium-low"]
         );
         assert_eq!(
             escada_modelos_roteador("codex/gpt-5.4"),
-            vec!["codex/gpt-5.4", "opus"]
+            vec!["codex/gpt-5.4", "antigravity/gemini-helium-low", "opus"]
         );
         assert_eq!(
             escada_modelos_roteador("claude-sonnet-4-6"),
-            vec!["claude-sonnet-4-6", "opus"]
+            vec!["claude-sonnet-4-6", "antigravity/gemini-helium-low", "opus"]
         );
-        assert_eq!(escada_modelos_roteador("jev"), vec!["opus"]);
-        assert_eq!(escada_modelos_roteador(""), vec!["opus"]);
-        assert!(
-            !DEGRAUS_RESERVA_ROTEADOR
-                .iter()
-                .any(|d| d.starts_with("antigravity/")),
-            "o Antigravity só entra com modo sem ferramenta provado"
+        assert_eq!(
+            escada_modelos_roteador("jev"),
+            vec!["antigravity/gemini-helium-low", "opus"]
+        );
+        assert_eq!(
+            escada_modelos_roteador(""),
+            vec!["antigravity/gemini-helium-low", "opus"]
+        );
+        assert_eq!(
+            DEGRAUS_RESERVA_ROTEADOR,
+            &["antigravity/gemini-helium-low", "opus"]
         );
     }
 

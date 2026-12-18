@@ -1254,7 +1254,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
 
     // 4. JEV é sempre a 1ª camada (M9); quando JEV fica indeciso/teto/erro, cai na escada
     //    `PortaRoteadorLlm` começando pelo modelo configurado (`codex/gpt-5.4` + `high`), e se
-    //    este responder `Adiado`, segue para a reserva (`opus`).
+    //    este responder `Adiado`, segue para a reserva (`antigravity/gemini-helium-low`, depois `opus`).
     let chamadas_jev_antes = jev.total_chamadas();
     jev.definir(|_st, _q| Err(Recusa::nova(502, "JEV temporariamente fora do ar")));
     llm.definir(|ped| {
@@ -1266,7 +1266,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
                     "destino": "nova",
                     "area": "so-infra/dev-infra",
                     "titulo": "Decidido pela escada reserva",
-                    "motivo": "Codex adiado, opus assumiu",
+                    "motivo": "Codex adiado, helium assumiu",
                     "funcionarioSlug": "dev-infra",
                     "especialidade": "arquitetura"
                 }
@@ -1302,10 +1302,10 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
     assert_eq!(
         llm.total(),
         2,
-        "esperava 2 degraus da escada (codex -> opus)"
+        "esperava 2 degraus da escada (codex -> antigravity/gemini-helium-low)"
     );
     let ped_llm = llm.ultimo_pedido().unwrap();
-    assert_eq!(ped_llm.modelo, "opus");
+    assert_eq!(ped_llm.modelo, "antigravity/gemini-helium-low");
     assert_eq!(ped_llm.esforco, "high");
     let (dec4, conv4_opt, motivo4): (String, Option<i64>, String) =
         sqlx::query_as("SELECT estado, conversa_id, motivo FROM itens WHERE id = ?1")
@@ -1315,7 +1315,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
             .unwrap();
     assert_eq!(dec4, "decidido");
     // Sem envelope com `quem` (o falso responde como a CLI), o motivo leva o modelo do degrau.
-    assert_eq!(motivo4, "opus: Codex adiado, opus assumiu");
+    assert_eq!(motivo4, "gemini-helium-low: Codex adiado, helium assumiu");
     let conv4 = conv4_opt.expect("conversa criada para item4");
 
     // B12 (achado 12 da R1): "Rotear de novo" só vale para item sem destino (`erro` ou
@@ -1436,8 +1436,8 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
     assert_eq!(rel5.caixa_roteados, 1, "erros={:?}", rel5.erros);
     assert_eq!(
         llm.total(),
-        total_antes5 + 2,
-        "os dois degraus (codex, opus) são tentados antes de desistir"
+        total_antes5 + 3,
+        "os três degraus (codex, antigravity/gemini-helium-low, opus) são tentados antes de desistir"
     );
     let (st5, cid5, motivo5, area5): (String, Option<i64>, String, String) =
         sqlx::query_as("SELECT estado, conversa_id, motivo, area FROM itens WHERE id = ?1")
@@ -2625,7 +2625,10 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         2,
         "erro de vez no 1º degrau desce para a reserva"
     );
-    assert_eq!(llm.ultimo_pedido().unwrap().modelo, "opus");
+    assert_eq!(
+        llm.ultimo_pedido().unwrap().modelo,
+        "antigravity/gemini-helium-low"
+    );
     assert_eq!(estado_do_item(pool, item1).await, "decidido");
 
     llm.definir(|ped| {
@@ -2668,7 +2671,11 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         let rel = executar_passo_com_entrega(&pilha.nucleo, t, None).await;
         assert_eq!(rel.caixa_erros, 0, "{texto}: erros={:?}", rel.erros);
         assert_eq!(rel.caixa_roteados, 1, "{texto}: erros={:?}", rel.erros);
-        assert_eq!(llm.total(), total_antes + 2, "{texto}: os dois degraus");
+        assert_eq!(
+            llm.total(),
+            total_antes + 3,
+            "{texto}: os três degraus (codex, helium, opus)"
+        );
         let (estado, motivo, cid): (String, String, Option<i64>) =
             sqlx::query_as("SELECT estado, motivo, conversa_id FROM itens WHERE id = ?1")
                 .bind(item)
@@ -2688,7 +2695,7 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         convs.push(cid);
         // Não volta para a fila: o passo seguinte não chama a escada de novo.
         let _ = executar_passo_com_entrega(&pilha.nucleo, t + 61_000, None).await;
-        assert_eq!(llm.total(), total_antes + 2, "{texto}: não tenta de novo");
+        assert_eq!(llm.total(), total_antes + 3, "{texto}: não tenta de novo");
     }
 
     // Baixo 8: pendente de e-mail sem linha em `pessoas` vai para `erro` com registro.
@@ -3628,4 +3635,154 @@ async fn t17_loops_isolados_entrega_direta_nao_espera_roteador_lento() {
         .await
         .expect("loops encerraram no prazo")
         .expect("join ok");
+}
+
+#[tokio::test]
+async fn t18_roteador_padrao_helium_migracao_unica_e_fallback_opus() {
+    let modelos_tentados: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reg = Arc::clone(&modelos_tentados);
+    let llm = RoteadorLlmMock::com(move |ped| {
+        reg.lock().unwrap().push(ped.modelo.clone());
+        if ped.modelo == "antigravity/gemini-helium-low" {
+            Ok(json!({
+                "structured_output": {
+                    "destino": "nova",
+                    "area": "so-infra/dev-infra",
+                    "titulo": "Roteado pelo Helium padrão",
+                    "motivo": "Helium respondeu",
+                    "funcionarioSlug": "dev-infra",
+                    "especialidade": "arquitetura"
+                }
+            })
+            .to_string())
+        } else {
+            Ok(DECISAO_RESERVA.to_owned())
+        }
+    });
+    let llm_dyn: Arc<dyn PortaRoteadorLlm> = llm.clone();
+    let pilha = subir_com(None, Some(llm_dyn), None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    semear_funcionario(
+        pool,
+        "so-infra",
+        "dev-infra",
+        "Dev Infra",
+        "Infra",
+        "arquitetura",
+    )
+    .await;
+
+    // 1. Pessoa nova criada pelo fluxo real (`tocar_pessoa`, sem `/api/orq/configurar`) nasce
+    //    com `antigravity/gemini-helium-low` como padrão (remove a linha semeada crua do helper).
+    sqlx::query("DELETE FROM pessoas WHERE email = ?1")
+        .bind(ANA)
+        .execute(pool)
+        .await
+        .unwrap();
+    let regras = pilha.nucleo.regras_vivas().await.unwrap();
+    let pes_ana = regras
+        .tocar_pessoa(
+            &PessoaAgenda {
+                email: ANA.to_owned(),
+                nome: "Ana".to_owned(),
+                via: "tela".to_owned(),
+                usuario: "ana".to_owned(),
+                eh_ponte: false,
+            },
+            agora,
+        )
+        .await
+        .expect("tocar_pessoa ana");
+    assert_eq!(pes_ana.modelo, "antigravity/gemini-helium-low");
+    let item1 = criar_item(pilha.porta, TOK_ANA, "Pedido com roteador padrão").await;
+    let rel1 = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+    assert_eq!(rel1.caixa_roteados, 1, "erros={:?}", rel1.erros);
+    assert_eq!(
+        modelos_tentados.lock().unwrap().as_slice(),
+        &["antigravity/gemini-helium-low"]
+    );
+    let (est1, mot1): (String, String) =
+        sqlx::query_as("SELECT estado, motivo FROM itens WHERE id = ?1")
+            .bind(item1)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(est1, "decidido");
+    assert!(mot1.starts_with("gemini-helium-low:"), "{mot1}");
+
+    // 2. Se Helium falhar, a escada cai pro fallback `opus`.
+    modelos_tentados.lock().unwrap().clear();
+    let reg2 = Arc::clone(&modelos_tentados);
+    llm.definir(move |ped| {
+        reg2.lock().unwrap().push(ped.modelo.clone());
+        if ped.modelo == "antigravity/gemini-helium-low" {
+            Err(ErroRoteadorLlm::Adiado("antigravity sem cota".to_owned()))
+        } else {
+            Ok(DECISAO_RESERVA.to_owned())
+        }
+    });
+    let item2 = criar_item(pilha.porta, TOK_ANA, "Pedido com fallback para opus").await;
+    let rel2 = executar_passo_com_entrega(&pilha.nucleo, agora + 2_000, None).await;
+    assert_eq!(rel2.caixa_roteados, 1, "erros={:?}", rel2.erros);
+    assert_eq!(
+        modelos_tentados.lock().unwrap().as_slice(),
+        &["antigravity/gemini-helium-low", "opus"]
+    );
+    assert_eq!(estado_do_item(pool, item2).await, "decidido");
+
+    // 3. Migração única de boot: converte legado `opus` -> `antigravity/gemini-helium-low`,
+    //    preserva `jev`/`haiku`, e depois da sentinela respeita escolha manual futura de `opus`.
+    sqlx::query("DELETE FROM empresa_config WHERE chave = 'migracao_roteador_helium_v1'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO pessoas (email, nome, modelo, criado_em, visto_em) VALUES \
+         ('legado@exemplo.com', 'Legado', 'opus', ?1, ?1), \
+         ('jev@exemplo.com', 'Jev', 'jev', ?1, ?1), \
+         ('haiku@exemplo.com', 'Haiku', 'haiku', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let migrados = servico::nucleo::estado::garantir_migracao_roteador_helium(pool, agora)
+        .await
+        .expect("migracao roteador helium ok");
+    assert!(migrados >= 1, "esperava migrar ao menos o legado");
+    let m_legado: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'legado@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let m_jev: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'jev@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let m_haiku: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'haiku@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(m_legado, "antigravity/gemini-helium-low");
+    assert_eq!(m_jev, "jev");
+    assert_eq!(m_haiku, "haiku");
+
+    // Se a pessoa escolher `opus` depois da migração, novo boot não sobrescreve.
+    sqlx::query("UPDATE pessoas SET modelo = 'opus' WHERE email = 'legado@exemplo.com'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let de_novo = servico::nucleo::estado::garantir_migracao_roteador_helium(pool, agora + 1)
+        .await
+        .expect("idempotente");
+    assert_eq!(de_novo, 0);
+    let m_legado_apos: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'legado@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(m_legado_apos, "opus");
 }

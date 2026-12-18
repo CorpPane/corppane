@@ -217,8 +217,8 @@ pub async fn executar_migracao_legado(op: &OpcoesMigracaoLegado) -> Result<Value
         .map_err(|e| format!("gravar auth_contas ({casca}={email}): {e}"))?;
         if !usuario.is_empty() {
             sqlx::query(
-                "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em) \
-                 VALUES (?1, ?2, ?3, ?4, ?4) \
+                "INSERT INTO pessoas (email, nome, usuario, modelo, criado_em, visto_em) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
                  ON CONFLICT(email) DO UPDATE SET usuario = CASE \
                      WHEN pessoas.usuario IS NULL OR trim(pessoas.usuario) = '' THEN excluded.usuario \
                      ELSE pessoas.usuario END",
@@ -226,6 +226,7 @@ pub async fn executar_migracao_legado(op: &OpcoesMigracaoLegado) -> Result<Value
             .bind(&email)
             .bind(&casca)
             .bind(&usuario)
+            .bind(nucleo_regras::fluxo::MODELO_ROTEADOR_PADRAO)
             .bind(agora)
             .execute(&bancos.nucleo.pool)
             .await

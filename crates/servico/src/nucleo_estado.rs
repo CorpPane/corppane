@@ -857,6 +857,61 @@ fn carregar_cliente_jev_ambiente(pasta_dados: &Path) -> Option<Arc<dyn ClienteJe
     Some(Arc::new(cli))
 }
 
+const CHAVE_MIGRACAO_ROTEADOR_HELIUM: &str = "migracao_roteador_helium_v1";
+
+/// Migração idempotente única no boot (#102380): troca o padrão legado `opus` de `pessoas.modelo`
+/// para `MODELO_ROTEADOR_PADRAO` (`antigravity/gemini-helium-low`). Quem já escolheu outro modelo
+/// (`jev`, `haiku`, `sonnet`, `codex/*`, ...) fica intacto, e quem trocar de volta para `opus`
+/// depois não é sobrescrito porque a sentinela fica gravada em `empresa_config`.
+pub async fn garantir_migracao_roteador_helium(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<u64, Recusa> {
+    let ja: Option<String> =
+        sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?1")
+            .bind(CHAVE_MIGRACAO_ROTEADOR_HELIUM)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("ler {CHAVE_MIGRACAO_ROTEADOR_HELIUM}: {e}"))
+            })?;
+    if ja.is_some() {
+        return Ok(0);
+    }
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("abrir tx migracao roteador helium: {e}")))?;
+    let ja_tx: Option<String> =
+        sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?1")
+            .bind(CHAVE_MIGRACAO_ROTEADOR_HELIUM)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("reler {CHAVE_MIGRACAO_ROTEADOR_HELIUM}: {e}"))
+            })?;
+    if ja_tx.is_some() {
+        return Ok(0);
+    }
+    let res = sqlx::query("UPDATE pessoas SET modelo = ?1 WHERE modelo = 'opus'")
+        .bind(nucleo_regras::fluxo::MODELO_ROTEADOR_PADRAO)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("migrar pessoas.modelo para helium: {e}")))?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO empresa_config (chave, valor, atualizado_em) VALUES (?1, '1', ?2)",
+    )
+    .bind(CHAVE_MIGRACAO_ROTEADOR_HELIUM)
+    .bind(agora_ms)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("gravar {CHAVE_MIGRACAO_ROTEADOR_HELIUM}: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("fechar tx migracao roteador helium: {e}")))?;
+    Ok(res.rows_affected())
+}
+
 /// A-3b (ponto de ligação da A-3a): depois de semear as áreas, a linha de Drive, Wiki ou
 /// Memórias que ficou sem área (banco que migrou antes de ter área) vai para a área padrão.
 /// Rotina de manutenção sem ator (`ChamadorArea::Sistema` no domínio). Falha não derruba a
@@ -1005,6 +1060,7 @@ impl NucleoDominio {
                 .sincronizar_seed(seeds, pessoas_iniciais, agora_ms())
                 .await?;
         }
+        garantir_migracao_roteador_helium(&pool_nucleo, agora_ms()).await?;
         adotar_linhas_sem_area(&pool_nucleo).await;
 
         let fonte_regras = FonteRegras {
