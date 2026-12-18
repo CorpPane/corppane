@@ -12,7 +12,6 @@ import { txt } from '../util.js';
 import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoSegredo, ligarAlertaSegredo, garantirCss, inserirAntes } from './n3a-compositor.js';
 import { ligarCaixaOrq } from './caixa-orq.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
-import { ligarEscritorioVivo } from './escritorio-vivo.js';
 import { ligarCaixaQuadro } from './caixa-quadro.js';
 
 const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
@@ -140,7 +139,6 @@ export function ligar(v) {
   v.btIdeias.hidden = ehSoApps();
   v.btSegredo.after(v.btIdeias);
 
-  ligarEscritorioVivo(v);
   ligarCaixaQuadro(v);
 
   // Atalho sutil no estado vazio da Caixa sem engordar a Faixa 1 (caixa.js).
@@ -156,7 +154,6 @@ export function ligar(v) {
     v.renderLista = (...args) => {
       const r = origRenderLista(...args);
       decorarVazio();
-      if (v.escritorioVivo) v.escritorioVivo.atualizar();
       if (v.caixaQuadro) v.caixaQuadro.render();
       return r;
     };
@@ -181,7 +178,6 @@ export function ligar(v) {
     enviado,
     sincronizar: () => {
       orq.sincronizar();
-      if (v.escritorioVivo) v.escritorioVivo.atualizar();
       if (v.caixaQuadro) v.caixaQuadro.render();
     },
     enviar: () => orq.enviar(),
@@ -192,14 +188,12 @@ export function ligar(v) {
     atualizarBotao: () => orq.atualizarBotao(),
     contaSelecionada: () => orq.contaSelecionada(),
   };
-  if (v.escritorioVivo) v.escritorioVivo.atualizar();
   if (v.caixaQuadro) v.caixaQuadro.render();
   lerCompartilhado(v);
 }
 
 export function sincronizar(v) {
   if (v && v.caixaOrq) v.caixaOrq.sincronizar();
-  if (v && v.escritorioVivo) v.escritorioVivo.atualizar();
   if (v && v.caixaQuadro) v.caixaQuadro.render();
 }
 
@@ -303,7 +297,6 @@ function limparN3aCaixa(v) {
     v.elDitado.removeAttribute('data-ditado');
     v.elDitado.textContent = '';
   }
-  if (v.escritorioVivo) v.escritorioVivo.zerar();
   if (v.caixaQuadro) v.caixaQuadro.zerar();
   if (v.campoTexto && typeof v.campoTexto.removeAttribute === 'function') {
     v.campoTexto.removeAttribute('data-compartilhado');

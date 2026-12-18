@@ -309,14 +309,13 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       mudar(vc.caixaOrq.elementos.selFunc);
       assert.equal(vc.btOpcoes.getAttribute('data-tem-opcoes'), '1');
 
-      // 3. Escritório ao vivo
-      const escCards = raiz.querySelectorAll('.escritorio-vivo-card');
-      assert.equal(escCards.length, 1);
-      assert.match(escCards[0].textContent, /Marina Costa/);
-      assert.match(escCards[0].textContent, /Backend/);
-      assert.match(escCards[0].textContent, /Refatorar API/);
-      clicar(escCards[0]);
-      assert.ok(abertas.includes('s-ativa'), 'clique no Escritório ao vivo abre conversa');
+      // 3. Escritório ao vivo não duplica "Trabalhando agora" na Caixa
+      assert.equal(raiz.querySelector('[data-escritorio-vivo="1"]'), null, 'Escritório ao vivo não deve duplicar Trabalhando agora');
+      const agoraCards = raiz.querySelectorAll('.agora-cartao');
+      assert.equal(agoraCards.length, 1);
+      assert.match(agoraCards[0].textContent, /Refatorar API/);
+      clicar(agoraCards[0]);
+      assert.ok(abertas.includes('s-ativa'), 'clique em Trabalhando agora abre conversa');
 
       // 4. Mostrador de cotas não aparece na Caixa
       assert.equal(raiz.querySelector('[data-cotas-mostrador="1"]'), null, 'Cotas de IA não deve aparecer na Caixa');
