@@ -264,7 +264,11 @@ escolha por ele nunca chegava a um agente.
 
   O pacote não tem script de instalação (`--ignore-scripts` não tira nada). Guarde o `package-lock.json` fora do repositório,
   como o adaptador do Claude (`docs/instalar.md`). `/opt/deepseek-harness/node` pertence ao usuário `leo`: copie, não aponte.
-  O 0.3.0-rc.4 é pré-lançamento (`latest` do npm em 18/12/2026).
+  O 0.3.0-rc.4 é pré-lançamento (`latest` do npm em 18/12/2026). Licenças (campo `license` do `package.json`, instalação
+  medida): o `@deepseek-ai/dsh` é MIT; dos 389 pacotes do escopo `@deepseek-ai`, 385 são MIT, `node-addon-system*` são
+  BSD-3-Clause e `libreoffice-kit*` são MPL-2.0 (o `libreoffice-kit-linux-x64-glibc` sozinho tem ~244 MB dos ~840 MB). A CLI é instalada no servidor, não
+  vai dentro do executável do CorpPane (a política M-62 de `THIRD-PARTY-NOTICES.md` é sobre o `Cargo.lock`); as dependências de
+  fora do escopo `@deepseek-ai` não foram auditadas.
 
   **Sem baixar nada:** a máquina já tem o 0.2.2-rc.1 (`/opt/deepseek-harness/runtime`, do tempo do Ratoeira, com o Node 24.22.3 ao
   lado). Medido com o mesmo lançador e o mesmo Lyber falso: dá o mesmo `agentInfo` e fecha o mesmo turno completo; a diferença

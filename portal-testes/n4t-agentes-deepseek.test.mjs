@@ -148,11 +148,11 @@ describe('/config/agentes · DeepSeek Harness', () => {
       clicar(dlgOpencode.querySelector('[data-seg="tipo-conta"]').querySelector('[data-valor="chave_api"]'));
       assert.equal(dlgOpencode.querySelector('[data-bloco="variante"]').hidden, false, 'seletor do OpenCode à vista');
       assert.equal(dlgOpencode.querySelector('[data-bloco="variante-deepseek"]').hidden, true);
-      dlgOpencode.querySelector('[data-bloco="variante"]').querySelector('select').value = 'lyber';
-      await conectarComChave(dlgOpencode, 'lyber-opencode-0003');
+      assert.equal(dlgOpencode.querySelector('[data-bloco="variante"]').querySelector('select').value, 'gemini', 'o padrão do OpenCode segue sendo gemini');
+      await conectarComChave(dlgOpencode, 'AIza-opencode-teste-0003');
       const [post] = postConta(t.chamadas);
       assert.equal(post.corpo.provedor, 'opencode');
-      assert.equal(post.corpo.variante, 'lyber');
+      assert.equal(post.corpo.variante, 'gemini');
     } finally {
       t.fim();
     }
