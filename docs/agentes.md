@@ -313,9 +313,16 @@ escolha por ele nunca chegava a um agente.
  - `tests/deepseek_dsh.rs`: o ambiente montado pela tabela (chave da variante, `DSH_HOME` do perfil, modo de permissão e
    telemetria fixados, nada de fora passa);
  - `crates/motor-acp/src/cliente.rs`: valor de opção em array JSON vira `rota:modelo` e volta ao valor cru;
- - `crates/fundacao/tests/migracao_agentes_deepseek_116.rs`: banco novo, subida da 115 para a 116 sem perder linha, objetos
-   iguais antes e depois, `CHECK` ainda recusa provedor desconhecido, `CHECK` diferente recusa a migração;
- - `crates/servico`: catálogo, tamanho da chave, variante exigida só no grupo `lyber`.
+ - `crates/fundacao/tests/migracao_agentes_deepseek_116.rs`: banco novo, subida da 115 e da 112 para a 116 sem perder linha,
+   objetos iguais antes e depois, `CHECK` ainda recusa provedor desconhecido, `CHECK` diferente recusa a migração, o que a 116
+   cria e altera visto pelo banco rascunho da guarda de forma, e banco na forma final com `user_version` rebaixado para a 112
+   reabrindo sem "forma divergente" (o SQL do arquivo tem de fazer a mesma troca que o executor; o teste unitário
+   `sql_da_116_diz_o_mesmo_que_o_executor`, em `banco.rs`, amarra os literais dos dois lados);
+ - `crates/servico`: catálogo, tamanho da chave, variante exigida só no grupo `lyber` e, em
+   `tests/n2d_c1_agentes_contas.rs`, `deepseek_chave_api_variantes_deepseek_e_lyber` (criação da conta com as duas variantes,
+   `CHECK` da 116 no banco, segredo entregue ao motor com a variante certa);
+ - `portal-testes/n4t-agentes-deepseek.test.mjs`: o seletor "Provedor da chave" do DeepSeek (DeepSeek ou Lyber) na tela de
+   contas, e que ele não aparece nos outros agentes.
 - Unidade:
  - `src/agentes.rs`: entradas e regras da tabela (incluindo `permitir_sempre_persiste` do OpenCode);
  - `src/processo.rs`: pastas persistentes do perfil 0o700 sem tocar em `pastas_novas`, `pastas_novas` isoladas por sessão 0o700, link simbólico não seguido e limpeza por sessão;
