@@ -98,7 +98,11 @@ export class VistaSubir {
     limpar(raiz,
       h('div.vista-cab',
         h('h1', 'Subir'),
-        botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => this.recarregar()),
+        botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => {
+          // Atualizar relê também a política e o "Sem entrega declarada" (a faixa segue com o último modo lido).
+          if (this.n3b) this.n3b.polSit = this.n3b.semSit = '';
+          this.recarregar();
+        }),
       ),
       barra,
       this.corpo,
@@ -127,6 +131,8 @@ export class VistaSubir {
     this.startups = [];
     this.startupsSit = 'inicial';
     this.startupFiltro = '';
+    // W-95 / PS-C2: política, "Sem entrega declarada" e o que voava somem; a próxima pessoa ou área lê do zero.
+    this.n3b = null;
   }
 
   definirSubvista(id) {
@@ -398,11 +404,12 @@ export class VistaSubir {
       : null;
 
     if (this.subvista === 'esperando') {
-      const pol = this.n3b && this.n3b.politica;
+      // A faixa diz sempre o modo da subida automática: a política é lida já aqui, não só em Como sobe.
+      const u = N3.garantirPolitica(this, () => { if (vistaVisivel(this.raiz)) this.render(); });
       const esperandoFilt = (temStartups && this.startupFiltro)
         ? esperando.filter((e) => slugItem(e) === this.startupFiltro)
         : esperando;
-      const partes = [filtroBar, N3.faixaPolitica(pol)];
+      const partes = [filtroBar, N3.faixaPolitica(u, () => this.definirSubvista('como-sobe'))];
       if (!esperandoFilt.length) {
         partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', this.startupFiltro ? 'Nenhuma entrega esperando nesta startup.' : 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
       } else if (temStartups) {

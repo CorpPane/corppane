@@ -1,13 +1,15 @@
 // Subir N3-B (W-61): Esperando agrupado por projeto (uma subida por projeto), verificações,
 // Retirar com motivo, "Sem entrega declarada"; Subindo com etapas em <progress> e fiscal contra a
-// mediana; No ar com latência +10 min/+75 min/+24 h e Reverter; Como sobe (política, S-24).
+// mediana; No ar com latência +10 min/+75 min/+24 h e Reverter; Como sobe (política, S-24):
+// ligar/desligar a subida automática, modo sem ou com migration e a faixa do modo em Esperando.
 // Chamado pela VistaSubir (orq-subir.js), que segue dona da carga e do aprovar/lote.
 // Rotas que faltam no servidor ficam em ROTAS-FALTANDO-N3B.md (/api/v1/subir/*).
 
 import { abrirDialogo, confirmar } from '../dialogos.js';
-import { estado, podeEscrever, podeMudarEmpresa } from '../estado.js';
+import { estado, podeEscrever, podeMudarEmpresa, logado, aindaValido, vistaVisivel, sinalAreaAtual } from '../estado.js';
+import { ErroApi, mensagemAmigavel } from '../api.js';
 import {
-  garantirCss, noInicio, antesDe, ler, listaDe, num, quando, dataHoraCurta, T, ehPessoa, pegar, mandar, enc, ehFaltando,
+  garantirCss, noInicio, antesDe, ler, listaDe, num, quando, dataHoraCurta, paraMs, T, ehPessoa, pegar, mandar, enc, ehFaltando,
   acaoIdem, segmentado, rotulado, campoArea, menuMais, avatarDe, seloEstado, copiar, linkConversa,
   abrirConversa, irPara, pedidoNaCaixa, barra, h, botao, limpar, icone, txt, avisar, blocoErroN3b, podeDecidir,
 } from './n3b-base.js';
@@ -21,16 +23,100 @@ export const ETAPAS_SUBIDA = [
   ['latencia', 'Latência +10 min'],
 ];
 
+// ---------- Política de subida (GET/PUT /api/v1/subir/politica) ----------
+
+/** Modos da subida automática no contrato da rota (o domínio guarda '', 'sem-migracao' e 'todas'). */
 export const MODOS_AUTO = [
-  ['desligada', 'Desligada (padrão)'],
-  ['risco_baixo', 'Só risco baixo'],
-  ['tudo_validado', 'Tudo que passou nas verificações'],
+  ['desligada', 'Desligada'],
+  ['sem_migracao', 'Sem migration'],
+  ['com_migracao', 'Com e sem migration'],
 ];
+/** Quando a entrega passa por outro modelo antes de subir (o domínio guarda '', 'migracao' e 'risco'). */
 export const REVISAO_CRUZADA = [
-  ['sempre', 'Sempre'],
-  ['risco_medio_alto', 'Risco médio e alto'],
   ['nunca', 'Nunca'],
+  ['com_migracao', 'Só com migration'],
+  ['risco_medio_alto', 'Migration e risco médio/alto'],
 ];
+const REVISAO_PADRAO = 'com_migracao';
+// Valor cru do domínio, se a rota o devolver sem traduzir: só lido, nunca mandado.
+const CRU_MODO = { '': 'desligada', 'sem-migracao': 'sem_migracao', todas: 'com_migracao' };
+const CRU_REVISAO = { '': 'nunca', migracao: 'com_migracao', risco: 'risco_medio_alto' };
+const traduzir = (mapa, v) => (typeof v !== 'string' ? '?' : Object.hasOwn(mapa, v) ? mapa[v] : v);
+const rotuloDe = (lista, id) => (lista.find(([k]) => k === id) || [])[1] || '';
+const ehLigada = (modo) => modo === 'sem_migracao' || modo === 'com_migracao';
+
+/**
+ * A política como a tela usa. Ausente: modo desligada, revisão só com migration e campo editável
+ * (só `*_editavel: false` trava). `podeEditar` fica null quando o servidor não diz.
+ */
+export function lerPolitica(d) {
+  const o = d && typeof d === 'object' ? (d.politica && typeof d.politica === 'object' ? d.politica : d) : {};
+  const modo = ler(o, 'modo_automatico');
+  const rev = ler(o, 'revisao_cruzada');
+  const em = paraMs(ler(o, 'subida_auto_em'));
+  const pe = ler(o, 'pode_editar');
+  return {
+    modo: modo === undefined ? 'desligada' : traduzir(CRU_MODO, modo),
+    subidaAutoEm: Number.isFinite(em) && em > 0 ? em : null,
+    semJanela: ler(o, 'sem_janela') === true,
+    revisao: rev === undefined ? REVISAO_PADRAO : traduzir(CRU_REVISAO, rev),
+    agenteRelease: ler(o, 'agente_release') === true,
+    agenteReleaseEditavel: ler(o, 'agente_release_editavel') !== false,
+    fiscal: ler(o, 'fiscal') === true,
+    fiscalEditavel: ler(o, 'fiscal_editavel') !== false,
+    podeEditar: typeof pe === 'boolean' ? pe : null,
+    etag: txt(ler(o, 'etag', 'versao')),
+  };
+}
+
+const temPolitica = (d) => !!d && typeof d === 'object'
+  && ((d.politica && typeof d.politica === 'object') || ler(d, 'modo_automatico') !== undefined);
+
+/** Ligar e mudar é decisão de pessoa: o `pode_editar` do servidor com área gravável; sem ele, só administrador. */
+export function podeEditarPolitica(p) {
+  if (!ehPessoa()) return false;
+  return p && typeof p.podeEditar === 'boolean' ? p.podeEditar && podeEscrever() : podeMudarEmpresa();
+}
+
+const visivel = (vs) => !vs.raiz || vistaVisivel(vs.raiz);
+
+/**
+ * Lê a política uma vez por vista (Esperando e Como sobe). Escondida (L-01) ou sem pessoa (W-95), não
+ * busca. A resposta só vale se a vista não foi zerada (sair, 401, troca de área) enquanto voava, e
+ * `aoChegar` é de quem pediu por último: redesenha a sub-vista que está na tela.
+ */
+export function garantirPolitica(vs, aoChegar) {
+  const u = vs.n3b || (vs.n3b = {});
+  if (aoChegar) u.polAoChegar = aoChegar;
+  if (u.polSit || !logado() || !visivel(vs)) return u;
+  const ger = estado.geracaoArea;
+  const area = estado.areaAtiva;
+  const vale = () => vs.n3b === u && aindaValido(ger, area);
+  u.polSit = 'carregando';
+  pegar('/api/v1/subir/politica', sinalAreaAtual())
+    .then(({ dados }) => {
+      if (!vale()) return;
+      u.politica = dados || {};
+      u.polErro = null;
+      u.polSit = 'ok';
+    })
+    .catch((e) => {
+      if (!vale()) return;
+      if (e && e.name === 'AbortError') { u.polSit = ''; return; }
+      u.politica = null;
+      u.polErro = e;
+      u.polSit = ehFaltando(e) ? 'faltando' : 'erro';
+    })
+    .finally(() => { if (vale() && u.polSit && u.polAoChegar) u.polAoChegar(); });
+  return u;
+}
+
+/** Texto do modo em vigor, como a faixa de Esperando e o selo de Como sobe o mostram. */
+export function rotuloModo(modo) {
+  if (modo === 'desligada') return 'Subida automática desligada';
+  if (ehLigada(modo)) return `Subida automática ligada · ${modo === 'com_migracao' ? 'com migration' : 'sem migration'}`;
+  return 'Subida automática em modo desconhecido';
+}
 
 export const STARTUP_OUTROS = Object.freeze({
   slug: '_outros',
@@ -327,12 +413,28 @@ export function verificacoes(e) {
 
 // ---------- Esperando ----------
 
-export function faixaPolitica(pol) {
-  const modo = txt(pol && ler(pol, 'modo_automatico', 'modoAutomatico'), 'desligada');
-  if (modo === 'desligada') return null;
-  return h('div.n3b-faixa.vez', { 'data-politica': modo }, icone('porti'),
-    h('span', `Subida automática ligada (${modo.replace(/_/g, ' ')}): as entregas abaixo ficaram retidas pra decisão humana.`),
-    h('div.acoes', botao('Ver Como sobe', { classe: 'pequeno fantasma' }, () => irPara('subir', 'como-sobe'))));
+/**
+ * Faixa do topo de Esperando: o modo em vigor sempre à vista, com o atalho pra Como sobe.
+ * Lendo de novo (Atualizar), mostra o último modo lido; sem política lida, não afirma modo nenhum.
+ */
+export function faixaPolitica(u, aoConfigurar = () => irPara('subir', 'como-sobe')) {
+  const sit = u && u.polSit;
+  const p = u && u.politica && (sit === 'ok' || sit === 'carregando') ? lerPolitica(u.politica) : null;
+  if (!p && sit !== 'erro' && sit !== 'faltando') return null;
+  const modo = p ? p.modo : 'desconhecida';
+  const ligada = ehLigada(modo);
+  let frase;
+  if (!p) frase = 'Não deu pra ler a política de subida: a tela não sabe se a subida automática está ligada.';
+  else if (modo === 'desligada') frase = `${rotuloModo(modo)}: toda entrega abaixo espera o teu clique.`;
+  else if (!ligada) frase = `${rotuloModo(modo)}: confira em Como sobe.`;
+  else {
+    frase = `${rotuloModo(modo)}: a entrega pronta sobe sozinha uns minutos depois de declarada${modo === 'com_migracao' ? ', inclusive com migration.' : '; com migration, ela espera aqui o teu clique.'}`;
+    if (!p.semJanela) frase += ' Só anda com o CorpPane aberto numa tela.';
+  }
+  return h(`div.n3b-faixa.n3b-pol-faixa${ligada ? '.vez' : ''}`, { 'data-politica': modo, role: 'note' },
+    icone(ligada ? 'subir' : 'config'),
+    h('span', frase),
+    h('div.acoes', botao('Configurar', { classe: 'pequeno fantasma', 'data-acao': 'configurar-subida-auto' }, aoConfigurar)));
 }
 
 /** Enfeita o cartão de entrega pronta (autor, título que abre a conversa, verificações, ações). */
@@ -407,11 +509,15 @@ export function blocoSemDeclaracao(vs, { startups = [], startupFiltro = '' } = {
   garantirCss('subir');
   const u = vs.n3b || (vs.n3b = {});
   if (!u.semSit) {
+    if (!logado() || !visivel(vs)) return null;
     u.semSit = 'carregando';
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    const vale = () => vs.n3b === u && aindaValido(ger, area);
     pegar('/api/v1/subir/sem-declaracao')
-      .then(({ dados }) => { u.sem = listaDe(dados, 'itens', 'conversas'); u.semSit = 'ok'; })
-      .catch((e) => { u.sem = []; u.semSit = ehFaltando(e) ? 'faltando' : 'erro'; })
-      .finally(() => { if (vs.subvista === 'esperando') vs.render(); });
+      .then(({ dados }) => { if (vale()) { u.sem = listaDe(dados, 'itens', 'conversas'); u.semSit = 'ok'; } })
+      .catch((e) => { if (vale()) { u.sem = []; u.semSit = ehFaltando(e) ? 'faltando' : 'erro'; } })
+      .finally(() => { if (vale() && vs.subvista === 'esperando') vs.render(); });
     return null;
   }
   const todos = u.sem || [];
@@ -550,10 +656,79 @@ async function reverter(vs, e) {
 
 // ---------- Como sobe ----------
 
+/** Selo do modo no cabeçalho de "Subida automática". */
+function seloModo(modo) {
+  const ligada = ehLigada(modo);
+  const conhecido = ligada || modo === 'desligada';
+  const rot = modo === 'desligada' ? 'Desligada' : ligada ? `Ligada · ${modo === 'com_migracao' ? 'com migration' : 'sem migration'}` : 'Modo desconhecido';
+  return h(`span.selo${ligada ? '.vez' : ''}`, { 'data-politica-selo': conhecido ? modo : 'desconhecido' }, rot);
+}
+
+/** Interruptor (role=switch) que liga e desliga a subida automática; o estado vai no aria-checked. */
+function interruptor(ligada, desabilitado, aoClicar) {
+  const b = h('button.n3b-interruptor', {
+    type: 'button', role: 'switch', 'aria-checked': ligada ? 'true' : 'false', 'aria-label': 'Subida automática',
+    'data-acao': 'subida-auto', 'data-foco': 'auto', disabled: desabilitado,
+  }, h('span.n3b-interruptor-trilho', { 'aria-hidden': 'true' }), h('span', { 'aria-hidden': 'true' }, ligada ? 'Ligada' : 'Desligada'));
+  if (!desabilitado) b.addEventListener('click', aoClicar);
+  return b;
+}
+
+/** `subida_auto_em`: o que já esperava antes de ligar não sobe sozinho (fluxo.rs, motivo "antes"). */
+function notaDesde(p) {
+  const desde = p.subidaAutoEm ? dataHoraCurta(p.subidaAutoEm) : '';
+  return h('p.n3b-nota-seg', { 'data-politica-desde': desde ? 'sim' : 'nao' }, icone('relogio'),
+    h('span', desde
+      ? `Ligada desde ${desde}: só sobe sozinha a entrega declarada ou atualizada depois disso. As que já esperavam continuam pedindo o teu clique.`
+      : 'Só sobe sozinha a entrega declarada ou atualizada depois de ligar. As que já esperavam continuam pedindo o teu clique.'));
+}
+
+/** Confirmação reforçada: o botão só vale depois de marcar o "entendi". Resolve true/false. */
+export function confirmarReforcado({ titulo, textos, ciente, rotuloOk }) {
+  return new Promise((resolver) => {
+    let ok = false;
+    const caixa = h('input', { type: 'checkbox', 'data-ciente': '' });
+    const bt = botao(rotuloOk, { classe: 'perigo', 'data-confirmar': '', disabled: true }, () => {
+      if (!caixa.checked) return;
+      ok = true;
+      dlg.close();
+    });
+    caixa.addEventListener('change', () => { bt.disabled = !caixa.checked; });
+    const dlg = abrirDialogo({
+      titulo,
+      rotulo: titulo,
+      corpo: [h('div.n3b-dlg-corpo', ...textos.map((t) => h('p', t)), h('label.n3b-check.n3b-ciente', caixa, h('span', ciente)))],
+      rodape: [botao('Cancelar', { classe: 'fantasma' }, () => dlg.close()), bt],
+      aoFechar: () => resolver(ok),
+    });
+  });
+}
+
+function confirmarComMigracao(p) {
+  return confirmarReforcado({
+    titulo: 'Subir também as migrations sem clique?',
+    textos: [
+      'Neste modo, a entrega com migration também sobe sozinha, uns minutos depois de declarada: a mudança no banco de produção é aplicada sem o teu clique.',
+      p.revisao === 'nunca'
+        ? 'A revisão por outro modelo está em "Nunca": nenhuma migration passa por outro modelo antes de subir.'
+        : 'A revisão por outro modelo segue valendo: a entrega com migration só sobe depois do parecer.',
+    ],
+    ciente: 'Entendi que as migrations passam a subir sem o meu clique.',
+    rotuloOk: 'Ligar com migration',
+  });
+}
+
+/** Devolve o foco ao controle equivalente depois de redesenhar (num grupo, à opção marcada). */
+function focarDeNovo(corpo, chave) {
+  const alvo = corpo.querySelector(`[data-foco="${chave}"]`);
+  const el = alvo && alvo.getAttribute('role') === 'radiogroup'
+    ? alvo.querySelector('[aria-checked="true"]') || alvo.querySelector('button')
+    : alvo;
+  if (el && !el.disabled && typeof el.focus === 'function') el.focus();
+}
+
 export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } = {}) {
   garantirCss('subir');
-  const u = vs.n3b || (vs.n3b = {});
-  const pode = podeMudarEmpresa() && ehPessoa();
   const blocoStartups = () => {
     const lista = Array.isArray(startups) ? startups : [];
     const vis = startupFiltro ? lista.filter((s) => s.slug === startupFiltro) : lista;
@@ -577,7 +752,21 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
       h('li', 'Uma subida por projeto por vez.'),
       h('li', 'Sobe só da principal, com árvore limpa.'),
       h('li', 'Latência conferida sozinha em +10 min, +75 min e +24 h; reprovou, a volta segue um fluxo controlado.')));
+  // Redesenha só a sub-vista que está na tela: em Esperando muda a faixa; em Como sobe, o corpo.
+  const redesenhar = () => {
+    if (!visivel(vs)) return;
+    if (vs.subvista === 'como-sobe') montar();
+    else if (typeof vs.render === 'function') vs.render();
+  };
+  const recarregar = () => {
+    const u = vs.n3b || (vs.n3b = {});
+    u.politica = null;
+    u.polSit = '';
+    garantirPolitica(vs, redesenhar);
+    redesenhar();
+  };
   const montar = () => {
+    const u = vs.n3b || (vs.n3b = {});
     // Sem a política lida, a tela não afirma modo nenhum (nem "Desligada") e não oferece mudar.
     if (u.polSit === 'erro' || u.polSit === 'faltando') {
       const msgPol = 'A política de subida ainda não está ligada neste servidor: a tela não sabe o modo em vigor e não muda nada daqui.';
@@ -587,7 +776,7 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
       );
       limpar(corpo,
         u.polSit === 'erro'
-          ? blocoErroN3b(u.polErro, () => { u.polSit = ''; renderComoSobe(vs, corpo, { startups, startupFiltro }); }, 'ler a política de subida')
+          ? blocoErroN3b(u.polErro, recarregar, 'ler a política de subida')
           : h('div.n3b-faixa', { 'data-politica-sit': 'faltando' },
             h('span', msgPol),
             btIaPol ? h('div.acoes', btIaPol) : null,
@@ -596,60 +785,127 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
         invariantes());
       return;
     }
-    const p = u.politica || {};
-    const etag = txt(ler(p, 'etag', 'versao'));
-    const salvar = async (mud) => {
+    if (u.polSit !== 'ok') {
+      limpar(corpo, h('p.apoio', 'Carregando a política…'), blocoStartups(), invariantes());
+      return;
+    }
+    const p = lerPolitica(u.politica);
+    const pode = podeEditarPolitica(p);
+    const ligada = ehLigada(p.modo);
+    const conhecido = ligada || p.modo === 'desligada';
+    // Enquanto um PUT voa, nada mais sai (o segundo clique levaria o etag velho e daria 409).
+    const travar = (el) => {
+      if (u.salvando) for (const b of [el, ...el.querySelectorAll('button')]) b.disabled = true;
+      return el;
+    };
+    const salvar = async (mud, msgOk) => {
+      if (u.salvando) return;
+      const ger = estado.geracaoArea;
+      const area = estado.areaAtiva;
+      const vale = () => vs.n3b === u && aindaValido(ger, area);
+      u.salvando = true;
+      corpo.setAttribute('aria-busy', 'true');
+      let reler = false;
       try {
-        const { dados } = await mandar('PUT', '/api/v1/subir/politica', { ...mud, etag_base: etag || undefined });
-        u.politica = dados && typeof dados === 'object' ? dados : { ...p, ...mud };
-        avisar('Política salva.');
+        const { dados } = await mandar('PUT', '/api/v1/subir/politica', p.etag ? { ...mud, etag_base: p.etag } : { ...mud });
+        if (!vale()) return;
+        avisar(msgOk);
+        // Sem a política na resposta, o etag novo só vem relendo.
+        if (temPolitica(dados)) u.politica = dados;
+        else reler = true;
       } catch (e) {
-        avisar(ehFaltando(e) ? 'Salvar a política ainda não está ligado neste servidor.' : e.message, true);
+        if (!vale()) return;
+        if (e instanceof ErroApi && e.status === 409) {
+          avisar('A política mudou em outro lugar antes de salvar. Recarreguei a versão atual: confira e mude de novo.', true);
+          reler = true;
+        } else {
+          avisar(ehFaltando(e) ? 'Salvar a política ainda não está ligado neste servidor.' : mensagemAmigavel(e), true);
+        }
+      } finally {
+        if (vs.n3b === u) u.salvando = false;
+        corpo.removeAttribute('aria-busy');
       }
-      montar();
+      if (reler) recarregar();
+      else redesenhar();
     };
-    const modo = txt(ler(p, 'modo_automatico'), 'desligada');
-    const chave = (rot, campo, ajuda) => {
-      const c = h('input', { type: 'checkbox', 'data-politica': campo });
-      c.checked = p[campo] === true;
-      c.disabled = !pode;
-      c.addEventListener('change', () => salvar({ [campo]: c.checked }));
-      return h('label.n3b-check', c, h('span', rot, ajuda ? h('span.apoio', ` — ${ajuda}`) : null));
+    const desligar = () => salvar({ modo_automatico: 'desligada' }, 'Subida automática desligada.');
+    const alternar = async () => {
+      if (ligada) { await desligar(); return; }
+      const ok = await confirmar({
+        titulo: 'Ligar a subida automática?',
+        texto: 'A entrega pronta passa a subir sozinha uns minutos depois de declarada, sem o teu clique. Liga sem migration: a entrega com migration continua esperando o teu clique. Só vale para o que for declarado ou atualizado depois de ligar.',
+        rotuloOk: 'Ligar sem migration',
+      });
+      if (ok) await salvar({ modo_automatico: 'sem_migracao' }, `${rotuloModo('sem_migracao')}.`);
     };
-    limpar(corpo,
-      h('section.cartao.n3b-cartao', { 'aria-label': 'Aprovação humana' },
-        h('h2', 'Subida automática'),
-        h('p.apoio', 'Nasce desligada. Ligar exige uma pessoa administradora.'),
-        pode
-          ? segmentado('Modo de subida automática', MODOS_AUTO, modo, async (m) => {
-            if (m !== 'desligada' && !(await confirmar({ titulo: 'Ligar a subida automática?', texto: 'Entregas que passarem nas verificações vão subir sem o teu clique.', rotuloOk: 'Ligar' }))) { montar(); return; }
-            salvar({ modo_automatico: m });
-          })
-          : h('p', h('strong', (MODOS_AUTO.find(([id]) => id === modo) || [, modo])[1])),
-        modo !== 'desligada' ? chave('Subir também sem janela aberta', 'sem_janela') : null),
-      h('section.cartao.n3b-cartao', { 'aria-label': 'Revisão cruzada' },
-        h('h2', 'Revisão por outro modelo'),
-        pode
-          ? segmentado('Quando revisar', REVISAO_CRUZADA, txt(p.revisao_cruzada, 'sempre'), (m) => salvar({ revisao_cruzada: m }))
-          : h('p', (REVISAO_CRUZADA.find(([id]) => id === txt(p.revisao_cruzada, 'sempre')) || [, '—'])[1])),
-      h('section.cartao.n3b-cartao', { 'aria-label': 'Execução e fiscal' },
-        h('h2', 'Execução e fiscalização'),
-        chave('Agente de release separado da conversa autora', 'agente_release'),
-        chave('Fiscal de subidas', 'fiscal', 'acompanha duração contra a mediana e avisa atraso ou trava')),
-      blocoStartups(),
-      invariantes(),
-    );
+    const escolherModo = async (m) => {
+      if (m === p.modo) return;
+      if (m === 'com_migracao' && !(await confirmarComMigracao(p))) { redesenhar(); return; }
+      await salvar({ modo_automatico: m }, `${rotuloModo(m)}.`);
+    };
+    // PUT só quando o valor muda; campo que o servidor trava fica à vista, desabilitado e sem ouvinte.
+    const chave = (rot, campo, valor, editavel, ajuda) => {
+      const c = h('input', { type: 'checkbox', 'data-politica': campo, 'data-foco': campo });
+      c.checked = valor;
+      c.disabled = !editavel || !!u.salvando;
+      if (editavel) c.addEventListener('change', () => { if (c.checked !== valor) salvar({ [campo]: c.checked }, 'Política salva.'); });
+      return h('label.n3b-check.n3b-pol-check', c, h('span', rot, ajuda ? h('span.apoio', ` — ${ajuda}`) : null));
+    };
+
+    let modoEl = null;
+    if (ligada && pode) {
+      modoEl = segmentado('O que sobe sozinho', MODOS_AUTO.filter(([k]) => k !== 'desligada'), p.modo, escolherModo);
+      modoEl.setAttribute('data-foco', 'modo');
+      modoEl.classList.add('n3b-pol-seg');
+      travar(modoEl);
+    } else if (ligada) {
+      modoEl = h('p', 'Modo: ', h('strong', rotuloDe(MODOS_AUTO, p.modo)));
+    }
+    const auto = h('section.cartao.n3b-cartao.n3b-pol-auto', { 'aria-label': 'Subida automática', 'data-politica-modo': conhecido ? p.modo : 'desconhecido' },
+      h('div.n3b-cartao-cab', h('h2', 'Subida automática'), seloModo(p.modo)),
+      h('p.apoio', 'Nasce desligada: toda entrega espera o teu clique em Esperando. Ligada, a entrega pronta sobe sozinha uns minutos depois de declarada.'),
+      conhecido
+        ? travar(interruptor(ligada, !pode, alternar))
+        : h('div.n3b-faixa.vez', { 'data-politica-sit': 'desconhecido' },
+          h('span', 'O servidor devolveu um modo que a tela não conhece (', T(p.modo), '). Desligue para voltar a um modo conhecido.'),
+          pode ? h('div.acoes', travar(botao('Desligar', { classe: 'pequeno', 'data-acao': 'subida-auto-desligar', 'data-foco': 'auto' }, desligar))) : null),
+      modoEl,
+      ligada ? h('p.apoio', p.modo === 'com_migracao' ? 'Migrations também sobem sem o teu clique.' : 'A entrega com migration espera o teu clique.') : null,
+      ligada ? notaDesde(p) : null,
+      ligada ? chave('Subir também sem janela aberta', 'sem_janela', p.semJanela, pode, 'o servidor sobe mesmo com o CorpPane fechado; desligado, só anda com o CorpPane aberto numa tela') : null,
+      pode ? null : h('p.apoio', { 'data-politica-so-leitura': '' }, 'Só leitura: esta conta não muda a política de subida.'));
+
+    const revConhecida = REVISAO_CRUZADA.some(([k]) => k === p.revisao);
+    let revEl;
+    if (pode) {
+      revEl = segmentado('Quando revisar', REVISAO_CRUZADA, p.revisao, (m) => { if (m !== p.revisao) salvar({ revisao_cruzada: m }, 'Revisão salva.'); });
+      revEl.setAttribute('data-foco', 'revisao');
+      revEl.classList.add('n3b-pol-seg');
+      travar(revEl);
+    } else {
+      revEl = h('p', h('strong', revConhecida ? rotuloDe(REVISAO_CRUZADA, p.revisao) : T(p.revisao)));
+    }
+    const revisao = h('section.cartao.n3b-cartao', { 'aria-label': 'Revisão cruzada' },
+      h('h2', 'Revisão por outro modelo'),
+      h('p.apoio', 'A entrega coberta passa por outro modelo ao ser declarada, e a subida automática espera o parecer.'),
+      revEl,
+      revConhecida ? null : h('p.apoio', 'O servidor devolveu um valor que a tela não conhece (', T(p.revisao), ').'));
+
+    const execucao = h('section.cartao.n3b-cartao', { 'aria-label': 'Execução e fiscal' },
+      h('h2', 'Execução e fiscalização'),
+      chave('Agente de release separado da conversa autora', 'agente_release', p.agenteRelease, pode && p.agenteReleaseEditavel,
+        p.agenteReleaseEditavel ? '' : 'definido pelo servidor'),
+      chave('Fiscal de subidas', 'fiscal', p.fiscal, pode && p.fiscalEditavel,
+        `acompanha a duração contra a mediana e avisa atraso ou trava${p.fiscalEditavel ? '' : ' (definido pelo servidor)'}`));
+
+    const ativo = typeof document !== 'undefined' ? document.activeElement : null;
+    const antes = ativo && typeof ativo.closest === 'function' && corpo.contains(ativo) ? ativo.closest('[data-foco]') : null;
+    const chaveFoco = antes ? antes.getAttribute('data-foco') : '';
+    limpar(corpo, auto, revisao, execucao, blocoStartups(), invariantes());
+    if (chaveFoco) focarDeNovo(corpo, chaveFoco);
   };
-  if (!u.polSit) {
-    u.polSit = 'carregando';
-    limpar(corpo, h('p.apoio', 'Carregando a política…'));
-    pegar('/api/v1/subir/politica')
-      .then(({ dados }) => { u.politica = dados || {}; u.polSit = 'ok'; })
-      .catch((e) => { u.politica = null; u.polErro = e; u.polSit = ehFaltando(e) ? 'faltando' : 'erro'; })
-      .finally(() => { if (vs.subvista === 'como-sobe') montar(); });
-    return;
-  }
-  if (u.polSit !== 'carregando') montar();
+  garantirPolitica(vs, redesenhar);
+  montar();
 }
 
 /** Entrega pelo id no estado do orquestrador (entregas na raiz ou em `subidas`). */
