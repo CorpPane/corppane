@@ -176,6 +176,7 @@ export function blocoErroN3b(e, aoTentar, contexto = '') {
   else if (st === 409) frase = `Conflito de versão: alguém mudou isso antes de ti. ${e.message || ''}`.trim();
   else if (st === 503) frase = 'A máquina que guarda isso está desligada ou fora do ar agora.';
   const cod = e instanceof ErroApi ? e.codigo : '';
+  emitir('erro-tela', { onde: contexto || 'tela do CorpPane', mensagem: frase, codigo: cod, status: st, erro: e });
   return h('div.n3b-erro', { role: 'alert', 'data-estado': 'erro', 'data-status': String(st || 0) },
     h('strong', st === 403 ? 'Sem permissão' : st === 409 ? 'Conflito' : st === 503 ? 'Máquina fora do ar' : 'Não deu pra carregar'),
     h('p', frase),

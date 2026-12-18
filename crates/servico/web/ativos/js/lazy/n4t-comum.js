@@ -4,6 +4,7 @@
 // fica guardado aqui: campos de senha/chave são lidos no envio e zerados logo depois.
 
 import { h, botao, limpar } from '../dom.js';
+import { emitir } from '../estado.js';
 import { chamar, novaChave, ErroApi, mensagemAmigavel } from '../api.js';
 import { abrirDialogo } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
@@ -99,6 +100,7 @@ export function blocoErroN4(e, aoTentar) {
           : st === 404 || st === 501 ? 'Ainda não disponível neste servidor'
             : 'Não deu para carregar';
   const msg = textoErro(e);
+  emitir('erro-tela', { onde: titulo, mensagem: msg, codigo: e instanceof ErroApi ? e.codigo : '', status: st, erro: e });
   const btIa = botaoPedirIa(
     () => pedidoCorrigirErro({
       onde: titulo,

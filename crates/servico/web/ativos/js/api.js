@@ -4,6 +4,7 @@
 
 let tokenEmMemoria = null;
 let aoNaoAutenticado = () => {};
+let aoErrApi = null;
 
 export function definirToken(t) {
   tokenEmMemoria = t ? String(t) : null;
@@ -13,6 +14,9 @@ export function temToken() {
 }
 export function aoReceber401(fn) {
   aoNaoAutenticado = fn;
+}
+export function aoErroApi(fn) {
+  aoErrApi = fn || null;
 }
 
 // : leitura (GET/HEAD) com falha passageira repete com recuo 1..30 s (jitter 20%), um recuo
@@ -179,6 +183,7 @@ async function chamarUmaVez(caminho, opcoes) {
     const e = new ErroApi(resp.status, dados && dados.erro);
     const ra = resp.headers.get('retry-after');
     if (ra && /^\d+$/.test(ra)) e.esperarS = Number(ra);
+    if (aoErrApi) { try { aoErrApi({ caminho, metodo: metodoNorm, status: resp.status, erro: e }); } catch {} }
     throw e;
   }
   return { status: resp.status, dados: dados || {} };

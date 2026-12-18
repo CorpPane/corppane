@@ -1598,6 +1598,7 @@ function prepararCasca() {
   setTimeout(() => {
     ligarPorTiN3a();
     import('./lazy/n3a-pwa.js').then((m) => m.iniciarPwa(), () => {});
+    import('./lazy/auto-erro.js').then((m) => m.ligarAutoErro(), () => {});
   }, estado.vista === 'porti' ? 0 : 1200);
 }
 

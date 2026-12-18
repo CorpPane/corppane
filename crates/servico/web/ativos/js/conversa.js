@@ -1427,6 +1427,7 @@ function preencherSelect(sel, opcoes, atual, rotulo) {
 
 /** Bloco de erro padrão (W-27): role=alert + mensagem + código + Tentar de novo. */
 export function blocoErro(e, repetir) {
+  emitir('erro-tela', { onde: 'tela do CorpPane', erro: e });
   const pode = !(e instanceof ErroApi) || e.pode_repetir !== false;
   return h('div.bloco-erro', { role: 'alert' },
     h('strong', mensagemAmigavel(e)),
