@@ -43,11 +43,10 @@ use crate::benchmarks::{
     ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber, agentes_com_conta,
     catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
     fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, limitados_das_contas,
-    listar_benchmarks,
-    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
-    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
-    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
-    sincronizar_catalogo_lyber,
+    listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
+    ordenar_ranking_por_perfil, problema_na_escolha, reserva_do_funcionario, resolver_modelo,
+    resolver_proposta_benchmark, rotulo_especialidade, sincronizar_benchmarks_com_dados,
+    sincronizar_benchmarks_kaggle_e_aa, sincronizar_catalogo_lyber,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,

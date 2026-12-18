@@ -1219,8 +1219,13 @@ pub fn dividir_modelo(spec: Option<&str>) -> (String, String) {
 
 pub fn com_agente_conhecido(v: &str) -> bool {
     let partes: Vec<&str> = v.split('/').collect();
-    partes.len() == 1
-        || (partes.len() == 2 && HARNESSES.contains(&partes[0]) && !partes[1].is_empty())
+    match partes.as_slice() {
+        [_] => true,
+        [ag, m] => HARNESSES.contains(ag) && !m.is_empty(),
+        // OpenCode usa IDs compostos `provedor/modelo` (ex.: `opencode/lyber/cyberseek-1214`).
+        ["opencode", prov, m] => !prov.is_empty() && !m.is_empty(),
+        _ => false,
+    }
 }
 
 pub fn ler_opcoes_agentes(cru: Option<&str>) -> OpcoesAgentes {
@@ -3764,8 +3769,11 @@ pub fn parsear_catalogo_lyber(payload: &serde_json::Value) -> (usize, Vec<Modelo
         let offering = ly
             .and_then(|o| o.get("offering"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .unwrap_or("");
-        let zdr_elegivel = !offering.eq_ignore_ascii_case("self_hosted")
+        // Allowlist estrita: apenas `offering == "hosted"` qualifica para o topo automático
+        // com ZDR (`offering` ausente, `self_hosted`, `self-hosted` ou desconhecido ficam fora).
+        let zdr_elegivel = offering.eq_ignore_ascii_case("hosted")
             && !id_cru.eq_ignore_ascii_case("qwen4-35b-a3b-abliterated");
 
         let nome_bruto = ly
@@ -3938,7 +3946,7 @@ pub async fn sincronizar_catalogo_lyber(
         if ja_existe {
             continue;
         }
-        let nova = if let Some(pad) = padrao_sem
+        let (nova, medido) = if let Some(pad) = padrao_sem
             .iter()
             .find(|x| x.harness == "deepseek" && x.modelo == modelo_dsh)
         {
@@ -3949,7 +3957,7 @@ pub async fn sincronizar_catalogo_lyber(
             if m.preco_out.is_some() {
                 e.preco_out = m.preco_out;
             }
-            e
+            (e, true)
         } else {
             let cat = curado
                 .iter()
@@ -3957,30 +3965,46 @@ pub async fn sincronizar_catalogo_lyber(
             let nome = cat
                 .map(|c| c.nome.clone())
                 .unwrap_or_else(|| format!("{} (DSH)", m.nome));
-            let score = cat.and_then(|c| c.score).unwrap_or(46.0);
+            let score_curado = cat.and_then(|c| c.score).filter(|&s| s > 0.0);
+            // Modelo recém-descoberto sem benchmark medido recebe nota 0.0 (mesma convenção de
+            // `definir_benchmark_manual`), garantindo `eficiencia = 0.0` e impedindo que modelos
+            // baratos sem medição derrubem líderes curados em `desempenho` ou `custo_beneficio`.
+            let score = score_curado.unwrap_or(0.0);
             let ctx_txt = m
                 .contexto
                 .map(|c| format!("{}k ctx", c / 1000))
                 .unwrap_or_else(|| "1M ctx".to_owned());
             let visao_txt = if m.imagem { "visão" } else { "só texto" };
-            EntradaRanking {
-                harness: "deepseek".to_owned(),
-                modelo: modelo_dsh,
-                esforco: m.esforco.clone(),
-                esforco_economico: Some(m.esforco_economico.clone()),
-                nome,
-                score,
-                elo: None,
-                preco_in: m.preco_in.or_else(|| cat.and_then(|c| c.preco_in)),
-                preco_out: m.preco_out.or_else(|| cat.and_then(|c| c.preco_out)),
-                motivo: format!(
-                    "Descoberto via catálogo ao vivo da Lyber ({ctx_txt}, {visao_txt}, ZDR)."
-                ),
-                fixado: None,
-            }
+            let sufixo_med = if score_curado.is_some() {
+                "ZDR"
+            } else {
+                "ZDR; sem benchmark medido"
+            };
+            (
+                EntradaRanking {
+                    harness: "deepseek".to_owned(),
+                    modelo: modelo_dsh,
+                    esforco: m.esforco.clone(),
+                    esforco_economico: Some(m.esforco_economico.clone()),
+                    nome,
+                    score,
+                    elo: None,
+                    preco_in: m.preco_in.or_else(|| cat.and_then(|c| c.preco_in)),
+                    preco_out: m.preco_out.or_else(|| cat.and_then(|c| c.preco_out)),
+                    motivo: format!(
+                        "Descoberto via catálogo ao vivo da Lyber ({ctx_txt}, {visao_txt}, {sufixo_med})."
+                    ),
+                    fixado: None,
+                },
+                score_curado.is_some(),
+            )
         };
-        ranking.insert(inserir_em, nova);
-        inserir_em += 1;
+        if medido {
+            ranking.insert(inserir_em, nova);
+            inserir_em += 1;
+        } else {
+            ranking.push(nova);
+        }
         adicionados += 1;
     }
 
@@ -5376,6 +5400,14 @@ mod testes_agente_com_conta {
             familia_de("opencode", "lyber/qwen4-35b-a3b-abliterated"),
             "qwen"
         );
+        assert!(com_agente_conhecido("opencode/lyber/cyberseek-1214"));
+        assert!(com_agente_conhecido(
+            "opencode/lyber/deepseek-v4.1-flash-1214-abliterated"
+        ));
+        assert!(!com_agente_conhecido("opencode/lyber/"));
+        assert!(!com_agente_conhecido("opencode//cyberseek-1214"));
+        assert!(!com_agente_conhecido("claude/a/b"));
+        assert!(!com_agente_conhecido("a/b/c"));
     }
 
     #[test]
@@ -5414,6 +5446,18 @@ mod testes_agente_com_conta {
                     }
                 },
                 {
+                    "id": "sem-offering-abliterated",
+                    "name": "Sem Offering",
+                    "context_length": 1048576,
+                    "lyber": { "ready": true, "image_input": false }
+                },
+                {
+                    "id": "self-hifen-abliterated",
+                    "name": "Self Com Hifen",
+                    "context_length": 1048576,
+                    "lyber": { "ready": true, "offering": "self-hosted" }
+                },
+                {
                     "id": "hy4-flash-abliterated",
                     "name": "HY4 Flash Abliterated",
                     "context_length": 1048576,
@@ -5423,8 +5467,8 @@ mod testes_agente_com_conta {
         });
 
         let (lidos, ativos) = parsear_catalogo_lyber(&payload);
-        assert_eq!(lidos, 3);
-        assert_eq!(ativos.len(), 2);
+        assert_eq!(lidos, 5);
+        assert_eq!(ativos.len(), 4);
         let cs = ativos
             .iter()
             .find(|m| m.id == "cyberseek-1214")
@@ -5443,6 +5487,19 @@ mod testes_agente_com_conta {
         assert!(!qw.zdr_elegivel);
         assert_eq!(qw.preco_in, Some(0.04));
         assert_eq!(qw.preco_out, Some(0.15));
+
+        // Allowlist estrita: `offering` ausente ou `self-hosted` não qualifica ZDR
+        let sem_off = ativos
+            .iter()
+            .find(|m| m.id == "sem-offering-abliterated")
+            .ok_or("sem-offering ausente")?;
+        assert!(!sem_off.zdr_elegivel);
+
+        let self_hif = ativos
+            .iter()
+            .find(|m| m.id == "self-hifen-abliterated")
+            .ok_or("self-hifen ausente")?;
+        assert!(!self_hif.zdr_elegivel);
         Ok(())
     }
 }

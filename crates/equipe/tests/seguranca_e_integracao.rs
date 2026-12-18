@@ -1261,7 +1261,8 @@ async fn sincronizar_benchmarks_kaggle_atualiza_especialidades_e_preserva_travas
 #[tokio::test]
 async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preservam_fixado() -> Res {
     use nucleo_equipe::benchmarks::{
-        garantir_migracao_lyber_modelos, listar_benchmarks, parsear_catalogo_lyber,
+        PerfilBenchmark, garantir_migracao_lyber_modelos, listar_benchmarks,
+        ordenar_ranking_por_perfil, parsear_catalogo_lyber,
     };
 
     let tmp = tempfile::tempdir()?;
@@ -1373,7 +1374,8 @@ async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preserv
         );
     }
 
-    // 2) Sincronização ao vivo do catálogo Lyber adiciona modelo novo ZDR, atualiza preço e ignora self_hosted sem ZDR
+    // 2) Sincronização ao vivo do catálogo Lyber adiciona modelo novo hosted (mesmo ultrabarato)
+    //    sem derrubar líderes curados, atualiza preço e ignora offering ausente / self_hosted / self-hosted
     let payload = json!({
         "object": "list",
         "data": [
@@ -1397,8 +1399,8 @@ async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preserv
                 "name": "DeepSeek V5 Abliterated",
                 "context_length": 1048576,
                 "billing": {
-                    "input_micro_usdc_per_million_tokens": 450000,
-                    "output_micro_usdc_per_million_tokens": 1800000
+                    "input_micro_usdc_per_million_tokens": 10000,
+                    "output_micro_usdc_per_million_tokens": 50000
                 },
                 "lyber": {
                     "ready": true,
@@ -1421,6 +1423,18 @@ async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preserv
                     "image_input": true,
                     "reasoning_effort_options": ["none", "low", "high", "xhigh"]
                 }
+            },
+            {
+                "id": "sem-offering-abliterated",
+                "name": "Sem Offering",
+                "context_length": 1048576,
+                "lyber": { "ready": true }
+            },
+            {
+                "id": "self-hifen-abliterated",
+                "name": "Self Hifen",
+                "context_length": 1048576,
+                "lyber": { "ready": true, "offering": "self-hosted" }
             }
         ]
     });
@@ -1428,8 +1442,8 @@ async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preserv
     let sync = svc
         .sincronizar_catalogo_lyber(&p, lidos, &modelos, t0 + 40)
         .await?;
-    assert_eq!(sync.lidos, 3);
-    assert_eq!(sync.ativos, 3);
+    assert_eq!(sync.lidos, 5);
+    assert_eq!(sync.ativos, 5);
     assert_eq!(sync.adicionados, 1);
     assert_eq!(sync.atualizados, 1);
 
@@ -1439,27 +1453,81 @@ async fn migracao_e_sincronizacao_catalogo_lyber_atualizam_sem_censura_e_preserv
         .find(|b| b.especialidade == "sem_censura")
         .ok_or("sem_censura2")?;
     assert_eq!(sem2.fonte, "lyber_abliterated_live");
-    assert!(
-        sem2.ranking
-            .iter()
-            .any(|e| e.modelo == "lyber:deepseek-v5-abliterated" && e.preco_in == Some(0.45))
-    );
+    let novo_v5 = sem2
+        .ranking
+        .iter()
+        .find(|e| e.modelo == "lyber:deepseek-v5-abliterated")
+        .ok_or("deepseek-v5-abliterated deveria entrar em sem_censura")?;
+    assert_eq!(novo_v5.preco_in, Some(0.01));
+    assert_eq!(novo_v5.preco_out, Some(0.05));
+    assert_eq!(novo_v5.score, 0.0);
     assert!(
         sem2.ranking
             .iter()
             .any(|e| e.modelo == "lyber:cyberseek-1214" && e.preco_in == Some(0.31))
     );
-    assert!(
-        !sem2
-            .ranking
-            .iter()
-            .any(|e| e.modelo == "lyber:qwen4-35b-a3b-abliterated")
-    );
+    for bloqueado in [
+        "lyber:qwen4-35b-a3b-abliterated",
+        "lyber:sem-offering-abliterated",
+        "lyber:self-hifen-abliterated",
+    ] {
+        assert!(
+            !sem2.ranking.iter().any(|e| e.modelo == bloqueado),
+            "{bloqueado} não pode entrar em sem_censura sem offering == hosted"
+        );
+    }
     assert!(
         sem2.ranking
             .iter()
             .any(|e| e.harness == "grok" && e.modelo == "grok-4.7")
     );
+
+    // Mesmo ultrabarato ($0.01/$0.05), modelo recém-descoberto sem benchmark medido nunca
+    // ultrapassa líderes curados nem em `desempenho` nem em `custo_beneficio` (nem o item fixado).
+    let ord_com_fixado_cb = ordenar_ranking_por_perfil(
+        &sem2.ranking,
+        PerfilBenchmark::CustoBeneficio,
+        "sem_censura",
+    );
+    assert_eq!(
+        ord_com_fixado_cb[0].entrada.modelo,
+        "lyber:deepseek-v4.1-flash-1017-abliterated"
+    );
+    assert_eq!(
+        ord_com_fixado_cb.last().map(|x| x.entrada.modelo.as_str()),
+        Some("lyber:deepseek-v5-abliterated")
+    );
+
+    let sem_legado_pinado: Vec<_> = sem2
+        .ranking
+        .iter()
+        .filter(|e| e.modelo != "lyber:deepseek-v4.1-flash-1017-abliterated")
+        .cloned()
+        .collect();
+    let ord_des = ordenar_ranking_por_perfil(
+        &sem_legado_pinado,
+        PerfilBenchmark::Desempenho,
+        "sem_censura",
+    );
+    let ord_cb = ordenar_ranking_por_perfil(
+        &sem_legado_pinado,
+        PerfilBenchmark::CustoBeneficio,
+        "sem_censura",
+    );
+    assert_eq!(ord_des[0].entrada.modelo, "lyber:kimi-k31-pro-abliterated");
+    assert_eq!(
+        ord_cb[0].entrada.modelo,
+        "lyber:deepseek-v4.1-flash-1214-abliterated"
+    );
+    assert_eq!(
+        ord_des.last().map(|x| x.entrada.modelo.as_str()),
+        Some("lyber:deepseek-v5-abliterated")
+    );
+    assert_eq!(
+        ord_cb.last().map(|x| x.entrada.modelo.as_str()),
+        Some("lyber:deepseek-v5-abliterated")
+    );
+    assert_eq!(ord_cb.last().map(|x| x.eficiencia), Some(0.0));
 
     conj.fechar().await;
     Ok(())
