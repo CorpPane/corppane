@@ -82,8 +82,9 @@ const visivel = (vs) => !vs.raiz || vistaVisivel(vs.raiz);
 
 /**
  * Lê a política uma vez por vista (Esperando e Como sobe). Escondida (L-01) ou sem pessoa (W-95), não
- * busca. A resposta só vale se a vista não foi zerada (sair, 401, troca de área) enquanto voava, e
- * `aoChegar` é de quem pediu por último: redesenha a sub-vista que está na tela.
+ * busca. A resposta só vale se, enquanto voava, a vista não foi zerada (sair, 401, troca de área) nem a
+ * política dada por velha (`invalidarPolitica`), e `aoChegar` é de quem pediu por último: redesenha a
+ * sub-vista que está na tela.
  */
 export function garantirPolitica(vs, aoChegar) {
   const u = vs.n3b || (vs.n3b = {});
@@ -91,7 +92,9 @@ export function garantirPolitica(vs, aoChegar) {
   if (u.polSit || !logado() || !visivel(vs)) return u;
   const ger = estado.geracaoArea;
   const area = estado.areaAtiva;
-  const vale = () => vs.n3b === u && aindaValido(ger, area);
+  // Cada leitura leva um número: a que voava quando chegou o aviso de mudança não sobrescreve a seguinte.
+  const seq = (u.polSeq = (u.polSeq || 0) + 1);
+  const vale = () => vs.n3b === u && u.polSeq === seq && aindaValido(ger, area);
   u.polSit = 'carregando';
   pegar('/api/v1/subir/politica', sinalAreaAtual())
     .then(({ dados }) => {
@@ -109,6 +112,24 @@ export function garantirPolitica(vs, aoChegar) {
     })
     .finally(() => { if (vale() && u.polSit && u.polAoChegar) u.polAoChegar(); });
   return u;
+}
+
+/**
+ * Aviso `orq.atualizado` · `subir.politica_atualizada` (a política mudou noutra aba ou aparelho): a leitura
+ * fica velha, a que voava é descartada e a próxima `garantirPolitica` relê; até lá, a tela segue com a
+ * última política lida. Devolve true quando vale redesenhar já, e quem chama só faz isso com a vista na
+ * tela e com pessoa (L-01 / W-95). Com um PUT desta tela voando, só anota: o `salvar` relê ao terminar.
+ */
+export function invalidarPolitica(vs) {
+  const u = vs && vs.n3b;
+  if (!u) return false;
+  if (u.salvando) {
+    u.polVelha = true;
+    return false;
+  }
+  u.polSeq = (u.polSeq || 0) + 1;
+  u.polSit = '';
+  return true;
 }
 
 /** Texto do modo em vigor, como a faixa de Esperando e o selo de Como sobe o mostram. */
@@ -765,6 +786,12 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
     garantirPolitica(vs, redesenhar);
     redesenhar();
   };
+  // Depois de um aviso de mudança: relê por trás, com a última política na tela (sem piscar nem perder o foco).
+  const revalidar = () => {
+    invalidarPolitica(vs);
+    garantirPolitica(vs, redesenhar);
+    redesenhar();
+  };
   const montar = () => {
     const u = vs.n3b || (vs.n3b = {});
     // Sem a política lida, a tela não afirma modo nenhum (nem "Desligada") e não oferece mudar.
@@ -785,7 +812,9 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
         invariantes());
       return;
     }
-    if (u.polSit !== 'ok') {
+    // Relendo depois de um aviso de mudança, segue a última política lida; "Carregando…" só na primeira
+    // leitura ou na que recomeça do zero (depois de um 409, por exemplo).
+    if (u.polSit !== 'ok' && !(u.polSit === 'carregando' && u.politica)) {
       limpar(corpo, h('p.apoio', 'Carregando a política…'), blocoStartups(), invariantes());
       return;
     }
@@ -798,23 +827,25 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
       if (u.salvando) for (const b of [el, ...el.querySelectorAll('button')]) b.disabled = true;
       return el;
     };
-    const salvar = async (mud, msgOk) => {
-      if (u.salvando) return;
-      const ger = estado.geracaoArea;
-      const area = estado.areaAtiva;
-      const vale = () => vs.n3b === u && aindaValido(ger, area);
+    // W-95 / PS-C2: pessoa, área e desenho valem do clique até o PUT sair. O contexto é tomado antes de abrir
+    // qualquer diálogo e conferido de novo logo antes do PUT: se mudou com o diálogo aberto (sair, 401, troca
+    // de área), cancela sem ir à rede. `aindaValido` já exige pessoa logada.
+    const contexto = () => ({ ger: estado.geracaoArea, area: estado.areaAtiva });
+    const vivo = (c) => vs.n3b === u && aindaValido(c.ger, c.area);
+    const salvar = async (mud, msgOk, c = contexto()) => {
+      if (u.salvando || !vivo(c)) return;
       u.salvando = true;
       corpo.setAttribute('aria-busy', 'true');
       let reler = false;
       try {
         const { dados } = await mandar('PUT', '/api/v1/subir/politica', p.etag ? { ...mud, etag_base: p.etag } : { ...mud });
-        if (!vale()) return;
+        if (!vivo(c)) return;
         avisar(msgOk);
         // Sem a política na resposta, o etag novo só vem relendo.
         if (temPolitica(dados)) u.politica = dados;
         else reler = true;
       } catch (e) {
-        if (!vale()) return;
+        if (!vivo(c)) return;
         if (e instanceof ErroApi && e.status === 409) {
           avisar('A política mudou em outro lugar antes de salvar. Recarreguei a versão atual: confira e mude de novo.', true);
           reler = true;
@@ -825,23 +856,34 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
         if (vs.n3b === u) u.salvando = false;
         corpo.removeAttribute('aria-busy');
       }
+      // Aviso de mudança chegou com o PUT voando (o desta tela ou o de outra aba): relê por trás.
+      const velha = u.polVelha;
+      u.polVelha = false;
       if (reler) recarregar();
+      else if (velha) revalidar();
       else redesenhar();
     };
     const desligar = () => salvar({ modo_automatico: 'desligada' }, 'Subida automática desligada.');
     const alternar = async () => {
       if (ligada) { await desligar(); return; }
+      const c = contexto();
+      if (!vivo(c)) return;
       const ok = await confirmar({
         titulo: 'Ligar a subida automática?',
         texto: 'A entrega pronta passa a subir sozinha uns minutos depois de declarada, sem o teu clique. Liga sem migration: a entrega com migration continua esperando o teu clique. Só vale para o que for declarado ou atualizado depois de ligar.',
         rotuloOk: 'Ligar sem migration',
       });
-      if (ok) await salvar({ modo_automatico: 'sem_migracao' }, `${rotuloModo('sem_migracao')}.`);
+      if (ok) await salvar({ modo_automatico: 'sem_migracao' }, `${rotuloModo('sem_migracao')}.`, c);
     };
     const escolherModo = async (m) => {
       if (m === p.modo) return;
-      if (m === 'com_migracao' && !(await confirmarComMigracao(p))) { redesenhar(); return; }
-      await salvar({ modo_automatico: m }, `${rotuloModo(m)}.`);
+      const c = contexto();
+      if (!vivo(c)) return;
+      if (m === 'com_migracao' && !(await confirmarComMigracao(p))) {
+        if (vivo(c)) redesenhar();
+        return;
+      }
+      await salvar({ modo_automatico: m }, `${rotuloModo(m)}.`, c);
     };
     // PUT só quando o valor muda; campo que o servidor trava fica à vista, desabilitado e sem ouvinte.
     const chave = (rot, campo, valor, editavel, ajuda) => {

@@ -111,6 +111,13 @@ export class VistaSubir {
     // L-01: escondida, a vista não redesenha nem busca; volta a fazer isso quando entra na tela.
     ouvir('orq-estado', () => { if (vistaVisivel(this.raiz)) this.render(); });
     ouvir('areas-lista', () => { if (vistaVisivel(this.raiz)) this.render(); });
+    // A política mudou noutra aba ou aparelho (SSE `orq.atualizado` · `subir.politica_atualizada`): a leitura
+    // fica velha. Relê já só com a faixa ou Como sobe na tela e com pessoa (L-01 / W-95); senão, ao voltar.
+    ouvir('n4t-evento', (ev) => {
+      if (!ev || ev.nome !== 'orq.atualizado' || !ev.dados || ev.dados.tipo !== 'subir.politica_atualizada') return;
+      if (!N3.invalidarPolitica(this) || !logado() || !vistaVisivel(this.raiz)) return;
+      if (this.subvista === 'esperando' || this.subvista === 'como-sobe') this.render();
+    });
     // PS-C2: troca de área zera o Fiscal e o desenho; só busca de novo se estiver na tela.
     ouvir('area-trocada', () => {
       this._zerar();
