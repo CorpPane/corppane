@@ -318,7 +318,7 @@ export class VistaConversas {
     c.est.textContent = ROTULO_ESTADO[st] || txt(st);
     c.no.textContent = s.no ? nomeMaquina(s.no) : '';
     rotularAgente(c.ag, s);
-    c.pasta.textContent = txt(s.pasta);
+    c.pasta.textContent = resumoPasta(s.pasta);
     const gastoTxt = textoGastoCurto(s.gasto);
     c.gasto.hidden = !gastoTxt;
     c.gasto.textContent = gastoTxt;

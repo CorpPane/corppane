@@ -3039,7 +3039,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
-        "9a27a7c1c6785a5d0586801219c776d437928d731eb760a1ffbe892e3b151ff9",
+        "b2bcbbeaef9af2ad244289ca7ee717df42954d231ed7120bf7f2725267d91d4f",
     ),
     (
         "ativos/css/lazy/n3a-mascara-segredo.css",
@@ -3151,7 +3151,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/simbolos-agentes.css",
-        "ac28563785bb7b0078a4cb3f0ca5675e50d521704db82b2e1506d3306a5749bb",
+        "bd33e5243da486cc9f0d02ed5468758ad0ac6a8543a9e43577456986ec380f44",
     ),
     (
         "ativos/css/lazy/terminal.css",
@@ -3583,7 +3583,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/simbolos-agentes.js",
-        "cbc9fb87c98907c58709ed3325bf41f1b3dca88da7f486dd873013f1c5f0ea24",
+        "6f1a43899428fd51f25cd88e7dc9f32314bb09b977a8bd7cd27e59fe34284a83",
     ),
     (
         "ativos/js/lazy/terminal-aba.js",
@@ -3639,7 +3639,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "ca5ea5994653015e5b4afaba86029c7f2dda20f5e30304cbaedf00dff6f74948",
+        "ba67f92d9d6a4c94c71712bba7ecb4574d2616a05725bf08447f5604fbfb699c",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

@@ -149,4 +149,86 @@ describe('símbolos dos agentes (#3772)', () => {
       if (!M.OFICIAIS[id]) assert.deepEqual([fonte, gid], ['proprio', id], `${id}: sem fonte licenciada cai em (A)`);
     }
   });
+
+  test('decorarAlvo envolve .cs-meta .agente-nome em span.cs-motor e insere .esp-id antes', () => {
+    const tirar = instalarDomFalso();
+    const bt = document.createElement('button');
+    const proto = Object.getPrototypeOf(Object.getPrototypeOf(bt));
+    const adicionados = [];
+    const definir = (chave, desc) => {
+      if (!Object.getOwnPropertyDescriptor(proto, chave)) {
+        Object.defineProperty(proto, chave, { ...desc, configurable: true });
+        adicionados.push(chave);
+      }
+    };
+    definir('parentElement', {
+      get() {
+        return this.parentNode && this.parentNode.tagName ? this.parentNode : null;
+      },
+    });
+    definir('previousSibling', {
+      get() {
+        const p = this.parentNode;
+        if (!p || !Array.isArray(p.childNodes)) return null;
+        const i = p.childNodes.indexOf(this);
+        return i > 0 ? p.childNodes[i - 1] : null;
+      },
+    });
+    definir('nextSibling', {
+      get() {
+        const p = this.parentNode;
+        if (!p || !Array.isArray(p.childNodes)) return null;
+        const i = p.childNodes.indexOf(this);
+        return i >= 0 && i + 1 < p.childNodes.length ? p.childNodes[i + 1] : null;
+      },
+    });
+    definir('before', {
+      value(...nos) {
+        const p = this.parentNode;
+        if (!p || !Array.isArray(p.childNodes)) return;
+        const novos = nos.map((n) => (typeof n === 'string' ? { textContent: n, parentNode: p } : n));
+        for (const n of novos) {
+          if (n.parentNode && Array.isArray(n.parentNode.childNodes)) {
+            const j = n.parentNode.childNodes.indexOf(n);
+            if (j >= 0) n.parentNode.childNodes.splice(j, 1);
+          }
+          n.parentNode = p;
+        }
+        const idx = p.childNodes.indexOf(this);
+        if (idx >= 0) p.childNodes.splice(idx, 0, ...novos);
+      },
+    });
+    try {
+      bt.className = 'cartao cartao-sessao';
+      bt.setAttribute('data-sessao', 'ses-meta-1');
+      const meta = document.createElement('div');
+      meta.className = 'cs-meta';
+      const ag = document.createElement('span');
+      ag.className = 'agente-nome';
+      ag.textContent = 'Opus';
+      ag.matches = (sel) => sel === '.cs-meta .agente-nome';
+      ag.closest = (sel) => (sel === '.cs-meta' ? meta : sel.includes('data-sessao') ? bt : null);
+      meta.append(ag);
+      bt.append(meta);
+      document.body.append(bt);
+
+      const sessoes = new Map([[
+        'ses-meta-1',
+        { sessao: 'ses-meta-1', agente: 'claude', modelo: 'opus', funcionario: { slug: 'dev-nota', nome: 'Dev Nota' } },
+      ]]);
+      M.decorarAlvo(ag, sessoes);
+
+      const motor = meta.querySelector('.cs-motor');
+      assert.ok(motor, 'esperava wrapper span.cs-motor em .cs-meta');
+      assert.equal(ag.parentNode, motor);
+      assert.ok(motor.querySelector('svg.sim-ag'), 'esperava svg.sim-ag dentro de span.cs-motor');
+      const esp = meta.querySelector('.esp-id[data-sim-esp="1"]');
+      assert.ok(esp, 'esperava .esp-id inserido em .cs-meta');
+      assert.ok(meta.childNodes.indexOf(esp) >= 0);
+      assert.ok(meta.childNodes.indexOf(esp) < meta.childNodes.indexOf(motor));
+    } finally {
+      for (const k of adicionados) delete proto[k];
+      tirar();
+    }
+  });
 });

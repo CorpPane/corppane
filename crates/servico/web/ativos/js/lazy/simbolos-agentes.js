@@ -253,6 +253,7 @@ export function decorarAlvo(alvo, sessoes) {
   // O campo nasce já na 1ª passada, mesmo sem símbolo: mover o <select> depois tiraria o foco dele.
   if (alvo.tagName === 'SELECT') envolverCampo(alvo, 'sim-ag-campo');
   else if (alvo.matches && alvo.matches('.pedido .agente-nome')) envolverCampo(alvo, 'pedido-motor');
+  else if (alvo.matches && alvo.matches('.cs-meta .agente-nome')) envolverCampo(alvo, 'cs-motor');
   if (alvo.matches && alvo.matches('.cs-meta .agente-nome')) decorarEspecialistaMeta(alvo, sessoes);
   const { valor, certo } = agenteDoAlvo(alvo, sessoes);
   const id = idDoAgente(valor);
@@ -273,7 +274,7 @@ export function decorarAlvo(alvo, sessoes) {
 
 /** Em /conversas (.cs-meta), insere .esp-id antes do símbolo/nome do motor sem pesar na Faixa 1. */
 function decorarEspecialistaMeta(alvo, sessoes) {
-  const meta = alvo.parentElement;
+  const meta = (alvo.closest && alvo.closest('.cs-meta')) || alvo.parentElement;
   if (!meta) return;
   const s = sessaoDe(alvo);
   const info = s && sessoes && typeof sessoes.get === 'function' ? sessoes.get(s) : null;
@@ -301,8 +302,10 @@ function decorarEspecialistaMeta(alvo, sessoes) {
     sEl.textContent = sub;
     span.append(sEl);
   }
-  const ref = alvo.previousSibling && alvo.previousSibling.getAttribute && alvo.previousSibling.getAttribute(MARCA) === '1'
-    ? alvo.previousSibling : alvo;
+  const pai = alvo.parentElement;
+  const ancora = pai && pai.classList && pai.classList.contains('cs-motor') ? pai : alvo;
+  const ref = ancora.previousSibling && ancora.previousSibling.getAttribute && ancora.previousSibling.getAttribute(MARCA) === '1'
+    ? ancora.previousSibling : ancora;
   if (ant) ant.replaceWith(span);
   else ref.before(span);
 }
