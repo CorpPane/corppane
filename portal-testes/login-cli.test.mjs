@@ -6,8 +6,11 @@ import assert from 'node:assert/strict';
 
 import { instalarDomFalso, elementos, ElementoFalso } from './dom-falso.mjs';
 import {
-  pendenciasDosNos, githubDosNos, wranglerDosNos, githubPronto, textoPendencia, textoResultado, blocoGithub, blocoWrangler, ligarFaixaLoginCli, ITEM_PADRAO, ITEM_PADRAO_WRANGLER,
+  pendenciasDosNos, githubDosNos, wranglerDosNos, githubPronto, sugerirChavesCofre,
+  textoPendencia, textoResultado, blocoGithub, blocoWrangler, abrirAssistenteCli,
+  solicitarFocoCli, ligarFaixaLoginCli, ITEM_PADRAO, ITEM_PADRAO_WRANGLER,
 } from '../crates/servico/web/ativos/js/lazy/login-cli.js';
+import { resolverDestinoAviso } from '../crates/servico/web/ativos/js/lazy/n3a-porti.js';
 import { feitosDoGuia, PRIMEIROS_PASSOS } from '../crates/servico/web/ativos/js/lazy/n4t-config-b.js';
 import { estado, limparEstado, emitir } from '../crates/servico/web/ativos/js/estado.js';
 import { definirReconexao } from '../crates/servico/web/ativos/js/api.js';
@@ -205,7 +208,7 @@ describe('login de CLI: tela', () => {
       ligarFaixaLoginCli();
       const faixa = document.getElementById('n4t-faixa-login-cli');
       assert.equal(faixa.hidden, false);
-      assert.match(faixa.textContent, /Login do Cloudflare \(wrangler\) pendente no nó prod/);
+      assert.match(faixa.textContent, /Login da Cloudflare \(wrangler\) pendente no nó prod/);
       assert.match(faixa.textContent, /publicar na Cloudflare/);
 
       const sec = blocoWrangler({ aoMudar: () => {}, nos: nosWrangler, admin: false });
@@ -221,6 +224,112 @@ describe('login de CLI: tela', () => {
       assert.ok(post, 'chamou a rota do wrangler');
       assert.equal(post.init.method, 'POST');
       assert.deepEqual(JSON.parse(post.init.body), { item: 'CLOUDFLARE_API_TOKEN' });
+    } finally {
+      emitir('estado-limpo');
+      limparEstado();
+      rest();
+      document.body.replaceChildren();
+      des();
+    }
+  });
+
+  test('helpers de conexão: sugestão de cofre, conferir agora, foco do sino e assistente inline', async () => {
+    const des = instalarDomFalso();
+    const pedidos = [];
+    const chaves = [
+      { id: 'ch-senha', nome: 'CLOUDFLARE_SENHA', tipo: 'senha', escopo: 'pessoal', cofre_id: 'cf-p', servico: 'cloudflare' },
+      { id: 'ch-outro', nome: 'STRIPE_KEY', tipo: 'api', escopo: 'pessoal', cofre_id: 'cf-p', servico: 'stripe' },
+      { id: 'ch-cf', nome: 'CF_API_TOKEN', tipo: 'api', escopo: 'pessoal', cofre_id: 'cf-p', servico: 'cloudflare', etag: 'et-1' },
+    ];
+    const cofres = [
+      { id: 'cf-t', nome: 'Cofre do time', provedor: 'local_hkdf', escopo: 'time' },
+      { id: 'cf-p', nome: 'Meu cofre', provedor: 'local_hkdf', escopo: 'pessoal' },
+    ];
+    const nosWrangler = [
+      { no: 'no-prod', nome: 'prod', dono: 'leo', estado: 'ativo', estado_conexao: 'conectado',
+        ultimo_estado: retrato([{ cli: 'wrangler', estado: 'pendente', motivo: 'sem_login', desde: 5 }]) },
+    ];
+
+    const sug = sugerirChavesCofre(chaves, 'wrangler');
+    assert.equal(sug.melhor.nome, 'CF_API_TOKEN');
+    assert.deepEqual(sug.recomendadas.map((x) => x.nome), ['CF_API_TOKEN']);
+    assert.deepEqual(sug.outras.map((x) => x.nome), ['STRIPE_KEY']);
+
+    // Rota do aviso do sino leva direto para Config › Agentes com foco na CLI.
+    assert.deepEqual(
+      resolverDestinoAviso({ rota_destino: '/config/agentes?cli=wrangler' }),
+      { tipo: 'vista', vista: 'config', subvista: 'agentes', rotulo: 'Conectar', rota: '/config/agentes?cli=wrangler', cli: 'wrangler' },
+    );
+
+    const rest = mockFetch(async (url, init) => {
+      pedidos.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith('/api/v1/nos/no-prod/logins-cli/conferir')) {
+        return { body: { ok: true, logins_cli: { conferido_em: 20, clis: [{ cli: 'wrangler', estado: 'ok', conta: 'Conta Exemplo', desde: 20 }] } } };
+      }
+      if (url.endsWith('/api/v1/conexoes/chaves') && init.method === 'POST') {
+        return { status: 201, body: { ok: true, chave: { id: 'ch-nova' } } };
+      }
+      if (url.endsWith('/api/v1/conexoes/chaves/ch-cf') && init.method === 'PUT') {
+        return { body: { ok: true } };
+      }
+      if (url.endsWith('/api/v1/nos/no-prod/logins-cli/wrangler')) {
+        return { body: { ok: true, cli: 'wrangler', feito: true, estado: 'ok', conta: 'Conta Exemplo' } };
+      }
+      if (url.endsWith('/api/v1/nos')) return { body: { nos: nosWrangler } };
+      return { body: {} };
+    });
+
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', papel: 'membro', tipo_ator: 'pessoa' };
+      solicitarFocoCli('wrangler');
+      const sec = blocoWrangler({ aoMudar: () => {}, nos: nosWrangler, chaves, cofres, admin: false });
+      document.body.append(sec);
+      assert.equal(sec.getAttribute('data-destaque'), 'sim');
+      assert.equal(comAttr(sec, 'data-cofre-detectado', 'sim').length, 1);
+      assert.equal(comAttr(sec, 'data-campo', 'item-cofre-wrangler')[0].value, 'CF_API_TOKEN');
+      const onde = comAttr(sec, 'data-onde-gerar', 'wrangler');
+      assert.equal(onde.length, 1);
+      assert.match(onde[0].textContent, /API Tokens/);
+      assert.equal(comAttr(sec, 'data-helper-terminal', 'wrangler').length, 1);
+
+      // Conferir agora chama /logins-cli/conferir.
+      comAttr(sec, 'data-acao', 'conferir-wrangler')[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(pedidos.some((p) => p.method === 'POST' && p.url.endsWith('/api/v1/nos/no-prod/logins-cli/conferir')));
+
+      // Assistente inline: cria chave nova no cofre pessoal e conecta a máquina sem vazar token no /logins-cli/wrangler.
+      const desafios = [];
+      abrirAssistenteCli({
+        cli: 'wrangler',
+        alvos: wranglerDosNos(nosWrangler),
+        itemInicial: 'CLOUDFLARE_API_TOKEN',
+        chaves,
+        cofres,
+        eu: estado.eu,
+        obter: async (tipo, payload) => { desafios.push({ tipo, payload }); return 'des-1'; },
+      });
+      const dlg = todos(document.body).find((e) => e.tagName === 'DIALOG');
+      assert.ok(dlg, 'abriu diálogo do assistente');
+      const inpSeg = todos(dlg).find((e) => e.tagName === 'INPUT' && e.getAttribute('type') === 'password');
+      inpSeg.value = 'cfut_SEGREDO_TESTE_0123456789';
+      comAttr(dlg, 'data-acao', 'dialogo-ok')[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(desafios.length, 1);
+      assert.equal(desafios[0].tipo, 'titular_reauth');
+      assert.equal(desafios[0].payload.acao_codigo, 'conexoes.chaves.criar');
+      const postChave = pedidos.find((p) => p.method === 'POST' && p.url.endsWith('/api/v1/conexoes/chaves'));
+      assert.ok(postChave, 'gravou chave no cofre');
+      assert.equal(postChave.body.nome, 'CLOUDFLARE_API_TOKEN');
+      assert.equal(postChave.body.escopo, 'pessoal');
+      assert.equal(postChave.body.cofre_id, 'cf-p');
+      assert.equal(postChave.body.servico, 'cloudflare');
+      assert.equal(inpSeg.value, '', 'campo segredo zerado após envio');
+      const postCli = pedidos.find((p) => p.method === 'POST' && p.url.endsWith('/api/v1/nos/no-prod/logins-cli/wrangler'));
+      assert.ok(postCli, 'conectou o nó logo após gravar no cofre');
+      assert.deepEqual(postCli.body, { item: 'CLOUDFLARE_API_TOKEN' });
+      assert.ok(!JSON.stringify(postCli.body).includes('cfut_'));
     } finally {
       emitir('estado-limpo');
       limparEstado();

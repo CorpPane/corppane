@@ -732,6 +732,10 @@ pub const COMANDOS: &[Comando] = &[
         nome: "cli.login",
         muda_estado: false,
     },
+    Comando {
+        nome: "cli.conferir",
+        muda_estado: false,
+    },
 ];
 
 /// Pedidos que o nó faz ao servidor (seção 7 da especificação, revisão 7 e revisão 11).

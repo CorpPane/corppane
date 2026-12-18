@@ -227,7 +227,13 @@ export function resolverDestinoAviso(a) {
     if (mRede) return { tipo: 'vista', vista: 'conexoes', subvista: `rede:${mRede[1]}`, rotulo: 'Abrir', rota };
     if (p === '/config' || p === '/seguranca') return { tipo: 'vista', vista: 'config', subvista: 'conta', rotulo: 'Abrir', rota };
     const mCfg = /^\/config\/([a-z-]{1,20})$/.exec(p);
-    if (mCfg && SECOES_CONFIG_AVISO.has(mCfg[1])) return { tipo: 'vista', vista: 'config', subvista: mCfg[1], rotulo: 'Abrir', rota };
+    if (mCfg && SECOES_CONFIG_AVISO.has(mCfg[1])) {
+      if (mCfg[1] === 'agentes' && qIdx >= 0) {
+        const mCli = /[?&]cli=(github|wrangler)(?:&|$)/.exec(rota.slice(qIdx));
+        if (mCli) return { tipo: 'vista', vista: 'config', subvista: 'agentes', rotulo: 'Conectar', rota, cli: mCli[1] };
+      }
+      return { tipo: 'vista', vista: 'config', subvista: mCfg[1], rotulo: 'Abrir', rota };
+    }
     const mN3b = /^\/(equipe|agenda|subir|arquivos|apps|conexoes|ideias)\/([a-z-]{2,20})$/.exec(p);
     if (mN3b) return { tipo: 'vista', vista: mN3b[1] === 'arquivos' ? 'conhecimento' : mN3b[1], subvista: mN3b[2], rotulo: 'Abrir', rota };
     return { tipo: 'rota', rota, rotulo: 'Abrir' };
@@ -1572,7 +1578,10 @@ export function cartaoAviso(v, a) {
         classe: 'fantasma pequeno',
         'data-abrir-vista': dest.vista,
         ...(dest.rota ? { 'data-rota-destino': dest.rota } : {}),
-      }, () => emitir('navegar', { vista: dest.vista, subvista: dest.subvista || null }));
+      }, () => {
+        if (dest.cli) emitir('focar-login-cli', { cli: dest.cli });
+        emitir('navegar', { vista: dest.vista, subvista: dest.subvista || null });
+      });
     } else if (dest.tipo === 'externo') {
       btAbrir = h('a.botao.fantasma.pequeno', {
         href: dest.url,

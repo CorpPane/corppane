@@ -167,6 +167,14 @@ img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
   .casca:has(> .n4t-faixa-login-cli:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
 }
 .n4t-guia-github { margin: 0 0 8px; padding-left: 1.2em; }
+.n4t-cli-destaque { border-color: var(--marca); box-shadow: 0 0 0 2px var(--marca-suave); }
+.n4t-cli-onde { margin: 0 0 8px; }
+.n4t-cli-cofre-estado { margin: 0 0 8px; }
+.n4t-cli-acoes-no { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.n4t-cli-terminal { margin-top: 10px; border-top: 1px solid var(--linha); padding-top: 8px; }
+.n4t-cli-terminal > summary { cursor: pointer; font-size: var(--t-p); color: var(--texto-2); }
+.n4t-cli-terminal[open] > summary { margin-bottom: 6px; }
+.n4t-cli-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 
 /* ---------- Estados ---------- */
 .n4t-erro, .n4t-vazio { display: grid; gap: 8px; justify-items: start; padding: 16px; }

@@ -1042,6 +1042,10 @@
       "dono": "equipe_v1"
     },
     {
+      "op": "POST /api/v1/nos/{no}/logins-cli/conferir",
+      "dono": "login_cli"
+    },
+    {
       "op": "POST /api/v1/nos/{no}/logins-cli/github",
       "dono": "login_cli"
     },

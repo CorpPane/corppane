@@ -1387,8 +1387,9 @@ impl Motor {
             "perfil.login_conferir" => self.logins.conferir(self.clone(), d).await,
             "perfil.login_cancelar" => self.logins.cancelar(d).await,
             "perfil.conferir" => crate::login_conduzido::comando_conferir(self.clone(), d).await,
-            // Leo: login de CLI pelo token do cofre (puxado por `credencial_cli.obter`).
+            // Leo: login e conferência sob demanda de CLI do nó (`gh`, `wrangler`).
             "cli.login" => crate::login_cli::comando_login(self.clone(), d).await,
+            "cli.conferir" => crate::login_cli::comando_conferir(self.clone()).await,
             "perfil.importar" => self.perfil_importar(d),
             "revisor.perguntar" => crate::revisor::perguntar(self.clone(), d).await,
             _ => Err(Erro::novo(

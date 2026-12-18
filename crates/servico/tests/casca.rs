@@ -3099,7 +3099,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "943339794a58d1f13ce4795e23c90e065059ca2838bc938fefbf1da25174a1ed",
+        "e49ba78748a089dd4c3ca1422707f3781ebbf09d3c570df995689b7a5978baea",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3307,7 +3307,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/login-cli.js",
-        "0a24b4d06318de6cb658fa71d55aa6384b8e349aac9c91a495262360d132a555",
+        "f6b53bb8a48b8521a4a7f53f8229ff16652c7543637ec975e3056d58745e7e77",
     ),
     (
         "ativos/js/lazy/login-dois-passos.js",
@@ -3387,7 +3387,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "2ad02407b475c85340874bac92e6ba53ffab476fc8dae3082b14285f25e9a767",
+        "7f0eb53fb09e6efbc35a10a215b81aa62054b55218e5e6be48e326159b7d4aaf",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3471,7 +3471,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "be3b4a2816531c5b1e822e17ee0d8e6725dfe0e6a391216afeef318e8aec6287",
+        "78a8094cb080c736992ca65f7a94b95d3f033e4738afa746753c29e11f591d6c",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",

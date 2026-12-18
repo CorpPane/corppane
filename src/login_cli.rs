@@ -616,6 +616,20 @@ pub async fn comando_login(
     Ok(v)
 }
 
+/// `cli.conferir`: reconfere agora todas as CLIs monitoradas no nó (`github`, `wrangler`) sem
+/// esperar o intervalo de 10 min e devolve o retrato `logins_cli` atualizado.
+pub async fn comando_conferir(
+    m: Arc<crate::nucleo::Motor>,
+) -> Result<Value, motor_contrato::contrato::Erro> {
+    let res = tokio::task::spawn_blocking(move || {
+        let leituras = ler_todas_do_no(Some(&m.pastas), Some(&m.mascara));
+        guardar(gestor(), leituras);
+        retrato()
+    })
+    .await;
+    Ok(res.unwrap_or_else(|_| retrato()))
+}
+
 // ---------------------------------------------------------------------------
 // Erro visto na saída de um comando do agente
 // ---------------------------------------------------------------------------
@@ -624,11 +638,16 @@ pub async fn comando_login(
 pub const ERROS_DE_LOGIN: &[&str] = &[
     "could not read username",
     "gh auth login",
+    "not logged into any github hosts",
+    "to authenticate, please run",
     "authentication required",
     "authentication failed for 'https://github.com",
     "terminal prompts disabled",
+    "wrangler login",
     "please run `wrangler login`",
     "you are not authenticated. please run",
+    "set a cloudflare_api_token",
+    "authentication error [code: 10000]",
 ];
 
 /// A saída tem cara de login de CLI faltando.
@@ -821,6 +840,21 @@ pub fn retrato() -> Value {
     para_no_estado(i.conferido_em, &i.estados)
 }
 
+fn ler_todas_do_no(
+    pastas_opt: Option<&Pastas>,
+    mascara_opt: Option<&Arc<Mascara>>,
+) -> Vec<(&'static str, Leitura)> {
+    CLIS.iter()
+        .map(|(nome, ler)| {
+            let l = match *nome {
+                "wrangler" => ler_wrangler_do_no(pastas_opt, mascara_opt),
+                _ => ler(&rodar_sem_entrada),
+            };
+            (*nome, l)
+        })
+        .collect()
+}
+
 fn laco() {
     let Some(g) = GESTOR.get() else { return };
     let mut ultima: Option<Instant> = None;
@@ -848,17 +882,7 @@ fn laco() {
             }
         }
         ultima = Some(Instant::now());
-        let leituras: Vec<(&'static str, Leitura)> = CLIS
-            .iter()
-            .map(|(nome, ler)| {
-                let l = match *nome {
-                    "wrangler" => ler_wrangler_do_no(None, None),
-                    _ => ler(&rodar_sem_entrada),
-                };
-                (*nome, l)
-            })
-            .collect();
-        guardar(g, leituras);
+        guardar(g, ler_todas_do_no(None, None));
     }
 }
 
@@ -1267,6 +1291,13 @@ mod testes {
         assert!(parece_erro_de_login(
             "You are not authenticated. Please run `wrangler login`."
         ));
+        assert!(parece_erro_de_login(
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+        ));
+        assert!(parece_erro_de_login(
+            "In a non-interactive environment, it's necessary to set a CLOUDFLARE_API_TOKEN environment variable"
+        ));
+        assert!(parece_erro_de_login("Authentication error [code: 10000]"));
         assert!(!parece_erro_de_login("Everything up-to-date"));
         assert!(!parece_erro_de_login(""));
     }

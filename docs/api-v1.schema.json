@@ -3916,6 +3916,204 @@
         }
       }
     },
+    "/api/v1/nos/{no}/logins-cli/conferir": {
+      "post": {
+        "summary": "Reconfere imediatamente os logins de CLI (github, wrangler) no nó e reconcilia os avisos do sino. Dono do nó ou administrador.",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "description": "Cabeçalho explícito de intenção humana (\"1\") obrigatório em mutações.",
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "no",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrato logins_cli atualizado pelo nó.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "logins_cli"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "logins_cli": {
+                      "type": "object",
+                      "required": [
+                        "clis"
+                      ],
+                      "properties": {
+                        "conferido_em": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "clis": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "cli",
+                              "estado",
+                              "desde"
+                            ],
+                            "properties": {
+                              "cli": {
+                                "type": "string"
+                              },
+                              "estado": {
+                                "type": "string",
+                                "enum": [
+                                  "ok",
+                                  "pendente",
+                                  "nao_instalada",
+                                  "indeterminado"
+                                ]
+                              },
+                              "motivo": {
+                                "type": "string",
+                                "enum": [
+                                  "sem_login",
+                                  "sem_escopo_repo",
+                                  "git_sem_credencial"
+                                ]
+                              },
+                              "conta": {
+                                "type": "string"
+                              },
+                              "desde": {
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nos/{no}/autorizados": {
       "put": {
         "summary": "C-18, S-21, CM-4: autorizados (dono ou administrador); 403 no.isolamento_usuario_so quando o usuário do SO fixado no pareamento é de outro dono",
@@ -73833,53 +74031,152 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "roteador", "classe_modo", "recuperacao", "limites_maquina", "etag"],
+                  "required": [
+                    "ok",
+                    "roteador",
+                    "classe_modo",
+                    "recuperacao",
+                    "limites_maquina",
+                    "etag"
+                  ],
                   "properties": {
-                    "ok": { "type": "boolean" },
+                    "ok": {
+                      "type": "boolean"
+                    },
                     "roteador": {
                       "type": "object",
-                      "required": ["modelo", "modelos_disponiveis", "incluir_fora_caixa", "segundo_plano"],
+                      "required": [
+                        "modelo",
+                        "modelos_disponiveis",
+                        "incluir_fora_caixa",
+                        "segundo_plano"
+                      ],
                       "properties": {
-                        "modelo": { "type": "string" },
-                        "modelos_disponiveis": { "type": "array", "items": { "type": "string" } },
-                        "incluir_fora_caixa": { "type": "boolean" },
-                        "segundo_plano": { "type": "boolean" }
+                        "modelo": {
+                          "type": "string"
+                        },
+                        "modelos_disponiveis": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "incluir_fora_caixa": {
+                          "type": "boolean"
+                        },
+                        "segundo_plano": {
+                          "type": "boolean"
+                        }
                       }
                     },
-                    "classe_modo": { "type": "string", "enum": ["pergunta_sempre", "aceita_edicoes", "planejamento", "sem_permissao"] },
+                    "classe_modo": {
+                      "type": "string",
+                      "enum": [
+                        "pergunta_sempre",
+                        "aceita_edicoes",
+                        "planejamento",
+                        "sem_permissao"
+                      ]
+                    },
                     "recuperacao": {
                       "type": "object",
-                      "required": ["retomar_apos_min", "lembrete_fechamento", "contingencia_cota"],
+                      "required": [
+                        "retomar_apos_min",
+                        "lembrete_fechamento",
+                        "contingencia_cota"
+                      ],
                       "properties": {
-                        "retomar_apos_min": { "type": "integer", "minimum": 5, "maximum": 1440 },
-                        "lembrete_fechamento": { "type": "boolean" },
-                        "contingencia_cota": { "type": "boolean" }
+                        "retomar_apos_min": {
+                          "type": "integer",
+                          "minimum": 5,
+                          "maximum": 1440
+                        },
+                        "lembrete_fechamento": {
+                          "type": "boolean"
+                        },
+                        "contingencia_cota": {
+                          "type": "boolean"
+                        }
                       }
                     },
                     "limites_maquina": {
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "required": ["no_id", "maquina", "max_sessoes"],
+                        "required": [
+                          "no_id",
+                          "maquina",
+                          "max_sessoes"
+                        ],
                         "properties": {
-                          "no_id": { "type": "string" },
-                          "maquina": { "type": "string" },
-                          "max_sessoes": { "type": "integer", "minimum": 1, "maximum": 64 },
-                          "min": { "type": "integer" },
-                          "max": { "type": "integer" }
+                          "no_id": {
+                            "type": "string"
+                          },
+                          "maquina": {
+                            "type": "string"
+                          },
+                          "max_sessoes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 64
+                          },
+                          "min": {
+                            "type": "integer"
+                          },
+                          "max": {
+                            "type": "integer"
+                          }
                         }
                       }
                     },
-                    "etag": { "type": "string" }
+                    "etag": {
+                      "type": "string"
+                    }
                   }
                 }
               }
             }
           },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       },
       "put": {
@@ -73888,7 +74185,14 @@
         "x-arquivo": "crates/servico/src/config_sistema.rs",
         "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -73896,53 +74200,178 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["roteador", "classe_modo", "recuperacao"],
+                "required": [
+                  "roteador",
+                  "classe_modo",
+                  "recuperacao"
+                ],
                 "properties": {
                   "roteador": {
                     "type": "object",
-                    "required": ["modelo", "incluir_fora_caixa", "segundo_plano"],
+                    "required": [
+                      "modelo",
+                      "incluir_fora_caixa",
+                      "segundo_plano"
+                    ],
                     "properties": {
-                      "modelo": { "type": "string" },
-                      "incluir_fora_caixa": { "type": "boolean" },
-                      "segundo_plano": { "type": "boolean" }
+                      "modelo": {
+                        "type": "string"
+                      },
+                      "incluir_fora_caixa": {
+                        "type": "boolean"
+                      },
+                      "segundo_plano": {
+                        "type": "boolean"
+                      }
                     }
                   },
-                  "classe_modo": { "type": "string", "enum": ["pergunta_sempre", "aceita_edicoes", "planejamento", "sem_permissao"] },
+                  "classe_modo": {
+                    "type": "string",
+                    "enum": [
+                      "pergunta_sempre",
+                      "aceita_edicoes",
+                      "planejamento",
+                      "sem_permissao"
+                    ]
+                  },
                   "recuperacao": {
                     "type": "object",
-                    "required": ["retomar_apos_min", "lembrete_fechamento", "contingencia_cota"],
+                    "required": [
+                      "retomar_apos_min",
+                      "lembrete_fechamento",
+                      "contingencia_cota"
+                    ],
                     "properties": {
-                      "retomar_apos_min": { "type": "integer", "minimum": 5, "maximum": 1440 },
-                      "lembrete_fechamento": { "type": "boolean" },
-                      "contingencia_cota": { "type": "boolean" }
+                      "retomar_apos_min": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 1440
+                      },
+                      "lembrete_fechamento": {
+                        "type": "boolean"
+                      },
+                      "contingencia_cota": {
+                        "type": "boolean"
+                      }
                     }
                   },
                   "limites_maquina": {
                     "type": "array",
                     "items": {
                       "type": "object",
-                      "required": ["no_id", "max_sessoes"],
+                      "required": [
+                        "no_id",
+                        "max_sessoes"
+                      ],
                       "properties": {
-                        "no_id": { "type": "string" },
-                        "max_sessoes": { "type": "integer", "minimum": 1, "maximum": 64 }
+                        "no_id": {
+                          "type": "string"
+                        },
+                        "max_sessoes": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 64
+                        }
                       }
                     }
                   },
-                  "etag_base": { "type": "string" }
+                  "etag_base": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflito.versao",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -73959,26 +74388,107 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "nome", "fuso", "idioma", "primeiro_dia", "projetos", "primeiros_passos", "etag"],
+                  "required": [
+                    "ok",
+                    "nome",
+                    "fuso",
+                    "idioma",
+                    "primeiro_dia",
+                    "projetos",
+                    "primeiros_passos",
+                    "etag"
+                  ],
                   "properties": {
-                    "ok": { "type": "boolean" },
-                    "nome": { "type": "string" },
-                    "fuso": { "type": "string" },
-                    "idioma": { "type": "string" },
-                    "primeiro_dia": { "type": "string", "enum": ["domingo", "segunda"] },
-                    "simbolo_url": { "type": ["string", "null"] },
-                    "projetos": { "type": "array", "items": { "type": "object" } },
-                    "primeiros_passos": { "type": "object", "properties": { "feitos": { "type": "array", "items": { "type": "string" } } } },
-                    "etag": { "type": "string" }
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "nome": {
+                      "type": "string"
+                    },
+                    "fuso": {
+                      "type": "string"
+                    },
+                    "idioma": {
+                      "type": "string"
+                    },
+                    "primeiro_dia": {
+                      "type": "string",
+                      "enum": [
+                        "domingo",
+                        "segunda"
+                      ]
+                    },
+                    "simbolo_url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "projetos": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "primeiros_passos": {
+                      "type": "object",
+                      "properties": {
+                        "feitos": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
                   }
                 }
               }
             }
           },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       },
       "put": {
@@ -73987,7 +74497,14 @@
         "x-arquivo": "crates/servico/src/config_sistema.rs",
         "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -73995,35 +74512,145 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["nome", "fuso", "idioma", "primeiro_dia"],
+                "required": [
+                  "nome",
+                  "fuso",
+                  "idioma",
+                  "primeiro_dia"
+                ],
                 "properties": {
-                  "nome": { "type": "string" },
-                  "fuso": { "type": "string" },
-                  "idioma": { "type": "string" },
-                  "primeiro_dia": { "type": "string", "enum": ["domingo", "segunda"] },
+                  "nome": {
+                    "type": "string"
+                  },
+                  "fuso": {
+                    "type": "string"
+                  },
+                  "idioma": {
+                    "type": "string"
+                  },
+                  "primeiro_dia": {
+                    "type": "string",
+                    "enum": [
+                      "domingo",
+                      "segunda"
+                    ]
+                  },
                   "simbolo": {
                     "type": "object",
-                    "required": ["tipo", "conteudo_b64"],
+                    "required": [
+                      "tipo",
+                      "conteudo_b64"
+                    ],
                     "properties": {
-                      "tipo": { "type": "string", "enum": ["svg", "png"] },
-                      "conteudo_b64": { "type": "string" }
+                      "tipo": {
+                        "type": "string",
+                        "enum": [
+                          "svg",
+                          "png"
+                        ]
+                      },
+                      "conteudo_b64": {
+                        "type": "string"
+                      }
                     }
                   },
-                  "etag_base": { "type": "string" }
+                  "etag_base": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflito.versao",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -74040,19 +74667,38 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "sugestoes"],
+                  "required": [
+                    "ok",
+                    "sugestoes"
+                  ],
                   "properties": {
-                    "ok": { "type": "boolean" },
+                    "ok": {
+                      "type": "boolean"
+                    },
                     "sugestoes": {
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "required": ["id", "texto", "votos", "votei"],
+                        "required": [
+                          "id",
+                          "texto",
+                          "votos",
+                          "votei"
+                        ],
                         "properties": {
-                          "id": { "type": "string" },
-                          "texto": { "type": "string" },
-                          "votos": { "type": "integer", "minimum": 0 },
-                          "votei": { "type": "boolean" }
+                          "id": {
+                            "type": "string"
+                          },
+                          "texto": {
+                            "type": "string"
+                          },
+                          "votos": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "votei": {
+                            "type": "boolean"
+                          }
                         }
                       }
                     }
@@ -74061,9 +74707,36 @@
               }
             }
           },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       },
       "post": {
@@ -74072,7 +74745,14 @@
         "x-arquivo": "crates/servico/src/config_sistema.rs",
         "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -74081,24 +74761,127 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "texto": { "type": "string" },
-                  "voto": { "type": "string" },
-                  "votar": { "type": "boolean" }
+                  "texto": {
+                    "type": "string"
+                  },
+                  "voto": {
+                    "type": "string"
+                  },
+                  "votar": {
+                    "type": "boolean"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "OK (voto)", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
-          "201": { "description": "Sugestão criada", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "404": { "description": "recurso.nao_encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK (voto)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Sugestão criada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -74109,7 +74892,14 @@
         "x-arquivo": "crates/servico/src/config_sistema.rs",
         "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -74117,11 +74907,19 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["texto_revisado"],
+                "required": [
+                  "texto_revisado"
+                ],
                 "properties": {
-                  "texto_revisado": { "type": "string" },
-                  "anexar_captura": { "type": "boolean" },
-                  "anexar_logs": { "type": "boolean" }
+                  "texto_revisado": {
+                    "type": "string"
+                  },
+                  "anexar_captura": {
+                    "type": "boolean"
+                  },
+                  "anexar_logs": {
+                    "type": "boolean"
+                  }
                 }
               }
             }
@@ -74134,21 +74932,82 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "id"],
+                  "required": [
+                    "ok",
+                    "id"
+                  ],
                   "properties": {
-                    "ok": { "type": "boolean" },
-                    "id": { "type": "string" }
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
                   }
                 }
               }
             }
           },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -74159,11 +75018,80 @@
         "x-arquivo": "crates/servico/src/voz.rs",
         "x-quem": "login (exceto so_apps)",
         "responses": {
-          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok", "stt", "tts", "idioma", "etag"], "properties": { "ok": { "type": "boolean" }, "stt": { "type": "object" }, "tts": { "type": "object" }, "idioma": { "type": "string" }, "etag": { "type": "string" } } } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "stt",
+                    "tts",
+                    "idioma",
+                    "etag"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "stt": {
+                      "type": "object"
+                    },
+                    "tts": {
+                      "type": "object"
+                    },
+                    "idioma": {
+                      "type": "string"
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       },
       "put": {
@@ -74172,18 +75100,119 @@
         "x-arquivo": "crates/servico/src/voz.rs",
         "x-quem": "administrador pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
-        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["stt", "tts", "idioma"] } } } },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "stt",
+                  "tts",
+                  "idioma"
+                ]
+              }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } } } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "conflito.versao", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflito.versao",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -74194,21 +75223,151 @@
         "x-arquivo": "crates/servico/src/voz.rs",
         "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "required": ["ok", "texto"], "properties": { "ok": { "type": "boolean" }, "texto": { "type": "string" }, "motor_usado": { "type": "string" } } } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "voz.chave_ausente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "ditado.grande_demais", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "415": { "description": "ditado.formato_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "422": { "description": "ditado.sem_fala", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "502": { "description": "voz.provedor_recusou", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "voz.motor_nao_configurado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "504": { "description": "voz.tempo_esgotado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "texto"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "texto": {
+                      "type": "string"
+                    },
+                    "motor_usado": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "voz.chave_ausente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "ditado.grande_demais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "ditado.formato_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "ditado.sem_fala",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "voz.provedor_recusou",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "voz.motor_nao_configurado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "voz.tempo_esgotado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -74219,21 +75378,150 @@
         "x-arquivo": "crates/servico/src/voz.rs",
         "x-quem": "login pessoa (X-Nucleo-Acao: 1)",
         "parameters": [
-          { "name": "X-Nucleo-Acao", "in": "header", "required": true, "schema": { "const": "1" } }
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
         ],
-        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["texto"], "properties": { "texto": { "type": "string" }, "voz": { "type": "string" }, "velocidade": { "type": "number" } } } } } },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "texto"
+                ],
+                "properties": {
+                  "texto": {
+                    "type": "string"
+                  },
+                  "voz": {
+                    "type": "string"
+                  },
+                  "velocidade": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "Áudio binário (audio/*) ou JSON modo navegador", "content": { "application/json": { "schema": { "type": "object" } } } },
-          "400": { "description": "contrato.campo_invalido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "401": { "description": "acesso.nao_autenticado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "403": { "description": "acesso.proibido", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "409": { "description": "voz.tts_desligado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "413": { "description": "contrato.corpo_grande", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "429": { "description": "voz.muitos_pedidos ou voz.ocupado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "500": { "description": "servidor.erro_interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "502": { "description": "voz.provedor_recusou", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "503": { "description": "servidor.dominio_indisponivel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } },
-          "504": { "description": "voz.tempo_esgotado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Erro" } } } }
+          "200": {
+            "description": "Áudio binário (audio/*) ou JSON modo navegador",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "voz.tts_desligado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "voz.muitos_pedidos ou voz.ocupado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "voz.provedor_recusou",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "voz.tempo_esgotado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
         }
       }
     }

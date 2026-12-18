@@ -46,18 +46,28 @@ use zeroize::Zeroizing;
 
 use crate::agentes_contas::{emitir_aviso_dedup, encaminhar_no, listar_admins_ativos};
 use crate::api::ErroApi;
-use crate::banco::NOS;
+use crate::banco::{self, NOS};
 use crate::canal::No;
 use crate::comandos::Resultado;
+use crate::projecao;
 use crate::seguranca::Identidade;
-use crate::{Srv, util};
+use crate::{Publico, Srv, util};
 
 /// `origem_tipo` dos avisos.
 pub const ORIGEM_TIPO: &str = "sistema";
 /// Prefixo do `origem_id`: `login-cli:<no>:<cli>`.
 pub const PREFIXO_ORIGEM: &str = "login-cli:";
-/// Para onde o botão do aviso leva (o passo GitHub fica em Config › Agentes).
+/// Para onde o botão do aviso leva (os blocos de CLI ficam em Config › Agentes).
 pub const ROTA_DESTINO: &str = "/config/agentes";
+
+/// Rota interna do aviso já destacando a CLI pendente em Config › Agentes.
+pub fn rota_destino_cli(cli: &str) -> String {
+    match cli {
+        "github" => "/config/agentes?cli=github".to_owned(),
+        "wrangler" => "/config/agentes?cli=wrangler".to_owned(),
+        _ => ROTA_DESTINO.to_owned(),
+    }
+}
 /// Janela do dedupe do `emitir_aviso_dedup`: longa, o episódio é que manda.
 const JANELA_DEDUP_S: i64 = 30 * 86_400;
 /// Primeira rodada depois da partida (os nós voltam e mandam o retrato).
@@ -167,6 +177,18 @@ pub fn texto_aviso(
                 "O gh de {nome_no} está logado{como}, mas o git não usa esse login (falta o credential helper): push e clone por https pedem usuário e falham. Resolva em Config › Agentes (roda gh auth setup-git como o usuário dos agentes)."
             ),
         ),
+        ("github", "sem_login") => (
+            format!("Login do GitHub pendente no nó {nome_no}"),
+            format!(
+                "Os agentes de {nome_no} não têm login no GitHub: clone, fetch e push falham até conectar. Resolva em Config › Agentes pelo assistente do cofre."
+            ),
+        ),
+        ("wrangler", _) => (
+            format!("Login da Cloudflare (wrangler) pendente no nó {nome_no}"),
+            format!(
+                "Os agentes de {nome_no} não têm CLOUDFLARE_API_TOKEN válido: deploys de Workers, Pages e D1 falham até conectar. Resolva em Config › Agentes pelo assistente do cofre."
+            ),
+        ),
         _ => (
             format!("Login do {n} pendente no nó {nome_no}"),
             format!(
@@ -247,99 +269,191 @@ pub async fn rodada(srv: &Arc<Srv>) {
             return;
         }
     };
-    let pool = srv.banco.pool_nucleo();
     let mut admins: Option<Vec<String>> = None;
     for (_, n) in nos {
-        if n.estado != "ativo" {
-            continue;
-        }
-        let Some(retrato) = n.ultimo_no_estado.as_ref() else {
+        reconciliar_no(srv, &n, &mut admins).await;
+    }
+}
+
+/// Reconcilia os avisos de CLI de um único nó (chamado na rodada periódica e logo após login/conferir).
+async fn reconciliar_no(srv: &Arc<Srv>, n: &No, admins: &mut Option<Vec<String>>) {
+    if n.estado != "ativo" {
+        return;
+    }
+    let Some(retrato) = n.ultimo_no_estado.as_ref() else {
+        return;
+    };
+    let clis = ler_retrato(retrato);
+    if clis.is_empty() {
+        return;
+    }
+    let pool = srv.banco.pool_nucleo();
+    let nome_no = n
+        .nome
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| n.maquina.clone());
+    for (cli, estado) in clis {
+        let origem = origem_id(&n.no, &cli);
+        let abertos: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, destinatario, chave_dedupe FROM avisos_central \
+             WHERE origem_tipo = ?1 AND origem_id = ?2 AND lido_em IS NULL \
+             ORDER BY criado_em ASC LIMIT 200",
+        )
+        .bind(ORIGEM_TIPO)
+        .bind(&origem)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let plano = planejar(&estado, &abertos);
+        retirar(srv, &plano.retirar).await;
+        let EstadoCli::Pendente {
+            motivo,
+            desde,
+            conta,
+        } = &estado
+        else {
             continue;
         };
-        let clis = ler_retrato(retrato);
-        if clis.is_empty() {
+        if !plano.emitir {
             continue;
         }
-        let nome_no = n
-            .nome
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| n.maquina.clone());
-        for (cli, estado) in clis {
-            let origem = origem_id(&n.no, &cli);
-            let abertos: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT id, destinatario, chave_dedupe FROM avisos_central \
-                 WHERE origem_tipo = ?1 AND origem_id = ?2 AND lido_em IS NULL \
-                 ORDER BY criado_em ASC LIMIT 200",
-            )
-            .bind(ORIGEM_TIPO)
-            .bind(&origem)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-            let plano = planejar(&estado, &abertos);
-            retirar(srv, &plano.retirar).await;
-            let EstadoCli::Pendente {
-                motivo,
-                desde,
-                conta,
-            } = &estado
-            else {
-                continue;
-            };
-            if !plano.emitir {
-                continue;
+        // Quem já tem aviso não lido do mesmo motivo (o que não foi retirado) não recebe outro.
+        let retirados: HashSet<&str> = plano.retirar.iter().map(|(id, _)| id.as_str()).collect();
+        let com_aberto: HashSet<&str> = abertos
+            .iter()
+            .filter(|(id, _, _)| !retirados.contains(id.as_str()))
+            .map(|(_, d, _)| d.as_str())
+            .collect();
+        if admins.is_none() {
+            *admins = Some(listar_admins_ativos(pool).await);
+        }
+        let mut dests: Vec<String> = vec![n.dono.clone()];
+        for a in admins.iter().flatten() {
+            if !dests.contains(a) {
+                dests.push(a.clone());
             }
-            // Quem já tem aviso não lido do mesmo motivo (o que não foi retirado) não recebe outro.
-            let retirados: HashSet<&str> =
-                plano.retirar.iter().map(|(id, _)| id.as_str()).collect();
-            let com_aberto: HashSet<&str> = abertos
-                .iter()
-                .filter(|(id, _, _)| !retirados.contains(id.as_str()))
-                .map(|(_, d, _)| d.as_str())
-                .collect();
-            if admins.is_none() {
-                admins = Some(listar_admins_ativos(pool).await);
+        }
+        let chave = chave_episodio(motivo, *desde);
+        // Episódio já avisado a esta pessoa (lido ou não): não volta nem conta ocorrência.
+        let ja_avisados: Vec<String> = sqlx::query_scalar(
+            "SELECT destinatario FROM avisos_central \
+             WHERE origem_tipo = ?1 AND origem_id = ?2 AND chave_dedupe = ?3",
+        )
+        .bind(ORIGEM_TIPO)
+        .bind(&origem)
+        .bind(&chave)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let (titulo, detalhe) = texto_aviso(&cli, motivo, &nome_no, conta.as_deref());
+        let rota = rota_destino_cli(&cli);
+        for d in dests
+            .iter()
+            .filter(|d| !com_aberto.contains(d.as_str()) && !ja_avisados.contains(d))
+        {
+            emitir_aviso_cli(srv, d, &origem, &chave, &titulo, &detalhe, &rota).await;
+        }
+    }
+}
+
+/// Emite o aviso pelo pipeline C6 (sino, contadores, `eventos_outbox` -> push neutro no celular e
+/// tempo real via `por_ti.aviso` + `aviso.criado`), filtrando contas ativas com acesso completo.
+async fn emitir_aviso_cli(
+    srv: &Srv,
+    destinatario: &str,
+    origem: &str,
+    chave: &str,
+    titulo: &str,
+    detalhe: &str,
+    rota_destino: &str,
+) {
+    let pool = srv.banco.pool_nucleo();
+    let acesso_ok: Option<String> = sqlx::query_scalar(
+        "SELECT pessoa FROM auth_contas WHERE pessoa = ?1 AND estado = 'ativa' AND escopo_acesso = 'completo'",
+    )
+    .bind(destinatario)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if acesso_ok.is_none() {
+        return;
+    }
+    if let Some(nucleo) = srv.nucleo() {
+        use nucleo_agenda::c6::avisos::GravidadeAviso;
+        use nucleo_agenda::c6::redacao::RedatorSegredos;
+        use nucleo_agenda::c6::repositorio::{NovoAvisoC6, ResultadoEmissaoAvisoC6};
+        let req = NovoAvisoC6 {
+            destinatario: destinatario.to_owned(),
+            area_id: None,
+            origem_tipo: ORIGEM_TIPO.to_owned(),
+            origem_id: origem.chars().take(128).collect(),
+            categoria_push: "aviso".to_owned(),
+            gravidade: GravidadeAviso::Atencao,
+            chave_dedupe: chave.chars().take(128).collect(),
+            titulo: titulo.chars().take(140).collect(),
+            detalhe: detalhe.chars().take(300).collect(),
+            rota_destino: Some(rota_destino.to_owned()),
+            silencioso: false,
+            origem_taxa: None,
+            agora_s: util::agora_unix(),
+        };
+        match nucleo.c6.emitir_aviso(&req, &RedatorSegredos::novo()).await {
+            Ok(ResultadoEmissaoAvisoC6::Aceito {
+                aviso,
+                deduplicado,
+                contadores,
+                ..
+            }) => {
+                crate::i2_manutencao::cutucar_dreno(srv);
+                srv.avisar(
+                    "por_ti.aviso",
+                    json!({
+                        "tipo": if deduplicado { "atualizado" } else { "novo" },
+                        "aviso_id": aviso.id,
+                        "ref": aviso.ref_push,
+                        "gravidade": aviso.gravidade.as_str(),
+                        "nao_lidos_total": contadores.nao_lidos_total,
+                    }),
+                    Publico::Pessoa(destinatario.to_owned()),
+                );
+                srv.avisar(
+                    "aviso.criado",
+                    json!({
+                        "id": aviso.id,
+                        "origem_tipo": ORIGEM_TIPO,
+                        "origem_id": origem,
+                        "gravidade": "atencao",
+                        "titulo": aviso.titulo,
+                        "rota_destino": aviso.rota_destino,
+                    }),
+                    Publico::Pessoa(destinatario.to_owned()),
+                );
+                return;
             }
-            let mut dests: Vec<String> = vec![n.dono.clone()];
-            for a in admins.iter().flatten() {
-                if !dests.contains(a) {
-                    dests.push(a.clone());
-                }
-            }
-            let chave = chave_episodio(motivo, *desde);
-            // Episódio já avisado a esta pessoa (lido ou não): não volta nem conta ocorrência.
-            let ja_avisados: Vec<String> = sqlx::query_scalar(
-                "SELECT destinatario FROM avisos_central \
-                 WHERE origem_tipo = ?1 AND origem_id = ?2 AND chave_dedupe = ?3",
-            )
-            .bind(ORIGEM_TIPO)
-            .bind(&origem)
-            .bind(&chave)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-            let (titulo, detalhe) = texto_aviso(&cli, motivo, &nome_no, conta.as_deref());
-            for d in dests
-                .iter()
-                .filter(|d| !com_aberto.contains(d.as_str()) && !ja_avisados.contains(d))
-            {
-                emitir_aviso_dedup(
-                    srv,
-                    d,
-                    ORIGEM_TIPO,
-                    &origem,
-                    &chave,
-                    "atencao",
-                    &titulo,
-                    &detalhe,
-                    ROTA_DESTINO,
-                    JANELA_DEDUP_S,
-                )
-                .await;
+            Ok(ResultadoEmissaoAvisoC6::Limitado { .. }) => return,
+            Err(e) => {
+                util::registrar(&format!(
+                    "logins de CLI: aviso C6 não gravado ({}); caindo no fallback",
+                    e.codigo
+                ));
             }
         }
     }
+    emitir_aviso_dedup(
+        srv,
+        destinatario,
+        ORIGEM_TIPO,
+        origem,
+        chave,
+        "atencao",
+        titulo,
+        detalhe,
+        rota_destino,
+        JANELA_DEDUP_S,
+    )
+    .await;
 }
 
 async fn retirar(srv: &Srv, avisos: &[(String, String)]) {
@@ -350,13 +464,27 @@ async fn retirar(srv: &Srv, avisos: &[(String, String)]) {
         return;
     };
     let agora = util::agora_unix();
+    let mut retirou_algum = false;
     for (id, dest) in avisos {
-        if let Err(e) = nucleo.c6.marcar_aviso_lido(dest, id, agora).await {
-            util::registrar(&format!(
-                "logins de CLI: aviso {id} não retirado ({})",
-                e.codigo
-            ));
+        match nucleo.c6.marcar_aviso_lido(dest, id, agora).await {
+            Ok(_) => {
+                retirou_algum = true;
+                srv.avisar(
+                    "por_ti.aviso",
+                    json!({ "tipo": "lido", "aviso_id": id }),
+                    Publico::Pessoa(dest.clone()),
+                );
+            }
+            Err(e) => {
+                util::registrar(&format!(
+                    "logins de CLI: aviso {id} não retirado ({})",
+                    e.codigo
+                ));
+            }
         }
+    }
+    if retirou_algum {
+        crate::i2_manutencao::cutucar_dreno(srv);
     }
 }
 
@@ -368,10 +496,13 @@ async fn retirar(srv: &Srv, avisos: &[(String, String)]) {
 pub const ROTA_ENTRAR_GITHUB: &str = "/api/v1/nos/{no}/logins-cli/github";
 /// Rota do passo Cloudflare Wrangler (Config › Agentes).
 pub const ROTA_ENTRAR_WRANGLER: &str = "/api/v1/nos/{no}/logins-cli/wrangler";
+/// Rota de conferência imediata de todas as CLIs monitoradas no nó.
+pub const ROTA_CONFERIR: &str = "/api/v1/nos/{no}/logins-cli/conferir";
 /// Rotas `/api/v1` deste módulo (entram em `api_v1::ROTAS`).
 pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/nos/{no}/logins-cli/github"),
     ("POST", "/api/v1/nos/{no}/logins-cli/wrangler"),
+    ("POST", "/api/v1/nos/{no}/logins-cli/conferir"),
 ];
 /// Validade do bilhete: o nó puxa logo depois do comando.
 const VALIDADE_BILHETE: Duration = Duration::from_secs(120);
@@ -490,6 +621,82 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/nos/{no}/logins-cli/wrangler",
             post(entrar_wrangler),
         )
+        .route("/api/v1/nos/{no}/logins-cli/conferir", post(conferir_clis))
+}
+
+/// `POST /api/v1/nos/{no}/logins-cli/conferir`: manda `cli.conferir` ao nó, atualiza o bloco
+/// `logins_cli` guardado e reconcilia os avisos do sino na hora (sem esperar a rodada de 60 s).
+async fn conferir_clis(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Path(no): Path<String>,
+    cab: HeaderMap,
+) -> Result<Response, ErroApi> {
+    let (ator, _) = crate::i2_comum::exigir_humano(&srv, &ident)?;
+    crate::i2_comum::exigir_acao(&cab)?;
+    if !util::id_valido(&no) {
+        return Err(ErroApi::invalido("Nó inválido."));
+    }
+    let n = crate::api::ler_no(&srv, &no)?;
+    if n.dono != ator.pessoa && !ator.admin() {
+        return Err(ErroApi::proibido(
+            "Só o dono do nó ou um administrador confere os logins de CLI dele.",
+        ));
+    }
+    if n.estado != "ativo" {
+        return Err(ErroApi::novo(
+            409,
+            "no.revogado",
+            "O nó foi revogado.",
+            false,
+        ));
+    }
+    if !srv.conectado(&no) {
+        return Err(ErroApi::novo(
+            409,
+            "no.desconectado",
+            "O nó está desconectado agora.",
+            true,
+        ));
+    }
+    match encaminhar_no(&srv, &no, "cli.conferir", json!({}), PRAZO_LOGIN).await {
+        Ok(Resultado::Resposta(v)) if v["ok"] == true => {
+            let logins_cli = sanitizar_retrato_cli(&v["resultado"]);
+            if let Some(n_atual) = gravar_logins_cli_no(&srv, &no, &logins_cli) {
+                let mut admins = None;
+                reconciliar_no(&srv, &n_atual, &mut admins).await;
+            }
+            Ok((
+                StatusCode::OK,
+                axum::Json(json!({ "ok": true, "logins_cli": logins_cli })),
+            )
+                .into_response())
+        }
+        Ok(Resultado::Resposta(v)) => {
+            let codigo = v["erro"]["codigo"].as_str().unwrap_or("no.erro");
+            if codigo == "contrato.comando_desconhecido" {
+                return Err(ErroApi::novo(
+                    409,
+                    "login_cli.motor_antigo",
+                    "O motor deste nó ainda não tem conferência sob demanda: atualize o nó.",
+                    false,
+                ));
+            }
+            Err(ErroApi::novo(
+                502,
+                "login_cli.no_recusou",
+                "O nó não concluiu a conferência das CLIs.",
+                true,
+            ))
+        }
+        Ok(Resultado::EmAndamento { .. }) => Err(ErroApi::novo(
+            504,
+            "login_cli.prazo",
+            "O nó não respondeu a tempo; tente de novo em instantes.",
+            true,
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// `POST /api/v1/nos/{no}/logins-cli/github` `{ item? }`: entra no GitHub do nó com o item do
@@ -614,6 +821,10 @@ async fn entrar_cli(
             } else {
                 "nao_feito"
             });
+            if let Some(n_atual) = atualizar_item_cli_no(srv, no, cli, &res) {
+                let mut admins = None;
+                reconciliar_no(srv, &n_atual, &mut admins).await;
+            }
             Ok((StatusCode::OK, axum::Json(res)).into_response())
         }
         Ok(Resultado::Resposta(v)) => {
@@ -687,6 +898,120 @@ pub fn resposta_do_no_cli(cli: &str, r: &Value) -> Value {
         v["conta"] = json!(conta.trim());
     }
     v
+}
+
+/// Sanitiza o bloco `logins_cli` devolvido por `cli.conferir`, mantendo só campos seguros.
+pub fn sanitizar_retrato_cli(r: &Value) -> Value {
+    let conferido_em = r
+        .get("conferido_em")
+        .and_then(Value::as_u64)
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+    let clis: Vec<Value> = r
+        .get("clis")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let cli = c["cli"].as_str().filter(|s| nome_valido(s))?;
+            let estado = c["estado"]
+                .as_str()
+                .filter(|s| matches!(*s, "ok" | "pendente" | "nao_instalada" | "indeterminado"))?;
+            let desde = c["desde"].as_u64().unwrap_or(0);
+            let mut item = json!({ "cli": cli, "estado": estado, "desde": desde });
+            if let Some(m) = c["motivo"].as_str().filter(|s| nome_valido(s)) {
+                item["motivo"] = json!(m);
+            }
+            if let Some(conta) = c["conta"].as_str().filter(|s| conta_valida(s)) {
+                item["conta"] = json!(conta.trim());
+            }
+            Some(item)
+        })
+        .collect();
+    json!({ "conferido_em": conferido_em, "clis": clis })
+}
+
+fn gravar_logins_cli_no(srv: &Srv, no: &str, logins_cli: &Value) -> Option<No> {
+    let no_tx = no.to_owned();
+    let patch = json!({ "logins_cli": logins_cli });
+    match srv.banco.transacao(move |tx| {
+        let Some(mut n) = banco::ler::<No>(tx, NOS, &no_tx)? else {
+            return Ok(None);
+        };
+        n.ultimo_no_estado = Some(projecao::mesclar_retrato_no(
+            n.ultimo_no_estado.as_ref(),
+            &patch,
+        ));
+        banco::gravar(tx, NOS, &no_tx, &n)?;
+        Ok(Some(n))
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            util::registrar(&format!(
+                "logins de CLI: falha ao atualizar retrato de {no} ({e})"
+            ));
+            None
+        }
+    }
+}
+
+fn atualizar_item_cli_no(srv: &Srv, no: &str, cli: &str, res: &Value) -> Option<No> {
+    let estado = res["estado"].as_str()?;
+    if !matches!(
+        estado,
+        "ok" | "pendente" | "nao_instalada" | "indeterminado"
+    ) {
+        return None;
+    }
+    let agora = u64::try_from(util::agora_unix()).unwrap_or(0);
+    let no_tx = no.to_owned();
+    let cli_tx = cli.to_owned();
+    let estado_tx = estado.to_owned();
+    let motivo_tx = res["motivo"].as_str().map(str::to_owned);
+    let conta_tx = res["conta"].as_str().map(str::to_owned);
+    match srv.banco.transacao(move |tx| {
+        let Some(mut n) = banco::ler::<No>(tx, NOS, &no_tx)? else {
+            return Ok(None);
+        };
+        let mut clis_atual: Vec<Value> = n
+            .ultimo_no_estado
+            .as_ref()
+            .and_then(|u| u.get("logins_cli"))
+            .and_then(|b| b.get("clis"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut novo = json!({ "cli": cli_tx, "estado": estado_tx, "desde": agora });
+        if let Some(m) = &motivo_tx {
+            novo["motivo"] = json!(m);
+        }
+        if let Some(c) = &conta_tx {
+            novo["conta"] = json!(c);
+        }
+        if let Some(pos) = clis_atual
+            .iter()
+            .position(|x| x["cli"].as_str() == Some(cli_tx.as_str()))
+        {
+            clis_atual[pos] = novo;
+        } else {
+            clis_atual.push(novo);
+        }
+        let patch = json!({ "logins_cli": { "conferido_em": agora, "clis": clis_atual } });
+        n.ultimo_no_estado = Some(projecao::mesclar_retrato_no(
+            n.ultimo_no_estado.as_ref(),
+            &patch,
+        ));
+        banco::gravar(tx, NOS, &no_tx, &n)?;
+        Ok(Some(n))
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            util::registrar(&format!(
+                "logins de CLI: falha ao atualizar item {cli} de {no} ({e})"
+            ));
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -784,11 +1109,17 @@ mod testes {
         assert!(d.contains("gh auth setup-git"));
         let (t, _) = texto_aviso("github", "sem_escopo_repo", "prod", None);
         assert!(t.contains("escopo repo"));
-        let (t, _) = texto_aviso("wrangler", "sem_login", "prod", None);
-        assert_eq!(t, "Login do Cloudflare (wrangler) pendente no nó prod");
+        let (t, d) = texto_aviso("wrangler", "sem_login", "prod", None);
+        assert_eq!(t, "Login da Cloudflare (wrangler) pendente no nó prod");
+        assert!(d.contains("CLOUDFLARE_API_TOKEN"));
+        assert!(d.contains("Config › Agentes"));
+        assert_eq!(rota_destino_cli("github"), "/config/agentes?cli=github");
+        assert_eq!(rota_destino_cli("wrangler"), "/config/agentes?cli=wrangler");
+        assert_eq!(rota_destino_cli("outra"), "/config/agentes");
         for (t, d) in [
             texto_aviso("github", "sem_login", "prod", None),
             texto_aviso("github", "git_sem_credencial", "prod", Some("robo")),
+            texto_aviso("wrangler", "sem_login", "prod", None),
         ] {
             assert!(t.chars().count() <= 140, "{t}");
             assert!(d.chars().count() <= 300, "{d}");
@@ -893,16 +1224,42 @@ mod testes {
     }
 
     #[test]
+    fn sanitizar_retrato_cli_filtra_campos_desconhecidos() {
+        let s = sanitizar_retrato_cli(&json!({
+            "conferido_em": 123,
+            "clis": [
+                {"cli": "github", "estado": "ok", "conta": "robo", "desde": 10, "token": "ghp_x"},
+                {"cli": "wrangler", "estado": "pendente", "motivo": "sem_login", "desde": 20, "conta": "<b>x</b>"},
+                {"cli": "../mal", "estado": "ok", "desde": 1}
+            ]
+        }));
+        assert_eq!(s["conferido_em"], 123);
+        let clis = s["clis"].as_array().unwrap();
+        assert_eq!(clis.len(), 2);
+        assert_eq!(
+            clis[0],
+            json!({"cli": "github", "estado": "ok", "conta": "robo", "desde": 10})
+        );
+        assert_eq!(
+            clis[1],
+            json!({"cli": "wrangler", "estado": "pendente", "motivo": "sem_login", "desde": 20})
+        );
+        assert!(!s.to_string().contains("ghp_x"));
+    }
+
+    #[test]
     fn rota_no_catalogo() {
         assert_eq!(
             ROTAS,
             &[
                 ("POST", "/api/v1/nos/{no}/logins-cli/github"),
                 ("POST", "/api/v1/nos/{no}/logins-cli/wrangler"),
+                ("POST", "/api/v1/nos/{no}/logins-cli/conferir"),
             ]
         );
         assert_eq!(ROTAS[0].1, ROTA_ENTRAR_GITHUB);
         assert_eq!(ROTAS[1].1, ROTA_ENTRAR_WRANGLER);
+        assert_eq!(ROTAS[2].1, ROTA_CONFERIR);
         for rota in ROTAS {
             assert!(crate::api_v1::ROTAS.contains(rota), "{rota:?}");
         }
