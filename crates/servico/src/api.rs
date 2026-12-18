@@ -1736,6 +1736,13 @@ pub(crate) async fn abrir_sessao_da_rota(
     abrir_sessao_com(srv, a, c, no, d).await
 }
 
+/// Somente o adaptador ACP do Claude anuncia `sessionCapabilities.systemPrompt`;
+/// outros agentes (antigravity, opencode, codex, grok, gemini) recusam `instrucoes`
+/// anexadas com `agente.recurso_nao_suportado` na abertura da sessão.
+fn agente_aceita_instrucoes_automaticas(agente: &str) -> bool {
+    agente.trim().eq_ignore_ascii_case("claude")
+}
+
 /// Corpo de `POST /api/nos/{no}/sessoes`, reusável fora da rota (Fatia R, despachante da
 /// equipe). Todas as conferências moram aqui e valem para qualquer chamador: área ativa (PS-C1),
 /// nó autorizado ao ator (S-22), mãe/delegação, pasta presa na área, conta e uma abertura em voo
@@ -1995,7 +2002,10 @@ pub(crate) async fn abrir_sessao_com(
             l.iter()
                 .any(|p| p.nome == crate::ferramentas::SERVIDOR_ORQUESTRADOR)
         })
-        && dados.get("agente").and_then(Value::as_str) != Some("falso")
+        && dados
+            .get("agente")
+            .and_then(Value::as_str)
+            .is_some_and(agente_aceita_instrucoes_automaticas)
         && dados
             .get("instrucoes")
             .and_then(Value::as_str)
@@ -4740,5 +4750,22 @@ mod testes {
             t.contains(&format!("slug=abc31m{} ", "z".repeat(58))),
             "{t}"
         );
+    }
+
+    #[test]
+    fn agente_aceita_instrucoes_automaticas_restringe_ao_claude() {
+        assert!(agente_aceita_instrucoes_automaticas("claude"));
+        assert!(agente_aceita_instrucoes_automaticas("Claude"));
+        for outro in [
+            "antigravity",
+            "opencode",
+            "codex",
+            "grok",
+            "gemini",
+            "falso",
+            "",
+        ] {
+            assert!(!agente_aceita_instrucoes_automaticas(outro), "{outro}");
+        }
     }
 }
