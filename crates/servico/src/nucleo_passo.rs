@@ -3622,7 +3622,8 @@ async fn entregar_nova_pelo_srv(
             )
         );
         let headers = cabecalho_idempotencia(&chave);
-        let resp_abertura = match no_escolhido {
+        let pessoa_casca = ator.pessoa.clone();
+        let resp_abertura = match no_escolhido.clone() {
             Some(no) => api::abrir_sessao_da_rota(Arc::clone(srv), ator, headers, no, d).await,
             None => {
                 crate::distribuicao_abertura::abrir_pela_rota(Arc::clone(srv), ator, headers, d)
@@ -3738,6 +3739,36 @@ async fn entregar_nova_pelo_srv(
                                             passageiro,
                                         }
                                     } else {
+                                        if let Some(func_id) = *funcionario_id {
+                                            let no_abertura = srv
+                                                .banco
+                                                .ler::<Value>(crate::banco::SESSOES, &sess)
+                                                .ok()
+                                                .flatten()
+                                                .and_then(|s| s["no"].as_str().map(str::to_owned))
+                                                .or_else(|| no_escolhido.clone())
+                                                .unwrap_or_default();
+                                            let mae_id: Option<i64> = sqlx::query_scalar(
+                                                "SELECT mae_id FROM conversas WHERE id = ?1",
+                                            )
+                                            .bind(*conversa)
+                                            .fetch_optional(n.pool_nucleo())
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            let ag_str = ag_res.as_deref().unwrap_or(agente_ef);
+                                            crate::reserva_modelos::gravar_reserva_da_abertura(
+                                                srv,
+                                                &pessoa_casca,
+                                                &no_abertura,
+                                                &sess,
+                                                func_id,
+                                                (ag_str, modelo.trim()),
+                                                mae_id,
+                                                agora,
+                                            )
+                                            .await;
+                                        }
                                         R::Entregue {
                                             sessao: sess,
                                             agente: ag_res,

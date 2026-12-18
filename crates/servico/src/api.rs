@@ -1761,6 +1761,38 @@ pub(crate) async fn abrir_sessao_com(
     no: String,
     d: Value,
 ) -> R {
+    abrir_sessao_com_impl(srv, a, c, no, d, None).await
+}
+
+/// Abertura interna de sessão no failover cross-motor (`agentes_limites`): usa `TipoAtor::Servico`
+/// (preserva `origem = "colega"` / never `"pessoa"`) mantendo todas as travas da rota e usando a
+/// conta já selecionada pela fila/contingência (`permitir_conta_interna = true`).
+pub(crate) async fn abrir_sessao_failover_servidor(
+    srv: Arc<Srv>,
+    pessoa: &str,
+    c: HeaderMap,
+    no: String,
+    d: Value,
+    conta_id: &str,
+) -> R {
+    let a = Ator {
+        pessoa: pessoa.to_owned(),
+        nome: String::new(),
+        papel: crate::config::Papel::Usuario,
+        tipo_ator: crate::config::TipoAtor::Servico,
+        escopos: Vec::new(),
+    };
+    abrir_sessao_com_impl(srv, a, c, no, d, Some(conta_id)).await
+}
+
+async fn abrir_sessao_com_impl(
+    srv: Arc<Srv>,
+    a: Ator,
+    c: HeaderMap,
+    no: String,
+    d: Value,
+    conta_failover_interna: Option<&str>,
+) -> R {
     texto_no_limite(&srv, &d["primeiro_pedido"])?;
     // PS-C1: área opcional validada estritamente antes de tocar no nó.
     let area = match d.get("area").filter(|x| !x.is_null()) {
@@ -2056,6 +2088,10 @@ pub(crate) async fn abrir_sessao_com(
         }
         None => None,
     };
+    let (conta_id_efetiva, permitir_conta_interna) = match conta_failover_interna {
+        Some(cid) => (Some(cid.to_owned()), true),
+        None => (conta_id_pedida.clone(), false),
+    };
     let agente_req = dados["agente"].as_str().unwrap_or_default().to_owned();
     let perfil_req = dados["perfil"].as_str().map(str::to_owned);
     let origem_req = dados
@@ -2065,15 +2101,16 @@ pub(crate) async fn abrir_sessao_com(
         .map(str::to_owned);
     let modelo_req = dados["modelo"].as_str().map(str::to_owned);
     let conta_resolvida = if !agente_req.is_empty() {
-        crate::agentes_contas::resolver_conta_para_abertura(
+        crate::agentes_contas::resolver_conta_para_abertura_com(
             &srv,
             &a,
             &no,
             &agente_req,
-            conta_id_pedida.as_deref(),
+            conta_id_efetiva.as_deref(),
             perfil_req.as_deref(),
             origem_req.as_deref(),
             modelo_req.as_deref(),
+            permitir_conta_interna,
         )
         .await?
     } else {

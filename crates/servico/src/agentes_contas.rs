@@ -2363,6 +2363,32 @@ pub async fn resolver_conta_para_abertura(
     origem_str: Option<&str>,
     modelo_opt: Option<&str>,
 ) -> Result<Option<ContaResolvida>, ErroApi> {
+    resolver_conta_para_abertura_com(
+        srv,
+        ator,
+        no_id,
+        provedor,
+        conta_id_opt,
+        perfil_opt,
+        origem_str,
+        modelo_opt,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolver_conta_para_abertura_com(
+    srv: &Arc<Srv>,
+    ator: &Ator,
+    no_id: &str,
+    provedor: &str,
+    conta_id_opt: Option<&str>,
+    perfil_opt: Option<&str>,
+    origem_str: Option<&str>,
+    modelo_opt: Option<&str>,
+    permitir_conta_interna: bool,
+) -> Result<Option<ContaResolvida>, ErroApi> {
     // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa origem == "rotina"
     if origem_str == Some("rotina") && !CatalogoAgentes::global().rotinas_suportadas(provedor) {
         return Err(erro_com_detalhes(
@@ -2374,8 +2400,10 @@ pub async fn resolver_conta_para_abertura(
         ));
     }
 
-    // C10-21.5 / TC10-07: credencial de serviço NUNCA escolhe conta_id nem perfil manualmente.
-    if !ator.humano() && (conta_id_opt.is_some() || perfil_opt.is_some()) {
+    // C10-21.5 / TC10-07: credencial de serviço NUNCA escolhe conta_id nem perfil manualmente
+    // (apenas abertura interna de failover do servidor, que já validou a conta elegível, usa `permitir_conta_interna`).
+    if !ator.humano() && !permitir_conta_interna && (conta_id_opt.is_some() || perfil_opt.is_some())
+    {
         auditar_agentes(
             srv,
             &ator.pessoa,

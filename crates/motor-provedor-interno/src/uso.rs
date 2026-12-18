@@ -185,7 +185,7 @@ fn parsear_hora_ampm(bruto: &str) -> Option<(u8, u8)> {
     Some((h24, min))
 }
 
-fn parsear_reset_claude(trecho: &str, agora: time::OffsetDateTime) -> Option<String> {
+pub(crate) fn parsear_reset_claude(trecho: &str, agora: time::OffsetDateTime) -> Option<String> {
     let sem_tz = trecho.trim().strip_suffix("(UTC)").unwrap_or(trecho).trim();
     if sem_tz.is_empty() {
         return None;

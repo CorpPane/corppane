@@ -428,6 +428,16 @@ fn contem_limite_modelo(low: &str) -> bool {
         || low.contains("quota exceeded for model")
         || low.contains("model limit reached")
         || low.contains("single model limit")
+        || low.contains("switch to another model")
+        || ((low.contains("you've hit your")
+            || (low.contains("hit your ") && low.contains(" limit")))
+            && (low.contains("fable")
+                || low.contains("opus")
+                || low.contains("sonnet")
+                || low.contains("haiku")
+                || low.contains("gemini")
+                || low.contains("gpt")
+                || low.contains("model")))
 }
 
 fn contem_limite_grupo(low: &str) -> bool {
@@ -574,7 +584,44 @@ fn extrair_volta_em(
     {
         return Some(norm);
     }
-    procurar_reset_relativo_em_texto(fatia_log, agora_utc)
+    if let Some(norm) = procurar_reset_relativo_em_texto(fatia_log, agora_utc) {
+        return Some(norm);
+    }
+    if let Some(m) = msg
+        && let Some(norm) = procurar_reset_claude_em_texto(m, agora_utc)
+    {
+        return Some(norm);
+    }
+    procurar_reset_claude_em_texto(fatia_log, agora_utc)
+}
+
+fn procurar_reset_claude_em_texto(texto: &str, agora_utc: OffsetDateTime) -> Option<String> {
+    let low = texto.to_ascii_lowercase();
+    let marcador = "resets ";
+    let mut inicio = 0usize;
+    while let Some(rel) = low.get(inicio..)?.find(marcador) {
+        let pos = inicio + rel + marcador.len();
+        if let Some(resto_low) = low.get(pos..)
+            && !resto_low.starts_with("in ")
+            && !resto_low.starts_with("at ")
+            && let Some(trecho) = texto.get(pos..)
+        {
+            let mut fim = trecho
+                .find(['\n', '\r', '.', '·', ';'])
+                .unwrap_or(trecho.len())
+                .min(64);
+            while fim > 0 && !trecho.is_char_boundary(fim) {
+                fim -= 1;
+            }
+            if let Some(cand) = trecho.get(..fim)
+                && let Some(norm) = crate::uso::parsear_reset_claude(cand, agora_utc)
+            {
+                return Some(norm);
+            }
+        }
+        inicio = pos;
+    }
+    None
 }
 
 fn procurar_reset_relativo_em_texto(texto: &str, agora_utc: OffsetDateTime) -> Option<String> {
@@ -1239,5 +1286,33 @@ mod testes {
             ferramentas_concluidas_turno: 0,
         });
         assert_ne!(r7, ClassificacaoTurno::SemLicenca);
+    }
+
+    #[test]
+    fn extrai_volta_em_fable_resets_data_e_hora_utc() {
+        let agora = time::Date::from_calendar_date(2026, time::Month::December, 18)
+            .unwrap()
+            .with_hms(13, 16, 0)
+            .unwrap()
+            .assume_utc();
+        let msg = "Internal error: You've hit your Fable limit · resets Dec 19, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+        let res = classificar_em(
+            &EntradaClassificacao {
+                em_replay: false,
+                erro_rpc_codigo: Some(-32603),
+                erro_rpc_mensagem: Some(msg),
+                erro_rpc_dados: None,
+                texto_turno: "",
+                fatia_log_turno: "",
+                ferramentas_concluidas_turno: 0,
+            },
+            agora,
+        );
+        match res {
+            ClassificacaoTurno::LimiteModelo { volta_em, .. } => {
+                assert_eq!(volta_em.as_deref(), Some("2026-12-19T23:00:00Z"));
+            }
+            outro => panic!("esperado LimiteModelo, veio {outro:?}"),
+        }
     }
 }
