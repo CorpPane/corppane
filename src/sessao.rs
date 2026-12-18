@@ -1805,6 +1805,25 @@ async fn subir_agente(
         crate::orq_chave::VAR_SOQUETE.into(),
         crate::orq_chave::caminho_soquete(&m.pastas, &d.sessao).into_os_string(),
     );
+    // Login de CLI do nó via cofre (Wrangler): injeta `CLOUDFLARE_API_TOKEN` no ambiente da
+    // sessão (zerado no Drop e mascarado em M-38) quando validado no nó e ainda ausente do env.
+    if amb
+        .vars
+        .get(&std::ffi::OsString::from("CLOUDFLARE_API_TOKEN"))
+        .is_none_or(|v| v.is_empty())
+        && !qualquer
+            .ambiente
+            .remover
+            .iter()
+            .any(|r| processo::casa_remocao_env(std::ffi::OsStr::new("CLOUDFLARE_API_TOKEN"), r))
+        && let Some(token_cf) = m.segredos.token_cli("wrangler")
+    {
+        m.mascara.registrar(token_cf.expor());
+        amb.vars.insert(
+            std::ffi::OsString::from("CLOUDFLARE_API_TOKEN"),
+            std::ffi::OsString::from(token_cf.expor()),
+        );
+    }
     if !d.servidores_ferramentas.is_empty() {
         amb.vars.insert(
             crate::ponte::ENV_PONTE_TMP.into(),

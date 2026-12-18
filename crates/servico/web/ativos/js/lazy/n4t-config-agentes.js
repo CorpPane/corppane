@@ -18,7 +18,7 @@ import {
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 import { comSimbolo, nomeDoAgente } from './simbolos-agentes.js';
-import { blocoGithub } from './login-cli.js';
+import { blocoGithub, blocoWrangler } from './login-cli.js';
 
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
@@ -151,6 +151,7 @@ export class PainelAgentes {
           botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
         ...[...this.logins.values()].map((x) => this.painelLogin(x)),
         blocoGithub({ aoMudar: this.aoMudar, admin }),
+        blocoWrangler({ aoMudar: this.aoMudar, admin }),
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
         h('section', { 'aria-label': 'Minhas contas' },

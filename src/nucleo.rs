@@ -311,6 +311,7 @@ impl Motor {
         isolamento: Box<dyn Isolamento>,
     ) -> Arc<Self> {
         let desparelhado = segredos.desparelhado().is_some();
+        crate::login_cli::configurar(&pastas, &mascara);
         // Subida do nó: apaga resto de anexo (parcial, sessão fechada, vencido) antes de
         // aceitar qualquer comando, para não concorrer com transferência nenhuma.
         crate::anexos::varrer(&arm.sessoes().unwrap_or_default());

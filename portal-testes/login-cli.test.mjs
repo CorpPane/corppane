@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 import { instalarDomFalso, elementos, ElementoFalso } from './dom-falso.mjs';
 import {
-  pendenciasDosNos, githubDosNos, githubPronto, textoPendencia, textoResultado, blocoGithub, ligarFaixaLoginCli, ITEM_PADRAO,
+  pendenciasDosNos, githubDosNos, wranglerDosNos, githubPronto, textoPendencia, textoResultado, blocoGithub, blocoWrangler, ligarFaixaLoginCli, ITEM_PADRAO, ITEM_PADRAO_WRANGLER,
 } from '../crates/servico/web/ativos/js/lazy/login-cli.js';
 import { feitosDoGuia, PRIMEIROS_PASSOS } from '../crates/servico/web/ativos/js/lazy/n4t-config-b.js';
 import { estado, limparEstado, emitir } from '../crates/servico/web/ativos/js/estado.js';
@@ -69,7 +69,24 @@ describe('login de CLI: leitura do retrato das máquinas', () => {
     assert.deepEqual(textoResultado({ feito: true, conta: 'robo' }, 'prod'), { erro: false, texto: 'GitHub ligado em prod como robo.' });
     assert.match(textoResultado({ feito: false, falha: 'token_sem_escopo' }, 'prod').texto, /repo e read:org/);
     assert.match(textoResultado({ feito: false, estado: 'pendente', motivo: 'git_sem_credencial' }, 'prod').texto, /git sem credencial/);
+    assert.deepEqual(
+      textoResultado({ cli: 'wrangler', feito: true, conta: 'Conta Exemplo' }, 'prod'),
+      { erro: false, texto: 'Cloudflare (wrangler) ligado em prod como Conta Exemplo.' },
+    );
+    assert.match(textoResultado({ cli: 'wrangler', feito: false, falha: 'wrangler_recusou_token' }, 'prod').texto, /Cloudflare recusou/);
     assert.equal(textoResultado(null, 'prod').erro, true);
+  });
+
+  test('estado do Wrangler por máquina', () => {
+    const nosWrangler = [
+      { no: 'no-prod', nome: 'prod', dono: 'leo', estado: 'ativo', estado_conexao: 'conectado',
+        ultimo_estado: retrato([{ cli: 'wrangler', estado: 'pendente', motivo: 'sem_login', desde: 5 }]) },
+      { no: 'no-pc', maquina: 'pc-casa', dono: 'ana', estado: 'ativo', estado_conexao: 'conectado',
+        ultimo_estado: retrato([{ cli: 'wrangler', estado: 'ok', conta: 'Conta Exemplo', desde: 1 }]) },
+    ];
+    assert.deepEqual(wranglerDosNos(nosWrangler).map((x) => [x.no, x.estado, x.conta]), [
+      ['no-prod', 'pendente', ''], ['no-pc', 'ok', 'Conta Exemplo'],
+    ]);
   });
 
   test('passo do GitHub no guia: feito vem do retrato, não do servidor', () => {
@@ -155,6 +172,59 @@ describe('login de CLI: tela', () => {
     } finally {
       emitir('estado-limpo');
       limparEstado();
+      document.body.replaceChildren();
+      des();
+    }
+  });
+
+  test('blocoWrangler: envia item do cofre para /logins-cli/wrangler e faixa mostra texto da Cloudflare', async () => {
+    const des = instalarDomFalso();
+    const pedidos = [];
+    const nosWrangler = [
+      { no: 'no-prod', nome: 'prod', dono: 'leo', estado: 'ativo', estado_conexao: 'conectado',
+        ultimo_estado: retrato([{ cli: 'wrangler', estado: 'pendente', motivo: 'sem_login', desde: 5 }]) },
+    ];
+    const rest = mockFetch(async (url, init) => {
+      pedidos.push({ url, init });
+      if (url.endsWith('/api/v1/nos/no-prod/logins-cli/wrangler')) {
+        return { body: { ok: true, cli: 'wrangler', feito: true, estado: 'ok', conta: 'Conta Exemplo' } };
+      }
+      if (url.endsWith('/api/v1/nos')) return { body: { nos: nosWrangler } };
+      return { body: {} };
+    });
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', papel: 'membro', tipo_ator: 'pessoa' };
+      estado.nos = nosWrangler;
+      const casca = new ElementoFalso('div');
+      casca.id = 'casca';
+      const cota = new ElementoFalso('div');
+      cota.id = 'n4t-faixa-cota';
+      casca.append(cota);
+      document.body.append(casca);
+      ligarFaixaLoginCli();
+      const faixa = document.getElementById('n4t-faixa-login-cli');
+      assert.equal(faixa.hidden, false);
+      assert.match(faixa.textContent, /Login do Cloudflare \(wrangler\) pendente no nó prod/);
+      assert.match(faixa.textContent, /publicar na Cloudflare/);
+
+      const sec = blocoWrangler({ aoMudar: () => {}, nos: nosWrangler, admin: false });
+      document.body.append(sec);
+      assert.equal(sec.getAttribute('data-bloco'), 'wrangler-maquinas');
+      const campo = comAttr(sec, 'data-campo', 'item-cofre-wrangler')[0];
+      assert.equal(campo.value, ITEM_PADRAO_WRANGLER);
+      const botoes = comAttr(sec, 'data-acao', 'entrar-wrangler');
+      assert.equal(botoes.length, 1);
+      botoes[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 30));
+      const post = pedidos.find((p) => p.url.endsWith('/logins-cli/wrangler'));
+      assert.ok(post, 'chamou a rota do wrangler');
+      assert.equal(post.init.method, 'POST');
+      assert.deepEqual(JSON.parse(post.init.body), { item: 'CLOUDFLARE_API_TOKEN' });
+    } finally {
+      emitir('estado-limpo');
+      limparEstado();
+      rest();
       document.body.replaceChildren();
       des();
     }

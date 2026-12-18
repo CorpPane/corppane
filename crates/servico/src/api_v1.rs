@@ -56,6 +56,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/nos/{no}/metricas"),
     ("POST", "/api/v1/nos/{no}/sondar"),
     ("POST", "/api/v1/nos/{no}/logins-cli/github"),
+    ("POST", "/api/v1/nos/{no}/logins-cli/wrangler"),
     ("PUT", "/api/v1/nos/{no}/autorizados"),
     ("POST", "/api/v1/nos/{no}/revogar"),
     ("POST", "/api/v1/nos/pareamento"),

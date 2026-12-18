@@ -1046,6 +1046,10 @@
       "dono": "login_cli"
     },
     {
+      "op": "POST /api/v1/nos/{no}/logins-cli/wrangler",
+      "dono": "login_cli"
+    },
+    {
       "op": "GET /api/v1/aparelhos/parear/{id}",
       "dono": "m1_aparelhos"
     },

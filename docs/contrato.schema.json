@@ -1461,7 +1461,7 @@
       "type": "object",
       "required": ["cli", "bilhete"],
       "properties": {
-        "cli": { "enum": ["github"] },
+        "cli": { "enum": ["github", "wrangler"] },
         "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
       }
     },
@@ -1473,7 +1473,7 @@
         "feito": { "type": "boolean" },
         "estado": { "enum": ["ok", "pendente", "nao_instalada", "indeterminado"] },
         "motivo": { "enum": ["sem_login", "sem_escopo_repo", "git_sem_credencial"] },
-        "falha": { "enum": ["gh_ausente", "gh_recusou_token", "token_sem_escopo", "setup_git_falhou", "interno"] },
+        "falha": { "enum": ["gh_ausente", "gh_recusou_token", "token_sem_escopo", "setup_git_falhou", "wrangler_ausente", "wrangler_recusou_token", "wrangler_indisponivel", "interno"] },
         "conta": { "type": "string" }
       }
     },
@@ -1482,7 +1482,7 @@
       "type": "object",
       "required": ["cli", "bilhete"],
       "properties": {
-        "cli": { "enum": ["github"] },
+        "cli": { "enum": ["github", "wrangler"] },
         "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
       }
     },

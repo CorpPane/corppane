@@ -1,30 +1,34 @@
-//! Leo: login das CLIs que os agentes usam (GitHub primeiro), conferido no nó.
+//! Leo: login das CLIs que os agentes usam (GitHub e Cloudflare Wrangler), conferido no nó.
 //!
-//! Os agentes rodam com o usuário e o ambiente do motor (`HOME`, `XDG_CONFIG_HOME`). Em produção o
-//! `gh` estava logado, mas o git não usava o login (faltava o credential helper) e a rotina parou
-//! com "could not read Username". Aqui o motor confere, como ele mesmo, o que o agente vai achar:
+//! Os agentes rodam com o usuário e o ambiente do motor (`HOME`, `XDG_CONFIG_HOME`; agentes que
+//! isolam `HOME`/`XDG_CONFIG_HOME` no perfil ou na sessão preservam `GH_CONFIG_DIR` e
+//! `GIT_CONFIG_GLOBAL` do motor em `src/processo.rs`). Em produção o `gh` estava logado, mas o
+//! git não usava o login (faltava o credential helper) e a rotina parou com "could not read
+//! Username". Aqui o motor confere, como ele mesmo, o que o agente vai achar:
 //!
-//! - `gh auth status` (pelo `--json hosts` quando o `gh` tem; senão o texto e o código de saída):
-//!   há login ativo, e o token tem o escopo `repo` quando o `gh` lista escopos;
-//! - `git config --get-all credential.https://github.com.helper` (ou o `credential.helper` geral):
-//!   o git tem como pegar a credencial.
+//! - GitHub (`gh` + `git`): `gh auth status` (`--json hosts` ou texto) com escopo `repo` quando
+//!   listado + `git config --get-all credential.https://github.com.helper` (ou `credential.helper`).
+//! - Cloudflare (`wrangler`): `wrangler whoami` (`--json` ou texto), usando o token guardado em
+//!   `<dados>/segredos/cli-wrangler.token` (`0600`) quando configurado pelo cofre, ou o ambiente
+//!   do motor.
 //!
 //! Nada de token sai daqui: o retrato leva só estado, motivo (`sem_login`, `sem_escopo_repo`,
-//! `git_sem_credencial`), a conta (o login público) e desde quando. A saída dos comandos não é
-//! guardada nem registrada.
+//! `git_sem_credencial`), a conta pública e desde quando. A saída dos comandos não é guardada nem
+//! registrada.
 //!
 //! A checagem roda num fio próprio, de 10 em 10 min, e antes disso quando a saída de um comando
 //! do agente bate num erro de login (`could not read Username`, `gh auth login`, `authentication
-//! required`), com no máximo uma checagem por minuto. O `no.estado` só lê o último retrato
-//! (`logins_cli`), inclusive no sinal de vida de 30 s: o servidor vê a mudança em seguida.
+//! required`, `wrangler login`), com no máximo uma checagem por minuto. O `no.estado` só lê o
+//! último retrato (`logins_cli`), inclusive no sinal de vida de 30 s: o servidor vê a mudança em
+//! seguida.
 //!
-//! `cli.login` (fatia 2): o servidor separa o token de um item do cofre num bilhete de uso único e
-//! manda o comando; o motor puxa o valor por `credencial_cli.obter`, guarda só em memória (e na
-//! máscara), entra com `gh auth login --with-token` pela entrada padrão, roda `gh auth setup-git`
-//! e confere de novo na hora. O token nunca vai em argumento, arquivo do motor, log ou resposta.
-//!
-//! O desenho serve a outras CLIs (wrangler e afins): cada uma é uma linha de [`CLIS`] com a sua
-//! função de leitura, e o servidor trata o mesmo `estado`/`motivo` de qualquer uma.
+//! `cli.login`: o servidor separa o token de um item do cofre num bilhete de uso único e manda o
+//! comando; o motor puxa o valor por `credencial_cli.obter`, guarda só em memória (e na máscara):
+//! - `github`: entra com `gh auth login --with-token` pela entrada padrão, roda `gh auth setup-git`
+//!   e confere de novo na hora.
+//! - `wrangler`: valida com `wrangler whoami --json` passando `CLOUDFLARE_API_TOKEN` só no ambiente
+//!   do filho; se válido, grava em `<dados>/segredos/cli-wrangler.token` (`0600`), registra na
+//!   máscara e as sessões dos agentes recebem `CLOUDFLARE_API_TOKEN` (zerado no `Drop`).
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -33,6 +37,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+use crate::caminhos::Pastas;
+use crate::mascara::Mascara;
 
 /// Intervalo da checagem periódica.
 pub const INTERVALO: Duration = Duration::from_secs(600);
@@ -116,7 +123,7 @@ pub struct Leitura {
 pub type Ler = fn(&Rodar<'_>) -> Leitura;
 
 /// As CLIs conferidas: nome no retrato e função de leitura.
-pub const CLIS: &[(&str, Ler)] = &[("github", ler_github)];
+pub const CLIS: &[(&str, Ler)] = &[("github", ler_github), ("wrangler", ler_wrangler)];
 
 // ---------------------------------------------------------------------------
 // GitHub
@@ -261,6 +268,190 @@ fn login_limpo(l: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Cloudflare (wrangler)
+// ---------------------------------------------------------------------------
+
+/// Roda um programa com variáveis extras de ambiente (ex.: `CLOUDFLARE_API_TOKEN` só no filho).
+pub type RodarComEnv<'a> = dyn Fn(&str, &[&str], &[(&str, &str)]) -> Option<Saida> + 'a;
+
+/// Confere o `wrangler` (Cloudflare) via `wrangler whoami --json` (com fallback para texto).
+pub fn ler_wrangler(rodar: &Rodar<'_>) -> Leitura {
+    let Some(json_saida) = rodar("wrangler", &["whoami", "--json"]) else {
+        return Leitura {
+            estado: Estado::NaoInstalada,
+            conta: None,
+        };
+    };
+    if let Some(l) = interpretar_wrangler_json(&json_saida) {
+        return l;
+    }
+    match rodar("wrangler", &["whoami"]) {
+        Some(s) => interpretar_wrangler_texto(&s),
+        None => Leitura {
+            estado: Estado::NaoInstalada,
+            conta: None,
+        },
+    }
+}
+
+/// Interpreta `wrangler whoami --json`. `None`: versão antiga sem `--json` (cai no texto).
+pub fn interpretar_wrangler_json(s: &Saida) -> Option<Leitura> {
+    if s.codigo.is_none() || parece_erro_de_rede(&s.texto) {
+        return Some(Leitura {
+            estado: Estado::Indeterminado,
+            conta: None,
+        });
+    }
+    if let Some(v) = parsear_objeto_json(&s.texto)
+        && let Some(logado) = v.get("loggedIn").and_then(Value::as_bool)
+    {
+        if logado {
+            let conta = v
+                .get("accounts")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|acc| acc.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| v.get("email").and_then(Value::as_str))
+                .map(conta_wrangler_limpa)
+                .filter(|c| !c.is_empty());
+            return Some(Leitura {
+                estado: Estado::Ok,
+                conta,
+            });
+        }
+        return Some(Leitura {
+            estado: Estado::Pendente(Motivo::SemLogin),
+            conta: None,
+        });
+    }
+    if contem_sem_caixa(&s.texto, "unknown argument")
+        || contem_sem_caixa(&s.texto, "unknown option")
+        || contem_sem_caixa(&s.texto, "unexpected argument")
+    {
+        return None;
+    }
+    if parece_erro_auth_wrangler(&s.texto) {
+        return Some(Leitura {
+            estado: Estado::Pendente(Motivo::SemLogin),
+            conta: None,
+        });
+    }
+    None
+}
+
+/// Interpreta a saída em texto de `wrangler whoami` (versões sem `--json`).
+pub fn interpretar_wrangler_texto(s: &Saida) -> Leitura {
+    let t = &s.texto;
+    if s.codigo.is_none() || parece_erro_de_rede(t) {
+        return Leitura {
+            estado: Estado::Indeterminado,
+            conta: None,
+        };
+    }
+    if s.codigo != Some(0) || !contem_sem_caixa(t, "you are logged in with") {
+        return Leitura {
+            estado: Estado::Pendente(Motivo::SemLogin),
+            conta: None,
+        };
+    }
+    let conta = t.lines().find_map(|l| {
+        for marcador in ["associated with the account ", "associated with the email "] {
+            if let Some(i) = l.find(marcador) {
+                let resto = l[i + marcador.len()..].trim().trim_end_matches('.');
+                let limpa = conta_wrangler_limpa(resto);
+                if !limpa.is_empty() {
+                    return Some(limpa);
+                }
+            }
+        }
+        None
+    });
+    Leitura {
+        estado: Estado::Ok,
+        conta,
+    }
+}
+
+/// Valida um `CLOUDFLARE_API_TOKEN` rodando `wrangler whoami` com o token só no ambiente do filho.
+pub fn validar_token_wrangler(
+    rodar: &RodarComEnv<'_>,
+    token: &str,
+) -> Result<Leitura, &'static str> {
+    let l = ler_wrangler(&|p, a| rodar(p, a, &[("CLOUDFLARE_API_TOKEN", token)]));
+    match l.estado {
+        Estado::Ok => Ok(l),
+        Estado::NaoInstalada => Err("wrangler_ausente"),
+        Estado::Pendente(_) => Err("wrangler_recusou_token"),
+        Estado::Indeterminado => Err("wrangler_indisponivel"),
+    }
+}
+
+fn parsear_objeto_json(texto: &str) -> Option<Value> {
+    for linha in texto.lines() {
+        let t = linha.trim();
+        if t.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(t)
+            && v.is_object()
+        {
+            return Some(v);
+        }
+    }
+    let inicio = texto.find('{')?;
+    let fim = texto.rfind('}')?;
+    if fim <= inicio {
+        return None;
+    }
+    serde_json::from_str::<Value>(&texto[inicio..=fim])
+        .ok()
+        .filter(Value::is_object)
+}
+
+fn parece_erro_de_rede(t: &str) -> bool {
+    [
+        "timeout",
+        "etimedout",
+        "enotfound",
+        "eai_again",
+        "econnrefused",
+        "econnreset",
+        "fetch failed",
+        "could not connect",
+        "dial tcp",
+        "socket hang up",
+    ]
+    .iter()
+    .any(|a| contem_sem_caixa(t, a))
+}
+
+fn parece_erro_auth_wrangler(t: &str) -> bool {
+    [
+        "not authenticated",
+        "wrangler login",
+        "authentication error",
+        "invalid access token",
+        "invalid api token",
+        "unable to authenticate",
+        "code: 10000",
+        "invalid request headers",
+    ]
+    .iter()
+    .any(|a| contem_sem_caixa(t, a))
+}
+
+/// Nome público ou e-mail da conta Cloudflare: apenas ASCII imprimível simples, sem controle nem
+/// caracteres HTML, até 80 bytes.
+fn conta_wrangler_limpa(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.' | '@' | ' '))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Login pelo token do cofre (`cli.login`)
 // ---------------------------------------------------------------------------
 
@@ -320,10 +511,9 @@ pub fn entrar_github(rodar: &RodarComEntrada<'_>, token: &str) -> Result<(), &'s
     Ok(())
 }
 
-/// `cli.login` `{cli: "github", bilhete}`: pede o token ao servidor (`credencial_cli.obter`),
-/// guarda só em memória (e na máscara), entra com `gh auth login --with-token` pela entrada
-/// padrão, roda `gh auth setup-git` e confere de novo na hora. O resultado traz o estado novo,
-/// nunca o token nem a saída do `gh`.
+/// `cli.login` `{cli: "github" | "wrangler", bilhete}`: pede o token ao servidor
+/// (`credencial_cli.obter`), guarda só em memória (e na máscara), autentica a CLI no nó e confere
+/// de novo na hora. O resultado traz o estado novo, nunca o token nem a saída da CLI.
 pub async fn comando_login(
     m: Arc<crate::nucleo::Motor>,
     d: &Value,
@@ -335,20 +525,26 @@ pub async fn comando_login(
             format!("Campo ausente ou inválido: {campo}."),
         )
     };
-    if d["cli"].as_str() != Some("github") {
-        return Err(invalido("cli"));
-    }
+    let cli: &'static str = match d["cli"].as_str() {
+        Some("github") => "github",
+        Some("wrangler") => "wrangler",
+        _ => return Err(invalido("cli")),
+    };
     let bilhete = d["bilhete"]
         .as_str()
         .filter(|b| bilhete_valido(b))
         .ok_or_else(|| invalido("bilhete"))?;
-    if crate::processo::achar_executavel("gh").is_none() {
-        return Ok(json!({"cli": "github", "feito": false, "falha": "gh_ausente"}));
+    let (exe_cli, falha_ausente) = match cli {
+        "github" => ("gh", "gh_ausente"),
+        _ => ("wrangler", "wrangler_ausente"),
+    };
+    if crate::processo::achar_executavel(exe_cli).is_none() {
+        return Ok(json!({"cli": cli, "feito": false, "falha": falha_ausente}));
     }
     let ret = m
         .pedir_ao_servidor_com_erro(
             "credencial_cli.obter",
-            json!({"cli": "github", "bilhete": bilhete}),
+            json!({"cli": cli, "bilhete": bilhete}),
             Duration::from_secs(15),
             contrato::PERFIL_CREDENCIAL_INDISPONIVEL,
         )
@@ -366,19 +562,45 @@ pub async fn comando_login(
             .to_owned(),
     );
     m.mascara.registrar(&token);
-    let feito = tokio::task::spawn_blocking(move || {
-        let r = entrar_github(&rodar_de_verdade, &token);
-        drop(token);
-        let leitura = ler_github(&rodar_sem_entrada);
-        guardar(gestor(), vec![("github", leitura.clone())]);
-        (r, leitura)
+    let m_bloq = m.clone();
+    let feito = tokio::task::spawn_blocking(move || match cli {
+        "github" => {
+            let r = entrar_github(&rodar_de_verdade, &token);
+            drop(token);
+            let leitura = ler_github(&rodar_sem_entrada);
+            guardar(gestor(), vec![("github", leitura.clone())]);
+            (r, leitura)
+        }
+        _ => match validar_token_wrangler(&rodar_com_env, &token) {
+            Ok(leitura) => {
+                let r = m_bloq
+                    .segredos
+                    .guardar_token_cli("wrangler", &token)
+                    .map_err(|_| "interno");
+                drop(token);
+                if r.is_ok() {
+                    guardar(gestor(), vec![("wrangler", leitura.clone())]);
+                    (Ok(()), leitura)
+                } else {
+                    let atual = ler_wrangler_do_no(Some(&m_bloq.pastas), Some(&m_bloq.mascara));
+                    guardar(gestor(), vec![("wrangler", atual.clone())]);
+                    (r, atual)
+                }
+            }
+            Err(falha) => {
+                drop(token);
+                let atual = ler_wrangler_do_no(Some(&m_bloq.pastas), Some(&m_bloq.mascara));
+                guardar(gestor(), vec![("wrangler", atual.clone())]);
+                (Err(falha), atual)
+            }
+        },
     })
     .await;
     let Ok((r, leitura)) = feito else {
-        return Ok(json!({"cli": "github", "feito": false, "falha": "interno"}));
+        return Ok(json!({"cli": cli, "feito": false, "falha": "interno"}));
     };
     let mut v = json!({
-        "cli": "github",
+        "cli": cli,
         "feito": r.is_ok() && leitura.estado == Estado::Ok,
         "estado": leitura.estado.como_str(),
     });
@@ -405,6 +627,8 @@ pub const ERROS_DE_LOGIN: &[&str] = &[
     "authentication required",
     "authentication failed for 'https://github.com",
     "terminal prompts disabled",
+    "please run `wrangler login`",
+    "you are not authenticated. please run",
 ];
 
 /// A saída tem cara de login de CLI faltando.
@@ -480,6 +704,61 @@ pub fn para_no_estado(conferido_em: Option<u64>, estados: &[EstadoGuardado]) -> 
         })
         .collect();
     json!({"conferido_em": conferido_em, "clis": clis})
+}
+
+struct ContextoNo {
+    pastas: Pastas,
+    mascara: Arc<Mascara>,
+}
+
+static CONTEXTO_NO: OnceLock<Mutex<Option<ContextoNo>>> = OnceLock::new();
+
+fn contexto_no() -> &'static Mutex<Option<ContextoNo>> {
+    CONTEXTO_NO.get_or_init(|| Mutex::new(None))
+}
+
+/// Registra as pastas e a máscara do motor para que a checagem de CLI encontre tokens guardados
+/// (`cli-wrangler.token`) e mascare eventuais tokens já presentes no arranque. Não sobe o fio de
+/// checagem antes de `retrato()`/`pedir_checagem()`.
+pub fn configurar(pastas: &Pastas, mascara: &Arc<Mascara>) {
+    if let Some(tok) =
+        crate::segredos::ler_token_cli_em(&pastas.segredos().join("cli-wrangler.token"))
+    {
+        mascara.registrar(tok.expor());
+    }
+    *contexto_no().lock().unwrap_or_else(|e| e.into_inner()) = Some(ContextoNo {
+        pastas: pastas.clone(),
+        mascara: mascara.clone(),
+    });
+}
+
+fn ler_wrangler_do_no(pastas_opt: Option<&Pastas>, mascara_opt: Option<&Arc<Mascara>>) -> Leitura {
+    let pastas_res = pastas_opt
+        .cloned()
+        .or_else(|| {
+            contexto_no()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|c| c.pastas.clone())
+        })
+        .or_else(|| Pastas::do_ambiente().ok());
+    let token = pastas_res
+        .as_ref()
+        .and_then(|p| crate::segredos::ler_token_cli_em(&p.segredos().join("cli-wrangler.token")));
+    if let Some(tok) = token {
+        if let Some(m) = mascara_opt {
+            m.registrar(tok.expor());
+        } else if let Some(c) = contexto_no()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            c.mascara.registrar(tok.expor());
+        }
+        return ler_wrangler(&|p, a| rodar_com_env(p, a, &[("CLOUDFLARE_API_TOKEN", tok.expor())]));
+    }
+    ler_wrangler(&rodar_sem_entrada)
 }
 
 #[derive(Default)]
@@ -571,7 +850,13 @@ fn laco() {
         ultima = Some(Instant::now());
         let leituras: Vec<(&'static str, Leitura)> = CLIS
             .iter()
-            .map(|(nome, ler)| (*nome, ler(&rodar_sem_entrada)))
+            .map(|(nome, ler)| {
+                let l = match *nome {
+                    "wrangler" => ler_wrangler_do_no(None, None),
+                    _ => ler(&rodar_sem_entrada),
+                };
+                (*nome, l)
+            })
             .collect();
         guardar(g, leituras);
     }
@@ -592,15 +877,28 @@ fn guardar(g: &Gestor, leituras: Vec<(&'static str, Leitura)>) {
 }
 
 fn rodar_sem_entrada(programa: &str, args: &[&str]) -> Option<Saida> {
-    rodar_de_verdade(programa, args, None)
+    rodar_de_verdade_com_env(programa, args, None, &[])
+}
+
+fn rodar_de_verdade(programa: &str, args: &[&str], entrada: Option<&str>) -> Option<Saida> {
+    rodar_de_verdade_com_env(programa, args, entrada, &[])
+}
+
+fn rodar_com_env(programa: &str, args: &[&str], env_extra: &[(&str, &str)]) -> Option<Saida> {
+    rodar_de_verdade_com_env(programa, args, None, env_extra)
 }
 
 /// Roda de verdade, como o motor, sem terminal e sem pergunta, com prazo. `entrada` vai pela
-/// entrada padrão (fechada logo depois); sem ela, a entrada é nula.
-fn rodar_de_verdade(programa: &str, args: &[&str], entrada: Option<&str>) -> Option<Saida> {
+/// entrada padrão (fechada logo depois); sem ela, a entrada é nula. `env_extra` só entra no filho.
+fn rodar_de_verdade_com_env(
+    programa: &str,
+    args: &[&str],
+    entrada: Option<&str>,
+    env_extra: &[(&str, &str)],
+) -> Option<Saida> {
     let exe = crate::processo::achar_executavel(programa)?;
-    let mut filho = Command::new(exe)
-        .args(args)
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
         .stdin(if entrada.is_some() {
             Stdio::piped()
         } else {
@@ -611,10 +909,14 @@ fn rodar_de_verdade(programa: &str, args: &[&str], entrada: Option<&str>) -> Opt
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("WRANGLER_NO_SKILLS_UPDATE_PROMPTS", "true")
         .env("NO_COLOR", "1")
-        .env("LC_ALL", "C")
-        .spawn()
-        .ok()?;
+        .env("LC_ALL", "C");
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+    let mut filho = cmd.spawn().ok()?;
     if let Some(e) = entrada {
         // O valor só passa pelo cano; `stdin` cai (fecha) ao fim do bloco.
         if let Some(mut stdin) = filho.stdin.take() {
@@ -962,7 +1264,118 @@ mod testes {
             "To get started with GitHub CLI, please run:  gh auth login"
         ));
         assert!(parece_erro_de_login("remote: Authentication required."));
+        assert!(parece_erro_de_login(
+            "You are not authenticated. Please run `wrangler login`."
+        ));
         assert!(!parece_erro_de_login("Everything up-to-date"));
         assert!(!parece_erro_de_login(""));
+    }
+
+    #[test]
+    fn wrangler_json_logado_deslogado_e_rede() {
+        let ok_multiline = "{\n  \"loggedIn\": true,\n  \"authType\": \"User API Token\",\n  \"email\": \"dev@exemplo.com\",\n  \"accounts\": [{\"name\": \"Conta Exemplo\", \"id\": \"abc123\"}]\n}\n";
+        let r_ok = falso(HashMap::from([(
+            "wrangler whoami --json",
+            saida(0, ok_multiline),
+        )]));
+        let l_ok = ler_wrangler(&r_ok);
+        assert_eq!(l_ok.estado, Estado::Ok);
+        assert_eq!(l_ok.conta.as_deref(), Some("Conta Exemplo"));
+
+        // Sem nome de conta, cai no e-mail sanitizado.
+        let ok_email = r#"{"loggedIn":true,"authType":"User API Token","email":"dev@exemplo.com","accounts":[]}"#;
+        let r_email = falso(HashMap::from([(
+            "wrangler whoami --json",
+            saida(0, ok_email),
+        )]));
+        assert_eq!(
+            ler_wrangler(&r_email).conta.as_deref(),
+            Some("dev@exemplo.com")
+        );
+
+        let r_deslogado = falso(HashMap::from([(
+            "wrangler whoami --json",
+            saida(1, "\n{\"loggedIn\":false}\n"),
+        )]));
+        assert_eq!(
+            ler_wrangler(&r_deslogado).estado,
+            Estado::Pendente(Motivo::SemLogin)
+        );
+
+        let r_ausente = falso(HashMap::new());
+        assert_eq!(ler_wrangler(&r_ausente).estado, Estado::NaoInstalada);
+
+        let r_rede = falso(HashMap::from([(
+            "wrangler whoami --json",
+            saida(1, "TypeError: fetch failed (ENOTFOUND api.cloudflare.com)"),
+        )]));
+        assert_eq!(ler_wrangler(&r_rede).estado, Estado::Indeterminado);
+    }
+
+    #[test]
+    fn wrangler_antigo_cai_no_texto() {
+        let texto = "Getting User settings...\n👋 You are logged in with an User API Token, associated with the email dev@exemplo.com.\n";
+        let r = falso(HashMap::from([
+            (
+                "wrangler whoami --json",
+                saida(1, "Unknown argument: json\n"),
+            ),
+            ("wrangler whoami", saida(0, texto)),
+        ]));
+        let l = ler_wrangler(&r);
+        assert_eq!(l.estado, Estado::Ok);
+        assert_eq!(l.conta.as_deref(), Some("dev@exemplo.com"));
+    }
+
+    #[test]
+    fn validar_token_wrangler_passa_so_no_ambiente() {
+        use std::sync::Mutex;
+        type ChamadaEnv = (String, Vec<(String, String)>);
+        let vistos: Mutex<Vec<ChamadaEnv>> = Mutex::new(Vec::new());
+        let token = "cfut_TOKENDETESTE1234567890abcdef";
+        let rodar = |p: &str, a: &[&str], env: &[(&str, &str)]| {
+            vistos.lock().unwrap().push((
+                format!("{p} {}", a.join(" ")),
+                env.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ));
+            saida(
+                0,
+                r#"{"loggedIn":true,"authType":"User API Token","accounts":[{"name":"Conta Exemplo","id":"1"}]}"#,
+            )
+        };
+        let l = validar_token_wrangler(&rodar, token).unwrap();
+        assert_eq!(l.estado, Estado::Ok);
+        assert_eq!(l.conta.as_deref(), Some("Conta Exemplo"));
+        let v = vistos.lock().unwrap();
+        assert_eq!(v.len(), 1);
+        assert!(!v[0].0.contains(token));
+        assert_eq!(
+            v[0].1,
+            vec![("CLOUDFLARE_API_TOKEN".to_owned(), token.to_owned())]
+        );
+
+        let recusa = |_: &str, _: &[&str], _: &[(&str, &str)]| {
+            saida(1, "Authentication error [code: 10000]")
+        };
+        assert_eq!(
+            validar_token_wrangler(&recusa, token),
+            Err("wrangler_recusou_token")
+        );
+
+        let rede = |_: &str, _: &[&str], _: &[(&str, &str)]| {
+            saida(1, "Error: ETIMEDOUT connecting to api.cloudflare.com")
+        };
+        assert_eq!(
+            validar_token_wrangler(&rede, token),
+            Err("wrangler_indisponivel")
+        );
+
+        let ausente = |_: &str, _: &[&str], _: &[(&str, &str)]| None;
+        assert_eq!(
+            validar_token_wrangler(&ausente, token),
+            Err("wrangler_ausente")
+        );
     }
 }
