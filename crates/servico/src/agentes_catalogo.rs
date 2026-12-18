@@ -26,6 +26,7 @@ pub const PROVEDORES_CONHECIDOS: &[&str] = &[
     "opencode",
     "antigravity",
     "gemini",
+    "deepseek",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -454,6 +455,42 @@ mod testes {
         assert!(
             cat.conferir_provedor_e_tipo("opencode", "chave_api", false)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn catalogo_habilita_deepseek_so_com_chave_de_api() {
+        let cat = CatalogoAgentes::global();
+        assert!(cat.todos_provedores().contains(&"deepseek"));
+        let ent = cat.entrada("deepseek").expect("deepseek");
+        assert!(ent.desligada.is_none(), "deepseek habilitado");
+        assert!(
+            !cat.rotinas_suportadas("deepseek"),
+            "H12: deepseek sem rotinas fail-closed"
+        );
+        // A rota do Lyber é do lançador; sem endereço base por variável não há repasse (F8, §2.9).
+        assert!(cat.destino_repasse("deepseek").is_none());
+        assert!(
+            cat.conferir_provedor_e_tipo("deepseek", "chave_api", false)
+                .is_ok()
+        );
+        for tipo in ["login_assinatura", "sem_conta", "token_longo"] {
+            assert!(
+                cat.conferir_provedor_e_tipo("deepseek", tipo, true)
+                    .is_err(),
+                "deepseek não aceita {tipo}"
+            );
+        }
+        let grupos = cat.grupos_cota("deepseek");
+        assert!(grupos.iter().any(|g| g == "deepseek"), "{grupos:?}");
+        assert!(grupos.iter().any(|g| g == "lyber"), "{grupos:?}");
+        assert_eq!(
+            cat.resolver_grupo_cota("deepseek", Some("lyber:hy4-abliterated")),
+            "lyber"
+        );
+        assert_eq!(
+            cat.resolver_grupo_cota("deepseek", Some("deepseek-official:deepseek-v4-flash")),
+            "deepseek"
         );
     }
 

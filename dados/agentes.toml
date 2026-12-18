@@ -1021,3 +1021,120 @@ log_suporta_o_append = false                  # medido 01/12/2026 (M12-07: ftrun
 sandbox_linux_disponivel_host = false         # medido 01/12/2026 (M12-09: AppArmor bloqueia userns)
 uso_programatico_latencia_ms = [3190, 4370]   # medido 01/12/2026 (M12-06: /usage JSON, 0 tokens, 238 MiB RSS)
 identidade_em_rpc = false                     # medido 01/12/2026 (M12-11: só tier no RPC; email só no log interno)
+
+# ---------------------------------------------------------------------------
+# DeepSeek Harness (`dsh`, npm `@deepseek-ai/dsh`, `dsh --profile acp`)
+# ---------------------------------------------------------------------------
+# Medido em 18/12/2026 (offline, contra um servidor de modelo falso, com o `dsh` 0.2.2-rc.1
+# e 0.3.0-rc.4; nenhum pedido real à DeepSeek nem ao Lyber ainda): ACP v1 por stdio, `initialize`
+# → `session/new` → `session/prompt` com chamada de ferramenta, `session/request_permission`,
+# `session/resume` e servidor MCP por stdio. O pacote pede Node 24.22.3+ (0.3.x); o lançador
+# `dados/adaptadores/dsh/dsh` escolhe o Node e liga a rota do Lyber (instalação em docs/agentes.md).
+[[agente]]
+id = "deepseek"
+nome = "DeepSeek Harness (ACP nativo, dsh --profile acp)"
+fornecedor = "deepseek"
+pacote = "npm:@deepseek-ai/dsh"
+executavel = "dsh"
+# `--profile acp` é o perfil que fala ACP pela entrada e saída padrão (README do pacote). O
+# lançador acrescenta `--patch <lyber.patch.yml>` (rota do Lyber), sem mexer no resto.
+argumentos = ["--profile", "acp"]
+# medido: `agentInfo.version` é a do adaptador ACP ("0.0.1"), a mesma nas CLIs 0.2.2-rc.1 e
+# 0.3.0-rc.4; a versão da CLI (`dsh --version`) traz sufixo `-rc.N`, que a tabela não aceita.
+versao_minima = "0.0.1"
+versao_maxima_exclusiva = "0.1.0"
+versoes_medidas = ["0.0.1"]
+protocolo_acp = 1                          # medido: protocolVersion 1
+
+[agente.capacidades]
+transporte = "acp_v1"
+retomada = "session_resume"                # medido: sessionCapabilities.resume (sem session/load)
+rotinas_suportadas = false                 # fail-closed (H12) até medir turno real e estabilidade
+identidade_conhecida = false               # só chave de API: sem conta nem identidade no ACP
+
+[agente.credenciais]
+# Só chave de API. O `dsh` tem login da conta DeepSeek pelo navegador (plugins dsh-deepseek-account
+# e dsh-deepseek-auth); fica fora: o motor não conduz esse login.
+tipos = ["chave_api"]
+login_no_agente_permitido = false
+# medido: a rota `deepseek-official` lê DEEPSEEK_API_KEY (dsh-llm-deepseek-api-key, padrão do
+# pacote). A variante `lyber` (rota `lyber` do lançador: apiKeyEnv LYBER_API_KEY) usa a conta de
+# chave do Lyber; modelos `lyber:...` só abrem sozinhos com ela (variante_de_chave_do_grupo).
+chave_api_variavel = "DEEPSEEK_API_KEY"
+chave_api_variaveis_por_variante = { deepseek = "DEEPSEEK_API_KEY", lyber = "LYBER_API_KEY" }
+provedores_chave_api = ["deepseek", "lyber"]
+teto_pessoais = 1000
+# M-44. medido: o `dsh` guarda perfis, sessões (JSONL zstd), cache e credenciais só em $DSH_HOME.
+pasta_config_variavel = "DSH_HOME"
+# medido (18/12/2026, skill-canário): sem `DSH_AGENTS_HOME` as skills de usuário vêm de
+# `~/.agents/skills` do HOME do serviço, que é de todos os perfis, e chegam ao pedido do modelo; com
+# a variável numa pasta vazia não chegam. Fica numa subpasta 0o700 do perfil (persistente);
+# `DSH_*` já sai do ambiente em `remover`.
+pastas_extras = { DSH_AGENTS_HOME = "agentes" }
+
+[agente.ambiente]
+# Credenciais e configuração por fora que não podem vazar de um perfil para outro nem trocar a
+# política do motor (M-43, M-44, M-51). `DSH_*`: todas as variáveis do pacote (pasta, modo de
+# permissão, rotas da web e da fala, endereços); `DSH_PERMISSION_MODE` volta fixa em `fixar`.
+remover = [
+  "DEEPSEEK_API_KEY",
+  "LYBER_API_KEY",
+  "LYBERAI_API_KEY",
+  "DSH_*",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "XAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MOONSHOT_API_KEY",
+  "KIMI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+]
+
+[agente.ambiente.fixar]
+# medido: com `read-only`, escrita e comando que sai da leitura viram `session/request_permission`
+# (o motor decide). Os outros modos do pacote (`workspace-write`, `danger-full-access`) alargam o
+# que o agente faz sem pedir e ficam fora: o "sem permissão" é do motor (modo_sem_permissao_pelo_motor).
+DSH_PERMISSION_MODE = "read-only"
+# P-12. doc do perfil `acp` (`--dump-config`): `DSH_TELEMETRY_DISABLED` não vazio desliga a telemetria
+# de produto, e `DSH_TELEMETRY_MODE` (padrão FEEDBACK_ONLY) manda a sessão para
+# dsh-otel-collector.deepseeksvc.com quando há feedback; o motor não quer nenhuma das duas.
+DSH_TELEMETRY_DISABLED = "1"
+DSH_TELEMETRY_MODE = "DISABLED"
+
+[agente.sessao]
+# O motor não manda `_meta` ao `dsh`.
+opcoes_meta = ""
+opcoes_sem_modo_sem_permissao = {}
+opcoes_proibidas = []
+# medido: nem `modes` nem opção de categoria `mode` no session/new. O modo é o da variável
+# DSH_PERMISSION_MODE em `ambiente.fixar` (read-only + escalada para o motor).
+modo_fixo = "default"
+# Leo (15/12/2026): "sem permissão" em todo agente. O agente roda no modo base e o motor aprova
+# sozinho todo pedido de permissão (src/sessao.rs, nova_permissao); só abre com sem_permissao na
+# política.
+modo_sem_permissao_pelo_motor = { id = "sem-permissao", base = "default", nome = "Sem permissão" }
+
+[agente.modos]
+default = "pergunta_sempre"
+sem-permissao = "sem_permissao"               # Leo: modo do motor (modo_sem_permissao_pelo_motor)
+
+[agente.grupos_cota]
+# O valor da opção `model` é `rota:modelo` (o motor troca o array JSON do `dsh` por esse formato,
+# ver acp::canonizar_valor_opcao): `deepseek-official:` gasta a conta DeepSeek; `lyber:` o saldo
+# do Lyber (variante `lyber`).
+padrao_desconhecido = "deepseek"
+prefixos = { "deepseek-official:" = "deepseek", "lyber:" = "lyber" }
+apelidos = { deepseek = "deepseek", lyber = "lyber" }
+
+[agente.fatos_medidos]
+modo_inicial = "pergunta_sempre"               # medido: read-only pede permissão ao escalar
+opcoes_de_modelo = "model"                     # medido: categoria model, valor `["rota","modelo"]` em texto
+opcoes_de_esforco = "reasoning_effort"         # medido: categoria thought_level (off, low, high, max)
+retoma_sessao = true                           # medido: sessionCapabilities.resume
+node_minimo = "24.22.3"                      # engines: 0.2.2-rc.1 pede >=24.9.0; 0.3.0-rc.4 pede ^24.22.3 || >=26.13.1
+pedido_medido = false                          # 18/12: nenhum pedido real ao modelo (sem chave)

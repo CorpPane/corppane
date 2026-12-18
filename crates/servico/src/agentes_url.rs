@@ -371,6 +371,13 @@ pub fn validar_formato_chave_api(
                 return Err("chave_curta_demais");
             }
         }
+        // DeepSeek Harness: a chave da DeepSeek (variante `deepseek`) e a do Lyber (variante `lyber`)
+        // não têm prefixo que a tabela conheça por medição; só o tamanho mínimo.
+        ("deepseek", _) => {
+            if valor.len() < 12 {
+                return Err("chave_curta_demais");
+            }
+        }
         _ => {
             if valor.len() < 12 {
                 return Err("chave_curta_demais");
@@ -1078,6 +1085,31 @@ mod testes_r2 {
         assert!(!parece_email("sem_arroba.com"));
         assert!(!parece_email("a@b"));
         assert!(!parece_email("@b.com"));
+    }
+
+    #[test]
+    fn deepseek_chave_da_deepseek_e_do_lyber_so_pelo_tamanho() {
+        for variante in ["", "deepseek", "lyber"] {
+            assert!(
+                validar_formato_chave_api("deepseek", variante, "chave-qualquer-123").is_ok(),
+                "{variante}"
+            );
+            assert_eq!(
+                validar_formato_chave_api("deepseek", variante, "curta"),
+                Err("chave_curta_demais"),
+                "{variante}"
+            );
+            assert_eq!(
+                validar_formato_chave_api("deepseek", variante, "com espaco 123456"),
+                Err("caractere_proibido"),
+                "{variante}"
+            );
+            assert_eq!(
+                validar_formato_chave_api("deepseek", variante, ""),
+                Err("comprimento_invalido"),
+                "{variante}"
+            );
+        }
     }
 
     #[test]

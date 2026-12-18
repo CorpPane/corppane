@@ -4713,8 +4713,9 @@ mod testes_agente_com_conta {
         assert_eq!(resolver(&f, &rankings, &so_grok).harness, "codex");
     }
 
-    /// Agente que nem existe no módulo de contas (`deepseek`, do ranking padrão do Sem Censura)
-    /// sai do mesmo jeito; sem outro com conta no ranking, vale o padrão do funcionário.
+    /// Agente em que a pessoa não tem conta (`deepseek`, do ranking padrão do Sem Censura: o agente
+    /// existe no módulo de contas desde a 116, mas aqui ela só tem OpenCode e Claude) sai do mesmo
+    /// jeito; sem outro com conta no ranking, vale o padrão do funcionário.
     #[test]
     fn agente_fora_do_modulo_de_contas_cai_no_padrao_do_funcionario() {
         // Ranking padrão de "sem_censura": só `deepseek` e `grok`.

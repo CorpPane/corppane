@@ -924,7 +924,21 @@ pub const SQL_NUCLEO_CONFIG_AVISOS: &str = include_str!(concat!(
     arquivo_migracao_config_avisos_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO;
+// Provedor `deepseek` (DeepSeek Harness) no CHECK das tabelas de contas de agentes da 050.
+macro_rules! arquivo_migracao_agentes_deepseek_nucleo {
+    () => {
+        "116-agentes-provedor-deepseek.sql"
+    };
+}
+/// Versão (`user_version`) que aceita `'deepseek'` no `CHECK (provedor ...)` das contas de agentes.
+pub const VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO: u32 = 116;
+pub const NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO: &str = arquivo_migracao_agentes_deepseek_nucleo!();
+pub const SQL_NUCLEO_AGENTES_DEEPSEEK: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_agentes_deepseek_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -984,6 +998,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
     NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
     NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
+    NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1255,6 +1270,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO,
         nome: NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
         sql: SQL_NUCLEO_CONFIG_AVISOS,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
+        nome: NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
+        sql: SQL_NUCLEO_AGENTES_DEEPSEEK,
     },
 ];
 
@@ -1634,6 +1654,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         tipo: "table",
         nome: "config_avisos_pessoa",
         trecho: None,
+    },
+    // Provedor `deepseek` no CHECK das contas de agentes (116). A 050 não o traz.
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
+        tipo: "table",
+        nome: "agentes_contas",
+        trecho: Some("'deepseek'"),
     },
 ];
 

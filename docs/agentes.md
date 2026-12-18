@@ -169,6 +169,125 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
 - **Protocolo e recursos (`M12-03`, `M12-04`, `M12-07`, `M12-08`, `M12-09`, `M12-13`):** ACP v1, `session/resume` íntegro com `0` replay (`capacidades.retomada = "session_resume"`), `session/cancel` encerra filhos em `7 ms`, ponte MCP stdio validada sem `--process-per-session` (`1` processo CLI, `226–251 MiB` RSS / `118–134 MiB` PSS), `injecao_no_turno = false` (2º prompt encerra RPC 1 cedo), `rotinas_suportadas = false`, `verificacao_exige_sonda_turno = false` (`--sandbox` degradado no host com `apparmor_restrict_unprivileged_userns = 1`), `flag_log_sessao` omitida em sessões contínuas (CLI não abre com `O_APPEND` e grava e-mail no log interno) e `{"useG1Credits": false}` gravado em `.gemini/antigravity-cli/settings.json` do perfil.
 - **Modelos e uso (`M12-05`, `M12-06`, `M12-11`):** com `clientInfo` honesto (`motor`), apenas `gemini-4-hydrogen` (`low..xhigh`) foi anunciado; `/usage --output-format json` funciona sem gastar cota (`0` tokens), mas leva `3.19–4.37 s` (> meta `2 s`) e `238 MiB` RSS, portanto `uso_programatico_habilitado = false` por padrão na tabela; `identidade_conhecida = false` (identidade não vem em campo estruturado RPC).
 
+## DeepSeek Harness 0.3.0-rc.4 (`dsh --profile acp`): na tabela, falta instalar no servidor
+
+Pedido do Leo (#104931, "corppane deve ter deepseek harness"): o DeepSeek Harness (`@deepseek-ai/dsh`) entra como o
+agente `deepseek`, ao lado de claude, codex, grok, opencode, antigravity e gemini. Antes disso `deepseek` só existia como
+nome de harness nos rankings (os modelos sem censura do Lyber): não havia entrada na tabela, conta nem processo, e a
+escolha por ele nunca chegava a um agente.
+
+- **Medido em 18/12/2026**, sem chave e sem rede, contra um servidor de modelo falso em `127.0.0.1` (SSE em
+  `/v1/chat/completions`), com o `dsh` 0.2.2-rc.1 (a instalação antiga de `/opt/deepseek-harness/runtime`) e com o
+  0.3.0-rc.4 (o `latest` do npm, instalado numa pasta de teste):
+  - ACP v1 por stdio; `agentInfo = {name: "deepseek-harness-acp", version: "0.0.1"}` nas duas. A versão é a do adaptador
+    ACP, não a da CLI (`dsh --version` diz `0.3.0-rc.4`, com o sufixo `-rc.N` que a tabela não aceita): a faixa da tabela é
+    `[0.0.1, 0.1.0)` e a versão da CLI se confere pelo pacote instalado.
+  - `session/new` não traz `modes` nem opção de modo, só `model` e `reasoning_effort`. Tem `session/resume`
+    (`retomada = "session_resume"`), não tem `session/load`. Servidor MCP por stdio em `mcpServers` funciona (as
+    ferramentas chegam como `mcp__<servidor>__<ferramenta>`).
+  - O modo de permissão é a variável `DSH_PERMISSION_MODE`. Em `read-only` a escrita é negada pela caixa de areia do
+    pacote e o modelo repete o comando pedindo para sair dela (`sandbox_permissions` + `justification`): isso vira
+    `session/request_permission` com `allow-once` e `reject-once` (os dois caminhos medidos). O `toolCall` do pedido só
+    traz o id, sem título nem comando. É o `pergunta_sempre` da tabela; os outros dois modos do pacote
+    (`workspace-write`, `danger-full-access`) alargam o que o agente faz sem pedir e ficam fora. O "sem permissão" é do
+    motor (`modo_sem_permissao_pelo_motor`), como nos outros agentes.
+  - A caixa de areia desta máquina avisa `landlock-run: partial enforcement (older Landlock ABI)` (kernel 6.8): o
+    isolamento do `read-only` é o do pacote, parcial aqui; quem decide o que roda é o pedido de permissão do motor.
+  - Telemetria de produto: sai com `DSH_TELEMETRY_DISABLED` não vazio e `DSH_TELEMETRY_MODE=DISABLED` (o padrão do perfil
+    `acp` é `FEEDBACK_ONLY`, que manda a sessão ao coletor da DeepSeek quando há feedback). Os dois ficam fixados na tabela.
+  - Pasta de dados: perfis, sessões e credenciais ficam só em `$DSH_HOME` (`pasta_config_variavel`, uma por perfil do
+    motor). Nenhuma outra variável `DSH_*` passa do ambiente do motor (`remover` leva `DSH_*`). Uma coisa o `$DSH_HOME` não
+    cobre: as skills de usuário vêm de `$DSH_AGENTS_HOME` ou, sem ela, de `~/.agents/skills` do HOME do serviço. Medido com uma
+    skill-canário nesse caminho: sem a variável, ela chega ao pedido do modelo; com a variável numa pasta vazia, não chega e o
+    turno fecha igual. A tabela aponta `DSH_AGENTS_HOME` para a subpasta `agentes` do perfil (`pastas_extras`, persistente,
+    0o700).
+- **Entrada na tabela (`dados/agentes.toml`, `id = "deepseek"`):** `executavel = "dsh"`, `argumentos = ["--profile",
+  "acp"]`, só `chave_api` (o pacote tem login da conta DeepSeek pelo navegador, que o motor não conduz),
+  `rotinas_suportadas = false` até medir turno real e estabilidade (H12), sem `[agente.repasse]` (F8).
+- **Modelos:** a opção `model` do pacote traz o valor como texto de array JSON (`["deepseek-official","deepseek-v4-flash"]`).
+  O motor mostra e grava `rota:modelo` (`deepseek-official:deepseek-v4-flash`, `lyber:kimi-k31-pro-abliterated`) e devolve ao
+  agente o valor cru que ele anunciou: `acp::canonizar_valor_opcao` ao ler as opções, `acp::valor_cru_da_opcao` ao mandar
+  (`AgenteVivo::definir_opcao`). É genérico: vale para qualquer agente cujo valor seja um array JSON de dois textos. O prefixo
+  decide o grupo de cota: `deepseek-official:` → `deepseek`, `lyber:` → `lyber`, modelo desconhecido → `deepseek`.
+- **Contas:** só `chave_api`. A variante da conta escolhe a variável: `deepseek` (ou vazia) → `DEEPSEEK_API_KEY`; `lyber` →
+  `LYBER_API_KEY`; as duas estão em `remover`, então a de fora nunca chega ao agente, e a do perfil vai só na da variante
+  (medido em `tests/deepseek_dsh.rs`). A rota padrão do pacote (`deepseek-official`) é a que abre quando nenhum modelo é
+  escolhido, e ela precisa da conta `deepseek`; modelo `lyber:` só abre com conta de variante `lyber`. Conta de chave de API
+  segue fora da escolha automática (custo, C10-10), salvo o modelo que só roda na variante dela:
+  `variante_de_chave_do_grupo("deepseek", "lyber") = lyber` (mesma regra do OpenCode com o Lyber). A tela de contas
+  (`n4t-config-agentes.js`) ganhou o provedor e o seletor de variante; `agentes_rotas.rs` recusa variante fora de
+  `"" | deepseek | lyber` (`/variante` inválido). A chave nunca vai no chat: pela tela de contas ou `pedir_chave`.
+- **Rota do Lyber:** o pacote não conhece o Lyber. O lançador `dados/adaptadores/dsh/dsh` passa `--patch lyber.patch.yml` (nesta
+  mesma pasta) quando o motor abre um perfil, e o arquivo acrescenta a rota `lyber` (`api: openai-completions`, `baseURL:
+  https://api.lyber.ai/v1`, `apiKeyEnv: LYBER_API_KEY`) com os quatro modelos do ranking sem censura:
+  `deepseek-v4.1-flash-1214-abliterated` e `deepseek-v4.1-flash-1017-abliterated` (esforços off, low, high, xhigh, max),
+  `kimi-k31-pro-abliterated` (off, low, high, max) e `hy4-abliterated` (só high). Medido no 0.3.0-rc.4, com o lançador e um
+  Lyber falso: a rota `deepseek-official` continua na lista (o `--patch` só acrescenta a `lyber`), os quatro modelos abrem
+  turno completo (chamada de ferramenta incluída) em `POST /v1/chat/completions` com `Authorization: Bearer
+  <LYBER_API_KEY>`, `stream_options.include_usage`, papel `system`, sem `store`; `high` leva `max_tokens: 40000`,
+  `reasoning_effort: "high"` e `thinking_token_budget: 24000`, o mesmo formato do pedido que o OpenCode monta para o Lyber
+  (seção acima, também medido com servidor falso; o teto de 40000 e o orçamento de 24000 são os daquela medição); `off` não
+  leva campo de raciocínio. Por que `openai-completions` e não `openai-responses`: com a segunda o pacote chama
+  `/v1/responses`, que ninguém mediu no Lyber (o servidor falso, que só fala `chat/completions`, respondeu 404).
+- **Banco:** as sete tabelas de contas (`agentes_contas`, `agentes_provedores_nos`, `agentes_contas_regras`,
+  `agentes_contas_padrao`, `agentes_contas_conversas`, `agentes_contas_logins`, `agentes_consumo_diario`) travam `provedor` num
+  `CHECK (provedor IN (...))` da migração 050 que não tinha `deepseek`. A migração 116 (`aplicar_migracao_116` em
+  `crates/fundacao/src/banco.rs`, texto em `migracoes/nucleo/116-agentes-provedor-deepseek.sql`) põe `'deepseek'` na lista pelo
+  procedimento documentado do SQLite (`writable_schema` numa transação, `schema_version` + 1, `integrity_check`), sem
+  reconstruir tabela, gatilho, índice nem visão e sem tocar nas linhas. Recusa e não grava nada se o `CHECK` de alguma tabela
+  não for exatamente o da 050. É migração: sobe pela dona. O padrão do gerador do feed
+  (`VERSAO_ESQUEMA_NUCLEO_PADRAO` em `scripts/gerar-chaves-minisign-e-feed.mjs`) passou a 116; o
+  `updates/estavel/release-manifest.json` (assinado, `migracao_nucleo_max: 115`) só muda quando o manifesto for publicado de novo,
+  e um manifesto com 115 é recusado pelas máquinas que já estão na 116 (`atualizacao.alvo_incompativel`).
+- **Também registrado:** `PROVEDORES_CONHECIDOS` (catálogo, habilita o `deepseek` só com chave de API), validação do tamanho
+  da chave (`agentes_url.rs`), importação de consumo diário (`consumo_importar.rs`), espera do MCP na abertura
+  (`sessao.rs`, junto de antigravity, gemini, codex, grok e opencode).
+- **Instalação (precisa de root; este agente não tem `sudo`):** o motor acha `dsh` pelo `PATH` do agente, onde
+  `/opt/corppane/adaptadores/bin` vem primeiro. O pacote pesa ~840 MB e a CLI 0.3.x pede Node `^24.22.3 || >=26.13.1`:
+
+  ```sh
+  D=/opt/corppane/adaptadores/dsh-0.3.0-rc.4
+  install -d -m 0755 "$D/app"
+  cp -a /opt/deepseek-harness/node "$D/node"          # Node 24.22.3 desta máquina; ou outro >= 24.22.3
+  cd "$D/app"
+  printf 'ignore-scripts=true\nsave-exact=true\nfund=false\n' > .npmrc
+  PATH="$D/node/bin:$PATH" npm init -y >/dev/null
+  PATH="$D/node/bin:$PATH" npm install --ignore-scripts --save-exact @deepseek-ai/dsh@0.3.0-rc.4
+  install -m 0755 <repo>/dados/adaptadores/dsh/dsh "$D/dsh"
+  install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
+  ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh
+  chown -R root:root "$D"
+  ```
+
+  O pacote não tem script de instalação (`--ignore-scripts` não tira nada). Guarde o `package-lock.json` fora do repositório,
+  como o adaptador do Claude (`docs/instalar.md`). `/opt/deepseek-harness/node` pertence ao usuário `leo`: copie, não aponte.
+  O 0.3.0-rc.4 é pré-lançamento (`latest` do npm em 18/12/2026).
+
+  **Sem baixar nada:** a máquina já tem o 0.2.2-rc.1 (`/opt/deepseek-harness/runtime`, do tempo do Ratoeira, com o Node 24.22.3 ao
+  lado). Medido com o mesmo lançador e o mesmo Lyber falso: dá o mesmo `agentInfo` e fecha o mesmo turno completo; a diferença
+  que apareceu é que a lista de esforços ganha uma opção vazia (`""`, o valor atual até o motor escolher). Serve para o primeiro
+  teste, ligando por link em vez de instalar (fica preso ao `/opt/deepseek-harness`, que é legado):
+
+  ```sh
+  D=/opt/corppane/adaptadores/dsh-0.2.2-rc.1
+  install -d -m 0755 "$D/app"
+  ln -sfn /opt/deepseek-harness/runtime/lib/node_modules "$D/app/node_modules"
+  ln -sfn /opt/deepseek-harness/node "$D/node"
+  install -m 0755 <repo>/dados/adaptadores/dsh/dsh "$D/dsh"
+  install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
+  ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh
+  ```
+- **Não medido:** turno real contra `api.deepseek.com` e contra o Lyber (nenhuma chave nesta sessão: só servidor falso);
+  o Lyber aceitar `stream_options` e o `max_tokens` de 40000 nos quatro modelos (a medição do OpenCode foi só do
+  `deepseek-v4.1-flash-1214-abliterated`); MCP por HTTP; rotinas; preço no gasto (`crates/servico/src/gasto.rs` não tem
+  `deepseek`: sem preço o gasto fica sem valor, nunca 0). O ranking sem censura chama o modelo de `1017` e a seção do OpenCode
+  usa o `1214`: o overlay traz os dois, e se o Lyber já aposentou algum, a chamada falha no turno, não na abertura.
+  Conferir antes de ligar: `dsh` no `PATH` do agente, a sondagem (`agente.sondar`) do `deepseek` devolvendo a versão `0.0.1`
+  e uma conta de chave de API (variante `deepseek` ou `lyber`) cadastrada pela tela.
+- **Fora desta entrega (a decidir):** o instalador de CLIs com versão fixada (`crates/nucleo-redesenho/src/atualizacao_p11/clis.rs`)
+  tem um catálogo fechado de oito CLIs e não conhece o `dsh`; incluí-lo mexe na migração 059 e na lista assinada. Enquanto isso o
+  `dsh` se instala e se atualiza à mão, como acima.
+
 ## Provas
 
 - `tests/agentes_lote2.rs`, agente falso nos dialetos:
@@ -181,6 +300,15 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
  - entrada desligada, que recusa sessão.
 - `lote2_sonda_real_opencode_e_grok` (com `MOTOR_TESTE_AGENTES_REAIS=1`): a `agente.sondar` sobe o `opencode` e o `grok` de verdade pela tabela embutida (só `initialize`) e mostra o Grok desligado.
 - `lote2_opencode_real_politica_com_config_hostil` (com `MOTOR_TESTE_PEDIDOS_REAIS=1`): a prova acima, com até 3 pedidos no modelo gratuito.
+- DeepSeek Harness (agente `deepseek`):
+ - `src/agentes.rs`: `deepseek_pelo_dsh_acp` (a entrada, a faixa de versão, o ambiente e as variantes) e
+   `deepseek_grupo_de_cota_pela_rota_do_modelo`;
+ - `tests/deepseek_dsh.rs`: o ambiente montado pela tabela (chave da variante, `DSH_HOME` do perfil, modo de permissão e
+   telemetria fixados, nada de fora passa);
+ - `crates/motor-acp/src/cliente.rs`: valor de opção em array JSON vira `rota:modelo` e volta ao valor cru;
+ - `crates/fundacao/tests/migracao_agentes_deepseek_116.rs`: banco novo, subida da 115 para a 116 sem perder linha, objetos
+   iguais antes e depois, `CHECK` ainda recusa provedor desconhecido, `CHECK` diferente recusa a migração;
+ - `crates/servico`: catálogo, tamanho da chave, variante exigida só no grupo `lyber`.
 - Unidade:
  - `src/agentes.rs`: entradas e regras da tabela (incluindo `permitir_sempre_persiste` do OpenCode);
  - `src/processo.rs`: pastas persistentes do perfil 0o700 sem tocar em `pastas_novas`, `pastas_novas` isoladas por sessão 0o700, link simbólico não seguido e limpeza por sessão;

@@ -7240,6 +7240,197 @@ async fn opencode_v2_variante_gemini_e_login_google_ai_ultra() {
     assert!(tipos.contains(&"sem_conta"));
 }
 
+/// DeepSeek Harness (agente `deepseek`, só chave de API): a variante escolhe a variável da chave
+/// (`deepseek` → DEEPSEEK_API_KEY, `lyber` → LYBER_API_KEY), variante fora da lista é recusada, o
+/// provedor novo passa pelo `CHECK` das tabelas de contas (migração 116) e o motor recebe o segredo
+/// com a variante certa.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deepseek_chave_api_variantes_deepseek_e_lyber() {
+    let amb = Ambiente::novo().await;
+    amb.registrar_no("no-ds", "ana@exemplo.com", &[], None, handler_ok)
+        .await;
+
+    // 1. Variante desconhecida -> 400 pedido.campo_invalido.
+    let r_var_bad = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "deepseek",
+            "tipo": "chave_api",
+            "variante": "desconhecida",
+            "escopo_conta": "pessoal",
+            "apelido": "DS Ruim",
+            "no_id": "no-ds",
+            "chave": { "valor": "ds-chave-teste-1234567890" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+        })),
+    )
+    .await;
+    assert_eq!(r_var_bad.status, 400, "{}", r_var_bad.texto());
+    assert_eq!(r_var_bad.codigo(), "pedido.campo_invalido");
+
+    // 2. Chave curta demais -> 422 conta.chave_formato_invalido.
+    let r_curta = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "deepseek",
+            "tipo": "chave_api",
+            "variante": "lyber",
+            "escopo_conta": "pessoal",
+            "apelido": "DS Curta",
+            "no_id": "no-ds",
+            "chave": { "valor": "curta" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+        })),
+    )
+    .await;
+    assert_eq!(r_curta.status, 422, "{}", r_curta.texto());
+    assert_eq!(r_curta.codigo(), "conta.chave_formato_invalido");
+
+    // 3. As duas variantes válidas criam conta (201), com a variante propagada, e a chave não
+    // aparece na resposta.
+    let mut contas = Vec::new();
+    for (variante, segredo) in [
+        ("deepseek", "ds-chave-da-deepseek-1234567890"),
+        ("lyber", "ly-chave-do-lyber-1234567890"),
+    ] {
+        let desafio = amb
+            .emitir_desafio(
+                "ana@exemplo.com",
+                "titular_reauth",
+                "agente_conta.criar",
+                &json!({
+                    "provedor": "deepseek",
+                    "tipo": "chave_api",
+                    "escopo_conta": "pessoal",
+                    "no_id": "no-ds",
+                    "cobranca_aviso_versao": "cob-1"
+                }),
+            )
+            .await;
+        let r = req(
+            amb.porta,
+            "POST",
+            "/api/v1/config/agentes/contas",
+            TOK_ANA,
+            Some(&json!({
+                "provedor": "deepseek",
+                "tipo": "chave_api",
+                "variante": variante,
+                "escopo_conta": "pessoal",
+                "apelido": format!("DS {variante}"),
+                "no_id": "no-ds",
+                "chave": { "valor": segredo },
+                "cobranca": { "ciente": true, "aviso_versao": "cob-1" },
+                "desafio_id": desafio
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{variante}: {}", r.texto());
+        assert!(
+            !r.texto().contains(segredo),
+            "{variante}: chave na resposta"
+        );
+        assert_eq!(r.json()["conta"]["variante"], variante);
+        assert_eq!(r.json()["conta"]["provedor"], "deepseek");
+        contas.push((
+            variante,
+            segredo,
+            r.json()["conta"]["conta_id"]
+                .as_str()
+                .expect("conta_id")
+                .to_owned(),
+            r.json()["conta"]["etag"].as_str().expect("etag").to_owned(),
+        ));
+    }
+
+    // 4. O banco aceitou o provedor novo nas duas tabelas que a criação grava (`CHECK` da 116).
+    let pool = amb.srv.banco.pool_nucleo();
+    for (variante, _, conta_id, _) in &contas {
+        let (prov, var, tipo): (String, String, String) = sqlx::query_as(
+            "SELECT provedor, variante, tipo FROM agentes_contas WHERE conta_id = ?1",
+        )
+        .bind(conta_id)
+        .fetch_one(pool)
+        .await
+        .expect("conta gravada");
+        assert_eq!(
+            (prov.as_str(), var.as_str(), tipo.as_str()),
+            ("deepseek", *variante, "chave_api")
+        );
+    }
+
+    // 5. C10-10: chave paga continua proibida de virar padrão.
+    let (_, _, ct_ly, etag_ly) = &contas[1];
+    let r_pad = req(
+        amb.porta,
+        "PATCH",
+        &format!("/api/v1/config/agentes/contas/{ct_ly}"),
+        TOK_ANA,
+        Some(&json!({ "padrao": true, "etag_base": etag_ly })),
+    )
+    .await;
+    assert_eq!(r_pad.status, 422, "{}", r_pad.texto());
+    assert_eq!(r_pad.codigo(), "conta.api_nunca_padrao");
+
+    // 6. O motor recebe o segredo com a variante da conta (injeta LYBER_API_KEY / DEEPSEEK_API_KEY).
+    for (variante, segredo, conta_id, _) in &contas {
+        let perfil: String = sqlx::query_scalar(
+            "SELECT perfil_nome FROM agentes_contas_perfis WHERE conta_id = ?1 AND no_id = 'no-ds'",
+        )
+        .bind(conta_id)
+        .fetch_one(pool)
+        .await
+        .expect("perfil da conta");
+        let _guarda = GuardaAberturaChaveEmVoo::entrar(
+            amb.srv.agentes.clone(),
+            "no-ds",
+            &perfil,
+            conta_id,
+            "ana@exemplo.com",
+        );
+        let ret = pedido_credencial_agente(
+            &amb.srv,
+            "no-ds",
+            &json!({ "id": format!("req-ds-{variante}"), "dados": { "perfil": perfil, "finalidade": "sessao" } }),
+        );
+        assert_eq!(ret["ok"], true, "{variante}: {ret}");
+        assert_eq!(ret["resultado"]["segredo"], *segredo, "{variante}");
+        assert_eq!(ret["resultado"]["variante"], *variante, "{variante}");
+    }
+
+    // 7. A lista de contas mostra o agente só com chave de API (sem login de assinatura).
+    let r_list = req(
+        amb.porta,
+        "GET",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_list.status, 200);
+    let ag = r_list.json()["agentes"]
+        .as_array()
+        .expect("agentes")
+        .iter()
+        .find(|a| a["provedor"] == "deepseek")
+        .cloned()
+        .expect("agente deepseek listado");
+    let tipos: Vec<&str> = ag["tipos_aceitos"]
+        .as_array()
+        .expect("tipos_aceitos")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(tipos.contains(&"chave_api"), "{ag}");
+    assert!(!tipos.contains(&"login_assinatura"), "{ag}");
+}
+
 // ------------------------------------------------------------ compartilhar conta
 
 /// Grava uma concessão viva direto no banco (como ficará quando o servidor fizer de intermediário,

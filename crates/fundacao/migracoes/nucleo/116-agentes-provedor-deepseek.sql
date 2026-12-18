@@ -1,0 +1,12 @@
+-- Migração 116 em nucleo.db: aceita o provedor `deepseek` (DeepSeek Harness) nas contas de agentes.
+--
+-- Sete tabelas da 050 trazem `CHECK (provedor IN ('claude', 'codex', 'grok', 'opencode',
+-- 'antigravity', 'gemini'))`: `agentes_contas`, `agentes_provedores_nos`, `agentes_contas_regras`,
+-- `agentes_contas_padrao`, `agentes_contas_conversas`, `agentes_contas_logins` e
+-- `agentes_consumo_diario`. Reconstruí-las derrubaria as dezenas de gatilhos, índices e visões que
+-- dependem delas e as chaves estrangeiras que apontam para `agentes_contas`. Como a mudança só
+-- afrouxa o CHECK (toda linha que existe continua válida), esta migração é aplicada por código em
+-- `crates/fundacao/src/banco.rs` (`aplicar_migracao_116`) pelo procedimento que o SQLite documenta
+-- para isso (ALTER TABLE, "Making Other Kinds Of Table Schema Changes"): o texto do CHECK é trocado
+-- em `sqlite_schema` sob `PRAGMA writable_schema`, o `schema_version` sobe e o `integrity_check`
+-- confirma, tudo numa transação só.

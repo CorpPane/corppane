@@ -175,11 +175,17 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     // a 108 do histórico semanal e avisos do Consumo, a 109 da chave única por destino em
     // nuvem_vinculos (achado #4), a 110 dos tokens de MCP externo, a 111 da liberação Gemini, a
     // 112 dos proxies conectados, a 113 da coluna `identificacao` em `agentes_contas`, a 114 dos
-    // provedores de cofres externos e a 115 das preferências de `/config/avisos`, última do núcleo.
+    // provedores de cofres externos, a 115 das preferências de `/config/avisos` e a 116 do provedor
+    // `deepseek` nas contas de agentes, última do núcleo.
     assert_eq!(
         VERSAO_ESQUEMA_NUCLEO,
-        nucleo_fundacao::esquema::VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO
+        nucleo_fundacao::esquema::VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_CONFIG_AVISOS_NUCLEO < VERSAO_ESQUEMA_NUCLEO
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_COFRES_PROVEDORES_NUCLEO
@@ -769,86 +775,90 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
     // da auditoria do Colab, depois da 012 das ações de concessão e da 011 da instalação.
     assert_eq!(
         MIGRACOES_NUCLEO.last().map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(1).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(2).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(3).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PROXIES_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(4).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PROXIES_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(5).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_MCP_EXTERNO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HABILITAR_GEMINI_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(6).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_MCP_EXTERNO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(7).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_NUVEM_CHAVE_UNICA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(8).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONSUMO_COTAS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(9).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_SATELITES_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(10).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_POR_CAMINHO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(11).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_MAPA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_HOSPEDAGEM_MESMO_SITE_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(12).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_LEGADO_MAPA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(13).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_EQUIPE_RESERVAS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_FILA_ESTRATEGIA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(14).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_BORDA_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_EQUIPE_RESERVAS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(15).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_REVISAO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_BORDA_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(16).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_PROCESSO_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_REVISAO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(17).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_PROCESSO_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(18).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONECTORES_PERMITIDAS_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_PLUGINS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(19).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CAIXA_ITENS_OPCOES_NUCLEO)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONECTORES_PERMITIDAS_NUCLEO)
     );
     assert_eq!(
         MIGRACOES_NUCLEO.iter().rev().nth(20).map(|m| m.nome),
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CAIXA_ITENS_OPCOES_NUCLEO)
+    );
+    assert_eq!(
+        MIGRACOES_NUCLEO.iter().rev().nth(21).map(|m| m.nome),
         Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COLAB_GPU_NUCLEO)
     );
     assert_eq!(
@@ -898,6 +908,7 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
         nucleo_fundacao::esquema::NOME_MIGRACAO_CONTAS_IDENTIFICACAO_NUCLEO,
         nucleo_fundacao::esquema::NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
         nucleo_fundacao::esquema::NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
+        nucleo_fundacao::esquema::NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
     ];
     for par in ordem.windows(2) {
         assert!(

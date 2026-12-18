@@ -1195,6 +1195,14 @@ pub async fn criar_conta(
     {
         return Err(erro_campo_invalido("/variante"));
     }
+    // DeepSeek Harness: `deepseek` (DEEPSEEK_API_KEY) ou `lyber` (LYBER_API_KEY). Variante fora da
+    // lista cairia na chave da DeepSeek e o turno falharia só na hora de usar.
+    if provedor == "deepseek"
+        && tipo == "chave_api"
+        && !matches!(variante.as_str(), "" | "deepseek" | "lyber")
+    {
+        return Err(erro_campo_invalido("/variante"));
+    }
     if let Some(ap_v) = d.get("apelido")
         && !ap_v.is_null()
         && !ap_v.is_string()
