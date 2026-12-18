@@ -1100,7 +1100,7 @@ pub fn mensagem_recusa(motivo_recusa: &str) -> String {
              acesso, fora da área, sem a pasta, o agente ou a conta)."
                 .to_owned()
         }
-        _ => "nenhum servidor ligado à área pode abrir agora e nada escolhe por você.".to_owned(),
+        _ => "Nenhum servidor está ligado a esta área para escolha automática. Ligue um servidor em Conexões › Máquinas (botão Áreas) ou escolha o servidor manualmente.".to_owned(),
     }
 }
 

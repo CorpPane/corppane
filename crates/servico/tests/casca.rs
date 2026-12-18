@@ -3515,7 +3515,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/nos.js",
-        "738d7996d24e53cf057f1430cdbccbaba279413c82a58597c11bb4c27cdd6ff6",
+        "b909c9bea085bab8797ee9cdb7a6d2edf4829161c751d96f45058fb92f1fb659",
     ),
     (
         "ativos/js/lazy/novaSessao.js",

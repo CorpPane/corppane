@@ -622,7 +622,34 @@ pub fn decidir(p: &Pedido, candidatos: &[Candidato]) -> Decisao {
         .collect();
     let unico_proprio = match proprios.as_slice() {
         [um] => Some(*um),
-        _ => None,
+        _ => {
+            // Sem nenhum nó próprio ligado à área em `nos_areas`, um segundo nó conectado
+            // que não passa nos filtros base (ex.: sem conta/agente/pasta) não anula o único
+            // nó próprio legado realmente elegível. Quando já há nó ligado à área, a escolha
+            // segue normalmente para a etapa automática (preservando `motivo::AUTOMATICO`).
+            let algum_ligado = ordem
+                .iter()
+                .any(|c| c.acesso && c.dono && c.conectado && c.area == VinculoArea::Ligado);
+            if algum_ligado {
+                None
+            } else {
+                let elegiveis_legado: Vec<&str> = ordem
+                    .iter()
+                    .filter(|c| {
+                        c.acesso
+                            && c.dono
+                            && c.conectado
+                            && c.area == VinculoArea::LegadoDoDono
+                            && filtro_base(c).is_none()
+                    })
+                    .map(|c| c.no.as_str())
+                    .collect();
+                match elegiveis_legado.as_slice() {
+                    [um] => Some(*um),
+                    _ => None,
+                }
+            }
+        }
     };
 
     let candidatos_aud: Vec<Avaliado> = ordem
@@ -1351,5 +1378,21 @@ mod tests {
         assert_eq!(d1.resultado.codigo(), "escolhido");
         assert_eq!(SAT.codigo(), "saturado");
         assert_eq!(Modo::SoEste("x".into()).codigo(), "so_este");
+    }
+
+    #[test]
+    fn segundo_no_sem_conta_nao_anula_unico_proprio_legado() {
+        let mut no_vps = no("no-vps", livre(0.42));
+        no_vps.area = VinculoArea::LegadoDoDono;
+        let mut no_pc = no("no-pc", livre(0.88));
+        no_pc.area = VinculoArea::LegadoDoDono;
+        no_pc.conta = false;
+
+        let d = decidir(&auto(), &[no_vps, no_pc]);
+        assert_eq!(d.resultado, escolhido("no-vps", motivo::AFINIDADE));
+        let vps_aud = d.candidatos.iter().find(|c| c.no == "no-vps").unwrap();
+        let pc_aud = d.candidatos.iter().find(|c| c.no == "no-pc").unwrap();
+        assert_eq!(vps_aud.afinidade, Afinidade::UnicoProprio);
+        assert_eq!(pc_aud.excluido_por, Some(Exclusao::Conta));
     }
 }

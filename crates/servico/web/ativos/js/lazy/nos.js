@@ -136,7 +136,8 @@ export class VistaNos {
       this.errosTentativa.clear();
       limpar(this.corpo);
     });
-    setInterval(() => this.tique(), 1000);
+    const tiqueId = setInterval(() => this.tique(), 1000);
+    if (tiqueId && typeof tiqueId.unref === 'function') tiqueId.unref();
   }
 
   definirSubvista(id) {
@@ -309,8 +310,10 @@ export class VistaNos {
     } else {
       partes.push(h('div.nota', { role: 'note' }, `Você não é dono desta máquina nem consta em autorizados. Detalhes, sondagem de agentes e abertura de conversas ficam indisponíveis${souAdmin() ? ', mesmo para administrador' : ''} (S-22).`));
     }
+    const ehDono = no.dono === (estado.eu && estado.eu.pessoa);
     if (podeGerir) {
       partes.push(h('div.acoes',
+        ehDono ? botao('Áreas', { classe: 'pequeno', 'data-acao': 'areas-no' }, () => this.dialogoAreas(no)) : null,
         botao('Renomear', { classe: 'pequeno', 'data-acao': 'renomear' }, () => this.dialogoRenomear(no)),
         botao('Autorizar usuário', { classe: 'pequeno', 'data-acao': 'autorizados' }, () => this.dialogoAutorizados(no)),
         st !== 'revogado' ? botao('Revogar máquina', { classe: 'perigo pequeno', 'data-acao': 'revogar' }, () => this.revogar(no)) : null,
@@ -431,6 +434,174 @@ export class VistaNos {
       rodape: [botao('Cancelar', {}, () => dlg.close()), botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-nome' }, salvar)],
     });
     campo.focus();
+  }
+
+  /** Liga ou desliga áreas de trabalho nesta máquina (`/api/v1/nos/{no}/areas`). */
+  async dialogoAreas(no) {
+    const listaEl = h('ul.lista-autorizados', { 'data-lista-areas-no': no.no });
+    const erro = h('div.alerta', { role: 'alert', hidden: true });
+    const areasDisponiveis = (Array.isArray(estado.areas) ? estado.areas : []).filter((a) => a && a.id && !a.arquivada);
+    const opcoesAreas = areasDisponiveis.length ? areasDisponiveis : [{ id: 'trabalho', nome: 'Trabalho' }];
+    const selArea = h('select.campo', { 'aria-label': 'Área', 'data-campo': 'area-no' },
+      opcoesAreas.map((a) => h('option', { value: txt(a.id) }, `${txt(a.nome, a.id)} (${txt(a.id)})`)));
+
+    const pastasPermitidas = (no.ultimo_estado && no.ultimo_estado.politica && Array.isArray(no.ultimo_estado.politica.pastas_permitidas))
+      ? no.ultimo_estado.politica.pastas_permitidas.filter((p) => typeof p === 'string' && p.trim())
+      : [];
+    const sugerirPasta = (areaId) => pastasPermitidas.find((p) => p.endsWith(`/${areaId}`) || p.endsWith(`\\${areaId}`)) || pastasPermitidas[0] || '';
+    let ultimaSugerida = sugerirPasta(selArea.value);
+    const campoRaiz = h('input.campo.mono', {
+      type: 'text',
+      value: ultimaSugerida,
+      placeholder: '/srv/areas/trabalho ou C:\\areas\\trabalho',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': 'Pasta raiz da área nesta máquina',
+      'data-campo': 'raiz-no',
+    });
+    selArea.addEventListener('change', () => {
+      const nova = sugerirPasta(selArea.value);
+      if (!campoRaiz.value.trim() || campoRaiz.value === ultimaSugerida) {
+        campoRaiz.value = nova;
+        ultimaSugerida = nova;
+      }
+    });
+    const sugestoesEl = pastasPermitidas.length
+      ? h('div.acoes', pastasPermitidas.map((p) => botao(p, { classe: 'pequeno', 'data-pasta-sugestao': p }, () => {
+        campoRaiz.value = p;
+        ultimaSugerida = p;
+        campoRaiz.focus();
+      })))
+      : null;
+
+    const campoTeto = h('input.campo', {
+      type: 'number',
+      min: '1',
+      max: '1000',
+      placeholder: 'Opcional (1–1000)',
+      'aria-label': 'Teto de sessões (opcional)',
+      'data-campo': 'teto-sessoes-no',
+    });
+
+    const formatarErro = (e) => (e && typeof e === 'object' ? `${mensagemAmigavel(e)}${e.codigo ? ` (${e.codigo})` : ''}` : txt(e, 'Falha na operação.'));
+
+    const desligar = async (areaId, bt) => {
+      erro.hidden = true;
+      bt.disabled = true;
+      try {
+        const { obterDesafio } = await import('./n4t-desafio.js');
+        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'nos.area.desligar', alvo: { no: no.no, area: areaId } });
+        if (!desafioId) return;
+        await chamar(`/api/v1/nos/${enc(no.no)}/areas/${enc(areaId)}`, {
+          metodo: 'DELETE',
+          corpo: { desafio_id: desafioId },
+          chave: novaChave(),
+        });
+        avisar(`Área ${areaId} desligada de ${nomeDoNo(no)}.`);
+        await carregarVinculos();
+      } catch (e) {
+        if (e instanceof ErroApi && e.status === 401) return;
+        erro.hidden = false;
+        erro.textContent = formatarErro(e);
+      } finally {
+        bt.disabled = false;
+      }
+    };
+
+    const desenharVinculos = (itens) => {
+      if (!itens.length) {
+        limpar(listaEl, h('li.apoio', 'Nenhuma área ligada ainda. Quando houver mais de uma máquina, ligue as áreas para habilitar a escolha automática.'));
+        return;
+      }
+      limpar(listaEl, itens.map((it) => {
+        const areaId = txt(it.area);
+        const btDes = botao('Desligar', { classe: 'pequeno perigo', 'data-acao': 'desligar-area', 'data-area': areaId }, (ev) => desligar(areaId, ev.currentTarget));
+        return h('li',
+          h('div',
+            h('strong', areaId),
+            ' · ',
+            h('span.mono', txt(it.raiz_no)),
+            it.teto_sessoes != null ? ` · teto ${it.teto_sessoes}` : '',
+          ),
+          btDes,
+        );
+      }));
+    };
+
+    const carregarVinculos = async () => {
+      limpar(listaEl, h('li.apoio', 'Carregando áreas ligadas…'));
+      try {
+        const { dados } = await chamar(`/api/v1/nos/${enc(no.no)}/areas`);
+        desenharVinculos(Array.isArray(dados && dados.areas) ? dados.areas : []);
+      } catch (e) {
+        if (e instanceof ErroApi && e.status === 401) return;
+        limpar(listaEl);
+        erro.hidden = false;
+        erro.textContent = formatarErro(e);
+      }
+    };
+
+    const btLigar = botao('Ligar área', { classe: 'primario', 'data-acao': 'ligar-area' }, async () => {
+      erro.hidden = true;
+      const areaId = selArea.value.trim();
+      const raizNo = campoRaiz.value.trim();
+      const tetoTxt = campoTeto.value.trim();
+      let tetoSessoes = null;
+      if (!areaId) {
+        erro.hidden = false;
+        erro.textContent = 'Escolha uma área.';
+        return;
+      }
+      if (!/^(?:\/|[A-Za-z]:[\\/])/.test(raizNo) || raizNo.split(/[\\/]/).includes('..') || raizNo.length < 2 || raizNo.length > 1024) {
+        erro.hidden = false;
+        erro.textContent = 'Informe o caminho absoluto da pasta raiz da área nesta máquina (sem "..").';
+        return;
+      }
+      if (tetoTxt) {
+        const n = Number(tetoTxt);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          erro.hidden = false;
+          erro.textContent = 'Teto de sessões deve ser um número inteiro entre 1 e 1000.';
+          return;
+        }
+        tetoSessoes = n;
+      }
+      btLigar.disabled = true;
+      try {
+        const { obterDesafio } = await import('./n4t-desafio.js');
+        const alvo = { no: no.no, area: areaId, raiz_no: raizNo, teto_sessoes: tetoSessoes };
+        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'nos.area.ligar', alvo });
+        if (!desafioId) return;
+        await chamar(`/api/v1/nos/${enc(no.no)}/areas/${enc(areaId)}`, {
+          metodo: 'PUT',
+          corpo: { raiz_no: raizNo, teto_sessoes: tetoSessoes, desafio_id: desafioId },
+          chave: novaChave(),
+        });
+        avisar(`Área ${areaId} ligada em ${nomeDoNo(no)}.`);
+        await carregarVinculos();
+      } catch (e) {
+        if (e instanceof ErroApi && e.status === 401) return;
+        erro.hidden = false;
+        erro.textContent = formatarErro(e);
+      } finally {
+        btLigar.disabled = false;
+      }
+    });
+
+    const dlg = abrirDialogo({
+      titulo: `Áreas em ${nomeDoNo(no)}`,
+      corpo: [
+        h('p.apoio', 'Ligue esta máquina às áreas em que ela pode abrir conversas automaticamente.'),
+        listaEl,
+        h('label.rotulo', 'Área', selArea),
+        h('label.rotulo', 'Pasta raiz nesta máquina', campoRaiz),
+        sugestoesEl,
+        h('label.rotulo', 'Teto de sessões nesta área (opcional)', campoTeto),
+        erro,
+      ],
+      rodape: [botao('Fechar', {}, () => dlg.close()), btLigar],
+    });
+    await carregarVinculos();
   }
 
   async revogar(no) {

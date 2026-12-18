@@ -707,6 +707,7 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
     'lazy/n4t-config-a.js',
     'lazy/n4t-config-agentes.js',
     'lazy/n4t-conexoes.js',
+    'lazy/nos.js',
   ];
   const arquivosCss = [
     'css/lazy/escritorio-vivo.css',
@@ -780,6 +781,60 @@ describe('Onda 3 · N-F07: +N em curso abre Conversas com filtro ativas', () => 
       const mainSrc = readFileSync(join(WEB, 'ativos', 'js', 'main.js'), 'utf8');
       assert.match(mainSrc, /vistas\.conversas\.definirSubvista\(aba\.subvista\);\s*aba\.subvista = null;/);
     } finally {
+      limparEstado();
+      des();
+    }
+  });
+});
+
+describe('Distribuição · Gestão de Áreas em Conexões › Máquinas (nos.js)', () => {
+  test('botão Áreas aparece para o dono e abre o diálogo listando GET /api/v1/nos/{no}/areas', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', arquivada: false }];
+      estado.nos = [{
+        no: 'no-1',
+        nome: 'srv800068',
+        dono: 'leo',
+        estado_conexao: 'conectado',
+        ultimo_estado: { politica: { pastas_permitidas: ['/srv/areas/trabalho'] }, agentes: [] },
+      }];
+      estado.nosSituacao = 'ok';
+      globalThis.fetch = async (url, init = {}) => {
+        chamadas.push({ url: String(url), metodo: init.method || 'GET' });
+        const payload = String(url) === '/api/v1/nos/no-1/areas'
+          ? { ok: true, no: 'no-1', areas: [{ area: 'trabalho', raiz_no: '/srv/areas/trabalho', teto_sessoes: null }] }
+          : { ok: true };
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => payload,
+        };
+      };
+
+      const { VistaNos } = await import('../crates/servico/web/ativos/js/lazy/nos.js');
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const vn = new VistaNos(raiz, { aoNovaSessao() {} });
+      vn.render();
+
+      const btAreas = raiz.querySelector('[data-acao="areas-no"]');
+      assert.ok(btAreas, 'botão Áreas deve aparecer para o dono');
+      clicar(btAreas);
+      await assentar(20);
+
+      assert.ok(chamadas.some((c) => c.metodo === 'GET' && c.url === '/api/v1/nos/no-1/areas'), 'chamou GET /api/v1/nos/no-1/areas');
+      const lista = document.querySelector('[data-lista-areas-no="no-1"]');
+      assert.ok(lista, 'diálogo de Áreas aberto');
+      assert.match(lista.textContent, /trabalho/);
+      assert.match(lista.textContent, /\/srv\/areas\/trabalho/);
+    } finally {
+      globalThis.fetch = fetchOrig;
       limparEstado();
       des();
     }
