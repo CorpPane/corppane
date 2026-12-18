@@ -3564,10 +3564,17 @@ async fn despachar_lote_release(
     } else {
         "aplicativo"
     };
+    let modo_empresa = crate::config_sistema::classe_modo_padrao_empresa(srv).await;
     let mut corpo_abrir = json!({
         "agente": agente,
         "area": area_trab,
-        "modo": resolver_modo_abertura_caixa(None, &permissao_modos, ordem.como_pessoa, "subida"),
+        "modo": resolver_modo_abertura_caixa(
+            None,
+            &permissao_modos,
+            modo_empresa.as_deref(),
+            ordem.como_pessoa,
+            "subida",
+        ),
         "primeiro_pedido": {
             "texto": ordem.texto,
             "origem": origem_str,
