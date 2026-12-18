@@ -365,6 +365,157 @@ describe('2. Arquivos citados no chat (.prosa): links, <code>, resolver, abrir e
       host.remove();
     }
   });
+
+  // Baixar dava 404 ("O arquivo não estava disponível no site"): a lista de áreas da sessão vem
+  // sem `caminho`, e o fallback pela pasta da conversa (em subpasta da área) mandava
+  // `src/chat/casca.ts` em vez de `produtos/bot/src/chat/casca.ts`.
+  describe('conversa em subpasta da área, com a lista de áreas da sessão (sem caminho)', () => {
+    const PASTA = '/srv/exemplo/areas/trabalho/produtos/bot';
+    const LINKS = 'Mudei [casca.ts](file:///srv/exemplo/areas/trabalho/produtos/bot/src/chat/casca.ts#L40-L105) '
+      + 'e [estilos.ts](file:///srv/exemplo/areas/trabalho/produtos/bot/src/chat/estilos.ts).';
+
+    async function esperar(cond, ms = 2000) {
+      const fim = Date.now() + ms;
+      while (!cond()) {
+        if (Date.now() > fim) throw new Error('tempo esgotado esperando a condição');
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    }
+
+    function cenario({ papel, texto = LINKS, pasta = PASTA }) {
+      const orig = { areas: E.estado.areas, ativa: E.estado.areaAtiva, eu: E.estado.eu, apiAreas: A.api.areas };
+      const aberturas = [];
+      const desligar = E.ouvir('arquivo:abrir', (x) => aberturas.push(x));
+      const pedidos = [];
+      A.api.areas = async (...args) => {
+        pedidos.push(args);
+        return { dados: { ok: true, areas: [
+          { id: 'trabalho', nome: 'Trabalho', caminho: '/srv/exemplo/areas/trabalho' },
+          { id: 'pessoal', nome: 'Pessoal', caminho: '/srv/exemplo/areas/pessoal' },
+        ] } };
+      };
+      E.estado.eu = { pessoa: 'pessoa@exemplo.com', nome: 'Pessoa', papel };
+      // Como vem de `/sessao-web/atual` (normalizado): sem a raiz das áreas.
+      E.estado.areas = E.normalizarAreas([{ id: 'trabalho', nome: 'Trabalho' }, { id: 'pessoal', nome: 'Pessoal' }], 'trabalho');
+      E.estado.areaAtiva = 'trabalho';
+      const host = document.createElement('div');
+      const prosa = document.createElement('div');
+      prosa.className = 'prosa';
+      F.renderizar(prosa, texto);
+      host.append(prosa);
+      document.body.append(host);
+      const dl = mockDownloadBlob();
+      const convertidos = C.processarLinksArquivosNaProsa(host, { pastaConversa: pasta });
+      return {
+        host, dl, aberturas, pedidos, convertidos,
+        chips: () => host.querySelectorAll('.n3a-arq-chip'),
+        restaurar() {
+          desligar();
+          dl.restaurar();
+          A.api.areas = orig.apiAreas;
+          E.estado.areas = orig.areas;
+          E.estado.areaAtiva = orig.ativa;
+          E.estado.eu = orig.eu;
+          host.remove();
+        },
+      };
+    }
+
+    test('resolverCaminhoEmArea marca o fallback pela pasta (porPasta) e não o resultado por área', () => {
+      const porPasta = C.resolverCaminhoEmArea(`${PASTA}/src/chat/casca.ts`, [{ id: 'trabalho' }], 'trabalho', PASTA);
+      assert.equal(porPasta.dentro, true);
+      assert.equal(porPasta.porPasta, true);
+      assert.equal(porPasta.caminhoRel, 'src/chat/casca.ts');
+      const porArea = C.resolverCaminhoEmArea(`${PASTA}/src/chat/casca.ts`, [{ id: 'trabalho', caminho: '/srv/exemplo/areas/trabalho' }], 'trabalho', PASTA);
+      assert.equal(porArea.porPasta, undefined);
+      assert.equal(porArea.caminhoRel, 'produtos/bot/src/chat/casca.ts');
+    });
+
+    test('admin: Baixar busca as raízes uma vez e baixa pelo caminho a partir da raiz da área', async () => {
+      const c = cenario({ papel: 'administrador' });
+      try {
+        assert.equal(c.convertidos, 2);
+        const [chCasca, chEstilos] = c.chips();
+        clicar(chCasca.querySelector('.n3a-arq-bt-baixar'));
+        await esperar(() => c.dl.cliques.length === 1);
+        assert.equal(c.pedidos.length, 1, 'busca GET /api/v1/areas uma vez');
+        assert.equal(c.dl.cliques[0].download, 'casca.ts');
+        assert.equal(
+          c.dl.cliques[0].href,
+          '/api/v1/areas/trabalho/arquivos/conteudo?caminho=produtos%2Fbot%2Fsrc%2Fchat%2Fcasca.ts',
+        );
+        assert.ok(E.estado.areas.some((a) => a.caminho === '/srv/exemplo/areas/trabalho'), 'raízes guardadas no estado');
+
+        // Com as raízes no estado, o próximo clique resolve na hora, sem nova busca.
+        clicar(chEstilos.querySelector('.n3a-arq-bt-baixar'));
+        assert.equal(c.dl.cliques.length, 2);
+        assert.equal(c.pedidos.length, 1);
+        assert.equal(
+          c.dl.cliques[1].href,
+          '/api/v1/areas/trabalho/arquivos/conteudo?caminho=produtos%2Fbot%2Fsrc%2Fchat%2Festilos.ts',
+        );
+
+        clicar(chCasca.querySelector('.n3a-arq-bt-abrir'));
+        assert.deepEqual(c.aberturas, [{ area: 'trabalho', caminho: 'produtos/bot/src/chat/casca.ts', linha: '40-105', modo: null }]);
+      } finally {
+        c.restaurar();
+      }
+    });
+
+    test('admin: Abrir antes das raízes também espera a busca e abre o caminho certo', async () => {
+      const c = cenario({ papel: 'administrador' });
+      try {
+        clicar(c.chips()[0].querySelector('.n3a-arq-bt-abrir'));
+        await esperar(() => c.aberturas.length === 1);
+        assert.equal(c.pedidos.length, 1);
+        assert.deepEqual(c.aberturas[0], { area: 'trabalho', caminho: 'produtos/bot/src/chat/casca.ts', linha: '40-105', modo: null });
+      } finally {
+        c.restaurar();
+      }
+    });
+
+    test('admin: caminho fora de toda área (pasta da conversa fora delas) não baixa nem abre', async () => {
+      const c = cenario({
+        papel: 'administrador',
+        pasta: '/home/pessoa/wt',
+        texto: 'Veja [notas.md](file:///home/pessoa/wt/sub/notas.md).',
+      });
+      try {
+        assert.equal(c.convertidos, 1);
+        clicar(c.chips()[0].querySelector('.n3a-arq-bt-baixar'));
+        await esperar(() => c.pedidos.length === 1);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(c.dl.cliques.length, 0, 'sem download de caminho que não existe na área');
+        assert.equal(c.aberturas.length, 0);
+      } finally {
+        c.restaurar();
+      }
+    });
+
+    test('conta comum (sem raízes): segue o fallback pela pasta, sem buscar áreas', () => {
+      const c = cenario({
+        papel: 'membro',
+        pasta: '/srv/exemplo/areas/trabalho',
+        texto: 'Veja [casca.ts](file:///srv/exemplo/areas/trabalho/produtos/bot/src/chat/casca.ts).',
+      });
+      try {
+        clicar(c.chips()[0].querySelector('.n3a-arq-bt-baixar'));
+        assert.equal(c.pedidos.length, 0);
+        assert.equal(c.dl.cliques.length, 1);
+        assert.equal(
+          c.dl.cliques[0].href,
+          '/api/v1/areas/trabalho/arquivos/conteudo?caminho=produtos%2Fbot%2Fsrc%2Fchat%2Fcasca.ts',
+        );
+      } finally {
+        c.restaurar();
+      }
+    });
+  });
+
+  test('main.js busca a raiz das áreas (GET /api/v1/areas) no início quando a conta é admin', () => {
+    const src = readFileSync(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url), 'utf8');
+    assert.match(src, /if \(!inicial \|\| !estado\.areas\.length \|\| \(souAdmin\(\) && !estado\.areas\.some\(\(a\) => a\.caminho\)\)\) carregarAreas\(\);/);
+  });
 });
 
 describe('3. VisualizadorArquivo: opc.modo e alternância Código | Markdown em texto', () => {
