@@ -22,12 +22,12 @@ fn ambiente_do_motor() -> Vec<(OsString, OsString)> {
         ("LYBER_API_KEY", "ly-de-fora-nunca-entra"),
         ("OPENAI_API_KEY", "oa-de-fora-nunca-entra"),
         ("OPENROUTER_API_KEY", "or-de-fora-nunca-entra"),
-        ("DSH_HOME", "/home/de-fora/.dsh"),
+        ("DSH_HOME", "/tmp/de-fora/.dsh"),
         ("DSH_PERMISSION_MODE", "danger-full-access"),
         ("DSH_TELEMETRY_MODE", "FEEDBACK_ONLY"),
         ("DSH_TELEMETRY_OTLP_URL", "https://exemplo.invalid/v1/logs"),
         ("DSH_WEB_URL", "https://exemplo.invalid"),
-        ("DSH_AGENTS_HOME", "/home/de-fora/agents"),
+        ("DSH_AGENTS_HOME", "/tmp/de-fora/agents"),
         ("NODE_OPTIONS", "--require /tmp/injetado.js"),
     ]
     .into_iter()
