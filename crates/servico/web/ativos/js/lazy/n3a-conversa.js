@@ -242,6 +242,23 @@ export function ligar(c) {
       return fecharBase(...a);
     };
   }
+  // Enviar com a voz a caminho (#105084): o enviar() da Faixa 1 desiste com o campo vazio antes do
+  // preparar. Aqui o áudio vira texto primeiro e o envio segue no mesmo clique, como "ditado"; o
+  // enviar() já vê o texto no campo e o limpa depois de mandar. Sem crescer a Faixa 1.
+  if (typeof c.enviar === 'function') {
+    const enviarBase = c.enviar.bind(c);
+    c.enviar = async (...a) => {
+      if (c.n3aDitado && c.n3aDitado.pendente()) {
+        if ((await c.n3aDitado.pararEInserir()) === null) return; // sem fala, falhou ou outro clique já leva o áudio
+        c.n3aEnvioDitado = true;
+      }
+      try {
+        return await enviarBase(...a);
+      } finally {
+        c.n3aEnvioDitado = false;
+      }
+    };
+  }
   garantirCss();
   c.n3a = { tecla, aoDigitar, enviado, preparar, cabecalho };
   c.paleta = new Paleta(c.texto, c.menuCmd, { comandos: () => c.comandos, prefixoId: `cmd-${c.sessao}` });
@@ -423,9 +440,11 @@ async function preparar(c, corpo) {
     c.estrategiaUmaVez = null;
     return null;
   };
-  // enviar com o ditado ainda gravando: encerra, espera o texto e manda como "ditado" (nunca vale A4)
-  let semRevisao = false;
-  if (c.n3aDitado && c.n3aDitado.ativo()) {
+  // enviar com o ditado ainda gravando ou transcrevendo: encerra, espera o texto e manda como "ditado" (nunca vale A4).
+  // Pelo botão e pelo Enter quem encerra é o c.enviar do ligar(); aqui fica a marca e quem chama o preparar direto.
+  let semRevisao = Boolean(c.n3aEnvioDitado);
+  c.n3aEnvioDitado = false;
+  if (c.n3aDitado && c.n3aDitado.pendente()) {
     const t = await c.n3aDitado.pararEInserir();
     if (t === null) return cancelar();
     corpo.texto = c.texto.value;
@@ -481,6 +500,7 @@ async function garantirDitado(c) {
       aoInserir: () => {
         c.ditadoAux = true;
       },
+      dicaEnvio: 'Enviar já manda a mensagem.',
     });
   }
   return c.n3aDitado;

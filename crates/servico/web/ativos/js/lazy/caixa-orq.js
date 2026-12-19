@@ -1278,13 +1278,15 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       if (contaDireta) corpo.conta_id = contaDireta;
       if (v.selModelo.value) corpo.modelo = v.selModelo.value;
       if (v.selEsforco.value) corpo.esforco = v.selEsforco.value;
-      if (texto) {
+      // com o áudio a caminho o texto só chega no prepararBase: o pedido já leva origem e contexto da tela
+      if (texto || (v.ditado && v.ditado.pendente())) {
         corpo.primeiro_pedido = { texto };
         if (v.rascunhoApp) corpo.primeiro_pedido.origem_entrada = 'compartilhar';
         if (v.contextoTelaAnexado) corpo.primeiro_pedido.contexto_tela = v.contextoTelaAnexado;
       }
       corpo = await prepararBase(v, corpo);
       if (!corpo) return true;
+      const textoEnviado = txt(corpo.primeiro_pedido && corpo.primeiro_pedido.texto);
       const ass = JSON.stringify(corpo);
       if (ass !== v.assinatura || v.intencao.concluida) {
         v.intencao = new Intencao();
@@ -1319,10 +1321,10 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
             agente: corpo.agente,
             pasta: corpo.pasta,
             area,
-            estado: texto ? 'rodando' : 'livre',
+            estado: textoEnviado ? 'rodando' : 'livre',
             modo: res.modo,
             modelo: res.modelo,
-            titulo: texto ? texto.slice(0, 80) : undefined,
+            titulo: textoEnviado ? textoEnviado.slice(0, 80) : undefined,
             ultima_atividade: new Date().toISOString(),
           });
           emitir('abrir-sessao', { sessao: id, origem: v.btMandar });
@@ -1349,7 +1351,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
         v.erroComp('Pedido agendado não leva anexo: remova os anexos ou feche o Agendar para mandar agora.');
         return true;
       }
-      if (v.ditado && v.ditado.ativo()) {
+      if (v.ditado && v.ditado.pendente()) {
         if ((await v.ditado.pararEInserir()) === null) return true;
       }
       const bruto = v.campoTexto.value.trim();

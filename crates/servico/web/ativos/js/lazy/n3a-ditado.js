@@ -4,7 +4,8 @@
 // servidor do Orquestrador (POST /api/v1/ditado/transcrever). Nenhum serviço de fora é chamado daqui:
 // nada de reconhecimento de fala do navegador (que manda o áudio para terceiros).
 // Limites: 10 min, 15 MiB, descarta < 0,5 s, uma gravação ativa por vez.
-// O texto entra no cursor para revisão; nunca envia sozinho.
+// Parar: o texto entra no cursor para revisão e nunca sai sozinho. Mandar com a gravação ativa (ou
+// ainda transcrevendo): encerra, espera o texto, insere e o envio segue na hora (`pararEInserir`).
 // CSP C-8: medidor em <canvas> 2D; zero estilo inline.
 
 import { h, botao, limpar } from '../dom.js';
@@ -122,7 +123,8 @@ export async function transcrever(blob, mime, { idioma = 'pt-BR', chave = novaCh
 // Controle de ditado de um compositor
 // ---------------------------------------------------------------------------
 /**
- * @param {{ campo: HTMLTextAreaElement, botao: HTMLButtonElement, painel: HTMLElement, aoInserir?: Function }} o
+ * @param {{ campo: HTMLTextAreaElement, botao: HTMLButtonElement, painel: HTMLElement, aoInserir?: Function, dicaEnvio?: string }} o
+ * `dicaEnvio`: frase curta que o painel mostra enquanto grava, no campo cujo botão de envio manda o áudio direto.
  */
 export function criarDitado(o) {
   const ctl = {
@@ -141,6 +143,8 @@ export function criarDitado(o) {
     cursor: null,
     resultado: null,
     esperando: null,
+    emCurso: null, // promessa do texto da transcrição em curso (gravação parando, arquivo ou nova tentativa)
+    mandar: false, // um envio já espera este áudio para sair
   };
   const canvas = h('canvas.n3a-medidor', { width: '96', height: '24', 'aria-hidden': 'true' });
   const rotulo = h('span.n3a-ditado-rot');
@@ -148,6 +152,8 @@ export function criarDitado(o) {
   const acoes = h('div.acoes');
 
   ctl.ativo = () => ctl.estado === 'gravando';
+  /** Há áudio a caminho do campo: gravando, parando ou transcrevendo. */
+  ctl.pendente = () => ctl.estado === 'gravando' || Boolean(ctl.emCurso);
 
   function pintar(est, extra) {
     ctl.estado = est;
@@ -157,8 +163,8 @@ export function criarDitado(o) {
     o.botao.setAttribute('aria-label', est === 'gravando' ? 'Parar gravação' : 'Falar (Ctrl+Shift+M)');
     if (!est) return limpar(o.painel);
     const txts = {
-      gravando: 'Gravando áudio… fale normalmente.',
-      transcrevendo: 'Transcrevendo áudio…',
+      gravando: `Gravando áudio… fale normalmente.${o.dicaEnvio ? ` ${o.dicaEnvio}` : ''}`,
+      transcrevendo: ctl.mandar ? 'Transcrevendo para mandar…' : 'Transcrevendo áudio…',
       sem_fala_detectada: 'Não ouvi fala nesse áudio.',
       falhou: `Não deu para transcrever${extra ? `: ${extra}` : ''}.`,
       pronto: 'Texto pronto para revisar.',
@@ -166,7 +172,7 @@ export function criarDitado(o) {
     rotulo.textContent = txts[est];
     const bts = [];
     if (est === 'gravando') bts.push(botao('Parar', { classe: 'pequeno', 'data-acao': 'ditado-parar' }, () => parar()));
-    if (est === 'falhou') bts.push(botao('Tentar novamente', { classe: 'primario pequeno', 'data-acao': 'ditado-repetir' }, () => enviarParaTranscrever()));
+    if (est === 'falhou') bts.push(botao('Tentar novamente', { classe: 'primario pequeno', 'data-acao': 'ditado-repetir' }, () => acompanhar(enviarParaTranscrever())));
     if (est === 'pronto' && ctl.resultado !== null) bts.push(botao('Inserir no campo', { classe: 'primario pequeno', 'data-acao': 'ditado-inserir' }, () => inserir()));
     if (typeof o.aoArquivo === 'function' && est !== 'transcrevendo') bts.push(botao('Enviar arquivo', { classe: 'fantasma pequeno', 'data-acao': 'ditado-arquivo' }, () => o.aoArquivo()));
     if (est !== 'transcrevendo') bts.push(botao('Descartar', { classe: 'fantasma pequeno', 'data-acao': 'ditado-descartar' }, () => ctl.descartar()));
@@ -295,16 +301,33 @@ export function criarDitado(o) {
     });
   }
 
-  async function parar(motivo) {
-    if (ctl.estado !== 'gravando') return;
+  /** Guarda a transcrição em curso: Parar de novo, o relógio ou o Mandar esperam a mesma em vez de abrir outra. */
+  function acompanhar(p) {
+    const em = p.finally(() => {
+      if (ctl.emCurso === em) ctl.emCurso = null;
+    });
+    ctl.emCurso = em;
+    return em;
+  }
+
+  /** Encerra a gravação e transcreve; devolve o texto inserido (null = sem texto). */
+  function parar(motivo) {
+    if (ctl.emCurso) return ctl.emCurso;
+    if (ctl.estado !== 'gravando') return Promise.resolve(null);
+    return acompanhar(encerrar(motivo));
+  }
+
+  async function encerrar(motivo) {
     const dur = Date.now() - ctl.inicio;
     await pararGravacao();
+    if (ctl.estado !== 'gravando') return null; // descartada enquanto o último bloco chegava
     soltarMicrofone();
     if (ativa === ctl) ativa = null;
     if (motivo === 'tamanho') avisar('A gravação chegou a 15 MiB e parou.');
     if (dur < DURACAO_MIN_MS) {
       avisar('Gravação curta demais (menos de meio segundo): descartada.');
-      return ctl.descartar();
+      await ctl.descartar();
+      return null;
     }
     return enviarParaTranscrever();
   }
@@ -312,18 +335,23 @@ export function criarDitado(o) {
   async function enviarParaTranscrever() {
     const blob = ctl.arquivoAvulso || new Blob(ctl.blocos, { type: ctl.mime });
     const mimeEnvio = ctl.arquivoAvulso ? (ctl.arquivoAvulso.type || 'audio/webm') : ctl.mime;
-    if (!blob.size) return ctl.descartar();
+    if (!blob.size) {
+      await ctl.descartar();
+      return null;
+    }
     pintar('transcrevendo');
     try {
       const r = await transcrever(blob, mimeEnvio);
-      ctl.resultado = r.texto.trim();
+      // o texto sai daqui, não de ctl.resultado: inserir() zera o resultado depois de pôr no campo
+      const texto = r.texto.trim();
+      ctl.resultado = texto;
       ctl.arquivoAvulso = null;
-      if (!ctl.resultado) {
+      if (!texto) {
         pintar('sem_fala_detectada');
         return null;
       }
       inserir();
-      return ctl.resultado;
+      return texto;
     } catch (e) {
       if (e instanceof ErroApi && e.status === 401) return null;
       pintar('falhou', mensagemAmigavel(e));
@@ -346,7 +374,7 @@ export function criarDitado(o) {
     ctl.arquivoAvulso = arquivo;
     ctl.mime = arquivo.type || 'audio/webm';
     ctl.resultado = null;
-    return enviarParaTranscrever();
+    return acompanhar(enviarParaTranscrever());
   };
 
   /** Insere no cursor (onde estava ao começar, se o campo não mudou; senão, onde está agora). */
@@ -389,11 +417,21 @@ export function criarDitado(o) {
 
   ctl.alternar = () => (ctl.estado === 'gravando' ? parar() : ctl.estado === 'transcrevendo' ? null : iniciar());
 
-  /** Enviar com a gravação ativa: encerra, espera o texto e insere. null = sem texto. */
+  /**
+   * Mandar com áudio a caminho (gravando ou ainda transcrevendo): encerra, espera o texto, insere e devolve,
+   * para o envio seguir sem outro clique. '' = não havia áudio; null = sem texto, ou outro clique já leva
+   * este áudio (o envio deste clique não sai: um áudio, um pedido).
+   */
   ctl.pararEInserir = async () => {
-    if (ctl.estado !== 'gravando') return '';
-    const t = await parar();
-    return t || null;
+    if (!ctl.pendente()) return '';
+    if (ctl.mandar) return null;
+    ctl.mandar = true;
+    if (ctl.estado === 'transcrevendo') pintar('transcrevendo');
+    try {
+      return (await parar()) || null;
+    } finally {
+      ctl.mandar = false;
+    }
   };
 
   // gravação que sobrou de um recarregamento: oferece transcrever ou descartar

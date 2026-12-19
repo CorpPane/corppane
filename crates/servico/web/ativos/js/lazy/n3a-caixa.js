@@ -125,11 +125,7 @@ export function ligar(v) {
     const f = v.inputAudioCaixa.files && v.inputAudioCaixa.files[0];
     v.inputAudioCaixa.value = '';
     if (!f) return;
-    if (!v.ditado) {
-      const m = await import('./n3a-ditado.js');
-      v.ditado = m.criarDitado({ campo: v.campoTexto, botao: v.btDitar, painel: v.elDitado, aoInserir: () => { v.ditadoAux = true; } });
-    }
-    v.ditado.enviarArquivo(f);
+    (await garantirDitado(v)).enviarArquivo(f);
   });
   v.btArquivoAudio = botao('Enviar arquivo', { classe: 'fantasma pequeno n3a-ditado-arquivo', icone: 'anexar', 'data-acao': 'enviar-audio', title: 'Enviar arquivo de áudio para transcrever' }, () => v.inputAudioCaixa.click());
   v.elCompor.append(v.inputAudioCaixa);
@@ -206,12 +202,24 @@ export function escolherArquivos(v) {
   v.arquivoN3a.click();
 }
 
-async function ditar(v) {
+async function garantirDitado(v) {
   if (!v.ditado) {
     const m = await import('./n3a-ditado.js');
-    v.ditado = m.criarDitado({ campo: v.campoTexto, botao: v.btDitar, painel: v.elDitado, aoInserir: () => { v.ditadoAux = true; } });
+    // dois cliques seguidos esperam o mesmo import: só o primeiro cria o controle
+    v.ditado ||= m.criarDitado({
+      campo: v.campoTexto,
+      botao: v.btDitar,
+      painel: v.elDitado,
+      aoInserir: () => { v.ditadoAux = true; },
+      // Mandar com a gravação ativa encerra, transcreve e manda o pedido (preparar → pararEInserir)
+      dicaEnvio: 'Mandar já envia o pedido.',
+    });
   }
-  await v.ditado.alternar();
+  return v.ditado;
+}
+
+async function ditar(v) {
+  await (await garantirDitado(v)).alternar();
   if (!v.ditado.estado && v.elDitado && v.elDitado.hidden) {
     v.elDitado.hidden = false;
     v.elDitado.setAttribute('data-ditado', 'arquivo');
@@ -240,8 +248,9 @@ export function agendar(v) {
 
 /** Corpo do POST /api/v1/sessoes: segredo, anexos por id e origem do texto. null = não manda. */
 async function preparar(v, corpo) {
+  // Mandar com o áudio ainda gravando ou transcrevendo: espera o texto e ele sai como "ditado", sem outro clique
   let semRevisao = false;
-  if (v.ditado && v.ditado.ativo()) {
+  if (v.ditado && v.ditado.pendente()) {
     if ((await v.ditado.pararEInserir()) === null) return null;
     semRevisao = true;
   }

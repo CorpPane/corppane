@@ -3263,7 +3263,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "1f706d5d67afde0cb89c30b3009b05b4517e762b36258a4e757d1c4c9b4c9193",
+        "10cdec5fe72ee86b66c81b12ddc0ee4d2cee799c1fbd435bdb29fb4fd0e4485a",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
@@ -3335,7 +3335,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-caixa.js",
-        "3de6874f676c69f9222fa6a57e305f2a718460836c2ed2c5ba1aa6280479f916",
+        "613ad7bde37e4f7119988b23648b840d7299c6138412b5fa79c310f28cafe90d",
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
@@ -3347,7 +3347,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "d2060e0f954f49024fac8be8ce2a9beeafffe3c9782d3cf5e6c382ddb6870872",
+        "d9c7461ce2bbce62b4764ea7b00d85cc7fc919c45ceb8085a4e18b08f1b7f1f5",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3355,7 +3355,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-ditado.js",
-        "abda548efae6ea51d3da4c22eead21b003b2527b80057d3bed3ec422068f9289",
+        "4712884e25a99f780f3b2aaf23e3edef3e380d6b894bb54cf66bcab99e5a04ab",
     ),
     (
         "ativos/js/lazy/n3a-duvida-conversa.js",
@@ -3463,7 +3463,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-computadores.js",
-        "39c6db08091c575a88fc98b6815c3a31dc30ae46b09558117b7b13cd240e3611",
+        "b2f2c5beda6f7f75385788870e47df3fc2afbf225e85550f0e984c2f40009bf8",
     ),
     (
         "ativos/js/lazy/n4t-comum.js",
@@ -3471,7 +3471,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "fea8405731a72a826d2310f91cfe5083e83f0139805e3e289ad73ab7f81961e1",
+        "e4018b243022bf6bc622dfb86dae2e478964df031f6adb1b650023c48c94e231",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",
