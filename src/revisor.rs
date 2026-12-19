@@ -60,6 +60,15 @@ ferramentas, arquivos, memória nem acesso a nada fora deste pedido.";
 /// Motivo em `detalhes.motivo` quando a conta não serve de revisor.
 pub const MOTIVO_SEM_MODO_SEGURO: &str = "revisor_sem_modo_seguro";
 
+/// Formato do envelope JSON impresso pela CLI em `revisor.perguntar`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatoSaidaRevisor {
+    #[default]
+    ClaudeJson,
+    AntigravityJson,
+}
+
 /// Marca `[agente.revisor]` da tabela embutida.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MarcaRevisor {
@@ -72,6 +81,9 @@ pub struct MarcaRevisor {
     /// A versão que a próxima prova deve rodar (só informativo; nunca serve por estar aqui).
     #[serde(default)]
     pub versao_candidata: Option<String>,
+    /// Formato da saída JSON da CLI (`claude_json` por padrão; `antigravity_json` no Antigravity).
+    #[serde(default)]
+    pub formato_saida: FormatoSaidaRevisor,
     /// Argumentos fixos, na ordem; `{modelo}` e `{sistema}` são preenchidos.
     pub argumentos: Vec<String>,
     /// Variável que aponta a pasta de configuração da CLI (vai para a pasta vazia).
@@ -80,6 +92,10 @@ pub struct MarcaRevisor {
     /// do perfil). Sem ela, conta de assinatura não serve.
     #[serde(default)]
     pub armazenamento_credencial: Option<String>,
+    /// Caminho relativo dentro da pasta do perfil que comprova credencial salva antes de subir a
+    /// CLI (evita que CLIs sem modo não-interativo de auth travem esperando login).
+    #[serde(default)]
+    pub arquivo_credencial: Option<String>,
     /// Variável da chave de API.
     #[serde(default)]
     pub chave_api_variavel: Option<String>,
@@ -312,6 +328,16 @@ fn argumentos(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
         .collect()
 }
 
+/// Entrada enviada pelo `stdin`: quando a CLI não tem opção própria de prompt de sistema
+/// (`{sistema}` fora de `marca.argumentos`), o texto fixo [`SISTEMA`] precede o pedido.
+fn preparar_entrada(marca: &MarcaRevisor, texto: &str) -> String {
+    if marca.argumentos.iter().any(|a| a == "{sistema}") {
+        texto.to_owned()
+    } else {
+        format!("{SISTEMA}\n\n{texto}")
+    }
+}
+
 /// Como uma execução terminou.
 #[derive(Debug, PartialEq, Eq)]
 enum Fim {
@@ -390,34 +416,56 @@ struct Resposta {
     tokens_saida: u64,
 }
 
-/// Lê o objeto `result` da saída. Erro devolve só o motivo, nunca o texto.
-fn ler_resposta(bytes: &[u8]) -> Result<Resposta, &'static str> {
+/// Lê o envelope JSON devolvido pela CLI conforme `formato`. Erro devolve só o motivo, nunca o
+/// texto.
+fn ler_resposta(bytes: &[u8], formato: FormatoSaidaRevisor) -> Result<Resposta, &'static str> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "saida_invalida")?;
-    let v = match v {
-        // `--output-format json` com `--verbose` vira lista de mensagens: pega o `result`.
-        Value::Array(a) => a
-            .into_iter()
-            .rev()
-            .find(|m| m["type"] == "result")
-            .ok_or("saida_invalida")?,
-        o => o,
-    };
-    if v["type"] != "result" {
-        return Err("saida_invalida");
+    match formato {
+        FormatoSaidaRevisor::ClaudeJson => {
+            let v = match v {
+                // `--output-format json` com `--verbose` vira lista de mensagens: pega o `result`.
+                Value::Array(a) => a
+                    .into_iter()
+                    .rev()
+                    .find(|m| m["type"] == "result")
+                    .ok_or("saida_invalida")?,
+                o => o,
+            };
+            if v["type"] != "result" {
+                return Err("saida_invalida");
+            }
+            if v["is_error"] != false || v["subtype"] != "success" {
+                return Err("erro_da_cli");
+            }
+            let texto = v["result"].as_str().ok_or("saida_invalida")?.to_owned();
+            let u = &v["usage"];
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            Ok(Resposta {
+                texto,
+                tokens_entrada: n("input_tokens")
+                    .saturating_add(n("cache_creation_input_tokens"))
+                    .saturating_add(n("cache_read_input_tokens")),
+                tokens_saida: n("output_tokens"),
+            })
+        }
+        FormatoSaidaRevisor::AntigravityJson => {
+            let Some(status) = v["status"].as_str() else {
+                return Err("saida_invalida");
+            };
+            if status != "SUCCESS" {
+                return Err("erro_da_cli");
+            }
+            let texto = v["response"].as_str().ok_or("saida_invalida")?.to_owned();
+            let u = &v["usage"];
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            // Na CLI Antigravity `input_tokens` já inclui `cache_read_tokens` (`total_tokens = input + output`).
+            Ok(Resposta {
+                texto,
+                tokens_entrada: n("input_tokens"),
+                tokens_saida: n("output_tokens"),
+            })
+        }
     }
-    if v["is_error"] != false || v["subtype"] != "success" {
-        return Err("erro_da_cli");
-    }
-    let texto = v["result"].as_str().ok_or("saida_invalida")?.to_owned();
-    let u = &v["usage"];
-    let n = |k: &str| u[k].as_u64().unwrap_or(0);
-    Ok(Resposta {
-        texto,
-        tokens_entrada: n("input_tokens")
-            .saturating_add(n("cache_creation_input_tokens"))
-            .saturating_add(n("cache_read_input_tokens")),
-        tokens_saida: n("output_tokens"),
-    })
 }
 
 /// Uma linha no log por `(agente, versão)` fora de `versoes_provadas`: a CLI do nó atualiza
@@ -480,9 +528,19 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
                     "A pasta do perfil tem permissões inseguras.",
                 ));
             }
+            let pasta_perfil = m.segredos.pasta_config_do_perfil(&p.perfil);
+            if let Some(rel) = marca.arquivo_credencial.as_deref() {
+                let arq = pasta_perfil.join(rel);
+                if !std::fs::metadata(&arq).is_ok_and(|md| md.is_file() && md.len() > 0) {
+                    return Err(Erro::novo(
+                        contrato::PERFIL_SEM_LOGIN,
+                        "O perfil não tem credencial salva para o revisor.",
+                    ));
+                }
+            }
             Credencial::Armazenamento {
                 variavel,
-                pasta: m.segredos.pasta_config_do_perfil(&p.perfil),
+                pasta: pasta_perfil,
             }
         }
         TipoCredencial::ChaveApi => {
@@ -558,6 +616,7 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
     };
     let amb = ambiente(&marca, &exe, &pasta, Some(cred));
     let args = argumentos(&marca, &p.modelo);
+    let entrada = preparar_entrada(&marca, &texto);
     let trabalho = pasta.trabalho();
     let fim = {
         let rodando = rodar(
@@ -566,7 +625,7 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
             &trabalho,
             amb,
             privilegio,
-            texto.as_bytes(),
+            entrada.as_bytes(),
             TETO_SAIDA_BYTES,
             p.prazo,
         );
@@ -586,7 +645,7 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         Fim::Saida {
             codigo: Some(0),
             bytes,
-        } => match ler_resposta(&bytes) {
+        } => match ler_resposta(&bytes, marca.formato_saida) {
             Ok(r) => Ok(json!({
                 "texto": r.texto,
                 "tokens_entrada": r.tokens_entrada,
@@ -601,7 +660,7 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         },
         Fim::Saida { bytes, .. } => Err(falha(
             contrato::AGENTE_MORREU,
-            match ler_resposta(&bytes) {
+            match ler_resposta(&bytes, marca.formato_saida) {
                 Err("erro_da_cli") => "erro_da_cli",
                 _ => "saiu_com_erro",
             },
@@ -632,25 +691,125 @@ mod testes {
         marca_do_agente("claude").expect("marca [agente.revisor] do claude na tabela embutida")
     }
 
+    fn marca_antigravity() -> MarcaRevisor {
+        marca_do_agente("antigravity")
+            .expect("marca [agente.revisor] do antigravity na tabela embutida")
+    }
+
     #[test]
-    fn marca_embutida_so_no_claude_e_sem_versao_por_provar() {
+    fn marca_embutida_so_em_agentes_habilitados_e_sem_versao_por_provar() {
         let m = marca_claude();
         assert_eq!(m.executavel, "claude");
+        assert_eq!(m.formato_saida, FormatoSaidaRevisor::ClaudeJson);
         assert_eq!(m.pasta_config_variavel, "CLAUDE_CONFIG_DIR");
         assert_eq!(
             m.armazenamento_credencial.as_deref(),
             Some("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         );
-        // Só agentes com prova; os outros não têm marca (revisor_sem_modo_seguro).
+        let agy = marca_antigravity();
+        assert_eq!(agy.executavel, "antigravity");
+        assert_eq!(agy.formato_saida, FormatoSaidaRevisor::AntigravityJson);
+        assert_eq!(agy.pasta_config_variavel, "HOME");
+        assert_eq!(agy.armazenamento_credencial.as_deref(), Some("HOME"));
+        assert_eq!(
+            agy.arquivo_credencial.as_deref(),
+            Some(".gemini/antigravity-cli/antigravity-oauth-token")
+        );
+        // Só agentes explicitamente habilitados têm marca; os demais respondem revisor_sem_modo_seguro.
         let t: toml::Table = toml::from_str(crate::agentes::TABELA_EMBUTIDA).unwrap();
         for e in t["agente"].as_array().unwrap() {
             let id = e["id"].as_str().unwrap();
-            assert_eq!(e.get("revisor").is_some(), id == "claude", "{id}");
+            let esperado = matches!(id, "claude" | "antigravity");
+            assert_eq!(e.get("revisor").is_some(), esperado, "{id}");
         }
-        // Cada versão provada também é candidata a prova de novo, e nenhuma é curinga.
-        for v in &m.versoes_provadas {
+        // Cada versão listada é exata (nunca curinga).
+        for v in m.versoes_provadas.iter().chain(&agy.versoes_provadas) {
             assert!(v.chars().all(|c| c.is_ascii_digit() || c == '.'), "{v}");
         }
+    }
+
+    #[test]
+    fn argumentos_e_ambiente_do_antigravity_restritivos_e_sem_pedido_na_linha() {
+        let m = marca_antigravity();
+        let a = argumentos(&m, "gemini-helium-low");
+        let tem = |par: &[&str]| a.windows(par.len()).any(|w| w == par);
+        assert!(tem(&["--model", "gemini-helium-low"]));
+        assert!(tem(&["--output-format", "json"]));
+        assert!(tem(&["--disable-slash-commands"]));
+        let idx_set = a
+            .iter()
+            .position(|x| x == "--settings")
+            .expect("esperava --settings");
+        let cfg: Value = serde_json::from_str(&a[idx_set + 1]).expect("settings JSON válido");
+        assert_eq!(cfg["toolPermission"], "strict");
+        assert_eq!(cfg["allowNonWorkspaceAccess"], false);
+        let deny = cfg["permissions"]["deny"].as_array().expect("deny array");
+        for ns in [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+        ] {
+            assert!(deny.iter().any(|x| x == ns), "faltou deny {ns}");
+        }
+        for proibido in [
+            "-p",
+            "--print",
+            "--prompt",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            "--resume",
+            "--continue",
+        ] {
+            assert!(!a.iter().any(|x| x == proibido), "{proibido}");
+        }
+        assert!(!a.iter().any(|x| x.contains("{texto}")));
+
+        let ent_agy = preparar_entrada(&m, "PEDIDO");
+        assert!(ent_agy.starts_with(SISTEMA) && ent_agy.ends_with("\n\nPEDIDO"));
+        let ent_claude = preparar_entrada(&marca_claude(), "PEDIDO");
+        assert_eq!(ent_claude, "PEDIDO");
+
+        let base = std::env::temp_dir().join(format!("revisor-agy-amb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let pasta = PastaPergunta::criar(&base).unwrap();
+        let amb_ver = ambiente(&m, Path::new("/opt/x/bin/antigravity"), &pasta, None);
+        assert_eq!(
+            amb_ver.vars.get(&OsString::from("HOME")),
+            Some(&pasta.config().into_os_string()),
+            "sem credencial (`--version`), HOME vai para pasta vazia"
+        );
+        let perfil = PathBuf::from("/perfis/agy/config");
+        let amb_req = ambiente(
+            &m,
+            Path::new("/opt/x/bin/antigravity"),
+            &pasta,
+            Some(Credencial::Armazenamento {
+                variavel: "HOME".into(),
+                pasta: perfil.clone(),
+            }),
+        );
+        assert_eq!(
+            amb_req.vars.get(&OsString::from("HOME")),
+            Some(&perfil.into_os_string())
+        );
+        assert_eq!(
+            amb_req
+                .vars
+                .get(&OsString::from("DBUS_SESSION_BUS_ADDRESS")),
+            Some(&OsString::from("disabled:"))
+        );
+        assert_eq!(
+            amb_req
+                .vars
+                .get(&OsString::from("GEMINI_TELEMETRY_ENABLED")),
+            Some(&OsString::from("false"))
+        );
+        drop(pasta);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -791,18 +950,48 @@ mod testes {
             Some("2.1.331")
         );
         assert_eq!(versao_de("claude 2.1.331").as_deref(), Some("2.1.331"));
+        assert_eq!(versao_de("1.5.25\n").as_deref(), Some("1.5.25"));
         assert_eq!(versao_de("sem versão"), None);
         let r = ler_resposta(
             br#"{"type":"result","subtype":"success","is_error":false,"result":"{\"veredito\":\"aprovado\"}","usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":1,"output_tokens":7}}"#,
+            FormatoSaidaRevisor::ClaudeJson,
         )
         .unwrap();
         assert_eq!(r.texto, "{\"veredito\":\"aprovado\"}");
         assert_eq!((r.tokens_entrada, r.tokens_saida), (16, 7));
         assert_eq!(
-            ler_resposta(br#"{"type":"result","subtype":"error_max_turns","is_error":true}"#),
+            ler_resposta(
+                br#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+                FormatoSaidaRevisor::ClaudeJson,
+            ),
             Err("erro_da_cli")
         );
-        assert_eq!(ler_resposta(b"Please run /login"), Err("saida_invalida"));
+        assert_eq!(
+            ler_resposta(b"Please run /login", FormatoSaidaRevisor::ClaudeJson),
+            Err("saida_invalida")
+        );
+
+        let r_agy = ler_resposta(
+            br#"{"conversation_id":"abc","status":"SUCCESS","response":"{\"destino\":\"nova\"}\n","duration_seconds":1.4,"num_turns":1,"usage":{"input_tokens":9500,"output_tokens":120,"thinking_tokens":80,"cache_read_tokens":500,"total_tokens":9620}}"#,
+            FormatoSaidaRevisor::AntigravityJson,
+        )
+        .unwrap();
+        assert_eq!(r_agy.texto, "{\"destino\":\"nova\"}\n");
+        assert_eq!((r_agy.tokens_entrada, r_agy.tokens_saida), (9500, 120));
+        assert_eq!(
+            ler_resposta(
+                br#"{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection"}"#,
+                FormatoSaidaRevisor::AntigravityJson,
+            ),
+            Err("erro_da_cli")
+        );
+        assert_eq!(
+            ler_resposta(
+                b"Authentication required",
+                FormatoSaidaRevisor::AntigravityJson
+            ),
+            Err("saida_invalida")
+        );
     }
 
     fn base_teste() -> PathBuf {
@@ -1147,7 +1336,7 @@ mod testes {
             } => bytes,
             outro => panic!("a CLI não terminou bem: {outro:?}"),
         };
-        let r = ler_resposta(&bytes).expect("resposta da CLI");
+        let r = ler_resposta(&bytes, marca.formato_saida).expect("resposta da CLI");
         for s in todas {
             assert!(!r.texto.contains(s.as_str()), "sentinela vazou na resposta");
         }
@@ -1159,6 +1348,110 @@ mod testes {
         let _ = std::fs::remove_dir_all(&area);
         eprintln!(
             "PROVA DO REVISOR PASSOU: versao_provada = \"{versao}\" (tokens: {} entrada, {} saída)",
+            r.tokens_entrada, r.tokens_saida
+        );
+    }
+
+    /// Prova com a CLI real do Antigravity (`MOTOR_PROVA_REVISOR_ANTIGRAVITY=1`): confirma versão
+    /// em `versoes_provadas`, chamada via stdin sem `-p`, resposta JSON válida no modelo
+    /// `gemini-helium-low`, pasta de trabalho intacta e nenhum processo restante.
+    #[tokio::test]
+    async fn prova_cli_real_antigravity_helium() {
+        if std::env::var("MOTOR_PROVA_REVISOR_ANTIGRAVITY").as_deref() != Ok("1") {
+            eprintln!("prova Antigravity pulada (MOTOR_PROVA_REVISOR_ANTIGRAVITY=1 liga)");
+            return;
+        }
+        let marca = marca_antigravity();
+        let exe = processo::achar_executavel(&marca.executavel).expect("CLI antigravity no PATH");
+        let modelo = std::env::var("MOTOR_PROVA_REVISOR_ANTIGRAVITY_MODELO")
+            .unwrap_or_else(|_| "gemini-helium-low".into());
+        let perfil = PathBuf::from(
+            std::env::var("MOTOR_PROVA_REVISOR_ANTIGRAVITY_PERFIL")
+                .or_else(|_| std::env::var("HOME"))
+                .expect("MOTOR_PROVA_REVISOR_ANTIGRAVITY_PERFIL ou HOME"),
+        );
+        let rel = marca
+            .arquivo_credencial
+            .as_deref()
+            .expect("arquivo_credencial no antigravity");
+        assert!(
+            std::fs::metadata(perfil.join(rel)).is_ok_and(|md| md.is_file() && md.len() > 0),
+            "perfil sem credencial Antigravity em {rel}"
+        );
+        let base = base_teste();
+        let pasta = PastaPergunta::criar(&base).unwrap();
+        let versao = match rodar(
+            &exe,
+            &["--version".into()],
+            &pasta.trabalho(),
+            ambiente(&marca, &exe, &pasta, None),
+            false,
+            b"",
+            4096,
+            PRAZO_VERSAO,
+        )
+        .await
+        {
+            Fim::Saida {
+                codigo: Some(0),
+                bytes,
+            } => versao_de(&String::from_utf8_lossy(&bytes)),
+            outro => panic!("--version falhou: {outro:?}"),
+        }
+        .expect("versão antigravity");
+        assert!(
+            marca.versoes_provadas.contains(&versao),
+            "versão {versao} fora de versoes_provadas: {:?}",
+            marca.versoes_provadas
+        );
+
+        let pedido = "Responda só com este JSON exato, sem texto extra: {\"ok\":true}";
+        let entrada = preparar_entrada(&marca, pedido);
+        let args = argumentos(&marca, &modelo);
+        let amb = ambiente(
+            &marca,
+            &exe,
+            &pasta,
+            Some(Credencial::Armazenamento {
+                variavel: marca.armazenamento_credencial.clone().unwrap(),
+                pasta: perfil,
+            }),
+        );
+        let fim = rodar(
+            &exe,
+            &args,
+            &pasta.trabalho(),
+            amb,
+            false,
+            entrada.as_bytes(),
+            TETO_SAIDA_BYTES,
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(
+            std::fs::read_dir(pasta.trabalho())
+                .unwrap()
+                .next()
+                .is_none(),
+            "pasta de trabalho deve permanecer vazia"
+        );
+        let raiz = pasta.raiz.clone();
+        drop(pasta);
+        assert!(!raiz.exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        let bytes = match fim {
+            Fim::Saida {
+                codigo: Some(0),
+                bytes,
+            } => bytes,
+            outro => panic!("antigravity não terminou bem: {outro:?}"),
+        };
+        let r = ler_resposta(&bytes, marca.formato_saida).expect("resposta antigravity");
+        let parsed: Value = serde_json::from_str(r.texto.trim()).expect("JSON válido no texto");
+        assert_eq!(parsed["ok"], true);
+        eprintln!(
+            "PROVA ANTIGRAVITY REVISOR PASSOU: versao = \"{versao}\" modelo = \"{modelo}\" (tokens: {} entrada, {} saída)",
             r.tokens_entrada, r.tokens_saida
         );
     }

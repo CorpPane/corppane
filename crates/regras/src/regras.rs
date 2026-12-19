@@ -1041,8 +1041,8 @@ impl ServicoRegras {
         };
 
         sqlx::query(
-            "INSERT INTO pessoas (email, nome, usuario, uid, criado_em, visto_em) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO pessoas (email, nome, usuario, uid, modelo, criado_em, visto_em) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?) \
              ON CONFLICT(email) DO UPDATE SET \
                nome = CASE WHEN ? = 'tela' THEN excluded.nome ELSE pessoas.nome END, \
                usuario = COALESCE(excluded.usuario, pessoas.usuario), \
@@ -1051,6 +1051,7 @@ impl ServicoRegras {
         .bind(&email)
         .bind(&nome)
         .bind(&usuario)
+        .bind(MODELO_ROTEADOR_PADRAO)
         .bind(t)
         .bind(t)
         .bind(&p.via)
@@ -5532,7 +5533,7 @@ impl ServicoRegras {
             let rec_rows = sqlx::query(
                 "SELECT id FROM itens \
                  WHERE email = ? AND estado = 'decidido' AND decidido_em >= ? \
-                 ORDER BY id ASC LIMIT 20",
+                 ORDER BY CASE WHEN origem != 'rotina' THEN 0 ELSE 1 END ASC, id ASC LIMIT 20",
             )
             .bind(&pes.email)
             .bind(t - RECENTE_MS)
@@ -5545,7 +5546,7 @@ impl ServicoRegras {
                  INNER JOIN conversas c ON i.conversa_id = c.id \
                  WHERE i.email = ? AND i.estado = 'decidido' AND i.decidido_em >= ? \
                    AND c.estado = 'arquivada' AND c.sessao IS NULL \
-                 ORDER BY i.id ASC LIMIT 10",
+                 ORDER BY CASE WHEN i.origem != 'rotina' THEN 0 ELSE 1 END ASC, i.id ASC LIMIT 10",
             )
             .bind(&pes.email)
             .bind(t - REABRIR_MS)

@@ -1002,6 +1002,36 @@ log_cli_pasta = ".gemini/antigravity-cli/log"
 [agente.config_imposta]
 remota_possivel = true
 
+[agente.revisor]
+# Roteador da Caixa / `revisor.perguntar` com Antigravity CLI 1.5.25 (decisão #102380):
+# permite rodar modelos rápidos da família Helium (`gemini-helium-low`) sem criar método novo.
+# A revisão de plugins (Plugins §1.13, `MotorRevisorNo::modelo_do_revisor`) continua restrita
+# ao Claude porque a CLI 1.5.25 não tem `--tools ""` e mantém `search_web` acessível mesmo em
+# `strict`.
+executavel = "antigravity"
+versoes_provadas = ["1.5.25"]
+versao_candidata = "1.5.25"
+formato_saida = "antigravity_json"
+# Sem `-p`: o pedido vai exclusivamente pela entrada padrão (nunca na linha de comando).
+argumentos = [
+  "--model", "{modelo}",
+  "--output-format", "json",
+  "--disable-slash-commands",
+  "--settings", '{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}',
+]
+# M12-01: o token OAuth fica em `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` dentro da
+# pasta do perfil; conferir o arquivo antes de subir a CLI evita travar esperando login interativo.
+pasta_config_variavel = "HOME"
+armazenamento_credencial = "HOME"
+arquivo_credencial = ".gemini/antigravity-cli/antigravity-oauth-token"
+
+[agente.revisor.fixar]
+DBUS_SESSION_BUS_ADDRESS = "disabled:"
+GEMINI_CLI_DISABLE_AUTO_UPDATE = "1"
+GEMINI_TELEMETRY_ENABLED = "false"
+DISABLE_AUTOUPDATER = "1"
+NO_UPDATE_NOTIFIER = "1"
+
 [agente.modos]
 # M12-02 (01/12/2026): em default limpo, write_file na pasta de trabalho roda sem session/request_permission
 # (apenas run_command pergunta). Classificado fail-closed fora de pergunta_sempre (C12-20).
