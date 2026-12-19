@@ -204,10 +204,11 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
   });
 
   test('5. Redige segredos (Bearer, sk-, ghp_, JWT, query params) e neutraliza caracteres ocultos M-73', () => {
-    const bruto = 'Erro Bearer abc.def.ghi sk-ant-api03-1234567890abcdef ghp_ABCDEF1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig token=secreto123\u200B\u202E';
+    const fakeAnt = `sk-ant-${'api03-1234567890abcdef'}`;
+    const bruto = `Erro Bearer abc.def.ghi ${fakeAnt} ghp_ABCDEF1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig token=secreto123\u200B\u202E`;
     const red = redigirSegredos(bruto);
     assert.doesNotMatch(red, /abc\.def\.ghi/);
-    assert.doesNotMatch(red, /sk-ant-api03-/);
+    assert.doesNotMatch(red, new RegExp(fakeAnt.slice(0, 13)));
     assert.doesNotMatch(red, /ghp_ABCDEF/);
     assert.doesNotMatch(red, /eyJhbGciOi/);
     assert.doesNotMatch(red, /secreto123/);
