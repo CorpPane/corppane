@@ -135,6 +135,8 @@ struct PonteSync {
     handle: tokio::runtime::Handle,
     parar: Mutex<Option<mpsc::Sender<()>>>,
     fio: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Quantas vezes código síncrono atravessou a ponte ([`Banco::travessias_da_ponte`]).
+    travessias: std::sync::atomic::AtomicU64,
 }
 
 impl PonteSync {
@@ -167,6 +169,7 @@ impl PonteSync {
                 handle,
                 parar: Mutex::new(Some(parar_tx)),
                 fio: Mutex::new(Some(fio)),
+                travessias: std::sync::atomic::AtomicU64::new(0),
             })),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(format!("inicialização do fio SQLite: {e}")),
@@ -184,6 +187,8 @@ impl PonteSync {
         R: Send,
         F: FnOnce(&tokio::runtime::Handle) -> Res<R> + Send,
     {
+        self.travessias
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(cur) = tokio::runtime::Handle::try_current() {
             if matches!(
                 cur.runtime_flavor(),
@@ -1449,6 +1454,16 @@ impl Banco {
 
     pub fn pool_eventos(&self) -> &SqlitePool {
         &self.conjunto.eventos.pool
+    }
+
+    /// Quantas leituras e gravações síncronas já atravessaram a ponte para o runtime do banco
+    /// desde a abertura. Cada travessia segura o fio de quem chama (`block_in_place` numa
+    /// tarefa assíncrona), então rota quente tem de manter este número fixo por pedido, sem
+    /// crescer com o tamanho da resposta: é o que os testes de regressão conferem.
+    pub fn travessias_da_ponte(&self) -> u64 {
+        self.ponte
+            .travessias
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Executa um futuro assíncrono no runtime dedicado do banco sem abrir transação exclusiva.

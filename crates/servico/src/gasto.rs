@@ -25,9 +25,10 @@ use sqlx::{Row, SqlitePool};
 
 use crate::Publico;
 use crate::Srv;
-use crate::banco::{NOS, SESSOES};
+use crate::banco::SESSOES;
 use crate::canal::No;
 use crate::equipe::{MAX_ANCESTRAIS, MAX_PROFUNDIDADE};
+use crate::sessoes_lote::FonteSessoes;
 
 pub const VERSAO_GASTO_ESTADO: u8 = 1;
 pub const CAMPO_GASTO_ESTADO: &str = "gasto_estado";
@@ -1208,8 +1209,8 @@ fn recomputar_com_tabela(s: &Value, tabela: &TabelaPrecos) -> EstadoGastoSessao 
 
 // ------------------------------------------------------------ projeção de sessões (S-22 / S-23 / C-B2)
 
-fn pode_usar_no_pessoa(
-    srv: &Srv,
+fn pode_usar_no_pessoa<F: FonteSessoes + ?Sized>(
+    fonte: &F,
     pessoa: &str,
     no: &str,
     cache: &mut HashMap<String, bool>,
@@ -1217,18 +1218,14 @@ fn pode_usar_no_pessoa(
     if let Some(&ok) = cache.get(no) {
         return ok;
     }
-    let ok = srv
-        .banco
-        .ler::<No>(NOS, no)
-        .ok()
-        .flatten()
-        .is_some_and(|n| n.dono == pessoa || n.autorizados.iter().any(|p| p == pessoa));
+    let ok = fonte.pode_usar_no(pessoa, no);
     cache.insert(no.to_owned(), ok);
     ok
 }
 
-fn sessao_visivel_para(
+fn sessao_visivel_para<F: FonteSessoes + ?Sized>(
     srv: &Srv,
+    fonte: &F,
     pessoa: &str,
     s: &Value,
     nos_cache: &mut HashMap<String, bool>,
@@ -1238,7 +1235,7 @@ fn sessao_visivel_para(
     }
     let no_ok = s["no"]
         .as_str()
-        .is_some_and(|n| pode_usar_no_pessoa(srv, pessoa, n, nos_cache));
+        .is_some_and(|n| pode_usar_no_pessoa(fonte, pessoa, n, nos_cache));
     if !no_ok {
         return false;
     }
@@ -1251,8 +1248,9 @@ fn sessao_visivel_para(
     }
 }
 
-fn coletar_descendentes_visiveis(
+fn coletar_descendentes_visiveis<F: FonteSessoes + ?Sized>(
     srv: &Srv,
+    fonte: &F,
     pessoa: &str,
     raiz_id: &str,
     nos_cache: &mut HashMap<String, bool>,
@@ -1262,7 +1260,7 @@ fn coletar_descendentes_visiveis(
     let mut visitados: HashSet<String> = HashSet::new();
     visitados.insert(raiz_id.to_owned());
 
-    for fid in srv.banco.filhas_de(raiz_id).unwrap_or_default() {
+    for fid in fonte.filhas_de(raiz_id) {
         fila.push_back((fid, 1));
     }
 
@@ -1270,15 +1268,15 @@ fn coletar_descendentes_visiveis(
         if prof > MAX_PROFUNDIDADE || !visitados.insert(fid.clone()) {
             continue;
         }
-        let Ok(Some(f)) = srv.banco.ler::<Value>(SESSOES, &fid) else {
+        let Some(f) = fonte.sessao(&fid) else {
             continue;
         };
-        if !sessao_visivel_para(srv, pessoa, &f, nos_cache) {
+        if !sessao_visivel_para(srv, fonte, pessoa, &f, nos_cache) {
             continue;
         }
         saida.push((fid.clone(), f));
         if prof < MAX_PROFUNDIDADE {
-            for neta in srv.banco.filhas_de(&fid).unwrap_or_default() {
+            for neta in fonte.filhas_de(&fid) {
                 fila.push_back((neta, prof + 1));
             }
         }
@@ -1368,8 +1366,23 @@ pub fn projetar_sessao_lista(
     sessao_id: &str,
     tabela: &TabelaPrecos,
 ) -> GastoSessaoLista {
+    projetar_sessao_lista_de(srv, srv, pessoa, sessao_id, tabela, || {
+        crate::gasto_semanal::base_guardada(srv)
+    })
+}
+
+/// [`projetar_sessao_lista`] com a sessão, as filhas e o acesso ao nó lidos de `fonte` (o banco
+/// ou o retrato em lote da lista) e a base semanal dada por `semanal` (lida uma vez por lista).
+pub(crate) fn projetar_sessao_lista_de<F: FonteSessoes + ?Sized>(
+    srv: &Srv,
+    fonte: &F,
+    pessoa: &str,
+    sessao_id: &str,
+    tabela: &TabelaPrecos,
+    semanal: impl FnOnce() -> Option<crate::gasto_semanal::Semanal20x>,
+) -> GastoSessaoLista {
     let mut nos_cache = HashMap::new();
-    let Ok(Some(raiz)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
+    let Some(raiz) = fonte.sessao(sessao_id) else {
         let zero = AcumuladorParcial::default();
         return GastoSessaoLista {
             proprio: GastoNumeros::de_acumulador(&zero, None),
@@ -1378,7 +1391,7 @@ pub fn projetar_sessao_lista(
             semanal_20x: None,
         };
     };
-    if !sessao_visivel_para(srv, pessoa, &raiz, &mut nos_cache) {
+    if !sessao_visivel_para(srv, fonte, pessoa, &raiz, &mut nos_cache) {
         let zero = AcumuladorParcial::default();
         return GastoSessaoLista {
             proprio: GastoNumeros::de_acumulador(&zero, None),
@@ -1389,7 +1402,7 @@ pub fn projetar_sessao_lista(
     }
     let st_raiz = recomputar_com_tabela(&raiz, tabela);
     let mut total = st_raiz.acum.clone();
-    let desc = coletar_descendentes_visiveis(srv, pessoa, sessao_id, &mut nos_cache);
+    let desc = coletar_descendentes_visiveis(srv, fonte, pessoa, sessao_id, &mut nos_cache);
     let mut filhas_com_uso = 0usize;
     for (_, f) in &desc {
         let st_f = recomputar_com_tabela(f, tabela);
@@ -1403,7 +1416,7 @@ pub fn projetar_sessao_lista(
         proprio: GastoNumeros::de_acumulador(&st_raiz.acum, None),
         total: GastoNumeros::de_acumulador(&total, Some(sessoes_tot)),
         delegados_sessoes: filhas_com_uso.max(desc.len()),
-        semanal_20x: crate::gasto_semanal::base_guardada(srv),
+        semanal_20x: semanal(),
     }
 }
 
@@ -1428,7 +1441,7 @@ pub fn projetar_sessao_detalhe(
             semanal_20x: None,
         };
     };
-    if !sessao_visivel_para(srv, pessoa, &raiz, &mut nos_cache) {
+    if !sessao_visivel_para(srv, srv, pessoa, &raiz, &mut nos_cache) {
         let zero = AcumuladorParcial::default();
         return GastoSessaoDetalhe {
             proprio: GastoNumeros::de_acumulador(&zero, None),
@@ -1446,7 +1459,7 @@ pub fn projetar_sessao_detalhe(
     let mut total = st_raiz.acum.clone();
     let mut modelos: BTreeMap<String, AcumuladorModelo> = st_raiz.por_modelo.clone();
     let mut filhas = Vec::new();
-    let desc = coletar_descendentes_visiveis(srv, pessoa, sessao_id, &mut nos_cache);
+    let desc = coletar_descendentes_visiveis(srv, srv, pessoa, sessao_id, &mut nos_cache);
     for (fid, f) in &desc {
         let st_f = recomputar_com_tabela(f, tabela);
         total.somar(&st_f.acum);

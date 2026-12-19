@@ -2841,6 +2841,67 @@ async fn abrir_sessao_com_impl(
     Ok(resposta)
 }
 
+/// Os filtros de `GET /v1/sessoes` já resolvidos: a área (autorizada para o ator), o nó, o
+/// agente, a pasta e os estados. Serve à rota do Caderno 1 e à lista de `/api/v1/sessoes`.
+pub(crate) struct FiltroSessoes {
+    area: Option<String>,
+    no: Option<String>,
+    agente: Option<String>,
+    pasta: Option<String>,
+    estados: Option<Vec<String>>,
+}
+
+impl FiltroSessoes {
+    /// Lê os filtros da consulta (`area`, `no`, `agente`, `pasta`, `estados`). Com `area`, a
+    /// pessoa tem de poder ver a área (a recusa sai como erro da rota).
+    pub(crate) async fn da_consulta(
+        srv: &Srv,
+        a: &Ator,
+        q: &[(String, String)],
+    ) -> Result<Self, ErroApi> {
+        let area: Option<String> = match param(q, "area").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(aid) => {
+                if let Some(n) = srv.nucleo() {
+                    let (reg, _) = n.areas_srv.autorizar(a, aid).await?;
+                    Some(reg.id)
+                } else {
+                    Some(aid.to_owned())
+                }
+            }
+            None => None,
+        };
+        Ok(Self {
+            area,
+            no: param(q, "no").map(str::to_owned),
+            agente: param(q, "agente").map(str::to_owned),
+            pasta: param(q, "pasta").map(str::to_owned),
+            estados: param(q, "estados").map(|e| e.split(',').map(str::to_owned).collect()),
+        })
+    }
+
+    /// A sessão é do ator (S-23) e passa em todos os filtros.
+    pub(crate) fn aceita(&self, srv: &Srv, a: &Ator, s: &Value) -> bool {
+        if s["dono_sessao"].as_str() != Some(a.pessoa.as_str()) {
+            return false;
+        }
+        // C-B3: com `?area=`, a área derivada da sessão (sem rótulo: raiz pela pasta ou a
+        // padrão, em vez de sumir); sem ela (C-B2), só sessões de áreas que a pessoa vê.
+        let na_area = match &self.area {
+            Some(aid) => sessao_na_area(srv, s, aid),
+            None => sessao_visivel(srv, a, s),
+        };
+        na_area
+            && self.no.as_deref().is_none_or(|n| s["no"] == n)
+            && self.agente.as_deref().is_none_or(|n| s["agente"] == n)
+            && self.pasta.as_deref().is_none_or(|n| s["pasta"] == n)
+            && self.estados.as_ref().is_none_or(|l| {
+                s["estado"]
+                    .as_str()
+                    .is_some_and(|e| l.iter().any(|x| x == e))
+            })
+    }
+}
+
 pub(crate) async fn listar_sessoes(
     State(srv): State<Arc<Srv>>,
     _c: HeaderMap,
@@ -2849,19 +2910,7 @@ pub(crate) async fn listar_sessoes(
 ) -> R {
     let a = ident.ator()?;
     let q = consulta(&uri);
-    let filtro_area: Option<String> =
-        match param(&q, "area").map(str::trim).filter(|s| !s.is_empty()) {
-            Some(aid) => {
-                if let Some(n) = srv.nucleo() {
-                    let (reg, _) = n.areas_srv.autorizar(&a, aid).await?;
-                    Some(reg.id)
-                } else {
-                    Some(aid.to_owned())
-                }
-            }
-            None => None,
-        };
-    let estados: Option<Vec<&str>> = param(&q, "estados").map(|e| e.split(',').collect());
+    let filtro = FiltroSessoes::da_consulta(&srv, &a, &q).await?;
     let todas: Vec<(String, Value)> = srv
         .banco
         .listar(SESSOES)
@@ -2869,21 +2918,7 @@ pub(crate) async fn listar_sessoes(
     let lista: Vec<Value> = todas
         .into_iter()
         .map(|(_, s)| s)
-        .filter(|s| s["dono_sessao"].as_str() == Some(a.pessoa.as_str()))
-        // C-B3: com `?area=`, a área derivada da sessão (sem rótulo: raiz pela pasta ou a
-        // padrão, em vez de sumir); sem ela (C-B2), só sessões de áreas que a pessoa vê.
-        .filter(|s| match &filtro_area {
-            Some(aid) => sessao_na_area(&srv, s, aid),
-            None => sessao_visivel(&srv, &a, s),
-        })
-        .filter(|s| param(&q, "no").is_none_or(|n| s["no"] == n))
-        .filter(|s| param(&q, "agente").is_none_or(|n| s["agente"] == n))
-        .filter(|s| param(&q, "pasta").is_none_or(|n| s["pasta"] == n))
-        .filter(|s| {
-            estados
-                .as_ref()
-                .is_none_or(|l| s["estado"].as_str().is_some_and(|e| l.contains(&e)))
-        })
+        .filter(|s| filtro.aceita(&srv, &a, s))
         .map(|mut s| {
             normalizar_modo_sessao(&mut s);
             s
@@ -4648,7 +4683,7 @@ fn gravar_modo_rebaixado(s: &mut Value, rebaixado: Option<&Value>) {
     }
 }
 
-fn normalizar_modo_sessao(s: &mut Value) {
+pub(crate) fn normalizar_modo_sessao(s: &mut Value) {
     let agente = s["agente"].as_str().unwrap_or_default().to_owned();
     if let Some(m) = s.get_mut("modo") {
         crate::nucleo::despachante::normalizar_modo_valor(m, &agente);
