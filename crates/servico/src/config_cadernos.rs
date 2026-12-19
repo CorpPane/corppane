@@ -54,7 +54,7 @@ impl ConfigCadernoMcp {
         {
             Ok(())
         } else {
-            Err("catalogo: use \"completo\" ou \"indice\".".to_owned())
+            Err("catalogo: use \"completo\", \"indice\" ou \"compacto\".".to_owned())
         }
     }
 

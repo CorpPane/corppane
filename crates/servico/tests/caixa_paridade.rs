@@ -1254,7 +1254,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
 
     // 4. JEV é sempre a 1ª camada (M9); quando JEV fica indeciso/teto/erro, cai na escada
     //    `PortaRoteadorLlm` começando pelo modelo configurado (`codex/gpt-5.4` + `high`), e se
-    //    este responder `Adiado`, segue para a reserva (`opus`).
+    //    este responder `Adiado`, segue para a reserva (`antigravity/gemini-helium-low`, depois `opus`).
     let chamadas_jev_antes = jev.total_chamadas();
     jev.definir(|_st, _q| Err(Recusa::nova(502, "JEV temporariamente fora do ar")));
     llm.definir(|ped| {
@@ -1266,7 +1266,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
                     "destino": "nova",
                     "area": "so-infra/dev-infra",
                     "titulo": "Decidido pela escada reserva",
-                    "motivo": "Codex adiado, opus assumiu",
+                    "motivo": "Codex adiado, helium assumiu",
                     "funcionarioSlug": "dev-infra",
                     "especialidade": "arquitetura"
                 }
@@ -1302,10 +1302,10 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
     assert_eq!(
         llm.total(),
         2,
-        "esperava 2 degraus da escada (codex -> opus)"
+        "esperava 2 degraus da escada (codex -> antigravity/gemini-helium-low)"
     );
     let ped_llm = llm.ultimo_pedido().unwrap();
-    assert_eq!(ped_llm.modelo, "opus");
+    assert_eq!(ped_llm.modelo, "antigravity/gemini-helium-low");
     assert_eq!(ped_llm.esforco, "high");
     let (dec4, conv4_opt, motivo4): (String, Option<i64>, String) =
         sqlx::query_as("SELECT estado, conversa_id, motivo FROM itens WHERE id = ?1")
@@ -1315,7 +1315,7 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
             .unwrap();
     assert_eq!(dec4, "decidido");
     // Sem envelope com `quem` (o falso responde como a CLI), o motivo leva o modelo do degrau.
-    assert_eq!(motivo4, "opus: Codex adiado, opus assumiu");
+    assert_eq!(motivo4, "gemini-helium-low: Codex adiado, helium assumiu");
     let conv4 = conv4_opt.expect("conversa criada para item4");
 
     // B12 (achado 12 da R1): "Rotear de novo" só vale para item sem destino (`erro` ou
@@ -1436,8 +1436,8 @@ async fn t03_roteador_jev_llm_fallback_considerar_abertas_e_slug_fixo() {
     assert_eq!(rel5.caixa_roteados, 1, "erros={:?}", rel5.erros);
     assert_eq!(
         llm.total(),
-        total_antes5 + 2,
-        "os dois degraus (codex, opus) são tentados antes de desistir"
+        total_antes5 + 3,
+        "os três degraus (codex, antigravity/gemini-helium-low, opus) são tentados antes de desistir"
     );
     let (st5, cid5, motivo5, area5): (String, Option<i64>, String, String) =
         sqlx::query_as("SELECT estado, conversa_id, motivo, area FROM itens WHERE id = ?1")
@@ -2625,7 +2625,10 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         2,
         "erro de vez no 1º degrau desce para a reserva"
     );
-    assert_eq!(llm.ultimo_pedido().unwrap().modelo, "opus");
+    assert_eq!(
+        llm.ultimo_pedido().unwrap().modelo,
+        "antigravity/gemini-helium-low"
+    );
     assert_eq!(estado_do_item(pool, item1).await, "decidido");
 
     llm.definir(|ped| {
@@ -2668,7 +2671,11 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         let rel = executar_passo_com_entrega(&pilha.nucleo, t, None).await;
         assert_eq!(rel.caixa_erros, 0, "{texto}: erros={:?}", rel.erros);
         assert_eq!(rel.caixa_roteados, 1, "{texto}: erros={:?}", rel.erros);
-        assert_eq!(llm.total(), total_antes + 2, "{texto}: os dois degraus");
+        assert_eq!(
+            llm.total(),
+            total_antes + 3,
+            "{texto}: os três degraus (codex, helium, opus)"
+        );
         let (estado, motivo, cid): (String, String, Option<i64>) =
             sqlx::query_as("SELECT estado, motivo, conversa_id FROM itens WHERE id = ?1")
                 .bind(item)
@@ -2688,7 +2695,7 @@ async fn t08_escada_desce_e_sem_modelo_vira_conversa_nova() {
         convs.push(cid);
         // Não volta para a fila: o passo seguinte não chama a escada de novo.
         let _ = executar_passo_com_entrega(&pilha.nucleo, t + 61_000, None).await;
-        assert_eq!(llm.total(), total_antes + 2, "{texto}: não tenta de novo");
+        assert_eq!(llm.total(), total_antes + 3, "{texto}: não tenta de novo");
     }
 
     // Baixo 8: pendente de e-mail sem linha em `pessoas` vai para `erro` com registro.
@@ -2754,6 +2761,7 @@ async fn t09_orcamento_do_roteamento_corta_o_passo_e_faz_rodizio() {
     pilha
         .nucleo
         .definir_orcamento_roteamento_caixa(Duration::from_millis(100));
+    pilha.nucleo.definir_max_paralelo_roteamento_caixa(1);
 
     let ana1 = criar_item(pilha.porta, TOK_ANA, "Primeiro pedido da Ana").await;
     let ana2 = criar_item(pilha.porta, TOK_ANA, "Segundo pedido da Ana").await;
@@ -3204,4 +3212,577 @@ async fn t07_descartar_item_erro_caixa_e_trava_somente_leitura() {
     assert_eq!(r_ok.status, 200, "resp: {:?}", r_ok.json());
     assert_eq!(r_ok.json()["ok"], true);
     assert_eq!(estado_do_item(pool, item_err).await, "cancelado");
+}
+
+#[tokio::test]
+async fn t14_prioridade_manual_na_frente_de_rotina_no_roteamento_e_entrega() {
+    let lento = Arc::new(RoteadorLlmLento {
+        espera: Duration::from_millis(250),
+        chamadas: AtomicUsize::new(0),
+    });
+    let llm_dyn: Arc<dyn PortaRoteadorLlm> = lento.clone();
+    let entregador = EntregadorCaixaMock::padrao();
+    let pilha = subir_com(None, Some(llm_dyn), Some(entregador.clone())).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    semear_funcionario(
+        pool,
+        "so-infra",
+        "dev-infra",
+        "Dev Infra",
+        "Infra",
+        "arquitetura",
+    )
+    .await;
+    pilha
+        .nucleo
+        .definir_orcamento_roteamento_caixa(Duration::from_millis(80));
+    pilha.nucleo.definir_max_paralelo_roteamento_caixa(1);
+
+    // Semeia 2 itens de rotina MAIS ANTIGOS do que o pedido manual.
+    let rot1: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, origem, autoridade, criado_em) \
+         VALUES (?1, 'Rotina antiga 1', 'trabalho', 'pendente', 'rotina', 'app', ?2) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora - 60_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let rot2: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, origem, autoridade, criado_em) \
+         VALUES (?1, 'Rotina antiga 2', 'trabalho', 'pendente', 'rotina', 'app', ?2) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora - 30_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let manual = criar_item(pilha.porta, TOK_ANA, "Pedido manual urgente da Ana").await;
+
+    // Passo 1 (orçamento curto, 1 item): o pedido manual passa na frente das rotinas mais antigas.
+    let rel1 = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+    assert!(rel1.caixa_roteamento_cortado, "erros={:?}", rel1.erros);
+    assert_eq!(rel1.caixa_roteados, 1, "erros={:?}", rel1.erros);
+    assert_eq!(estado_do_item(pool, manual).await, "entregue");
+    assert_eq!(estado_do_item(pool, rot1).await, "pendente");
+    assert_eq!(estado_do_item(pool, rot2).await, "pendente");
+
+    // Também na `fila_do_servidor` (entrega), manual decidido mais novo sai antes de rotina antiga.
+    let conv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area, area_trabalho, estado, orquestrada, sessao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv prioridade', 'so-infra/dev-infra', 'trabalho', 'ativa', 1, 'sess-prio-1', ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let dec_rot: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, destino, conversa_id, origem, autoridade, criado_em, decidido_em) \
+         VALUES (?1, 'Rotina decidida', 'trabalho', 'decidido', 'existente', ?2, 'rotina', 'app', ?3, ?3) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv_id)
+    .bind(agora + 2_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let dec_man: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, destino, conversa_id, origem, autoridade, criado_em, decidido_em) \
+         VALUES (?1, 'Manual decidido', 'trabalho', 'decidido', 'existente', ?2, 'manual', 'pessoa', ?3, ?3) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv_id)
+    .bind(agora + 2_100)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let regras = pilha.nucleo.regras_vivas().await.unwrap();
+    let fila = regras.fila_do_servidor(agora + 2_500).await.unwrap();
+    let fila_ana = fila.iter().find(|f| f.email == ANA).expect("fila da Ana");
+    assert_eq!(
+        fila_ana.itens,
+        vec![dec_man, dec_rot],
+        "manual decidido deve vir antes de rotina na fila do servidor"
+    );
+}
+
+struct RoteadorLlmParaleloSpy {
+    espera: Duration,
+    barreira: Option<Arc<tokio::sync::Barrier>>,
+    chamadas: AtomicUsize,
+    ativos: AtomicUsize,
+    pico: AtomicUsize,
+}
+
+impl PortaRoteadorLlm for RoteadorLlmParaleloSpy {
+    fn decidir<'a>(&'a self, _pedido: &'a PedidoRoteadorLlm) -> FutRoteadorLlm<'a> {
+        let ordem = self.chamadas.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let em_voo = self.ativos.fetch_add(1, Ordering::SeqCst) + 1;
+            self.pico.fetch_max(em_voo, Ordering::SeqCst);
+            if ordem < 3
+                && let Some(ref b) = self.barreira
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), b.wait()).await;
+            }
+            tokio::time::sleep(self.espera).await;
+            self.ativos.fetch_sub(1, Ordering::SeqCst);
+            Ok(DECISAO_RESERVA.to_owned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn t15_roteamento_paralelo_decide_onda_em_paralelo_e_respeita_orcamento() {
+    let spy = Arc::new(RoteadorLlmParaleloSpy {
+        espera: Duration::from_millis(150),
+        barreira: Some(Arc::new(tokio::sync::Barrier::new(3))),
+        chamadas: AtomicUsize::new(0),
+        ativos: AtomicUsize::new(0),
+        pico: AtomicUsize::new(0),
+    });
+    let llm_dyn: Arc<dyn PortaRoteadorLlm> = spy.clone();
+    let entregador = EntregadorCaixaMock::padrao();
+    let pilha = subir_com(None, Some(llm_dyn), Some(entregador.clone())).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    semear_funcionario(
+        pool,
+        "so-infra",
+        "dev-infra",
+        "Dev Infra",
+        "Infra",
+        "arquitetura",
+    )
+    .await;
+    // Paralelismo padrão (3) com orçamento curto: a 1ª onda roteia 3 em paralelo (provado pela
+    // barreira de 3 + pico == 3), depois o orçamento corta antes do 4º item.
+    pilha
+        .nucleo
+        .definir_orcamento_roteamento_caixa(Duration::from_millis(80));
+
+    let i1 = criar_item(pilha.porta, TOK_ANA, "Pedido paralelo 1").await;
+    let i2 = criar_item(pilha.porta, TOK_ANA, "Pedido paralelo 2").await;
+    let i3 = criar_item(pilha.porta, TOK_ANA, "Pedido paralelo 3").await;
+    let i4 = criar_item(pilha.porta, TOK_ANA, "Pedido paralelo 4").await;
+
+    let rel1 = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+
+    assert_eq!(rel1.caixa_roteados, 3, "erros={:?}", rel1.erros);
+    assert!(rel1.caixa_roteamento_cortado, "4º item deve cortar o passo");
+    assert_eq!(spy.chamadas.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        spy.pico.load(Ordering::SeqCst),
+        3,
+        "os 3 itens da 1ª onda devem estar em voo simultaneamente no roteador"
+    );
+    assert_eq!(estado_do_item(pool, i1).await, "entregue");
+    assert_eq!(estado_do_item(pool, i2).await, "entregue");
+    assert_eq!(estado_do_item(pool, i3).await, "entregue");
+    assert_eq!(estado_do_item(pool, i4).await, "pendente");
+
+    let rel2 = executar_passo_com_entrega(&pilha.nucleo, agora + 2_000, None).await;
+    assert_eq!(rel2.caixa_roteados, 1, "erros={:?}", rel2.erros);
+    assert!(!rel2.caixa_roteamento_cortado);
+    assert_eq!(estado_do_item(pool, i4).await, "entregue");
+}
+
+struct EntregadorParaleloSpy {
+    espera: Duration,
+    ativos_global: AtomicUsize,
+    pico_global: AtomicUsize,
+    ativos_por_conv: Mutex<HashMap<i64, usize>>,
+    pico_por_conv: Mutex<HashMap<i64, usize>>,
+}
+
+impl EntregadorParaleloSpy {
+    fn novo(espera: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            espera,
+            ativos_global: AtomicUsize::new(0),
+            pico_global: AtomicUsize::new(0),
+            ativos_por_conv: Mutex::new(HashMap::new()),
+            pico_por_conv: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+impl EntregadorItemCaixa for EntregadorParaleloSpy {
+    fn entregar<'a>(
+        &'a self,
+        pedido: &'a PedidoEntregaItemCaixa,
+        _agora: i64,
+    ) -> FutEntregaCaixa<'a> {
+        let conv = match pedido {
+            PedidoEntregaItemCaixa::Abrir { conversa, .. }
+            | PedidoEntregaItemCaixa::Nova { conversa, .. } => *conversa,
+        };
+        let sessao = match pedido {
+            PedidoEntregaItemCaixa::Abrir { sessao, .. } => sessao.clone(),
+            PedidoEntregaItemCaixa::Nova { item_id, .. } => format!("sess-par-{item_id}"),
+        };
+        Box::pin(async move {
+            let g = self.ativos_global.fetch_add(1, Ordering::SeqCst) + 1;
+            self.pico_global.fetch_max(g, Ordering::SeqCst);
+            {
+                let mut map = self.ativos_por_conv.lock().unwrap();
+                let c = map.entry(conv).or_insert(0);
+                *c += 1;
+                let atual_c = *c;
+                let mut pmap = self.pico_por_conv.lock().unwrap();
+                let p = pmap.entry(conv).or_insert(0);
+                if atual_c > *p {
+                    *p = atual_c;
+                }
+            }
+            tokio::time::sleep(self.espera).await;
+            {
+                let mut map = self.ativos_por_conv.lock().unwrap();
+                if let Some(c) = map.get_mut(&conv) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+            self.ativos_global.fetch_sub(1, Ordering::SeqCst);
+            ResultadoDespachoCaixa::Entregue {
+                sessao,
+                agente: Some("claude".to_owned()),
+                cwd: None,
+                aviso: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn t16_entrega_paralela_por_conversa_e_serial_na_mesma_conversa() {
+    let spy = EntregadorParaleloSpy::novo(Duration::from_millis(200));
+    let ent_dyn: Arc<dyn EntregadorItemCaixa> = spy.clone();
+    let pilha = subir_com(None, None, Some(ent_dyn)).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+
+    let c1: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area, area_trabalho, estado, orquestrada, sessao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv 1', 'so-infra/dev-infra', 'trabalho', 'ativa', 1, 'sess-c1', ?2, ?2) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let c2: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area, area_trabalho, estado, orquestrada, sessao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv 2', 'so-infra/dev-infra', 'trabalho', 'ativa', 1, 'sess-c2', ?2, ?2) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    for (cid, txt) in [
+        (c1, "Msg 1 na c1"),
+        (c1, "Msg 2 na c1"),
+        (c2, "Msg 1 na c2"),
+    ] {
+        sqlx::query(
+            "INSERT INTO itens (email, texto, area_trabalho, estado, destino, conversa_id, origem, autoridade, criado_em, decidido_em) \
+             VALUES (?1, ?2, 'trabalho', 'decidido', 'existente', ?3, 'manual', 'pessoa', ?4, ?4)",
+        )
+        .bind(ANA)
+        .bind(txt)
+        .bind(cid)
+        .bind(agora + 500)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let rel = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+
+    assert_eq!(rel.caixa_entregues, 3, "erros={:?}", rel.erros);
+    assert_eq!(
+        spy.pico_global.load(Ordering::SeqCst),
+        2,
+        "c1 e c2 devem entregar em paralelo na 1ª onda"
+    );
+    let picos = spy.pico_por_conv.lock().unwrap().clone();
+    assert_eq!(
+        picos.get(&c1).copied(),
+        Some(1),
+        "dois itens da mesma conversa c1 nunca podem entregar ao mesmo tempo"
+    );
+    assert_eq!(picos.get(&c2).copied(), Some(1));
+}
+
+struct RoteadorLlmBloqueavel {
+    entrou: Arc<tokio::sync::Notify>,
+    liberar: Arc<tokio::sync::Notify>,
+}
+
+impl PortaRoteadorLlm for RoteadorLlmBloqueavel {
+    fn decidir<'a>(&'a self, _pedido: &'a PedidoRoteadorLlm) -> FutRoteadorLlm<'a> {
+        Box::pin(async move {
+            self.entrou.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.liberar.notified()).await;
+            Ok(DECISAO_RESERVA.to_owned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn t17_loops_isolados_entrega_direta_nao_espera_roteador_lento() {
+    let entrou = Arc::new(tokio::sync::Notify::new());
+    let liberar = Arc::new(tokio::sync::Notify::new());
+    let llm_dyn: Arc<dyn PortaRoteadorLlm> = Arc::new(RoteadorLlmBloqueavel {
+        entrou: Arc::clone(&entrou),
+        liberar: Arc::clone(&liberar),
+    });
+    let entregador = EntregadorCaixaMock::padrao();
+    let pilha = subir_com(None, Some(llm_dyn), Some(entregador.clone())).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    semear_funcionario(
+        pool,
+        "so-infra",
+        "dev-infra",
+        "Dev Infra",
+        "Infra",
+        "arquitetura",
+    )
+    .await;
+
+    let conv_direta: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area, area_trabalho, estado, orquestrada, sessao, criado_em, atualizado_em) \
+         VALUES (?1, 'Conv direta', 'so-infra/dev-infra', 'trabalho', 'ativa', 1, 'sess-direta-t17', ?2, ?2) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    // Inicia os 3 loops isolados com intervalo periódico longo (60 s): tudo anda por cutucão.
+    let (tx, rx) = watch::channel(false);
+    let handle = iniciar_loop_com_entrega(pilha.nucleo.clone(), Duration::from_secs(60), rx, None);
+
+    // 1. Dispara um item que fica bloqueado no roteador até `liberar` ser sinalizado.
+    let item_lento = criar_item(pilha.porta, TOK_ANA, "Pedido bloqueado no roteador").await;
+    tokio::time::timeout(Duration::from_secs(3), entrou.notified())
+        .await
+        .expect("roteador deveria iniciar o item lento");
+
+    // 2. Enquanto o roteador segue travado, envia pedido direto (já nasce `decidido`).
+    let r_dir = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(
+            &json!({
+                "texto": "Pedido direto na conversa aberta",
+                "conversa": conv_direta,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_dir.status, 201, "resp: {:?}", r_dir.json());
+    let item_direto = r_dir.json()["id"].as_i64().unwrap();
+
+    // O entregador dedicado entrega o item direto mesmo com o roteador ainda bloqueado.
+    let mut entregue_direto = false;
+    for _ in 0..250 {
+        if estado_do_item(pool, item_direto).await == "entregue" {
+            entregue_direto = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        entregue_direto,
+        "item direto deve entregar mesmo com o roteador bloqueado (estado={})",
+        estado_do_item(pool, item_direto).await
+    );
+    assert_eq!(
+        estado_do_item(pool, item_lento).await,
+        "pendente",
+        "o item lento ainda segue bloqueado no roteador enquanto o direto já entregou"
+    );
+
+    // 3. Solta o roteador: o item lento decide e acorda o entregador dedicado na hora.
+    liberar.notify_one();
+    let mut entregue_lento = false;
+    for _ in 0..150 {
+        if estado_do_item(pool, item_lento).await == "entregue" {
+            entregue_lento = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        entregue_lento,
+        "item lento deveria ter sido roteado e entregue após liberação (estado={})",
+        estado_do_item(pool, item_lento).await
+    );
+
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("loops encerraram no prazo")
+        .expect("join ok");
+}
+
+#[tokio::test]
+async fn t18_roteador_padrao_helium_migracao_unica_e_fallback_opus() {
+    let modelos_tentados: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reg = Arc::clone(&modelos_tentados);
+    let llm = RoteadorLlmMock::com(move |ped| {
+        reg.lock().unwrap().push(ped.modelo.clone());
+        if ped.modelo == "antigravity/gemini-helium-low" {
+            Ok(json!({
+                "structured_output": {
+                    "destino": "nova",
+                    "area": "so-infra/dev-infra",
+                    "titulo": "Roteado pelo Helium padrão",
+                    "motivo": "Helium respondeu",
+                    "funcionarioSlug": "dev-infra",
+                    "especialidade": "arquitetura"
+                }
+            })
+            .to_string())
+        } else {
+            Ok(DECISAO_RESERVA.to_owned())
+        }
+    });
+    let llm_dyn: Arc<dyn PortaRoteadorLlm> = llm.clone();
+    let pilha = subir_com(None, Some(llm_dyn), None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    semear_funcionario(
+        pool,
+        "so-infra",
+        "dev-infra",
+        "Dev Infra",
+        "Infra",
+        "arquitetura",
+    )
+    .await;
+
+    // 1. Pessoa nova criada pelo fluxo real (`tocar_pessoa`, sem `/api/orq/configurar`) nasce
+    //    com `antigravity/gemini-helium-low` como padrão (remove a linha semeada crua do helper).
+    sqlx::query("DELETE FROM pessoas WHERE email = ?1")
+        .bind(ANA)
+        .execute(pool)
+        .await
+        .unwrap();
+    let regras = pilha.nucleo.regras_vivas().await.unwrap();
+    let pes_ana = regras
+        .tocar_pessoa(
+            &PessoaAgenda {
+                email: ANA.to_owned(),
+                nome: "Ana".to_owned(),
+                via: "tela".to_owned(),
+                usuario: "ana".to_owned(),
+                eh_ponte: false,
+            },
+            agora,
+        )
+        .await
+        .expect("tocar_pessoa ana");
+    assert_eq!(pes_ana.modelo, "antigravity/gemini-helium-low");
+    let item1 = criar_item(pilha.porta, TOK_ANA, "Pedido com roteador padrão").await;
+    let rel1 = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+    assert_eq!(rel1.caixa_roteados, 1, "erros={:?}", rel1.erros);
+    assert_eq!(
+        modelos_tentados.lock().unwrap().as_slice(),
+        &["antigravity/gemini-helium-low"]
+    );
+    let (est1, mot1): (String, String) =
+        sqlx::query_as("SELECT estado, motivo FROM itens WHERE id = ?1")
+            .bind(item1)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(est1, "decidido");
+    assert!(mot1.starts_with("gemini-helium-low:"), "{mot1}");
+
+    // 2. Se Helium falhar, a escada cai pro fallback `opus`.
+    modelos_tentados.lock().unwrap().clear();
+    let reg2 = Arc::clone(&modelos_tentados);
+    llm.definir(move |ped| {
+        reg2.lock().unwrap().push(ped.modelo.clone());
+        if ped.modelo == "antigravity/gemini-helium-low" {
+            Err(ErroRoteadorLlm::Adiado("antigravity sem cota".to_owned()))
+        } else {
+            Ok(DECISAO_RESERVA.to_owned())
+        }
+    });
+    let item2 = criar_item(pilha.porta, TOK_ANA, "Pedido com fallback para opus").await;
+    let rel2 = executar_passo_com_entrega(&pilha.nucleo, agora + 2_000, None).await;
+    assert_eq!(rel2.caixa_roteados, 1, "erros={:?}", rel2.erros);
+    assert_eq!(
+        modelos_tentados.lock().unwrap().as_slice(),
+        &["antigravity/gemini-helium-low", "opus"]
+    );
+    assert_eq!(estado_do_item(pool, item2).await, "decidido");
+
+    // 3. Migração única de boot: converte legado `opus` -> `antigravity/gemini-helium-low`,
+    //    preserva `jev`/`haiku`, e depois da sentinela respeita escolha manual futura de `opus`.
+    sqlx::query("DELETE FROM empresa_config WHERE chave = 'migracao_roteador_helium_v1'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO pessoas (email, nome, modelo, criado_em, visto_em) VALUES \
+         ('legado@exemplo.com', 'Legado', 'opus', ?1, ?1), \
+         ('jev@exemplo.com', 'Jev', 'jev', ?1, ?1), \
+         ('haiku@exemplo.com', 'Haiku', 'haiku', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let migrados = servico::nucleo::estado::garantir_migracao_roteador_helium(pool, agora)
+        .await
+        .expect("migracao roteador helium ok");
+    assert!(migrados >= 1, "esperava migrar ao menos o legado");
+    let m_legado: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'legado@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let m_jev: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'jev@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let m_haiku: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'haiku@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(m_legado, "antigravity/gemini-helium-low");
+    assert_eq!(m_jev, "jev");
+    assert_eq!(m_haiku, "haiku");
+
+    // Se a pessoa escolher `opus` depois da migração, novo boot não sobrescreve.
+    sqlx::query("UPDATE pessoas SET modelo = 'opus' WHERE email = 'legado@exemplo.com'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let de_novo = servico::nucleo::estado::garantir_migracao_roteador_helium(pool, agora + 1)
+        .await
+        .expect("idempotente");
+    assert_eq!(de_novo, 0);
+    let m_legado_apos: String =
+        sqlx::query_scalar("SELECT modelo FROM pessoas WHERE email = 'legado@exemplo.com'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(m_legado_apos, "opus");
 }

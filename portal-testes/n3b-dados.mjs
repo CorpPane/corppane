@@ -148,7 +148,10 @@ const BUSCA = { resultados: [
  */
 export const LEITURAS_FALTANDO_N3B = {
   '/api/v1/agenda/fila-mudancas': { mudancas: [{ id: 1, tarefa_id: 'limpar-wt', descricao: 'mover pra concluídas', criado_em: agora - 600000 }] },
-  '/api/v1/subir/politica': { modo_automatico: 'desligada', revisao_cruzada: 'sempre', agente_release: true, fiscal: true, etag: 'p1' },
+  '/api/v1/subir/politica': {
+    modo_automatico: 'desligada', subida_auto_em: null, sem_janela: false, revisao_cruzada: 'com_migracao',
+    agente_release: true, agente_release_editavel: true, fiscal: true, fiscal_editavel: false, etag: 'p1',
+  },
   '/api/v1/subir/sem-declaracao': { itens: [{ conversa_id: 36, titulo: 'Ajuste no checkout', pedido: 'pode subir isso aí' }] },
 };
 

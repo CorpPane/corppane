@@ -51,10 +51,9 @@ describe('Paridade Caixa · funções puras', () => {
     assert.equal(extrairArrobaInicial('email@dominio.com oi'), '');
   });
 
-  test('A3 · MODELOS_ROTEADOR_PADRAO não inclui "/" sem opção explícita do servidor', () => {
+  test('A3 · MODELOS_ROTEADOR_PADRAO inclui antigravity/gemini-helium-low', () => {
     const padrao = normalizarOpcoesRoteador(null);
-    assert.deepEqual(padrao.modelosRoteador.map((m) => m.valor), ['jev', 'haiku', 'sonnet', 'opus']);
-    assert.equal(padrao.modelosRoteador.some((m) => m.valor.includes('/')), false);
+    assert.deepEqual(padrao.modelosRoteador.map((m) => m.valor), ['jev', 'antigravity/gemini-helium-low', 'haiku', 'sonnet', 'opus']);
     const comServidor = normalizarOpcoesRoteador({
       roteador: { opcoes: { modelos_roteador: [{ valor: 'jev', nome: 'JEV' }, { valor: 'codex/gpt-5.4', nome: 'Codex' }] } },
     });

@@ -1041,8 +1041,8 @@ impl ServicoRegras {
         };
 
         sqlx::query(
-            "INSERT INTO pessoas (email, nome, usuario, uid, criado_em, visto_em) \
-             VALUES (?, ?, ?, NULL, ?, ?) \
+            "INSERT INTO pessoas (email, nome, usuario, uid, modelo, criado_em, visto_em) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?) \
              ON CONFLICT(email) DO UPDATE SET \
                nome = CASE WHEN ? = 'tela' THEN excluded.nome ELSE pessoas.nome END, \
                usuario = COALESCE(excluded.usuario, pessoas.usuario), \
@@ -1051,6 +1051,7 @@ impl ServicoRegras {
         .bind(&email)
         .bind(&nome)
         .bind(&usuario)
+        .bind(MODELO_ROTEADOR_PADRAO)
         .bind(t)
         .bind(t)
         .bind(&p.via)
@@ -5505,6 +5506,17 @@ impl ServicoRegras {
     /// `sem_destino` (`REABRIR_MS = 2 h`, sem `MARCA_REABERTO`) e atualizando `ocupados` entre
     /// pessoas na mesma passada para evitar colisão de subida automática no mesmo produto.
     pub async fn fila_do_servidor(&self, t: i64) -> Result<Vec<FilaServidorPessoa>, Recusa> {
+        self.fila_do_servidor_com_janelas(t, &HashSet::new()).await
+    }
+
+    /// Como [`Self::fila_do_servidor`], mas também planeja `autos` e `auto_lotes` para pessoas
+    /// com `subida_auto` ligada e `subida_auto_fora = false` cujo e-mail esteja em `com_janela`
+    /// (janela do portal aberta com fluxo SSE conectado).
+    pub async fn fila_do_servidor_com_janelas(
+        &self,
+        t: i64,
+        com_janela: &HashSet<String>,
+    ) -> Result<Vec<FilaServidorPessoa>, Recusa> {
         let gente_rows = sqlx::query("SELECT * FROM pessoas WHERE entrega_servidor = 1")
             .fetch_all(&self.nucleo)
             .await
@@ -5521,7 +5533,7 @@ impl ServicoRegras {
             let rec_rows = sqlx::query(
                 "SELECT id FROM itens \
                  WHERE email = ? AND estado = 'decidido' AND decidido_em >= ? \
-                 ORDER BY id ASC LIMIT 20",
+                 ORDER BY CASE WHEN origem != 'rotina' THEN 0 ELSE 1 END ASC, id ASC LIMIT 20",
             )
             .bind(&pes.email)
             .bind(t - RECENTE_MS)
@@ -5534,7 +5546,7 @@ impl ServicoRegras {
                  INNER JOIN conversas c ON i.conversa_id = c.id \
                  WHERE i.email = ? AND i.estado = 'decidido' AND i.decidido_em >= ? \
                    AND c.estado = 'arquivada' AND c.sessao IS NULL \
-                 ORDER BY i.id ASC LIMIT 10",
+                 ORDER BY CASE WHEN i.origem != 'rotina' THEN 0 ELSE 1 END ASC, i.id ASC LIMIT 10",
             )
             .bind(&pes.email)
             .bind(t - REABRIR_MS)
@@ -5619,7 +5631,8 @@ impl ServicoRegras {
 
             let mut autos = Vec::new();
             let mut auto_lotes = Vec::new();
-            if !pes.subida_auto.is_empty() && pes.subida_auto_fora {
+            let pode_auto_agora = pes.subida_auto_fora || com_janela.contains(&pes.email);
+            if !pes.subida_auto.is_empty() && pode_auto_agora {
                 if ocupados.is_none() {
                     let oc_rows = sqlx::query(
                         "SELECT DISTINCT produto FROM entregas WHERE estado IN ('aprovada', 'subindo')",

@@ -115,3 +115,21 @@
   .n3b-subida .acoes .botao { flex: 1 1 auto; justify-content: center; }
   .n3b-invariantes ul { padding-left: 16px; }
 }
+/* Como sobe: interruptor da subida automática (role=switch, estado no aria-checked) e confirmação reforçada. */
+.n3b-pol-auto .n3b-cartao-cab h2 { margin: 0; }
+.n3b-interruptor { display: inline-flex; align-items: center; gap: 10px; align-self: flex-start; min-height: var(--alt); padding: 0 6px 0 2px; border: 0; border-radius: var(--raio-2); background: transparent; color: var(--texto); font: inherit; font-weight: 600; cursor: pointer; }
+.n3b-interruptor:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n3b-interruptor:disabled { cursor: default; opacity: 0.6; }
+.n3b-interruptor-trilho { position: relative; flex: none; width: 40px; height: 22px; border: 1px solid var(--linha-botao); border-radius: 999px; background: var(--realce); transition: background-color var(--dur) var(--desliza), border-color var(--dur) var(--desliza); }
+.n3b-interruptor-trilho::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--painel); box-shadow: var(--sombra-cartao); transition: transform var(--dur) var(--desliza); }
+.n3b-interruptor[aria-checked="true"] .n3b-interruptor-trilho { background: var(--marca); border-color: var(--marca); }
+.n3b-interruptor[aria-checked="true"] .n3b-interruptor-trilho::after { transform: translateX(18px); }
+.n3b-pol-auto .n3b-nota-seg svg { flex: none; margin-top: 2px; }
+.n3b-check input:disabled + span { color: var(--apagado); }
+.n3b-ciente { align-items: flex-start; font-weight: 600; }
+.n3b-ciente input { flex: none; margin-top: 2px; }
+@media (max-width: 720px), (pointer: coarse) { .n3b-interruptor { min-height: 44px; } }
+/* Coluna estreita: o seletor quebra linha (sem opção cortada) e a caixa acompanha a 1ª linha do rótulo longo. */
+@container coluna (max-width: 720px) { .n3b-pol-seg { flex-wrap: wrap; } .n3b-pol-check { align-items: flex-start; padding-block: 8px; } .n3b-pol-check input { margin-top: 2px; } }
+@media (max-width: 720px) { .n3b-pol-seg { flex-wrap: wrap; } .n3b-pol-check { align-items: flex-start; padding-block: 8px; } .n3b-pol-check input { margin-top: 2px; } }
+@media (prefers-reduced-motion: reduce) { .n3b-interruptor-trilho, .n3b-interruptor-trilho::after { transition: none; } }

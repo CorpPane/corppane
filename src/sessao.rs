@@ -588,6 +588,10 @@ impl AgenteVivo {
         opcao: &str,
         valor: &str,
     ) -> Result<Value, acp::ErroRpc> {
+        // O motor vê os valores das opções na forma canônica (`acp::canonizar_valor_opcao`: o
+        // `["rota","modelo"]` do `dsh` vira `rota:modelo`); ao agente vai o que ele anunciou.
+        let cru = acp::valor_cru_da_opcao(&self.opcoes, opcao, valor);
+        let valor = cru.as_deref().unwrap_or(valor);
         match &self.transporte {
             TransporteAgente::Direto { con, .. } => {
                 con.definir_opcao(sessao_acp, opcao, valor).await
@@ -1810,6 +1814,25 @@ async fn subir_agente(
         crate::orq_chave::VAR_SOQUETE.into(),
         crate::orq_chave::caminho_soquete(&m.pastas, &d.sessao).into_os_string(),
     );
+    // Login de CLI do nó via cofre (Wrangler): injeta `CLOUDFLARE_API_TOKEN` no ambiente da
+    // sessão (zerado no Drop e mascarado em M-38) quando validado no nó e ainda ausente do env.
+    if amb
+        .vars
+        .get(&std::ffi::OsString::from("CLOUDFLARE_API_TOKEN"))
+        .is_none_or(|v| v.is_empty())
+        && !qualquer
+            .ambiente
+            .remover
+            .iter()
+            .any(|r| processo::casa_remocao_env(std::ffi::OsStr::new("CLOUDFLARE_API_TOKEN"), r))
+        && let Some(token_cf) = m.segredos.token_cli("wrangler")
+    {
+        m.mascara.registrar(token_cf.expor());
+        amb.vars.insert(
+            std::ffi::OsString::from("CLOUDFLARE_API_TOKEN"),
+            std::ffi::OsString::from(token_cf.expor()),
+        );
+    }
     if !d.servidores_ferramentas.is_empty() {
         amb.vars.insert(
             crate::ponte::ENV_PONTE_TMP.into(),
@@ -2539,7 +2562,7 @@ async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
     if !d.servidores_ferramentas.is_empty()
         && matches!(
             d.agente.as_str(),
-            "antigravity" | "gemini" | "codex" | "grok" | "opencode"
+            "antigravity" | "gemini" | "codex" | "grok" | "opencode" | "deepseek"
         )
     {
         let nomes: Vec<String> = d

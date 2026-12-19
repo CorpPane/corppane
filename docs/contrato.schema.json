@@ -37,7 +37,8 @@
     "perfil.conferir":      { "muda_estado": false, "dados": "#/$defs/cmd_perfil_conferir",      "resultado": "#/$defs/res_perfil_conferir" },
     "perfil.importar":      { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_importar",      "resultado": "#/$defs/res_perfil_importar" },
     "revisor.perguntar":    { "muda_estado": false, "dados": "#/$defs/cmd_revisor_perguntar",    "resultado": "#/$defs/res_revisor_perguntar" },
-    "cli.login":            { "muda_estado": false, "dados": "#/$defs/cmd_cli_login",            "resultado": "#/$defs/res_cli_login" }
+    "cli.login":            { "muda_estado": false, "dados": "#/$defs/cmd_cli_login",            "resultado": "#/$defs/res_cli_login" },
+    "cli.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_cli_conferir" }
   },
 
   "x-pedidos-do-no": {
@@ -1462,7 +1463,7 @@
       "type": "object",
       "required": ["cli", "bilhete"],
       "properties": {
-        "cli": { "enum": ["github"] },
+        "cli": { "enum": ["github", "wrangler"] },
         "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
       }
     },
@@ -1474,8 +1475,30 @@
         "feito": { "type": "boolean" },
         "estado": { "enum": ["ok", "pendente", "nao_instalada", "indeterminado"] },
         "motivo": { "enum": ["sem_login", "sem_escopo_repo", "git_sem_credencial"] },
-        "falha": { "enum": ["gh_ausente", "gh_recusou_token", "token_sem_escopo", "setup_git_falhou", "interno"] },
+        "falha": { "enum": ["gh_ausente", "gh_recusou_token", "token_sem_escopo", "setup_git_falhou", "wrangler_ausente", "wrangler_recusou_token", "wrangler_indisponivel", "interno"] },
         "conta": { "type": "string" }
+      }
+    },
+    "res_cli_conferir": {
+      "description": "Retrato imediato das CLIs conferidas no nó (mesmo formato de no_estado.logins_cli).",
+      "type": "object",
+      "required": ["clis"],
+      "properties": {
+        "conferido_em": { "type": ["integer", "null"] },
+        "clis": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cli", "estado", "desde"],
+            "properties": {
+              "cli": { "type": "string" },
+              "estado": { "enum": ["ok", "pendente", "nao_instalada", "indeterminado"] },
+              "motivo": { "enum": ["sem_login", "sem_escopo_repo", "git_sem_credencial"] },
+              "conta": { "type": "string" },
+              "desde": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
       }
     },
     "ped_credencial_cli_obter": {
@@ -1483,7 +1506,7 @@
       "type": "object",
       "required": ["cli", "bilhete"],
       "properties": {
-        "cli": { "enum": ["github"] },
+        "cli": { "enum": ["github", "wrangler"] },
         "bilhete": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" }
       }
     },

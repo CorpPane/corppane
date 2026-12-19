@@ -27,6 +27,7 @@ const JANELA_PC_ONLINE_MS = 45_000;
 // Contrato de regras.rs::configurar (sem '/' no modelo do roteador salvo opção explícita do servidor).
 const MODELOS_ROTEADOR_PADRAO = [
   { valor: 'jev', nome: 'JEV (sem modelo)' },
+  { valor: 'antigravity/gemini-helium-low', nome: 'Gemini Helium (Low)' },
   { valor: 'haiku', nome: 'Claude Haiku' },
   { valor: 'sonnet', nome: 'Claude Sonnet' },
   { valor: 'opus', nome: 'Claude Opus' },

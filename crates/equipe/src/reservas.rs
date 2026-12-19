@@ -246,8 +246,8 @@ pub fn lista_pelo_benchmark(
 
 /// Confere a lista posta à mão: agente conhecido, modelo dito, sem repetir e, no agente medido,
 /// modelo e esforço que a conta oferece. Agente sem conta entra (como na ficha, ex.: `deepseek`
-/// fixado à mão): só a reserva no limite deixa de fora o que a conta não tem
-/// ([`ContaDaPessoa::serve`]).
+/// fixado à mão por quem ainda não tem conta nele): só a reserva no limite deixa de fora o que a
+/// conta não tem ([`ContaDaPessoa::serve`]).
 pub fn conferir_lista_manual(
     itens: &[ItemReserva],
     conta: &ContaDaPessoa,

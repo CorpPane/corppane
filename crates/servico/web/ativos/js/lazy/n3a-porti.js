@@ -25,6 +25,11 @@ import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
+import { garantirCssTopo } from './n3a-topo-conversa.js';
+import {
+  resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
+  criarSeloAgenteIdent, criarFaixaColaboradores,
+} from './n3a-identidade-conversa.js';
 
 const okConcluidos = new Set();
 
@@ -227,7 +232,13 @@ export function resolverDestinoAviso(a) {
     if (mRede) return { tipo: 'vista', vista: 'conexoes', subvista: `rede:${mRede[1]}`, rotulo: 'Abrir', rota };
     if (p === '/config' || p === '/seguranca') return { tipo: 'vista', vista: 'config', subvista: 'conta', rotulo: 'Abrir', rota };
     const mCfg = /^\/config\/([a-z-]{1,20})$/.exec(p);
-    if (mCfg && SECOES_CONFIG_AVISO.has(mCfg[1])) return { tipo: 'vista', vista: 'config', subvista: mCfg[1], rotulo: 'Abrir', rota };
+    if (mCfg && SECOES_CONFIG_AVISO.has(mCfg[1])) {
+      if (mCfg[1] === 'agentes' && qIdx >= 0) {
+        const mCli = /[?&]cli=(github|wrangler)(?:&|$)/.exec(rota.slice(qIdx));
+        if (mCli) return { tipo: 'vista', vista: 'config', subvista: 'agentes', rotulo: 'Conectar', rota, cli: mCli[1] };
+      }
+      return { tipo: 'vista', vista: 'config', subvista: mCfg[1], rotulo: 'Abrir', rota };
+    }
     const mN3b = /^\/(equipe|agenda|subir|arquivos|apps|conexoes|ideias)\/([a-z-]{2,20})$/.exec(p);
     if (mN3b) return { tipo: 'vista', vista: mN3b[1] === 'arquivos' ? 'conhecimento' : mN3b[1], subvista: mN3b[2], rotulo: 'Abrir', rota };
     return { tipo: 'rota', rota, rotulo: 'Abrir' };
@@ -654,6 +665,7 @@ function novoEstado() {
 export function ligar(v) {
   if (!v || v.n3a) return;
   garantirCss();
+  garantirCssTopo();
   ligarSimbolos(estado.sessoes);
   garantirCssLembrete();
   ligarCasca();
@@ -853,13 +865,21 @@ function depoisDoRender(v) {
   const sub = v.subvista;
   if (vis) setTimeout(() => marcarVistos(v), 0);
   if (sub === 'envios') return limpar(v.corpo, secaoEnvios(v));
-  if (sub === 'duvidas') return anexarSecao(v, secaoDuvidas(v, false));
+  if (sub === 'duvidas') {
+    anexarSecao(v, secaoDuvidas(v, false));
+    enriquecerIdentidadeEColaboradoresPorTi(v);
+    return;
+  }
   if (sub === 'avisos') {
     anexarSecao(v, secaoAvisos(v));
     return agendarAjusteVerMais(v);
   }
   // Fatia R: coordenadora com erro, retornos guardados e passagem de bastão (fluxo.coordenacao)
-  if (sub === 'paradas') return anexarSecao(v, secaoCoordenacao(() => v.render()));
+  if (sub === 'paradas') {
+    anexarSecao(v, secaoCoordenacao(() => v.render()));
+    enriquecerIdentidadeEColaboradoresPorTi(v);
+    return;
+  }
   if (sub === 'tudo') {
     anexarSecao(v, secaoCoordenacao(() => v.render()));
     const partes = [];
@@ -869,6 +889,99 @@ function depoisDoRender(v) {
     const envs = st.dados.envios.filter(pendenteEnvio);
     if (envs.length) partes.push(secaoEnvios(v, true));
     if (partes.length) anexarSecao(v, h('div.n3a-porti-tudo', partes));
+    enriquecerIdentidadeEColaboradoresPorTi(v);
+    return;
+  }
+  enriquecerIdentidadeEColaboradoresPorTi(v);
+}
+
+function aplicarIdentidadeNoCartao(art, { sessaoId = '', conversaId = 0, funcionario = '', agente = '' } = {}) {
+  if (!art || typeof art.querySelector !== 'function') return;
+  const info = sessaoId ? (estado.sessoes.get(sessaoId) || null) : null;
+  const ident = resolverIdentidadeConversa(info, { sessaoId, conversaId, funcionario, agente });
+  const colabs = resolverColaboradores(info, { sessaoId: ident.sessaoId || sessaoId, conversaId: ident.conversaId || conversaId });
+  if (!ident.idCopia && !ident.especialistaNome && !ident.especialistaSlug && !ident.modeloCurto && !colabs.principal && !colabs.colegas.length) {
+    return;
+  }
+  const assinIdent = JSON.stringify([ident, colabs]);
+  if (art.getAttribute && art.getAttribute('data-n3a-ident-assin') === assinIdent) return;
+  if (art.setAttribute) art.setAttribute('data-n3a-ident-assin', assinIdent);
+
+  const permId = art.querySelector('.perm-id') || art.querySelector('.n3a-ok-cab');
+  if (permId) {
+    const seloAg = criarSeloAgenteIdent(ident);
+    const btId = criarBotaoCopiarId(ident, { compacto: true });
+    let wrap = permId.querySelector('.n3a-porti-ident');
+    if (seloAg || btId) {
+      if (!wrap) {
+        wrap = h('div.n3a-porti-ident', { 'data-n3a-porti-ident': '1' });
+        permId.append(wrap);
+      }
+      limpar(wrap, seloAg, btId);
+    } else if (wrap) {
+      wrap.remove();
+    }
+  }
+
+  let slotColabs = art.querySelector('.n3a-porti-colabs');
+  const faixaColabs = criarFaixaColaboradores(colabs, {
+    aoAbrir: (sid, origem) => emitir('abrir-sessao', { sessao: sid, origem }),
+  });
+  if (faixaColabs) {
+    if (!slotColabs) {
+      slotColabs = h('div.n3a-porti-colabs', { 'data-n3a-porti-colabs': '1' });
+      const permCab = art.querySelector('.perm-cab') || art.querySelector('.n3a-ok-cab');
+      if (permCab && typeof permCab.after === 'function') permCab.after(slotColabs);
+      else art.append(slotColabs);
+    }
+    slotColabs.hidden = false;
+    limpar(slotColabs, faixaColabs);
+  } else if (slotColabs) {
+    slotColabs.remove();
+  }
+}
+
+/**
+ * Injeta selo claro do agente/especialista, botão copiar #ID e faixa de colaboradores
+ * nos cartões de Por ti (permissões, dúvidas, paradas e esperando ok), sem perder foco.
+ */
+export function enriquecerIdentidadeEColaboradoresPorTi(v) {
+  if (!v || !v.corpo || typeof v.corpo.querySelectorAll !== 'function') return;
+  for (const art of v.corpo.querySelectorAll('article.permissao[data-pedido]')) {
+    const pedId = art.getAttribute('data-pedido');
+    const reg = pedId ? estado.permissoes.get(pedId) : null;
+    const sessaoId = reg && reg.p ? txt(reg.p.sessao).trim() : '';
+    if (sessaoId) aplicarIdentidadeNoCartao(art, { sessaoId });
+  }
+  const duvOrq = Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [];
+  for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida]')) {
+    const did = art.getAttribute('data-duvida');
+    const d = duvOrq.find((x) => x && String(x.id) === String(did)) || null;
+    if (d) {
+      aplicarIdentidadeNoCartao(art, {
+        sessaoId: resolverSessaoDaDuvida(d),
+        conversaId: d.conversa_id || d.conversaId || 0,
+        funcionario: d.funcionario || '',
+        agente: d.agente || '',
+      });
+    }
+  }
+  const duvN3a = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
+  for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
+    const did = art.getAttribute('data-duvida-n3a');
+    const d = duvN3a.find((x) => x && String(x.id) === String(did)) || null;
+    if (d) {
+      aplicarIdentidadeNoCartao(art, {
+        sessaoId: resolverSessaoDaDuvida(d),
+        conversaId: d.conversa_id || d.conversaId || 0,
+        funcionario: d.funcionario || '',
+        agente: d.agente || '',
+      });
+    }
+  }
+  for (const art of v.corpo.querySelectorAll('article.porti-parada[data-sessao]')) {
+    const sessaoId = art.getAttribute('data-sessao') || '';
+    if (sessaoId) aplicarIdentidadeNoCartao(art, { sessaoId });
   }
 }
 
@@ -1019,13 +1132,27 @@ function secaoEsperandoOk(v) {
           'data-acao': 'ok-concluir',
         }, () => concluirEsperandoOk(v, it, urlConcluir)));
       }
+      const identOk = resolverIdentidadeConversa(it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null), {
+        sessaoId: it.sessao || '',
+        conversaId: (it.entrega && it.entrega.conversa_id) || 0,
+        agente: it.agente || '',
+      });
+      const colabsOk = resolverColaboradores(it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null), {
+        sessaoId: identOk.sessaoId || it.sessao || '',
+        conversaId: identOk.conversaId || 0,
+      });
+      const faixaColabsOk = criarFaixaColaboradores(colabsOk, {
+        aoAbrir: (sid, origem) => emitir('abrir-sessao', { sessao: sid, origem }),
+      });
       return h('li.porti-item',
         h('article.cartao.n3a-ok-card', { 'data-tom': it.tom, 'data-esperando-ok-item': it.chave },
           h('div.n3a-ok-cab',
             h(`span.selo.${it.tom}`, it.selo),
-            it.agente ? h('span.agente-nome', `@${it.agente}`) : null,
+            criarSeloAgenteIdent(identOk) || (it.agente ? h('span.agente-nome', `@${it.agente}`) : null),
+            criarBotaoCopiarId(identOk, { compacto: true }),
             it.quando ? h('span.apoio', tempoRelativo(it.quando)) : null,
           ),
+          faixaColabsOk ? h('div.n3a-porti-colabs', faixaColabsOk) : null,
           revelado('strong.n3a-ok-tit', it.titulo),
           it.detalhe ? revelado('p.n3a-ok-det', it.detalhe.slice(0, 400)) : null,
           acoes.length ? h('div.n3a-ok-acoes', acoes) : null,
@@ -1572,7 +1699,10 @@ export function cartaoAviso(v, a) {
         classe: 'fantasma pequeno',
         'data-abrir-vista': dest.vista,
         ...(dest.rota ? { 'data-rota-destino': dest.rota } : {}),
-      }, () => emitir('navegar', { vista: dest.vista, subvista: dest.subvista || null }));
+      }, () => {
+        if (dest.cli) emitir('focar-login-cli', { cli: dest.cli });
+        emitir('navegar', { vista: dest.vista, subvista: dest.subvista || null });
+      });
     } else if (dest.tipo === 'externo') {
       btAbrir = h('a.botao.fantasma.pequeno', {
         href: dest.url,

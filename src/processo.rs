@@ -155,6 +155,84 @@ fn e_pasta_nova(e: &Entrada, var: &str) -> bool {
     e.credenciais.pastas_novas.iter().any(|v| v == var)
 }
 
+fn sobrescreve_casa_ou_xdg(e: &Entrada) -> bool {
+    matches!(
+        e.credenciais.pasta_config_variavel.as_deref(),
+        Some("HOME" | "XDG_CONFIG_HOME")
+    ) || e.credenciais.pastas_extras.contains_key("HOME")
+        || e.credenciais.pastas_extras.contains_key("XDG_CONFIG_HOME")
+}
+
+fn var_nao_vazia(vars: &BTreeMap<OsString, OsString>, chave: &str) -> bool {
+    vars.get(&OsString::from(chave))
+        .is_some_and(|v| !v.is_empty())
+}
+
+fn var_caminho_absoluto(vars: &BTreeMap<OsString, OsString>, chave: &str) -> Option<PathBuf> {
+    let v = vars.get(&OsString::from(chave))?;
+    if v.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(v);
+    p.is_absolute().then_some(p)
+}
+
+/// Resolve os caminhos de configuração global do `gh` e do `git` no ambiente do motor,
+/// antes que agentes que isolam `HOME`/`XDG_CONFIG_HOME` (ex.: `antigravity`, `gemini`,
+/// `opencode`) sobrescrevam essas variáveis para a pasta do perfil ou da sessão.
+fn preservar_config_gh_e_git_do_motor(e: &Entrada, vars: &mut BTreeMap<OsString, OsString>) {
+    if !sobrescreve_casa_ou_xdg(e) {
+        return;
+    }
+    let permitido = |nome: &str| {
+        let k = OsString::from(nome);
+        !e.ambiente.remover.iter().any(|r| casa_remocao_env(&k, r))
+    };
+    #[cfg(windows)]
+    let home =
+        var_caminho_absoluto(vars, "HOME").or_else(|| var_caminho_absoluto(vars, "USERPROFILE"));
+    #[cfg(not(windows))]
+    let home = var_caminho_absoluto(vars, "HOME");
+    let xdg = var_caminho_absoluto(vars, "XDG_CONFIG_HOME");
+
+    if permitido("GH_CONFIG_DIR") && !var_nao_vazia(vars, "GH_CONFIG_DIR") {
+        let gh_dir = xdg.as_ref().map(|p| p.join("gh")).or_else(|| {
+            #[cfg(windows)]
+            {
+                var_caminho_absoluto(vars, "AppData")
+                    .or_else(|| var_caminho_absoluto(vars, "APPDATA"))
+                    .map(|p| p.join("GitHub CLI"))
+                    .or_else(|| home.as_ref().map(|h| h.join(".config").join("gh")))
+            }
+            #[cfg(not(windows))]
+            {
+                home.as_ref().map(|h| h.join(".config").join("gh"))
+            }
+        });
+        if let Some(dir) = gh_dir {
+            vars.insert(OsString::from("GH_CONFIG_DIR"), dir.into_os_string());
+        }
+    }
+
+    if permitido("GIT_CONFIG_GLOBAL") && !var_nao_vazia(vars, "GIT_CONFIG_GLOBAL") {
+        // Mesma precedência do `git config --global` / `gh auth setup-git`:
+        // `$HOME/.gitconfig` quando existe; senão `$XDG_CONFIG_HOME/git/config` quando existe;
+        // se nenhum existe ainda, `$HOME/.gitconfig` (onde `gh auth setup-git` vai gravar).
+        let home_cfg = home.as_ref().map(|h| h.join(".gitconfig"));
+        let xdg_cfg = xdg.as_ref().map(|x| x.join("git").join("config"));
+        let git_cfg = if home_cfg.as_ref().is_some_and(|p| p.is_file()) {
+            home_cfg
+        } else if xdg_cfg.as_ref().is_some_and(|p| p.is_file()) {
+            xdg_cfg
+        } else {
+            home_cfg.or(xdg_cfg)
+        };
+        if let Some(arq) = git_cfg {
+            vars.insert(OsString::from("GIT_CONFIG_GLOBAL"), arq.into_os_string());
+        }
+    }
+}
+
 /// Confere se uma variável de ambiente casa uma regra de `ambiente.remover`
 /// (igualdade exata ou prefixo com sufixo curinga `*`, ex.: `CLOUDSDK_*`).
 pub fn casa_remocao_env(chave: &std::ffi::OsStr, regra: &str) -> bool {
@@ -274,6 +352,9 @@ impl AmbienteAgente {
             }
             _ => None,
         };
+        // Antes de isolar `HOME`/`XDG_CONFIG_HOME` no perfil ou na sessão, preserva o acesso
+        // do agente ao login de CLI do nó (`gh` e `git`, gravados no ambiente do motor).
+        preservar_config_gh_e_git_do_motor(e, &mut vars);
         if let Some(var) = &e.credenciais.pasta_config_variavel {
             vars.insert(var.into(), pasta_config.as_os_str().to_owned());
         }
@@ -1025,5 +1106,147 @@ mod testes {
             Some(&OsString::from(crate::contrato::REPASSE_CHAVE_FICTICIA))
         );
         assert!(amb.segredo.is_none());
+    }
+
+    #[test]
+    fn agentes_que_isolam_home_preservam_gh_e_git_do_motor() {
+        let t = crate::agentes::Tabela::embutida();
+        let raiz = std::env::temp_dir().join(format!("motor-cli-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let motor_home = raiz.join("motor-home");
+        let motor_xdg = raiz.join("motor-xdg");
+        let perfil = raiz.join("perfil/config");
+        let sessao = raiz.join("sessao");
+        std::fs::create_dir_all(&motor_home).unwrap();
+        std::fs::create_dir_all(&motor_xdg).unwrap();
+        let base_env = || {
+            vec![
+                (OsString::from("HOME"), motor_home.as_os_str().to_owned()),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    motor_xdg.as_os_str().to_owned(),
+                ),
+            ]
+        };
+        let var = |a: &AmbienteAgente, k: &str| a.vars.get(&OsString::from(k)).cloned();
+
+        // Antigravity: isola HOME e XDG_CONFIG_HOME no perfil, mas preserva GH_CONFIG_DIR e GIT_CONFIG_GLOBAL do motor.
+        let ag = t.entrada("antigravity", "1.5.17").expect("antigravity");
+        let amb_ag =
+            AmbienteAgente::montar_de_ambiente(ag, base_env(), None, None, &perfil, None, "s-ag");
+        assert_eq!(var(&amb_ag, "HOME"), Some(perfil.as_os_str().to_owned()));
+        assert_eq!(
+            var(&amb_ag, "XDG_CONFIG_HOME"),
+            Some(perfil.join("xdg_config").into_os_string())
+        );
+        assert_eq!(
+            var(&amb_ag, "GH_CONFIG_DIR"),
+            Some(motor_xdg.join("gh").into_os_string())
+        );
+        assert_eq!(
+            var(&amb_ag, "GIT_CONFIG_GLOBAL"),
+            Some(motor_home.join(".gitconfig").into_os_string())
+        );
+
+        // Quando só XDG_CONFIG_HOME/git/config existe (sem HOME/.gitconfig), GIT_CONFIG_GLOBAL aponta para ele.
+        std::fs::create_dir_all(motor_xdg.join("git")).unwrap();
+        std::fs::write(motor_xdg.join("git/config"), "[user]\n\tname = X\n").unwrap();
+        let amb_xdg_git =
+            AmbienteAgente::montar_de_ambiente(ag, base_env(), None, None, &perfil, None, "s-xdg");
+        assert_eq!(
+            var(&amb_xdg_git, "GIT_CONFIG_GLOBAL"),
+            Some(motor_xdg.join("git/config").into_os_string())
+        );
+
+        // Quando ambos existem, HOME/.gitconfig vence (mesma precedência do git config --global / gh auth setup-git).
+        std::fs::write(motor_home.join(".gitconfig"), "[user]\n\tname = H\n").unwrap();
+        let amb_both =
+            AmbienteAgente::montar_de_ambiente(ag, base_env(), None, None, &perfil, None, "s-both");
+        assert_eq!(
+            var(&amb_both, "GIT_CONFIG_GLOBAL"),
+            Some(motor_home.join(".gitconfig").into_os_string())
+        );
+
+        // Sem XDG_CONFIG_HOME, GH_CONFIG_DIR cai em HOME/.config/gh.
+        let so_home = vec![(OsString::from("HOME"), motor_home.as_os_str().to_owned())];
+        let amb_so_home =
+            AmbienteAgente::montar_de_ambiente(ag, so_home, None, None, &perfil, None, "s-home");
+        assert_eq!(
+            var(&amb_so_home, "GH_CONFIG_DIR"),
+            Some(motor_home.join(".config/gh").into_os_string())
+        );
+
+        // Se GH_CONFIG_DIR e GIT_CONFIG_GLOBAL já vieram explícitos no ambiente do motor, são mantidos.
+        let mut explicito = base_env();
+        let gh_custom = raiz.join("gh-custom");
+        let git_custom = raiz.join("git-custom");
+        explicito.push((
+            OsString::from("GH_CONFIG_DIR"),
+            gh_custom.as_os_str().to_owned(),
+        ));
+        explicito.push((
+            OsString::from("GIT_CONFIG_GLOBAL"),
+            git_custom.as_os_str().to_owned(),
+        ));
+        let amb_exp =
+            AmbienteAgente::montar_de_ambiente(ag, explicito, None, None, &perfil, None, "s-exp");
+        assert_eq!(
+            var(&amb_exp, "GH_CONFIG_DIR"),
+            Some(gh_custom.into_os_string())
+        );
+        assert_eq!(
+            var(&amb_exp, "GIT_CONFIG_GLOBAL"),
+            Some(git_custom.into_os_string())
+        );
+
+        // OpenCode e Gemini também isolam HOME/XDG e preservam GH_CONFIG_DIR + GIT_CONFIG_GLOBAL.
+        let oc = t.entrada("opencode", "1.19.6").expect("opencode");
+        let amb_oc = AmbienteAgente::montar_de_ambiente(
+            oc,
+            base_env(),
+            None,
+            None,
+            &perfil,
+            Some(&sessao),
+            "s-oc",
+        );
+        assert_eq!(
+            var(&amb_oc, "HOME"),
+            Some(sessao.join("casa").into_os_string())
+        );
+        assert_eq!(
+            var(&amb_oc, "GH_CONFIG_DIR"),
+            Some(motor_xdg.join("gh").into_os_string())
+        );
+        assert_eq!(
+            var(&amb_oc, "GIT_CONFIG_GLOBAL"),
+            Some(motor_home.join(".gitconfig").into_os_string())
+        );
+
+        let gm = t.entrada("gemini", "0.71.1").expect("gemini");
+        let amb_gm =
+            AmbienteAgente::montar_de_ambiente(gm, base_env(), None, None, &perfil, None, "s-gm");
+        assert_eq!(
+            var(&amb_gm, "GH_CONFIG_DIR"),
+            Some(motor_xdg.join("gh").into_os_string())
+        );
+        assert_eq!(
+            var(&amb_gm, "GIT_CONFIG_GLOBAL"),
+            Some(motor_home.join(".gitconfig").into_os_string())
+        );
+
+        // Claude não sobrescreve HOME nem XDG_CONFIG_HOME: herda o ambiente do motor sem precisar fixar extras.
+        let cl = t.entrada("claude", "0.112.0").expect("claude");
+        let amb_cl =
+            AmbienteAgente::montar_de_ambiente(cl, base_env(), None, None, &perfil, None, "s-cl");
+        assert_eq!(var(&amb_cl, "HOME"), Some(motor_home.into_os_string()));
+        assert_eq!(
+            var(&amb_cl, "XDG_CONFIG_HOME"),
+            Some(motor_xdg.into_os_string())
+        );
+        assert!(var(&amb_cl, "GH_CONFIG_DIR").is_none());
+        assert!(var(&amb_cl, "GIT_CONFIG_GLOBAL").is_none());
+
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }

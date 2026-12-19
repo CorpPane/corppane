@@ -110,6 +110,17 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "proxies"
         }
+        ("muse", m) => {
+            if m != "operacao" {
+                args.entry("operacao".to_owned())
+                    .or_insert_with(|| Value::String(m.to_owned()));
+            }
+            "muse"
+        }
+        ("ideias", _) => {
+            args = com_acao(args);
+            "ideias"
+        }
         _ => return None,
     };
     Some((canonica, args))

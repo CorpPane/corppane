@@ -218,3 +218,209 @@ button.n3a-acesso-selo:focus-visible {
 .n3a-duvida-conv[hidden] {
   display: none;
 }
+
+/* ---------- Identidade clara (#ID copiável + especialista/modelo + colaboradores) ---------- */
+.n3a-cab-id-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.n3a-cab-id-slot[hidden],
+.n3a-cab-ident-slot[hidden],
+.n3a-colabs-slot[hidden],
+.n3a-porti-colabs[hidden] {
+  display: none;
+}
+
+.n3a-id-copiar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--linha);
+  border-radius: 999px;
+  background: var(--campo);
+  color: var(--texto-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+.n3a-id-copiar .icone-svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.n3a-id-copiar:hover,
+.n3a-id-copiar:focus-visible {
+  background: var(--realce);
+  border-color: var(--foco);
+  color: var(--texto);
+}
+.n3a-id-copiar.copiado {
+  border-color: var(--ok, #16a34a);
+  color: var(--ok, #16a34a);
+}
+
+.n3a-cab-ident-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.n3a-ident-ag {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.25;
+  color: var(--texto-2);
+}
+.n3a-ident-ico {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--texto-2);
+}
+.n3a-ident-ico .sim-ag {
+  width: 14px;
+  height: 14px;
+}
+.n3a-ident-esp {
+  font-weight: 650;
+  color: var(--texto);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.n3a-ident-slug {
+  font-size: 12px;
+  color: var(--texto-2);
+}
+.n3a-ident-mod {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  background: var(--campo);
+  color: var(--texto-2);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.n3a-colabs-slot {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px 6px;
+  border-top: 1px solid var(--linha);
+  background: var(--painel);
+  min-width: 0;
+}
+
+.n3a-colabs-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.n3a-colabs-rot {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--texto-2);
+  white-space: nowrap;
+  flex: none;
+}
+.n3a-colabs-lista {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.n3a-colab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  background: var(--campo);
+  color: var(--texto);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+button.n3a-colab-chip {
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+button.n3a-colab-chip:hover,
+button.n3a-colab-chip:focus-visible {
+  background: var(--realce);
+  border-color: var(--foco);
+}
+.n3a-colab-chip.principal {
+  border-style: dashed;
+}
+.n3a-colab-chip.esperando {
+  background: var(--vez-suave);
+  border-color: var(--vez-linha);
+}
+.n3a-colab-chip.erro,
+.n3a-colab-chip.travada {
+  background: var(--erro-suave);
+  border-color: var(--vez-linha);
+}
+.n3a-colab-papel {
+  color: var(--texto-2);
+  font-weight: 600;
+}
+.n3a-colab-nome {
+  font-weight: 600;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.n3a-colab-est {
+  color: var(--texto-2);
+  font-size: 11.5px;
+}
+
+.n3a-porti-ident {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+.n3a-porti-colabs {
+  margin-top: 6px;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .n3a-id-copiar,
+  button.n3a-colab-chip {
+    min-height: 32px;
+    padding: 4px 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-id-copiar,
+  button.n3a-colab-chip {
+    transition: none;
+  }
+}

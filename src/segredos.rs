@@ -117,6 +117,27 @@ fn nome_valido(n: &str) -> bool {
     nome_perfil_valido(n)
 }
 
+fn nome_cli_valido(cli: &str) -> bool {
+    (1..=32).contains(&cli.len())
+        && cli
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Lê um arquivo de token de CLI conferindo dono e modo `0600` (sem recriar pastas nem TOCTOU).
+pub(crate) fn ler_token_cli_em(p: &Path) -> Option<Segredo> {
+    use std::io::Read as _;
+    if fs::symlink_metadata(p).is_err() {
+        return None;
+    }
+    let arq = caminhos::abrir_privado(p).ok()?;
+    let mut bruto = String::new();
+    arq.take(4096).read_to_string(&mut bruto).ok()?;
+    let lido = Segredo::novo(bruto);
+    let s = lido.expor().trim();
+    (!s.is_empty()).then(|| Segredo::novo(s.to_owned()))
+}
+
 impl Segredos {
     pub fn novo(pastas: &Pastas) -> std::io::Result<Self> {
         pastas.preparar()?;
@@ -426,6 +447,34 @@ impl Segredos {
         (!s.is_empty()).then(|| Segredo::novo(s.to_owned()))
     }
 
+    /// Guarda o token de uma CLI do nó (ex.: `wrangler` -> `CLOUDFLARE_API_TOKEN`) em
+    /// `<dados>/segredos/cli-<cli>.token` (`0600` atômico em pasta `0700`, P-9/M-66).
+    pub fn guardar_token_cli(&self, cli: &str, token: &str) -> std::io::Result<()> {
+        if !nome_cli_valido(cli) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "nome de CLI inválido",
+            ));
+        }
+        let limpo = token.trim();
+        if limpo.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "token de CLI vazio",
+            ));
+        }
+        caminhos::gravar_privado(&self.arquivo(&format!("cli-{cli}.token")), limpo.as_bytes())
+    }
+
+    /// Lê o token guardado de uma CLI do nó (`0600`, conferindo dono e permissões).
+    pub fn token_cli(&self, cli: &str) -> Option<Segredo> {
+        if !nome_cli_valido(cli) {
+            return None;
+        }
+        let p = self.arquivo(&format!("cli-{cli}.token"));
+        ler_token_cli_em(&p)
+    }
+
     pub fn perfis(&self) -> Vec<(String, Perfil)> {
         let mut v = Vec::new();
         if let Ok(d) = fs::read_dir(self.pastas.perfis()) {
@@ -586,6 +635,23 @@ mod testes {
         let est = s.perfis_para_no_estado();
         assert_eq!(est[0]["estado"], "pronto");
         assert!(!est.to_string().contains("sk-falsa"));
+
+        // Token de CLI do nó (`0600`, recusa travessia e nome inválido).
+        assert!(s.token_cli("wrangler").is_none());
+        assert!(s.guardar_token_cli("../fora", "cfut_123").is_err());
+        assert!(s.guardar_token_cli("wrangler", "   ").is_err());
+        s.guardar_token_cli("wrangler", "cfut_token_teste_0123456789\n")
+            .unwrap();
+        let tw = s.token_cli("wrangler").unwrap();
+        assert_eq!(tw.expor(), "cfut_token_teste_0123456789");
+        assert_eq!(
+            fs::metadata(p.segredos().join("cli-wrangler.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         fs::remove_dir_all(raiz).unwrap();
     }
 }

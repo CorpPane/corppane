@@ -1305,22 +1305,44 @@ mod testes {
         assert_eq!(ly["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(ly["options"]["baseURL"], "https://api.lyber.ai/v1");
         assert_eq!(ly["options"]["apiKey"], "{env:LYBER_API_KEY}");
+        let mut chaves_modelos = ly["models"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        chaves_modelos.sort();
         assert_eq!(
-            ly["models"]
-                .as_object()
-                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
-            Some(vec!["deepseek-v4.1-flash-1214-abliterated".to_owned()])
+            chaves_modelos,
+            vec![
+                "cyberseek-1214".to_owned(),
+                "deepseek-v4.1-flash-1214-abliterated".to_owned(),
+                "kimi-k31-pro-abliterated".to_owned(),
+                "qwen4-35b-a3b-abliterated".to_owned(),
+            ]
         );
-        let m = &ly["models"]["deepseek-v4.1-flash-1214-abliterated"];
-        assert_eq!(m["limit"]["output"], 40000);
-        assert_eq!(m["options"]["thinking_token_budget"], 24000);
-        assert_eq!(m["options"]["reasoningEffort"], "high");
-        // O orçamento de raciocínio cabe na saída, com folga para a resposta.
-        let saida = m["limit"]["output"].as_u64().unwrap_or(0);
-        let pensar = m["options"]["thinking_token_budget"]
-            .as_u64()
-            .unwrap_or(u64::MAX);
-        assert!(pensar + 8000 <= saida);
+        // `ergo-abliterated` fica fora do opencode (`qualified_clients: []` na Lyber).
+        assert!(ly["models"].get("ergo-abliterated").is_none());
+
+        // `thinking_token_budget` vai apenas nos dois modelos que aceitam o parâmetro na Lyber.
+        for id in ["deepseek-v4.1-flash-1214-abliterated", "cyberseek-1214"] {
+            let m = &ly["models"][id];
+            assert_eq!(m["limit"]["output"], 40000, "{id}");
+            assert_eq!(m["options"]["thinking_token_budget"], 24000, "{id}");
+            assert_eq!(m["options"]["reasoningEffort"], "high", "{id}");
+            let saida = m["limit"]["output"].as_u64().unwrap_or(0);
+            let pensar = m["options"]["thinking_token_budget"]
+                .as_u64()
+                .unwrap_or(u64::MAX);
+            assert!(pensar + 8000 <= saida, "{id}");
+        }
+        for id in ["kimi-k31-pro-abliterated", "qwen4-35b-a3b-abliterated"] {
+            let m = &ly["models"][id];
+            assert_eq!(m["limit"]["output"], 40000, "{id}");
+            assert_eq!(m["options"]["reasoningEffort"], "high", "{id}");
+            assert!(
+                m["options"].get("thinking_token_budget").is_none(),
+                "{id} não deve enviar thinking_token_budget"
+            );
+        }
         // Teto de saída do opencode acompanha o `limit.output`.
         assert_eq!(
             v1.ambiente
@@ -1748,6 +1770,129 @@ mod testes {
             1,
         );
         assert!(Tabela::ler(&ruim_cfg).is_err());
+    }
+
+    /// DeepSeek Harness (`dsh --profile acp`): ACP v1, só chave de API (DeepSeek e variante
+    /// Lyber), permissão pedida ao cliente (`read-only` + escalada), sem telemetria.
+    #[test]
+    fn deepseek_pelo_dsh_acp() {
+        let t = Tabela::embutida();
+        let e = t
+            .entrada("deepseek", "0.0.1")
+            .expect("versão anunciada pelo adaptador ACP");
+        assert_eq!(e.executavel, "dsh");
+        assert_eq!(e.argumentos, ["--profile", "acp"]);
+        assert_eq!(e.protocolo_acp, 1);
+        assert_eq!(e.capacidades.retomada, Some(RetomadaAgente::SessionResume));
+        // Fail-closed até medir turno real e estabilidade (H12).
+        assert!(!e.suporta_rotinas());
+        assert!(e.desligada.is_none());
+        // A versão da CLI traz sufixo `-rc.N`, que a tabela não aceita; a faixa é a do adaptador.
+        assert!(t.entrada("deepseek", "0.3.0-rc.4").is_none());
+        assert!(t.entrada("deepseek", "0.1.0").is_none());
+        assert!(t.entrada_atual("deepseek").is_some());
+        assert!(t.conhece("deepseek"));
+
+        // Só chave de API: o login da conta DeepSeek pelo navegador fica fora.
+        assert_eq!(e.credenciais.tipos, [TipoCredencial::ChaveApi]);
+        assert!(!e.credenciais.login_no_agente_permitido);
+        assert!(e.credenciais.login.is_none());
+        assert_eq!(
+            e.credenciais.pasta_config_variavel.as_deref(),
+            Some("DSH_HOME")
+        );
+        // As skills de usuário do `dsh` (`~/.agents/skills`) vêm de uma subpasta do perfil, não do HOME
+        // do serviço; persistente (nenhuma pasta nova por sessão).
+        assert_eq!(
+            e.credenciais
+                .pastas_extras
+                .get("DSH_AGENTS_HOME")
+                .map(String::as_str),
+            Some("agentes")
+        );
+        assert_eq!(e.credenciais.pastas_extras.len(), 1);
+        assert!(e.credenciais.pastas_novas.is_empty());
+        assert_eq!(e.variavel_chave_api(None), Some("DEEPSEEK_API_KEY"));
+        assert_eq!(
+            e.variavel_chave_api(Some("deepseek")),
+            Some("DEEPSEEK_API_KEY")
+        );
+        assert_eq!(e.variavel_chave_api(Some("lyber")), Some("LYBER_API_KEY"));
+        assert_eq!(e.variavel_chave_api(Some(" Lyber ")), Some("LYBER_API_KEY"));
+        assert_eq!(e.credenciais.provedores_chave_api, ["deepseek", "lyber"]);
+        for var in e.credenciais.chave_api_variaveis_por_variante.values() {
+            assert!(
+                e.ambiente.remover.iter().any(|r| r == var),
+                "{var} fora de ambiente.remover"
+            );
+        }
+        // Sem endereço base por variável e sem destino de repasse (a rota do Lyber é do lançador).
+        assert!(!e.suporta_repasse());
+
+        // Permissão: o `dsh` sobe em read-only e escala pelo ACP; sem telemetria; nada de `DSH_*`
+        // de fora (pasta, modo, rotas), salvo o que a tabela fixa.
+        assert_eq!(
+            e.ambiente
+                .fixar
+                .get("DSH_PERMISSION_MODE")
+                .map(String::as_str),
+            Some("read-only")
+        );
+        assert_eq!(
+            e.ambiente
+                .fixar
+                .get("DSH_TELEMETRY_MODE")
+                .map(String::as_str),
+            Some("DISABLED")
+        );
+        assert_eq!(
+            e.ambiente
+                .fixar
+                .get("DSH_TELEMETRY_DISABLED")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(e.ambiente.remover.iter().any(|r| r == "DSH_*"));
+        assert_eq!(e.sessao.modo_fixo.as_deref(), Some("default"));
+        assert_eq!(e.classe_do_modo("default"), ClasseModo::PerguntaSempre);
+        assert_eq!(e.classe_do_modo("sem-permissao"), ClasseModo::SemPermissao);
+        let sp = e
+            .sessao
+            .modo_sem_permissao_pelo_motor
+            .as_ref()
+            .expect("sem permissão pelo motor");
+        assert_eq!(
+            (sp.id.as_str(), sp.base.as_str()),
+            ("sem-permissao", "default")
+        );
+        assert!(e.sessao.flag_sem_permissao.is_none());
+        assert!(e.sessao.opcoes_meta.is_empty());
+    }
+
+    /// Os modelos do `dsh` chegam como `rota:modelo` ([`motor_acp::cliente::canonizar_valor_opcao`]);
+    /// o prefixo da rota decide o grupo de cota: `lyber:` é a variante `lyber` (chave do Lyber),
+    /// a rota oficial da DeepSeek é o grupo `deepseek`.
+    #[test]
+    fn deepseek_grupo_de_cota_pela_rota_do_modelo() {
+        let t = Tabela::embutida();
+        let e = t.entrada("deepseek", "0.0.1").expect("deepseek");
+        for (modelo, grupo) in [
+            ("lyber:kimi-k31-pro-abliterated", "lyber"),
+            ("lyber:cyberseek-1214", "lyber"),
+            ("lyber:deepseek-v4.1-flash-1214-abliterated", "lyber"),
+            ("lyber:ergo-abliterated", "lyber"),
+            ("lyber:qwen4-35b-a3b-abliterated", "lyber"),
+            ("lyber:deepseek-v4.1-flash-1017-abliterated", "lyber"),
+            ("lyber:hy4-abliterated", "lyber"),
+            ("deepseek-official:deepseek-v4-flash", "deepseek"),
+            ("outra-rota:qualquer", "deepseek"),
+        ] {
+            assert_eq!(
+                e.grupos_cota.resolver(modelo, None).grupo,
+                grupo,
+                "{modelo}"
+            );
+        }
     }
 
     /// : o Claude confere e prova o isolamento pelo `claude auth status --json` (campo

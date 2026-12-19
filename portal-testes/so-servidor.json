@@ -1042,7 +1042,15 @@
       "dono": "equipe_v1"
     },
     {
+      "op": "POST /api/v1/nos/{no}/logins-cli/conferir",
+      "dono": "login_cli"
+    },
+    {
       "op": "POST /api/v1/nos/{no}/logins-cli/github",
+      "dono": "login_cli"
+    },
+    {
+      "op": "POST /api/v1/nos/{no}/logins-cli/wrangler",
       "dono": "login_cli"
     },
     {
@@ -1342,11 +1350,19 @@
       "dono": "subir_v1"
     },
     {
+      "op": "GET /api/v1/subir/politica",
+      "dono": "subir_v1"
+    },
+    {
       "op": "GET /api/v1/subir/sem-declaracao",
       "dono": "subir_v1"
     },
     {
       "op": "POST /api/v1/subir/sem-declaracao/{conversa}/pedir",
+      "dono": "subir_v1"
+    },
+    {
+      "op": "PUT /api/v1/subir/politica",
       "dono": "subir_v1"
     },
     {

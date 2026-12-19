@@ -157,12 +157,58 @@ pub struct OpcaoConfig {
     pub valores: Vec<(String, String, Option<String>)>,
 }
 
+/// Valor de opção na forma em que o motor o mostra, guarda e valida. O `dsh` (DeepSeek Harness)
+/// anuncia o valor da opção de modelo como um array JSON em texto, `["rota","modelo"]`; o motor
+/// trabalha com `rota:modelo`, o nome que a equipe e o ranking de modelos usam. Qualquer outro
+/// valor passa como veio, inclusive array que não tem exatamente dois textos não vazios.
+pub fn canonizar_valor_opcao(valor: &str) -> String {
+    if valor.starts_with('[')
+        && let Ok(partes) = serde_json::from_str::<Vec<String>>(valor)
+        && let [rota, modelo] = partes.as_slice()
+        && !rota.is_empty()
+        && !modelo.is_empty()
+    {
+        return format!("{rota}:{modelo}");
+    }
+    valor.to_owned()
+}
+
+/// Os valores que o agente anunciou para uma opção `select` (grupos achatados, na ordem dele).
+fn valores_crus(o: &Value) -> Vec<&Value> {
+    let mut valores = Vec::new();
+    for x in o["options"].as_array().into_iter().flatten() {
+        match x.get("group") {
+            Some(_) => valores.extend(x["options"].as_array().into_iter().flatten()),
+            None => valores.push(x),
+        }
+    }
+    valores
+}
+
+/// O valor que o agente anunciou (o cru) para o valor `canonico` da opção `opcao_id` de `v`
+/// (`configOptions`), para mandá-lo de volta em `session/set_config_option`. Valor que o agente
+/// anunciou igual ao pedido vale primeiro; sem valor anunciado que vire `canonico`, `None`.
+pub fn valor_cru_da_opcao(v: &Value, opcao_id: &str, canonico: &str) -> Option<String> {
+    let crus: Vec<&str> = v
+        .as_array()?
+        .iter()
+        .filter(|o| o["type"] == "select" && o["id"] == opcao_id)
+        .flat_map(valores_crus)
+        .filter_map(|x| x["value"].as_str())
+        .collect();
+    crus.iter()
+        .find(|c| **c == canonico)
+        .or_else(|| crus.iter().find(|c| canonizar_valor_opcao(c) == canonico))
+        .map(|c| (*c).to_owned())
+}
+
 /// Lê as opções de configuração (`configOptions`) de uma resposta ou de um
-/// `config_option_update`. Só o tipo `select`; os demais ficam de fora.
+/// `config_option_update`. Só o tipo `select`; os demais ficam de fora. Os valores vêm na forma
+/// canônica ([`canonizar_valor_opcao`]); para mandar um de volta ao agente, [`valor_cru_da_opcao`].
 pub fn opcoes_config(v: &Value) -> Vec<OpcaoConfig> {
     let valor = |o: &Value| -> Option<(String, String, Option<String>)> {
         Some((
-            o["value"].as_str()?.to_owned(),
+            canonizar_valor_opcao(o["value"].as_str()?),
             o["name"].as_str().unwrap_or_default().to_owned(),
             o["description"].as_str().map(str::to_owned),
         ))
@@ -172,23 +218,11 @@ pub fn opcoes_config(v: &Value) -> Vec<OpcaoConfig> {
             a.iter()
                 .filter(|o| o["type"] == "select")
                 .filter_map(|o| {
-                    let mut valores = Vec::new();
-                    for x in o["options"].as_array().into_iter().flatten() {
-                        match x.get("group") {
-                            Some(_) => valores.extend(
-                                x["options"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(valor),
-                            ),
-                            None => valores.extend(valor(x)),
-                        }
-                    }
+                    let valores = valores_crus(o).into_iter().filter_map(valor).collect();
                     Some(OpcaoConfig {
                         id: o["id"].as_str()?.to_owned(),
                         categoria: o["category"].as_str().map(str::to_owned),
-                        atual: o["currentValue"].as_str().map(str::to_owned),
+                        atual: o["currentValue"].as_str().map(canonizar_valor_opcao),
                         valores,
                     })
                 })
@@ -1158,6 +1192,97 @@ fn traduzir_permissao(p: &Value, params_crus: String) -> Option<PedidoPermissao>
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn valor_de_opcao_do_dsh_vira_rota_e_modelo() {
+        assert_eq!(
+            canonizar_valor_opcao(r#"["lyber","kimi-k31-pro-abliterated"]"#),
+            "lyber:kimi-k31-pro-abliterated"
+        );
+        assert_eq!(
+            canonizar_valor_opcao(r#"["deepseek-official","deepseek-v4-flash"]"#),
+            "deepseek-official:deepseek-v4-flash"
+        );
+        // O que não é `["rota","modelo"]` passa como veio.
+        for v in [
+            "default",
+            "opus[1m]",
+            "lyber:hy4-abliterated",
+            "",
+            "[",
+            "[]",
+            r#"["so-um"]"#,
+            r#"["a","b","c"]"#,
+            r#"["","b"]"#,
+            r#"["a",""]"#,
+            r#"[1,2]"#,
+            r#"{"a":"b"}"#,
+        ] {
+            assert_eq!(canonizar_valor_opcao(v), v, "{v}");
+        }
+    }
+
+    #[test]
+    fn opcoes_do_dsh_vem_canonicas_e_voltam_ao_valor_cru() {
+        let v = json!([
+            {"id": "model", "name": "Model", "category": "model", "type": "select",
+             "currentValue": r#"["deepseek-official","deepseek-v4-flash"]"#,
+             "options": [
+                {"group": "deepseek-official", "name": "DeepSeek API", "options": [
+                    {"value": r#"["deepseek-official","deepseek-v4-flash"]"#, "name": "deepseek-v4-flash"}]},
+                {"group": "lyber", "name": "Lyber AI", "options": [
+                    {"value": r#"["lyber","kimi-k31-pro-abliterated"]"#, "name": "Kimi K3.1 Pro Abliterated"},
+                    {"value": r#"["lyber","hy4-abliterated"]"#, "name": "HY4 Abliterated"}]}]},
+            {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+             "type": "select", "currentValue": "high",
+             "options": [{"value": "off", "name": "Off"}, {"value": "high", "name": "High"}]}
+        ]);
+        let m = opcao_da_categoria(&v, "model").unwrap();
+        assert_eq!(
+            m.atual.as_deref(),
+            Some("deepseek-official:deepseek-v4-flash")
+        );
+        let valores: Vec<&str> = m.valores.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(
+            valores,
+            [
+                "deepseek-official:deepseek-v4-flash",
+                "lyber:kimi-k31-pro-abliterated",
+                "lyber:hy4-abliterated"
+            ]
+        );
+        // O nome mostrado continua o do agente.
+        assert_eq!(m.valores[1].1, "Kimi K3.1 Pro Abliterated");
+        // O esforço não muda.
+        let e = opcao_da_categoria(&v, "thought_level").unwrap();
+        assert_eq!(e.atual.as_deref(), Some("high"));
+
+        // Volta ao valor que o agente anunciou.
+        assert_eq!(
+            valor_cru_da_opcao(&v, "model", "lyber:kimi-k31-pro-abliterated").as_deref(),
+            Some(r#"["lyber","kimi-k31-pro-abliterated"]"#)
+        );
+        assert_eq!(
+            valor_cru_da_opcao(&v, "reasoning_effort", "high").as_deref(),
+            Some("high")
+        );
+        // Valor que o agente não anunciou, ou opção que não existe: nada.
+        assert_eq!(valor_cru_da_opcao(&v, "model", "lyber:outro"), None);
+        assert_eq!(valor_cru_da_opcao(&v, "model", "high"), None);
+        assert_eq!(valor_cru_da_opcao(&v, "mode", "high"), None);
+        assert_eq!(valor_cru_da_opcao(&json!(null), "model", "x"), None);
+    }
+
+    #[test]
+    fn valor_igual_ao_anunciado_vale_antes_do_canonico() {
+        // Um agente que já anuncia `a:b` e também `["a","b"]` recebe de volta o que pediram.
+        let v = json!([{"id": "model", "type": "select", "category": "model",
+            "options": [{"value": r#"["a","b"]"#, "name": "x"}, {"value": "a:b", "name": "y"}]}]);
+        assert_eq!(
+            valor_cru_da_opcao(&v, "model", "a:b").as_deref(),
+            Some("a:b")
+        );
+    }
 
     #[test]
     fn opcoes_de_configuracao() {

@@ -1103,6 +1103,13 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     // Leo: aviso de login de CLI pendente nos nós (sino), pelo retrato `logins_cli`.
     let logins_cli = login_cli::iniciar(srv.clone(), parar_rx.clone());
 
+    // Leo (#104933): sincronização periódica de benchmarks Kaggle + AA com aplicação automática.
+    let sync_benchmarks = benchmarks_sync::iniciar(
+        srv.clone(),
+        benchmarks_sync::ConfigSyncBenchmarks::do_ambiente(),
+        parar_rx.clone(),
+    );
+
     //  : teto de memória por script da agenda (cgroup delegado, se houver).
     teto_script::preparar();
 
@@ -1145,6 +1152,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         t.abort();
     }
     if let Some(t) = logins_cli {
+        t.abort();
+    }
+    if let Some(t) = sync_benchmarks {
         t.abort();
     }
     let conexoes: Vec<Arc<Conexao>> = travar(&srv.conexoes).values().cloned().collect();

@@ -1,0 +1,129 @@
+# Rota do Lyber para o DeepSeek Harness (agente `deepseek` do CorpPane, variante de chave `lyber`).
+# O lançador `dsh` (nesta pasta) sincroniza modelos novos da Lyber no cache gravável do perfil
+# (`$DSH_HOME/cache/lyber.patch.yml`, fail-open com TTL de 15 min) usando este arquivo como base
+# somente-leitura, e cai direto para este arquivo se offline ou sem chave `LYBER_API_KEY`.
+# A chave vem do ambiente do agente (`LYBER_API_KEY`, que o motor só põe na conta de chave de API
+# da variante `lyber`) e nunca daqui.
+# O motor mostra os modelos como `lyber:<id>`; a rota `deepseek-official` (`DEEPSEEK_API_KEY`) segue
+# a do próprio pacote (este arquivo só acrescenta a rota `lyber`).
+#
+# Por que `openai-completions` e não `openai-responses`: o OpenCode chama o Lyber em
+# `POST /v1/chat/completions` (docs/agentes.md, seção do OpenCode com chave do Lyber); com
+# `openai-responses` o dsh chama `/v1/responses`, que ainda não foi medido no CorpPane.
+# Por que o `compat` dividido entre provedor e modelo:
+# - No provedor (`lyber.compat`): `supportsStore: false`, `supportsDeveloperRole: false` e
+#   `maxTokensField: max_tokens` valem para todos os modelos do gateway compatível.
+# - Por modelo (`compat.thinkingTokenBudgetField: thinking_token_budget`): declarado apenas nos
+#   modelos que anunciam `thinking_token_budget_max` na Lyber (`deepseek-v4.1-flash-1214-abliterated`,
+#   `cyberseek-1214` e o legado `1017`), evitando enviar `thinking_token_budget` para modelos que não
+#   suportam esse parâmetro (`kimi-k31-pro-abliterated`, `ergo-abliterated`, `qwen4-35b-a3b-abliterated`,
+#   `hy4-abliterated`). O `dsh-llm-pi-ai` 0.3.0-rc.4 mescla `model.compat` campo a campo sobre
+#   `provider.compat`.
+# Teto de saída 40000 e orçamento de raciocínio 24000 em `high`: valores da medição do OpenCode
+# (com raciocínio alto o modelo gasta ~20 mil tokens pensando; sem teto nem orçamento a resposta
+# saía vazia). Modelos aposentados (`1017` e `hy4-abliterated`) seguem mantidos por compatibilidade
+# com sessões existentes.
+- id: llm-pi-ai
+  config:
+    providers:
+      lyber:
+        displayName: Lyber AI
+        apiKeyEnv: LYBER_API_KEY
+        api: openai-completions
+        baseURL: https://api.lyber.ai/v1
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+        thinkingBudgets:
+          minimal: 1024
+          low: 4096
+          medium: 12000
+          high: 24000
+        models:
+          - id: deepseek-v4.1-flash-1214-abliterated
+            name: DeepSeek V4.1 Flash 1214 Uncensored
+            contextWindow: 1048576
+            maxTokens: 40000
+            compat:
+              thinkingTokenBudgetField: thinking_token_budget
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              xhigh: xhigh
+              max: max
+            input:
+              - text
+              - image
+          - id: cyberseek-1214
+            name: CyberSeek 1214
+            contextWindow: 1040000
+            maxTokens: 40000
+            compat:
+              thinkingTokenBudgetField: thinking_token_budget
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              xhigh: xhigh
+              max: max
+            input:
+              - text
+              - image
+          - id: kimi-k31-pro-abliterated
+            name: Kimi K3.1 Pro Abliterated
+            contextWindow: 1048576
+            maxTokens: 40000
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              max: max
+            input:
+              - text
+              - image
+          - id: ergo-abliterated
+            name: Ergo Abliterated
+            contextWindow: 1048576
+            maxTokens: 40000
+            reasoningEfforts:
+              high: high
+            input:
+              - text
+          - id: qwen4-35b-a3b-abliterated
+            name: Qwen4 35B A3B Abliterated (sem ZDR)
+            contextWindow: 1048576
+            maxTokens: 40000
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              xhigh: xhigh
+            input:
+              - text
+              - image
+          - id: deepseek-v4.1-flash-1017-abliterated
+            name: DeepSeek V4.1 Flash 1017 Uncensored
+            contextWindow: 1048576
+            maxTokens: 40000
+            compat:
+              thinkingTokenBudgetField: thinking_token_budget
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              xhigh: xhigh
+              max: max
+            input:
+              - text
+              - image
+          - id: hy4-abliterated
+            name: HY4 Abliterated
+            contextWindow: 1048576
+            maxTokens: 40000
+            reasoningEfforts:
+              high: high
+            input:
+              - text
+              - image

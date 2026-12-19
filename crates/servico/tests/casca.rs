@@ -3051,7 +3051,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "42c0d868f4dd3e74f6caf1fb0648f7865ce0212166c969a8f5c259f7b48c7af3",
+        "43ceaf229aef58ef2d5df10bb4b77b45cd20d64581badd5c92ec46cd3449d0ef",
     ),
     (
         "ativos/css/lazy/n3a.css",
@@ -3087,7 +3087,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-subir.css",
-        "400651c68f4b3b1b4d0f7ddc2a06a2bd3700b9623c5099229b3c153345850af3",
+        "3b3b946acc5eef1cc48a11cc2933ca159285da1dd29a8078e1a194395af02905",
     ),
     (
         "ativos/css/lazy/n4t-computadores.css",
@@ -3099,7 +3099,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "943339794a58d1f13ce4795e23c90e065059ca2838bc938fefbf1da25174a1ed",
+        "e49ba78748a089dd4c3ca1422707f3781ebbf09d3c570df995689b7a5978baea",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3263,7 +3263,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "fe73db8425b3a2c724ca7be3247c0ac2c674b6f8ec7de9c78f808b32b76c4171",
+        "1f706d5d67afde0cb89c30b3009b05b4517e762b36258a4e757d1c4c9b4c9193",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
@@ -3311,7 +3311,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/login-cli.js",
-        "d9377af7c2141b42067828c76daf59e0f9e9d796c972be779e06ed99dd59e437",
+        "f6b53bb8a48b8521a4a7f53f8229ff16652c7543637ec975e3056d58745e7e77",
     ),
     (
         "ativos/js/lazy/login-dois-passos.js",
@@ -3347,7 +3347,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "d8ac1c3b326e052448ab9f79b112d47faaf9b583dcb9e15a99d3f1d8e7948adf",
+        "d2060e0f954f49024fac8be8ce2a9beeafffe3c9782d3cf5e6c382ddb6870872",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3364,6 +3364,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-espacos.js",
         "03a45c21bece0f383d541f6a956ce046244cd96fcd234fe5c13c690c8d28c399",
+    ),
+    (
+        "ativos/js/lazy/n3a-identidade-conversa.js",
+        "ba92a2e2b101fec670a45ce99018317a6be4222bfdb46f879ff24b55d4cf800f",
     ),
     (
         "ativos/js/lazy/n3a-leitor-md.js",
@@ -3391,7 +3395,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "2ad02407b475c85340874bac92e6ba53ffab476fc8dae3082b14285f25e9a767",
+        "966c50f49affdb603d34ce1a2646a409fe9725f3de98f7bff0e5a4540a20ddc2",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3407,7 +3411,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "7bda3941643b5903db83220f4c72975a8967ad4f237da52e840618431fcb1820",
+        "e086f0b80dff6ed25a4b09931cbe8ee721f87d83758421b84a2ef36e2948c2bc",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",
@@ -3439,7 +3443,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-equipe-mais.js",
-        "59ea9da5af759151bfa5ea98946db6346737c0aed88555aa67c038ebbd9596ef",
+        "83a24ff994f25a6b7b02ea74f29883772322a0bb45096adf3e1b92005ff40318",
     ),
     (
         "ativos/js/lazy/n3b-maquinas.js",
@@ -3447,7 +3451,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-subir.js",
-        "1d23edf398b398c980e3ebbb61bdfdaea10410a38d950dd84f459e00609ea55c",
+        "df80ab8a06aa4c1738688991653272573c5040e29138fa6210180fcf14d79a33",
     ),
     (
         "ativos/js/lazy/n4t-apps.js",
@@ -3475,7 +3479,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "9155062941d803aaa8cac15fa5c52dedcdfe1bb6dd80eff4d7ea23aaf5ae48f0",
+        "d24b465e43c095dcf604d8ff9ad73f864cf823a54c28976b38f08a77ffd4b9d8",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
@@ -3543,7 +3547,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-subir.js",
-        "dafaf9b9f4403894d9ae353cb4c3b0929c5c4b832e7a113a74260d95f1da431a",
+        "be785d7681ec5534068024c0a316ae864aac21855a63b5b54256a9cadf3c549e",
     ),
     (
         "ativos/js/lazy/pedir-ia.js",
@@ -3607,7 +3611,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "e825434204e2957d264f29013bc29384ad365f0b77fdfcc816706c5e3c812ee6",
+        "018d384d7814ae53f32506bb1ab2cff69f7970b05ea5687fb4019762ea2e601b",
     ),
     (
         "ativos/js/multiAgente.js",

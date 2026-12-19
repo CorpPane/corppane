@@ -5243,6 +5243,7 @@ describe('Onda 1 Frontend · Casca, PS-C2/PS-C4/PS-C5/PS-G10, Abas e Orquestraç
       '/api/orq/equipe': { ok: true, funcionarios: [{ apelido: 'f1', nome: `Funcionário ${m}`, agente: 'claude' }] },
       '/api/orq/memorias': { ok: true, memorias: [{ id: 1, titulo: `Memória ${m}`, conteudo: `anotação ${m}` }] },
       '/api/orq/subidas/fiscal': { ok: true, estado: 'ok', resumo: `Fiscal ${m}` },
+      '/api/v1/subir/politica': { ok: true, modo_automatico: 'sem_migracao', etag: `politica-${m}` },
       '/api/v1/areas': { ok: true, areas: [{ id: 'trabalho', nome: 'Trabalho' }, { id: 'arquivo-x', nome: `Área arquivada ${m}`, arquivada: true, caminho: `/srv/privado-${m}` }] },
       '/api/orq/tarefas': { tarefas: [{ id: 't1', titulo: `Tarefa ${m}`, status: 'aberta' }] },
     });
@@ -5309,6 +5310,7 @@ describe('Onda 1 Frontend · Casca, PS-C2/PS-C4/PS-C5/PS-G10, Abas e Orquestraç
       await assentar();
       v.conexoes.definirSubvista('conectores');
       v.conhecimento.definirSubvista('wiki');
+      v.subir.definirSubvista('esperando');
       await assentar();
       v.conhecimento.definirSubvista('drive');
       v.equipe.definirSubvista('memoria');
@@ -5324,6 +5326,7 @@ describe('Onda 1 Frontend · Casca, PS-C2/PS-C4/PS-C5/PS-G10, Abas e Orquestraç
       assert.ok(v.conhecimento.driveItens.length && v.conhecimento.wikiProjetos.length && v.conhecimento.wikiPaginas.length, 'Drive & Wiki com cache');
       assert.ok(v.equipe.equipe && v.equipe.memorias.length, 'Equipe com cache');
       assert.ok(v.subir.fiscal, 'Subir com o Fiscal');
+      assert.equal(v.subir.n3b && v.subir.n3b.politica && v.subir.n3b.politica.etag, `politica-${MARCA.ana}`, 'Subir com a política de subida (lida em Esperando)');
       assert.equal(v.config.areasAdmin.length, 2, 'Configurações com a lista admin (arquivadas e pastas)');
       assert.ok(v.agenda.dados.tarefas, 'Agenda com cache');
 
@@ -5347,6 +5350,7 @@ describe('Onda 1 Frontend · Casca, PS-C2/PS-C4/PS-C5/PS-G10, Abas e Orquestraç
       );
       assert.deepEqual([v.equipe.equipe, v.equipe.memorias.length, v.equipe.filtroMem], [null, 0, '']);
       assert.equal(v.subir.fiscal, null);
+      assert.equal(v.subir.n3b, null, 'política de subida e "Sem entrega declarada" zerados');
       assert.equal(v.config.areasAdmin, null);
       assert.equal(v.agenda.dados.tarefas, null);
       for (const [k, txt] of textos()) assert.ok(!txt.includes(MARCA.ana), `${k}: nada da 1ª pessoa depois do sair/401 (${txt.slice(0, 120)})`);

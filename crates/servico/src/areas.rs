@@ -1079,13 +1079,14 @@ impl ServicoAreas {
         })?;
         if !us.is_empty() {
             sqlx::query(
-                "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em) \
-                 VALUES (?1, ?2, ?3, ?4, ?4) \
+                "INSERT INTO pessoas (email, nome, usuario, modelo, criado_em, visto_em) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
                  ON CONFLICT(email) DO UPDATE SET usuario = excluded.usuario",
             )
             .bind(&em)
             .bind(&nome)
             .bind(&us)
+            .bind(nucleo_regras::fluxo::MODELO_ROTEADOR_PADRAO)
             .bind(agora)
             .execute(&self.pool_nucleo)
             .await
@@ -1337,13 +1338,14 @@ impl ServicoAreas {
         // C-B1 (R A-1): o `usuario` só vai quando é o registrado ou a própria conta sem
         // `@`. O começo do e-mail gravado aqui virava chave de pertencimento no domínio.
         sqlx::query(
-            "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em, area_trabalho) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5) \
+            "INSERT INTO pessoas (email, nome, usuario, modelo, criado_em, visto_em, area_trabalho) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) \
              ON CONFLICT(email) DO UPDATE SET area_trabalho = excluded.area_trabalho, visto_em = excluded.visto_em",
         )
         .bind(&ident.email)
         .bind(&ator.nome)
         .bind(ident.usuario_dominio())
+        .bind(nucleo_regras::fluxo::MODELO_ROTEADOR_PADRAO)
         .bind(agora)
         .bind(&area.id)
         .execute(&self.pool_nucleo)

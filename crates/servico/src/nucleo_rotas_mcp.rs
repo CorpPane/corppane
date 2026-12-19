@@ -17,7 +17,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use nucleo_mcp::mcp::ContextoChamadaMcp;
+use nucleo_mcp::mcp::{CatalogoMcp, ContextoChamadaMcp, agente_exige_catalogo_compacto};
 
 use crate::api::ErroApi;
 use crate::mcp_externo::{
@@ -51,7 +51,7 @@ async fn autenticar_chamador(
     headers: &HeaderMap,
     par: &Par,
     corpo: &[u8],
-) -> Result<(ContextoChamadaMcp, &'static str), Box<Response>> {
+) -> Result<(ContextoChamadaMcp, &'static str, Option<CatalogoMcp>), Box<Response>> {
     if crate::autenticacao::parametro_proibido(uri.query()) {
         return Err(Box::new(erro_nao_autenticado_mcp(
             crate::autenticacao::TOKEN_NA_URL,
@@ -75,29 +75,49 @@ async fn autenticar_chamador(
         ))
     })?;
 
-    let ctx = if token.starts_with(crate::ferramentas::PREFIXO_CREDENCIAL) {
+    let (ctx, catalogo_override) = if token.starts_with(crate::ferramentas::PREFIXO_CREDENCIAL) {
         contexto_da_sessao(st, token).await?
     } else if token.starts_with(PREFIXO_TOKEN_MCP_EXTERNO) {
-        autenticar_contexto_externo(st, token, &ip, corpo)
+        let ctx = autenticar_contexto_externo(st, token, &ip, corpo)
             .await
-            .map_err(Box::new)?
+            .map_err(Box::new)?;
+        (ctx, None)
     } else {
         let reg = st
             .nucleo
             .autenticar_token_mcp(token)
             .map_err(|r| Box::new(erro_nao_autenticado_mcp(&r.mensagem)))?;
-        ContextoChamadaMcp {
-            email: reg.email,
-            nome: reg.nome,
-            usuario: reg.usuario,
-            conversa_id: reg.conversa_id,
-            funcionario_id: reg.funcionario_id,
-            externo: None,
-            ferramentas_permitidas: None,
-        }
+        let conversa_agente: Option<String> = if reg.conversa_id > 0 {
+            sqlx::query_scalar("SELECT agente FROM conversas WHERE id = ? LIMIT 1")
+                .bind(reg.conversa_id)
+                .fetch_optional(st.nucleo.pool_nucleo())
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+        } else {
+            None
+        };
+        let cat_ov = (st.nucleo.mcp.catalogo() == CatalogoMcp::Completo
+            && conversa_agente
+                .as_deref()
+                .is_some_and(agente_exige_catalogo_compacto))
+        .then_some(CatalogoMcp::Compacto);
+        (
+            ContextoChamadaMcp {
+                email: reg.email,
+                nome: reg.nome,
+                usuario: reg.usuario,
+                conversa_id: reg.conversa_id,
+                funcionario_id: reg.funcionario_id,
+                externo: None,
+                ferramentas_permitidas: None,
+            },
+            cat_ov,
+        )
     };
 
-    Ok((ctx, versao_proto))
+    Ok((ctx, versao_proto, catalogo_override))
 }
 
 async fn get_mcp() -> Response {
@@ -119,7 +139,8 @@ async fn delete_mcp(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let (_ctx, versao_proto) = match autenticar_chamador(&st, &uri, &headers, &par, b"").await {
+    let (_ctx, versao_proto, _cat) = match autenticar_chamador(&st, &uri, &headers, &par, b"").await
+    {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -135,12 +156,17 @@ async fn post_mcp(
     headers: HeaderMap,
     corpo: Bytes,
 ) -> Response {
-    let (ctx, versao_proto) = match autenticar_chamador(&st, &uri, &headers, &par, &corpo).await {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
+    let (ctx, versao_proto, catalogo_override) =
+        match autenticar_chamador(&st, &uri, &headers, &par, &corpo).await {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
 
-    let resp = st.nucleo.mcp.atender_bytes(&ctx, &corpo).await;
+    let resp = st
+        .nucleo
+        .mcp
+        .atender_bytes_com_catalogo(&ctx, &corpo, catalogo_override)
+        .await;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut out = match resp.corpo {
         Some(v) => (status, axum::Json(v)).into_response(),
@@ -154,7 +180,7 @@ async fn post_mcp(
 async fn contexto_da_sessao(
     st: &EstadoOrq,
     credencial: &str,
-) -> Result<ContextoChamadaMcp, Box<Response>> {
+) -> Result<(ContextoChamadaMcp, Option<CatalogoMcp>), Box<Response>> {
     let nao = || {
         Box::new(erro_nao_autenticado_mcp(
             "Credencial da sessão inválida, vencida ou revogada.",
@@ -167,8 +193,8 @@ async fn contexto_da_sessao(
         .areas_srv
         .resolver_identidade_sync(&ch.pessoa)
         .map_err(|_| nao())?;
-    let conversa: Option<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, funcionario_id FROM conversas WHERE email = ? AND sessao = ? \
+    let conversa: Option<(i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT id, funcionario_id, agente FROM conversas WHERE email = ? AND sessao = ? \
          AND estado <> 'arquivada'",
     )
     .bind(&ident.email)
@@ -178,20 +204,31 @@ async fn contexto_da_sessao(
     .map_err(|e| {
         Box::new(ErroApi::interno(&format!("leitura da conversa da sessão: {e}")).into_response())
     })?;
-    let (conversa_id, funcionario_id) = conversa.unwrap_or((0, None));
+    let (conversa_id, funcionario_id, conversa_agente) = conversa.unwrap_or((0, None, None));
+    let agente_efetivo = if !ch.agente.trim().is_empty() {
+        ch.agente.as_str()
+    } else {
+        conversa_agente.as_deref().unwrap_or("")
+    };
+    let catalogo_override = (st.nucleo.mcp.catalogo() == CatalogoMcp::Completo
+        && agente_exige_catalogo_compacto(agente_efetivo))
+    .then_some(CatalogoMcp::Compacto);
     let nome = if ident.usuario.is_empty() {
         ident.email.clone()
     } else {
         ident.usuario.clone()
     };
     let ferramentas_permitidas = (!ch.ferramentas.is_empty()).then_some(ch.ferramentas);
-    Ok(ContextoChamadaMcp {
-        email: ident.email,
-        nome,
-        usuario: ident.usuario,
-        conversa_id,
-        funcionario_id: funcionario_id.unwrap_or(0),
-        externo: None,
-        ferramentas_permitidas,
-    })
+    Ok((
+        ContextoChamadaMcp {
+            email: ident.email,
+            nome,
+            usuario: ident.usuario,
+            conversa_id,
+            funcionario_id: funcionario_id.unwrap_or(0),
+            externo: None,
+            ferramentas_permitidas,
+        },
+        catalogo_override,
+    ))
 }

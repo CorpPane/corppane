@@ -10,7 +10,7 @@ import { h, botao, limpar, icone } from '../dom.js';
 import { api, chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
-import { estado, emitir, ouvir, vistaVisivel, ehSoApps } from '../estado.js';
+import { estado, emitir, ouvir, vistaVisivel, ehSoApps, normalizarAreas, souAdmin } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, dataHora, horaCurta, milhar, tokensCurto } from '../util.js';
 import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoSegredo, ligarAlertaSegredo, garantirCss, inserirAntes, RE_MIDIA } from './n3a-compositor.js';
@@ -19,6 +19,7 @@ import { marcarLeitura, numCursor } from './n3a-leituras.js';
 import { realcarBlocosNaConversa } from './realce-codigo.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js';
+import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
 import { ligarNarrador } from './n3a-narrador.js';
 import { atualizarBadgeEquipeEsperando } from './n3a-conversa-folha.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
@@ -301,7 +302,19 @@ export function ligar(c) {
     };
   }
 
-  // menu "⋯": trocar conta (W-78)
+  // menu "⋯": copiar ID / UUID, trocar conta (W-78)
+  inserirAntes(c.menu, botao('Copiar ID da conversa', { classe: 'fantasma', role: 'menuitem', icone: 'copiar', 'data-acao': 'copiar-id-menu' }, async () => {
+    c.fecharMenu();
+    const ident = resolverIdentidadeConversa(c.info, { sessaoId: c.sessao });
+    const ok = await copiarTextoSeguro(ident.idCopia || c.sessao);
+    avisar(ok ? `ID ${ident.idCopia || c.sessao} copiado.` : 'Não deu para copiar o ID.', !ok);
+  }), c.btMenuParar);
+  const btMenuUuid = botao('Copiar UUID da sessão', { classe: 'fantasma', role: 'menuitem', icone: 'copiar', hidden: true, 'data-acao': 'copiar-uuid-menu' }, async () => {
+    c.fecharMenu();
+    const ok = await copiarTextoSeguro(c.sessao);
+    avisar(ok ? 'UUID da sessão copiado.' : 'Não deu para copiar o UUID.', !ok);
+  });
+  inserirAntes(c.menu, btMenuUuid, c.btMenuParar);
   c.btMenuConta = botao('Trocar conta da conversa', { classe: 'fantasma', role: 'menuitem', 'data-acao': 'trocar-conta' }, () => {
     c.fecharMenu();
     dialogoConta(c);
@@ -1695,7 +1708,9 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
     const basePasta = String(pastaConversa || '').trim().replace(/\/+$/, '');
     if (!areasComCaminho.length && basePasta && areaAtivaId && cam.startsWith(`${basePasta}/`)) {
       const rel = cam.slice(basePasta.length + 1);
-      if (rel) return { dentro: true, areaId: areaAtivaId, caminhoRel: rel, linha, nome, caminhoCompleto };
+      // `porPasta`: sem as raízes das áreas, a pasta da conversa faz as vezes da raiz. Só acerta
+      // se a conversa roda na raiz da área; o clique resolve de novo (`comArquivoCitado`).
+      if (rel) return { dentro: true, areaId: areaAtivaId, caminhoRel: rel, linha, nome, caminhoCompleto, porPasta: true, pasta: basePasta };
     }
     return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
   }
@@ -1715,6 +1730,64 @@ function abrirArquivoCitado(info) {
   });
 }
 
+function baixarArquivoCitado(info) {
+  if (!info || !info.dentro) return;
+  dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome);
+}
+
+/** Alguma área com a raiz (`caminho`)? Só a conta admin recebe, e só em `GET /api/v1/areas`. */
+function temRaizDeArea(areas) {
+  return Array.isArray(areas) && areas.some((a) => a && typeof a.caminho === 'string' && a.caminho.trim());
+}
+
+let buscaRaizesAreas = null;
+
+/**
+ * Busca uma vez as raízes das áreas, que a lista da sessão (`/sessao-web/atual`) não traz.
+ * `null` quando não há o que esperar: elas já vieram ou a conta não é admin.
+ */
+function garantirRaizesAreas() {
+  if (temRaizDeArea(estado.areas) || !souAdmin()) return null;
+  if (!buscaRaizesAreas) {
+    buscaRaizesAreas = Promise.resolve()
+      .then(() => api.areas(false))
+      .then((r) => {
+        const dados = r && r.dados;
+        const lista = Array.isArray(dados && dados.areas) ? dados.areas : Array.isArray(dados) ? dados : null;
+        if (lista && temRaizDeArea(lista)) {
+          estado.areas = normalizarAreas(lista, estado.areaAtiva, estado.areas);
+          emitir('areas-lista');
+        }
+      })
+      .catch(() => {})
+      .finally(() => { buscaRaizesAreas = null; });
+  }
+  return buscaRaizesAreas;
+}
+
+/**
+ * Abrir/Baixar arquivo citado. O que foi resolvido pela pasta da conversa (`porPasta`, a tela ainda
+ * sem as raízes das áreas) só acerta com a conversa na raiz da área: numa subpasta
+ * (`…/trabalho/produtos/x`), `…/produtos/x/src/a.ts` virava `src/a.ts` na raiz e o Baixar dava 404
+ * ("O arquivo não estava disponível no site"). Na hora do clique, resolve de novo com as raízes.
+ */
+function comArquivoCitado(info, acao) {
+  if (!info || !info.dentro) return;
+  if (!info.porPasta) {
+    acao(info);
+    return;
+  }
+  const refazer = () => {
+    const novo = resolverCaminhoEmArea(info.caminhoCompleto, estado.areas, estado.areaAtiva, info.pasta);
+    if (!novo) acao(info);
+    else if (novo.dentro) acao(novo);
+    else avisar(`Arquivo fora das áreas: ${info.caminhoCompleto}`, true);
+  };
+  const espera = garantirRaizesAreas();
+  if (espera) espera.then(refazer);
+  else refazer();
+}
+
 function criarChipArquivo(info, rotulo) {
   garantirCssLeitorMd();
   const sufixoLinha = info.linha && !String(rotulo).includes(`:${info.linha}`) && !String(rotulo).includes(`#L${info.linha}`)
@@ -1726,13 +1799,13 @@ function criarChipArquivo(info, rotulo) {
     const btAbrir = h('button.n3a-arq-bt.n3a-arq-bt-abrir', {
       type: 'button',
       title: `Abrir no leitor: ${info.caminhoCompleto}`,
-      on: { click: () => abrirArquivoCitado(info) },
+      on: { click: () => comArquivoCitado(info, abrirArquivoCitado) },
     }, rotuloVis);
     const btBaixar = h('button.n3a-arq-bt.n3a-arq-bt-baixar', {
       type: 'button',
       title: `Baixar ${info.nome}`,
       'aria-label': `Baixar ${info.nome}`,
-      on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
+      on: { click: () => comArquivoCitado(info, baixarArquivoCitado) },
     }, icone('baixar'));
     const btCopiar = h('button.n3a-arq-bt.n3a-arq-bt-copiar', {
       type: 'button',
@@ -1911,7 +1984,7 @@ export function encurtarCaminhosNaProsa(raiz, ctx = {}) {
             type: 'button',
             title: `Baixar ${info.nome}`,
             'aria-label': `Baixar ${info.nome}`,
-            on: { click: () => dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome) },
+            on: { click: () => comArquivoCitado(info, baixarArquivoCitado) },
           }, icone('baixar')),
           btCopiarCode,
         );
@@ -1960,7 +2033,7 @@ function acionarCodeCaminho(code, pastaConversa) {
   if (code.getAttribute('data-arq-resolvido') === '1' && full) {
     const info = resolverCaminhoEmArea(full, estado.areas, estado.areaAtiva, pastaConversa);
     if (info && info.dentro) {
-      abrirArquivoCitado(info);
+      comArquivoCitado(info, abrirArquivoCitado);
       return;
     }
   }

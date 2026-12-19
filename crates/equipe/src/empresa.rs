@@ -38,14 +38,16 @@ use crate::bastao::{
 use crate::benchmarks::{
     BenchmarkLinha, ContaDaPessoa, ESFORCOS_VALIDOS, ESPECIALIDADES, EntradaBenchmarkManual,
     EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
-    ItemCatalogoConta, ItemReserva, MAX_RESERVA, OpcoesAgentes, OpcoesResolverModelo,
-    PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
-    ResultadoSincronizacaoCompleta, agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado,
-    definir_benchmark_manual, esforco_que_cabe, fontes_benchmarks_especialidade,
-    garantir_benchmarks, harness_sem_conta, limitados_das_contas, listar_benchmarks,
-    mapa_benchmarks, nivel_esforco, normalizar_id_modelo, ordenar_ranking_por_perfil,
-    problema_na_escolha, reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark,
-    rotulo_especialidade, sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    ItemCatalogoConta, ItemReserva, MAX_RESERVA, ModeloLyberCatalogo, OpcoesAgentes,
+    OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
+    ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber, agentes_com_conta,
+    catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
+    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, limitados_das_contas,
+    listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
+    ordenar_ranking_por_perfil, problema_na_escolha, reconciliar_propostas_automaticas,
+    reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark, rotulo_especialidade,
+    sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    sincronizar_catalogo_lyber, ultimo_sync_benchmarks_kaggle_ms,
 };
 use crate::memorias::{
     CallbackSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria, Memoria, ResultadoSalvarMemoria,
@@ -493,6 +495,10 @@ pub struct EntradaModeloFuncionario {
     pub esforco: Option<String>,
 }
 
+fn padrao_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntradaConfigEmpresa {
@@ -500,6 +506,7 @@ pub struct EntradaConfigEmpresa {
     pub autonomia: Option<Autonomia>,
     pub onboarding_concluido: Option<bool>,
     pub troca_no_limite: Option<bool>,
+    pub troca_automatica_benchmark: Option<bool>,
     pub colisao_escopo: Option<ModoColisao>,
 }
 
@@ -510,6 +517,8 @@ pub struct ConfigEmpresaAtual {
     pub autonomia: Autonomia,
     pub onboarding_concluido: bool,
     pub troca_no_limite: bool,
+    #[serde(default = "padrao_true")]
+    pub troca_automatica_benchmark: bool,
     pub colisao_escopo: ModoColisao,
 }
 
@@ -1077,6 +1086,9 @@ impl ServicoEquipe {
             .unwrap_or(AUTONOMIA_PADRAO);
         let onboarding_concluido = mapa.get("onboarding_ok").is_some_and(|v| v == "1");
         let troca_no_limite = mapa.get("troca_no_limite").is_none_or(|v| v != "0");
+        let troca_automatica_benchmark = mapa
+            .get("troca_automatica_benchmark")
+            .is_none_or(|v| v != "0");
         let colisao_escopo = match mapa.get("colisao_escopo").map(String::as_str) {
             Some("avisar") => ModoColisao::Avisar,
             _ => ModoColisao::Enfileirar,
@@ -1086,6 +1098,7 @@ impl ServicoEquipe {
             autonomia,
             onboarding_concluido,
             troca_no_limite,
+            troca_automatica_benchmark,
             colisao_escopo,
         })
     }
@@ -1156,6 +1169,19 @@ impl ServicoEquipe {
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
             logs.push(("troca_no_limite", val.to_owned()));
         }
+        if let Some(tab) = entrada.troca_automatica_benchmark {
+            let val = if tab { "1" } else { "0" };
+            sqlx::query(
+                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('troca_automatica_benchmark', ?, ?) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+            )
+            .bind(val)
+            .bind(agora_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            logs.push(("troca_automatica_benchmark", val.to_owned()));
+        }
         if let Some(mc) = entrada.colisao_escopo {
             let val = match mc {
                 ModoColisao::Avisar => "avisar",
@@ -1179,6 +1205,20 @@ impl ServicoEquipe {
         for (k, v) in logs {
             self.anotar(&p.email, &p.via, "empresa-config", k, &v, agora_ms)
                 .await?;
+        }
+        if entrada.troca_automatica_benchmark == Some(true) {
+            let mudancas = reconciliar_propostas_automaticas(&self.pool_nucleo, agora_ms).await?;
+            for m in mudancas {
+                self.anotar(
+                    &p.email,
+                    &p.via,
+                    "benchmark-auto-promovido",
+                    &m.especialidade,
+                    &format!("{} -> {} · {}", m.de, m.para, m.motivo),
+                    agora_ms,
+                )
+                .await?;
+            }
         }
         self.ler_config().await
     }
@@ -2010,10 +2050,24 @@ impl ServicoEquipe {
             &p.via,
             "benchmarks-sync",
             "",
-            &format!("{} modelos · {} proposta(s)", res.mapeados, res.propostas),
+            &format!(
+                "{} modelos · {} troca(s) · {} proposta(s)",
+                res.mapeados, res.aplicadas, res.propostas
+            ),
             agora_ms,
         )
         .await?;
+        for m in &res.mudancas {
+            self.anotar(
+                &p.email,
+                &p.via,
+                "benchmark-auto-promovido",
+                &m.especialidade,
+                &format!("{} -> {} · {}", m.de, m.para, m.motivo),
+                agora_ms,
+            )
+            .await?;
+        }
         Ok(res)
     }
 
@@ -2039,13 +2093,56 @@ impl ServicoEquipe {
             "benchmarks-sync-kaggle",
             "",
             &format!(
-                "{}/{} placares Kaggle · {} modelos · {} proposta(s)",
-                res.boards_com_sucesso, res.boards_consultados, res.mapeados, res.propostas
+                "{}/{} placares Kaggle · {} modelos · {} troca(s) · {} proposta(s)",
+                res.boards_com_sucesso,
+                res.boards_consultados,
+                res.mapeados,
+                res.aplicadas,
+                res.propostas
+            ),
+            agora_ms,
+        )
+        .await?;
+        for m in &res.mudancas {
+            self.anotar(
+                &p.email,
+                &p.via,
+                "benchmark-auto-promovido",
+                &m.especialidade,
+                &format!("{} -> {} · {}", m.de, m.para, m.motivo),
+                agora_ms,
+            )
+            .await?;
+        }
+        Ok(res)
+    }
+
+    pub async fn sincronizar_catalogo_lyber(
+        &self,
+        p: &PessoaEquipe,
+        total_lidos: usize,
+        modelos: &[ModeloLyberCatalogo],
+        agora_ms: i64,
+    ) -> Result<ResultadoSincronizacaoLyber, Recusa> {
+        let res =
+            sincronizar_catalogo_lyber(&self.pool_nucleo, total_lidos, modelos, agora_ms).await?;
+        self.anotar(
+            &p.email,
+            &p.via,
+            "benchmarks-sync-lyber",
+            "sem_censura",
+            &format!(
+                "{} ativos ({} novos · {} preços atualizados)",
+                res.ativos, res.adicionados, res.atualizados
             ),
             agora_ms,
         )
         .await?;
         Ok(res)
+    }
+
+    pub async fn ultimo_sync_benchmarks_kaggle_ms(&self) -> Result<Option<i64>, Recusa> {
+        ultimo_sync_benchmarks_kaggle_ms(&self.pool_nucleo).await
     }
 
     pub async fn resolver_proposta_benchmark(

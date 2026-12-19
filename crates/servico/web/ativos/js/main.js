@@ -483,7 +483,9 @@ async function carregarSessoes() {
 
 function carregarTudo(inicial = false) {
   if (!logado()) return;
-  if (!inicial || !estado.areas.length) carregarAreas();
+  // A lista da sessão (`/sessao-web/atual`) vem sem a raiz das áreas (`caminho`, só de admin em
+  // `GET /api/v1/areas`); sem ela, o arquivo citado numa conversa em subpasta ia para o caminho errado.
+  if (!inicial || !estado.areas.length || (souAdmin() && !estado.areas.some((a) => a.caminho))) carregarAreas();
   if (!ehSoApps()) {
     const ger = estado.geracaoArea;
     carregarSessoes().then(() => { if (aindaValido(ger)) recarregarPendentes(); });
