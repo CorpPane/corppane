@@ -38,6 +38,72 @@ const TETO_MENSAGEM: usize = 16 * 1024 * 1024;
 /// leitura (entrega 8).
 const FATIA_EVENTOS: usize = 32;
 
+/// Vida do canal (contrato, seção 1): o nó manda `ping` do WebSocket nesta cadência.
+const INTERVALO_PING: Duration = Duration::from_secs(30);
+/// Sem nenhum quadro do servidor por mais que isto, o canal caiu e o nó reconecta (M-8).
+const SILENCIO_MAXIMO: Duration = Duration::from_secs(60);
+/// Atraso da batida do ping (quanto depois da hora marcada o laço conseguiu olhá-la) a partir
+/// do qual quem perdeu a hora foi o nó, não o servidor.
+const TOLERANCIA_DE_ATRASO: Duration = Duration::from_secs(3);
+
+/// O que a batida do ping concluiu sobre o canal ([`VigiaServidor::batida`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Canal {
+    /// O servidor deu sinal de vida dentro do prazo.
+    DePe,
+    /// O servidor está calado além do prazo, mas o laço do nó esteve parado: espera mais um
+    /// intervalo antes de decidir.
+    Adiado { calado: Duration, atraso: Duration },
+    /// Calado além do prazo: o nó reconecta.
+    Caiu { calado: Duration },
+}
+
+/// Vigia da vida do canal no lado do nó (#105056).
+///
+/// O servidor está vivo se chegou **qualquer** quadro dele dentro de [`SILENCIO_MAXIMO`] (o
+/// `pong`, uma `confirmacao`, um comando). Com o servidor ocupado gravando uma fila de eventos,
+/// o `pong` só sai depois que ele lê o `ping`, que está atrás dos eventos no mesmo canal:
+/// esperar só pelo `pong` derrubava a conexão com as confirmações chegando.
+///
+/// E o nó só julga quando ele próprio esteve em dia. Se a batida saiu atrasada além de
+/// [`TOLERANCIA_DE_ATRASO`], o laço ficou parado (preso num envio porque o servidor não lia, ou
+/// a máquina sem CPU) e não leu o que o servidor mandou: o servidor ganha mais um intervalo,
+/// uma vez só por silêncio.
+#[derive(Debug)]
+struct VigiaServidor {
+    ultima_entrada: Instant,
+    /// O silêncio em curso já ganhou o intervalo extra.
+    adiado: bool,
+}
+
+impl VigiaServidor {
+    fn novo(agora: Instant) -> Self {
+        Self {
+            ultima_entrada: agora,
+            adiado: false,
+        }
+    }
+
+    /// Chegou um quadro do servidor, de qualquer tipo.
+    fn chegou_quadro(&mut self, agora: Instant) {
+        self.ultima_entrada = agora;
+        self.adiado = false;
+    }
+
+    /// Batida do ping; `atraso` é quanto o laço demorou para olhá-la depois da hora marcada.
+    fn batida(&mut self, agora: Instant, atraso: Duration) -> Canal {
+        let calado = agora.saturating_duration_since(self.ultima_entrada);
+        if calado <= SILENCIO_MAXIMO {
+            return Canal::DePe;
+        }
+        if atraso >= TOLERANCIA_DE_ATRASO && !self.adiado {
+            self.adiado = true;
+            return Canal::Adiado { calado, atraso };
+        }
+        Canal::Caiu { calado }
+    }
+}
+
 #[derive(Debug)]
 enum Falha {
     /// Recusa assinada: para de tentar (M-68).
@@ -349,9 +415,12 @@ async fn uma_conexao(m: &Arc<Motor>, par: &Pareamento) -> Result<(), Falha> {
         }
         m.cutucar_sessoes();
     }
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    let mut ping = tokio::time::interval(INTERVALO_PING);
+    // Batida perdida não sai em rajada: depois de o laço ficar parado, a próxima vem um
+    // intervalo inteiro adiante.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
-    let mut ultimo_pong = Instant::now();
+    let mut vigia = VigiaServidor::novo(Instant::now());
     let mut vida = tokio::time::interval(m.cfg.sinal_de_vida);
     vida.tick().await;
     loop {
@@ -379,12 +448,12 @@ async fn uma_conexao(m: &Arc<Motor>, par: &Pareamento) -> Result<(), Falha> {
                     Some(Err(e)) => return Err(Falha::Rede(e.to_string())),
                     Some(Ok(x)) => x,
                 };
+                vigia.chegou_quadro(Instant::now());
                 let v: Value = match msg {
                     Message::Text(t) => match serde_json::from_str(t.as_str()) {
                         Ok(v) => v,
                         Err(_) => continue,
                     },
-                    Message::Pong(_) => { ultimo_pong = Instant::now(); continue }
                     Message::Close(_) => return Ok(()),
                     Message::Binary(_) => return Err(Falha::Rede(contrato::MENSAGEM_INVALIDA.codigo.into())),
                     _ => continue,
@@ -420,9 +489,27 @@ async fn uma_conexao(m: &Arc<Motor>, par: &Pareamento) -> Result<(), Falha> {
                 mandar(&mut ws, &json!({"v": 0, "tipo": "renovar"})).await?;
                 renovar_em = Instant::now() + Duration::from_secs(3600);
             }
-            _ = ping.tick() => {
-                if ultimo_pong.elapsed() > Duration::from_secs(60) {
-                    return Err(Falha::Rede("sem pong do servidor".into()));
+            agendada = ping.tick() => {
+                let agora = Instant::now();
+                let atraso = agora.saturating_duration_since(agendada);
+                match vigia.batida(agora, atraso) {
+                    // O atraso fica no registro mesmo quando o canal segue: é a prova de que o
+                    // laço do nó ficou parado, e por quanto tempo.
+                    Canal::DePe => if atraso >= TOLERANCIA_DE_ATRASO {
+                        eprintln!(
+                            "motor: o laço do nó atrasou {} ms na batida do ping; o canal segue",
+                            atraso.as_millis()
+                        );
+                    },
+                    Canal::Adiado { calado, atraso } => eprintln!(
+                        "motor: {} s sem quadro do servidor, mas o laço do nó atrasou {} ms; espera mais um intervalo antes de reconectar",
+                        calado.as_secs(),
+                        atraso.as_millis()
+                    ),
+                    Canal::Caiu { calado } => return Err(Falha::Rede(format!(
+                        "sem pong do servidor ({} s sem nenhum quadro dele)",
+                        calado.as_secs()
+                    ))),
                 }
                 ws.send(Message::Ping(Vec::new().into())).await.map_err(|e| Falha::Rede(e.to_string()))?;
             }
@@ -538,6 +625,84 @@ mod testes {
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn vigia_servidor_calado_alem_do_prazo_derruba_o_canal() {
+        let t0 = Instant::now();
+        let mut v = VigiaServidor::novo(t0);
+        let em_dia = Duration::from_millis(1);
+        assert_eq!(v.batida(t0 + Duration::from_secs(30), em_dia), Canal::DePe);
+        assert_eq!(v.batida(t0 + Duration::from_secs(60), em_dia), Canal::DePe);
+        assert_eq!(
+            v.batida(t0 + Duration::from_secs(90), em_dia),
+            Canal::Caiu {
+                calado: Duration::from_secs(90)
+            }
+        );
+    }
+
+    #[test]
+    fn vigia_qualquer_quadro_do_servidor_vale_como_sinal_de_vida() {
+        // Servidor gravando uma fila de eventos: as confirmações chegam, o `pong` demora.
+        let t0 = Instant::now();
+        let mut v = VigiaServidor::novo(t0);
+        let em_dia = Duration::from_millis(1);
+        for s in (30..=300u64).step_by(30) {
+            v.chegou_quadro(t0 + Duration::from_secs(s - 5));
+            assert_eq!(
+                v.batida(t0 + Duration::from_secs(s), em_dia),
+                Canal::DePe,
+                "aos {s} s"
+            );
+        }
+    }
+
+    #[test]
+    fn vigia_laco_do_no_atrasado_da_um_intervalo_a_mais_uma_vez_so() {
+        let t0 = Instant::now();
+        let em_dia = Duration::from_millis(1);
+        // O laço do nó ficou 70 s preso num envio (o servidor não lia): a batida dos 60 s só
+        // foi olhada aos 130 s.
+        let agora = t0 + Duration::from_secs(130);
+        let atraso = Duration::from_secs(70);
+
+        let mut v = VigiaServidor::novo(t0);
+        assert_eq!(v.batida(t0 + Duration::from_secs(30), em_dia), Canal::DePe);
+        assert_eq!(
+            v.batida(agora, atraso),
+            Canal::Adiado {
+                calado: Duration::from_secs(130),
+                atraso
+            }
+        );
+        // Mais um intervalo sem nada: cai, mesmo com o laço atrasado de novo.
+        assert_eq!(
+            v.batida(agora + Duration::from_secs(30), atraso),
+            Canal::Caiu {
+                calado: Duration::from_secs(160)
+            }
+        );
+
+        // Com um quadro no intervalo extra o canal segue, e a conta zera.
+        let mut v = VigiaServidor::novo(t0);
+        assert!(matches!(v.batida(agora, atraso), Canal::Adiado { .. }));
+        v.chegou_quadro(agora + Duration::from_secs(1));
+        assert_eq!(
+            v.batida(agora + Duration::from_secs(30), em_dia),
+            Canal::DePe
+        );
+        assert!(matches!(
+            v.batida(agora + Duration::from_secs(100), atraso),
+            Canal::Adiado { .. }
+        ));
+    }
+
+    #[test]
+    fn cadencia_do_no_e_a_do_contrato() {
+        assert_eq!(INTERVALO_PING, Duration::from_secs(30));
+        assert!(SILENCIO_MAXIMO >= INTERVALO_PING * 2);
+        assert!(TOLERANCIA_DE_ATRASO < INTERVALO_PING);
+    }
 
     struct LimparDir(PathBuf);
 

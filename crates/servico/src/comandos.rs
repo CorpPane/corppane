@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::api::ErroApi;
 use crate::banco::IDEM;
@@ -178,6 +178,37 @@ pub fn desconectado() -> ErroApi {
     )
 }
 
+/// O que encerrou a espera pela resposta de um comando ([`esperar_resposta`]).
+#[derive(Debug)]
+enum FimDaEspera {
+    Resposta(Value),
+    ConexaoCaiu,
+    Prazo,
+}
+
+/// Espera a resposta de um comando até `fim`, na ordem fixa do `biased`: resposta que já chegou
+/// ganha da conexão fechada e do prazo vencido.
+///
+/// Sem a ordem, o `select!` sorteia entre os ramos prontos. Quando o servidor volta de uma
+/// travada, a resposta do nó e o prazo ficam prontos juntos, e o sorteio jogava a resposta fora
+/// em dois terços das vezes: a rota devolvia `503 no_desconectado` ("O nó não respondeu dentro
+/// do prazo.") com a resposta na mão (#105056).
+async fn esperar_resposta(
+    rx: oneshot::Receiver<Value>,
+    fechada: &mut watch::Receiver<bool>,
+    fim: tokio::time::Instant,
+) -> FimDaEspera {
+    tokio::select! {
+        biased;
+        r = rx => match r {
+            Ok(v) => FimDaEspera::Resposta(v),
+            Err(_) => FimDaEspera::ConexaoCaiu,
+        },
+        _ = fechada.wait_for(|x| *x) => FimDaEspera::ConexaoCaiu,
+        _ = tokio::time::sleep_until(fim) => FimDaEspera::Prazo,
+    }
+}
+
 /// Manda o comando e espera a resposta, com reenvio pela mesma chave.
 pub async fn encaminhar(
     srv: &Arc<Srv>,
@@ -262,15 +293,11 @@ pub async fn encaminhar_com_abertura(
         let enviado = con.saida.send(Saida::Texto(msg.to_string())).is_ok();
         let mut fechada = con.fechada.clone();
         if enviado {
-            tokio::select! {
-                r = rx => {
-                    if let Ok(v) = r {
-                        return Ok(Resultado::Resposta(v));
-                    }
-                    // A conexão caiu e levou o pendente.
-                }
-                _ = fechada.wait_for(|x| *x) => {}
-                _ = tokio::time::sleep_until(fim) => {
+            match esperar_resposta(rx, &mut fechada, fim).await {
+                FimDaEspera::Resposta(v) => return Ok(Resultado::Resposta(v)),
+                // A conexão caiu e levou o pendente.
+                FimDaEspera::ConexaoCaiu => {}
+                FimDaEspera::Prazo => {
                     travar(&con.pendentes).remove(&id);
                     break;
                 }
@@ -359,5 +386,62 @@ mod testes_chave_http {
             chave_idem_normalizada(&"z".repeat(200)),
             chave_idem_normalizada(&"z".repeat(201))
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_espera {
+    //! #105056: resposta do nó e prazo vencido prontos na mesma olhada (é como o servidor
+    //! acorda de uma travada) não podem virar `503 no_desconectado`.
+
+    use super::*;
+
+    fn vencido() -> tokio::time::Instant {
+        tokio::time::Instant::now()
+    }
+
+    fn daqui_a_pouco() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(30)
+    }
+
+    #[tokio::test]
+    async fn resposta_pronta_ganha_do_prazo_vencido_e_da_conexao_fechada() {
+        // Sem a ordem fixa o `select!` sorteia por qual ramo pronto começa: 200 rodadas pegam
+        // o sorteio com folga (a chance de passar por acaso é no máximo (2/3)^200).
+        for rodada in 0..200 {
+            let (tx, rx) = oneshot::channel();
+            let (_fechou_tx, mut fechada) = watch::channel(true);
+            tx.send(json!({"ok": true, "rodada": rodada})).unwrap();
+            let fim = esperar_resposta(rx, &mut fechada, vencido()).await;
+            assert!(
+                matches!(&fim, FimDaEspera::Resposta(v) if v["rodada"] == rodada),
+                "rodada {rodada}: a resposta pronta perdeu para {fim:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sem_resposta_o_prazo_vencido_encerra_a_espera() {
+        let (_tx, rx) = oneshot::channel::<Value>();
+        let (_fechou_tx, mut fechada) = watch::channel(false);
+        let fim = esperar_resposta(rx, &mut fechada, vencido()).await;
+        assert!(matches!(fim, FimDaEspera::Prazo), "{fim:?}");
+    }
+
+    #[tokio::test]
+    async fn conexao_que_caiu_encerra_a_espera_antes_do_prazo() {
+        // O laço do nó saiu e largou o pendente.
+        let (tx, rx) = oneshot::channel::<Value>();
+        let (_fechou_tx, mut fechada) = watch::channel(false);
+        drop(tx);
+        let fim = esperar_resposta(rx, &mut fechada, daqui_a_pouco()).await;
+        assert!(matches!(fim, FimDaEspera::ConexaoCaiu), "{fim:?}");
+
+        // A conexão foi marcada como fechada com o pendente ainda guardado.
+        let (_tx, rx) = oneshot::channel::<Value>();
+        let (fechou_tx, mut fechada) = watch::channel(false);
+        fechou_tx.send(true).unwrap();
+        let fim = esperar_resposta(rx, &mut fechada, daqui_a_pouco()).await;
+        assert!(matches!(fim, FimDaEspera::ConexaoCaiu), "{fim:?}");
     }
 }

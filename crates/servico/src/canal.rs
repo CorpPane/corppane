@@ -17,6 +17,7 @@ use motor_contrato::contrato;
 use motor_contrato::identidade::{self, Papel, Transcricao};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
@@ -35,7 +36,82 @@ pub const TETO_MENSAGEM: usize = 16 * 1024 * 1024;
 pub const PRAZO_LOTE: Duration = Duration::from_millis(10);
 /// S-33: o lote fecha antes do prazo quando chega a este tamanho.
 pub const TETO_LOTE: usize = 64;
+/// Vida do canal (contrato, seção 1): o servidor manda `ping` do WebSocket nesta cadência e
+/// fecha a conexão do nó que passou um intervalo inteiro sem dar sinal de vida ([`VigiaPong`]).
+pub const INTERVALO_PING: Duration = Duration::from_secs(30);
 type Ws = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
+/// Atraso da batida do ping (quanto depois da hora marcada o laço conseguiu olhá-la) a partir
+/// do qual quem perdeu a hora foi o servidor, não o nó.
+pub const TOLERANCIA_DE_ATRASO: Duration = Duration::from_secs(3);
+
+/// Cadência da vida do canal. Em produção é sempre [`Cadencia::PADRAO`]; o teste roda o laço
+/// com batida curta.
+#[derive(Debug, Clone, Copy)]
+struct Cadencia {
+    /// De quanto em quanto tempo o servidor manda o ping.
+    intervalo: Duration,
+    /// Atraso da batida a partir do qual o silêncio do nó deixa de valer como prova.
+    tolerancia: Duration,
+}
+
+impl Cadencia {
+    const PADRAO: Cadencia = Cadencia {
+        intervalo: INTERVALO_PING,
+        tolerancia: TOLERANCIA_DE_ATRASO,
+    };
+}
+
+/// O que fazer numa batida do ping ([`VigiaPong::batida`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Batida {
+    /// O nó deu sinal de vida desde o último ping: manda outro.
+    Ping,
+    /// O nó ficou calado, mas o laço do servidor esteve parado: manda outro ping e espera mais
+    /// um intervalo antes de decidir.
+    PingAdiado,
+    /// Um intervalo inteiro sem nenhum quadro do nó: fecha.
+    Fechar,
+}
+
+/// Vigia da vida do canal no lado do servidor (#105056).
+///
+/// O nó está vivo se chegou **qualquer** quadro dele desde o último ping (o `pong`, um evento,
+/// uma resposta): quem manda quadro tem de pé o mesmo laço que responde o `pong`. O `pong`
+/// chega atrás do que já estava no caminho quando o `ping` saiu, e o servidor lê isso em lotes
+/// com gravação no meio: esperar só por ele derruba nó que está mandando dado.
+///
+/// E o servidor só julga quando ele próprio esteve em dia. Se a batida saiu atrasada além da
+/// tolerância, o laço ficou parado (servidor sem CPU, gravação lenta) e o silêncio não prova
+/// nada: o nó ganha mais um intervalo, uma vez só por silêncio.
+#[derive(Debug, Default)]
+struct VigiaPong {
+    /// Há ping sem nenhum quadro do nó depois dele.
+    esperando: bool,
+    /// O silêncio em curso já ganhou o intervalo extra.
+    adiado: bool,
+}
+
+impl VigiaPong {
+    /// Chegou um quadro do nó, de qualquer tipo.
+    fn chegou_quadro(&mut self) {
+        self.esperando = false;
+        self.adiado = false;
+    }
+
+    /// Batida do ping; `atraso` é quanto o laço demorou para olhá-la depois da hora marcada.
+    fn batida(&mut self, atraso: Duration, tolerancia: Duration) -> Batida {
+        if !self.esperando {
+            self.esperando = true;
+            return Batida::Ping;
+        }
+        if atraso >= tolerancia && !self.adiado {
+            self.adiado = true;
+            return Batida::PingAdiado;
+        }
+        Batida::Fechar
+    }
+}
 
 /// Registro de um nó no banco de estado.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,7 +544,10 @@ fn recusa_assinada(
     json!({"v": 0, "tipo": "recusado", "erro": erro_json(codigo, mensagem, codigo == contrato::CREDENCIAL_VENCIDA.codigo || codigo == contrato::DESAFIO_INVALIDO.codigo), "assinatura": util::b64(&ass)})
 }
 
-async fn fechar_com(ws: &mut Ws, v: &Value) {
+async fn fechar_com<S>(ws: &mut WebSocketStream<S>, v: &Value)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let _ = ws.send(texto(v)).await;
     let _ = ws.close(None).await;
 }
@@ -691,7 +770,17 @@ async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) 
             }
         }
         srv.notificar_abertura(&no);
-        laco(srv, &mut ws, &a, desafio, versao_no, rx, &con).await;
+        laco(
+            srv,
+            &mut ws,
+            &a,
+            desafio,
+            versao_no,
+            rx,
+            &con,
+            Cadencia::PADRAO,
+        )
+        .await;
     }
     let _ = fechou_tx.send(true);
     srv.repasse.cancelar_do_no(&no);
@@ -721,22 +810,32 @@ async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) 
     util::registrar(&format!("nó {no} desconectado"));
 }
 
-async fn laco(
+// Os oito argumentos são o estado da conexão que o aperto de mão montou; a cadência do ping
+// vem por argumento para o teste rodar o laço com batida curta.
+#[allow(clippy::too_many_arguments)]
+async fn laco<S>(
     srv: &Arc<Srv>,
-    ws: &mut Ws,
+    ws: &mut WebSocketStream<S>,
     a: &Aperto,
     desafio_inicial: [u8; 32],
     versao: u16,
     mut rx: mpsc::UnboundedReceiver<Saida>,
     con: &Arc<Conexao>,
-) {
+    cadencia: Cadencia,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let validade = Duration::from_secs(srv.cfg.validade_conexao_s);
     let mut expira = tokio::time::Instant::now() + validade;
     let mut desafio = desafio_inicial;
     let mut renovando = false;
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    let mut ping = tokio::time::interval(cadencia.intervalo);
+    // Batida perdida não se recupera em rajada: depois de o laço ficar parado, a próxima vem
+    // um intervalo inteiro adiante. Em rajada, a segunda batida fechava a conexão no mesmo
+    // instante em que a primeira mandava o ping (#105056).
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
-    let mut esperando_pong = false;
+    let mut vigia = VigiaPong::default();
     // S-33 (P-48): o lote aberto, só em memória. Nada dele foi confirmado,
     // publicado nem respondido; se a conexão ou o processo cair, o nó
     // reenvia a partir do `ultimo_seq` gravado.
@@ -773,16 +872,11 @@ async fn laco(
                 srv.banco.auditar(json!({"tipo": "conexao.credencial_vencida", "no": a.no}));
                 return fechar_com(ws, &recusa_assinada(srv, a, &desafio, contrato::CREDENCIAL_VENCIDA.codigo, "A credencial de conexão venceu.")).await;
             }
-            _ = ping.tick() => {
-                if esperando_pong {
-                    let _ = ws.close(None).await;
-                    return;
-                }
-                esperando_pong = true;
-                if ws.send(Message::Ping(Vec::new().into())).await.is_err() { return }
-            }
+            // A leitura vem antes da batida do ping (#105056): com o laço atrasado, o que o nó
+            // já mandou (o `pong` inclusive) é lido antes de alguém concluir que ele sumiu.
             m = ws.next() => {
                 let Some(Ok(m)) = m else { return };
+                vigia.chegou_quadro();
                 let mut lote = vec![m];
                 // Lê de uma vez o que já chegou.
                 while lote.len() < TETO_LOTE {
@@ -798,8 +892,7 @@ async fn laco(
                             Ok(v) if v.is_object() => v,
                             _ => { fechar_invalida(ws).await; return }
                         },
-                        Message::Pong(_) => { esperando_pong = false; continue }
-                        Message::Ping(_) | Message::Frame(_) => continue,
+                        Message::Pong(_) | Message::Ping(_) | Message::Frame(_) => continue,
                         Message::Binary(_) => { fechar_invalida(ws).await; return }
                         Message::Close(_) => { let _ = gravar_eventos(srv, ws, &a.no, std::mem::take(eventos)).await; return }
                     };
@@ -913,11 +1006,43 @@ async fn laco(
                 }
                 // Os eventos que sobraram ficam no lote aberto, até o prazo.
             }
+            agendada = ping.tick() => {
+                let atraso = tokio::time::Instant::now().saturating_duration_since(agendada);
+                match vigia.batida(atraso, cadencia.tolerancia) {
+                    // O atraso fica no registro mesmo quando não derruba ninguém: é a prova
+                    // de que o laço deste nó ficou parado, e por quanto tempo.
+                    Batida::Ping => if atraso >= cadencia.tolerancia {
+                        util::registrar(&format!(
+                            "nó {}: o laço do servidor atrasou {} ms na batida do ping; a conexão segue",
+                            a.no,
+                            atraso.as_millis()
+                        ));
+                    },
+                    Batida::PingAdiado => util::registrar(&format!(
+                        "nó {}: sem sinal de vida desde o último ping, mas o laço do servidor atrasou {} ms; espera mais um intervalo antes de fechar",
+                        a.no,
+                        atraso.as_millis()
+                    )),
+                    Batida::Fechar => {
+                        util::registrar(&format!(
+                            "nó {}: sem sinal de vida desde o último ping, há {:.1} s; fechando a conexão",
+                            a.no,
+                            (cadencia.intervalo + atraso).as_secs_f64()
+                        ));
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                }
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() { return }
+            }
         }
     }
 }
 
-async fn fechar_invalida(ws: &mut Ws) {
+async fn fechar_invalida<S>(ws: &mut WebSocketStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let _ = ws
@@ -1082,7 +1207,15 @@ fn envelope_valido(e: &Value) -> bool {
 
 /// Grava um lote de eventos antes de confirmar (S-32, S-33, S-34) e manda
 /// `confirmacao`. `false` quando a conexão tem de fechar.
-async fn gravar_eventos(srv: &Arc<Srv>, ws: &mut Ws, no: &str, lote: Vec<Value>) -> bool {
+async fn gravar_eventos<S>(
+    srv: &Arc<Srv>,
+    ws: &mut WebSocketStream<S>,
+    no: &str,
+    lote: Vec<Value>,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if lote.is_empty() {
         return true;
     }
@@ -1397,4 +1530,287 @@ fn gravar_e_publicar(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod testes_vida_do_canal {
+    //! #105056: o servidor derrubava nó saudável por "falta de pong" depois de ele próprio
+    //! ficar parado. Os testes rodam o laço de verdade sobre um canal em memória, com batida
+    //! curta, e param o laço de dois jeitos: preso num envio que não cabe no canal
+    //! ([`prender_laco_num_envio`]) ou com o fio inteiro dormindo.
+
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::*;
+
+    const NO: &str = "no-de-teste";
+    const INTERVALO: Duration = Duration::from_millis(300);
+    /// Sem o intervalo extra do laço atrasado: o que segura a conexão é só a ordem do laço.
+    const SEM_ADIAMENTO: Cadencia = Cadencia {
+        intervalo: INTERVALO,
+        tolerancia: Duration::MAX,
+    };
+    const COM_ADIAMENTO: Cadencia = Cadencia {
+        intervalo: INTERVALO,
+        tolerancia: Duration::from_millis(30),
+    };
+
+    #[test]
+    fn vigia_fecha_depois_de_um_intervalo_calado_com_o_laco_em_dia() {
+        let mut v = VigiaPong::default();
+        let em_dia = Duration::from_millis(2);
+        assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Ping);
+        assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Fechar);
+    }
+
+    #[test]
+    fn vigia_qualquer_quadro_do_no_vale_como_sinal_de_vida() {
+        let mut v = VigiaPong::default();
+        let em_dia = Duration::from_millis(2);
+        for _ in 0..5 {
+            assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Ping);
+            v.chegou_quadro();
+        }
+    }
+
+    #[test]
+    fn vigia_laco_atrasado_da_um_intervalo_a_mais_uma_vez_so() {
+        let mut v = VigiaPong::default();
+        let em_dia = Duration::from_millis(2);
+        let atrasado = TOLERANCIA_DE_ATRASO + Duration::from_secs(40);
+        assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Ping);
+        // O servidor ficou 40 s sem olhar o canal: o silêncio não prova nada.
+        assert_eq!(v.batida(atrasado, TOLERANCIA_DE_ATRASO), Batida::PingAdiado);
+        // Mais um intervalo calado: fecha, mesmo com o laço atrasado de novo (servidor que
+        // nunca fica em dia não segura para sempre a conexão de nó morto).
+        assert_eq!(v.batida(atrasado, TOLERANCIA_DE_ATRASO), Batida::Fechar);
+
+        // Um quadro no meio zera a conta, inclusive o intervalo extra já gasto.
+        let mut v = VigiaPong::default();
+        assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Ping);
+        assert_eq!(v.batida(atrasado, TOLERANCIA_DE_ATRASO), Batida::PingAdiado);
+        v.chegou_quadro();
+        assert_eq!(v.batida(em_dia, TOLERANCIA_DE_ATRASO), Batida::Ping);
+        assert_eq!(v.batida(atrasado, TOLERANCIA_DE_ATRASO), Batida::PingAdiado);
+    }
+
+    #[test]
+    fn cadencia_padrao_e_a_do_contrato() {
+        assert_eq!(Cadencia::PADRAO.intervalo, Duration::from_secs(30));
+        assert!(Cadencia::PADRAO.tolerancia < Cadencia::PADRAO.intervalo);
+    }
+
+    fn srv_de_teste() -> (tempfile::TempDir, Arc<Srv>) {
+        let dir = tempfile::tempdir().unwrap();
+        let pasta = dir.path().join("srv");
+        std::fs::create_dir_all(&pasta).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pasta, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "pasta_dados = {:?}\nendereco_nos = \"127.0.0.1:0\"\ncertificado = {:?}\nchave_tls = {:?}\nendereco_api = \"127.0.0.1:0\"\n",
+            pasta,
+            pasta.join("dummy.crt"),
+            pasta.join("dummy.key"),
+        ))
+        .unwrap();
+        let srv = Srv::novo(cfg).expect("Srv::novo");
+        (dir, srv)
+    }
+
+    type WsTeste = WebSocketStream<tokio::io::DuplexStream>;
+
+    /// Quanto cabe no canal em memória, em cada sentido.
+    const CANAL: usize = 64 * 1024;
+
+    /// O laço do servidor rodando sobre um canal em memória, visto do lado do nó.
+    struct Bancada {
+        /// A ponta do nó.
+        no: WsTeste,
+        /// A fila de saída da conexão: o que as rotas mandam ao nó.
+        saida: mpsc::UnboundedSender<Saida>,
+        /// A tarefa do laço. Devolve a ponta do servidor quando o laço sai, para o canal não
+        /// fechar por baixo do nó de teste antes de ele ler o que ficou no caminho.
+        tarefa: tokio::task::JoinHandle<WsTeste>,
+    }
+
+    async fn subir_laco(srv: &Arc<Srv>, cadencia: Cadencia) -> Bancada {
+        let (lado_srv, lado_no) = tokio::io::duplex(CANAL);
+        let mut ws_srv = WebSocketStream::from_raw_socket(lado_srv, Role::Server, None).await;
+        let ws_no = WebSocketStream::from_raw_socket(lado_no, Role::Client, None).await;
+        let (tx_saida, rx_saida) = mpsc::unbounded_channel::<Saida>();
+        let (_fechou_tx, fechou_rx) = watch::channel(false);
+        let con = Arc::new(Conexao {
+            no: NO.to_owned(),
+            geracao: 1,
+            saida: tx_saida.clone(),
+            pendentes: Default::default(),
+            fechada: fechou_rx,
+            compativel: true,
+        });
+        let srv = srv.clone();
+        let tarefa = tokio::spawn(async move {
+            let a = Aperto {
+                exportado: [0u8; 32],
+                nonce: [0u8; 32],
+                no: NO.to_owned(),
+                servidor: "srv-de-teste".to_owned(),
+            };
+            laco(
+                &srv,
+                &mut ws_srv,
+                &a,
+                [0u8; 32],
+                1,
+                rx_saida,
+                &con,
+                cadencia,
+            )
+            .await;
+            ws_srv
+        });
+        Bancada {
+            no: ws_no,
+            saida: tx_saida,
+            tarefa,
+        }
+    }
+
+    /// Prende o laço num envio: um recado maior que o canal, que só acaba de sair quando o nó
+    /// de teste ler. É como o laço para em produção (envio com o nó sem ler, gravação lenta):
+    /// dentro de um ramo, sem olhar o relógio nem o soquete, com o resto do servidor rodando.
+    fn prender_laco_num_envio(b: &Bancada) {
+        let recado = "x".repeat(CANAL * 3);
+        assert!(b.saida.send(Saida::Texto(recado)).is_ok());
+    }
+
+    /// Próximo quadro que o servidor mandou ao nó de teste; `None` se a conexão acabou.
+    async fn proximo(ws: &mut WsTeste) -> Option<Message> {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Ok(Some(Ok(m))) => Some(m),
+            Ok(_) => None,
+            Err(_) => panic!("o servidor não mandou nada em 10 s"),
+        }
+    }
+
+    fn pong() -> Message {
+        Message::Pong(Vec::new().into())
+    }
+
+    /// O caso do #105056: o laço do nó ficou parado além da batida seguinte e, ao voltar,
+    /// olhava a batida antes de ler o soquete: fechava a conexão com o `pong` do nó parado no
+    /// buffer.
+    #[tokio::test]
+    async fn pong_parado_no_soquete_e_lido_antes_de_o_servidor_julgar() {
+        let (_dir, srv) = srv_de_teste();
+        let mut b = subir_laco(&srv, SEM_ADIAMENTO).await;
+
+        assert!(
+            matches!(proximo(&mut b.no).await, Some(Message::Ping(_))),
+            "o primeiro quadro do servidor é o ping"
+        );
+        // Com o ping no ar, o laço para num envio e a batida seguinte vence com ele parado.
+        prender_laco_num_envio(&b);
+        tokio::time::sleep(INTERVALO + Duration::from_millis(80)).await;
+        // O nó responde o ping e só depois lê o recado: quando o laço volta, a batida vencida
+        // e o `pong` estão prontos na mesma olhada.
+        b.no.send(pong()).await.unwrap();
+        assert!(matches!(proximo(&mut b.no).await, Some(Message::Text(_))));
+
+        let quadro = proximo(&mut b.no).await;
+        assert!(
+            matches!(quadro, Some(Message::Ping(_))),
+            "com o pong já no soquete o servidor tem de mandar o ping seguinte, não fechar; veio {quadro:?}"
+        );
+        assert!(!b.tarefa.is_finished(), "a conexão do nó segue de pé");
+        b.tarefa.abort();
+    }
+
+    /// Laço parado por mais de dois intervalos: as batidas perdidas não podem sair em rajada
+    /// (ping e, no mesmo instante, fechamento por falta de pong).
+    #[tokio::test]
+    async fn batidas_perdidas_nao_saem_em_rajada() {
+        let (_dir, srv) = srv_de_teste();
+        let mut b = subir_laco(&srv, SEM_ADIAMENTO).await;
+        // O laço para antes do primeiro ping e duas batidas vencem com ele parado.
+        prender_laco_num_envio(&b);
+        tokio::time::sleep(INTERVALO * 2 + Duration::from_millis(80)).await;
+        assert!(matches!(proximo(&mut b.no).await, Some(Message::Text(_))));
+
+        assert!(matches!(proximo(&mut b.no).await, Some(Message::Ping(_))));
+        b.no.send(pong()).await.unwrap();
+        let quadro = proximo(&mut b.no).await;
+        assert!(
+            matches!(quadro, Some(Message::Ping(_))),
+            "depois da parada o nó tem um intervalo inteiro para responder; veio {quadro:?}"
+        );
+        assert!(!b.tarefa.is_finished());
+        b.tarefa.abort();
+    }
+
+    /// Servidor e nó parados juntos (a máquina inteira sem CPU): quando o servidor volta
+    /// primeiro, a batida está atrasada e não há nada para ler. Não é prova de nó morto.
+    ///
+    /// Runtime de um fio só: o `std::thread::sleep` para **todas** as tarefas, e os
+    /// `yield_now` deixam o relógio do runtime e o laço rodarem sem o nó de teste tocar no
+    /// soquete (a resposta automática dele ao ping só sai na próxima leitura ou escrita).
+    #[tokio::test]
+    async fn laco_atrasado_da_mais_um_intervalo_antes_de_fechar() {
+        let (_dir, srv) = srv_de_teste();
+        let mut b = subir_laco(&srv, COM_ADIAMENTO).await;
+
+        assert!(matches!(proximo(&mut b.no).await, Some(Message::Ping(_))));
+        // O nó ainda não respondeu e tudo para por mais de um intervalo.
+        std::thread::sleep(INTERVALO + Duration::from_millis(120));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        let quadro = proximo(&mut b.no).await;
+        assert!(
+            matches!(quadro, Some(Message::Ping(_))),
+            "batida atrasada: o servidor manda outro ping em vez de fechar; veio {quadro:?}"
+        );
+        b.no.send(pong()).await.unwrap();
+        assert!(matches!(proximo(&mut b.no).await, Some(Message::Ping(_))));
+        assert!(!b.tarefa.is_finished());
+        b.tarefa.abort();
+    }
+
+    /// Nó mandando dado sem parar não cai por causa do `pong` (que em produção chega atrás do
+    /// que já estava no caminho); nó calado de verdade continua caindo.
+    #[tokio::test]
+    async fn no_que_manda_quadro_fica_e_no_calado_cai() {
+        let (_dir, srv) = srv_de_teste();
+        let mut b = subir_laco(&srv, COM_ADIAMENTO).await;
+
+        // A ponta do nó nunca lê, então nunca responde `pong`: só manda quadros de texto.
+        let fim = tokio::time::Instant::now() + INTERVALO * 5;
+        while tokio::time::Instant::now() < fim {
+            b.no.send(Message::text(json!({"v": 1, "tipo": "nada"}).to_string()))
+                .await
+                .unwrap();
+            tokio::time::sleep(INTERVALO / 4).await;
+        }
+        assert!(
+            !b.tarefa.is_finished(),
+            "cinco intervalos sem pong, mas com quadros chegando: a conexão fica"
+        );
+
+        // Agora o nó se cala: o servidor fecha sozinho.
+        let _ws_srv = tokio::time::timeout(Duration::from_secs(10), &mut b.tarefa)
+            .await
+            .expect("nó calado tem de cair")
+            .unwrap();
+        let mut viu_fechamento = false;
+        while let Some(m) = proximo(&mut b.no).await {
+            if matches!(m, Message::Close(_)) {
+                viu_fechamento = true;
+                break;
+            }
+        }
+        assert!(viu_fechamento, "o servidor avisa o fechamento ao nó");
+    }
 }
