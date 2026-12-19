@@ -5,6 +5,8 @@
 let tokenEmMemoria = null;
 let aoNaoAutenticado = () => {};
 let aoErrApi = null;
+let aoVersao;
+export let versaoAtivos = '';
 
 export function definirToken(t) {
   tokenEmMemoria = t ? String(t) : null;
@@ -18,6 +20,8 @@ export function aoReceber401(fn) {
 export function aoErroApi(fn) {
   aoErrApi = fn || null;
 }
+export const aoVersaoAtivos = (fn) => ((aoVersao = fn) ? versaoAtivos && aoVersao(versaoAtivos) : (versaoAtivos = ''));
+export const ehErroImportModulo = (e) => /dynamically imported module|Importing a module script failed/i.test(e?.message || e);
 
 // : leitura (GET/HEAD) com falha passageira repete com recuo 1..30 s (jitter 20%), um recuo
 // só para todas; `aoReconectando` liga o aviso. Mutação não repete; 503 S-44 do servidor é erro.
@@ -165,6 +169,8 @@ async function chamarUmaVez(caminho, opcoes) {
     if (e && e.name === 'AbortError') throw e;
     throw new ErroApi(0, null, true);
   }
+  const va = resp.headers.get('x-versao-ativos');
+  if (va && (versaoAtivos = va)) aoVersao?.(va);
   let dados = null;
   const tipo = resp.headers.get('content-type') || '';
   if (tipo.includes('application/json')) {

@@ -3195,7 +3195,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/api.js",
-        "d0b180c991ec08fb3c24a82f0ceeb57854115e3c740915450ecee155091e712d",
+        "2fd6f5b51680f47ca9c4319dade6957ed6e59a2a27b38c5dcb88bd12ccd1ef4c",
     ),
     (
         "ativos/js/avatar.js",
@@ -3251,7 +3251,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/auto-erro.js",
-        "c54ecd3b6bd261d3c8b26310450a878cc1d4bd75c2da7dfbd36ff75624ea597f",
+        "2d581ef55df77e93f22d14c3caa3024d32076eb56e47020b010f4339e64f4e2a",
     ),
     (
         "ativos/js/lazy/browser-cartao.js",
@@ -3275,7 +3275,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/conexoes.js",
-        "a24cc6db4d0a39c1ef6eb40feed92767b3608550375653ee56790531fb9714b8",
+        "0eb2bac6022587bd78815e4885724aba096bf2b96d2dd326d50fa9cd946e5dbd",
     ),
     (
         "ativos/js/lazy/config.js",
@@ -3399,7 +3399,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
-        "db10174760fd373cb3bdde032fdf4659e1615a70bc048ea59ec309563c59e358",
+        "59a8b024a1a94377fdc1322852ca3a20647b62ca17c9afcb9bcf5e3d468b81b1",
     ),
     (
         "ativos/js/lazy/n3a-sw.js",
@@ -3467,7 +3467,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-comum.js",
-        "94cae43e1ff29bf84569772169502e5dfa74de1c7c44432ebd4e9677358e7349",
+        "9d4fddccd8a86c8324a061425b0c96f6833751e9252e9f123f7cb09529d65f81",
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
@@ -3611,7 +3611,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "fd2c6bb233e5fc39759c96d11857fd1236cf99ef36ef3cb7c0f701d33bf9f0d4",
+        "bb65bf303a5f8b8406c35873d5f40d898b2318dea4bdd926227f3f614607c0e0",
     ),
     (
         "ativos/js/multiAgente.js",

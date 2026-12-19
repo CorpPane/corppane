@@ -5,11 +5,11 @@
 
 import { h, botao, limpar } from '../dom.js';
 import { emitir } from '../estado.js';
-import { chamar, novaChave, ErroApi, mensagemAmigavel } from '../api.js';
+import { chamar, novaChave, ErroApi, mensagemAmigavel, ehErroImportModulo } from '../api.js';
 import { abrirDialogo } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { esqueleto } from '../vistas.js';
-import { txt, FMT_NUMERO, FMT_DATA_HORA } from '../util.js';
+import { txt, PRODUTO, FMT_NUMERO, FMT_DATA_HORA } from '../util.js';
 import { botaoPedirIa, pedidoCorrigirErro, pedidoRecursoIndisponivel } from './pedir-ia.js';
 
 // ---------- CSS preguiçoso (um arquivo para todas as telas N4) ----------
@@ -92,6 +92,22 @@ export function textoErro(e) {
 
 /** Estado de erro S-44 (W-73) com botão "Tentar de novo". */
 export function blocoErroN4(e, aoTentar) {
+  if (ehErroImportModulo(e)) {
+    emitir('modulo-lazy', e);
+    return h('div.cartao.n4t-erro', { role: 'alert', 'data-estado': 'atualizar' },
+      h('h2', `O ${PRODUTO} foi atualizado`),
+      h('p', 'Esta tela precisa da versão nova do portal. Recarregue a página para continuar.'),
+      h('div.acoes', botao('Recarregar a página', {
+        classe: 'primario pequeno',
+        icone: 'recarregar',
+        'data-acao': 'recarregar-modulo-lazy',
+      }, () => {
+        if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+          window.location.reload();
+        }
+      })),
+    );
+  }
   const st = e instanceof ErroApi ? e.status : 0;
   const titulo = st === 403 ? 'Sem permissão para esta tela'
     : st === 409 ? 'O estado mudou enquanto você olhava'

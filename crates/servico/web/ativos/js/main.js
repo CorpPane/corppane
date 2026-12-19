@@ -1,7 +1,7 @@
 // Casca do Orquestrador.
 
 import { h, botao, limpar } from './dom.js';
-import { api, Intencao, definirToken, aoReceber401, aoReconectando, ErroApi, mensagemAmigavel, ehIndisponivel, enc } from './api.js';
+import { api, Intencao, definirToken, aoReceber401, aoReconectando, ErroApi, mensagemAmigavel, ehIndisponivel, enc, ehErroImportModulo } from './api.js';
 import { Fluxo } from './sse.js';
 import {
   estado, ouvir, emitir, limparEstado, limparArmazenamentoSessao,
@@ -21,7 +21,7 @@ import { GerenciadorAbas, ROTULOS_VISTAS, validarOrigemAppIsolado } from './abas
 import { PainelLateral } from './painelLateral.js';
 import { confirmar, avisar } from './dialogos.js';
 let menuCtxMod = null;
-const garantirMenuContexto = async () => (menuCtxMod ||= await import('./lazy/menuContexto.js'));
+const garantirMenuContexto = async () => (menuCtxMod ||= await imp(import('./lazy/menuContexto.js')));
 const fecharMenuContexto = (r = false) => menuCtxMod?.fecharMenuContexto(r);
 const menuContextoAberto = () => Boolean(menuCtxMod?.menuContextoAberto());
 import { repintarTodos } from './avatar.js';
@@ -157,7 +157,7 @@ function mostrarAcesso(mensagem) {
   );
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    (await import('./lazy/login-dois-passos.js')).entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
+    (await imp(import('./lazy/login-dois-passos.js')))?.entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
   });
   const token = h('input.campo', { name: 'token', type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Token de acesso' });
   const btToken = botao('Usar token', { tipo: 'submit' });
@@ -264,8 +264,8 @@ function entrar(eu) {
     abas.restaurarParaArea(estado.areaAtiva, r);
   }
   if (r.sessao && !ehSoApps()) abrirSessaoDaUrl(r.sessao);
-  if (r.rascunhoId && !ehSoApps()) garantirPalcoMod().then((m) => m.consumirRascunhoDaUrl(r.rascunhoId, { aoAplicarRascunho: aplicarRascunhoDeApp }));
-  else if (!ehSoApps() && capAtiva('apps')) garantirPalcoMod().then((m) => m.carregarTelasApps());
+  if (r.rascunhoId && !ehSoApps()) garantirPalcoMod().then((m) => m?.consumirRascunhoDaUrl(r.rascunhoId, { aoAplicarRascunho: aplicarRascunhoDeApp }));
+  else if (!ehSoApps() && capAtiva('apps')) garantirPalcoMod().then((m) => m?.carregarTelasApps());
   if (rascunho && rascunho.pessoa !== estado.eu.pessoa) rascunho = null;
 }
 
@@ -681,16 +681,26 @@ function iniciarFluxoGlobal() {
 const promessasLazy = new Map();
 let vistasLazyMod = null;
 
+function tratarFalhaLazy(e, raiz) {
+  if (!ehErroImportModulo(e)) throw e;
+  emitir('modulo-lazy', e);
+  const msg = `O ${PRODUTO} foi atualizado. Recarregue.`;
+  if (raiz) limpar(raiz, h('div.bloco-erro', { role: 'alert' }, h('strong', msg), h('div.acoes', botao('Recarregar', { classe: 'primario' }, () => location.reload()))));
+  else avisar(msg, true);
+  return null;
+}
+const imp = (p, r) => p.catch((e) => tratarFalhaLazy(e, r));
+
 const aoAbrirPasta = (pasta) => { if (painelLat) { painelLat.definirModo('arquivos'); painelLat.expandirPasta(pasta); } };
 
 async function garantirVistaLazy(chave) {
   if (vistas[chave]) return vistas[chave];
   if (promessasLazy.has(chave)) return promessasLazy.get(chave);
 
-  const p = (async () => {
-    const raiz = $(`vista-${chave}`);
-    if (!raiz) return null;
-    vistasLazyMod = vistasLazyMod || await import('./lazy/vistas-lazy.js');
+  const raiz = $(`vista-${chave}`);
+  if (!raiz) return null;
+  const p = imp((async () => {
+    vistasLazyMod ||= await import('./lazy/vistas-lazy.js');
     const inst = await vistasLazyMod.instanciarVistaLazy(chave, raiz, {
       aoAbrirApp: abrirApp,
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
@@ -708,7 +718,7 @@ async function garantirVistaLazy(chave) {
     });
     if (inst) vistas[chave] = inst;
     return vistas[chave] || null;
-  })();
+  })(), raiz);
 
   promessasLazy.set(chave, p);
   try {
@@ -719,8 +729,7 @@ async function garantirVistaLazy(chave) {
 }
 
 async function abrirDialogoNovaSessao(noPreferido) {
-  const m = await import('./lazy/novaSessao.js');
-  m.abrirNovaSessao(noPreferido);
+  (await imp(import('./lazy/novaSessao.js')))?.abrirNovaSessao(noPreferido);
 }
 
 function caminhoArquivoValido(bruto) {
@@ -738,12 +747,12 @@ const capAtiva = (k) => !(estado.eu && estado.eu.capacidades && estado.eu.capaci
 const limparModulosOnda3 = (sair = false) => palcoMod && palcoMod.limparOnda3(sair);
 const aplicarRascunhoDeApp = (rasc) => palcoMod && palcoMod.aplicarRascunhoNoAlvo(rasc, conversa, () => (navegar('caixa'), vistas && vistas.caixa));
 async function garantirPalcoMod() {
-  palcoMod = palcoMod || await import('./lazy/apps-palco.js');
+  if (!(palcoMod ||= await imp(import('./lazy/apps-palco.js')))) return null;
   palcoMod.configurarPonteApps({ aoAplicarRascunho: aplicarRascunhoDeApp, obterTema: () => preferenciaTema() });
   return palcoMod;
 }
-const abrirEspacos = () => logado() && abas && garantirPalcoMod().then((m) => m.abrirDialogoEspacos({ abas }));
-const montarDinamicoNaAba = (aba, box) => logado() && garantirPalcoMod().then((m) => m.montarAbaDinamica(aba, box, {
+const abrirEspacos = () => logado() && abas && garantirPalcoMod().then((m) => m?.abrirDialogoEspacos({ abas }));
+const montarDinamicoNaAba = (aba, box) => logado() && garantirPalcoMod().then((m) => m?.montarAbaDinamica(aba, box, {
   abas, largo, ao401: naoAutenticado, aoAplicarRascunho: aplicarRascunhoDeApp,
   aoAbrirArquivo: (c) => abrirArquivoVps(c, { push: true }),
   aoPedirNaCaixa: (a) => abrirPedidoNaCaixa(`Sobre o app ${a.titulo}: `),
@@ -755,8 +764,7 @@ async function montarVisualizadorNaAba(aba, box) {
   if (!aba || !aba.caminho || !logado()) return;
   const ger = estado.geracaoArea;
   const area = aba.area || estado.areaAtiva;
-  arqVisMod = arqVisMod || await import('./lazy/arquivos-vis.js');
-  if (!aindaValido(ger, estado.areaAtiva) || !abas || !abas.corposArquivo.has(aba.id)) return;
+  if (!(arqVisMod ||= await imp(import('./lazy/arquivos-vis.js'), box)) || !aindaValido(ger, estado.areaAtiva) || !abas || !abas.corposArquivo.has(aba.id)) return;
   arqVisMod.montarAbaArquivo(aba, box, area, {
     aoMudarSuja: (suja) => abas && abas.definirSuja(aba.id, suja),
     aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
@@ -1198,7 +1206,7 @@ function abrirMenuDaAba(aba, painel, evento, ancora) {
   const ger = estado.geracaoArea;
   fecharPopoversParaContexto();
   garantirMenuContexto().then((m) => {
-    if (!logado() || !geracaoValida(ger)) return;
+    if (!m || !logado() || !geracaoValida(ger)) return;
     m.abrirMenuAlvoCasca({ kind: 'aba', aba, painel }, ctxMenuContexto(), pt, ancora);
   });
 }
@@ -1217,7 +1225,7 @@ function tratarMenuContextoCasca(e, alvoExplicito = null) {
   const pt = { clientX: e.clientX, clientY: e.clientY };
   const ger = estado.geracaoArea;
   garantirMenuContexto().then((m) => {
-    if (!logado() || !geracaoValida(ger)) return;
+    if (!m || !logado() || !geracaoValida(ger)) return;
     m.resolverEAbrirMenuCasca(alvo, pt, { abas, vistasLista: VISTAS, rotulosVistas: ROTULOS_VISTAS, ctx: ctxMenuContexto() });
   });
   return true;
@@ -1230,8 +1238,7 @@ async function abrirBusca(tudo) {
   fecharPopMaquinas();
   fecharMenuPessoa();
   if (sidebar) sidebar.fecharGaveta();
-  buscaMod = buscaMod || await import('./lazy/busca.js');
-  if (!logado() || document.querySelector('dialog[open]')) return;
+  if (!(buscaMod ||= await imp(import('./lazy/busca.js'))) || !logado() || document.querySelector('dialog[open]')) return;
   buscaMod.abrirDialogoBusca({
     abas, vistas, painelLat, sidebar,
     temaEfetivo, alternarTemaClaroEscuro,
@@ -1517,7 +1524,7 @@ function prepararCasca() {
   ouvir('contador', () => { if (sidebar) sidebar.atualizarBadges(); });
   ouvir('nos-lista', atualizarIndicadorNos);
   ouvir('navegar', (x) => navegar(x.vista, true, x.subvista || null));
-  ouvir('espacos', () => import('./lazy/n3a-espacos.js').then((m) => m.abrir(abas)));
+  ouvir('espacos', () => imp(import('./lazy/n3a-espacos.js')).then((m) => m?.abrir(abas)));
   ouvir('arquivo:abrir', (x) => abrirArquivoVps(x.caminho, x));
   aoReceber401(() => naoAutenticado());
   setTimeout(() => {
@@ -1568,4 +1575,5 @@ export {
   caminhoArquivoValido,
   SECOES_CONFIG_URL,
   sessaoDaUrlPodeAbrir,
+  tratarFalhaLazy,
 };
