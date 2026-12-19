@@ -642,6 +642,12 @@ export class PainelNavegadores {
     const chaveSrv = txt(d.chave_servidor);
     if (!principal) { avisar('O servidor não devolveu o código.', true); return; }
     const ehCripto = Boolean(link || convite);
+    const statusCopia = h('p.apoio', { role: 'status', 'aria-live': 'polite', 'data-copia-feedback': '', hidden: true });
+    const informarCopia = (msg, err) => {
+      statusCopia.hidden = false;
+      statusCopia.textContent = msg;
+      avisar(msg, err);
+    };
     dialogoForm({
       titulo: 'Parear a extensão do Chrome',
       rotuloOk: 'Pronto',
@@ -654,9 +660,10 @@ export class PainelNavegadores {
         chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
         h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
         h('div.acoes',
-          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal)),
-          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite)) : null,
+          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
+          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, informarCopia)) : null,
         ),
+        statusCopia,
       ],
       enviar: async () => { this.rec.carregar(true); return true; },
     });

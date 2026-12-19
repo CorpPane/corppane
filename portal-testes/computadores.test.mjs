@@ -278,6 +278,8 @@ test('PainelComputadores: lista PCs online/offline, cancela tarefa e exibe guia 
     await esp(20);
     deq(copiados, ['https://portal.exemplo/#corppane-chrome:1.eyJ2IjoxfQ.sig'], 'link copiado para clipboard');
     ok(avisos.textContent.includes('Copiado.'), 'feedback visual de cópia exibido em #avisos');
+    const fbCopia = document.querySelector('[data-copia-feedback]');
+    ok(fbCopia && !fbCopia.hidden && fbCopia.textContent.includes('Copiado.'), 'feedback visual de cópia visível dentro do diálogo');
     const btCopiarChave = document.querySelector('[data-acao="copiar-chave-convite"]');
     ok(btCopiarChave, 'botão Copiar só a chave presente no diálogo');
     clicar(btCopiarChave);

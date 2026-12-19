@@ -949,6 +949,63 @@ pub fn empacotar_extensao_dir(extensao_dir: &Path) -> Result<PacoteExtensao, Rec
     })
 }
 
+/// Extensão Chrome embutida no binário do servidor (gerada em tempo de compilação).
+#[derive(Debug, Clone, Copy)]
+pub struct ExtensaoEmbutida {
+    pub versao: &'static str,
+    pub arquivos: &'static [(&'static str, &'static [u8])],
+}
+
+/// Empacota em `.zip` os arquivos da extensão embutida no binário sob `orquestrador-chrome/`.
+pub fn empacotar_extensao_embutida(ext: ExtensaoEmbutida) -> Result<PacoteExtensao, Recusa> {
+    let versao = sanitizar_versao_manifesto(ext.versao)?;
+    if ext.arquivos.is_empty() {
+        return Err(Recusa::nao_encontrado(
+            "Extensão Chrome embutida sem arquivos.",
+        ));
+    }
+    if ext.arquivos.len() > MAX_ARQS_EXTENSAO {
+        return Err(Recusa::nova(
+            413,
+            "Quantidade de arquivos da extensão excede o limite permitido.",
+        ));
+    }
+    let mut nomes = Vec::with_capacity(ext.arquivos.len());
+    for (rel, dados) in ext.arquivos {
+        let rel_limpo = rel.trim_start_matches('/');
+        if rel_limpo.is_empty()
+            || rel_limpo.contains("..")
+            || rel_limpo.contains('\\')
+            || rel_limpo.split('/').any(|s| s.is_empty() || s.starts_with('.'))
+        {
+            return Err(Recusa::erro_interno(
+                "Caminho inválido na extensão Chrome embutida.",
+            ));
+        }
+        if (dados.len() as u64) > MAX_ARQ_EXTENSAO_BYTES {
+            return Err(Recusa::nova(
+                413,
+                "Arquivo da extensão excede o limite de tamanho permitido.",
+            ));
+        }
+        nomes.push((format!("orquestrador-chrome/{rel_limpo}"), *dados));
+    }
+    let entradas: Vec<EntradaZip<'_>> = nomes
+        .iter()
+        .map(|(nome, dados)| EntradaZip {
+            nome: nome.as_str(),
+            dados,
+            mtime_ms: None,
+        })
+        .collect();
+    let bytes = criar_zip(&entradas)?;
+    Ok(PacoteExtensao {
+        nome_arquivo: format!("orquestrador-chrome-v{versao}.zip"),
+        versao,
+        bytes,
+    })
+}
+
 // ── C01: rate limit por IP + teto global ────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -1508,6 +1565,7 @@ impl Drop for GuardaComando {
 pub struct ConfigChrome {
     pub uploads_dir: PathBuf,
     pub extensao_dir: Option<PathBuf>,
+    pub extensao_embutida: Option<ExtensaoEmbutida>,
     pub timeout_comando_ms: u64,
     pub timeout_poll_ms: u64,
 }
@@ -1517,9 +1575,15 @@ impl ConfigChrome {
         Self {
             uploads_dir,
             extensao_dir,
+            extensao_embutida: None,
             timeout_comando_ms: TIMEOUT_COMANDO_PADRAO_MS,
             timeout_poll_ms: TIMEOUT_POLL_PADRAO_MS,
         }
+    }
+
+    pub fn com_extensao_embutida(mut self, ext: ExtensaoEmbutida) -> Self {
+        self.extensao_embutida = Some(ext);
+        self
     }
 }
 
@@ -1600,6 +1664,19 @@ fn normalizar_codigo_pareamento(cru: &str) -> Option<String> {
     Some(limpo)
 }
 
+enum FonteExtensao<'a> {
+    Pasta(&'a Path, String),
+    Embutida(ExtensaoEmbutida, String),
+}
+
+impl FonteExtensao<'_> {
+    fn versao(&self) -> &str {
+        match self {
+            Self::Pasta(_, v) | Self::Embutida(_, v) => v.as_str(),
+        }
+    }
+}
+
 /// Serviço completo da extensão Chrome MV3 e dos navegadores de site (`navegadores_site`).
 pub struct ServicoChrome {
     nucleo: SqlitePool,
@@ -1641,21 +1718,54 @@ impl ServicoChrome {
         .await;
     }
 
-    /// Retorna o pacote `.zip` da extensão (cacheado por `manifest.json#version`).
-    pub fn pacote_extensao(&self) -> Result<PacoteExtensao, Recusa> {
-        let Some(dir) = self.cfg.extensao_dir.as_deref() else {
-            return Err(Recusa::nao_encontrado(
-                "Pasta da extensão Chrome não configurada.",
-            ));
+    fn resolver_fonte_extensao(&self) -> Result<FonteExtensao<'_>, Recusa> {
+        let embutida = match self.cfg.extensao_embutida {
+            Some(ext) => Some((ext, sanitizar_versao_manifesto(ext.versao)?)),
+            None => None,
         };
-        let versao_atual = ler_versao_manifesto(dir)?;
+        if let Some(dir) = self.cfg.extensao_dir.as_deref() {
+            match ler_versao_manifesto(dir) {
+                Ok(v_dir) => {
+                    if let Some((ext, v_emb)) = embutida
+                        && comparar_versao(&v_emb, &v_dir) > 0
+                    {
+                        return Ok(FonteExtensao::Embutida(ext, v_emb));
+                    }
+                    return Ok(FonteExtensao::Pasta(dir, v_dir));
+                }
+                Err(err_dir) => {
+                    if let Some((ext, v_emb)) = embutida {
+                        return Ok(FonteExtensao::Embutida(ext, v_emb));
+                    }
+                    return Err(err_dir);
+                }
+            }
+        }
+        if let Some((ext, v_emb)) = embutida {
+            return Ok(FonteExtensao::Embutida(ext, v_emb));
+        }
+        Err(Recusa::nao_encontrado(
+            "Pasta da extensão Chrome não configurada.",
+        ))
+    }
+
+    /// Retorna o pacote `.zip` da extensão (cacheado por `manifest.json#version`).
+    /// Se houver extensão embutida no binário com versão superior à de `extensao_dir`
+    /// (ou se `extensao_dir` estiver ausente/ilegível), serve a versão embutida para
+    /// evitar defasagem após deploy do servidor.
+    pub fn pacote_extensao(&self) -> Result<PacoteExtensao, Recusa> {
+        let fonte = self.resolver_fonte_extensao()?;
+        let versao_atual = fonte.versao();
         if let Ok(g) = self.ram.lock()
             && let Some(cache) = &g.cache_zip
             && cache.versao == versao_atual
         {
             return Ok(cache.clone());
         }
-        let pacote = empacotar_extensao_dir(dir)?;
+        let pacote = match fonte {
+            FonteExtensao::Pasta(dir, _) => empacotar_extensao_dir(dir)?,
+            FonteExtensao::Embutida(ext, _) => empacotar_extensao_embutida(ext)?,
+        };
         if let Ok(mut g) = self.ram.lock() {
             g.cache_zip = Some(pacote.clone());
         }
@@ -1663,8 +1773,9 @@ impl ServicoChrome {
     }
 
     pub fn versao_extensao_disponivel(&self) -> Option<String> {
-        let dir = self.cfg.extensao_dir.as_deref()?;
-        ler_versao_manifesto(dir).ok()
+        match self.resolver_fonte_extensao().ok()? {
+            FonteExtensao::Pasta(_, v) | FonteExtensao::Embutida(_, v) => Some(v),
+        }
     }
 
     // ── Pareamento e autenticação ───────────────────────────────────────────────────────────
@@ -5033,6 +5144,88 @@ mod tests {
         }
         assert!(tem_manifest);
         assert!(tem_background);
+    }
+
+    #[tokio::test]
+    async fn c7_20_extensao_embutida_prevalece_sobre_pasta_antiga_e_respeita_pasta_mais_nova() {
+        const ARQS_EMB: &[(&str, &[u8])] = &[
+            ("manifest.json", br#"{"manifest_version":3,"version":"0.4.6"}"#),
+            ("lib/convite.js", b"export const OK = true;\n"),
+        ];
+        let emb = ExtensaoEmbutida {
+            versao: "0.4.6",
+            arquivos: ARQS_EMB,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
+        let uploads = dir.path().join("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+
+        // 1) Pasta antiga (0.4.3) no disco + embutida mais nova (0.4.6) -> serve a embutida 0.4.6.
+        let pasta_antiga = dir.path().join("ext-043");
+        fs::create_dir_all(&pasta_antiga).unwrap();
+        fs::write(
+            pasta_antiga.join("manifest.json"),
+            r#"{"manifest_version":3,"version":"0.4.3"}"#,
+        )
+        .unwrap();
+        let srv_antiga = ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads.clone(), Some(pasta_antiga)).com_extensao_embutida(emb),
+            Arc::new(HostChromeNulo),
+        );
+        assert_eq!(srv_antiga.versao_extensao_disponivel().as_deref(), Some("0.4.6"));
+        let zip_emb = srv_antiga.pacote_extensao().unwrap();
+        assert_eq!(zip_emb.versao, "0.4.6");
+        assert_eq!(zip_emb.nome_arquivo, "orquestrador-chrome-v0.4.6.zip");
+        let entradas_emb = ler_entradas_zip(&zip_emb.bytes);
+        assert!(
+            entradas_emb
+                .iter()
+                .any(|(n, _)| n == "orquestrador-chrome/lib/convite.js")
+        );
+
+        // 2) Pasta mais nova (0.5.0) no disco + embutida (0.4.6) -> pasta mais nova vence.
+        let pasta_nova = dir.path().join("ext-050");
+        fs::create_dir_all(&pasta_nova).unwrap();
+        fs::write(
+            pasta_nova.join("manifest.json"),
+            r#"{"manifest_version":3,"version":"0.5.0"}"#,
+        )
+        .unwrap();
+        fs::write(pasta_nova.join("background.js"), "// 0.5.0\n").unwrap();
+        let srv_nova = ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads.clone(), Some(pasta_nova)).com_extensao_embutida(emb),
+            Arc::new(HostChromeNulo),
+        );
+        assert_eq!(srv_nova.versao_extensao_disponivel().as_deref(), Some("0.5.0"));
+        let zip_nova = srv_nova.pacote_extensao().unwrap();
+        assert_eq!(zip_nova.versao, "0.5.0");
+        assert_eq!(zip_nova.nome_arquivo, "orquestrador-chrome-v0.5.0.zip");
+
+        // 3) Sem pasta configurada + embutida -> serve embutida.
+        let srv_so_emb = ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads.clone(), None).com_extensao_embutida(emb),
+            Arc::new(HostChromeNulo),
+        );
+        assert_eq!(srv_so_emb.versao_extensao_disponivel().as_deref(), Some("0.4.6"));
+        assert_eq!(srv_so_emb.pacote_extensao().unwrap().versao, "0.4.6");
+
+        // 4) Sem pasta configurada e sem embutida -> 404.
+        let srv_vazio = ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads, None),
+            Arc::new(HostChromeNulo),
+        );
+        assert_eq!(srv_vazio.versao_extensao_disponivel(), None);
+        assert_eq!(srv_vazio.pacote_extensao().unwrap_err().status, 404);
     }
 
     fn contar_arquivos(dir: &Path) -> usize {

@@ -2772,6 +2772,10 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.ok(envios[0].chave, 'Idempotency-Key (obrigatória no Rust)');
       const dlg = document.body.querySelectorAll('dialog[open]').at(-1);
       assert.equal(dlg.querySelector('[data-codigo-pareamento]').textContent, m.pareamentosExtensao[0].link_conexao);
+      dlg.querySelector('button[data-acao="copiar-codigo"]').dispatch('click');
+      await assentar();
+      const fbCopia = dlg.querySelector('[data-copia-feedback]');
+      assert.ok(fbCopia && !fbCopia.hidden && fbCopia.textContent.includes('Copiado.'), 'feedback de cópia dentro do diálogo em Conexões');
       dlg.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
       await assentar();
 

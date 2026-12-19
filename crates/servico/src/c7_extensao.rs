@@ -409,11 +409,24 @@ pub struct ConfigC7Extensao {
     /// Intervalo mínimo entre duas purgas do histórico de sondas (`60..=86.400` s).
     #[serde(default = "padrao_purga_intervalo_s")]
     pub purga_intervalo_s: u32,
-    /// Pasta fixa da extensão (com `manifest.json`) que `pacote.zip` empacota (M8 da Z10).
-    /// Caminho absoluto, sem `..`; vazio (padrão) = `pacote.zip` responde `404`. Passa ao
+    /// Pasta opcional da extensão (com `manifest.json`) que `pacote.zip` empacota (M8 da Z10).
+    /// Caminho absoluto, sem `..`. Quando vazia ou mais antiga que a extensão embutida no binário
+    /// `servico`, `pacote.zip` e `versao_disponivel` servem a versão embutida. Passa ao
     /// `ConfigChrome` por `ConfigNucleoDominio::da_config`; nada do pedido entra no caminho.
     #[serde(default)]
     pub pasta_extensao: Option<PathBuf>,
+}
+
+mod extensao_embutida {
+    include!(concat!(env!("OUT_DIR"), "/extensao_embutida.rs"));
+}
+
+/// Extensão Chrome embutida no executável `servico` em tempo de compilação.
+pub(crate) fn extensao_embutida_padrao() -> nucleo_navegadores::chrome::ExtensaoEmbutida {
+    nucleo_navegadores::chrome::ExtensaoEmbutida {
+        versao: extensao_embutida::VERSAO_EXTENSAO_EMBUTIDA,
+        arquivos: extensao_embutida::ARQUIVOS_EXTENSAO_EMBUTIDA,
+    }
 }
 
 impl Default for ConfigC7Extensao {

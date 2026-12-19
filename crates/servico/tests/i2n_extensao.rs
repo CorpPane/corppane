@@ -784,11 +784,11 @@ async fn i2n_disponibilidade_sem_segredo_e_consulta_invalida_400() {
     assert_eq!(r.codigo(), "contrato.campo_invalido");
 }
 
-/// O `nucleo_estado.rs` abre o `ServicoChrome` sem pasta da extensão (`ConfigChrome::novo(…, None)`):
-/// até a I-2·Z passar a pasta, `pacote.zip` responde `404` em JSON. Quando passar, este teste
-/// troca para `200` com `Content-Disposition: attachment`, `nosniff` e `no-store`.
+/// O `nucleo_estado.rs` embute a extensão Chrome compilada junto com o binário `servico`:
+/// mesmo sem `pasta_extensao` na configuração, `pacote.zip` entrega `200` com `.zip` válido,
+/// `Content-Disposition: attachment`, `nosniff` e `no-store` (bloqueado com `403` para `so_apps`).
 #[tokio::test]
-async fn i2n_pacote_zip_sem_pasta_404() {
+async fn i2n_pacote_zip_embutido_200() {
     let amb = subir().await;
     let r = pedir(
         amb.porta,
@@ -807,8 +807,27 @@ async fn i2n_pacote_zip_sem_pasta_404() {
         None,
     )
     .await;
-    assert_eq!(r.status, 404, "{}", corpo_txt(&r));
-    assert_eq!(r.codigo(), "recurso.nao_encontrado");
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    assert_eq!(r.h("content-type"), Some("application/zip"));
+    let disp = r.h("content-disposition").unwrap_or_default();
+    assert!(
+        disp.starts_with("attachment; filename=\"orquestrador-chrome-v")
+            && disp.ends_with(".zip\""),
+        "Content-Disposition inesperado: {disp}"
+    );
+    assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r.h("cache-control"), Some("no-store"));
+    assert!(
+        r.corpo.starts_with(b"PK\x03\x04"),
+        "pacote.zip deve começar com assinatura ZIP"
+    );
+    // O pacote embutido precisa trazer o módulo de convite Ed25519 (v0.4.4+).
+    assert!(
+        r.corpo
+            .windows(b"orquestrador-chrome/lib/convite.js".len())
+            .any(|w| w == b"orquestrador-chrome/lib/convite.js"),
+        "pacote.zip embutido deve conter orquestrador-chrome/lib/convite.js"
+    );
 }
 
 #[tokio::test]

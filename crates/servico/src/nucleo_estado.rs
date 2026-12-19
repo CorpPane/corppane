@@ -315,8 +315,9 @@ pub struct ConfigNucleoDominio {
     pub navegador_teto_abas: usize,
     pub navegador_teto_perfis: usize,
     pub navegador_ocioso_min: u32,
-    /// Z10 (M8): pasta fixa da extensão Chrome que `pacote.zip` empacota
-    /// (`[cadernos.c7_extensao] pasta_extensao`); `None` = `pacote.zip` responde `404`.
+    /// Z10 (M8): pasta opcional da extensão Chrome que `pacote.zip` empacota
+    /// (`[cadernos.c7_extensao] pasta_extensao`); se ausente ou mais antiga que a extensão
+    /// embutida no binário `servico`, a versão embutida prevalece.
     pub extensao_chrome_dir: Option<PathBuf>,
     /// Skills mantidas pela instalação, fora da sincronia de skills pessoais
     /// (`[cadernos.c8_instalacao] skills_gerenciadas`); padrão: nenhuma.
@@ -1573,9 +1574,11 @@ impl NucleoDominio {
         let chrome = Arc::new(ServicoChrome::novo(
             pool_nucleo.clone(),
             pool_eventos.clone(),
-            // Z10 (M8): pasta da extensão da configuração. A Caixa da extensão grava rascunho de
+            // Z10 (M8): pasta da extensão da configuração + fallback/atualização automática pela
+            // extensão embutida no binário `servico`. A Caixa da extensão grava rascunho de
             // uso único que a pessoa abre no portal; nada abre conversa sozinho.
-            ConfigChrome::novo(uploads_chrome, cfg.extensao_chrome_dir.clone()),
+            ConfigChrome::novo(uploads_chrome, cfg.extensao_chrome_dir.clone())
+                .com_extensao_embutida(crate::c7_extensao::extensao_embutida_padrao()),
             Arc::new(HostChromeRascunho::novo(pool_nucleo.clone())),
         ));
         // Os provedores de nuvem são todos HTTPS (allowlist R12): o conector precisa de TLS sobre

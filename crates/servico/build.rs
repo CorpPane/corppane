@@ -179,4 +179,111 @@ fn main() {
     }
     let _ = writeln!(rs, "];");
     std::fs::write(saida.join("ativos.rs"), rs).unwrap();
+
+    gerar_extensao_embutida(&manifest_dir, &saida);
+}
+
+fn extrair_versao_manifesto_extensao(json: &str) -> String {
+    let chave = "\"version\"";
+    let inicio = json
+        .find(chave)
+        .expect("extensao/manifest.json deve conter campo \"version\"");
+    let resto = &json[inicio + chave.len()..];
+    let apos_dois_pontos = resto
+        .trim_start()
+        .strip_prefix(':')
+        .expect("extensao/manifest.json: esperado ':' apos \"version\"")
+        .trim_start();
+    let apos_aspas = apos_dois_pontos
+        .strip_prefix('"')
+        .expect("extensao/manifest.json: valor de \"version\" deve ser string");
+    let fim = apos_aspas
+        .find('"')
+        .expect("extensao/manifest.json: string \"version\" sem fechamento");
+    let versao = apos_aspas[..fim].trim();
+    assert!(
+        !versao.is_empty()
+            && versao.len() <= 32
+            && !versao.contains("..")
+            && versao
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "extensao/manifest.json: versao invalida: {versao:?}"
+    );
+    versao.to_owned()
+}
+
+fn percorrer_extensao(raiz: &Path, d: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let mut itens: Vec<_> = std::fs::read_dir(d)
+        .unwrap_or_else(|e| panic!("{}: {e}", d.display()))
+        .map(|e| e.expect("entrada de extensao/").path())
+        .collect();
+    itens.sort();
+    for p in itens {
+        let nome = p.file_name().and_then(|n| n.to_str()).expect("nome UTF-8");
+        if nome.starts_with('.') || nome.ends_with('~') || nome.ends_with(".tmp") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&p).expect("metadados extensao");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "{}: link simbólico em extensao/",
+            p.display()
+        );
+        if meta.is_dir() {
+            percorrer_extensao(raiz, &p, out);
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(raiz)
+                .expect("dentro de extensao/")
+                .components()
+                .map(|c| c.as_os_str().to_str().expect("UTF-8"))
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel, p));
+        }
+    }
+}
+
+fn gerar_extensao_embutida(manifest_dir: &Path, saida: &Path) {
+    let extensao_raiz = manifest_dir.join("../../extensao");
+    assert!(
+        extensao_raiz.is_dir(),
+        "pasta extensao/ ausente em {}",
+        extensao_raiz.display()
+    );
+    println!("cargo:rerun-if-changed={}", extensao_raiz.display());
+    let mut arquivos = Vec::new();
+    percorrer_extensao(&extensao_raiz, &extensao_raiz, &mut arquivos);
+    arquivos.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let manifesto_path = extensao_raiz.join("manifest.json");
+    let manifesto_txt = std::fs::read_to_string(&manifesto_path)
+        .unwrap_or_else(|e| panic!("{}: {e}", manifesto_path.display()));
+    let versao = extrair_versao_manifesto_extensao(&manifesto_txt);
+
+    let mut rs = String::new();
+    let _ = writeln!(
+        rs,
+        "/// Gerado por `build.rs`: versão da extensão Chrome embutida no binário."
+    );
+    let _ = writeln!(rs, "pub const VERSAO_EXTENSAO_EMBUTIDA: &str = {versao:?};");
+    let _ = writeln!(
+        rs,
+        "/// Gerado por `build.rs`: arquivos da extensão Chrome embutidos em `extensao/`."
+    );
+    let _ = writeln!(
+        rs,
+        "pub static ARQUIVOS_EXTENSAO_EMBUTIDA: &[(&str, &[u8])] = &["
+    );
+    for (rel, p) in &arquivos {
+        println!("cargo:rerun-if-changed={}", p.display());
+        let _ = writeln!(
+            rs,
+            "    ({rel:?}, include_bytes!({:?})),",
+            p.display().to_string()
+        );
+    }
+    let _ = writeln!(rs, "];");
+    std::fs::write(saida.join("extensao_embutida.rs"), rs).unwrap();
 }
