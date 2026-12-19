@@ -33,8 +33,14 @@ const assentar = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 describe('Onda 3 · Modelos do roteador (caixa-orq.js e n4t-config-a.js)', () => {
   test('normalizarOpcoesRoteador preserva A3 em null e mescla todos os modelos quando servidor envia catálogo', () => {
     const semServidor = normalizarOpcoesRoteador(null, [{ valor: 'codex/gpt-5.4', nome: 'Codex' }]);
-    assert.deepEqual(semServidor.modelosRoteador.map((m) => m.valor), ['jev', 'haiku', 'sonnet', 'opus']);
-    assert.equal(semServidor.modelosRoteador.some((m) => m.valor.includes('/')), false);
+    assert.deepEqual(
+      semServidor.modelosRoteador.map((m) => m.valor),
+      ['jev', 'antigravity/gemini-helium-low', 'haiku', 'sonnet', 'opus'],
+    );
+    assert.equal(
+      semServidor.modelosRoteador.some((m) => m.valor.includes('/') && m.valor !== 'antigravity/gemini-helium-low'),
+      false,
+    );
 
     const comCatalogo = normalizarOpcoesRoteador({
       roteador: {
