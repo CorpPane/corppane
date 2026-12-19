@@ -647,6 +647,32 @@ impl RepositorioC5 {
         .map_err(|e| mapear_erro_sqlx("linha_item_para_agente", e))
     }
 
+    /// Item `time`/`restrito` global para login humano de CLI por administrador (`eh_admin = true`),
+    /// sem exigir concessão manual prévia. Nunca acessa item `pessoal` de outra pessoa nem `app`.
+    async fn linha_item_para_admin_login_cli(
+        &self,
+        nome: &str,
+        agora_s: i64,
+    ) -> Result<Option<LinhaItem>, ErroC5> {
+        let nome_ok = validar_nome_chave(nome)?;
+        sqlx::query_as::<_, LinhaItem>(
+            "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
+                    k.tipo, k.uso, k.alvos_json \
+               FROM chaves_cofre k \
+              WHERE k.nome = ?1 \
+                AND (k.expira_em IS NULL OR k.expira_em > ?2) \
+                AND k.area_id IS NULL \
+                AND k.escopo IN ('time', 'restrito') \
+              ORDER BY CASE k.escopo WHEN 'time' THEN 0 ELSE 1 END, k.id \
+              LIMIT 1",
+        )
+        .bind(&nome_ok)
+        .bind(agora_s)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("linha_item_para_admin_login_cli", e))
+    }
+
     fn item_da_linha(l: &LinhaItem) -> Result<ItemParaAgente, ErroC5> {
         Ok(ItemParaAgente {
             chave_id: l.0.clone(),
@@ -799,7 +825,12 @@ impl RepositorioC5 {
     ) -> Result<ValorItemCofre, ErroC5> {
         let negar = |codigo: &str, msg: &str| ErroC5::proibido(codigo.to_owned(), msg.to_owned());
         let resultado = async {
-            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+            let linha = match self.linha_item_para_agente(usuario, nome, agora_s).await? {
+                Some(l) => Some(l),
+                None if eh_admin => self.linha_item_para_admin_login_cli(nome, agora_s).await?,
+                None => None,
+            };
+            let Some(l) = linha else {
                 return Err(ErroC5::nao_encontrado(
                     "chave.nao_encontrada",
                     "Não há item com este nome liberado para esta pessoa.",

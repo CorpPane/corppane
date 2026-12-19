@@ -563,3 +563,53 @@ async fn login_cli_aceita_chave_pessoal_intermediada_do_dono_mas_recusa_terceiro
     assert_eq!(n_aud, 3);
     assert_eq!(com_valor, 0);
 }
+
+#[tokio::test]
+async fn login_cli_admin_abre_chave_time_sem_concessao_mas_nao_pessoal_de_terceiro() {
+    let a = amb().await;
+    let _k_time = chave(&a, "CF_API_TOKEN", EscopoChaveC5::Time).await;
+    let _k_ana = chave(&a, "GH_SO_ANA", EscopoChaveC5::Pessoal).await;
+
+    // 1) Admin abre chave `time` intermediada sem precisar de concessão manual prévia.
+    let aberto = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("adm", None, "_sem_area"),
+            true,
+            "CF_API_TOKEN",
+            "wrangler",
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(aberto.valor.as_str(), VALOR);
+
+    // 2) Não-admin sem concessão continua recebendo chave.nao_encontrada.
+    let r_bia = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("bia", None, "_sem_area"),
+            false,
+            "CF_API_TOKEN",
+            "wrangler",
+            AGORA,
+        )
+        .await;
+    assert_eq!(r_bia.unwrap_err().codigo, "chave.nao_encontrada");
+
+    // 3) Admin continua NÃO conseguindo abrir chave `pessoal` de outra pessoa sem concessão.
+    let r_pessoal = a
+        .repo
+        .abrir_item_para_login_cli(
+            &a.cofre,
+            &usuario("adm", None, "_sem_area"),
+            true,
+            "GH_SO_ANA",
+            "gh",
+            AGORA,
+        )
+        .await;
+    assert_eq!(r_pessoal.unwrap_err().codigo, "chave.nao_encontrada");
+}
