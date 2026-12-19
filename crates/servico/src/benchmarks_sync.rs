@@ -281,6 +281,8 @@ pub(crate) async fn buscar_e_sincronizar_benchmarks(
             modelos_lyber_lidos: 0,
             mapeados: 0,
             propostas: 0,
+            aplicadas: 0,
+            mudancas: Vec::new(),
         }
     };
 

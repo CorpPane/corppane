@@ -1571,7 +1571,7 @@ async fn executar_servicos_periodicos_pos_caixa(
     }
 
     // Subida automática (R09/R20/R21/R22): roda após `risco` para não furar revisão pendente.
-    Box::pin(drenar_subidas_automaticas(nucleo, agora, &mut rel)).await;
+    Box::pin(drenar_subidas_automaticas(nucleo, agora, rel)).await;
 
     match nucleo.conectores.passo(agora).await {
         Ok(()) => rel.conectores_ok = true,
