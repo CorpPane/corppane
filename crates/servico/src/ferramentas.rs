@@ -41,6 +41,9 @@ pub struct EmVoo {
     pub servidores: Vec<Pedido>,
     /// A sessão que o nó vinculou com o primeiro `credencial.emitir`.
     pub sessao: Option<String>,
+    /// Agente da abertura em voo (ex.: `"antigravity"`, `"claude"`), usado já no primeiro
+    /// `tools/list` antes de `sessao.aberta` gravar `SESSOES[sessao]`.
+    pub agente: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +61,8 @@ pub struct Credencial {
     pub provisoria: bool,
     #[serde(default)]
     pub revogada_unix: Option<i64>,
+    #[serde(default)]
+    pub agente: String,
 }
 
 /// Campo da sessão gravada com a lista autorizada na abertura.
@@ -119,6 +124,7 @@ pub struct ChamadaDaSessao {
     pub sessao: String,
     pub no: String,
     pub ferramentas: Vec<String>,
+    pub agente: String,
 }
 
 ///  C2: a credencial (M-80) como identidade do agente no `/api/orq/mcp`. Vale só a do
@@ -143,6 +149,7 @@ pub fn autenticar_credencial_orquestrador(srv: &Srv, credencial: &str) -> Option
     {
         return None;
     }
+    let mut agente = c.agente.clone();
     match srv.banco.ler::<Value>(SESSOES, &c.sessao).ok().flatten() {
         Some(s) => {
             if s["no"] != c.no.as_str()
@@ -151,17 +158,28 @@ pub fn autenticar_credencial_orquestrador(srv: &Srv, credencial: &str) -> Option
             {
                 return None;
             }
+            if agente.trim().is_empty()
+                && let Some(ag) = s["agente"].as_str().filter(|x| !x.trim().is_empty())
+            {
+                agente = ag.to_owned();
+            }
         }
         // Enquanto o `sessao.abrir` não grava `SESSOES[sessao]`, o cliente MCP do agente
         // já envia `initialize` e `tools/list`; aceita a credencial provisória se a
         // abertura em voo desse nó estiver vinculada à mesma sessão e à mesma pessoa.
         None => {
-            let em_voo_ok = c.provisoria
-                && travar(&srv.ferramentas_em_voo).get(&c.no).is_some_and(|a| {
-                    a.pessoa == c.pessoa && a.sessao.as_deref() == Some(c.sessao.as_str())
-                });
-            if !em_voo_ok {
-                return None;
+            let voo_guard = travar(&srv.ferramentas_em_voo);
+            let em_voo_ag = voo_guard
+                .get(&c.no)
+                .filter(|a| {
+                    c.provisoria
+                        && a.pessoa == c.pessoa
+                        && a.sessao.as_deref() == Some(c.sessao.as_str())
+                })
+                .map(|a| a.agente.clone());
+            let ag_voo = em_voo_ag?;
+            if agente.trim().is_empty() {
+                agente = ag_voo;
             }
         }
     }
@@ -170,6 +188,7 @@ pub fn autenticar_credencial_orquestrador(srv: &Srv, credencial: &str) -> Option
         sessao: c.sessao,
         no: c.no,
         ferramentas: c.ferramentas,
+        agente,
     })
 }
 
@@ -295,7 +314,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         .as_ref()
         .filter(|s| s["no"] == no && !matches!(s["estado"].as_str(), Some("fechada" | "erro")));
     let mut reemissao_orq = false;
-    let (pessoa, provisoria) = if let Some(s) = ativa
+    let (pessoa, provisoria, agente) = if let Some(s) = ativa
         && let Some(aut) = s.get(CAMPO_SESSAO)
     {
         let lista: Vec<Pedido> = serde_json::from_value(aut.clone()).unwrap_or_default();
@@ -326,6 +345,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         (
             s["dono_sessao"].as_str().unwrap_or_default().to_owned(),
             false,
+            s["agente"].as_str().unwrap_or_default().to_owned(),
         )
     } else if let Some(s) = ativa
         && nome == SERVIDOR_ORQUESTRADOR
@@ -352,6 +372,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         (
             s["dono_sessao"].as_str().unwrap_or_default().to_owned(),
             false,
+            s["agente"].as_str().unwrap_or_default().to_owned(),
         )
     } else {
         // (a) abertura em voo neste nó, sem `sessao.aberta` ainda.
@@ -375,7 +396,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
             return recusar("fora da lista da abertura");
         }
         a.sessao = Some(sessao.to_owned());
-        (a.pessoa.clone(), true)
+        (a.pessoa.clone(), true, a.agente.clone())
     };
     let (Ok(segredo), Ok(cid)) = (util::aleatorio::<32>(), util::novo_id("cred")) else {
         return recusar("aleatório");
@@ -399,6 +420,7 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         expira_em: expira_em.clone(),
         provisoria,
         revogada_unix: None,
+        agente,
     };
     let resumo_tx = resumo.clone();
     let cid_tx = cid.clone();

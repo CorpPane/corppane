@@ -2368,6 +2368,7 @@ async fn abrir_sessao_com_impl(
                 pessoa: a.pessoa.clone(),
                 servidores: l.clone(),
                 sessao: None,
+                agente: agente_req.clone(),
             },
         );
     }

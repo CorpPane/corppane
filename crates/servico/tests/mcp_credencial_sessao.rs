@@ -281,6 +281,7 @@ fn credencial(amb: &Amb, sessao: &str, ajustar: impl FnOnce(&mut Credencial)) ->
         expira_em: String::new(),
         provisoria: false,
         revogada_unix: None,
+        agente: String::new(),
     };
     ajustar(&mut c);
     //  C2: a credencial só vale com a sessão gravada no mesmo nó, da mesma dona, aberta.
@@ -785,6 +786,7 @@ async fn credencial_provisoria_em_voo_autoriza_initialize_e_tools_list_antes_de_
                 ferramentas: vec!["orq_conversas".to_owned(), "orq_regras".to_owned()],
             }],
             sessao: None,
+            agente: "claude".to_owned(),
         },
     );
 
@@ -1026,4 +1028,131 @@ async fn reemissao_orquestrador_em_sessao_ativa_com_catalogo_atualizado() {
         }),
     );
     assert_eq!(neg_ferr["ok"], json!(false), "{neg_ferr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessao_antigravity_recebe_catalogo_compacto_em_voo_e_claude_recebe_completo() {
+    use servico::ferramentas::{EmVoo, Pedido, emitir, fim_da_abertura};
+
+    let amb = subir(true).await;
+    let todas_ferramentas: Vec<String> = amb
+        .nucleo
+        .mcp
+        .ferramentas()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+
+    // 1) Abertura em voo de uma sessão Antigravity (antes de `sessao.aberta`).
+    travar(&amb.srv.ferramentas_em_voo).insert(
+        "no-ana".to_owned(),
+        EmVoo {
+            pessoa: ANA.to_owned(),
+            servidores: vec![Pedido {
+                nome: "orquestrador".to_owned(),
+                url: URL_ORQ.to_owned(),
+                ferramentas: todas_ferramentas.clone(),
+            }],
+            sessao: None,
+            agente: "antigravity".to_owned(),
+        },
+    );
+
+    let r_cred_ag = emitir(
+        &amb.srv,
+        "no-ana",
+        &json!({
+            "v": 1,
+            "tipo": "pedido",
+            "id": "p-ag-voo",
+            "nome": "credencial.emitir",
+            "dados": {
+                "sessao": "s-ag-voo-1",
+                "servidor_ferramentas": "orquestrador",
+                "url": URL_ORQ,
+                "ferramentas": todas_ferramentas
+            }
+        }),
+    );
+    assert_eq!(r_cred_ag["ok"], json!(true), "{r_cred_ag}");
+    let cred_ag = r_cred_ag["resultado"]["credencial"].as_str().unwrap();
+
+    let (st_ag, v_ag) = mcp(
+        &amb,
+        cred_ag,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_ag, 200, "{v_ag}");
+    let tools_ag = v_ag["result"]["tools"].as_array().unwrap();
+    let nomes_ag: Vec<&str> = tools_ag.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(nomes_ag.contains(&"orq_chrome"), "{nomes_ag:?}");
+    assert!(nomes_ag.contains(&"orq_desktop"), "{nomes_ag:?}");
+    assert!(nomes_ag.contains(&"orq_muse"), "{nomes_ag:?}");
+    assert!(
+        !nomes_ag.contains(&"orq_computador"),
+        "catálogo compacto deve omitir orq_computador: {nomes_ag:?}"
+    );
+    let bytes_ag: usize = tools_ag
+        .iter()
+        .map(|t| {
+            let s = serde_json::to_string(&json!({
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["inputSchema"],
+            }))
+            .unwrap();
+            assert!(
+                s.len() <= 800,
+                "{} excedeu 800 B ({} B)",
+                t["name"],
+                s.len()
+            );
+            s.len()
+        })
+        .sum();
+    assert!(
+        bytes_ag <= 13_000,
+        "soma do catálogo Antigravity ({bytes_ag} B) excedeu 13000 B"
+    );
+    fim_da_abertura(&amb.srv, "no-ana", Some("s-ag-voo-1"));
+
+    // 2) Sessão Claude gravada continua recebendo o catálogo Completo.
+    let _conv = conversa_da_sessao(&amb, "s-claude-completo-1").await;
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-claude-completo-1",
+            &json!({
+                "no": "no-ana",
+                "dono_sessao": ANA,
+                "estado": "aberta",
+                "agente": "claude"
+            }),
+        )
+        .unwrap();
+    let cred_cl = credencial(&amb, "s-claude-completo-1", |c| {
+        c.ferramentas = todas_ferramentas.clone();
+        c.agente = "claude".to_owned();
+    });
+    let (st_cl, v_cl) = mcp(
+        &amb,
+        &cred_cl,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_cl, 200, "{v_cl}");
+    let nomes_cl: Vec<&str> = v_cl["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(nomes_cl.contains(&"orq_chrome"), "{nomes_cl:?}");
+    assert!(nomes_cl.contains(&"orq_computador"), "{nomes_cl:?}");
+    assert!(
+        nomes_cl.len() > nomes_ag.len(),
+        "claude deve manter catálogo completo maior que compacto"
+    );
 }
