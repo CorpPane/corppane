@@ -1465,6 +1465,20 @@ impl ServicoRegras {
         row.as_ref().map(mapear_conversa).transpose()
     }
 
+    /// Agente da conversa quando o item é de rotina e ela está aberta (tem sessão) num agente
+    /// fora de `harness_com_rotinas`. `None`: o item pode continuar nela, ou o filtro não está
+    /// ligado. Conversa sem sessão ainda vai nascer e escolhe o agente em `entregar`.
+    fn agente_sem_rotina(&self, item: &ItemDados, conv: &ConversaDados) -> Option<String> {
+        let com_rotinas = self.harness_com_rotinas.as_ref()?;
+        let aberta =
+            conv.estado != "arquivada" && conv.sessao.as_deref().is_some_and(|s| !s.is_empty());
+        (item.origem == "rotina"
+            && aberta
+            && !conv.agente.is_empty()
+            && !com_rotinas.contains(&conv.agente))
+        .then(|| conv.agente.clone())
+    }
+
     /// **R11:** Cria item da Caixa, resolve autoridade (`pessoa`/`app`), `@slug` inicial (apenas
     /// quando não há `conversa` nem `funcionario_id` explícito), valida `modelo_tarefa`/`esforco_tarefa`
     /// apenas quando enviados na requisição, e destina imediatamente quando direto/forçado/sem roteador.
@@ -2472,6 +2486,23 @@ impl ServicoRegras {
             }
         }
 
+        // Item de rotina não continua em conversa aberta em agente que não roda rotina (ex.:
+        // nasceu no claude e a troca automática no limite levou pro antigravity): a entrega
+        // morreria em "Este provedor não suporta execução automática em rotinas" e, na 5ª falha
+        // seguida, o freio desligaria a rotina. A decisão vira conversa nova, que nasce em
+        // agente que roda rotina (filtro da escolha de modelo em `entregar`).
+        let conv_apontada = if dec.destino == "existente"
+            && let Some(cid) = dec.conversa
+        {
+            self.uma_conversa(&pes.email, cid).await?
+        } else {
+            None
+        };
+        let sem_rotina = conv_apontada.as_ref().and_then(|c| {
+            self.agente_sem_rotina(&item, c)
+                .map(|agente| (c.id, agente))
+        });
+
         if let Some(fixo_id) = item.funcionario_id
             && let Some(r) =
                 sqlx::query("SELECT id, slug, startup_id FROM funcionarios WHERE id = ?")
@@ -2483,16 +2514,11 @@ impl ServicoRegras {
             let fid: i64 = col_req(&r, "id")?;
             let fslug: String = col_req(&r, "slug")?;
             let fst: Option<i64> = col_req(&r, "startup_id")?;
-            let conv = if dec.destino == "existente"
-                && let Some(cid) = dec.conversa
-            {
-                self.uma_conversa(&pes.email, cid).await?
-            } else {
-                None
-            };
-            let dele = conv.as_ref().is_some_and(|c| c.funcionario_id == Some(fid))
+            let dele = conv_apontada
+                .as_ref()
+                .is_some_and(|c| c.funcionario_id == Some(fid))
                 || (dec.destino == "nova" && func_id == Some(fid));
-            if !dele {
+            if !dele || sem_rotina.is_some() {
                 let st_slug = if let Some(sid) = fst {
                     sqlx::query("SELECT slug FROM startups WHERE id = ?")
                         .bind(sid)
@@ -2513,16 +2539,38 @@ impl ServicoRegras {
                     "@{fslug} · {}",
                     corta(&remover_mencao_inicial(&item.texto), 50)
                 );
-                dec.motivo = corta(
-                    &format!(
-                        "Endereçado a @{fslug}: conversa nova dele (o roteador apontou outro destino). {}",
-                        dec.motivo
+                let causa = match &sem_rotina {
+                    Some((cid, agente)) if dele => format!(
+                        "Rotina pra @{fslug}: conversa nova (a conversa #{cid} está no {agente}, que não roda rotina)."
                     ),
-                    600,
-                );
+                    _ => format!(
+                        "Endereçado a @{fslug}: conversa nova dele (o roteador apontou outro destino)."
+                    ),
+                };
+                dec.motivo = corta(&format!("{causa} {}", dec.motivo), 600);
             }
             func_id = Some(fid);
             st_id = fst;
+        } else if let Some((cid, agente)) = &sem_rotina
+            && let Some(c) = &conv_apontada
+        {
+            // Rotina sem funcionário fixo: a conversa nova fica na área e com o dono da conversa
+            // que o roteador apontou; o título sai do texto do pedido (`destinar`).
+            dec.destino = "nova".to_owned();
+            dec.conversa = None;
+            if !c.area.is_empty() {
+                dec.area = c.area.clone();
+            }
+            dec.titulo = String::new();
+            dec.motivo = corta(
+                &format!(
+                    "Rotina: conversa nova (a conversa #{cid} está no {agente}, que não roda rotina). {}",
+                    dec.motivo
+                ),
+                600,
+            );
+            func_id = c.funcionario_id.or(func_id);
+            st_id = c.startup_id.or(st_id);
         }
 
         self.destinar(
@@ -7090,6 +7138,228 @@ mod testes_rotina_sem_harness_de_rotina {
             .entregar(&ana, i3, false, false, None, t0 + 3_000)
             .await?;
         assert_eq!(agente_de(r), "antigravity");
+
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    /// Rotina de hora em hora endereçada a um funcionário: a conversa dela nasceu no claude, a
+    /// troca automática no limite levou-a pro antigravity e, na hora seguinte, o roteador mandou
+    /// o item de rotina continuar nela ("mesmo assunto"). A entrega morria em "Este provedor não
+    /// suporta execução automática em rotinas" e a 5ª falha seguida desligava a rotina. Com o
+    /// filtro ligado, a decisão `existente` numa conversa aberta em agente que não roda rotina
+    /// vira conversa nova, que nasce em agente que roda rotina.
+    #[tokio::test]
+    async fn item_de_rotina_nao_continua_em_conversa_de_agente_sem_rotina()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Res<T> = Result<T, Box<dyn std::error::Error>>;
+        let tmp = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(tmp.path()).await?;
+        let t0 = 1_800_000_000_000i64;
+        let ana = PessoaAgenda {
+            email: "ana@exemplo.com".to_owned(),
+            nome: "Ana".to_owned(),
+            usuario: "ana".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        let filtrado = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigRegras::default(),
+            None,
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "opencode".to_owned()]);
+        let pes = filtrado.tocar_pessoa(&ana, t0).await?;
+        // O antigravity lidera o ranking: sem o filtro de rotina, a conversa nova nasceria nele.
+        let ranking = json!([
+            {"harness":"antigravity","modelo":"gemini-4-hydrogen","esforco":"high","nome":"Gemini 4 Hydrogen","score":70.0,"motivo":"Hydrogen"},
+            {"harness":"claude","modelo":"fable","esforco":"high","nome":"Claude Fable","score":65.0,"motivo":"Fable"}
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES ('arquitetura', 'artificial_analysis_v2', ?, '', ?)",
+        )
+        .bind(&ranking)
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        let func_id: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios (slug, nome, papel, especialidade, modo_modelo, harness, modelo, \
+             esforco, fallback_harness, fallback_modelo, criado_em, atualizado_em) \
+             VALUES ('chefe', 'Chefe', 'executor', 'arquitetura', 'benchmark', 'claude', \
+             'fable', 'high', 'antigravity', 'gemini-4-hydrogen', ?, ?) RETURNING id",
+        )
+        .bind(t0)
+        .bind(t0)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+
+        // Conversa aberta (com sessão) no agente dado; `dono` é o funcionário dela.
+        let conversa = async |agente: &str, dono: Option<i64>, n: i64| -> Res<i64> {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, cwd, \
+                     estado, situacao, funcionario_id, criado_em, atualizado_em) \
+                     VALUES (?, ?, ?, 'Ronda da hora', 'ops/ronda', 'trabalho', '/srv/trabalho', \
+                     'ativa', 'concluida', ?, ?, ?) RETURNING id",
+            )
+            .bind(&ana.email)
+            .bind(agente)
+            .bind(format!("55555555-0000-4000-8000-{n:012}"))
+            .bind(dono)
+            .bind(t0 + n)
+            .bind(t0 + n)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+            Ok(id)
+        };
+        // Item pendente como a agenda cria: sem conversa, endereçado (ou não) a um funcionário.
+        let pendente = async |origem: &str, fixo: Option<i64>, n: i64| -> Res<i64> {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO itens (email, texto, area_trabalho, estado, funcionario_id, origem, \
+                     autoridade, criado_em) \
+                     VALUES (?, 'Rodar a ronda da hora', 'trabalho', 'pendente', ?, ?, 'app', ?) \
+                     RETURNING id",
+            )
+            .bind(&ana.email)
+            .bind(fixo)
+            .bind(origem)
+            .bind(t0 + n)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+            Ok(id)
+        };
+        // A decisão do roteador: continuar na conversa `conv`.
+        let continuar_em = |item: i64, conv: i64, slug: Option<&str>| EntradaDecisao {
+            item,
+            ok: true,
+            adiado: false,
+            volta: None,
+            erro: None,
+            duracao_ms: Some(10),
+            decisao: Some(DecisaoRoteadorPayload {
+                destino: "existente".to_owned(),
+                conversa: Some(conv),
+                area: "ops/ronda".to_owned(),
+                titulo: "Ronda da hora".to_owned(),
+                motivo: "JEV (82%): continua em Ronda da hora (mesmo assunto).".to_owned(),
+                funcionario_slug: slug.map(str::to_owned),
+                especialidade: None,
+                colega_secundario: None,
+            }),
+        };
+        let destino_de = async |item: i64| -> Res<(String, i64, String)> {
+            Ok(sqlx::query_as::<_, (String, i64, String)>(
+                "SELECT destino, conversa_id, motivo FROM itens WHERE id = ? AND estado = 'decidido'",
+            )
+            .bind(item)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?)
+        };
+        let conversa_de = async |id: i64| -> Res<(String, String, Option<i64>, Option<String>)> {
+            Ok(
+                sqlx::query_as::<_, (String, String, Option<i64>, Option<String>)>(
+                    "SELECT estado, area, funcionario_id, sessao FROM conversas WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_one(&bancos.nucleo.pool)
+                .await?,
+            )
+        };
+
+        // 1) O caso que deu origem ao teste: rotina endereçada ao @chefe, e o roteador aponta a
+        //    conversa dele que a troca automática levou pro antigravity.
+        let c_anti = conversa("antigravity", Some(func_id), 1).await?;
+        let i1 = pendente("rotina", Some(func_id), 2).await?;
+        filtrado
+            .aplicar_decisao(&pes, &continuar_em(i1, c_anti, Some("chefe")), t0 + 10)
+            .await?;
+        let (destino, conv_nova, motivo) = destino_de(i1).await?;
+        assert_eq!(destino, "nova");
+        assert_ne!(conv_nova, c_anti);
+        assert!(
+            motivo.contains("antigravity") && motivo.contains("não roda rotina"),
+            "motivo sem a causa: {motivo}"
+        );
+        assert!(
+            motivo.contains("JEV (82%)"),
+            "motivo do roteador some: {motivo}"
+        );
+        assert_eq!(
+            conversa_de(conv_nova).await?,
+            (
+                "nascendo".to_owned(),
+                "empresa/chefe".to_owned(),
+                Some(func_id),
+                None
+            )
+        );
+        // A conversa nova nasce em agente que roda rotina, mesmo com o antigravity no topo.
+        let nasceu = match filtrado
+            .entregar(&ana, i1, false, false, None, t0 + 20)
+            .await?
+        {
+            ResultadoEntregaItem::Nova {
+                agente, conversa, ..
+            } => (agente, conversa),
+            outro => (format!("inesperado: {outro:?}"), 0),
+        };
+        assert_eq!(nasceu, ("claude".to_owned(), conv_nova));
+
+        // 2) Conversa aberta em agente que roda rotina: continua nela.
+        let c_claude = conversa("claude", Some(func_id), 3).await?;
+        let i2 = pendente("rotina", Some(func_id), 4).await?;
+        filtrado
+            .aplicar_decisao(&pes, &continuar_em(i2, c_claude, Some("chefe")), t0 + 30)
+            .await?;
+        let (destino, conv, _) = destino_de(i2).await?;
+        assert_eq!((destino.as_str(), conv), ("existente", c_claude));
+
+        // 3) Pedido que não é de rotina continua na conversa do antigravity.
+        let i3 = pendente("manual", Some(func_id), 5).await?;
+        filtrado
+            .aplicar_decisao(&pes, &continuar_em(i3, c_anti, Some("chefe")), t0 + 40)
+            .await?;
+        let (destino, conv, _) = destino_de(i3).await?;
+        assert_eq!((destino.as_str(), conv), ("existente", c_anti));
+
+        // 4) Rotina sem funcionário fixo: a conversa nova fica na área e com o dono da conversa
+        //    que o roteador apontou.
+        let i4 = pendente("rotina", None, 6).await?;
+        filtrado
+            .aplicar_decisao(&pes, &continuar_em(i4, c_anti, None), t0 + 50)
+            .await?;
+        let (destino, conv_nova4, motivo4) = destino_de(i4).await?;
+        assert_eq!(destino, "nova");
+        assert_ne!(conv_nova4, c_anti);
+        assert!(
+            motivo4.contains("não roda rotina"),
+            "motivo sem a causa: {motivo4}"
+        );
+        assert_eq!(
+            conversa_de(conv_nova4).await?,
+            (
+                "nascendo".to_owned(),
+                "ops/ronda".to_owned(),
+                Some(func_id),
+                None
+            )
+        );
+
+        // 5) Sem o filtro ligado (`None`), a decisão do roteador passa como veio.
+        let sem_filtro = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigRegras::default(),
+            None,
+        );
+        let i5 = pendente("rotina", Some(func_id), 7).await?;
+        sem_filtro
+            .aplicar_decisao(&pes, &continuar_em(i5, c_anti, Some("chefe")), t0 + 60)
+            .await?;
+        let (destino, conv, _) = destino_de(i5).await?;
+        assert_eq!((destino.as_str(), conv), ("existente", c_anti));
 
         bancos.fechar().await;
         Ok(())
