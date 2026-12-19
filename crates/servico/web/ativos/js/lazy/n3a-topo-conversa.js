@@ -6,8 +6,13 @@ import { h, limpar, icone, botao } from '../dom.js';
 import { normalizarEquipe } from '../multiAgente.js';
 import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, lerPref, salvarPref } from '../estado.js';
+import { criarAvatar, definirEstadoAvatar } from '../avatar.js';
 import { txt, resumoPasta } from '../util.js';
 import { atualizarDuvidaConversa } from './n3a-duvida-conversa.js';
+import {
+  resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
+  criarSeloAgenteIdent, criarFaixaColaboradores, preencherSlot,
+} from './n3a-identidade-conversa.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -271,23 +276,35 @@ export function ligarTopoConversa(c) {
     hidden: true,
     'data-n3a-acesso-mob': '1',
   });
+  // Leo: botão copiar ID (#conversa ou UUID) sempre visível no título + identidade clara do agente + colaboradores.
+  const idSlot = h('span.n3a-cab-id-slot', { hidden: true, 'data-n3a-id-slot': '1' });
+  if (c.elTitulo && typeof c.elTitulo.after === 'function') c.elTitulo.after(idSlot);
+  const identSlot = h('div.n3a-cab-ident-slot', { hidden: true, 'data-n3a-ident-slot': '1' });
+  const convSub = header.querySelector('.conv-sub');
+  if (convSub && typeof convSub.after === 'function') convSub.after(identSlot);
+  const colabsSlot = h('div.n3a-colabs-slot', { hidden: true, 'data-n3a-colabs-slot': '1' });
   const linha = header.querySelector('.conv-linha');
   if (linha && typeof linha.after === 'function') {
-    linha.after(bar, mobAcesso);
+    linha.after(bar, mobAcesso, colabsSlot);
   } else {
-    header.append(bar, mobAcesso);
+    header.append(bar, mobAcesso, colabsSlot);
   }
   // Leo: a dúvida aberta da conversa, com as opções, logo acima do campo de mensagem.
   const duvida = h('div.n3a-duvida-conv', { hidden: true, 'data-n3a-duvida': '1', 'aria-label': 'Dúvida esperando tua resposta' });
   const antesDe = (c.elFila && c.elFila.parentNode) ? c.elFila : c.compositor;
   if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
-  c.n3aTopo = { bar, mobAcesso, duvida, assin: '' };
+  c.n3aTopo = { bar, mobAcesso, idSlot, identSlot, colabsSlot, duvida, assin: '', identAssin: '' };
   ligarVista(c, header);
-  const sair = ouvir('orq-estado', () => {
-    if (c.destruida) { sair(); return; }
+  const sairOrq = ouvir('orq-estado', () => {
+    if (c.destruida) { sairOrq(); return; }
     atualizarDuvidaConversa(duvida, conversaIdDe(c));
+    atualizarTopoConversa(c);
   });
-  if (Array.isArray(c.desligar)) c.desligar.push(sair);
+  const sairSes = ouvir('sessao', (ses) => {
+    if (c.destruida) { sairSes(); return; }
+    if (ses && (ses.sessao === c.sessao || (c.info && c.info.equipe))) atualizarTopoConversa(c);
+  });
+  if (Array.isArray(c.desligar)) c.desligar.push(sairOrq, sairSes);
   atualizarTopoConversa(c);
   return true;
 }
@@ -326,6 +343,39 @@ export function atualizarTopoConversa(c) {
     : '';
 
   if (c.n3aTopo.duvida) atualizarDuvidaConversa(c.n3aTopo.duvida, info.orq.conversa_id ?? '');
+
+  // Identidade clara (especialista + @slug + ícone/modelo + botão copiar #ID) e faixa de colaboradores.
+  const ident = resolverIdentidadeConversa(info, { sessaoId: c.sessao });
+  const colabs = resolverColaboradores(info, { sessaoId: c.sessao, conversaId: ident.conversaId });
+  const identAssin = JSON.stringify([ident, colabs]);
+  if (identAssin !== c.n3aTopo.identAssin) {
+    c.n3aTopo.identAssin = identAssin;
+    preencherSlot(c.n3aTopo.idSlot, criarBotaoCopiarId(ident, { compacto: true }));
+    preencherSlot(c.n3aTopo.identSlot, criarSeloAgenteIdent(ident));
+    const btUuid = c.menu && c.menu.querySelector ? c.menu.querySelector('[data-acao="copiar-uuid-menu"]') : null;
+    if (btUuid) btUuid.hidden = !(ident.conversaId > 0 && ident.sessaoId && ident.sessaoId !== String(ident.conversaId));
+    if (ident.especialistaSlug && c.avatar && c.avatar.getAttribute && c.avatar.getAttribute('data-n3a-av-seed') !== ident.especialistaSlug) {
+      const novoAv = criarAvatar(ident.especialistaSlug, info.estado || 'livre', 'm', undefined, { animar: (info.estado || 'livre') !== 'fechada' });
+      novoAv.setAttribute('data-n3a-av-seed', ident.especialistaSlug);
+      if (typeof c.avatar.replaceWith === 'function') c.avatar.replaceWith(novoAv);
+      c.avatar = novoAv;
+    } else if (c.avatar) {
+      definirEstadoAvatar(c.avatar, info.estado || 'livre', { animar: (info.estado || 'livre') !== 'fechada' });
+    }
+    const faixaColabs = criarFaixaColaboradores(colabs, {
+      aoAbrir: (sid, origem, ev, ehPrincipal) => {
+        if (ehPrincipal || (ev && (ev.metaKey || ev.ctrlKey))) {
+          emitir('abrir-sessao', { sessao: sid, origem, emAba: Boolean(ev && (ev.metaKey || ev.ctrlKey)) });
+        } else if (typeof c.n3aFaz === 'function') {
+          c.n3aFaz((m) => m.abrirDelegado(c, sid, origem, ev));
+        } else {
+          emitir('abrir-sessao', { sessao: sid, origem });
+        }
+      },
+      aoExpandir: () => c.alternarEquipe(),
+    });
+    preencherSlot(c.n3aTopo.colabsSlot, faixaColabs);
+  }
 
   const assin = JSON.stringify([
     origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado, rebaixado,

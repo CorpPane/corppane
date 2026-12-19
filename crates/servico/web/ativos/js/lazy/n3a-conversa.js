@@ -19,6 +19,7 @@ import { marcarLeitura, numCursor } from './n3a-leituras.js';
 import { realcarBlocosNaConversa } from './realce-codigo.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js';
+import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
 import { ligarNarrador } from './n3a-narrador.js';
 import { atualizarBadgeEquipeEsperando } from './n3a-conversa-folha.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
@@ -301,7 +302,19 @@ export function ligar(c) {
     };
   }
 
-  // menu "⋯": trocar conta (W-78)
+  // menu "⋯": copiar ID / UUID, trocar conta (W-78)
+  inserirAntes(c.menu, botao('Copiar ID da conversa', { classe: 'fantasma', role: 'menuitem', icone: 'copiar', 'data-acao': 'copiar-id-menu' }, async () => {
+    c.fecharMenu();
+    const ident = resolverIdentidadeConversa(c.info, { sessaoId: c.sessao });
+    const ok = await copiarTextoSeguro(ident.idCopia || c.sessao);
+    avisar(ok ? `ID ${ident.idCopia || c.sessao} copiado.` : 'Não deu para copiar o ID.', !ok);
+  }), c.btMenuParar);
+  const btMenuUuid = botao('Copiar UUID da sessão', { classe: 'fantasma', role: 'menuitem', icone: 'copiar', hidden: true, 'data-acao': 'copiar-uuid-menu' }, async () => {
+    c.fecharMenu();
+    const ok = await copiarTextoSeguro(c.sessao);
+    avisar(ok ? 'UUID da sessão copiado.' : 'Não deu para copiar o UUID.', !ok);
+  });
+  inserirAntes(c.menu, btMenuUuid, c.btMenuParar);
   c.btMenuConta = botao('Trocar conta da conversa', { classe: 'fantasma', role: 'menuitem', 'data-acao': 'trocar-conta' }, () => {
     c.fecharMenu();
     dialogoConta(c);

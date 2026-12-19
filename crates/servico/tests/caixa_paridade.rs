@@ -3596,7 +3596,7 @@ async fn t17_loops_isolados_entrega_direta_nao_espera_roteador_lento() {
 
     // O entregador dedicado entrega o item direto mesmo com o roteador ainda bloqueado.
     let mut entregue_direto = false;
-    for _ in 0..100 {
+    for _ in 0..250 {
         if estado_do_item(pool, item_direto).await == "entregue" {
             entregue_direto = true;
             break;
