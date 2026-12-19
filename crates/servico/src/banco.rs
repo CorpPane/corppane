@@ -2443,3 +2443,100 @@ pub fn limpar_idempotencia_tx(tx: &mut Tx<'_>, limite_criado_em: i64) -> Res<u64
         .map_err(erro)?;
     Ok(res.rows_affected())
 }
+
+impl Banco {
+    /// Remove entradas antigas (`criado_em < limite_criado_em`) de `servico_eventos_dedup`,
+    /// preservando sempre o maior `seq` de cada `(no_id, epoca)` para manter a monotonicidade
+    /// e a proteção contra replay após a poda.
+    pub fn limpar_eventos_dedup(&self, limite_criado_em: i64) -> Res<u64> {
+        let pool_n = self.conjunto.nucleo.pool.clone();
+        self.ponte.executar(move |rt| {
+            rt.block_on(async move {
+                let grupos: Vec<(String, String, i64)> = sqlx::query_as(
+                    "SELECT no_id, epoca, MAX(seq) AS max_seq \
+                     FROM servico_eventos_dedup \
+                     GROUP BY no_id, epoca",
+                )
+                .fetch_all(&pool_n)
+                .await
+                .map_err(erro)?;
+                let mut total = 0u64;
+                for (no_id, epoca, max_seq) in grupos {
+                    let res = sqlx::query(
+                        "DELETE FROM servico_eventos_dedup \
+                         WHERE no_id = ?1 AND epoca = ?2 AND criado_em < ?3 AND seq < ?4",
+                    )
+                    .bind(&no_id)
+                    .bind(&epoca)
+                    .bind(limite_criado_em)
+                    .bind(max_seq)
+                    .execute(&pool_n)
+                    .await
+                    .map_err(erro)?;
+                    total = total.saturating_add(res.rows_affected());
+                }
+                Ok(total)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod testes_limpar_dedup {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limpa_dedup_antigo_preservando_ultimo_seq_e_recentes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Banco::abrir(dir.path()).expect("abrir banco");
+        let pool = banco.pool_nucleo().clone();
+        let agora = 1_000_000i64;
+        let corte = agora - 7 * 86_400;
+
+        // Época A: 3 antigas (seq 1, 2, 3) -> deve manter só seq 3 (MAX).
+        for seq in 1..=3i64 {
+            sqlx::query(
+                "INSERT INTO servico_eventos_dedup (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+                 VALUES ('no-a', 'ep-1', ?1, ?1, ?1, 's1', ?2)",
+            )
+            .bind(seq)
+            .bind(corte - 100)
+            .execute(&pool)
+            .await
+            .expect("ins A");
+        }
+        // Época B: 1 antiga (seq 10) e 1 recente (seq 11) -> remove seq 10, mantém seq 11.
+        sqlx::query(
+            "INSERT INTO servico_eventos_dedup (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             VALUES ('no-b', 'ep-2', 10, 10, 10, 's2', ?1), ('no-b', 'ep-2', 11, 11, 11, 's2', ?2)",
+        )
+        .bind(corte - 50)
+        .bind(corte + 50)
+        .execute(&pool)
+        .await
+        .expect("ins B");
+
+        let removidas = banco.limpar_eventos_dedup(corte).expect("limpar");
+        assert_eq!(removidas, 3);
+
+        let restantes: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT no_id, epoca, seq FROM servico_eventos_dedup ORDER BY no_id, epoca, seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("listar");
+        assert_eq!(
+            restantes,
+            vec![
+                ("no-a".to_owned(), "ep-1".to_owned(), 3),
+                ("no-b".to_owned(), "ep-2".to_owned(), 11),
+            ]
+        );
+    }
+}

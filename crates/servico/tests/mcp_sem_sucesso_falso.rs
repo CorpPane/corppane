@@ -219,11 +219,6 @@ async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
     let amb = subir().await;
     // Argumentos que passam na validação do MCP e chegam ao despacho.
     let casos: Vec<(&str, Value)> = vec![
-        ("subida", json!({ "entrega": 1, "situacao": "no_ar" })),
-        (
-            "revisar",
-            json!({ "entrega": 1, "parecer": "aprovado", "resumo": "ok" }),
-        ),
         ("escopo", json!({ "soltar": true })),
         ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
         ("rotinas", json!({ "acao": "propor", "slug": "x" })),
@@ -293,7 +288,7 @@ async fn codigo_chama_as_ferramentas_do_nucleo() {
         &amb,
         "orq_codigo",
         &json!({ "codigo": r#"
-            try { await orq.subida({ entrega: 1, situacao: "no_ar" }); return "FEZ"; }
+            try { await orq.drive.ler("a.md"); return "FEZ"; }
             catch (e) { return "RECUSOU " + String(e && e.message); }
         "# }),
     )
@@ -302,6 +297,77 @@ async fn codigo_chama_as_ferramentas_do_nucleo() {
     assert!(
         texto.contains("RECUSOU") && texto.contains(CODIGO_NAO_IMPLEMENTADA),
         "{texto}"
+    );
+
+    // `orq.subida` agora chega ao domínio (entrega inexistente -> recusa do domínio, nunca 501).
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_codigo",
+        &json!({ "codigo": r#"
+            try { await orq.subida({ entrega: 999999, situacao: "no_ar" }); return "FEZ"; }
+            catch (e) { return "RECUSOU " + String(e && e.message); }
+        "# }),
+    )
+    .await;
+    assert!(!erro, "{texto}");
+    assert!(
+        texto.contains("RECUSOU") && !texto.contains(CODIGO_NAO_IMPLEMENTADA),
+        "{texto}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subida_e_revisar_chegam_ao_dominio() {
+    let amb = subir().await;
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_entregar",
+        &json!({
+            "produto": "nucleo",
+            "repo": "corppane/nucleo",
+            "branch": "fix/subida-mcp",
+            "sha": "12345678",
+            "muda": "Liga orq_subida e orq_revisar no MCP real",
+            "alvo": "producao",
+            "sobe": "dona"
+        }),
+    )
+    .await;
+    assert!(!erro, "orq_entregar falhou: {texto}");
+    let v: Value = serde_json::from_str(&texto).expect("json de orq_entregar");
+    let entrega_id = v["entrega"].as_i64().unwrap_or(0);
+    assert!(entrega_id > 0, "id de entrega ausente: {v}");
+
+    // orq_revisar chega ao domínio (nunca ferramenta.nao_implementada).
+    let (erro_rev, texto_rev) = chamar(
+        &amb,
+        "orq_revisar",
+        &json!({
+            "entrega": entrega_id,
+            "parecer": "aprovado",
+            "resumo": "Conferido no teste"
+        }),
+    )
+    .await;
+    assert!(
+        !texto_rev.contains(CODIGO_NAO_IMPLEMENTADA),
+        "orq_revisar devolveu nao_implementada (erro={erro_rev}): {texto_rev}"
+    );
+
+    // orq_subida chega ao domínio (nunca ferramenta.nao_implementada).
+    let (erro_sub, texto_sub) = chamar(
+        &amb,
+        "orq_subida",
+        &json!({
+            "entrega": entrega_id,
+            "situacao": "no_ar",
+            "resultado": "teste ok"
+        }),
+    )
+    .await;
+    assert!(
+        !texto_sub.contains(CODIGO_NAO_IMPLEMENTADA),
+        "orq_subida devolveu nao_implementada (erro={erro_sub}): {texto_sub}"
     );
 }
 

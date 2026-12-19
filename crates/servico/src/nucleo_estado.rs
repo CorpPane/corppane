@@ -103,9 +103,12 @@ use nucleo_regras::regras::{
 use nucleo_subir::c4::ciclo_vida_e_ponte::{ContextoTelaApp, contexto_tela_ativo};
 use nucleo_subir::c4::repositorio::RepositorioC4;
 use nucleo_subir::fiscal_subidas::{HostFiscalSubidas, ServicoFiscalSubidas};
-use nucleo_subir::release::{EntradaDeclararEntrega, HostReleaseNulo, ServicoSubida};
+use nucleo_subir::release::{
+    EntradaDeclararEntrega, EntradaSubidaChat, HostReleaseNulo, ServicoSubida,
+};
 use nucleo_subir::risco::{
-    HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao, ServicoRevisaoRisco,
+    EntradaRevisarChat, HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao,
+    ServicoRevisaoRisco,
 };
 use nucleo_wiki::wiki::{PessoaWiki, PonteWiki, ServicoWiki};
 use serde_json::{Value, json};
@@ -1624,6 +1627,7 @@ impl NucleoDominio {
             rotinas_so: Arc::clone(&rotinas_so),
             fiscal: Arc::clone(&fiscal),
             subida: Arc::clone(&subida),
+            risco: Arc::clone(&risco),
             computadores: Arc::clone(&computadores),
             nucleo: pool_nucleo.clone(),
             situacao: Arc::clone(&situacao),
@@ -3210,6 +3214,7 @@ struct PortaFerramentaMcpReal {
     rotinas_so: Arc<ServicoRotinasSo>,
     fiscal: Arc<ServicoFiscalSubidas>,
     subida: Arc<ServicoSubida>,
+    risco: Arc<ServicoRevisaoRisco>,
     computadores: Arc<ServicoComputadores>,
     nucleo: SqlitePool,
     situacao: Arc<crate::nucleo::situacao::EmissorSituacao>,
@@ -3700,6 +3705,36 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                     let res = self
                         .subida
                         .declarar_entrega_pelo_chat(&pessoa, ctx.conversa_id, &ent, t)
+                        .await?;
+                    self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                    Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "subida" => {
+                    let ent: EntradaSubidaChat = serde_json::from_value(args)
+                        .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                    let conv = self
+                        .regras
+                        .uma_conversa(email_norm, ctx.conversa_id)
+                        .await?
+                        .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+                    let sessao = conv
+                        .sessao
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp");
+                    let res = self
+                        .subida
+                        .subida_pelo_chat(&pessoa, sessao, &ent, t)
+                        .await?;
+                    self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                    Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                }
+                "revisar" => {
+                    let ent: EntradaRevisarChat = serde_json::from_value(args)
+                        .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                    let res = self
+                        .risco
+                        .revisar_pelo_chat(&pessoa, ctx.conversa_id, &ent, t)
                         .await?;
                     self.situacao.emitir_da_conversa(ctx.conversa_id).await;
                     Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))

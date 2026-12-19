@@ -137,8 +137,10 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
             tamanho = tamanho.saturating_sub(b);
         }
     }
+    // Poda segura de dedup mantendo o último `seq` por `(no_id, epoca)`.
+    let eventos_dedup = srv.banco.limpar_eventos_dedup(idem_corte)?;
     let relatorio = json!({"codigos": codigos, "credenciais": credenciais, "idempotencia": chaves, "sessoes_web": sessoes_web,
-        "eventos_por_idade": por_idade, "eventos_por_teto": por_teto, "bytes_de_eventos": tamanho});
+        "eventos_dedup": eventos_dedup, "eventos_por_idade": por_idade, "eventos_por_teto": por_teto, "bytes_de_eventos": tamanho});
     let mut a = relatorio.clone();
     a["tipo"] = json!("limpeza");
     srv.banco.auditar(a);
