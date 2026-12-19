@@ -3087,7 +3087,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-subir.css",
-        "400651c68f4b3b1b4d0f7ddc2a06a2bd3700b9623c5099229b3c153345850af3",
+        "3b3b946acc5eef1cc48a11cc2933ca159285da1dd29a8078e1a194395af02905",
     ),
     (
         "ativos/css/lazy/n4t-computadores.css",
@@ -3447,7 +3447,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-subir.js",
-        "1d23edf398b398c980e3ebbb61bdfdaea10410a38d950dd84f459e00609ea55c",
+        "df80ab8a06aa4c1738688991653272573c5040e29138fa6210180fcf14d79a33",
     ),
     (
         "ativos/js/lazy/n4t-apps.js",
@@ -3543,7 +3543,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-subir.js",
-        "dafaf9b9f4403894d9ae353cb4c3b0929c5c4b832e7a113a74260d95f1da431a",
+        "be785d7681ec5534068024c0a316ae864aac21855a63b5b54256a9cadf3c549e",
     ),
     (
         "ativos/js/lazy/pedir-ia.js",

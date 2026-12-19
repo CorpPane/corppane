@@ -2,7 +2,7 @@
 // Rodar: node --test portal-testes/n3b-telas.test.mjs
 // DOM falso (sem innerHTML nem element.style: qualquer uso quebra o teste) e fetch simulado.
 
-import { test, describe, before, after, beforeEach } from 'node:test';
+import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -174,7 +174,7 @@ describe('Subir N3-B (W-61)', () => {
     assert.deepEqual(g.map((x) => [x.projeto, x.emCurso]), [['bot', true], ['hp', false]]);
     assert.equal(S.etapaAtiva(ENT[2]), 2);
     assert.deepEqual(S.verificacoes(ENT[0]).map((v) => v[0]), ['testes', 'revisao', 'risco']);
-    globalThis.fetch = fetchFalso({ 'GET /api/v1/subir/politica': { modo_automatico: 'desligada', revisao_cruzada: 'sempre', etag: 'e1' } });
+    globalThis.fetch = fetchFalso({ 'GET /api/v1/subir/politica': { modo_automatico: 'desligada', revisao_cruzada: 'com_migracao', etag: 'e1' } });
     E.estado.orqEstado = { entregas: ENT };
     const { VistaSubir } = await import(js('lazy/orq-subir.js'));
     const raiz = document.createElement('section');
@@ -276,6 +276,621 @@ describe('Subir N3-B (W-61)', () => {
     assert.match(raiz.textContent, /Por startup/);
     assert.equal(raiz.querySelectorAll('[data-startup-politica]').length, 3);
     raiz.remove();
+  });
+});
+
+describe('Subir · subida automática (#104930): ligar/desligar, sem ou com migration', () => {
+  beforeEach(() => logar());
+  // Contrato de GET/PUT /api/v1/subir/politica combinado com o backend.
+  const POL = {
+    modo_automatico: 'desligada', subida_auto_em: null, sem_janela: false, revisao_cruzada: 'com_migracao',
+    agente_release: true, agente_release_editavel: true, fiscal: true, fiscal_editavel: false, etag: 'e1',
+  };
+  const dialogo = () => document.querySelectorAll('dialog').at(-1);
+  const pedidosPol = (metodo) => globalThis.fetch.pedidos.filter((x) => x.metodo === metodo && x.caminho === '/api/v1/subir/politica');
+  const textoBotao = (raiz, t) => raiz.querySelectorAll('button').find((b) => b.textContent.trim() === t);
+  // Vista que fica na tela segue ouvindo os eventos: um teste que falha no meio não pode sujar o próximo.
+  const criadas = [];
+  afterEach(() => { for (const r of criadas.splice(0)) r.remove(); });
+  const anexar = () => {
+    const r = document.createElement('section');
+    document.body.append(r);
+    criadas.push(r);
+    return r;
+  };
+  /** Servidor da política: o PUT recusa etag_base velho com 409 e devolve a política com etag novo (ou nada). */
+  function servidorPolitica(inicial, { putSemCorpo = false } = {}) {
+    const s = { pol: { ...inicial }, n: 1 };
+    s.rotas = {
+      'GET /api/v1/subir/politica': () => ({ ...s.pol }),
+      'PUT /api/v1/subir/politica': (_u, corpo) => {
+        if (corpo.etag_base !== undefined && corpo.etag_base !== s.pol.etag) return { __status: 409, erro: { codigo: 'conflito.versao', mensagem: 'A política mudou.' } };
+        const { etag_base: _e, ...mud } = corpo;
+        s.pol = { ...s.pol, ...mud, etag: `e${++s.n}` };
+        return putSemCorpo ? {} : { ...s.pol };
+      },
+    };
+    return s;
+  }
+  async function abrir(rotas, subvista = 'como-sobe') {
+    globalThis.fetch = fetchFalso(rotas);
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = anexar();
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista(subvista);
+    await assentar();
+    return { raiz, vs };
+  }
+  const interruptor = (raiz) => raiz.querySelector('button[data-acao="subida-auto"]');
+  const selo = (raiz) => raiz.querySelector('[data-politica-selo]').textContent;
+  const marcar = async (input, valor) => {
+    input.checked = valor;
+    input.dispatch('change');
+    await assentar(16);
+  };
+
+  test('contrato: três modos, revisão com padrão "só com migration", valor cru do domínio e campos travados', async () => {
+    const S = await import(js('lazy/n3b-subir.js'));
+    assert.deepEqual(S.MODOS_AUTO.map(([k]) => k), ['desligada', 'sem_migracao', 'com_migracao']);
+    assert.deepEqual(S.REVISAO_CRUZADA, [['nunca', 'Nunca'], ['com_migracao', 'Só com migration'], ['risco_medio_alto', 'Migration e risco médio/alto']]);
+    const p = S.lerPolitica({ ok: true, modo_automatico: 'com_migracao', subida_auto_em: 1797000000000, sem_janela: true, agente_release: true, fiscal: true, fiscal_editavel: false, pode_editar: false, etag: 'x' });
+    assert.deepEqual(
+      [p.modo, p.subidaAutoEm, p.semJanela, p.revisao, p.agenteReleaseEditavel, p.fiscalEditavel, p.podeEditar, p.etag],
+      ['com_migracao', 1797000000000, true, 'com_migracao', true, false, false, 'x'],
+      'revisão ausente vira "só com migration"; só *_editavel: false trava',
+    );
+    assert.deepEqual(['', 'sem-migracao', 'todas'].map((m) => S.lerPolitica({ modo_automatico: m }).modo), ['desligada', 'sem_migracao', 'com_migracao'], 'valor cru do domínio');
+    assert.deepEqual(['', 'migracao', 'risco'].map((r) => S.lerPolitica({ revisao_cruzada: r }).revisao), ['nunca', 'com_migracao', 'risco_medio_alto']);
+    assert.equal(S.lerPolitica({}).modo, 'desligada', 'nasce desligada');
+    assert.equal(S.lerPolitica({ modo_automatico: 'risco_baixo' }).modo, 'risco_baixo', 'modo desconhecido fica como veio');
+    assert.equal(S.lerPolitica({ subida_auto_em: null }).subidaAutoEm, null);
+    assert.equal(S.lerPolitica({ fiscal: true }).podeEditar, null, 'sem pode_editar, a tela decide pelo papel');
+    assert.deepEqual(['desligada', 'sem_migracao', 'com_migracao'].map(S.rotuloModo),
+      ['Subida automática desligada', 'Subida automática ligada · sem migration', 'Subida automática ligada · com migration']);
+  });
+
+  test('Desligada: o interruptor liga só depois de confirmar, sempre sem migration; desligar não pergunta', async () => {
+    const srv = servidorPolitica(POL);
+    const { raiz } = await abrir(srv.rotas);
+    assert.equal(interruptor(raiz).getAttribute('role'), 'switch');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+    assert.equal(selo(raiz), 'Desligada');
+    assert.match(raiz.textContent, /Nasce desligada/);
+    assert.equal(raiz.querySelector('input[data-politica="sem_janela"]'), null, '"sem janela" só com a subida ligada');
+    assert.equal(raiz.querySelector('[data-foco="modo"]'), null, 'escolha do modo só com a subida ligada');
+    // cancelar não muda nada
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    assert.match(dialogo().textContent, /Ligar a subida automática\?/);
+    assert.match(dialogo().textContent, /com migration continua esperando o teu clique/);
+    assert.match(dialogo().textContent, /declarado ou atualizado depois de ligar/);
+    textoBotao(dialogo(), 'Cancelar').dispatch('click');
+    await assentar();
+    assert.equal(pedidosPol('PUT').length, 0, 'cancelar não manda nada');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+    // confirmar liga sem migration, com o etag que a tela leu
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    dialogo().querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'sem_migracao', etag_base: 'e1' }]);
+    assert.ok(pedidosPol('PUT')[0].cab['Idempotency-Key'], 'PUT com Idempotency-Key');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'true');
+    assert.equal(selo(raiz), 'Ligada · sem migration');
+    assert.ok(raiz.querySelector('input[data-politica="sem_janela"]'), '"sem janela" à vista com a subida ligada');
+    assert.match(raiz.querySelector('[data-politica-desde="nao"]').textContent, /declarada ou atualizada depois de ligar/);
+    // desligar: sem diálogo, com o etag novo
+    interruptor(raiz).dispatch('click');
+    await assentar(16);
+    assert.equal(document.querySelectorAll('dialog').length, 0, 'desligar não pergunta');
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { modo_automatico: 'desligada', etag_base: 'e2' });
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+    assert.equal(raiz.querySelector('input[data-politica="sem_janela"]'), null);
+    raiz.remove();
+  });
+
+  test('Com migration pede confirmação reforçada ("entendi" marcado); a opção já marcada não manda PUT', async () => {
+    const em = Date.UTC(2026, 11, 18, 12, 0);
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao', subida_auto_em: em, revisao_cruzada: 'nunca' });
+    const { raiz } = await abrir(srv.rotas);
+    const op = (v) => raiz.querySelector('[data-foco="modo"]').querySelector(`[data-valor="${v}"]`);
+    assert.deepEqual(raiz.querySelector('[data-foco="modo"]').querySelectorAll('[role="radio"]').map((b) => b.textContent), ['Sem migration', 'Com e sem migration']);
+    assert.match(raiz.querySelector('[data-politica-desde="sim"]').textContent, /^Ligada desde .+: só sobe sozinha a entrega declarada ou atualizada depois disso/);
+    op('sem_migracao').dispatch('click');
+    await assentar();
+    assert.equal(pedidosPol('PUT').length, 0, 'a opção já marcada não muda nada');
+    // reforçada: travada até marcar o "entendi"; cancelar volta à opção de antes
+    op('com_migracao').dispatch('click');
+    await assentar();
+    assert.match(dialogo().textContent, /Subir também as migrations sem clique\?/);
+    assert.match(dialogo().textContent, /banco de produção é aplicada sem o teu clique/);
+    assert.match(dialogo().textContent, /está em "Nunca"/, 'avisa que nenhuma migration passa por outro modelo');
+    textoBotao(dialogo(), 'Cancelar').dispatch('click');
+    await assentar();
+    assert.equal(pedidosPol('PUT').length, 0);
+    assert.equal(op('sem_migracao').getAttribute('aria-checked'), 'true', 'cancelar volta à opção de antes');
+    op('com_migracao').dispatch('click');
+    await assentar();
+    const d = dialogo();
+    const ok = d.querySelector('[data-confirmar]');
+    assert.equal(ok.disabled, true, 'sem o "entendi", o botão fica travado');
+    ok.dispatch('click');
+    await assentar();
+    assert.equal(pedidosPol('PUT').length, 0, 'clique sem o "entendi" não liga');
+    await marcar(d.querySelector('input[data-ciente]'), true);
+    assert.equal(ok.disabled, false);
+    ok.dispatch('click');
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'com_migracao', etag_base: 'e1' }]);
+    assert.equal(selo(raiz), 'Ligada · com migration');
+    assert.match(raiz.textContent, /Migrations também sobem sem o teu clique/);
+    // voltar a sem migration não pergunta
+    op('sem_migracao').dispatch('click');
+    await assentar(16);
+    assert.equal(document.querySelectorAll('dialog').length, 0);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { modo_automatico: 'sem_migracao', etag_base: 'e2' });
+    raiz.remove();
+  });
+
+  test('"sem janela", revisão nos três modos e campo travado pelo servidor (sem PUT que não muda nada)', async () => {
+    const { revisao_cruzada: _r, ...semRevisao } = POL;
+    const srv = servidorPolitica({ ...semRevisao, modo_automatico: 'sem_migracao' });
+    const { raiz } = await abrir(srv.rotas);
+    const janela = () => raiz.querySelector('input[data-politica="sem_janela"]');
+    assert.equal(janela().checked, false);
+    assert.match(janela().closest('label').textContent, /Subir também sem janela aberta.*CorpPane fechado/);
+    await marcar(janela(), true);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { sem_janela: true, etag_base: 'e1' });
+    assert.equal(janela().checked, true);
+    const rev = () => raiz.querySelector('[data-foco="revisao"]');
+    assert.deepEqual(rev().querySelectorAll('[role="radio"]').map((b) => [b.getAttribute('data-valor'), b.textContent]),
+      [['nunca', 'Nunca'], ['com_migracao', 'Só com migration'], ['risco_medio_alto', 'Migration e risco médio/alto']]);
+    assert.equal(rev().querySelector('[aria-checked="true"]').getAttribute('data-valor'), 'com_migracao', 'ausente: só com migration');
+    rev().querySelector('[data-valor="com_migracao"]').dispatch('click');
+    await assentar();
+    assert.equal(pedidosPol('PUT').length, 1, 'a revisão já marcada não manda PUT');
+    rev().querySelector('[data-valor="risco_medio_alto"]').dispatch('click');
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { revisao_cruzada: 'risco_medio_alto', etag_base: 'e2' });
+    // fiscal_editavel: false fica à vista, desabilitado, e não manda PUT
+    const fiscal = raiz.querySelector('input[data-politica="fiscal"]');
+    assert.equal(fiscal.checked, true);
+    assert.equal(fiscal.disabled, true);
+    assert.match(fiscal.closest('label').textContent, /definido pelo servidor/);
+    await marcar(fiscal, false);
+    assert.equal(pedidosPol('PUT').length, 2, 'campo travado não manda PUT');
+    const rel = raiz.querySelector('input[data-politica="agente_release"]');
+    assert.ok(!rel.disabled, 'agente_release_editavel: true');
+    await marcar(rel, false);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { agente_release: false, etag_base: 'e3' });
+    raiz.remove();
+  });
+
+  test('pode_editar: o servidor decide (com área gravável); sem ele, só administrador; serviço nunca', async () => {
+    const editavel = (raiz) => !interruptor(raiz).disabled;
+    logar('usuario');
+    let { raiz } = await abrir(servidorPolitica({ ...POL, pode_editar: true }).rotas);
+    assert.ok(editavel(raiz), 'usuário comum com pode_editar: true muda');
+    assert.equal(raiz.querySelector('[data-politica-so-leitura]'), null);
+    raiz.remove();
+    logar('administrador');
+    ({ raiz } = await abrir(servidorPolitica({ ...POL, modo_automatico: 'sem_migracao', pode_editar: false }).rotas));
+    assert.ok(!editavel(raiz), 'administrador com pode_editar: false só lê');
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    assert.equal(document.querySelectorAll('dialog').length, 0, 'interruptor travado não abre diálogo');
+    assert.equal(raiz.querySelectorAll('[role="radio"]').length, 0, 'sem controles de modo e de revisão');
+    assert.match(raiz.textContent, /Modo: Sem migration/);
+    assert.match(raiz.textContent, /Só com migration/);
+    assert.ok(raiz.querySelector('[data-politica-so-leitura]'));
+    for (const c of raiz.querySelectorAll('input')) assert.equal(c.disabled, true, c.getAttribute('data-politica'));
+    assert.equal(pedidosPol('PUT').length, 0);
+    raiz.remove();
+    logar('usuario');
+    ({ raiz } = await abrir(servidorPolitica(POL).rotas));
+    assert.ok(!editavel(raiz), 'sem pode_editar, usuário comum só lê');
+    raiz.remove();
+    logar('administrador', 'somente_leitura');
+    ({ raiz } = await abrir(servidorPolitica({ ...POL, pode_editar: true }).rotas));
+    assert.ok(!editavel(raiz), 'área somente leitura não muda');
+    raiz.remove();
+    logar('administrador');
+    E.estado.eu.tipo_ator = 'servico';
+    ({ raiz } = await abrir(servidorPolitica({ ...POL, pode_editar: true }).rotas));
+    assert.ok(!editavel(raiz), 'serviço nunca liga a subida automática');
+    raiz.remove();
+  });
+
+  test('PUT: 409 relê e avisa; rota faltando e erro do servidor avisam sem mudar; resposta sem a política relê o etag', async () => {
+    const avisos = anexar();
+    avisos.id = 'avisos';
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao' });
+    let { raiz } = await abrir(srv.rotas);
+    srv.pol = { ...srv.pol, modo_automatico: 'com_migracao', etag: 'de-outra-tela' };
+    await marcar(raiz.querySelector('input[data-politica="sem_janela"]'), true);
+    assert.equal(pedidosPol('PUT').at(-1).corpo.etag_base, 'e1');
+    assert.match(avisos.textContent, /A política mudou em outro lugar antes de salvar\. Recarreguei a versão atual/);
+    assert.equal(pedidosPol('GET').length, 2, 'relê a política depois do 409');
+    assert.equal(selo(raiz), 'Ligada · com migration', 'mostra a versão atual');
+    assert.equal(raiz.querySelector('input[data-politica="sem_janela"]').checked, false, 'a mudança recusada não fica na tela');
+    raiz.remove();
+
+    ({ raiz } = await abrir({ 'GET /api/v1/subir/politica': () => ({ ...srv.pol }) }));
+    interruptor(raiz).dispatch('click');
+    await assentar(16);
+    assert.match(avisos.textContent, /Salvar a política ainda não está ligado neste servidor/);
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'true', 'nada mudou');
+    assert.equal(pedidosPol('GET').length, 1, 'sem 409 não relê');
+    raiz.remove();
+
+    ({ raiz } = await abrir({ ...srv.rotas, 'PUT /api/v1/subir/politica': { __status: 500, erro: { codigo: 'interno', mensagem: 'Falhou ao gravar a política.' } } }));
+    interruptor(raiz).dispatch('click');
+    await assentar(16);
+    assert.match(avisos.textContent, /Falhou ao gravar a política\./);
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'true');
+    raiz.remove();
+
+    const srv2 = servidorPolitica(POL, { putSemCorpo: true });
+    ({ raiz } = await abrir(srv2.rotas));
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    dialogo().querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.equal(pedidosPol('GET').length, 2, 'PUT sem a política: relê');
+    assert.equal(selo(raiz), 'Ligada · sem migration');
+    await marcar(raiz.querySelector('input[data-politica="sem_janela"]'), true);
+    assert.equal(pedidosPol('PUT').at(-1).corpo.etag_base, 'e2', 'o PUT seguinte vai com o etag relido');
+    raiz.remove();
+    avisos.remove();
+  });
+
+  test('Esperando lê a política ao abrir e a faixa diz o modo, com atalho pra Como sobe', async () => {
+    E.estado.orqEstado = { entregas: [{ id: 1, estado: 'pronta', produto: 'bot', branch: 'b', sha: 'aaaaaaaaaaaa' }] };
+    const casos = [
+      [POL, 'desligada', /^Subida automática desligada: toda entrega abaixo espera o teu clique\.$/],
+      [{ ...POL, modo_automatico: 'sem_migracao' }, 'sem_migracao', /^Subida automática ligada · sem migration: .*com migration, ela espera aqui o teu clique\. Só anda com o CorpPane aberto numa tela\.$/],
+      [{ ...POL, modo_automatico: 'com_migracao', sem_janela: true }, 'com_migracao', /^Subida automática ligada · com migration: a entrega pronta sobe sozinha .*inclusive com migration\.$/],
+    ];
+    for (const [pol, modo, re] of casos) {
+      const { raiz } = await abrir({ 'GET /api/v1/subir/politica': pol }, 'esperando');
+      assert.equal(pedidosPol('GET').length, 1, `${modo}: lida ao abrir Esperando, sem passar por Como sobe`);
+      const f = raiz.querySelector('div.n3b-pol-faixa');
+      assert.equal(f.getAttribute('data-politica'), modo);
+      assert.match(f.querySelector('span').textContent, re);
+      assert.ok(raiz.querySelector('article[data-entrega="1"]'), 'a entrega segue abaixo da faixa');
+      raiz.remove();
+    }
+    // o atalho leva a Como sobe, que usa a política já lida
+    let { raiz, vs } = await abrir({ 'GET /api/v1/subir/politica': { ...POL, modo_automatico: 'sem_migracao' } }, 'esperando');
+    raiz.querySelector('button[data-acao="configurar-subida-auto"]').dispatch('click');
+    await assentar();
+    assert.equal(vs.subvista, 'como-sobe');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'true');
+    assert.equal(pedidosPol('GET').length, 1, 'Como sobe não relê à toa');
+    raiz.remove();
+    // Atualizar relê a política, e a faixa segue com o último modo lido enquanto isso
+    const srv = servidorPolitica(POL);
+    ({ raiz, vs } = await abrir({ ...srv.rotas, 'GET /api/orq/estado': () => ({ entregas: E.estado.orqEstado.entregas }) }, 'esperando'));
+    srv.pol = { ...srv.pol, modo_automatico: 'com_migracao', etag: 'e9' };
+    textoBotao(raiz, 'Atualizar').dispatch('click');
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa').getAttribute('data-politica'), 'desligada');
+    await assentar(16);
+    assert.equal(pedidosPol('GET').length, 2);
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa').getAttribute('data-politica'), 'com_migracao');
+    raiz.remove();
+    // sem política lida, a faixa não afirma modo nenhum
+    ({ raiz } = await abrir({ 'GET /api/v1/subir/politica': { __status: 500, erro: { codigo: 'interno', mensagem: 'x' } } }, 'esperando'));
+    const f = raiz.querySelector('div.n3b-pol-faixa');
+    assert.equal(f.getAttribute('data-politica'), 'desconhecida');
+    assert.doesNotMatch(f.textContent, /desligada|ligada ·/);
+    raiz.remove();
+  });
+
+  test('W-95 e L-01: sair/401 e troca de área zeram a política, resposta em voo não vaza, escondida não lê', async () => {
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    E.estado.orqEstado = { entregas: [] };
+    globalThis.fetch = fetchFalso({ 'GET /api/v1/subir/politica': POL });
+    const oculta = document.createElement('section');
+    new VistaSubir(oculta).definirSubvista('esperando');
+    await assentar();
+    // (a leitura das startups, GET /api/orq/equipe, é do render do fb5a47e7 e fica de fora desta conta)
+    assert.deepEqual(globalThis.fetch.pedidos.filter((x) => x.caminho.startsWith('/api/v1/subir/')).map((x) => x.caminho), [],
+      'vista fora da tela não busca a política nem o "Sem entrega declarada"');
+
+    const raiz = anexar();
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    assert.equal(vs.n3b.politica.etag, 'e1');
+    E.limparEstado();
+    assert.equal(vs.n3b, null, 'sair/401 zera a política e o "Sem entrega declarada"');
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa'), null);
+    vs.render();
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 1, 'deslogada, não busca');
+
+    logar();
+    vs.render();
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 2);
+    E.emitir('area-trocada', { area: 'outra' });
+    assert.equal(vs.n3b.politica, undefined, 'troca de área: nada da política anterior');
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 3, 'relê na área nova');
+
+    // Esperando: a resposta que voava quando a 1ª pessoa saiu não volta pro cache nem pra tela
+    const presos = [];
+    // Só a política fica presa; o resto (as startups do fb5a47e7) responde na hora, sem nada.
+    const resto = () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = (url) => {
+      if (!String(url).includes('/api/v1/subir/politica')) return resto();
+      const quem = E.estado.eu ? E.estado.eu.pessoa : '';
+      const corpo = JSON.stringify({ ok: true, ...POL, modo_automatico: quem === 'ana' ? 'com_migracao' : 'desligada', etag: `da-${quem}` });
+      return new Promise((ok) => presos.push(() => ok(new Response(corpo, { status: 200, headers: { 'content-type': 'application/json' } }))));
+    };
+    logar();
+    vs.render();
+    await assentar();
+    assert.equal(vs.n3b.polSit, 'carregando');
+    E.limparEstado();
+    for (const soltar of presos.splice(0)) soltar();
+    await assentar(16);
+    assert.equal(vs.n3b, null, 'a resposta da 1ª pessoa não entra no cache');
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa'), null, 'nem na tela');
+
+    // Como sobe: a resposta da 1ª pessoa que chega depois da 2ª também não aparece
+    logar();
+    vs.definirSubvista('como-sobe');
+    await assentar();
+    assert.equal(presos.length, 1);
+    E.limparEstado();
+    logar('usuario');
+    vs.render();
+    await assentar();
+    assert.equal(presos.length, 2, 'a 2ª pessoa lê do zero');
+    presos[1]();
+    await assentar(16);
+    presos[0]();
+    await assentar(16);
+    assert.equal(vs.n3b.politica.etag, 'da-bia');
+    assert.equal(selo(raiz), 'Desligada', 'a resposta atrasada da 1ª pessoa não aparece');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+  });
+
+  test('um PUT por vez: o segundo clique enquanto o primeiro voa não sai (levaria o etag velho)', async () => {
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao' });
+    const { raiz } = await abrir(srv.rotas);
+    raiz.querySelector('[data-foco="revisao"]').querySelector('[data-valor="nunca"]').dispatch('click');
+    await marcar(raiz.querySelector('input[data-politica="agente_release"]'), false);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ revisao_cruzada: 'nunca', etag_base: 'e1' }]);
+    assert.equal(raiz.querySelector('input[data-politica="agente_release"]').checked, true, 'a tela volta ao que o servidor tem');
+    assert.equal(raiz.querySelector('[data-foco="revisao"]').querySelector('[aria-checked="true"]').getAttribute('data-valor'), 'nunca');
+  });
+
+  // Aviso do servidor depois de um PUT (`emitir_aviso_orq` em nucleo_estado.rs), como o main.js o repassa.
+  const avisoPolitica = (tipo = 'subir.politica_atualizada', nome = 'orq.atualizado') =>
+    E.emitir('n4t-evento', { nome, dados: { tipo, area: 'trabalho', detalhe: {}, em: Date.now() } });
+
+  test('aviso de mudança (SSE subir.politica_atualizada) relê: Como sobe sem piscar nem perder o foco, e a faixa de Esperando', async () => {
+    const srv = servidorPolitica(POL);
+    const { raiz, vs } = await abrir(srv.rotas);
+    assert.equal(pedidosPol('GET').length, 1);
+    avisoPolitica('subir.entrega');
+    avisoPolitica('subir.politica_atualizada', 'agenda.evento');
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 1, 'só o aviso da política relê');
+    // outra aba liga com migration; o foco está no interruptor desta
+    srv.pol = { ...srv.pol, modo_automatico: 'com_migracao', subida_auto_em: Date.UTC(2026, 11, 18, 15, 0), etag: 'e9' };
+    interruptor(raiz).focus();
+    avisoPolitica();
+    assert.equal(vs.n3b.polSit, 'carregando');
+    assert.equal(selo(raiz), 'Desligada', 'enquanto relê, segue a última política lida, sem "Carregando…"');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco não cai');
+    await assentar(16);
+    assert.equal(pedidosPol('GET').length, 2);
+    assert.equal(selo(raiz), 'Ligada · com migration');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'true');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco segue no interruptor redesenhado');
+    // o PUT seguinte leva o etag relido
+    raiz.querySelector('[data-foco="modo"]').querySelector('[data-valor="sem_migracao"]').dispatch('click');
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'sem_migracao', etag_base: 'e9' }]);
+    // Esperando: a faixa acompanha
+    vs.definirSubvista('esperando');
+    await assentar(16);
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa').getAttribute('data-politica'), 'sem_migracao');
+    srv.pol = { ...srv.pol, modo_automatico: 'desligada', subida_auto_em: null, etag: 'e10' };
+    avisoPolitica();
+    await assentar(16);
+    assert.equal(raiz.querySelector('div.n3b-pol-faixa').getAttribute('data-politica'), 'desligada');
+  });
+
+  test('aviso de mudança: escondida ou sem pessoa não lê (L-01 / W-95); a leitura que voava antes do aviso não vale', async () => {
+    const srv = servidorPolitica(POL);
+    const { raiz, vs } = await abrir(srv.rotas);
+    raiz.hidden = true;
+    srv.pol = { ...srv.pol, modo_automatico: 'sem_migracao', etag: 'e7' };
+    avisoPolitica();
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 1, 'escondida: só marca a leitura como velha');
+    raiz.hidden = false;
+    vs.render();
+    await assentar(16);
+    assert.equal(pedidosPol('GET').length, 2, 'de volta à tela, relê');
+    assert.equal(selo(raiz), 'Ligada · sem migration');
+    E.limparEstado();
+    avisoPolitica();
+    vs.render();
+    await assentar();
+    assert.equal(pedidosPol('GET').length, 2, 'sem pessoa, nada');
+
+    // A leitura que saiu antes do aviso (com a política de antes) e chega depois da seguinte é descartada.
+    logar();
+    const presos = [];
+    const respostas = [{ modo_automatico: 'desligada', etag: 'antes' }, { modo_automatico: 'com_migracao', etag: 'depois' }];
+    // Só a política fica presa; o resto (as startups do fb5a47e7) responde na hora, sem nada.
+    const resto = () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = (url) => {
+      if (!String(url).includes('/api/v1/subir/politica')) return resto();
+      const corpo = JSON.stringify({ ok: true, ...POL, ...respostas[presos.length] });
+      return new Promise((ok) => presos.push(() => ok(new Response(corpo, { status: 200, headers: { 'content-type': 'application/json' } }))));
+    };
+    vs.render();
+    await assentar();
+    assert.equal(presos.length, 1);
+    avisoPolitica();
+    await assentar();
+    assert.equal(presos.length, 2, 'o aviso pede uma leitura nova');
+    presos[1]();
+    await assentar(16);
+    presos[0]();
+    await assentar(16);
+    assert.equal(vs.n3b.politica.etag, 'depois');
+    assert.equal(selo(raiz), 'Ligada · com migration', 'a leitura de antes do aviso não volta pra tela');
+  });
+
+  test('aviso que chega com o PUT voando não relê no meio: relê depois e pega o que a outra aba mudou', async () => {
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao' });
+    const put = srv.rotas['PUT /api/v1/subir/politica'];
+    let vs = null;
+    let durante = null;
+    const rotas = {
+      ...srv.rotas,
+      'PUT /api/v1/subir/politica': (u, corpo) => {
+        const r = put(u, corpo);
+        // outra aba grava logo depois deste PUT, e o aviso chega antes da resposta dele
+        srv.pol = { ...srv.pol, sem_janela: true, etag: 'outra-aba' };
+        avisoPolitica();
+        durante = { velha: vs.n3b.polVelha, sit: vs.n3b.polSit, gets: pedidosPol('GET').length };
+        return r;
+      },
+    };
+    let raiz;
+    ({ raiz, vs } = await abrir(rotas));
+    raiz.querySelector('[data-foco="revisao"]').querySelector('[data-valor="nunca"]').dispatch('click');
+    await assentar(24);
+    assert.deepEqual(durante, { velha: true, sit: 'ok', gets: 1 }, 'com o PUT voando, o aviso só anota: nada de reler no meio');
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ revisao_cruzada: 'nunca', etag_base: 'e1' }]);
+    assert.equal(pedidosPol('GET').length, 2, 'relê quando o PUT termina');
+    assert.equal(vs.n3b.politica.etag, 'outra-aba');
+    assert.equal(raiz.querySelector('input[data-politica="sem_janela"]').checked, true, 'o que a outra aba mudou aparece');
+    assert.equal(raiz.querySelector('[data-foco="revisao"]').querySelector('[aria-checked="true"]').getAttribute('data-valor'), 'nunca');
+  });
+
+  test('troca de área ou saída com o diálogo aberto: confirmar não manda PUT nenhum (W-95 / PS-C2)', async () => {
+    const srv = servidorPolitica(POL);
+    const { raiz, vs } = await abrir(srv.rotas);
+    // Ligar (confirmação simples): a área muda com o diálogo aberto
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    const d1 = dialogo();
+    assert.match(d1.textContent, /Ligar a subida automática\?/);
+    E.iniciarTrocaArea('outra');
+    await assentar(16);
+    d1.querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.equal(pedidosPol('PUT').length, 0, 'troca de área com o diálogo aberto: o PUT não sai');
+    // Com migration (confirmação reforçada): sai uma pessoa e entra outra com o diálogo aberto
+    logar();
+    srv.pol = { ...srv.pol, modo_automatico: 'sem_migracao', etag: 'e5' };
+    vs.render();
+    await assentar(16);
+    const modo = () => raiz.querySelector('[data-foco="modo"]');
+    modo().querySelector('[data-valor="com_migracao"]').dispatch('click');
+    await assentar();
+    const d2 = dialogo();
+    await marcar(d2.querySelector('input[data-ciente]'), true);
+    logar('usuario');
+    d2.querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.equal(pedidosPol('PUT').length, 0, 'outra pessoa entrou com o diálogo aberto: o PUT da 1ª não sai');
+    // Sem nada mudar com o diálogo aberto, o mesmo caminho manda o PUT
+    logar();
+    vs.render();
+    await assentar(16);
+    modo().querySelector('[data-valor="com_migracao"]').dispatch('click');
+    await assentar();
+    const d3 = dialogo();
+    await marcar(d3.querySelector('input[data-ciente]'), true);
+    d3.querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'com_migracao', etag_base: 'e5' }]);
+  });
+
+  test('com startups (fb5a47e7): Como sobe redesenha no mesmo nó; o foco fica, o fim do PUT aparece e o filtro vale em "Por startup"', async () => {
+    const srv = servidorPolitica({ ...POL, modo_automatico: 'sem_migracao' });
+    const equipe = {
+      startups: [
+        { id: 3, slug: 'nota', nome: 'Nota', area_trabalho: 'trabalho', repos: ['produtos/nota'], subida_auto: true, ativa: true },
+        { id: 7, slug: 'so-infra', nome: 'SO & Infra', area_trabalho: 'trabalho', repos: ['painel'], subida_auto: false, ativa: true },
+      ],
+    };
+    const { raiz } = await abrir({ ...srv.rotas, 'GET /api/orq/equipe': equipe });
+    const barras = () => raiz.querySelectorAll('.n3b-startup-barra');
+    const porStartup = () => raiz.querySelectorAll('[data-startup-politica]').map((li) => li.getAttribute('data-startup-politica'));
+    const no = () => raiz.querySelector('section.n3b-pol-auto').parentNode;
+    assert.equal(barras().length, 1, 'barra de filtro por startup em Como sobe');
+    assert.deepEqual(porStartup(), ['nota', 'so-infra']);
+    assert.match(raiz.querySelector('[data-startup-politica="nota"]').textContent, /automática/);
+    const corpoComo = no();
+    assert.equal(corpoComo.parentNode.firstChild, barras()[0], 'a barra vem antes do corpo de Como sobe');
+    // Outro aviso do servidor (orq-estado) e o da política redesenham sem tirar o interruptor da tela.
+    interruptor(raiz).focus();
+    E.emitir('orq-estado', {});
+    await assentar();
+    assert.equal(no(), corpoComo, 'o mesmo nó');
+    assert.equal(barras().length, 1);
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco segue no interruptor');
+    srv.pol = { ...srv.pol, modo_automatico: 'com_migracao', etag: 'e8' };
+    avisoPolitica();
+    await assentar(16);
+    assert.equal(selo(raiz), 'Ligada · com migration');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco segue depois de reler');
+    // PUT preso até `soltar()`, pra redesenhar com ele voando.
+    let portao = null;
+    const prender = () => {
+      let ok;
+      portao = new Promise((r) => { ok = r; });
+      return () => { portao = null; ok(); };
+    };
+    const f0 = globalThis.fetch;
+    globalThis.fetch = async (url, opc = {}) => {
+      if ((opc.method || 'GET').toUpperCase() === 'PUT' && portao) await portao;
+      return f0(url, opc);
+    };
+    globalThis.fetch.pedidos = f0.pedidos;
+    // Outro aviso com o PUT voando: o interruptor volta travado e o foco cai; ao terminar, a tela é a do servidor.
+    let soltar = prender();
+    interruptor(raiz).dispatch('click');
+    await assentar();
+    assert.equal(no().getAttribute('aria-busy'), 'true');
+    E.emitir('orq-estado', {});
+    await assentar();
+    assert.equal(interruptor(raiz).disabled, true, 'com o PUT voando, o interruptor redesenhado fica travado');
+    soltar();
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').map((x) => x.corpo), [{ modo_automatico: 'desligada', etag_base: 'e8' }]);
+    assert.equal(no(), corpoComo);
+    assert.equal(no().getAttribute('aria-busy'), null, 'o corpo na tela sai de ocupado');
+    assert.ok(!interruptor(raiz).disabled, 'o interruptor na tela destrava');
+    assert.equal(interruptor(raiz).getAttribute('aria-checked'), 'false');
+    assert.equal(selo(raiz), 'Desligada');
+    assert.equal(document.activeElement, interruptor(raiz), 'o foco volta ao interruptor');
+    // Filtro trocado com o PUT voando: o fim do PUT redesenha com o filtro de agora, sem trocar o nó.
+    soltar = prender();
+    raiz.querySelector('[data-foco="revisao"]').querySelector('[data-valor="nunca"]').dispatch('click');
+    await assentar();
+    barras()[0].querySelector('button[data-filtro-startup="so-infra"]').dispatch('click');
+    await assentar();
+    assert.deepEqual(porStartup(), ['so-infra']);
+    soltar();
+    await assentar(16);
+    assert.deepEqual(pedidosPol('PUT').at(-1).corpo, { revisao_cruzada: 'nunca', etag_base: 'e2' }, 'com o etag que o 1º PUT devolveu');
+    assert.equal(no(), corpoComo);
+    assert.equal(barras().length, 1);
+    assert.equal(barras()[0].querySelector('button[data-filtro-startup="so-infra"]').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(porStartup(), ['so-infra'], '"Por startup" segue o filtro marcado na barra');
+    assert.equal(raiz.querySelector('[data-foco="revisao"]').querySelector('[aria-checked="true"]').getAttribute('data-valor'), 'nunca');
   });
 });
 

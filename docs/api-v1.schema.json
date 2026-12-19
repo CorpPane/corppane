@@ -59272,6 +59272,321 @@
         "description": "Dispensar marca a conversa vista (visto_em = agora): por isso ela sai também do \"Por ti\" e do \"conferir\" até haver atividade nova na conversa. Não há desfazer dedicado."
       }
     },
+    "/api/v1/subir/politica": {
+      "get": {
+        "summary": "N3B Subir W-61 (subir_v1): lê a política \"Como sobe\" da pessoa (R09: modo de subida automática sem/com migration, janela aberta, revisão cruzada e agente de release).",
+        "x-fatia": "N3B-S2-subir",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "modo_automatico",
+                    "subida_auto_em",
+                    "sem_janela",
+                    "revisao_cruzada",
+                    "agente_release",
+                    "fiscal",
+                    "agente_release_editavel",
+                    "fiscal_editavel",
+                    "pode_editar",
+                    "etag"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "modo_automatico": {
+                      "type": "string",
+                      "enum": [
+                        "desligada",
+                        "sem_migracao",
+                        "com_migracao"
+                      ]
+                    },
+                    "subida_auto_em": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "sem_janela": {
+                      "type": "boolean"
+                    },
+                    "revisao_cruzada": {
+                      "type": "string",
+                      "enum": [
+                        "nunca",
+                        "com_migracao",
+                        "risco_medio_alto"
+                      ]
+                    },
+                    "agente_release": {
+                      "type": "boolean"
+                    },
+                    "fiscal": {
+                      "type": "boolean"
+                    },
+                    "agente_release_editavel": {
+                      "type": "boolean"
+                    },
+                    "fiscal_editavel": {
+                      "type": "boolean"
+                    },
+                    "pode_editar": {
+                      "type": "boolean"
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido (serviço ou so_apps)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "N3B Subir W-61 (subir_v1): atualiza a política \"Como sobe\" da pessoa (R09: modo_automatico, sem_janela, revisao_cruzada e agente_release). Exige X-Nucleo-Acao: 1, tela com login, administrador e valida etag_base (409).",
+        "x-fatia": "N3B-S2-subir",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "modo_automatico": {
+                    "type": "string",
+                    "enum": [
+                      "desligada",
+                      "sem_migracao",
+                      "com_migracao",
+                      "sem-migracao",
+                      "todas"
+                    ]
+                  },
+                  "sem_janela": {
+                    "type": "boolean"
+                  },
+                  "revisao_cruzada": {
+                    "type": "string",
+                    "enum": [
+                      "nunca",
+                      "com_migracao",
+                      "risco_medio_alto",
+                      "migracao",
+                      "risco"
+                    ]
+                  },
+                  "agente_release": {
+                    "type": "boolean"
+                  },
+                  "fiscal": {
+                    "type": "boolean"
+                  },
+                  "etag_base": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "modo_automatico",
+                    "subida_auto_em",
+                    "sem_janela",
+                    "revisao_cruzada",
+                    "agente_release",
+                    "fiscal",
+                    "agente_release_editavel",
+                    "fiscal_editavel",
+                    "pode_editar",
+                    "etag"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "modo_automatico": {
+                      "type": "string",
+                      "enum": [
+                        "desligada",
+                        "sem_migracao",
+                        "com_migracao"
+                      ]
+                    },
+                    "subida_auto_em": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "sem_janela": {
+                      "type": "boolean"
+                    },
+                    "revisao_cruzada": {
+                      "type": "string",
+                      "enum": [
+                        "nunca",
+                        "com_migracao",
+                        "risco_medio_alto"
+                      ]
+                    },
+                    "agente_release": {
+                      "type": "boolean"
+                    },
+                    "fiscal": {
+                      "type": "boolean"
+                    },
+                    "agente_release_editavel": {
+                      "type": "boolean"
+                    },
+                    "fiscal_editavel": {
+                      "type": "boolean"
+                    },
+                    "pode_editar": {
+                      "type": "boolean"
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "pedido.invalido / contrato.campo_invalido / contrato.campo_somente_leitura",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido (sem X-Nucleo-Acao, não administrador, aparelho leitura, serviço ou so_apps)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflito.versao (etag_base divergente) ou conflito de idempotência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nos/{no}/areas": {
       "get": {
         "summary": "D3 distribuição (distribuicao_rotas): vínculos do nó com áreas (nos_areas). Dono vê todos; autorizado, só os das áreas em que entra.",

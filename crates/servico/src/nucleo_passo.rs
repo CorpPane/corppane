@@ -27,6 +27,9 @@ use nucleo_regras::regras::{
     DecisaoRoteadorPayload, EntradaDecisao, LinhaPessoa, OpcoesExecucaoItem, ResultadoEntregaItem,
     normalizar_classe_modo_item,
 };
+use nucleo_subir::release::{
+    DadosLoteNasceu, EntradaAprovarLote, OrdemSubidaLote, validar_agente_sessao,
+};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1123,6 +1126,16 @@ pub struct RelatorioPasso {
     /// R2: o orçamento de tempo cortou o roteamento de pendentes neste passo; o que
     /// faltou fica para o passo seguinte.
     pub caixa_roteamento_cortado: bool,
+    /// Subida automática: entregas individuais (`dona`) aprovadas automaticamente neste passo.
+    pub subidas_auto_aprovadas: usize,
+    /// Subida automática: lotes (`@release`) aprovados automaticamente neste passo.
+    pub subidas_auto_lotes_aprovados: usize,
+    /// Subidas individuais aprovadas efetivamente despachadas à conversa neste passo.
+    pub subidas_mandadas: usize,
+    /// Lotes aprovados efetivamente abertos em conversa de `@release` neste passo.
+    pub subidas_lotes_mandados: usize,
+    /// Entregas/lotes encerrados em `falhou` por recusa permanente ao despachar neste passo.
+    pub subidas_falhas: usize,
     pub erros: Vec<String>,
 }
 
@@ -1519,6 +1532,9 @@ pub async fn executar_passo_com_entrega(
         Ok(_) => rel.risco_ok = true,
         Err(e) => rel.erros.push(format!("risco: {}", e.mensagem)),
     }
+
+    // Subida automática (R09/R20/R21/R22): roda após `risco` para não furar revisão pendente.
+    Box::pin(drenar_subidas_automaticas(nucleo, agora, &mut rel)).await;
 
     match nucleo.conectores.passo(agora).await {
         Ok(()) => rel.conectores_ok = true,
@@ -2772,6 +2788,1355 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
     }
 }
 
+/// Pessoas com janela do portal aberta (fluxo SSE ativo em `Srv::derrubar_area`), resolvidas
+/// também para o e-mail canônico do domínio N2. Nunca segura a trava através de `.await`.
+fn pessoas_com_janela_aberta(srv: &Srv, nucleo: &NucleoDominio) -> HashSet<String> {
+    let pessoas_abertas: Vec<String> = {
+        let m = crate::travar(&srv.derrubar_area);
+        m.iter()
+            .filter(|(_, tx)| tx.receiver_count() > 0)
+            .map(|((p, _), _)| p.clone())
+            .collect()
+    };
+    let mut com_janela = HashSet::with_capacity(pessoas_abertas.len() * 2);
+    for p in pessoas_abertas {
+        let norm = p.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            com_janela.insert(norm);
+        }
+        if let Ok(idt) = nucleo.areas_srv.resolver_identidade_sync(&p) {
+            let em = idt.email.trim().to_ascii_lowercase();
+            if !em.is_empty() {
+                com_janela.insert(em);
+            }
+        }
+    }
+    com_janela
+}
+
+/// Estado em memória de um lote `@release` cuja abertura de sessão retornou `202 Accepted`
+/// (ou estourou o prazo após o nó aceitar) para reconciliação idempotente nos passos seguintes.
+#[derive(Debug, Clone)]
+pub(crate) struct AberturaLotePendente {
+    pub pessoa: PessoaAgenda,
+    pub ator: Ator,
+    pub area_trab: String,
+    pub no_escolhido: Option<String>,
+    pub chave: String,
+    pub corpo_abrir: Value,
+    pub agente: String,
+    pub modelo: String,
+    pub cwd: String,
+    pub titulo: String,
+    pub texto_subida: String,
+    pub como_pessoa: bool,
+    pub mandado_em: i64,
+    pub iniciada_em: i64,
+}
+
+enum RespostaAberturaLote {
+    AbertaComPedido {
+        sessao: String,
+        agente: String,
+        cwd: Option<String>,
+    },
+    SessaoAbertaSemPedido {
+        sessao: String,
+        agente: String,
+        cwd: Option<String>,
+        erro: String,
+        passageiro: bool,
+    },
+    EmAndamento(String),
+    FalhaPassageira(String),
+    FalhaPermanente(String),
+}
+
+struct ContextoAberturaLote<'a> {
+    srv: &'a Arc<Srv>,
+    nucleo: &'a NucleoDominio,
+    lote_id: i64,
+    pendente: AberturaLotePendente,
+    eh_reconciliacao: bool,
+    agora: i64,
+}
+
+fn prazo_abrir_lote(srv: &Srv) -> Duration {
+    Duration::from_secs(srv.cfg.prazo_abrir_s.max(1)).saturating_add(Duration::from_secs(5))
+}
+
+fn prazo_max_abertura_lote_ms(srv: &Srv) -> i64 {
+    let segs = srv.cfg.prazo_abrir_s.saturating_mul(3).max(180);
+    i64::try_from(segs.saturating_mul(1_000)).unwrap_or(180_000)
+}
+
+async fn area_da_entrega(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    entrega_id: i64,
+    area_casa: &str,
+) -> String {
+    let raw: String = sqlx::query_scalar(
+        "SELECT COALESCE(c.area_trabalho, '') \
+           FROM entregas e \
+           LEFT JOIN conversas c ON c.id = e.conversa_id \
+          WHERE e.id = ?1 AND e.email = ?2 \
+          LIMIT 1",
+    )
+    .bind(entrega_id)
+    .bind(email)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let limpa = raw.trim();
+    if limpa.is_empty() {
+        area_casa.to_owned()
+    } else {
+        limpa.to_owned()
+    }
+}
+
+async fn area_do_lote(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    lote_id: i64,
+    area_casa: &str,
+) -> String {
+    let raw: String = sqlx::query_scalar(
+        "SELECT COALESCE(c.area_trabalho, '') \
+           FROM entregas e \
+           LEFT JOIN conversas c ON c.id = e.conversa_id \
+          WHERE e.lote = ?1 AND e.email = ?2 \
+          ORDER BY e.id ASC LIMIT 1",
+    )
+    .bind(lote_id)
+    .bind(email)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let limpa = raw.trim();
+    if limpa.is_empty() {
+        area_casa.to_owned()
+    } else {
+        limpa.to_owned()
+    }
+}
+
+/// B13: confere `primeiro_pedido` (em `resultado` ou na raiz) e `primeiro_pedido_erro` numa
+/// resposta `200` de abertura de sessão. Devolve `Some((erro, passageiro))` quando o nó abriu a
+/// sessão mas não aceitou/concluiu o primeiro pedido; `None` quando o pedido entrou bem.
+fn avaliar_primeiro_pedido(v: &Value) -> Option<(String, bool)> {
+    let res = &v["resultado"];
+    let pp_err_ext = res
+        .get("primeiro_pedido_erro")
+        .or_else(|| v.get("primeiro_pedido_erro"))
+        .filter(|e| !e.is_null());
+    if let Some(err_v) = pp_err_ext {
+        let msg_pp = err_v
+            .get("mensagem")
+            .and_then(Value::as_str)
+            .or_else(|| err_v.as_str())
+            .unwrap_or("O primeiro pedido falhou ao abrir a conversa.")
+            .to_owned();
+        let rep = err_v
+            .get("pode_repetir")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return Some((msg_pp, rep));
+    }
+    let pp = res
+        .get("primeiro_pedido")
+        .or_else(|| v.get("primeiro_pedido"));
+    match pp {
+        None | Some(Value::Null) => Some((
+            "A sessão abriu, mas o primeiro pedido não foi aceito pelo nó.".to_owned(),
+            true,
+        )),
+        Some(Value::Object(obj)) => {
+            if let Some(err_v) = obj.get("erro").filter(|e| !e.is_null()) {
+                let msg_pp = err_v
+                    .get("mensagem")
+                    .and_then(Value::as_str)
+                    .or_else(|| err_v.as_str())
+                    .unwrap_or("O primeiro pedido falhou ao abrir a conversa.")
+                    .to_owned();
+                let rep = err_v
+                    .get("pode_repetir")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some((msg_pp, rep))
+            } else if obj.get("ok").and_then(Value::as_bool) == Some(false)
+                || obj.get("situacao").and_then(Value::as_str) == Some("erro")
+            {
+                Some((
+                    "O primeiro pedido não foi concluído na abertura.".to_owned(),
+                    true,
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Subida automática e despacho de entregas/lotes aprovados (`R09`/`R20`/`R21`/`R22`).
+///
+/// Consome os quatro campos de subida de `ServicoRegras::fila_do_servidor_com_janelas`:
+/// 1. `reconciliar_lotes_em_abertura` → conclui lotes em `subindo` cujo `sessao.abrir` voltou
+///    `202 Accepted` (sem reverter cegamente para `aprovada`);
+/// 2. `fp.autos` → `ServicoSubida::aprovar_entrega(..., auto = true)` (respeita `sem-migracao` vs
+///    `todas`, `subida_auto_em`, `ESPERA_AUTO_MS`, revisão e trava por produto);
+/// 3. `fp.auto_lotes` → `ServicoSubida::aprovar_lote(..., auto = true)` (só sem migration, via
+///    `@release`);
+/// 4. `fp.entregas` (+ recém-aprovadas) → `mandar_subida` + envio à sessão dona (falha passageira
+///    reverte via `subida_voltou`; falha permanente/`SessaoSumida` encerra em `falhou` via
+///    `falhar_despacho_subida`, liberando `ocupados` do produto);
+/// 5. `fp.lotes` (+ recém-aprovados) → `mandar_lote` + abertura/reuso da conversa de `@release` +
+///    verificação B13 de `primeiro_pedido` + `lote_nasceu` verificado.
+async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mut RelatorioPasso) {
+    let srv = nucleo
+        .vinculo_servidores
+        .get()
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(ref s) = srv {
+        Box::pin(reconciliar_lotes_em_abertura(s, nucleo, agora, rel)).await;
+    }
+
+    let regras = match nucleo.regras_vivas().await {
+        Ok(r) => r,
+        Err(e) => {
+            rel.erros
+                .push(format!("subidas regras_vivas: {}", e.mensagem));
+            return;
+        }
+    };
+    let com_janela = match srv.as_deref() {
+        Some(s) => pessoas_com_janela_aberta(s, nucleo),
+        None => HashSet::new(),
+    };
+    let fila_pessoas = match regras
+        .fila_do_servidor_com_janelas(agora, &com_janela)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            rel.erros
+                .push(format!("subidas fila_do_servidor: {}", e.mensagem));
+            return;
+        }
+    };
+    if fila_pessoas.is_empty() {
+        return;
+    }
+
+    let pool = nucleo.pool_nucleo();
+    let inicio = tokio::time::Instant::now();
+    'pessoas: for fp in fila_pessoas {
+        if inicio.elapsed() >= ORCAMENTO_ENTREGAS {
+            break;
+        }
+        if fp.autos.is_empty()
+            && fp.auto_lotes.is_empty()
+            && fp.entregas.is_empty()
+            && fp.lotes.is_empty()
+        {
+            continue;
+        }
+        let email = fp.email;
+        let ident = match nucleo.areas_srv.resolver_identidade_sync(&email) {
+            Ok(i) => i,
+            Err(e) => {
+                rel.erros
+                    .push(format!("subidas identidade {email}: {}", e.mensagem));
+                continue;
+            }
+        };
+        let usuario = ident
+            .usuario_dominio()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let pessoa = PessoaAgenda {
+            email: email.clone(),
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario,
+            eh_ponte: false,
+        };
+
+        let mut entregas_mandar = fp.entregas;
+        let mut entregas_vistas: HashSet<i64> = entregas_mandar.iter().copied().collect();
+        for eid in fp.autos {
+            match nucleo
+                .subida
+                .aprovar_entrega(&pessoa, eid, true, agora)
+                .await
+            {
+                Ok(()) => {
+                    rel.subidas_auto_aprovadas += 1;
+                    let area_av = area_da_entrega(pool, &email, eid, &nucleo.area_casa).await;
+                    nucleo.emitir_aviso_orq(
+                        "entrega.aprovada",
+                        &area_av,
+                        Some(email.clone()),
+                        json!({ "entrega_id": eid, "auto": true }),
+                    );
+                    if entregas_vistas.insert(eid) {
+                        entregas_mandar.push(eid);
+                    }
+                }
+                Err(e) if e.status == 409 => {}
+                Err(e) => rel
+                    .erros
+                    .push(format!("subida auto entrega {eid}: {}", e.mensagem)),
+            }
+        }
+
+        let mut lotes_mandar = fp.lotes;
+        let mut lotes_vistos: HashSet<i64> = lotes_mandar.iter().copied().collect();
+        for ids in fp.auto_lotes {
+            let ent = EntradaAprovarLote {
+                entregas: ids.clone(),
+                auto: true,
+            };
+            match nucleo.subida.aprovar_lote(&pessoa, &ent, agora).await {
+                Ok(lote_id) => {
+                    rel.subidas_auto_lotes_aprovados += 1;
+                    let area_av = area_do_lote(pool, &email, lote_id, &nucleo.area_casa).await;
+                    nucleo.emitir_aviso_orq(
+                        "lote.aprovado",
+                        &area_av,
+                        Some(email.clone()),
+                        json!({ "lote_id": lote_id, "entregas": ids, "auto": true }),
+                    );
+                    if lotes_vistos.insert(lote_id) {
+                        lotes_mandar.push(lote_id);
+                    }
+                }
+                Err(e) if e.status == 409 => {}
+                Err(e) => rel
+                    .erros
+                    .push(format!("subida auto lote {ids:?}: {}", e.mensagem)),
+            }
+        }
+
+        let Some(ref s) = srv else {
+            continue;
+        };
+        let prazo_envio = Duration::from_secs(s.cfg.prazo_comando_s / 2)
+            .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+
+        for eid in entregas_mandar
+            .into_iter()
+            .take(MAX_ENTREGAS_POR_PESSOA_PASSO)
+        {
+            if inicio.elapsed() >= ORCAMENTO_ENTREGAS {
+                break 'pessoas;
+            }
+            let ordem = match nucleo
+                .subida
+                .mandar_subida(&pessoa, eid, false, agora)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) if e.status == 409 => continue,
+                Err(e) => {
+                    rel.erros
+                        .push(format!("subida mandar entrega {eid}: {}", e.mensagem));
+                    continue;
+                }
+            };
+            let area_av = area_da_entrega(pool, &email, eid, &nucleo.area_casa).await;
+            let corpo = json!({
+                "texto": ordem.texto,
+                "origem": if ordem.como_pessoa { "pessoa" } else { "aplicativo" },
+            });
+            let chave = format!(
+                "subida-entrega-{eid}-{}",
+                &util::sha256_hex(ordem.texto.as_bytes())[..16]
+            );
+            let res = tokio::time::timeout(
+                prazo_envio,
+                mandar_na_sessao_existente(
+                    s,
+                    nucleo,
+                    &email,
+                    &ordem.sessao,
+                    &corpo,
+                    &chave,
+                    ordem.como_pessoa,
+                ),
+            )
+            .await;
+            match res {
+                Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                    rel.subidas_mandadas += 1;
+                    nucleo.emitir_aviso_orq(
+                        "entrega.subindo",
+                        &area_av,
+                        Some(email.clone()),
+                        json!({ "entrega_id": eid }),
+                    );
+                }
+                Ok(
+                    ResultadoDespachoCaixa::SessaoSumida(m)
+                    | ResultadoDespachoCaixa::Permanente(m)
+                    | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                        erro: m,
+                        passageiro: false,
+                        ..
+                    },
+                ) => {
+                    // Falha permanente: encerra em `falhou` pelo domínio para liberar `ocupados`
+                    // do produto, registrar motivo claro e impedir retry infinito no mesmo SHA.
+                    match nucleo
+                        .subida
+                        .falhar_despacho_subida(&pessoa, eid, &m, agora)
+                        .await
+                    {
+                        Ok(true) => {
+                            rel.subidas_falhas += 1;
+                            nucleo.emitir_aviso_orq(
+                                "entrega.falhou",
+                                &area_av,
+                                Some(email.clone()),
+                                json!({ "entrega_id": eid, "erro": m }),
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => rel.erros.push(format!(
+                            "subida entrega {eid} falhou ao encerrar em falhou: {}",
+                            e.mensagem
+                        )),
+                    }
+                    rel.erros.push(format!(
+                        "subida entrega {eid} recusada permanentemente na sessão {}: {m}",
+                        ordem.sessao
+                    ));
+                }
+                Ok(
+                    ResultadoDespachoCaixa::Passageiro(m)
+                    | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                        erro: m,
+                        passageiro: true,
+                        ..
+                    },
+                ) => {
+                    let _ = nucleo.subida.subida_voltou(&pessoa, eid, agora).await;
+                    rel.erros.push(format!(
+                        "subida entrega {eid} não chegou à sessão {}: {m}",
+                        ordem.sessao
+                    ));
+                }
+                Err(_) => {
+                    let _ = nucleo.subida.subida_voltou(&pessoa, eid, agora).await;
+                    rel.erros.push(format!(
+                        "subida entrega {eid} passou do prazo ao mandar à sessão {}",
+                        ordem.sessao
+                    ));
+                }
+            }
+        }
+
+        for lote_id in lotes_mandar.into_iter().take(MAX_ENTREGAS_POR_PESSOA_PASSO) {
+            if inicio.elapsed() >= ORCAMENTO_ENTREGAS {
+                break 'pessoas;
+            }
+            let ordem = match nucleo
+                .subida
+                .mandar_lote(&pessoa, lote_id, false, agora)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) if e.status == 409 => continue,
+                Err(e) => {
+                    rel.erros
+                        .push(format!("subida mandar lote {lote_id}: {}", e.mensagem));
+                    continue;
+                }
+            };
+            Box::pin(despachar_lote_release(
+                s, nucleo, &pessoa, lote_id, &ordem, agora, rel,
+            ))
+            .await;
+        }
+    }
+}
+
+/// Reconcilia lotes em `subindo` com `lotes.sessao` ainda vazia (tipicamente após `202 Accepted`
+/// na abertura da conversa de `@release`), usando a mesma `Idempotency-Key` para vincular
+/// `lote_nasceu` assim que o nó concluir — sem nunca reverter cegamente para `aprovada`.
+async fn reconciliar_lotes_em_abertura(
+    srv: &Arc<Srv>,
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let pendentes: Vec<(i64, AberturaLotePendente)> = {
+        let mapa = nucleo
+            .lotes_abertura_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mapa.iter().map(|(id, p)| (*id, p.clone())).collect()
+    };
+    let pool = nucleo.pool_nucleo();
+    let prazo_max_ms = prazo_max_abertura_lote_ms(srv);
+
+    for (lote_id, pend) in pendentes {
+        let estado_lote: Option<(String, i64)> = sqlx::query_as(
+            "SELECT COALESCE(l.sessao, ''), \
+                    (SELECT COUNT(*) FROM entregas e \
+                      WHERE e.lote = l.id AND e.email = l.email AND e.estado = 'subindo') \
+               FROM lotes l \
+              WHERE l.id = ?1 AND l.email = ?2 \
+              LIMIT 1",
+        )
+        .bind(lote_id)
+        .bind(&pend.pessoa.email)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        match estado_lote {
+            Some((sess, n_subindo)) if sess.trim().is_empty() && n_subindo > 0 => {}
+            _ => {
+                nucleo
+                    .lotes_abertura_pendente
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&lote_id);
+                continue;
+            }
+        }
+
+        let resp = executar_abertura_lote_http(srv, &pend).await;
+        let ctx = ContextoAberturaLote {
+            srv,
+            nucleo,
+            lote_id,
+            pendente: pend,
+            eh_reconciliacao: true,
+            agora,
+        };
+        Box::pin(aplicar_resultado_abertura_lote(ctx, resp, rel)).await;
+    }
+
+    // Lotes órfãos em `subindo` sem `sessao` que sobreviveram a um restart além do prazo máximo:
+    // encerra em `falhou` para liberar `ocupados` do produto.
+    let orfaos: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT l.id, l.email, l.mandado_em \
+           FROM lotes l \
+          WHERE COALESCE(l.sessao, '') = '' \
+            AND l.mandado_em IS NOT NULL \
+            AND l.mandado_em <= ?1 \
+            AND EXISTS (SELECT 1 FROM entregas e \
+                         WHERE e.lote = l.id AND e.email = l.email AND e.estado = 'subindo') \
+          ORDER BY l.id ASC LIMIT 16",
+    )
+    .bind(agora.saturating_sub(prazo_max_ms))
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for (lote_id, email, _mandado_em) in orfaos {
+        let ainda_em_memoria = nucleo
+            .lotes_abertura_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&lote_id);
+        if ainda_em_memoria {
+            continue;
+        }
+        let Ok(ident) = nucleo.areas_srv.resolver_identidade_sync(&email) else {
+            continue;
+        };
+        let pessoa = PessoaAgenda {
+            email: email.clone(),
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario: ident
+                .usuario_dominio()
+                .map(str::to_owned)
+                .unwrap_or_default(),
+            eh_ponte: false,
+        };
+        let area_av = area_do_lote(pool, &email, lote_id, &nucleo.area_casa).await;
+        let motivo = "A abertura da conversa @release não concluiu dentro do prazo e ficou sem sessão vinculada.";
+        if let Ok(ids) = nucleo
+            .subida
+            .falhar_despacho_lote(&pessoa, lote_id, motivo, agora)
+            .await
+            && !ids.is_empty()
+        {
+            rel.subidas_falhas += ids.len();
+            nucleo.emitir_aviso_orq(
+                "lote.falhou",
+                &area_av,
+                Some(email),
+                json!({ "lote_id": lote_id, "entregas": ids, "erro": motivo }),
+            );
+            rel.erros
+                .push(format!("subida lote {lote_id} expirou sem sessão @release"));
+        }
+    }
+}
+
+/// Despacha um lote já marcado `subindo` para `@release`: reutiliza `lotes.sessao` se já houver
+/// conversa aberta (ex.: reenvio após falha passageira do `primeiro_pedido`), ou abre sessão nova
+/// com prazo compatível com `prazo_abrir_s`, validação B13 de `primeiro_pedido` e tratamento de
+/// `202 Accepted` / erro de `lote_nasceu`.
+async fn despachar_lote_release(
+    srv: &Arc<Srv>,
+    nucleo: &NucleoDominio,
+    pessoa: &PessoaAgenda,
+    lote_id: i64,
+    ordem: &OrdemSubidaLote,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let pool = nucleo.pool_nucleo();
+    let area_trab = area_do_lote(pool, &pessoa.email, lote_id, &nucleo.area_casa).await;
+
+    // Se o lote já tem `sessao` vinculada (ex.: sessão abriu em passo anterior mas o envio do
+    // pedido falhou de forma passageira), reenvia na mesma conversa em vez de abrir outra.
+    let sessao_ja: String = sqlx::query_scalar(
+        "SELECT COALESCE(sessao, '') FROM lotes WHERE id = ?1 AND email = ?2 LIMIT 1",
+    )
+    .bind(lote_id)
+    .bind(&pessoa.email)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    if util::id_valido(sessao_ja.trim()) {
+        let sessao_existente = sessao_ja.trim().to_owned();
+        let corpo = json!({
+            "texto": ordem.texto,
+            "origem": if ordem.como_pessoa { "pessoa" } else { "aplicativo" },
+        });
+        let chave = format!(
+            "subida-lote-pp-{lote_id}-{}",
+            &util::sha256_hex(ordem.texto.as_bytes())[..16]
+        );
+        let prazo_envio = Duration::from_secs(srv.cfg.prazo_comando_s / 2)
+            .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+        let res = tokio::time::timeout(
+            prazo_envio,
+            mandar_na_sessao_existente(
+                srv,
+                nucleo,
+                &pessoa.email,
+                &sessao_existente,
+                &corpo,
+                &chave,
+                ordem.como_pessoa,
+            ),
+        )
+        .await;
+        match res {
+            Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                rel.subidas_lotes_mandados += 1;
+                nucleo.emitir_aviso_orq(
+                    "lote.subindo",
+                    &area_trab,
+                    Some(pessoa.email.clone()),
+                    json!({ "lote_id": lote_id, "sessao": sessao_existente }),
+                );
+            }
+            Ok(
+                ResultadoDespachoCaixa::SessaoSumida(m)
+                | ResultadoDespachoCaixa::Permanente(m)
+                | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                    erro: m,
+                    passageiro: false,
+                    ..
+                },
+            ) => {
+                falhar_lote_e_avisar(nucleo, pessoa, lote_id, &area_trab, &m, agora, rel).await;
+            }
+            Ok(
+                ResultadoDespachoCaixa::Passageiro(m)
+                | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                    erro: m,
+                    passageiro: true,
+                    ..
+                },
+            ) => {
+                let _ = nucleo
+                    .subida
+                    .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
+                    .await;
+                rel.erros.push(format!(
+                    "subida lote {lote_id} não chegou à sessão @release {sessao_existente}: {m}"
+                ));
+            }
+            Err(_) => {
+                let _ = nucleo
+                    .subida
+                    .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
+                    .await;
+                rel.erros.push(format!(
+                    "subida lote {lote_id} passou do prazo ao reenviar à sessão @release {sessao_existente}"
+                ));
+            }
+        }
+        return;
+    }
+
+    let mut agente = ordem.agente.trim().to_owned();
+    let mut modelo = ordem.modelo.trim().to_owned();
+    let mut esforco = ordem.esforco.trim().to_owned();
+    if agente.is_empty()
+        && let Some(fid) = ordem.funcionario_id
+        && let Ok(Some(row)) =
+            sqlx::query("SELECT harness, modelo, esforco FROM funcionarios WHERE id = ?1 LIMIT 1")
+                .bind(fid)
+                .fetch_optional(pool)
+                .await
+    {
+        let h: String = row.try_get("harness").unwrap_or_default();
+        let m: String = row.try_get("modelo").unwrap_or_default();
+        let e: String = row.try_get("esforco").unwrap_or_default();
+        if !h.trim().is_empty() {
+            agente = h.trim().to_owned();
+        }
+        if modelo.is_empty() && !m.trim().is_empty() {
+            modelo = m.trim().to_owned();
+        }
+        if esforco.is_empty() && !e.trim().is_empty() {
+            esforco = e.trim().to_owned();
+        }
+    }
+    if agente.is_empty() {
+        agente = "claude".to_owned();
+    }
+
+    let mut cwd = ordem.cwd.trim().to_owned();
+    if cwd.is_empty() {
+        cwd = sqlx::query_scalar::<_, String>("SELECT caminho FROM areas WHERE id = ?1 LIMIT 1")
+            .bind(&area_trab)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                nucleo
+                    .areas
+                    .iter()
+                    .find(|a| a.id == area_trab)
+                    .map(|a| a.caminho.clone())
+            })
+            .unwrap_or_default();
+    }
+
+    let ident = match nucleo.areas_srv.resolver_identidade_sync(&pessoa.email) {
+        Ok(i) => i,
+        Err(e) => {
+            let msg = format!("Identidade: {}", e.mensagem);
+            falhar_lote_e_avisar(nucleo, pessoa, lote_id, &area_trab, &msg, agora, rel).await;
+            return;
+        }
+    };
+    let ator = Ator {
+        pessoa: ident.pessoa_casca,
+        nome: String::new(),
+        papel: Papel::Usuario,
+        tipo_ator: if ordem.como_pessoa {
+            TipoAtor::Pessoa
+        } else {
+            TipoAtor::Servico
+        },
+        escopos: Vec::new(),
+    };
+    let permissao_modos: Vec<String> = if ordem.permissao.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![ordem.permissao.trim().to_owned()]
+    };
+    let origem_str = if ordem.como_pessoa {
+        "pessoa"
+    } else {
+        "aplicativo"
+    };
+    let modo_empresa = crate::config_sistema::classe_modo_padrao_empresa(srv).await;
+    let mut corpo_abrir = json!({
+        "agente": agente,
+        "area": area_trab,
+        "modo": resolver_modo_abertura_caixa(
+            None,
+            &permissao_modos,
+            modo_empresa.as_deref(),
+            ordem.como_pessoa,
+            "subida",
+        ),
+        "primeiro_pedido": {
+            "texto": ordem.texto,
+            "origem": origem_str,
+        },
+    });
+    if !modelo.is_empty() {
+        corpo_abrir["modelo"] = json!(modelo);
+    }
+    if !esforco.is_empty() {
+        corpo_abrir["esforco"] = json!(esforco);
+    }
+    if !cwd.is_empty() {
+        corpo_abrir["pasta"] = json!(cwd);
+    }
+    let no_escolhido = if srv.cfg.distribuicao.ligada {
+        None
+    } else {
+        match api::escolher_no_para_caixa(srv, &ator, None) {
+            Ok(no) => Some(no),
+            Err(e) if e.pode_repetir || e.status >= 500 || e.status == 429 => {
+                let _ = nucleo
+                    .subida
+                    .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
+                    .await;
+                rel.erros.push(format!(
+                    "subida lote {lote_id} aguardando nó para @release: {}",
+                    e.mensagem
+                ));
+                return;
+            }
+            Err(e) => {
+                falhar_lote_e_avisar(nucleo, pessoa, lote_id, &area_trab, &e.mensagem, agora, rel)
+                    .await;
+                return;
+            }
+        }
+    };
+    let chave = format!(
+        "subida-lote-{lote_id}-{}",
+        &util::sha256_hex(ordem.texto.as_bytes())[..16]
+    );
+    let pendente = AberturaLotePendente {
+        pessoa: pessoa.clone(),
+        ator,
+        area_trab,
+        no_escolhido,
+        chave,
+        corpo_abrir,
+        agente,
+        modelo,
+        cwd,
+        titulo: ordem.titulo.clone(),
+        texto_subida: ordem.texto.clone(),
+        como_pessoa: ordem.como_pessoa,
+        mandado_em: agora,
+        iniciada_em: agora,
+    };
+    let resp = executar_abertura_lote_http(srv, &pendente).await;
+    let ctx = ContextoAberturaLote {
+        srv,
+        nucleo,
+        lote_id,
+        pendente,
+        eh_reconciliacao: false,
+        agora,
+    };
+    Box::pin(aplicar_resultado_abertura_lote(ctx, resp, rel)).await;
+}
+
+/// Chama `abrir_sessao_da_rota` / `abrir_pela_rota` sob `prazo_abrir_lote` e classifica o retorno
+/// HTTP (incluindo B13 de `primeiro_pedido` e `202 Accepted`).
+async fn executar_abertura_lote_http(
+    srv: &Arc<Srv>,
+    pend: &AberturaLotePendente,
+) -> RespostaAberturaLote {
+    let headers = cabecalho_idempotencia(&pend.chave);
+    let fut = async {
+        match pend.no_escolhido.clone() {
+            Some(no) => {
+                api::abrir_sessao_da_rota(
+                    Arc::clone(srv),
+                    pend.ator.clone(),
+                    headers,
+                    no,
+                    pend.corpo_abrir.clone(),
+                )
+                .await
+            }
+            None => {
+                crate::distribuicao_abertura::abrir_pela_rota(
+                    Arc::clone(srv),
+                    pend.ator.clone(),
+                    headers,
+                    pend.corpo_abrir.clone(),
+                )
+                .await
+            }
+        }
+    };
+    let Ok(resp_res) = tokio::time::timeout(prazo_abrir_lote(srv), fut).await else {
+        return RespostaAberturaLote::EmAndamento(
+            "A abertura da conversa @release passou do prazo local e segue em acompanhamento."
+                .to_owned(),
+        );
+    };
+    match resp_res {
+        Ok(resp) => {
+            let sessao_aberta = resp
+                .headers()
+                .get(api::CABECALHO_SESSAO_ABERTA)
+                .and_then(|h| h.to_str().ok())
+                .filter(|s| util::id_valido(s))
+                .map(str::to_owned);
+            let (st, v) = ler_corpo_resposta(resp).await;
+            if st != 200
+                && st != 202
+                && let Some(sess) = sessao_aberta
+            {
+                let passageiro =
+                    st == 429 || st >= 500 || v["erro"]["pode_repetir"].as_bool() == Some(true);
+                return RespostaAberturaLote::SessaoAbertaSemPedido {
+                    sessao: sess,
+                    agente: pend.agente.clone(),
+                    cwd: (!pend.cwd.is_empty()).then(|| pend.cwd.clone()),
+                    erro: msg_erro_corpo(st, &v),
+                    passageiro,
+                };
+            }
+            match st {
+                200 => {
+                    let res = &v["resultado"];
+                    let sessao = res["sessao"].as_str().unwrap_or_default().to_owned();
+                    if !util::id_valido(&sessao) {
+                        return RespostaAberturaLote::FalhaPassageira(
+                            "O nó abriu @release sem devolver identificador de sessão.".to_owned(),
+                        );
+                    }
+                    let ag_res = res["agente"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&pend.agente)
+                        .to_owned();
+                    let cwd_res = res["pasta"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| (!pend.cwd.is_empty()).then(|| pend.cwd.clone()));
+                    if let Some((erro_pp, passageiro)) = avaliar_primeiro_pedido(&v) {
+                        RespostaAberturaLote::SessaoAbertaSemPedido {
+                            sessao,
+                            agente: ag_res,
+                            cwd: cwd_res,
+                            erro: erro_pp,
+                            passageiro,
+                        }
+                    } else {
+                        RespostaAberturaLote::AbertaComPedido {
+                            sessao,
+                            agente: ag_res,
+                            cwd: cwd_res,
+                        }
+                    }
+                }
+                202 => RespostaAberturaLote::EmAndamento(
+                    "O nó aceitou a abertura de @release e ainda está iniciando a sessão."
+                        .to_owned(),
+                ),
+                409 if v["erro"]["pode_repetir"].as_bool() == Some(true)
+                    || v["erro"]["codigo"].as_str() == Some("sessao.abertura_em_andamento") =>
+                {
+                    RespostaAberturaLote::EmAndamento(msg_erro_corpo(st, &v))
+                }
+                429 | 500..=599 => RespostaAberturaLote::FalhaPassageira(msg_erro_corpo(st, &v)),
+                _ => RespostaAberturaLote::FalhaPermanente(normalizar_erro_abertura_caixa(
+                    &pend.agente,
+                    &v,
+                    msg_erro_corpo(st, &v),
+                )),
+            }
+        }
+        Err(e) => {
+            let eh_perfil_ausente = e.codigo == "contrato.campo_invalido"
+                && (e.detalhes.as_deref().and_then(|d| d["campo"].as_str()) == Some("/perfil")
+                    || e.mensagem.contains("/perfil"));
+            if eh_perfil_ausente {
+                RespostaAberturaLote::FalhaPermanente(format!(
+                    "Sem conta disponível para o agente '{}'. Conecte uma conta nas Configurações.",
+                    pend.agente
+                ))
+            } else if e.status == 202
+                || (e.status == 409 && e.codigo == "sessao.abertura_em_andamento")
+            {
+                RespostaAberturaLote::EmAndamento(e.mensagem)
+            } else if e.pode_repetir || e.status >= 500 || e.status == 429 {
+                RespostaAberturaLote::FalhaPassageira(e.mensagem)
+            } else {
+                RespostaAberturaLote::FalhaPermanente(e.mensagem)
+            }
+        }
+    }
+}
+
+/// Persiste o vínculo do lote com a conversa `@release` (`lote_nasceu`) e verifica se `lotes.sessao`
+/// foi efetivamente gravada, falhando explicitamente em caso de erro de banco ou dados inválidos.
+async fn vincular_lote_nasceu(
+    nucleo: &NucleoDominio,
+    pessoa: &PessoaAgenda,
+    lote_id: i64,
+    dados: &DadosLoteNasceu,
+    agora: i64,
+) -> Result<(), String> {
+    if !validar_agente_sessao(&dados.agente, &dados.sessao) {
+        return Err(format!(
+            "Agente/sessão inválidos ao vincular @release do lote #{lote_id} ('{}' / '{}').",
+            dados.agente, dados.sessao
+        ));
+    }
+    let mut ultimo_erro = None;
+    for tentativa in 0..2 {
+        match nucleo
+            .subida
+            .lote_nasceu(pessoa, lote_id, dados, agora)
+            .await
+        {
+            Ok(()) => {
+                ultimo_erro = None;
+                break;
+            }
+            Err(e) => {
+                ultimo_erro = Some(e.mensagem);
+                if tentativa == 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    if let Some(err) = ultimo_erro {
+        return Err(format!(
+            "Falha ao vincular sessão @release ao lote #{lote_id}: {err}"
+        ));
+    }
+    let gravada: String = sqlx::query_scalar(
+        "SELECT COALESCE(sessao, '') FROM lotes WHERE id = ?1 AND email = ?2 LIMIT 1",
+    )
+    .bind(lote_id)
+    .bind(&pessoa.email)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|e| format!("Falha ao confirmar sessão gravada no lote #{lote_id}: {e}"))?
+    .unwrap_or_default();
+    if gravada.trim().is_empty() {
+        return Err(format!(
+            "O vínculo de @release do lote #{lote_id} não persistiu `lotes.sessao`."
+        ));
+    }
+    Ok(())
+}
+
+async fn falhar_lote_e_avisar(
+    nucleo: &NucleoDominio,
+    pessoa: &PessoaAgenda,
+    lote_id: i64,
+    area_trab: &str,
+    motivo: &str,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    nucleo
+        .lotes_abertura_pendente
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&lote_id);
+    match nucleo
+        .subida
+        .falhar_despacho_lote(pessoa, lote_id, motivo, agora)
+        .await
+    {
+        Ok(ids) if !ids.is_empty() => {
+            rel.subidas_falhas += ids.len();
+            nucleo.emitir_aviso_orq(
+                "lote.falhou",
+                area_trab,
+                Some(pessoa.email.clone()),
+                json!({ "lote_id": lote_id, "entregas": ids, "erro": motivo }),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => rel.erros.push(format!(
+            "subida lote {lote_id} falhou ao encerrar em falhou: {}",
+            e.mensagem
+        )),
+    }
+    rel.erros.push(format!(
+        "subida lote {lote_id} falhou ao despachar @release: {motivo}"
+    ));
+}
+
+async fn aplicar_resultado_abertura_lote(
+    ctx: ContextoAberturaLote<'_>,
+    resp: RespostaAberturaLote,
+    rel: &mut RelatorioPasso,
+) {
+    let ContextoAberturaLote {
+        srv,
+        nucleo,
+        lote_id,
+        pendente,
+        eh_reconciliacao,
+        agora,
+    } = ctx;
+
+    let dados_nasceu = |agente: String, sessao: String, cwd: Option<String>| DadosLoteNasceu {
+        agente,
+        sessao,
+        cwd,
+        titulo: Some(pendente.titulo.clone()),
+        modelo: (!pendente.modelo.is_empty()).then(|| pendente.modelo.clone()),
+        area_trabalho: Some(pendente.area_trab.clone()),
+    };
+
+    match resp {
+        RespostaAberturaLote::AbertaComPedido {
+            sessao,
+            agente,
+            cwd,
+        } => {
+            let dados = dados_nasceu(agente, sessao.clone(), cwd);
+            if let Err(err_vinc) =
+                vincular_lote_nasceu(nucleo, &pendente.pessoa, lote_id, &dados, agora).await
+            {
+                falhar_lote_e_avisar(
+                    nucleo,
+                    &pendente.pessoa,
+                    lote_id,
+                    &pendente.area_trab,
+                    &err_vinc,
+                    agora,
+                    rel,
+                )
+                .await;
+                return;
+            }
+            nucleo
+                .lotes_abertura_pendente
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&lote_id);
+            rel.subidas_lotes_mandados += 1;
+            nucleo.emitir_aviso_orq(
+                "lote.subindo",
+                &pendente.area_trab,
+                Some(pendente.pessoa.email.clone()),
+                json!({ "lote_id": lote_id, "sessao": sessao }),
+            );
+        }
+        RespostaAberturaLote::SessaoAbertaSemPedido {
+            sessao,
+            agente,
+            cwd,
+            erro,
+            passageiro,
+        } => {
+            // B13: sessão abriu no nó mas o `primeiro_pedido` falhou ou veio ausente.
+            // Vincula a sessão primeiro; se for passageiro, tenta reenviar o texto imediatamente
+            // ou devolve para `aprovada` mantendo `lotes.sessao` para reuso sem abrir outra.
+            let dados = dados_nasceu(agente, sessao.clone(), cwd);
+            if let Err(err_vinc) =
+                vincular_lote_nasceu(nucleo, &pendente.pessoa, lote_id, &dados, agora).await
+            {
+                let msg = format!("{erro} ({err_vinc})");
+                falhar_lote_e_avisar(
+                    nucleo,
+                    &pendente.pessoa,
+                    lote_id,
+                    &pendente.area_trab,
+                    &msg,
+                    agora,
+                    rel,
+                )
+                .await;
+                return;
+            }
+            nucleo
+                .lotes_abertura_pendente
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&lote_id);
+
+            if !passageiro {
+                falhar_lote_e_avisar(
+                    nucleo,
+                    &pendente.pessoa,
+                    lote_id,
+                    &pendente.area_trab,
+                    &erro,
+                    agora,
+                    rel,
+                )
+                .await;
+                return;
+            }
+
+            let corpo = json!({
+                "texto": pendente.texto_subida,
+                "origem": if pendente.como_pessoa { "pessoa" } else { "aplicativo" },
+            });
+            let chave_pp = format!(
+                "subida-lote-pp-{lote_id}-{}",
+                &util::sha256_hex(pendente.texto_subida.as_bytes())[..16]
+            );
+            let prazo_envio = Duration::from_secs(srv.cfg.prazo_comando_s / 2)
+                .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+            let res_pp = tokio::time::timeout(
+                prazo_envio,
+                mandar_na_sessao_existente(
+                    srv,
+                    nucleo,
+                    &pendente.pessoa.email,
+                    &sessao,
+                    &corpo,
+                    &chave_pp,
+                    pendente.como_pessoa,
+                ),
+            )
+            .await;
+            match res_pp {
+                Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                    rel.subidas_lotes_mandados += 1;
+                    nucleo.emitir_aviso_orq(
+                        "lote.subindo",
+                        &pendente.area_trab,
+                        Some(pendente.pessoa.email.clone()),
+                        json!({ "lote_id": lote_id, "sessao": sessao }),
+                    );
+                }
+                Ok(
+                    ResultadoDespachoCaixa::SessaoSumida(m)
+                    | ResultadoDespachoCaixa::Permanente(m)
+                    | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                        erro: m,
+                        passageiro: false,
+                        ..
+                    },
+                ) => {
+                    falhar_lote_e_avisar(
+                        nucleo,
+                        &pendente.pessoa,
+                        lote_id,
+                        &pendente.area_trab,
+                        &format!("{erro}; reenvio recusado: {m}"),
+                        agora,
+                        rel,
+                    )
+                    .await;
+                }
+                Ok(
+                    ResultadoDespachoCaixa::Passageiro(m)
+                    | ResultadoDespachoCaixa::SessaoAbertaSemPedido {
+                        erro: m,
+                        passageiro: true,
+                        ..
+                    },
+                ) => {
+                    let _ = nucleo
+                        .subida
+                        .reverter_lote_aprovada(
+                            &pendente.pessoa,
+                            lote_id,
+                            pendente.mandado_em,
+                            agora,
+                        )
+                        .await;
+                    rel.erros.push(format!(
+                        "subida lote {lote_id}: sessão @release {sessao} abriu sem primeiro pedido ({erro}); reenvio adiado: {m}"
+                    ));
+                }
+                Err(_) => {
+                    let _ = nucleo
+                        .subida
+                        .reverter_lote_aprovada(
+                            &pendente.pessoa,
+                            lote_id,
+                            pendente.mandado_em,
+                            agora,
+                        )
+                        .await;
+                    rel.erros.push(format!(
+                        "subida lote {lote_id}: sessão @release {sessao} abriu sem primeiro pedido ({erro}); reenvio passou do prazo"
+                    ));
+                }
+            }
+        }
+        RespostaAberturaLote::EmAndamento(motivo) => {
+            // 202 Accepted / abertura em andamento: NÃO reverter para `aprovada` (evita abrir
+            // uma segunda sessão ou causar 403 no `orq_subida` quando `@release` concluir).
+            let prazo_max_ms = prazo_max_abertura_lote_ms(srv);
+            if agora.saturating_sub(pendente.iniciada_em) >= prazo_max_ms {
+                let msg =
+                    format!("Abertura da conversa @release excedeu o prazo máximo ({motivo}).");
+                falhar_lote_e_avisar(
+                    nucleo,
+                    &pendente.pessoa,
+                    lote_id,
+                    &pendente.area_trab,
+                    &msg,
+                    agora,
+                    rel,
+                )
+                .await;
+                return;
+            }
+            let mut mapa = nucleo
+                .lotes_abertura_pendente
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mapa.entry(lote_id).or_insert(pendente);
+        }
+        RespostaAberturaLote::FalhaPassageira(motivo) => {
+            if eh_reconciliacao {
+                // Em reconciliação de abertura já aceita (`202`), manter em `subindo` até o teto
+                // de espera para não duplicar nem derrubar um `@release` em curso no nó.
+                let prazo_max_ms = prazo_max_abertura_lote_ms(srv);
+                if agora.saturating_sub(pendente.iniciada_em) >= prazo_max_ms {
+                    let msg = format!(
+                        "Reconciliação da abertura de @release esgotou o prazo ({motivo})."
+                    );
+                    falhar_lote_e_avisar(
+                        nucleo,
+                        &pendente.pessoa,
+                        lote_id,
+                        &pendente.area_trab,
+                        &msg,
+                        agora,
+                        rel,
+                    )
+                    .await;
+                }
+                return;
+            }
+            let _ = nucleo
+                .subida
+                .reverter_lote_aprovada(&pendente.pessoa, lote_id, pendente.mandado_em, agora)
+                .await;
+            rel.erros.push(format!(
+                "subida lote {lote_id} não abriu @release: {motivo}"
+            ));
+        }
+        RespostaAberturaLote::FalhaPermanente(motivo) => {
+            falhar_lote_e_avisar(
+                nucleo,
+                &pendente.pessoa,
+                lote_id,
+                &pendente.area_trab,
+                &motivo,
+                agora,
+                rel,
+            )
+            .await;
+        }
+    }
+}
+
 /// : leva à sessão da conversa as respostas de dúvida que a pessoa deu na tela. Antes deste
 /// ramo só o motor antigo (`orquestrador-respostas.mjs`) e o Desktop entregavam; no servidor a
 /// dúvida ficava `respondida` para sempre e o agente nunca recebia a resposta.
@@ -3666,71 +5031,11 @@ async fn entregar_nova_pelo_srv(
                                         .as_str()
                                         .filter(|s| !s.is_empty())
                                         .map(str::to_owned);
-                                    // B13: confere `primeiro_pedido` (no `resultado` da abertura
-                                    // direta ou na raiz em `abrir_com_anexos`) e `primeiro_pedido_erro`
-                                    // — se o motor abriu a sessão mas recusou o primeiro pedido,
-                                    // vincula a sessão sem marcar o item como entregue para reenviar.
-                                    let pp_err_ext = res
-                                        .get("primeiro_pedido_erro")
-                                        .or_else(|| v.get("primeiro_pedido_erro"))
-                                        .filter(|e| !e.is_null());
-                                    let pp = res
-                                        .get("primeiro_pedido")
-                                        .or_else(|| v.get("primeiro_pedido"));
-                                    let pp_falhou = if let Some(err_v) = pp_err_ext {
-                                        let msg_pp = err_v
-                                            .get("mensagem")
-                                            .and_then(Value::as_str)
-                                            .or_else(|| err_v.as_str())
-                                            .unwrap_or("O primeiro pedido falhou ao abrir a conversa.")
-                                            .to_owned();
-                                        let rep = err_v
-                                            .get("pode_repetir")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(true);
-                                        Some((msg_pp, rep))
-                                    } else {
-                                        match pp {
-                                            None | Some(Value::Null) => Some((
-                                                "A sessão abriu, mas o primeiro pedido não foi aceito pelo nó."
-                                                    .to_owned(),
-                                                true,
-                                            )),
-                                            Some(Value::Object(obj)) => {
-                                                if let Some(err_v) =
-                                                    obj.get("erro").filter(|e| !e.is_null())
-                                                {
-                                                    let msg_pp = err_v
-                                                        .get("mensagem")
-                                                        .and_then(Value::as_str)
-                                                        .or_else(|| err_v.as_str())
-                                                        .unwrap_or(
-                                                            "O primeiro pedido falhou ao abrir a conversa.",
-                                                        )
-                                                        .to_owned();
-                                                    let rep = err_v
-                                                        .get("pode_repetir")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(true);
-                                                    Some((msg_pp, rep))
-                                                } else if obj.get("ok").and_then(Value::as_bool)
-                                                    == Some(false)
-                                                    || obj.get("situacao").and_then(Value::as_str)
-                                                        == Some("erro")
-                                                {
-                                                    Some((
-                                                        "O primeiro pedido não foi concluído na abertura."
-                                                            .to_owned(),
-                                                        true,
-                                                    ))
-                                                } else {
-                                                    None
-                                                }
-                                            }
-                                            _ => None,
-                                        }
-                                    };
-                                    if let Some((erro_pp, passageiro)) = pp_falhou {
+                                    // B13: confere `primeiro_pedido` e `primeiro_pedido_erro` — se
+                                    // o motor abriu a sessão mas recusou o primeiro pedido, vincula
+                                    // a sessão sem marcar o item como entregue para reenviar.
+                                    if let Some((erro_pp, passageiro)) = avaliar_primeiro_pedido(&v)
+                                    {
                                         R::SessaoAbertaSemPedido {
                                             sessao: sess,
                                             agente: ag_res,

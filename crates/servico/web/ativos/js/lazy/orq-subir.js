@@ -98,7 +98,11 @@ export class VistaSubir {
     limpar(raiz,
       h('div.vista-cab',
         h('h1', 'Subir'),
-        botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => this.recarregar()),
+        botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => {
+          // Atualizar relê também a política e o "Sem entrega declarada" (a faixa segue com o último modo lido).
+          if (this.n3b) this.n3b.polSit = this.n3b.semSit = '';
+          this.recarregar();
+        }),
       ),
       barra,
       this.corpo,
@@ -107,6 +111,13 @@ export class VistaSubir {
     // L-01: escondida, a vista não redesenha nem busca; volta a fazer isso quando entra na tela.
     ouvir('orq-estado', () => { if (vistaVisivel(this.raiz)) this.render(); });
     ouvir('areas-lista', () => { if (vistaVisivel(this.raiz)) this.render(); });
+    // A política mudou noutra aba ou aparelho (SSE `orq.atualizado` · `subir.politica_atualizada`): a leitura
+    // fica velha. Relê já só com a faixa ou Como sobe na tela e com pessoa (L-01 / W-95); senão, ao voltar.
+    ouvir('n4t-evento', (ev) => {
+      if (!ev || ev.nome !== 'orq.atualizado' || !ev.dados || ev.dados.tipo !== 'subir.politica_atualizada') return;
+      if (!N3.invalidarPolitica(this) || !logado() || !vistaVisivel(this.raiz)) return;
+      if (this.subvista === 'esperando' || this.subvista === 'como-sobe') this.render();
+    });
     // PS-C2: troca de área zera o Fiscal e o desenho; só busca de novo se estiver na tela.
     ouvir('area-trocada', () => {
       this._zerar();
@@ -127,6 +138,10 @@ export class VistaSubir {
     this.startups = [];
     this.startupsSit = 'inicial';
     this.startupFiltro = '';
+    // W-95 / PS-C2: política, "Sem entrega declarada", o corpo de Como sobe e o que voava somem; a próxima
+    // pessoa ou área lê e desenha do zero.
+    this.n3b = null;
+    this.comoCorpo = null;
   }
 
   definirSubvista(id) {
@@ -398,11 +413,12 @@ export class VistaSubir {
       : null;
 
     if (this.subvista === 'esperando') {
-      const pol = this.n3b && this.n3b.politica;
+      // A faixa diz sempre o modo da subida automática: a política é lida já aqui, não só em Como sobe.
+      const u = N3.garantirPolitica(this, () => { if (vistaVisivel(this.raiz)) this.render(); });
       const esperandoFilt = (temStartups && this.startupFiltro)
         ? esperando.filter((e) => slugItem(e) === this.startupFiltro)
         : esperando;
-      const partes = [filtroBar, N3.faixaPolitica(pol)];
+      const partes = [filtroBar, N3.faixaPolitica(u, () => this.definirSubvista('como-sobe'))];
       if (!esperandoFilt.length) {
         partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', this.startupFiltro ? 'Nenhuma entrega esperando nesta startup.' : 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
       } else if (temStartups) {
@@ -466,12 +482,15 @@ export class VistaSubir {
     }
 
     // Como sobe (W-61.4): política GET/PUT /api/v1/subir/politica; invariantes só leitura.
-    if (filtroBar) {
-      const comoCorpo = h('div.lista');
-      limpar(this.corpo, filtroBar, comoCorpo);
-      N3.renderComoSobe(this, comoCorpo, { startups, startupFiltro: this.startupFiltro });
-      return;
-    }
-    N3.renderComoSobe(this, this.corpo, { startups, startupFiltro: this.startupFiltro });
+    // O corpo de Como sobe é o mesmo nó de um desenho pro outro (só a barra de startups troca): o aviso do
+    // servidor, o fim do PUT ou as startups que chegam redesenham sem tirar da tela o controle com foco.
+    const como = this.comoCorpo || (this.comoCorpo = h('div.lista'));
+    const velha = como.parentNode === this.corpo && this.corpo.firstChild !== como ? this.corpo.firstChild : null;
+    if (como.parentNode !== this.corpo) limpar(this.corpo, filtroBar, como);
+    else if (velha && filtroBar) velha.replaceWith(filtroBar);
+    else if (velha) velha.remove();
+    else if (filtroBar && typeof como.before === 'function') como.before(filtroBar);
+    else if (filtroBar) limpar(this.corpo, filtroBar, como);
+    N3.renderComoSobe(this, como, { startups, startupFiltro: this.startupFiltro });
   }
 }

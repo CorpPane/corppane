@@ -718,10 +718,12 @@ pub const ROTAS: &[(&str, &str)] = &[
     // M1-WIRE-1b-b2: primeira entrada restrita por senha + TOTP (`crate::m1_primeira_entrada`).
     ("POST", "/api/v1/aparelhos/primeira-entrada"),
     ("POST", "/api/v1/aparelhos/dois-passos"),
-    // N3B Subir W-61 (`subir_v1.rs`): "Sem entrega declarada".
+    // N3B Subir W-61 (`subir_v1.rs`): "Sem entrega declarada" e política "Como sobe".
     ("GET", "/api/v1/subir/sem-declaracao"),
     ("POST", "/api/v1/subir/sem-declaracao/{conversa}/pedir"),
     ("DELETE", "/api/v1/subir/sem-declaracao/{conversa}"),
+    ("GET", "/api/v1/subir/politica"),
+    ("PUT", "/api/v1/subir/politica"),
     // D3 da distribuição entre nós (`distribuicao_rotas.rs`): nó ↔ área e "Onde roda".
     ("GET", "/api/v1/nos/{no}/areas"),
     ("PUT", "/api/v1/nos/{no}/areas/{area}"),

@@ -737,6 +737,8 @@ pub struct NucleoDominio {
     cutucar_caixa_tx: Arc<tokio::sync::Notify>,
     backoff_caixa: Mutex<HashMap<i64, BackoffItemCaixa>>,
     adiamento_pendente: Mutex<HashMap<i64, AdiamentoPendente>>,
+    pub(crate) lotes_abertura_pendente:
+        Mutex<HashMap<i64, crate::nucleo::passo::AberturaLotePendente>>,
     rodizio_roteador: AtomicU64,
     orcamento_roteamento_ms: AtomicU64,
 }
@@ -1715,6 +1717,7 @@ impl NucleoDominio {
             cutucar_caixa_tx,
             backoff_caixa: Mutex::new(HashMap::new()),
             adiamento_pendente: Mutex::new(HashMap::new()),
+            lotes_abertura_pendente: Mutex::new(HashMap::new()),
             rodizio_roteador: AtomicU64::new(0),
             orcamento_roteamento_ms: AtomicU64::new(ORCAMENTO_ROTEAMENTO_CAIXA_MS),
         }))
