@@ -14272,8 +14272,9 @@ impl RepositorioC6 {
                     .map_err(mapear_erro_sqlx)?;
                 }
 
+                let cron_limpo = ent.cron_expr.trim();
                 let proxima_em = if ent.ligada {
-                    calcular_proximo_disparo_cron(&ent.cron_expr, &fuso_val, agora_s)
+                    calcular_proximo_disparo_cron(cron_limpo, &fuso_val, agora_s)
                 } else {
                     None
                 };
@@ -14294,7 +14295,7 @@ impl RepositorioC6 {
                     )
                     .bind(&nome_val)
                     .bind(i64::from(ent.ligada))
-                    .bind(&ent.cron_expr)
+                    .bind(cron_limpo)
                     .bind(&fuso_val)
                     .bind(i64::from(teto))
                     .bind(proxima_em)
@@ -14343,7 +14344,7 @@ impl RepositorioC6 {
                     .bind(&nome_val)
                     .bind(ligada_update)
                     .bind(suspensa_update)
-                    .bind(&ent.cron_expr)
+                    .bind(cron_limpo)
                     .bind(&fuso_val)
                     .bind(i64::from(teto))
                     .bind(proxima_em)
@@ -15224,7 +15225,7 @@ fn hash_origem_script_crontab(ent: &EntradaImportacaoScript) -> Result<String, E
         ent.area_id.as_deref().unwrap_or(""),
         ent.slug,
         ent.nome.trim(),
-        ent.cron_expr,
+        ent.cron_expr.trim(),
         ent.fuso.trim(),
         ent.teto_min.unwrap_or(30),
         ent.ligada,

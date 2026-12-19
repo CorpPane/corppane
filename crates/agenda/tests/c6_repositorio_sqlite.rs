@@ -6416,3 +6416,118 @@ async fn bf16_paginacao_cursor_execucoes_item() -> Res {
     assert!(c2.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn c6_25_importar_script_por_evento_duvida_respondida_e_rejeitar_invalido() -> Res {
+    let amb = abrir_standalone().await?;
+    let pool = amb.repo.pool_nucleo();
+    inserir_conta(
+        pool,
+        "leo",
+        "administrador",
+        "completo",
+        Some("leo"),
+        Some(1000),
+    )
+    .await?;
+    inserir_area(pool, "trabalho", "leo").await?;
+    let redator = RedatorSegredos::novo();
+
+    let lote = LoteImportacaoAgenda {
+        scripts_crontab: vec![
+            EntradaImportacaoScript {
+                origem_chave: "duvida-executor:email-processar".to_owned(),
+                pessoa: "leo".to_owned(),
+                area_id: Some("trabalho".to_owned()),
+                slug: "so-orquestrador-respostas-email".to_owned(),
+                nome: "Executor respostas e-mail".to_owned(),
+                cron_expr: "evento:duvida.respondida.email-processar".to_owned(),
+                fuso: "UTC".to_owned(),
+                ligada: true,
+                modo_exec: ModoExecScript::Argv,
+                executavel: "/usr/bin/node".to_owned(),
+                args: vec![
+                    "scripts/orquestrador-respostas.mjs".to_owned(),
+                    "--evento".to_owned(),
+                    "--origem".to_owned(),
+                    "email-processar".to_owned(),
+                ],
+                comando_shell: String::new(),
+                cwd_rel: String::new(),
+                env_nao_secreto: BTreeMap::new(),
+                chaves_refs: Vec::new(),
+                teto_min: Some(5),
+                lote_virada: Some(3),
+            },
+            EntradaImportacaoScript {
+                origem_chave: "duvida-executor:invalido".to_owned(),
+                pessoa: "leo".to_owned(),
+                area_id: Some("trabalho".to_owned()),
+                slug: "so-orquestrador-respostas-ruim".to_owned(),
+                nome: "Executor invalido".to_owned(),
+                cron_expr: "evento:MAIUSCULA..ruim".to_owned(),
+                fuso: "UTC".to_owned(),
+                ligada: true,
+                modo_exec: ModoExecScript::Argv,
+                executavel: "/usr/bin/node".to_owned(),
+                args: vec!["scripts/orquestrador-respostas.mjs".to_owned()],
+                comando_shell: String::new(),
+                cwd_rel: String::new(),
+                env_nao_secreto: BTreeMap::new(),
+                chaves_refs: Vec::new(),
+                teto_min: Some(5),
+                lote_virada: Some(3),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let rel1 = amb
+        .repo
+        .importar_lote_agenda(&lote, false, T0, &redator)
+        .await?;
+    assert_eq!(rel1.importados, 1);
+    assert_eq!(rel1.scripts_pendentes_n3, 1);
+    assert_eq!(rel1.erros.len(), 1);
+    assert_eq!(rel1.erros[0].codigo, "importador.cron_invalido");
+
+    // Reexecução idempotente (2x): 0 duplicatas.
+    let rel2 = amb
+        .repo
+        .importar_lote_agenda(&lote, false, T0 + 10, &redator)
+        .await?;
+    assert_eq!(rel2.importados, 0);
+    assert_eq!(rel2.atualizados, 0);
+    assert_eq!(rel2.inalterados, 1);
+
+    let (id, cron_expr, dono, concorrencia, proxima_em): (
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT id, cron_expr, dono_motor, concorrencia, proxima_em \
+           FROM agenda_itens WHERE pessoa = 'leo' AND slug = 'so-orquestrador-respostas-email'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(cron_expr, "evento:duvida.respondida.email-processar");
+    assert_eq!(dono, "antigo");
+    assert_eq!(concorrencia, "pular_se_rodando");
+    assert_eq!(proxima_em, None);
+
+    // Após virar dono_motor para 'novo', o despacho C6-26.1 encontra o item elegível pelo evento.
+    sqlx::query("UPDATE agenda_itens SET dono_motor = 'novo' WHERE id = ?1")
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    let elegiveis = amb
+        .repo
+        .listar_itens_elegiveis_por_evento("leo", "duvida.respondida.email-processar", 16)
+        .await?;
+    assert_eq!(elegiveis.len(), 1);
+    assert_eq!(elegiveis[0].id, id);
+    assert_eq!(elegiveis[0].tipo, FonteAgenda::Script);
+    Ok(())
+}

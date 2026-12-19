@@ -25,7 +25,8 @@ use crate::c6::fontes_e_bastidores::{
     DonoMotor, EscopoAcesso, EstadoConta, FonteAgenda, INTERVALO_MAX_AGENDADO,
     INTERVALO_MIN_AGENDADO, PapelGlobal, QuandoAgenda, garantir_sem_m73_nem_controle,
     parsear_rotina_md, sha256_hex, validar_fuso_iana, validar_identificador_simples,
-    validar_nome_agenda, validar_pasta_relativa, validar_quando_geral, validar_slug_agenda,
+    validar_nome_agenda, validar_padrao_evento_agenda, validar_pasta_relativa,
+    validar_quando_geral, validar_slug_agenda,
 };
 use crate::c6::redacao::{
     RedatorSegredos, detectar_sinais_m73, remover_controles_e_ansi, truncar_utf8_chars,
@@ -1710,6 +1711,14 @@ fn validar_lote_importacao(lote: Option<u8>) -> Result<LoteViradaN6, ErroEsperaV
     }
 }
 
+fn cron_ou_evento_valido(valor: &str) -> bool {
+    let s = valor.trim();
+    if let Some(ev) = s.strip_prefix("evento:") {
+        return validar_padrao_evento_agenda(ev, "evento").is_ok();
+    }
+    cron_valido(s)
+}
+
 fn normalizar_rotina_so_importacao(
     ent: &EntradaImportacaoRotinaSo,
     contas_so_apps: &BTreeSet<String>,
@@ -1754,10 +1763,16 @@ fn normalizar_rotina_so_importacao(
     };
 
     let cron_limpo = ent.cron_expr.trim();
-    if !cron_limpo.is_empty() && !cron_valido(cron_limpo) {
+    let cron_ok = cron_limpo.is_empty()
+        || if fonte == FonteAgenda::Script {
+            cron_ou_evento_valido(cron_limpo)
+        } else {
+            cron_valido(cron_limpo)
+        };
+    if !cron_ok {
         return Err(ErroEsperaViradaC6::invalido(
             "importador.cron_invalido",
-            "Expressão cron de rotina_so inválida.",
+            "Expressão cron ou evento de rotina_so inválida.",
         ));
     }
     let fuso = validar_fuso_iana(&ent.fuso)
@@ -1932,10 +1947,11 @@ fn normalizar_script_importacao(
     let nome = validar_nome_agenda(&ent.nome)
         .map_err(|e| ErroEsperaViradaC6::invalido(e.codigo, e.mensagem))?;
     garantir_sem_segredo_importacao(&nome, "nome", redator)?;
-    if !cron_valido(&ent.cron_expr) {
+    let cron_limpo = ent.cron_expr.trim();
+    if !cron_ou_evento_valido(cron_limpo) {
         return Err(ErroEsperaViradaC6::invalido(
             "importador.cron_invalido",
-            "Expressão cron de script inválida.",
+            "Expressão cron ou evento de script inválida.",
         ));
     }
     let fuso = validar_fuso_iana(&ent.fuso)
@@ -1981,7 +1997,7 @@ fn normalizar_script_importacao(
         &ent.area_id,
         &ent.slug,
         &nome,
-        &ent.cron_expr,
+        cron_limpo,
         &fuso,
         ent.modo_exec.as_str(),
         &ent.executavel,
