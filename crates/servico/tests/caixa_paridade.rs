@@ -3786,3 +3786,97 @@ async fn t18_roteador_padrao_helium_migracao_unica_e_fallback_opus() {
             .unwrap();
     assert_eq!(m_legado_apos, "opus");
 }
+
+#[tokio::test]
+async fn t19_auto_erro_modulo_lazy_desatualizado_recusado() {
+    let pilha = subir_com(None, None, None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+
+    // 1) Pedido automático exatamente como no #105077, citando hash de ativos antigo.
+    let corpo_antigo = json!({
+        "texto": "[Auto-correção CorpPane] Erro detectado automaticamente na interface.\n\
+Área: trabalho · Página: /config/agentes · Origem: js\n\
+Mensagem: Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js\n\
+Stack:\n\
+TypeError: Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js\n\
+Investigue a causa raiz, corrija com testes e prepare a entrega para revisão.",
+        "area": "trabalho"
+    })
+    .to_string();
+    let r_antigo = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(&corpo_antigo),
+    )
+    .await;
+    assert_eq!(
+        r_antigo.status,
+        409,
+        "esperava 409: {}",
+        String::from_utf8_lossy(&r_antigo.corpo)
+    );
+    assert_eq!(
+        r_antigo.json()["erro"]["codigo"].as_str(),
+        Some("auto_erro.cliente_desatualizado")
+    );
+
+    // 2) Pedido automático de falha de import dinâmico sem URL (Safari) -> 422 auto_erro.nao_acionavel.
+    let corpo_safari = json!({
+        "texto": "[Auto-correção CorpPane] Erro detectado automaticamente na interface.\n\
+    Área: trabalho · Página: /config/agentes · Origem: js\n\
+    Mensagem: Importing a module script failed.\n\
+    Investigue a causa raiz, corrija com testes e prepare a entrega para revisão.",
+        "area": "trabalho"
+    })
+    .to_string();
+    let r_safari = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(&corpo_safari),
+    )
+    .await;
+    assert_eq!(
+        r_safari.status,
+        422,
+        "esperava 422: {}",
+        String::from_utf8_lossy(&r_safari.corpo)
+    );
+    assert_eq!(
+        r_safari.json()["erro"]["codigo"].as_str(),
+        Some("auto_erro.nao_acionavel")
+    );
+
+    let total_itens_antes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM itens")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        total_itens_antes, 0,
+        "pedidos recusados não devem criar itens"
+    );
+
+    // 3) Pedido manual de humano citando o mesmo URL antigo continua passando (201).
+    let corpo_humano = json!({
+        "texto": "Investigar por que /ativos/89017a2e3d8a3a11/js/lazy/conexoes.js retornou 404",
+        "area": "trabalho"
+    })
+    .to_string();
+    let r_humano = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(&corpo_humano),
+    )
+    .await;
+    assert_eq!(
+        r_humano.status,
+        201,
+        "pedido humano deve passar: {}",
+        String::from_utf8_lossy(&r_humano.corpo)
+    );
+}

@@ -866,6 +866,83 @@ async fn resolver_meta_anexos_item(
     out
 }
 
+const PREFIXO_AUTO_ERRO: &str =
+    "[Auto-correção CorpPane] Erro detectado automaticamente na interface.";
+
+fn extrair_versao_ativos_texto(texto: &str) -> Option<String> {
+    let mut resto = texto;
+    while let Some(i) = resto.find("/ativos/") {
+        let apos = &resto[i + "/ativos/".len()..];
+        let seg = apos.split('/').next().unwrap_or("");
+        if apos.as_bytes().get(seg.len()) == Some(&b'/') {
+            let norm = seg.strip_prefix(['v', 'V']).unwrap_or(seg);
+            if (6..=64).contains(&norm.len()) && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(norm.to_ascii_lowercase());
+            }
+        }
+        resto = apos;
+    }
+    None
+}
+
+fn eh_auto_erro_import_modulo(texto: &str) -> bool {
+    let mut eh_js = false;
+    let mut msg_import = false;
+    for linha in texto.lines() {
+        let l = linha.trim();
+        if l.starts_with("Área:") && l.ends_with("Origem: js") {
+            eh_js = true;
+        } else if let Some(msg) = l.strip_prefix("Mensagem:") {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("dynamically imported module")
+                || low.contains("importing a module script failed")
+            {
+                msg_import = true;
+            }
+        }
+    }
+    eh_js && msg_import
+}
+
+/// Recusa pedidos automáticos do auto-erro vindos de aba com versão de ativos anterior à do
+/// servidor (ex.: 404 em `/ativos/<hash-antigo>/js/lazy/conexoes.js` após deploy) ou de erro
+/// de carga de módulo dinâmico (rede/aba antiga sem URL, ex.: Safari). Pedidos escritos por
+/// pessoas (sem `PREFIXO_AUTO_ERRO`) passam sem interferência.
+fn validar_auto_erro_ativo(texto: &str, versao_servidor: &str) -> Result<(), ErroApi> {
+    if !texto.trim_start().starts_with(PREFIXO_AUTO_ERRO) {
+        return Ok(());
+    }
+    let srv_trim = versao_servidor.trim();
+    let srv_norm = srv_trim
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(srv_trim)
+        .to_ascii_lowercase();
+    if !srv_norm.is_empty()
+        && let Some(versao_texto) = extrair_versao_ativos_texto(texto)
+        && versao_texto != srv_norm
+    {
+        return Err(ErroApi::novo(
+            409,
+            "auto_erro.cliente_desatualizado",
+            "Esta aba está numa versão antiga do portal. Recarregue a página para continuar.",
+            false,
+        )
+        .com_detalhes(json!({
+            "versao_ativos_texto": versao_texto,
+            "versao_servidor": srv_norm,
+        })));
+    }
+    if eh_auto_erro_import_modulo(texto) {
+        return Err(ErroApi::novo(
+            422,
+            "auto_erro.nao_acionavel",
+            "Falha de carga de módulo dinâmico (atualização ou rede) não abre pedido automático.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 async fn post_criar_item(
     State(st): State<EstadoOrq>,
     ConnectInfo(par): ConnectInfo<Par>,
@@ -895,6 +972,7 @@ async fn post_criar_item(
         crate::api::validar_visto_ate(&st.srv, &ch.como_ator(), &val)?;
     }
     let raw: CorpoCriarItem = parsear_json(&corpo)?;
+    validar_auto_erro_ativo(&raw.texto, &st.srv.ativos.versao)?;
     // Com `conversa`, o domínio grava o item na área da conversa: é ela que se autoriza.
     let area_pedida = match raw.conversa {
         Some(cid) => area_da_conversa(&st, &ch, cid).await?,
@@ -5999,4 +6077,85 @@ async fn post_ditado_transcrever(
         .await
         .map_err(recusa_para_erro)?;
     ok_json(res)
+}
+
+#[cfg(test)]
+mod testes_auto_erro_ativo {
+    use super::*;
+
+    const V_ATUAL: &str = "93cc5b4ab3ff50d9";
+
+    #[test]
+    fn recusa_auto_erro_de_aba_desatualizada_com_hash_antigo() {
+        let texto = "[Auto-correção CorpPane] Erro detectado automaticamente na interface.\n\
+Área: trabalho · Página: /config/agentes · Origem: js\n\
+Mensagem: Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js\n\
+Stack:\n\
+TypeError: Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js\n\
+Investigue a causa raiz, corrija com testes e prepare a entrega para revisão.";
+        let res = validar_auto_erro_ativo(texto, V_ATUAL);
+        assert!(res.is_err(), "hash antigo deve ser recusado com 409");
+        if let Err(err) = res {
+            assert_eq!(err.status, 409);
+            assert_eq!(err.codigo, "auto_erro.cliente_desatualizado");
+            assert_eq!(
+                err.detalhes
+                    .as_ref()
+                    .and_then(|d| d.get("versao_ativos_texto"))
+                    .and_then(Value::as_str),
+                Some("89017a2e3d8a3a11")
+            );
+            assert_eq!(
+                err.detalhes
+                    .as_ref()
+                    .and_then(|d| d.get("versao_servidor"))
+                    .and_then(Value::as_str),
+                Some(V_ATUAL)
+            );
+        }
+    }
+
+    #[test]
+    fn recusa_auto_erro_import_modulo_sem_url_ex_safari() {
+        let texto = "[Auto-correção CorpPane] Erro detectado automaticamente na interface.\n\
+Área: trabalho · Página: /config/agentes · Origem: js\n\
+Mensagem: Importing a module script failed.\n\
+Investigue a causa raiz, corrija com testes e prepare a entrega para revisão.";
+        let res = validar_auto_erro_ativo(texto, V_ATUAL);
+        assert!(
+            res.is_err(),
+            "erro de import dinâmico sem URL deve ser recusado com 422"
+        );
+        if let Err(err) = res {
+            assert_eq!(err.status, 422);
+            assert_eq!(err.codigo, "auto_erro.nao_acionavel");
+        }
+    }
+
+    #[test]
+    fn aceita_auto_erro_js_real_na_versao_atual_e_pedidos_humanos() {
+        let erro_atual = format!(
+            "[Auto-correção CorpPane] Erro detectado automaticamente na interface.\n\
+Área: trabalho · Página: /conexoes/servidores · Origem: js\n\
+Mensagem: TypeError: Cannot read properties of undefined\n\
+Stack:\n\
+at render (https://corppane.nerdofertas.com/ativos/{V_ATUAL}/js/lazy/conexoes.js:12:5)"
+        );
+        assert!(validar_auto_erro_ativo(&erro_atual, V_ATUAL).is_ok());
+
+        let humano = "Investigue por que /ativos/89017a2e3d8a3a11/js/lazy/conexoes.js deu 404";
+        assert!(validar_auto_erro_ativo(humano, V_ATUAL).is_ok());
+    }
+
+    #[test]
+    fn extrai_versao_ignorando_segmentos_nao_hex_e_normalizando_prefixo_v() {
+        assert_eq!(
+            extrair_versao_ativos_texto("erro em /ativos/js/a.js e /ativos/vABCDEF12/js/b.js"),
+            Some("abcdef12".to_owned())
+        );
+        assert_eq!(
+            extrair_versao_ativos_texto("sem versao /ativos/js/lazy/conexoes.js"),
+            None
+        );
+    }
 }

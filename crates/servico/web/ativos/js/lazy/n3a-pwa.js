@@ -5,8 +5,9 @@
 // /api/v1/push/inscricoes), lê e apaga o rascunho do Share Target e limpa tudo no sair/401.
 // Nenhum dado de conversa fica em cache: isso é regra do próprio n3a-sw.js.
 
-import { api, chamar, novaChave, enc, ErroApi, cabecalhosAuth } from '../api.js';
+import { api, chamar, novaChave, enc, ErroApi, cabecalhosAuth, aoVersaoAtivos, versaoAtivos as versaoAtivosServidor, ehErroImportModulo } from '../api.js';
 import { h, botao } from '../dom.js';
+import { avisar } from '../dialogos.js';
 import { PRODUTO } from '../util.js';
 import { estado, ouvir, emitir, logado, marcarSessaoLida } from '../estado.js';
 import { buscarDelta, numCursor, esquecerLeituras, marcarLeitura } from './n3a-leituras.js';
@@ -55,6 +56,8 @@ let melhoriasLigadas = false;
 let observadoresAppLigados = false;
 let versaoDispensada = '';
 let versaoBaseSemAtivo = '';
+let versaoSwAtualizada = '';
+let avisoModuloExibido = '';
 let verificandoVersao = null;
 
 const normVersao = (v) => (typeof v === 'string' ? v.trim().replace(/^v/, '').toLowerCase() : '');
@@ -155,43 +158,60 @@ export function mostrarAvisoVersaoNova(versaoNova, { doc = typeof document !== '
 export function esconderAvisoVersaoNova(doc = typeof document !== 'undefined' ? document : null) {
   versaoDispensada = '';
   versaoBaseSemAtivo = '';
+  versaoSwAtualizada = '';
+  avisoModuloExibido = '';
   if (!doc || typeof doc.getElementById !== 'function') return;
   const el = doc.getElementById('faixa-atualizacao');
   if (el) el.remove();
 }
 
 /**
+ * Compara a versão remota informada pelo servidor (`X-Versao-Ativos`, `/atual` ou `/delta`)
+ * com a versão desta aba. Atualiza o SW (uma vez por versão) e mostra o banner quando muda.
+ */
+export function aplicarVersaoRemota(remotaBruta, {
+  doc = typeof document !== 'undefined' ? document : null,
+  versaoLocal = versaoPagina(doc),
+  forcar = false,
+} = {}) {
+  const remota = normVersao(remotaBruta);
+  let local = normVersao(versaoLocal);
+  if (!local) {
+    if (!versaoBaseSemAtivo && remota) versaoBaseSemAtivo = remota;
+    local = versaoBaseSemAtivo;
+  }
+  if (!remota || !local) return { mudou: false, versaoLocal: local, versaoRemota: remota };
+  if (remota !== local) {
+    if (forcar) versaoDispensada = '';
+    if (pushDisponivel() && versaoSwAtualizada !== remota) {
+      versaoSwAtualizada = remota;
+      navigator.serviceWorker.getRegistration('/').then((r) => r && r.update()).catch(() => {});
+    }
+    mostrarAvisoVersaoNova(remota, { doc });
+    return { mudou: true, versaoLocal: local, versaoRemota: remota };
+  }
+  // o servidor voltou para a versão desta aba (atualização desfeita): não há o que recarregar
+  const faixa = doc && typeof doc.getElementById === 'function' ? doc.getElementById('faixa-atualizacao') : null;
+  if (faixa) faixa.hidden = true;
+  return { mudou: false, versaoLocal: local, versaoRemota: remota };
+}
+
+/**
  * Consulta `api.atual()` e compara `versao_ativos` com a versão carregada na página.
- * Disparada em `fluxo-aberto` (reconexão SSE após atualização do servidor).
+ * Disparada em `fluxo-aberto` (reconexão SSE após atualização do servidor) e em falha de módulo lazy.
  */
 export async function verificarVersaoAtual({
   consultar = () => api.atual(),
   versaoLocal = versaoPagina(),
   doc = typeof document !== 'undefined' ? document : null,
+  forcarBanner = false,
 } = {}) {
   if (!logado()) return { mudou: false, versaoLocal: normVersao(versaoLocal), versaoRemota: '' };
   if (verificandoVersao) return verificandoVersao;
   verificandoVersao = (async () => {
     try {
       const { dados } = await consultar();
-      const remota = normVersao(dados && dados.versao_ativos);
-      let local = normVersao(versaoLocal);
-      if (!local) {
-        if (!versaoBaseSemAtivo && remota) versaoBaseSemAtivo = remota;
-        local = versaoBaseSemAtivo;
-      }
-      if (!remota || !local) return { mudou: false, versaoLocal: local, versaoRemota: remota };
-      if (remota !== local) {
-        if (pushDisponivel()) {
-          navigator.serviceWorker.getRegistration('/').then((r) => r && r.update()).catch(() => {});
-        }
-        mostrarAvisoVersaoNova(remota, { doc });
-        return { mudou: true, versaoLocal: local, versaoRemota: remota };
-      }
-      // o servidor voltou para a versão desta aba (atualização desfeita): não há o que recarregar
-      const faixa = doc && typeof doc.getElementById === 'function' ? doc.getElementById('faixa-atualizacao') : null;
-      if (faixa) faixa.hidden = true;
-      return { mudou: false, versaoLocal: local, versaoRemota: remota };
+      return aplicarVersaoRemota(dados && dados.versao_ativos, { doc, versaoLocal, forcar: forcarBanner });
     } catch {
       return { mudou: false, versaoLocal: normVersao(versaoLocal), versaoRemota: '' };
     } finally {
@@ -199,6 +219,35 @@ export async function verificarVersaoAtual({
     }
   })();
   return verificandoVersao;
+}
+
+/**
+ * Quando um `import()` dinâmico de módulo lazy falha (ex.: 404 em `/ativos/<hash-antigo>/js/lazy/...`
+ * após deploy), verifica se o servidor já está em versão nova e reexibe o banner de atualização
+ * mesmo que a pessoa tenha clicado em "Depois" antes.
+ */
+export async function tratarModuloLazyFalhou({
+  erro = null,
+  doc = typeof document !== 'undefined' ? document : null,
+  versaoLocal,
+  consultar,
+  avisarFn = avisar,
+  avisarUnico = false,
+} = {}) {
+  const txtErro = typeof erro === 'string' ? erro : `${erro?.message || ''} ${erro?.stack || ''}`;
+  const vUrl = normVersao(versaoAtivos(txtErro));
+  const vLocal = normVersao(versaoLocal) || versaoPagina(doc) || vUrl;
+  const vSrv = normVersao(versaoAtivosServidor);
+  const res = (vSrv && vLocal && vSrv !== vLocal)
+    ? aplicarVersaoRemota(vSrv, { doc, versaoLocal: vLocal, forcar: true })
+    : await verificarVersaoAtual({ consultar, versaoLocal: vLocal, doc, forcarBanner: true });
+  if (res.mudou && avisarUnico && avisoModuloExibido !== res.versaoRemota) {
+    avisoModuloExibido = res.versaoRemota;
+    try {
+      avisarFn(`O ${PRODUTO} foi atualizado. Recarregue a página para continuar.`, true);
+    } catch {}
+  }
+  return res;
 }
 
 /** True em app instalado (PWA standalone/fullscreen/minimal-ui, iOS standalone, nativo) ou tela móvel/toque. */
@@ -585,6 +634,14 @@ ouvir('fluxo-aberto', () => {
   verificarVersaoAtual();
 });
 
+ouvir('modulo-lazy', (erro) => {
+  tratarModuloLazyFalhou({ erro });
+});
+
+aoVersaoAtivos((remota) => {
+  if (logado()) aplicarVersaoRemota(remota);
+});
+
 // ---------------------------------------------------------------------------
 // Recuperação (CM-29/CM-30): ao voltar de offline ou de suspensa (aba escondida > 20 s, bfcache),
 // um GET /api/v1/sincronizar/delta desde o cursor de quando a tela saiu. Aplica as leituras feitas
@@ -633,14 +690,7 @@ export function aplicarDelta(d) {
     if (JSON.stringify(estado.n3aContagens) !== antes) mudou = true;
   }
   if (mudou) emitir('n3a-porti');
-  const v = versaoPagina();
-  const remota = normVersao(d.versao_ativos);
-  if (remota && v && remota !== v) {
-    if (pushDisponivel()) {
-      navigator.serviceWorker.getRegistration('/').then((r) => r && r.update()).catch(() => {});
-    }
-    mostrarAvisoVersaoNova(remota);
-  }
+  if (d.versao_ativos) aplicarVersaoRemota(d.versao_ativos);
   return mudou;
 }
 
@@ -665,6 +715,11 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   window.addEventListener('online', () => recuperar());
   window.addEventListener('pageshow', (e) => {
     if (e && e.persisted) recuperar();
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    if (ehErroImportModulo(ev && ev.reason)) {
+      tratarModuloLazyFalhou({ erro: ev.reason, avisarUnico: true });
+    }
   });
 }
 if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

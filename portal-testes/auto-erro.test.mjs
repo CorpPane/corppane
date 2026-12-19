@@ -1,9 +1,13 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const js = (p) => `../crates/servico/web/ativos/js/${p}`;
+const JS_RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '../crates/servico/web/ativos/js');
 
-const { ErroApi } = await import(js('api.js'));
+const { ErroApi, chamar, aoVersaoAtivos, ehErroImportModulo } = await import(js('api.js'));
 const {
   COOLDOWN_MS,
   JANELA_RAJADA_MS,
@@ -17,8 +21,9 @@ const {
   montarPromptAutoErro,
   despacharErroAuto,
   zerarAutoErro,
+  versaoAtivosDaAba,
 } = await import(js('lazy/auto-erro.js'));
-const { estado, emitir, limparEstado } = await import(js('estado.js'));
+const { estado, emitir, ouvir, limparEstado } = await import(js('estado.js'));
 
 function criarStub() {
   const enviados = [];
@@ -460,5 +465,159 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
       globalThis.fetch = origFetch;
       desfazerDom();
     }
+  });
+
+  test('11. Ignora falhas de import() dinâmico (Chrome, Firefox, Safari) sem abrir pedido e emite modulo-lazy (#105077)', async () => {
+    const casosImport = [
+      'Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js',
+      'error loading dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js',
+      'Importing a module script failed.',
+    ];
+    for (const msg of casosImport) {
+      assert.equal(ehErroImportModulo(msg), true, `deveria reconhecer: ${msg}`);
+      assert.equal(ehErroImportModulo(new TypeError(msg)), true);
+      assert.equal(erroEhAcionavel({ tipo: 'js', mensagem: msg }), false);
+      assert.equal(erroEhAcionavel({ tipo: 'tela', mensagem: msg, status: 0 }), false);
+    }
+    assert.equal(ehErroImportModulo(new TypeError('Cannot read properties of undefined')), false);
+    assert.equal(ehErroImportModulo(new SyntaxError('Unexpected token')), false);
+    assert.equal(versaoAtivosDaAba('https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js'), '89017a2e3d8a3a11');
+
+    const eventos = [];
+    const off = ouvir('modulo-lazy', (ev) => eventos.push(ev));
+    const stub = criarStub();
+    try {
+      const r = await despacharErroAuto({
+        tipo: 'js',
+        mensagem: casosImport[0],
+        erro: new TypeError(casosImport[0]),
+      }, { ...stub, agora: 2_000_000 });
+      assert.equal(r.despachado, false);
+      assert.equal(r.motivo, 'nao_acionavel');
+      assert.equal(stub.enviados.length, 0);
+      assert.equal(eventos.length, 1);
+    } finally {
+      off();
+    }
+  });
+
+  test('12. Para de despachar quando a aba está desatualizada (X-Versao-Ativos ou 409 auto_erro.cliente_desatualizado) sem abrir disjuntor', async () => {
+    const stub = criarStub();
+    const erroReal = { tipo: 'api', caminho: '/api/v1/x', status: 500, erro: new ErroApi(500, { codigo: 'interno', mensagem: 'boom' }) };
+
+    // 1) Detecção proativa: versaoLocal !== versaoServidor
+    const rAntiga = await despacharErroAuto(erroReal, {
+      ...stub,
+      agora: 3_000_000,
+      versaoLocal: '89017a2e3d8a3a11',
+      versaoServidor: '93cc5b4ab3ff50d9',
+    });
+    assert.equal(rAntiga.despachado, false);
+    assert.equal(rAntiga.motivo, 'aba_desatualizada');
+    assert.equal(stub.enviados.length, 0);
+
+    // 2) Recusa 409 do servidor marca aba desatualizada sem disparar disjuntor
+    zerarAutoErro();
+    const avisos = [];
+    const r409 = await despacharErroAuto(erroReal, {
+      chamarFn: async () => { throw new ErroApi(409, { codigo: 'auto_erro.cliente_desatualizado', mensagem: 'Recarregue' }); },
+      avisarFn: (m) => avisos.push(m),
+      podeDespachar: () => true,
+      agora: 4_000_000,
+    });
+    assert.equal(r409.despachado, false);
+    assert.equal(r409.motivo, 'aba_desatualizada');
+    assert.equal(avisos.length, 1);
+    const rSeg = await despacharErroAuto(erroReal, { ...stub, agora: 4_001_000 });
+    assert.equal(rSeg.motivo, 'aba_desatualizada', 'permanece travado até recarregar, sem motivo disjuntor');
+  });
+
+  test('13. tratarFalhaLazy e blocoErroN4 mostram ação Recarregar sem erro-tela; X-Versao-Ativos e modulo-lazy reexibem #faixa-atualizacao', async () => {
+    const { instalarDomFalso } = await import('./dom-falso.mjs');
+    const desfazerDom = instalarDomFalso();
+    const origFetch = globalThis.fetch;
+    const origLoc = globalThis.location;
+    const errosTela = [];
+    const offErro = ouvir('erro-tela', (e) => errosTela.push(e));
+    let recargas = 0;
+    globalThis.location = { pathname: '/config/agentes', search: '', hash: '', reload: () => { recargas += 1; } };
+    try {
+      const { tratarFalhaLazy } = await import(js('main.js'));
+      const { blocoErroN4 } = await import(js('lazy/n4t-comum.js'));
+      const pwa = await import(js('lazy/n3a-pwa.js'));
+      const errImp = new TypeError('Failed to fetch dynamically imported module: https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/conexoes.js');
+
+      // 1) tratarFalhaLazy na vista desenha cartão com botão Recarregar e não lança
+      const raiz = document.createElement('section');
+      assert.equal(tratarFalhaLazy(errImp, raiz), null);
+      const bt = raiz.querySelector('button');
+      assert.ok(bt && /Recarregar/.test(bt.textContent));
+      bt.dispatch('click');
+      assert.equal(recargas, 1);
+      // Erro que não é de import continua subindo
+      assert.throws(() => tratarFalhaLazy(new TypeError('outro erro'), raiz), /outro erro/);
+
+      // 2) blocoErroN4 para erro de import mostra Recarregar e não emite erro-tela
+      const cardN4 = blocoErroN4(errImp, () => {});
+      assert.equal(cardN4.getAttribute('data-estado'), 'atualizar');
+      assert.equal(errosTela.length, 0);
+
+      // 3) X-Versao-Ativos em qualquer resposta HTTP dispara aviso de versão nova e modulo-lazy reexibe mesmo após Depois
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo' };
+      const ws = document.createElement('div'); ws.id = 'workspace';
+      const fg = document.createElement('div'); fg.id = 'faixa-global';
+      ws.append(fg);
+      const sc = document.createElement('script');
+      sc.setAttribute('src', '/ativos/89017a2e3d8a3a11/js/main.js');
+      document.documentElement.append(sc);
+      document.body.append(ws);
+      pwa.esconderAvisoVersaoNova(document);
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-versao-ativos': '93cc5b4ab3ff50d9' },
+      });
+      await chamar('/api/v1/nos');
+      const faixa = document.getElementById('faixa-atualizacao');
+      assert.ok(faixa && !faixa.hidden, 'X-Versao-Ativos deve mostrar #faixa-atualizacao imediatamente');
+      assert.equal(faixa.getAttribute('data-versao-nova'), '93cc5b4ab3ff50d9');
+      // Dispensar com Depois e depois falhar módulo lazy -> força banner voltar
+      faixa.querySelector('[data-acao="dispensar-atualizacao"]').dispatch('click');
+      assert.equal(faixa.hidden, true);
+      await pwa.tratarModuloLazyFalhou({ erro: errImp, doc: document });
+      assert.equal(faixa.hidden, false, 'falha de módulo lazy deve reexibir #faixa-atualizacao mesmo após Depois');
+      pwa.esconderAvisoVersaoNova(document);
+      ws.remove();
+      sc.remove();
+    } finally {
+      aoVersaoAtivos(null);
+      offErro();
+      globalThis.fetch = origFetch;
+      if (origLoc === undefined) delete globalThis.location;
+      else globalThis.location = origLoc;
+      desfazerDom();
+    }
+  });
+
+  test('14. Integridade estática: todos os imports relativos (estáticos e dinâmicos) de ativos/js/ existem no disco', () => {
+    const arqs = [];
+    const andar = (d) => {
+      for (const nome of readdirSync(d).sort()) {
+        const c = join(d, nome);
+        if (statSync(c).isDirectory()) andar(c);
+        else if (nome.endsWith('.js') || nome.endsWith('.mjs')) arqs.push(c);
+      }
+    };
+    andar(JS_RAIZ);
+    assert.ok(arqs.length >= 20, 'esperava arquivos JS no portal');
+    const faltando = [];
+    const reSpec = /(?:from\s+|import\s*\(\s*)['"](\.[^'"]+)['"]/g;
+    for (const arq of arqs) {
+      const cod = readFileSync(arq, 'utf8');
+      for (const m of cod.matchAll(reSpec)) {
+        const alvo = resolve(dirname(arq), m[1]);
+        if (!existsSync(alvo)) faltando.push(`${arq} -> ${m[1]}`);
+      }
+    }
+    assert.deepEqual(faltando, [], `módulos referenciados inexistentes:\n${faltando.join('\n')}`);
   });
 });

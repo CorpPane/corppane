@@ -4,10 +4,12 @@
 // Contadores nas abas sinalizam pedidos pendentes (Navegadores, Conectores e Chaves).
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, ouvir, logado, vistaVisivel, rotuloNo } from '../estado.js';
-import { txt } from '../util.js';
+import { estado, ouvir, emitir, logado, vistaVisivel, rotuloNo } from '../estado.js';
+import { ehErroImportModulo } from '../api.js';
+import { avisar } from '../dialogos.js';
+import { txt, PRODUTO } from '../util.js';
 import { VistaNos } from './nos.js';
-import { carregarCssN4 } from './n4t-comum.js';
+import { carregarCssN4, blocoErroN4 } from './n4t-comum.js';
 import { PainelConectores, PainelIntegracoes, PainelNavegadores, PainelChaves, lerContadores } from './n4t-conexoes.js';
 import { PainelNuvemArquivos } from './nuvem-arquivos.js';
 import { PainelUsoRede, podeVerRede } from './n4t-rede.js';
@@ -248,6 +250,15 @@ export class VistaConexoes {
       }));
   }
 
+  falhaSubmodulo(box, e) {
+    if (!ehErroImportModulo(e)) return;
+    if (box && vistaVisivel(this.raiz)) limpar(box, blocoErroN4(e));
+    else {
+      emitir('modulo-lazy', e);
+      avisar(`O ${PRODUTO} foi atualizado. Recarregue a página para continuar.`, true);
+    }
+  }
+
   /** W-140 / C-33 / TS-18: a aba Servidores só baixa `servidores-painel.js` (e o CSS) no 1º uso. */
   abrirServidores() {
     if (this.painelSrv) return this.painelSrv.then((p) => p && (this.ouvirServidores(), p.recarregar()));
@@ -258,13 +269,19 @@ export class VistaConexoes {
       return montarPainelServidores(this.boxServidores, {
         ...ab.depsAbasServidores(this.depsSrv),
         embutido: true,
-        aoAbrirModal: (tipo, alvo, opc) => import('./servidores-modais.js').then((m) => m.abrirModalServidor(tipo, alvo, { ...opc, aoIrParear: () => this.parear() })),
+        aoAbrirModal: (tipo, alvo, opc) => import('./servidores-modais.js').then(
+          (m) => m.abrirModalServidor(tipo, alvo, { ...opc, aoIrParear: () => this.parear() }),
+          (e) => { if (ehErroImportModulo(e)) this.falhaSubmodulo(null, e); else throw e; },
+        ),
         aoAbrirRede: (it) => this.definirSubvista(`rede:${txt(it && (it.no || it.id))}`, true),
         aoDetalheNo: (it) => this.detalheNo(txt(it && (it.no || it.id))),
       });
     });
     this.painelSrv = prom;
-    prom.then((p) => p && (this.ouvirServidores(), p.recarregar()), () => { if (this.painelSrv === prom) this.painelSrv = null; });
+    prom.then((p) => p && (this.ouvirServidores(), p.recarregar()), (e) => {
+      if (this.painelSrv === prom) this.painelSrv = null;
+      this.falhaSubmodulo(this.boxServidores, e);
+    });
     return prom;
   }
 
@@ -301,7 +318,10 @@ export class VistaConexoes {
       return inst;
     });
     this.painelComp = prom;
-    prom.catch(() => { if (this.painelComp === prom) this.painelComp = null; });
+    prom.catch((e) => {
+      if (this.painelComp === prom) this.painelComp = null;
+      this.falhaSubmodulo(this.boxComputadores, e);
+    });
     return prom;
   }
 
@@ -323,7 +343,10 @@ export class VistaConexoes {
       return inst;
     });
     this.painelProxies = prom;
-    prom.catch(() => { if (this.painelProxies === prom) this.painelProxies = null; });
+    prom.catch((e) => {
+      if (this.painelProxies === prom) this.painelProxies = null;
+      this.falhaSubmodulo(this.boxProxies, e);
+    });
     return prom;
   }
 
@@ -347,7 +370,10 @@ export class VistaConexoes {
       return inst;
     });
     this.painelColab = prom;
-    prom.then((p) => p && p.recarregar(), () => { if (this.painelColab === prom) this.painelColab = null; });
+    prom.then((p) => p && p.recarregar(), (e) => {
+      if (this.painelColab === prom) this.painelColab = null;
+      this.falhaSubmodulo(this.boxColab, e);
+    });
     return prom;
   }
 

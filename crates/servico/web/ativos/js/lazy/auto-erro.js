@@ -4,8 +4,8 @@
 // redação de segredos e sanitização M-73.
 // Módulo lazy (0 bytes na Faixa 1, C-33). CSP C-8 / Trusted Types / W-95.
 
-import { chamar, aoErroApi, ErroApi, novaChave } from '../api.js';
-import { areaAtual, ehSoApps, logado, ouvir, podeEscrever } from '../estado.js';
+import { chamar, aoErroApi, ErroApi, novaChave, versaoAtivos as versaoAtivosServidor, ehErroImportModulo } from '../api.js';
+import { areaAtual, ehSoApps, logado, ouvir, emitir, podeEscrever } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { textoLimpoParaPedido } from './pedir-ia.js';
 
@@ -30,6 +30,7 @@ const CODIGOS_SUBSISTEMA = new Set([
 const CODIGOS_ENTRADA = new Set(['pedido.invalido', 'contrato.campo_invalido']);
 const RE_ENTRADA_BUG = /unknown field|JSON inv[áa]lido|missing field/i;
 const RE_JS_IGNORADO = /ResizeObserver loop|^Script error\.?$/i;
+const CODIGO_ABA_DESATUALIZADA = 'auto_erro.cliente_desatualizado';
 
 const CANAL_NOME = 'corppane.auto-erro';
 const vistos = new Map();
@@ -38,11 +39,20 @@ const emVoo = new Set();
 let timestamps = [];
 let totalSessao = 0;
 let pausadoAte = 0;
+let abaDesatualizada = false;
 let ligado = false;
 let soltarBus = [];
 let ouvinteErrWin = null;
 let ouvinteRejWin = null;
 let canal = null;
+
+const normVersao = (v) => (typeof v === 'string' ? v.trim().replace(/^v/i, '').toLowerCase() : '');
+
+/** Extrai o segmento `<versao>` de `/ativos/<versao>/...` (vazio em casca nativa/file://). */
+export function versaoAtivosDaAba(url = import.meta.url) {
+  const m = /\/ativos\/v?([0-9a-f]{6,64})\//i.exec(String(url || ''));
+  return m ? m[1].toLowerCase() : '';
+}
 
 /** Remove query string e normaliza UUIDs, ids e hashes para deduplicação. */
 export function normalizarCaminho(caminho) {
@@ -93,6 +103,7 @@ export function erroEhAcionavel(info) {
     if (tipo === 'api' && d.status === 0) return false;
     if (d.caminho && PREFIXOS_IGNORADOS.some((p) => d.caminho.startsWith(p))) return false;
     if (d.status === 503 && CODIGOS_TRANSITORIOS.has(d.codigo)) return false;
+    if (ehErroImportModulo(d.mensagem)) return false;
     if (d.status >= 500) return true;
     if (d.status === 404 && d.codigo === 'recurso.nao_encontrado') return true;
     if ((d.status === 400 || d.status === 422) && (CODIGOS_ENTRADA.has(d.codigo) || RE_ENTRADA_BUG.test(d.mensagem))) return true;
@@ -105,6 +116,7 @@ export function erroEhAcionavel(info) {
     const msg = d.mensagem.trim();
     if (!msg) return false;
     if (RE_JS_IGNORADO.test(msg)) return false;
+    if (ehErroImportModulo(msg)) return false;
     return true;
   }
 
@@ -171,6 +183,7 @@ function limparEstado() {
   timestamps = [];
   totalSessao = 0;
   pausadoAte = 0;
+  abaDesatualizada = false;
 }
 
 /** W-95: limpa caches/contadores ao sair ou receber 401. */
@@ -236,7 +249,20 @@ export async function despacharErroAuto(info, opcoes = {}) {
     ? opcoes.podeDespachar()
     : (logado() && podeEscrever() && !ehSoApps());
   if (!pode) return { despachado: false, motivo: 'sem_permissao' };
+  const msgBruta = info && (info.mensagem || (info.erro && info.erro.message));
+  if (ehErroImportModulo(msgBruta)) {
+    emitir('modulo-lazy', (info && info.erro) || msgBruta);
+    return { despachado: false, motivo: 'nao_acionavel' };
+  }
   if (!erroEhAcionavel(info)) return { despachado: false, motivo: 'nao_acionavel' };
+  if (abaDesatualizada) return { despachado: false, motivo: 'aba_desatualizada' };
+  const vLocal = normVersao(typeof opcoes.versaoLocal === 'string' ? opcoes.versaoLocal : versaoAtivosDaAba());
+  const vSrv = normVersao(typeof opcoes.versaoServidor === 'string' ? opcoes.versaoServidor : versaoAtivosServidor);
+  if (vLocal && vSrv && vLocal !== vSrv) {
+    abaDesatualizada = true;
+    emitir('modulo-lazy', (info && info.erro) || null);
+    return { despachado: false, motivo: 'aba_desatualizada' };
+  }
   if (agora < pausadoAte) return { despachado: false, motivo: 'disjuntor' };
   if (totalSessao >= TETO_SESSAO) return { despachado: false, motivo: 'teto_sessao' };
 
@@ -276,7 +302,15 @@ export async function despacharErroAuto(info, opcoes = {}) {
           notificar(`Erro detectado — agente despachado automaticamente para corrigir${id ? ` (pedido #${id})` : ''}.`);
         } catch {}
         return { despachado: true, id, assinatura: assin };
-      } catch {
+      } catch (e) {
+        if (e && e.codigo === CODIGO_ABA_DESATUALIZADA) {
+          abaDesatualizada = true;
+          emitir('modulo-lazy', e);
+          try {
+            (opcoes.avisarFn || avisar)('Esta aba está numa versão antiga. Recarregue a página para continuar.');
+          } catch {}
+          return { despachado: false, motivo: 'aba_desatualizada' };
+        }
         pausadoAte = agora + DISJUNTOR_MS;
         return { despachado: false, motivo: 'falha_envio' };
       }
@@ -309,18 +343,28 @@ export function ligarAutoErro() {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     ouvinteErrWin = (ev) => {
       const err = ev && ev.error;
+      const mensagem = (ev && ev.message) || (err && err.message) || '';
+      if (ehErroImportModulo(mensagem)) {
+        emitir('modulo-lazy', err || mensagem);
+        return;
+      }
       despacharErroAuto({
         tipo: 'js',
-        mensagem: (ev && ev.message) || (err && err.message) || '',
+        mensagem,
         stack: err && err.stack ? String(err.stack) : '',
         erro: err || null,
       });
     };
     ouvinteRejWin = (ev) => {
       const r = ev && ev.reason;
+      const mensagem = typeof r === 'string' ? r : (r && r.message) || '';
+      if (ehErroImportModulo(mensagem)) {
+        emitir('modulo-lazy', r || mensagem);
+        return;
+      }
       despacharErroAuto({
         tipo: 'js',
-        mensagem: typeof r === 'string' ? r : (r && r.message) || '',
+        mensagem,
         stack: r && r.stack ? String(r.stack) : '',
         erro: r && typeof r === 'object' ? r : null,
       });
