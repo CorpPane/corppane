@@ -6233,18 +6233,43 @@ impl ServicoRegras {
             v.sort_by_key(|tr| tr.criado_em);
         }
 
-        let manual_rows = sqlx::query(
-            "SELECT DISTINCT conversa_id FROM itens \
-             WHERE email = ? AND origem != 'rotina' AND conversa_id IS NOT NULL",
-        )
-        .bind(&email)
-        .fetch_all(&self.nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao ler itens manuais: {e}")))?;
+        // Só precisamos saber se cada conversa carregada (`convs`, <= 400) já teve item manual.
+        // Aproveita `its` (já filtrados por `origem != 'rotina'`) e consulta apenas os IDs restantes
+        // via índice coberto `idx_itens_email_conversa_origem(email, conversa_id, origem)`.
         let mut com_item_manual: HashSet<i64> = HashSet::new();
-        for r in manual_rows {
-            if let Some(cid) = col_req::<Option<i64>>(&r, "conversa_id")? {
+        for it in &its {
+            if it.email == email
+                && let Some(cid) = it.conversa_id
+            {
                 com_item_manual.insert(cid);
+            }
+        }
+        let cids_checar_manual: Vec<i64> = convs
+            .iter()
+            .map(|c| c.id)
+            .filter(|cid| !com_item_manual.contains(cid))
+            .collect();
+        for lote in cids_checar_manual.chunks(400) {
+            let ph = (0..lote.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_manual = format!(
+                "SELECT DISTINCT conversa_id FROM itens \
+                 WHERE email = ?1 AND conversa_id IN ({ph}) AND origem != 'rotina'"
+            );
+            let mut q_manual = sqlx::query(&sql_manual).bind(&email);
+            for cid in lote {
+                q_manual = q_manual.bind(*cid);
+            }
+            let manual_rows = q_manual
+                .fetch_all(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao ler itens manuais: {e}")))?;
+            for r in manual_rows {
+                if let Some(cid) = col_req::<Option<i64>>(&r, "conversa_id")? {
+                    com_item_manual.insert(cid);
+                }
             }
         }
 
@@ -6371,26 +6396,37 @@ impl ServicoRegras {
             .filter_map(|i| i.conversa_id)
             .collect();
 
-        // Retomadas dos itens da Caixa
+        // Retomadas dos itens da Caixa (apenas os itens em `its`, <= 200, via índice único `retomadas_item`)
         let mut retomada_por_item: HashMap<i64, RetomadaDados> = HashMap::new();
-        let ret_rows = sqlx::query("SELECT * FROM retomadas WHERE email = ?")
-            .bind(&email)
-            .fetch_all(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao ler retomadas: {e}")))?;
-        for r in ret_rows {
-            let ret = RetomadaDados {
-                id: col_req(&r, "id")?,
-                item_id: col_req(&r, "item_id")?,
-                conversa_id: col_req(&r, "conversa_id")?,
-                motivo: col_req(&r, "motivo")?,
-                estado: col_req(&r, "estado")?,
-                tentativas: col_req(&r, "tentativas")?,
-                max_tentativas: col_req(&r, "max_tentativas")?,
-                ultimo_erro: col_req(&r, "ultimo_erro")?,
-                ultima_tentativa_em: col_req(&r, "ultima_tentativa_em")?,
-            };
-            retomada_por_item.insert(ret.item_id, ret);
+        let item_ids_ret: Vec<i64> = its.iter().map(|it| it.id).collect();
+        for lote in item_ids_ret.chunks(400) {
+            let ph = (0..lote.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_ret = format!("SELECT * FROM retomadas WHERE email = ?1 AND item_id IN ({ph})");
+            let mut q_ret = sqlx::query(&sql_ret).bind(&email);
+            for iid in lote {
+                q_ret = q_ret.bind(*iid);
+            }
+            let ret_rows = q_ret
+                .fetch_all(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao ler retomadas: {e}")))?;
+            for r in ret_rows {
+                let ret = RetomadaDados {
+                    id: col_req(&r, "id")?,
+                    item_id: col_req(&r, "item_id")?,
+                    conversa_id: col_req(&r, "conversa_id")?,
+                    motivo: col_req(&r, "motivo")?,
+                    estado: col_req(&r, "estado")?,
+                    tentativas: col_req(&r, "tentativas")?,
+                    max_tentativas: col_req(&r, "max_tentativas")?,
+                    ultimo_erro: col_req(&r, "ultimo_erro")?,
+                    ultima_tentativa_em: col_req(&r, "ultima_tentativa_em")?,
+                };
+                retomada_por_item.insert(ret.item_id, ret);
+            }
         }
 
         let mut itens_por_conv: HashMap<i64, Vec<ItemDados>> = HashMap::new();

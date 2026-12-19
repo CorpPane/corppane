@@ -283,6 +283,15 @@ pub fn base_guardada(srv: &crate::Srv) -> Option<Semanal20x> {
     )
 }
 
+/// Versão assíncrona de [`base_guardada`] sobre o `SqlitePool`, sem atravessar `PonteSync`
+/// (`block_in_place`).
+pub async fn base_guardada_async(pool: &SqlitePool, config_usd: Option<f64>) -> Option<Semanal20x> {
+    let calibracao: Option<Calibracao> = ler_meta(pool, CHAVE_META_CALIBRACAO)
+        .await
+        .and_then(|v| serde_json::from_str(&v).ok());
+    escolher_base(calibracao.as_ref(), config_usd, crate::util::agora_unix())
+}
+
 /// Base do % do fim de turno: recalibra se a leitura da conta 20x mudou e devolve a base em vigor.
 pub async fn base_semanal_20x(
     pool: &SqlitePool,

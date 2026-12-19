@@ -144,10 +144,9 @@ async fn banco_novo_ja_nasce_aceitando_deepseek() -> Res {
         user_version(&b.pool).await?,
         i64::from(VERSAO_ESQUEMA_NUCLEO)
     );
-    assert_eq!(
-        VERSAO_ESQUEMA_NUCLEO,
-        VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO
-    );
+    const {
+        assert!(VERSAO_ESQUEMA_NUCLEO >= VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO);
+    };
     for t in TABELAS {
         assert!(ddl(&b.pool, t).await?.contains(CHECK_NOVO), "{t}");
     }
@@ -162,7 +161,8 @@ async fn banco_da_115_sobe_para_116_sem_perder_nada() -> Res {
     let tmp = tempfile::tempdir()?;
     let arq = tmp.path().join("nucleo.db");
     let arq = arq.to_str().ok_or("caminho")?;
-    let ate_115 = &MIGRACOES_NUCLEO[..MIGRACOES_NUCLEO.len() - 1];
+    let ate_115 = anteriores(VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO);
+    let ate_116 = anteriores(VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO + 1);
     assert_eq!(
         ate_115.last().map(|m| m.versao),
         Some(VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO - 1)
@@ -170,7 +170,7 @@ async fn banco_da_115_sobe_para_116_sem_perder_nada() -> Res {
 
     // Banco como está em produção: na 115, sem `deepseek`, com linhas de contas e de consumo.
     let antes = {
-        let b = abrir_banco_com_migracoes(arq, 1, ate_115).await?;
+        let b = abrir_banco_com_migracoes(arq, 1, &ate_115).await?;
         assert_eq!(user_version(&b.pool).await?, 115);
         for t in TABELAS {
             assert!(!ddl(&b.pool, t).await?.contains("'deepseek'"), "{t}");
@@ -188,7 +188,7 @@ async fn banco_da_115_sobe_para_116_sem_perder_nada() -> Res {
     };
 
     // Sobe para a 116.
-    let b = abrir_banco_com_migracoes(arq, 1, MIGRACOES_NUCLEO).await?;
+    let b = abrir_banco_com_migracoes(arq, 1, &ate_116).await?;
     assert_eq!(user_version(&b.pool).await?, 116);
     // Nada foi derrubado nem recriado: mesmas tabelas, gatilhos, índices e visões.
     assert_eq!(objetos(&b.pool).await?, antes);
@@ -218,7 +218,7 @@ async fn banco_da_115_sobe_para_116_sem_perder_nada() -> Res {
     b.pool.close().await;
 
     // Reabrir não refaz nada (idempotente) e não muda o esquema.
-    let b = abrir_banco_com_migracoes(arq, 1, MIGRACOES_NUCLEO).await?;
+    let b = abrir_banco_com_migracoes(arq, 1, &ate_116).await?;
     assert_eq!(user_version(&b.pool).await?, 116);
     assert_eq!(objetos(&b.pool).await?, antes);
     integro(&b.pool).await
@@ -231,8 +231,8 @@ async fn tabela_com_check_diferente_recusa_a_migracao() -> Res {
     let tmp = tempfile::tempdir()?;
     let arq = tmp.path().join("nucleo.db");
     let arq = arq.to_str().ok_or("caminho")?;
-    let ate_115 = &MIGRACOES_NUCLEO[..MIGRACOES_NUCLEO.len() - 1];
-    let b = abrir_banco_com_migracoes(arq, 1, ate_115).await?;
+    let ate_115 = anteriores(VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO);
+    let b = abrir_banco_com_migracoes(arq, 1, &ate_115).await?;
     b.pool.close().await;
 
     // Um CHECK de outra forma na tabela de regras (esquema que a 050 nunca criou).

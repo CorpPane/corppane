@@ -453,7 +453,22 @@ pub const SQL_EVENTOS_AUDITORIA_MEDICAO_USO: &str = include_str!(concat!(
     arquivo_migracao_auditoria_medicao_uso_eventos!()
 ));
 
-pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS;
+// Índice composto em `registro(email, acao, em)` para `GET /api/orq/estado` (`aviso-concluida`).
+macro_rules! arquivo_migracao_indices_registro_eventos {
+    () => {
+        "015-indices-registro-estado.sql"
+    };
+}
+/// Versão (`user_version`) com índice `idx_registro_email_acao_em` em `eventos.db`.
+pub const VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS: u32 = 15;
+pub const NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS: &str =
+    arquivo_migracao_indices_registro_eventos!();
+pub const SQL_EVENTOS_INDICES_REGISTRO: &str = include_str!(concat!(
+    "../migracoes/eventos/",
+    arquivo_migracao_indices_registro_eventos!()
+));
+
+pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS;
 
 // Cofre: modelo do item (`tipo`, `uso`, `alvos_json`, `area_id` em `chaves_cofre`) e concessões de
 // uso por pessoa ou agente (`cofre_concessoes`), M-a de `docs/cofre-e-modo-codigo.md`. Números do
@@ -938,7 +953,22 @@ pub const SQL_NUCLEO_AGENTES_DEEPSEEK: &str = include_str!(concat!(
     arquivo_migracao_agentes_deepseek_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO;
+// Índices aditivos para `GET /api/orq/estado` (`conversas.mae_id`, `itens`, `entregas`).
+macro_rules! arquivo_migracao_indices_orq_estado_nucleo {
+    () => {
+        "117-indices-orq-estado.sql"
+    };
+}
+/// Versão (`user_version`) com índices aditivos de `GET /api/orq/estado` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO: u32 = 117;
+pub const NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO: &str =
+    arquivo_migracao_indices_orq_estado_nucleo!();
+pub const SQL_NUCLEO_INDICES_ORQ_ESTADO: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_indices_orq_estado_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -999,6 +1029,8 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_COFRES_PROVEDORES_NUCLEO,
     NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
     NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
+    NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
+    NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1276,6 +1308,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         nome: NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
         sql: SQL_NUCLEO_AGENTES_DEEPSEEK,
     },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
+        nome: NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
+        sql: SQL_NUCLEO_INDICES_ORQ_ESTADO,
+    },
 ];
 
 pub const MIGRACOES_EVENTOS: &[MigracaoSql<'static>] = &[
@@ -1343,6 +1380,11 @@ pub const MIGRACOES_EVENTOS: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
         nome: NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS,
         sql: SQL_EVENTOS_AUDITORIA_MEDICAO_USO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS,
+        nome: NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
+        sql: SQL_EVENTOS_INDICES_REGISTRO,
     },
 ];
 
@@ -1662,6 +1704,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         nome: "agentes_contas",
         trecho: Some("'deepseek'"),
     },
+    // Índices aditivos de `GET /api/orq/estado` (117).
+    sentinela(
+        VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
+        "index",
+        "idx_conversas_mae_id",
+    ),
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.
@@ -1728,6 +1776,12 @@ pub const SENTINELAS_EVENTOS: &[SentinelaMigracao] = &[
         nome: "agentes_contas_auditoria",
         trecho: Some("'medicao_uso'"),
     },
+    // Índice composto `idx_registro_email_acao_em` em `registro` (015).
+    sentinela(
+        VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS,
+        "index",
+        "idx_registro_email_acao_em",
+    ),
 ];
 
 pub const MIGRACOES_BUSCA: &[MigracaoSql<'static>] = &[MigracaoSql {

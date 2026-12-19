@@ -714,6 +714,18 @@ async fn gravar_valor_conn(
             .execute(&mut *conn)
             .await
             .map_err(erro)?;
+            let sessao_mae = extrair_texto_json(v_val, "sessao_mae");
+            if !sessao_mae.is_empty() && sessao_mae != k {
+                sqlx::query(
+                    "INSERT INTO servico_sessoes_filhas (mae_sessao, filha_sessao) VALUES (?1, ?2) \
+                     ON CONFLICT(mae_sessao, filha_sessao) DO NOTHING",
+                )
+                .bind(&sessao_mae)
+                .bind(k)
+                .execute(&mut *conn)
+                .await
+                .map_err(erro)?;
+            }
         }
         Tab::Permissoes => {
             let (s, p) = parse_chave_permissao(k);

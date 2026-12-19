@@ -535,35 +535,69 @@ async fn get_estado(
     // R2 M-1: a casca sempre decide a área (sem `?area=`, a ativa), com 403 para quem não
     // tem nenhuma, e o domínio usa essa mesma área em vez de derivar pelo `usuario`.
     let area = resolver_area_orq(&st, &ch, q.get("area").map(String::as_str), false).await?;
-    let area_id = area.id.clone();
-    let agora = agora_ms();
-    let (roteador_ligado, roteador_motivo) = st.nucleo.estado_roteador_info(agora);
-    let op = OpcoesEstado {
-        area_pedida: Some(area.id),
-        aba: q.get("aba").cloned().unwrap_or_default(),
-        busca: q.get("busca").cloned(),
-        envios_subida: HashMap::new(),
-        area_autorizada: true,
-        roteador_ligado,
-        roteador_motivo,
+    let area_id = area.id;
+    let aba = q.get("aba").cloned().unwrap_or_default();
+    let busca = q.get("busca").cloned();
+    let chave = crate::nucleo::estado::ChaveEstadoOrq {
+        pessoa_casca: ch.pessoa_casca.clone(),
+        email: ch.email.clone(),
+        area_id: area_id.clone(),
+        aba: aba.clone(),
+        busca: busca.clone(),
     };
-    let regras = st.nucleo.regras_vivas().await.map_err(recusa_para_erro)?;
-    let est = regras
-        .estado(&ch.como_pessoa_agenda(), &op, agora)
+
+    let srv = std::sync::Arc::clone(&st.srv);
+    let nucleo = std::sync::Arc::clone(&st.nucleo);
+    let pessoa_agenda = ch.como_pessoa_agenda();
+    let pessoa_casca = ch.pessoa_casca;
+    let email = ch.email;
+
+    let bytes = st
+        .nucleo
+        .coalescer_estado_orq(chave, move || async move {
+            let agora = agora_ms();
+            let (roteador_ligado, roteador_motivo) = nucleo.estado_roteador_info(agora);
+            let op = OpcoesEstado {
+                area_pedida: Some(area_id.clone()),
+                aba,
+                busca,
+                envios_subida: HashMap::new(),
+                area_autorizada: true,
+                roteador_ligado,
+                roteador_motivo,
+            };
+            let regras = nucleo.regras_vivas().await.map_err(recusa_para_erro)?;
+            let est = regras
+                .estado(&pessoa_agenda, &op, agora)
+                .await
+                .map_err(recusa_para_erro)?;
+            let mut val = serde_json::to_value(&est)
+                .map_err(|e| ErroApi::interno(&format!("serializar estado orq: {e}")))?;
+            crate::gasto::enriquecer_estado_orq_json(
+                &srv,
+                nucleo.pool_nucleo(),
+                &pessoa_casca,
+                &email,
+                &area_id,
+                &mut val,
+            )
+            .await;
+            let raw = serde_json::to_vec(&val)
+                .map_err(|e| ErroApi::interno(&format!("codificar estado orq: {e}")))?;
+            Ok(Bytes::from(raw))
+        })
         .await
-        .map_err(recusa_para_erro)?;
-    let mut val = serde_json::to_value(&est)
-        .map_err(|e| ErroApi::interno(&format!("serializar estado orq: {e}")))?;
-    crate::gasto::enriquecer_estado_orq_json(
-        &st.srv,
-        st.nucleo.pool_nucleo(),
-        &ch.pessoa_casca,
-        &ch.email,
-        &area_id,
-        &mut val,
+        .map_err(ErroApi::from)?;
+
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
     )
-    .await;
-    ok_json(val)
+        .into_response())
 }
 
 async fn get_por_ti_resumo(

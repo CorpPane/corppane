@@ -652,6 +652,57 @@ impl FonteRegras {
 }
 
 /// Conjunto completo de serviços de domínio do Orquestrador N2 ligados à casca `axum`.
+/// Chave de coalescing (`singleflight`) para `GET /api/orq/estado`.
+/// Sempre isolada por identidade autenticada, área já autorizada e filtros da consulta.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChaveEstadoOrq {
+    pub pessoa_casca: String,
+    pub email: String,
+    pub area_id: String,
+    pub aba: String,
+    pub busca: Option<String>,
+}
+
+/// Erro compartilhável entre requisições coalescidas em voo em `GET /api/orq/estado`.
+#[derive(Debug, Clone)]
+pub struct ErroEstadoOrqVoo {
+    pub status: u16,
+    pub codigo: String,
+    pub mensagem: String,
+    pub pode_repetir: bool,
+}
+
+impl From<crate::api::ErroApi> for ErroEstadoOrqVoo {
+    fn from(e: crate::api::ErroApi) -> Self {
+        Self {
+            status: e.status,
+            codigo: e.codigo,
+            mensagem: e.mensagem,
+            pode_repetir: e.pode_repetir,
+        }
+    }
+}
+
+impl From<ErroEstadoOrqVoo> for crate::api::ErroApi {
+    fn from(e: ErroEstadoOrqVoo) -> Self {
+        crate::api::ErroApi {
+            status: e.status,
+            codigo: e.codigo,
+            mensagem: e.mensagem,
+            pode_repetir: e.pode_repetir,
+            regra: None,
+            detalhes: None,
+        }
+    }
+}
+
+pub type ResultadoEstadoOrqVoo = Result<axum::body::Bytes, ErroEstadoOrqVoo>;
+
+struct VooEstadoOrq {
+    id: u64,
+    rx: tokio::sync::watch::Receiver<Option<ResultadoEstadoOrqVoo>>,
+}
+
 pub struct NucleoDominio {
     pub pasta_dados: PathBuf,
     pub pasta_agente: PathBuf,
@@ -743,6 +794,9 @@ pub struct NucleoDominio {
     pub(crate) lotes_abertura_pendente:
         Mutex<HashMap<i64, crate::nucleo::passo::AberturaLotePendente>>,
     rodizio_roteador: AtomicU64,
+    estado_orq_em_voo: Arc<Mutex<HashMap<ChaveEstadoOrq, VooEstadoOrq>>>,
+    estado_orq_voo_seq: AtomicU64,
+    estado_orq_execucoes: AtomicU64,
     orcamento_roteamento_ms: AtomicU64,
     max_paralelo_roteamento: AtomicUsize,
 }
@@ -1790,6 +1844,9 @@ impl NucleoDominio {
             adiamento_pendente: Mutex::new(HashMap::new()),
             lotes_abertura_pendente: Mutex::new(HashMap::new()),
             rodizio_roteador: AtomicU64::new(0),
+            estado_orq_em_voo: Arc::new(Mutex::new(HashMap::new())),
+            estado_orq_voo_seq: AtomicU64::new(0),
+            estado_orq_execucoes: AtomicU64::new(0),
             orcamento_roteamento_ms: AtomicU64::new(ORCAMENTO_ROTEAMENTO_CAIXA_MS),
             max_paralelo_roteamento: AtomicUsize::new(MAX_ROTEAMENTO_PARALELO_CAIXA),
         }))
@@ -2068,6 +2125,94 @@ impl NucleoDominio {
     /// Instancia um `ServicoRegras` leve usando a tabela viva `areas` do banco (O(1): pools são `Arc`).
     pub async fn regras_vivas(&self) -> Result<ServicoRegras, Recusa> {
         self.fonte_regras.regras_vivas().await
+    }
+
+    /// Total de execuções efetivas do cálculo de `GET /api/orq/estado` (observabilidade e testes
+    /// de coalescing).
+    pub fn total_execucoes_estado_orq(&self) -> u64 {
+        self.estado_orq_execucoes.load(Ordering::Relaxed)
+    }
+
+    /// Coalesceia chamadas simultâneas idênticas de `GET /api/orq/estado` em uma única execução.
+    ///
+    /// A autenticação e autorização da área já foram verificadas individualmente antes desta
+    /// chamada. A chave sai do mapa **antes** de notificar os aguardantes, garantindo zero cache
+    /// obsoleto após a resposta. O cálculo roda em tarefa destacada para que o cancelamento de um
+    /// cliente não aborte os demais aguardando a mesma chave.
+    pub async fn coalescer_estado_orq<F, Fut>(
+        &self,
+        chave: ChaveEstadoOrq,
+        calcular: F,
+    ) -> ResultadoEstadoOrqVoo
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ResultadoEstadoOrqVoo> + Send + 'static,
+    {
+        let mut rx = {
+            let mut mapa = self
+                .estado_orq_em_voo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(voo) = mapa.get(&chave) {
+                voo.rx.clone()
+            } else {
+                let id = self.estado_orq_voo_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                mapa.insert(chave.clone(), VooEstadoOrq { id, rx: rx.clone() });
+                let mapa_limpar = Arc::clone(&self.estado_orq_em_voo);
+                let chave_limpar = chave;
+                self.estado_orq_execucoes.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    struct GuardaLimpeza {
+                        mapa: Arc<Mutex<HashMap<ChaveEstadoOrq, VooEstadoOrq>>>,
+                        chave: ChaveEstadoOrq,
+                        id: u64,
+                        limpo: bool,
+                    }
+                    impl GuardaLimpeza {
+                        fn limpar(&mut self) {
+                            if self.limpo {
+                                return;
+                            }
+                            self.limpo = true;
+                            let mut m = self.mapa.lock().unwrap_or_else(|e| e.into_inner());
+                            if m.get(&self.chave).is_some_and(|v| v.id == self.id) {
+                                m.remove(&self.chave);
+                            }
+                        }
+                    }
+                    impl Drop for GuardaLimpeza {
+                        fn drop(&mut self) {
+                            self.limpar();
+                        }
+                    }
+                    let mut guarda = GuardaLimpeza {
+                        mapa: mapa_limpar,
+                        chave: chave_limpar,
+                        id,
+                        limpo: false,
+                    };
+                    let res = calcular().await;
+                    guarda.limpar();
+                    let _ = tx.send(Some(res));
+                });
+                rx
+            }
+        };
+
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+            if rx.changed().await.is_err() {
+                return Err(ErroEstadoOrqVoo {
+                    status: 503,
+                    codigo: "servidor.interno".to_owned(),
+                    mensagem: "Falha interna do servidor.".to_owned(),
+                    pode_repetir: true,
+                });
+            }
+        }
     }
 
     /// Conecta o canal de avisos SSE do `Srv` ao domínio N2 (filtrado por `Publico::Pessoa`).

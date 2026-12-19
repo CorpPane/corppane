@@ -1565,6 +1565,148 @@ struct ItemRow {
     conversa_id: Option<i64>,
 }
 
+const MAX_PROFUNDIDADE_CONVERSA_GASTO: i64 = 32;
+const TAMANHO_LOTE_SQL_GASTO: usize = 400;
+
+async fn carregar_nos_permitidos(
+    pool: &SqlitePool,
+    pessoa_casca: &str,
+    no_ids: &BTreeSet<String>,
+) -> HashMap<String, bool> {
+    let mut nos_ok = HashMap::with_capacity(no_ids.len());
+    if no_ids.is_empty() {
+        return nos_ok;
+    }
+    let lista: Vec<&str> = no_ids.iter().map(String::as_str).collect();
+    for lote in lista.chunks(TAMANHO_LOTE_SQL_GASTO) {
+        let ph = (0..lote.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT no_id, dados_json FROM servico_nos WHERE no_id IN ({ph})");
+        let mut q = sqlx::query(&sql);
+        for nid in lote {
+            q = q.bind(*nid);
+        }
+        if let Ok(rows) = q.fetch_all(pool).await {
+            for r in rows {
+                let Ok(nid) = r.try_get::<String, _>("no_id") else {
+                    continue;
+                };
+                let Ok(raw) = r.try_get::<String, _>("dados_json") else {
+                    continue;
+                };
+                let ok = serde_json::from_str::<No>(&raw).ok().is_some_and(|n| {
+                    n.dono == pessoa_casca || n.autorizados.iter().any(|p| p == pessoa_casca)
+                });
+                nos_ok.insert(nid, ok);
+            }
+        }
+    }
+    nos_ok
+}
+
+fn sessao_visivel_na_area(
+    srv: &Srv,
+    pessoa_casca: &str,
+    area_id: &str,
+    s: &Value,
+    nos_ok: &HashMap<String, bool>,
+) -> bool {
+    if s["dono_sessao"].as_str() != Some(pessoa_casca) {
+        return false;
+    }
+    let no_ok = s["no"]
+        .as_str()
+        .is_some_and(|n| nos_ok.get(n).copied().unwrap_or(false));
+    if !no_ok {
+        return false;
+    }
+    let area_s = srv
+        .nucleo()
+        .map(|n| n.areas_srv.area_da_sessao_sync(s))
+        .or_else(|| s.get("area").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    if let Some(n) = srv.nucleo()
+        && !n.areas_srv.eh_membro_sync(pessoa_casca, &area_s)
+    {
+        return false;
+    }
+    if !area_id.is_empty() && !area_s.is_empty() && area_s != area_id {
+        return false;
+    }
+    true
+}
+
+fn precisa_recomputar_com_tabela(s: &Value, st: &EstadoGastoSessao) -> bool {
+    st.acum.turnos_sem_preco > 0
+        || (s.get(CAMPO_GASTO_ESTADO).is_none()
+            && !st.acum.tem_dados()
+            && s.get("ultimo_turno_fim").is_some_and(Value::is_object))
+}
+
+async fn finalizar_sessoes_carregadas(
+    srv: &Srv,
+    pool: &SqlitePool,
+    pessoa_casca: &str,
+    area_id: &str,
+    brutas: Vec<(String, String, Value)>,
+) -> (
+    HashMap<String, Value>,
+    HashMap<String, EstadoGastoSessao>,
+    HashMap<String, Vec<String>>,
+) {
+    let mut no_ids = BTreeSet::new();
+    for (_, nid, s) in &brutas {
+        if !nid.is_empty() {
+            no_ids.insert(nid.clone());
+        } else if let Some(n) = s.get("no").and_then(Value::as_str)
+            && !n.is_empty()
+        {
+            no_ids.insert(n.to_owned());
+        }
+    }
+    let nos_ok = carregar_nos_permitidos(pool, pessoa_casca, &no_ids).await;
+
+    let mut sessoes = HashMap::new();
+    let mut estados = HashMap::new();
+    let mut filhas_sessao: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pendentes_recomp: Vec<String> = Vec::new();
+
+    for (sid, _, s) in brutas {
+        if !sessao_visivel_na_area(srv, pessoa_casca, area_id, &s, &nos_ok) {
+            continue;
+        }
+        if let Some(mae) = s.get("sessao_mae").and_then(Value::as_str)
+            && !mae.is_empty()
+            && mae != sid
+        {
+            let ent = filhas_sessao.entry(mae.to_owned()).or_default();
+            if !ent.iter().any(|x| x == &sid) {
+                ent.push(sid.clone());
+            }
+        }
+        let st = ler_estado(&s);
+        if precisa_recomputar_com_tabela(&s, &st) {
+            pendentes_recomp.push(sid.clone());
+        }
+        sessoes.insert(sid.clone(), s);
+        estados.insert(sid, st);
+    }
+
+    if !pendentes_recomp.is_empty() {
+        let tabela = TabelaPrecos::carregar_do_banco(pool).await;
+        for sid in pendentes_recomp {
+            if let Some(s) = sessoes.get(&sid) {
+                let st = recomputar_com_tabela(s, &tabela);
+                estados.insert(sid, st);
+            }
+        }
+    }
+
+    (sessoes, estados, filhas_sessao)
+}
+
 struct IndiceOrqArea {
     sessoes: HashMap<String, Value>,
     estados: HashMap<String, EstadoGastoSessao>,
@@ -1583,38 +1725,30 @@ impl IndiceOrqArea {
         email: &str,
         area_id: &str,
     ) -> Self {
-        let tabela = TabelaPrecos::carregar_do_banco(pool).await;
-        let mut nos_cache = HashMap::new();
-        let mut sessoes = HashMap::new();
-        let mut estados = HashMap::new();
-        let mut filhas_sessao: HashMap<String, Vec<String>> = HashMap::new();
-
-        if let Ok(lista) = srv.banco.listar::<Value>(SESSOES) {
-            for (sid, s) in lista {
-                if !sessao_visivel_para(srv, pessoa_casca, &s, &mut nos_cache) {
+        let mut brutas = Vec::new();
+        if let Ok(rows) = sqlx::query(
+            "SELECT sessao_id, no_id, dados_json FROM servico_sessoes \
+             WHERE dono_sessao = ?1 ORDER BY sessao_id",
+        )
+        .bind(pessoa_casca)
+        .fetch_all(pool)
+        .await
+        {
+            for r in rows {
+                let Ok(sid) = r.try_get::<String, _>("sessao_id") else {
                     continue;
-                }
-                let area_s = srv
-                    .nucleo()
-                    .map(|n| n.areas_srv.area_da_sessao_sync(&s))
-                    .or_else(|| s.get("area").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_default();
-                if !area_id.is_empty() && !area_s.is_empty() && area_s != area_id {
+                };
+                let no_id: String = r.try_get("no_id").unwrap_or_default();
+                let Ok(raw) = r.try_get::<String, _>("dados_json") else {
                     continue;
+                };
+                if let Ok(s) = serde_json::from_str::<Value>(&raw) {
+                    brutas.push((sid, no_id, s));
                 }
-                if let Some(mae) = s.get("sessao_mae").and_then(Value::as_str)
-                    && !mae.is_empty()
-                {
-                    filhas_sessao
-                        .entry(mae.to_owned())
-                        .or_default()
-                        .push(sid.clone());
-                }
-                let st = recomputar_com_tabela(&s, &tabela);
-                sessoes.insert(sid.clone(), s);
-                estados.insert(sid, st);
             }
         }
+        let (sessoes, estados, filhas_sessao) =
+            finalizar_sessoes_carregadas(srv, pool, pessoa_casca, area_id, brutas).await;
 
         let mut conversas = HashMap::new();
         let mut filhas_conversa: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -1694,7 +1828,212 @@ impl IndiceOrqArea {
             conversas,
             filhas_conversa,
             itens,
-            semanal_20x: crate::gasto_semanal::base_guardada(srv),
+            semanal_20x: crate::gasto_semanal::base_guardada_async(
+                pool,
+                srv.cfg.gasto.semanal_20x_usd,
+            )
+            .await,
+        }
+    }
+
+    /// Versão enxuta para `GET /api/orq/estado`: carrega apenas as conversas realmente presentes
+    /// na resposta (e suas sub-conversas via `mae_id`) e as sessões ligadas a elas (e descendentes
+    /// via `servico_sessoes_filhas`), sem ler `itens` nem varrer todas as conversas/sessões.
+    async fn carregar_para_conversas(
+        srv: &Srv,
+        pool: &SqlitePool,
+        pessoa_casca: &str,
+        email: &str,
+        area_id: &str,
+        cids_raiz: &[i64],
+    ) -> Self {
+        let mut conversas = HashMap::new();
+        let mut filhas_conversa: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut sids_raiz: BTreeSet<String> = BTreeSet::new();
+
+        for lote in cids_raiz.chunks(TAMANHO_LOTE_SQL_GASTO) {
+            let ph = (0..lote.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH RECURSIVE conv_arvore(id, sessao, sessoes_antes, mae_id, prof) AS ( \
+                   SELECT id, sessao, sessoes_antes, mae_id, 0 \
+                   FROM conversas \
+                   WHERE email = ?1 AND (area_trabalho = ?2 OR area_trabalho = '') AND id IN ({ph}) \
+                   UNION \
+                   SELECT c.id, c.sessao, c.sessoes_antes, c.mae_id, a.prof + 1 \
+                   FROM conversas c \
+                   JOIN conv_arvore a ON c.mae_id = a.id \
+                   WHERE a.prof < {MAX_PROFUNDIDADE_CONVERSA_GASTO} \
+                     AND c.email = ?1 AND (c.area_trabalho = ?2 OR c.area_trabalho = '') \
+                 ) \
+                 SELECT DISTINCT id, sessao, sessoes_antes, mae_id FROM conv_arvore"
+            );
+            let mut q = sqlx::query(&sql).bind(email).bind(area_id);
+            for cid in lote {
+                q = q.bind(*cid);
+            }
+            if let Ok(rows) = q.fetch_all(pool).await {
+                for r in rows {
+                    let id: i64 = r.try_get("id").unwrap_or(0);
+                    if id <= 0 || conversas.contains_key(&id) {
+                        continue;
+                    }
+                    let sessao: Option<String> = r
+                        .try_get::<Option<String>, _>("sessao")
+                        .ok()
+                        .flatten()
+                        .filter(|x| !x.trim().is_empty());
+                    let antes_str: String = r.try_get("sessoes_antes").unwrap_or_default();
+                    let sessoes_antes: Vec<String> =
+                        serde_json::from_str::<Vec<String>>(&antes_str).unwrap_or_default();
+                    let mae_id: Option<i64> = r.try_get::<Option<i64>, _>("mae_id").ok().flatten();
+                    if let Some(m) = mae_id
+                        && m > 0
+                    {
+                        let ent = filhas_conversa.entry(m).or_default();
+                        if !ent.contains(&id) {
+                            ent.push(id);
+                        }
+                    }
+                    if let Some(ref sid) = sessao {
+                        sids_raiz.insert(sid.clone());
+                    }
+                    for s_ant in &sessoes_antes {
+                        let s_trim = s_ant.trim();
+                        if !s_trim.is_empty() {
+                            sids_raiz.insert(s_trim.to_owned());
+                        }
+                    }
+                    conversas.insert(
+                        id,
+                        ConversaRow {
+                            sessao,
+                            sessoes_antes,
+                        },
+                    );
+                }
+            }
+        }
+
+        if sids_raiz.is_empty() {
+            return Self {
+                sessoes: HashMap::new(),
+                estados: HashMap::new(),
+                filhas_sessao: HashMap::new(),
+                conversas,
+                filhas_conversa,
+                itens: HashMap::new(),
+                semanal_20x: None,
+            };
+        }
+
+        let sids_vec: Vec<String> = sids_raiz.into_iter().collect();
+        let mut vistas_sid: HashSet<String> = HashSet::new();
+        let mut brutas: Vec<(String, String, Value)> = Vec::new();
+        let mut arestas_filhas: Vec<(String, String)> = Vec::new();
+        let max_prof = i64::from(MAX_PROFUNDIDADE);
+
+        for lote in sids_vec.chunks(TAMANHO_LOTE_SQL_GASTO) {
+            let ph = (0..lote.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_ses = format!(
+                "WITH RECURSIVE ses_arvore(sid, prof) AS ( \
+                   SELECT sessao_id, 0 FROM servico_sessoes \
+                   WHERE dono_sessao = ?1 AND sessao_id IN ({ph}) \
+                   UNION \
+                   SELECT f.filha_sessao, a.prof + 1 \
+                   FROM servico_sessoes_filhas f \
+                   JOIN ses_arvore a ON f.mae_sessao = a.sid \
+                   WHERE a.prof < {max_prof} \
+                 ) \
+                 SELECT DISTINCT s.sessao_id, s.no_id, s.dados_json \
+                 FROM servico_sessoes s \
+                 JOIN ses_arvore a ON s.sessao_id = a.sid \
+                 WHERE s.dono_sessao = ?1"
+            );
+            let mut q = sqlx::query(&sql_ses).bind(pessoa_casca);
+            for sid in lote {
+                q = q.bind(sid);
+            }
+            if let Ok(rows) = q.fetch_all(pool).await {
+                for r in rows {
+                    let Ok(sid) = r.try_get::<String, _>("sessao_id") else {
+                        continue;
+                    };
+                    if !vistas_sid.insert(sid.clone()) {
+                        continue;
+                    }
+                    let no_id: String = r.try_get("no_id").unwrap_or_default();
+                    let Ok(raw) = r.try_get::<String, _>("dados_json") else {
+                        continue;
+                    };
+                    if let Ok(s) = serde_json::from_str::<Value>(&raw) {
+                        brutas.push((sid, no_id, s));
+                    }
+                }
+            }
+        }
+
+        if !vistas_sid.is_empty() {
+            let carregadas: Vec<String> = vistas_sid.iter().cloned().collect();
+            for lote in carregadas.chunks(TAMANHO_LOTE_SQL_GASTO) {
+                let ph = (0..lote.len())
+                    .map(|i| format!("?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql_f = format!(
+                    "SELECT mae_sessao, filha_sessao FROM servico_sessoes_filhas \
+                     WHERE mae_sessao IN ({ph})"
+                );
+                let mut q = sqlx::query(&sql_f);
+                for sid in lote {
+                    q = q.bind(sid);
+                }
+                if let Ok(rows) = q.fetch_all(pool).await {
+                    for r in rows {
+                        if let (Ok(m), Ok(f)) = (
+                            r.try_get::<String, _>("mae_sessao"),
+                            r.try_get::<String, _>("filha_sessao"),
+                        ) && !m.is_empty()
+                            && !f.is_empty()
+                            && m != f
+                        {
+                            arestas_filhas.push((m, f));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (sessoes, estados, mut filhas_sessao) =
+            finalizar_sessoes_carregadas(srv, pool, pessoa_casca, area_id, brutas).await;
+        for (m, f) in arestas_filhas {
+            if sessoes.contains_key(&f) {
+                let ent = filhas_sessao.entry(m).or_default();
+                if !ent.iter().any(|x| x == &f) {
+                    ent.push(f);
+                }
+            }
+        }
+
+        let semanal_20x = if sessoes.is_empty() {
+            None
+        } else {
+            crate::gasto_semanal::base_guardada_async(pool, srv.cfg.gasto.semanal_20x_usd).await
+        };
+
+        Self {
+            sessoes,
+            estados,
+            filhas_sessao,
+            conversas,
+            filhas_conversa,
+            itens: HashMap::new(),
+            semanal_20x,
         }
     }
 
@@ -2188,7 +2527,45 @@ pub async fn enriquecer_estado_orq_json(
     area_id: &str,
     val: &mut Value,
 ) {
-    let idx = IndiceOrqArea::carregar(srv, pool, pessoa_casca, email, area_id).await;
+    let mut cids = BTreeSet::new();
+    for chave in [
+        "conversas",
+        "andamento",
+        "esperando",
+        "concluidas",
+        "paradas",
+    ] {
+        if let Some(arr) = val.get(chave).and_then(Value::as_array) {
+            for c in arr {
+                let cid = c.get("id").and_then(Value::as_i64).unwrap_or(0);
+                if cid > 0 {
+                    cids.insert(cid);
+                }
+            }
+        }
+    }
+    for chave in ["itens", "fila"] {
+        if let Some(arr) = val.get(chave).and_then(Value::as_array) {
+            for it in arr {
+                let cid = it
+                    .get("conversa_id")
+                    .or_else(|| it.get("conversaId"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if cid > 0 {
+                    cids.insert(cid);
+                }
+            }
+        }
+    }
+    if cids.is_empty() {
+        return;
+    }
+
+    let cids_vec: Vec<i64> = cids.into_iter().collect();
+    let idx =
+        IndiceOrqArea::carregar_para_conversas(srv, pool, pessoa_casca, email, area_id, &cids_vec)
+            .await;
     if idx.sessoes.is_empty() {
         return;
     }

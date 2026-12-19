@@ -793,3 +793,240 @@ async fn t02_gasto_por_tarefa_orq_multi_fontes_e_anti_idor() -> Res<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write() -> Res<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    let amb = subir_ambiente().await?;
+    let pool = amb.nucleo.pool_nucleo();
+    let pool_ev = amb.nucleo.pool_eventos();
+    let agora = servico::nucleo::agora_ms();
+
+    // 1) Coalescing determinístico (`coalescer_estado_orq`): 20 chamadas simultâneas na mesma chave
+    //    executam o cálculo exatamente 1 vez; cancelamento do líder não derruba seguidores;
+    //    chaves diferentes isolam; chamada posterior lê fresco (sem cache obsoleto).
+    let execucoes = Arc::new(AtomicUsize::new(0));
+    let barreira_inicio = Arc::new(Barrier::new(2));
+    let barreira_liberar = Arc::new(Barrier::new(2));
+    let chave_a = servico::nucleo::estado::ChaveEstadoOrq {
+        pessoa_casca: "ana@exemplo.com".to_owned(),
+        email: "ana@exemplo.com".to_owned(),
+        area_id: "trabalho".to_owned(),
+        aba: String::new(),
+        busca: None,
+    };
+    let chave_b = servico::nucleo::estado::ChaveEstadoOrq {
+        pessoa_casca: "bob@exemplo.com".to_owned(),
+        email: "bob@exemplo.com".to_owned(),
+        area_id: "trabalho".to_owned(),
+        aba: String::new(),
+        busca: None,
+    };
+
+    let lider = {
+        let n = Arc::clone(&amb.nucleo);
+        let c = chave_a.clone();
+        let ex = Arc::clone(&execucoes);
+        let bi = Arc::clone(&barreira_inicio);
+        let bl = Arc::clone(&barreira_liberar);
+        tokio::spawn(async move {
+            n.coalescer_estado_orq(c, move || async move {
+                ex.fetch_add(1, Ordering::SeqCst);
+                bi.wait().await;
+                bl.wait().await;
+                Ok(axum::body::Bytes::from_static(br#"{"ok":true,"rodada":1}"#))
+            })
+            .await
+        })
+    };
+    barreira_inicio.wait().await;
+
+    let mut seguidores = Vec::new();
+    for _ in 0..19 {
+        let n = Arc::clone(&amb.nucleo);
+        let c = chave_a.clone();
+        let ex = Arc::clone(&execucoes);
+        seguidores.push(tokio::spawn(async move {
+            n.coalescer_estado_orq(c, move || async move {
+                ex.fetch_add(1, Ordering::SeqCst);
+                Ok(axum::body::Bytes::from_static(br#"{"nao":"deveria"}"#))
+            })
+            .await
+        }));
+    }
+    // Chave diferente (Bob) não se mistura com Ana e completa imediatamente.
+    let res_bob = amb
+        .nucleo
+        .coalescer_estado_orq(chave_b, || async {
+            Ok(axum::body::Bytes::from_static(br#"{"dono":"bob"}"#))
+        })
+        .await
+        .map_err(|e| e.mensagem)?;
+    assert_eq!(res_bob.as_ref(), br#"{"dono":"bob"}"#);
+
+    // Dá chance aos 19 seguidores se inscreverem no watch e então aborta o líder!
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    lider.abort();
+    barreira_liberar.wait().await;
+
+    for h in seguidores {
+        let r = h.await?.map_err(|e| e.mensagem)?;
+        assert_eq!(r.as_ref(), br#"{"ok":true,"rodada":1}"#);
+    }
+    assert_eq!(
+        execucoes.load(Ordering::SeqCst),
+        1,
+        "20 chamadas simultâneas da mesma chave devem executar o cálculo apenas 1 vez"
+    );
+
+    // Chamada subsequente após o término executa novamente (sem cache stale).
+    let r2 = amb
+        .nucleo
+        .coalescer_estado_orq(chave_a, || async {
+            Ok(axum::body::Bytes::from_static(br#"{"ok":true,"rodada":2}"#))
+        })
+        .await
+        .map_err(|e| e.mensagem)?;
+    assert_eq!(r2.as_ref(), br#"{"ok":true,"rodada":2}"#);
+
+    // 2) Enriquecimento enxuto em `GET /api/orq/estado` com sub-conversa (`mae_id`),
+    //    `sessoes_antes`, sessão filha (`servico_sessoes_filhas`) e ruído de itens/registro.
+    for (sid, mae, custo, tok, turno) in [
+        ("s-raiz", None, "0.10", 1500u64, "t1"),
+        ("s-filha-ses", Some("s-raiz"), "0.20", 2500u64, "t2"),
+        ("s-antes", None, "0.30", 3500u64, "t3"),
+        ("s-subconv", None, "0.40", 4500u64, "t4"),
+    ] {
+        let voo = voo_teste("ana@exemplo.com", mae, None, None);
+        aplicar_eventos(
+            &amb.srv,
+            "no-ana",
+            Some(&voo),
+            &[
+                json!({
+                    "sessao": sid, "nome": "sessao.aberta",
+                    "dados": { "agente": "claude", "modelo": "claude-sonnet-4-6", "pasta": amb.pasta_trabalho, "perfil": "p1", "modo": { "classe": "pergunta_sempre" } }
+                }),
+                json!({ "sessao": sid, "nome": "uso", "dados": { "custo": { "valor": custo, "moeda": "USD" } } }),
+                json!({ "sessao": sid, "nome": "turno.fim", "dados": { "turno": turno, "motivo": "fim", "tokens": { "entrada": tok - 500, "saida": 500, "total": tok } } }),
+            ],
+        )?;
+    }
+
+    sqlx::query(
+        "INSERT INTO conversas (id, email, titulo, area_trabalho, cwd, agente, situacao, sessao, sessoes_antes, mae_id, criado_em, atualizado_em) \
+         VALUES (701, 'ana@exemplo.com', 'Conv Principal', 'trabalho', ?1, 'claude', 'trabalhando', 's-raiz', '[\"s-antes\"]', NULL, ?2, ?2), \
+                (702, 'ana@exemplo.com', 'Subconversa', 'trabalho', ?1, 'claude', 'concluida', 's-subconv', '[]', 701, ?3, ?3)",
+    )
+    .bind(&amb.pasta_trabalho)
+    .bind(agora)
+    .bind(agora - 1_000)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO itens (id, email, origem, texto, estado, destino, conversa_id, area, motivo, criado_em, area_trabalho) \
+         VALUES (901, 'ana@exemplo.com', 'manual', 'Pedido principal', 'em_andamento', 'nova', 701, 'dev', '', ?1, 'trabalho')",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await?;
+
+    // Injeta ruído de 1.500 registros de credencial no `eventos.db` (o mesmo padrão que causava
+    // varredura linear na query de `aviso-concluida`) e 300 itens antigos de rotina com texto grande.
+    let mut tx_ev = pool_ev.begin().await?;
+    for i in 0..1_500_i64 {
+        sqlx::query(
+            "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+             VALUES ('ana@exemplo.com', 'sistema', 'credencial.emitida', 'no-ana', '{}', ?1)",
+        )
+        .bind(agora - i * 1_000)
+        .execute(&mut *tx_ev)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+         VALUES ('ana@exemplo.com', 'sistema', 'aviso-concluida', '702', '', ?1)",
+    )
+    .bind(agora - 500)
+    .execute(&mut *tx_ev)
+    .await?;
+    tx_ev.commit().await?;
+
+    let texto_ruido = "x".repeat(2048);
+    let mut tx_nu = pool.begin().await?;
+    for i in 0..300_i64 {
+        sqlx::query(
+            "INSERT INTO itens (id, email, origem, texto, estado, destino, area, motivo, criado_em, area_trabalho) \
+             VALUES (?1, 'ana@exemplo.com', 'rotina', ?2, 'entregue', 'nova', 'dev', '', ?3, 'trabalho')",
+        )
+        .bind(2000 + i)
+        .bind(&texto_ruido)
+        .bind(agora - 100_000 - i)
+        .execute(&mut *tx_nu)
+        .await?;
+    }
+    tx_nu.commit().await?;
+
+    let auth_ana = bearer(TOKEN_ANA);
+    let inicio_http = std::time::Instant::now();
+    let r = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/estado?area=trabalho",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await?;
+    assert_eq!(r.status, 200);
+    assert!(
+        inicio_http.elapsed() < std::time::Duration::from_secs(5),
+        "GET /api/orq/estado demorou demais: {:?}",
+        inicio_http.elapsed()
+    );
+    let j = r.json();
+    let conv701 = j["conversas"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == 701))
+        .ok_or("conversa 701 ausente em /api/orq/estado")?;
+    // Soma das 4 sessões ligadas: s-raiz (1500, 0.10) + s-filha-ses (2500, 0.20)
+    // + s-antes (3500, 0.30) + s-subconv (4500, 0.40) = 12000 tokens, 1_000_000 micros.
+    assert_eq!(conv701["gasto"]["tokens_total"], 12_000);
+    assert_eq!(conv701["gasto"]["custo_micros"], 1_000_000);
+    let item901 = j["itens"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == 901))
+        .ok_or("item 901 ausente em /api/orq/estado")?;
+    assert_eq!(item901["gasto"]["tokens_total"], 12_000);
+    assert_eq!(item901["gasto"]["custo_micros"], 1_000_000);
+
+    // 3) Read-after-write: novo item inserido imediatamente após aparece na próxima leitura.
+    sqlx::query(
+        "INSERT INTO itens (id, email, origem, texto, estado, destino, conversa_id, area, motivo, criado_em, area_trabalho) \
+         VALUES (902, 'ana@exemplo.com', 'manual', 'Pedido novo pós-leitura', 'pendente', '', 701, 'dev', '', ?1, 'trabalho')",
+    )
+    .bind(agora + 1000)
+    .execute(pool)
+    .await?;
+    let r_apos = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/estado?area=trabalho",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await?;
+    assert_eq!(r_apos.status, 200);
+    let j_apos = r_apos.json();
+    assert!(
+        j_apos["itens"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["id"] == 902)),
+        "item 902 inserido após a primeira leitura deve aparecer imediatamente"
+    );
+
+    Ok(())
+}

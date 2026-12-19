@@ -3611,7 +3611,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "dff20219351294b90e758fddc679542ac94b665e5820a9e7c89b667ebb991aef",
+        "fd2c6bb233e5fc39759c96d11857fd1236cf99ef36ef3cb7c0f701d33bf9f0d4",
     ),
     (
         "ativos/js/multiAgente.js",

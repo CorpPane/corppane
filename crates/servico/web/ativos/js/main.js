@@ -21,17 +21,9 @@ import { GerenciadorAbas, ROTULOS_VISTAS, validarOrigemAppIsolado } from './abas
 import { PainelLateral } from './painelLateral.js';
 import { confirmar, avisar } from './dialogos.js';
 let menuCtxMod = null;
-async function garantirMenuContexto() {
-  if (menuCtxMod) return menuCtxMod;
-  menuCtxMod = await import('./lazy/menuContexto.js');
-  return menuCtxMod;
-}
-function fecharMenuContexto(restaurar = false) {
-  if (menuCtxMod) menuCtxMod.fecharMenuContexto(restaurar);
-}
-function menuContextoAberto() {
-  return Boolean(menuCtxMod && menuCtxMod.menuContextoAberto());
-}
+const garantirMenuContexto = async () => (menuCtxMod ||= await import('./lazy/menuContexto.js'));
+const fecharMenuContexto = (r = false) => menuCtxMod?.fecharMenuContexto(r);
+const menuContextoAberto = () => Boolean(menuCtxMod?.menuContextoAberto());
 import { repintarTodos } from './avatar.js';
 import { ROTULO_CONEXAO, txt, resumoPasta, PRODUTO } from './util.js';
 
@@ -406,10 +398,14 @@ async function carregarAreas() {
   return null;
 }
 
+let orqVoo, orqP, orqAg, nosAg;
+const agendar = (t, fn) => { clearTimeout(t); return setTimeout(fn, 250); };
+
 async function carregarOrqEstado() {
   if (!logado() || ehSoApps()) return;
-  const area = estado.areaAtiva;
-  const ger = estado.geracaoArea;
+  const area = estado.areaAtiva, ger = estado.geracaoArea;
+  if (orqVoo === ger) return void (orqP = 1);
+  clearTimeout(orqAg); orqVoo = ger; orqP = 0;
   try {
     const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
     if (!aindaValido(ger, area)) return;
@@ -420,9 +416,11 @@ async function carregarOrqEstado() {
     emitir('orq-estado', dados);
     emitir('contador', contarPendentes());
   } catch (e) {
-    if (e && e.name === 'AbortError') return;
-    if (!aindaValido(ger, area)) return;
+    if (e?.name === 'AbortError' || !aindaValido(ger, area)) return;
     if (ehIndisponivel(e)) estado.orqDisponivel = false;
+  } finally {
+    if (orqVoo === ger) orqVoo = 0;
+    if (orqP && aindaValido(ger, area)) orqAg = agendar(orqAg, carregarOrqEstado);
   }
 }
 
@@ -489,11 +487,11 @@ function carregarTudo(inicial = false) {
     carregarSessoes().then(() => { if (aindaValido(ger)) recarregarPendentes(); });
     carregarNos();
     carregarOrqEstado();
+    import('./lazy/n4t-faixa-cota.js').catch(() => {});
+    import('./lazy/login-cli.js').catch(() => {});
   }
   carregarApps();
   if (souAdmin()) import('./lazy/n4t-faixa-rede.js').catch(() => {});
-  if (!ehSoApps()) import('./lazy/n4t-faixa-cota.js').catch(() => {});
-  if (!ehSoApps()) import('./lazy/login-cli.js').catch(() => {});
 }
 
 async function trocarArea(novaAreaId) {
@@ -503,55 +501,34 @@ async function trocarArea(novaAreaId) {
   const sinal = sinalAreaAtual();
 
   try {
-    await api.definirAreaAtiva(novaAreaId, sinal);
-  } catch (e) {
-    if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
-    if (ehIndisponivel(e)) {
-      try {
-        await api.orqDefinirArea(novaAreaId, sinal);
-      } catch (e2) {
-        if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
-        if (!ehIndisponivel(e2)) {
-          if (e2 && e2.name === 'AbortError') return false;
-          if (e2 instanceof ErroApi && e2.status === 401) return false;
-          avisar(mensagemAmigavel(e2), 'erro');
-          carregarAreas();
-          return false;
-        }
-      }
-    } else {
-      if (e && e.name === 'AbortError') return false;
-      if (e instanceof ErroApi && e.status === 401) return false;
-      avisar(mensagemAmigavel(e), 'erro');
-      carregarAreas();
-      return false;
+    try { await api.definirAreaAtiva(novaAreaId, sinal); }
+    catch (e) {
+      if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
+      if (!ehIndisponivel(e)) throw e;
+      try { await api.orqDefinirArea(novaAreaId, sinal); }
+      catch (e2) { if (!ehIndisponivel(e2)) throw e2; }
     }
+  } catch (e) {
+    if (seq !== seqTrocaArea || !aindaValido(gerAntes) || e?.name === 'AbortError' || (e instanceof ErroApi && e.status === 401)) return false;
+    avisar(mensagemAmigavel(e), 'erro');
+    carregarAreas();
+    return false;
   }
   if (seq !== seqTrocaArea || !aindaValido(gerAntes)) return false;
 
-  if (abas) abas.salvar();
+  abas?.salvar();
   fecharSessao(false);
   limparVisualizadoresArquivo();
   limparModulosOnda3(false);
-  if (abas) abas.limparTudoParaTroca();
+  abas?.limparTudoParaTroca();
   iniciarTrocaArea(novaAreaId);
-  // M-1 / B-01: o fluxo ao vivo é da área ativa e reabre em toda troca (assina a derrubada).
+  // M-1 / B-01: reabre o fluxo na área ativa.
   iniciarFluxoGlobal();
   carregarPrefsConversas(novaAreaId);
-  if (abas) abas.restaurarParaArea(novaAreaId, null);
-  if (sidebar) sidebar.renderArea();
+  abas?.restaurarParaArea(novaAreaId, null);
+  sidebar?.renderArea();
   carregarTudo();
   return true;
-}
-
-let nosAgendado = null;
-function agendarNos() {
-  if (!logado()) return;
-  clearTimeout(nosAgendado);
-  nosAgendado = setTimeout(() => {
-    nosAgendado = null;
-    carregarNos();
-  }, 250);
 }
 
 function aplicarGlobal(nome, env) {
@@ -564,38 +541,24 @@ function aplicarGlobal(nome, env) {
   const s = env.sessao;
   const n = env.nome || nome;
 
-  if (n === 'area.alterada' || n === 'area.ativa') {
-    carregarAreas();
-    return;
-  }
+  if (n === 'area.alterada' || n === 'area.ativa') return carregarAreas();
   if (!s) emitir('n4t-evento', { nome: n, dados: d });
   if (n === 'arquivo.alterado') {
     if (!d.area || d.area === estado.areaAtiva) emitir('arquivo-alterado', d);
     return;
   }
   if (n === 'tela.abrir_arquivo') {
-    if ((!d.area || d.area === estado.areaAtiva) && caminhoArquivoValido(d.caminho)) {
-      abrirArquivoVps(d.caminho, { linha: d.linha || null, dividir: !!d.ao_lado, push: true });
-    }
+    if ((!d.area || d.area === estado.areaAtiva) && caminhoArquivoValido(d.caminho)) abrirArquivoVps(d.caminho, { linha: d.linha || null, dividir: !!d.ao_lado, push: true });
     return;
   }
   if (n === 'orq.atualizado' || n === 'agenda.evento' || n === 'agenda.execucao' || n === 'subir.entrega') {
-    carregarOrqEstado();
-    if (n === 'agenda.evento' || n === 'agenda.execucao') emitir('agenda-evento', { nome: n, dados: d });
+    orqAg = agendar(orqAg, carregarOrqEstado);
+    if (n.startsWith('agenda.')) emitir('agenda-evento', { nome: n, dados: d });
     return;
   }
-  if (n === 'navegador.estado' || n === 'navegador.ajuda') {
-    if (palcoMod) palcoMod.notificarEventoOnda3(n, d);
-    return;
-  }
-  if (n === 'app.estado') {
-    carregarApps();
-    return;
-  }
-  if (n === 'equipe.atualizada' && typeof d.sessao === 'string' && d.equipe && typeof d.equipe === 'object') {
-    atualizarEquipeSessao(d.sessao, d.equipe);
-    return;
-  }
+  if (n === 'navegador.estado' || n === 'navegador.ajuda') return palcoMod?.notificarEventoOnda3(n, d);
+  if (n === 'app.estado') return carregarApps();
+  if (n === 'equipe.atualizada' && typeof d.sessao === 'string' && d.equipe && typeof d.equipe === 'object') return atualizarEquipeSessao(d.sessao, d.equipe);
   if (n === 'gasto.atualizado' && typeof d.sessao === 'string' && d.gasto && typeof d.gasto === 'object') {
     if (!eventoDeOutraArea(d.sessao, d)) atualizarSessao(d.sessao, { gasto: d.gasto });
     return;
@@ -614,13 +577,13 @@ function aplicarGlobal(nome, env) {
       if (!estado.sessoes.has(s)) parcial.estado = 'livre';
     }
     atualizarSessao(s, parcial);
-    if (sidebar) sidebar.atualizarBadges();
+    sidebar?.atualizarBadges();
   }
   if (n === 'permissao.pedida' && s) registrarPermissao(permissaoDeEvento(env));
   else if (n === 'permissao.encerrada' && typeof d.pedido === 'string') encerrarPermissao(d.pedido, d.motivo, { opcao: d.opcao, tipo_opcao: d.tipo_opcao, quem: d.quem });
   if (!s && (n.startsWith('no.') || n.startsWith('pareamento') || n === 'aguardando_confirmacao')) {
     if (n.startsWith('pareamento') || n === 'aguardando_confirmacao') estado.pareamentoAoVivo = true;
-    agendarNos();
+    nosAg = agendar(nosAg, carregarNos);
   }
 }
 
@@ -641,26 +604,16 @@ function desenharFaixaGlobal() {
   if (rec.api && ini?.querySelector && !av) ini.append(h('span.inicial-reconectando', { role: 'status' }, 'Reconectando…'));
   else if (!rec.api && av) av.remove();
 }
-function definirFaixaGlobalVisivel(v) {
-  rec.fluxo = !!v;
-  desenharFaixaGlobal();
-}
-aoReconectando((v) => {
-  rec.api = v;
-  desenharFaixaGlobal();
-});
-
-function pararFluxoGlobal() {
-  if (fluxoGlobal) fluxoGlobal.parar();
-  fluxoGlobal = null;
-}
+function definirFaixaGlobalVisivel(v) { rec.fluxo = !!v; desenharFaixaGlobal(); }
+aoReconectando((v) => { rec.api = v; desenharFaixaGlobal(); });
+function pararFluxoGlobal() { fluxoGlobal?.parar(); fluxoGlobal = null; }
 
 function limparAreaRevogada() {
   seqTrocaArea += 1;
   pararFluxoGlobal();
   definirFaixaGlobalVisivel(false);
   fecharSessao(false);
-  if (abas) abas.limparTudoParaTroca();
+  abas?.limparTudoParaTroca();
   iniciarTrocaArea('');
   estado.areaAtiva = '';
   estado.apps = [];
@@ -669,56 +622,30 @@ function limparAreaRevogada() {
   estado.permissoesSituacao = 'ok';
   for (const t of ['sessoes-lista', 'permissoes-lista', 'areas-lista', 'apps-lista', 'orq-estado']) emitir(t);
   emitir('contador', 0);
-  if (sidebar) {
-    sidebar.renderArea();
-    sidebar.atualizarBadges();
-  }
+  sidebar?.renderArea();
+  sidebar?.atualizarBadges();
 }
 
 async function tratarErroFatalFluxoGlobal(area, status) {
   if (!logado() || estado.areaAtiva !== area) return;
   definirFaixaGlobalVisivel(false);
-  if (status !== 403 && status !== 409) {
-    await carregarAreas();
-    return;
-  }
+  if (status !== 403 && status !== 409) { await carregarAreas(); return; }
   const lista = await carregarAreas();
   if (!logado() || estado.areaAtiva !== area) return;
-  if (!lista) {
-    avisar(
-      status === 409
-        ? 'Esta área foi arquivada. Recarregue para atualizar suas áreas.'
-        : 'Sem permissão para acompanhar esta área.',
-      'erro',
-    );
-    return;
-  }
+  if (!lista) return avisar(status === 409 ? 'Esta área foi arquivada. Recarregue para atualizar suas áreas.' : 'Sem permissão para acompanhar esta área.', 'erro');
   const destino = estado.areas.find((a) => !a.arquivada && a.id !== area);
   if (destino) {
-    avisar(
-      status === 409
-        ? `A área anterior foi arquivada. Trocando para ${destino.nome || destino.id}.`
-        : `Seu acesso à área anterior foi removido. Trocando para ${destino.nome || destino.id}.`,
-      'erro',
-    );
+    const nm = destino.nome || destino.id;
+    avisar(status === 409 ? `A área anterior foi arquivada. Trocando para ${nm}.` : `Seu acesso à área anterior foi removido. Trocando para ${nm}.`, 'erro');
     await trocarArea(destino.id);
     return;
   }
-  if (estado.areas.length === 0) {
+  if (!estado.areas.length) {
     limparAreaRevogada();
-    avisar(
-      status === 409
-        ? 'Esta área foi arquivada e não há outra área ativa disponível.'
-        : 'Você não tem acesso a nenhuma área ativa.',
-      'erro',
-    );
-    return;
+    return avisar(status === 409 ? 'Esta área foi arquivada e não há outra área ativa disponível.' : 'Você não tem acesso a nenhuma área ativa.', 'erro');
   }
-  avisar(
-    status === 409 ? 'Esta área está arquivada.' : 'Sem permissão para acompanhar esta área.',
-    'erro',
-  );
-  if (sidebar) sidebar.renderArea();
+  avisar(status === 409 ? 'Esta área está arquivada.' : 'Sem permissão para acompanhar esta área.', 'erro');
+  sidebar?.renderArea();
 }
 
 function iniciarFluxoGlobal() {
