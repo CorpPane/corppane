@@ -3263,7 +3263,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "fe73db8425b3a2c724ca7be3247c0ac2c674b6f8ec7de9c78f808b32b76c4171",
+        "1f706d5d67afde0cb89c30b3009b05b4517e762b36258a4e757d1c4c9b4c9193",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
@@ -3347,7 +3347,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "d8ac1c3b326e052448ab9f79b112d47faaf9b583dcb9e15a99d3f1d8e7948adf",
+        "6e28bf776a4b19c73b75d7fb0c43f74874de73d54d64d8b5e45e6c02a7d83153",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3475,7 +3475,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "78a8094cb080c736992ca65f7a94b95d3f033e4738afa746753c29e11f591d6c",
+        "d24b465e43c095dcf604d8ff9ad73f864cf823a54c28976b38f08a77ffd4b9d8",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
@@ -3607,7 +3607,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "e825434204e2957d264f29013bc29384ad365f0b77fdfcc816706c5e3c812ee6",
+        "018d384d7814ae53f32506bb1ab2cff69f7970b05ea5687fb4019762ea2e601b",
     ),
     (
         "ativos/js/multiAgente.js",
