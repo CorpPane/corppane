@@ -81,13 +81,16 @@ function mockFetch(handler) {
 }
 
 // ---------------------------------------------------------------------------
-// 0. Orçamento Faixa 1 (<= baseline 151852 B gz9), higiene TW-16/PS-C4 e Bricolage
+// 0. Orçamento Faixa 1 (<= baseline 152143 B gz9), higiene TW-16/PS-C4 e Bricolage
+// Teto subido de 151852/571232 para 152143/571979 B (gz9/bruto) em 19/12/2026: aceito o aumento
+// da #2018 (main.js e api.js tratam módulo lazy desatualizado antes de os módulos carregarem).
+// Decidido na dúvida #102458. Daqui para a frente a trava volta a ser 0 B de crescimento.
 // ---------------------------------------------------------------------------
 describe('0. Trava Faixa 1 <= 0 B, módulos lazy, TW-16/PS-C4 e Bricolage', () => {
-  test('Faixa 1 não cresce vs baseline 295302e4 (<= 151852 B gz9 e <= 571232 B bruto) e 0 violações', () => {
+  test('Faixa 1 não cresce vs baseline 1cb63565 (<= 152143 B gz9 e <= 571979 B bruto) e 0 violações', () => {
     const p = medirPacote(WEB);
-    assert.ok(p.gzip <= 151852, `Faixa 1 cresceu em gzip9: ${p.gzip} B > 151852 B`);
-    assert.ok(p.bruto <= 571232, `Faixa 1 cresceu em bruto: ${p.bruto} B > 571232 B`);
+    assert.ok(p.gzip <= 152143, `Faixa 1 cresceu em gzip9: ${p.gzip} B > 152143 B`);
+    assert.ok(p.bruto <= 571979, `Faixa 1 cresceu em bruto: ${p.bruto} B > 571979 B`);
     const mainGz6 = gzipSync(readFileSync(join(JS, 'main.js')), { level: 6 }).length;
     assert.ok(mainGz6 <= 21022, `main.js cresceu em gzip6: ${mainGz6} B > 21022 B`);
 
