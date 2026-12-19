@@ -976,7 +976,9 @@ pub fn empacotar_extensao_embutida(ext: ExtensaoEmbutida) -> Result<PacoteExtens
         if rel_limpo.is_empty()
             || rel_limpo.contains("..")
             || rel_limpo.contains('\\')
-            || rel_limpo.split('/').any(|s| s.is_empty() || s.starts_with('.'))
+            || rel_limpo
+                .split('/')
+                .any(|s| s.is_empty() || s.starts_with('.'))
         {
             return Err(Recusa::erro_interno(
                 "Caminho inválido na extensão Chrome embutida.",
@@ -5149,7 +5151,10 @@ mod tests {
     #[tokio::test]
     async fn c7_20_extensao_embutida_prevalece_sobre_pasta_antiga_e_respeita_pasta_mais_nova() {
         const ARQS_EMB: &[(&str, &[u8])] = &[
-            ("manifest.json", br#"{"manifest_version":3,"version":"0.4.6"}"#),
+            (
+                "manifest.json",
+                br#"{"manifest_version":3,"version":"0.4.6"}"#,
+            ),
             ("lib/convite.js", b"export const OK = true;\n"),
         ];
         let emb = ExtensaoEmbutida {
@@ -5176,7 +5181,10 @@ mod tests {
             ConfigChrome::novo(uploads.clone(), Some(pasta_antiga)).com_extensao_embutida(emb),
             Arc::new(HostChromeNulo),
         );
-        assert_eq!(srv_antiga.versao_extensao_disponivel().as_deref(), Some("0.4.6"));
+        assert_eq!(
+            srv_antiga.versao_extensao_disponivel().as_deref(),
+            Some("0.4.6")
+        );
         let zip_emb = srv_antiga.pacote_extensao().unwrap();
         assert_eq!(zip_emb.versao, "0.4.6");
         assert_eq!(zip_emb.nome_arquivo, "orquestrador-chrome-v0.4.6.zip");
@@ -5202,7 +5210,10 @@ mod tests {
             ConfigChrome::novo(uploads.clone(), Some(pasta_nova)).com_extensao_embutida(emb),
             Arc::new(HostChromeNulo),
         );
-        assert_eq!(srv_nova.versao_extensao_disponivel().as_deref(), Some("0.5.0"));
+        assert_eq!(
+            srv_nova.versao_extensao_disponivel().as_deref(),
+            Some("0.5.0")
+        );
         let zip_nova = srv_nova.pacote_extensao().unwrap();
         assert_eq!(zip_nova.versao, "0.5.0");
         assert_eq!(zip_nova.nome_arquivo, "orquestrador-chrome-v0.5.0.zip");
@@ -5214,7 +5225,10 @@ mod tests {
             ConfigChrome::novo(uploads.clone(), None).com_extensao_embutida(emb),
             Arc::new(HostChromeNulo),
         );
-        assert_eq!(srv_so_emb.versao_extensao_disponivel().as_deref(), Some("0.4.6"));
+        assert_eq!(
+            srv_so_emb.versao_extensao_disponivel().as_deref(),
+            Some("0.4.6")
+        );
         assert_eq!(srv_so_emb.pacote_extensao().unwrap().versao, "0.4.6");
 
         // 4) Sem pasta configurada e sem embutida -> 404.
