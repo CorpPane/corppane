@@ -3051,7 +3051,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "43ceaf229aef58ef2d5df10bb4b77b45cd20d64581badd5c92ec46cd3449d0ef",
+        "cdbdfa817b54a5ffb1cb7453efe6ee8279cb8436d92f528da424863819ccdeb9",
     ),
     (
         "ativos/css/lazy/n3a.css",
@@ -3411,7 +3411,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "e086f0b80dff6ed25a4b09931cbe8ee721f87d83758421b84a2ef36e2948c2bc",
+        "8619374701ffbb89399c70c9d78e9ce0c2770d7045f9124c49af75bc50b28382",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",

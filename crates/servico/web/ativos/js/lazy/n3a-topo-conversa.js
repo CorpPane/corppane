@@ -276,24 +276,27 @@ export function ligarTopoConversa(c) {
     hidden: true,
     'data-n3a-acesso-mob': '1',
   });
-  // Leo: botão copiar ID (#conversa ou UUID) sempre visível no título + identidade clara do agente + colaboradores.
+  // Leo: barra própria de largura total para identidade clara do agente + botão copiar ID (#conversa ou UUID),
+  // sem comprimir título/estado/ações em `.conv-linha` no painel dividido.
   const idSlot = h('span.n3a-cab-id-slot', { hidden: true, 'data-n3a-id-slot': '1' });
-  if (c.elTitulo && typeof c.elTitulo.after === 'function') c.elTitulo.after(idSlot);
   const identSlot = h('div.n3a-cab-ident-slot', { hidden: true, 'data-n3a-ident-slot': '1' });
-  const convSub = header.querySelector('.conv-sub');
-  if (convSub && typeof convSub.after === 'function') convSub.after(identSlot);
+  const identBar = h('div.n3a-cab-ident-bar', {
+    hidden: true,
+    'data-n3a-ident-bar': '1',
+    'aria-label': 'Identidade da conversa',
+  }, identSlot, idSlot);
   const colabsSlot = h('div.n3a-colabs-slot', { hidden: true, 'data-n3a-colabs-slot': '1' });
   const linha = header.querySelector('.conv-linha');
   if (linha && typeof linha.after === 'function') {
-    linha.after(bar, mobAcesso, colabsSlot);
+    linha.after(identBar, bar, mobAcesso, colabsSlot);
   } else {
-    header.append(bar, mobAcesso, colabsSlot);
+    header.append(identBar, bar, mobAcesso, colabsSlot);
   }
   // Leo: a dúvida aberta da conversa, com as opções, logo acima do campo de mensagem.
   const duvida = h('div.n3a-duvida-conv', { hidden: true, 'data-n3a-duvida': '1', 'aria-label': 'Dúvida esperando tua resposta' });
   const antesDe = (c.elFila && c.elFila.parentNode) ? c.elFila : c.compositor;
   if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
-  c.n3aTopo = { bar, mobAcesso, idSlot, identSlot, colabsSlot, duvida, assin: '', identAssin: '' };
+  c.n3aTopo = { bar, mobAcesso, identBar, idSlot, identSlot, colabsSlot, duvida, assin: '', identAssin: '' };
   ligarVista(c, header);
   const sairOrq = ouvir('orq-estado', () => {
     if (c.destruida) { sairOrq(); return; }
@@ -352,6 +355,9 @@ export function atualizarTopoConversa(c) {
     c.n3aTopo.identAssin = identAssin;
     preencherSlot(c.n3aTopo.idSlot, criarBotaoCopiarId(ident, { compacto: true }));
     preencherSlot(c.n3aTopo.identSlot, criarSeloAgenteIdent(ident));
+    if (c.n3aTopo.identBar) {
+      c.n3aTopo.identBar.hidden = c.n3aTopo.identSlot.hidden && c.n3aTopo.idSlot.hidden;
+    }
     const btUuid = c.menu && c.menu.querySelector ? c.menu.querySelector('[data-acao="copiar-uuid-menu"]') : null;
     if (btUuid) btUuid.hidden = !(ident.conversaId > 0 && ident.sessaoId && ident.sessaoId !== String(ident.conversaId));
     if (ident.especialistaSlug && c.avatar && c.avatar.getAttribute && c.avatar.getAttribute('data-n3a-av-seed') !== ident.especialistaSlug) {
