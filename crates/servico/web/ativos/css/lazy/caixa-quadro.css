@@ -77,10 +77,6 @@
   border-radius: 0 0 var(--raio-2) var(--raio-2);
 }
 
-.pedido-env.n3a-com-mais.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes {
-  margin-right: 44px;
-}
-
 .pedido-env.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes.vez,
 .pedido-env.pedido-com-continuar:not(.pedido-com-equipe):has(.cartao-sessao.pedido.vez) > .caixa-pedido-acoes {
   background: var(--vez-suave);
@@ -286,12 +282,6 @@
 @media (max-width: 900px) {
   .caixa-quadro {
     grid-template-columns: repeat(5, minmax(240px, 84vw));
-  }
-}
-
-@media (max-width: 720px), (pointer: coarse) {
-  .pedido-env.n3a-com-mais.pedido-com-continuar:not(.pedido-com-equipe) > .caixa-pedido-acoes {
-    margin-right: 48px;
   }
 }
 
