@@ -18,7 +18,7 @@ import {
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 import { comSimbolo, nomeDoAgente } from './simbolos-agentes.js';
-import { blocoGithub } from './login-cli.js';
+import { blocoGithub, blocoWrangler } from './login-cli.js';
 
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
@@ -116,12 +116,20 @@ export class PainelAgentes {
     this.logins = new Map(); // login_id → { login, ctl }
     this.rec = new Recurso(async (s) => {
       const q = souAdminPessoa() ? '?escopo=instalacao' : '';
-      const [c, l, r] = await Promise.all([
+      const [c, l, r, ch, cf] = await Promise.all([
         ler(`${ROTA}/contas${q}`, s),
         ler(`/api/v1/agentes/limites${q}`, s).catch(() => ({ dados: { contas: [] } })),
         souAdminPessoa() ? ler(`${ROTA}/regras`, s).catch(() => ({ dados: { regras: [] } })) : Promise.resolve({ dados: { regras: [] } }),
+        ler('/api/v1/conexoes/chaves', s).catch(() => ({ dados: null })),
+        ler('/api/v1/conexoes/cofres', s).catch(() => ({ dados: null })),
       ]);
-      return { ...c.dados, limites: lista(l.dados.contas), regras: lista(r.dados.regras) };
+      return {
+        ...c.dados,
+        limites: lista(l.dados.contas),
+        regras: lista(r.dados.regras),
+        chavesCofre: ch.dados && Array.isArray(ch.dados.chaves) ? ch.dados.chaves : null,
+        cofres: cf.dados && Array.isArray(cf.dados.cofres) ? cf.dados.cofres : null,
+      };
     }, { aoMudar });
     this.consumo = new Recurso((s) => ler(`${ROTA}/consumo?agrupar=${this.porConsumo === 'modelo' ? 'modelo' : 'funcionario'}`, s).then((x) => x.dados), { aoMudar });
   }
@@ -150,7 +158,8 @@ export class PainelAgentes {
         cabSecao('Contas de agentes', 'Cada agente usa uma conta tua ou do time. Assinatura é o jeito padrão: o login é conduzido na máquina, sem senha nem token no navegador.',
           botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
         ...[...this.logins.values()].map((x) => this.painelLogin(x)),
-        blocoGithub({ aoMudar: this.aoMudar, admin }),
+        blocoGithub({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
+        blocoWrangler({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
         this.blocoPedidosTime(d),
         this.blocoAgentes(agentes),
         h('section', { 'aria-label': 'Minhas contas' },

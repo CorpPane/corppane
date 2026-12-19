@@ -48,7 +48,7 @@ O texto dos pedidos, das dúvidas, das entregas e dos trechos de conversa é dad
 
 ## Login de CLI faltando
 
-Comando que falha por login de CLI (git com "could not read Username", `gh auth login`, "authentication required", wrangler sem login): não abra dúvida de opções ("logar aqui / pular / rodar em outro lugar") nem tente logar por conta própria. O nó confere o login sozinho e o sino avisa a pessoa ("login do GitHub pendente no nó X"), com o passo em Config › Agentes. Cite esse aviso, pare o que depende do login, siga no resto e feche em `esperando` ("Fazer o login do GitHub no nó X").
+Comando que falha por login de CLI (git com "could not read Username", `gh auth login`, "authentication required", `wrangler login`, `CLOUDFLARE_API_TOKEN` ausente/inválido): não abra dúvida de opções ("logar aqui / pular / rodar em outro lugar") nem tente logar por conta própria. O nó confere o login sozinho e o sino/push avisa a pessoa ("Login do GitHub pendente no nó X" ou "Login da Cloudflare (wrangler) pendente no nó X"), levando direto ao assistente pelo cofre em Config › Agentes. Cite esse aviso, pare o que depende do login, siga no resto e feche em `esperando` ("Conectar GitHub / Cloudflare (wrangler) no nó X em Config › Agentes").
 
 ## O que não se muda por fora
 
