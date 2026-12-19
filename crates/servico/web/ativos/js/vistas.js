@@ -422,15 +422,20 @@ export class VistaPorTi {
       this.duvEls.clear();
       this.lista.replaceChildren();
     });
-    ouvir('areas-lista', () => this.render());
-    ouvir('permissoes-lista', () => this.render());
+    for (const e of ['areas-lista', 'permissoes-lista', 'sessoes-lista', 'orq-estado']) ouvir(e, () => this.fora());
     ouvir('permissao', (reg) => {
       if (!this.cartoes.has(reg.p.pedido) && pendente(reg)) this.agendar();
       else if (reg.situacao !== 'pendente') this.agendar();
     });
     ouvir('sessao', () => this.agendar());
-    ouvir('sessoes-lista', () => this.render());
-    ouvir('orq-estado', () => this.render());
+  }
+
+  fora() {
+    this.render();
+  }
+
+  atualizar() {
+    return this.aoRecarregar();
   }
 
   definirSubvista(id) {
@@ -493,7 +498,7 @@ export class VistaPorTi {
     if (this.ag) return;
     this.ag = setTimeout(() => {
       this.ag = null;
-      this.render();
+      this.fora();
     }, 30);
   }
 

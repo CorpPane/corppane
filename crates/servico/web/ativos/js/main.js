@@ -483,8 +483,6 @@ async function carregarSessoes() {
 
 function carregarTudo(inicial = false) {
   if (!logado()) return;
-  // A lista da sessão (`/sessao-web/atual`) vem sem a raiz das áreas (`caminho`, só de admin em
-  // `GET /api/v1/areas`); sem ela, o arquivo citado numa conversa em subpasta ia para o caminho errado.
   if (!inicial || !estado.areas.length || (souAdmin() && !estado.areas.some((a) => a.caminho))) carregarAreas();
   if (!ehSoApps()) {
     const ger = estado.geracaoArea;
@@ -1009,10 +1007,8 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
   }
 
   if (v === 'caixa' && vistas && vistas.caixa) vistas.caixa.render();
-  else if (v === 'porti' && vistas && vistas.porti) {
-    if (aba.subvista) vistas.porti.definirSubvista(aba.subvista);
-    else vistas.porti.render();
-  } else if (v === 'conversas' && vistas && vistas.conversas) {
+  else if (v === 'porti' && vistas && vistas.porti) vistas.porti.definirSubvista(aba.subvista || vistas.porti.subvista);
+  else if (v === 'conversas' && vistas && vistas.conversas) {
     if (aba.subvista) {
       vistas.conversas.definirSubvista(aba.subvista);
       aba.subvista = null;
@@ -1193,7 +1189,7 @@ async function encerrarSessaoPorId(sessaoId) {
 
 function recarregarVista(vista) {
   if (vista === 'caixa' || vista === 'conversas') carregarSessoes();
-  else if (vista === 'porti') { recarregarPendentes(); carregarOrqEstado(); }
+  else if (vista === 'porti' && vistas) vistas.porti.atualizar();
   else if (vista === 'conexoes') carregarNos();
   else if (vista === 'apps') carregarApps();
   else if (['subir', 'equipe', 'agenda', 'conhecimento'].includes(vista)) carregarOrqEstado();
@@ -1392,7 +1388,7 @@ function montarVistasBase() {
       aoParear: () => iniciarPareamento(),
       aoVerConversas: () => navegar('conversas'),
     }),
-    porti: new VistaPorTi($('vista-porti'), { aoRecarregar: () => recarregarPendentes() }),
+    porti: new VistaPorTi($('vista-porti'), { aoRecarregar: () => Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]) }),
     conversas: new VistaConversas($('vista-conversas'), { aoRecarregar: () => carregarSessoes(), aoNova: () => abrirDialogoNovaSessao() }),
   };
   for (const v of Object.values(vistas)) v.render();

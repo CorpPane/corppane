@@ -128,7 +128,8 @@ export async function continuarEmNovaConversa(id, aoMudar = () => {}) {
     const nova = dados && Number(dados.conversaId);
     avisar(Number.isInteger(nova) && nova > 0 ? `Pedido continua na conversa #${nova}.` : 'Pedido continua numa conversa nova.');
     aoMudar();
-    recarregarOrq();
+    // o Por ti aberto não redesenha sozinho com o estado novo: quem pediu redesenha quando ele chega
+    recarregarOrq().then(() => aoMudar());
     return dados || {};
   } catch (e) {
     envio.set(k, { enviando: false, erro: mensagemRetomar(e) });

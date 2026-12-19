@@ -3051,7 +3051,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "cdbdfa817b54a5ffb1cb7453efe6ee8279cb8436d92f528da424863819ccdeb9",
+        "4d12771333b6d2a86f36322dbd4953fe86fb525e5f76b02c2d4012c1788476b9",
     ),
     (
         "ativos/css/lazy/n3a.css",
@@ -3311,7 +3311,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/login-cli.js",
-        "f6b53bb8a48b8521a4a7f53f8229ff16652c7543637ec975e3056d58745e7e77",
+        "2cbe3d8bc6bd2f92735b6993632ad7b9e5b971aa76f1b0fcbeac2416ed3ebf00",
     ),
     (
         "ativos/js/lazy/login-dois-passos.js",
@@ -3351,7 +3351,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
-        "8fd4c204f98f14d014703a971d58358c14f503e3cf40f8c9c92b676b0d2712e6",
+        "31f6d48739e28abaccb9ad29ecae22570bfc5431e380fd9ae0b5484ee7054fc7",
     ),
     (
         "ativos/js/lazy/n3a-ditado.js",
@@ -3395,7 +3395,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "966c50f49affdb603d34ce1a2646a409fe9725f3de98f7bff0e5a4540a20ddc2",
+        "1fb9a162c4e7998e50715cb339beaddd395413fc97097f7ac423044368c989f0",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3611,7 +3611,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "018d384d7814ae53f32506bb1ab2cff69f7970b05ea5687fb4019762ea2e601b",
+        "dff20219351294b90e758fddc679542ac94b665e5820a9e7c89b667ebb991aef",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3647,7 +3647,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "ba67f92d9d6a4c94c71712bba7ecb4574d2616a05725bf08447f5604fbfb699c",
+        "719253f30b3a7ad30073589f0de479aa27ee6988214299fce42786261aa0663d",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

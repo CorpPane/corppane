@@ -439,3 +439,22 @@ button.n3a-colab-chip:focus-visible {
     transition: none;
   }
 }
+
+/* ---------- Painel dividido (<= 780 px): evita esmagar título e "Dormindo" em .conv-linha ---------- */
+@container conversa (max-width: 780px) {
+  .conv-linha {
+    flex-wrap: wrap;
+    height: auto;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .conv-id {
+    flex: 1 1 200px;
+  }
+  .conv-acoes {
+    margin-left: auto;
+  }
+  .uso-botao progress {
+    display: none;
+  }
+}
