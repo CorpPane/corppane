@@ -10,12 +10,12 @@ import { chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../
 import { rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista } from '../vistas.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
-import { estado, emitir, ouvir, vistaVisivel } from '../estado.js';
+import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, tempoRelativo, PRODUTO, bytesUtf8 } from '../util.js';
 import { garantirCss, inserirAntes } from './n3a-compositor.js';
 import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
-import { secaoCoordenacao, contarPrecisaAcao, limparEnvios } from './n3a-coordenacao.js';
+import { secaoCoordenacao, contarPrecisaAcao, limparEnvios, itensComCoordenacao } from './n3a-coordenacao.js';
 import { criarContagemDesfazer, DESFAZER_MS } from './n3a-conversa.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import {
@@ -683,7 +683,7 @@ export function ligar(v) {
       v.subvista = 'envios';
       estado.subvista.porti = 'envios';
       for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
-      v.render();
+      abrirVista(v);
     });
     const resp = v.abas.get('respondidas');
     inserirAntes(barra, bt, resp && resp.bt);
@@ -695,10 +695,12 @@ export function ligar(v) {
       v.subvista = 'envios';
       estado.subvista.porti = 'envios';
       for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
-      return v.render();
+      return abrirVista(v);
     }
+    marcarAbertura(v);
     return definirOrig(id);
   };
+  pararLista(v);
   const renderOrig = v.render.bind(v);
   v.render = () => {
     const doc = typeof document !== 'undefined' ? document : null;
@@ -722,6 +724,7 @@ export function ligar(v) {
         try { focoAntes.setSelectionRange(selIni, selFim); } catch { /* campo sem seleção */ }
       }
     }
+    guardarTela(v);
   };
   ouvir('n3a-porti', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
@@ -729,7 +732,7 @@ export function ligar(v) {
   });
   ouvir('n3a-situacao', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
-    v.render();
+    deFora(v);
   });
   // a largura (e a fonte, quando termina de carregar) muda quantas linhas o detalhe do aviso ocupa
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -751,6 +754,7 @@ export function ligar(v) {
     estado.n3aPorTi = null;
     Object.assign(st, novoEstado());
     if (st.secao) st.secao.replaceChildren();
+    esquecerTela(v, true);
   });
   ouvir('area-trocada', () => {
     cancelarDesfazeres();
@@ -758,6 +762,9 @@ export function ligar(v) {
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
     Object.assign(st, novoEstado());
+    // nada da área anterior fica na tela: vazia, a vista desenha o que a área nova trouxer
+    if (v.corpo) limpar(v.corpo);
+    esquecerTela(v);
   });
   // P2 · "Desfazer" de 3 s também nas dúvidas de clique único do Orquestrador (/api/orq) — nunca em permissao.js.
   if (typeof v.cartaoDuvida === 'function') {
@@ -854,7 +861,171 @@ export function ligar(v) {
     };
   }
   if (estado.subvista && estado.subvista.porti === 'envios') v.definirSubvista('envios');
-  else v.render();
+  else abrirVista(v);
+}
+
+// ── Por ti aberto não muda sozinho (Leo, #104982) ────────────────────────────────────────────────
+// Redesenhar embaixo de quem escreve ou vai clicar apaga o texto ou faz clicar no item errado. Com a
+// aba aberta e itens na tela, o que chega de fora (SSE, recarga, outro aparelho) só acende o
+// "Atualizar" com o número de itens novos da sub-aba. A lista muda no "Atualizar" (botão ou
+// "Recarregar" do menu da aba), ao reabrir a aba, ao trocar de sub-aba e quando a pessoa age num
+// item. Escondida ou vazia, a vista segue em dia. Logo depois de abrir, o que a abertura pediu ainda
+// entra, se a pessoa não mexeu na aba nesse meio-tempo (passar o mouse sobre ela já conta). O selo do
+// menu e o sino seguem ao vivo. Ação velha (item que mudou noutro lugar) o servidor recusa (S-24).
+export const JANELA_ABERTURA_MS = 3000;
+const ATUALIZAR_TETO_MS = 15000; // busca do "Atualizar" que não volta não segura o aviso de novidade para sempre
+const EVENTOS_AGIR = ['pointerdown', 'touchstart', 'keydown', 'input', 'focusin', 'wheel', 'scroll'];
+const NAO_ESCREVE = /^(button|checkbox|radio|submit|reset|file|range|color|image)$/i;
+
+/** Campo de texto com foco dentro de `raiz`: a pessoa está escrevendo ali. */
+export function escrevendoEm(raiz) {
+  const ae = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!ae || !raiz || typeof raiz.contains !== 'function' || !raiz.contains(ae)) return false;
+  if (ae.isContentEditable === true) return true;
+  const tag = String(ae.tagName || '').toUpperCase();
+  return tag === 'TEXTAREA' || (tag === 'INPUT' && !NAO_ESCREVE.test(String(ae.type || '')));
+}
+
+/** Botão "Atualizar" no cabeçalho e lista parada: `v.fora()` (vistas.js) só desenha se não estiver parada. */
+function pararLista(v) {
+  if (!v.raiz || typeof v.fora !== 'function') return;
+  const p = { vistas: new Set(), abertaEm: Date.now(), mexeuEm: 0, agiuEm: 0, ate: 0, seq: 0 };
+  v.parada = p;
+  v.contNovas = h('span.contador-vez', { hidden: true, 'aria-hidden': 'true', 'data-porti-novas': '' });
+  v.btAtualizar = botao('Atualizar', {
+    classe: 'pequeno',
+    icone: 'recarregar',
+    'data-acao': 'porti-atualizar',
+    title: 'Enquanto está aberta, esta aba não muda sozinha. Atualizar mostra o que chegou.',
+  }, () => v.atualizar());
+  v.btAtualizar.append(v.contNovas);
+  const cab = v.raiz.querySelector('.vista-cab');
+  if (cab) cab.append(v.btAtualizar);
+  if (typeof v.raiz.addEventListener === 'function') {
+    const opc = { capture: true, passive: true };
+    // agir: clique, toque, tecla, rolagem ou foco; mexer: isso ou só passar o mouse
+    for (const ev of EVENTOS_AGIR) v.raiz.addEventListener(ev, () => { p.agiuEm = p.mexeuEm = Date.now(); }, opc);
+    v.raiz.addEventListener('pointermove', () => { p.mexeuEm = Date.now(); }, opc);
+  }
+  const foraOrig = v.fora.bind(v);
+  v.fora = () => (congelada(v) ? notarParada(v) : foraOrig());
+  const buscarBase = typeof v.atualizar === 'function' ? v.atualizar.bind(v) : () => null;
+  v.atualizar = () => atualizar(v, buscarBase);
+}
+
+/** Aberta, com itens e fora da janela de abertura (ou a pessoa já mexeu nela): a lista não muda sozinha. */
+export function congelada(v) {
+  const p = v.parada;
+  if (!p || !vistaVisivel(v.raiz) || !v.corpo || !v.corpo.querySelector('.porti-item')) return false;
+  if (p.mexeuEm > p.abertaEm || escrevendoEm(v.raiz)) return true;
+  return Date.now() - p.abertaEm > JANELA_ABERTURA_MS;
+}
+
+/** Mudança que veio de fora (evento, recarga): na VistaPorTi aberta e com itens, só acende o "Atualizar". */
+function deFora(v) {
+  return typeof v.fora === 'function' ? v.fora() : v.render();
+}
+
+/** Lista parada e novidade chegando: o selo e o sino seguem, e o "Atualizar" conta o que é novo. */
+function notarParada(v) {
+  const st = v.n3a;
+  publicarContagens(v, contarNucleo(v));
+  // a recarga de 10 s vinha de cada desenho; parada, ela segue pelo que chega de fora
+  if (vistaVisivel(v.raiz) && Date.now() - st.em > RECARGA_MS) carregar(v);
+  // durante o "Atualizar" o fim da busca decide (sem o número piscar no botão que a pessoa acabou de clicar)
+  if (Date.now() < v.parada.ate) return;
+  let n = 0;
+  for (const k of new Set(chavesNaTela(v))) if (!v.parada.vistas.has(k)) n++;
+  mostrarNovidades(v, n);
+}
+
+/**
+ * Chaves do que a sub-aba aberta mostra (o que a render desenha nela). O que não estava na tela quando ela
+ * foi desenhada é novidade; o que saiu (respondido noutro lugar) fica até atualizar e não conta.
+ */
+export function chavesNaTela(v) {
+  const st = v.n3a;
+  const sub = v.subvista;
+  const tudo = sub === 'tudo';
+  const out = [];
+  if (tudo || sub === 'permissoes') for (const r of estado.permissoes.values()) if (r && r.p && pendente(r)) out.push(`p:${r.p.pedido}`);
+  if (tudo || sub === 'paradas') {
+    for (const s of estado.sessoes.values()) if (s && sessaoParada(s)) out.push(`s:${s.sessao}`);
+    for (const it of itensComCoordenacao(estado.orqEstado)) out.push(`co:${it.id}`);
+  }
+  if (tudo || sub === 'duvidas') {
+    for (const d of Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : []) {
+      if (d && duvidaAberta(d) && !duvidasDescartadas.has(String(d.id))) out.push(`d:${d.id}`);
+    }
+    for (const d of duvidasVisiveis(st)) out.push(`nd:${d.id}`);
+  }
+  const envs = st ? st.dados.envios.filter(pendenteEnvio) : [];
+  if (tudo || sub === 'envios') for (const e of envs) out.push(`ne:${e.id}`);
+  if (tudo) {
+    const oks = coletarEsperandoOk({ orqEstado: estado.orqEstado, sessoes: [...estado.sessoes.values()], enviosPendentes: envs });
+    for (const it of oks) if (!okConcluidos.has(it.chave)) out.push(`ok:${it.chave}`);
+  }
+  if (sub === 'avisos') {
+    for (const a of Array.isArray(estado.orqAvisos) ? estado.orqAvisos : []) if (a) out.push(`a:${a.id ?? txt(a.titulo || a.mensagem)}`);
+    if (st) for (const a of filtrarAvisosLocal(st.dados.avisos.filter(Boolean), st.filtroAvisos)) out.push(`na:${a.id}`);
+  }
+  return out;
+}
+
+/** Fim de cada desenho: o que ficou na tela é o visto, e o "Atualizar" apaga o número. */
+function guardarTela(v) {
+  if (!v.parada) return;
+  v.parada.vistas = new Set(chavesNaTela(v));
+  mostrarNovidades(v, 0);
+}
+
+function mostrarNovidades(v, n) {
+  v.contNovas.hidden = !n;
+  v.contNovas.textContent = n ? String(n) : '';
+  v.btAtualizar.setAttribute('aria-label', n ? `Atualizar: ${n} ${n === 1 ? 'item novo' : 'itens novos'}` : 'Atualizar');
+}
+
+/** Sair, 401 ou troca de área: nada visto, e nenhum "Atualizar" em voo decide mais nada. */
+function esquecerTela(v, sair = false) {
+  const p = v.parada;
+  if (!p) return;
+  p.vistas.clear();
+  p.ate = 0;
+  p.seq++;
+  if (sair) p.mexeuEm = p.agiuEm = 0;
+  v.btAtualizar.removeAttribute('aria-busy');
+  mostrarNovidades(v, 0);
+}
+
+function marcarAbertura(v) {
+  if (v.parada) v.parada.abertaEm = Date.now();
+}
+
+/** Abrir (ou reabrir) a aba ou uma sub-aba: desenha e abre a janela em que o que a abertura pediu ainda entra. */
+function abrirVista(v) {
+  marcarAbertura(v);
+  return v.render();
+}
+
+/**
+ * "Atualizar" (botão ou "Recarregar" do menu da aba): desenha já com o que chegou, busca de novo e, se a
+ * pessoa não começou a usar a aba enquanto isso (passar o mouse não conta), mostra o que a busca trouxe.
+ */
+function atualizar(v, buscarBase) {
+  const p = v.parada;
+  abrirVista(v);
+  const inicio = p.abertaEm;
+  const seq = ++p.seq;
+  p.ate = inicio + ATUALIZAR_TETO_MS;
+  v.btAtualizar.setAttribute('aria-busy', 'true');
+  return Promise.allSettled([Promise.resolve().then(buscarBase), carregar(v, true)]).then(() => {
+    if (seq !== p.seq) return; // um "Atualizar" mais novo (ou a troca de área) decide
+    p.ate = 0;
+    v.btAtualizar.removeAttribute('aria-busy');
+    if (!vistaVisivel(v.raiz)) return;
+    if (p.agiuEm > inicio || escrevendoEm(v.raiz)) deFora(v);
+    else v.render();
+  });
 }
 
 function depoisDoRender(v) {
@@ -1170,7 +1341,8 @@ export function totalNaoLidosServidor(st) {
   return Number.isFinite(n) ? Math.max(0, n) : null;
 }
 
-function contadores(v) {
+/** Contagens do núcleo (dúvidas, avisos não lidos, envios e "esperando teu ok"), sem mexer na tela. */
+function contarNucleo(v) {
   const st = v.n3a;
   const nDuv = duvidasVisiveis(st).length;
   const totalServidor = totalNaoLidosServidor(st);
@@ -1184,16 +1356,12 @@ function contadores(v) {
     sessoes: [...estado.sessoes.values()],
     enviosPendentes: envPendentes,
   }).filter((it) => !okConcluidos.has(it.chave)).length;
-  const somar = (id, n) => {
-    const a = v.abas.get(id);
-    if (!a) return;
-    if (id === 'envios') a.cont.textContent = String(n);
-    else a.cont.textContent = String((Number(a.cont.textContent) || 0) + n);
-  };
-  somar('duvidas', nDuv);
-  somar('avisos', nAv);
-  somar('envios', nEnv);
-  somar('tudo', nDuv + nEnv + nOk + contarPrecisaAcao(estado.orqEstado));
+  return { nDuv, nAv, nEnv, nOk, totalServidor };
+}
+
+/** Selo do menu e sino: seguem ao vivo mesmo com a lista do Por ti parada. */
+function publicarContagens(v, { nDuv, nAv, nEnv, nOk, totalServidor }) {
+  const st = v.n3a;
   // Sino (n3a-lembrete.js, contarAvisosSinoUnificado): com o total do servidor vai só o número, que é da
   // pessoa; a lista carregada depende do filtro escolhido e das páginas já trazidas (dava 50 no sino com
   // 56 não lidos, ou 3 em "Precisa de ti"). Sem contador, a lista segue indo para a contagem com dedupe.
@@ -1204,6 +1372,21 @@ function contadores(v) {
     estado.n3aPorTi = { duvidas: nDuv, avisos: nAv, envios: nEnv, esperandoOk: nOk };
     emitir('contador');
   }
+}
+
+function contadores(v) {
+  const n = contarNucleo(v);
+  const somar = (id, x) => {
+    const a = v.abas.get(id);
+    if (!a) return;
+    if (id === 'envios') a.cont.textContent = String(x);
+    else a.cont.textContent = String((Number(a.cont.textContent) || 0) + x);
+  };
+  somar('duvidas', n.nDuv);
+  somar('avisos', n.nAv);
+  somar('envios', n.nEnv);
+  somar('tudo', n.nDuv + n.nEnv + n.nOk + contarPrecisaAcao(estado.orqEstado));
+  publicarContagens(v, n);
 }
 
 const pendenteEnvio = (e) => e && (!e.situacao || e.situacao === 'pendente');
@@ -1284,8 +1467,12 @@ export async function carregarAvisos(v, { mais = false, limite = LIMITE_AVISOS }
   }
 }
 
-/** Busca as 3 listas do núcleo. Rota ausente (404/501) vira "ausente", sem erro na tela. */
-export async function carregar(v, forcar = false) {
+/**
+ * Busca as 3 listas do núcleo. Rota ausente (404/501) vira "ausente", sem erro na tela. O que chega só
+ * redesenha a VistaPorTi aberta se ela não estiver parada (pararLista); `daPessoa` (o "Tentar novamente")
+ * redesenha sempre, porque foi ela quem pediu.
+ */
+export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
   const st = v.n3a;
   if (!st || (st.carregando && !forcar)) return st && st.carregando;
   st.em = Date.now();
@@ -1340,8 +1527,10 @@ export async function carregar(v, forcar = false) {
     }
   })).finally(() => {
     st.carregando = null;
-    // sempre pela render: a base zera os contadores e só então somamos os do núcleo (sem contar em dobro)
-    v.render();
+    // sempre pela render: a base zera os contadores e só então somamos os do núcleo (sem contar em dobro);
+    // com a lista parada, a render não vem e os contadores do selo e do sino saem por notarParada
+    if (daPessoa) v.render();
+    else deFora(v);
   });
   return st.carregando;
 }
@@ -1357,7 +1546,7 @@ function estadoCarga(v, k, vazioTit, vazioTxt) {
     return h('div.bloco-erro', { role: 'alert', 'data-estado-n3a': 'erro' },
       h('strong', mensagemAmigavel(e)),
       h('span.codigo', e instanceof ErroApi ? `código: ${e.codigo}${e.status ? ` · HTTP ${e.status}` : ''}` : 'código: desconhecido'),
-      h('div.acoes', botao('Tentar novamente', { classe: 'primario', 'data-acao': 'porti-repetir' }, () => carregar(v, true))));
+      h('div.acoes', botao('Tentar novamente', { classe: 'primario', 'data-acao': 'porti-repetir' }, () => carregar(v, true, { daPessoa: true }))));
   }
   if (s === 'ausente') return null;
   return vazioTit ? h('div.estado-vazio', { 'data-estado-n3a': 'vazio', 'data-vazio': `n3a-${k}` }, h('h2', vazioTit), h('p', vazioTxt)) : null;
@@ -1427,7 +1616,9 @@ function cartaoDuvida(v, d) {
         v.render();
       }
     } catch (e) {
-      if (e && e.status === 409) {
+      // resumo divergente: a dúvida mudou depois que o cartão foi desenhado (a lista não muda sozinha);
+      // não foi respondida, então fica, com o recado do servidor para atualizar e conferir
+      if (e && e.status === 409 && !resumoDivergente(e)) {
         d.respondida = true;
         d.estado = 'respondida';
         rascunhosDuvida.delete(rascunhoChave);
@@ -1554,6 +1745,7 @@ function cartaoDuvida(v, d) {
 }
 
 const st0 = (v) => v.n3a;
+const resumoDivergente = (e) => !!(e && typeof e.codigo === 'string' && e.codigo.endsWith('.resumo_divergente'));
 const assin = (x) => JSON.stringify([x.id, x.titulo, x.pergunta, x.contexto, x.opcoes, x.situacao, x.lido, x.respondida]);
 // Envio: qualquer mudança no que sai (destino, assunto, canal, prévia, resumo) refaz o cartão e
 // volta ao passo 1; "Sim, enviar agora" nunca confirma um conteúdo que a pessoa não viu.

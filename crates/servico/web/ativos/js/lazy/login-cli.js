@@ -142,18 +142,21 @@ export function githubPronto(nos) {
   return g.some((x) => x.estado === 'ok') && !g.some((x) => x.estado === 'pendente');
 }
 
-/** Filtra e prioriza chaves do cofre elegíveis para uma CLI (`api`/`env`, nunca senha/totp/oauth). */
+/** Filtra e prioriza chaves do cofre elegíveis para uma CLI (`api`/`env`, nunca senha/totp/oauth/app). */
 export function sugerirChavesCofre(chaves, cli) {
   const guia = GUIAS_CLI[cli] || GUIAS_CLI.github;
   const elegiveis = lista(chaves).filter((c) => {
     if (!c || typeof c !== 'object') return false;
     const nome = txt(c.nome).trim();
     if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(nome)) return false;
+    const escopo = txt(c.escopo).toLowerCase();
+    if (escopo === 'app') return false;
     const tipo = txt(c.tipo).toLowerCase();
     return !tipo || tipo === 'api' || tipo === 'env';
   });
   const ponto = (c) => {
     const nome = txt(c.nome).trim();
+    if (cli === 'wrangler' && /^(?:CF|CLOUDFLARE)_ACCESS_/i.test(nome)) return 0;
     const idx = guia.nomesPreferidos.indexOf(nome);
     if (idx >= 0) return 100 - idx * 5;
     if (guia.padraoNome.test(nome)) return 60;

@@ -338,4 +338,17 @@ describe('login de CLI: tela', () => {
       des();
     }
   });
+
+  test('sugerirChavesCofre ignora escopo app e não recomenda CF_ACCESS_* para wrangler', () => {
+    const res = sugerirChavesCofre([
+      { nome: 'CF_ACCESS_CLIENT_ID', escopo: 'app', tipo: 'api' },
+      { nome: 'CF_ACCESS_CLIENT_SECRET', escopo: 'pessoal', tipo: 'api' },
+      { nome: 'CF_API_TOKEN_RECKUPLEAD', escopo: 'pessoal', tipo: 'api' },
+      { nome: 'CLOUDFLARE_API_TOKEN', escopo: 'pessoal', tipo: 'api' },
+    ], 'wrangler');
+    assert.deepEqual(res.todas.map((c) => c.nome), ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN_RECKUPLEAD', 'CF_ACCESS_CLIENT_SECRET']);
+    assert.deepEqual(res.recomendadas.map((c) => c.nome), ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN_RECKUPLEAD']);
+    assert.equal(res.melhor.nome, 'CLOUDFLARE_API_TOKEN');
+    assert.equal(res.todas.some((c) => c.nome === 'CF_ACCESS_CLIENT_ID'), false);
+  });
 });
