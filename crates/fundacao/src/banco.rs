@@ -600,6 +600,7 @@ pub struct MigracaoSql<'a> {
 const VERSAO_MIGRACAO_049: u32 = 49;
 const VERSAO_MIGRACAO_050: u32 = 50;
 const VERSAO_MIGRACAO_114: u32 = 114;
+const VERSAO_MIGRACAO_116: u32 = 116;
 const MARCADOR_SECAO_6_1_C: &str = "-- @SECAO_6_1_C_POS_ORFAS";
 
 const DDL_COFRES_EXTERNOS_NOVA_114: &str = "CREATE TABLE cofres_externos_nova (
@@ -2353,6 +2354,143 @@ async fn aplicar_migracao_114(
         .map_err(|e| Recusa::erro_interno(format!("migração {} COMMIT falhou: {e}", mig.nome)))
 }
 
+/// Tabelas da 050 com `CHECK (provedor IN (...))` dos provedores de agentes.
+const TABELAS_PROVEDOR_AGENTE_116: &[&str] = &[
+    "agentes_contas",
+    "agentes_provedores_nos",
+    "agentes_contas_regras",
+    "agentes_contas_padrao",
+    "agentes_contas_conversas",
+    "agentes_contas_logins",
+    "agentes_consumo_diario",
+];
+const CHECK_PROVEDOR_ANTES_116: &str =
+    "provedor IN ('claude', 'codex', 'grok', 'opencode', 'antigravity', 'gemini')";
+const CHECK_PROVEDOR_DEPOIS_116: &str =
+    "provedor IN ('claude', 'codex', 'grok', 'opencode', 'antigravity', 'gemini', 'deepseek')";
+
+/// Migração 116: o `CHECK (provedor IN (...))` das sete tabelas de contas de agentes da 050 passa a
+/// aceitar `'deepseek'`. Só afrouxa o CHECK (toda linha que existe continua válida), então troca o
+/// texto dele em `sqlite_schema` pelo procedimento documentado pelo SQLite (ALTER TABLE, "Making
+/// Other Kinds Of Table Schema Changes"), em vez de reconstruir as tabelas e os gatilhos, índices,
+/// visões e chaves estrangeiras que dependem delas. Tudo numa transação: `writable_schema` liga,
+/// o texto muda, `schema_version` sobe (as outras conexões releem o esquema), `writable_schema`
+/// desliga e o `integrity_check` confirma antes do COMMIT. Idempotente: tabela que já tem
+/// `'deepseek'` fica como está; tabela ausente ou com CHECK diferente do esperado recusa a migração.
+///
+/// O arquivo `116-agentes-provedor-deepseek.sql` traz a mesma troca de texto, e é ele que o banco
+/// rascunho da guarda de forma executa (`rascunho_ate`/`objetos_da_migracao` rodam só o SQL de cada
+/// migração): sem isso a forma final oficial ficaria com o CHECK antigo e um banco já migrado, de
+/// `user_version` rebaixado, seria recusado como forma divergente quando a 113 fosse reavaliada.
+/// Aqui, em banco real, o SQL do arquivo não roda: esta função confere antes, sobe o
+/// `schema_version` e confere depois. O teste `sql_da_116_diz_o_mesmo_que_o_executor` amarra os dois.
+async fn aplicar_migracao_116(
+    conn: &mut SqliteConnection,
+    mig: &MigracaoSql<'_>,
+) -> Result<(), Recusa> {
+    let falha = |passo: &str, e: &dyn std::fmt::Display| {
+        Recusa::erro_interno(format!("migração {} {passo} falhou: {e}", mig.nome))
+    };
+    let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| falha("iniciar transação", &e))?;
+
+    let aplicacao: Result<(), Recusa> = async {
+        let conn: &mut SqliteConnection = &mut tx;
+        let mut pendentes: Vec<&str> = Vec::new();
+        for tabela in TABELAS_PROVEDOR_AGENTE_116 {
+            let ddl: Option<String> = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(tabela)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| falha(&format!("inspecionar {tabela}"), &e))?;
+            match ddl {
+                Some(d) if d.contains(CHECK_PROVEDOR_DEPOIS_116) => {}
+                Some(d) if d.contains(CHECK_PROVEDOR_ANTES_116) => pendentes.push(tabela),
+                Some(_) => {
+                    return Err(Recusa::erro_interno(format!(
+                        "migração {}: {tabela} sem o CHECK de provedor esperado da 050",
+                        mig.nome
+                    )));
+                }
+                None => {
+                    return Err(Recusa::erro_interno(format!(
+                        "migração {}: tabela {tabela} ausente",
+                        mig.nome
+                    )));
+                }
+            }
+        }
+
+        if !pendentes.is_empty() {
+            let versao_esquema: i64 = sqlx::query_scalar("PRAGMA schema_version")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| falha("ler schema_version", &e))?;
+            sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA writable_schema = ON"))
+                .await
+                .map_err(|e| falha("ligar writable_schema", &e))?;
+            for tabela in &pendentes {
+                let r = sqlx::query(
+                    "UPDATE sqlite_master SET sql = replace(sql, ?1, ?2) \
+                     WHERE type = 'table' AND name = ?3",
+                )
+                .bind(CHECK_PROVEDOR_ANTES_116)
+                .bind(CHECK_PROVEDOR_DEPOIS_116)
+                .bind(tabela)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| falha(&format!("trocar o CHECK de {tabela}"), &e))?;
+                if r.rows_affected() != 1 {
+                    return Err(Recusa::erro_interno(format!(
+                        "migração {}: {tabela} mudou {} linhas do esquema (esperava 1)",
+                        mig.nome,
+                        r.rows_affected()
+                    )));
+                }
+            }
+            sqlx::Executor::execute(
+                &mut *conn,
+                sqlx::raw_sql(&format!("PRAGMA schema_version = {}", versao_esquema + 1)),
+            )
+            .await
+            .map_err(|e| falha("subir schema_version", &e))?;
+            sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA writable_schema = OFF"))
+                .await
+                .map_err(|e| falha("desligar writable_schema", &e))?;
+            let ic: String = sqlx::query("PRAGMA integrity_check")
+                .fetch_one(&mut *conn)
+                .await
+                .and_then(|r| r.try_get(0))
+                .map_err(|e| falha("integrity_check", &e))?;
+            if ic != "ok" {
+                return Err(Recusa::erro_interno(format!(
+                    "migração {} falhou em integrity_check: {ic}",
+                    mig.nome
+                )));
+            }
+        }
+        sqlx::Executor::execute(
+            &mut *conn,
+            sqlx::raw_sql(&format!("PRAGMA user_version = {}", mig.versao)),
+        )
+        .await
+        .map_err(|e| falha("gravar user_version", &e))?;
+        Ok(())
+    }
+    .await;
+
+    match aplicacao {
+        Ok(()) => tx.commit().await.map_err(|e| falha("COMMIT", &e)),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 /// Aplica a migração `050-agentes-contas-e-limites.sql` com:
 /// - guarda pré-escrita de linhas órfãs (`TC10-37` / `C10-33.2` / `C6-29.2`) ANTES de qualquer `COMMIT`;
 /// - guarda `C8-26.4` (12 passos) caso `agenda_esperas_limite` pré-exista sem `'limitado_modelo'`/`modelo`;
@@ -2576,6 +2714,10 @@ async fn aplicar_migracoes_lista(
         }
         if mig.versao == VERSAO_MIGRACAO_114 {
             aplicar_migracao_114(&mut *conn, mig).await?;
+            continue;
+        }
+        if mig.versao == VERSAO_MIGRACAO_116 {
+            aplicar_migracao_116(&mut *conn, mig).await?;
             continue;
         }
         // Forma pós-migração já completa (guarda de forma): grava a versão e só a parte de dados
@@ -3421,6 +3563,43 @@ mod testes {
         assert!(eh_nome_snapshot_pre_mig(
             "pre-mig-v001-para-v002-20261128T180000Z-1234-0123456789abcdef.db"
         ));
+    }
+
+    /// O executor da 116 (`aplicar_migracao_116`) e o SQL do arquivo (o que a guarda de forma roda
+    /// no banco rascunho) trocam o mesmo texto nas mesmas sete tabelas. Se um lado mudar sem o
+    /// outro, a forma final oficial deixa de bater com a de um banco migrado de verdade.
+    #[test]
+    fn sql_da_116_diz_o_mesmo_que_o_executor() {
+        let sql = crate::esquema::SQL_NUCLEO_AGENTES_DEEPSEEK;
+        // Dentro de um literal `'...'` do SQL, cada aspa simples vai dobrada.
+        let literal = |texto: &str| format!("'{}'", texto.replace('\'', "''"));
+        assert!(
+            sql.contains(&literal(CHECK_PROVEDOR_ANTES_116)),
+            "falta o CHECK antigo no SQL da 116"
+        );
+        assert!(
+            sql.contains(&literal(CHECK_PROVEDOR_DEPOIS_116)),
+            "falta o CHECK novo no SQL da 116"
+        );
+        for &tabela in TABELAS_PROVEDOR_AGENTE_116 {
+            assert!(
+                sql.contains(&literal(tabela)),
+                "{tabela} não está no SQL da 116"
+            );
+        }
+        // O CHECK novo não contém o antigo, então repetir a troca não muda nada.
+        assert!(!CHECK_PROVEDOR_DEPOIS_116.contains(CHECK_PROVEDOR_ANTES_116));
+        // E o SQL não nomeia tabela que o executor não confere.
+        let lista = sql
+            .split("name IN (")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .unwrap_or_default();
+        assert_eq!(
+            lista.matches('\'').count(),
+            TABELAS_PROVEDOR_AGENTE_116.len() * 2,
+            "o SQL da 116 nomeia outro número de tabelas: {lista}"
+        );
     }
 
     #[cfg(unix)]

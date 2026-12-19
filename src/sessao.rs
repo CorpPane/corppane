@@ -588,6 +588,10 @@ impl AgenteVivo {
         opcao: &str,
         valor: &str,
     ) -> Result<Value, acp::ErroRpc> {
+        // O motor vê os valores das opções na forma canônica (`acp::canonizar_valor_opcao`: o
+        // `["rota","modelo"]` do `dsh` vira `rota:modelo`); ao agente vai o que ele anunciou.
+        let cru = acp::valor_cru_da_opcao(&self.opcoes, opcao, valor);
+        let valor = cru.as_deref().unwrap_or(valor);
         match &self.transporte {
             TransporteAgente::Direto { con, .. } => {
                 con.definir_opcao(sessao_acp, opcao, valor).await
@@ -2558,7 +2562,7 @@ async fn aguardar_mcp_antigravity_se_preciso(d: &DadosSessao) {
     if !d.servidores_ferramentas.is_empty()
         && matches!(
             d.agente.as_str(),
-            "antigravity" | "gemini" | "codex" | "grok" | "opencode"
+            "antigravity" | "gemini" | "codex" | "grok" | "opencode" | "deepseek"
         )
     {
         let nomes: Vec<String> = d

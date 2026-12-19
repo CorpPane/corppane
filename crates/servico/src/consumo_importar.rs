@@ -25,6 +25,7 @@ const PROVEDORES_DIARIO_VALIDOS: &[&str] = &[
     "opencode",
     "antigravity",
     "gemini",
+    "deepseek",
 ];
 
 #[derive(Debug, Clone)]
@@ -226,6 +227,7 @@ fn mapear_provedor(agente_legado: &str) -> String {
         "grok" => "grok".to_owned(),
         "gemini" => "gemini".to_owned(),
         "opencode" => "opencode".to_owned(),
+        "deepseek" => "deepseek".to_owned(),
         outro => outro.chars().take(32).collect(),
     }
 }

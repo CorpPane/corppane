@@ -7152,4 +7152,25 @@ mod testes_variante_de_chave {
         assert_eq!(variante_de_chave_do_grupo("antigravity", "gemini"), None);
         assert_eq!(variante_de_chave_do_grupo("claude", "lyber"), None);
     }
+
+    /// DeepSeek Harness: modelo `lyber:...` só abre sozinho com a conta de chave da variante `lyber`;
+    /// o modelo da rota oficial da DeepSeek (grupo `deepseek`, o do próprio agente) segue só por
+    /// conta escolhida (custo, C10-10).
+    #[test]
+    fn deepseek_so_o_grupo_lyber_exige_variante() {
+        let cat = CatalogoAgentes::global();
+        let lyber = cat.resolver_grupo_cota("deepseek", Some("lyber:kimi-k31-pro-abliterated"));
+        assert_eq!(lyber, "lyber");
+        assert_eq!(
+            variante_de_chave_do_grupo("deepseek", &lyber),
+            Some("lyber")
+        );
+        let oficial =
+            cat.resolver_grupo_cota("deepseek", Some("deepseek-official:deepseek-v4-flash"));
+        assert_eq!(oficial, "deepseek");
+        assert_eq!(variante_de_chave_do_grupo("deepseek", &oficial), None);
+        // Sem modelo informado vale o grupo padrão do agente, também sem variante exigida.
+        let padrao = cat.resolver_grupo_cota("deepseek", None);
+        assert_eq!(variante_de_chave_do_grupo("deepseek", &padrao), None);
+    }
 }

@@ -39,6 +39,7 @@ const ROT_GRUPO = {
   google_api: 'Gemini API',
   opencode: 'OpenCode',
   lyber: 'Lyber',
+  deepseek: 'DeepSeek',
 };
 const DICA_CHAVE_API = {
   claude: 'Formato esperado: chave Anthropic começando com sk-ant-…',
@@ -46,8 +47,9 @@ const DICA_CHAVE_API = {
   grok: 'Formato esperado: chave xAI começando com xai-…',
   gemini: 'Formato esperado: chave Google AI / Gemini começando com AIza…',
   opencode: 'Chave da variante selecionada (Gemini começa com AIza…).',
+  deepseek: 'Chave da variante selecionada (DeepSeek ou Lyber).',
 };
-const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber' };
+const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber', deepseek: 'DeepSeek' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
 const ROTULO_MOTIVO = {
   desligado_por_decisao: 'desligado por decisão',
@@ -190,7 +192,7 @@ export class PainelAgentes {
   }
 
   blocoContasPessoais(pessoais, limites, d, agentes = lista(d && d.agentes)) {
-    const ORDEM = ['claude', 'antigravity', 'codex', 'grok', 'gemini', 'opencode', 'lyber'];
+    const ORDEM = ['claude', 'antigravity', 'codex', 'grok', 'gemini', 'opencode', 'deepseek', 'lyber'];
     const ROTULO_BLOCO = {
       claude: 'Claude',
       antigravity: 'Antigravity (Gemini e Claude)',
@@ -198,6 +200,7 @@ export class PainelAgentes {
       grok: 'Grok',
       gemini: 'Gemini API',
       opencode: 'OpenCode',
+      deepseek: 'DeepSeek',
       lyber: 'Lyber',
     };
     const ligadosSet = new Set(lista(agentes).filter((a) => a && a.ligado !== false).map((a) => txt(a.provedor)));
@@ -502,12 +505,18 @@ export class PainelAgentes {
       ['lyber', 'Lyber (LYBER_API_KEY · modelos lyber/…)'],
     ], 'gemini');
     const blocoVariante = h('label.rotulo', { hidden: true, 'data-bloco': 'variante' }, 'Provedor da chave', selVariante);
+    // DeepSeek Harness: a chave da DeepSeek (modelos deepseek-official:…) ou a do Lyber (modelos lyber:…).
+    const selVarianteDeepseek = seletor('Provedor da chave', [
+      ['deepseek', 'DeepSeek (DEEPSEEK_API_KEY)'],
+      ['lyber', 'Lyber (LYBER_API_KEY · modelos lyber:…)'],
+    ], 'deepseek');
+    const blocoVarianteDeepseek = h('label.rotulo', { hidden: true, 'data-bloco': 'variante-deepseek' }, 'Provedor da chave', selVarianteDeepseek);
     const seg = campoSegredo('Chave de API');
     const dicaChave = h('p.apoio', { hidden: true, 'data-bloco': 'dica-chave' });
     const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
-    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, seg.el, dicaChave, avisoCobranca(ciente));
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave, avisoCobranca(ciente));
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
@@ -532,6 +541,7 @@ export class PainelAgentes {
       if (btChave) btChave.setAttribute('aria-checked', tipo === 'chave_api' ? 'true' : 'false');
       blocoChave.hidden = tipo !== 'chave_api';
       blocoVariante.hidden = !(tipo === 'chave_api' && provedor === 'opencode');
+      blocoVarianteDeepseek.hidden = !(tipo === 'chave_api' && provedor === 'deepseek');
       const dica = DICA_CHAVE_API[provedor] || '';
       dicaChave.textContent = dica;
       dicaChave.hidden = !(tipo === 'chave_api' && dica);
@@ -568,6 +578,7 @@ export class PainelAgentes {
           const valor = seg.lerEZerar();
           if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
           if (provedor === 'opencode') corpo.variante = selVariante.value;
+          if (provedor === 'deepseek') corpo.variante = selVarianteDeepseek.value;
           // Sem cofre escolhido, `cofre_id` fica fora (o esquema pede string; o Rust lê ausente e null igual).
           corpo.chave = { valor };
           corpo.cobranca = { ciente: true, aviso_versao: this.versaoAviso('cobranca') };
