@@ -6,11 +6,13 @@
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
 import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.4.6';
+export const VERSAO_EXTENSAO = '0.4.7';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
 export const MAX_CONTEXTO_ABA_CHARS = 18_800;
+export const TIMEOUT_REQUISICAO_PADRAO_MS = 20_000;
+export const MARGEM_TIMEOUT_POLL_MS = 15_000;
 
 // Falhas da Caixa que a pessoa tem de ver: o servidor sem a ponte com a conversa responde
 // 501 `servidor.nao_ligado`, ou aceita com `conversa_id` 0 (hospedeiro nulo). Nada disso é "enviado".
@@ -114,7 +116,7 @@ export function ehErroRevogacaoSessao(erro, { autenticado = true } = {}) {
   if (!erro) return false;
   if (erro.codigo === 'extensao.token_revogado') return true;
   if (erro.status === 409 && erro.codigo === 'extensao.sessao_revogada') return true;
-  if (autenticado && erro.status === 401) return true;
+  if (autenticado && erro.status === 401 && !erro.nao_json) return true;
   return false;
 }
 
@@ -135,11 +137,11 @@ export function estimarBytesImagemBase64(b64Cru) {
 
 async function lerJsonSeguro(resp) {
   const texto = await resp.text();
-  if (!texto) return null;
+  if (!texto) return { jsonValido: false, corpo: null };
   try {
-    return JSON.parse(texto);
+    return { jsonValido: true, corpo: JSON.parse(texto) };
   } catch {
-    return { mensagem: texto.slice(0, 240) };
+    return { jsonValido: false, corpo: { mensagem: texto.slice(0, 240) } };
   }
 }
 
@@ -169,27 +171,79 @@ function cabecalhosAuth(token) {
 
 /** Cria o cliente HTTP da extensão com `fetchImpl` injetável para testes. */
 export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
-  async function requisitar({ urlBase, rota, metodo = 'POST', token = null, corpo = null, signal = undefined }) {
+  async function requisitar({
+    urlBase,
+    rota,
+    metodo = 'POST',
+    token = null,
+    corpo = null,
+    signal = undefined,
+    timeoutMs = TIMEOUT_REQUISICAO_PADRAO_MS,
+  }) {
     const url = montarUrl(urlBase, rota);
     const headers = token
       ? cabecalhosAuth(token)
       : { 'Content-Type': 'application/json', Accept: 'application/json' };
+
+    let ctrlLocal = null;
+    let timerTimeout = null;
+    let expirouLocal = false;
+    let aoAbortarExterno = null;
+    let signalEfetivo = signal;
+
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      ctrlLocal = new AbortController();
+      if (signal) {
+        if (signal.aborted) {
+          ctrlLocal.abort(signal.reason);
+        } else {
+          aoAbortarExterno = () => ctrlLocal.abort(signal.reason);
+          signal.addEventListener('abort', aoAbortarExterno, { once: true });
+        }
+      }
+      timerTimeout = setTimeout(() => {
+        expirouLocal = true;
+        ctrlLocal.abort();
+      }, Math.round(timeoutMs));
+      if (timerTimeout && typeof timerTimeout.unref === 'function') timerTimeout.unref();
+      signalEfetivo = ctrlLocal.signal;
+    }
 
     const init = {
       method: metodo,
       headers,
       cache: 'no-store',
       credentials: 'omit',
-      signal,
+      signal: signalEfetivo,
     };
     if (corpo !== null && metodo !== 'GET') {
       init.body = JSON.stringify(corpo);
     }
 
-    const resp = await fetchImpl(url, init);
-    const dados = await lerJsonSeguro(resp);
+    let resp;
+    let lido;
+    try {
+      resp = await fetchImpl(url, init);
+      lido = await lerJsonSeguro(resp);
+    } catch (err) {
+      if (expirouLocal) {
+        const e = new Error('Tempo esgotado na comunicação com o servidor.');
+        e.name = 'TimeoutError';
+        e.codigo = 'extensao.timeout';
+        throw e;
+      }
+      throw err;
+    } finally {
+      if (timerTimeout) clearTimeout(timerTimeout);
+      if (signal && aoAbortarExterno) {
+        signal.removeEventListener('abort', aoAbortarExterno);
+      }
+    }
+
+    const dados = lido.corpo;
     if (!resp.ok) {
       const info = extrairErroResposta(resp.status, dados);
+      if (!lido.jsonValido) info.nao_json = true;
       const retryAfter = resp.headers?.get?.('retry-after');
       if (retryAfter) info.retry_after = Number.parseInt(retryAfter, 10) || null;
       return { ok: false, revogado: ehErroRevogacaoSessao(info, { autenticado: Boolean(token) }), erro: info };
@@ -283,9 +337,13 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
       };
     },
 
-    async poll({ urlBase, token, pulso = {}, signal = undefined }) {
+    async poll({ urlBase, token, pulso = {}, signal = undefined, timeoutMs = undefined }) {
       const esperaBruta = Number(pulso.espera_ms ?? 25_000);
       const esperaMs = Number.isFinite(esperaBruta) ? Math.min(60_000, Math.max(50, Math.round(esperaBruta))) : 25_000;
+      const timeoutEfetivo =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? Math.round(timeoutMs)
+          : Math.max(5_000, esperaMs + MARGEM_TIMEOUT_POLL_MS);
       const corpo = {
         versao: String(pulso.versao || VERSAO_EXTENSAO).slice(0, 32),
         navegador: String(pulso.navegador || 'Chrome').slice(0, 64),
@@ -302,6 +360,7 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
         token,
         corpo,
         signal,
+        timeoutMs: timeoutEfetivo,
       });
       if (!res.ok) return res;
 

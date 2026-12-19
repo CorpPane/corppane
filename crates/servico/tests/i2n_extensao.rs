@@ -1253,3 +1253,98 @@ async fn i2n_extensao_equipe_autentica_e_lista_ativos() {
     .await;
     assert_eq!(r.status, 401, "após revogar: {}", corpo_txt(&r));
 }
+
+#[tokio::test]
+async fn i2n_sessao_offline_falha_rapido_503_e_shutdown_nao_marca_substituido() {
+    let amb = subir().await;
+    let (sid, token) = parear_extensao(&amb, TOK_BOB, "k-off-1", "Chrome Teste").await;
+
+    // Sessão recém-pareada: listagem traz online=true e poll_ativo=false.
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/sessoes"),
+        &leitura(TOK_BOB),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    let s = r.json()["sessoes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == sid)
+        .unwrap()
+        .clone();
+    assert_eq!(s["online"], Value::Bool(true));
+    assert_eq!(s["poll_ativo"], Value::Bool(false));
+
+    // Simula último heartbeat há 3 horas: online vira false e comando falha rápido com 503 extensao.offline.
+    let tres_horas_atras = servico::util::agora_unix() * 1_000 - 3 * 3_600_000;
+    sqlx::query("UPDATE chrome_sessoes SET ultimo_visto_em = ?1 WHERE id = ?2")
+        .bind(tres_horas_atras)
+        .bind(sid)
+        .execute(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/sessoes"),
+        &leitura(TOK_BOB),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    let s_off = r.json()["sessoes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == sid)
+        .unwrap()
+        .clone();
+    assert_eq!(s_off["online"], Value::Bool(false));
+    assert_eq!(s_off["poll_ativo"], Value::Bool(false));
+
+    let t0 = Instant::now();
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/comandos"),
+        &mutacao(TOK_BOB, "k-off-cmd"),
+        Some(r#"{"acao":"listar_abas","parametros":{}}"#),
+    )
+    .await;
+    assert!(t0.elapsed() < Duration::from_secs(2), "não pode travar 30s");
+    assert_eq!(r.status, 503, "{}", corpo_txt(&r));
+    assert_eq!(r.codigo(), "extensao.offline");
+
+    // Long-poll aberto acordado por `encerrar()` volta 200 com substituido=false (reconexão limpa).
+    let porta = amb.porta;
+    let tok = token.clone();
+    let h_poll = tokio::spawn(async move {
+        let inicio = Instant::now();
+        let resp = pedir(
+            porta,
+            "POST",
+            &format!("{EXT}/poll"),
+            &[("Authorization", format!("Bearer {tok}"))],
+            Some(r#"{"espera_ms":15000}"#),
+        )
+        .await;
+        (resp, inicio.elapsed())
+    });
+    for _ in 0..100 {
+        if amb.srv.nucleo().unwrap().chrome.sessao_poll_ativo(sid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(amb.srv.nucleo().unwrap().chrome.sessao_poll_ativo(sid));
+    amb.srv.nucleo().unwrap().chrome.encerrar();
+    let (resp_poll, levou) = h_poll.await.unwrap();
+    assert_eq!(resp_poll.status, 200, "{}", corpo_txt(&resp_poll));
+    assert_eq!(resp_poll.json()["substituido"], Value::Bool(false));
+    assert!(levou < Duration::from_secs(5), "encerrar deve acordar poll");
+}

@@ -2727,6 +2727,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.match(ext().textContent, /Chrome do escritório/);
       assert.match(ext().textContent, /3 abas/);
       assert.match(ext().textContent, /Painel da loja/);
+      assert.equal(ext().querySelector('[data-estado-item]')?.getAttribute('data-estado-item'), 'ativo');
       const nuvem = () => raiz.querySelector('section[aria-label="Navegadores na nuvem"]');
       const linha = (id) => nuvem().querySelectorAll('tr').find((x) => x.getAttribute('data-sessao-nuvem') === String(id));
       assert.ok(linha(7) && linha(5), 'uma linha por sessão de nuvem');
@@ -2784,6 +2785,27 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       const fonte = readFileSync(js('lazy/n4t-conexoes.js'), 'utf8');
       for (const velho of ['extensao/abas/', "'/api/v1/conexoes/navegadores/extensao', {", 'nuvem.configurado', 'ext.pareada', 'acaoNav(']) assert.ok(!fonte.includes(velho), `não lê/chama ${velho}`);
       assert.deepEqual(m.divergencias, []);
+    });
+  });
+
+  test('Navegadores: extensão sem heartbeat recente mostra selo não conectado em vez de ativa', async () => {
+    await comTela('admin', ANA, async ({ m }) => {
+      const { PainelNavegadores } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const s41 = m.sessoesExtensao.find((x) => x.id === 41);
+      const antesVisto = s41.ultimo_visto_em;
+      s41.ultimo_visto_em = Date.now() - 3 * 3_600_000;
+      s41.online = false;
+      try {
+        const { raiz } = await painel(PainelNavegadores);
+        const card = raiz.querySelector('article[data-sessao-extensao="41"]');
+        assert.ok(card, 'cartão da extensão offline');
+        assert.equal(card.querySelector('[data-estado-item]')?.getAttribute('data-estado-item'), 'nao_conectado');
+        assert.match(card.textContent, /não conectado/i);
+        assert.match(card.textContent, /Sem resposta recente/i);
+      } finally {
+        s41.ultimo_visto_em = antesVisto;
+        delete s41.online;
+      }
     });
   });
 

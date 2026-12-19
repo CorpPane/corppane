@@ -597,7 +597,7 @@ test('sidepanel.html + sidepanel.js: botão Sincronizar agora, carregamento, atu
 
   let estadoServidor = {
     ok: true,
-    versao: '0.4.6',
+    versao: '0.4.7',
     cfg: { conectado: true, modo: 'todas', paleta: 'grade', tema: 'claro', muse_aprovacao: 'perguntar' },
     runtime: { estado_conexao: 'conectado', historico: [], aprovacoes_pendentes: [] },
     abaAtiva: null,

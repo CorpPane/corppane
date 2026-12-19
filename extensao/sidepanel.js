@@ -43,7 +43,7 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.4.6',
+          versao: '0.4.7',
           cfg: {
             url_base: '',
             conectado: false,

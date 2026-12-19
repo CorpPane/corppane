@@ -176,9 +176,9 @@ use nucleo_navegadores::c7::repositorio::{
 };
 use nucleo_navegadores::c7::{ERRO_CONFLITO_ETAG, ERRO_PROXY_COOLDOWN_RECADASTRO};
 use nucleo_navegadores::chrome::{
-    ACOES_CHROME, ACOES_COM_DADO_EXTERNO, ERRO_SESSAO_REVOGADA, EntradaCaixaChrome,
-    MSG_CAIXA_SEM_DESTINO, MSG_RASCUNHO_SEM_PORTAL, PulsoExtensao, RespostaComandoEntrada,
-    SessaoChromePublica,
+    ACOES_CHROME, ACOES_COM_DADO_EXTERNO, ERRO_EXTENSAO_OFFLINE, ERRO_SESSAO_REVOGADA,
+    EntradaCaixaChrome, MSG_CAIXA_SEM_DESTINO, MSG_RASCUNHO_SEM_PORTAL, PulsoExtensao,
+    RespostaComandoEntrada, SessaoChromePublica,
 };
 use nucleo_navegadores::nuvem::{ChaveNuvemPublica, EntradaAdicionarChave, SessaoNuvemPublica};
 use nucleo_navegadores::nuvem_provedores::ProvedorNuvem;
@@ -652,7 +652,7 @@ async fn extensao<'a>(srv: &'a Srv, uri: &Uri, cab: &HeaderMap) -> Result<Extens
         .chrome
         .autenticar_extensao(&token)
         .await
-        .map_err(|_| nao_autenticado("Sessão da extensão inválida ou revogada."))?;
+        .map_err(|r| mapear_erro_auth_extensao(r, "autenticar_extensao"))?;
     conferir_conta_extensao(srv, &sessao.email).await?;
     Ok(Extensao {
         token,
@@ -668,7 +668,15 @@ async fn conferir_conta_extensao(srv: &Srv, email: &str) -> Result<(), ErroApi> 
             .bind(email)
             .fetch_optional(srv.banco.pool_nucleo())
             .await
-            .map_err(|e| ErroApi::interno(&format!("c7_extensao: consultar conta: {e}")))?;
+            .map_err(|e| {
+                util::registrar(&format!("c7_extensao: consultar conta: {e}"));
+                ErroApi::novo(
+                    503,
+                    "servidor.indisponivel",
+                    "Serviço temporariamente ocupado ao validar a conta. Tente novamente.",
+                    true,
+                )
+            })?;
     match conta {
         Some((escopo, estado)) if escopo == "completo" && estado == "ativa" => Ok(()),
         _ => Err(nao_autenticado(
@@ -721,9 +729,31 @@ fn sessao_revogada() -> ErroApi {
 
 /// Erro do `ServicoChrome`/`ServicoNuvem` (`Recusa`) para S-44: a revogação ganha o código
 /// estável do caderno; o resto como `recusa_para_erro` (5xx com mensagem genérica).
+fn mapear_erro_auth_extensao(r: Recusa, etapa: &str) -> ErroApi {
+    if r.status == 401 {
+        return nao_autenticado("Sessão da extensão inválida ou revogada.");
+    }
+    if r.status >= 500 {
+        util::registrar(&format!(
+            "c7_extensao: {etapa} indisponivel ({}): {}",
+            r.status, r.mensagem
+        ));
+        return ErroApi::novo(
+            503,
+            "servidor.indisponivel",
+            "Serviço temporariamente ocupado na conexão da extensão. Tente novamente.",
+            true,
+        );
+    }
+    recusa_para_erro(r)
+}
+
 fn er(r: Recusa) -> ErroApi {
     if r.status == 409 && r.mensagem.starts_with(ERRO_SESSAO_REVOGADA) {
         return sessao_revogada();
+    }
+    if r.status == 503 && r.mensagem.starts_with(ERRO_EXTENSAO_OFFLINE) {
+        return ErroApi::novo(503, ERRO_EXTENSAO_OFFLINE, &r.mensagem, true);
     }
     recusa_para_erro(r)
 }
@@ -798,6 +828,8 @@ fn ver_sessao(
     s: &SessaoChromePublica,
     ext: Option<&LinhaChromeSessaoExtV3>,
     muse_detectado: bool,
+    online: bool,
+    poll_ativo: bool,
 ) -> Value {
     json!({
         "id": s.id,
@@ -807,6 +839,8 @@ fn ver_sessao(
         "navegador": s.navegador,
         "modo": s.modo,
         "estado": s.estado,
+        "online": online,
+        "poll_ativo": poll_ativo,
         "abas_total": s.abas_total,
         "aba_ativa_titulo": s.aba_ativa_titulo,
         "aba_ativa_url": s.aba_ativa_url,
@@ -999,7 +1033,15 @@ async fn listar_sessoes(
                 .nucleo
                 .chrome
                 .muse_detectado_sessao(s.id, &s.aba_ativa_url);
-            ver_sessao(s, ext.iter().find(|e| e.sessao_id == s.id), muse)
+            let online = q.nucleo.chrome.sessao_online(s);
+            let poll_ativo = q.nucleo.chrome.sessao_poll_ativo(s.id);
+            ver_sessao(
+                s,
+                ext.iter().find(|e| e.sessao_id == s.id),
+                muse,
+                online,
+                poll_ativo,
+            )
         })
         .collect();
     Ok(resposta(StatusCode::OK, json!({ "sessoes": lista })))
@@ -1121,9 +1163,11 @@ async fn alterar_sessao(
         .nucleo
         .chrome
         .muse_detectado_sessao(s.id, &s.aba_ativa_url);
+    let online = q.nucleo.chrome.sessao_online(s);
+    let poll_ativo = q.nucleo.chrome.sessao_poll_ativo(s.id);
     Ok(resposta(
         StatusCode::OK,
-        json!({ "ok": true, "sessao": ver_sessao(s, ext.as_ref(), muse) }),
+        json!({ "ok": true, "sessao": ver_sessao(s, ext.as_ref(), muse, online, poll_ativo) }),
     ))
 }
 
@@ -1673,6 +1717,8 @@ async fn parear(
                 &r.sessao,
                 None,
                 nucleo.chrome.muse_detectado_sessao(r.sessao.id, &r.sessao.aba_ativa_url),
+                nucleo.chrome.sessao_online(&r.sessao),
+                nucleo.chrome.sessao_poll_ativo(r.sessao.id),
             ),
             "token": r.token.as_str(),
             "reutilizou": r.reutilizou,
@@ -1737,13 +1783,7 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
         .chrome
         .esperar_long_poll(&x.token, pulso)
         .await
-        .map_err(|r| {
-            if r.status == 401 {
-                nao_autenticado("Sessão da extensão inválida ou revogada.")
-            } else {
-                er(r)
-            }
-        })?;
+        .map_err(|r| mapear_erro_auth_extensao(r, "esperar_long_poll"))?;
     let comandos: Vec<Value> = r
         .comandos
         .iter()
@@ -2476,4 +2516,35 @@ async fn warp_recadastrar(
     corpo: Bytes,
 ) -> Res {
     operar_warp(&srv, &ident, &cred, &cab, &corpo, OpWarp::Recadastrar).await
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn erro_interno_sqlite_em_auth_extensao_vira_503_e_nunca_401() {
+        let ocupado = mapear_erro_auth_extensao(
+            Recusa::erro_interno("Falha ao autenticar sessão Chrome: database is locked"),
+            "autenticar_extensao",
+        );
+        assert_eq!(ocupado.status, 503);
+        assert_eq!(ocupado.codigo, "servidor.indisponivel");
+        assert!(ocupado.pode_repetir);
+
+        let rev = mapear_erro_auth_extensao(
+            Recusa::nao_autenticado("Sessão da extensão inválida ou revogada."),
+            "autenticar_extensao",
+        );
+        assert_eq!(rev.status, 401);
+        assert_eq!(rev.codigo, "acesso.nao_autenticado");
+        assert!(!rev.pode_repetir);
+
+        let offline = er(Recusa::indisponivel(format!(
+            "{ERRO_EXTENSAO_OFFLINE}: Extensão Chrome \"Chroem\" sem conexão ativa."
+        )));
+        assert_eq!(offline.status, 503);
+        assert_eq!(offline.codigo, ERRO_EXTENSAO_OFFLINE);
+        assert!(offline.pode_repetir);
+    }
 }

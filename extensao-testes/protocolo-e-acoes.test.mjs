@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.6');
+  assert.equal(rEstado.dados.versao, '0.4.7');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2326,4 +2326,161 @@ test('Aprovação pendente de domínio novo atualiza badge da extensão, alerta 
     chromeApi._mensagensAba.some((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_REMOVER'),
     'overlay temporário de aprovação na aba ativa deve ser removido ao resolver',
   );
+});
+
+test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll travado, 401 HTML/503 preservam token e responderComando resiliente', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  // 1. Timeout local no fetch do poll não trava nem derruba o loop nem apaga token
+  const chromeApi = criarMockChrome();
+  let fetchTravadoAbortado = false;
+  const fetchQueTrava = (url, init = {}) => {
+    if (String(url).endsWith('/poll')) {
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          fetchTravadoAbortado = true;
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    }
+    return fetch(url, init);
+  };
+  const ctrlTimeout = criarControladorExtensao({
+    chromeApi,
+    fetchImpl: fetchQueTrava,
+    autoPoll: false,
+    timeoutFetchPollMs: 40,
+  });
+  await ctrlTimeout.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Timeout' });
+  const rTimeout = await ctrlTimeout.passoPoll(200);
+  assert.equal(fetchTravadoAbortado, true, 'timeout local deve abortar fetch travado');
+  assert.equal(rTimeout.continuar, true, 'timeout local deve continuar tentando');
+  assert.equal(rTimeout.esperar_backoff, true);
+  assert.equal(rTimeout.motivo, 'timeout');
+  assert.equal((await ctrlTimeout.armazenamento.lerConfig()).token, srv.estado.tokenAtivo);
+
+  // 2. Watchdog garantirPollVivo destrava geração travada acima do limiar
+  let chamadasPoll = 0;
+  const fetchTravadoDepoisOk = (url, init = {}) => {
+    if (String(url).endsWith('/poll')) {
+      chamadasPoll++;
+      if (chamadasPoll === 1) {
+        return new Promise((_, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.7', atualizar: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    }
+    return fetch(url, init);
+  };
+  const chromeApiWd = criarMockChrome();
+  const ctrlWd = criarControladorExtensao({
+    chromeApi: chromeApiWd,
+    fetchImpl: fetchTravadoDepoisOk,
+    autoPoll: false,
+    timeoutFetchPollMs: 5_000,
+    limiarPollTravadoMs: 35,
+  });
+  t.after(() => ctrlWd.interromperPoll());
+  await ctrlWd.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Watchdog' });
+  const promTravada = ctrlWd.iniciarLoopPoll(200);
+  const gerTravada = ctrlWd.geracaoPoll();
+  await new Promise((r) => setTimeout(r, 60));
+  const reiniciou = await ctrlWd.garantirPollVivo(200);
+  assert.equal(reiniciou, true, 'garantirPollVivo deve destravar poll acima do limiar');
+  assert.notEqual(ctrlWd.geracaoPoll(), gerTravada);
+  await promTravada;
+  for (let i = 0; i < 40 && chamadasPoll < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(chamadasPoll, 2, 'nova geração deve efetivamente reconectar ao servidor');
+
+  // 3. HTTP 503 (banco ocupado) e 401 HTML de proxy/gateway NÃO revogam nem apagam o token
+  const chromeApiProxy = criarMockChrome();
+  let modoResposta = '503';
+  const fetchResiliente = (url, init = {}) => {
+    if (String(url).endsWith('/poll')) {
+      if (modoResposta === '503') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ok: false, erro: { codigo: 'servidor.indisponivel', mensagem: 'Ocupado', pode_repetir: true } }),
+            { status: 503, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (modoResposta === '401_html') {
+        return Promise.resolve(
+          new Response('<html><body>401 Authorization Required</body></html>', {
+            status: 401,
+            headers: { 'content-type': 'text/html' },
+          }),
+        );
+      }
+    }
+    return fetch(url, init);
+  };
+  const ctrlProxy = criarControladorExtensao({ chromeApi: chromeApiProxy, fetchImpl: fetchResiliente, autoPoll: false });
+  await ctrlProxy.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Proxy' });
+
+  const r503 = await ctrlProxy.passoPoll(200);
+  assert.equal(r503.continuar, true);
+  assert.equal(r503.motivo, 'erro_http');
+  assert.equal((await ctrlProxy.armazenamento.lerConfig()).token, srv.estado.tokenAtivo);
+
+  modoResposta = '401_html';
+  const r401Html = await ctrlProxy.passoPoll(200);
+  assert.equal(r401Html.continuar, true, '401 HTML de proxy não pode apagar token');
+  assert.equal(r401Html.motivo, 'erro_http');
+  assert.equal((await ctrlProxy.armazenamento.lerConfig()).token, srv.estado.tokenAtivo);
+
+  // 4. Falha de rede ao enviar resposta de comando não derruba passoPoll nem deixa atividade presa
+  const chromeApiResp = criarMockChrome();
+  const fetchFalhaResponder = (url, init = {}) => {
+    if (String(url).includes('/responder')) {
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    return fetch(url, init);
+  };
+  const ctrlResp = criarControladorExtensao({ chromeApi: chromeApiResp, fetchImpl: fetchFalhaResponder, autoPoll: false });
+  await ctrlResp.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Responder' });
+  srv.estado.filaPoll.push({ id: 909, acao: 'estado', parametros: {}, contexto: 'Teste rede' });
+  const rCmd = await ctrlResp.passoPoll(200);
+  assert.equal(rCmd.continuar, true, 'erro de rede em responderComando não pode derrubar o loop');
+  assert.equal((await ctrlResp.armazenamento.lerEstadoSessao()).atividade, null, 'atividade deve ser limpa no finally');
+
+  // 5. garantirAlarmeKeepalive não reseta alarme existente e registrarOuvintesChrome registra onStartup/onInstalled
+  let alarmesCriados = 0;
+  let alarmeExistente = null;
+  let onStartupRegistrado = false;
+  let onInstalledRegistrado = false;
+  const chromeApiHooks = criarMockChrome();
+  chromeApiHooks.alarms = {
+    get: async () => alarmeExistente,
+    create: async (name, info) => {
+      alarmesCriados++;
+      alarmeExistente = { name, ...info };
+    },
+    onAlarm: { addListener: () => {} },
+  };
+  chromeApiHooks.runtime.onStartup = { addListener: () => { onStartupRegistrado = true; } };
+  chromeApiHooks.runtime.onInstalled = { addListener: () => { onInstalledRegistrado = true; } };
+  const ctrlHooks = criarControladorExtensao({ chromeApi: chromeApiHooks, autoPoll: false });
+  ctrlHooks.registrarOuvintesChrome();
+  await ctrlHooks.garantirAlarmeKeepalive();
+  await ctrlHooks.garantirAlarmeKeepalive();
+  assert.equal(alarmesCriados, 1, 'alarme keepalive não deve ser recriado/resetado quando já existe');
+  assert.equal(onStartupRegistrado, true, 'deve registrar chrome.runtime.onStartup');
+  assert.equal(onInstalledRegistrado, true, 'deve registrar chrome.runtime.onInstalled');
 });

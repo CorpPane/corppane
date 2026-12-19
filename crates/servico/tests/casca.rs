@@ -2999,7 +2999,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "4d8e1d1967f0695f4f3bbf12a0f1e3c3437b373c4dbe6ec84429c5032720fbf5",
+        "caf3a4867f91bfd522ed2797c2ef997b5a272fa7734b3a2ec90a0beda25bb478",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3471,7 +3471,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "31095e1af5d0e5e5e51671f708cd60f78cf7b86a40ddd7c6c6758b7bf5b15683",
+        "fea8405731a72a826d2310f91cfe5083e83f0139805e3e289ad73ab7f81961e1",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",

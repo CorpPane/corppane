@@ -29,6 +29,8 @@ import {
 } from './lib/citar.js';
 
 const ALARME_PULSO = 'orq_chrome_keepalive';
+const ALARME_PERIODO_MIN = 0.5;
+const MAX_BACKOFF_MS = 15_000;
 const CHAVE_OVERLAYS_SESSAO = 'orq_overlays_por_aba';
 // Tetos seguros abaixo dos timeouts do servidor (30 s padrão e 95 s em transferir_arquivo,
 // deixando 10 s de folga para o download rodar após a aprovação).
@@ -95,6 +97,8 @@ export function criarControladorExtensao({
   autoPoll = true,
   timeoutAprovacaoMs = TIMEOUT_APROVACAO_PADRAO_MS,
   timeoutTransferirMs = TIMEOUT_APROVACAO_TRANSFER_MS,
+  timeoutFetchPollMs = null,
+  limiarPollTravadoMs = null,
 } = {}) {
   const armazenamento = criarArmazenamento(chromeApi?.storage);
   const protocolo = criarClienteProtocolo(fetchImpl);
@@ -102,7 +106,12 @@ export function criarControladorExtensao({
   // Controle de geração síncrono (evita corrida entre partida do SW e onAlarm).
   let pollGeracao = 0;
   let pollGeracaoAtiva = 0;
+  let pollUltimoInicioEm = 0;
+  let executandoComando = false;
   const pollAbortsPorGeracao = new Map(); // geracao -> AbortController
+  let timerBackoff = null;
+  let resolverBackoff = null;
+  let aguardandoBackoff = false;
 
   let backoffMs = 1_000;
   let contadorAprovacao = 0;
@@ -462,9 +471,24 @@ export function criarControladorExtensao({
     ocultarOverlayParaCaptura,
   });
 
+  function acordarBackoff() {
+    if (timerBackoff) {
+      clearTimeout(timerBackoff);
+      timerBackoff = null;
+    }
+    if (resolverBackoff) {
+      const fn = resolverBackoff;
+      resolverBackoff = null;
+      aguardandoBackoff = false;
+      fn();
+    }
+  }
+
   function interromperPoll() {
     pollGeracaoAtiva = 0;
+    pollUltimoInicioEm = 0;
     pollGeracao++;
+    acordarBackoff();
     for (const [ger, ctrl] of [...pollAbortsPorGeracao.entries()]) {
       pollAbortsPorGeracao.delete(ger);
       try {
@@ -533,6 +557,7 @@ export function criarControladorExtensao({
   }
 
   async function processarComandoRecebido(cmd, cfg) {
+    executandoComando = true;
     await armazenamento.salvarEstadoSessao({
       atividade: {
         comando_id: cmd.id,
@@ -543,9 +568,20 @@ export function criarControladorExtensao({
     });
     notificarPainel();
 
-    const resultado = await executor.executarComando(cmd);
+    let resultado;
+    try {
+      resultado = await executor.executarComando(cmd);
+    } catch (err) {
+      resultado = {
+        ok: false,
+        dados: {},
+        erro: String(err?.message || err || 'Erro inesperado ao executar comando.'),
+      };
+    } finally {
+      executandoComando = false;
+      await armazenamento.salvarEstadoSessao({ atividade: null }).catch(() => {});
+    }
 
-    await armazenamento.salvarEstadoSessao({ atividade: null });
     await armazenamento.registrarHistorico({
       acao: cmd.acao,
       resumo: resultado.ok ? (cmd.contexto || `Ação ${cmd.acao} concluída`) : resultado.erro,
@@ -553,15 +589,27 @@ export function criarControladorExtensao({
     });
     notificarPainel();
 
-    const resp = await protocolo.responderComando({
-      urlBase: cfg.url_base,
-      token: cfg.token,
-      comandoId: cmd.id,
-      ok: resultado.ok,
-      dados: resultado.dados || {},
-      erro: resultado.ok ? null : (resultado.erro || 'Erro ao executar comando.'),
-      imagemBase64: resultado.imagemBase64 || null,
-    });
+    let resp;
+    try {
+      resp = await protocolo.responderComando({
+        urlBase: cfg.url_base,
+        token: cfg.token,
+        comandoId: cmd.id,
+        ok: resultado.ok,
+        dados: resultado.dados || {},
+        erro: resultado.ok ? null : (resultado.erro || 'Erro ao executar comando.'),
+        imagemBase64: resultado.imagemBase64 || null,
+      });
+    } catch (err) {
+      await armazenamento
+        .salvarEstadoSessao({
+          estado_conexao: 'erro',
+          ultimo_erro: String(err?.message || 'Falha ao enviar resposta do comando ao servidor.'),
+        })
+        .catch(() => {});
+      notificarPainel();
+      return { revogado: false, resultado, erro_envio: true };
+    }
 
     if (!resp.ok && resp.revogado) {
       await tratarRevogacao(resp.erro?.mensagem);
@@ -609,6 +657,7 @@ export function criarControladorExtensao({
     const chaveAbort = geracao !== null ? geracao : ++pollGeracao;
     const ctrlAbort = new AbortController();
     pollAbortsPorGeracao.set(chaveAbort, ctrlAbort);
+    pollUltimoInicioEm = Date.now();
 
     let res;
     try {
@@ -617,17 +666,19 @@ export function criarControladorExtensao({
         token: cfg.token,
         pulso,
         signal: ctrlAbort.signal,
+        timeoutMs: timeoutFetchPollMs ?? undefined,
       });
     } catch (err) {
       if (err?.name === 'AbortError' || geracaoObsoleta()) {
         return { continuar: false, motivo: 'abortado' };
       }
+      const motivo = err?.name === 'TimeoutError' ? 'timeout' : 'rede';
       await armazenamento.salvarEstadoSessao({
         estado_conexao: 'erro',
         ultimo_erro: String(err?.message || 'Sem conexão com o servidor.'),
       });
       notificarPainel();
-      return { continuar: true, esperar_backoff: true, motivo: 'rede' };
+      return { continuar: true, esperar_backoff: true, motivo };
     } finally {
       if (pollAbortsPorGeracao.get(chaveAbort) === ctrlAbort) {
         pollAbortsPorGeracao.delete(chaveAbort);
@@ -685,6 +736,20 @@ export function criarControladorExtensao({
     return { continuar: true, motivo: 'ok' };
   }
 
+  function aguardarBackoff(ms) {
+    return new Promise((resolve) => {
+      aguardandoBackoff = true;
+      resolverBackoff = resolve;
+      timerBackoff = setTimeout(() => {
+        timerBackoff = null;
+        resolverBackoff = null;
+        aguardandoBackoff = false;
+        resolve();
+      }, ms);
+      if (timerBackoff && typeof timerBackoff.unref === 'function') timerBackoff.unref();
+    });
+  }
+
   /**
    * Inicia loop de long-poll marcando a geração ANTES do primeiro `await` (elimina corrida
    * entre partida do Service Worker e alarme keep-alive).
@@ -693,6 +758,7 @@ export function criarControladorExtensao({
     if (pollGeracaoAtiva !== 0) return false;
     const minhaGeracao = ++pollGeracao;
     pollGeracaoAtiva = minhaGeracao;
+    pollUltimoInicioEm = Date.now();
 
     try {
       const cfg = await armazenamento.lerConfig();
@@ -700,19 +766,94 @@ export function criarControladorExtensao({
         return false;
       }
       while (pollGeracaoAtiva === minhaGeracao) {
-        const passo = await passoPoll(esperaMs, minhaGeracao);
+        let passo;
+        try {
+          passo = await passoPoll(esperaMs, minhaGeracao);
+        } catch (err) {
+          if (pollGeracaoAtiva !== minhaGeracao) break;
+          await armazenamento
+            .salvarEstadoSessao({
+              estado_conexao: 'erro',
+              ultimo_erro: String(err?.message || 'Falha temporária no ciclo de conexão.'),
+            })
+            .catch(() => {});
+          notificarPainel();
+          passo = { continuar: true, esperar_backoff: true, motivo: 'excecao' };
+        }
         if (!passo.continuar || pollGeracaoAtiva !== minhaGeracao) break;
         if (passo.esperar_backoff) {
-          await new Promise((r) => setTimeout(r, backoffMs));
-          backoffMs = Math.min(30_000, backoffMs * 2);
+          await aguardarBackoff(backoffMs);
+          backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
         }
       }
       return true;
     } finally {
       if (pollGeracaoAtiva === minhaGeracao) {
         pollGeracaoAtiva = 0;
+        pollUltimoInicioEm = 0;
       }
     }
+  }
+
+  /**
+   * Watchdog de conexão (MV3): reinicia o long-poll se ele parou ou ficou travado
+   * acima do limiar (ex.: suspensão do PC, troca de rede ou stream HTTP/2 órfão).
+   */
+  async function garantirPollVivo(esperaMs = 25_000, { forcar = false } = {}) {
+    const cfg = await armazenamento.lerConfig();
+    if (!cfg.url_base || !cfg.token || cfg.pausada) return false;
+
+    const limiarTravado =
+      typeof limiarPollTravadoMs === 'number' && Number.isFinite(limiarPollTravadoMs) && limiarPollTravadoMs > 0
+        ? limiarPollTravadoMs
+        : Math.max(25_000, esperaMs + 25_000);
+
+    if (pollGeracaoAtiva !== 0) {
+      const idadeMs = pollUltimoInicioEm > 0 ? Date.now() - pollUltimoInicioEm : 0;
+      if (forcar || (!executandoComando && idadeMs > limiarTravado)) {
+        interromperPoll();
+        backoffMs = 1_000;
+      } else {
+        return false;
+      }
+    }
+
+    if (!forcar) {
+      const rt = await armazenamento.lerEstadoSessao();
+      if (rt.estado_conexao === 'substituido') return false;
+    } else {
+      await armazenamento.salvarEstadoSessao({ estado_conexao: 'conectado', ultimo_erro: '' });
+      notificarPainel();
+    }
+
+    iniciarLoopPoll(esperaMs).catch(() => {});
+    return true;
+  }
+
+  let promessaAlarmeKeepalive = null;
+
+  async function garantirAlarmeKeepalive() {
+    if (promessaAlarmeKeepalive) return promessaAlarmeKeepalive;
+    promessaAlarmeKeepalive = (async () => {
+      const alarms = chromeApi?.alarms;
+      if (!alarms || typeof alarms.create !== 'function') return;
+      try {
+        if (typeof alarms.get === 'function') {
+          const existente = await alarms.get(ALARME_PULSO);
+          if (existente) return;
+        }
+        await alarms.create(ALARME_PULSO, { periodInMinutes: ALARME_PERIODO_MIN });
+      } catch {
+        try {
+          await alarms.create(ALARME_PULSO, { periodInMinutes: 1 });
+        } catch {
+          // ignora ambientes mínimos de teste
+        }
+      }
+    })().finally(() => {
+      promessaAlarmeKeepalive = null;
+    });
+    return promessaAlarmeKeepalive;
   }
 
   async function parear({ convite = '', urlBase = '', codigo = '', nome = '' }) {
@@ -1283,7 +1424,11 @@ export function criarControladorExtensao({
 
     switch (msg.tipo) {
       case 'ORQ_OBTER_ESTADO':
+        if (autoPoll) garantirPollVivo().catch(() => {});
         return { ok: true, ...(await obterEstadoCompleto()) };
+      case 'ORQ_RECONECTAR':
+        await garantirPollVivo(25_000, { forcar: true });
+        return { ok: true };
       case 'ORQ_PAREAR':
         return parear(msg);
       case 'ORQ_PAUSAR':
@@ -1425,12 +1570,33 @@ export function criarControladorExtensao({
       }
     });
 
-    chromeApi.alarms?.create?.(ALARME_PULSO, { periodInMinutes: 1 });
+    garantirAlarmeKeepalive().catch(() => {});
     chromeApi.alarms?.onAlarm?.addListener((alarme) => {
       if (alarme?.name === ALARME_PULSO) {
-        iniciarLoopPoll().catch(() => {});
+        garantirPollVivo().catch(() => {});
       }
     });
+
+    chromeApi.runtime?.onStartup?.addListener?.(() => {
+      garantirAlarmeKeepalive().catch(() => {});
+      garantirPollVivo().catch(() => {});
+    });
+
+    chromeApi.runtime?.onInstalled?.addListener?.(() => {
+      garantirAlarmeKeepalive().catch(() => {});
+      garantirPollVivo().catch(() => {});
+    });
+
+    if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
+      self.addEventListener('online', () => {
+        backoffMs = 1_000;
+        if (aguardandoBackoff) {
+          acordarBackoff();
+          return;
+        }
+        garantirPollVivo().catch(() => {});
+      });
+    }
 
     iniciarLoopPoll().catch(() => {});
   }
@@ -1442,6 +1608,8 @@ export function criarControladorExtensao({
     parear,
     passoPoll,
     iniciarLoopPoll,
+    garantirPollVivo,
+    garantirAlarmeKeepalive,
     interromperPoll,
     pollAtivo: () => pollGeracaoAtiva !== 0,
     geracaoPoll: () => pollGeracaoAtiva,

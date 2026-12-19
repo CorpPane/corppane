@@ -1147,6 +1147,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     modo_volta.abort();
     util::registrar("sinal de término: parando de aceitar comandos");
     srv.desligando.store(true, Ordering::SeqCst);
+    if let Some(nucleo) = srv.nucleo() {
+        nucleo.chrome.encerrar();
+    }
     let _ = parar_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), esperas_lim).await;
     if let Some(t) = soquete_operador {

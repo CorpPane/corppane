@@ -566,15 +566,21 @@ export class PainelNavegadores {
   cartaoExtensao(s) {
     const id = txt(s.id);
     const pausada = s.estado === 'pausado';
+    const visto = Number(s.ultimo_visto_em);
+    const online = !pausada && (typeof s.online === 'boolean'
+      ? s.online
+      : (Number.isFinite(visto) && visto > 0 && Math.max(0, Date.now() - visto) <= 90_000));
+    const estadoVisual = pausada ? 'pausado' : (online ? 'ativo' : 'nao_conectado');
     const temMuse = sessaoDetectaMuse(s);
     return h('article.cartao.orq-card', { 'data-sessao-extensao': id },
       h('div.orq-card-cab',
         h('strong', seguro(s.nome, 'Chrome')),
         h('span.selo', seguro(s.navegador, 'Chrome')),
         temMuse ? h('span.selo', 'Muse AI') : null,
-        seloEstado(txt(s.estado, 'ativo')),
+        seloEstado(estadoVisual),
       ),
       h('div.orq-card-meta', h('span', `${Number(s.abas_total) || 0} abas`), s.versao ? h('span', `versão ${txt(s.versao)}`) : null, h('span', 'Visto ', quando(s.ultimo_visto_em))),
+      !pausada && !online ? h('p.apoio', 'Sem resposta recente. Abra o Chrome ou reconecte a extensão CorpPane.') : null,
       s.aba_ativa_titulo || s.aba_ativa_url ? h('p.apoio', 'Aba ativa: ', seguro(s.aba_ativa_titulo, 'sem título'), s.aba_ativa_url ? [' ', h('span.mono', seguro(s.aba_ativa_url))] : null) : null,
       s.ajuda_motivo ? h('p.nota', { role: 'note' }, 'Um agente pediu ajuda nesta extensão: ', h('strong', MOTIVO_AJUDA[s.ajuda_motivo] || seguro(s.ajuda_motivo)), '.') : null,
       souPessoa() ? [
