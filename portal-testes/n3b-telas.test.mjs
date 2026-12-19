@@ -1485,6 +1485,40 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
     assert.equal(reqSync.cab['X-Nucleo-Acao'], '1');
     assert.ok(reqSync.cab['Idempotency-Key'] || reqSync.cab['idempotency-key']);
     assert.match(avisos.textContent, /17 placares Kaggle · 2 propostas/);
+
+    // Switch de atualização automática vem ligado por padrão e envia atualizacao_automatica
+    const chkAuto = raizAdm.querySelector('input[data-acao="troca-auto-benchmark"]');
+    assert.ok(chkAuto && chkAuto.checked === true, 'switch de atualização automática ligado por padrão');
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/equipe': {
+        ...eqDados,
+        config: { perfil_benchmark: 'desempenho', troca_automatica_benchmark: true },
+        benchmarks: [{
+          especialidade: 'frontend_ui',
+          rotulo: 'Frontend & UI',
+          fonte: 'manual+kaggle_benchmarks',
+          fontes: [],
+          ranking: [
+            { harness: 'claude', modelo: 'opus', nome: 'Claude Opus 5.5', score: 58.3, elo: 1613, fixado: true },
+            { harness: 'codex', modelo: 'gpt-6.1-sol', nome: 'GPT-6.1 Sol (Codex)', score: 64.1, elo: 1680 },
+          ],
+        }],
+      },
+      'PUT /api/v1/equipe/modelos': { ok: true, config: { troca_automatica_benchmark: false } },
+      'POST /api/v1/equipe/modelos/sincronizar': { boards_consultados: 17, boards_com_sucesso: 17, linhas_lidas_kaggle: 320, modelos_aa_lidos: 0, mapeados: 9, propostas: 0, aplicadas: 2, mudancas: [] },
+    });
+    chkAuto.checked = false;
+    chkAuto.dispatch('change');
+    await assentar(16);
+    const reqAuto = globalThis.fetch.pedidos.find((x) => x.metodo === 'PUT' && x.caminho === '/api/v1/equipe/modelos');
+    assert.ok(reqAuto && reqAuto.corpo.atualizacao_automatica === false, 'enviou atualizacao_automatica: false');
+    const avisoFix = raizAdm.querySelector('[data-aviso-fixado="frontend_ui"]');
+    assert.ok(avisoFix && /GPT-6\.1 Sol/.test(avisoFix.textContent), 'aviso discreto quando fixado fica atrás da medição');
+    const btSync2 = raizAdm.querySelector('button[data-acao="sincronizar-benchmarks"]');
+    btSync2.dispatch('click');
+    await assentar(16);
+    assert.match(avisos.textContent, /17 placares Kaggle · 2 trocas automáticas/);
+
     raizAdm.remove();
     avisos.remove();
   });

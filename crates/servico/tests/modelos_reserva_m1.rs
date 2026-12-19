@@ -1183,17 +1183,31 @@ async fn m_rotas_ficha_setor_projeto_modelos_e_agentes() {
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["funcionario"]["aparencia"], Value::Null, "{r}");
 
-    // Preferências: economia vira custo-benefício; reserva no limite desligada.
+    // Preferências: economia vira custo-benefício; reserva no limite e atualização automática desligadas.
     let (st, r) = v1(
         &amb,
         "PUT",
         "/equipe/modelos",
-        Some(json!({"perfil": "economia", "reserva_no_limite": false})),
+        Some(json!({
+            "perfil": "economia",
+            "reserva_no_limite": false,
+            "atualizacao_automatica": false
+        })),
     )
     .await;
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["config"]["perfil_benchmark"], json!("custo_beneficio"));
     assert_eq!(r["config"]["troca_no_limite"], json!(false));
+    assert_eq!(r["config"]["troca_automatica_benchmark"], json!(false));
+    let (st, r) = v1(
+        &amb,
+        "PUT",
+        "/equipe/modelos",
+        Some(json!({"atualizacao_automatica": true})),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["config"]["troca_automatica_benchmark"], json!(true));
     let (st, r) = v1(
         &amb,
         "PUT",

@@ -3185,6 +3185,8 @@ async fn post_equipe_benchmarks_sync(
         "modelosAaLidos": res.modelos_aa_lidos,
         "mapeados": res.mapeados,
         "propostas": res.propostas,
+        "aplicadas": res.aplicadas,
+        "mudancas": res.mudancas,
     }))
 }
 
