@@ -3537,4 +3537,75 @@ describe('Onda 3 UI: F2 (2FA pendente), F3 (Passkey login), N-F01 (R2 URL), N-F0
       globalThis.fetch = fetchOrig;
     }
   });
+
+  test('GET /api/v1/aparelhos (#105066): resposta cabe no esquema e PainelAvisos renderiza aparelhos ativos', async () => {
+    const m = new MundoN4();
+    const r = m.responderN4({ metodo: 'GET', caminho: '/api/v1/aparelhos', busca: '', corpo: {} });
+    assert.equal(r.status, 200);
+    assert.equal(conferirResposta('GET', '/api/v1/aparelhos', r.status, r.json), null);
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.aparelhos.length, 1);
+
+    const des = instalarDomFalso();
+    const E = await import(jsUrl('estado.js'));
+    const { limpar } = await import(jsUrl('dom.js'));
+    const { PainelAvisos } = await import(jsUrl('lazy/n4t-config-a.js'));
+    const fetchOrig = globalThis.fetch;
+    const t = Math.floor(Date.now() / 1000);
+    globalThis.fetch = async (url, init = {}) => {
+      const s = String(url);
+      const metodo = String((init && init.method) || 'GET').toUpperCase();
+      if (s.endsWith('/api/v1/config/avisos') && metodo === 'GET') {
+        return new Response(JSON.stringify({
+          ok: true,
+          navegador: false,
+          resumo_email: 'nunca',
+          gatilhos: { permissao: { push: true, email: false } },
+          silencio: { ligado: false, inicio: '22:00', fim: '07:00', excecoes_criticas: true },
+          som: { ligado: true, timbre: 'sino' },
+          etag: 'av1',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (s.endsWith('/api/v1/aparelhos') && metodo === 'GET') {
+        const payload = {
+          ok: true,
+          aparelhos: [
+            { id: 'ap_atual_00000001', aparelho_id: 'ap_atual_00000001', nome: 'Pixel Atual', plataforma: 'android', escopo: 'operacao', criado_em: t - 3600, ultimo_uso: t - 30, ultimo_uso_em: t - 30, atual: true },
+            { id: 'ap_outro_00000002', aparelho_id: 'ap_outro_00000002', nome: 'Desktop Casa', plataforma: 'desktop_linux', escopo: 'leitura', criado_em: t - 7200, ultimo_uso: t - 600, ultimo_uso_em: t - 600, atual: false },
+          ],
+        };
+        assert.equal(conferirResposta('GET', '/api/v1/aparelhos', 200, payload), null);
+        return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      E.limparEstado();
+      E.estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const desenhar = () => {
+        const res = pa.render();
+        limpar(raiz, ...(Array.isArray(res) ? res : [res]));
+      };
+      const pa = new PainelAvisos({ aoMudar: desenhar });
+      desenhar();
+      await assentar();
+      desenhar();
+
+      const atual = raiz.querySelector('tr[data-aparelho="ap_atual_00000001"]');
+      const outro = raiz.querySelector('tr[data-aparelho="ap_outro_00000002"]');
+      assert.ok(atual && outro, 'ambos os aparelhos aparecem na tabela');
+      assert.match(atual.textContent, /Pixel Atual/);
+      assert.match(outro.textContent, /Desktop Casa/);
+      assert.ok(atual.querySelector('button[data-acao="testar-aparelho"]'));
+      assert.equal(atual.querySelector('button[data-acao="desparear"]'), null, 'aparelho atual não oferece Desparear');
+      assert.ok(outro.querySelector('button[data-acao="desparear"]'), 'outro aparelho oferece Desparear');
+      pa.zerar();
+    } finally {
+      E.limparEstado();
+      des();
+      globalThis.fetch = fetchOrig;
+    }
+  });
 });

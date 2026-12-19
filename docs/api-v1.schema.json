@@ -56242,6 +56242,113 @@
         }
       }
     },
+    "/api/v1/aparelhos": {
+      "get": {
+        "summary": "M1-WIRE-1a (CM-8, CM-14): lista os aparelhos pareados ativos da própria pessoa (sem chave pública, IP nem revogados)",
+        "x-fatia": "M1-WIRE-1a",
+        "x-arquivo": "crates/servico/src/m1_aparelhos.rs",
+        "x-quem": "login (pessoa: sessão de navegador ou aparelho com DPoP em qualquer escopo)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "aparelhos"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "aparelhos": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "aparelho_id",
+                          "nome",
+                          "plataforma",
+                          "escopo",
+                          "criado_em",
+                          "ultimo_uso",
+                          "ultimo_uso_em",
+                          "atual"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "aparelho_id": {
+                            "type": "string"
+                          },
+                          "nome": {
+                            "type": "string"
+                          },
+                          "plataforma": {
+                            "type": "string",
+                            "enum": [
+                              "desktop_win",
+                              "desktop_mac",
+                              "desktop_linux",
+                              "ios",
+                              "android",
+                              "web_pwa"
+                            ]
+                          },
+                          "escopo": {
+                            "type": "string",
+                            "enum": [
+                              "leitura",
+                              "operacao",
+                              "admin"
+                            ]
+                          },
+                          "criado_em": {
+                            "type": "integer"
+                          },
+                          "ultimo_uso": {
+                            "type": "integer"
+                          },
+                          "ultimo_uso_em": {
+                            "type": "integer"
+                          },
+                          "atual": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Só pessoa autenticada.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/aparelhos/renovar": {
       "post": {
         "summary": "M1-WIRE-1a (CM-12, CTM-1, CTM-2): rotaciona o refresh_token do aparelho com prova DPoP; reuso fora da graça de 30 s revoga a família (401 aparelho_revogado)",

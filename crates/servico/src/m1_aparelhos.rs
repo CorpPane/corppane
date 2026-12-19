@@ -6,7 +6,8 @@
 //!   `ath`, `iat ±60 s`, `jti` único, assinatura pela chave registrada no pareamento) e aplica o
 //!   escopo do aparelho por rota (`CM-13`) antes de qualquer rota. Qualquer falha é `401`
 //!   (`CTM-5`); escopo fora da lista é `403` (`CTM-8`).
-//! - **Ciclo de vida** (`CM-8`, `CM-12`, `CM-14`): `renovar`, `sair`, `{id}/revogar`.
+//! - **Ciclo de vida** (`CM-8`, `CM-12`, `CM-14`): listar ativos (`GET /api/v1/aparelhos`),
+//!   `renovar`, `sair`, `{id}/revogar`.
 //! - **Pareamento** (`CM-9`, `CM-10`): `parear` (tela confiável com 2FA recente), `parear/resgatar`
 //!   (fases `commit`, `revelar` e `retirar`), `GET parear/{desafio_id}` (a tela confiável lê o
 //!   pedido pendente e o `alvo` do Nível 3), `parear/{desafio_id}/confirmar` (SAS digitado) e
@@ -95,6 +96,7 @@ use nucleo_fundacao::Cofre;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 use crate::Srv;
 use crate::api::{ErroApi, R};
@@ -817,6 +819,7 @@ async fn autenticar_dpop_interno(
 
 pub fn rotas() -> Router<Arc<Srv>> {
     Router::new()
+        .route("/api/v1/aparelhos", get(listar))
         .route("/api/v1/aparelhos/renovar", post(renovar))
         .route("/api/v1/aparelhos/sair", post(sair))
         .route("/api/v1/aparelhos/{id}/revogar", post(revogar))
@@ -834,6 +837,93 @@ pub fn rotas() -> Router<Arc<Srv>> {
 
 fn responder(r: R) -> Response {
     r.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `GET /api/v1/aparelhos`: lista os aparelhos pareados ativos da própria pessoa (`/config/avisos`
+/// ou aparelho com DPoP em qualquer escopo). Nunca expõe chave pública, IP, tokens nem aparelhos
+/// revogados ou invalidados por `versao_seguranca`, `epoca_aparelhos` ou `epoca_seguranca_global`.
+async fn listar(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    ap: Option<Extension<AparelhoAutenticado>>,
+) -> Response {
+    responder(listar_interno(&srv, &ident, ap).await)
+}
+
+async fn listar_interno(
+    srv: &Srv,
+    ident: &Identidade,
+    ap: Option<Extension<AparelhoAutenticado>>,
+) -> R {
+    let a = pessoa_de(ident)?;
+    let aparelho_atual = ap.as_ref().map(|Extension(s)| s.0.aparelho_id.as_str());
+    let pool = srv.banco.pool_nucleo();
+    let epoca_global: i64 = sqlx::query_scalar(
+        "SELECT epoca_seguranca_global FROM auth_instalacao_estado WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler epoca_seguranca_global: {e}")))?
+    .unwrap_or(1);
+
+    let linhas = sqlx::query(
+        "SELECT sd.aparelho_id, sd.nome, sd.plataforma, sd.escopo, \
+                sd.criado_em, sd.ultimo_uso_em \
+           FROM sessoes_dispositivo sd \
+           JOIN auth_contas c ON c.pessoa = sd.pessoa \
+          WHERE sd.pessoa = ?1 \
+            AND c.estado = 'ativa' \
+            AND sd.revogado_em IS NULL \
+            AND sd.versao_seguranca = c.versao_seguranca \
+            AND sd.epoca_aparelhos = c.epoca_aparelhos \
+            AND sd.epoca_seguranca_global = ?2 \
+          ORDER BY sd.ultimo_uso_em DESC, sd.criado_em DESC, sd.aparelho_id ASC \
+          LIMIT 100",
+    )
+    .bind(&a.pessoa)
+    .bind(epoca_global)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ErroApi::interno(&format!("listar aparelhos: {e}")))?;
+
+    let mut aparelhos = Vec::with_capacity(linhas.len());
+    for l in &linhas {
+        let id: String = l
+            .try_get("aparelho_id")
+            .map_err(|e| ErroApi::interno(&format!("ler aparelho_id: {e}")))?;
+        let nome: String = l
+            .try_get("nome")
+            .map_err(|e| ErroApi::interno(&format!("ler nome do aparelho: {e}")))?;
+        let plataforma: String = l
+            .try_get("plataforma")
+            .map_err(|e| ErroApi::interno(&format!("ler plataforma do aparelho: {e}")))?;
+        let escopo: String = l
+            .try_get("escopo")
+            .map_err(|e| ErroApi::interno(&format!("ler escopo do aparelho: {e}")))?;
+        let criado_em: i64 = l
+            .try_get("criado_em")
+            .map_err(|e| ErroApi::interno(&format!("ler criado_em do aparelho: {e}")))?;
+        let ultimo_uso_em: i64 = l
+            .try_get("ultimo_uso_em")
+            .map_err(|e| ErroApi::interno(&format!("ler ultimo_uso_em do aparelho: {e}")))?;
+        let atual = aparelho_atual == Some(id.as_str());
+        aparelhos.push(json!({
+            "id": id,
+            "aparelho_id": id,
+            "nome": nome,
+            "plataforma": plataforma,
+            "escopo": escopo,
+            "criado_em": criado_em,
+            "ultimo_uso": ultimo_uso_em,
+            "ultimo_uso_em": ultimo_uso_em,
+            "atual": atual,
+        }));
+    }
+
+    Ok(json_sem_cache(
+        StatusCode::OK,
+        json!({ "ok": true, "aparelhos": aparelhos }),
+    ))
 }
 
 #[derive(Deserialize)]

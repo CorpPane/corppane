@@ -49,6 +49,7 @@ use tokio::net::{TcpListener, TcpStream};
 const ADM: &str = "adm@exemplo.com";
 const ANA: &str = "ana@exemplo.com";
 const TOK_ADM: &str = "tok-m1-adm-0123456789abcdef";
+const TOK_SRV: &str = "tok-m1-srv-0123456789abcdef";
 const HASH_SENHA_DEMO: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
 
 // ------------------------------------------------------------------ HTTP cru
@@ -202,7 +203,17 @@ impl Ambiente {
             prazo_comando_s: 15,
             prazo_abrir_s: 30,
             token: if permitir_teste {
-                vec![mk_token(TOK_ADM, ADM, Papel::Administrador)]
+                vec![
+                    mk_token(TOK_ADM, ADM, Papel::Administrador),
+                    Token {
+                        resumo: format!("sha256:{}", sha256_hex(TOK_SRV)),
+                        pessoa: "srv-teste".to_owned(),
+                        nome: "Servico teste".to_owned(),
+                        papel: Papel::Usuario,
+                        tipo_ator: TipoAtor::Servico,
+                        escopos: Vec::new(),
+                    },
+                ]
             } else {
                 Vec::new()
             },
@@ -1262,4 +1273,162 @@ async fn sw_3591_service_worker_allowed_so_na_rota_do_sw() {
     assert_eq!(r.status, 404);
     assert!(!r.cabeca.contains("service-worker-allowed"));
     drop(ativos);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listar_aparelhos_ativos_escopo_isolamento_e_epocas() {
+    let amb = Ambiente::novo(true, None).await;
+
+    // Sem credencial → 401.
+    let r_unauth = pedir(amb.porta, "GET", "/api/v1/aparelhos", None, &[], None).await;
+    assert_eq!(r_unauth.status, 401, "{}", r_unauth.texto());
+    assert_eq!(r_unauth.codigo(), "acesso.nao_autenticado");
+
+    // Ator de serviço → 403 (só pessoa autenticada).
+    let r_srv = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/aparelhos",
+        None,
+        &[("Authorization", format!("Bearer {TOK_SRV}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r_srv.status, 403, "{}", r_srv.texto());
+
+    // Sessão web da Ana sem aparelhos pareados → 200 lista vazia, no-store.
+    let cookie_ana = amb.sessao_web(ANA, Some(30)).await;
+    let cookie_adm = amb.sessao_web(ADM, Some(30)).await;
+    let r_vazio = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_ana, None)
+        .await;
+    assert_eq!(r_vazio.status, 200, "{}", r_vazio.texto());
+    assert!(
+        r_vazio.cabeca.contains("cache-control: no-store"),
+        "{}",
+        r_vazio.cabeca
+    );
+    assert_eq!(r_vazio.json()["ok"], true);
+    assert_eq!(r_vazio.json()["aparelhos"], json!([]));
+
+    // Pareia 2 aparelhos da Ana (operacao e leitura) e 1 do Adm (não pode vazar para Ana).
+    let ana_op = parear(&amb, &cookie_ana, "operacao", 0x71).await;
+    let ana_lei = parear(&amb, &cookie_ana, "leitura", 0x72).await;
+    let adm_op = parear(&amb, &cookie_adm, "operacao", 0x73).await;
+
+    // Diferencia ultimo_uso_em para validar ordenação DESC.
+    let pool = amb.srv.banco.pool_nucleo();
+    let t_base = util::agora_unix();
+    sqlx::query("UPDATE sessoes_dispositivo SET ultimo_uso_em = ?1 WHERE aparelho_id = ?2")
+        .bind(t_base - 120)
+        .bind(&ana_op.aparelho_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessoes_dispositivo SET ultimo_uso_em = ?1 WHERE aparelho_id = ?2")
+        .bind(t_base - 10)
+        .bind(&ana_lei.aparelho_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Pela sessão web, Ana vê somente os 2 dela, ordenados por ultimo_uso DESC, atual = false e sem segredos.
+    let r_web = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_ana, None)
+        .await;
+    assert_eq!(r_web.status, 200, "{}", r_web.texto());
+    let lista = r_web.json()["aparelhos"].as_array().unwrap().clone();
+    assert_eq!(lista.len(), 2, "{}", r_web.texto());
+    assert_eq!(lista[0]["id"], ana_lei.aparelho_id);
+    assert_eq!(lista[0]["aparelho_id"], ana_lei.aparelho_id);
+    assert_eq!(lista[0]["nome"], "PC 114");
+    assert_eq!(lista[0]["plataforma"], "desktop_linux");
+    assert_eq!(lista[0]["escopo"], "leitura");
+    assert_eq!(lista[0]["ultimo_uso"], t_base - 10);
+    assert_eq!(lista[0]["ultimo_uso_em"], t_base - 10);
+    assert!(lista[0]["criado_em"].as_i64().unwrap() > 0);
+    assert_eq!(lista[0]["atual"], false);
+    assert_eq!(lista[1]["id"], ana_op.aparelho_id);
+    assert_eq!(lista[1]["atual"], false);
+    for item in &lista {
+        assert_ne!(item["id"], adm_op.aparelho_id, "aparelho alheio vazou");
+        for proibido in [
+            "chave_publica",
+            "ultimo_ip",
+            "access_token",
+            "refresh_token",
+        ] {
+            assert!(item.get(proibido).is_none(), "{proibido} vazou na listagem");
+        }
+    }
+
+    // Via DPoP com escopo `leitura`: permitido e marca o próprio aparelho como `atual: true`.
+    let r_dpop = ana_lei.pedir(&amb, "GET", "/api/v1/aparelhos", None).await;
+    assert_eq!(r_dpop.status, 200, "{}", r_dpop.texto());
+    let lista_dpop = r_dpop.json()["aparelhos"].as_array().unwrap().clone();
+    assert_eq!(lista_dpop.len(), 2);
+    let atual_lei = lista_dpop
+        .iter()
+        .find(|x| x["id"] == ana_lei.aparelho_id)
+        .unwrap();
+    let atual_op = lista_dpop
+        .iter()
+        .find(|x| x["id"] == ana_op.aparelho_id)
+        .unwrap();
+    assert_eq!(atual_lei["atual"], true);
+    assert_eq!(atual_op["atual"], false);
+
+    // Revogar um aparelho o remove imediatamente da listagem.
+    let r_rev = amb
+        .tela(
+            "POST",
+            &format!("/api/v1/aparelhos/{}/revogar", ana_op.aparelho_id),
+            &cookie_ana,
+            None,
+        )
+        .await;
+    assert_eq!(r_rev.status, 200, "{}", r_rev.texto());
+    let r_pos_rev = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_ana, None)
+        .await;
+    assert_eq!(r_pos_rev.status, 200, "{}", r_pos_rev.texto());
+    let rest = r_pos_rev.json()["aparelhos"].as_array().unwrap().clone();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["id"], ana_lei.aparelho_id);
+
+    // Avançar `epoca_aparelhos` (revogação em massa) oculta o aparelho invalidado.
+    sqlx::query("UPDATE auth_contas SET epoca_aparelhos = epoca_aparelhos + 1 WHERE pessoa = ?1")
+        .bind(ANA)
+        .execute(pool)
+        .await
+        .unwrap();
+    let r_pos_ep = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_ana, None)
+        .await;
+    assert_eq!(r_pos_ep.status, 200, "{}", r_pos_ep.texto());
+    assert_eq!(r_pos_ep.json()["aparelhos"], json!([]));
+
+    // O aparelho do Adm segue listado na sessão do Adm até que a época global avance.
+    let r_adm = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_adm, None)
+        .await;
+    assert_eq!(r_adm.status, 200, "{}", r_adm.texto());
+    assert_eq!(r_adm.json()["aparelhos"].as_array().unwrap().len(), 1);
+    sqlx::query(
+        "INSERT INTO auth_instalacao_estado (id, epoca_seguranca_global, atualizado_em) \
+         VALUES (1, 2, ?1) \
+         ON CONFLICT(id) DO UPDATE SET \
+             epoca_seguranca_global = auth_instalacao_estado.epoca_seguranca_global + 1, \
+             atualizado_em = excluded.atualizado_em",
+    )
+    .bind(util::agora_unix())
+    .execute(pool)
+    .await
+    .unwrap();
+    let cookie_adm2 = amb.sessao_web(ADM, Some(30)).await;
+    let r_adm_ep = amb
+        .tela("GET", "/api/v1/aparelhos", &cookie_adm2, None)
+        .await;
+    assert_eq!(r_adm_ep.status, 200, "{}", r_adm_ep.texto());
+    assert_eq!(r_adm_ep.json()["aparelhos"], json!([]));
 }

@@ -689,6 +689,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/servidores/{id}/tuneis/{tunel_id}"),
     // M1-WIRE-1a: Clientes Nativos (`crate::m1_aparelhos`). As rotas
     // `/api/v1/auth/nivel3/desafios*` são do C3 (I-2a acima), não daqui.
+    ("GET", "/api/v1/aparelhos"),
     ("POST", "/api/v1/aparelhos/renovar"),
     ("POST", "/api/v1/aparelhos/sair"),
     ("POST", "/api/v1/aparelhos/{id}/revogar"),

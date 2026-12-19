@@ -1179,7 +1179,7 @@ export class MundoN4 {
     if (c === '/api/v1/config/avisos' && metodo === 'GET') return ok({ ok: true, navegador: false, resumo_email: 'diario', gatilhos: { permissao: { push: true, email: false }, duvida: { push: true } }, silencio: { ligado: true, inicio: '22:00', fim: '07:00', excecoes_criticas: true }, som: { ligado: true, timbre: 'sino' }, etag: 'av1' });
     if (c === '/api/v1/config/avisos' && metodo === 'PUT') return ok({ ok: true, ...b, etag: 'av2' });
     if (c === '/api/v1/config/avisos/aparelhos' && metodo === 'POST') return ok({ ok: true, enviado: true, aparelho_id: b.aparelho_id });
-    if (c === '/api/v1/aparelhos' && metodo === 'GET') return ok({ aparelhos: [{ id: 'ap1', nome: 'Pixel da Ana', plataforma: 'android', escopo: 'operacao', ultimo_uso: iso(t - 300) }] });
+    if (c === '/api/v1/aparelhos' && metodo === 'GET') return ok({ ok: true, aparelhos: [{ id: 'ap1', aparelho_id: 'ap1', nome: 'Pixel da Ana', plataforma: 'android', escopo: 'operacao', criado_em: t - 3600, ultimo_uso: t - 300, ultimo_uso_em: t - 300, atual: false }] });
     if (c === '/api/v1/aparelhos/parear') {
       // CorpoParear: {escopo_sugerido} (o esquema já recusa `escopo` antes de chegar aqui).
       // m1_aparelhos.rs `parear` não leva prova: o pedido que nasce `admin` passa a exigir Nível 3 no confirmar.
