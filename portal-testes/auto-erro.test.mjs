@@ -286,4 +286,179 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
     assert.equal(erroEhAcionavel({ tipo: 'js', mensagem: 'HTTP 500', erro: new ErroApi(500, { codigo: 'interno', mensagem: 'x' }) }), false);
     assert.equal(assinaturaErro({ tipo: 'js', mensagem: 'TypeError: boom' }), 'js:typeerror: boom');
   });
+
+  test('8. Ignora 503 transitórios de nó/ciclo de vida (no_desconectado, servidor.desligando, servico.iniciando) e normaliza no-*', async () => {
+    assert.equal(normalizarCaminho('/api/v1/nos/no-0G0bCwSIUt2PVpQk/sondar'), '/api/v1/nos/:id/sondar');
+    const stub = criarStub();
+    const transitorios = [
+      { tipo: 'api', metodo: 'POST', caminho: '/api/v1/nos/no-0G0bCwSIUt2PVpQk/sondar', status: 503, erro: new ErroApi(503, { codigo: 'no_desconectado', mensagem: 'O nó não respondeu dentro do prazo.' }) },
+      { tipo: 'tela', onde: 'Caixa', status: 503, codigo: 'no_desconectado', mensagem: 'O nó não está conectado agora.' },
+      { tipo: 'api', metodo: 'GET', caminho: '/api/v1/nos', status: 503, erro: new ErroApi(503, { codigo: 'servidor.desligando', mensagem: 'O servidor está desligando.' }) },
+      { tipo: 'api', metodo: 'GET', caminho: '/api/v1/nos', status: 503, erro: new ErroApi(503, { codigo: 'servico.iniciando', mensagem: 'Iniciando.' }) },
+    ];
+    for (const info of transitorios) {
+      assert.equal(erroEhAcionavel(info), false);
+      const r = await despacharErroAuto(info, { ...stub, agora: 1_000_000 });
+      assert.equal(r.despachado, false);
+      assert.equal(r.motivo, 'nao_acionavel');
+    }
+    assert.equal(stub.enviados.length, 0);
+    // 503 de erro real (ex.: servidor.interno ou terminal.desabilitado) continua acionável
+    assert.equal(erroEhAcionavel({ tipo: 'api', caminho: '/api/v1/x', status: 503, erro: new ErroApi(503, { codigo: 'servidor.interno', mensagem: 'falha' }) }), true);
+  });
+
+  test('9. Deduplica rajada simultânea entre abas (locks ifAvailable + BroadcastChannel)', async () => {
+    const travasAtivas = new Set();
+    const locks = {
+      async request(nome, opts, cb) {
+        if (opts && opts.ifAvailable && travasAtivas.has(nome)) {
+          return cb(null);
+        }
+        travasAtivas.add(nome);
+        try {
+          return await cb({ name: nome });
+        } finally {
+          travasAtivas.delete(nome);
+        }
+      },
+    };
+    const mensagensCanal = [];
+    const canalStub = { postMessage: (m) => mensagensCanal.push(m) };
+
+    let liberar;
+    const espera = new Promise((ok) => { liberar = ok; });
+    const enviados = [];
+    const chamarLento = async (url, opts) => {
+      enviados.push({ url, opts });
+      await espera;
+      return { status: 201, dados: { id: 777 } };
+    };
+    const info = { tipo: 'api', metodo: 'GET', caminho: '/api/v1/falhou', status: 500, erro: new ErroApi(500, { codigo: 'interno', mensagem: 'boom' }) };
+
+    // Simula aba A segurando a trava enquanto aba B tenta despachar a mesma assinatura no mesmo instante
+    const pAbaA = despacharErroAuto(info, {
+      chamarFn: chamarLento,
+      avisarFn: () => {},
+      podeDespachar: () => true,
+      locks,
+      canal: canalStub,
+      agora: 5_000_000,
+    });
+    // Enquanto a trava está ocupada, simulamos outra aba (estado local limpo, mas mesma trava global)
+    const travaOcupada = await locks.request(`corppane.auto-erro:${assinaturaErro(info).slice(0, 96)}`, { ifAvailable: true }, (t) => t);
+    assert.equal(travaOcupada, null, 'trava deve estar ocupada pela aba A durante o POST');
+    liberar();
+    const rA = await pAbaA;
+    assert.equal(rA.despachado, true);
+    assert.equal(enviados.length, 1);
+    assert.equal(mensagensCanal.length, 1);
+    assert.equal(mensagensCanal[0].tipo, 'visto');
+    assert.equal(mensagensCanal[0].assin, assinaturaErro(info));
+
+    // Simula aba B recebendo aviso do BroadcastChannel antes do seu próprio erro
+    zerarAutoErro();
+    const origBC = globalThis.BroadcastChannel;
+    const canais = [];
+    globalThis.BroadcastChannel = class FakeBC {
+      constructor(nome) { this.nome = nome; this.onmessage = null; canais.push(this); }
+      postMessage(data) {
+        for (const c of canais) if (c !== this && c.nome === this.nome && c.onmessage) c.onmessage({ data });
+      }
+      close() {}
+    };
+    try {
+      const { ligarAutoErro, desligarAutoErro } = await import(js('lazy/auto-erro.js'));
+      ligarAutoErro();
+      const outraAba = new globalThis.BroadcastChannel('corppane.auto-erro');
+      outraAba.postMessage(mensagensCanal[0]);
+      const stubB = criarStub();
+      const rB = await despacharErroAuto(info, { ...stubB, locks, agora: 5_000_000 + 2000 });
+      assert.equal(rB.despachado, false);
+      assert.equal(rB.motivo, 'cooldown');
+      assert.equal(stubB.enviados.length, 0);
+
+      // E se a trava recusar (outra aba em voo), devolve motivo outra_aba
+      zerarAutoErro();
+      const locksOcupado = { request: async (_n, _o, cb) => cb(null) };
+      const rOutra = await despacharErroAuto(info, { ...stubB, locks: locksOcupado, agora: 6_000_000 });
+      assert.equal(rOutra.despachado, false);
+      assert.equal(rOutra.motivo, 'outra_aba');
+      assert.equal(stubB.enviados.length, 0);
+      desligarAutoErro();
+    } finally {
+      if (origBC === undefined) delete globalThis.BroadcastChannel;
+      else globalThis.BroadcastChannel = origBC;
+    }
+  });
+
+  test('10. VistaCaixa não dispara POST /api/v1/nos/:no/sondar em segundo plano; só sonda ao abrir Opções', async () => {
+    const { instalarDomFalso } = await import('./dom-falso.mjs');
+    const desfazerDom = instalarDomFalso();
+    const origFetch = globalThis.fetch;
+    const sondas = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/sondar')) sondas.push({ url: u, corpo: opts.body });
+      if (u.includes('/estado')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            ok: true,
+            resultado: {
+              agentes: [{ agente: 'claude', instalado: true }],
+              perfis: [{ nome: 'padrao', tipo: 'login', agente: 'claude' }],
+              politica: { pastas_permitidas: ['/srv/trabalho'] },
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ ok: true, resultado: { agente: 'claude', instalado: true, anuncio: { opcoes: [] } } }),
+      };
+    };
+    try {
+      const { VistaCaixa } = await import(js('caixa.js'));
+      limparEstado();
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho' }];
+      estado.nos = [{
+        no: 'no-0G0bCwSIUt2PVpQk',
+        dono: 'leo',
+        estado_conexao: 'conectado',
+        ultimo_estado: {
+          agentes: [{ agente: 'claude', instalado: true }],
+          perfis: [{ nome: 'padrao', tipo: 'login', agente: 'claude' }],
+          politica: { pastas_permitidas: ['/srv/trabalho'] },
+        },
+      }];
+      const raiz = document.createElement('section');
+      const vc = new VistaCaixa(raiz, {});
+      vc.render();
+      // Em dom-falso, <select> não autoseleciona a 1ª <option> como o navegador real:
+      // fixamos o agente selecionado ANTES dos eventos nos-lista para provar o bloqueio real.
+      vc.selAgente.value = 'claude';
+      emitir('nos-lista');
+      emitir('nos-lista');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(vc.selNo.value, 'no-0G0bCwSIUt2PVpQk');
+      assert.equal(vc.selAgente.value, 'claude');
+      assert.equal(sondas.length, 0, 'com Opções fechadas (inclusive em outras abas), nunca dispara sondar');
+
+      // Ao abrir Opções explicitamente, dispara sondar 1 vez
+      vc.btOpcoes.dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(sondas.length, 1, 'ao abrir Opções, dispara sondar sob demanda');
+      assert.match(sondas[0].url, /\/api\/v1\/nos\/no-0G0bCwSIUt2PVpQk\/sondar$/);
+      vc.zerar();
+    } finally {
+      globalThis.fetch = origFetch;
+      desfazerDom();
+    }
+  });
 });

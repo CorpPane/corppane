@@ -27,7 +27,7 @@ use crate::{Decisao, Saida, Srv, projecao, travar, util};
 
 // ------------------------------------------------------------ erros
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ErroApi {
     pub status: u16,
     pub codigo: String,
@@ -1559,9 +1559,78 @@ fn guardar_retrato_completo(srv: &Srv, no: &str, retrato: &Value) {
     }
 }
 
+struct GuardaSondaEmVoo {
+    srv: Arc<Srv>,
+    chave: (String, String),
+}
+
+impl Drop for GuardaSondaEmVoo {
+    fn drop(&mut self) {
+        travar(&self.srv.sondas_em_voo).remove(&self.chave);
+    }
+}
+
+async fn sondar_coalescida(srv: &Arc<Srv>, no: &str, agente: &str) -> Result<Value, ErroApi> {
+    let chave = (no.to_owned(), agente.to_owned());
+    let mut rx = {
+        let mut mapa = travar(&srv.sondas_em_voo);
+        if let Some(existente) = mapa.get(&chave) {
+            existente.clone()
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            mapa.insert(chave.clone(), rx.clone());
+            let srv_t = srv.clone();
+            let no_t = no.to_owned();
+            let ag_t = agente.to_owned();
+            let chave_t = chave.clone();
+            tokio::spawn(async move {
+                let guarda = GuardaSondaEmVoo {
+                    srv: srv_t.clone(),
+                    chave: chave_t,
+                };
+                let res = match comandos::encaminhar(
+                    &srv_t,
+                    &no_t,
+                    "agente.sondar",
+                    json!({"agente": ag_t}),
+                    None,
+                    prazo(&srv_t, "agente.sondar"),
+                )
+                .await
+                {
+                    Ok(Resultado::Resposta(v)) => {
+                        if v["ok"] == true {
+                            Ok(v)
+                        } else {
+                            Err(ErroApi::do_no(&v["erro"]))
+                        }
+                    }
+                    Ok(Resultado::EmAndamento { .. }) => Err(ErroApi::novo(
+                        503,
+                        "no_desconectado",
+                        "O nó não respondeu dentro do prazo.",
+                        true,
+                    )),
+                    Err(e) => Err(e),
+                };
+                drop(guarda);
+                let _ = tx.send(Some(res));
+            });
+            rx
+        }
+    };
+    match rx.wait_for(|v| v.is_some()).await {
+        Ok(v) => match v.as_ref() {
+            Some(res) => res.clone(),
+            None => Err(ErroApi::interno("sondagem sem resultado")),
+        },
+        Err(_) => Err(ErroApi::interno("sondagem interrompida")),
+    }
+}
+
 pub(crate) async fn sondar(
     State(srv): State<Arc<Srv>>,
-    c: HeaderMap,
+    _c: HeaderMap,
     _uri: Uri,
     Extension(ident): Extension<Identidade>,
     Path(no): Path<String>,
@@ -1574,19 +1643,9 @@ pub(crate) async fn sondar(
     let Some(agente) = d["agente"].as_str().filter(|s| util::id_valido(s)) else {
         return Err(ErroApi::invalido("Falta agente."));
     };
-    match executar(
-        &srv,
-        &a,
-        "agente.sondar",
-        &c,
-        &no,
-        "agente.sondar",
-        json!({"agente": agente}),
-    )
-    .await
-    {
+    match sondar_coalescida(&srv, &no, agente).await {
         Ok(v) => Ok(resposta_ok(&v)),
-        Err(r) => Ok(*r),
+        Err(e) => Err(e),
     }
 }
 
@@ -4806,5 +4865,138 @@ mod testes {
         ] {
             assert!(!agente_aceita_instrucoes_automaticas(outro), "{outro}");
         }
+    }
+
+    #[tokio::test]
+    async fn sondar_coalescida_unifica_rajada_concorrente_e_nao_cacheia_sequencial() {
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, watch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pasta_srv = dir.path().join("srv");
+        std::fs::create_dir_all(&pasta_srv).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pasta_srv, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = crate::config::Config {
+            pasta_dados: pasta_srv.clone(),
+            endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            nome_publico: "localhost".to_owned(),
+            endereco_publico: None,
+            certificado: pasta_srv.join("dummy.crt"),
+            chave_tls: pasta_srv.join("dummy.key"),
+            endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            validade_conexao_s: 600,
+            validade_codigo_s: 600,
+            prazo_comando_s: 5,
+            prazo_abrir_s: 10,
+            token: Vec::new(),
+            origens_permitidas: Vec::new(),
+            limites: crate::config::Limites::default(),
+            proxy_confiavel: None,
+            tls_consumo: None,
+            servidor_ferramentas: Vec::new(),
+            introspeccao_resumo: None,
+            validade_credencial_s: 600,
+            retencao: crate::retencao::Retencao::default(),
+            pasta_ativos: None,
+            raiz_areas: None,
+            raizes_proibidas_extras: Vec::new(),
+            area_padrao: None,
+            area: Vec::new(),
+            navegador: Default::default(),
+            terminal: Default::default(),
+            apps: Default::default(),
+            origens_apps_permitidas: Vec::new(),
+            instalacao: Default::default(),
+            gasto: Default::default(),
+            distribuicao: Default::default(),
+            permitir_token_pessoa_teste: false,
+            cadernos: Default::default(),
+        };
+        let srv = Srv::novo(cfg).expect("Srv::novo");
+
+        let (tx_saida, mut rx_saida) = mpsc::unbounded_channel::<Saida>();
+        let (_tx_fechada, rx_fechada) = watch::channel(false);
+        let con = Arc::new(crate::Conexao {
+            no: "no-0G0bCwSIUt2PVpQk".to_owned(),
+            geracao: 1,
+            saida: tx_saida,
+            pendentes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fechada: rx_fechada,
+            compativel: true,
+        });
+        travar(&srv.conexoes).insert("no-0G0bCwSIUt2PVpQk".to_owned(), con.clone());
+
+        let envios_claude = Arc::new(AtomicUsize::new(0));
+        let envios_codex = Arc::new(AtomicUsize::new(0));
+        let con_bg = con.clone();
+        let ec = envios_claude.clone();
+        let ex = envios_codex.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(Saida::Texto(txt)) = rx_saida.recv().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["nome"] == "agente.sondar" {
+                    let ag = v["dados"]["agente"].as_str().unwrap_or_default().to_owned();
+                    let n = if ag == "claude" {
+                        ec.fetch_add(1, Ordering::SeqCst) + 1
+                    } else {
+                        ex.fetch_add(1, Ordering::SeqCst) + 1
+                    };
+                    let id = v["id"].as_str().unwrap().to_owned();
+                    let con_r = con_bg.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        if let Some(p) = travar(&con_r.pendentes).remove(&id) {
+                            let _ = p.resposta.send(json!({
+                                "v": 1,
+                                "tipo": "resposta",
+                                "id": id,
+                                "ok": true,
+                                "resultado": {"agente": ag, "instalado": true, "rodada": n}
+                            }));
+                        }
+                    });
+                }
+            }
+        });
+
+        // 4 chamadas concorrentes para (no, claude) + 1 concorrente para (no, codex).
+        let (r1, r2, r3, r4, rx) = tokio::join!(
+            sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "claude"),
+            sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "claude"),
+            sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "claude"),
+            sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "claude"),
+            sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "codex"),
+        );
+        for r in [&r1, &r2, &r3, &r4] {
+            let v = r.as_ref().expect("sonda claude ok");
+            assert_eq!(v["resultado"]["agente"], "claude");
+            assert_eq!(v["resultado"]["rodada"], 1);
+        }
+        assert_eq!(rx.expect("sonda codex ok")["resultado"]["agente"], "codex");
+        assert_eq!(
+            envios_claude.load(Ordering::SeqCst),
+            1,
+            "rajada de 4 sondagens simultâneas deve enviar apenas 1 comando ao nó"
+        );
+        assert_eq!(envios_codex.load(Ordering::SeqCst), 1);
+        assert!(
+            travar(&srv.sondas_em_voo).is_empty(),
+            "tabela sondas_em_voo deve ficar vazia após término"
+        );
+
+        // Chamada sequencial posterior deve sondar ao vivo de novo (sem cache obsoleto).
+        let r5 = sondar_coalescida(&srv, "no-0G0bCwSIUt2PVpQk", "claude")
+            .await
+            .expect("2ª sonda sequencial ok");
+        assert_eq!(r5["resultado"]["rodada"], 2);
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 2);
+        assert!(travar(&srv.sondas_em_voo).is_empty());
+
+        responder.abort();
     }
 }

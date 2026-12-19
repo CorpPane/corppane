@@ -275,6 +275,11 @@ pub struct AberturaTardia {
     pub expira_em: Instant,
 }
 
+/// Resultado compartilhado entre chamadas concorrentes de `POST /api/v1/nos/{no}/sondar`.
+pub type ResultadoSonda = Result<Value, api::ErroApi>;
+/// Assinatura de leitura de uma sondagem em voo por `(no, agente)`.
+pub type SondaEmVooRx = watch::Receiver<Option<ResultadoSonda>>;
+
 pub struct Srv {
     pub cfg: config::Config,
     pub chave: ParDoNo,
@@ -321,6 +326,8 @@ pub struct Srv {
     pub origens_de_conversa: crate::nucleo::origem::Origens,
     /// S-25: a abertura com servidores de ferramentas em voo em cada nó.
     pub ferramentas_em_voo: Mutex<HashMap<String, ferramentas::EmVoo>>,
+    /// Coalesce sondagens simultâneas (`agente.sondar`) por `(no, agente)` sem cache pós-término.
+    pub sondas_em_voo: Mutex<HashMap<(String, String), SondaEmVooRx>>,
     /// Gravação e publicação de eventos em ordem de `evento_id` (S-42).
     pub gravacao: Mutex<()>,
     /// Serializa leitura+envio de `equipe.atualizada` entre nós sem segurar `gravacao`.
@@ -528,6 +535,7 @@ impl Srv {
             aberturas_tardias: Mutex::new(HashMap::new()),
             origens_de_conversa: Mutex::new(Default::default()),
             ferramentas_em_voo: Mutex::new(HashMap::new()),
+            sondas_em_voo: Mutex::new(HashMap::new()),
             gravacao: Mutex::new(()),
             notificacao_equipe: Mutex::new(()),
             desligando: AtomicBool::new(false),

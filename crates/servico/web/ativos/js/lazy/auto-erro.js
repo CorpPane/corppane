@@ -16,6 +16,11 @@ export const TETO_SESSAO = 10;
 export const DISJUNTOR_MS = 5 * 60 * 1000;
 
 const PREFIXOS_IGNORADOS = ['/api/orq/itens', '/sessao-web/', '/api/v1/auth/', '/saude'];
+const CODIGOS_TRANSITORIOS = new Set([
+  'no_desconectado',
+  'servidor.desligando',
+  'servico.iniciando',
+]);
 const CODIGOS_SUBSISTEMA = new Set([
   'terminal.desabilitado',
   'navegador.desabilitado',
@@ -26,6 +31,7 @@ const CODIGOS_ENTRADA = new Set(['pedido.invalido', 'contrato.campo_invalido']);
 const RE_ENTRADA_BUG = /unknown field|JSON inv[áa]lido|missing field/i;
 const RE_JS_IGNORADO = /ResizeObserver loop|^Script error\.?$/i;
 
+const CANAL_NOME = 'corppane.auto-erro';
 const vistos = new Map();
 const vistosCurto = new Map();
 const emVoo = new Set();
@@ -36,6 +42,7 @@ let ligado = false;
 let soltarBus = [];
 let ouvinteErrWin = null;
 let ouvinteRejWin = null;
+let canal = null;
 
 /** Remove query string e normaliza UUIDs, ids e hashes para deduplicação. */
 export function normalizarCaminho(caminho) {
@@ -45,6 +52,7 @@ export function normalizarCaminho(caminho) {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ':id')
     .replace(/\bct_[0-9a-f]+\b/gi, ':id')
     .replace(/\btrm_[A-Za-z0-9_-]+\b/g, ':id')
+    .replace(/\bno-[A-Za-z0-9_-]+\b/g, ':id')
     .replace(/\/[0-9a-f]{12,}(?=\/|$)/gi, '/:id')
     .replace(/\/\d+(?=\/|$)/g, '/:id');
 }
@@ -84,6 +92,7 @@ export function erroEhAcionavel(info) {
     if (d.status === 401 || d.status === 403 || d.status === 429) return false;
     if (tipo === 'api' && d.status === 0) return false;
     if (d.caminho && PREFIXOS_IGNORADOS.some((p) => d.caminho.startsWith(p))) return false;
+    if (d.status === 503 && CODIGOS_TRANSITORIOS.has(d.codigo)) return false;
     if (d.status >= 500) return true;
     if (d.status === 404 && d.codigo === 'recurso.nao_encontrado') return true;
     if ((d.status === 400 || d.status === 422) && (CODIGOS_ENTRADA.has(d.codigo) || RE_ENTRADA_BUG.test(d.mensagem))) return true;
@@ -169,9 +178,57 @@ export function zerarAutoErro() {
   limparEstado();
 }
 
+function registrarVisto(assin, curta, em) {
+  const prev = vistos.get(assin) || 0;
+  if (em > prev) vistos.set(assin, em);
+  if (curta) {
+    const prevC = vistosCurto.get(curta) || 0;
+    if (em > prevC) vistosCurto.set(curta, em);
+  }
+}
+
+function anunciarVisto(assin, curta, em, canalOpt) {
+  const c = canalOpt || canal;
+  if (!c || typeof c.postMessage !== 'function') return;
+  try {
+    c.postMessage({ tipo: 'visto', assin, curta, em });
+  } catch {}
+}
+
+function emCooldown(assin, curta, agora) {
+  const ant = vistos.get(assin);
+  if (ant && agora - ant < COOLDOWN_MS) return true;
+  if (curta) {
+    const antCurta = vistosCurto.get(curta);
+    if (antCurta && agora - antCurta < COOLDOWN_MS) return true;
+  }
+  return false;
+}
+
+async function comTravaEntreAbas(chave, locksOpt, fn) {
+  const locks = locksOpt !== undefined
+    ? locksOpt
+    : (typeof navigator !== 'undefined' && navigator && navigator.locks && typeof navigator.locks.request === 'function'
+      ? navigator.locks
+      : null);
+  if (!locks) return fn(true);
+  let resultado = null;
+  let executou = false;
+  try {
+    await locks.request(`corppane.auto-erro:${chave.slice(0, 96)}`, { ifAvailable: true }, async (trava) => {
+      executou = true;
+      resultado = await fn(!!trava);
+    });
+    return resultado;
+  } catch {
+    if (executou) return resultado;
+    return fn(true);
+  }
+}
+
 /**
  * Avalia e despacha um pedido em `POST /api/orq/itens` se o erro for acionável
- * e passar pelas travas anti-loop, deduplicação, rajada e teto da sessão.
+ * e passar pelas travas anti-loop, deduplicação (inclusive entre abas), rajada e teto da sessão.
  */
 export async function despacharErroAuto(info, opcoes = {}) {
   const agora = typeof opcoes.agora === 'number' ? opcoes.agora : Date.now();
@@ -188,12 +245,7 @@ export async function despacharErroAuto(info, opcoes = {}) {
 
   const assin = assinaturaErro(info);
   const curta = assinaturaCurta(info);
-  const ant = vistos.get(assin);
-  if (ant && agora - ant < COOLDOWN_MS) return { despachado: false, motivo: 'cooldown' };
-  if (curta) {
-    const antCurta = vistosCurto.get(curta);
-    if (antCurta && agora - antCurta < COOLDOWN_MS) return { despachado: false, motivo: 'cooldown' };
-  }
+  if (emCooldown(assin, curta, agora)) return { despachado: false, motivo: 'cooldown' };
   if (emVoo.has(assin) || (curta && emVoo.has(curta))) {
     return { despachado: false, motivo: 'em_voo' };
   }
@@ -201,28 +253,34 @@ export async function despacharErroAuto(info, opcoes = {}) {
   emVoo.add(assin);
   if (curta) emVoo.add(curta);
   try {
-    const enviar = opcoes.chamarFn || chamar;
-    const notificar = opcoes.avisarFn || avisar;
-    const areaObj = areaAtual();
-    const area = (opcoes.area) || (areaObj && areaObj.id) || 'trabalho';
-    const texto = montarPromptAutoErro(info);
-    const resp = await enviar('/api/orq/itens', {
-      metodo: 'POST',
-      corpo: { texto, area },
-      chave: novaChave(),
+    return await comTravaEntreAbas(assin, opcoes.locks, async (ganhou) => {
+      if (!ganhou) return { despachado: false, motivo: 'outra_aba' };
+      if (emCooldown(assin, curta, agora)) return { despachado: false, motivo: 'cooldown' };
+      try {
+        const enviar = opcoes.chamarFn || chamar;
+        const notificar = opcoes.avisarFn || avisar;
+        const areaObj = areaAtual();
+        const area = (opcoes.area) || (areaObj && areaObj.id) || 'trabalho';
+        const texto = montarPromptAutoErro(info);
+        const resp = await enviar('/api/orq/itens', {
+          metodo: 'POST',
+          corpo: { texto, area },
+          chave: novaChave(),
+        });
+        registrarVisto(assin, curta, agora);
+        anunciarVisto(assin, curta, agora, opcoes.canal);
+        timestamps.push(agora);
+        totalSessao += 1;
+        const id = resp && resp.dados && resp.dados.id ? resp.dados.id : '';
+        try {
+          notificar(`Erro detectado — agente despachado automaticamente para corrigir${id ? ` (pedido #${id})` : ''}.`);
+        } catch {}
+        return { despachado: true, id, assinatura: assin };
+      } catch {
+        pausadoAte = agora + DISJUNTOR_MS;
+        return { despachado: false, motivo: 'falha_envio' };
+      }
     });
-    vistos.set(assin, agora);
-    if (curta) vistosCurto.set(curta, agora);
-    timestamps.push(agora);
-    totalSessao += 1;
-    const id = resp && resp.dados && resp.dados.id ? resp.dados.id : '';
-    try {
-      notificar(`Erro detectado — agente despachado automaticamente para corrigir${id ? ` (pedido #${id})` : ''}.`);
-    } catch {}
-    return { despachado: true, id, assinatura: assin };
-  } catch {
-    pausadoAte = agora + DISJUNTOR_MS;
-    return { despachado: false, motivo: 'falha_envio' };
   } finally {
     emVoo.delete(assin);
     if (curta) emVoo.delete(curta);
@@ -270,6 +328,19 @@ export function ligarAutoErro() {
     window.addEventListener('error', ouvinteErrWin);
     window.addEventListener('unhandledrejection', ouvinteRejWin);
   }
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      canal = new BroadcastChannel(CANAL_NOME);
+      canal.onmessage = (ev) => {
+        const d = ev && ev.data;
+        if (!d || d.tipo !== 'visto' || typeof d.assin !== 'string') return;
+        const em = typeof d.em === 'number' ? d.em : Date.now();
+        registrarVisto(d.assin, typeof d.curta === 'string' ? d.curta : '', em);
+      };
+    } catch {
+      canal = null;
+    }
+  }
 }
 
 /** Desliga os ganchos e limpa o estado (útil em testes). */
@@ -287,5 +358,9 @@ export function desligarAutoErro() {
   }
   ouvinteErrWin = null;
   ouvinteRejWin = null;
+  if (canal) {
+    try { canal.close(); } catch {}
+    canal = null;
+  }
   limparEstado();
 }

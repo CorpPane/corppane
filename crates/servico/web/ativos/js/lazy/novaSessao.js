@@ -64,6 +64,7 @@ export function abrirNovaSessao(noPreferido) {
   if (inicial) selNo.value = inicial.no;
 
   let estadoNo = null;
+  let sondaCh = '';
   const noAtual = () => nos.find((n) => n.no === selNo.value);
 
   async function aoTrocarNo() {
@@ -118,10 +119,19 @@ export function abrirNovaSessao(noPreferido) {
     const anterior = selPerfil.value;
     limpar(selPerfil, perfis.map((p) => h('option', { value: p.nome }, `${txt(p.nome)} · ${txt(p.tipo)} · ${txt(p.estado)}`)));
     if (perfis.some((p) => p.nome === anterior)) selPerfil.value = anterior;
-    preencherOpcoes(null);
+    const ag = selAgente.value;
     const n = noAtual();
-    if (n && n.estado_conexao === 'conectado' && selAgente.value) {
-      api.sondar(n.no, selAgente.value).then(({ dados }) => preencherOpcoes(resultadoDe(dados).anuncio), () => {});
+    const ch = n && ag ? `${n.no}\0${ag}` : '';
+    if (sondaCh === ch && ch) return;
+    sondaCh = '';
+    preencherOpcoes(null);
+    if (n && n.estado_conexao === 'conectado' && ag) {
+      sondaCh = ch;
+      api.sondar(n.no, ag).then(({ dados }) => {
+        if (selNo.value === n.no && selAgente.value === ag) preencherOpcoes(resultadoDe(dados).anuncio);
+      }, () => {
+        if (sondaCh === ch) sondaCh = '';
+      });
     }
   }
 

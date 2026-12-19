@@ -421,6 +421,7 @@ mod testes {
             boards_com_sucesso: 17,
             linhas_lidas_kaggle: 320,
             modelos_aa_lidos: 0,
+            modelos_lyber_lidos: 0,
             mapeados: 12,
             propostas: 0,
             aplicadas: 1,

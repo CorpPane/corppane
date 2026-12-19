@@ -190,6 +190,7 @@ export class VistaCaixa {
       this.opcoesAbertas = !this.opcoesAbertas;
       this.painelOpcoes.hidden = !this.opcoesAbertas;
       this.btOpcoes.setAttribute('aria-expanded', this.opcoesAbertas ? 'true' : 'false');
+      if (this.opcoesAbertas) this.aoTrocarAgente();
     });
 
     this.btAnexar = botao('Anexar', { classe: 'fantasma pequeno', icone: 'anexar', 'data-acao': 'anexar' }, () => this.n3aFaz((m) => m.escolherArquivos(this)));
@@ -418,7 +419,7 @@ export class VistaCaixa {
     if (perfis.some((p) => p.nome === ant)) this.selPerfil.value = ant;
     this.preencherOpcoes(null);
     const n = this.nosAutorizados().find((x) => x.no === this.selNo.value);
-    if (n && n.estado_conexao === 'conectado' && ag && logado()) {
+    if (this.opcoesAbertas && n && n.estado_conexao === 'conectado' && ag && logado()) {
       const ger = estado.geracaoArea;
       api.sondar(n.no, ag).then(({ dados }) => {
         if (aindaValido(ger) && this.selAgente.value === ag && this.selNo.value === n.no) {

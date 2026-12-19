@@ -3203,7 +3203,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/caixa.js",
-        "65d4bad597d422b4c2d7f3db81f38b1681cf76c295b3c9a1db1c51fad1efd94a",
+        "a953435550790d96599383554614a5ed897948dfe2cc9b5b1a3cca919f4a6935",
     ),
     (
         "ativos/js/conversa.js",
@@ -3251,7 +3251,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/auto-erro.js",
-        "30318289efad03f90fa230723e5961238f8a2690d6a12d5374c23df36898de4d",
+        "c54ecd3b6bd261d3c8b26310450a878cc1d4bd75c2da7dfbd36ff75624ea597f",
     ),
     (
         "ativos/js/lazy/browser-cartao.js",
@@ -3527,7 +3527,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/novaSessao.js",
-        "fea0bd01f708864c4dac67b91f0d4e6636cb2e7ac8260f7a99c894b98d934ebe",
+        "312591ea3a559d9741de73fa03fe2372fa8221f6cf790be022c44ea7bde21c24",
     ),
     (
         "ativos/js/lazy/nuvem-arquivos.js",

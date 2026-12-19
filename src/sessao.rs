@@ -3431,8 +3431,24 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
     Ok(res)
 }
 
+/// Prazo máximo do `initialize` em `agente.sondar`, com folga abaixo do
+/// `prazo_comando_s` padrão do servidor (30 s) para devolver erro tipado
+/// (`agente.falhou_ao_iniciar`) antes de o servidor responder `503 no_desconectado`.
+pub(crate) const PRAZO_SONDAR_INICIALIZAR: Duration = Duration::from_secs(20);
+
+/// Prazo curto para recolher o processo filho após `matar_arvore` na sondagem.
+const PRAZO_SONDAR_ENCERRAR: Duration = Duration::from_secs(2);
+
 /// `agente.sondar`: só o `initialize`, sem sessão nem conta.
 pub async fn sondar(m: Arc<Motor>, dados: &Value) -> Resultado {
+    sondar_com_prazo(m, dados, PRAZO_SONDAR_INICIALIZAR).await
+}
+
+pub(crate) async fn sondar_com_prazo(
+    m: Arc<Motor>,
+    dados: &Value,
+    prazo_inicializar: Duration,
+) -> Resultado {
     let agente = texto(dados, "agente")?;
     let Some(e) = m.tabela.entrada_para_instalada(agente) else {
         return Err(erro_ag(
@@ -3490,12 +3506,13 @@ pub async fn sondar(m: Arc<Motor>, dados: &Value) -> Resultado {
     let a = if e.usa_adaptador_interno() {
         let (con, _rx) = ConexaoInterna::nova(i, o);
         let r = tokio::time::timeout(
-            Duration::from_secs(30),
+            prazo_inicializar,
             con.inicializar("motor", crate::VERSAO_MOTOR),
         )
         .await;
+        drop(con);
         processo::matar_arvore(pid);
-        let _ = f.wait().await;
+        let _ = tokio::time::timeout(PRAZO_SONDAR_ENCERRAR, f.wait()).await;
         match r {
             Ok(Ok(a)) => anuncio_interno_para_acp(a),
             _ => {
@@ -3508,12 +3525,13 @@ pub async fn sondar(m: Arc<Motor>, dados: &Value) -> Resultado {
     } else {
         let (con, _rx) = Conexao::nova(i, o);
         let r = tokio::time::timeout(
-            Duration::from_secs(30),
+            prazo_inicializar,
             con.inicializar("motor", crate::VERSAO_MOTOR),
         )
         .await;
+        drop(con);
         processo::matar_arvore(pid);
-        let _ = f.wait().await;
+        let _ = tokio::time::timeout(PRAZO_SONDAR_ENCERRAR, f.wait()).await;
         match r {
             Ok(Ok(a)) => a,
             _ => {
@@ -11061,6 +11079,59 @@ mod testes {
         );
 
         drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test]
+    async fn sondar_prazo_fica_abaixo_do_servidor_e_encerra_agente_travado() {
+        assert!(
+            PRAZO_SONDAR_INICIALIZAR < Duration::from_secs(30),
+            "prazo do initialize na sondagem deve ter folga abaixo dos 30 s do servidor"
+        );
+        let (raiz, m) = motor_de_teste("sondar-prazo");
+        let mut tabela = Tabela::embutida();
+        let entrada = tabela
+            .agentes
+            .iter_mut()
+            .find(|e| e.id == "claude")
+            .expect("entrada claude na tabela embutida");
+        entrada.executavel = "/bin/sleep".into();
+        entrada.argumentos = vec!["10".into()];
+        entrada.sha256_binario = None;
+        let p = Pastas {
+            config: raiz.join("c2"),
+            dados: raiz.join("d2"),
+            execucao: raiz.join("x2"),
+        };
+        let mascara = Arc::new(Mascara::nova());
+        let cfg = Config::carregar(&raiz.join("nao-existe.toml"));
+        let segredos = Segredos::novo(&p).expect("segredos");
+        let arm = Armazenamento::abrir(&p, mascara.clone(), cfg.clone()).expect("armazenamento");
+        let m_lento = Motor::novo(
+            p,
+            arm,
+            mascara,
+            cfg,
+            tabela,
+            segredos,
+            [7u8; 32],
+            Box::new(SemIsolamento::de(Ok(()))),
+        );
+        let ini = Instant::now();
+        let err = sondar_com_prazo(
+            m_lento,
+            &json!({"agente": "claude"}),
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("agente travado no initialize deve falhar no prazo");
+        assert_eq!(err.codigo, contrato::AGENTE_FALHOU_AO_INICIAR.codigo);
+        assert!(
+            ini.elapsed() < Duration::from_secs(3),
+            "sondar não deve ficar preso além do prazo curto ({:?})",
+            ini.elapsed()
+        );
         drop(m);
         let _ = std::fs::remove_dir_all(raiz);
     }
