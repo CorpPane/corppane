@@ -850,10 +850,14 @@ pub const FERRAMENTAS_IDEIAS: [&str; 1] = ["ideias"];
 pub const FERRAMENTAS_PROXIES: [&str; 1] = ["proxies"];
 
 /// Ações permitidas em `orq_proxies`.
-pub const ACOES_PROXIES_MCP: [&str; 7] = [
+pub const ACOES_PROXIES_MCP: [&str; 11] = [
     "listar",
     "status",
     "testar",
+    "testar_todos",
+    "criar",
+    "atualizar",
+    "remover",
     "requisitar",
     "abrir_tunel",
     "listar_tuneis",
@@ -865,7 +869,7 @@ pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp
     vec![def_tool(
         prefixo,
         "proxies",
-        "Proxies conectados do CorpPane (listar, status, testar, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel). Credenciais nunca são expostas ao agente.",
+        "Proxies conectados do CorpPane (listar, status, testar, testar_todos, criar, atualizar, remover, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel). Mutações exigem administrador em conversa local (nunca MCP externo) e passam por Por ti › Envios (S-24) ou modo direto se habilitado em Configurações. Prefira senha_cofre ou senha_env_arquivo+senha_env_chave; credenciais nunca são expostas ao agente.",
         json!({
             "type": "object",
             "properties": {
@@ -883,7 +887,25 @@ pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp
                 "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000 },
                 "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144 },
                 "ttl_s": { "type": "integer", "minimum": 60, "maximum": 1800, "description": "TTL em segundos para acao=\"abrir_tunel\" (padrão 300)" },
-                "tunel_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                "tunel_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "nome": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Nome do proxy (criar/atualizar)" },
+                "slug": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Slug único opcional (criar)" },
+                "protocolo": { "type": "string", "enum": ["socks5h", "socks5", "http", "https"] },
+                "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+                "porta": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "usuario": { "type": "string", "maxLength": 128 },
+                "senha": { "type": "string", "maxLength": 256, "description": "Senha literal opcional (nunca ecoada; prefira senha_cofre ou senha_env_arquivo)" },
+                "senha_cofre": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da chave no Cofre do CorpPane" },
+                "senha_env_arquivo": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Caminho de arquivo .env dentro de área autorizada" },
+                "senha_env_chave": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da variável dentro de senha_env_arquivo" },
+                "limpar_senha": { "type": "boolean" },
+                "origem": { "type": "string", "maxLength": 32 },
+                "regiao": { "type": "string", "maxLength": 80 },
+                "notas": { "type": "string", "maxLength": 400 },
+                "habilitado": { "type": "boolean" },
+                "permitir_agentes": { "type": "boolean" },
+                "padrao": { "type": "boolean" },
+                "testar_apos": { "type": "boolean", "description": "Testar conexão após criar/atualizar (padrão true)" }
             },
             "required": ["acao"],
             "additionalProperties": false

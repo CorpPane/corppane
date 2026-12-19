@@ -855,6 +855,24 @@ async fn listar_envios(
             "pode_responder": escreve && !q.aparelho_leitura,
         }));
     }
+    let extras = crate::admin_chat::listar_envios_admin_chat(
+        q.nucleo,
+        &q.email,
+        match q.ator.papel {
+            crate::config::Papel::Administrador => "administrador",
+            crate::config::Papel::Usuario => "usuario",
+        },
+        q.aparelho_leitura,
+        &areas,
+        filtro_area.as_deref(),
+    )
+    .await?;
+    envios.extend(extras);
+    envios.sort_by(|a, b| {
+        let tb = b.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
+        let ta = a.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
+        tb.cmp(&ta)
+    });
     Ok(resposta_privada(
         StatusCode::OK,
         json!({ "ok": true, "envios": envios }),
@@ -995,6 +1013,48 @@ async fn responder_envio(
     exigir_acao(&cab)?;
     q.exigir_resposta()?;
     let chave = exigir_chave_idempotencia(&cab)?;
+    if crate::admin_chat::eh_pedido_admin_chat(&id) {
+        let c = ler_corpo_envio(&corpo)?;
+        let resumo_idem = util::sha256_hex(&corpo);
+        let rota = format!("/api/v1/por-ti/envios/{id}/responder");
+        let pessoa = q.ator.pessoa.clone();
+        let pessoa_idem = pessoa.clone();
+        let email = q.email.clone();
+        let nome = q.ator.nome.clone();
+        let papel = match q.ator.papel {
+            crate::config::Papel::Administrador => "administrador",
+            crate::config::Papel::Usuario => "usuario",
+        }
+        .to_owned();
+        let srv_r: &Srv = &srv;
+        let nucleo = q.nucleo;
+        let id_owned = id.clone();
+        return com_idempotencia(
+            srv_r,
+            &pessoa_idem,
+            "POST",
+            &rota,
+            &chave,
+            &resumo_idem,
+            || async move {
+                let body = crate::admin_chat::responder_pedido_admin_chat(
+                    srv_r,
+                    nucleo,
+                    &pessoa,
+                    &email,
+                    &nome,
+                    &papel,
+                    &id_owned,
+                    c.decisao == DecisaoEnvio::Confirmar,
+                    &c.resumo,
+                    c.motivo.as_deref(),
+                )
+                .await?;
+                Ok(resposta_privada(StatusCode::OK, body))
+            },
+        )
+        .await;
+    }
     let id = id_do_caminho(&id, envio_nao_encontrado)?;
     let c = ler_corpo_envio(&corpo)?;
     // Corpo sem segredo: sha256 do corpo cru.

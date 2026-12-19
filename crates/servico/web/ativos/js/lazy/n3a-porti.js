@@ -2133,16 +2133,17 @@ function cartaoEnvio(v, e) {
       if (!(err instanceof ErroApi && err.status === 401)) mostrar(erro, `${mensagemAmigavel(err)}${err && err.codigo ? ` (${err.codigo})` : ''}`);
     }
   };
-  const passo2 = h('div.n3a-envio-confirma', { hidden: true, role: 'group', 'aria-label': 'Confirmar envio' },
-    h('p', `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
+  const ehAdmin = e.canal === 'admin_chat';
+  const passo2 = h('div.n3a-envio-confirma', { hidden: true, role: 'group', 'aria-label': ehAdmin ? 'Confirmar alteração administrativa' : 'Confirmar envio' },
+    h('p', ehAdmin ? 'Aplicar esta alteração administrativa agora?' : `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
     h('div.acoes',
       botao('Voltar', { classe: 'pequeno' }, () => {
         passo2.hidden = true;
         passo1.hidden = false;
       }),
-      botao('Sim, enviar agora', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' }, () => decidir('confirmar'))));
+      botao(ehAdmin ? 'Sim, aplicar agora' : 'Sim, enviar agora', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' }, () => decidir('confirmar'))));
   const passo1 = h('div.acoes',
-    botao('Confirmar envio', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' }, () => {
+    botao(ehAdmin ? 'Confirmar alteração' : 'Confirmar envio', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' }, () => {
       passo1.hidden = true;
       passo2.hidden = false;
     }),
@@ -2153,7 +2154,7 @@ function cartaoEnvio(v, e) {
     h('div.perm-cab',
       criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
       h('div.perm-id',
-        h('div.perm-titulo', `Envio por ${txt(e.canal, 'canal externo')}`),
+        h('div.perm-titulo', ehAdmin ? txt(e.titulo, 'Alteração administrativa') : `Envio por ${txt(e.canal, 'canal externo')}`),
         h('div.perm-sessao',
           e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
           e.app ? h('span.selo', txt(e.app)) : null,

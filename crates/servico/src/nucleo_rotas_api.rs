@@ -727,7 +727,18 @@ async fn get_por_ti_resumo(
         }
     }
 
-    let total = duvidas_total + permissoes_acp + memorias_disputa + pedidos_conector;
+    // 5) Pedidos administrativos pendentes do chat/Caixa (`admin_chat_pedidos`, Fase 1).
+    let mut pedidos_admin_chat = 0usize;
+    if let Ok(rows_ac) = crate::admin_chat::contar_pendentes_por_area(&st.nucleo, &ch.email).await {
+        for (aid, qtd) in rows_ac {
+            if visivel(&aid) && area_filtro.as_deref().is_none_or(|f| f == aid) {
+                pedidos_admin_chat += qtd;
+            }
+        }
+    }
+
+    let total =
+        duvidas_total + permissoes_acp + memorias_disputa + pedidos_conector + pedidos_admin_chat;
     ok_json(json!({
         "ok": true,
         "area": area_filtro,
@@ -735,7 +746,8 @@ async fn get_por_ti_resumo(
         "duvidas": duvidas_total,
         "permissoes_acp": permissoes_acp,
         "memorias_disputa": memorias_disputa,
-        "pedidos_conector": pedidos_conector,
+        "pedidos_conector": pedidos_conector + pedidos_admin_chat,
+        "pedidos_admin_chat": pedidos_admin_chat,
         "por_area": por_area,
     }))
 }

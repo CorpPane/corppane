@@ -34,6 +34,7 @@
 // O `json!` de `servidores_rotas::visao_servidor` passa do limite padrão de expansão (128).
 #![recursion_limit = "256"]
 
+pub mod admin_chat;
 pub mod agentes_catalogo;
 pub mod agentes_concessoes;
 pub mod agentes_contas;

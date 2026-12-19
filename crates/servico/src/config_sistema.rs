@@ -198,6 +198,8 @@ struct RoteadorEstado {
     segundo_plano: bool,
     #[serde(default)]
     carregar_config_do_projeto: bool,
+    #[serde(default)]
+    admin_chat_direto: bool,
     #[serde(default = "classe_modo_padrao")]
     classe_modo: String,
     #[serde(default = "retomar_padrao")]
@@ -219,6 +221,7 @@ impl Default for RoteadorEstado {
             incluir_fora_caixa: false,
             segundo_plano: true,
             carregar_config_do_projeto: false,
+            admin_chat_direto: false,
             classe_modo: classe_modo_padrao(),
             retomar_apos_min: retomar_padrao(),
             lembrete_fechamento: true,
@@ -265,6 +268,8 @@ struct CorpoRoteadorInterno {
     segundo_plano: bool,
     #[serde(default)]
     carregar_config_do_projeto: bool,
+    #[serde(default)]
+    admin_chat_direto: bool,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +317,16 @@ pub async fn carregar_config_do_projeto_ativo(srv: &Srv) -> bool {
     carregar_roteador_estado(srv)
         .await
         .map(|e| e.carregar_config_do_projeto)
+        .unwrap_or(false)
+}
+
+/// Opt-in global Fase 1 (controle admin pelo chat/Caixa): quando `true`, conversas de
+/// administrador podem executar mutações administrativas direto, sem passar por Por ti › Envios.
+/// Rotinas e MCP externo continuam sempre bloqueados/retidos.
+pub(crate) async fn admin_chat_direto_ativo(srv: &Srv) -> bool {
+    carregar_roteador_estado(srv)
+        .await
+        .map(|e| e.admin_chat_direto)
         .unwrap_or(false)
 }
 
@@ -492,6 +507,7 @@ async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, 
             "incluir_fora_caixa": est.incluir_fora_caixa,
             "segundo_plano": est.segundo_plano,
             "carregar_config_do_projeto": est.carregar_config_do_projeto,
+            "admin_chat_direto": est.admin_chat_direto,
         },
         "classe_modo": est.classe_modo,
         "recuperacao": {
@@ -591,6 +607,7 @@ async fn gravar_roteador_interno(
         incluir_fora_caixa: req.roteador.incluir_fora_caixa,
         segundo_plano: req.roteador.segundo_plano,
         carregar_config_do_projeto: req.roteador.carregar_config_do_projeto,
+        admin_chat_direto: req.roteador.admin_chat_direto,
         classe_modo: req.classe_modo,
         retomar_apos_min: req.recuperacao.retomar_apos_min,
         lembrete_fechamento: req.recuperacao.lembrete_fechamento,

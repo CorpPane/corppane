@@ -1,0 +1,34 @@
+# Controle Administrativo pelo Chat/Caixa — Roadmap
+
+## Fase 1 (implementada nesta branch)
+
+- **Fila S-24 genérica (`admin_chat_pedidos`, migração `118-admin-chat-controle.sql`):**
+  - Qualquer mutação administrativa disparada por chat/Caixa (em conversa local de administrador, nunca MCP externo nem rotina) cria um pedido `ac_...` cifrado com `Cofre::cifrar_no_escopo` e protegido por `resumo_hmac`.
+  - Aparece nativamente em **Por ti › Envios** (`GET /api/v1/por-ti/envios`), somado no contador `GET /api/orq/por-ti/resumo`, e se aprova/cancela em 1 clique via `POST /api/v1/por-ti/envios/{ac_id}/responder` (valida administrador, `resumo` em tempo constante, TTL de 15 min e idempotência).
+- **Política `roteador.admin_chat_direto` (`GET/PUT /api/v1/config/roteador`):**
+  - Padrão `false` (toda alteração pede confirmação em **Por ti › Envios**).
+  - Quando `true` (opt-in explícito com confirmação destrutiva em **Configurações › Roteador e permissões**), conversas locais de administrador executam mutações direto, mantendo auditoria e mantendo bloqueio para rotinas e MCP externo.
+- **Resolução segura de segredos (`admin_chat::resolver_segredo_chat`):**
+  - `senha_cofre`: lê diretamente do Cofre do CorpPane (`C5::resolver_chave_por_nome`).
+  - `senha_env_arquivo` + `senha_env_chave`: lê chave de arquivo `.env` (`<= 64 KB`) restrito às raízes das áreas autorizadas da pessoa, `pasta_dados` ou `~/.config/ratoeira` (recusa path traversal).
+  - `senha`: literal opcional em `Zeroizing<String>`, nunca ecoada em `previa`, `parametros_json`, logs ou respostas.
+- **Domínio `proxies` completo via `orq_proxies`:**
+  - Novas ações: `criar`, `atualizar`, `remover`, `testar_todos` (além de `listar`, `status`, `testar`, `requisitar`, `abrir_tunel`, `listar_tuneis`, `fechar_tunel`).
+  - `criar` e `atualizar` suportam `testar_apos` (padrão `true`) e retornam somente a visão sanitizada `json_tela(true)`.
+
+## Próximas fases (sobre o mesmo motor `admin_chat`)
+
+### Fase 2 — Servidores SSH e Proxy WARP
+- Expandir `orq_servidores` com `criar`, `atualizar`, `remover`, `permissoes` (usando `chave_cofre` / `chave_arquivo` para Ed25519).
+- Adicionar `orq_warp` (`estado`, `configurar`, `iniciar`, `parar`, `reiniciar`, `testar`).
+- Reaproveita `admin_chat::despachar_mutacao_admin` com `dominio = "servidores"` / `"warp"`.
+
+### Fase 3 — Conectores e Cofres/Chaves
+- Expandir `orq_conectores` com `criar`, `atualizar`, `remover`, `permissoes`.
+- Criar `orq_cofres` (`listar_cofres`, `listar_chaves_nomes`, `criar_chave`, `rotacionar_chave`, `remover_chave`) — **nunca** devolvendo o valor decifrado ao agente.
+
+### Fase 4 — Equipe, Áreas, Configurações, Apps e Plugins
+- `orq_equipe` (convidar, alterar papel/escopo, suspender).
+- `orq_areas` (criar, arquivar, membros).
+- `orq_config` (`roteador`, `empresa`, `avisos` — com exclusões explícitas para Nível 3 / passkey / 2FA).
+- `orq_apps` e `orq_plugins` (publicar, pausar, atualizar escopo).

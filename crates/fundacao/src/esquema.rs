@@ -968,7 +968,21 @@ pub const SQL_NUCLEO_INDICES_ORQ_ESTADO: &str = include_str!(concat!(
     arquivo_migracao_indices_orq_estado_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO;
+// Fila S-24 genérica de alterações administrativas pedidas pelo chat/Caixa (Fase 1).
+macro_rules! arquivo_migracao_admin_chat_nucleo {
+    () => {
+        "118-admin-chat-controle.sql"
+    };
+}
+/// Versão (`user_version`) da tabela `admin_chat_pedidos` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO: u32 = 118;
+pub const NOME_MIGRACAO_ADMIN_CHAT_NUCLEO: &str = arquivo_migracao_admin_chat_nucleo!();
+pub const SQL_NUCLEO_ADMIN_CHAT: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_admin_chat_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1030,6 +1044,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_CONFIG_AVISOS_NUCLEO,
     NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
+    NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
 ];
 
@@ -1312,6 +1327,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
         nome: NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
         sql: SQL_NUCLEO_INDICES_ORQ_ESTADO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO,
+        nome: NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
+        sql: SQL_NUCLEO_ADMIN_CHAT,
     },
 ];
 
@@ -1709,6 +1729,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
         "index",
         "idx_conversas_mae_id",
+    ),
+    // Fila S-24 genérica de controle administrativo pelo chat/Caixa (118).
+    sentinela(
+        VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO,
+        "table",
+        "admin_chat_pedidos",
     ),
 ];
 

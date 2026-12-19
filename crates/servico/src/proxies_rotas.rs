@@ -3759,6 +3759,23 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                         None => return Err(Recusa::nao_encontrado("Túnel não encontrado.")),
                     }
                 }
+                "criar" | "atualizar" | "remover" | "testar_todos" => {
+                    let chamador =
+                        crate::admin_chat::verificar_chamador_admin_chat(&srv, ctx).await?;
+                    let (titulo, previa, params_san, carga) =
+                        preparar_mutacao_admin_chat_proxy(&srv, &chamador, acao, obj).await?;
+                    crate::admin_chat::despachar_mutacao_admin(
+                        &srv,
+                        &chamador,
+                        "proxies",
+                        acao,
+                        &titulo,
+                        &previa,
+                        &params_san,
+                        &carga,
+                    )
+                    .await?
+                }
                 outro => {
                     return Err(Recusa::entrada_invalida(format!(
                         "Ação de orq_proxies inválida: \"{outro}\"."
@@ -3768,6 +3785,630 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
 
             Ok(serde_json::to_string_pretty(&saida).unwrap_or_else(|_| "{}".to_owned()))
         })
+    }
+}
+
+// ------------------------------------------------------------------ controle admin pelo chat/Caixa (Fase 1)
+
+fn obj_str_opc(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
+    obj.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+async fn extrair_fonte_segredo_proxy(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<(zeroize::Zeroizing<String>, String)>, Recusa> {
+    let lit = obj
+        .get("senha")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let cofre = obj_str_opc(obj, "senha_cofre");
+    let env_arq = obj_str_opc(obj, "senha_env_arquivo");
+    let env_ch = obj_str_opc(obj, "senha_env_chave");
+
+    let mut fontes = 0usize;
+    if lit.is_some() {
+        fontes += 1;
+    }
+    if cofre.is_some() {
+        fontes += 1;
+    }
+    if env_arq.is_some() || env_ch.is_some() {
+        fontes += 1;
+    }
+    if fontes > 1 {
+        return Err(Recusa::entrada_invalida(
+            "Informe apenas uma fonte de senha (senha, senha_cofre ou senha_env_arquivo+senha_env_chave).",
+        ));
+    }
+    if let Some(s) = lit {
+        let f = crate::admin_chat::FonteSegredoChat::Literal(zeroize::Zeroizing::new(s.to_owned()));
+        return Ok(Some(
+            crate::admin_chat::resolver_segredo_chat(srv, chamador, &f).await?,
+        ));
+    }
+    if let Some(nome) = cofre {
+        let f = crate::admin_chat::FonteSegredoChat::Cofre(nome);
+        return Ok(Some(
+            crate::admin_chat::resolver_segredo_chat(srv, chamador, &f).await?,
+        ));
+    }
+    if env_arq.is_some() || env_ch.is_some() {
+        let (Some(caminho), Some(chave)) = (env_arq, env_ch) else {
+            return Err(Recusa::entrada_invalida(
+                "Para usar arquivo .env, informe senha_env_arquivo e senha_env_chave juntos.",
+            ));
+        };
+        let f = crate::admin_chat::FonteSegredoChat::EnvArquivo { caminho, chave };
+        return Ok(Some(
+            crate::admin_chat::resolver_segredo_chat(srv, chamador, &f).await?,
+        ));
+    }
+    Ok(None)
+}
+
+async fn preparar_mutacao_admin_chat_proxy(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    acao: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(String, String, Value, Value), Recusa> {
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
+    let pool = &nucleo.bancos.nucleo.pool;
+
+    match acao {
+        "testar_todos" => Ok((
+            "Testar todos os proxies".to_owned(),
+            "Executa sonda de saída em todos os proxies habilitados.".to_owned(),
+            json!({ "acao": "testar_todos" }),
+            json!({ "acao": "testar_todos" }),
+        )),
+        "remover" => {
+            let alvo = obj_str_opc(obj, "proxy")
+                .or_else(|| obj_str_opc(obj, "slug"))
+                .ok_or_else(|| {
+                    Recusa::entrada_invalida("Informe \"proxy\" (id ou slug) para remover.")
+                })?;
+            let atual = obter_proxy_por_id_ou_slug(pool, &alvo)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| {
+                    Recusa::nao_encontrado(format!("Proxy \"{alvo}\" não encontrado."))
+                })?;
+            Ok((
+                format!("Remover proxy {}", atual.slug),
+                format!(
+                    "Remove o proxy \"{}\" ({}://{}:{}) e encerra túneis abertos.",
+                    atual.slug,
+                    atual.protocolo.as_str(),
+                    atual.host,
+                    atual.porta
+                ),
+                json!({ "proxy": atual.slug, "id": atual.id }),
+                json!({ "proxy": atual.id }),
+            ))
+        }
+        "criar" => {
+            let nome = obj_str_opc(obj, "nome")
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"nome\" para criar o proxy."))?;
+            let protocolo = obj_str_opc(obj, "protocolo").unwrap_or_else(|| "socks5h".to_owned());
+            if ProtocoloProxy::parse(&protocolo).is_none() {
+                return Err(Recusa::entrada_invalida(
+                    "Protocolo deve ser socks5h, socks5, http ou https.",
+                ));
+            }
+            let host = obj_str_opc(obj, "host")
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"host\" para criar o proxy."))?;
+            let host_val = validar_host_proxy(&host).map_err(Recusa::entrada_invalida)?;
+            let porta = obj
+                .get("porta")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p >= 1)
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"porta\" entre 1 e 65535."))?;
+            let seg = extrair_fonte_segredo_proxy(srv, chamador, obj).await?;
+            let senha_rotulo = seg.as_ref().map(|(_, r)| r.clone());
+            let mut carga = json!({
+                "nome": nome,
+                "protocolo": protocolo,
+                "host": host_val,
+                "porta": porta,
+                "testar_apos": obj.get("testar_apos").and_then(Value::as_bool).unwrap_or(true),
+            });
+            let mut params = json!({
+                "nome": nome,
+                "protocolo": protocolo,
+                "host": host_val,
+                "porta": porta,
+                "testar_apos": obj.get("testar_apos").and_then(Value::as_bool).unwrap_or(true),
+            });
+            for k in ["slug", "usuario", "origem", "regiao", "pais", "notas"] {
+                if let Some(v) = obj_str_opc(obj, k) {
+                    carga[k] = json!(v);
+                    params[k] = json!(v);
+                }
+            }
+            for k in ["habilitado", "permitir_agentes", "padrao"] {
+                if let Some(v) = obj.get(k).and_then(Value::as_bool) {
+                    carga[k] = json!(v);
+                    params[k] = json!(v);
+                }
+            }
+            if let Some((val, rot)) = seg {
+                carga["senha"] = json!(val.as_str());
+                params["senha_fonte"] = json!(rot);
+            }
+            let previa = format!(
+                "Criar proxy \"{nome}\": {protocolo}://{host_val}:{porta} (senha: {})",
+                senha_rotulo.as_deref().unwrap_or("sem senha")
+            );
+            Ok((format!("Criar proxy {nome}"), previa, params, carga))
+        }
+        "atualizar" => {
+            let alvo = obj_str_opc(obj, "proxy")
+                .or_else(|| obj_str_opc(obj, "slug"))
+                .ok_or_else(|| {
+                    Recusa::entrada_invalida("Informe \"proxy\" (id ou slug) para atualizar.")
+                })?;
+            let atual = obter_proxy_por_id_ou_slug(pool, &alvo)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| {
+                    Recusa::nao_encontrado(format!("Proxy \"{alvo}\" não encontrado."))
+                })?;
+            if let Some(p) = obj_str_opc(obj, "protocolo")
+                && ProtocoloProxy::parse(&p).is_none()
+            {
+                return Err(Recusa::entrada_invalida(
+                    "Protocolo deve ser socks5h, socks5, http ou https.",
+                ));
+            }
+            if let Some(h) = obj_str_opc(obj, "host") {
+                validar_host_proxy(&h).map_err(Recusa::entrada_invalida)?;
+            }
+            let seg = extrair_fonte_segredo_proxy(srv, chamador, obj).await?;
+            let mut carga = json!({
+                "proxy": atual.id,
+                "testar_apos": obj.get("testar_apos").and_then(Value::as_bool).unwrap_or(true),
+            });
+            let mut params = json!({
+                "proxy": atual.slug,
+                "testar_apos": obj.get("testar_apos").and_then(Value::as_bool).unwrap_or(true),
+            });
+            for k in [
+                "nome",
+                "protocolo",
+                "host",
+                "usuario",
+                "origem",
+                "regiao",
+                "pais",
+                "notas",
+            ] {
+                if let Some(v) = obj_str_opc(obj, k) {
+                    carga[k] = json!(v);
+                    params[k] = json!(v);
+                }
+            }
+            if let Some(p) = obj.get("porta").and_then(Value::as_u64) {
+                let porta = u16::try_from(p)
+                    .ok()
+                    .filter(|x| *x >= 1)
+                    .ok_or_else(|| Recusa::entrada_invalida("Porta deve estar entre 1 e 65535."))?;
+                carga["porta"] = json!(porta);
+                params["porta"] = json!(porta);
+            }
+            for k in ["habilitado", "permitir_agentes", "padrao", "limpar_senha"] {
+                if let Some(v) = obj.get(k).and_then(Value::as_bool) {
+                    carga[k] = json!(v);
+                    params[k] = json!(v);
+                }
+            }
+            if let Some((val, rot)) = seg {
+                carga["senha"] = json!(val.as_str());
+                params["senha_fonte"] = json!(rot);
+            }
+            let previa = format!(
+                "Atualizar proxy \"{}\": {}",
+                atual.slug,
+                serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_owned())
+            );
+            Ok((
+                format!("Atualizar proxy {}", atual.slug),
+                previa,
+                params,
+                carga,
+            ))
+        }
+        outro => Err(Recusa::entrada_invalida(format!(
+            "Ação de proxy inválida: \"{outro}\"."
+        ))),
+    }
+}
+
+pub(crate) async fn executar_mutacao_admin_chat(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    acao: &str,
+    carga: &Value,
+) -> Result<Value, Recusa> {
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
+    let pool = &nucleo.bancos.nucleo.pool;
+    let obj = carga
+        .as_object()
+        .ok_or_else(|| Recusa::entrada_invalida("Carga de mutação de proxy inválida."))?;
+    let testar_apos = obj
+        .get("testar_apos")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    match acao {
+        "criar" => {
+            let nome = obj_str_opc(obj, "nome")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"nome\" ausente."))?;
+            let slug = match obj_str_opc(obj, "slug") {
+                Some(s) => validar_slug_proxy(&s).map_err(erro_api_para_recusa)?,
+                None => {
+                    validar_slug_proxy(&gerar_slug_de_nome(&nome)).map_err(erro_api_para_recusa)?
+                }
+            };
+            let protocolo = ProtocoloProxy::parse(
+                obj.get("protocolo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("socks5h"),
+            )
+            .ok_or_else(|| {
+                Recusa::entrada_invalida("Protocolo deve ser socks5h, socks5, http ou https.")
+            })?;
+            let host = validar_host_proxy(obj.get("host").and_then(Value::as_str).unwrap_or(""))
+                .map_err(Recusa::entrada_invalida)?;
+            let porta = obj
+                .get("porta")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|p| *p >= 1)
+                .ok_or_else(|| Recusa::entrada_invalida("Porta deve estar entre 1 e 65535."))?;
+            let usuario = validar_texto_opc(obj_str_opc(obj, "usuario"), 128, "usuario")
+                .map_err(erro_api_para_recusa)?;
+            let senha_cifrada = match obj
+                .get("senha")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => Some(nucleo.cofre.cifrar_no_escopo(&escopo_proxies(), s)?),
+                None => None,
+            };
+            let origem = match obj_str_opc(obj, "origem") {
+                Some(o) => OrigemProxy::parse(&o)
+                    .ok_or_else(|| Recusa::entrada_invalida("Origem do proxy inválida."))?,
+                None => OrigemProxy::Manual,
+            };
+            let regiao = validar_texto_opc(obj_str_opc(obj, "regiao"), 80, "regiao")
+                .map_err(erro_api_para_recusa)?;
+            let pais = validar_pais_opc(obj_str_opc(obj, "pais")).map_err(erro_api_para_recusa)?;
+            let notas = validar_texto_opc(obj_str_opc(obj, "notas"), 400, "notas")
+                .map_err(erro_api_para_recusa)?;
+            let habilitado = obj
+                .get("habilitado")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let permitir_agentes = obj
+                .get("permitir_agentes")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let padrao = obj.get("padrao").and_then(Value::as_bool).unwrap_or(false);
+            let estado_inicial = if habilitado {
+                "nao_conferido"
+            } else {
+                "desligado"
+            };
+            let id = gerar_id_hex("px_", 12).map_err(erro_api_para_recusa)?;
+            let agora = agora_s();
+
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies tx: {e}")))?;
+            if padrao {
+                sqlx::query("UPDATE proxies_conectados SET padrao = 0 WHERE padrao != 0")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(format!("proxies limpar padrao: {e}")))?;
+            }
+            sqlx::query(
+                "INSERT INTO proxies_conectados \
+                 (id, slug, nome, protocolo, host, porta, usuario, senha_cifrada, origem, regiao, pais, notas, habilitado, permitir_agentes, padrao, estado, criado_por, criado_em, atualizado_em) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+            )
+            .bind(&id)
+            .bind(&slug)
+            .bind(&nome)
+            .bind(protocolo.as_str())
+            .bind(&host)
+            .bind(i64::from(porta))
+            .bind(&usuario)
+            .bind(&senha_cifrada)
+            .bind(origem.as_str())
+            .bind(&regiao)
+            .bind(&pais)
+            .bind(&notas)
+            .bind(i64::from(habilitado))
+            .bind(i64::from(permitir_agentes))
+            .bind(i64::from(padrao))
+            .bind(estado_inicial)
+            .bind(&chamador.pessoa)
+            .bind(agora)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                let txt = e.to_string();
+                if txt.contains("UNIQUE") {
+                    Recusa::conflito("Já existe um proxy conectado com esse slug.")
+                } else {
+                    Recusa::erro_interno(format!("proxies inserir: {e}"))
+                }
+            })?;
+            tx.commit()
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies commit: {e}")))?;
+
+            let mut reg = obter_proxy_por_id_ou_slug(pool, &id)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| Recusa::erro_interno("Proxy recém-criado não encontrado."))?;
+            let sonda = if habilitado && testar_apos {
+                let s = executar_sonda_proxy(
+                    pool,
+                    nucleo,
+                    &reg,
+                    &chamador.pessoa,
+                    Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
+                    &url_sonda_efetiva(),
+                    false,
+                )
+                .await;
+                if let Ok(Some(atualizado)) = obter_proxy_por_id_ou_slug(pool, &id).await {
+                    reg = atualizado;
+                }
+                Some(s)
+            } else {
+                None
+            };
+            Ok(json!({ "proxy": reg.json_tela(true), "sonda": sonda }))
+        }
+        "atualizar" => {
+            let alvo = obj_str_opc(obj, "proxy")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"proxy\" ausente."))?;
+            let atual = obter_proxy_por_id_ou_slug(pool, &alvo)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| Recusa::nao_encontrado("Proxy não encontrado."))?;
+            let nome = obj_str_opc(obj, "nome").unwrap_or_else(|| atual.nome.clone());
+            let protocolo = match obj_str_opc(obj, "protocolo") {
+                Some(p) => ProtocoloProxy::parse(&p).ok_or_else(|| {
+                    Recusa::entrada_invalida("Protocolo deve ser socks5h, socks5, http ou https.")
+                })?,
+                None => atual.protocolo,
+            };
+            let host = match obj_str_opc(obj, "host") {
+                Some(h) => validar_host_proxy(&h).map_err(Recusa::entrada_invalida)?,
+                None => atual.host.clone(),
+            };
+            let porta = match obj.get("porta").and_then(Value::as_u64) {
+                Some(p) => u16::try_from(p)
+                    .ok()
+                    .filter(|x| *x >= 1)
+                    .ok_or_else(|| Recusa::entrada_invalida("Porta deve estar entre 1 e 65535."))?,
+                None => atual.porta,
+            };
+            let usuario = if obj.contains_key("usuario") {
+                validar_texto_opc(obj_str_opc(obj, "usuario"), 128, "usuario")
+                    .map_err(erro_api_para_recusa)?
+            } else {
+                atual.usuario.clone()
+            };
+            let limpar_senha = obj
+                .get("limpar_senha")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let senha_cifrada = if limpar_senha {
+                None
+            } else if let Some(s) = obj
+                .get("senha")
+                .and_then(Value::as_str)
+                .filter(|x| !x.is_empty())
+            {
+                Some(nucleo.cofre.cifrar_no_escopo(&escopo_proxies(), s)?)
+            } else {
+                atual.senha_cifrada.clone()
+            };
+            let origem = match obj_str_opc(obj, "origem") {
+                Some(o) => OrigemProxy::parse(&o)
+                    .ok_or_else(|| Recusa::entrada_invalida("Origem do proxy inválida."))?,
+                None => atual.origem,
+            };
+            let regiao = if obj.contains_key("regiao") {
+                validar_texto_opc(obj_str_opc(obj, "regiao"), 80, "regiao")
+                    .map_err(erro_api_para_recusa)?
+            } else {
+                atual.regiao.clone()
+            };
+            let pais = if obj.contains_key("pais") {
+                validar_pais_opc(obj_str_opc(obj, "pais")).map_err(erro_api_para_recusa)?
+            } else {
+                atual.pais.clone()
+            };
+            let notas = if obj.contains_key("notas") {
+                validar_texto_opc(obj_str_opc(obj, "notas"), 400, "notas")
+                    .map_err(erro_api_para_recusa)?
+            } else {
+                atual.notas.clone()
+            };
+            let habilitado = obj
+                .get("habilitado")
+                .and_then(Value::as_bool)
+                .unwrap_or(atual.habilitado);
+            let permitir_agentes = obj
+                .get("permitir_agentes")
+                .and_then(Value::as_bool)
+                .unwrap_or(atual.permitir_agentes);
+            let padrao = obj
+                .get("padrao")
+                .and_then(Value::as_bool)
+                .unwrap_or(atual.padrao);
+            let mudou_endpoint = protocolo != atual.protocolo
+                || host != atual.host
+                || porta != atual.porta
+                || usuario != atual.usuario
+                || limpar_senha
+                || obj
+                    .get("senha")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| !x.is_empty());
+            let estado = if !habilitado {
+                "desligado".to_owned()
+            } else if mudou_endpoint || atual.estado == "desligado" {
+                "nao_conferido".to_owned()
+            } else {
+                atual.estado.clone()
+            };
+            let agora = agora_s();
+
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies patch tx: {e}")))?;
+            if padrao {
+                sqlx::query(
+                    "UPDATE proxies_conectados SET padrao = 0 WHERE id != ?1 AND padrao != 0",
+                )
+                .bind(&atual.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies limpar padrao: {e}")))?;
+            }
+            sqlx::query(
+                "UPDATE proxies_conectados SET \
+                 nome = ?1, protocolo = ?2, host = ?3, porta = ?4, usuario = ?5, senha_cifrada = ?6, \
+                 origem = ?7, regiao = ?8, pais = ?9, notas = ?10, habilitado = ?11, \
+                 permitir_agentes = ?12, padrao = ?13, estado = ?14, atualizado_em = ?15 \
+                 WHERE id = ?16",
+            )
+            .bind(&nome)
+            .bind(protocolo.as_str())
+            .bind(&host)
+            .bind(i64::from(porta))
+            .bind(&usuario)
+            .bind(&senha_cifrada)
+            .bind(origem.as_str())
+            .bind(&regiao)
+            .bind(&pais)
+            .bind(&notas)
+            .bind(i64::from(habilitado))
+            .bind(i64::from(permitir_agentes))
+            .bind(i64::from(padrao))
+            .bind(&estado)
+            .bind(agora)
+            .bind(&atual.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("proxies update: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies patch commit: {e}")))?;
+
+            if !habilitado || !permitir_agentes {
+                let est = estado_proxies(srv);
+                encerrar_tuneis_do_proxy(&est, &atual.id);
+            }
+
+            let mut reg = obter_proxy_por_id_ou_slug(pool, &atual.id)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| Recusa::erro_interno("Proxy atualizado desapareceu."))?;
+            let sonda = if habilitado && testar_apos {
+                let s = executar_sonda_proxy(
+                    pool,
+                    nucleo,
+                    &reg,
+                    &chamador.pessoa,
+                    Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
+                    &url_sonda_efetiva(),
+                    false,
+                )
+                .await;
+                if let Ok(Some(atualizado)) = obter_proxy_por_id_ou_slug(pool, &atual.id).await {
+                    reg = atualizado;
+                }
+                Some(s)
+            } else {
+                None
+            };
+            Ok(json!({ "proxy": reg.json_tela(true), "sonda": sonda }))
+        }
+        "remover" => {
+            let alvo = obj_str_opc(obj, "proxy")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"proxy\" ausente."))?;
+            let atual = obter_proxy_por_id_ou_slug(pool, &alvo)
+                .await
+                .map_err(erro_api_para_recusa)?
+                .ok_or_else(|| Recusa::nao_encontrado("Proxy não encontrado."))?;
+            let est = estado_proxies(srv);
+            encerrar_tuneis_do_proxy(&est, &atual.id);
+            sqlx::query("DELETE FROM proxies_conectados WHERE id = ?1")
+                .bind(&atual.id)
+                .execute(pool)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("proxies delete: {e}")))?;
+            Ok(json!({ "removido": true, "id": atual.id, "slug": atual.slug }))
+        }
+        "testar_todos" => {
+            let proxies = listar_todos_db(pool).await.map_err(erro_api_para_recusa)?;
+            let est = estado_proxies(srv);
+            let url_sonda = url_sonda_efetiva();
+            let futs = proxies.iter().filter(|p| p.habilitado).map(|p| {
+                let pool_c = pool.clone();
+                let sem = est.semaforo_sonda.clone();
+                let pessoa = chamador.pessoa.clone();
+                let u = url_sonda.clone();
+                let reg = p.clone();
+                async move {
+                    let _p = sem.acquire().await.ok()?;
+                    Some(
+                        executar_sonda_proxy(
+                            &pool_c,
+                            nucleo,
+                            &reg,
+                            &pessoa,
+                            Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
+                            &u,
+                            false,
+                        )
+                        .await,
+                    )
+                }
+            });
+            let resultados: Vec<ResultadoSonda> =
+                join_all(futs).await.into_iter().flatten().collect();
+            let atualizados = listar_todos_db(pool).await.map_err(erro_api_para_recusa)?;
+            let n_tuneis = travar(&est.tuneis).len();
+            Ok(json!({
+                "resultados": resultados,
+                "resumo": calcular_resumo(&atualizados, n_tuneis),
+            }))
+        }
+        outro => Err(Recusa::entrada_invalida(format!(
+            "Ação de proxy inválida: \"{outro}\"."
+        ))),
     }
 }
 

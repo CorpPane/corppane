@@ -1135,7 +1135,7 @@ export class PainelTrabalho {
     this.rec.carregar();
     const admin = souAdminPessoaCfg();
     return this.rec.render((d) => {
-      const r = { modelo: '', incluir_fora_caixa: false, segundo_plano: true, carregar_config_do_projeto: false, ...obj(d.roteador) };
+      const r = { modelo: '', incluir_fora_caixa: false, segundo_plano: true, carregar_config_do_projeto: false, admin_chat_direto: false, ...obj(d.roteador) };
       const rec = { retomar_apos_min: 30, lembrete_fechamento: true, contingencia_cota: true, ...obj(d.recuperacao) };
       let modo = MODOS.some((m) => m[0] === d.classe_modo) ? d.classe_modo : 'pergunta_sempre';
       const limites = lista(d.limites_maquina).map((l) => ({ ...l, max_sessoes: Number(l.max_sessoes) || 1 }));
@@ -1163,7 +1163,26 @@ export class PainelTrabalho {
           sw('Incluir conversas criadas fora da Caixa', r, 'incluir_fora_caixa', 'fora-caixa'),
           sw('Entregar em segundo plano, sem janela aberta', r, 'segundo_plano', 'segundo-plano'),
           sw('Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas de projeto (áreas confiáveis)', r, 'carregar_config_do_projeto', 'config-projeto'),
-          h('p.apoio', { role: 'note' }, 'Por segurança (M-55), começa desligado e deve ser ligado só em pastas confiáveis.')),
+          h('p.apoio', { role: 'note' }, 'Por segurança (M-55), começa desligado e deve ser ligado só em pastas confiáveis.'),
+          h('div.n4t-linha',
+            h('span', 'Permitir alterações administrativas diretas pelo chat/Caixa (sem aprovação em Por ti)'),
+            interruptor('Permitir alterações administrativas diretas pelo chat/Caixa', !!r.admin_chat_direto, async (v) => {
+              if (v && !r.admin_chat_direto) {
+                const ok = await confirmarDestrutivo({
+                  titulo: 'Alterações administrativas diretas pelo chat?',
+                  texto: 'Agentes em conversas de administrador poderão criar, editar e remover conexões (ex.: proxies) direto, sem confirmação extra em Por ti › Envios. Auditoria permanece ligada; rotinas e MCP externo continuam bloqueados.',
+                  rotuloOk: 'Ativar modo direto',
+                });
+                if (!ok) {
+                  const el = document.getElementById('admin-chat-direto');
+                  if (el) { el.checked = false; el.setAttribute('aria-checked', 'false'); }
+                  return false;
+                }
+              }
+              r.admin_chat_direto = !!v;
+              return true;
+            }, { id: 'admin-chat-direto', desligado: travado })),
+          h('p.apoio', { role: 'note' }, 'Desligado (padrão): toda alteração administrativa pedida no chat gera confirmação em 1 clique em Por ti › Envios.')),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Permissão padrão' },
           h('h2', 'Permissão padrão de novas conversas'),
           grupoModo,
@@ -1178,7 +1197,7 @@ export class PainelTrabalho {
           limites.length ? h('ul.lista', limites.map((l) => this.linhaLimite(l, travado))) : h('p.apoio', 'Nenhuma máquina conectada.')),
         travado ? null : h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-roteador' }, async () => {
           try {
-            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano, carregar_config_do_projeto: !!r.carregar_config_do_projeto }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
+            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano, carregar_config_do_projeto: !!r.carregar_config_do_projeto, admin_chat_direto: !!r.admin_chat_direto }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
             avisar('Salvo.');
             this.rec.carregar(true);
           } catch (e) { avisar(textoErro(e), true); if (e && e.status === 409) this.rec.carregar(true); }
