@@ -391,6 +391,9 @@ async fn executar_carga(
         "proxies" => {
             crate::proxies_rotas::executar_mutacao_admin_chat(srv, chamador, acao, carga).await
         }
+        "servidores" => {
+            crate::servidores_rotas::executar_mutacao_admin_chat(srv, chamador, acao, carga).await
+        }
         outro => Err(Recusa::entrada_invalida(format!(
             "Domínio administrativo desconhecido: \"{outro}\"."
         ))),

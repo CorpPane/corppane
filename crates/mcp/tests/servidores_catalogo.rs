@@ -99,7 +99,7 @@ async fn chamar(srv: &ServidorMcp, nome: &str, args: Value) -> Value {
 #[test]
 fn catalogo_de_servidores_tem_6_nomes_unicos_fora_das_26() {
     let cat = catalogo_ferramentas_servidores("orq_");
-    assert_eq!(cat.len(), 6);
+    assert_eq!(cat.len(), 7);
     let nomes: Vec<&str> = cat.iter().map(|f| f.name.as_str()).collect();
     for n in FERRAMENTAS_SERVIDORES {
         assert!(nomes.contains(&format!("orq_{n}").as_str()), "{n}");
@@ -138,6 +138,12 @@ fn catalogo_de_servidores_tem_6_nomes_unicos_fora_das_26() {
         (ttl["minimum"].clone(), ttl["maximum"].clone()),
         (json!(60), json!(3600))
     );
+    let ger = cat
+        .iter()
+        .find(|f| f.name == "orq_servidor_gerenciar")
+        .unwrap();
+    assert!(!ger.annotations.read_only_hint);
+    assert!(ger.annotations.destructive_hint);
 }
 
 #[tokio::test]
@@ -149,9 +155,9 @@ async fn sem_porta_nao_lista_nem_despacha() {
 }
 
 #[tokio::test]
-async fn com_porta_lista_32_e_despacha_sem_prefixo() {
+async fn com_porta_lista_33_e_despacha_sem_prefixo() {
     let (srv, chamadas, ultima) = servidor(true);
-    assert_eq!(srv.ferramentas().len(), 32);
+    assert_eq!(srv.ferramentas().len(), 33);
     let r = chamar(
         &srv,
         "orq_servidor_executar",

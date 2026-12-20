@@ -568,7 +568,7 @@ mod testes_embutidos {
     /// `crates/mcp/src/mcp.rs`: `FERRAMENTAS_REGRAS`, `FERRAMENTAS_COLAB`, `FERRAMENTAS_IDEIAS`,
     /// `FERRAMENTAS_SHELL_RAPIDO` e `FERRAMENTAS_SERVIDORES`. Ferramenta nova citada num tópico
     /// entra aqui junto com o catálogo.
-    const OUTRAS_DO_CATALOGO: [&str; 12] = [
+    const OUTRAS_DO_CATALOGO: [&str; 13] = [
         "regras",
         "colab",
         "ideias",
@@ -581,6 +581,7 @@ mod testes_embutidos {
         "servidor_tarefa",
         "servidor_arquivos",
         "servidor_tunel",
+        "servidor_gerenciar",
     ];
 
     /// Os nomes `orq_<x>` citados no texto (o `<x>` sem o prefixo).

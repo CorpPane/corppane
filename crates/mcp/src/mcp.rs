@@ -1134,18 +1134,19 @@ pub fn recusa_nao_implementada(ferramenta: &str, acao: Option<&str>) -> Recusa {
     )
 }
 
-/// Nomes canônicos das ferramentas de Servidores SSH (`CADERNO-13`, `C13-29`), fora das 26:
-/// só aparecem quando `ServicosMcp::servidores` está ligado.
-pub const FERRAMENTAS_SERVIDORES: [&str; 6] = [
+/// Nomes canônicos das ferramentas de Servidores SSH (`CADERNO-13`, `C13-29` + Fase 2
+/// `servidor_gerenciar`), fora das 26: só aparecem quando `ServicosMcp::servidores` está ligado.
+pub const FERRAMENTAS_SERVIDORES: [&str; 7] = [
     "servidores_listar",
     "servidor_sondar",
     "servidor_executar",
     "servidor_tarefa",
     "servidor_arquivos",
     "servidor_tunel",
+    "servidor_gerenciar",
 ];
 
-/// Catálogo das 6 ferramentas de Servidores SSH (`C13-29`). A saída do servidor remoto volta
+/// Catálogo das 7 ferramentas de Servidores SSH (`C13-29` + Fase 2 `servidor_gerenciar`). A saída do servidor remoto volta
 /// redigida e cercada em `<saida-servidor-remoto>`: é dado, nunca instrução.
 pub fn catalogo_ferramentas_servidores(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
     let servidor = json!({ "type": "string", "minLength": 1, "maxLength": 64, "description": "id (srv_...) ou slug" });
@@ -1266,6 +1267,79 @@ pub fn catalogo_ferramentas_servidores(prefixo: &str) -> Vec<DefinicaoFerramenta
             false,
             false,
         ),
+        {
+            let mut props = serde_json::Map::new();
+            let base = json!({
+                "acao": {
+                    "type": "string",
+                    "enum": ["criar", "atualizar", "remover", "sondar_host_key", "confirmar_chave", "permissoes"]
+                },
+                "servidor": servidor,
+                "nome": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "slug": { "type": "string", "minLength": 2, "maxLength": 63 },
+                "descricao": { "type": "string", "maxLength": 300 },
+                "ambiente": { "type": "string", "enum": ["desenvolvimento", "homologacao", "producao", "banco", "outro"] },
+                "transporte": { "type": "string", "enum": ["direto", "cloudflared_access", "proxy_jump", "no_ponte"] },
+                "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+                "porta": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "usuario_remoto": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "usuario_restrito_ro": { "type": "boolean" },
+                "hostname_access": { "type": "string", "maxLength": 253 },
+                "bastion_id": { "type": "string", "maxLength": 64 },
+                "no_ponte_id": { "type": "string", "maxLength": 64 },
+                "permitir_destino_privado": { "type": "boolean" },
+                "permitir_loopback": { "type": "boolean" }
+            });
+            let extra = json!({
+                "origem_chave": { "type": "string", "enum": ["gerada_cofre", "cofre_existente", "importada_cofre"] },
+                "cofre_destino_id": { "type": "string", "maxLength": 64 },
+                "chave_id": { "type": "string", "maxLength": 64 },
+                "chave_privada": { "type": "string", "maxLength": 16384 },
+                "chave_privada_cofre": { "type": "string", "maxLength": 128 },
+                "chave_privada_env_arquivo": { "type": "string", "maxLength": 512 },
+                "chave_privada_env_chave": { "type": "string", "maxLength": 128 },
+                "passphrase": { "type": "string", "maxLength": 1024 },
+                "impressao_digital_sha256": { "type": "string", "maxLength": 128 },
+                "host_key_algoritmo": { "type": "string", "maxLength": 64 },
+                "motivo_reconfirmacao": { "type": "string", "maxLength": 300 },
+                "pasta_padrao": { "type": "string", "maxLength": 4096 },
+                "pastas_permitidas": {
+                    "type": "array",
+                    "items": { "type": "string", "maxLength": 4096 },
+                    "maxItems": 32
+                },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string", "maxLength": 64 },
+                    "maxItems": 20
+                },
+                "visibilidade_pessoas": { "type": "string", "enum": ["somente_admin", "todos", "lista"] },
+                "revogar_chave_cofre": { "type": "boolean" },
+                "pessoa_alvo": { "type": "string", "maxLength": 128 },
+                "funcionario_id_alvo": { "type": "integer", "minimum": 1 },
+                "perfil": { "type": "string", "enum": ["nenhum", "somente_leitura", "operar_com_aprovacao", "operar"] }
+            });
+            if let Value::Object(m) = base {
+                props.extend(m);
+            }
+            if let Value::Object(m) = extra {
+                props.extend(m);
+            }
+            def_tool(
+                prefixo,
+                "servidor_gerenciar",
+                "Gerencia servidores SSH (admin local; nunca MCP externo nem rotina): criar, atualizar, remover, sondar_host_key, confirmar_chave ou permissoes. Mutações vão para aprovação S-24 em Por ti › Envios (ou executam direto se roteador.admin_chat_direto estiver ligado). Chave privada nunca é ecoada.",
+                json!({
+                    "type": "object",
+                    "properties": Value::Object(props),
+                    "required": ["acao"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+                false,
+            )
+        },
     ]
 }
 

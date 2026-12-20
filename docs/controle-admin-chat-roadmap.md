@@ -32,3 +32,13 @@
 - `orq_areas` (criar, arquivar, membros).
 - `orq_config` (`roteador`, `empresa`, `avisos` — com exclusões explícitas para Nível 3 / passkey / 2FA).
 - `orq_apps` e `orq_plugins` (publicar, pausar, atualizar escopo).
+
+
+## Fase 2 — Servidores SSH e `operador_local` (implementada na branch `feat/admin-chat-controle-fase1-20261219`)
+
+- **MCP `orq_servidor_gerenciar`:** `criar`, `atualizar`, `remover`, `sondar_host_key` (leitura direta), `confirmar_chave` e `permissoes` reusando `admin_chat` (padrão S-24 em **Por ti › Envios**, opt-in direto por `roteador.admin_chat_direto`; bloqueia MCP externo, não-admin e rotinas).
+- **Chaves SSH:** padrão `gerada_cofre` (gera par Ed25519 no Cofre local do time sem nunca expor a privada). Fontes de importação aceitam `chave_privada`, `chave_privada_cofre` ou `chave_privada_env_arquivo` + `chave_privada_env_chave` (restrito às raízes permitidas).
+- **`operador_local` (`servico operar`):**
+  - `servidor listar|criar|atualizar|remover|sondar-host-key|confirmar-chave|sondar|permissoes`
+  - `proxy listar|criar|atualizar|remover|testar|testar-todos`
+  - Segredos nunca são aceitos em `argv` (`--senha`, `--chave-privada`, `--passphrase` recusados); entram por `--senha-stdin`, `--chave-privada-stdin`, `--senha-cofre` ou `--senha-env-arquivo` + `--senha-env-chave`, e `apagar_valor` zera e redige antes da auditoria.

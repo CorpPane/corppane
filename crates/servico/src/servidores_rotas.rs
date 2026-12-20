@@ -4691,14 +4691,15 @@ pub struct RespostaAgente {
     pub fonte: Option<String>,
 }
 
-/// Nomes canônicos das 6 ferramentas (`C13-29`).
-pub const FERRAMENTAS_AGENTE: [&str; 6] = [
+/// Nomes canônicos das 7 ferramentas (`C13-29` + Fase 2 `servidor_gerenciar`).
+pub const FERRAMENTAS_AGENTE: [&str; 7] = [
     "servidores_listar",
     "servidor_sondar",
     "servidor_executar",
     "servidor_tarefa",
     "servidor_arquivos",
     "servidor_tunel",
+    "servidor_gerenciar",
 ];
 
 struct ContaAgente {
@@ -5040,6 +5041,47 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaServidoresMcp {
     ) -> nucleo_mcp::mcp::FutMcp<'a, Result<String, Recusa>> {
         Box::pin(async move {
             let srv = srv_do_vinculo(&self.vinculo)?;
+            if nome_canonico == "servidor_gerenciar" {
+                let chamador = crate::admin_chat::verificar_chamador_admin_chat(&srv, ctx).await?;
+                let obj = args.as_object().ok_or_else(|| {
+                    Recusa::entrada_invalida("Argumentos de servidor_gerenciar devem ser objeto.")
+                })?;
+                let acao = obj
+                    .get("acao")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Recusa::entrada_invalida("Campo \"acao\" obrigatório."))?;
+                if acao == "sondar_host_key" {
+                    let alvo = obj
+                        .get("servidor")
+                        .or_else(|| obj.get("slug"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            Recusa::entrada_invalida("Informe \"servidor\" (id ou slug).")
+                        })?;
+                    let v = sondar_host_key_operador(&srv, alvo)
+                        .await
+                        .map_err(recusa_de)?;
+                    return Ok(serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_owned()));
+                }
+                let (titulo, previa, params_san, carga) =
+                    preparar_mutacao_admin_chat_servidor(&srv, &chamador, acao, obj).await?;
+                let v = crate::admin_chat::despachar_mutacao_admin(
+                    &srv,
+                    &chamador,
+                    "servidores",
+                    acao,
+                    &titulo,
+                    &previa,
+                    &params_san,
+                    &carga,
+                )
+                .await?;
+                return Ok(serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_owned()));
+            }
             let (rotina_id, servico) = rotina_da_conversa(&srv, ctx.conversa_id).await;
             let actx = ContextoAgente {
                 pessoa: ctx.email.trim().to_ascii_lowercase(),
@@ -6531,5 +6573,1121 @@ mod testes_r3 {
             .is_err()
         );
         assert!(conferir_cwd("ls -la", None, &pastas).is_ok());
+    }
+}
+
+// ------------------------------------------------------------------ Fase 2: operador local e admin_chat
+
+fn srv_obj_str(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
+    obj.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn srv_obj_bool(obj: &serde_json::Map<String, Value>, k: &str) -> Option<bool> {
+    match obj.get(k)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "sim" => Some(true),
+            "false" | "0" | "nao" | "não" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn srv_obj_u16(obj: &serde_json::Map<String, Value>, k: &str) -> Result<Option<u16>, ErroApi> {
+    match obj.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| *v >= 1)
+            .map(Some)
+            .ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "servidor.campo_invalido",
+                    "porta deve estar entre 1 e 65535.",
+                )
+            }),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .map(Some)
+            .ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "servidor.campo_invalido",
+                    "porta deve estar entre 1 e 65535.",
+                )
+            }),
+        Some(_) => Err(erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "porta inválida.",
+        )),
+    }
+}
+
+fn srv_obj_lista(obj: &serde_json::Map<String, Value>, k: &str) -> Vec<String> {
+    match obj.get(k) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn resolver_cofre_destino_padrao(
+    srv: &Srv,
+    cofre_id: Option<&str>,
+) -> Result<String, ErroApi> {
+    if let Some(raw) = cofre_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "time")
+    {
+        let _ = cofre_destino(srv, raw).await?;
+        return Ok(raw.to_owned());
+    }
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM cofres_externos \
+         WHERE provedor = 'local_hkdf' AND escopo = 'time' \
+         ORDER BY rowid ASC LIMIT 1",
+    )
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(erro_sql)?;
+    id.ok_or_else(|| {
+        erro_codigo(
+            422,
+            "servidor.chave_cofre_incompativel",
+            "Nenhum cofre local do time encontrado para guardar a chave SSH.",
+        )
+    })
+}
+
+fn parse_ambiente(raw: &str) -> Result<Ambiente, ErroApi> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase()))
+        .map_err(|_| erro_codigo(400, "servidor.campo_invalido", "ambiente inválido."))
+}
+
+fn parse_transporte(raw: &str) -> Result<ModoTransporte, ErroApi> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase()))
+        .map_err(|_| erro_codigo(400, "servidor.campo_invalido", "transporte inválido."))
+}
+
+fn parse_origem_chave(raw: &str) -> Result<OrigemChave, ErroApi> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase()))
+        .map_err(|_| erro_codigo(400, "servidor.campo_invalido", "origem_chave inválida."))
+}
+
+fn parse_visibilidade(raw: &str) -> Result<VisibilidadePessoas, ErroApi> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase())).map_err(|_| {
+        erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "visibilidade_pessoas inválida.",
+        )
+    })
+}
+
+fn parse_perfil_acesso(raw: &str) -> Result<PerfilAcesso, ErroApi> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase())).map_err(|_| {
+        erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "perfil deve ser nenhum, somente_leitura, operar_com_aprovacao ou operar.",
+        )
+    })
+}
+
+pub(crate) async fn listar_servidores_operador(srv: &Srv) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let todos = est.repo.listar_servidores().await.map_err(erro_recusa)?;
+    let lista: Vec<Value> = todos
+        .iter()
+        .map(|s| visao_servidor(s, PerfilAcesso::Operar, Vec::new()))
+        .collect();
+    Ok(json!({"ok": true, "servidores": lista}))
+}
+
+pub(crate) async fn criar_servidor_operador(
+    srv: &Srv,
+    pessoa: &str,
+    dados: &Value,
+    ensaiar: bool,
+    nivel3_auditado: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let obj = dados
+        .as_object()
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Dados devem ser objeto."))?;
+    let nome = srv_obj_str(obj, "nome")
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "nome é obrigatório."))?;
+    let slug = srv_obj_str(obj, "slug").unwrap_or_else(|| slug_de(&nome));
+    let descricao = srv_obj_str(obj, "descricao").unwrap_or_default();
+    let ambiente = match srv_obj_str(obj, "ambiente") {
+        Some(a) => parse_ambiente(&a)?,
+        None => Ambiente::Outro,
+    };
+    let transporte = match srv_obj_str(obj, "transporte") {
+        Some(t) => parse_transporte(&t)?,
+        None => ModoTransporte::Direto,
+    };
+    let host = srv_obj_str(obj, "host")
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "host é obrigatório."))?;
+    let porta = srv_obj_u16(obj, "porta")?.unwrap_or(22);
+    let usuario_remoto = srv_obj_str(obj, "usuario_remoto").ok_or_else(|| {
+        erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "usuario_remoto é obrigatório.",
+        )
+    })?;
+    let usuario_restrito_ro = srv_obj_bool(obj, "usuario_restrito_ro").unwrap_or(false);
+    let bastion_id = srv_obj_str(obj, "bastion_id");
+    let no_ponte_id = srv_obj_str(obj, "no_ponte_id");
+    let hostname_access = srv_obj_str(obj, "hostname_access");
+    let permitir_destino_privado = srv_obj_bool(obj, "permitir_destino_privado").unwrap_or(false);
+    let permitir_loopback = srv_obj_bool(obj, "permitir_loopback").unwrap_or(false);
+    let origem_chave = match srv_obj_str(obj, "origem_chave") {
+        Some(o) => parse_origem_chave(&o)?,
+        None => OrigemChave::GeradaCofre,
+    };
+    let pasta_padrao = srv_obj_str(obj, "pasta_padrao").unwrap_or_else(|| "/".to_owned());
+    let pastas_permitidas = srv_obj_lista(obj, "pastas_permitidas");
+    let tuneis_destinos_permitidos = srv_obj_lista(obj, "tuneis_destinos_permitidos");
+    let tags = srv_obj_lista(obj, "tags");
+    let visibilidade_pessoas = match srv_obj_str(obj, "visibilidade_pessoas") {
+        Some(v) => parse_visibilidade(&v)?,
+        None => VisibilidadePessoas::SomenteAdmin,
+    };
+    let intervalo_sonda_s = obj
+        .get("intervalo_sonda_s")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let impressao_digital_sha256 = srv_obj_str(obj, "impressao_digital_sha256");
+    let host_key_algoritmo = srv_obj_str(obj, "host_key_algoritmo");
+
+    if transporte == ModoTransporte::CloudflaredAccess && hostname_access.is_none() {
+        return Err(erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "cloudflared_access exige hostname_access.",
+        ));
+    }
+
+    if est
+        .repo
+        .obter_servidor(&slug)
+        .await
+        .map_err(erro_recusa)?
+        .is_some()
+    {
+        return Err(erro_codigo(
+            409,
+            "servidor.slug_duplicado",
+            &format!("Já existe servidor com slug \"{slug}\"."),
+        ));
+    }
+
+    let cofre_id_resolvido = match origem_chave {
+        OrigemChave::GeradaCofre | OrigemChave::ImportadaCofre => Some(
+            resolver_cofre_destino_padrao(srv, srv_obj_str(obj, "cofre_destino_id").as_deref())
+                .await?,
+        ),
+        OrigemChave::CofreExistente => None,
+    };
+
+    if ensaiar {
+        if origem_chave == OrigemChave::CofreExistente {
+            let cid = srv_obj_str(obj, "chave_id").ok_or_else(|| {
+                erro_codigo(400, "servidor.campo_invalido", "chave_id é obrigatório.")
+            })?;
+            let _ = chave_existente(srv, &cid).await?;
+        }
+        if origem_chave == OrigemChave::ImportadaCofre {
+            let mat = srv_obj_str(obj, "chave_privada")
+                .map(Zeroizing::new)
+                .ok_or_else(|| {
+                    erro_codigo(
+                        400,
+                        "servidor.campo_invalido",
+                        "chave_privada é obrigatória.",
+                    )
+                })?;
+            let pp = srv_obj_str(obj, "passphrase").map(Zeroizing::new);
+            let _ = cripto::ler_chave_privada(mat.as_bytes(), pp.as_ref().map(|p| p.as_bytes()))
+                .map_err(erro_recusa)?;
+        }
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "acao": "criar",
+            "slug": slug,
+            "nome": nome,
+            "ambiente": ambiente,
+            "transporte": transporte,
+            "host": host,
+            "porta": porta,
+            "usuario_remoto": usuario_remoto,
+            "hostname_access": hostname_access,
+            "origem_chave": origem_chave,
+            "cofre_destino_id": cofre_id_resolvido,
+        }));
+    }
+
+    let (chave_id, publica, criada) = match origem_chave {
+        OrigemChave::GeradaCofre => {
+            let cofre = cofre_id_resolvido.as_deref().ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "servidor.campo_invalido",
+                    "cofre_destino_id é obrigatório.",
+                )
+            })?;
+            let par = cripto::gerar_par_ed25519(&slug).map_err(erro_recusa)?;
+            let id = gravar_chave_cofre(srv, pessoa, &slug, cofre, &par.privada_openssh).await?;
+            (id, par.publica_openssh.clone(), true)
+        }
+        OrigemChave::CofreExistente => {
+            let id = srv_obj_str(obj, "chave_id").ok_or_else(|| {
+                erro_codigo(400, "servidor.campo_invalido", "chave_id é obrigatório.")
+            })?;
+            let p = chave_existente(srv, &id).await?;
+            (id, p, false)
+        }
+        OrigemChave::ImportadaCofre => {
+            let material = srv_obj_str(obj, "chave_privada")
+                .map(Zeroizing::new)
+                .ok_or_else(|| {
+                    erro_codigo(
+                        400,
+                        "servidor.campo_invalido",
+                        "chave_privada é obrigatória.",
+                    )
+                })?;
+            let passphrase = srv_obj_str(obj, "passphrase").map(Zeroizing::new);
+            let cofre = cofre_id_resolvido.as_deref().ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "servidor.campo_invalido",
+                    "cofre_destino_id é obrigatório.",
+                )
+            })?;
+            let k = cripto::ler_chave_privada(
+                material.as_bytes(),
+                passphrase.as_ref().map(|p| p.as_bytes()),
+            )
+            .map_err(erro_recusa)?;
+            let pem = cripto::privada_openssh(&k).map_err(erro_recusa)?;
+            let p = cripto::publica_de(&k).map_err(erro_recusa)?;
+            let id = gravar_chave_cofre(srv, pessoa, &slug, cofre, &pem).await?;
+            (id, p, true)
+        }
+    };
+
+    let input = CadastroServidorInput {
+        id: novo_id("srv_")?,
+        slug,
+        nome,
+        descricao,
+        ambiente,
+        transporte,
+        host,
+        porta,
+        usuario_remoto,
+        usuario_restrito_ro,
+        bastion_id,
+        no_ponte_id,
+        hostname_access,
+        permitir_destino_privado,
+        permitir_loopback,
+        origem_chave,
+        chave_cofre_id: chave_id.clone(),
+        chave_publica_openssh: publica.clone(),
+        pasta_padrao,
+        pastas_permitidas,
+        tuneis_destinos_permitidos,
+        tags,
+        visibilidade_pessoas,
+        intervalo_sonda_s,
+        impressao_digital_sha256,
+        host_key_algoritmo,
+    };
+
+    let s = match est
+        .repo
+        .criar_servidor(
+            &input,
+            pessoa,
+            util::agora_unix(),
+            est.cfg.ep13_02_habilitada,
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(r) => {
+            if criada {
+                let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
+                    .bind(&chave_id)
+                    .execute(srv.banco.pool_nucleo())
+                    .await;
+            }
+            return Err(erro_recusa(r));
+        }
+    };
+
+    auditar(
+        &est,
+        Auditoria::nova(&s.id, pessoa, "cadastro")
+            .alvo(&s.host)
+            .nivel3(nivel3_auditado),
+    )
+    .await;
+    srv.banco
+        .auditar(json!({"tipo": "servidor.cadastro", "servidor_id": s.id, "por": pessoa}));
+    emitir_estado(srv, &s, None).await;
+    Ok(json!({
+        "ok": true,
+        "servidor": visao_servidor(&s, PerfilAcesso::Operar, Vec::new()),
+        "chave_publica_openssh": publica,
+    }))
+}
+
+pub(crate) async fn atualizar_servidor_operador(
+    srv: &Srv,
+    pessoa: &str,
+    id_ou_slug: &str,
+    patch_val: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s0 = buscar_servidor(&est, id_ou_slug).await?;
+    let obj_in = patch_val
+        .as_object()
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Patch deve ser objeto."))?;
+    let mut limpo = serde_json::Map::new();
+    for k in CAMPOS_PATCH_SERVIDOR {
+        if *k == "etag" {
+            continue;
+        }
+        if let Some(v) = obj_in.get(*k) {
+            if *k == "porta" {
+                if let Some(p) = srv_obj_u16(obj_in, "porta")? {
+                    limpo.insert((*k).to_owned(), json!(p));
+                }
+            } else if matches!(
+                *k,
+                "usuario_restrito_ro"
+                    | "permitir_destino_privado"
+                    | "permitir_loopback"
+                    | "pausado"
+            ) {
+                if let Some(b) = srv_obj_bool(obj_in, k) {
+                    limpo.insert((*k).to_owned(), json!(b));
+                }
+            } else if matches!(
+                *k,
+                "pastas_permitidas" | "tuneis_destinos_permitidos" | "tags"
+            ) {
+                limpo.insert((*k).to_owned(), json!(srv_obj_lista(obj_in, k)));
+            } else {
+                limpo.insert((*k).to_owned(), v.clone());
+            }
+        }
+    }
+    if limpo.is_empty() {
+        return Err(erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "Nenhum campo válido informado para atualizar.",
+        ));
+    }
+    let etag_alvo = srv_obj_str(obj_in, "etag").unwrap_or_else(|| s0.etag.clone());
+    limpo.insert("etag".to_owned(), json!(etag_alvo));
+    let nulos: Vec<&'static str> = ["bastion_id", "no_ponte_id", "hostname_access"]
+        .into_iter()
+        .filter(|k| limpo.get(*k).is_some_and(Value::is_null))
+        .collect();
+    let mut patch: AtualizacaoServidorInput = serde_json::from_value(Value::Object(limpo.clone()))
+        .map_err(|e| {
+            erro_codigo(
+                400,
+                "servidor.campo_invalido",
+                &format!("Patch inválido: {e}"),
+            )
+        })?;
+    for k in nulos {
+        match k {
+            "bastion_id" => patch.bastion_id = Some(None),
+            "no_ponte_id" => patch.no_ponte_id = Some(None),
+            _ => patch.hostname_access = Some(None),
+        }
+    }
+    if patch.chave_cofre_id.is_some() || patch.chave_publica_openssh.is_some() {
+        let cid = patch
+            .chave_cofre_id
+            .clone()
+            .unwrap_or_else(|| s0.chave_cofre_id.clone());
+        let derivada = chave_existente(srv, &cid).await?;
+        if let Some(enviada) = patch.chave_publica_openssh.as_deref()
+            && !mesma_publica_openssh(enviada, &derivada)
+        {
+            return Err(erro_codigo(
+                400,
+                "servidor.chave_publica_divergente",
+                "A chave pública não corresponde à chave privada do Cofre.",
+            ));
+        }
+        patch.chave_publica_openssh = Some(derivada);
+    }
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "acao": "atualizar",
+            "servidor_id": s0.id,
+            "slug": s0.slug,
+            "campos": Value::Object(limpo),
+        }));
+    }
+    let (s, teardown) = est
+        .repo
+        .atualizar_servidor(
+            &s0.id,
+            &patch,
+            util::agora_unix(),
+            est.cfg.ep13_02_habilitada,
+        )
+        .await
+        .map_err(erro_recusa)?;
+    if let Some(t) = teardown.as_ref() {
+        aplicar_teardown(srv, &est, t, "alteracao").await;
+    } else if s.pausado {
+        est.pool.derrubar(&s.id).await;
+    }
+    auditar(
+        &est,
+        Auditoria::nova(&s.id, pessoa, "alteracao").nivel3(true),
+    )
+    .await;
+    srv.banco
+        .auditar(json!({"tipo": "servidor.alteracao", "servidor_id": s.id, "por": pessoa}));
+    emitir_estado(srv, &s, Some(s0.estado_conexao)).await;
+    Ok(json!({
+        "ok": true,
+        "servidor": visao_servidor(&s, PerfilAcesso::Operar, terminais_de(&est, &s.id, pessoa)),
+    }))
+}
+
+pub(crate) async fn remover_servidor_operador(
+    srv: &Srv,
+    pessoa: &str,
+    id_ou_slug: &str,
+    revogar_chave_cofre: bool,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s = buscar_servidor(&est, id_ou_slug).await?;
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "acao": "remover",
+            "servidor_id": s.id,
+            "slug": s.slug,
+            "revogar_chave_cofre": revogar_chave_cofre,
+        }));
+    }
+    let resumo = ResumoTeardown {
+        servidores_afetados: vec![s.id.clone()],
+        ..ResumoTeardown::default()
+    };
+    aplicar_teardown(srv, &est, &resumo, "remocao").await;
+    est.repo
+        .remover_servidor(&s.id, util::agora_unix())
+        .await
+        .map_err(erro_recusa)?;
+    if revogar_chave_cofre {
+        let _ = sqlx::query(
+            "DELETE FROM chaves_cofre WHERE id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM servidores_ssh WHERE chave_cofre_id = ?1)",
+        )
+        .bind(&s.chave_cofre_id)
+        .execute(srv.banco.pool_nucleo())
+        .await;
+    }
+    auditar(&est, Auditoria::nova(&s.id, pessoa, "remocao").nivel3(true)).await;
+    srv.banco
+        .auditar(json!({"tipo": "servidor.remocao", "servidor_id": s.id, "por": pessoa}));
+    Ok(json!({"ok": true, "removido": true, "servidor_id": s.id, "slug": s.slug}))
+}
+
+pub(crate) async fn sondar_host_key_operador(
+    srv: &Srv,
+    id_ou_slug: &str,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s0 = buscar_servidor(&est, id_ou_slug).await?;
+    let rota = rota_de(srv, &est, &s0).await?;
+    let sonda = match est.pool.conector().sondar_host_key(&rota).await {
+        Ok(s) => s,
+        Err(e) => return Err(erro_ssh(srv, &est, e).await),
+    };
+    Ok(json!({
+        "ok": true,
+        "servidor_id": s0.id,
+        "slug": s0.slug,
+        "tipo_chave": sonda.chave.tipo_chave,
+        "impressao_digital_sha256": sonda.chave.impressao_sha256,
+        "algoritmo": sonda.chave.algoritmo,
+        "chave_publica_openssh": sonda.chave.publica_openssh,
+        "rtt_ms": sonda.rtt_ms,
+    }))
+}
+
+pub(crate) async fn confirmar_chave_operador(
+    srv: &Srv,
+    pessoa: &str,
+    id_ou_slug: &str,
+    impressao_sha256: &str,
+    algoritmo: Option<&str>,
+    motivo: Option<&str>,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s0 = buscar_servidor(&est, id_ou_slug).await?;
+    let reconfirmacao = s0.estado_conexao == EstadoServidor::ChaveAlterada
+        || s0.host_key_divergente_sha256.is_some();
+    let rota = rota_de(srv, &est, &s0).await?;
+    let sonda = match est.pool.conector().sondar_host_key(&rota).await {
+        Ok(s) => s,
+        Err(e) => return Err(erro_ssh(srv, &est, e).await),
+    };
+    if cripto::confirmar_impressao(&sonda.chave, impressao_sha256, algoritmo).is_err() {
+        return Err(erro_codigo(
+            409,
+            "servidor.chave_divergente",
+            mensagem_de("servidor.chave_divergente"),
+        )
+        .com_detalhes(json!({
+            "impressao_digital_observada_sha256": sonda.chave.impressao_sha256,
+            "algoritmo_observado": sonda.chave.algoritmo,
+        })));
+    }
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "acao": "confirmar_chave",
+            "servidor_id": s0.id,
+            "slug": s0.slug,
+            "impressao_digital_sha256": sonda.chave.impressao_sha256,
+            "algoritmo": sonda.chave.algoritmo,
+        }));
+    }
+    let s = est
+        .repo
+        .confirmar_chave(
+            &s0.id,
+            impressao_sha256,
+            &sonda.chave.impressao_sha256,
+            &sonda.chave.algoritmo,
+            &sonda.chave.publica_openssh,
+            pessoa,
+            reconfirmacao,
+            false,
+            util::agora_unix(),
+        )
+        .await
+        .map_err(erro_recusa)?;
+    est.pool.liberar_bloqueio(&s.id).await;
+    auditar(
+        &est,
+        Auditoria::nova(&s.id, pessoa, "chave_confirmada")
+            .nivel3(reconfirmacao)
+            .detalhe(&format!(
+                "anterior={} nova={} motivo={}",
+                s0.host_key_sha256.as_deref().unwrap_or("-"),
+                sonda.chave.impressao_sha256,
+                motivo.unwrap_or("-")
+            )),
+    )
+    .await;
+    srv.banco
+        .auditar(json!({"tipo": "servidor.chave_confirmada", "servidor_id": s.id, "por": pessoa}));
+    emitir_estado(srv, &s, Some(s0.estado_conexao)).await;
+    Ok(json!({
+        "ok": true,
+        "servidor": visao_servidor(&s, PerfilAcesso::Operar, Vec::new()),
+    }))
+}
+
+pub(crate) async fn sondar_servidor_operador(
+    srv: &Srv,
+    id_ou_slug: &str,
+    forcar: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s = buscar_servidor(&est, id_ou_slug).await?;
+    sondar_comum(srv, &est, &s, forcar).await
+}
+
+pub(crate) async fn permissoes_servidor_operador(
+    srv: &Srv,
+    pessoa: &str,
+    id_ou_slug: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let s = buscar_servidor(&est, id_ou_slug).await?;
+    let obj = dados
+        .as_object()
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Dados devem ser objeto."))?;
+    let perfil_raw = srv_obj_str(obj, "perfil")
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "perfil é obrigatório."))?;
+    let nivel = parse_perfil_acesso(&perfil_raw)?;
+    let pessoa_alvo = srv_obj_str(obj, "pessoa_alvo");
+    let func_alvo = obj.get("funcionario_id_alvo").and_then(Value::as_i64);
+    if pessoa_alvo.is_none() && func_alvo.is_none() {
+        return Err(erro_codigo(
+            400,
+            "servidor.campo_invalido",
+            "Informe pessoa_alvo ou funcionario_id_alvo.",
+        ));
+    }
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "acao": "permissoes",
+            "servidor_id": s.id,
+            "slug": s.slug,
+            "perfil": nivel,
+            "pessoa_alvo": pessoa_alvo,
+            "funcionario_id_alvo": func_alvo,
+        }));
+    }
+    let agora = util::agora_unix();
+    if let Some(fid) = func_alvo {
+        let pastas = srv_obj_lista(obj, "pastas_permitidas");
+        let perm = PermissaoFuncionario {
+            funcionario_id: fid,
+            nivel_permissao: nivel,
+            pastas_permitidas: pastas,
+            comandos_negados_extra: Vec::new(),
+        };
+        let resumo = est
+            .repo
+            .definir_permissoes_funcionarios(&s.id, &[perm], pessoa, agora)
+            .await
+            .map_err(erro_recusa)?;
+        if !resumo.servidores_afetados.is_empty() {
+            aplicar_teardown(srv, &est, &resumo, "permissao_revogada").await;
+        }
+    }
+    if let Some(pa) = pessoa_alvo {
+        let perm = PermissaoPessoa {
+            pessoa: pa.clone(),
+            nivel_permissao: nivel,
+        };
+        let resumo = est
+            .repo
+            .definir_permissao_pessoa(&s.id, &perm, pessoa, agora)
+            .await
+            .map_err(erro_recusa)?;
+        if nivel < PerfilAcesso::OperarComAprovacao {
+            fechar_vivos_da_pessoa(srv, &est, &s.id, &pa).await;
+        }
+        if !resumo.servidores_afetados.is_empty() {
+            aplicar_teardown(srv, &est, &resumo, "permissao_revogada").await;
+        }
+    }
+    auditar(
+        &est,
+        Auditoria::nova(&s.id, pessoa, "permissoes").nivel3(true),
+    )
+    .await;
+    srv.banco
+        .auditar(json!({"tipo": "servidor.permissoes", "servidor_id": s.id, "por": pessoa}));
+    let (f, p) = ler_permissoes(&est, &s.id).await?;
+    Ok(json!({"ok": true, "servidor_id": s.id, "permissoes": f, "pessoas": p}))
+}
+
+async fn extrair_fonte_chave_privada_servidor(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<(Zeroizing<String>, String)>, Recusa> {
+    let lit = srv_obj_str(obj, "chave_privada");
+    let cofre = srv_obj_str(obj, "chave_privada_cofre");
+    let env_arq = srv_obj_str(obj, "chave_privada_env_arquivo");
+    let env_ch = srv_obj_str(obj, "chave_privada_env_chave");
+    let fontes = u8::from(lit.is_some())
+        + u8::from(cofre.is_some())
+        + u8::from(env_arq.is_some() || env_ch.is_some());
+    if fontes > 1 {
+        return Err(Recusa::entrada_invalida(
+            "Informe apenas uma fonte de chave_privada.",
+        ));
+    }
+    if let Some(pem) = lit {
+        return Ok(Some((Zeroizing::new(pem), "literal (redigida)".to_owned())));
+    }
+    if let Some(nome) = cofre {
+        let f = crate::admin_chat::FonteSegredoChat::Cofre(nome);
+        return Ok(Some(
+            crate::admin_chat::resolver_segredo_chat(srv, chamador, &f).await?,
+        ));
+    }
+    if env_arq.is_some() || env_ch.is_some() {
+        let (Some(caminho), Some(chave)) = (env_arq, env_ch) else {
+            return Err(Recusa::entrada_invalida(
+                "Informe chave_privada_env_arquivo e chave_privada_env_chave juntos.",
+            ));
+        };
+        let f = crate::admin_chat::FonteSegredoChat::EnvArquivo { caminho, chave };
+        return Ok(Some(
+            crate::admin_chat::resolver_segredo_chat(srv, chamador, &f).await?,
+        ));
+    }
+    Ok(None)
+}
+
+async fn preparar_mutacao_admin_chat_servidor(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    acao: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(String, String, Value, Value), Recusa> {
+    match acao {
+        "criar" => {
+            let nome = srv_obj_str(obj, "nome")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"nome\" obrigatório."))?;
+            let host = srv_obj_str(obj, "host")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"host\" obrigatório."))?;
+            let usuario = srv_obj_str(obj, "usuario_remoto")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"usuario_remoto\" obrigatório."))?;
+            let slug = srv_obj_str(obj, "slug").unwrap_or_else(|| slug_de(&nome));
+            let transporte = srv_obj_str(obj, "transporte").unwrap_or_else(|| "direto".to_owned());
+            let ambiente = srv_obj_str(obj, "ambiente").unwrap_or_else(|| "outro".to_owned());
+            let origem =
+                srv_obj_str(obj, "origem_chave").unwrap_or_else(|| "gerada_cofre".to_owned());
+            let porta = srv_obj_u16(obj, "porta").map_err(recusa_de)?.unwrap_or(22);
+
+            let mut carga = json!({
+                "nome": nome,
+                "slug": slug,
+                "host": host,
+                "porta": porta,
+                "usuario_remoto": usuario,
+                "transporte": transporte,
+                "ambiente": ambiente,
+                "origem_chave": origem,
+            });
+            let mut params = carga.clone();
+            for k in [
+                "descricao",
+                "hostname_access",
+                "bastion_id",
+                "no_ponte_id",
+                "cofre_destino_id",
+                "chave_id",
+                "pasta_padrao",
+                "visibilidade_pessoas",
+                "impressao_digital_sha256",
+                "host_key_algoritmo",
+            ] {
+                if let Some(v) = srv_obj_str(obj, k) {
+                    carga[k] = json!(v);
+                    params[k] = json!(v);
+                }
+            }
+            for k in [
+                "usuario_restrito_ro",
+                "permitir_destino_privado",
+                "permitir_loopback",
+            ] {
+                if let Some(b) = srv_obj_bool(obj, k) {
+                    carga[k] = json!(b);
+                    params[k] = json!(b);
+                }
+            }
+            for k in ["pastas_permitidas", "tags"] {
+                let l = srv_obj_lista(obj, k);
+                if !l.is_empty() {
+                    carga[k] = json!(l);
+                    params[k] = json!(l);
+                }
+            }
+            if let Some((pem, rot)) =
+                extrair_fonte_chave_privada_servidor(srv, chamador, obj).await?
+            {
+                carga["chave_privada"] = json!(pem.as_str());
+                params["chave_privada_fonte"] = json!(rot);
+            }
+            if let Some(pp) = srv_obj_str(obj, "passphrase") {
+                carga["passphrase"] = json!(pp);
+                params["passphrase_fonte"] = json!("literal (redigida)");
+            }
+            let titulo = format!("Cadastrar servidor SSH: {slug}");
+            let previa = format!(
+                "Criar servidor SSH \"{nome}\" ({slug}): {usuario}@{host}:{porta} via {transporte} (ambiente={ambiente}, chave={origem})."
+            );
+            Ok((titulo, previa, params, carga))
+        }
+        "atualizar" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
+            let mut patch = serde_json::Map::new();
+            for k in CAMPOS_PATCH_SERVIDOR {
+                if *k == "etag" {
+                    continue;
+                }
+                if let Some(v) = obj.get(*k) {
+                    patch.insert((*k).to_owned(), v.clone());
+                }
+            }
+            if patch.is_empty() {
+                return Err(Recusa::entrada_invalida(
+                    "Informe ao menos um campo para atualizar.",
+                ));
+            }
+            let carga = json!({ "servidor": alvo, "patch": Value::Object(patch.clone()) });
+            let params = carga.clone();
+            let titulo = format!("Atualizar servidor SSH: {alvo}");
+            let previa = format!(
+                "Atualizar servidor SSH \"{alvo}\" ({} campo(s)).",
+                patch.len()
+            );
+            Ok((titulo, previa, params, carga))
+        }
+        "remover" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
+            let revogar = srv_obj_bool(obj, "revogar_chave_cofre").unwrap_or(false);
+            let carga = json!({ "servidor": alvo, "revogar_chave_cofre": revogar });
+            let params = carga.clone();
+            let titulo = format!("Remover servidor SSH: {alvo}");
+            let previa =
+                format!("Remover servidor SSH \"{alvo}\" (revogar_chave_cofre={revogar}).");
+            Ok((titulo, previa, params, carga))
+        }
+        "confirmar_chave" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
+            let fp = srv_obj_str(obj, "impressao_digital_sha256")
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"impressao_digital_sha256\"."))?;
+            let alg = srv_obj_str(obj, "host_key_algoritmo");
+            let mot = srv_obj_str(obj, "motivo_reconfirmacao");
+            let carga = json!({
+                "servidor": alvo,
+                "impressao_digital_sha256": fp,
+                "host_key_algoritmo": alg,
+                "motivo_reconfirmacao": mot,
+            });
+            let params = carga.clone();
+            let titulo = format!("Confirmar host key SSH: {alvo}");
+            let previa = format!("Confirmar impressão digital SHA-256 de \"{alvo}\": {fp}");
+            Ok((titulo, previa, params, carga))
+        }
+        "permissoes" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
+            let perfil = srv_obj_str(obj, "perfil")
+                .ok_or_else(|| Recusa::entrada_invalida("Informe \"perfil\"."))?;
+            let mut carga = json!({ "servidor": alvo, "perfil": perfil });
+            if let Some(pa) = srv_obj_str(obj, "pessoa_alvo") {
+                carga["pessoa_alvo"] = json!(pa);
+            }
+            if let Some(fid) = obj.get("funcionario_id_alvo").and_then(Value::as_i64) {
+                carga["funcionario_id_alvo"] = json!(fid);
+            }
+            let pastas = srv_obj_lista(obj, "pastas_permitidas");
+            if !pastas.is_empty() {
+                carga["pastas_permitidas"] = json!(pastas);
+            }
+            let params = carga.clone();
+            let titulo = format!("Alterar permissões SSH: {alvo}");
+            let previa = format!("Definir perfil \"{perfil}\" no servidor \"{alvo}\".");
+            Ok((titulo, previa, params, carga))
+        }
+        outro => Err(Recusa::entrada_invalida(format!(
+            "Ação de servidor_gerenciar inválida: \"{outro}\"."
+        ))),
+    }
+}
+
+pub(crate) async fn executar_mutacao_admin_chat(
+    srv: &Srv,
+    chamador: &crate::admin_chat::ChamadorAdminChat,
+    acao: &str,
+    carga: &Value,
+) -> Result<Value, Recusa> {
+    let obj = carga
+        .as_object()
+        .ok_or_else(|| Recusa::entrada_invalida("Carga de servidor inválida."))?;
+    match acao {
+        "criar" => criar_servidor_operador(srv, &chamador.pessoa, carga, false, true)
+            .await
+            .map_err(recusa_de),
+        "atualizar" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"servidor\" ausente."))?;
+            let patch = obj
+                .get("patch")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"patch\" ausente."))?;
+            atualizar_servidor_operador(srv, &chamador.pessoa, &alvo, patch, false)
+                .await
+                .map_err(recusa_de)
+        }
+        "remover" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"servidor\" ausente."))?;
+            let rev = srv_obj_bool(obj, "revogar_chave_cofre").unwrap_or(false);
+            remover_servidor_operador(srv, &chamador.pessoa, &alvo, rev, false)
+                .await
+                .map_err(recusa_de)
+        }
+        "confirmar_chave" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"servidor\" ausente."))?;
+            let fp = srv_obj_str(obj, "impressao_digital_sha256").ok_or_else(|| {
+                Recusa::entrada_invalida("Campo \"impressao_digital_sha256\" ausente.")
+            })?;
+            let alg = srv_obj_str(obj, "host_key_algoritmo");
+            let mot = srv_obj_str(obj, "motivo_reconfirmacao");
+            confirmar_chave_operador(
+                srv,
+                &chamador.pessoa,
+                &alvo,
+                &fp,
+                alg.as_deref(),
+                mot.as_deref(),
+                false,
+            )
+            .await
+            .map_err(recusa_de)
+        }
+        "permissoes" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"servidor\" ausente."))?;
+            permissoes_servidor_operador(srv, &chamador.pessoa, &alvo, carga, false)
+                .await
+                .map_err(recusa_de)
+        }
+        outro => Err(Recusa::entrada_invalida(format!(
+            "Ação administrativa de servidor inválida: \"{outro}\"."
+        ))),
+    }
+}
+
+pub(crate) async fn operar_servidor(
+    srv: &Srv,
+    pessoa: &str,
+    acao: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let obj = dados
+        .as_object()
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Dados devem ser objeto."))?;
+    match acao {
+        "listar" => listar_servidores_operador(srv).await,
+        "criar" => criar_servidor_operador(srv, pessoa, dados, ensaiar, false).await,
+        "atualizar" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            atualizar_servidor_operador(srv, pessoa, &alvo, dados, ensaiar).await
+        }
+        "remover" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            let rev = srv_obj_bool(obj, "revogar_chave_cofre").unwrap_or(false);
+            remover_servidor_operador(srv, pessoa, &alvo, rev, ensaiar).await
+        }
+        "sondar-host-key" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            sondar_host_key_operador(srv, &alvo).await
+        }
+        "confirmar-chave" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            let fp = srv_obj_str(obj, "impressao_digital_sha256").ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "servidor.campo_invalido",
+                    "Informe --impressao-digital-sha256.",
+                )
+            })?;
+            let alg = srv_obj_str(obj, "host_key_algoritmo");
+            let mot = srv_obj_str(obj, "motivo_reconfirmacao");
+            confirmar_chave_operador(
+                srv,
+                pessoa,
+                &alvo,
+                &fp,
+                alg.as_deref(),
+                mot.as_deref(),
+                ensaiar,
+            )
+            .await
+        }
+        "sondar" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            let forcar = srv_obj_bool(obj, "forcar").unwrap_or(true);
+            sondar_servidor_operador(srv, &alvo, forcar).await
+        }
+        "permissoes" => {
+            let alvo = srv_obj_str(obj, "servidor")
+                .or_else(|| srv_obj_str(obj, "slug"))
+                .ok_or_else(|| {
+                    erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
+                })?;
+            permissoes_servidor_operador(srv, pessoa, &alvo, dados, ensaiar).await
+        }
+        outro => Err(erro_codigo(
+            400,
+            "operador.acao_desconhecida",
+            &format!("Ação de servidor desconhecida: {outro}."),
+        )),
     }
 }

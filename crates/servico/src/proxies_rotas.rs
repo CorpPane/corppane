@@ -4498,6 +4498,163 @@ pub(crate) async fn manutencao(
 
 // ------------------------------------------------------------------ testes unitários
 
+fn recusa_para_erro_api(r: Recusa) -> ErroApi {
+    ErroApi::novo(r.status, "proxy.operacao_recusada", &r.mensagem, false)
+}
+
+fn px_norm_bool(obj: &serde_json::Map<String, Value>, k: &str) -> Option<bool> {
+    match obj.get(k)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "sim" => Some(true),
+            "false" | "0" | "nao" | "não" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) async fn operar_proxy(
+    srv: &Srv,
+    pessoa: &str,
+    email: &str,
+    acao: &str,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let nucleo = srv.nucleo().ok_or_else(|| {
+        ErroApi::novo(
+            503,
+            "nucleo.indisponivel",
+            "Domínio do núcleo indisponível.",
+            true,
+        )
+    })?;
+    let pool = nucleo.bancos.nucleo.pool.clone();
+    let est = estado_proxies(srv);
+    let obj_in = dados.as_object().ok_or_else(|| {
+        ErroApi::novo(
+            400,
+            "proxy.campo_invalido",
+            "Dados devem ser objeto.",
+            false,
+        )
+    })?;
+
+    match acao {
+        "listar" => {
+            encerrar_tuneis_expirados(&est, agora_s());
+            let proxies = listar_todos_db(&pool).await?;
+            let tuneis_ativos = travar(&est.tuneis).len();
+            let resumo = calcular_resumo(&proxies, tuneis_ativos);
+            let lista: Vec<Value> = proxies.iter().map(|p| p.json_tela(true)).collect();
+            Ok(json!({ "ok": true, "proxies": lista, "resumo": resumo }))
+        }
+        "testar" => {
+            let alvo = obj_str_opc(obj_in, "proxy")
+                .or_else(|| obj_str_opc(obj_in, "slug"))
+                .ok_or_else(|| {
+                    ErroApi::novo(
+                        400,
+                        "proxy.campo_invalido",
+                        "Informe --proxy (id ou slug).",
+                        false,
+                    )
+                })?;
+            let reg = obter_proxy_por_id_ou_slug(&pool, &alvo)
+                .await?
+                .ok_or_else(|| ErroApi::nao_encontrado("Proxy não encontrado."))?;
+            let resultado = executar_sonda_proxy(
+                &pool,
+                nucleo,
+                &reg,
+                pessoa,
+                Duration::from_millis(TIMEOUT_SONDA_MANUAL_MS),
+                &url_sonda_efetiva(),
+                false,
+            )
+            .await;
+            let atualizado = obter_proxy_por_id_ou_slug(&pool, &reg.id)
+                .await?
+                .unwrap_or(reg);
+            Ok(json!({
+                "ok": true,
+                "resultado": resultado,
+                "proxy": atualizado.json_tela(true),
+            }))
+        }
+        "criar" | "atualizar" | "remover" | "testar-todos" => {
+            let acao_mcp = if acao == "testar-todos" {
+                "testar_todos"
+            } else {
+                acao
+            };
+            let mut norm = obj_in.clone();
+            if let Some(Value::String(ps)) = norm.get("porta").cloned() {
+                let p: u64 = ps.trim().parse().map_err(|_| {
+                    ErroApi::novo(
+                        400,
+                        "proxy.campo_invalido",
+                        "porta deve ser inteiro entre 1 e 65535.",
+                        false,
+                    )
+                })?;
+                norm.insert("porta".to_owned(), json!(p));
+            }
+            for k in [
+                "habilitado",
+                "permitir_agentes",
+                "padrao",
+                "limpar_senha",
+                "testar_apos",
+            ] {
+                if let Some(b) = px_norm_bool(obj_in, k) {
+                    norm.insert(k.to_owned(), json!(b));
+                }
+            }
+            if px_norm_bool(obj_in, "desabilitar") == Some(true) {
+                norm.insert("habilitado".to_owned(), json!(false));
+                norm.remove("desabilitar");
+            }
+            if px_norm_bool(obj_in, "bloquear_agentes") == Some(true) {
+                norm.insert("permitir_agentes".to_owned(), json!(false));
+                norm.remove("bloquear_agentes");
+            }
+            let chamador = crate::admin_chat::ChamadorAdminChat {
+                pessoa: pessoa.to_owned(),
+                email: email.to_owned(),
+                conversa_id: 0,
+                agente: "operador_local".to_owned(),
+                area_trabalho: nucleo.area_casa.clone(),
+                eh_rotina: false,
+            };
+            let (titulo, previa, params_san, carga) =
+                preparar_mutacao_admin_chat_proxy(srv, &chamador, acao_mcp, &norm)
+                    .await
+                    .map_err(recusa_para_erro_api)?;
+            if ensaiar {
+                return Ok(json!({
+                    "ok": true,
+                    "ensaio": true,
+                    "acao": acao_mcp,
+                    "titulo": titulo,
+                    "previa": previa,
+                    "parametros": params_san,
+                }));
+            }
+            executar_mutacao_admin_chat(srv, &chamador, acao_mcp, &carga)
+                .await
+                .map_err(recusa_para_erro_api)
+        }
+        outro => Err(ErroApi::novo(
+            400,
+            "operador.acao_desconhecida",
+            &format!("Ação de proxy desconhecida: {outro}."),
+            false,
+        )),
+    }
+}
+
 #[cfg(test)]
 mod testes {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

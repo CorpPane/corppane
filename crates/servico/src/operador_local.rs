@@ -146,6 +146,10 @@ pub const USO_OPERAR: &str = "uso:
   servico operar mcp-token criar --nome <nome> --escopos <lista> [--area <area_id>] [--expira-em <ms>]
   servico operar mcp-token listar
   servico operar mcp-token revogar --id <token_id>
+  servico operar servidor listar|criar|atualizar|remover|sondar-host-key|confirmar-chave|sondar|permissoes
+      (criar gera Ed25519 no Cofre por padrão; importada usa --chave-privada-stdin, nunca argumento)
+  servico operar proxy listar|criar|atualizar|remover|testar|testar-todos
+      (senha via --senha-stdin, --senha-cofre ou --senha-env-arquivo + --senha-env-chave)
   servico operar no renomear --no <no_id> (--nome <nome> | --limpar)   (nome de exibição; --limpar volta ao hostname)
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
@@ -289,9 +293,13 @@ async fn atender(srv: Arc<Srv>, s: UnixStream) {
 /// Zera e troca por `<omitido>` o segredo do pedido (`cofre gravar`) depois da ação: nada
 /// adiante (auditoria, resposta) o vê.
 fn apagar_valor(pedido: &mut Value) {
-    if let Some(Value::String(v)) = pedido.get_mut("dados").and_then(|d| d.get_mut("valor")) {
-        v.zeroize();
-        *v = "<omitido>".to_owned();
+    if let Some(obj) = pedido.get_mut("dados").and_then(Value::as_object_mut) {
+        for campo in ["valor", "senha", "chave_privada", "passphrase"] {
+            if let Some(Value::String(v)) = obj.get_mut(campo) {
+                v.zeroize();
+                *v = "<omitido>".to_owned();
+            }
+        }
     }
 }
 
@@ -475,6 +483,21 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             | ("consumo", "importar")
             | ("no", "renomear")
             | ("mcp-token", "criar" | "listar" | "revogar")
+            | (
+                "servidor",
+                "listar"
+                    | "criar"
+                    | "atualizar"
+                    | "remover"
+                    | "sondar-host-key"
+                    | "confirmar-chave"
+                    | "sondar"
+                    | "permissoes"
+            )
+            | (
+                "proxy",
+                "listar" | "criar" | "atualizar" | "remover" | "testar" | "testar-todos"
+            )
     );
     if !conhecida {
         return Err(ErroApi::novo(
@@ -651,6 +674,21 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
                 srv, &st.nucleo, &p.pessoa, dados, ensaiar,
             )
             .await
+        }
+        ("servidor", a) => {
+            crate::servidores_rotas::operar_servidor(srv, &p.pessoa, a, dados, ensaiar).await
+        }
+        ("proxy", a) => {
+            let email = sqlx::query_scalar::<_, String>(
+                "SELECT email FROM auth_contas WHERE pessoa = ?1 LIMIT 1",
+            )
+            .bind(&p.pessoa)
+            .fetch_optional(srv.banco.pool_nucleo())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| p.pessoa.clone());
+            crate::proxies_rotas::operar_proxy(srv, &p.pessoa, &email, a, dados, ensaiar).await
         }
         _ => crate::operador_agenda::lote_virar(srv, &p.pessoa, dados, ensaiar).await,
     }
@@ -1041,6 +1079,18 @@ const CAMPOS_BOOLEANOS: &[&str] = &[
     "limpar",
     "palco-liberado",
     "prompt-stdin",
+    "forcar",
+    "padrao",
+    "testar-apos",
+    "limpar-senha",
+    "revogar-chave-cofre",
+    "permitir-destino-privado",
+    "permitir-loopback",
+    "usuario-restrito-ro",
+    "senha-stdin",
+    "chave-privada-stdin",
+    "desabilitar",
+    "bloquear-agentes",
 ];
 
 /// Teto do valor lido da entrada padrão em `cofre gravar` (o C5 aceita até 8 KiB numa linha).
@@ -1188,9 +1238,9 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
                     return Err(format!("{flag} exige um valor.\n{USO_OPERAR}"));
                 };
                 match n {
-                    "valor" => {
+                    "valor" | "senha" | "chave-privada" | "passphrase" => {
                         return Err(format!(
-                            "--valor não existe: o segredo vem só pela entrada padrão (ex.: < arquivo).\n{USO_OPERAR}"
+                            "--{n} não existe: segredo vem só pela entrada padrão (--senha-stdin / --chave-privada-stdin), --senha-cofre ou --senha-env-arquivo.\n{USO_OPERAR}"
                         ));
                     }
                     "config" => op.config = Some(PathBuf::from(valor)),
@@ -1386,8 +1436,20 @@ fn cli_operar_com_leitores(
     if op.grupo == "cofre" && op.acao == "gravar" {
         let valor = ler_valor()?;
         pedido["dados"]["valor"] = Value::String(valor.as_str().to_owned());
+    } else if op.grupo == "proxy" && op.dados.get("senha_stdin") == Some(&Value::Bool(true)) {
+        let valor = ler_valor()?;
+        if let Some(d) = pedido["dados"].as_object_mut() {
+            d.remove("senha_stdin");
+            d.insert("senha".to_owned(), Value::String(valor.as_str().to_owned()));
+        }
     }
-    if op.grupo == "rotina"
+    if op.grupo == "servidor" && op.dados.get("chave_privada_stdin") == Some(&Value::Bool(true)) {
+        let pem = ler_prompt()?;
+        if let Some(d) = pedido["dados"].as_object_mut() {
+            d.remove("chave_privada_stdin");
+            d.insert("chave_privada".to_owned(), Value::String(pem));
+        }
+    } else if op.grupo == "rotina"
         && op.acao == "editar"
         && op.dados.get("prompt_stdin") == Some(&Value::Bool(true))
     {
