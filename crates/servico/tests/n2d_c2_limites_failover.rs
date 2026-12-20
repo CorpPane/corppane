@@ -5851,3 +5851,348 @@ async fn cotas_ativas_preenche_medido_em_e_libera_limitado_janela_desconhecida()
     assert!(m5.is_some_and(|t| t > t_err), "medido_5h_em={m5:?} <= {t_err}");
     assert!(ms.is_some_and(|t| t > t_err), "medido_semanal_em={ms:?} <= {t_err}");
 }
+
+// =========================================================================
+// Trava de cota vencida não se rearma por leitura abaixo de 100%
+// (20/12/2026: as duas contas Claude presas desde a véspera, uma com 2% de uso)
+// =========================================================================
+
+/// Lê `(estado_grupo, ultimo_erro_codigo, volta_efetiva_em)` do grupo `padrao` de uma conta.
+async fn ler_trava_padrao(
+    pool: &sqlx::SqlitePool,
+    conta_id: &str,
+) -> (String, String, Option<i64>) {
+    sqlx::query_as(
+        "SELECT estado_grupo, ultimo_erro_codigo, volta_efetiva_em FROM agentes_cotas_estado \
+          WHERE conta_id = ?1 AND grupo_cota = 'padrao'",
+    )
+    .bind(conta_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Faz o tempo passar para uma linha de cota: a marca do limite fica no passado e a trava vence
+/// junto com as viradas das janelas.
+async fn vencer_trava_padrao(
+    pool: &sqlx::SqlitePool,
+    conta_id: &str,
+    marca_em: i64,
+    vencida_em: i64,
+    fonte: &str,
+) {
+    sqlx::query(
+        "UPDATE agentes_cotas_estado \
+            SET marca_erro_em = ?1, volta_efetiva_em = ?2, volta_5h_em = ?2, \
+                volta_semanal_em = ?2, fonte_ultima_marca = ?3 \
+          WHERE conta_id = ?4 AND grupo_cota = 'padrao'",
+    )
+    .bind(marca_em)
+    .bind(vencida_em)
+    .bind(fonte)
+    .bind(conta_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn trava_vencida_nao_rearma_por_leitura_abaixo_de_100() {
+    let amb = Ambiente::novo().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let no = "no-trava";
+    let _log_no = amb
+        .registrar_no(
+            no,
+            "ana@exemplo.com",
+            &[],
+            |_nome, _dados| json!({ "ok": true, "resultado": { "ok": true } }),
+        )
+        .await;
+    for (conta, apelido, perfil) in [
+        ("ct_trava_a", "Claude Trava A", "p-trava-a"),
+        ("ct_trava_b", "Claude Trava B", "p-trava-b"),
+        ("ct_trava_c", "Claude Trava C", "p-trava-c"),
+        ("ct_trava_d", "Claude Trava D", "p-trava-d"),
+    ] {
+        amb.inserir_conta_pronta(
+            conta,
+            "pessoal",
+            Some("ana@exemplo.com"),
+            "claude",
+            apelido,
+            "dono",
+            no,
+            perfil,
+        )
+        .await;
+    }
+    // Evento `limite` do nó, como o motor manda (leituras de `/usage` chegam sem `medido_em`).
+    let limite = |perfil: &str, tipo: &str, mut extra: Value| {
+        extra["perfil"] = json!(perfil);
+        extra["tipo"] = json!(tipo);
+        extra["grupo_cota"] = json!("padrao");
+        json!({ "nome": "limite", "dados": extra })
+    };
+    let marca = agora - 4_000;
+    let vencida = agora - 60;
+
+    // --- A. Janela desconhecida por erro de turno; leituras na ordem do `/usage` do Claude
+    //        (`5h`, depois `semanal`). Antes: a de `5h` rearmava a trava até a virada da janela,
+    //        a `semanal` deixava de valer (`H6(3)`) e a conta nunca mais saía do limite. ---
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-a",
+            "limitado",
+            json!({ "volta_em": agora + 1_200, "fonte": "erro_turno" }),
+        ),
+    )
+    .await;
+    let (eg_a0, cod_a0, vef_a0) = ler_trava_padrao(pool, "ct_trava_a").await;
+    assert_eq!(eg_a0, "limitado_5h");
+    assert_eq!(cod_a0, "limitado_janela_desconhecida");
+    assert_eq!(vef_a0, Some(agora + 1_200));
+
+    // Trava em vigor: leitura abaixo de 100% sem `medido_em` não mexe nela.
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-a",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 2.0, "volta_em": agora + 10_000 }),
+        ),
+    )
+    .await;
+    let (eg_a1, _, vef_a1) = ler_trava_padrao(pool, "ct_trava_a").await;
+    assert_eq!(eg_a1, "limitado_5h");
+    assert_eq!(
+        vef_a1,
+        Some(agora + 1_200),
+        "trava em vigor fica como está diante de leitura abaixo de 100%"
+    );
+
+    vencer_trava_padrao(pool, "ct_trava_a", marca, vencida, "erro_turno").await;
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-a",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 2.0, "volta_em": agora + 10_000 }),
+        ),
+    )
+    .await;
+    let (eg_a2, cod_a2, vef_a2) = ler_trava_padrao(pool, "ct_trava_a").await;
+    assert_eq!(
+        eg_a2, "limitado_5h",
+        "uma janela só não libera a janela desconhecida (EP12-05)"
+    );
+    assert_eq!(cod_a2, "limitado_janela_desconhecida");
+    assert_eq!(
+        vef_a2,
+        Some(vencida),
+        "leitura de 5h abaixo de 100% não pode rearmar a trava que já venceu"
+    );
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-a",
+            "uso",
+            json!({ "janela": "semanal", "uso_pct": 4.0, "volta_em": agora + 500_000 }),
+        ),
+    )
+    .await;
+    let (eg_a3, cod_a3, vef_a3) = ler_trava_padrao(pool, "ct_trava_a").await;
+    assert_eq!(
+        eg_a3, "livre",
+        "com as duas janelas lidas depois da marca e abaixo de 100%, a conta sai do limite"
+    );
+    assert_eq!(cod_a3, "");
+    assert_eq!(vef_a3, None);
+
+    // --- A'. Mesma marca, leituras na ordem inversa (`semanal`, depois `5h`), como nos provedores
+    //         que mandam a semanal primeiro. ---
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-c",
+            "limitado",
+            json!({ "volta_em": agora + 1_200, "fonte": "erro_turno" }),
+        ),
+    )
+    .await;
+    vencer_trava_padrao(pool, "ct_trava_c", marca, vencida, "erro_turno").await;
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-c",
+            "uso",
+            json!({ "janela": "semanal", "uso_pct": 4.0, "volta_em": agora + 500_000 }),
+        ),
+    )
+    .await;
+    let (eg_c1, _, vef_c1) = ler_trava_padrao(pool, "ct_trava_c").await;
+    assert_eq!(eg_c1, "limitado_5h");
+    assert_eq!(
+        vef_c1,
+        Some(vencida),
+        "leitura semanal abaixo de 100% não pode rearmar a trava que já venceu"
+    );
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-c",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 2.0, "volta_em": agora + 10_000 }),
+        ),
+    )
+    .await;
+    let (eg_c2, _, vef_c2) = ler_trava_padrao(pool, "ct_trava_c").await;
+    assert_eq!(eg_c2, "livre");
+    assert_eq!(vef_c2, None);
+
+    // --- B. `limitado_5h` em conta sem sessão de 5 h ativa: só a leitura semanal chega. Antes:
+    //        cada leitura depois do vencimento rearmava a trava por `VOLTA_PADRAO_S`, sem fim. ---
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-b",
+            "limitado_5h",
+            json!({ "volta_em": agora + 1_200, "fonte": "erro_turno" }),
+        ),
+    )
+    .await;
+    vencer_trava_padrao(pool, "ct_trava_b", marca, vencida, "leitura_uso").await;
+    for _ in 0..2 {
+        amb.emitir_evento(
+            no,
+            limite(
+                "p-trava-b",
+                "uso",
+                json!({ "janela": "semanal", "uso_pct": 7.0, "volta_em": agora + 500_000 }),
+            ),
+        )
+        .await;
+        let (eg_b1, cod_b1, vef_b1) = ler_trava_padrao(pool, "ct_trava_b").await;
+        assert_eq!(
+            eg_b1, "limitado_5h",
+            "leitura semanal abaixo de 100% segue sem limpar limitado_5h (EP12-05)"
+        );
+        assert_eq!(cod_b1, "limitado_5h");
+        assert_eq!(
+            vef_b1,
+            Some(vencida),
+            "leitura semanal abaixo de 100% não pode rearmar a trava de 5h que já venceu"
+        );
+    }
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-b",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 3.0, "volta_em": agora + 9_000 }),
+        ),
+    )
+    .await;
+    let (eg_b2, _, vef_b2) = ler_trava_padrao(pool, "ct_trava_b").await;
+    assert_eq!(
+        eg_b2, "livre",
+        "a 1ª leitura de 5h abaixo de 100% depois da marca limpa limitado_5h"
+    );
+    assert_eq!(vef_b2, None);
+
+    // --- C. Leitura em 100% continua provando limite e armando a trava, mesmo com ela vencida. ---
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "limitado",
+            json!({ "volta_em": agora + 1_200, "fonte": "erro_turno" }),
+        ),
+    )
+    .await;
+    vencer_trava_padrao(pool, "ct_trava_d", marca, vencida, "erro_turno").await;
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 100.0, "volta_em": agora + 7_200 }),
+        ),
+    )
+    .await;
+    let (eg_d1, cod_d1, vef_d1) = ler_trava_padrao(pool, "ct_trava_d").await;
+    assert_eq!(eg_d1, "limitado_5h");
+    assert_eq!(cod_d1, "limitado_janela_desconhecida");
+    assert_eq!(
+        vef_d1,
+        Some(agora + 7_200),
+        "5h em 100% arma a trava até a virada da janela lida"
+    );
+
+    // --- D. `limitado_semanal` com a trava vencida: `5h` em 100% trava, `5h` abaixo de 100% não
+    //        rearma nem limpa, e a semanal abaixo de 100% libera. ---
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "uso",
+            json!({ "janela": "semanal", "uso_pct": 100.0, "volta_em": agora + 300_000 }),
+        ),
+    )
+    .await;
+    let (eg_d2, _, vef_d2) = ler_trava_padrao(pool, "ct_trava_d").await;
+    assert_eq!(eg_d2, "limitado_semanal");
+    assert_eq!(vef_d2, Some(agora + 300_000));
+
+    vencer_trava_padrao(pool, "ct_trava_d", marca, vencida, "leitura_uso").await;
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 100.0, "volta_em": agora + 6_000 }),
+        ),
+    )
+    .await;
+    let (eg_d3, _, vef_d3) = ler_trava_padrao(pool, "ct_trava_d").await;
+    assert_eq!(eg_d3, "limitado_semanal");
+    assert!(
+        vef_d3.is_some_and(|v| v > agora),
+        "5h em 100% segue travando a conta em limitado_semanal: {vef_d3:?}"
+    );
+
+    vencer_trava_padrao(pool, "ct_trava_d", marca, vencida, "leitura_uso").await;
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "uso",
+            json!({ "janela": "5h", "uso_pct": 10.0, "volta_em": agora + 6_000 }),
+        ),
+    )
+    .await;
+    let (eg_d4, _, vef_d4) = ler_trava_padrao(pool, "ct_trava_d").await;
+    assert_eq!(
+        eg_d4, "limitado_semanal",
+        "leitura de 5h abaixo de 100% segue sem limpar limitado_semanal (EP12-05)"
+    );
+    assert_eq!(
+        vef_d4,
+        Some(vencida),
+        "leitura de 5h abaixo de 100% não pode rearmar a trava semanal que já venceu"
+    );
+    amb.emitir_evento(
+        no,
+        limite(
+            "p-trava-d",
+            "uso",
+            json!({ "janela": "semanal", "uso_pct": 20.0, "volta_em": agora + 500_000 }),
+        ),
+    )
+    .await;
+    let (eg_d5, _, vef_d5) = ler_trava_padrao(pool, "ct_trava_d").await;
+    assert_eq!(eg_d5, "livre");
+    assert_eq!(vef_d5, None);
+}
