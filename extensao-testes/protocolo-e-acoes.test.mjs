@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.7');
+  assert.equal(rEstado.dados.versao, '0.4.8');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2377,7 +2377,7 @@ test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll tra
         });
       }
       return Promise.resolve(
-        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.7', atualizar: false }), {
+        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.8', atualizar: false }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),

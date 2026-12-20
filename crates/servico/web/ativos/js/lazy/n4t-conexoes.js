@@ -648,19 +648,48 @@ export class PainelNavegadores {
       statusCopia.textContent = msg;
       avisar(msg, err);
     };
+    const conectarUmClique = async () => {
+      if (!convite || typeof window === 'undefined') return;
+      const hashAntigo = window.location.hash;
+      const hashConvite = `#${convite}`;
+      informarCopia('Conectando à extensão CorpPane Chrome…', false);
+      let resolvido = false;
+      const concluir = (msg, err) => {
+        if (resolvido) return;
+        resolvido = true;
+        window.removeEventListener('corppane-extensao-conectada', aoEvento);
+        informarCopia(msg, err);
+        if (!err) this.rec.carregar(true);
+      };
+      const aoEvento = (ev) => {
+        const det = obj(ev?.detail);
+        if (det.ok) concluir('Chrome conectado com sucesso!', false);
+        else concluir(txt(det.erro, 'Não foi possível conectar pela extensão.'), true);
+      };
+      window.addEventListener('corppane-extensao-conectada', aoEvento);
+      window.location.hash = hashConvite;
+      setTimeout(() => {
+        if (resolvido) return;
+        if (window.location.hash === hashConvite && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+          history.replaceState(null, '', window.location.pathname + window.location.search + hashAntigo);
+        }
+        concluir('Extensão v0.4.8 não detectada neste Chrome. Recarregue a extensão ou copie o link abaixo.', true);
+      }, 6000);
+    };
     dialogoForm({
       titulo: 'Parear a extensão do Chrome',
       rotuloOk: 'Pronto',
       corpo: [
         h('p', ehCripto
-          ? 'Na extensão CorpPane Chrome, cole o link ou chave de conexão abaixo. Já inclui endereço do servidor, segredo de 256 bits e assinatura Ed25519. Uso único.'
+          ? 'Clique em "Conectar este Chrome" para parear em 1 clique — ou copie o link abaixo para conectar outro Chrome. Já inclui servidor, segredo de 256 bits e assinatura Ed25519 (uso único).'
           : 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
         h('p.apoio', 'Ainda sem a extensão? Use Baixar extensão, descompacte o .zip e, em chrome://extensions com o Modo do desenvolvedor ligado, clique em Carregar sem compactação.'),
         h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
         chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
         h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
         h('div.acoes',
-          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
+          ehCripto && convite ? botao('Conectar este Chrome (1 clique)', { classe: 'primario pequeno', 'data-acao': 'conectar-extensao-1clique' }, conectarUmClique) : null,
+          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: ehCripto && convite ? 'pequeno fantasma' : 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
           convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, informarCopia)) : null,
         ),
         statusCopia,

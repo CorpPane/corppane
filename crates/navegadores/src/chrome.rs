@@ -5081,7 +5081,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.4.7"));
+        assert_eq!(manifest["version"], json!("0.4.8"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -5096,8 +5096,8 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.4.7");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.7.zip");
+        assert_eq!(pacote.versao, "0.4.8");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.4.8.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 

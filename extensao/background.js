@@ -856,6 +856,104 @@ export function criarControladorExtensao({
     return promessaAlarmeKeepalive;
   }
 
+  const convitesEmVoo = new Set();
+
+  async function mostrarBadgePareamento(ok) {
+    try {
+      const action = chromeApi?.action;
+      if (!action || typeof action.setBadgeText !== 'function') return;
+      if (typeof action.setBadgeBackgroundColor === 'function') {
+        await action.setBadgeBackgroundColor({ color: ok ? '#0a7955' : '#8f0014' });
+      }
+      if (typeof action.setBadgeTextColor === 'function') {
+        await action.setBadgeTextColor({ color: '#ffffff' });
+      }
+      await action.setBadgeText({ text: ok ? 'OK' : '!' });
+      if (typeof setTimeout === 'function') {
+        setTimeout(() => {
+          Promise.resolve(action.setBadgeText({ text: '' })).catch(() => {});
+        }, 4_000);
+      }
+    } catch {
+      // Badge é opcional.
+    }
+  }
+
+  async function notificarAbaPareamento(tabId, detalhe) {
+    if (!Number.isInteger(tabId) || tabId <= 0) return;
+    try {
+      await chromeApi?.scripting?.executeScript?.({
+        target: { tabId },
+        func: (info) => {
+          if (location.hash.startsWith('#corppane-chrome:')) {
+            history.replaceState(null, '', location.pathname + location.search);
+          }
+          window.dispatchEvent(new CustomEvent('corppane-extensao-conectada', { detail: info }));
+        },
+        args: [detalhe],
+      });
+    } catch {
+      // Aba fechada ou restrita.
+    }
+  }
+
+  async function limparFragmentoConvite(tabId) {
+    if (!Number.isInteger(tabId) || tabId <= 0) return;
+    try {
+      await chromeApi?.scripting?.executeScript?.({
+        target: { tabId },
+        func: () => {
+          if (location.hash.startsWith('#corppane-chrome:')) {
+            history.replaceState(null, '', location.pathname + location.search);
+          }
+        },
+      });
+    } catch {
+      // Aba fechada ou restrita.
+    }
+  }
+
+  async function tratarUrlConviteAba(tabId, url) {
+    const bruto = typeof url === 'string' ? url.trim() : '';
+    const idxHash = bruto.indexOf('#corppane-chrome:');
+    if (idxHash < 0) return { ok: false, ignorado: true, motivo: 'sem_convite' };
+    if (convitesEmVoo.has(bruto)) return { ok: false, ignorado: true, motivo: 'em_voo' };
+
+    const cfgAtual = await armazenamento.lerConfig();
+    if (cfgAtual?.token && cfgAtual?.url_base) {
+      return { ok: false, ignorado: true, motivo: 'ja_conectado' };
+    }
+
+    convitesEmVoo.add(bruto);
+    try {
+      const verif = await parsearEVerificarConvite(bruto);
+      if (!verif.ok) {
+        await limparFragmentoConvite(tabId);
+        await notificarAbaPareamento(tabId, { ok: false, codigo: verif.codigo, erro: verif.erro });
+        await mostrarBadgePareamento(false);
+        return { ok: false, erro: { status: 400, codigo: verif.codigo, mensagem: verif.erro } };
+      }
+
+      await limparFragmentoConvite(tabId);
+      const res = await parear({ convite: bruto });
+      if (res.ok) {
+        await notificarAbaPareamento(tabId, { ok: true, nome: verif.nomeSugerido || '' });
+        await mostrarBadgePareamento(true);
+        notificarPainel();
+      } else {
+        await notificarAbaPareamento(tabId, {
+          ok: false,
+          codigo: res.erro?.codigo || 'extensao.parear_falhou',
+          erro: res.erro?.mensagem || 'Não foi possível conectar a extensão.',
+        });
+        await mostrarBadgePareamento(false);
+      }
+      return res;
+    } finally {
+      convitesEmVoo.delete(bruto);
+    }
+  }
+
   async function parear({ convite = '', urlBase = '', codigo = '', nome = '' }) {
     let urlFinal = String(urlBase || '').trim();
     let codFinal = String(codigo || '').trim();
@@ -1534,7 +1632,11 @@ export function criarControladorExtensao({
       executor.aoDesanexarDebugger(source);
     });
 
-    chromeApi.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+    chromeApi.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+      const urlConvite = changeInfo?.url || (changeInfo?.status === 'complete' ? tab?.url : '');
+      if (typeof urlConvite === 'string' && urlConvite.includes('#corppane-chrome:')) {
+        tratarUrlConviteAba(tabId, urlConvite).catch(() => {});
+      }
       if (changeInfo.status === 'complete') {
         garantirOverlaysRestaurados()
           .then(() => {
@@ -1606,6 +1708,7 @@ export function criarControladorExtensao({
     protocolo,
     executor,
     parear,
+    tratarUrlConviteAba,
     passoPoll,
     iniciarLoopPoll,
     garantirPollVivo,

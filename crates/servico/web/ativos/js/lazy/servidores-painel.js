@@ -33,12 +33,12 @@ function classeFaixaProgresso(pct) {
   return 'srv-prog progresso-ok';
 }
 
-function barraTelemetria(rotulo, valor, maximo, textoValor) {
+function barraTelemetria(rotulo, valor, maximo, textoValor, titulo) {
   const numVal = Number(valor);
   const numMax = Number(maximo) || 100;
   const pct = numMax > 0 ? Math.min(100, Math.max(0, (numVal / numMax) * 100)) : 0;
-  return h('div.srv-tel-item',
-    h('div.srv-cab', h('span', rotulo), h('span.num', textoValor)),
+  return h('div.srv-tel-item', titulo ? { title: titulo } : null,
+    h('div.srv-tel-cab', h('span.srv-tel-rot', rotulo), h('span.num.srv-tel-val', textoValor)),
     h('progress', {
       classe: classeFaixaProgresso(pct),
       value: Math.min(numMax, Math.max(0, numVal)),
@@ -46,6 +46,79 @@ function barraTelemetria(rotulo, valor, maximo, textoValor) {
       'aria-label': `Uso de ${rotulo}`,
     }),
   );
+}
+
+function formatarUptimeSeg(seg) {
+  const s = Math.floor(Number(seg));
+  if (!Number.isFinite(s) || s < 0) return null;
+  if (s < 60) return '< 1m';
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatarMemoria(usadaMib, totalMib) {
+  const u = Math.max(0, Number(usadaMib) || 0);
+  const t = Math.max(0, Number(totalMib) || 0);
+  if (t <= 0) return null;
+  const pct = Math.min(100, Math.round((u / t) * 100));
+  if (t >= 1024) {
+    return {
+      usado: u,
+      total: t,
+      texto: `${(u / 1024).toFixed(1)} / ${(t / 1024).toFixed(1)} GiB (${pct}%)`,
+    };
+  }
+  return {
+    usado: u,
+    total: t,
+    texto: `${Math.round(u)} / ${Math.round(t)} MiB (${pct}%)`,
+  };
+}
+
+function normalizarTelemetria(tel) {
+  if (!tel || typeof tel !== 'object') return null;
+  const so = txt(tel.so_kernel || tel.so).trim() || null;
+  const uptime = typeof tel.uptime === 'string' && tel.uptime.trim()
+    ? tel.uptime.trim()
+    : formatarUptimeSeg(tel.uptime_s);
+  const cpusRaw = Number(tel.cpus);
+  const cpus = Number.isFinite(cpusRaw) && cpusRaw > 0 ? Math.round(cpusRaw) : null;
+  const cpuVal = tel.cpu_pct !== null && tel.cpu_pct !== undefined && Number.isFinite(Number(tel.cpu_pct))
+    ? Math.max(0, Math.min(100, Number(tel.cpu_pct)))
+    : null;
+  const loadArr = Array.isArray(tel.loadavg) ? tel.loadavg.map(Number).filter(Number.isFinite) : [];
+  const load1 = loadArr.length > 0 ? loadArr[0] : null;
+  const loadTexto = loadArr.length > 0 ? `Load ${loadArr.map((v) => v.toFixed(2)).join(' / ')}` : null;
+
+  let ram = null;
+  if (tel.ram_total_mib !== undefined && tel.ram_total_mib !== null && Number(tel.ram_total_mib) > 0) {
+    ram = formatarMemoria(tel.ram_usada_mib, tel.ram_total_mib);
+  } else if (tel.ram_total_gib !== undefined && tel.ram_total_gib !== null && Number(tel.ram_total_gib) > 0) {
+    const tG = Number(tel.ram_total_gib);
+    const uG = Math.max(0, Number(tel.ram_usada_gib) || 0);
+    const pct = Math.min(100, Math.round((uG / tG) * 100));
+    ram = { usado: uG, total: tG, texto: `${uG.toFixed(1)} / ${tG.toFixed(1)} GiB (${pct}%)` };
+  }
+
+  let disco = null;
+  const discoTot = tel.disco_raiz_total_gib ?? tel.disco_total_gib;
+  const discoUso = tel.disco_raiz_usado_gib ?? tel.disco_usado_gib;
+  if (discoTot !== undefined && discoTot !== null && Number(discoTot) > 0) {
+    const tG = Number(discoTot);
+    const uG = Math.max(0, Number(discoUso) || 0);
+    const pctRaw = tel.disco_raiz_pct !== undefined && tel.disco_raiz_pct !== null && Number.isFinite(Number(tel.disco_raiz_pct))
+      ? Number(tel.disco_raiz_pct)
+      : (uG / tG) * 100;
+    const pct = Math.min(100, Math.max(0, Math.round(pctRaw)));
+    disco = { usado: uG, total: tG, texto: `${uG.toFixed(1)} / ${tG.toFixed(1)} GiB (${pct}%)` };
+  }
+
+  const temMetricas = cpuVal !== null || load1 !== null || ram !== null || disco !== null || so !== null || uptime !== null;
+  return temMetricas ? { so, uptime, cpus, cpuVal, load1, loadTexto, ram, disco } : null;
 }
 
 function rotuloSonda(item) {
@@ -416,39 +489,64 @@ export function montarPainelServidores(el, deps = {}) {
       h('span.apoio', rotuloSonda(item)),
     );
 
+    const seloRoot = !ehNo && item.usuario_remoto === 'root'
+      ? h('span.selo.srv-selo-root', {
+        title: 'Conectado como root. Recomendação: para inspeção somente leitura, prefira um usuário dedicado sem privilégios.',
+      }, 'root')
+      : null;
+
     const meta = h('div.srv-card-meta',
       !ehNo
         ? revelarSpan('mono', `${txt(item.usuario_remoto)}@${txt(item.host)}:${txt(item.porta, '22')}`)
         : revelarSpan('mono', `nó ${txt(item.no || id)}${item.versao_motor ? ` · ${txt(item.versao_motor)}` : ''}`),
-      item.pasta_padrao ? revelarSpan('mono', item.pasta_padrao) : null,
+      seloRoot,
+      item.pasta_padrao && item.pasta_padrao !== '/' ? revelarSpan('mono', item.pasta_padrao) : null,
     );
 
-    const avisoRo = !ehNo && (item.usuario_restrito_ro === false || item.usuario_remoto === 'root')
-      ? h('div.srv-aviso-ro',
-        'Recomendação de isolamento: cadastre um usuário remoto sem privilégios dedicado para inspeção somente leitura.')
+    const desc = !ehNo && txt(item.descricao).trim()
+      ? h('p.srv-desc', revelarSpan('', txt(item.descricao).trim()))
       : null;
 
-    // Telemetria real com <progress value max> (W-144 #2)
+    const tagsArr = !ehNo && Array.isArray(item.tags) ? item.tags.filter((t) => txt(t).trim()).slice(0, 6) : [];
+    const blocoTags = tagsArr.length > 0
+      ? h('div.srv-tags', ...tagsArr.map((t) => h('span.srv-tag', revelarSpan('', txt(t).trim()))))
+      : null;
+
+    const avisoRo = (desc || blocoTags) ? h('div.srv-info-extra', desc, blocoTags) : null;
+
+    // Telemetria real normalizada (suporta campos canônicos do backend e legado)
     let blocoTel;
-    const tel = item.telemetria;
+    const telN = !bloqueado ? normalizarTelemetria(item.telemetria) : null;
     if (sondando.has(id)) {
       blocoTel = h('div.srv-tel-item',
         h('span.apoio', 'Sondando telemetria em tempo real…'),
         h('progress.srv-prog', { 'aria-label': 'Sondando servidor' }),
       );
-    } else if (!bloqueado && tel && typeof tel === 'object' && (tel.cpu_pct !== undefined || tel.ram_total_gib !== undefined || tel.disco_total_gib !== undefined)) {
-      const linhaSo = (tel.so || tel.uptime)
-        ? h('div.srv-card-meta',
-          tel.so ? revelarSpan('mono', tel.so) : null,
-          tel.uptime ? h('span.num', `uptime ${txt(tel.uptime)}`) : null,
+    } else if (telN) {
+      const linhaSo = (telN.so || telN.cpus || telN.uptime)
+        ? h('div.srv-tel-meta',
+          telN.so ? revelarSpan('mono', telN.so) : null,
+          telN.cpus ? h('span.num', `${telN.cpus} vCPU`) : null,
+          telN.uptime ? h('span.num', `up ${telN.uptime}`) : null,
         )
         : null;
+      const barraCpu = telN.cpuVal !== null
+        ? barraTelemetria('CPU', telN.cpuVal, 100, `${Math.round(telN.cpuVal)}%`, telN.loadTexto || undefined)
+        : (telN.load1 !== null
+          ? barraTelemetria(
+            'Carga',
+            telN.load1,
+            telN.cpus || 1,
+            `${telN.load1.toFixed(2)} / ${telN.cpus || 1} vCPU`,
+            telN.loadTexto || undefined,
+          )
+          : null);
       const barras = h('div.srv-tel',
-        tel.cpu_pct !== undefined ? barraTelemetria('CPU', tel.cpu_pct, 100, `${Math.round(Number(tel.cpu_pct))}%`) : null,
-        tel.ram_total_gib ? barraTelemetria('RAM', tel.ram_usada_gib || 0, tel.ram_total_gib, `${Number(tel.ram_usada_gib || 0).toFixed(1)} / ${Number(tel.ram_total_gib).toFixed(1)} GiB`) : null,
-        tel.disco_total_gib ? barraTelemetria('Disco /', tel.disco_usado_gib || 0, tel.disco_total_gib, `${Number(tel.disco_usado_gib || 0).toFixed(1)} / ${Number(tel.disco_total_gib).toFixed(1)} GiB`) : null,
+        barraCpu,
+        telN.ram ? barraTelemetria('RAM', telN.ram.usado, telN.ram.total, telN.ram.texto) : null,
+        telN.disco ? barraTelemetria('Disco /', telN.disco.usado, telN.disco.total, telN.disco.texto) : null,
       );
-      blocoTel = h('div', linhaSo, barras);
+      blocoTel = h('div.srv-tel-bloco', linhaSo, barras);
     } else {
       const motivoIndisp = est === 'chave_alterada'
         ? 'Telemetria bloqueada: chave criptográfica do servidor alterada.'

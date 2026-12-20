@@ -43,7 +43,7 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.4.7',
+          versao: '0.4.8',
           cfg: {
             url_base: '',
             conectado: false,
@@ -891,7 +891,7 @@ function vincularEventos() {
       if (elStatus) {
         elStatus.hidden = true;
         elStatus.textContent = '';
-        elStatus.classList.remove('aviso-ok', 'aviso-erro');
+        elStatus.classList.remove('ok', 'aviso-ok', 'aviso-erro');
       }
       if (inpNome) inpNome.placeholder = 'Ex.: Chrome de trabalho (Leo)';
       return null;
@@ -900,6 +900,7 @@ function vincularEventos() {
     if (seq !== seqValidacaoConvite) return null;
     if (elStatus) {
       elStatus.hidden = false;
+      elStatus.classList.toggle('ok', ver.ok);
       elStatus.classList.toggle('aviso-ok', ver.ok);
       elStatus.classList.toggle('aviso-erro', !ver.ok);
       if (ver.ok) {

@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
 
 import {
   codificarBase64Url,
@@ -301,4 +302,56 @@ test('verificarProvaServidor e ctrl.parear exigem prova Ed25519 mútua e rejeita
   assert.equal(cfgFinal.token, tokenAtivo);
   assert.equal(cfgFinal.url_base, urlServidor);
   assert.equal(cfgFinal.chave_servidor, chaveReal.pubB64);
+});
+
+test('sidepanel.css: .aviso-faixa.aviso-ok e .aviso-faixa.ok usam paleta verde (--ok-*)', () => {
+  const css = readFileSync(new URL('../extensao/sidepanel.css', import.meta.url), 'utf8');
+  assert.match(css, /\.aviso-faixa\.aviso-ok\s*\{[\s\S]*?--ok-suave/);
+  assert.match(css, /\.aviso-faixa\.aviso-erro\s*\{[\s\S]*?--erro-suave/);
+});
+
+test('1-clique background: tratarUrlConviteAba pareia convite válido, limpa hash, ignora conectado e bloqueia origem divergente', async (t) => {
+  const chave = criarChaveEd25519PorSemente(42);
+  const urlSrv = 'https://painel.exemplo.com';
+  const convite = assinarConviteTeste({ chave, urlServidor: urlSrv, expiraEm: Date.now() + 600_000, nome: 'Meu Chrome' });
+  const tokenAtivo = 'orqchrome:' + 'b'.repeat(48);
+  let scriptsExecutados = 0;
+
+  const fetchOrig = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetchOrig; });
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(url, `${urlSrv}/api/v1/conexoes/navegadores/extensao/parear`);
+    const prova = await assinarProvaServidorTeste({
+      chave,
+      codigo: body.codigo,
+      nonceExtensao: body.nonce_extensao,
+      token: tokenAtivo,
+    });
+    return new Response(JSON.stringify({ ok: true, token: tokenAtivo, sessao: { id: 9, nome: 'Meu Chrome', modo: 'todas' }, chave_servidor: chave.pubB64, prova_servidor: prova }), {
+      status: 201,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const chromeApi = criarChromeMockMinimo();
+  chromeApi.scripting = { executeScript: async () => { scriptsExecutados++; return []; } };
+  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+
+  // Origem divergente é recusada sem chamar /parear
+  const ruim = await ctrl.tratarUrlConviteAba(7, `https://malicioso.exemplo.com/#${convite.textoConvite}`);
+  assert.equal(ruim.ok, false);
+  assert.equal(ruim.erro.codigo, 'extensao.convite_origem_divergente');
+  assert.equal((await ctrl.armazenamento.lerConfig()).token, '');
+
+  // Link válido pareia automaticamente e limpa fragmento
+  const ok = await ctrl.tratarUrlConviteAba(7, convite.link);
+  assert.equal(ok.ok, true);
+  assert.equal((await ctrl.armazenamento.lerConfig()).token, tokenAtivo);
+  assert.ok(scriptsExecutados >= 1);
+
+  // Já conectado: ignora silenciosamente sem sobrescrever a sessão ativa
+  const ig = await ctrl.tratarUrlConviteAba(7, convite.link);
+  assert.equal(ig.ignorado, true);
+  assert.equal(ig.motivo, 'ja_conectado');
 });

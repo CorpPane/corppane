@@ -392,3 +392,76 @@ test('Terminal SSH: acumulador (#2), paste M-73 (#3/#12), SGR (#7), UTF-8 stream
     soltar();
   }
 });
+
+test('telemetria canônica do backend (RAM, Disco /, Carga/vCPU, SO, uptime) e selo root discreto', async () => {
+  const soltar = instalarDomFalso();
+  const prevEu = estado.eu;
+  estado.eu = { tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo', pessoa: 'adm' };
+  try {
+    const api = A.criarApiServidores({
+      fetchImpl: async () => rj({
+        ok: true,
+        capacidades: { servidor_no_ponte: false, tunel_tcp_loopback: false },
+        nos: [],
+        servidores_ssh: [
+          {
+            id: 'srv_a1', slug: 'farm-a1', nome: 'Farm A1', ambiente: 'producao', transporte: 'direto',
+            host: '147.15.69.225', porta: 22, usuario_remoto: 'ubuntu', usuario_restrito_ro: false,
+            descricao: 'Oracle SP Always Free', tags: ['oracle', 'sp'],
+            estado_conexao: 'online', rtt_ms: 90, permissao_efetiva: 'operar',
+            terminais_ativos: 0, tarefas_ativas: 0, tuneis_ativos: 0, sessoes_ativas: 0,
+            telemetria: {
+              so_kernel: 'Linux 7.0.0-1015-oracle',
+              uptime_s: 439315,
+              loadavg: [0.09, 0.05, 0.07],
+              cpu_pct: null,
+              cpus: 2,
+              ram_usada_mib: 389,
+              ram_total_mib: 951,
+              disco_raiz_usado_gib: 4.9,
+              disco_raiz_total_gib: 192.9,
+              disco_raiz_pct: 2.6,
+            },
+          },
+          {
+            id: 'srv_pg', slug: 'bot-pg-sp', nome: 'Bot PG SP', ambiente: 'banco', transporte: 'direto',
+            host: '216.128.171.204', porta: 22, usuario_remoto: 'root', usuario_restrito_ro: false,
+            estado_conexao: 'online', rtt_ms: 40, permissao_efetiva: 'operar',
+            terminais_ativos: 0, tarefas_ativas: 0, tuneis_ativos: 0, sessoes_ativas: 0,
+            telemetria: {
+              so_kernel: 'Linux 7.0.0-43-generic',
+              uptime_s: 86400,
+              loadavg: [0.39, 0.23, 0.19],
+              cpu_pct: null,
+              cpus: 2,
+              ram_usada_mib: 3583,
+              ram_total_mib: 7418,
+              disco_raiz_usado_gib: 23.9,
+              disco_raiz_total_gib: 46.3,
+              disco_raiz_pct: 51.7,
+            },
+          },
+        ],
+        totais: { total: 2, online: 2, degradados: 0, offline: 0, chave_alterada: 0, terminais_ativos: 0, sessoes_ativas: 0 },
+      }),
+    });
+    const store = A.criarStoreServidores(api);
+    const el = dv();
+    montarPainelServidores(el, { api, store });
+    await store.carregarPainel();
+    const txtPainel = el.textContent;
+    ok(txtPainel.includes('389 / 951 MiB (41%)'), `RAM MiB ausente: ${txtPainel}`);
+    ok(txtPainel.includes('3.5 / 7.2 GiB (48%)'), `RAM GiB ausente: ${txtPainel}`);
+    ok(txtPainel.includes('4.9 / 192.9 GiB (3%)'), `Disco farm-a1 ausente: ${txtPainel}`);
+    ok(txtPainel.includes('0.09 / 2 vCPU'), `Carga ausente: ${txtPainel}`);
+    ok(txtPainel.includes('Linux 7.0.0-1015-oracle'), `SO ausente: ${txtPainel}`);
+    ok(txtPainel.includes('up 5d 2h'), `Uptime ausente: ${txtPainel}`);
+    ok(txtPainel.includes('Oracle SP Always Free'), 'Descrição ausente');
+    ok(!txtPainel.includes('Recomendação de isolamento:'), 'Banner antigo não deveria mais aparecer');
+    ok(!txtPainel.includes('CPU0%'), 'Não deve mostrar CPU 0% falso quando cpu_pct é null');
+    eq(el.querySelectorAll('.srv-selo-root').length, 1, 'Apenas o servidor root deve mostrar selo root');
+  } finally {
+    estado.eu = prevEu;
+    soltar();
+  }
+});
