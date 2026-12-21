@@ -12,8 +12,10 @@ body:
     attributes:
       label: Componente
       options:
-        - Motor
+        - Motor (nó)
         - Servidor
+        - Servidores SSH e túneis
+        - Proxies e rede/borda
         - Portal web
         - Extensão de navegador
         - Desktop
