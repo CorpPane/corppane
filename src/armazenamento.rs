@@ -312,7 +312,34 @@ impl Armazenamento {
         let arquivo = pastas.armazenamento();
         // Cria o arquivo `0600` antes de o redb abrir (M-66).
         drop(caminhos::abrir_privado(&arquivo).map_err(erro)?);
-        let db = Database::create(&arquivo).map_err(erro)?;
+        let eh_corrompido = |e: &redb::DatabaseError| match e {
+            redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+            redb::DatabaseError::Storage(redb::StorageError::Io(io)) => {
+                io.kind() == std::io::ErrorKind::InvalidData
+            }
+            _ => false,
+        };
+        let db = match Database::create(&arquivo) {
+            Ok(db) => db,
+            Err(motivo) if eh_corrompido(&motivo) => {
+                // Queda abrupta do host/VM (ex.: reboot do Windows com Docker Desktop) pode
+                // corromper todas as raízes do redb quando há lote sem fsync. Isola a cópia
+                // corrompida e abre um banco limpo (nova época; pareamento e perfis ficam intactos).
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let quarentena = arquivo.with_file_name(format!("armazenamento.redb.corrompido-{ts}"));
+                let _ = std::fs::rename(&arquivo, &quarentena);
+                eprintln!(
+                    "motor: armazenamento.redb corrompido ({motivo}); movido para {} e recriado com nova época",
+                    quarentena.display()
+                );
+                drop(caminhos::abrir_privado(&arquivo).map_err(erro)?);
+                Database::create(&arquivo).map_err(erro)?
+            }
+            Err(e) => return Err(erro(e)),
+        };
         let tx = db.begin_write().map_err(erro)?;
         {
             for t in [META, COMANDOS, SESSOES, PEDIDOS, PERGUNTAS] {
@@ -1470,6 +1497,23 @@ mod testes {
             r.resposta.unwrap().erro.unwrap().codigo,
             "comando.interrompido"
         );
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn corrompido_isola_e_abre_com_nova_epoca() {
+        let (raiz, p) = pastas("corrompido");
+        p.preparar().unwrap();
+        std::fs::write(p.armazenamento(), vec![0xDE_u8; 64 * 1024]).unwrap();
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).unwrap();
+        assert!(!a.epoca().is_empty());
+        let quarentenas: Vec<_> = std::fs::read_dir(&p.dados)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("armazenamento.redb.corrompido-"))
+            .collect();
+        assert_eq!(quarentenas.len(), 1, "arquivo corrompido deve ficar isolado em backup");
+        drop(a);
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }
