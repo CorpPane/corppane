@@ -224,6 +224,7 @@ pub async fn medir_perfil(srv: &Arc<Srv>, alvo: &AlvoMedicao, prazo_s: u64) -> D
         let _guarda_conf =
             GuardaConferenciaEmVoo::entrar(srv.agentes.clone(), &alvo.no_id, &alvo.perfil);
         let prazo = Duration::from_secs(prazo_s);
+        let medido_em_fallback = util::agora_unix();
         let r = encaminhar_no(
             srv,
             &alvo.no_id,
@@ -242,12 +243,18 @@ pub async fn medir_perfil(srv: &Arc<Srv>, alvo: &AlvoMedicao, prazo_s: u64) -> D
                     && !leituras.is_empty()
                 {
                     for l in leituras {
+                        let medido_em = l
+                            .get("medido_em")
+                            .filter(|x| !x.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| json!(medido_em_fallback));
                         let mut dados = json!({
                             "perfil": alvo.perfil,
                             "tipo": "uso",
                             "grupo_cota": l["grupo_cota"],
                             "janela": l["janela"],
                             "uso_pct": l["uso_pct"],
+                            "medido_em": medido_em,
                             "fonte": "leitura_uso",
                         });
                         if let Some(ve) = l.get("volta_em").filter(|x| !x.is_null()) {

@@ -5775,3 +5775,79 @@ async fn failover_segue_ranking_exato_trocando_para_outro_motor_no_limite() {
         *comandos_no.lock().unwrap()
     );
 }
+
+#[tokio::test]
+async fn cotas_ativas_preenche_medido_em_e_libera_limitado_janela_desconhecida() {
+    let amb = Ambiente::novo().await;
+    amb.registrar_no(
+        "no-awjj",
+        "ana@exemplo.com",
+        &["adm@exemplo.com"],
+        |nome, _dados| match nome {
+            "perfil.conferir" => json!({
+                "leituras": [
+                    { "grupo_cota": "padrao", "janela": "5h", "uso_pct": 0.0 },
+                    { "grupo_cota": "padrao", "janela": "semanal", "uso_pct": 4.0 }
+                ],
+                "versao": "1.0.0"
+            }),
+            _ => json!({ "ok": true }),
+        },
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_awjj_0123",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "awjj",
+        "dono",
+        "no-awjj",
+        "p-awjj",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let t_err = agora - 3600 * 34;
+
+    sqlx::query(
+        "UPDATE agentes_cotas_estado \
+            SET estado_grupo = 'limitado_5h', uso_5h_pct = 0.0, volta_5h_em = NULL, \
+                uso_semanal_pct = 4.0, volta_semanal_em = ?1, volta_efetiva_em = ?2, \
+                ultimo_erro_codigo = 'limitado_janela_desconhecida', \
+                fonte_ultima_marca = 'erro_turno', marca_erro_em = ?3, \
+                medido_5h_em = NULL, medido_semanal_em = ?4, medido_em = ?3, atualizado_em = ?3 \
+          WHERE conta_id = 'ct_awjj_0123' AND grupo_cota = 'padrao'",
+    )
+    .bind(agora + 3600 * 24)
+    .bind(agora - 10)
+    .bind(t_err)
+    .bind(t_err - 3600)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let alvo = servico::agentes_cotas_ativas::AlvoMedicao {
+        conta_id: "ct_awjj_0123".to_owned(),
+        no_id: "no-awjj".to_owned(),
+        perfil: "p-awjj".to_owned(),
+        provedor: "claude".to_owned(),
+    };
+    let desfecho = servico::agentes_cotas_ativas::medir_perfil(&amb.srv, &alvo, 10).await;
+    assert_eq!(desfecho, servico::agentes_cotas_ativas::DesfechoMedicao::Ok);
+
+    let (estado, cod, fonte, m5, ms): (String, String, String, Option<i64>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT estado_grupo, ultimo_erro_codigo, fonte_ultima_marca, medido_5h_em, medido_semanal_em \
+               FROM agentes_cotas_estado WHERE conta_id = 'ct_awjj_0123' AND grupo_cota = 'padrao'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(estado, "livre", "conta deveria sair de limitado_5h");
+    assert_eq!(cod, "");
+    assert_eq!(fonte, "leitura_uso");
+    assert!(m5.is_some_and(|t| t > t_err), "medido_5h_em={m5:?} <= {t_err}");
+    assert!(ms.is_some_and(|t| t > t_err), "medido_semanal_em={ms:?} <= {t_err}");
+}

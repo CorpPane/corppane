@@ -2896,6 +2896,7 @@ pub(crate) fn disparar_leitura_uso(m: Arc<Motor>, entrada: EntradaTabela, perfil
             args.extend(extra);
         }
         let amb = AmbienteAgente::montar(&entrada, None, &pasta_cfg, None, &marca);
+        let medido_em = time::OffsetDateTime::now_utc().unix_timestamp();
         let saida = match processo::subir(
             &exe,
             &args,
@@ -2948,6 +2949,7 @@ pub(crate) fn disparar_leitura_uso(m: Arc<Motor>, entrada: EntradaTabela, perfil
                 "grupo_cota": l.grupo_cota,
                 "janela": l.janela,
                 "uso_pct": l.uso_pct,
+                "medido_em": medido_em,
                 "fonte": "leitura_uso",
             });
             if let Some(ve) = l.volta_em {
