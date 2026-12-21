@@ -6,7 +6,7 @@
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
 import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.4.9';
+export const VERSAO_EXTENSAO = '0.5.0';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
@@ -411,7 +411,9 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
       selecao = null,
       textoPagina = null,
       imagemBase64 = null,
+      imagens = null,
       funcionarioSlug = null,
+      modo = null,
     }) {
       const pedidoLimpo = String(pedido || '').trim();
       if (!pedidoLimpo || pedidoLimpo.length > MAX_PEDIDO_CAIXA_CHARS) {
@@ -425,7 +427,20 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
           },
         };
       }
-      if (imagemBase64 && estimarBytesImagemBase64(imagemBase64) > MAX_PRINT_BYTES) {
+      const listaImgs = Array.isArray(imagens)
+        ? imagens
+            .slice(0, 4)
+            .map((im, i) =>
+              typeof im === 'string'
+                ? { base64: im, nome: `citacao-${i + 1}.png` }
+                : { base64: String(im?.base64 || ''), nome: String(im?.nome || `citacao-${i + 1}.png`).slice(0, 120) },
+            )
+            .filter((im) => im.base64)
+        : [];
+      let totalImgBytes = 0;
+      for (const im of listaImgs) totalImgBytes += estimarBytesImagemBase64(im.base64);
+      if (imagemBase64 && listaImgs.length === 0) totalImgBytes = estimarBytesImagemBase64(imagemBase64);
+      if (totalImgBytes > MAX_PRINT_BYTES) {
         return {
           ok: false,
           revogado: false,
@@ -438,9 +453,11 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
         url: String(url || '').slice(0, 2048),
         selecao: selecao ? String(selecao).slice(0, MAX_CONTEXTO_ABA_CHARS) : null,
         texto_pagina: textoPagina ? String(textoPagina).slice(0, MAX_CONTEXTO_ABA_CHARS) : null,
-        imagem_base64: imagemBase64 || null,
+        imagem_base64: listaImgs.length === 0 ? imagemBase64 || null : null,
         funcionario_slug: funcionarioSlug ? String(funcionarioSlug).trim() : null,
       };
+      if (modo === 'enviar' || modo === 'rascunho') corpo.modo = modo;
+      if (listaImgs.length > 0) corpo.imagens = listaImgs;
       const res = await requisitar({
         urlBase,
         rota: ROTAS_EXTENSAO.caixa,
@@ -458,7 +475,34 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
         return res;
       }
       const payload = res.dados?.dados && typeof res.dados.dados === 'object' ? res.dados.dados : res.dados;
-      // Destino rascunho: a pessoa abre no portal, revisa e envia com clique (nada foi enviado ainda).
+      if (payload?.destino === 'caixa') {
+        const itemId = Number(payload?.item_id ?? payload?.itemId ?? 0);
+        if (!Number.isInteger(itemId) || itemId <= 0) {
+          return {
+            ok: false,
+            revogado: false,
+            erro: { status: res.status, codigo: 'extensao.caixa_sem_destino', mensagem: MSG_CAIXA_SEM_DESTINO, pode_repetir: false },
+          };
+        }
+        let caixaUrl = null;
+        try {
+          const u = new URL(String(payload?.caixa_url || ''));
+          if ((u.protocol === 'https:' || u.protocol === 'http:') && u.pathname === '/caixa') caixaUrl = u.href;
+        } catch {
+          caixaUrl = null;
+        }
+        return {
+          ok: true,
+          destino: 'caixa',
+          item_id: itemId,
+          area: typeof payload?.area === 'string' ? payload.area : '',
+          estado: typeof payload?.estado === 'string' ? payload.estado : 'pendente',
+          conversa_id: Number.isInteger(payload?.conversa_id) ? payload.conversa_id : 0,
+          anexos_salvos: Number.isInteger(payload?.anexos_salvos) ? payload.anexos_salvos : 0,
+          print_incluido: Boolean(payload?.print_incluido ?? payload?.printIncluido),
+          caixa_url: caixaUrl,
+        };
+      }
       const rascunhoBruto = payload?.rascunho_url ?? payload?.rascunhoUrl ?? null;
       if (rascunhoBruto != null) {
         const rascunhoUrl = validarUrlRascunho(rascunhoBruto);

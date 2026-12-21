@@ -21,7 +21,10 @@ import { ehUrlMuse, fnMuseExtrairCotaMain, normalizarCotaMuse, URL_MUSE_INICIAL 
 import {
   citacaoParaPainel,
   formatarCitacaoParaEnvio,
+  formatarCitacoesParaEnvio,
+  gerarIdCitacao,
   gerarNonceCitacao,
+  LIMITES_CITACAO,
   MENSAGENS_CITACAO,
   normalizarCitacao,
   PRAZO_SELECAO_MS,
@@ -1297,12 +1300,94 @@ export function criarControladorExtensao({
     return configParaPainel(proximo);
   }
 
+  function obterPilhaCitacoes(runtime) {
+    if (Array.isArray(runtime?.citacoes_pendentes) && runtime.citacoes_pendentes.length > 0) {
+      return runtime.citacoes_pendentes;
+    }
+    return runtime?.citacao_pendente ? [runtime.citacao_pendente] : [];
+  }
+
+  async function blobParaDataUrl(blob) {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const bloco = 0x8000;
+    for (let i = 0; i < bytes.length; i += bloco) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + bloco));
+    }
+    return `data:${blob.type || 'image/png'};base64,${btoa(bin)}`;
+  }
+
+  async function capturarPrintRecortado(aba, rect = null) {
+    if (!aba?.id || typeof chromeApi?.tabs?.captureVisibleTab !== 'function') return null;
+    try {
+      const dataUrl = await chromeApi.tabs.captureVisibleTab(aba.windowId, { format: 'png' });
+      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return null;
+      if (typeof OffscreenCanvas !== 'function' || typeof createImageBitmap !== 'function' || typeof fetch !== 'function') {
+        const bytes = Math.round((dataUrl.length * 3) / 4);
+        return bytes <= 2_400_000 ? { base64: dataUrl, bytes } : null;
+      }
+      const resp = await fetch(dataUrl);
+      const blobOrig = await resp.blob();
+      const bmp = await createImageBitmap(blobOrig);
+      try {
+        let sx = 0, sy = 0, sw = bmp.width, sh = bmp.height;
+        if (rect && rect.width >= 4 && rect.height >= 4 && rect.vw >= 1 && rect.vh >= 1) {
+          const escX = bmp.width / rect.vw;
+          const escY = bmp.height / rect.vh;
+          const padX = Math.round(12 * escX);
+          const padY = Math.round(12 * escY);
+          sx = Math.max(0, Math.floor(rect.x * escX) - padX);
+          sy = Math.max(0, Math.floor(rect.y * escY) - padY);
+          const dir = Math.min(bmp.width, Math.ceil((rect.x + rect.width) * escX) + padX);
+          const baixo = Math.min(bmp.height, Math.ceil((rect.y + rect.height) * escY) + padY);
+          sw = Math.max(1, dir - sx);
+          sh = Math.max(1, baixo - sy);
+        }
+        const escala = sw > 1600 ? 1600 / sw : 1;
+        const dw = Math.max(1, Math.round(sw * escala));
+        const dh = Math.max(1, Math.round(sh * escala));
+        const canvas = new OffscreenCanvas(dw, dh);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, dw, dh);
+        let blobOut = await canvas.convertToBlob({ type: 'image/png' });
+        if (blobOut.size > 900 * 1024) blobOut = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
+        if (blobOut.size > 2_000_000) blobOut = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.72 });
+        if (blobOut.size > 2_200_000) return null;
+        return { base64: await blobParaDataUrl(blobOut), bytes: blobOut.size };
+      } finally {
+        bmp.close?.();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  async function adicionarCitacaoNaPilha(citacaoNorm, tabId) {
+    const runtime = await armazenamento.lerEstadoSessao();
+    const atual = obterPilhaCitacoes(runtime);
+    const id = citacaoNorm.id || gerarIdCitacao();
+    const novoItem = { ...citacaoNorm, id, tab_id: tabId };
+    const prox = [...atual, novoItem].slice(-LIMITES_CITACAO.MAX_CITACOES);
+    await armazenamento.salvarEstadoSessao({
+      citacao_selecionando: null,
+      citacoes_pendentes: prox,
+      citacao_pendente: novoItem,
+      aviso_citacao: '',
+    });
+    notificarPainel();
+    return novoItem;
+  }
+
   async function enviarCaixa({
     pedido,
     incluirTexto = true,
     incluirPrint = false,
     funcionarioSlug = null,
     citacao: escolhaCitacao = null,
+    citacoes: overridesCitacoes = null,
+    modo = null,
   }) {
     const cfg = await armazenamento.lerConfig();
     if (!cfg.url_base || !cfg.token) {
@@ -1315,11 +1400,12 @@ export function criarControladorExtensao({
     let selecao = null;
     let textoPagina = null;
 
-    // Citação: o texto sai do que o SW guardou; do painel vêm só o texto editado e "incluir HTML".
-    const pendente =
-      escolhaCitacao && typeof escolhaCitacao === 'object'
-        ? (await armazenamento.lerEstadoSessao()).citacao_pendente
-        : null;
+    const runtime = await armazenamento.lerEstadoSessao();
+    const pilha = obterPilhaCitacoes(runtime);
+    const usarCitacoes =
+      (Array.isArray(overridesCitacoes) && pilha.length > 0) ||
+      (escolhaCitacao && typeof escolhaCitacao === 'object' && pilha.length > 0);
+    const pendente = usarCitacoes ? pilha[pilha.length - 1] : null;
     let abaDiferente = false;
     if (pendente) {
       abaDiferente = !aba?.id || aba.id !== pendente.tab_id;
@@ -1344,18 +1430,50 @@ export function criarControladorExtensao({
       }
     }
 
-    // O pedido vira rascunho de texto no portal: o print não vai junto e nem é capturado.
-    const printFora = Boolean(incluirPrint);
+    const modoFinal = modo === 'enviar' ? 'enviar' : modo === 'rascunho' ? 'rascunho' : null;
+    const imagens = [];
 
-    if (pendente) {
+    if (usarCitacoes && pilha.length > 0) {
       titulo = pendente.titulo || titulo;
       url = pendente.url || url;
-      selecao = formatarCitacaoParaEnvio(pendente, {
-        texto: typeof escolhaCitacao.texto === 'string' ? escolhaCitacao.texto : undefined,
-        incluirHtml: escolhaCitacao.incluirHtml !== false,
-      });
+      const mapaOv = {};
+      if (Array.isArray(overridesCitacoes)) {
+        for (const ov of overridesCitacoes) {
+          if (ov && typeof ov === 'object' && typeof ov.id === 'string') mapaOv[ov.id] = ov;
+        }
+      } else if (escolhaCitacao && typeof escolhaCitacao === 'object') {
+        const alvoId = typeof escolhaCitacao.id === 'string' ? escolhaCitacao.id : pendente.id;
+        const ovUnico = {
+          texto: typeof escolhaCitacao.texto === 'string' ? escolhaCitacao.texto : undefined,
+          incluirHtml: escolhaCitacao.incluirHtml !== false,
+          incluirPrint: escolhaCitacao.incluirPrint !== false,
+        };
+        if (alvoId) mapaOv[alvoId] = { ...(mapaOv[alvoId] || {}), ...ovUnico };
+        mapaOv.__unico = ovUnico;
+      }
+      selecao = formatarCitacoesParaEnvio(pilha, mapaOv);
+      if (modoFinal === 'enviar') {
+        for (let i = 0; i < pilha.length && imagens.length < 4; i += 1) {
+          const item = pilha[i];
+          const ov = (item.id && mapaOv[item.id]) || (pilha.length === 1 ? mapaOv.__unico : null) || {};
+          const querPrint = typeof ov.incluirPrint === 'boolean' ? ov.incluirPrint : item.incluir_print !== false;
+          if (querPrint && item.print_base64) {
+            const ext = item.print_base64.startsWith('data:image/jpeg') ? 'jpg' : 'png';
+            imagens.push({ base64: item.print_base64, nome: `citacao-${i + 1}-${item.tipo || 'elemento'}.${ext}` });
+          }
+        }
+      }
     }
 
+    if (modoFinal === 'enviar' && incluirPrint && imagens.length === 0 && aba?.id) {
+      const cap = await capturarPrintRecortado(aba, null);
+      if (cap?.base64) {
+        const ext = cap.base64.startsWith('data:image/jpeg') ? 'jpg' : 'png';
+        imagens.push({ base64: cap.base64, nome: `aba-visivel.${ext}` });
+      }
+    }
+
+    const printFora = modoFinal !== 'enviar' && Boolean(incluirPrint || imagens.length > 0);
     const res = await protocolo.enviarCaixa({
       urlBase: cfg.url_base,
       token: cfg.token,
@@ -1364,32 +1482,29 @@ export function criarControladorExtensao({
       url,
       selecao,
       textoPagina,
+      imagens: modoFinal === 'enviar' ? imagens : null,
       funcionarioSlug,
+      modo: modoFinal,
     });
-    if (!res.ok && res.revogado) {
-      await tratarRevogacao(res.erro?.mensagem);
-    }
+    if (!res.ok && res.revogado) await tratarRevogacao(res.erro?.mensagem);
     if (!res.ok) return res;
-    // Rascunho: abre o portal numa aba nova, por gesto da pessoa no painel; o envio é lá, com clique.
     let abaAberta = false;
     if (res.destino === 'rascunho' && res.rascunho_url) {
       try {
         await chromeApi.tabs.create({ url: res.rascunho_url, active: true });
         abaAberta = true;
-      } catch {
-        // o painel mostra o endereço para abrir à mão
-      }
+      } catch {}
     }
     const extra = { aba_aberta: abaAberta, print_fora: printFora };
-    if (pendente) {
-      await armazenamento.salvarEstadoSessao({ citacao_pendente: null });
+    if (usarCitacoes) {
+      await armazenamento.salvarEstadoSessao({ citacoes_pendentes: [], citacao_pendente: null });
       notificarPainel();
       return { ...res, ...extra, citacao_enviada: true, contexto_aba_ignorado: abaDiferente };
     }
     return { ...res, ...extra };
   }
 
-  // ── Citação de trecho da página ─────────────────────────────────────────────────────
+  // ── Citação de trecho, elemento, link, imagem e print ──────────────────────────────
 
   async function abaAtivaDaJanela() {
     try {
@@ -1400,9 +1515,9 @@ export function criarControladorExtensao({
     }
   }
 
-  async function iniciarCitacao() {
+  async function iniciarCitacao(abaFornecida = null) {
     const cfg = await armazenamento.lerConfig();
-    const aba = await abaAtivaDaJanela();
+    const aba = abaFornecida?.id ? abaFornecida : await abaAtivaDaJanela();
     const recusar = async (codigo, mensagem) => {
       await armazenamento.salvarEstadoSessao({ citacao_selecionando: null, aviso_citacao: mensagem });
       notificarPainel();
@@ -1416,13 +1531,10 @@ export function criarControladorExtensao({
     if (anterior?.tab_id && anterior.tab_id !== aba.id) {
       try {
         await chromeApi.tabs.sendMessage(anterior.tab_id, { tipo: 'ORQ_CITAR_COMANDO', comando: 'cancelar' }, { frameId: 0 });
-      } catch {
-        // aba anterior fechada ou navegou
-      }
+      } catch {}
     }
 
     const nonce = gerarNonceCitacao();
-    // Grava antes de abrir: o resultado pode chegar antes do retorno do sendMessage.
     await armazenamento.salvarEstadoSessao({
       citacao_selecionando: { tab_id: aba.id, nonce, inicio: Date.now() },
       aviso_citacao: '',
@@ -1446,6 +1558,125 @@ export function criarControladorExtensao({
     return { ok: true, tab_id: aba.id };
   }
 
+  async function citarSelecaoAtiva(abaFornecida = null, textoFallback = '') {
+    const cfg = await armazenamento.lerConfig();
+    const aba = abaFornecida?.id ? abaFornecida : await abaAtivaDaJanela();
+    const recusar = async (codigo, mensagem) => {
+      await armazenamento.salvarEstadoSessao({ aviso_citacao: mensagem });
+      notificarPainel();
+      return { ok: false, erro: { codigo: `extensao.citacao_${codigo}`, mensagem } };
+    };
+    if (!aba?.id) return recusar('sem_aba', MENSAGENS_CITACAO.sem_aba);
+    const v = validarUrlCitavel(aba.url || '', cfg.dominios_bloqueados);
+    if (!v.ok) return recusar(v.codigo, v.mensagem);
+
+    let texto = String(textoFallback || '').trim();
+    let rect = null;
+    try {
+      const res = await chromeApi.scripting.executeScript({
+        target: { tabId: aba.id, frameIds: [0] },
+        func: () => {
+          const sel = window.getSelection();
+          const txt = sel ? String(sel.toString() || '').trim() : '';
+          let r = null;
+          if (sel && sel.rangeCount > 0) {
+            const b = sel.getRangeAt(0).getBoundingClientRect();
+            if (b && b.width >= 4 && b.height >= 4) {
+              r = {
+                x: Math.max(0, Math.round(b.left)),
+                y: Math.max(0, Math.round(b.top)),
+                width: Math.max(4, Math.round(b.width)),
+                height: Math.max(4, Math.round(b.height)),
+                vw: Math.max(1, Math.round(window.innerWidth || 1)),
+                vh: Math.max(1, Math.round(window.innerHeight || 1)),
+                dpr: window.devicePixelRatio || 1,
+              };
+            }
+          }
+          return { texto: txt, rect: r };
+        },
+      });
+      const dados = res?.[0]?.result;
+      if (dados?.texto) texto = dados.texto;
+      if (dados?.rect) rect = dados.rect;
+    } catch {}
+    if (!texto) return recusar('sem_selecao', MENSAGENS_CITACAO.sem_selecao);
+
+    const cap = await capturarPrintRecortado(aba, rect);
+    const cit = normalizarCitacao({
+      tipo: 'selecao',
+      seletor: 'selecao-texto',
+      url: aba.url || '',
+      titulo: aba.title || '',
+      texto,
+      rect,
+      print_base64: cap?.base64 || '',
+      print_bytes: cap?.bytes || 0,
+      incluir_print: Boolean(cap?.base64),
+    });
+    if (!cit) return recusar('sem_selecao', MENSAGENS_CITACAO.sem_selecao);
+    const salvo = await adicionarCitacaoNaPilha(cit, aba.id);
+    return { ok: true, citacao: citacaoParaPainel(salvo) };
+  }
+
+  async function citarPrintAba(abaFornecida = null) {
+    const cfg = await armazenamento.lerConfig();
+    const aba = abaFornecida?.id ? abaFornecida : await abaAtivaDaJanela();
+    const recusar = async (codigo, mensagem) => {
+      await armazenamento.salvarEstadoSessao({ aviso_citacao: mensagem });
+      notificarPainel();
+      return { ok: false, erro: { codigo: `extensao.citacao_${codigo}`, mensagem } };
+    };
+    if (!aba?.id) return recusar('sem_aba', MENSAGENS_CITACAO.sem_aba);
+    const v = validarUrlCitavel(aba.url || '', cfg.dominios_bloqueados);
+    if (!v.ok) return recusar(v.codigo, v.mensagem);
+    const cap = await capturarPrintRecortado(aba, null);
+    if (!cap?.base64) return recusar('print_falhou', 'Não foi possível capturar o print desta aba.');
+    const cit = normalizarCitacao({
+      tipo: 'pagina',
+      seletor: 'print-aba',
+      url: aba.url || '',
+      titulo: aba.title || '',
+      texto: `Print visível da página: ${aba.title || aba.url || ''}`.trim(),
+      print_base64: cap.base64,
+      print_bytes: cap.bytes,
+      incluir_print: true,
+    });
+    if (!cit) return recusar('print_falhou', 'Não foi possível preparar o print desta aba.');
+    const salvo = await adicionarCitacaoNaPilha(cit, aba.id);
+    return { ok: true, citacao: citacaoParaPainel(salvo) };
+  }
+
+  async function citarLinkOuImagem({ tipo, linkUrl, srcUrl, texto, aba }) {
+    const cfg = await armazenamento.lerConfig();
+    const alvoAba = aba?.id ? aba : await abaAtivaDaJanela();
+    const urlPagina = alvoAba?.url || linkUrl || srcUrl || '';
+    const v = validarUrlCitavel(urlPagina, cfg.dominios_bloqueados);
+    if (!v.ok) {
+      await armazenamento.salvarEstadoSessao({ aviso_citacao: v.mensagem });
+      notificarPainel();
+      return { ok: false, erro: { codigo: `extensao.citacao_${v.codigo}`, mensagem: v.mensagem } };
+    }
+    const alvoUrl = tipo === 'imagem' ? srcUrl || urlPagina : linkUrl || urlPagina;
+    const cap = tipo === 'imagem' && alvoAba?.id ? await capturarPrintRecortado(alvoAba, null) : null;
+    const cit = normalizarCitacao({
+      tipo,
+      seletor: tipo === 'imagem' ? 'imagem' : 'link',
+      url: urlPagina,
+      titulo: alvoAba?.title || '',
+      texto:
+        tipo === 'imagem'
+          ? `Imagem: ${alvoUrl}${texto ? `\n${texto}` : ''}`
+          : `Link: ${alvoUrl}${texto ? `\nTexto: ${texto}` : ''}`,
+      print_base64: cap?.base64 || '',
+      print_bytes: cap?.bytes || 0,
+      incluir_print: Boolean(cap?.base64),
+    });
+    if (!cit) return { ok: false, erro: { codigo: 'extensao.citacao_vazia', mensagem: 'Conteúdo vazio.' } };
+    const salvo = await adicionarCitacaoNaPilha(cit, alvoAba?.id || null);
+    return { ok: true, citacao: citacaoParaPainel(salvo) };
+  }
+
   async function comandarCitacao(comando) {
     if (!COMANDOS_CITACAO.has(comando)) {
       return { ok: false, erro: { codigo: 'extensao.citacao_comando_invalido', mensagem: 'Comando inválido.' } };
@@ -1461,14 +1692,12 @@ export function criarControladorExtensao({
       resp = null;
     }
     if (!resp && (comando === 'cancelar' || comando === 'confirmar')) {
-      // A aba não responde mais (fechou ou navegou): a seleção acabou.
       await armazenamento.salvarEstadoSessao({ citacao_selecionando: null });
       notificarPainel();
     }
     return { ok: Boolean(resp?.ok) };
   }
 
-  /** Confere o retorno da aba contra a seleção aberta: mesma aba, quadro principal, nonce e prazo. */
   async function receberRetornoCitacao(msg, sender) {
     const recusa = { ok: false, erro: { codigo: 'extensao.remetente_nao_autorizado', mensagem: 'Retorno de citação não esperado.' } };
     const runtime = await armazenamento.lerEstadoSessao();
@@ -1495,13 +1724,50 @@ export function criarControladorExtensao({
       notificarPainel();
       return { ok: false, erro: { codigo: 'extensao.citacao_vazia', mensagem: 'Trecho vazio.' } };
     }
+    if (citacao.rect && sender?.tab?.id) {
+      const cap = await capturarPrintRecortado(sender.tab, citacao.rect);
+      if (cap?.base64) {
+        citacao.print_base64 = cap.base64;
+        citacao.print_bytes = cap.bytes;
+        citacao.incluir_print = true;
+      }
+    }
+    await adicionarCitacaoNaPilha(citacao, sel.tab_id);
+    return { ok: true };
+  }
+
+  async function removerCitacaoItem(id) {
+    const runtime = await armazenamento.lerEstadoSessao();
+    const prox = obterPilhaCitacoes(runtime).filter((c) => c.id !== id);
     await armazenamento.salvarEstadoSessao({
-      citacao_selecionando: null,
-      citacao_pendente: { ...citacao, tab_id: sel.tab_id },
+      citacoes_pendentes: prox,
+      citacao_pendente: prox.length > 0 ? prox[prox.length - 1] : null,
       aviso_citacao: '',
     });
     notificarPainel();
-    return { ok: true };
+    return { ok: true, total: prox.length };
+  }
+
+  async function atualizarCitacaoItem({ id, texto, incluir_html, incluir_print }) {
+    const runtime = await armazenamento.lerEstadoSessao();
+    let mudou = false;
+    const prox = obterPilhaCitacoes(runtime).map((c) => {
+      if (c.id !== id) return c;
+      mudou = true;
+      const copy = { ...c };
+      if (typeof texto === 'string') copy.texto = texto.slice(0, LIMITES_CITACAO.TEXTO_CHARS);
+      if (typeof incluir_html === 'boolean') copy.incluir_html = incluir_html;
+      if (typeof incluir_print === 'boolean') copy.incluir_print = incluir_print;
+      return copy;
+    });
+    if (mudou) {
+      await armazenamento.salvarEstadoSessao({
+        citacoes_pendentes: prox,
+        citacao_pendente: prox[prox.length - 1] || null,
+      });
+      notificarPainel();
+    }
+    return { ok: mudou };
   }
 
   async function descartarCitacao() {
@@ -1509,11 +1775,14 @@ export function criarControladorExtensao({
     if (sel?.tab_id) {
       try {
         await chromeApi.tabs.sendMessage(sel.tab_id, { tipo: 'ORQ_CITAR_COMANDO', comando: 'cancelar' }, { frameId: 0 });
-      } catch {
-        // ignora
-      }
+      } catch {}
     }
-    await armazenamento.salvarEstadoSessao({ citacao_selecionando: null, citacao_pendente: null, aviso_citacao: '' });
+    await armazenamento.salvarEstadoSessao({
+      citacao_selecionando: null,
+      citacao_pendente: null,
+      citacoes_pendentes: [],
+      aviso_citacao: '',
+    });
     notificarPainel();
     return { ok: true };
   }
@@ -1554,10 +1823,13 @@ export function criarControladorExtensao({
       // ambiente sem tabs
     }
     // O nonce da seleção fica só no SW; o painel vê se há seleção aberta e a prévia da citação.
+    const pilhaPainel = obterPilhaCitacoes(runtime).map(citacaoParaPainel).filter(Boolean);
     const runtimePainel = {
       ...runtime,
       citacao_selecionando: runtime.citacao_selecionando?.tab_id ? { tab_id: runtime.citacao_selecionando.tab_id } : null,
-      citacao_pendente: citacaoParaPainel(runtime.citacao_pendente),
+      citacao_pendente: pilhaPainel.length > 0 ? pilhaPainel[pilhaPainel.length - 1] : null,
+      citacoes_pendentes: pilhaPainel,
+      aba_painel_preferida: runtime.aba_painel_preferida || null,
     };
     return {
       cfg: configParaPainel(cfg),
@@ -1637,6 +1909,27 @@ export function criarControladorExtensao({
         return comandarCitacao(String(msg.comando || ''));
       case 'ORQ_CITAR_DESCARTAR':
         return descartarCitacao();
+      case 'ORQ_CITAR_SELECAO':
+        return citarSelecaoAtiva();
+      case 'ORQ_CITAR_PRINT_ABA':
+        return citarPrintAba();
+      case 'ORQ_CITAR_REMOVER_ITEM':
+        return removerCitacaoItem(String(msg.id || ''));
+      case 'ORQ_CITAR_ATUALIZAR_ITEM':
+        return atualizarCitacaoItem(msg);
+      case 'ORQ_LIMPAR_ABA_PREFERIDA':
+        await armazenamento.salvarEstadoSessao({ aba_painel_preferida: null });
+        return { ok: true };
+      case 'ORQ_ABRIR_URL_CAIXA': {
+        try {
+          const u = new URL(String(msg.url || ''));
+          if ((u.protocol === 'https:' || u.protocol === 'http:') && u.pathname === '/caixa') {
+            await chromeApi.tabs.create({ url: u.href, active: true });
+            return { ok: true };
+          }
+        } catch {}
+        return { ok: false, erro: { mensagem: 'Endereço da Caixa inválido.' } };
+      }
       case 'ORQ_ABRIR_MUSE':
         return abrirMuse();
       case 'ORQ_SINCRONIZAR_COTA_MUSE':
@@ -1680,6 +1973,59 @@ export function criarControladorExtensao({
     if (!chromeApi) return;
 
     chromeApi.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true })?.catch?.(() => {});
+
+    function registrarMenusContexto() {
+      const cm = chromeApi.contextMenus;
+      if (!cm?.create) return;
+      const criar = () => {
+        for (const it of [
+          { id: 'corppane_citar_selecao', title: 'Citar trecho selecionado na Caixa', contexts: ['selection'] },
+          { id: 'corppane_citar_elemento', title: 'Selecionar elemento para a Caixa', contexts: ['page', 'selection', 'link', 'image'] },
+          { id: 'corppane_citar_link', title: 'Citar link na Caixa', contexts: ['link'] },
+          { id: 'corppane_citar_imagem', title: 'Citar imagem na Caixa', contexts: ['image'] },
+        ]) {
+          try { cm.create(it, () => { void chromeApi.runtime?.lastError; }); } catch {}
+        }
+      };
+      if (typeof cm.removeAll === 'function') {
+        try { cm.removeAll(criar); } catch { criar(); }
+      } else {
+        criar();
+      }
+    }
+
+    function abrirPainelNaCaixa(tab) {
+      try {
+        if (typeof chromeApi.sidePanel?.open === 'function') {
+          if (typeof tab?.windowId === 'number') chromeApi.sidePanel.open({ windowId: tab.windowId }).catch?.(() => {});
+          else if (typeof tab?.id === 'number') chromeApi.sidePanel.open({ tabId: tab.id }).catch?.(() => {});
+        }
+      } catch {}
+    }
+
+    registrarMenusContexto();
+    chromeApi.contextMenus?.onClicked?.addListener?.((info, tab) => {
+      abrirPainelNaCaixa(tab);
+      const id = info?.menuItemId;
+      (async () => {
+        await armazenamento.salvarEstadoSessao({ aba_painel_preferida: 'caixa' });
+        notificarPainel();
+        if (id === 'corppane_citar_selecao') await citarSelecaoAtiva(tab, info?.selectionText || '');
+        else if (id === 'corppane_citar_elemento') await iniciarCitacao(tab);
+        else if (id === 'corppane_citar_link') await citarLinkOuImagem({ tipo: 'link', linkUrl: info?.linkUrl || '', texto: info?.selectionText || '', aba: tab });
+        else if (id === 'corppane_citar_imagem') await citarLinkOuImagem({ tipo: 'imagem', srcUrl: info?.srcUrl || '', texto: info?.selectionText || '', aba: tab });
+      })().catch(() => {});
+    });
+
+    chromeApi.commands?.onCommand?.addListener?.((comando, tab) => {
+      if (comando !== 'citar-elemento') return;
+      abrirPainelNaCaixa(tab);
+      (async () => {
+        await armazenamento.salvarEstadoSessao({ aba_painel_preferida: 'caixa' });
+        notificarPainel();
+        await iniciarCitacao(tab);
+      })().catch(() => {});
+    });
 
     chromeApi.runtime?.onMessage?.addListener((msg, sender, sendResponse) => {
       tratarMensagem(msg, sender)
@@ -1775,6 +2121,7 @@ export function criarControladorExtensao({
       garantirPollVivo().catch(() => {});
       limparOverlaysOrfaosNoInicio({ removerDomExistente: true }).catch(() => {});
       injetarPonteMuseEmAbasAbertas().catch(() => {});
+      registrarMenusContexto();
     });
 
     if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
@@ -1814,6 +2161,11 @@ export function criarControladorExtensao({
     enviarCaixa,
     listarEquipe,
     iniciarCitacao,
+    citarSelecaoAtiva,
+    citarPrintAba,
+    citarLinkOuImagem,
+    removerCitacaoItem,
+    atualizarCitacaoItem,
     comandarCitacao,
     descartarCitacao,
     obterEstadoCompleto,

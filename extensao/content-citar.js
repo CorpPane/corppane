@@ -274,10 +274,31 @@
     return { texto: limpo.slice(0, LIM.TEXTO_CHARS), cortado: limpo.length > LIM.TEXTO_CHARS };
   }
 
+  function medirRetangulo(el) {
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
+      const vw = Math.max(1, Math.round(window.innerWidth || 1));
+      const vh = Math.max(1, Math.round(window.innerHeight || 1));
+      const x = Math.max(0, Math.min(vw, Math.round(r.left)));
+      const y = Math.max(0, Math.min(vh, Math.round(r.top)));
+      const dir = Math.max(0, Math.min(vw, Math.round(r.right)));
+      const baixo = Math.max(0, Math.min(vh, Math.round(r.bottom)));
+      const width = Math.max(0, dir - x);
+      const height = Math.max(0, baixo - y);
+      if (width < 4 || height < 4) return null;
+      const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+      return { x, y, width, height, dpr, vw, vh };
+    } catch {
+      return null;
+    }
+  }
+
   function capturar(el) {
     const t = textoVisivel(el);
     const h = serializarSaneado(el, LIM.HTML_BYTES);
     return {
+      tipo: 'elemento',
       seletor: seletorEstavel(el),
       url: sanearUrl(location.href) || '',
       titulo: String(document.title || '').trim().slice(0, LIM.TITULO_CHARS),
@@ -287,6 +308,7 @@
       html: h.html,
       html_bytes: h.bytes,
       html_cortado: h.cortado,
+      rect: medirRetangulo(el),
     };
   }
 
@@ -489,8 +511,14 @@
     const citacao = capturar(sessao.alvo);
     encerrar();
     const msg = { tipo: 'ORQ_CITACAO_RESULTADO', nonce, citacao };
-    if (aoTerminar) aoTerminar(msg);
-    else enviarAoSw(msg);
+    if (aoTerminar) {
+      aoTerminar(msg);
+    } else if (typeof requestAnimationFrame === 'function') {
+      // Aguarda 1 quadro após remover o overlay para o print recortado sair limpo.
+      requestAnimationFrame(() => requestAnimationFrame(() => enviarAoSw(msg)));
+    } else {
+      enviarAoSw(msg);
+    }
     return { ok: true };
   }
 

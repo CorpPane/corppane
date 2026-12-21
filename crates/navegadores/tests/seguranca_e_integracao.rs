@@ -1368,8 +1368,8 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
 
     // Pacote real da extensão v0.4.7
     let zip = srv.pacote_extensao().unwrap();
-    assert_eq!(zip.versao, "0.4.9");
-    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.4.9.zip");
+    assert_eq!(zip.versao, "0.5.0");
+    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.5.0.zip");
     assert!(zip.bytes.starts_with(b"PK\x03\x04"));
     assert!((zip.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
     let eocd = &zip.bytes[zip.bytes.len() - 22..];

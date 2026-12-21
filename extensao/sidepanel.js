@@ -43,7 +43,7 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.4.9',
+          versao: '0.5.0',
           cfg: {
             url_base: '',
             conectado: false,
@@ -353,6 +353,10 @@ function atualizarAvatarFuncionario() {
   limpar(cont, avatarFuncCanvas);
 }
 
+let idCitacaoAtiva = null;
+const edicoesCitacao = new Map();
+let ultimaCaixaUrl = null;
+
 function mostrarAvisoCitacao(texto) {
   const el = document.getElementById('aviso-citacao');
   if (!el) return;
@@ -360,27 +364,95 @@ function mostrarAvisoCitacao(texto) {
   el.hidden = !texto;
 }
 
-/** Botão, estado "selecionando" e prévia editável da citação de trecho da página. */
+function pilhaCitacoesRuntime(runtime) {
+  if (Array.isArray(runtime?.citacoes_pendentes) && runtime.citacoes_pendentes.length > 0) {
+    return runtime.citacoes_pendentes;
+  }
+  return runtime?.citacao_pendente ? [runtime.citacao_pendente] : [];
+}
+
+function salvarEdicaoCitacaoAtual() {
+  if (!idCitacaoAtiva) return;
+  const inp = document.getElementById('inp-citacao-texto');
+  const chkHtml = document.getElementById('chk-citacao-html');
+  const chkPrint = document.getElementById('chk-citacao-print');
+  edicoesCitacao.set(idCitacaoAtiva, {
+    texto: inp ? inp.value : '',
+    incluirHtml: chkHtml ? Boolean(chkHtml.checked) : true,
+    incluirPrint: chkPrint ? Boolean(chkPrint.checked) : true,
+  });
+}
+
+function rotuloChipCitacao(c, idx) {
+  const mapa = { elemento: 'Elemento', selecao: 'Trecho', link: 'Link', imagem: 'Imagem', pagina: 'Print' };
+  const base = mapa[c.tipo || 'elemento'] || 'Trecho';
+  const det = c.tipo === 'elemento' || !c.tipo ? c.seletor : (c.texto || '').slice(0, 22);
+  return `${idx + 1}. ${base}${det ? ` · ${det}` : ''}`;
+}
+
 function renderizarCitacao(runtime) {
   const selecionando = Boolean(runtime?.citacao_selecionando);
-  const pend = runtime?.citacao_pendente || null;
+  const pilha = pilhaCitacoesRuntime(runtime);
   const btn = document.getElementById('btn-citar');
+  const atalhos = document.getElementById('citacao-atalhos');
   const blocoSel = document.getElementById('citacao-selecionando');
+  const blocoPilha = document.getElementById('citacoes-pilha');
   const blocoPrev = document.getElementById('citacao-previa');
   if (btn) {
     btn.hidden = selecionando;
-    btn.textContent = pend ? 'Citar outro trecho' : 'Citar trecho da página';
+    btn.textContent = pilha.length > 0 ? 'Citar outro trecho' : 'Citar trecho da página';
   }
+  if (atalhos) atalhos.hidden = selecionando;
   if (blocoSel) blocoSel.hidden = !selecionando;
   mostrarAvisoCitacao(runtime?.aviso_citacao || '');
+
+  const idsVivos = new Set(pilha.map((c) => c.id).filter(Boolean));
+  for (const k of [...edicoesCitacao.keys()]) {
+    if (!idsVivos.has(k)) edicoesCitacao.delete(k);
+  }
+
   if (!blocoPrev) return;
-  if (!pend) {
+  if (pilha.length === 0) {
     blocoPrev.hidden = true;
+    if (blocoPilha) blocoPilha.hidden = true;
     chaveCitacaoMostrada = '';
+    idCitacaoAtiva = null;
     return;
   }
+
+  let pend = (idCitacaoAtiva && pilha.find((c) => c.id === idCitacaoAtiva)) || pilha[pilha.length - 1];
+  idCitacaoAtiva = pend.id || null;
+
+  if (blocoPilha) {
+    blocoPilha.hidden = pilha.length <= 1;
+    if (pilha.length > 1) {
+      const cont = document.getElementById('citacoes-pilha-cont');
+      if (cont) cont.textContent = `Citações empilhadas (${pilha.length})`;
+      const listaEl = document.getElementById('citacoes-pilha-lista');
+      if (listaEl) {
+        listaEl.replaceChildren();
+        pilha.forEach((item, idx) => {
+          const wrap = document.createElement('span');
+          wrap.className = 'citacao-chip';
+          const bSel = document.createElement('button');
+          bSel.type = 'button';
+          bSel.className = `botao pequeno citacao-chip-btn${item === pend ? ' ativa' : ''}`;
+          bSel.textContent = rotuloChipCitacao(item, idx);
+          bSel.addEventListener('click', () => {
+            salvarEdicaoCitacaoAtual();
+            idCitacaoAtiva = item.id || null;
+            chaveCitacaoMostrada = '';
+            renderizarCitacao(estadoAtual?.runtime);
+          });
+          wrap.append(bSel);
+          listaEl.append(wrap);
+        });
+      }
+    }
+  }
+
   blocoPrev.hidden = false;
-  const chave = `${pend.url}\n${pend.seletor}\n${pend.html_bytes}\n${pend.texto.length}`;
+  const chave = `${pend.id || ''}\n${pend.url}\n${pend.seletor}\n${pend.html_bytes}\n${pend.texto.length}\n${pend.print_bytes || 0}`;
   const tit = document.getElementById('citacao-titulo');
   if (tit) tit.textContent = pend.titulo || 'Página sem título';
   const end = document.getElementById('citacao-endereco');
@@ -394,6 +466,23 @@ function renderizarCitacao(runtime) {
   if (rot) rot.textContent = `Incluir HTML do trecho (${kb} KB)`;
   const chk = document.getElementById('chk-citacao-html');
   if (chk) chk.disabled = !pend.html;
+
+  const printWrap = document.getElementById('citacao-print-wrap');
+  const printImg = document.getElementById('citacao-print-img');
+  const chkPrint = document.getElementById('chk-citacao-print');
+  const rotPrint = document.getElementById('rotulo-citacao-print');
+  if (printWrap) {
+    const temPrint = Boolean(pend.print_base64);
+    printWrap.hidden = !temPrint;
+    if (temPrint) {
+      if (printImg && printImg.src !== pend.print_base64) printImg.src = pend.print_base64;
+      const pKb = Math.max(1, Math.round((pend.print_bytes || 0) / 1024));
+      if (rotPrint) rotPrint.textContent = `Anexar print recortado (${pKb} KB)`;
+    } else if (printImg) {
+      printImg.removeAttribute('src');
+    }
+  }
+
   const avisoCorte = document.getElementById('citacao-aviso-corte');
   if (avisoCorte) {
     const partes = [];
@@ -402,12 +491,13 @@ function renderizarCitacao(runtime) {
     avisoCorte.hidden = partes.length === 0;
     avisoCorte.textContent = partes.length ? `Trecho grande: ${partes.join(' e ')} foi cortado no limite.` : '';
   }
-  // Só repõe o texto quando a citação muda, para não apagar o que a pessoa está editando.
   if (chave !== chaveCitacaoMostrada) {
     chaveCitacaoMostrada = chave;
+    const ed = (pend.id && edicoesCitacao.get(pend.id)) || null;
     const inp = document.getElementById('inp-citacao-texto');
-    if (inp) inp.value = pend.texto || '';
-    if (chk) chk.checked = Boolean(pend.html);
+    if (inp) inp.value = ed ? ed.texto : pend.texto || '';
+    if (chk) chk.checked = ed ? ed.incluirHtml : Boolean(pend.html);
+    if (chkPrint) chkPrint.checked = ed ? ed.incluirPrint : pend.incluir_print !== false;
   }
 }
 
@@ -796,6 +886,10 @@ function renderizar(estado) {
   }
 
   renderizarCitacao(runtime);
+  if (runtime?.aba_painel_preferida === 'caixa') {
+    selecionarAba('caixa');
+    ponte.enviar({ tipo: 'ORQ_LIMPAR_ABA_PREFERIDA' }).catch(() => {});
+  }
 
   // Ajustes
   const chkDom = document.getElementById('chk-perguntar-dominio');
@@ -1035,51 +1129,126 @@ function vincularEventos() {
       await carregarEstado();
     });
   }
-  document.getElementById('btn-citacao-remover')?.addEventListener('click', async () => {
+  document.getElementById('btn-citar-selecao')?.addEventListener('click', async () => {
+    salvarEdicaoCitacaoAtual();
+    mostrarAvisoCitacao('');
+    const res = await ponte.enviar({ tipo: 'ORQ_CITAR_SELECAO' });
+    if (!res?.ok && res?.erro?.mensagem) mostrarAvisoCitacao(res.erro.mensagem);
+    await carregarEstado();
+  });
+  document.getElementById('btn-citar-print')?.addEventListener('click', async () => {
+    salvarEdicaoCitacaoAtual();
+    mostrarAvisoCitacao('');
+    const res = await ponte.enviar({ tipo: 'ORQ_CITAR_PRINT_ABA' });
+    if (!res?.ok && res?.erro?.mensagem) mostrarAvisoCitacao(res.erro.mensagem);
+    await carregarEstado();
+  });
+  document.getElementById('btn-citacoes-limpar')?.addEventListener('click', async () => {
+    edicoesCitacao.clear();
+    idCitacaoAtiva = null;
     await ponte.enviar({ tipo: 'ORQ_CITAR_DESCARTAR' });
     await carregarEstado();
+  });
+  document.getElementById('inp-citacao-texto')?.addEventListener('input', salvarEdicaoCitacaoAtual);
+  document.getElementById('chk-citacao-html')?.addEventListener('change', salvarEdicaoCitacaoAtual);
+  document.getElementById('chk-citacao-print')?.addEventListener('change', salvarEdicaoCitacaoAtual);
+  document.getElementById('btn-citacao-remover')?.addEventListener('click', async () => {
+    const pilha = pilhaCitacoesRuntime(estadoAtual?.runtime);
+    if (pilha.length > 1 && idCitacaoAtiva) {
+      edicoesCitacao.delete(idCitacaoAtiva);
+      const removerId = idCitacaoAtiva;
+      idCitacaoAtiva = null;
+      await ponte.enviar({ tipo: 'ORQ_CITAR_REMOVER_ITEM', id: removerId });
+    } else {
+      edicoesCitacao.clear();
+      idCitacaoAtiva = null;
+      await ponte.enviar({ tipo: 'ORQ_CITAR_DESCARTAR' });
+    }
+    await carregarEstado();
+  });
+  document.getElementById('btn-abrir-caixa-portal')?.addEventListener('click', async () => {
+    if (!ultimaCaixaUrl) return;
+    await ponte.enviar({ tipo: 'ORQ_ABRIR_URL_CAIXA', url: ultimaCaixaUrl });
   });
 
   // Seletor de funcionário
   document.getElementById('sel-equipe')?.addEventListener('change', atualizarAvatarFuncionario);
 
-  // Enviar para Caixa
-  document.getElementById('form-caixa')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
+  async function dispararEnvioCaixa(modoEnvio) {
+    salvarEdicaoCitacaoAtual();
     const inpPedido = document.getElementById('inp-pedido');
     const pedido = (inpPedido?.value || '').trim();
     const retorno = document.getElementById('retorno-caixa');
+    const btnAbrirCaixa = document.getElementById('btn-abrir-caixa-portal');
+    if (btnAbrirCaixa) btnAbrirCaixa.hidden = true;
+    ultimaCaixaUrl = null;
     if (!pedido) {
       if (retorno) retorno.textContent = 'Escreva um pedido antes de enviar.';
       return;
     }
-    const btn = document.getElementById('btn-enviar-caixa');
-    if (btn) btn.disabled = true;
-    if (retorno) retorno.textContent = 'Enviando para a Caixa...';
-    try {
-      const res = await ponte.enviar({
-        tipo: 'ORQ_ENVIAR_CAIXA',
-        pedido,
-        incluirTexto: Boolean(document.getElementById('chk-texto-aba')?.checked),
-        funcionarioSlug: document.getElementById('sel-equipe')?.value || null,
-        citacao: estadoAtual?.runtime?.citacao_pendente
-          ? {
-              texto: document.getElementById('inp-citacao-texto')?.value ?? '',
-              incluirHtml: Boolean(document.getElementById('chk-citacao-html')?.checked),
-            }
-          : null,
+    const btnEnviar = document.getElementById('btn-enviar-caixa');
+    const btnRasc = document.getElementById('btn-rascunho-caixa');
+    if (btnEnviar) btnEnviar.disabled = true;
+    if (btnRasc) btnRasc.disabled = true;
+    if (retorno) retorno.textContent = modoEnvio === 'rascunho' ? 'Abrindo rascunho na Caixa...' : 'Enviando para a Caixa...';
+    const pilha = pilhaCitacoesRuntime(estadoAtual?.runtime);
+    const temCit = pilha.length > 0;
+    const msg = {
+      tipo: 'ORQ_ENVIAR_CAIXA',
+      pedido,
+      modo: modoEnvio,
+      incluirTexto: Boolean(document.getElementById('chk-texto-aba')?.checked),
+      incluirPrint: Boolean(document.getElementById('chk-print-aba')?.checked),
+      funcionarioSlug: document.getElementById('sel-equipe')?.value || null,
+      citacao: temCit
+        ? {
+            texto: document.getElementById('inp-citacao-texto')?.value ?? '',
+            incluirHtml: Boolean(document.getElementById('chk-citacao-html')?.checked),
+          }
+        : null,
+    };
+    if (temCit && pilha.length > 1) {
+      msg.citacoes = pilha.map((c) => {
+        const ed = (c.id && edicoesCitacao.get(c.id)) || null;
+        return {
+          id: c.id,
+          texto: ed ? ed.texto : c.texto,
+          incluirHtml: ed ? ed.incluirHtml : c.incluir_html !== false,
+          incluirPrint: ed ? ed.incluirPrint : c.incluir_print !== false,
+        };
       });
+    } else if (temCit && pilha[0]?.print_base64) {
+      msg.citacoes = [
+        {
+          id: pilha[0].id,
+          texto: document.getElementById('inp-citacao-texto')?.value ?? '',
+          incluirHtml: Boolean(document.getElementById('chk-citacao-html')?.checked),
+          incluirPrint: Boolean(document.getElementById('chk-citacao-print')?.checked),
+        },
+      ];
+    }
+    try {
+      const res = await ponte.enviar(msg);
       if (!res?.ok) {
         let txt = res?.erro?.mensagem || 'Falha ao enviar para a Caixa.';
-        if (estadoAtual?.runtime?.citacao_pendente) txt += ' A citação continua aqui.';
+        if (temCit) txt += ' A citação continua aqui.';
         if (retorno) retorno.textContent = txt;
         await carregarEstado();
         return;
       }
       if (inpPedido) inpPedido.value = '';
+      edicoesCitacao.clear();
+      idCitacaoAtiva = null;
       if (retorno) {
         let txt;
-        if (res.destino === 'rascunho') {
+        if (res.destino === 'caixa') {
+          const printsTxt = res.anexos_salvos > 0 ? ` · ${res.anexos_salvos} print(s) anexado(s)` : '';
+          txt = `Enviado para a Caixa (pedido #${res.item_id}${printsTxt}).`;
+          if (res.caixa_url) {
+            ultimaCaixaUrl = res.caixa_url;
+            if (btnAbrirCaixa) btnAbrirCaixa.hidden = false;
+          }
+        } else if (res.destino === 'rascunho') {
           txt = res.aba_aberta
             ? 'Rascunho aberto no portal: revise e envie por lá. Nada foi enviado ainda.'
             : `Rascunho criado: abra ${res.rascunho_url} para revisar e enviar (vale 10 minutos).`;
@@ -1093,8 +1262,17 @@ function vincularEventos() {
       }
       if (res.citacao_enviada) await carregarEstado();
     } finally {
-      if (btn) btn.disabled = false;
+      if (btnEnviar) btnEnviar.disabled = false;
+      if (btnRasc) btnRasc.disabled = false;
     }
+  }
+
+  document.getElementById('form-caixa')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    await dispararEnvioCaixa('enviar');
+  });
+  document.getElementById('btn-rascunho-caixa')?.addEventListener('click', async () => {
+    await dispararEnvioCaixa('rascunho');
   });
 
   // Ajustes

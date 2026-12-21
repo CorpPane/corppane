@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.9');
+  assert.equal(rEstado.dados.versao, '0.5.0');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2377,7 +2377,7 @@ test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll tra
         });
       }
       return Promise.resolve(
-        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.9', atualizar: false }), {
+        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.5.0', atualizar: false }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
@@ -2566,4 +2566,151 @@ test('Overlay de aprovação nunca persiste após reinício do SW e purga entrad
     false,
     'tabs.onUpdated não deve reinjetar overlay órfão de aprovação',
   );
+});
+test('v0.5.0: pilha de citações (elemento + seleção + link + print), envio direto à Caixa com imagens, menu de contexto e atalho', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const chromeApi = criarMockChrome();
+  const aberturasPainel = [];
+  const menusCriados = [];
+  let onMenuClick = null;
+  let onCommand = null;
+
+  chromeApi.sidePanel = {
+    setPanelBehavior: async () => {},
+    open: async (opts) => { aberturasPainel.push(opts); },
+  };
+  chromeApi.contextMenus = {
+    removeAll: (cb) => { menusCriados.length = 0; cb?.(); },
+    create: (item) => { menusCriados.push(item); },
+    onClicked: { addListener: (fn) => { onMenuClick = fn; } },
+  };
+  chromeApi.commands = {
+    onCommand: { addListener: (fn) => { onCommand = fn; } },
+  };
+  chromeApi.tabs.captureVisibleTab = async () => `data:image/png;base64,${PNG_1X1_B64}`;
+  const execOrig = chromeApi.scripting.executeScript;
+  chromeApi.scripting.executeScript = async (opts) => {
+    const fnStr = String(opts?.func || '');
+    if (fnStr.includes('getSelection')) {
+      return [{
+        result: {
+          texto: 'Preço promocional R$ 199,90 à vista',
+          seletor: 'section.oferta > p.preco',
+          tag: 'p',
+          rect: { x: 10, y: 20, width: 120, height: 32, dpr: 1, vw: 1280, vh: 720 },
+        },
+      }];
+    }
+    return execOrig(opts);
+  };
+
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, autoPoll: false });
+  ctrl.registrarOuvintesChrome();
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'ChromeCitarV5' });
+
+  // 1) Menu de contexto registrado com 4 itens
+  assert.equal(menusCriados.length, 4, 'deve registrar 4 itens no menu de contexto');
+  assert.deepEqual(
+    menusCriados.map((m) => m.id),
+    ['corppane_citar_selecao', 'corppane_citar_elemento', 'corppane_citar_link', 'corppane_citar_imagem'],
+  );
+
+  // 2) Clique direito em seleção abre o Side Panel sincronamente e empilha citação com print
+  const abaAtiva = { id: 1, windowId: 7, url: 'https://loja.exemplo.org/produto/1', title: 'Loja Exemplo', active: true };
+  onMenuClick({ menuItemId: 'corppane_citar_selecao', selectionText: 'Fallback' }, abaAtiva);
+  assert.equal(aberturasPainel.length, 1, 'sidePanel.open deve ser chamado no tick síncrono do clique');
+  assert.equal(aberturasPainel[0].windowId, 7);
+  await new Promise((r) => setTimeout(r, 40));
+
+  let st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(st.aba_painel_preferida, 'caixa');
+  assert.equal(st.citacoes_pendentes.length, 1);
+  assert.equal(st.citacoes_pendentes[0].tipo, 'selecao');
+  assert.ok(st.citacoes_pendentes[0].texto.includes('199,90'));
+  assert.ok(st.citacoes_pendentes[0].print_base64, 'citação de seleção deve capturar print');
+
+  // 3) Clique direito em link empilha segunda citação
+  onMenuClick({ menuItemId: 'corppane_citar_link', linkUrl: 'https://loja.exemplo.org/checkout', selectionText: 'Finalizar compra' }, abaAtiva);
+  await new Promise((r) => setTimeout(r, 40));
+  st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(st.citacoes_pendentes.length, 2);
+  assert.equal(st.citacoes_pendentes[1].tipo, 'link');
+  assert.ok(st.citacoes_pendentes[1].texto.includes('https://loja.exemplo.org/checkout'));
+
+  // 4) Print completo da aba pelo painel empilha terceira citação
+  const rPrint = await ctrl.tratarMensagem({ tipo: 'ORQ_CITAR_PRINT_ABA' }, SENDER_PAINEL);
+  assert.equal(rPrint.ok, true);
+  st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(st.citacoes_pendentes.length, 3);
+  assert.equal(st.citacoes_pendentes[2].tipo, 'pagina');
+  assert.ok(st.citacoes_pendentes[2].print_base64);
+
+  // 5) Editar item e remover item da pilha
+  const idLink = st.citacoes_pendentes[1].id;
+  const rRm = await ctrl.tratarMensagem({ tipo: 'ORQ_CITAR_REMOVER_ITEM', id: idLink }, SENDER_PAINEL);
+  assert.equal(rRm.ok, true);
+  st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(st.citacoes_pendentes.length, 2);
+
+  // 6) Envio direto para a Caixa (modo: 'enviar') leva imagens[] + todas citações empilhadas + funcionario_slug
+  srv.estado.respostaCaixa = {
+    status: 200,
+    corpo: {
+      ok: true,
+      destino: 'caixa',
+      item_id: 987,
+      area: 'principal',
+      estado: 'aberto',
+      conversa_id: null,
+      anexos_salvos: 2,
+      print_incluido: true,
+      caixa_url: 'https://portal.exemplo.invalid/caixa',
+    },
+  };
+  const rEnv = await ctrl.tratarMensagem(
+    {
+      tipo: 'ORQ_ENVIAR_CAIXA',
+      modo: 'enviar',
+      pedido: 'Ajustar esse preço no anúncio',
+      funcionarioSlug: 'frontend',
+      incluirTexto: false,
+      incluirPrint: true,
+      citacao: { texto: 'nao deve sobrescrever', incluirHtml: true },
+      citacoes: st.citacoes_pendentes.map((c, idx) => ({ id: c.id, texto: idx === 0 ? `${c.texto} [editado]` : c.texto, incluirHtml: true, incluirPrint: idx === 0 })),
+    },
+    SENDER_PAINEL,
+  );
+  assert.equal(rEnv.ok, true, JSON.stringify(rEnv));
+  assert.equal(rEnv.destino, 'caixa');
+  assert.equal(rEnv.item_id, 987);
+  assert.equal(rEnv.anexos_salvos, 2);
+  assert.equal(rEnv.print_incluido, true);
+  assert.equal(rEnv.caixa_url, 'https://portal.exemplo.invalid/caixa');
+
+  const enviado = srv.estado.caixasRecebidas.at(-1);
+  assert.equal(enviado.modo, 'enviar');
+  assert.equal(enviado.funcionario_slug, 'frontend');
+  assert.equal(enviado.pedido, 'Ajustar esse preço no anúncio');
+  assert.ok(enviado.selecao.includes('199,90'), 'selecao deve conter o texto da citação empilhada');
+  assert.equal(Array.isArray(enviado.imagens), true);
+  assert.equal(enviado.imagens.length, 1, 'deve anexar só o print com incluirPrint=true (sem clobber de citacao)');
+  assert.ok(enviado.selecao.includes('[editado]'), 'edição do item 0 preservada');
+  assert.ok(!enviado.selecao.includes('nao deve sobrescrever'), 'citacao fallback não sobrescreve overridesCitacoes');
+  assert.ok(enviado.imagens.every((im) => typeof im.base64 === 'string' && im.base64.includes(PNG_1X1_B64) && im.nome.endsWith('.png')));
+
+  // Pilha limpa após envio
+  st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(st.citacoes_pendentes.length, 0);
+  assert.equal(st.citacao_pendente, null);
+
+  // 7) Atalho Alt+Shift+C abre painel na Caixa e inicia modo de seleção de elemento
+  const aberturasAntes = aberturasPainel.length;
+  onCommand('citar-elemento', abaAtiva);
+  assert.equal(aberturasPainel.length, aberturasAntes + 1);
+  await new Promise((r) => setTimeout(r, 40));
+  st = await ctrl.armazenamento.lerEstadoSessao();
+  assert.ok(st.citacao_selecionando && st.citacao_selecionando.tab_id === 1, JSON.stringify(st.citacao_selecionando));
+  assert.equal(st.aba_painel_preferida, 'caixa');
 });

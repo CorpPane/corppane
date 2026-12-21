@@ -89,8 +89,10 @@ export const ESTADO_SESSAO_PADRAO = Object.freeze({
   aprovacoes_pendentes: [],
   historico: [], // últimos 20 eventos resumidos (sem segredos)
   citacao_selecionando: null, // { tab_id, nonce, inicio } | null
-  citacao_pendente: null, // citação normalizada esperando o envio, com tab_id | null
+  citacao_pendente: null, // última citação normalizada esperando o envio, com tab_id | null
+  citacoes_pendentes: [], // pilha de até 6 citações (elementos, trechos, links, imagens, prints)
   aviso_citacao: '',
+  aba_painel_preferida: null, // 'caixa' quando disparado por botão direito ou atalho
 });
 
 function limparLista(lista, normalizador) {
@@ -379,6 +381,8 @@ export function criarArmazenamento(storageApi) {
         aprovacoes_pendentes: [],
         citacao_selecionando: null,
         citacao_pendente: null,
+        citacoes_pendentes: [],
+        aba_painel_preferida: null,
         aviso_citacao: '',
       });
       return { cfg, runtime };
@@ -393,6 +397,9 @@ export function criarArmazenamento(storageApi) {
           ? bruto.aprovacoes_pendentes
           : [],
         historico: Array.isArray(bruto.historico) ? bruto.historico : [],
+        citacoes_pendentes: Array.isArray(bruto.citacoes_pendentes)
+          ? bruto.citacoes_pendentes
+          : [],
       };
     },
 

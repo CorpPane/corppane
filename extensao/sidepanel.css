@@ -899,6 +899,83 @@ button, input, select, textarea {
   overflow-wrap: anywhere;
 }
 
+.citacao-atalhos {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.citacoes-pilha {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+}
+
+.citacoes-pilha-cabeca {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.citacoes-pilha-lista {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.citacao-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.citacao-chip-btn {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.citacao-chip-btn.ativa {
+  border-color: var(--marca);
+  background: var(--realce);
+}
+
+.citacao-print-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.citacao-print-img {
+  display: block;
+  width: 100%;
+  max-height: 160px;
+  object-fit: contain;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+}
+
+.caixa-botoes-envio {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.retorno-caixa-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
 /* Ajustes: listas de domínios */
 .linha-adicionar {
   display: grid;

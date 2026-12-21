@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "CorpPane Chrome",
   "short_name": "CorpPane",
-  "version": "0.4.9",
+  "version": "0.5.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA31Q+mSfIEAGmHgx/kW3U5iKYhEg+RVB7t34maMTo0Rd12Ps4mJiBf2ZIV+ywWSdcjEp8OxB+jdsd03uDaQus0FZZ6HL3vSU338mZSsHipo8OK114GE1irPwRGjucYaRRb14e4QLZhuw74+2YGOugm8P5Db1fdR9NjsKW3I66BLdCpXJjI7HG8shHQ0nd0AKfvmnOhaUoiYPrZ3qrFMjtDiv2+avYcNRNaODQRUHXCEUjSiLLU3ppwpW2WHOTpRuCa7NRAnPU4FYZLl/nDVDT0eprWGUlniENOMyXPz2RURbSURJcnKvP3v49fI9tFlgvqWHv9z6WomrrIV3EeFTHjQIDAQAB",
   "description": "Conecta abas do Chrome ao CorpPane com painel lateral, grupo roxo isolado, controle humano imediato e integração Meta Muse AI.",
   "minimum_chrome_version": "116",
@@ -28,15 +28,25 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://muse.ai/*"],
-      "js": ["content-muse-main.js"],
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "content-muse-main.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["https://muse.ai/*"],
-      "js": ["content-muse.js"],
-      "css": ["content-muse.css"],
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "content-muse.js"
+      ],
+      "css": [
+        "content-muse.css"
+      ],
       "run_at": "document_idle",
       "world": "ISOLATED"
     }
@@ -51,7 +61,8 @@
     "cookies",
     "downloads",
     "alarms",
-    "activeTab"
+    "activeTab",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://*/*",
@@ -59,5 +70,14 @@
   ],
   "content_security_policy": {
     "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src https: http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  },
+  "commands": {
+    "citar-elemento": {
+      "suggested_key": {
+        "default": "Alt+Shift+C",
+        "mac": "Alt+Shift+C"
+      },
+      "description": "Selecionar elemento da página para citar na Caixa do CorpPane"
+    }
   }
 }

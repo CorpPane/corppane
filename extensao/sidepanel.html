@@ -326,6 +326,11 @@
 
         <div class="bloco-citacao">
           <button id="btn-citar" class="botao largura-total" type="button">Citar trecho da página</button>
+          <div id="citacao-atalhos" class="citacao-atalhos">
+            <button id="btn-citar-selecao" class="botao pequeno" type="button">Citar seleção</button>
+            <button id="btn-citar-print" class="botao pequeno" type="button">Print da aba</button>
+          </div>
+          <p class="apoio">Dica: use botão direito na página ou Alt+Shift+C para citar elemento/trecho.</p>
           <div id="citacao-selecionando" class="cartao-citacao" role="region" aria-label="Seleção de trecho em andamento" hidden>
             <div class="texto-forte">Selecionando na página…</div>
             <p class="apoio">Passe o mouse sobre o trecho e clique nele. Na página: ↑ e ↓ mudam o elemento, Enter cita, Esc cancela.</p>
@@ -336,6 +341,13 @@
               <button id="btn-citar-cancelar" class="botao pequeno perigo" type="button">Cancelar</button>
             </div>
           </div>
+          <div id="citacoes-pilha" class="citacoes-pilha" hidden>
+            <div class="citacoes-pilha-cabeca">
+              <span id="citacoes-pilha-cont" class="texto-forte">Citações (0)</span>
+              <button id="btn-citacoes-limpar" class="botao pequeno perigo" type="button">Limpar todas</button>
+            </div>
+            <div id="citacoes-pilha-lista" class="citacoes-pilha-lista"></div>
+          </div>
           <div id="citacao-previa" class="cartao-citacao" role="region" aria-label="Prévia da citação" hidden>
             <div class="citacao-cabeca">
               <div class="citacao-meta">
@@ -345,6 +357,13 @@
               <button id="btn-citacao-remover" class="botao pequeno perigo" type="button">Remover citação</button>
             </div>
             <div id="citacao-seletor" class="apoio mono citacao-seletor"></div>
+            <div id="citacao-print-wrap" class="citacao-print-wrap" hidden>
+              <img id="citacao-print-img" class="citacao-print-img" alt="Prévia do print capturado">
+              <label class="check-linha">
+                <input id="chk-citacao-print" type="checkbox" checked>
+                <span id="rotulo-citacao-print">Anexar print recortado</span>
+              </label>
+            </div>
             <label class="campo-rotulo">
               <span>Texto citado (pode editar)</span>
               <textarea id="inp-citacao-texto" class="campo area-texto" rows="4" maxlength="3000"></textarea>
@@ -390,15 +409,27 @@
               <input id="chk-texto-aba" type="checkbox" checked>
               <span>Incluir texto e seleção da aba</span>
             </label>
+            <label class="check-linha">
+              <input id="chk-print-aba" type="checkbox">
+              <span>Anexar print da aba (no envio direto)</span>
+            </label>
           </div>
           <p id="nota-rascunho" class="apoio">
-            O pedido abre como rascunho no portal: você revisa e envia por lá. O print da aba não vai junto.
+            Envio direto cria o pedido na Caixa com os prints anexados e aciona o roteador ou destinatário escolhido.
           </p>
 
-          <button id="btn-enviar-caixa" class="botao primario largura-total" type="submit">
-            Enviar para Caixa
-          </button>
-          <div id="retorno-caixa" class="apoio" role="status" aria-live="polite"></div>
+          <div class="caixa-botoes-envio">
+            <button id="btn-enviar-caixa" class="botao primario largura-total" type="submit">
+              Enviar para Caixa
+            </button>
+            <button id="btn-rascunho-caixa" class="botao largura-total" type="button">
+              Abrir como rascunho na Caixa
+            </button>
+          </div>
+          <div id="retorno-caixa-wrap" class="retorno-caixa-wrap">
+            <div id="retorno-caixa" class="apoio" role="status" aria-live="polite"></div>
+            <button id="btn-abrir-caixa-portal" class="botao pequeno" type="button" hidden>Abrir Caixa</button>
+          </div>
         </form>
       </section>
 

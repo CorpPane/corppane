@@ -73,7 +73,7 @@ async function iniciarServidorEstatico() {
 function criarEstadoInicialMock({ conectado, tema }) {
   return {
     ok: true,
-    versao: '0.4.9',
+    versao: '0.5.0',
     cfg: {
       url_base: conectado ? 'https://orquestrador.exemplo.com' : '',
       conectado,
