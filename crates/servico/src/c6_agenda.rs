@@ -114,6 +114,8 @@
 //! | DELETE | `/api/v1/agenda/scripts/{id}` | login | administrador + tipo_ator == pessoa + aparelho admin + Nível 3 (CM-27) (POST de proposta por membro/servico cria só pendente_n3), Idempoten… | Gerencia scripts argv ou shell (sempre exige aprovação Nível 3 + selo HMAC antes de rodar). 201/200, 400, 403, 409. | C6:179 |
 //! | POST | `/api/v1/agenda/scripts/{id}/aprovar` | login | administrador + tipo_ator == pessoa + aparelho admin + Nível 3 (CM-27), Idempotency-Key | Valida hash_exec_sha256 exibido no resumo canônico do desafio Nível 3 e grava aprov_selo_hmac. 200, 403, 409. | C6:180 |
 //! | POST | `/api/v1/agenda/scripts/{id}/rodar` | login | C6-04 (administrador ou dono com permissão; verifica aprov_selo_hmac), Idempotency-Key | Dispara script no executor sob cerca A6. 202 { ok, execucao_id }, 403, 409. | C6:181 |
+//! | POST | `/api/v1/agenda/scripts/{id}/pausar` | login | administrador, X-Nucleo-Acao, etag_base (If-Match ou ?etag_base=), sem Nível 3 | Pausa o script (ligada = 0; suspensa_por manual se não havia outro motivo) e o espelho `rotinas_so` quando houver. 200, 403, 404, 409, 428. | |
+//! | POST | `/api/v1/agenda/scripts/{id}/ligar` | login | administrador, X-Nucleo-Acao, etag_base, sem Nível 3 | Regra do R2: religa script parado à mão ou pelo freio; zera falhas_seguidas, grava o marco 77 e liga o espelho quando houver. 200, 403, 404, 409 (etag ou agenda.item_suspenso), 428. | |
 //! | GET | `/api/v1/agenda/scripts/{id}/logs` | login | C6-04 (dono ou administrador) | Devolve stdout_stderr_redigido (≤ 256 KiB), codigo_saida, duracao_ms, truncado, sinais_texto (M-73). | C6:182 |
 //! | GET | `/api/v1/agenda/app-timers` | login | C6-04 (rodar exige administrador + tipo_ator == pessoa) | Lista timers sincronizados de manifestos de apps (APP-24, máx. 10 ativos/app; projeção em GET /api/v1/apps/{slug}/tarefas no CADERNO-4 v1.1) e disparo manual sob cerca A6. | C6:184 |
 //! | GET | `/api/v1/agenda/bastidores` | login | administrador + tipo_ator == pessoa (membro/so_apps → 403) | Retrato somente leitura dos timers do sistema e apps (AUT-15, cache 30 s, zero segredos). | C6:187 |
@@ -212,6 +214,8 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/agenda/scripts/{id}"),
     ("POST", "/api/v1/agenda/scripts/{id}/aprovar"),
     ("POST", "/api/v1/agenda/scripts/{id}/rodar"),
+    ("POST", "/api/v1/agenda/scripts/{id}/pausar"),
+    ("POST", "/api/v1/agenda/scripts/{id}/ligar"),
     ("GET", "/api/v1/agenda/scripts/{id}/logs"),
     ("GET", "/api/v1/agenda/app-timers"),
     ("GET", "/api/v1/agenda/bastidores"),
@@ -289,6 +293,9 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/agenda/scripts/{id}/aprovar", post(aprovar_script))
         // A6: dispara script via executor A6 quando `agendador_ligado = true` (501 quando desligado).
         .route("/api/v1/agenda/scripts/{id}/rodar", post(rodar_script))
+        // Pausar/ligar script do motor novo (administrador, `etag_base`, sem Nível 3; zera freio R2).
+        .route("/api/v1/agenda/scripts/{id}/pausar", post(pausar_script))
+        .route("/api/v1/agenda/scripts/{id}/ligar", post(ligar_script))
         .route("/api/v1/agenda/scripts/{id}/logs", get(logs_script))
         .route("/api/v1/agenda/app-timers", get(listar_app_timers))
         // Sem fonte dos timers da máquina (systemd/cron) no `servico`: pedido à Z.
@@ -1900,6 +1907,46 @@ async fn ligar_rotina(
     headers: HeaderMap,
 ) -> Res {
     pausar_ou_ligar_rotina(&srv, &ident, &id, &q, &headers, true).await
+}
+
+async fn pausar_ou_ligar_script(
+    srv: &Srv,
+    ident: &Identidade,
+    id: &str,
+    q: &HashMap<String, String>,
+    headers: HeaderMap,
+    ligar: bool,
+) -> Res {
+    exigir_mutacao(&headers)?;
+    let (ator, nucleo) = exigir_humano(srv, ident)?;
+    exigir_nao_so_apps(nucleo, &ator).await?;
+    let id = id_c6(id)?;
+    let etag = etag_do_pedido(&headers, q)?;
+    let item = script_do_item(nucleo, &ator, id).await?;
+    conferir_etag(&item, &etag)?;
+    let corpo =
+        pausar_ou_ligar_item_c6(nucleo, &item, &etag, ligar, &ator.pessoa, "agenda").await?;
+    Ok(resposta(StatusCode::OK, corpo))
+}
+
+async fn pausar_script(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Res {
+    pausar_ou_ligar_script(&srv, &ident, &id, &q, headers, false).await
+}
+
+async fn ligar_script(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Res {
+    pausar_ou_ligar_script(&srv, &ident, &id, &q, headers, true).await
 }
 
 /// Script de um item, para administrador (as rotas de script são só de administrador).

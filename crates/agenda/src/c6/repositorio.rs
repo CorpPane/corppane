@@ -8976,10 +8976,18 @@ impl RepositorioC6 {
             .map_err(mapear_erro_sqlx)?;
 
             // Calcula `falhas_seguidas`, backoff one-shot (`30 s -> 120 s -> 600 s`) e disjuntor (`C6-08.3`).
-            let eh_falha = matches!(
-                req.estado,
-                EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
-            );
+            // C6-26.1: em executor de dúvida (`evento:duvida.respondida.*`), saída 75
+            // (`CODIGO_SAIDA_NAO_AGIU`) é recusa segura sem efeito colateral (ex.: rascunho mudou
+            // ou sumiu no destino), não falha técnica — mantém `falhou/75` no histórico para o
+            // despacho reabrir a dúvida, sem somar em `falhas_seguidas` nem abrir o freio.
+            let recusa_limpa_duvida = item.cron_expr.starts_with("evento:duvida.respondida.")
+                && req.estado == EstadoExecucaoC6::Falhou
+                && req.codigo_saida == Some(crate::c6::execucao::CODIGO_SAIDA_PULADA_ANTERIOR);
+            let eh_falha = !recusa_limpa_duvida
+                && matches!(
+                    req.estado,
+                    EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
+                );
             // R2: o despacho `ok` de rotina de agente não prova que a rotina deu certo: quem
             // zera (ou soma) as falhas é o fim do turno do agente
             // (`julgar_turno_da_execucao_a6`).

@@ -1299,3 +1299,296 @@ async fn r2_6016_item_expirado_15min_conta_no_disjuntor_e_desliga_rotina() {
     assert_eq!(avisos_do_freio(&amb, &item.id).await.len(), 1);
     assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_exit_75_executor_duvida_nao_abre_freio_e_script_religa_por_rota() {
+    use std::collections::BTreeMap;
+    use nucleo_agenda::c6::execucao::{ChaveDisparo, EstadoExecucaoC6, OrigemDisparoC6};
+    use nucleo_agenda::c6::redacao::RedatorSegredos;
+    use nucleo_agenda::c6::repositorio::{
+        DesfechoExecucaoA6, NovoScriptC6, RequisicaoDisparoA6, ResultadoDisparoA6,
+    };
+    use nucleo_agenda::c6::execucao::ModoExecScript;
+
+    let amb = subir_a6().await;
+    let t = agora_s();
+    let item = amb
+        .nucleo
+        .c6
+        .criar_ou_atualizar_item(&NovoItemAgendaC6 {
+            id: None,
+            tipo: FonteAgenda::Script,
+            pessoa: "adm".to_owned(),
+            area_id: Some("trabalho".to_owned()),
+            slug: "r2-executor-duvida-exit75".to_owned(),
+            nome: "Executor resposta suporte".to_owned(),
+            descricao: "Testa exit 75 sem abrir freio e religar via /agenda/scripts/{id}/ligar"
+                .to_owned(),
+            rotina_so_id: None,
+            agendado_id: None,
+            app_slug: None,
+            no_id: None,
+            dono_motor: DonoMotor::Novo,
+            ligada: true,
+            quando: QuandoAgenda::Evento {
+                nome_evento: "duvida.respondida.suporte-nota-plantao".to_owned(),
+            },
+            fuso: "UTC".to_owned(),
+            politica_misfire: PoliticaMisfire::Pular,
+            tolerancia_misfire_s: 3600,
+            concorrencia: PoliticaConcorrencia::PularSeRodando,
+            teto_min: Some(5),
+            politica_aviso: PoliticaAviso::QuandoPrecisar,
+            autoridade: AutoridadeAgenda::Rotina,
+            de_agente: false,
+            arquivo_md_rel: None,
+            arquivo_md_sha256: None,
+            proxima_em: None,
+            agora_s: t,
+        })
+        .await
+        .expect("criar script de evento");
+
+    use nucleo_equipe::c3::autenticacao_2fa::PedidoConfirmarDesafio;
+    use nucleo_equipe::c3::middleware_e_ip::{EstadoContaAuth, MetodoConfirmacao};
+    use nucleo_equipe::c3::repositorio::NovoDesafioConfirmacaoDb;
+    use nucleo_equipe::c3::{
+        EscopoAcesso, EstadoConta, PapelContaS4, TipoAtor as TipoAtorC3, TipoDesafioConfirmacao,
+    };
+
+    let red = RedatorSegredos::novo();
+    let prop = amb
+        .nucleo
+        .c6
+        .salvar_proposta_script(
+            &NovoScriptC6 {
+                item_id: item.id.clone(),
+                modo_exec: ModoExecScript::Shell,
+                executavel: String::new(),
+                args: Vec::new(),
+                comando_shell: "true".to_owned(),
+                cwd_rel: String::new(),
+                env_nao_secreto: BTreeMap::new(),
+                chaves_refs: Vec::new(),
+                codigo_vazia: None,
+            },
+            t,
+        )
+        .await
+        .expect("salvar proposta script");
+    let des_id = servico::util::sha256_hex(b"r2-exit75-n3");
+    let alvo = json!({
+        "item_id": item.id,
+        "hash_exec_sha256": prop.hash_exec_sha256,
+    });
+    let resumo = servico::agentes_contas::json_canonico(&json!({
+        "acao": "agenda.script.aprovar",
+        "alvo": alvo,
+    }));
+    amb.nucleo
+        .c3
+        .criar_desafio_confirmacao(&NovoDesafioConfirmacaoDb {
+            id_opaco: &des_id,
+            tipo: TipoDesafioConfirmacao::AdminNivel3,
+            pessoa_titular: "adm",
+            acao_codigo: "agenda.script.aprovar",
+            resumo_canonico_json: &resumo,
+            ttl_s: 120,
+            agora_s: t,
+        })
+        .await
+        .expect("criar desafio n3");
+    let conta = EstadoContaAuth {
+        pessoa: "adm".to_owned(),
+        tipo_ator: TipoAtorC3::Pessoa,
+        papel: PapelContaS4::Administrador,
+        escopo_acesso: EscopoAcesso::Completo,
+        estado: EstadoConta::Ativa,
+        versao_seguranca: 1,
+        epoca_seguranca_global: 0,
+        epoca_aparelhos: 0,
+        totp_ativo: false,
+        tem_passkey: true,
+    };
+    let d = amb
+        .nucleo
+        .c3
+        .confirmar_e_consumir_desafio_confirmacao(
+            &des_id,
+            &PedidoConfirmarDesafio {
+                tipo_exigido: TipoDesafioConfirmacao::AdminNivel3,
+                conta: &conta,
+                eh_cookie_web: true,
+                escopo_aparelho: None,
+                acao_codigo_esperado: "agenda.script.aprovar",
+                resumo_canonico_esperado: &resumo,
+                metodo: MetodoConfirmacao::Passkey { uv: true, up: true },
+                em_primeiro_plano: true,
+                agora_s: t,
+            },
+        )
+        .await
+        .expect("confirmar desafio n3");
+    amb.nucleo
+        .c6
+        .aprovar_script_nivel3_com_prova(
+            &item.id,
+            "adm",
+            &des_id,
+            &d.acao_hash_sha256,
+            &prop.hash_exec_sha256,
+            &amb.nucleo.chave_aprovacao,
+            t,
+            &red,
+        )
+        .await
+        .expect("aprovar script n3");
+
+    // 1. 6 recusas limpas (exit 75) em executor de dúvida não podem somar falhas nem abrir freio.
+    for i in 1..=6_i64 {
+        let chave = ChaveDisparo::evento("duvida", &format!("d-{i}")).unwrap();
+        let ResultadoDisparoA6::Adquirido(disp) = amb
+            .nucleo
+            .c6
+            .adquirir_disparo_a6(
+                &RequisicaoDisparoA6 {
+                    item_id: &item.id,
+                    detentor_id: "teste-a6",
+                    chave_disparo: &chave,
+                    origem_disparo: OrigemDisparoC6::Evento,
+                    juntados: 1,
+                    sessao_id: None,
+                    agora_s: t + i,
+                    lease_ttl_s: 60,
+                    limpar_enfileirado: false,
+                    chave_aprovacao: Some(&amb.nucleo.chave_aprovacao),
+                },
+                &red,
+            )
+            .await
+            .expect("adquirir 75")
+        else {
+            panic!("esperava adquirido no passo 75 #{i}");
+        };
+        let conc = amb
+            .nucleo
+            .c6
+            .concluir_execucao_a6(
+                &DesfechoExecucaoA6 {
+                    execucao_id: &disp.execucao_id,
+                    item_id: &item.id,
+                    fencing_token: disp.fencing_token,
+                    estado: EstadoExecucaoC6::Falhou,
+                    codigo_saida: Some(75),
+                    resumo_bruto: "O rascunho mudou; não mandei.",
+                    aviso_emitido: false,
+                    fim_em: t + i + 1,
+                    duracao_ms: 100,
+                    proxima_em_normal: None,
+                    periodicidade_min: None,
+                    eh_oneshot_transitorio: false,
+                    disjuntor_max_falhas: Some(5),
+                },
+                &red,
+            )
+            .await
+            .expect("concluir 75");
+        assert!(!conc.disjuntor_aberto, "exit 75 não deve abrir disjuntor");
+        assert_eq!(conc.falhas_seguidas, 0);
+    }
+    assert_eq!(estado_item(&amb, &item.id).await, (1, String::new(), 0));
+
+    // 2. 5 falhas técnicas reais (exit 1) continuam abrindo o freio.
+    for i in 1..=5_i64 {
+        let chave = ChaveDisparo::evento("duvida", &format!("err-{i}")).unwrap();
+        let ResultadoDisparoA6::Adquirido(disp) = amb
+            .nucleo
+            .c6
+            .adquirir_disparo_a6(
+                &RequisicaoDisparoA6 {
+                    item_id: &item.id,
+                    detentor_id: "teste-a6",
+                    chave_disparo: &chave,
+                    origem_disparo: OrigemDisparoC6::Evento,
+                    juntados: 1,
+                    sessao_id: None,
+                    agora_s: t + 20 + i,
+                    lease_ttl_s: 60,
+                    limpar_enfileirado: false,
+                    chave_aprovacao: Some(&amb.nucleo.chave_aprovacao),
+                },
+                &red,
+            )
+            .await
+            .expect("adquirir err")
+        else {
+            panic!("esperava adquirido no passo err #{i}");
+        };
+        let conc = amb
+            .nucleo
+            .c6
+            .concluir_execucao_a6(
+                &DesfechoExecucaoA6 {
+                    execucao_id: &disp.execucao_id,
+                    item_id: &item.id,
+                    fencing_token: disp.fencing_token,
+                    estado: EstadoExecucaoC6::Falhou,
+                    codigo_saida: Some(1),
+                    resumo_bruto: "erro real",
+                    aviso_emitido: false,
+                    fim_em: t + 20 + i + 1,
+                    duracao_ms: 100,
+                    proxima_em_normal: None,
+                    periodicidade_min: None,
+                    eh_oneshot_transitorio: false,
+                    disjuntor_max_falhas: Some(5),
+                },
+                &red,
+            )
+            .await
+            .expect("concluir err");
+        assert_eq!(conc.disjuntor_aberto, i == 5);
+    }
+    assert_eq!(estado_item(&amb, &item.id).await, (0, "manual".to_owned(), 5));
+
+    // 3. POST /api/v1/agenda/scripts/{id}/ligar religa o script e zera falhas_seguidas;
+    //    usuário não-admin recebe 403.
+    let atual = amb.nucleo.c6.obter_item(&item.id).await.unwrap().unwrap();
+    let r_bob = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/scripts/{}/ligar?etag_base={}", item.id, atual.etag),
+        &[bearer(TOK_BOB), origem(), acao()],
+        None,
+    )
+    .await;
+    assert_eq!(r_bob.status, 403);
+
+    let r_ok = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/scripts/{}/ligar?etag_base={}", item.id, atual.etag),
+        &[bearer(TOK_ADM), origem(), acao()],
+        None,
+    )
+    .await;
+    let corpo = r_ok.json();
+    assert_eq!(r_ok.status, 200, "ligar script: {corpo}");
+    assert_eq!(corpo["ligada"], true);
+    assert_eq!(corpo["falhas_seguidas"], 0);
+    assert_eq!(estado_item(&amb, &item.id).await, (1, String::new(), 0));
+
+    let novo_etag = corpo["etag"].as_str().unwrap().to_owned();
+    let r_pausa = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/scripts/{}/pausar?etag_base={}", item.id, novo_etag),
+        &[bearer(TOK_ADM), origem(), acao()],
+        None,
+    )
+    .await;
+    let corpo_p = r_pausa.json();
+    assert_eq!(r_pausa.status, 200, "pausar script: {corpo_p}");
+    assert_eq!(corpo_p["ligada"], false);
+    assert_eq!(estado_item(&amb, &item.id).await, (0, "manual".to_owned(), 0));
+}

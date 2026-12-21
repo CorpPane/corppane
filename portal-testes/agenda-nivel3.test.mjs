@@ -393,17 +393,19 @@ class MundoAgendaC6 {
       return { status: 200, json: { ok: true, id: item.id, script: structuredClone(item.script) } };
     }
 
-    // POST /api/v1/agenda/rotinas/{id}/pausar|ligar: sem N3, etag por ?etag_base.
-    const mPausar = /^\/api\/v1\/agenda\/rotinas\/([^/]+)\/(pausar|ligar)$/.exec(caminho);
+    // POST /api/v1/agenda/{rotinas,scripts}/{id}/pausar|ligar: sem N3, etag por ?etag_base.
+    const mPausar = /^\/api\/v1\/agenda\/(rotinas|scripts)\/([^/]+)\/(pausar|ligar)$/.exec(caminho);
     if (metodo === 'POST' && mPausar) {
       const errCab = this._exigirCabecalhosMutacao(cab);
       if (errCab) return errCab;
-      const item = this.rotinas.find((x) => x.id === decodeURIComponent(mPausar[1]));
+      const lista = mPausar[1] === 'scripts' ? this.scripts : this.rotinas;
+      const item = lista.find((x) => x.id === decodeURIComponent(mPausar[2]));
+      const acaoPausar = mPausar[3];
       if (!item) return erroS44(404, 'agenda.item_nao_encontrado', 'Item não encontrado.');
       if (busca.get('etag_base') !== item.etag) {
         return erroS44(409, 'agenda.etag_divergente', 'O item mudou.');
       }
-      item.ligada = mPausar[2] === 'ligar';
+      item.ligada = acaoPausar === 'ligar';
       item.etag = `${item.etag}+`;
       return { status: 200, json: { ok: true, id: item.id, slug: item.slug, ligada: item.ligada, suspensa_por: '', falhas_seguidas: 0, proxima_em: null, etag: item.etag, muda: true } };
     }
@@ -1280,7 +1282,17 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     await assentar();
 
     const card = () => raiz.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]');
-    assert.equal(raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"] [data-acao="c6-pausar"]'), null, 'script não tem Pausar');
+    const cardScr = () => raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"]');
+    assert.ok(cardScr().querySelector('[data-acao="c6-pausar"]'), 'script tem Pausar para administrador');
+    clicar(cardScr().querySelector('[data-acao="c6-pausar"]'));
+    await assentar();
+    const postScr = mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/scripts/script-so-actions-cota/pausar');
+    assert.ok(postScr, 'chamou POST /agenda/scripts/.../pausar');
+    assert.ok(cardScr().querySelector('[data-acao="c6-ligar"]'), 'depois de pausar script, o botão vira Ligar');
+    clicar(cardScr().querySelector('[data-acao="c6-ligar"]'));
+    await assentar();
+    assert.ok(mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/scripts/script-so-actions-cota/ligar'), 'chamou POST /agenda/scripts/.../ligar');
+    assert.ok(cardScr().querySelector('[data-acao="c6-pausar"]'));
     clicar(card().querySelector('[data-acao="c6-pausar"]'));
     await assentar();
     const post = mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/rotinas/rotina-pura-sem-gate/pausar');

@@ -1136,11 +1136,13 @@ export async function aprovarItemC6(v, item) {
   }
 }
 
-/** `POST /api/v1/agenda/rotinas/{id}/pausar|ligar` com o etag do item. */
+/** `POST /api/v1/agenda/{rotinas,scripts}/{id}/pausar|ligar` com o etag do item. */
 export async function pausarOuLigarC6(v, item, ligar) {
+  const ehScript = item && item.tipo === 'script';
+  const seg = ehScript ? 'scripts' : 'rotinas';
   try {
-    await mandar('POST', `/api/v1/agenda/rotinas/${enc(item.id)}/${ligar ? 'ligar' : 'pausar'}?etag_base=${enc(item.etag)}`, {}, novaChave());
-    avisar(ligar ? 'Rotina ligada.' : 'Rotina pausada.');
+    await mandar('POST', `/api/v1/agenda/${seg}/${enc(item.id)}/${ligar ? 'ligar' : 'pausar'}?etag_base=${enc(item.etag)}`, {}, novaChave());
+    avisar(ehScript ? (ligar ? 'Script ligado.' : 'Script pausado.') : (ligar ? 'Rotina ligada.' : 'Rotina pausada.'));
   } catch (err) {
     if (ehAbortOu401(err)) return;
     avisar(erroNivel3Agenda(err).texto, true);
@@ -1489,8 +1491,8 @@ function cartaoItemC6(v, it, podeN3) {
     }, () => abrirEditarChavesC6(v, it))
     : null;
 
-  // : pausar e ligar rotina do núcleo (dono ou administrador, sem Nível 3; o etag segura a corrida).
-  const btPausar = it.tipo === 'rotina_agente' && it.etag && podeEscrever()
+  // : pausar e ligar rotina ou script do núcleo (sem Nível 3; scripts exigem administrador; o etag segura a corrida).
+  const btPausar = (it.tipo === 'rotina_agente' || (it.tipo === 'script' && podeN3)) && it.etag && podeEscrever()
     ? botao(it.ligada ? 'Pausar' : 'Ligar', {
       classe: 'pequeno',
       disabled: emVoo,

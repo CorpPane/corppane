@@ -662,6 +662,14 @@
       "dono": "c6_agenda"
     },
     {
+      "op": "POST /api/v1/agenda/scripts/{id}/ligar",
+      "dono": "c6_agenda"
+    },
+    {
+      "op": "POST /api/v1/agenda/scripts/{id}/pausar",
+      "dono": "c6_agenda"
+    },
+    {
       "op": "POST /api/v1/script/texto",
       "dono": "c6_agenda"
     },

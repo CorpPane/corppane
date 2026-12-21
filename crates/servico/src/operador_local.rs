@@ -909,13 +909,22 @@ async fn rotina_alternar(
 ) -> Result<Value, ErroApi> {
     let (st, ch) = chamador_operador(srv, p)?;
     ch.exigir_tela_com_login("Ligar ou pausar rotina")?;
-    let item_novo = st
+    let mut item_novo = st
         .nucleo
         .c6
         .obter_item_por_slug(&p.pessoa, FonteAgenda::RotinaAgente, slug)
         .await
         .map_err(crate::i2_comum::erro_c6)?
         .filter(|i| i.dono_motor == DonoMotor::Novo);
+    if item_novo.is_none() {
+        item_novo = st
+            .nucleo
+            .c6
+            .obter_item_por_slug(&p.pessoa, FonteAgenda::Script, slug)
+            .await
+            .map_err(crate::i2_comum::erro_c6)?
+            .filter(|i| i.dono_motor == DonoMotor::Novo);
+    }
     if let Some(item) = item_novo {
         let ativo = item.ligada && item.suspensa_por == MotivoSuspensaoItem::Nenhum;
         if ensaiar {

@@ -424,6 +424,8 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/agenda/scripts/{id}"),
     ("POST", "/api/v1/agenda/scripts/{id}/aprovar"),
     ("POST", "/api/v1/agenda/scripts/{id}/rodar"),
+    ("POST", "/api/v1/agenda/scripts/{id}/pausar"),
+    ("POST", "/api/v1/agenda/scripts/{id}/ligar"),
     ("GET", "/api/v1/agenda/scripts/{id}/logs"),
     ("GET", "/api/v1/agenda/app-timers"),
     ("GET", "/api/v1/agenda/bastidores"),
