@@ -249,8 +249,13 @@ export class PainelLateral {
       value: this.buscaConv,
       on: {
         input: (e) => {
-          this.buscaConv = e.target.value.trim().toLowerCase();
-          this.renderListaConversas(listaEl);
+          const v = e.target.value.trim().toLowerCase();
+          this.buscaConv = v;
+          if (this._tBuscaConv) clearTimeout(this._tBuscaConv);
+          this._tBuscaConv = setTimeout(() => {
+            this._tBuscaConv = null;
+            this.renderListaConversas(listaEl);
+          }, 120);
         },
       },
     });
@@ -267,9 +272,12 @@ export class PainelLateral {
       return;
     }
     const esperando = todas.filter((s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0 || sessaoParada(s));
-    const fixadas = todas.filter((s) => sessaoFixada(s.sessao) && !esperando.includes(s));
-    const rodando = todas.filter((s) => s.estado === 'rodando' && !esperando.includes(s) && !fixadas.includes(s));
-    const recentes = todas.filter((s) => !esperando.includes(s) && !fixadas.includes(s) && !rodando.includes(s)).slice(0, 30);
+    const espSet = new Set(esperando);
+    const fixadas = todas.filter((s) => !espSet.has(s) && sessaoFixada(s.sessao));
+    const fixSet = new Set(fixadas);
+    const rodando = todas.filter((s) => !espSet.has(s) && !fixSet.has(s) && s.estado === 'rodando');
+    const rodSet = new Set(rodando);
+    const recentes = todas.filter((s) => !espSet.has(s) && !fixSet.has(s) && !rodSet.has(s)).slice(0, 30);
 
     const bloco = (titulo, lista, destaque) => {
       if (!lista.length) return null;

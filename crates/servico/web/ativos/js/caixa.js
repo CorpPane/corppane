@@ -560,11 +560,17 @@ export class VistaCaixa {
       for (const a of ags) if (a && a.agente) agentes.add(txt(a.agente));
     }
     const qAtual = this.quem;
-    limpar(this.selQuemFiltro,
-      h('option', { value: '' }, 'Quem: todos'),
-      [...agentes].sort().map((a) => h('option', { value: a }, a)),
-    );
-    this.selQuemFiltro.value = agentes.has(qAtual) ? qAtual : '';
+    const agentesOrd = [...agentes].sort();
+    const assinaturaQuem = agentesOrd.join(' ');
+    if (this._quemAssinatura !== assinaturaQuem) {
+      this._quemAssinatura = assinaturaQuem;
+      limpar(this.selQuemFiltro,
+        h('option', { value: '' }, 'Quem: todos'),
+        agentesOrd.map((a) => h('option', { value: a }, a)),
+      );
+    }
+    const alvoQuem = agentes.has(qAtual) ? qAtual : '';
+    if (this.selQuemFiltro.value !== alvoQuem) this.selQuemFiltro.value = alvoQuem;
 
     if (estado.sessoesSituacao === 'carregando' && !todas.length) {
       limpar(this.corpoLista, esqueleto(3));
