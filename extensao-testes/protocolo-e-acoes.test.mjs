@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.4.8');
+  assert.equal(rEstado.dados.versao, '0.4.9');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2377,7 +2377,7 @@ test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll tra
         });
       }
       return Promise.resolve(
-        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.8', atualizar: false }), {
+        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.4.9', atualizar: false }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
@@ -2483,4 +2483,87 @@ test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll tra
   assert.equal(alarmesCriados, 1, 'alarme keepalive não deve ser recriado/resetado quando já existe');
   assert.equal(onStartupRegistrado, true, 'deve registrar chrome.runtime.onStartup');
   assert.equal(onInstalledRegistrado, true, 'deve registrar chrome.runtime.onInstalled');
+});
+
+test('Overlay de aprovação nunca persiste após reinício do SW e purga entrada órfã de storage.session', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const chromeApi = criarMockChrome();
+  const badges = [];
+  chromeApi.action = {
+    setBadgeText: async ({ text }) => { badges.push(text); },
+    setBadgeBackgroundColor: async () => {},
+    setBadgeTextColor: async () => {},
+  };
+  let ouvinteUpdated = null;
+  chromeApi.tabs.onUpdated = { addListener: (fn) => { ouvinteUpdated = fn; } };
+  chromeApi.tabs.query = async (filtro = {}) => {
+    if (filtro.active) return [{ id: 10, url: 'https://www.ifood.com.br/inicio', active: true, title: 'iFood' }];
+    return [
+      { id: 10, url: 'https://www.ifood.com.br/inicio', active: true, title: 'iFood' },
+      { id: 11, url: 'https://exemplo.org/', active: false, title: 'Exemplo' },
+    ];
+  };
+
+  // 1) Aprovação ativa não deve ser gravada em storage.session; overlay comum (ler) continua sendo gravado
+  const ctrl = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, autoPoll: false });
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'OverlayOrfao' });
+  await ctrl.atualizarConfig({ perguntar_dominio_novo: true });
+
+  const prom = ctrl.executor.executarComando({
+    id: 4101,
+    acao: 'abrir',
+    parametros: { url: 'https://muse.ai/' },
+    contexto: 'Abrir Muse',
+  });
+  let card = null;
+  for (let i = 0; i < 80; i++) {
+    const st = await ctrl.armazenamento.lerEstadoSessao();
+    if (st.aprovacoes_pendentes.length > 0) {
+      card = st.aprovacoes_pendentes[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(card, 'deve criar aprovação pendente');
+  assert.equal(chromeApi._storageSession.orq_overlays_por_aba?.['10'], undefined, 'acao=aprovacao não deve persistir em storage.session');
+
+  // Mesmo se tabs.sendMessage falhar ao limpar, entrada de aprovação sai da memória e resolve sem erro
+  const sendOrig = chromeApi.tabs.sendMessage;
+  chromeApi.tabs.sendMessage = async (tabId, msg) => {
+    if (msg?.tipo === 'ORQ_OVERLAY_REMOVER') throw new Error('aba fechada');
+    return sendOrig(tabId, msg);
+  };
+  await ctrl.resolverAprovacao(card.id, 'negar');
+  await prom;
+  chromeApi.tabs.sendMessage = sendOrig;
+
+  // 2) Simula entrada legada/órfã de aprovação salva em storage.session antes do reinício do SW
+  chromeApi._storageSession.orq_overlays_por_aba = {
+    '10': { estado: 'ajuda', acao: 'aprovacao', contexto: 'Aprovação pendente (muse.ai) — clique no ícone CorpPane para aprovar.' },
+    '11': { estado: 'executando', acao: 'ler', contexto: 'Lendo página normal' },
+  };
+  chromeApi._mensagensAba.length = 0;
+  const ctrlFrio = criarControladorExtensao({ chromeApi, resolverDns: resolverDnsTestePublico, autoPoll: false });
+  ctrlFrio.registrarOuvintesChrome();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(chromeApi._storageSession.orq_overlays_por_aba?.['10'], undefined, 'entrada órfã de aprovação deve ser purgada de storage.session');
+  assert.equal(chromeApi._storageSession.orq_overlays_por_aba?.['11']?.acao, 'ler', 'overlay comum deve ser preservado');
+  assert.ok(
+    chromeApi._mensagensAba.some((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_REMOVER'),
+    'SW frio deve enviar ORQ_OVERLAY_REMOVER para a aba com aprovação órfã',
+  );
+  assert.equal(badges.at(-1), '', 'badge deve ser zerado quando não há aprovações em espera');
+
+  // 3) Novo tabs.onUpdated complete na aba 10 não deve reinjetar o aviso zumbi
+  chromeApi._mensagensAba.length = 0;
+  ouvinteUpdated(10, { status: 'complete' }, { id: 10, url: 'https://www.ifood.com.br/inicio' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    chromeApi._mensagensAba.some((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR' && m.msg?.acao === 'aprovacao'),
+    false,
+    'tabs.onUpdated não deve reinjetar overlay órfão de aprovação',
+  );
 });

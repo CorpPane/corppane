@@ -118,6 +118,7 @@ export function criarControladorExtensao({
 
   const aprovacoesEmEspera = new Map(); // id -> { resolve, item, timer }
   const ultimosOverlaysPorAba = new Map(); // tabId -> payload
+  const abasAprovacaoOrfasParaLimpar = new Set();
   let overlayAprovacaoTabId = null;
   let overlaysHidratados = false;
   let promessaHidratarOverlays = null;
@@ -141,12 +142,23 @@ export function criarControladorExtensao({
             const bruto = await sessionStore.get([CHAVE_OVERLAYS_SESSAO]);
             const mapa = bruto?.[CHAVE_OVERLAYS_SESSAO];
             if (mapa && typeof mapa === 'object' && !Array.isArray(mapa)) {
+              let limpouOrfao = false;
               for (const [chave, val] of Object.entries(mapa)) {
                 const tabId = Number(chave);
                 const payload = sanitizarPayloadOverlay(val);
-                if (Number.isInteger(tabId) && tabId > 0 && payload && !ultimosOverlaysPorAba.has(tabId)) {
+                if (!Number.isInteger(tabId) || tabId <= 0 || !payload) continue;
+                if (payload.acao === 'aprovacao' && aprovacoesEmEspera.size === 0) {
+                  abasAprovacaoOrfasParaLimpar.add(tabId);
+                  limpouOrfao = true;
+                  continue;
+                }
+                if (!ultimosOverlaysPorAba.has(tabId)) {
                   ultimosOverlaysPorAba.set(tabId, payload);
                 }
+              }
+              if (limpouOrfao) {
+                overlaysHidratados = true;
+                await persistirOverlaysSessao();
               }
             }
           }
@@ -166,6 +178,7 @@ export function criarControladorExtensao({
       if (!sessionStore || typeof sessionStore.set !== 'function') return;
       const obj = {};
       for (const [tabId, payload] of ultimosOverlaysPorAba.entries()) {
+        if (payload?.acao === 'aprovacao') continue;
         obj[String(tabId)] = payload;
       }
       await sessionStore.set({ [CHAVE_OVERLAYS_SESSAO]: obj });
@@ -314,17 +327,65 @@ export function criarControladorExtensao({
   }
 
   async function limparOverlayAprovacaoSeVazio() {
-    if (aprovacoesEmEspera.size > 0 || !overlayAprovacaoTabId) return;
-    const tabId = overlayAprovacaoTabId;
-    overlayAprovacaoTabId = null;
-    try {
-      const ultimo = ultimosOverlaysPorAba.get(tabId);
-      if (ultimo?.acao === 'aprovacao') {
-        await chromeApi?.tabs?.sendMessage?.(tabId, { tipo: 'ORQ_OVERLAY_REMOVER' });
-        await removerOverlayRegistrado(tabId);
+    if (aprovacoesEmEspera.size > 0) return;
+    const alvos = new Set();
+    if (overlayAprovacaoTabId) {
+      alvos.add(overlayAprovacaoTabId);
+      overlayAprovacaoTabId = null;
+    }
+    for (const [tabId, payload] of ultimosOverlaysPorAba.entries()) {
+      if (payload?.acao === 'aprovacao') alvos.add(tabId);
+    }
+    for (const tabId of abasAprovacaoOrfasParaLimpar) {
+      alvos.add(tabId);
+    }
+    abasAprovacaoOrfasParaLimpar.clear();
+    if (alvos.size === 0) return;
+
+    let removeu = false;
+    for (const tabId of alvos) {
+      if (ultimosOverlaysPorAba.get(tabId)?.acao === 'aprovacao') {
+        ultimosOverlaysPorAba.delete(tabId);
+        removeu = true;
       }
-    } catch {
-      // aba pode ter fechado
+    }
+    if (removeu) {
+      await persistirOverlaysSessao();
+    }
+    for (const tabId of alvos) {
+      try {
+        await chromeApi?.tabs?.sendMessage?.(tabId, { tipo: 'ORQ_OVERLAY_REMOVER' });
+      } catch {
+        // aba pode ter fechado ou não ter content script
+      }
+    }
+  }
+
+  async function limparOverlaysOrfaosNoInicio({ removerDomExistente = false } = {}) {
+    await garantirOverlaysRestaurados();
+    await limparOverlayAprovacaoSeVazio();
+    if (aprovacoesEmEspera.size === 0) {
+      await armazenamento.salvarEstadoSessao({ aprovacoes_pendentes: [] }).catch(() => {});
+      await atualizarBadgeAprovacoes(0);
+    }
+    if (removerDomExistente && chromeApi?.tabs?.query && chromeApi?.scripting?.executeScript) {
+      try {
+        const abas = (await chromeApi.tabs.query({})) || [];
+        for (const aba of abas) {
+          if (!aba?.id || !/^https?:\/\//i.test(String(aba.url || ''))) continue;
+          await chromeApi.scripting
+            .executeScript({
+              target: { tabId: aba.id },
+              func: () => {
+                const el = document.getElementById('orquestrador-chrome-overlay-v3');
+                if (el) el.remove();
+              },
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // falha silenciosa em abas restritas ou mocks
+      }
     }
   }
 
@@ -356,6 +417,9 @@ export function criarControladorExtensao({
         acao: 'aprovacao',
         contexto: `Aprovação pendente (${alvo}) — clique no ícone ${PRODUTO} para aprovar.`,
       });
+      if (!aprovacoesEmEspera.has(item.id)) {
+        await limparOverlayAprovacaoSeVazio();
+      }
     } catch {
       // best-effort: nunca impede a aprovação no Side Panel
     }
@@ -1641,7 +1705,11 @@ export function criarControladorExtensao({
         garantirOverlaysRestaurados()
           .then(() => {
             if (ultimosOverlaysPorAba.has(tabId)) {
-              return notificarOverlay(tabId, ultimosOverlaysPorAba.get(tabId));
+              const payload = ultimosOverlaysPorAba.get(tabId);
+              if (payload?.acao === 'aprovacao' && aprovacoesEmEspera.size === 0) {
+                return removerOverlayRegistrado(tabId);
+              }
+              return notificarOverlay(tabId, payload);
             }
           })
           .catch(() => {});
@@ -1705,6 +1773,7 @@ export function criarControladorExtensao({
     chromeApi.runtime?.onInstalled?.addListener?.(() => {
       garantirAlarmeKeepalive().catch(() => {});
       garantirPollVivo().catch(() => {});
+      limparOverlaysOrfaosNoInicio({ removerDomExistente: true }).catch(() => {});
       injetarPonteMuseEmAbasAbertas().catch(() => {});
     });
 
@@ -1719,6 +1788,7 @@ export function criarControladorExtensao({
       });
     }
 
+    limparOverlaysOrfaosNoInicio({ removerDomExistente: false }).catch(() => {});
     iniciarLoopPoll().catch(() => {});
   }
 

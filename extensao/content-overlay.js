@@ -161,7 +161,6 @@
     if (host && host.isConnected) return;
     const existente = document.getElementById(ID_HOST);
     if (existente) existente.remove();
-
     host = document.createElement('div');
     host.id = ID_HOST;
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -268,6 +267,8 @@
       host = null;
       dock = null;
     }
+    const rem = document.getElementById(ID_HOST);
+    if (rem) rem.remove();
   }
 
   chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
