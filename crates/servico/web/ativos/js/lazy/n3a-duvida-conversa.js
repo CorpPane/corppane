@@ -106,6 +106,8 @@ export async function acionarAudioDuvida({ ctlRef, campo, botao: bt, painel, inA
   return ctlRef.ctl.alternar();
 }
 
+const duvidasRecolhidas = new Set();
+
 /** Dúvidas abertas da conversa `conversaId`, da mais antiga para a mais nova. */
 export function duvidasAbertasDaConversa(conversaId, lista = estado.orqDuvidas) {
   const cid = conversaId === undefined || conversaId === null ? '' : String(conversaId);
@@ -122,6 +124,9 @@ function cartaoDuvidaConversa(d, aoMudar) {
   revelarEm(pergunta, textoPerg);
   // : no clique o cartão vira "Resposta enviada" sem botões; some quando a API confirma.
   const eco = ecoRespostaDuvida(d);
+  const chaveRec = String(id);
+  if (eco) duvidasRecolhidas.delete(chaveRec);
+  const recolhida = duvidasRecolhidas.has(chaveRec) && !eco;
   const escreve = podeEscrever() && !eco;
   const campo = h('input.campo', {
     type: 'text',
@@ -138,10 +143,35 @@ function cartaoDuvidaConversa(d, aoMudar) {
     }
   });
   const ops = opcoesDaDuvida(d.opcoes);
-  return h('article.cartao.permissao.duvida', { 'data-duvida': String(id), 'aria-busy': eco ? 'true' : 'false' },
+  const btOuvir = botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg));
+  let cartao = null;
+  const btRecolher = !eco
+    ? botao(recolhida ? 'Ver dúvida' : 'Recolher', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'recolher-duvida',
+        'aria-expanded': recolhida ? 'false' : 'true',
+        title: recolhida ? 'Expandir dúvida para responder' : 'Recolher dúvida para ler a conversa',
+      }, () => {
+        const agora = !duvidasRecolhidas.has(chaveRec);
+        if (agora) duvidasRecolhidas.add(chaveRec);
+        else duvidasRecolhidas.delete(chaveRec);
+        if (cartao) {
+          cartao.classList.toggle('recolhida', agora);
+          cartao.setAttribute('data-recolhida', agora ? '1' : '0');
+        }
+        btRecolher.textContent = agora ? 'Ver dúvida' : 'Recolher';
+        btRecolher.setAttribute('aria-expanded', agora ? 'false' : 'true');
+        btRecolher.setAttribute('title', agora ? 'Expandir dúvida para responder' : 'Recolher dúvida para ler a conversa');
+      })
+    : null;
+  cartao = h(`article.cartao.permissao.duvida${recolhida ? '.recolhida' : ''}`, {
+    'data-duvida': String(id),
+    'data-recolhida': recolhida ? '1' : '0',
+    'aria-busy': eco ? 'true' : 'false',
+  },
     h('div.perm-cab',
       h('div.perm-titulo', `Dúvida #${id} esperando tua resposta`),
-      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
+      h('div.duv-cab-acoes', btOuvir, btRecolher)),
     pergunta,
     eco,
     escreve && ops.length
@@ -152,6 +182,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
       ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
       : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
   );
+  return cartao;
 }
 
 /**
@@ -169,6 +200,13 @@ export function atualizarDuvidaConversa(alvo, conversaId) {
     alvo.__assinDuvida = '';
     atualizarDuvidaConversa(alvo, conversaId);
   };
+  const abertasSet = new Set(lista.map((d) => String(d.id)));
+  if (lista.length === 0) duvidasRecolhidas.clear();
+  else {
+    for (const rid of [...duvidasRecolhidas]) {
+      if (!abertasSet.has(rid)) duvidasRecolhidas.delete(rid);
+    }
+  }
   limpar(alvo, ...lista.map((d) => cartaoDuvidaConversa(d, refazer)));
   return lista.length;
 }

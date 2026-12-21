@@ -371,6 +371,54 @@ describe('W-15 / C-28 · revelação de caracteres ocultos M-73 (revelar.js)', (
     }
   });
 
+
+  test('atualizarDuvidaConversa permite recolher/expandir dúvida e CSS limita altura', async () => {
+    const des = instalarDomFalso();
+    const { atualizarDuvidaConversa } = await import('../crates/servico/web/ativos/js/lazy/n3a-duvida-conversa.js');
+    const guardadas = estado.orqDuvidas;
+    try {
+      estado.orqDuvidas = [{ id: 102470, conversa_id: 104219, estado: 'aberta', pergunta: 'Pergunta longa de teste', opcoes: '["A","B"]' }];
+      const alvo = document.createElement('div');
+      assert.equal(atualizarDuvidaConversa(alvo, 104219), 1);
+
+      const acharCartao = () => [...elementos(alvo)].find((e) => e.getAttribute && e.getAttribute('data-duvida') === '102470');
+      const acharBtn = () => [...elementos(alvo)].find((e) => e.tagName === 'BUTTON' && e.getAttribute && e.getAttribute('data-acao') === 'recolher-duvida');
+
+      const btn1 = acharBtn();
+      assert.ok(btn1);
+      assert.equal(btn1.textContent, 'Recolher');
+      assert.equal(btn1.getAttribute('aria-expanded'), 'true');
+      assert.equal(acharCartao().getAttribute('data-recolhida'), '0');
+
+      // Recolhe e confirma persistência após nova renderização
+      btn1.dispatch('click');
+      assert.equal(acharCartao().getAttribute('data-recolhida'), '1');
+      assert.ok(acharCartao().classList.contains('recolhida'));
+      assert.equal(btn1.getAttribute('aria-expanded'), 'false');
+      assert.equal(btn1.textContent, 'Ver dúvida');
+
+      alvo.__assinDuvida = '';
+      atualizarDuvidaConversa(alvo, 104219);
+      assert.equal(acharCartao().getAttribute('data-recolhida'), '1');
+      assert.equal(acharBtn().getAttribute('aria-expanded'), 'false');
+      assert.equal(acharBtn().textContent, 'Ver dúvida');
+
+      // Expande novamente
+      acharBtn().dispatch('click');
+      assert.equal(acharCartao().getAttribute('data-recolhida'), '0');
+      assert.equal(acharBtn().getAttribute('aria-expanded'), 'true');
+      assert.equal(acharBtn().textContent, 'Recolher');
+
+      const css = readFileSync(new URL('../crates/servico/web/ativos/css/lazy/n3a-topo.css', import.meta.url), 'utf8');
+      assert.match(css, /\.n3a-duvida-conv\s*\{[\s\S]*?max-height:/);
+      assert.match(css, /\.n3a-duvida-conv\s*\{[\s\S]*?overflow-y:\s*auto/);
+      assert.match(css, /\.permissao\.duvida\.recolhida[\s\S]*?display:\s*none/);
+    } finally {
+      estado.orqDuvidas = guardadas;
+      des();
+    }
+  });
+
   test('lerPonteiro resolve JSON Pointer (RFC 6901) de sinais_texto', () => {
     const d = { titulo: 't', locais: [{ caminho: '/a' }], 'a/b': { '~x': 1 } };
     assert.equal(lerPonteiro(d, '/titulo'), 't');

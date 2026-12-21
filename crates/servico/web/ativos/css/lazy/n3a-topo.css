@@ -216,9 +216,44 @@ button.n3a-acesso-selo:focus-visible {
   display: grid;
   gap: 8px;
   margin: 0 0 8px;
+  max-height: min(44vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .n3a-duvida-conv[hidden] {
   display: none;
+}
+.n3a-duvida-conv .permissao.duvida {
+  padding: 10px 12px;
+  gap: 8px;
+}
+.n3a-duvida-conv .perm-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.n3a-duvida-conv .duv-cab-acoes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.n3a-duvida-conv .permissao.duvida.recolhida {
+  padding: 8px 12px;
+  gap: 0;
+}
+.n3a-duvida-conv .permissao.duvida.recolhida .perm-cab {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.n3a-duvida-conv .permissao.duvida.recolhida :is(.duv-pergunta, .perm-opcoes, .n3a-ditado, .duv-acoes, .perm-nota) {
+  display: none;
+}
+@media (max-height: 700px) {
+  .n3a-duvida-conv {
+    max-height: 38vh;
+  }
 }
 
 /* ---------- Identidade clara (#ID copiável + especialista/modelo + colaboradores) ---------- */
