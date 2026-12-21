@@ -2760,6 +2760,7 @@ async fn vincular_sessao_conversa_caixa(
                     cwd = COALESCE(NULLIF(?3, ''), cwd), \
                     estado = 'ativa', \
                     rodando = 1, \
+                    rodando_desde = ?4, \
                     ultima_atividade = ?4, \
                     atualizado_em = ?4 \
               WHERE id = ?5 AND email = ?6",
@@ -5767,5 +5768,48 @@ mod testes_reserva_no {
     fn cli_do_roteador_so_com_caminho_explicito() {
         // Sem a variável não há CLI: nada de procurar `claude` no PATH.
         assert!(executavel_explicito("ORQ_ROTEADOR_TESTE_BIN_QUE_NAO_EXISTE").is_none());
+    }
+
+    #[tokio::test]
+    async fn vincular_sessao_conversa_caixa_marca_rodando_e_rodando_desde() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE conversas (\
+                id INTEGER PRIMARY KEY, email TEXT NOT NULL, sessao TEXT, \
+                agente TEXT, cwd TEXT, estado TEXT, rodando INTEGER DEFAULT 0, \
+                rodando_desde INTEGER, ultima_atividade INTEGER, atualizado_em INTEGER\
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO conversas (id, email, estado, rodando, rodando_desde) \
+             VALUES (42, 'leo@ex.com', 'nascendo', 0, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let agora = 1_797_830_000_000i64;
+        vincular_sessao_conversa_caixa(
+            &pool,
+            42,
+            "leo@ex.com",
+            "sess-caixa-42",
+            Some("antigravity"),
+            Some("/srv/trabalho"),
+            agora,
+        )
+        .await
+        .unwrap();
+
+        let (rodando, desde): (i64, Option<i64>) =
+            sqlx::query_as("SELECT rodando, rodando_desde FROM conversas WHERE id = 42")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rodando, 1);
+        assert_eq!(desde, Some(agora));
     }
 }

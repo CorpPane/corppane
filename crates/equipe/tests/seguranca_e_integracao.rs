@@ -1763,6 +1763,18 @@ async fn repasse_falar_propaga_no_de_e_herda_area_quando_especialista_sem_area_p
     assert_eq!(aberturas[1].no_de, Some(orig_id));
     assert_eq!(aberturas[1].area_trabalho, "trabalho");
 
+    let criadas: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT rodando, rodando_desde FROM conversas WHERE id <> ? ORDER BY id",
+    )
+    .bind(orig_id)
+    .fetch_all(&conj.nucleo.pool)
+    .await?;
+    assert_eq!(criadas.len(), 2);
+    for (rod, desde) in criadas {
+        assert_eq!(rod, 1);
+        assert!(desde.is_some());
+    }
+
     conj.fechar().await;
     Ok(())
 }

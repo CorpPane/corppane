@@ -2963,8 +2963,8 @@ impl ServicoEquipe {
         let row = sqlx::query(
             "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
              orquestrada, cwd, situacao, situacao_em, situacao_de, funcionario_id, startup_id, \
-             modelo_atual, mae_id, ultima_atividade, criado_em, atualizado_em) \
-             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?, ?) \
+             modelo_atual, mae_id, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
+             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, 1, ?, ?, ?, ?) \
              RETURNING id, email, agente, sessao, titulo, area, area_trabalho, cwd, estado, \
              situacao, contexto_tokens, funcionario_id, startup_id, mae_id, modelo_atual, escopo, \
              ultima_atividade, criado_em",
@@ -2981,6 +2981,7 @@ impl ServicoEquipe {
         .bind(func.startup_id)
         .bind(&modelo_final)
         .bind(mae_id)
+        .bind(agora_ms)
         .bind(agora_ms)
         .bind(agora_ms)
         .bind(agora_ms)
@@ -3638,8 +3639,8 @@ impl ServicoEquipe {
                     let row = sqlx::query(
                             "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, \
                              estado, orquestrada, cwd, situacao, situacao_em, situacao_de, startup_id, \
-                             modelo_atual, mae_id, ultima_atividade, criado_em, atualizado_em) \
-                             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?) \
+                             modelo_atual, mae_id, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
+                             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, 1, ?, ?, ?, ?) \
                              RETURNING id, email, agente, sessao, titulo, area, area_trabalho, cwd, estado, \
                              situacao, contexto_tokens, funcionario_id, startup_id, mae_id, modelo_atual, \
                              escopo, ultima_atividade, criado_em",
@@ -3655,6 +3656,7 @@ impl ServicoEquipe {
                         .bind(origem.startup_id)
                         .bind(if aberta.modelo.is_empty() { &modelo_usar } else { &aberta.modelo })
                         .bind(origem.id)
+                        .bind(agora_ms)
                         .bind(agora_ms)
                         .bind(agora_ms)
                         .bind(agora_ms)
@@ -5119,8 +5121,8 @@ impl ServicoEquipe {
         let nova_id: i64 = sqlx::query_scalar(
             "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
              orquestrada, cwd, situacao, situacao_em, situacao_de, funcionario_id, startup_id, \
-             modelo_atual, mae_id, item_origem, resumo, ultima_atividade, criado_em, atualizado_em) \
-             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             modelo_atual, mae_id, item_origem, resumo, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
+             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) \
              RETURNING id",
         )
         .bind(email)
@@ -5141,6 +5143,7 @@ impl ServicoEquipe {
             200,
             true,
         ))
+        .bind(agora_ms)
         .bind(agora_ms)
         .bind(agora_ms)
         .bind(agora_ms)
@@ -5846,8 +5849,8 @@ impl ServicoEquipe {
                         let row = sqlx::query(
                             "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, \
                              estado, orquestrada, cwd, situacao, situacao_em, situacao_de, startup_id, \
-                             modelo_atual, mae_id, ultima_atividade, criado_em, atualizado_em) \
-                             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?) \
+                             modelo_atual, mae_id, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
+                             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, 1, ?, ?, ?, ?) \
                              RETURNING id, email, agente, sessao, titulo, area, area_trabalho, cwd, estado, \
                              situacao, contexto_tokens, funcionario_id, startup_id, mae_id, modelo_atual, \
                              escopo, ultima_atividade, criado_em",
@@ -5863,6 +5866,7 @@ impl ServicoEquipe {
                         .bind(startup_id_usar)
                         .bind(if aberta.modelo.is_empty() { &modelo_usar } else { &aberta.modelo })
                         .bind(tr.origem_conversa_id)
+                        .bind(agora_ms)
                         .bind(agora_ms)
                         .bind(agora_ms)
                         .bind(agora_ms)

@@ -289,6 +289,13 @@ async fn fatia_r_mae_em_erro_dois_delegados_terminam_e_retornos_chegam_a_sucesso
         ler_checkpoint_bastao(&cp).and_then(|c| c.recuperada_de_id),
         Some(mae)
     );
+    let (rod_suc, desde_suc): (i64, Option<i64>) =
+        sqlx::query_as("SELECT rodando, rodando_desde FROM conversas WHERE id = ?")
+            .bind(sucessora)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(rod_suc, 1);
+    assert!(desde_suc.is_some());
 
     // 2º delegado termina com a visão antiga (mae_id = mãe arquivada): a volta segue a cadeia.
     let r2 = svc
