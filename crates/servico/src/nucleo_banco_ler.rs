@@ -129,6 +129,18 @@ impl PortaFerramentaMcp for PortaBancoLerMcp {
 
 /// Extrai os tokens alfanuméricos/`_` minúsculos fora de strings SQL entre aspas simples,
 /// recusando comentários (`--`, `/*`), múltiplas instruções (`;`) e comandos fora de leitura.
+fn formatar_erro_sql(e: impl std::fmt::Display) -> Recusa {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("no such table") || lower.contains("no such column") {
+        Recusa::entrada_invalida(format!(
+            "Erro SQL: {msg}. Dica: consulte o schema com SELECT name FROM pragma_table_list WHERE name LIKE '%...' e SELECT name, type FROM pragma_table_info('tabela')."
+        ))
+    } else {
+        Recusa::entrada_invalida(format!("Erro SQL: {msg}"))
+    }
+}
+
 pub fn validar_sql_somente_leitura(sql_raw: &str) -> Result<String, Recusa> {
     let trimmed = sql_raw.trim();
     if trimmed.is_empty() {
@@ -250,6 +262,14 @@ pub fn validar_sql_somente_leitura(sql_raw: &str) -> Result<String, Recusa> {
         if TABELAS_BLOQUEADAS.iter().any(|b| t.contains(b))
             || TRECHOS_SQL_PROIBIDOS.iter().any(|p| t.contains(p))
         {
+            if matches!(
+                t.as_str(),
+                "sqlite_master" | "sqlite_schema" | "sqlite_temp_schema"
+            ) {
+                return Err(Recusa::proibido(format!(
+                    "Identificador \"{t}\" bloqueado em orq_banco_ler. Use `SELECT name FROM pragma_table_list WHERE name LIKE '%...'` (o banco tem >200 tabelas) e `SELECT name, type FROM pragma_table_info('tabela')`."
+                )));
+            }
             return Err(Recusa::proibido(format!(
                 "Identificador sensível \"{t}\" bloqueado em orq_banco_ler."
             )));
@@ -358,7 +378,7 @@ async fn executar_leitura_segura(
         while let Some(r) = fluxo
             .try_next()
             .await
-            .map_err(|e| Recusa::entrada_invalida(format!("Erro SQL: {e}")))?
+            .map_err(formatar_erro_sql)?
         {
             linhas.push(r);
             if linhas.len() >= teto_stream {
@@ -370,7 +390,7 @@ async fn executar_leitura_segura(
         while let Some(r) = fluxo
             .try_next()
             .await
-            .map_err(|e| Recusa::entrada_invalida(format!("Erro SQL: {e}")))?
+            .map_err(formatar_erro_sql)?
         {
             linhas.push(r);
             if linhas.len() >= teto_stream {
@@ -496,5 +516,17 @@ mod testes {
             .await
             .unwrap_err();
         assert_eq!(err.status, 403);
+
+        let err_meta = porta
+            .chamar(
+                "banco_ler",
+                &ctx,
+                json!({ "banco": "nucleo", "sql": "SELECT name FROM sqlite_master WHERE type='table'" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_meta.status, 403);
+        assert!(err_meta.mensagem.contains("pragma_table_list"), "{}", err_meta.mensagem);
+        assert!(err_meta.mensagem.contains("pragma_table_info"), "{}", err_meta.mensagem);
     }
 }

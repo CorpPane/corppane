@@ -926,7 +926,7 @@ pub fn catalogo_ferramentas_banco_ler(prefixo: &str) -> Vec<DefinicaoFerramentaM
     vec![def_tool(
         prefixo,
         "banco_ler",
-        "Consulta SQL somente leitura (SELECT/WITH/PRAGMA table_list|table_info) nos bancos SQLite do CorpPane (nucleo, eventos, busca). Tabelas e colunas de segredos, credenciais, tokens e passkeys são bloqueadas; máximo de 200 linhas e 32 KiB por resposta.",
+        "Consulta SQL somente leitura (SELECT/WITH/EXPLAIN QUERY PLAN/PRAGMA) nos bancos SQLite do CorpPane (nucleo, eventos, busca). Para descobrir esquema (sqlite_master é bloqueado): use `SELECT name FROM pragma_table_list WHERE name LIKE '%...%'` e `SELECT name, type FROM pragma_table_info('tabela')`. Tabelas e colunas sensíveis são bloqueadas; máximo de 200 linhas e 32 KiB.",
         json!({
             "type": "object",
             "properties": {

@@ -7265,7 +7265,10 @@ pub(crate) async fn permissoes_servidor_operador(
         .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "perfil é obrigatório."))?;
     let nivel = parse_perfil_acesso(&perfil_raw)?;
     let pessoa_alvo = srv_obj_str(obj, "pessoa_alvo");
-    let func_alvo = obj.get("funcionario_id_alvo").and_then(Value::as_i64);
+    let func_alvo = obj.get("funcionario_id_alvo").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
     if pessoa_alvo.is_none() && func_alvo.is_none() {
         return Err(erro_codigo(
             400,
