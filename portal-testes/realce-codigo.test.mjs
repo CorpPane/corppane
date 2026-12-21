@@ -573,3 +573,16 @@ describe('segurança M-73, busca, DOM seguro e integrações', () => {
     assert.equal(tds[3].getAttribute('data-curta'), null);
   });
 });
+describe('regressão visual do gutter e blocos <pre><code> em .prosa', () => {
+  test('codigo.css preserva quebras de linha no .cod-gutter e app.css não vaza pílula inline para pre code', () => {
+    const codCss = readFileSync(new URL('../crates/servico/web/ativos/css/lazy/codigo.css', import.meta.url), 'utf8');
+    const appCss = readFileSync(new URL('../crates/servico/web/ativos/app.css', import.meta.url), 'utf8');
+        const mGutter = codCss.match(/\.cod-gutter\s*\{[^}]*\}/);
+    assert.ok(mGutter, '.cod-gutter deve existir em codigo.css');
+    assert.match(mGutter[0], /white-space:\s*pre;/, '.cod-gutter precisa de white-space: pre para empilhar os números verticalmente');
+    assert.match(codCss, /\.codigo-bloco pre code[\s\S]*?background:\s*transparent;/, 'codigo.css deve zerar fundo inline em pre code');
+    assert.ok(!/\.prosa code\s*\{/.test(appCss), 'app.css não deve aplicar estilo inline em .prosa code (deve usar .prosa :not(pre) > code)');
+    assert.match(appCss, /\.prosa :not\(pre\) > code\s*\{/, 'app.css deve limitar pílula inline a :not(pre) > code');
+    assert.match(codCss, /:root\[data-texto-chat\] \.codigo-bloco \.cod-gutter/, 'codigo.css deve alinhar font-size do gutter com .codigo-bloco pre');
+  });
+});

@@ -14,7 +14,7 @@ import {
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from './api.js';
 import { avisar } from './dialogos.js';
 import { blocoErro, sincronizarPonteComp } from './conversa.js';
-import { esqueleto, textoBusca, ordenarSessoes, mesmosFilhos, rotularAgente, rotularEspecialista } from './vistas.js';
+import { esqueleto, textoBusca, normalizarBusca, ordenarSessoes, mesmosFilhos, rotularAgente, rotularEspecialista } from './vistas.js';
 import {
   ROTULO_ESTADO, ROTULO_CONEXAO, ROTULO_CLASSE_MODO, txt, tempoRelativo, resumoPasta, bytesUtf8, LIMITE_TEXTO,
   textoGastoCurto, dicaGasto,
@@ -265,10 +265,12 @@ export class VistaCaixa {
       placeholder: 'Buscar na caixa',
       'aria-label': 'Buscar na caixa',
     });
-    this.campoBusca.addEventListener('input', () => {
-      this.busca = this.campoBusca.value.trim().toLowerCase();
+    const aoBuscar = () => {
+      this.busca = normalizarBusca(this.campoBusca.value.trim());
       this.renderLista();
-    });
+    };
+    this.campoBusca.addEventListener('input', aoBuscar);
+    this.campoBusca.addEventListener('search', aoBuscar);
 
     this.selQuemFiltro = h('select.campo.caixa-quem', { 'aria-label': 'Filtrar por agente' });
     this.selQuemFiltro.addEventListener('change', () => {
@@ -540,10 +542,19 @@ export class VistaCaixa {
   renderLista() {
     const todas = ordenarSessoes([...estado.sessoes.values()]);
 
-    const ativas = todas.filter((s) => s.estado === 'rodando' || s.estado === 'esperando_permissao');
-    this.agoraCont.textContent = String(ativas.length);
+    const ativasBase = todas.filter((s) => s.estado === 'rodando' || s.estado === 'esperando_permissao');
+    const filtroAtivo = Boolean(this.busca || this.quem);
+    const ativas = filtroAtivo
+      ? ativasBase.filter((s) => (!this.quem || txt(s.agente) === this.quem) && (!this.busca || textoBusca(s).includes(this.busca)))
+      : ativasBase;
+    this.agoraCont.textContent = filtroAtivo && ativas.length !== ativasBase.length
+      ? `${ativas.length}/${ativasBase.length}`
+      : String(ativas.length);
     if (!ativas.length) {
-      substituirPreservandoFoco(this.agoraFaixa, h('p.agora-vazio', 'Nenhuma conversa rodando agora — use o campo acima para iniciar um pedido.'), this.campoTexto);
+      const msgVazioAgora = filtroAtivo && ativasBase.length
+        ? 'Nenhuma conversa ativa combina com a busca.'
+        : 'Nenhuma conversa rodando agora — use o campo acima para iniciar um pedido.';
+      substituirPreservandoFoco(this.agoraFaixa, h('p.agora-vazio', msgVazioAgora), this.campoTexto);
     } else {
       substituirPreservandoFoco(this.agoraFaixa, ativas.map((s) => this.cartaoAgora(s)), this.campoTexto);
     }
@@ -561,7 +572,7 @@ export class VistaCaixa {
     }
     const qAtual = this.quem;
     const agentesOrd = [...agentes].sort();
-    const assinaturaQuem = agentesOrd.join(' ');
+    const assinaturaQuem = agentesOrd.join('\u0000');
     if (this._quemAssinatura !== assinaturaQuem) {
       this._quemAssinatura = assinaturaQuem;
       limpar(this.selQuemFiltro,
@@ -592,7 +603,12 @@ export class VistaCaixa {
     const pred = SUBVISTAS_CAIXA.find((x) => x[0] === this.filtro)[2];
     const vis = todas.filter((s) => pred(s) && (!this.quem || txt(s.agente) === this.quem) && (!this.busca || textoBusca(s).includes(this.busca)));
     if (!vis.length) {
-      limpar(this.corpoLista, h('div.vazio', h('h2', 'Nada encontrado'), h('p', 'Nenhum pedido combina com os filtros atuais.')));
+      const temOrq = Boolean(this.caixaOrq && typeof this.caixaOrq.temItensVisiveis === 'function' && this.caixaOrq.temItensVisiveis());
+      const titVazio = temOrq ? 'Nenhuma conversa na lista' : 'Nada encontrado';
+      const descVazio = temOrq
+        ? 'Os pedidos que combinam com a busca estão na fila do roteador acima.'
+        : 'Nenhum pedido combina com os filtros atuais.';
+      limpar(this.corpoLista, h('div.vazio', h('h2', titVazio), h('p', descVazio)));
       return;
     }
 

@@ -1068,3 +1068,25 @@ describe('Auditoria estática · caixa-orq (C-8, orçamento lazy, mobile)', () =
     assert.ok(gzipSync(css).length <= 60 * 1024);
   });
 });
+describe('regressão busca na Caixa (acentos, fila do roteador, trabalhando agora e quadro)', () => {
+  test('normalizarBusca e textoBusca casam sem acento e incluem texto de itens do roteador vinculados', async () => {
+    const { normalizarBusca, textoBusca } = await import('../crates/servico/web/ativos/js/vistas.js');
+    const { estado } = await import('../crates/servico/web/ativos/js/estado.js');
+    const prevOrq = estado.orqEstado;
+    try {
+      estado.orqEstado = {
+        itens: [
+          { id: 105288, sessao: 's-pampers', conversa_id: 104449, texto: 'Fralda Pampers Confort Sec G preço ótimo', quem: '@atendente-ofertas', erro: 'passou do prazo' },
+        ],
+      };
+      assert.equal(normalizarBusca('Histórico de Preços · Código'), 'historico de precos · codigo');
+      const s = { sessao: 's-pampers', conversa_id: 104449, titulo: 'Ofertas', agente: 'antigravity', pasta: '/srv/trabalho' };
+      const idx = textoBusca(s);
+      assert.ok(idx.includes('pampers'), 'textoBusca deve indexar o texto do item vinculado');
+      assert.ok(idx.includes('preco otimo'), 'textoBusca deve normalizar acentos');
+      assert.ok(idx.includes('atendente-ofertas'), 'textoBusca deve indexar @quem do item');
+    } finally {
+      estado.orqEstado = prevOrq;
+    }
+  });
+});

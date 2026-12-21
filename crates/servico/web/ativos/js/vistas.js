@@ -89,6 +89,13 @@ export function rotularEspecialista(el, s) {
   return r;
 }
 
+export function normalizarBusca(v) {
+  return txt(v)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export function textoBusca(s) {
   const eq = s && s.equipe && typeof s.equipe === 'object' ? s.equipe : null;
   const f = s && s.funcionario;
@@ -97,7 +104,18 @@ export function textoBusca(s) {
   if (eq && Array.isArray(eq.delegados)) {
     for (const d of eq.delegados) if (d) extras.push(d.slug, d.nome, d.assunto);
   }
-  return [s.titulo, s.pasta, s.agente, s.sessao, s.no, s.modelo, ...extras].map((x) => txt(x)).join(' ').toLowerCase();
+  const itensOrq = estado && estado.orqEstado && Array.isArray(estado.orqEstado.itens) ? estado.orqEstado.itens : null;
+  if (itensOrq && s) {
+    const sid = txt(s.sessao);
+    const cid = s.conversa_id != null ? String(s.conversa_id) : '';
+    for (const it of itensOrq) {
+      if (!it) continue;
+      if ((sid && txt(it.sessao) === sid) || (cid && it.conversa_id != null && String(it.conversa_id) === cid)) {
+        extras.push(it.texto, it.quem, it.funcionario_slug, it.funcionario_nome, it.conversa_titulo, it.erro, it.motivo);
+      }
+    }
+  }
+  return normalizarBusca([s.titulo, s.pasta, s.agente, s.sessao, s.no, s.modelo, s.conversa_id, ...extras].map((x) => txt(x)).join(' '));
 }
 
 export function ordenarSessoes(lista) {

@@ -9,7 +9,7 @@ import { avisar } from '../dialogos.js';
 import {
   estado, emitir, atualizarSessao, pendentesDaSessao, sessaoParada, podeEscrever, nomeMaquina, horaIso,
 } from '../estado.js';
-import { textoBusca, ordenarSessoes, rotularAgente, rotularEspecialista } from '../vistas.js';
+import { textoBusca, normalizarBusca, ordenarSessoes, rotularAgente, rotularEspecialista } from '../vistas.js';
 import {
   ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, FMT_DATA_HORA,
 } from '../util.js';
@@ -76,10 +76,10 @@ export function classificarRaiaQuadro(s, pendentesCount = 0) {
 }
 
 function textoBuscaItem(it) {
-  return [
-    it.texto, it.quem, it.funcionario_slug, it.funcionario_nome, it.conversa_titulo,
+  return normalizarBusca([
+    it.id, it.texto, it.quem, it.funcionario_slug, it.funcionario_nome, it.conversa_titulo,
     it.modelo_tarefa, it.motivo, it.erro, it.estado,
-  ].map((x) => txt(x)).join(' ').toLowerCase();
+  ].map((x) => txt(x)).join(' '));
 }
 
 function timestampMsDe(valor) {
@@ -118,7 +118,7 @@ export function agruparQuadro(sessoes, orqEstado = null, {
     ? [...sessoes.values()]
     : Array.isArray(sessoes) ? sessoes : [];
   const ordenadas = ordenarSessoes(listaSessoes);
-  const q = txt(busca).trim().toLowerCase();
+  const q = normalizarBusca(busca).trim();
   const qQuem = txt(quem).trim();
   const conversasComSessao = new Set();
 
@@ -241,7 +241,7 @@ export function montarListaEnviados(orqEstado, sessoes, funcionarios = [], { que
     });
   }
 
-  const q = txt(busca).trim().toLowerCase();
+  const q = normalizarBusca(busca).trim();
   const qQuem = txt(quem).trim().replace(/^@/, '').toLowerCase();
 
   const filtradas = entradas.filter((e) => {
@@ -251,8 +251,8 @@ export function montarListaEnviados(orqEstado, sessoes, funcionarios = [], { que
       if (ag !== qQuem && sl !== qQuem) return false;
     }
     if (q) {
-      const tudo = [e.texto, e.especialistaNome, e.especialistaSlug, e.conversaTitulo, e.estadoRotulo, e.agente, e.erro]
-        .join(' ').toLowerCase();
+      const tudo = normalizarBusca([e.itemId, e.texto, e.especialistaNome, e.especialistaSlug, e.conversaTitulo, e.estadoRotulo, e.agente, e.erro]
+        .join(' '));
       if (!tudo.includes(q)) return false;
     }
     return true;

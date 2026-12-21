@@ -1326,7 +1326,7 @@ white-space: pre-wrap;
 .turno-corpo { min-width: 0; display: grid; gap: 8px; }
 .prosa { min-width: 0; color: var(--texto); }
 .prosa ul, .prosa ol { margin: 0 0 0.6em; padding-left: 1.4em; }
-.prosa code { background: var(--campo); border: 1px solid var(--linha); border-radius: 5px; padding: 0 4px; }
+.prosa :not(pre) > code { background: var(--campo); border: 1px solid var(--linha); border-radius: 5px; padding: 0 4px; }
 .prosa.ativa::after {
 content: ""; display: inline-block; width: 0.55em; height: 1.1em; margin-left: 2px; vertical-align: text-bottom;
 background: var(--marca); animation: piscar 1s steps(2, start) infinite;
@@ -1334,6 +1334,7 @@ background: var(--marca); animation: piscar 1s steps(2, start) infinite;
 @keyframes piscar { to { visibility: hidden; } }
 .codigo-bloco { position: relative; margin: 0 0 0.6em; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); }
 .codigo-bloco pre { margin: 0; padding: 10px 12px; overflow-x: auto; white-space: pre; color: var(--texto); }
+.codigo-bloco pre code { background: transparent; border: 0; border-radius: 0; padding: 0; font-size: inherit; line-height: inherit; }
 .codigo-cab { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 4px 2px 12px; border-bottom: 1px solid var(--linha); font-size: var(--t-apoio); color: var(--apagado); }
 details.raciocinio { border-left: 3px solid var(--linha-botao); padding: 2px 0 2px 10px; color: var(--texto-2); }
 details.raciocinio > summary, details.trilha > summary { cursor: pointer; font-size: var(--t-apoio); color: var(--texto-2); display: flex; align-items: center; gap: 8px; min-height: var(--alt-p); }

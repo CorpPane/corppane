@@ -313,8 +313,9 @@ mark.cod-acha.atual {
   grid-template-columns: auto minmax(0, 1fr);
 }
 .cod-gutter {
-  display: flex;
-  flex-direction: column;
+  display: block;
+  white-space: pre;
+  min-width: 2.8em;
   padding: 10px 10px 10px 8px;
   border-right: 1px solid var(--linha);
   background: var(--campo);
@@ -328,8 +329,10 @@ mark.cod-acha.atual {
   font-variant-numeric: tabular-nums;
   position: sticky;
   left: 0;
+  z-index: 1;
 }
-.cod-pre {
+.cod-pre,
+.cod-bloco-corpo > pre {
   margin: 0;
   padding: 10px 14px;
   white-space: pre;
@@ -365,10 +368,25 @@ mark.cod-acha.atual {
 .codigo-bloco[data-realcado="1"] .cod-bloco-corpo {
   max-height: 540px;
 }
+:root[data-texto-chat] .codigo-bloco .cod-gutter { font-size: var(--t-chat); }
 .codigo-bloco[data-realcado="1"] pre {
+  margin: 0;
+  padding: 10px 14px;
   background: transparent;
   overflow: visible;
   line-height: 1.6;
+}
+.codigo-bloco pre code,
+.cod-bloco-corpo pre code,
+.md-bloco-cod pre code {
+  display: block;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+  white-space: inherit;
 }
 .md-bloco-cod {
   background: var(--painel);

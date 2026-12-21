@@ -92,7 +92,7 @@ export function abrirLeitorMemoria(opcoes = {}) {
       corpo.append(res.el);
     } else {
       const code = document.createElement('code');
-      const pre = h('pre', code);
+      const pre = h('pre.cod-pre', code);
       const res = realcarEmElemento(code, conteudo, { dica: opcoes.dica || langId });
       ocultos = res.ocultos || 0;
       const wrap = h('div.cod-bloco-corpo', {

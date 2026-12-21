@@ -15,6 +15,7 @@ import {
 import { chamar, Intencao, ErroApi, mensagemAmigavel, resultadoDe, enc } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt, ROTULO_CONEXAO, bytesUtf8, LIMITE_TEXTO } from '../util.js';
+import { normalizarBusca } from '../vistas.js';
 import {
   criarControlesQuando, protegerSegredos, formatarHoraAgendada, rotuloRepetir, avisarComLink,
   fusoPadrao, garantirFusoEmpresa, inserirAntes, LIMITE_TEXTO_AGENDADO,
@@ -834,9 +835,49 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     }
   }
 
+  let ultimoTotalItensVisiveis = 0;
+
+  function itemCombinaFiltro(it) {
+    const q = normalizarBusca(v.busca || '').trim();
+    const quem = normalizarBusca(v.quem || '').trim().replace(/^@+/, '');
+    const quemLimpo = txt(it.quem).trim().replace(/^@+/, '').toLowerCase();
+    const funcItem = st.funcionarios.find((f) => f && f.slug && f.slug.toLowerCase() === (txt(it.funcionario_slug).trim().toLowerCase() || quemLimpo)) || null;
+    if (quem) {
+      const camposQuem = [
+        it.modelo_tarefa,
+        it.quem,
+        it.funcionario_slug,
+        funcItem && funcItem.slug,
+      ].map((x) => normalizarBusca(x));
+      if (!camposQuem.some((c) => c === quem || c.startsWith(`${quem}/`) || c === `@${quem}`)) return false;
+    }
+    if (q) {
+      const tudo = normalizarBusca([
+        it.id,
+        it.texto,
+        it.quem,
+        it.funcionario_slug,
+        it.funcionario_nome,
+        funcItem && funcItem.nome,
+        funcItem && funcItem.slug,
+        it.conversa_titulo,
+        it.modelo_tarefa,
+        it.esforco_tarefa,
+        it.motivo,
+        it.erro,
+        it.estado,
+      ].map((x) => txt(x)).join(' '));
+      if (!tudo.includes(q)) return false;
+    }
+    return true;
+  }
+
   function atualizarItensRoteados() {
     const brutos = st.orqEstado && Array.isArray(st.orqEstado.itens) ? st.orqEstado.itens : [];
-    const visiveis = brutos.filter((it) => it && ['pendente', 'roteando', 'decidido', 'entregando', 'erro'].includes(txt(it.estado)));
+    const ativos = brutos.filter((it) => it && ['pendente', 'roteando', 'decidido', 'entregando', 'erro'].includes(txt(it.estado)));
+    const filtrando = Boolean(txt(v.busca).trim() || txt(v.quem).trim());
+    const visiveis = filtrando ? ativos.filter(itemCombinaFiltro) : ativos;
+    ultimoTotalItensVisiveis = visiveis.length;
     if (!visiveis.length) {
       secItens.hidden = true;
       contItens.textContent = '0';
@@ -845,7 +886,9 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       return;
     }
     secItens.hidden = false;
-    contItens.textContent = String(visiveis.length);
+    contItens.textContent = filtrando && visiveis.length !== ativos.length
+      ? `${visiveis.length}/${ativos.length}`
+      : String(visiveis.length);
     const erros = visiveis.filter((it) => txt(it.estado) === 'erro');
     btDescartarErros.hidden = !(podeEscrever() && erros.length >= 2);
     btDescartarErros.disabled = st.descartandoLote;
@@ -1670,6 +1713,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarBotao,
     rotearDeNovo,
     descartarItem,
+    atualizarItensRoteados,
+    temItensVisiveis: () => ultimoTotalItensVisiveis > 0,
     orqEstado: () => st.orqEstado,
     funcionarios: () => st.funcionarios,
     contaSelecionada: () => selConta.value || '',

@@ -148,6 +148,9 @@ export function ligar(v) {
   if (typeof v.renderLista === 'function') {
     const origRenderLista = v.renderLista.bind(v);
     v.renderLista = (...args) => {
+      if (v.caixaOrq && typeof v.caixaOrq.atualizarItensRoteados === 'function') {
+        v.caixaOrq.atualizarItensRoteados();
+      }
       const r = origRenderLista(...args);
       decorarVazio();
       if (v.caixaQuadro) v.caixaQuadro.render();
