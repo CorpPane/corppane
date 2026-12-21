@@ -46588,10 +46588,10 @@
     },
     "/api/v1/conexoes/navegadores/extensao/caixa": {
       "post": {
-        "summary": "Z10 (c7_extensao): pedido do Side Panel vira rascunho de uso único no portal",
+        "summary": "Z10 (c7_extensao): envia pedido com citações e prints direto para a Caixa ou cria rascunho de uso único",
         "responses": {
           "200": {
-            "description": "Rascunho criado (ou conversa de destino, quando houver)",
+            "description": "Item criado na Caixa (destino=\"caixa\") ou rascunho criado (destino=\"rascunho\")",
             "content": {
               "application/json": {
                 "schema": {
@@ -46602,8 +46602,27 @@
                     },
                     "destino": {
                       "enum": [
+                        "caixa",
                         "rascunho",
                         "conversa"
+                      ]
+                    },
+                    "item_id": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "area": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "estado": {
+                      "type": [
+                        "string",
+                        "null"
                       ]
                     },
                     "conversa_id": {
@@ -46612,14 +46631,23 @@
                         "null"
                       ]
                     },
+                    "anexos_salvos": {
+                      "type": "integer"
+                    },
                     "rascunho_url": {
                       "type": [
                         "string",
                         "null"
                       ]
                     },
+                    "caixa_url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "print_incluido": {
-                      "const": false
+                      "type": "boolean"
                     }
                   },
                   "required": [
@@ -46670,10 +46698,30 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "acesso.negado: conta do dono da sessão inativa ou sem acesso à Caixa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "conteudo.grande_demais: soma dos prints anexados excede 4 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
           }
         },
         "security": [],
-        "description": "Público, com Bearer orqchrome: da sessão da extensão. O pedido e o contexto da aba (titulo, url, selecao, texto_pagina, funcionario_slug) viram um rascunho de uso único que a pessoa abre no portal em rascunho_url; nada abre conversa nem envia sozinho. O print não vai junto: se vier no corpo é ignorado (print_incluido = false).",
+        "description": "Público, com Bearer orqchrome: da sessão da extensão. Com modo=\"enviar\", cria item diretamente na Caixa (regras.criar_item), anexa até 4 imagens PNG/JPEG/WEBP (teto total 4 MiB) como mídia real e acorda o atendimento automático. Com modo=\"rascunho\" (ou omitido, compatibilidade v0.4.x), grava rascunho de uso único em rascunho_url sem enviar sozinho (print_incluido=false).",
         "requestBody": {
           "required": true,
           "content": {
@@ -46700,6 +46748,31 @@
                   },
                   "funcionario_slug": {
                     "type": "string"
+                  },
+                  "modo": {
+                    "type": "string",
+                    "enum": [
+                      "enviar",
+                      "rascunho"
+                    ]
+                  },
+                  "imagens": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "nome": {
+                          "type": "string"
+                        },
+                        "base64": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "base64"
+                      ]
+                    }
                   }
                 },
                 "required": [

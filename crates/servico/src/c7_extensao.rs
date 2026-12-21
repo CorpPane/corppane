@@ -1880,30 +1880,294 @@ async fn responder_comando(
     Ok(resposta(StatusCode::OK, json!({ "ok": true, "id": id })))
 }
 
-/// `POST …/extensao/caixa` (público, `Bearer orqchrome:`): o pedido do Side Panel com o contexto
-/// da aba vira **rascunho** de uso único (`chrome_rascunhos`), aberto pela pessoa no portal
-/// em `rascunho_url`; nada abre conversa nem envia sozinho. O print fica fora: o corpo pode trazê-lo,
-/// mas ele é ignorado (a extensão avisa que não vai junto).
+fn slug_funcionario_valido(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// `POST …/extensao/caixa` (público, `Bearer orqchrome:`):
+/// - `modo = "enviar"`: cria item real na Caixa (`itens` do Orquestrador), respeitando
+///   `funcionario_slug` (ou roteamento automático), gravando até 4 prints recortados/da aba como
+///   anexos reais em `uploads_sessoes`/`midias_objetos` (`anexos_ids`) e acordando o despachante.
+/// - `modo = "rascunho"` (ou omitido, compatível com v0.4.x): grava rascunho de uso único em
+///   `chrome_rascunhos` (preservando `@funcionario_slug` no texto) e devolve `rascunho_url`.
 async fn caixa(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Bytes) -> Res {
+    use nucleo_agenda::agendados::PessoaAgenda;
+    use nucleo_navegadores::chrome::{decodificar_imagem, montar_bloco_contexto_aba};
+    use nucleo_regras::regras::EntradaCriarItem;
+    use sqlx::Row;
+
     let x = extensao(&srv, &uri, &cab).await?;
     let c: Map<String, Value> = json_corpo_mudo(&corpo)?;
     drop(corpo);
     let texto = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_owned);
-    let pedido = texto("pedido").unwrap_or_default();
-    if pedido.trim().is_empty() || pedido.trim().chars().count() > 8_000 {
+    let pedido_raw = texto("pedido").unwrap_or_default();
+    if pedido_raw.trim().is_empty() || pedido_raw.trim().chars().count() > 8_000 {
         return Err(campo_invalido(
             "Escreva o pedido para enviar ao chat (1 a 8000 caracteres).",
         ));
     }
+    let modo = texto("modo")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !modo.is_empty() && modo != "rascunho" && modo != "enviar" {
+        return Err(campo_invalido(
+            "Campo modo inválido (use 'enviar' ou 'rascunho').",
+        ));
+    }
+    let funcionario_slug = texto("funcionario_slug")
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if modo == "enviar" {
+        let sessao = &x.sessao;
+        let pool = srv.banco.pool_nucleo();
+        let contas = sqlx::query(
+            "SELECT pessoa, nome, email, coalesce(area_ativa_id, '') AS area_ativa_id                FROM auth_contas               WHERE lower(email) = lower(?1) AND estado = 'ativa'               LIMIT 2",
+        )
+        .bind(sessao.email.trim())
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("c7_extensao: resolver conta: {e}")))?;
+        if contas.len() != 1 {
+            return Err(ErroApi::proibido(
+                "O e-mail desta sessão do Chrome não corresponde a uma conta ativa: nada foi enviado.",
+            ));
+        }
+        let pessoa: String = contas[0].try_get("pessoa").unwrap_or_default();
+        let nome_pessoa: String = contas[0].try_get("nome").unwrap_or_default();
+        let email_conta: String = contas[0].try_get("email").unwrap_or_default();
+        let area_ativa_conta: String = contas[0].try_get("area_ativa_id").unwrap_or_default();
+
+        // Resolve área: explícita (se enviada e existente), senão area_ativa_id da conta, senão 'trabalho'.
+        let area_pedida = texto("area")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let area_candidata = area_pedida
+            .or_else(|| (!area_ativa_conta.trim().is_empty()).then_some(area_ativa_conta))
+            .unwrap_or_else(|| "trabalho".to_owned());
+        let area_id: String = sqlx::query_scalar("SELECT id FROM areas WHERE id = ?1 LIMIT 1")
+            .bind(&area_candidata)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "trabalho".to_owned());
+
+        // Resolve destinatário da equipe (opcional).
+        let funcionario_id: Option<i64> = if let Some(ref slug) = funcionario_slug {
+            if !slug_funcionario_valido(slug) {
+                return Err(campo_invalido("Identificador do destinatário inválido."));
+            }
+            sqlx::query_scalar(
+                "SELECT id FROM funcionarios WHERE lower(slug) = lower(?1) AND ativo = 1 LIMIT 1",
+            )
+            .bind(slug)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("c7_extensao: buscar funcionario: {e}")))?
+        } else {
+            None
+        };
+
+        // Decodifica e salva prints (até 4 imagens, teto total 4 MiB decodificados).
+        let mut entradas_img: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = c.get("imagens").and_then(Value::as_array) {
+            if arr.len() > 4 {
+                return Err(campo_invalido("No máximo 4 prints por envio."));
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                let (b64, nome) = match item {
+                    Value::String(s) => (s.trim().to_owned(), format!("citacao-{}.png", idx + 1)),
+                    Value::Object(m) => {
+                        let b = m
+                            .get("base64")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let n = m
+                            .get("nome")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        (b, n)
+                    }
+                    _ => continue,
+                };
+                if !b64.is_empty() {
+                    entradas_img.push((b64, nome));
+                }
+            }
+        }
+        if entradas_img.is_empty()
+            && let Some(b64) = texto("imagem_base64")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        {
+            entradas_img.push((b64, "captura-aba.png".to_owned()));
+        }
+
+        let mut decodificadas = Vec::with_capacity(entradas_img.len());
+        let mut total_bytes: usize = 0;
+        for (idx, (b64, nome_sug)) in entradas_img.iter().enumerate() {
+            let img = decodificar_imagem(b64).map_err(er)?;
+            total_bytes = total_bytes.saturating_add(img.bytes.len());
+            if total_bytes > 4 * 1024 * 1024 {
+                return Err(ErroApi::novo(
+                    413,
+                    "extensao.prints_grandes",
+                    "A soma dos prints excede o limite máximo de 4 MiB.",
+                    false,
+                ));
+            }
+            let nome_arq = if nome_sug.is_empty() {
+                format!("citacao-{}.{}", idx + 1, img.ext)
+            } else {
+                nome_sug.clone()
+            };
+            decodificadas.push((nome_arq, img));
+        }
+
+        let mut anexos_ids: Vec<String> = Vec::with_capacity(decodificadas.len());
+        let mut anexos_meta: Vec<Value> = Vec::with_capacity(decodificadas.len());
+        for (nome_arq, img) in decodificadas {
+            let (aid, meta) = crate::c5_conteudo::gravar_anexo_imagem_direto(
+                &srv,
+                &pessoa,
+                &nome_arq,
+                img.mime,
+                &img.bytes,
+            )
+            .await?;
+            anexos_ids.push(aid);
+            anexos_meta.push(meta);
+        }
+
+        let bloco_contexto = montar_bloco_contexto_aba(
+            &texto("titulo").unwrap_or_default(),
+            &texto("url").unwrap_or_default(),
+            texto("selecao").as_deref(),
+            texto("texto_pagina").as_deref(),
+        );
+        let texto_final = if bloco_contexto.trim().is_empty() {
+            pedido_raw.trim().to_owned()
+        } else {
+            format!("{}\n\n{}", pedido_raw.trim(), bloco_contexto)
+        };
+        if texto_final.chars().count() > 28_000 {
+            return Err(ErroApi::novo(
+                413,
+                "extensao.pedido_muito_grande",
+                "O pedido com as citações passou do limite de 28.000 caracteres. Encurte o pedido ou remova alguma citação.",
+                false,
+            ));
+        }
+
+        let pessoa_ag = PessoaAgenda {
+            email: email_conta.clone(),
+            nome: if nome_pessoa.trim().is_empty() {
+                pessoa.clone()
+            } else {
+                nome_pessoa
+            },
+            via: "servidor".to_owned(),
+            usuario: pessoa.clone(),
+            eh_ponte: false,
+        };
+        let ent = EntradaCriarItem {
+            texto: texto_final,
+            modelo_tarefa: None,
+            esforco_tarefa: None,
+            conversa: None,
+            funcionario_id,
+            startup_id: None,
+            forcar_modelo: false,
+            area: Some(area_id.clone()),
+            origem: Some("extensao_chrome".to_owned()),
+            autoridade: Some("pessoa".to_owned()),
+            anexos_ids: anexos_ids.clone(),
+            anexos_meta,
+            no_id: None,
+            pasta: None,
+            conta_id: None,
+            modo: None,
+            origem_entrada: Some("compartilhar".to_owned()),
+            auxiliado_por_ditado: None,
+            contexto_tela: None,
+        };
+        let regras = x
+            .nucleo
+            .regras_vivas()
+            .await
+            .map_err(recusa_para_erro)?;
+        let roteador_vivo = x.nucleo.roteador_vivo();
+        let res = regras
+            .criar_item(&pessoa_ag, &ent, roteador_vivo, agora_ms())
+            .await
+            .map_err(recusa_para_erro)?;
+        let (item_estado, item_conversa_id) = match regras.um_item(&email_conta, res.id).await {
+            Ok(it) => (it.estado, it.conversa_id),
+            Err(_) => ("pendente".to_owned(), None),
+        };
+        x.nucleo.emitir_aviso_orq(
+            "item.criado",
+            &res.area,
+            Some(email_conta),
+            json!({ "item_id": res.id, "estado": item_estado }),
+        );
+        x.nucleo.cutucar_caixa();
+
+        let caixa_url = crate::c4_ponte::origem_portal_atual(&srv)
+            .await
+            .map(|o| format!("{}/caixa", o.trim_end_matches('/')));
+        let anexos_salvos = anexos_ids.len();
+        return Ok(resposta(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "destino": "caixa",
+                "item_id": res.id,
+                "area": res.area,
+                "estado": item_estado,
+                "conversa_id": item_conversa_id.unwrap_or(0),
+                "anexos_salvos": anexos_salvos,
+                "print_incluido": anexos_salvos > 0,
+                "caixa_url": caixa_url,
+            }),
+        ));
+    }
+
+    // Modo rascunho (ou omitido): preserva @funcionario_slug no início do pedido quando escolhido.
+    let mut pedido_rascunho = pedido_raw;
+    if let Some(ref slug) = funcionario_slug
+        && slug_funcionario_valido(slug)
+    {
+        let pref = format!("@{slug}");
+        let ja_tem = pedido_rascunho
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with(&pref);
+        if !ja_tem {
+            let candidato = format!("{pref} {}", pedido_rascunho.trim());
+            if candidato.chars().count() <= 8_000 {
+                pedido_rascunho = candidato;
+            }
+        }
+    }
     let entrada = EntradaCaixaChrome {
         origem_portal: crate::c4_ponte::origem_portal_atual(&srv).await,
-        pedido,
+        pedido: pedido_rascunho,
         titulo: texto("titulo").unwrap_or_default(),
         url: texto("url").unwrap_or_default(),
         selecao: texto("selecao"),
         texto_pagina: texto("texto_pagina"),
         imagem_base64: None,
-        funcionario_slug: texto("funcionario_slug"),
+        funcionario_slug,
     };
     let r = x
         .nucleo

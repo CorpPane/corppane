@@ -679,7 +679,7 @@ fn rota_ditado(m: &Method, caminho: &str) -> bool {
 /// Z1 (F7, C7:171): `POST .../navegadores/{id}/cookies/importar` (lista de cookies em JSON).
 pub const LIMITE_CORPO_COOKIES_BYTES: usize = 1024 * 1024;
 /// Z1 (F7, C7:311/344): `POST .../extensao/caixa` (pedido ≤ 8.000 + contexto ≤ 18.800 chars).
-pub const LIMITE_CORPO_CAIXA_EXTENSAO_BYTES: usize = 1024 * 1024;
+pub const LIMITE_CORPO_CAIXA_EXTENSAO_BYTES: usize = 6 * 1024 * 1024;
 
 /// Z1 (F7): tetos de corpo próprios do C7, um ramo por rota. O de `responder` é o
 /// `resposta_max_bytes` da própria fatia (`[cadernos.c7_extensao]`, 6 MiB por padrão, até

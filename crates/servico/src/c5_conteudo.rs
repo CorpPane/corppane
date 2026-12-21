@@ -706,6 +706,83 @@ pub(crate) fn caminho_anexo(srv: &Srv, id: &str) -> Option<PathBuf> {
     id_upload_valido(id).then(|| arquivo_upload(&pasta_uploads(srv), id, SUFIXO_ANEXO))
 }
 
+/// Grava diretamente uma imagem validada (PNG/JPEG/WebP, ex.: print recortado da extensão Chrome)
+/// como anexo concluído em `uploads-c5/<id>.anexo`, linha em `uploads_sessoes` e `midias_objetos`.
+pub(crate) async fn gravar_anexo_imagem_direto(
+    srv: &Srv,
+    pessoa: &str,
+    nome: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(String, Value), ErroApi> {
+    use std::io::Write;
+    let tam = u64::try_from(bytes.len()).unwrap_or(0);
+    if tam == 0 || tam > 4 * 1024 * 1024 {
+        return Err(ErroApi::invalido("Print inválido ou acima de 4 MiB."));
+    }
+    let rand_bytes = util::aleatorio::<16>()
+        .map_err(|e| ErroApi::interno(&format!("c5_conteudo: gerar id print: {e}")))?;
+    let id: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let pasta = pasta_uploads(srv);
+    let dados = bytes.to_vec();
+    let id_cl = id.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        garantir_pasta(&pasta)?;
+        let parte = arquivo_upload(&pasta, &id_cl, SUFIXO_PARTE);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&parte)?;
+        f.write_all(&dados)?;
+        f.sync_all()?;
+        drop(f);
+        promover_parte(&pasta, &id_cl)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| erro_tarefa())?
+    .map_err(|e| ErroApi::interno(&format!("c5_conteudo: gravar print direto: {e}")))?;
+
+    let sha = util::sha256_hex(bytes);
+    let agora_s = agora_ms() / 1000;
+    let expira_em = agora_s + 86_400;
+    let nome_limpo: String = nome
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .take(120)
+        .collect();
+    let nome_final = if nome_limpo.is_empty() {
+        "captura-chrome.png".to_owned()
+    } else {
+        nome_limpo
+    };
+    let tam_i64 = i64::try_from(tam).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO uploads_sessoes          (upload_id, pessoa, aparelho_id, destino, area_id, caminho_rel, nome, mime,           tamanho_bytes, offset_bytes, sha256_cliente, politica_conflito, estado,           criado_em, expira_em, ultimo_patch_em)          VALUES (?1, ?2, NULL, 'anexo', NULL, NULL, ?3, ?4, ?5, ?5, ?6, 'falhar', 'concluida', ?7, ?8, ?7)",
+    )
+    .bind(&id)
+    .bind(pessoa)
+    .bind(&nome_final)
+    .bind(mime)
+    .bind(tam_i64)
+    .bind(&sha)
+    .bind(agora_s)
+    .bind(expira_em)
+    .execute(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("c5_conteudo: registrar upload print: {e}")))?;
+
+    let _ = crate::m1_midias::registrar_midia_upload(
+        srv, &id, pessoa, "anexo", mime, tam, &sha, agora_s,
+    )
+    .await?;
+
+    let meta = json!({ "id": id, "nome": nome_final, "tamanho": tam });
+    Ok((id, meta))
+}
+
 fn garantir_pasta(pasta: &Path) -> std::io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(pasta) {
         Ok(()) => {}

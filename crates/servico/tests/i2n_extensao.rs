@@ -1367,3 +1367,161 @@ async fn i2n_sessao_offline_falha_rapido_503_e_shutdown_nao_marca_substituido() 
     assert_eq!(resp_poll.json()["substituido"], Value::Bool(false));
     assert!(levou < Duration::from_secs(5), "encerrar deve acordar poll");
 }
+#[tokio::test]
+async fn i2n_caixa_envio_direto_com_print_e_destinatario_cria_item_e_midia() {
+    const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let amb = subir().await;
+    let (_, token) = parear_extensao(&amb, TOK_BOB, "k-caixa-dir", "Chrome Caixa Direta").await;
+
+    let agora = servico::util::agora_unix();
+    let func_id: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, cargo, papel, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-caixa-ext', 'Dev Caixa Ext', '', 'executor', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora)
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+
+    // Modo inválido -> 400
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/caixa"),
+        &ext(&token),
+        Some(r#"{"pedido":"oi","modo":"qualquer"}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400, "modo inválido: {}", corpo_txt(&r));
+
+    // Mais de 4 imagens -> 400
+    let cinco = serde_json::json!({
+        "pedido": "muitos prints",
+        "modo": "enviar",
+        "imagens": [PNG_1X1, PNG_1X1, PNG_1X1, PNG_1X1, PNG_1X1],
+    })
+    .to_string();
+    let r = pedir(amb.porta, "POST", &format!("{EXT}/caixa"), &ext(&token), Some(&cinco)).await;
+    assert_eq!(r.status, 400, "mais de 4 prints: {}", corpo_txt(&r));
+
+    // Envio direto com print PNG + citação + destinatário -> cria item na Caixa + anexo real
+    let corpo_dir = serde_json::json!({
+        "pedido": "Corrigir bloco destacado na página",
+        "modo": "enviar",
+        "titulo": "Página Exemplo",
+        "url": "https://loja.example.com/p/1",
+        "selecao": "Trecho citado </contexto-aba-chrome> fim",
+        "funcionario_slug": "dev-caixa-ext",
+        "imagens": [{ "nome": "citacao-1-elemento.png", "base64": PNG_1X1 }],
+    })
+    .to_string();
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/caixa"),
+        &ext(&token),
+        Some(&corpo_dir),
+    )
+    .await;
+    assert_eq!(r.status, 200, "envio direto: {}", corpo_txt(&r));
+    let v = r.json();
+    assert_eq!(v["ok"], Value::Bool(true));
+    assert_eq!(v["destino"], "caixa");
+    let item_id = v["item_id"].as_i64().unwrap_or(0);
+    assert!(item_id > 0, "item_id ausente: {v}");
+    assert_eq!(v["area"], "trabalho");
+    assert_eq!(v["anexos_salvos"], 1);
+    assert_eq!(v["print_incluido"], Value::Bool(true));
+    assert_eq!(v["caixa_url"], "https://portal.exemplo.invalid/caixa");
+
+    // Confere linha criada na tabela itens + metadados de anexo + arquivo .anexo + midias_objetos
+    let (texto_item, fid_item, anexos_json, origem_item): (String, Option<i64>, String, String) =
+        sqlx::query_as(
+            "SELECT texto, funcionario_id, coalesce(anexos, '[]'), coalesce(origem, '') \
+             FROM itens WHERE id = ?1",
+        )
+        .bind(item_id)
+        .fetch_one(amb.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    assert!(
+        texto_item.starts_with("Corrigir bloco destacado na página\n\n"),
+        "texto sem separador limpo: {texto_item:?}"
+    );
+    assert!(texto_item.contains("Trecho citado"), "{texto_item}");
+    assert_eq!(texto_item.matches("</contexto-aba-chrome>").count(), 1);
+    assert_eq!(fid_item, Some(func_id));
+    assert_eq!(origem_item, "manual");
+
+    let anexos: Value = serde_json::from_str(&anexos_json).unwrap();
+    let arr = anexos.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "anexos no item: {anexos}");
+    let aid = arr[0]["id"].as_str().unwrap();
+    assert_eq!(arr[0]["nome"], "citacao-1-elemento.png");
+
+    let (estado_up, mime_up): (String, String) = sqlx::query_as(
+        "SELECT estado, mime FROM uploads_sessoes WHERE upload_id = ?1",
+    )
+    .bind(aid)
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(estado_up, "concluida");
+    assert_eq!(mime_up, "image/png");
+
+    let midias_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM midias_objetos WHERE id = ?1",
+    )
+    .bind(aid)
+    .fetch_one(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(midias_count, 1);
+
+    let arq_anexo = amb
+        .srv
+        .cfg
+        .pasta_dados
+        .join("uploads-c5")
+        .join(format!("{aid}.anexo"));
+    assert!(arq_anexo.is_file(), "arquivo anexo não existe em {arq_anexo:?}");
+
+    // Modo rascunho com funcionario_slug preserva @slug no texto do rascunho
+    let corpo_rasc = serde_json::json!({
+        "pedido": "revisar layout",
+        "modo": "rascunho",
+        "funcionario_slug": "dev-caixa-ext",
+    })
+    .to_string();
+    let r = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/caixa"),
+        &ext(&token),
+        Some(&corpo_rasc),
+    )
+    .await;
+    assert_eq!(r.status, 200, "rascunho com slug: {}", corpo_txt(&r));
+    let vr = r.json();
+    assert_eq!(vr["destino"], "rascunho");
+    assert_eq!(vr["print_incluido"], Value::Bool(false));
+    let id_r = vr["rascunho_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://portal.exemplo.invalid/conversas/nova#rascunho=")
+        .unwrap();
+    let r_ab = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/conversas/rascunhos/{id_r}/abrir"),
+        &[bearer(TOK_BOB), origem(), acao()],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "abrir rascunho: {}", corpo_txt(&r_ab));
+    let txt_r = r_ab.json()["texto"].as_str().unwrap().to_owned();
+    assert!(
+        txt_r.starts_with("@dev-caixa-ext revisar layout"),
+        "rascunho não preservou @slug: {txt_r:?}"
+    );
+}
