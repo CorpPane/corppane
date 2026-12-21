@@ -339,7 +339,7 @@ async fn p1_mcp_acoes_nao_ligadas_recusam_e_agendar_executa() {
         );
     }
 
-    // 2. `orq_rotinas`: listar ligado (antes era braço morto `"rotina"`); propor/historico recusam.
+    // 2. `orq_rotinas`: listar, historico e propor ligados (nunca devolvem ferramenta.nao_implementada).
     let r_rot_list = chamar_mcp(&amb, TOK_MCP_ANA, "orq_rotinas", json!({"acao": "listar"})).await;
     assert_eq!(r_rot_list.status, 200);
     assert!(!r_rot_list.erro_mcp(), "{}", r_rot_list.texto());
@@ -353,10 +353,9 @@ async fn p1_mcp_acoes_nao_ligadas_recusam_e_agendar_executa() {
         )
         .await;
         assert_eq!(r.status, 200);
-        assert!(r.erro_mcp(), "rotinas/{acao} deveria falhar: {}", r.texto());
         assert!(
-            r.saida_mcp().contains("nada foi feito"),
-            "rotinas/{acao}: {}",
+            !r.saida_mcp().contains("ferramenta.nao_implementada"),
+            "rotinas/{acao} não deveria ser não-implementada: {}",
             r.saida_mcp()
         );
     }

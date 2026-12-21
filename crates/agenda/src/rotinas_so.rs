@@ -5391,7 +5391,11 @@ impl ServicoRotinasSo {
             "listar" => {
                 let chave_opt = self.garantir_chave(agora_ms).await.ok();
                 let rows = sqlx::query(
-                    "SELECT * FROM rotinas_so WHERE email = ? ORDER BY grupo ASC, nome ASC",
+                    "SELECT r.*, COALESCE(ai.ligada, r.ligada) AS ligada_efetiva, \
+                            COALESCE(ai.falhas_seguidas, r.falhas_seguidas) AS falhas_efetivas \
+                       FROM rotinas_so r \
+                       LEFT JOIN agenda_itens ai ON ai.rotina_so_id = r.id AND ai.dono_motor = 'novo' \
+                      WHERE r.email = ? ORDER BY r.grupo ASC, r.nome ASC",
                 )
                 .bind(&p.email)
                 .fetch_all(&self.pool_nucleo)
@@ -5405,7 +5409,13 @@ impl ServicoRotinasSo {
                     .to_ascii_lowercase();
                 let mut linhas = Vec::new();
                 for row in &rows {
-                    let r = Self::mapear_rotina(row)?;
+                    let mut r = Self::mapear_rotina(row)?;
+                    if let Ok(lig_ef) = row.try_get::<i64, _>("ligada_efetiva") {
+                        r.ligada = lig_ef != 0;
+                    }
+                    if let Ok(fal_ef) = row.try_get::<i64, _>("falhas_efetivas") {
+                        r.falhas_seguidas = fal_ef;
+                    }
                     let tem_pend = ler_proposta(&r.proposta).is_some()
                         || chave_opt
                             .as_ref()
@@ -6328,18 +6338,23 @@ impl ServicoRotinasSo {
                     &ex.como_aprovavel(),
                     &self.raiz_de(&ex.area_trabalho),
                 );
-                if muds.is_empty() && pend_atual.is_empty() {
-                    return Ok(if ex.ligada {
-                        format!(
-                            "A rotina \"{}\" ({}) já está cadastrada, aprovada e ligada exatamente com essa configuração. Nenhuma proposta criada.",
-                            ex.nome, ex.slug
-                        )
-                    } else {
-                        format!(
-                            "A rotina \"{}\" ({}) já está cadastrada e aprovada com essa configuração, mas está pausada. Ligar rotina pausada é só pela tela com login.",
-                            ex.nome, ex.slug
-                        )
-                    });
+                let ligada_ef: bool = sqlx::query_scalar::<_, i64>(
+                    "SELECT COALESCE(ai.ligada, r.ligada) FROM rotinas_so r \
+                       LEFT JOIN agenda_itens ai ON ai.rotina_so_id = r.id AND ai.dono_motor = 'novo' \
+                      WHERE r.id = ?",
+                )
+                .bind(ex.id)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .ok()
+                .flatten()
+                .map(|v| v != 0)
+                .unwrap_or(ex.ligada);
+                if muds.is_empty() && pend_atual.is_empty() && ligada_ef {
+                    return Ok(format!(
+                        "A rotina \"{}\" ({}) já está cadastrada, aprovada e ligada exatamente com essa configuração. Nenhuma proposta criada.",
+                        ex.nome, ex.slug
+                    ));
                 }
                 let prop_obj = PropostaRotina {
                     tipo: "atualizar".to_owned(),
@@ -6716,14 +6731,24 @@ impl ServicoRotinasSo {
         let chave = self.garantir_chave(agora_ms).await?;
         let area = area_trabalho.unwrap_or("").trim();
         let rows = if area.is_empty() {
-            sqlx::query("SELECT * FROM rotinas_so WHERE email = ? ORDER BY grupo ASC, nome ASC")
-                .bind(&p.email)
-                .fetch_all(&self.pool_nucleo)
-                .await
+            sqlx::query(
+                "SELECT r.*, COALESCE(ai.ligada, r.ligada) AS ligada_efetiva, \
+                        COALESCE(ai.falhas_seguidas, r.falhas_seguidas) AS falhas_efetivas \
+                   FROM rotinas_so r \
+                   LEFT JOIN agenda_itens ai ON ai.rotina_so_id = r.id AND ai.dono_motor = 'novo' \
+                  WHERE r.email = ? ORDER BY r.grupo ASC, r.nome ASC",
+            )
+            .bind(&p.email)
+            .fetch_all(&self.pool_nucleo)
+            .await
         } else {
             sqlx::query(
-                "SELECT * FROM rotinas_so WHERE email = ? AND (area_trabalho = '' OR area_trabalho = ?) \
-                 ORDER BY grupo ASC, nome ASC",
+                "SELECT r.*, COALESCE(ai.ligada, r.ligada) AS ligada_efetiva, \
+                        COALESCE(ai.falhas_seguidas, r.falhas_seguidas) AS falhas_efetivas \
+                   FROM rotinas_so r \
+                   LEFT JOIN agenda_itens ai ON ai.rotina_so_id = r.id AND ai.dono_motor = 'novo' \
+                  WHERE r.email = ? AND (r.area_trabalho = '' OR r.area_trabalho = ?) \
+                  ORDER BY r.grupo ASC, r.nome ASC",
             )
             .bind(&p.email)
             .bind(area)
@@ -6734,7 +6759,13 @@ impl ServicoRotinasSo {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let r = Self::mapear_rotina(row)?;
+            let mut r = Self::mapear_rotina(row)?;
+            if let Ok(lig_ef) = row.try_get::<i64, _>("ligada_efetiva") {
+                r.ligada = lig_ef != 0;
+            }
+            if let Ok(fal_ef) = row.try_get::<i64, _>("falhas_efetivas") {
+                r.falhas_seguidas = fal_ef;
+            }
             let prop = ler_proposta(&r.proposta);
             let pends = self.pendencias_efetivas_de(&chave, &r, prop.as_ref());
             let mudancas = match prop.as_ref() {

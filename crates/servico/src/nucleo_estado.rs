@@ -3642,6 +3642,63 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .await?;
                             Ok(serde_json::to_string(&lista).unwrap_or_else(|_| "[]".to_owned()))
                         }
+                        "historico" | "propor" => {
+                            let ac =
+                                chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm)
+                                    .await?;
+                            let ChamadorArea::Conversa { area_id, .. } = &ac else {
+                                return Err(Recusa::proibido(
+                                    "Operações de rotina pelo agente ficam na área da conversa.",
+                                ));
+                            };
+                            let area = area_id.trim();
+                            if area.is_empty() {
+                                return Err(Recusa::proibido(
+                                    "Conversa sem área ativa para rotinas.",
+                                ));
+                            }
+                            let campos_obj = args.get("campos").and_then(Value::as_object);
+                            let txt_opt = |k: &str| {
+                                args.get(k)
+                                    .or_else(|| campos_obj.and_then(|c| c.get(k)))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            };
+                            let int_opt = |k: &str| {
+                                args.get(k)
+                                    .or_else(|| campos_obj.and_then(|c| c.get(k)))
+                                    .and_then(Value::as_i64)
+                            };
+                            let ent = nucleo_agenda::rotinas_so::EntradaRotinasChat {
+                                acao: acao.to_owned(),
+                                slug: txt_opt("slug"),
+                                nota: txt_opt("nota"),
+                                catalogo_slug: txt_opt("catalogo_slug"),
+                                nome: txt_opt("nome"),
+                                descricao: txt_opt("descricao"),
+                                grupo: txt_opt("grupo"),
+                                modo: txt_opt("modo"),
+                                cron: txt_opt("cron"),
+                                fuso: txt_opt("fuso"),
+                                teto_min: int_opt("teto_min"),
+                                cwd: txt_opt("cwd"),
+                                comando: txt_opt("comando"),
+                                gate_cmd: txt_opt("gate_cmd"),
+                                prompt: txt_opt("prompt"),
+                                funcionario: txt_opt("funcionario"),
+                                modelo: txt_opt("modelo"),
+                                esforco: txt_opt("esforco"),
+                                executar_em: txt_opt("executar_em"),
+                                no_desktop_slug: txt_opt("no_desktop_slug"),
+                                conversa_id: (ctx.conversa_id > 0).then_some(ctx.conversa_id),
+                                autor_rotulo: Some(ctx.nome.clone()).filter(|s| !s.trim().is_empty()),
+                                area_trabalho: Some(area.to_owned()),
+                                ..Default::default()
+                            };
+                            self.rotinas_so
+                                .chamar_pelo_chat(&pessoa, &ent, t)
+                                .await
+                        }
                         outra => Err(ferramenta_nao_ligada(&format!("rotinas/{outra}"))),
                     }
                 }
