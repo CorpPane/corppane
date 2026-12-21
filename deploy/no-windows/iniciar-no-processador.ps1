@@ -169,6 +169,7 @@ $LinhasPolitica = @(
   "abrir_sem_limites_impostos = true"
   "permitir_perfis_geridos = true"
   ("permitir_login_no_agente = " + $PermitirLoginToml)
+  ("permitir_login_conduzido = " + $PermitirLoginToml)
 )
 $PoliticaTexto = ($LinhasPolitica -join "`n") + "`n"
 

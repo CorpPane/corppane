@@ -2972,14 +2972,24 @@ async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Err
         {
             continue;
         }
-        let r = m
-            .pedir_ao_servidor(
-                "credencial.emitir",
-                json!({"sessao": d.sessao, "servidor_ferramentas": s.nome, "url": s.url, "ferramentas": s.ferramentas}),
-                Duration::from_secs(15),
-            )
+        let payload = json!({"sessao": d.sessao, "servidor_ferramentas": s.nome, "url": s.url, "ferramentas": s.ferramentas});
+        let r = match m
+            .pedir_ao_servidor("credencial.emitir", payload.clone(), Duration::from_secs(30))
             .await
-            .map_err(|_| erro_ag(contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL, "O servidor não emitiu a credencial do servidor de ferramentas."))?;
+        {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                m.pedir_ao_servidor("credencial.emitir", payload, Duration::from_secs(30))
+                    .await
+                    .map_err(|_| {
+                        erro_ag(
+                            contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL,
+                            "O servidor não emitiu a credencial do servidor de ferramentas.",
+                        )
+                    })?
+            }
+        };
         let (Some(valor), Some(id)) = (r["credencial"].as_str(), r["id"].as_str()) else {
             return Err(erro_ag(
                 contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL,

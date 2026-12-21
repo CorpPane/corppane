@@ -55,6 +55,7 @@ const RECUPERAR_ENTREGANDO_MS: i64 = 5 * 60 * 1000;
 const RECENTE_CAIXA_MS: i64 = 15 * 60 * 1000;
 const PRAZO_ROTEADOR_LLM: Duration = Duration::from_secs(30);
 const PRAZO_ENTREGA_CAIXA: Duration = Duration::from_secs(15);
+const PRAZO_ENTREGA_CAIXA_NOVA: Duration = Duration::from_secs(60);
 const MAX_SAIDA_ROTEADOR_CLI_BYTES: u64 = 256 * 1024;
 const TETO_RESPOSTA_CAIXA: usize = 4 * 1024 * 1024;
 /// G8: intervalo entre tentativas de um agendado de conversa que não foi entregue (conversa
@@ -4899,8 +4900,14 @@ impl EntregadorItemCaixa for EntregadorCaixaSrv {
         pedido: &'a PedidoEntregaItemCaixa,
         agora: i64,
     ) -> FutEntregaCaixa<'a> {
-        let prazo = Duration::from_secs(self.srv.cfg.prazo_comando_s / 2)
-            .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA);
+        let prazo = match pedido {
+            PedidoEntregaItemCaixa::Nova { .. } => Duration::from_secs(self.srv.cfg.prazo_abrir_s)
+                .clamp(Duration::from_secs(20), PRAZO_ENTREGA_CAIXA_NOVA),
+            PedidoEntregaItemCaixa::Abrir { .. } => {
+                Duration::from_secs(self.srv.cfg.prazo_comando_s / 2)
+                    .clamp(Duration::from_secs(5), PRAZO_ENTREGA_CAIXA)
+            }
+        };
         Box::pin(async move {
             match tokio::time::timeout(
                 prazo,
