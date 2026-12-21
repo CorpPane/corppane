@@ -688,3 +688,142 @@ test('sidepanel.html + sidepanel.js: botão Sincronizar agora, carregamento, atu
   assert.equal(cotaAviso.className, 'aviso-inline ok');
   assert.match(cotaAviso.textContent, /sincronizada/i);
 });
+
+test('content-muse-main.js: promove ponte versaoPonte 1 para versaoPonte 2 preservando cabecalhos e cota', async () => {
+  const listenersWindow = new Map();
+  const mensagensPostadas = [];
+  const datasetDoc = {};
+  const doc = {
+    readyState: 'complete',
+    documentElement: { dataset: datasetDoc },
+    body: { innerText: '52% used' },
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  let vmGlobal = null;
+  const win = {
+    location: { origin: 'https://muse.ai', href: 'https://muse.ai/thread/abc' },
+    document: doc,
+    __corppaneMusePonteV1: {
+      instalada: true,
+      versaoPonte: 1,
+      cota: null,
+      cabecalhos: { actionId: 'act-123', routerStateTree: 'tree-abc', deploymentId: 'dep-9' },
+      carimbarTodosIds: () => 0,
+      atualizarCotaAgora: async () => null,
+    },
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    fetch: async () => ({ ok: false, url: 'https://muse.ai/', headers: { get: () => '' }, async text() { return ''; } }),
+    addEventListener(tipo, fn) {
+      if (!listenersWindow.has(tipo)) listenersWindow.set(tipo, new Set());
+      listenersWindow.get(tipo).add(fn);
+    },
+    removeEventListener(tipo, fn) {
+      listenersWindow.get(tipo)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of listenersWindow.get(ev.type) || []) fn(ev);
+      return true;
+    },
+    postMessage(data, targetOrigin) {
+      mensagensPostadas.push({ data, targetOrigin });
+      for (const fn of listenersWindow.get('message') || []) {
+        fn({ source: vmGlobal || win, data });
+      }
+    },
+  };
+  win.window = win;
+  win.self = win;
+  win.setTimeout = setTimeout;
+  win.clearTimeout = clearTimeout;
+  const ctx = vm.createContext(win);
+  vmGlobal = vm.runInContext('this', ctx);
+  vm.runInContext(SRC_MAIN, ctx);
+
+  assert.equal(win.__corppaneMusePonteV1.versaoPonte, 2);
+  assert.equal(typeof win.__corppaneMusePonteV1.extrairCotaCompleta, 'function');
+  assert.equal(win.__corppaneMusePonteV1.cabecalhos.actionId, 'act-123');
+  assert.equal(win.__corppaneMusePonteV1.cabecalhos.routerStateTree, 'tree-abc');
+  assert.equal(win.__corppaneMusePonteV1.cabecalhos.deploymentId, 'dep-9');
+
+  win.postMessage({ tipo: 'ORQ_MUSE_EXTRAIR_AGORA', requestId: 'req-up' }, '*');
+  await new Promise((r) => setTimeout(r, 30));
+  const resp = mensagensPostadas.find((m) => m.data?.tipo === 'ORQ_MUSE_COTA_EXTRAIDA');
+  assert.ok(resp);
+  assert.equal(resp.data.ok, true);
+  assert.equal(resp.data.cota.percent_used, 52);
+});
+
+test('background.js ORQ_SINCRONIZAR_COTA_MUSE: executa fallback executeScript quando sendMessage volta cota_nao_detectada', async () => {
+  let execCalls = 0;
+  const ctrl = criarControladorExtensao({
+    chromeApi: criarChromeMockSync({
+      abas: [{ id: 55, url: 'https://muse.ai/thread/xyz', active: true }],
+      onSendMessage: async () => ({ ok: false, motivo: 'cota_nao_detectada', cota: null }),
+      onExecuteScript: async () => {
+        execCalls += 1;
+        return [{ result: { ok: true, cota: { percent_used: 27, plan: 'Muse Pro', source: 'next_f' } } }];
+      },
+    }),
+    autoPoll: false,
+  });
+  const r = await ctrl.tratarMensagem({ tipo: 'ORQ_SINCRONIZAR_COTA_MUSE' }, SENDER_PAINEL);
+  assert.equal(execCalls, 1);
+  assert.equal(r.ok, true);
+  assert.equal(r.cota.percent_used, 27);
+
+  // Quando nem o fallback acha cota, retorna orientação com F5
+  const ctrlSem = criarControladorExtensao({
+    chromeApi: criarChromeMockSync({
+      abas: [{ id: 56, url: 'https://muse.ai/thread/xyz', active: true }],
+      onSendMessage: async () => ({ ok: false, motivo: 'cota_nao_detectada', cota: null }),
+      onExecuteScript: async () => [{ result: { ok: false, cota: null, sem_captura_inicial: true } }],
+    }),
+    autoPoll: false,
+  });
+  const rSem = await ctrlSem.tratarMensagem({ tipo: 'ORQ_SINCRONIZAR_COTA_MUSE' }, SENDER_PAINEL);
+  assert.equal(rSem.ok, false);
+  assert.equal(rSem.motivo, 'cota_nao_detectada');
+  assert.match(rSem.mensagem, /F5/i);
+});
+
+test('fnMuseExtrairCotaMain: fallback GET same-origin extrai __next_f quando DOM e self.__next_f estão vazios', async () => {
+  const chunkObj = JSON.stringify({ subscription: { usage: { percentUsed: 44.5, resetsAt: 1799000000 }, tier: { name: 'Muse Pro' } } });
+  const html = `<html><head><script>self.__next_f.push([1,${JSON.stringify(`1:${chunkObj}\n`)}])</script></head><body></body></html>`;
+  const origWin = globalThis.window;
+  const origSelf = globalThis.self;
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  try {
+    let urlBuscada = '';
+    const mockFetch = async (u) => {
+      urlBuscada = String(u);
+      return { ok: true, async text() { return html; } };
+    };
+    globalThis.location = { origin: 'https://muse.ai', href: 'https://muse.ai/thread/123' };
+    globalThis.document = {
+      documentElement: { dataset: {} },
+      body: { innerText: 'Conversa sem cota visível' },
+      querySelectorAll: () => [],
+    };
+    globalThis.self = { __next_f: [] };
+    globalThis.window = { fetch: mockFetch };
+
+    const res = await fnMuseExtrairCotaMain();
+    assert.equal(urlBuscada, 'https://muse.ai/');
+    assert.equal(res.ok, true);
+    assert.equal(res.cota.percent_used, 44.5);
+    assert.equal(res.cota.plan, 'Muse Pro');
+    assert.equal(res.sem_captura_inicial, true);
+  } finally {
+    globalThis.window = origWin;
+    globalThis.self = origSelf;
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+  }
+});

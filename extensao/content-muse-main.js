@@ -679,10 +679,60 @@
     return normalizada;
   }
 
-  if (window[CHAVE_PONTE]) return;
+  const ponteAnterior = window[CHAVE_PONTE];
+  if (ponteAnterior?.versaoPonte === 2) return;
 
-  const cabecalhos = { actionId: '', routerStateTree: '', deploymentId: '' };
+  const cabecalhos = {
+    actionId: String(ponteAnterior?.cabecalhos?.actionId || ''),
+    routerStateTree: String(ponteAnterior?.cabecalhos?.routerStateTree || ''),
+    deploymentId: String(ponteAnterior?.cabecalhos?.deploymentId || ''),
+  };
+  const cotaAnterior = ponteAnterior?.cota ? normalizarCota(ponteAnterior.cota) : null;
   const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+
+  function parsearHtmlNextF(html) {
+    if (typeof html !== 'string' || !html) return null;
+    const fatia = html.length > 600_000 ? html.slice(0, 600_000) : html;
+    const rePush = /__next_f\.push\(\[\d+,\s*("(?:\\.|[^"\\])*")\]\)/g;
+    let m;
+    while ((m = rePush.exec(fatia)) !== null) {
+      try {
+        const dec = JSON.parse(m[1]);
+        if (typeof dec === 'string') {
+          const achada = parsearCota(dec, 'next_f');
+          if (achada) return achada;
+        }
+      } catch {
+        // ignora chunk malformado
+      }
+    }
+    return parsearCota(fatia, 'next_f');
+  }
+
+  async function buscarCotaHtmlHome() {
+    if (!origFetch) return null;
+    const origem = typeof location !== 'undefined' ? String(location.origin || '') : '';
+    if (!/^https:\/\/(?:[^/]+\.)?muse\.ai$/i.test(origem)) return null;
+    try {
+      const resp = await Promise.race([
+        origFetch(`${origem}/`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { accept: 'text/html,application/xhtml+xml' },
+        }),
+        new Promise((r) => setTimeout(() => r(null), 1200)),
+      ]);
+      if (!resp || !resp.ok) return null;
+      const html = await Promise.race([
+        resp.text(),
+        new Promise((r) => setTimeout(() => r(''), 1200)),
+      ]);
+      if (typeof html !== 'string' || !html) return null;
+      return parsearHtmlNextF(html);
+    } catch {
+      return null;
+    }
+  }
 
   async function atualizarCotaAgora() {
     if (!origFetch || !cabecalhos.actionId || !cabecalhos.routerStateTree) return null;
@@ -738,13 +788,17 @@
     const domCota = extrairCotaDoDom();
     if (domCota) return gravarCota(domCota);
 
+    const htmlCota = await buscarCotaHtmlHome();
+    if (htmlCota) return gravarCota(htmlCota, 'next_f');
+
     if (estado?.cota) return normalizarCota(estado.cota);
     return null;
   }
 
   window[CHAVE_PONTE] = {
     instalada: true,
-    cota: null,
+    versaoPonte: 2,
+    cota: cotaAnterior,
     cabecalhos,
     carimbarTodosIds,
     atualizarCotaAgora,

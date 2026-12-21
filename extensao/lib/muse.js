@@ -987,6 +987,18 @@ export function fnMuseExtrairCotaMain() {
 
   async function executar() {
     const ponte = window[CHAVE_PONTE];
+    if (ponte && typeof ponte.extrairCotaCompleta === 'function') {
+      try {
+        const completa = await Promise.race([
+          ponte.extrairCotaCompleta(),
+          new Promise((r) => setTimeout(() => r(null), 1400)),
+        ]);
+        const norm = normalizar(completa, completa?.source || 'rsc');
+        if (norm) return norm;
+      } catch {
+        // segue para os demais caminhos
+      }
+    }
     if (ponte && typeof ponte.atualizarCotaAgora === 'function') {
       try {
         const fresca = await Promise.race([
@@ -1074,10 +1086,50 @@ export function fnMuseExtrairCotaMain() {
       const mFrac = /(\d+(?:[.,]\d+)?)\s*(?:\/|of|de)\s*(\d+(?:[.,]\d+)?)\s*(?:credits?|cr[eé]ditos?|messages?|mensagens?|prompts?|requests?)/i.exec(linha);
       if (mFrac) return normalizar({ used: Number(mFrac[1].replace(',', '.')), limit: Number(mFrac[2].replace(',', '.')) }, 'dom');
     }
+
+    // Fallback final: leitura GET same-origin da home muse.ai para extrair __next_f atualizado
+    const origem = typeof location !== 'undefined' ? String(location.origin || '') : '';
+    if (typeof window.fetch === 'function' && /^https:\/\/(?:[^/]+\.)?muse\.ai$/i.test(origem)) {
+      try {
+        const resp = await Promise.race([
+          window.fetch(`${origem}/`, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { accept: 'text/html,application/xhtml+xml' },
+          }),
+          new Promise((r) => setTimeout(() => r(null), 1200)),
+        ]);
+        if (resp && resp.ok) {
+          const html = await Promise.race([
+            resp.text(),
+            new Promise((r) => setTimeout(() => r(''), 1200)),
+          ]);
+          const fatia = typeof html === 'string' && html.length > 600_000 ? html.slice(0, 600_000) : String(html || '');
+          const rePush = /__next_f\.push\(\[\d+,\s*("(?:\\.|[^"\\])*")\]\)/g;
+          let m;
+          while ((m = rePush.exec(fatia)) !== null) {
+            try {
+              const dec = JSON.parse(m[1]);
+              if (typeof dec === 'string') {
+                const r = parsearTexto(dec, 'next_f');
+                if (r) return r;
+              }
+            } catch {
+              // ignora chunk inválido
+            }
+          }
+          const rDireto = parsearTexto(fatia, 'next_f');
+          if (rDireto) return rDireto;
+        }
+      } catch {
+        // falha silenciosa
+      }
+    }
     return null;
   }
 
   return executar().then((cota) => {
+    const semCapturaInicial = !window[CHAVE_PONTE]?.cabecalhos?.actionId;
     if (cota) {
       if (window[CHAVE_PONTE]) window[CHAVE_PONTE].cota = cota;
       try {
@@ -1086,7 +1138,7 @@ export function fnMuseExtrairCotaMain() {
         // ignora
       }
     }
-    return { ok: Boolean(cota), cota: cota || null };
+    return { ok: Boolean(cota), cota: cota || null, sem_captura_inicial: semCapturaInicial };
   });
 }
 
@@ -1267,6 +1319,7 @@ export function fnMuseInstalarPonteMain(forcarAtualizacaoCota = false) {
 
     const estadoPonte = {
       instalada: true,
+      versaoPonte: 1,
       cota: null,
       cabecalhos,
       carimbarTodosIds,
@@ -1333,12 +1386,20 @@ export function fnMuseInstalarPonteMain(forcarAtualizacaoCota = false) {
 
   const ponte = window[CHAVE_PONTE];
   const totalCarimbados = ponte.carimbarTodosIds();
-  if (forcarAtualizacaoCota && typeof ponte.atualizarCotaAgora === 'function') {
-    return ponte.atualizarCotaAgora().then((cota) => ({
-      instalada: true,
-      carimbados: totalCarimbados,
-      cota: cota || ponte.cota || null,
-    }));
+  if (forcarAtualizacaoCota) {
+    const fnCota =
+      typeof ponte.extrairCotaCompleta === 'function'
+        ? () => ponte.extrairCotaCompleta()
+        : typeof ponte.atualizarCotaAgora === 'function'
+          ? () => ponte.atualizarCotaAgora()
+          : null;
+    if (fnCota) {
+      return fnCota().then((cota) => ({
+        instalada: true,
+        carimbados: totalCarimbados,
+        cota: cota || ponte.cota || null,
+      }));
+    }
   }
   return {
     instalada: true,

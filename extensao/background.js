@@ -1056,7 +1056,7 @@ export function criarControladorExtensao({
       return {
         ok: false,
         motivo: 'cota_nao_detectada',
-        mensagem: 'Nenhuma cota detectada na aba muse.ai. Abra a página de uso ou aguarde carregar e tente novamente.',
+        mensagem: 'Nenhuma cota detectada na aba muse.ai. Recarregue a aba muse.ai (F5) ou abra a página de uso e tente novamente.',
       };
     }
 
@@ -1138,7 +1138,7 @@ export function criarControladorExtensao({
     let precisaFallback = false;
     try {
       respExtracao = await chromeApi.tabs.sendMessage(abaMuse.id, { tipo: 'ORQ_MUSE_EXTRAIR_AGORA' });
-      if (!respExtracao || (!respExtracao.cota && respExtracao.motivo === 'timeout_extracao')) {
+      if (!respExtracao?.cota) {
         precisaFallback = true;
       }
     } catch {
@@ -1684,9 +1684,28 @@ export function criarControladorExtensao({
       garantirPollVivo().catch(() => {});
     });
 
+    async function injetarPonteMuseEmAbasAbertas() {
+      if (!chromeApi?.tabs?.query || !chromeApi?.scripting?.executeScript) return;
+      try {
+        const abas = (await chromeApi.tabs.query({ url: ['https://muse.ai/*', 'https://*.muse.ai/*'] })) || [];
+        for (const aba of abas) {
+          if (!aba?.id || !ehUrlMuseOuSubdominio(aba.url || '')) continue;
+          await chromeApi.scripting
+            .executeScript({ target: { tabId: aba.id }, world: 'MAIN', files: ['content-muse-main.js'] })
+            .catch(() => {});
+          await chromeApi.scripting
+            .executeScript({ target: { tabId: aba.id }, world: 'ISOLATED', files: ['content-muse.js'] })
+            .catch(() => {});
+        }
+      } catch {
+        // falha silenciosa em abas restritas ou mocks
+      }
+    }
+
     chromeApi.runtime?.onInstalled?.addListener?.(() => {
       garantirAlarmeKeepalive().catch(() => {});
       garantirPollVivo().catch(() => {});
+      injetarPonteMuseEmAbasAbertas().catch(() => {});
     });
 
     if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
