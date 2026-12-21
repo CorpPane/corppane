@@ -170,7 +170,7 @@ pub fn aplicar(
         "sessao.info" => {
             for k in ["titulo", "comandos", "modo", "modelo", "esforco"] {
                 if let Some(v) = d.get(k) {
-                    s[k] = v.clone();
+                    aplicar_campo_sessao_info(&mut s, k, v);
                 }
             }
         }
@@ -259,6 +259,16 @@ pub fn aplicar(
     Ok(consumiu_em_voo)
 }
 
+fn aplicar_campo_sessao_info(s: &mut Value, k: &str, v: &Value) {
+    if k == "titulo"
+        && s["titulo_fixo"].as_bool() == Some(true)
+        && s["titulo"].as_str().is_some_and(|t| !t.trim().is_empty())
+    {
+        return;
+    }
+    s[k] = v.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::mesclar_retrato_no;
@@ -303,5 +313,26 @@ mod tests {
             "lixo não apaga"
         );
         assert_eq!(mesclar_retrato_no(None, &json!("x")), json!("x"));
+    }
+
+    #[test]
+    fn sessao_info_respeita_titulo_fixo_de_failover() {
+        let mut s = json!({
+            "titulo": "Janelas de atribuição Mercado Livre",
+            "titulo_fixo": true,
+            "modelo": "gemini-4-neon"
+        });
+        super::aplicar_campo_sessao_info(
+            &mut s,
+            "titulo",
+            &json!("Continuação Da Conversa Anterior"),
+        );
+        assert_eq!(s["titulo"], "Janelas de atribuição Mercado Livre");
+        super::aplicar_campo_sessao_info(&mut s, "modelo", &json!("gemini-4-neon-v2"));
+        assert_eq!(s["modelo"], "gemini-4-neon-v2");
+
+        let mut s_livre = json!({ "titulo": "Antigo" });
+        super::aplicar_campo_sessao_info(&mut s_livre, "titulo", &json!("Novo título"));
+        assert_eq!(s_livre["titulo"], "Novo título");
     }
 }

@@ -284,9 +284,22 @@ export class Conversa {
     const soLeitura = !podeEscrever();
     this.compositor.hidden = fechada || soLeitura;
     this.leitura.hidden = !fechada && !soLeitura;
-    this.leitura.textContent = fechada
-      ? 'Conversa encerrada · o histórico fica em modo leitura.'
-      : 'Somente leitura nesta área: você acompanha a conversa, mas não manda mensagens nem comandos.';
+    const subst = txt(this.info.substituida_por);
+    if (fechada && subst) {
+      const novaInfo = estado.sessoes.get(subst);
+      const rotuloNova = novaInfo && (txt(novaInfo.modelo) || txt(novaInfo.agente))
+        ? ` (${txt(novaInfo.modelo) || txt(novaInfo.agente)})`
+        : '';
+      limpar(
+        this.leitura,
+        h('span', `Limite atingido — esta conversa continuou automaticamente em outro modelo${rotuloNova}. `),
+        botao('Abrir continuação', () => emitir('abrir-sessao', { sessao: subst, emAba: !!this.aoFecharAba }), { classe: 'primario pequeno' }),
+      );
+    } else {
+      this.leitura.textContent = fechada
+        ? 'Conversa encerrada · o histórico fica em modo leitura.'
+        : 'Somente leitura nesta área: você acompanha a conversa, mas não manda mensagens nem comandos.';
+    }
     const ocupada = st === 'rodando' || st === 'esperando_permissao';
     this.btParar.hidden = !ocupada || soLeitura;
     if (this.btMenuParar) this.btMenuParar.hidden = !ocupada || soLeitura;

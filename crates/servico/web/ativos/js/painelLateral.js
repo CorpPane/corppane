@@ -9,7 +9,7 @@ import {
 } from './estado.js';
 import { api, ehIndisponivel, mensagemAmigavel } from './api.js';
 import { criarAvatar } from './avatar.js';
-import { ordenarSessoes, textoBusca } from './vistas.js';
+import { ordenarSessoes, textoBusca, normalizarBusca } from './vistas.js';
 import { revelarEm } from './revelar.js';
 import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta } from './util.js';
 
@@ -266,6 +266,7 @@ export class PainelLateral {
 
   renderListaConversas(alvo) {
     const todas = ordenarSessoes([...estado.sessoes.values()])
+      .filter((s) => !(s.substituida_por && estado.sessoes.has(s.substituida_por)))
       .filter((s) => !this.buscaConv || textoBusca(s).includes(this.buscaConv));
     if (!todas.length) {
       limpar(alvo, h('p.apoio.lat-vazio', 'Nenhuma conversa nesta área.'));

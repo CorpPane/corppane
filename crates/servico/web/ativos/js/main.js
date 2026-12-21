@@ -564,6 +564,42 @@ function aplicarGlobal(nome, env) {
     return;
   }
   if (n === 'conta.estado' && !s) return emitir('conta-estado', d);
+  if (n === 'limite.troca_aplicada' && typeof d.sessao_anterior === 'string' && typeof d.sessao_id === 'string' && d.sessao_anterior !== d.sessao_id) {
+    const ant = d.sessao_anterior;
+    const nova = d.sessao_id;
+    const infoAnt = estado.sessoes.get(ant) || {};
+    atualizarSessao(ant, { estado: 'fechada', substituida_por: nova });
+    const tit = (typeof d.titulo === 'string' && d.titulo.trim()) || txt(infoAnt.titulo) || '';
+    const parcialNova = { continuacao_de: ant };
+    if (typeof d.provedor === 'string' && d.provedor) parcialNova.agente = d.provedor;
+    if (typeof d.modelo === 'string' && d.modelo) parcialNova.modelo = d.modelo;
+    if (tit) parcialNova.titulo = tit;
+    if (infoAnt.pasta) parcialNova.pasta = infoAnt.pasta;
+    if (infoAnt.no) parcialNova.no = infoAnt.no;
+    if (!estado.sessoes.has(nova)) parcialNova.estado = 'rodando';
+    atualizarSessao(nova, parcialNova);
+    const achouAnt = abas && abas.encontrarPorChave(`conversa:${ant}`);
+    const estavaAtivaNaAba = !!(achouAnt && achouAnt.painel && achouAnt.painel.ativaId === achouAnt.aba.id);
+    if (achouAnt) {
+      const sNova = estado.sessoes.get(nova);
+      const titNova = (sNova && (txt(sNova.titulo) || resumoPasta(sNova.pasta))) || nova;
+      abas.abrir({
+        tipo: 'conversa',
+        sessao: nova,
+        chave: `conversa:${nova}`,
+        titulo: titNova,
+      }, { dividir: false, focar: estavaAtivaNaAba, persistir: true });
+      abas.fechar(achouAnt.aba.id, { forcar: true });
+      if (estavaAtivaNaAba) {
+        avisar(`Limite atingido — continuando automaticamente em ${txt(d.modelo) || txt(d.provedor) || 'outro modelo'}.`);
+      }
+    } else if (estado.sessaoAberta === ant) {
+      abrirSessao(nova, null, false);
+      avisar(`Limite atingido — continuando automaticamente em ${txt(d.modelo) || txt(d.provedor) || 'outro modelo'}.`);
+    }
+    carregarSessoes();
+    return;
+  }
   if (/^(por_ti|pergunta)\./.test(n)) emitir('n3a-porti', env);
   if (s) {
     if (eventoDeOutraArea(s, d)) return;

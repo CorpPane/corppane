@@ -3098,18 +3098,44 @@ async fn executar_troca_outro_agente_failover(
     let de_conta = ler_apelido_conta_failover(pool, de_conta_id).await;
     let para_conta = ler_apelido_conta_failover(pool, &cand.conta_id).await;
 
-    if let Some(titulo_old) = sess_old["titulo"]
+    let eh_titulo_generico = |t: &str| {
+        let low = t.trim().to_ascii_lowercase();
+        low.is_empty()
+            || low.starts_with("continuação")
+            || low.starts_with("continuacao")
+            || low.starts_with("automatic model")
+            || low.starts_with("model limit auto-switch")
+    };
+    let mut titulo_herdado: Option<String> = sess_old["titulo"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !eh_titulo_generico(s))
+        .map(ToOwned::to_owned);
+    if titulo_herdado.is_none() {
+        let conv_tit: Option<String> = sqlx::query_scalar(
+            "SELECT titulo FROM conversas WHERE sessao = ?1 LIMIT 1",
+        )
+        .bind(sessao_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some(t) = conv_tit.as_deref().map(str::trim).filter(|s| !eh_titulo_generico(s)) {
+            let limpo = t.split_once(" · ").map(|(_, r)| r.trim()).filter(|r| !r.is_empty()).unwrap_or(t);
+            titulo_herdado = Some(limpo.chars().take(120).collect());
+        }
+    }
     {
         let ns = nova_sessao.clone();
-        let tit = titulo_old.to_owned();
+        let sid_ant = sessao_id.to_owned();
+        let tit_opt = titulo_herdado.clone();
         let _ = srv.banco.transacao(move |tx| {
-            if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &ns)?
-                && s["titulo"].as_str().is_none_or(|t| t.trim().is_empty())
-            {
-                s["titulo"] = json!(tit);
+            if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &ns)? {
+                s["continuacao_de"] = json!(sid_ant);
+                if let Some(ref tit) = tit_opt {
+                    s["titulo"] = json!(tit);
+                    s["titulo_fixo"] = json!(true);
+                }
                 banco::gravar(tx, SESSOES, &ns, &s)?;
             }
             Ok(())
@@ -3183,6 +3209,9 @@ async fn executar_troca_outro_agente_failover(
     });
     if let Some(m) = op_modelo {
         ev_dados["modelo"] = json!(m);
+    }
+    if let Some(ref tit) = titulo_herdado {
+        ev_dados["titulo"] = json!(tit);
     }
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
     true
