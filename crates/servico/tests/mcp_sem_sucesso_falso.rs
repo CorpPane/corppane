@@ -72,8 +72,13 @@ const LIGADAS: &[(&str, &str)] = &[
     ("agendar", "*"),
     ("rotinas", ""),
     ("rotinas", "listar"),
+    ("rotinas", "historico"),
+    ("rotinas", "propor"),
     ("fiscal_subidas", ""),
     ("fiscal_subidas", "diagnosticar"),
+    ("fiscal_subidas", "provar_git"),
+    ("fiscal_subidas", "cobrar"),
+    ("fiscal_subidas", "propor_acao"),
     ("chrome", "*"),
     ("nuvem", "*"),
     ("desktop", "estado"),
@@ -221,8 +226,6 @@ async fn ferramentas_sem_dominio_dizem_que_nada_foi_feito() {
     let casos: Vec<(&str, Value)> = vec![
         ("escopo", json!({ "soltar": true })),
         ("drive", json!({ "acao": "apagar", "caminho": "a.md" })),
-        ("rotinas", json!({ "acao": "propor", "slug": "x" })),
-        ("fiscal_subidas", json!({ "acao": "cobrar" })),
         (
             "desktop",
             json!({ "acao": "executar", "funcionario": "x", "pedido": "y" }),
@@ -431,4 +434,65 @@ async fn computador_chega_ao_dominio_e_respeita_k07() {
     .await;
     assert!(erro, "importar_cookies deveria recusar (K07): {texto}");
     assert!(texto.contains("K07"), "mensagem K07 esperada: {texto}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fiscal_subidas_cobrar_propor_acao_e_provar_git_chegam_ao_dominio() {
+    let amb = subir().await;
+
+    // diagnosticar deve apontar para orq_fiscal_subidas({ acao: "provar_git" }) em comando_git.
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_fiscal_subidas",
+        &json!({ "acao": "diagnosticar" }),
+    )
+    .await;
+    assert!(!erro, "diagnosticar falhou: {texto}");
+    assert!(
+        texto.contains("provar_git"),
+        "comando_git deve indicar provar_git: {texto}"
+    );
+
+    // provar_git sem entregas abertas retorna JSON limpo sem erro de banco.
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_fiscal_subidas",
+        &json!({ "acao": "provar_git" }),
+    )
+    .await;
+    assert!(!erro, "provar_git falhou: {texto}");
+    assert!(!texto.contains(CODIGO_NAO_IMPLEMENTADA), "{texto}");
+    assert!(
+        texto.contains("nenhuma entrega aberta"),
+        "esperado resumo sem entregas abertas: {texto}"
+    );
+
+    // cobrar chega ao domínio (recusa de validação por falta de mensagem/alvo, nunca nao_implementada).
+    let (erro, texto) = chamar(&amb, "orq_fiscal_subidas", &json!({ "acao": "cobrar" })).await;
+    assert!(erro, "cobrar vazio deveria recusar: {texto}");
+    assert!(
+        !texto.contains(CODIGO_NAO_IMPLEMENTADA),
+        "cobrar não pode retornar nao_implementada: {texto}"
+    );
+
+    // propor_acao chega ao domínio (recusa por não ser conversa @fiscal-subidas, nunca nao_implementada).
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_fiscal_subidas",
+        &json!({
+            "acao": "propor_acao",
+            "pergunta": "Voltar entrega #1 pra fila?",
+            "acoes": [{ "acao": "voltar", "entregas": [1] }]
+        }),
+    )
+    .await;
+    assert!(erro, "propor_acao fora de @fiscal-subidas deveria recusar: {texto}");
+    assert!(
+        !texto.contains(CODIGO_NAO_IMPLEMENTADA),
+        "propor_acao não pode retornar nao_implementada: {texto}"
+    );
+    assert!(
+        texto.contains("@fiscal-subidas"),
+        "esperada recusa de domínio @fiscal-subidas: {texto}"
+    );
 }
