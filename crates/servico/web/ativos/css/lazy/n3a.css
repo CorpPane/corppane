@@ -168,6 +168,21 @@
   gap: 14px;
   min-width: 0;
 }
+.permissao .perm-cab, .n3a-envio .perm-cab {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.permissao .perm-id, .n3a-envio .perm-id {
+  flex: 1 1 180px;
+}
+.perm-cab-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  max-width: 100%;
+}
 .permissao.duvida .perm-cab {
   padding-bottom: 12px;
   border-bottom: 1px solid var(--linha);

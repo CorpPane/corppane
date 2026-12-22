@@ -246,6 +246,10 @@ export function resolverDestinoAviso(a) {
   if (typeof a.sessao === 'string' && a.sessao.trim()) {
     return { tipo: 'sessao', sessao: a.sessao.trim(), rotulo: 'Abrir conversa', rota: null };
   }
+  const sidPorConversa = resolverSessaoDaDuvida(a);
+  if (sidPorConversa) {
+    return { tipo: 'sessao', sessao: sidPorConversa, rotulo: 'Abrir conversa', rota: null };
+  }
   if (typeof a.vista === 'string' && a.vista.trim()) {
     return { tipo: 'vista', vista: a.vista.trim(), subvista: a.subvista ? txt(a.subvista) : null, rotulo: 'Abrir', rota: null };
   }
@@ -773,16 +777,9 @@ export function ligar(v) {
       const li = cartaoOrqOrig(d);
       const art = li && li.querySelector ? li.querySelector('article[data-duvida]') : null;
       if (!art) return li;
+      sincronizarBotaoAbrirChatNoCab(art, resolverSessaoDaDuvida(d));
       if (art.getAttribute('data-n3a-duvida-wrap') === '1') return li;
       art.setAttribute('data-n3a-duvida-wrap', '1');
-      const sessaoId = resolverSessaoDaDuvida(d);
-      if (sessaoId && !art.querySelector('[data-abrir-sessao]')) {
-        art.append(h('div.acoes', botao('Abrir conversa', {
-          classe: 'fantasma pequeno',
-          icone: 'conversas',
-          'data-abrir-sessao': sessaoId,
-        }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))));
-      }
       const acoesEl = art.querySelector('.duv-acoes');
       const campo = acoesEl && acoesEl.querySelector('input.campo');
       const btResp = acoesEl && acoesEl.querySelector('button.primario');
@@ -1122,7 +1119,17 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
     const pedId = art.getAttribute('data-pedido');
     const reg = pedId ? estado.permissoes.get(pedId) : null;
     const sessaoId = reg && reg.p ? txt(reg.p.sessao).trim() : '';
-    if (sessaoId) aplicarIdentidadeNoCartao(art, { sessaoId });
+    if (sessaoId) {
+      aplicarIdentidadeNoCartao(art, { sessaoId });
+      sincronizarBotaoAbrirChatNoCab(art, sessaoId);
+      for (const bt of [...art.querySelectorAll('button[data-abrir-sessao]')]) {
+        const pai = bt.parentNode;
+        if (pai && pai.classList && pai.classList.contains('acoes') && bt.getAttribute('data-abrir-sessao') === sessaoId) {
+          bt.remove();
+          if (!pai.children.length) pai.remove();
+        }
+      }
+    }
   }
   const duvOrq = Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [];
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida]')) {
@@ -1563,6 +1570,42 @@ function secaoDuvidas(v, compacta) {
     h('ul.lista', lista.map((d) => h('li.porti-item', cartaoDuvida(v, d)))));
 }
 
+/** Botão padrão "Abrir chat" para o cabeçalho dos cartões de Por ti. */
+function criarBotaoAbrirChat(sessaoId) {
+  return botao('Abrir chat', {
+    classe: 'fantasma pequeno',
+    icone: 'conversas',
+    'data-abrir-sessao': sessaoId,
+  }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }));
+}
+
+/** Mantém o botão "Abrir chat" sempre visível no cabeçalho `.perm-cab` (inclusive em cartões em cache). */
+function sincronizarBotaoAbrirChatNoCab(art, sessaoId) {
+  if (!art || typeof art.querySelector !== 'function') return;
+  const cab = art.querySelector('.perm-cab');
+  if (!cab) return;
+  let acoes = cab.querySelector('.perm-cab-acoes');
+  if (!acoes) {
+    const btOuvir = cab.querySelector('[data-acao="ouvir-duvida"]');
+    acoes = h('div.perm-cab-acoes');
+    if (btOuvir) {
+      btOuvir.replaceWith(acoes);
+      acoes.append(btOuvir);
+    } else {
+      cab.append(acoes);
+    }
+  }
+  const existente = acoes.querySelector('button[data-abrir-sessao]');
+  if (!sessaoId) {
+    if (existente) existente.remove();
+    return;
+  }
+  if (existente && existente.getAttribute('data-abrir-sessao') === sessaoId) return;
+  const novo = criarBotaoAbrirChat(sessaoId);
+  if (existente) existente.replaceWith(novo);
+  else inserirAntes(acoes, novo, acoes.firstChild);
+}
+
 /** Resolve o id de sessão/conversa para abrir o chat de uma dúvida (`d.sessao` ou `d.conversa_id`). */
 export function resolverSessaoDaDuvida(d, sessoes = [...estado.sessoes.values()], orqEstado = estado.orqEstado) {
   if (!d || typeof d !== 'object') return '';
@@ -1590,6 +1633,7 @@ function cartaoDuvida(v, d) {
   const temFoco = typeof document !== 'undefined' && document.activeElement && antigo && antigo.el && typeof antigo.el.contains === 'function' && antigo.el.contains(document.activeElement);
   // anti-clobbering: o cartão (com o que já foi digitado e o foco) é reaproveitado entre recargas
   if (antigo && (temFoco || antigo.assin === assinatura)) {
+    sincronizarBotaoAbrirChatNoCab(antigo.el, sessaoId);
     if (!temFoco && rascunhosDuvida.has(rascunhoChave) && antigo.campo.value !== rascunhosDuvida.get(rascunhoChave)) {
       antigo.campo.value = rascunhosDuvida.get(rascunhoChave);
     }
@@ -1713,9 +1757,6 @@ function cartaoDuvida(v, d) {
     }))
     : null;
   const acoesRodape = [];
-  if (sessaoId) {
-    acoesRodape.push(botao('Abrir conversa', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget })));
-  }
   if (antigaOuRespondida && btDescartar) acoesRodape.push(btDescartar);
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
@@ -1726,7 +1767,9 @@ function cartaoDuvida(v, d) {
           d.agente ? h('span.selo.vez', 'Dúvida') : null,
           d.origem ? h('span.selo', txt(d.origem)) : null,
           d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null)),
-      botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg))),
+      h('div.perm-cab-acoes',
+        sessaoId ? criarBotaoAbrirChat(sessaoId) : null,
+        botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg)))),
     pergEl,
     ctxEl,
     antigaOuRespondida ? null : opsEl,
@@ -2114,8 +2157,10 @@ function secaoEnvios(v, compacta = false) {
 function cartaoEnvio(v, e) {
   v.n3a.cartoes ||= new Map();
   const chave = `e:${e.id}`;
+  const sessaoId = resolverSessaoDaDuvida(e);
+  const assinatura = `${assinEnvio(e)}|${sessaoId}`;
   const ant = v.n3a.cartoes.get(chave);
-  if (ant && ant.assin === assinEnvio(e)) return ant.el;
+  if (ant && ant.assin === assinatura) return ant.el;
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const int = new Intencao();
   const decidir = async (decisao) => {
@@ -2158,12 +2203,13 @@ function cartaoEnvio(v, e) {
         h('div.perm-sessao',
           e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
           e.app ? h('span.selo', txt(e.app)) : null,
-          e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null))),
+          e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null)),
+      sessaoId ? h('div.perm-cab-acoes', criarBotaoAbrirChat(sessaoId)) : null),
     h('p', 'Para: ', revelado('strong', txt(e.destinatario || e.destino, '—'))),
     e.assunto ? h('p', 'Assunto: ', revelado('span', txt(e.assunto))) : null,
     previa,
     souPessoa() ? h('div', passo1, passo2) : h('div.perm-nota', 'Só uma pessoa confirma envios.'),
     erro);
-  v.n3a.cartoes.set(chave, { el, assin: assinEnvio(e) });
+  v.n3a.cartoes.set(chave, { el, assin: assinatura });
   return el;
 }

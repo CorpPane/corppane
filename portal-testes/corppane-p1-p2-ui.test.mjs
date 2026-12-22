@@ -432,19 +432,44 @@ describe('4. P2 · "Desfazer" de 3 s em dúvidas/perguntas de clique único (NUN
 
       const cardOrq = rp.querySelector('[data-duvida="901"]');
       assert.ok(cardOrq, 'cartão de dúvida /api/orq renderizado');
-      const btOrq = cardOrq.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
-      assert.ok(btOrq, 'dúvida /api/orq exibe botão Abrir conversa resolvido via conversa_id');
+      const btOrq = cardOrq.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
+      assert.ok(btOrq, 'dúvida /api/orq exibe botão Abrir chat no cabeçalho resolvido via conversa_id');
       btOrq.dispatch('click');
 
       const cardN3a = rp.querySelector('[data-duvida-n3a="duv-42"]');
       assert.ok(cardN3a, 'cartão de dúvida /api/v1 renderizado');
-      const btN3a = cardN3a.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
-      assert.ok(btN3a, 'dúvida /api/v1 sem d.sessao exibe botão Abrir conversa resolvido via conversa_id');
+      const btN3a = cardN3a.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
+      assert.ok(btN3a, 'dúvida /api/v1 sem d.sessao exibe botão Abrir chat no cabeçalho resolvido via conversa_id');
       btN3a.dispatch('click');
 
-      assert.equal(aberturas.length, 2);
+      // Envios também exibe Abrir chat no cabeçalho quando possui conversa_id/sessao
+      v.n3a.dados.envios = [
+        { id: 'env-42', titulo: 'Enviar email', canal: 'email', destino: 'a@b.c', previa: 'oi', conversa_id: 42, situacao: 'pendente' },
+      ];
+      v.n3a.situacao.envios = 'ok';
+      v.definirSubvista('envios');
+      const cardEnv = rp.querySelector('[data-envio="env-42"]');
+      assert.ok(cardEnv, 'cartão de envio renderizado');
+      const btEnv = cardEnv.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="sess-uuid-42"]');
+      assert.ok(btEnv, 'envio exibe botão Abrir chat no cabeçalho resolvido via conversa_id');
+      btEnv.dispatch('click');
+
+      // Cartão /api/orq já em cache atualiza o botão Abrir chat quando estado.sessoes chega depois
+      estado.orqDuvidas.push({ id: 902, conversa_id: 99, pergunta: 'Chegou antes da sessão?', estado: 'aberta', opcoes: [] });
+      v.definirSubvista('duvidas');
+      const cardAntes = rp.querySelector('[data-duvida="902"]');
+      assert.ok(cardAntes.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="99"]'), 'fallback inicial por conversa_id');
+      estado.sessoes.set('sess-uuid-99', { sessao: 'sess-uuid-99', orq: { conversa_id: 99 } });
+      v.render();
+      const btDepois = rp.querySelector('[data-duvida="902"]')?.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="sess-uuid-99"]');
+      assert.ok(btDepois, 'cartão em cache atualiza Abrir chat para UUID real assim que a sessão carrega');
+      btDepois.dispatch('click');
+
+      assert.equal(aberturas.length, 4);
       assert.equal(aberturas[0].sessao, 'sess-uuid-42');
       assert.equal(aberturas[1].sessao, 'sess-uuid-42');
+      assert.equal(aberturas[2].sessao, 'sess-uuid-42');
+      assert.equal(aberturas[3].sessao, 'sess-uuid-99');
       rp.remove();
     } finally {
       desligar();
