@@ -3483,7 +3483,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "9eab6213c2e1d4639ae08092d45515eef9dfdd3ee536a5b1130e0d780a0d20a9",
+        "bb1df825ef1405d52949c7d087755707784b80b9cd8829770362b460205c1d6d",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
@@ -3499,7 +3499,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-faixa-cota.js",
-        "8f70e724256f4efa96825c8e98be64be9185963a612291193f89bc2a2611ca33",
+        "7eff89f548b6d973e5fb626ac14537316b84406b982b5140a1a89b9ce2f3a68c",
     ),
     (
         "ativos/js/lazy/n4t-faixa-rede.js",

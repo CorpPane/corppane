@@ -982,7 +982,23 @@ pub const SQL_NUCLEO_ADMIN_CHAT: &str = include_str!(concat!(
     arquivo_migracao_admin_chat_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO;
+// Política e estado de redefinição de limite (banked limit reset) por pessoa e conta (#105307).
+macro_rules! arquivo_migracao_redefinicao_limite_nucleo {
+    () => {
+        "119-agentes-redefinicao-limite.sql"
+    };
+}
+/// Versão (`user_version`) das colunas de redefinição em `agentes_fila_config` e da tabela
+/// `agentes_redefinicoes_limite` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO: u32 = 119;
+pub const NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO: &str =
+    arquivo_migracao_redefinicao_limite_nucleo!();
+pub const SQL_NUCLEO_REDEFINICAO_LIMITE: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_redefinicao_limite_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1045,6 +1061,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
     NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
+    NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
 ];
 
@@ -1332,6 +1349,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO,
         nome: NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
         sql: SQL_NUCLEO_ADMIN_CHAT,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        nome: NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        sql: SQL_NUCLEO_REDEFINICAO_LIMITE,
     },
 ];
 
@@ -1735,6 +1757,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO,
         "table",
         "admin_chat_pedidos",
+    ),
+    // Política e estado de redefinição de limite (banked limit reset, 119).
+    sentinela(
+        VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        "table",
+        "agentes_redefinicoes_limite",
     ),
 ];
 
@@ -2516,6 +2544,12 @@ pub const INVENTARIO_TABELAS: &[RegistroTabela] = &[
         destino: DestinoBanco::Nucleo,
         origem_ts: false,
         observacao: "restrições por modelo individual credito_aparte/limitado_modelo (C6 v1.5 §6.1.C, v50)",
+    },
+    RegistroTabela {
+        nome: "agentes_redefinicoes_limite",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "estado e histórico de redefinição gratuita de limite (banked reset) por conta (v119)",
     },
     // eventos.db (2 migradas do TS + 7 novas)
     RegistroTabela {

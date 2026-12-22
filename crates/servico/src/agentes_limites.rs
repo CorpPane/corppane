@@ -1778,8 +1778,10 @@ async fn aplicar_failover_ou_espera(
         .agentes
         .marcar_e_listar_tentadas_parada(sessao_id, &conta_atual.conta_id);
 
-    let cfg_opt: Option<(i64, i64, i64, String)> = sqlx::query_as(
-        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia \
+    type FilaFailoverRow = (i64, i64, i64, String, String, String);
+    let cfg_opt: Option<FilaFailoverRow> = sqlx::query_as(
+        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+                redefinicao_modo, redefinicao_chrome_sessao \
            FROM agentes_fila_config WHERE pessoa = ?1",
     )
     .bind(&pessoa)
@@ -1787,7 +1789,14 @@ async fn aplicar_failover_ou_espera(
     .await
     .ok()
     .flatten();
-    let (troca_automatica, _retornar_primaria, esperar_no_limite, estrategia_str) = match cfg_opt {
+    let (
+        troca_automatica,
+        _retornar_primaria,
+        esperar_no_limite,
+        estrategia_str,
+        redef_modo_str,
+        redef_sessao,
+    ) = match cfg_opt {
         Some(cfg) => cfg,
         None => {
             let troca_emp: Option<String> = sqlx::query_scalar(
@@ -1806,10 +1815,14 @@ async fn aplicar_failover_ou_espera(
                 0,
                 0,
                 ESTRATEGIA_FILA_PADRAO.to_owned(),
+                crate::agentes_redefinicao::REDEFINICAO_MODO_PADRAO.to_owned(),
+                String::new(),
             )
         }
     };
     let estrategia = EstrategiaFila::parse(&estrategia_str).unwrap_or_else(EstrategiaFila::padrao);
+    let redef_modo = crate::agentes_redefinicao::ModoRedefinicao::parse(&redef_modo_str)
+        .unwrap_or_else(crate::agentes_redefinicao::ModoRedefinicao::padrao);
 
     let modelo_ef = modelo_atual.or_else(|| {
         sess_opt
@@ -1855,6 +1868,34 @@ async fn aplicar_failover_ou_espera(
                 .agentes
                 .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
         }
+    }
+
+    // Passo 1.5: quando nenhuma outra conta livre do mesmo provedor assumiu,
+    // avalia redefinição gratuita de limite ("Reset for free" / banked reset) conforme política.
+    if tipo_limite != "credito_aparte"
+        && crate::agentes_redefinicao::tentar_redefinicao_no_limite(
+            srv,
+            &pessoa,
+            &conta_atual.conta_id,
+            &conta_atual.provedor,
+            redef_modo,
+            &redef_sessao,
+        )
+        .await
+    {
+        let ev_dados = json!({
+            "sessao_id": sessao_id,
+            "provedor": conta_atual.provedor,
+            "de_conta_id": conta_atual.conta_id,
+            "para_conta_id": conta_atual.conta_id,
+            "conta_id": conta_atual.conta_id,
+            "grupo_cota": grupo_atual,
+            "estado_grupo": "livre",
+            "motivo": "redefinicao_limite",
+        });
+        srv.avisar_persistido("limite.troca_aplicada", ev_dados, &pessoa, no_id);
+        retomar_turno_pos_failover(srv, no_id, sessao_id).await;
+        return;
     }
 
     // Passo 2 (`C6-20.3(2)`): atualiza a lista `reserva` pela equipe antes de decidir (garante
@@ -4396,6 +4437,8 @@ pub(crate) async fn obter_limites_agentes(
     let mut contas_reais_total = 0usize;
     let mut contas_reais_livres = 0usize;
     let mut proxima_volta_reais_em: Option<i64> = None;
+    let mapa_redef = crate::agentes_redefinicao::carregar_mapa_redefinicoes(pool).await;
+    let mut redefinicao_elegiveis_qtd = 0usize;
 
     let corte_credito = agora.saturating_sub(TTL_CREDITO_APARTE_S);
 
@@ -4554,12 +4597,12 @@ pub(crate) async fn obter_limites_agentes(
             continue;
         }
 
+        let alguma_livre_conta = grupos_json
+            .iter()
+            .any(|g| g["livre"].as_bool() == Some(true));
         if tipo_conta != "sem_conta" {
             contas_reais_total += 1;
-            let alguma_livre = grupos_json
-                .iter()
-                .any(|g| g["livre"].as_bool() == Some(true));
-            if alguma_livre {
+            if alguma_livre_conta {
                 contas_reais_livres += 1;
             } else {
                 for g in &grupos_json {
@@ -4652,6 +4695,19 @@ pub(crate) async fn obter_limites_agentes(
             })
             .collect();
 
+        let redef_json = crate::agentes_redefinicao::json_redefinicao_conta(
+            &provedor,
+            &tipo_conta,
+            mapa_redef.get(&conta_id),
+            agora,
+        );
+        if estado_conta == "ativa"
+            && redef_json["suportada"].as_bool() == Some(true)
+            && (redef_json["disponivel"].as_bool() == Some(true) || !alguma_livre_conta)
+        {
+            redefinicao_elegiveis_qtd += 1;
+        }
+
         let mut conta_obj = json!({
             "provedor": provedor,
             "conta_id": conta_id,
@@ -4660,6 +4716,7 @@ pub(crate) async fn obter_limites_agentes(
             "estado_conta": estado_conta,
             "grupos": grupos_json,
             "semanas_anteriores": semanas_json,
+            "redefinicao": redef_json,
         });
         if !restr_json.is_empty() {
             conta_obj["modelos_restritos"] = json!(restr_json);
@@ -4708,6 +4765,18 @@ pub(crate) async fn obter_limites_agentes(
         .map_err(|e| ErroApi::interno(&e.to_string()))?
     };
 
+    let redef_modo_pessoa = sqlx::query_scalar::<_, String>(
+        "SELECT redefinicao_modo FROM agentes_fila_config WHERE pessoa = ?1",
+    )
+    .bind(&ator.pessoa)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|s| crate::agentes_redefinicao::ModoRedefinicao::parse(&s))
+    .unwrap_or_else(crate::agentes_redefinicao::ModoRedefinicao::padrao)
+    .as_str();
+
     let mut resp = json!({
         "ok": true,
         "atualizado_em": agora,
@@ -4716,6 +4785,8 @@ pub(crate) async fn obter_limites_agentes(
         "esperas_ativas_qtd": esperas_ativas_qtd,
         "sem_cota_total": contas_reais_total > 0 && contas_reais_livres == 0,
         "proxima_volta_em": proxima_volta_reais_em,
+        "redefinicao_modo": redef_modo_pessoa,
+        "redefinicao_elegiveis_qtd": redefinicao_elegiveis_qtd,
     });
 
     if incluir_esperas {
