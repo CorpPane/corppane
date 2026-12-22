@@ -1077,3 +1077,555 @@ async fn fechar_repetido_sem_chave_audita_so_a_transicao() {
     .unwrap();
     assert_eq!((res.as_str(), det.as_str()), ("ok", "fechado"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_vinculado_na_duvida_envios_reemissao_e_resposta_automatica() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let p = amb.porta;
+    let (pendente, vencido) = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // Garante 1 evento global para que `g1:1` seja um cursor válido.
+    amb.srv
+        .avisar_persistido("permissao.pedida", json!({"pedido": &pendente}), "ana@exemplo.com", "");
+    amb.srv.registrar_seq_entregue("ana@exemplo.com", 1);
+
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    // Semeia conversa e pedido vencido extra para testar negação após expirar e reemissão 1×.
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, titulo, estado, sessao, area_trabalho, aberta, criado_em, atualizado_em) \
+         VALUES (7701, ?1, 'dev-bot', 'Debug bot-pg-sp', 'ativa', 'ses-7701', 'trabalho', 1, ?2, ?2)",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Vincula os pedidos semeados à conversa 7701.
+    sqlx::query(
+        "UPDATE servidores_ssh_pedidos_s24 SET sessao_id = 'conversa:7701' \
+          WHERE pedido_id IN (?1, ?2)",
+    )
+    .bind(&pendente)
+    .bind(&vencido)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Cria mais um vencido para testar negar expirado, e um vencido nível 3 para testar gate N3.
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let vencido_negar = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_0123456789abcdef0000003".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:7701".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::Executar,
+                carga_canonica_json: "{\"comando\":\"echo oi\"}".to_owned(),
+                conteudo_cru: "echo oi".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["contaminado_a4".to_owned()],
+                nivel_acao: NivelAcao::Nivel2,
+                contaminado_a4: true,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: 600,
+            },
+            agora - 700,
+        )
+        .await
+        .unwrap()
+        .pedido_id;
+
+    let vencido_n3 = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_0123456789abcdef0000004".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:7701".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::Executar,
+                carga_canonica_json: "{\"comando\":\"sudo psql\"}".to_owned(),
+                conteudo_cru: "sudo psql".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["comando_privilegiado".to_owned()],
+                nivel_acao: NivelAcao::Nivel3,
+                contaminado_a4: true,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: 600,
+            },
+            agora - 700,
+        )
+        .await
+        .unwrap()
+        .pedido_id;
+
+    // Cria Dúvida citando explicitamente o vencido e o vencido_negar.
+    let duv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 7701, ?2, '[\"Aprovar\"]', 'Aprovar SQL', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!(
+        "Aprove {vencido} e pode recusar {vencido_negar} antigo."
+    ))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let auth_ana = bearer(TOKEN_ANA);
+
+    // 1) GET /api/v1/por-ti/duvidas traz permissoes_vinculadas com pendente + vencidos.
+    let r_duv = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r_duv.status, 200, "{:?}", r_duv.json());
+    let duv_item = r_duv.json()["duvidas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == duv_id.to_string())
+        .cloned()
+        .expect("dúvida deve aparecer");
+    let perms = duv_item["permissoes_vinculadas"]
+        .as_array()
+        .expect("permissoes_vinculadas deve existir");
+    let p_pend = perms.iter().find(|x| x["id"] == pendente).expect("pendente vinculado");
+    assert_eq!(p_pend["tipo"], "servidor_s24");
+    assert_eq!(p_pend["estado"], "pendente");
+    assert_eq!(p_pend["pode_aprovar"], true);
+    assert_eq!(p_pend["conteudo_cru"], "systemctl restart app");
+
+    let p_venc = perms.iter().find(|x| x["id"] == vencido).expect("vencido citado vinculado");
+    assert_eq!(p_venc["estado"], "expirado");
+    assert_eq!(p_venc["expirado"], true);
+    assert_eq!(p_venc["pode_reexecutar_expirado"], true);
+    assert_eq!(p_venc["mencionado_na_duvida"], true);
+
+    // 2) GET /api/v1/por-ti/envios lista o sp24_* pendente (e não os vencidos).
+    let r_env = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r_env.status, 200, "{:?}", r_env.json());
+    let envios = r_env.json()["envios"].as_array().unwrap().clone();
+    let e_s24 = envios.iter().find(|e| e["id"] == pendente).expect("sp24 pendente em envios");
+    assert_eq!(e_s24["canal"], "servidor_ssh");
+    assert_eq!(e_s24["conteudo_cru"], "systemctl restart app");
+    assert!(envios.iter().all(|e| e["id"] != vencido), "vencido não entra em envios pendentes");
+
+    // 3) GET /api/orq/por-ti/resumo conta pedidos_servidor_s24.
+    let r_res = req(
+        p,
+        "GET",
+        "/api/orq/por-ti/resumo",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r_res.status, 200, "{:?}", r_res.json());
+    assert_eq!(r_res.json()["pedidos_servidor_s24"], 1);
+
+    let responder_ana = |pedido_id: &str, corpo: Value| {
+        let auth = bearer(TOKEN_ANA);
+        let rota = format!("/api/v1/permissoes/{pedido_id}/responder");
+        async move {
+            req(
+                p,
+                "POST",
+                &rota,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Origin", ORIGEM_OK),
+                    ("X-Nucleo-Acao", "1"),
+                    ("Idempotency-Key", chave_nova().as_str()),
+                ],
+                &corpo.to_string(),
+            )
+            .await
+        }
+    };
+
+    // 4) Segurança: reemitir expirado SEM prova humana -> 403; nível 3 SEM desafio -> 403.
+    let r_sem_prova = responder_ana(
+        &vencido,
+        json!({"opcao": "permitir", "resumo": RESUMO_64, "reemitir_se_expirado": true}),
+    )
+    .await;
+    assert_eq!(r_sem_prova.status, 403, "{:?}", r_sem_prova.json());
+    assert_eq!(r_sem_prova.codigo(), "permissao.prova_humana_invalida");
+
+    let r_n3 = responder_ana(
+        &vencido_n3,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "reemitir_se_expirado": true
+        }),
+    )
+    .await;
+    assert_eq!(r_n3.status, 403, "{:?}", r_n3.json());
+    assert_eq!(r_n3.codigo(), "auth.nivel3_obrigatorio");
+
+    // 5) Negar expirado marca como negado e bloqueia nova tentativa.
+    let r_neg_exp = responder_ana(
+        &vencido_negar,
+        json!({"opcao": "negar", "resumo": RESUMO_64, "reemitir_se_expirado": true}),
+    )
+    .await;
+    assert_eq!(r_neg_exp.status, 200, "{:?}", r_neg_exp.json());
+    assert_eq!(r_neg_exp.json()["situacao"], "negada");
+
+    let r_neg_exp2 = responder_ana(
+        &vencido_negar,
+        json!({"opcao": "negar", "resumo": RESUMO_64, "reemitir_se_expirado": true}),
+    )
+    .await;
+    assert_eq!(r_neg_exp2.status, 200, "{:?}", r_neg_exp2.json());
+    assert_eq!(r_neg_exp2.json()["situacao"], "sem_efeito");
+    assert_eq!(r_neg_exp2.json()["motivo"], "ja_respondida");
+
+    // 6) Reautorizar expirado + responder_duvida=true executa 1× e responde a dúvida automaticamente.
+    let r_reem = responder_ana(
+        &vencido,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "reemitir_se_expirado": true,
+            "duvida_id": duv_id,
+            "responder_duvida": true,
+            "texto_duvida": "Pode seguir com o diagnóstico"
+        }),
+    )
+    .await;
+    assert_eq!(r_reem.status, 200, "{:?}", r_reem.json());
+    let j = r_reem.json();
+    assert_eq!(j["situacao"], "aplicada");
+    assert_eq!(j["reemitido"], true);
+    let novo_id = j["pedido_executado"].as_str().expect("pedido_executado");
+    assert_ne!(novo_id, vencido);
+    assert!(novo_id.starts_with("sp24_"));
+    assert_eq!(j["duvida_respondida"], true);
+
+    // Confere no banco que a dúvida foi respondida com referência ao pedido + observação da pessoa.
+    let (est_duv, resp_duv): (String, String) =
+        sqlx::query_as("SELECT estado, COALESCE(resposta, '') FROM duvidas WHERE id = ?1")
+            .bind(duv_id)
+            .fetch_one(nucleo)
+            .await
+            .unwrap();
+    assert_eq!(est_duv, "respondida");
+    assert!(resp_duv.contains(&vencido), "resposta sem pedido original: {resp_duv}");
+    assert!(resp_duv.contains(novo_id), "resposta sem pedido executado: {resp_duv}");
+    assert!(resp_duv.contains("Pode seguir com o diagnóstico"), "resposta sem obs: {resp_duv}");
+
+    // 7) Segunda tentativa com nova Idempotency-Key no mesmo vencido é sem_efeito (execução 1×).
+    let r_reem2 = responder_ana(
+        &vencido,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "reemitir_se_expirado": true
+        }),
+    )
+    .await;
+    assert_eq!(r_reem2.status, 200, "{:?}", r_reem2.json());
+    assert_eq!(r_reem2.json()["situacao"], "sem_efeito");
+    assert_eq!(r_reem2.json()["motivo"], "ja_respondida");
+
+    // 8) Auditoria S-24 gravada sem erro de CHECK (`pedido_s24_decidido`).
+    let qtd_aud: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servidores_ssh_auditoria WHERE operacao = 'pedido_s24_decidido'",
+    )
+    .fetch_one(amb.srv.banco.pool_eventos())
+    .await
+    .unwrap();
+    assert!(qtd_aud >= 2, "esperava >= 2 linhas em servidores_ssh_auditoria, veio {qtd_aud}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duvida_detecta_acesso_servidor_ssh_e_conector_sem_falsos_positivos() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    // Semeia dois servidores: `kvm4` (producao, sem permissão) e `bot-pg-sp` (já liberado).
+    use nucleo_servidores::dominio::modelo::{
+        Ambiente as AmbSrv, CadastroServidorInput, ModoTransporte, OrigemChave, VisibilidadePessoas,
+    };
+    use nucleo_servidores::dominio::repositorio::RepositorioServidoresSsh;
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let pub_teste = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly00000000000000000000 teste@host";
+    for (id, slug, nome) in [
+        ("srv_kvm400000000000000000001", "kvm4", "KVM4 Coolify"),
+        ("srv_botpg0000000000000000002", "bot-pg-sp", "Bot PG SP"),
+    ] {
+        repo.criar_servidor(
+            &CadastroServidorInput {
+                id: id.to_owned(),
+                slug: slug.to_owned(),
+                nome: nome.to_owned(),
+                descricao: String::new(),
+                ambiente: AmbSrv::Producao,
+                transporte: ModoTransporte::Direto,
+                host: "93.184.216.34".to_owned(),
+                porta: 22,
+                usuario_remoto: "deploy".to_owned(),
+                usuario_restrito_ro: true,
+                bastion_id: None,
+                no_ponte_id: None,
+                hostname_access: None,
+                permitir_destino_privado: false,
+                permitir_loopback: false,
+                origem_chave: OrigemChave::GeradaCofre,
+                chave_cofre_id: "ck_t1".to_owned(),
+                chave_publica_openssh: pub_teste.to_owned(),
+                pasta_padrao: "/srv/app".to_owned(),
+                pastas_permitidas: vec!["/srv/app".to_owned()],
+                tuneis_destinos_permitidos: Vec::new(),
+                tags: Vec::new(),
+                visibilidade_pessoas: VisibilidadePessoas::Autorizados,
+                intervalo_sonda_s: 0,
+                impressao_digital_sha256: None,
+                host_key_algoritmo: None,
+            },
+            "ana@exemplo.com",
+            agora,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Semeia funcionários reais: @dev-bot, @suporte-nota, @dev-piloto-pixel, @chefe.
+    let mut fids = HashMap::new();
+    for (slug, nome) in [
+        ("dev-bot", "Dev Bot do Afiliado"),
+        ("suporte-nota", "Suporte Nota"),
+        ("dev-piloto-pixel", "Dev Piloto Pixel"),
+        ("chefe", "Chefe"),
+    ] {
+        let fid: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 1, ?3, ?3) RETURNING id",
+        )
+        .bind(slug)
+        .bind(nome)
+        .bind(agora * 1000)
+        .fetch_one(nucleo)
+        .await
+        .unwrap();
+        fids.insert(slug, fid);
+    }
+
+    // @dev-bot já tem operar_com_aprovacao em bot-pg-sp, mas NÃO tem em kvm4.
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_botpg0000000000000000002', ?1, 'operar_com_aprovacao', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fids["dev-bot"])
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Conversas de @dev-bot e @chefe.
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, funcionario_id, titulo, estado, sessao, \
+            area_trabalho, aberta, criado_em, atualizado_em) \
+         VALUES (8801, ?1, 'dev-bot', ?2, 'Mescla', 'ativa', 'ses-8801', 'trabalho', 1, ?3, ?3), \
+                (8802, ?1, 'chefe', ?4, 'Pixel', 'ativa', 'ses-8802', 'trabalho', 1, ?3, ?3)",
+    )
+    .bind(&ana_email)
+    .bind(fids["dev-bot"])
+    .bind(agora * 1000)
+    .bind(fids["chefe"])
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 1 (molde #102631): cita kvm4 + bot-pg-sp + @dev-bot + @suporte-nota + e-mail.
+    let d1: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8801, ?2, '[\"Já salvei @dev-bot na kvm4\"]', 'Permissão kvm4', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(
+        "Conferi agora (orq.servidor.listar() e servidores_ssh_permissoes) e a permissão da kvm4 \
+         ainda não apareceu salva para o @dev-bot — só bot-pg-sp está liberado. \
+         Em Funcionários, mude @dev-bot para operar_com_aprovacao e salve. \
+         Depois aviso o @suporte-nota sobre romariosousaadm@gmail.com.",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 2 (molde #102586): @chefe pedindo acesso READ ONLY na kvm4 para @dev-piloto-pixel.
+    let d2: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8802, ?2, '[\"Liberar\"]', 'Acesso kvm4', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(
+        "A kvm4 ainda não aparece em orq.servidor para o @dev-piloto-pixel. \
+         Você pode liberar a kvm4 no Orquestrador para o @dev-piloto-pixel rodar o comando READ ONLY.",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 3 (sem intenção de permissão): cita kvm4 mas não pede acesso -> zero sugestões.
+    let d3: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8801, 'O backup da kvm4 terminou hoje cedo. Posso encerrar o chamado?', \
+                 '[\"Sim\"]', 'Backup', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let auth_ana = bearer(TOKEN_ANA);
+    let r = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let lista = r.json()["duvidas"].as_array().unwrap().clone();
+
+    let j1 = lista.iter().find(|x| x["id"] == d1.to_string()).unwrap();
+    let p1 = j1["permissoes_vinculadas"].as_array().expect("d1 deve ter servidor_acesso");
+    assert_eq!(p1.len(), 1, "só kvm4 deve aparecer (bot-pg-sp já está liberado): {p1:?}");
+    assert_eq!(p1[0]["tipo"], "servidor_acesso");
+    assert_eq!(p1[0]["servidor_slug"], "kvm4");
+    assert_eq!(p1[0]["funcionario_slug"], "dev-bot");
+    assert_eq!(p1[0]["nivel_atual"], "nenhum");
+    assert_eq!(p1[0]["nivel_sugerido"], "operar_com_aprovacao");
+    assert_eq!(p1[0]["nivel_acao"], 3);
+    assert_eq!(p1[0]["pode_aprovar"], true);
+
+    let j2 = lista.iter().find(|x| x["id"] == d2.to_string()).unwrap();
+    let p2 = j2["permissoes_vinculadas"].as_array().expect("d2 deve ter servidor_acesso");
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0]["servidor_slug"], "kvm4");
+    assert_eq!(p2[0]["funcionario_slug"], "dev-piloto-pixel");
+    assert_eq!(p2[0]["nivel_sugerido"], "somente_leitura");
+    assert_eq!(p2[0]["nivel_acao"], 2);
+
+    let j3 = lista.iter().find(|x| x["id"] == d3.to_string()).unwrap();
+    assert!(
+        j3.get("permissoes_vinculadas").is_none(),
+        "dúvida comum sem intenção de permissão não deve sugerir acesso: {j3:?}"
+    );
+
+    // Depois de salvar a permissão da kvm4 para @dev-bot, d1 não sugere mais kvm4.
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_kvm400000000000000000001', ?1, 'operar_com_aprovacao', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fids["dev-bot"])
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    let r_depois = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    let j1_depois = r_depois.json()["duvidas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == d1.to_string())
+        .cloned()
+        .unwrap();
+    assert!(
+        j1_depois.get("permissoes_vinculadas").is_none(),
+        "após salvar kvm4 para @dev-bot, sugestão deve sumir: {j1_depois:?}"
+    );
+}

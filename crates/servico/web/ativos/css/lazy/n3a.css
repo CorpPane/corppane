@@ -572,3 +572,125 @@ button.ma-cab-badge.vez {
 @media (prefers-reduced-motion: reduce) {
   button.ma-cab-badge { transition: none; }
 }
+
+/* ---------- Permissões vinculadas dentro da Dúvida (S-24) ---------- */
+.n3a-duv-perms {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--vez-linha);
+  border-left-width: 3px;
+  border-radius: var(--raio-1);
+  background: var(--vez-suave);
+  min-width: 0;
+}
+.n3a-duv-perms-tit {
+  font-size: var(--t-apoio);
+  font-weight: 700;
+  color: var(--vez-texto);
+}
+.n3a-duv-perm {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--superficie);
+  min-width: 0;
+}
+.n3a-duv-perm[data-duvida-perm-estado="executado"] {
+  border-color: var(--ok-linha);
+}
+.n3a-duv-perm[data-duvida-perm-estado="erro"] {
+  border-color: var(--erro-linha);
+}
+.n3a-duv-perm[data-duvida-perm-estado="negado"] {
+  opacity: .75;
+}
+.n3a-duv-perm-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.n3a-duv-perm-cab .selo { min-height: 0; }
+.n3a-duv-perm-id {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--campo);
+  border: 1px solid var(--linha);
+}
+.n3a-duv-perm-hora {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.n3a-duv-perm-cod {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  font-size: var(--t-apoio);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+  min-width: 0;
+}
+.n3a-duv-perm-res summary {
+  cursor: pointer;
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  color: var(--texto-2);
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+}
+.n3a-duv-perm-res-cod {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  font-size: var(--t-apoio);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+.n3a-duv-perm-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.n3a-duv-perm-acoes .botao {
+  min-height: 40px;
+}
+.n3a-duv-perm-ctrl {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.n3a-duv-perm-desc {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  overflow-wrap: anywhere;
+}
+.n3a-duv-perm-sel {
+  min-height: 40px;
+  width: 100%;
+  max-width: 420px;
+}
+@media (max-width: 480px) {
+  .n3a-duv-perms { padding: 8px 10px; }
+  .n3a-duv-perm { padding: 8px 10px; }
+  .n3a-duv-perm-acoes .botao { flex: 1 1 auto; }
+  .n3a-duv-perm-sel { max-width: none; }
+}

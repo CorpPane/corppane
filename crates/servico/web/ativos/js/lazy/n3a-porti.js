@@ -30,6 +30,7 @@ import {
   resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
   criarSeloAgenteIdent, criarFaixaColaboradores,
 } from './n3a-identidade-conversa.js';
+import { sincronizarPermissoesNaDuvida, decidirPedidoS24 } from './n3a-duvida-permissoes.js';
 
 const okConcluidos = new Set();
 
@@ -1132,15 +1133,33 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
     }
   }
   const duvOrq = Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [];
+  const envPendentes = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.envios)
+    ? v.n3a.dados.envios.filter(pendenteEnvio)
+    : [];
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida]')) {
     const did = art.getAttribute('data-duvida');
     const d = duvOrq.find((x) => x && String(x.id) === String(did)) || null;
     if (d) {
+      const sid = resolverSessaoDaDuvida(d);
       aplicarIdentidadeNoCartao(art, {
-        sessaoId: resolverSessaoDaDuvida(d),
+        sessaoId: sid,
         conversaId: d.conversa_id || d.conversaId || 0,
         funcionario: d.funcionario || '',
         agente: d.agente || '',
+      });
+      sincronizarPermissoesNaDuvida(art, d, {
+        sessaoId: sid,
+        enviosPendentes: envPendentes,
+        preferirV1: false,
+        lerTextoLivre: () => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          return inp ? inp.value : '';
+        },
+        aoDuvidaRespondida: () => {
+          if (v.duvEls) v.duvEls.delete(String(d.id));
+          v.render();
+        },
+        aoMudar: () => v.render(),
       });
     }
   }
@@ -1149,11 +1168,26 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
     const did = art.getAttribute('data-duvida-n3a');
     const d = duvN3a.find((x) => x && String(x.id) === String(did)) || null;
     if (d) {
+      const sid = resolverSessaoDaDuvida(d);
       aplicarIdentidadeNoCartao(art, {
-        sessaoId: resolverSessaoDaDuvida(d),
+        sessaoId: sid,
         conversaId: d.conversa_id || d.conversaId || 0,
         funcionario: d.funcionario || '',
         agente: d.agente || '',
+      });
+      sincronizarPermissoesNaDuvida(art, d, {
+        sessaoId: sid,
+        enviosPendentes: envPendentes,
+        preferirV1: true,
+        lerTextoLivre: () => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          return inp ? inp.value : '';
+        },
+        aoDuvidaRespondida: () => {
+          if (v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${d.id}`);
+          v.render();
+        },
+        aoMudar: () => v.render(),
       });
     }
   }
@@ -2163,11 +2197,37 @@ function cartaoEnvio(v, e) {
   if (ant && ant.assin === assinatura) return ant.el;
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const int = new Intencao();
+  const ehAdmin = e.canal === 'admin_chat';
+  const ehServidorS24 = e.canal === 'servidor_ssh';
   const decidir = async (decisao) => {
     if (!souPessoa()) return mostrar(erro, 'Só uma pessoa confirma envios (S-24).');
-    const corpo = { decisao, origem_entrada: 'app' };
-    if (typeof e.resumo === 'string') corpo.resumo = e.resumo;
+    mostrar(erro, '');
     try {
+      if (ehServidorS24) {
+        const aprovar = decisao === 'confirmar';
+        const { dados } = await decidirPedidoS24(e, { aprovar });
+        if (dados && dados.situacao === 'sem_efeito') {
+          const mot = txt(dados.motivo);
+          if (mot === 'resumo_diferente') {
+            mostrar(erro, 'O pedido mudou no servidor: atualize e confira antes de aprovar.');
+            return;
+          }
+          e.situacao = mot === 'vencida' ? 'vencido' : 'confirmado';
+          avisar(mot === 'vencida' ? 'Pedido SSH expirado.' : 'Pedido SSH já decidido.');
+          v.render();
+          return;
+        }
+        e.situacao = aprovar ? 'confirmado' : 'cancelado';
+        const okExec = !aprovar || !(dados && dados.resultado && dados.resultado.ok === false);
+        avisar(aprovar
+          ? (okExec ? 'Operação SSH aprovada e executada.' : 'Operação SSH executada com erro.')
+          : 'Operação SSH negada.');
+        emitir('orq-estado');
+        v.render();
+        return;
+      }
+      const corpo = { decisao, origem_entrada: 'app' };
+      if (typeof e.resumo === 'string') corpo.resumo = e.resumo;
       const r = await int.executar(`/api/v1/por-ti/envios/${enc(e.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
         e.situacao = decisao === 'confirmar' ? 'confirmado' : 'cancelado';
@@ -2178,34 +2238,58 @@ function cartaoEnvio(v, e) {
       if (!(err instanceof ErroApi && err.status === 401)) mostrar(erro, `${mensagemAmigavel(err)}${err && err.codigo ? ` (${err.codigo})` : ''}`);
     }
   };
-  const ehAdmin = e.canal === 'admin_chat';
-  const passo2 = h('div.n3a-envio-confirma', { hidden: true, role: 'group', 'aria-label': ehAdmin ? 'Confirmar alteração administrativa' : 'Confirmar envio' },
-    h('p', ehAdmin ? 'Aplicar esta alteração administrativa agora?' : `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
+  const passo2 = h('div.n3a-envio-confirma', {
+    hidden: true,
+    role: 'group',
+    'aria-label': ehServidorS24
+      ? 'Confirmar operação SSH'
+      : ehAdmin
+        ? 'Confirmar alteração administrativa'
+        : 'Confirmar envio',
+  },
+    h('p', ehServidorS24
+      ? 'Aprovar e executar esta operação no servidor agora?'
+      : ehAdmin
+        ? 'Aplicar esta alteração administrativa agora?'
+        : `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
     h('div.acoes',
       botao('Voltar', { classe: 'pequeno' }, () => {
         passo2.hidden = true;
         passo1.hidden = false;
       }),
-      botao(ehAdmin ? 'Sim, aplicar agora' : 'Sim, enviar agora', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' }, () => decidir('confirmar'))));
+      botao(
+        ehServidorS24 ? 'Sim, executar agora' : ehAdmin ? 'Sim, aplicar agora' : 'Sim, enviar agora',
+        { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' },
+        () => decidir('confirmar'),
+      )));
   const passo1 = h('div.acoes',
-    botao(ehAdmin ? 'Confirmar alteração' : 'Confirmar envio', { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' }, () => {
-      passo1.hidden = true;
-      passo2.hidden = false;
-    }),
-    botao('Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
+    botao(
+      ehServidorS24 ? 'Aprovar operação SSH' : ehAdmin ? 'Confirmar alteração' : 'Confirmar envio',
+      { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' },
+      () => {
+        passo1.hidden = true;
+        passo2.hidden = false;
+      },
+    ),
+    botao(ehServidorS24 ? 'Negar' : 'Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
   const previa = h('pre.n3a-envio-previa');
   revelarEm(previa, txt(e.previa || e.conteudo).slice(0, 20000));
-  const el = h('article.cartao.n3a-envio', { 'data-envio': txt(e.id) },
+  const el = h('article.cartao.n3a-envio', { 'data-envio': txt(e.id), ...(ehServidorS24 ? { 'data-envio-canal': 'servidor_ssh' } : {}) },
     h('div.perm-cab',
       criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
       h('div.perm-id',
-        h('div.perm-titulo', ehAdmin ? txt(e.titulo, 'Alteração administrativa') : `Envio por ${txt(e.canal, 'canal externo')}`),
+        h('div.perm-titulo', ehServidorS24
+          ? txt(e.titulo, 'Operação SSH pendente')
+          : ehAdmin
+            ? txt(e.titulo, 'Alteração administrativa')
+            : `Envio por ${txt(e.canal, 'canal externo')}`),
         h('div.perm-sessao',
           e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
+          ehServidorS24 && Number(e.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
           e.app ? h('span.selo', txt(e.app)) : null,
           e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null)),
       sessaoId ? h('div.perm-cab-acoes', criarBotaoAbrirChat(sessaoId)) : null),
-    h('p', 'Para: ', revelado('strong', txt(e.destinatario || e.destino, '—'))),
+    h('p', ehServidorS24 ? 'Servidor: ' : 'Para: ', revelado('strong', txt(e.destinatario || e.destino, '—'))),
     e.assunto ? h('p', 'Assunto: ', revelado('span', txt(e.assunto))) : null,
     previa,
     souPessoa() ? h('div', passo1, passo2) : h('div.perm-nota', 'Só uma pessoa confirma envios.'),

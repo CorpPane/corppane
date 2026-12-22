@@ -5990,6 +5990,629 @@ struct CorpoResponderS24 {
     visto_ate_evento_id: Option<String>,
     origem_entrada: Option<String>,
     desafio_nivel3_id: Option<String>,
+    /// Quando `true` e o pedido venceu (`vence_em <= agora` ou `estado = 'expirado'`),
+    /// reautoriza atomicamente a carga imutável já inspecionada pelo humano (mesmo `resumo_hmac`,
+    /// `origem_entrada = "app"`, `visto_ate_evento_id` e Nível 3 quando aplicável).
+    #[serde(default)]
+    reemitir_se_expirado: bool,
+    /// Dúvida de origem (quando decidido direto no cartão de Dúvida).
+    #[serde(default)]
+    duvida_id: Option<i64>,
+    /// Quando `true` com `duvida_id`, responde a dúvida com o desfecho e saída redigida.
+    #[serde(default)]
+    responder_duvida: bool,
+    /// Observação opcional digitada pela pessoa junto com a decisão na dúvida.
+    #[serde(default)]
+    texto_duvida: Option<String>,
+}
+
+/// Referência de uma dúvida para resolver pedidos `sp24_*` vinculados.
+pub(crate) struct RefDuvidaS24 {
+    pub duvida_id: i64,
+    pub escreve: bool,
+    pub conversa_id: i64,
+    pub sessao: String,
+    pub sp24_mencionados: Vec<String>,
+}
+
+fn conversa_id_de_sessao_s24(sessao_id: &str) -> Option<i64> {
+    sessao_id
+        .strip_prefix("conversa:")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+}
+
+fn rotulo_operacao_s24(op: &str) -> &'static str {
+    match op {
+        "executar" => "Executar comando",
+        "tarefa_iniciar" => "Iniciar tarefa",
+        "tarefa_parar" => "Parar tarefa",
+        "sftp_escrever" => "Escrever arquivo",
+        "sftp_enviar" => "Enviar arquivo",
+        "tunel_abrir" => "Abrir túnel",
+        "tunel_fechar" => "Fechar túnel",
+        _ => "Operação SSH",
+    }
+}
+
+fn ambiente_eh_critico(amb: &str) -> bool {
+    matches!(amb, "producao" | "banco")
+}
+
+fn extrair_metadado_expirado(resumo_json: Option<&str>) -> (Option<String>, bool) {
+    let Some(raw) = resumo_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, false);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return (None, false);
+    };
+    let reemitido = v
+        .get("reemitido_para")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("sp24_"))
+        .map(ToOwned::to_owned);
+    let negado = v
+        .get("negado_apos_expirar")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (reemitido, negado)
+}
+
+fn resumir_resultado_s24_para_tela(resumo_json: Option<&str>) -> Option<String> {
+    let raw = resumo_json.map(str::trim).filter(|s| !s.is_empty())?;
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        let (cortado, _) = cortar_chars(raw, 2000);
+        return Some(cortado);
+    };
+    if v.get("reemitido_para").is_some() || v.get("negado_apos_expirar").is_some() {
+        return None;
+    }
+    if let Some(saida) = v.get("saida_cercada").and_then(Value::as_str) {
+        let rc = v
+            .get("codigo_saida")
+            .and_then(Value::as_i64)
+            .map(|c| format!("código {c}"))
+            .unwrap_or_default();
+        let prefixo = if rc.is_empty() {
+            String::new()
+        } else {
+            format!("({rc})\n")
+        };
+        let (cortado, _) = cortar_chars(&format!("{prefixo}{saida}"), 2000);
+        return Some(cortado);
+    }
+    if let Some(msg) = v.get("mensagem").and_then(Value::as_str) {
+        let cod = v.get("codigo").and_then(Value::as_str).unwrap_or("");
+        let txt = if cod.is_empty() {
+            msg.to_owned()
+        } else {
+            format!("{cod}: {msg}")
+        };
+        let (cortado, _) = cortar_chars(&txt, 1000);
+        return Some(cortado);
+    }
+    let pretty = serde_json::to_string(&v).unwrap_or_default();
+    if pretty.is_empty() {
+        None
+    } else {
+        let (cortado, _) = cortar_chars(&pretty, 1500);
+        Some(cortado)
+    }
+}
+
+async fn resolver_dono_s24(
+    pool: &sqlx::SqlitePool,
+    pessoa_casca: &str,
+    email: &str,
+) -> Result<Option<String>, ErroApi> {
+    let p_norm = pessoa_casca.trim().to_ascii_lowercase();
+    let e_norm = email.trim().to_ascii_lowercase();
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT pessoa, escopo_acesso FROM auth_contas \
+          WHERE lower(pessoa) = ?1 OR lower(email) = ?1 \
+             OR lower(pessoa) = ?2 OR lower(email) = ?2 \
+          LIMIT 1",
+    )
+    .bind(&p_norm)
+    .bind(&e_norm)
+    .fetch_optional(pool)
+    .await
+    .map_err(erro_sql)?;
+    Ok(match row {
+        Some((p, escopo)) if escopo == "completo" => Some(p),
+        _ => None,
+    })
+}
+
+async fn carregar_areas_conversas_s24(
+    nucleo: &crate::nucleo::NucleoDominio,
+    email: &str,
+    cids: &[i64],
+) -> HashMap<i64, (String, String, Option<String>)> {
+    let mut mapa = HashMap::new();
+    for &cid in cids {
+        if cid <= 0 || mapa.contains_key(&cid) {
+            continue;
+        }
+        let row = sqlx::query(
+            "SELECT COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') AS area, \
+                    COALESCE(c.agente, '') AS agente, c.sessao \
+               FROM conversas c LEFT JOIN conversas mae ON mae.id = c.mae_id \
+              WHERE c.id = ?1 AND c.email = ?2 LIMIT 1",
+        )
+        .bind(cid)
+        .bind(email)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .ok()
+        .flatten();
+        if let Some(r) = row {
+            let a_raw: String = r.try_get("area").unwrap_or_default();
+            let area = if a_raw.trim().is_empty() {
+                nucleo.area_casa.clone()
+            } else {
+                a_raw
+            };
+            let agente: String = r.try_get("agente").unwrap_or_default();
+            let sessao: Option<String> = r.try_get("sessao").ok().flatten();
+            mapa.insert(cid, (area, agente, sessao));
+        }
+    }
+    mapa
+}
+
+/// Lista pedidos `sp24_*` pendentes (não vencidos) no mesmo formato de `GET /api/v1/por-ti/envios`.
+pub(crate) async fn listar_envios_s24(
+    nucleo: &crate::nucleo::NucleoDominio,
+    pessoa_casca: &str,
+    email: &str,
+    aparelho_leitura: bool,
+    areas: &HashMap<String, bool>,
+    filtro_area: Option<&str>,
+) -> Result<Vec<Value>, ErroApi> {
+    let Some(dono) = resolver_dono_s24(nucleo.pool_nucleo(), pessoa_casca, email).await? else {
+        return Ok(Vec::new());
+    };
+    let agora = util::agora_unix();
+    let rows = sqlx::query(
+        "SELECT p.pedido_id, p.servidor_id, p.sessao_id, p.operacao, p.conteudo_cru, \
+                p.motivos_json, p.nivel_acao, p.resumo_hmac, p.criado_em, p.vence_em, \
+                s.slug AS srv_slug, s.nome AS srv_nome, s.ambiente AS srv_ambiente \
+           FROM servidores_ssh_pedidos_s24 p \
+           JOIN servidores_ssh s ON s.id = p.servidor_id \
+          WHERE p.dono_sessao = ?1 AND p.estado = 'pendente' AND p.vence_em > ?2 \
+          ORDER BY p.criado_em DESC LIMIT 200",
+    )
+    .bind(&dono)
+    .bind(agora)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .map_err(erro_sql)?;
+
+    let cids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| {
+            let sid: String = r.try_get("sessao_id").unwrap_or_default();
+            conversa_id_de_sessao_s24(&sid)
+        })
+        .collect();
+    let conv_info = carregar_areas_conversas_s24(nucleo, email, &cids).await;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let sessao_id: String = r.try_get("sessao_id").unwrap_or_default();
+        let cid = conversa_id_de_sessao_s24(&sessao_id);
+        let (area, agente, sessao_uuid) = cid
+            .and_then(|id| conv_info.get(&id).cloned())
+            .unwrap_or_else(|| (nucleo.area_casa.clone(), String::new(), None));
+        let Some(&escreve) = areas.get(&area) else {
+            continue;
+        };
+        if filtro_area.is_some_and(|f| f != area) {
+            continue;
+        }
+        let pedido_id: String = r.try_get("pedido_id").unwrap_or_default();
+        let servidor_id: String = r.try_get("servidor_id").unwrap_or_default();
+        let srv_slug: String = r.try_get("srv_slug").unwrap_or_default();
+        let srv_nome: String = r.try_get("srv_nome").unwrap_or_default();
+        let srv_amb: String = r.try_get("srv_ambiente").unwrap_or_default();
+        let operacao: String = r.try_get("operacao").unwrap_or_default();
+        let conteudo_cru: String = r.try_get("conteudo_cru").unwrap_or_default();
+        let motivos_raw: String = r.try_get("motivos_json").unwrap_or_default();
+        let motivos: Vec<String> = serde_json::from_str(&motivos_raw).unwrap_or_default();
+        let nivel_raw: i64 = r.try_get("nivel_acao").unwrap_or(2);
+        let nivel = if ambiente_eh_critico(&srv_amb) {
+            nivel_raw.max(3)
+        } else {
+            nivel_raw
+        };
+        let resumo: String = r.try_get("resumo_hmac").unwrap_or_default();
+        let criado_em: i64 = r.try_get("criado_em").unwrap_or(0);
+        let vence_em: i64 = r.try_get("vence_em").unwrap_or(0);
+        let destino = if srv_slug.is_empty() {
+            srv_nome.clone()
+        } else {
+            srv_slug.clone()
+        };
+
+        out.push(json!({
+            "id": pedido_id,
+            "titulo": format!("{} em {destino}", rotulo_operacao_s24(&operacao)),
+            "canal": "servidor_ssh",
+            "destino": destino,
+            "servidor_id": servidor_id,
+            "servidor_slug": srv_slug,
+            "servidor_nome": srv_nome,
+            "ambiente": srv_amb,
+            "acao": operacao,
+            "operacao": operacao,
+            "previa": conteudo_cru,
+            "conteudo_cru": conteudo_cru,
+            "motivos": motivos,
+            "nivel_acao": nivel,
+            "agente": agente,
+            "conversa_id": cid,
+            "sessao": sessao_uuid,
+            "area": area,
+            "criado_em": criado_em,
+            "vence_em": vence_em,
+            "situacao": "pendente",
+            "resumo": resumo,
+            "pode_responder": escreve && !aparelho_leitura,
+        }));
+    }
+    Ok(out)
+}
+
+/// Conta pedidos `sp24_*` pendentes não vencidos por área para `GET /api/orq/por-ti/resumo`.
+pub(crate) async fn contar_pendentes_s24_por_area(
+    nucleo: &crate::nucleo::NucleoDominio,
+    pessoa_casca: &str,
+    email: &str,
+) -> Result<Vec<(String, usize)>, ErroApi> {
+    let Some(dono) = resolver_dono_s24(nucleo.pool_nucleo(), pessoa_casca, email).await? else {
+        return Ok(Vec::new());
+    };
+    let agora = util::agora_unix();
+    let rows = sqlx::query(
+        "SELECT sessao_id FROM servidores_ssh_pedidos_s24 \
+          WHERE dono_sessao = ?1 AND estado = 'pendente' AND vence_em > ?2 \
+          LIMIT 200",
+    )
+    .bind(&dono)
+    .bind(agora)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .map_err(erro_sql)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| {
+            let sid: String = r.try_get("sessao_id").unwrap_or_default();
+            conversa_id_de_sessao_s24(&sid)
+        })
+        .collect();
+    let conv_info = carregar_areas_conversas_s24(nucleo, email, &cids).await;
+    let mut por_area: HashMap<String, usize> = HashMap::new();
+    for r in rows {
+        let sid: String = r.try_get("sessao_id").unwrap_or_default();
+        let area = conversa_id_de_sessao_s24(&sid)
+            .and_then(|cid| conv_info.get(&cid).map(|(a, _, _)| a.clone()))
+            .unwrap_or_else(|| nucleo.area_casa.clone());
+        *por_area.entry(area).or_insert(0) += 1;
+    }
+    Ok(por_area.into_iter().collect())
+}
+
+/// Resolve pedidos `sp24_*` vinculados a cada dúvida (mencionados no texto/opções OU da mesma conversa).
+pub(crate) async fn listar_pedidos_s24_para_duvidas(
+    nucleo: &crate::nucleo::NucleoDominio,
+    pessoa_casca: &str,
+    email: &str,
+    aparelho_leitura: bool,
+    refs: &[RefDuvidaS24],
+) -> Result<HashMap<i64, Vec<Value>>, ErroApi> {
+    if refs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(dono) = resolver_dono_s24(nucleo.pool_nucleo(), pessoa_casca, email).await? else {
+        return Ok(HashMap::new());
+    };
+    let agora = util::agora_unix();
+    let rows = sqlx::query(
+        "SELECT p.pedido_id, p.servidor_id, p.sessao_id, p.operacao, p.conteudo_cru, \
+                p.motivos_json, p.nivel_acao, p.resumo_hmac, p.estado, \
+                p.resultado_resumo_json, p.criado_em, p.vence_em, p.executado_em, \
+                s.slug AS srv_slug, s.nome AS srv_nome, s.ambiente AS srv_ambiente \
+           FROM servidores_ssh_pedidos_s24 p \
+           JOIN servidores_ssh s ON s.id = p.servidor_id \
+          WHERE p.dono_sessao = ?1 \
+          ORDER BY p.criado_em DESC LIMIT 300",
+    )
+    .bind(&dono)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .map_err(erro_sql)?;
+
+    if rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    struct LinhaS24 {
+        pedido_id: String,
+        servidor_id: String,
+        sessao_id: String,
+        operacao: String,
+        conteudo_cru: String,
+        motivos: Vec<String>,
+        nivel_acao: i64,
+        resumo_hmac: String,
+        estado: String,
+        resultado_resumo_json: Option<String>,
+        criado_em: i64,
+        vence_em: i64,
+        srv_slug: String,
+        srv_nome: String,
+        srv_ambiente: String,
+        reemitido_para: Option<String>,
+        negado_apos_expirar: bool,
+    }
+
+    let mut itens: Vec<LinhaS24> = Vec::with_capacity(rows.len());
+    let mut por_id: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    let mut filhos_reemitidos: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for r in rows {
+        let pedido_id: String = r.try_get("pedido_id").unwrap_or_default();
+        let resultado_resumo_json: Option<String> = r.try_get("resultado_resumo_json").ok().flatten();
+        let (reemitido_para, negado_apos_expirar) =
+            extrair_metadado_expirado(resultado_resumo_json.as_deref());
+        if let Some(ref filho) = reemitido_para {
+            filhos_reemitidos.insert(filho.clone());
+        }
+        let srv_ambiente: String = r.try_get("srv_ambiente").unwrap_or_default();
+        let nivel_raw: i64 = r.try_get("nivel_acao").unwrap_or(2);
+        let nivel_acao = if ambiente_eh_critico(&srv_ambiente) {
+            nivel_raw.max(3)
+        } else {
+            nivel_raw
+        };
+        let motivos_raw: String = r.try_get("motivos_json").unwrap_or_default();
+        let motivos: Vec<String> = serde_json::from_str(&motivos_raw).unwrap_or_default();
+        let idx = itens.len();
+        por_id.insert(pedido_id.clone(), idx);
+        itens.push(LinhaS24 {
+            pedido_id,
+            servidor_id: r.try_get("servidor_id").unwrap_or_default(),
+            sessao_id: r.try_get("sessao_id").unwrap_or_default(),
+            operacao: r.try_get("operacao").unwrap_or_default(),
+            conteudo_cru: r.try_get("conteudo_cru").unwrap_or_default(),
+            motivos,
+            nivel_acao,
+            resumo_hmac: r.try_get("resumo_hmac").unwrap_or_default(),
+            estado: r.try_get("estado").unwrap_or_default(),
+            resultado_resumo_json,
+            criado_em: r.try_get("criado_em").unwrap_or(0),
+            vence_em: r.try_get("vence_em").unwrap_or(0),
+            srv_slug: r.try_get("srv_slug").unwrap_or_default(),
+            srv_nome: r.try_get("srv_nome").unwrap_or_default(),
+            srv_ambiente,
+            reemitido_para,
+            negado_apos_expirar,
+        });
+    }
+
+    const MAX_IDADE_REEMISSAO_S: i64 = 7 * 86_400;
+    const JANELA_CONVERSA_EXPIRADO_S: i64 = 24 * 3_600;
+
+    let mut mapa: HashMap<i64, Vec<Value>> = HashMap::new();
+    for d in refs {
+        let chave_conv = if d.conversa_id > 0 {
+            Some(format!("conversa:{}", d.conversa_id))
+        } else {
+            None
+        };
+        let mut encontrados: Vec<Value> = Vec::new();
+        for p in &itens {
+            let mencionado = d.sp24_mencionados.iter().any(|m| m == &p.pedido_id);
+            let mesma_conversa = chave_conv
+                .as_deref()
+                .is_some_and(|c| c == p.sessao_id)
+                || (!d.sessao.is_empty() && p.sessao_id == d.sessao);
+            if !mencionado {
+                if !mesma_conversa || filhos_reemitidos.contains(&p.pedido_id) {
+                    continue;
+                }
+                let pendente_ou_expirado_recente = p.estado == "pendente"
+                    || (p.estado == "expirado"
+                        && p.reemitido_para.is_none()
+                        && !p.negado_apos_expirar
+                        && agora.saturating_sub(p.criado_em) <= JANELA_CONVERSA_EXPIRADO_S);
+                if !pendente_ou_expirado_recente {
+                    continue;
+                }
+            }
+
+            let filho = p
+                .reemitido_para
+                .as_deref()
+                .and_then(|fid| por_id.get(fid).copied())
+                .and_then(|idx| itens.get(idx));
+
+            let (estado_efetivo, expirado, pode_aprovar, pode_reexecutar, resultado_resumo) =
+                if let Some(f) = filho {
+                    (
+                        f.estado.as_str(),
+                        false,
+                        false,
+                        false,
+                        resumir_resultado_s24_para_tela(f.resultado_resumo_json.as_deref()),
+                    )
+                } else if p.negado_apos_expirar {
+                    ("negado", false, false, false, None)
+                } else if p.estado == "pendente" && p.vence_em > agora {
+                    ("pendente", false, d.escreve && !aparelho_leitura, false, None)
+                } else if p.estado == "pendente" || p.estado == "expirado" {
+                    let dentro_prazo = agora.saturating_sub(p.criado_em) <= MAX_IDADE_REEMISSAO_S;
+                    (
+                        "expirado",
+                        true,
+                        false,
+                        d.escreve && !aparelho_leitura && dentro_prazo,
+                        None,
+                    )
+                } else {
+                    (
+                        p.estado.as_str(),
+                        false,
+                        false,
+                        false,
+                        resumir_resultado_s24_para_tela(p.resultado_resumo_json.as_deref()),
+                    )
+                };
+
+            let destino = if p.srv_slug.is_empty() {
+                p.srv_nome.clone()
+            } else {
+                p.srv_slug.clone()
+            };
+
+            encontrados.push(json!({
+                "tipo": "servidor_s24",
+                "id": p.pedido_id,
+                "titulo": format!("{} em {destino}", rotulo_operacao_s24(&p.operacao)),
+                "servidor_id": p.servidor_id,
+                "servidor_slug": p.srv_slug,
+                "servidor_nome": p.srv_nome,
+                "destino": destino,
+                "ambiente": p.srv_ambiente,
+                "operacao": p.operacao,
+                "conteudo_cru": p.conteudo_cru,
+                "motivos": p.motivos,
+                "nivel_acao": p.nivel_acao,
+                "estado": estado_efetivo,
+                "expirado": expirado,
+                "reemitido_para": p.reemitido_para,
+                "criado_em": p.criado_em,
+                "vence_em": p.vence_em,
+                "resumo": p.resumo_hmac,
+                "pode_aprovar": pode_aprovar,
+                "pode_reexecutar_expirado": pode_reexecutar,
+                "mencionado_na_duvida": mencionado,
+                "resultado_resumo": resultado_resumo,
+            }));
+        }
+        if !encontrados.is_empty() {
+            mapa.insert(d.duvida_id, encontrados);
+        }
+    }
+    Ok(mapa)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn formatar_relato_s24(
+    servidor_rotulo: &str,
+    pedido_original: &str,
+    pedido_executado: &str,
+    operacao: &str,
+    aprovar: bool,
+    ok: bool,
+    v: &Value,
+    obs_pessoa: Option<&str>,
+) -> String {
+    let marca = if pedido_executado != pedido_original {
+        format!("[servidor {servidor_rotulo} · pedido {pedido_original} → {pedido_executado}]")
+    } else {
+        format!("[servidor {servidor_rotulo} · pedido {pedido_original}]")
+    };
+    let mut corpo = if !aprovar {
+        format!("{marca} Permissão S-24 ({operacao}) NEGADA pela pessoa na tela.")
+    } else if ok {
+        let rc = v.get("codigo_saida").and_then(Value::as_i64);
+        let ms = v.get("duracao_ms").and_then(Value::as_u64);
+        let detalhe_meta = match (rc, ms) {
+            (Some(c), Some(d)) => format!(" (código de saída {c}, {d} ms)"),
+            (Some(c), None) => format!(" (código de saída {c})"),
+            _ => String::new(),
+        };
+        let saida = v
+            .get("saida_cercada")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| serde_json::to_string(v).unwrap_or_default());
+        let (saida_curta, cortou) = cortar_chars(&saida, 5_500);
+        let sufixo = if cortou {
+            "\n[saída resumida para caber na resposta]"
+        } else {
+            ""
+        };
+        format!(
+            "{marca} Permissão S-24 ({operacao}) aprovada e executada na tela{detalhe_meta}.\n\n{saida_curta}{sufixo}"
+        )
+    } else {
+        let cod = v.get("codigo").and_then(Value::as_str).unwrap_or("erro");
+        let msg = v
+            .get("mensagem")
+            .and_then(Value::as_str)
+            .unwrap_or("falha na execução");
+        format!(
+            "{marca} Permissão S-24 ({operacao}) aprovada, mas a execução falhou ({cod}: {msg})."
+        )
+    };
+    if let Some(obs) = obs_pessoa.map(str::trim).filter(|s| !s.is_empty()) {
+        let (obs_curta, _) = cortar_chars(obs, 1_500);
+        corpo.push_str("\n\nObservação da pessoa: ");
+        corpo.push_str(&obs_curta);
+    }
+    let (final_txt, _) = cortar_chars(&corpo, 7_800);
+    final_txt
+}
+
+async fn entregar_relato_s24_conversa(
+    srv: &Arc<Srv>,
+    ch: &Chamador,
+    p: &PedidoS24Ssh,
+    texto: &str,
+) {
+    let Some(nucleo) = srv.nucleo() else {
+        return;
+    };
+    let Some(cid) = conversa_id_de_sessao_s24(&p.sessao_id) else {
+        return;
+    };
+    let Ok(ident_res) = nucleo.areas_srv.resolver_identidade_sync(&ch.ator.pessoa) else {
+        return;
+    };
+    let sessao: Option<String> =
+        sqlx::query_scalar("SELECT sessao FROM conversas WHERE id = ?1 AND email = ?2 LIMIT 1")
+            .bind(cid)
+            .bind(&ident_res.email)
+            .fetch_optional(nucleo.pool_nucleo())
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+    let Some(sessao_uuid) = sessao.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let mut cab_envio = HeaderMap::new();
+    let chave = format!("s24-relato-{}", p.pedido_id);
+    if let Ok(hv) = HeaderValue::from_str(&chave) {
+        cab_envio.insert("idempotency-key", hv);
+    }
+    let corpo = json!({ "texto": texto, "origem": "pessoa" });
+    if let Err(err) =
+        crate::api::enviar_na_sessao(srv, &ch.ator, &sessao_uuid, &corpo, &cab_envio).await
+    {
+        let _ = err;
+        util::registrar(&format!(
+            "servidores: entrega do relato S-24 {} à sessão {} não concluída de imediato",
+            p.pedido_id, sessao_uuid
+        ));
+    }
 }
 
 /// Executa a carga aprovada exatamente uma vez (o CAS `pendente → aprovado` já correu no banco).
@@ -6172,28 +6795,51 @@ async fn responder_s24_interno(
     // devolve a resposta guardada em vez de `403` do desafio já usado.
     let idem = Idem::obrigatoria(cab, format!("/api/v1/permissoes/{pedido}/responder"), corpo)?;
     idem.rodar(Arc::clone(srv), ch.pessoa.clone(), "POST", || async move {
-        let row: Option<(String, i64, String, String, i64)> = sqlx::query_as(
-            "SELECT dono_sessao, nivel_acao, servidor_id, estado, vence_em \
+        let row_opt = sqlx::query(
+            "SELECT dono_sessao, nivel_acao, servidor_id, estado, vence_em, \
+                    resultado_resumo_json, operacao, carga_canonica_json, \
+                    conteudo_sha256, contaminado_a4 \
                FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1",
         )
         .bind(pedido)
         .fetch_optional(est.repo.nucleo())
         .await
         .map_err(erro_sql)?;
-        let Some((dono, nivel_pedido, servidor_id, estado_pedido, vence_em)) =
-            row.filter(|(d, ..)| d.eq_ignore_ascii_case(&ch.pessoa))
-        else {
+        let Some(r) = row_opt.filter(|r| {
+            r.try_get::<String, _>("dono_sessao")
+                .is_ok_and(|d| d.eq_ignore_ascii_case(&ch.pessoa))
+        }) else {
             return Err(erro_codigo(
                 404,
                 "permissao.nao_encontrada",
                 "Pedido não encontrado.",
             ));
         };
-        // Pedido já decidido ou vencido: as provas não são conferidas nem o desafio é gasto; o
-        // repositório devolve `sem_efeito`.
-        let pendente = estado_pedido == "pendente" && vence_em > util::agora_unix();
+        let dono: String = r.try_get("dono_sessao").map_err(erro_sql)?;
+        let nivel_pedido: i64 = r.try_get("nivel_acao").map_err(erro_sql)?;
+        let servidor_id: String = r.try_get("servidor_id").map_err(erro_sql)?;
+        let estado_pedido: String = r.try_get("estado").map_err(erro_sql)?;
+        let vence_em: i64 = r.try_get("vence_em").map_err(erro_sql)?;
+        let resultado_resumo_opt: Option<String> = r.try_get("resultado_resumo_json").ok().flatten();
+        let operacao_str: String = r.try_get("operacao").map_err(erro_sql)?;
+        let carga_txt: String = r.try_get("carga_canonica_json").map_err(erro_sql)?;
+        let conteudo_sha256: String = r.try_get("conteudo_sha256").map_err(erro_sql)?;
+        let contaminado_a4_i: i64 = r.try_get("contaminado_a4").map_err(erro_sql)?;
+        let agora_check = util::agora_unix();
+        // Pedido já decidido ou vencido (sem reemissão pedida): as provas não são conferidas nem
+        // o desafio é gasto; o repositório devolve `sem_efeito`.
+        let pendente = estado_pedido == "pendente" && vence_em > agora_check;
+        let expirado_reautorizavel = ((estado_pedido == "pendente" && vence_em <= agora_check)
+            || estado_pedido == "expirado")
+            && resultado_resumo_opt
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+        let vai_reemitir = aprovar && c.reemitir_se_expirado && expirado_reautorizavel;
+        let vai_negar_expirado = !aprovar && c.reemitir_se_expirado && expirado_reautorizavel;
         let mut tem_n3 = false;
-        if aprovar && pendente {
+        if aprovar && (pendente || vai_reemitir) {
             // `CM-28.4`: resposta pela tela, síncrona, com o último evento visto. O valor é
             // conferido (R1 `A3`): até o último evento entregue a esta pessoa e não antes do
             // cartão deste pedido.
@@ -6247,30 +6893,96 @@ async fn responder_s24_interno(
             }
         }
         let agora = util::agora_unix();
-        let desfecho = est
-            .repo
-            .responder_pedido_s24(pedido, &dono, &c.resumo, aprovar, tem_n3, agora)
-            .await
-            .map_err(erro_recusa)?;
+        let mut reemitido = false;
+        let desfecho = if vai_reemitir {
+            let novo_pedido_id = novo_id("sp24_")?;
+            let novo_vence_em = agora.saturating_add(TTL_PEDIDO_S24_S);
+            let contaminado_a4 = contaminado_a4_i != 0;
+            let novo_resumo = est.resumo_hmac(&format!(
+                "{novo_pedido_id}\0{servidor_id}\0{operacao_str}\0{carga_txt}\0{conteudo_sha256}\0{nivel_pedido}\0{contaminado_a4}\0{novo_vence_em}"
+            ))?;
+            reemitido = true;
+            est.repo
+                .reemitir_e_aprovar_pedido_s24(
+                    pedido,
+                    &novo_pedido_id,
+                    &novo_resumo,
+                    &dono,
+                    &c.resumo,
+                    tem_n3,
+                    TTL_PEDIDO_S24_S,
+                    agora,
+                )
+                .await
+                .map_err(erro_recusa)?
+        } else if vai_negar_expirado {
+            est.repo
+                .negar_pedido_s24_expirado(pedido, &dono, &c.resumo, agora)
+                .await
+                .map_err(erro_recusa)?
+        } else {
+            est.repo
+                .responder_pedido_s24(pedido, &dono, &c.resumo, aprovar, tem_n3, agora)
+                .await
+                .map_err(erro_recusa)?
+        };
         travar(&est.seq_pedidos).remove(pedido);
+        let servidor_rotulo = buscar_servidor(&est, &servidor_id)
+            .await
+            .map(|s| if s.slug.is_empty() { s.nome } else { s.slug })
+            .unwrap_or_else(|_| servidor_id.clone());
+        let mut pedido_executado: Option<String> = None;
+        let mut duvida_respondida: Option<bool> = None;
+        let mut duvida_erro: Option<String> = None;
         let (situacao, resultado, motivo) = match desfecho {
-            DesfechoRespostaS24::SemEfeito { motivo } => ("sem_efeito", Value::Null, Some(motivo)),
+            DesfechoRespostaS24::SemEfeito { motivo } => {
+                reemitido = false;
+                ("sem_efeito", Value::Null, Some(motivo))
+            }
             DesfechoRespostaS24::Negado(p) => {
                 auditar(
                     &est,
-                    Auditoria::nova(
-                        &p.servidor_id,
-                        &ch.pessoa,
-                        &format!("s24_{}", p.operacao.as_str()),
-                    )
-                    .s24(true)
-                    .resultado(ResultadoAuditoria::Negado)
-                    .detalhe("negado_pelo_dono"),
+                    Auditoria::nova(&p.servidor_id, &ch.pessoa, "pedido_s24_decidido")
+                        .s24(true)
+                        .resultado(ResultadoAuditoria::Negado)
+                        .detalhe(&format!("negado_pelo_dono:{}", p.operacao.as_str())),
                 )
                 .await;
+                let relato = formatar_relato_s24(
+                    &servidor_rotulo,
+                    pedido,
+                    &p.pedido_id,
+                    p.operacao.as_str(),
+                    false,
+                    false,
+                    &Value::Null,
+                    c.texto_duvida.as_deref(),
+                );
+                if c.responder_duvida
+                    && let Some(did) = c.duvida_id
+                {
+                    match crate::n3a_por_ti::responder_duvida_de_permissao(
+                        srv,
+                        &ch.ator,
+                        ch.escopo_aparelho.as_deref() == Some("leitura"),
+                        did,
+                        &relato,
+                    )
+                    .await
+                    {
+                        Ok(()) => duvida_respondida = Some(true),
+                        Err(e) => {
+                            duvida_respondida = Some(false);
+                            duvida_erro = Some(e.mensagem);
+                        }
+                    }
+                } else if c.duvida_id.is_none() {
+                    entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
+                }
                 ("negada", Value::Null, None)
             }
             DesfechoRespostaS24::Aprovado(p) => {
+                pedido_executado = Some(p.pedido_id.clone());
                 let r = executar_carga(srv, &est, &p).await;
                 let (ok, v) = match &r {
                     Ok(v) => (true, v.clone()),
@@ -6285,6 +6997,8 @@ async fn responder_s24_interno(
                     .next()
                     .map(|(t, _)| t)
                     .unwrap_or_default();
+                let v_redigido: Value =
+                    serde_json::from_str(&resumo_txt).unwrap_or_else(|_| v.clone());
                 if let Err(e) = est
                     .repo
                     .concluir_pedido_s24(&p.pedido_id, ok, &resumo_txt, util::agora_unix())
@@ -6294,32 +7008,60 @@ async fn responder_s24_interno(
                 }
                 auditar(
                     &est,
-                    Auditoria::nova(
-                        &p.servidor_id,
-                        &ch.pessoa,
-                        &format!("s24_{}", p.operacao.as_str()),
-                    )
-                    .s24(true)
-                    .nivel3(tem_n3)
-                    .resultado(if ok {
-                        ResultadoAuditoria::Ok
-                    } else {
-                        ResultadoAuditoria::Erro
-                    })
-                    .alvo(&p.conteudo_cru),
+                    Auditoria::nova(&p.servidor_id, &ch.pessoa, "pedido_s24_decidido")
+                        .s24(true)
+                        .nivel3(tem_n3)
+                        .resultado(if ok {
+                            ResultadoAuditoria::Ok
+                        } else {
+                            ResultadoAuditoria::Erro
+                        })
+                        .alvo(&p.conteudo_cru)
+                        .detalhe(&format!("aprovado:{}", p.operacao.as_str())),
                 )
                 .await;
                 // Devolve o resultado à conversa: evento para o dono, já redigido e cercado.
                 srv.avisar_persistido(
                     "servidor.pedido_executado",
-                    json!({"pedido": p.pedido_id, "sessao": p.sessao_id, "turno": p.turno_id,
-                           "servidor_id": p.servidor_id, "operacao": p.operacao.as_str(), "ok": ok,
-                           "resultado": v}),
+                    json!({"pedido": p.pedido_id, "pedido_original": pedido, "sessao": p.sessao_id,
+                           "turno": p.turno_id, "servidor_id": p.servidor_id,
+                           "operacao": p.operacao.as_str(), "ok": ok, "resultado": v_redigido}),
                     &dono,
                     "",
                 );
                 crate::i2_manutencao::cutucar_dreno(srv);
-                ("aplicada", v, None)
+                let relato = formatar_relato_s24(
+                    &servidor_rotulo,
+                    pedido,
+                    &p.pedido_id,
+                    p.operacao.as_str(),
+                    true,
+                    ok,
+                    &v_redigido,
+                    c.texto_duvida.as_deref(),
+                );
+                if c.responder_duvida
+                    && let Some(did) = c.duvida_id
+                {
+                    match crate::n3a_por_ti::responder_duvida_de_permissao(
+                        srv,
+                        &ch.ator,
+                        ch.escopo_aparelho.as_deref() == Some("leitura"),
+                        did,
+                        &relato,
+                    )
+                    .await
+                    {
+                        Ok(()) => duvida_respondida = Some(true),
+                        Err(e) => {
+                            duvida_respondida = Some(false);
+                            duvida_erro = Some(e.mensagem);
+                        }
+                    }
+                } else if c.duvida_id.is_none() {
+                    entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
+                }
+                ("aplicada", v_redigido, None)
             }
         };
         srv.avisar_persistido(
@@ -6328,13 +7070,32 @@ async fn responder_s24_interno(
             &dono,
             "",
         );
+        if situacao != "sem_efeito" {
+            srv.avisar(
+                "por_ti.envio",
+                json!({ "tipo": if aprovar { "confirmado" } else { "cancelado" }, "id": pedido }),
+                crate::Publico::Pessoa(ch.ator.pessoa.clone()),
+            );
+        }
         crate::i2_manutencao::cutucar_dreno(srv);
         let mut v = json!({"ok": true, "situacao": situacao});
         if let Some(m) = motivo {
             v["motivo"] = json!(m);
         }
+        if let Some(pe) = pedido_executado {
+            v["pedido_executado"] = json!(pe);
+        }
+        if reemitido {
+            v["reemitido"] = json!(true);
+        }
         if !resultado.is_null() {
             v["resultado"] = resultado;
+        }
+        if let Some(dr) = duvida_respondida {
+            v["duvida_respondida"] = json!(dr);
+        }
+        if let Some(de) = duvida_erro {
+            v["duvida_erro"] = json!(de);
         }
         Ok(resposta(StatusCode::OK, v))
     })
