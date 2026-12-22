@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::Digest;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::agentes::{ClasseModo, Entrada, Tabela, TipoCredencial};
 use crate::armazenamento::{
@@ -62,6 +62,8 @@ impl std::fmt::Debug for ChaveApiObtida {
     }
 }
 
+type ComandoEmVoo = (String, watch::Sender<Option<RespostaGuardada>>);
+
 pub struct Motor {
     pub pastas: Pastas,
     pub arm: Armazenamento,
@@ -104,10 +106,11 @@ pub struct Motor {
     /// Sessões que tinham servidor de ferramentas antes do reinício: a
     /// primeira conexão manda `credencial.revogar` (contrato, seção 7.5).
     pub revogar_na_conexao: Mutex<Vec<String>>,
-    /// Chaves de idempotência com a primeira execução em andamento neste processo (M-15).
+    /// Chaves de idempotência com a primeira execução em andamento neste processo (M-15):
+    /// guarda `(resumo_conteudo, canal_resposta)` para detectar conflito e acordar duplicatas.
     /// Registro sem resposta e fora daqui parou no meio: o reenvio recebe
     /// `comando.interrompido` (Lyber 1214 #28).
-    comandos_em_voo: Mutex<HashSet<String>>,
+    comandos_em_voo: Mutex<HashMap<String, ComandoEmVoo>>,
 }
 
 /// Tira a chave de `comandos_em_voo` ao sair de `receber_comando`, em qualquer caminho.
@@ -343,7 +346,7 @@ impl Motor {
             desparelhado: AtomicBool::new(desparelhado),
             saindo: AtomicBool::new(false),
             revogar_na_conexao: Mutex::new(Vec::new()),
-            comandos_em_voo: Mutex::new(HashSet::new()),
+            comandos_em_voo: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1121,7 +1124,18 @@ impl Motor {
             };
             return self.responder(&id, &r, false).await;
         }
-        let chave = chave.expect("conferida");
+        let Some(chave) = chave else {
+            return self
+                .responder(
+                    &id,
+                    &erro(Erro::novo(
+                        contrato::CHAVE_AUSENTE,
+                        "Comando que muda estado precisa de chave de idempotência (16 a 128 caracteres).",
+                    )),
+                    false,
+                )
+                .await;
+        };
         let conteudo = resumo_conteudo(&nome, &dados);
         // M-15: chave já vista?
         match self.arm.comando(&chave) {
@@ -1136,40 +1150,117 @@ impl Motor {
                 if !self.recebido(&id).await {
                     return;
                 }
-                // Primeira execução ainda andando: espera a resposta única. Fora de
-                // `comandos_em_voo` e sem resposta, ela parou no meio (Lyber 1214 #28): responde
-                // `comando.interrompido` sem repetir. O conjunto é lido antes do registro, e a
-                // execução grava a resposta antes de sair dele.
-                loop {
-                    let em_voo = self
-                        .comandos_em_voo
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&chave);
-                    match self.arm.comando(&chave) {
-                        Ok(Some(RegistroComando {
-                            resposta: Some(r), ..
-                        })) => return self.responder(&id, &r, true).await,
-                        Ok(_) if em_voo => tokio::time::sleep(Duration::from_millis(50)).await,
-                        Ok(reg) => return self.responder_interrompido(&id, &chave, reg).await,
-                        Err(e) => {
-                            return self.responder(&id, &erro(e.para_contrato()), false).await;
-                        }
+                if let Some(r) = reg.resposta {
+                    return self.responder(&id, &r, true).await;
+                }
+                // Primeira execução ainda andando: espera a resposta única pelo canal em voo.
+                // Fora de `comandos_em_voo` e sem resposta, ela parou no meio (Lyber 1214 #28):
+                // responde `comando.interrompido` sem repetir.
+                let rx_voo = self
+                    .comandos_em_voo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&chave)
+                    .map(|(_, tx)| tx.subscribe());
+                if let Some(mut rx) = rx_voo {
+                    let r_voo = rx
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|g| g.as_ref().cloned());
+                    if let Some(r) = r_voo {
+                        return self.responder(&id, &r, true).await;
+                    }
+                }
+                match self.arm.comando(&chave) {
+                    Ok(Some(RegistroComando {
+                        resposta: Some(r), ..
+                    })) => return self.responder(&id, &r, true).await,
+                    Ok(reg) => return self.responder_interrompido(&id, &chave, reg).await,
+                    Err(e) => {
+                        return self.responder(&id, &erro(e.para_contrato()), false).await;
                     }
                 }
             }
             Ok(None) => {}
             Err(e) => return self.responder(&id, &erro(e.para_contrato()), false).await,
         }
-        // Em voo desde antes de gravar o registro até depois de gravar a resposta.
-        self.comandos_em_voo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(chave.clone());
+        // Em voo desde antes de gravar o registro até depois de gravar ou limpar a resposta.
+        enum EntradaEmVoo {
+            Novo(watch::Sender<Option<RespostaGuardada>>),
+            Aguardar(watch::Receiver<Option<RespostaGuardada>>),
+            Conflito,
+        }
+        let entrada = {
+            let mut mapa = self
+                .comandos_em_voo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((conteudo_voo, existente)) = mapa.get(&chave) {
+                if conteudo_voo != &conteudo {
+                    EntradaEmVoo::Conflito
+                } else {
+                    EntradaEmVoo::Aguardar(existente.subscribe())
+                }
+            } else {
+                let (tx, _) = watch::channel(None);
+                mapa.insert(chave.clone(), (conteudo.clone(), tx.clone()));
+                EntradaEmVoo::Novo(tx)
+            }
+        };
+        let tx_voo = match entrada {
+            EntradaEmVoo::Conflito => {
+                let e = Erro::novo(
+                    contrato::CONFLITO_IDEMPOTENCIA,
+                    "Esta chave de idempotência já foi usada com outro conteúdo.",
+                );
+                return self.responder(&id, &erro(e), false).await;
+            }
+            EntradaEmVoo::Aguardar(mut rx) => {
+                if !self.recebido(&id).await {
+                    return;
+                }
+                let r_voo = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|g| g.as_ref().cloned());
+                if let Some(r) = r_voo {
+                    return self.responder(&id, &r, true).await;
+                }
+                match self.arm.comando(&chave) {
+                    Ok(Some(RegistroComando {
+                        resposta: Some(r), ..
+                    })) => return self.responder(&id, &r, true).await,
+                    Ok(reg) => return self.responder_interrompido(&id, &chave, reg).await,
+                    Err(e) => {
+                        return self.responder(&id, &erro(e.para_contrato()), false).await;
+                    }
+                }
+            }
+            EntradaEmVoo::Novo(tx) => tx,
+        };
         let _em_voo = GuardaComandoEmVoo {
             motor: self.clone(),
             chave: chave.clone(),
         };
+        // Reconfere se outra execução concluiu e gravou logo antes de entrarmos em `comandos_em_voo`.
+        if let Ok(Some(reg)) = self.arm.comando(&chave) {
+            if reg.conteudo != conteudo {
+                let e = Erro::novo(
+                    contrato::CONFLITO_IDEMPOTENCIA,
+                    "Esta chave de idempotência já foi usada com outro conteúdo.",
+                );
+                return self.responder(&id, &erro(e), false).await;
+            }
+            if !self.recebido(&id).await {
+                return;
+            }
+            return match reg.resposta {
+                Some(r) => self.responder(&id, &r, true).await,
+                None => self.responder_interrompido(&id, &chave, Some(reg)).await,
+            };
+        }
         // M-17: grava antes do `recebido`.
         let reg = RegistroComando {
             nome: nome.clone(),
@@ -1178,7 +1269,9 @@ impl Motor {
             resposta: None,
         };
         if let Err(e) = self.arm.escrever(|t| t.comando(&chave, &reg)) {
-            return self.responder(&id, &erro(e.para_contrato()), false).await;
+            let r = erro(e.para_contrato());
+            let _ = tx_voo.send(Some(r.clone()));
+            return self.responder(&id, &r, false).await;
         }
         if !self.recebido(&id).await {
             return;
@@ -1191,6 +1284,17 @@ impl Motor {
             },
             Err(e) => erro(e),
         };
+        let erro_transitorio = !r.ok && r.erro.as_ref().is_some_and(|e| e.pode_repetir);
+        if erro_transitorio {
+            // Erros transitórios repetíveis (`pode_repetir: true`) não devem ficar presos no
+            // cache de idempotência: removemos a chave para que a próxima tentativa com a mesma
+            // `Idempotency-Key` reexecute em vez de repetir o erro antigo indefinidamente.
+            if let Err(e) = self.arm.escrever(|t| t.remover_comando(&chave)) {
+                eprintln!("motor: falha ao limpar chave após erro transitório: {e}");
+            }
+            let _ = tx_voo.send(Some(r.clone()));
+            return self.responder(&id, &r, false).await;
+        }
         let reg = RegistroComando {
             resposta: Some(r.clone()),
             ..reg
@@ -1199,8 +1303,11 @@ impl Motor {
             // Entrega 8: a resposta só sai com o resultado durável. Sem
             // isso, vai o erro de armazenamento no lugar do resultado.
             eprintln!("motor: falha ao guardar a resposta do comando: {e}");
-            return self.responder(&id, &erro(e.para_contrato()), false).await;
+            let r_err = erro(e.para_contrato());
+            let _ = tx_voo.send(Some(r_err.clone()));
+            return self.responder(&id, &r_err, false).await;
         }
+        let _ = tx_voo.send(Some(r.clone()));
         self.responder(&id, &r, false).await;
     }
 
@@ -2040,7 +2147,11 @@ mod testes {
         // (2) Primeira execução ainda em voo: o reenvio espera e recebe a resposta dela.
         let k2 = "chave-em-voo-000000002";
         m.arm.escrever(|t| t.comando(k2, &reg())).unwrap();
-        m.comandos_em_voo.lock().unwrap().insert(k2.to_owned());
+        let (tx_voo_k2, _) = watch::channel(None);
+        m.comandos_em_voo
+            .lock()
+            .unwrap()
+            .insert(k2.to_owned(), (resumo_conteudo(nome, &dados), tx_voo_k2));
         let h = tokio::spawn(m.clone().receber_comando(msg("r2", k2), true));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!h.is_finished(), "com a primeira em voo, o reenvio espera");

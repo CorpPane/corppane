@@ -157,10 +157,13 @@ pub fn aplicar(
             s["estado"] = d["estado"].clone();
             // S-28: sessão `fechada` ou em `erro` derruba as credenciais dela.
             if matches!(d["estado"].as_str(), Some("fechada" | "erro")) {
-                let n = no.no.clone();
-                crate::ferramentas::revogar_tx(tx, "sessao.estado", |c| {
-                    c.no == n && c.sessao == sessao
-                })?;
+                crate::ferramentas::revogar_sessao_tx(
+                    tx,
+                    &no.no,
+                    sessao,
+                    "sessao.estado",
+                    |_| true,
+                )?;
             }
             s["motivo"] = d.get("motivo").cloned().unwrap_or(Value::Null);
             if let Some(i) = d.get("interrompida") {

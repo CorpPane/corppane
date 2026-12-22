@@ -445,18 +445,49 @@ pub fn emitir(srv: &Srv, no: &str, v: &Value) -> Value {
         "resultado": {"credencial": credencial, "id": cid, "expira_em": expira_em}})
 }
 
-/// Marca como revogadas, numa transação dada, as que `f` escolher.
+/// Marca como revogadas, numa transação dada, as credenciais ainda ativas que `f` escolher
+/// (usa `idx_servico_cred_expira` para não varrer linhas já expiradas).
 pub fn revogar_tx(
     tx: &mut Tx<'_>,
     motivo: &str,
     f: impl Fn(&Credencial) -> bool,
 ) -> banco::Res<usize> {
-    let todas: Vec<(String, Credencial)> = banco::listar_tx(tx, CREDENCIAIS)?;
+    let agora = util::agora_unix();
+    let ativas: Vec<(String, Credencial)> = banco::listar_credenciais_ativas_tx(tx, agora)?;
+    let mut n = 0;
+    let mut ids = Vec::new();
+    for (k, mut c) in ativas {
+        if c.revogada_unix.is_none() && f(&c) {
+            c.revogada_unix = Some(agora);
+            banco::gravar(tx, CREDENCIAIS, &k, &c)?;
+            ids.push(c.id.clone());
+            n += 1;
+        }
+    }
+    if n > 0 {
+        banco::auditar(
+            tx,
+            &json!({"tipo": "credencial.revogada", "ids": ids, "motivo": motivo}),
+        )?;
+    }
+    Ok(n)
+}
+
+/// Marca como revogadas, numa transação dada, as credenciais de uma sessão específica
+/// (usa `idx_servico_cred_sessao` — O(credenciais da sessão) em vez de varrer toda a tabela).
+pub fn revogar_sessao_tx(
+    tx: &mut Tx<'_>,
+    no: &str,
+    sessao: &str,
+    motivo: &str,
+    f: impl Fn(&Credencial) -> bool,
+) -> banco::Res<usize> {
+    let da_sessao: Vec<(String, Credencial)> = banco::listar_credenciais_da_sessao_tx(tx, sessao)?;
     let agora = util::agora_unix();
     let mut n = 0;
     let mut ids = Vec::new();
-    for (k, mut c) in todas {
-        if c.revogada_unix.is_none() && f(&c) {
+    for (k, mut c) in da_sessao {
+        if c.revogada_unix.is_none() && c.no == no && c.sessao == sessao && f(&c) {
             c.revogada_unix = Some(agora);
             banco::gravar(tx, CREDENCIAIS, &k, &c)?;
             ids.push(c.id.clone());
@@ -479,6 +510,24 @@ pub fn revogar(srv: &Srv, motivo: &str, f: impl Fn(&Credencial) -> bool + Send +
     }
 }
 
+pub fn revogar_sessao(
+    srv: &Srv,
+    no: &str,
+    sessao: &str,
+    motivo: &str,
+    f: impl Fn(&Credencial) -> bool + Send + 'static,
+) {
+    let no_tx = no.to_owned();
+    let sessao_tx = sessao.to_owned();
+    let motivo_tx = motivo.to_owned();
+    if let Err(e) = srv
+        .banco
+        .transacao(move |tx| revogar_sessao_tx(tx, &no_tx, &sessao_tx, &motivo_tx, f))
+    {
+        util::registrar(&format!("falha ao revogar credenciais: {e}"));
+    }
+}
+
 /// S-28: `credencial.revogar { sessao, ids? }` do nó.
 pub fn revogar_do_no(srv: &Srv, no: &str, v: &Value) -> Value {
     let id = &v["id"];
@@ -492,10 +541,8 @@ pub fn revogar_do_no(srv: &Srv, no: &str, v: &Value) -> Value {
             .filter_map(|x| x.as_str().map(str::to_owned))
             .collect()
     });
-    let no_s = no.to_owned();
-    let sessao_s = sessao.to_owned();
-    revogar(srv, "pedido do nó", move |c| {
-        c.no == no_s && c.sessao == sessao_s && ids.as_ref().is_none_or(|l| l.contains(&c.id))
+    revogar_sessao(srv, no, sessao, "pedido do nó", move |c| {
+        ids.as_ref().is_none_or(|l| l.contains(&c.id))
     });
     json!({"v": 1, "tipo": "retorno", "id": id, "ok": true, "resultado": {}})
 }
@@ -512,8 +559,9 @@ pub fn fim_da_abertura(srv: &Srv, no: &str, aberta: Option<&str>) {
     if aberta == Some(vinculada.as_str()) {
         let no_tx = no.to_owned();
         let r = srv.banco.transacao(move |tx| {
-            let todas: Vec<(String, Credencial)> = banco::listar_tx(tx, CREDENCIAIS)?;
-            for (k, mut c) in todas {
+            let da_sessao: Vec<(String, Credencial)> =
+                banco::listar_credenciais_da_sessao_tx(tx, &vinculada)?;
+            for (k, mut c) in da_sessao {
                 if c.provisoria && c.no == no_tx && c.sessao == vinculada {
                     c.provisoria = false;
                     banco::gravar(tx, CREDENCIAIS, &k, &c)?;
@@ -525,10 +573,13 @@ pub fn fim_da_abertura(srv: &Srv, no: &str, aberta: Option<&str>) {
             util::registrar(&format!("falha ao confirmar credenciais: {e}"));
         }
     } else {
-        let no_tx = no.to_owned();
-        revogar(srv, "abertura falhou, foi recusada ou expirou", move |c| {
-            c.provisoria && c.no == no_tx && c.sessao == vinculada
-        });
+        revogar_sessao(
+            srv,
+            no,
+            &vinculada,
+            "abertura falhou, foi recusada ou expirou",
+            |c| c.provisoria,
+        );
     }
 }
 

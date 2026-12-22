@@ -2982,11 +2982,17 @@ async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Err
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 m.pedir_ao_servidor("credencial.emitir", payload, Duration::from_secs(30))
                     .await
-                    .map_err(|_| {
-                        erro_ag(
-                            contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL,
-                            "O servidor não emitiu a credencial do servidor de ferramentas.",
-                        )
+                    .map_err(|e| {
+                        let detalhe = e.mensagem.trim();
+                        let msg = if detalhe.is_empty() {
+                            "O servidor não emitiu a credencial do servidor de ferramentas."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "O servidor não emitiu a credencial do servidor de ferramentas: {detalhe}"
+                            )
+                        };
+                        erro_ag(contrato::FERRAMENTAS_CREDENCIAL_INDISPONIVEL, msg)
                     })?
             }
         };

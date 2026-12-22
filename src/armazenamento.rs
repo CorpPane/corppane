@@ -1222,6 +1222,15 @@ impl Transacao<'_> {
         Ok(())
     }
 
+    /// Remove uma chave de comando que falhou com erro transitório repetível sem efeito,
+    /// permitindo que a retentativa com a mesma `Idempotency-Key` reexecute.
+    pub fn remover_comando(&mut self, chave: &str) -> Res<()> {
+        self.estado = true;
+        let mut t = self.tx.open_table(COMANDOS).map_err(erro)?;
+        t.remove(chave).map_err(erro)?;
+        Ok(())
+    }
+
     /// Guarda a saída completa de uma chamada (M-36), já mascarada e cortada
     /// no teto.
     pub fn saida(&mut self, sessao: &str, chamada: &str, texto: &str, teto: usize) -> Res<()> {

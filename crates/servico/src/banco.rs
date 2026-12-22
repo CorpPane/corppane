@@ -2431,6 +2431,100 @@ pub fn listar_tx<T: DeserializeOwned>(tx: &mut Tx<'_>, t: Tab) -> Res<Vec<(Strin
     Ok(saida)
 }
 
+/// Lista credenciais de ferramentas de uma sessão específica usando `idx_servico_cred_sessao`.
+pub fn listar_credenciais_da_sessao_tx<T: DeserializeOwned>(
+    tx: &mut Tx<'_>,
+    sessao_id: &str,
+) -> Res<Vec<(String, T)>> {
+    let linhas: Vec<(String, String)> = {
+        let (conn, rt) = tx.conexao();
+        let rows = rt
+            .block_on(
+                sqlx::query(
+                    "SELECT resumo, dados_json FROM servico_ferramentas_credenciais \
+                     WHERE sessao_id = ?1 ORDER BY resumo",
+                )
+                .bind(sessao_id)
+                .fetch_all(&mut *conn),
+            )
+            .map_err(erro)?;
+        let mut v = Vec::with_capacity(rows.len());
+        for r in rows {
+            v.push((
+                r.try_get("resumo").map_err(erro)?,
+                r.try_get("dados_json").map_err(erro)?,
+            ));
+        }
+        v
+    };
+    let mut saida = Vec::with_capacity(linhas.len());
+    for (k, s) in linhas {
+        if let Ok(x) = de_json(&s) {
+            saida.push((k, x));
+        }
+    }
+    Ok(saida)
+}
+
+/// Lista credenciais de ferramentas ainda não expiradas usando `idx_servico_cred_expira`.
+pub fn listar_credenciais_ativas_tx<T: DeserializeOwned>(
+    tx: &mut Tx<'_>,
+    agora_unix: i64,
+) -> Res<Vec<(String, T)>> {
+    let linhas: Vec<(String, String)> = {
+        let (conn, rt) = tx.conexao();
+        let rows = rt
+            .block_on(
+                sqlx::query(
+                    "SELECT resumo, dados_json FROM servico_ferramentas_credenciais \
+                     WHERE expira_unix > ?1 ORDER BY resumo",
+                )
+                .bind(agora_unix)
+                .fetch_all(&mut *conn),
+            )
+            .map_err(erro)?;
+        let mut v = Vec::with_capacity(rows.len());
+        for r in rows {
+            v.push((
+                r.try_get("resumo").map_err(erro)?,
+                r.try_get("dados_json").map_err(erro)?,
+            ));
+        }
+        v
+    };
+    let mut saida = Vec::with_capacity(linhas.len());
+    for (k, s) in linhas {
+        if let Ok(x) = de_json(&s) {
+            saida.push((k, x));
+        }
+    }
+    Ok(saida)
+}
+
+/// Remove credenciais vencidas ou revogadas antes de `limite_corte` (`agora - segredos_s`).
+pub fn limpar_credenciais_tx(tx: &mut Tx<'_>, limite_corte: i64) -> Res<u64> {
+    let (conn, rt) = tx.conexao();
+    let r1 = rt
+        .block_on(
+            sqlx::query("DELETE FROM servico_ferramentas_credenciais WHERE expira_unix < ?1")
+                .bind(limite_corte)
+                .execute(&mut *conn),
+        )
+        .map_err(erro)?;
+    let r2 = rt
+        .block_on(
+            sqlx::query(
+                "DELETE FROM servico_ferramentas_credenciais \
+                 WHERE json_extract(dados_json, '$.revogada_unix') IS NOT NULL \
+                   AND CAST(json_extract(dados_json, '$.revogada_unix') AS INTEGER) < ?1",
+            )
+            .bind(limite_corte)
+            .execute(&mut *conn),
+        )
+        .map_err(erro)?;
+    Ok(r1.rows_affected().saturating_add(r2.rows_affected()))
+}
+
 /// Remove chaves antigas da tabela `idempotencia_http` (`criado_em + validade_s < agora`).
 pub fn limpar_idempotencia_tx(tx: &mut Tx<'_>, limite_criado_em: i64) -> Res<u64> {
     let (conn, rt) = tx.conexao();
@@ -2538,5 +2632,111 @@ mod testes_limpar_dedup {
                 ("no-b".to_owned(), "ep-2".to_owned(), 11),
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credenciais_indexadas_por_sessao_e_limpeza_em_sql() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Banco::abrir(dir.path()).expect("abrir banco");
+        let agora = 2_000_000i64;
+        let corte = agora - 86_400;
+
+        banco
+            .transacao(move |tx| {
+                // 25 credenciais já expiradas além do corte em outras sessões.
+                for i in 0..25i64 {
+                    let v = json!({
+                        "id": format!("cred-exp-{i}"),
+                        "no": "no-1",
+                        "sessao": format!("s-outra-{i}"),
+                        "pessoa": "leo",
+                        "servidor_ferramentas": "orquestrador",
+                        "url": "https://exemplo.com/mcp",
+                        "ferramentas": ["orq_ler"],
+                        "expira_unix": corte - 10 - i,
+                        "expira_em": "2026-12-20T00:00:00.000Z",
+                        "provisoria": false,
+                        "revogada_unix": null,
+                        "agente": "claude",
+                    });
+                    gravar(tx, CREDENCIAIS, &format!("h-exp-{i:04}"), &v)?;
+                }
+                // 1 credencial expirada recentemente (dentro da retenção de 24h) -> deve ficar na limpeza.
+                let recente = json!({
+                    "id": "cred-exp-recente",
+                    "no": "no-1",
+                    "sessao": "s-outra-rec",
+                    "pessoa": "leo",
+                    "servidor_ferramentas": "orquestrador",
+                    "url": "https://exemplo.com/mcp",
+                    "ferramentas": ["orq_ler"],
+                    "expira_unix": agora - 60,
+                    "expira_em": "2026-12-21T00:00:00.000Z",
+                    "provisoria": false,
+                    "revogada_unix": null,
+                    "agente": "claude",
+                });
+                gravar(tx, CREDENCIAIS, "h-exp-rec", &recente)?;
+
+                // 1 credencial revogada antes do corte (mesmo com expira_unix > corte) -> deve ser limpa.
+                let rev_antiga = json!({
+                    "id": "cred-rev-antiga",
+                    "no": "no-1",
+                    "sessao": "s-rev",
+                    "pessoa": "leo",
+                    "servidor_ferramentas": "orquestrador",
+                    "url": "https://exemplo.com/mcp",
+                    "ferramentas": ["orq_ler"],
+                    "expira_unix": corte + 300,
+                    "expira_em": "2026-12-21T00:00:00.000Z",
+                    "provisoria": false,
+                    "revogada_unix": corte - 5,
+                    "agente": "claude",
+                });
+                gravar(tx, CREDENCIAIS, "h-rev-antiga", &rev_antiga)?;
+
+                // 2 credenciais vivas na sessão alvo.
+                for j in 0..2i64 {
+                    let viva = json!({
+                        "id": format!("cred-viva-{j}"),
+                        "no": "no-1",
+                        "sessao": "s-alvo",
+                        "pessoa": "leo",
+                        "servidor_ferramentas": "orquestrador",
+                        "url": "https://exemplo.com/mcp",
+                        "ferramentas": ["orq_ler"],
+                        "expira_unix": agora + 600,
+                        "expira_em": "2026-12-22T00:00:00.000Z",
+                        "provisoria": false,
+                        "revogada_unix": null,
+                        "agente": "claude",
+                    });
+                    gravar(tx, CREDENCIAIS, &format!("h-viva-{j}"), &viva)?;
+                }
+                Ok(())
+            })
+            .expect("semear credenciais");
+
+        let (da_sessao, ativas, limpas, sobraram) = banco
+            .transacao(move |tx| {
+                let da_sessao: Vec<(String, Value)> =
+                    listar_credenciais_da_sessao_tx(tx, "s-alvo")?;
+                let ativas: Vec<(String, Value)> = listar_credenciais_ativas_tx(tx, agora)?;
+                let limpas = limpar_credenciais_tx(tx, corte)?;
+                let sobraram: Vec<(String, Value)> = listar_tx(tx, CREDENCIAIS)?;
+                Ok((da_sessao.len(), ativas.len(), limpas, sobraram.len()))
+            })
+            .expect("consultar e limpar");
+
+        assert_eq!(da_sessao, 2, "consulta indexada deve trazer só s-alvo");
+        assert_eq!(ativas, 2, "consulta de ativas ignora expiradas");
+        assert_eq!(limpas, 26, "25 expiradas + 1 revogada antiga removidas");
+        assert_eq!(sobraram, 3, "2 vivas + 1 expirada dentro da retenção");
     }
 }

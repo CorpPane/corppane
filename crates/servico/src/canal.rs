@@ -744,6 +744,44 @@ async fn laco(
     let mut prazo: Option<tokio::time::Instant> = None;
     // F8: teto de tarefas `repasse.*` em voo simultaneamente nesta conexão de nó.
     let sem_repasse = Arc::new(tokio::sync::Semaphore::new(64));
+    // Pedidos do nó (`credencial.*`, `perfil.login_codigo`, `credencial_agente.*`,
+    // `credencial_cli.*`, `chave.resolver`) rodam fora do laço WS numa fila FIFO limitada
+    // para nunca travar `Ping`/`Pong` nem respostas de comandos quando o SQLite estiver ocupado.
+    let (tx_pedidos, mut rx_pedidos) = mpsc::channel::<Value>(256);
+    {
+        let srv_p = srv.clone();
+        let no_p = a.no.clone();
+        let saida_p = con.saida.clone();
+        tokio::spawn(async move {
+            while let Some(v) = rx_pedidos.recv().await {
+                let r = if v["nome"] == "chave.resolver" {
+                    crate::cofre_processo::resolver(&srv_p, &no_p, &v).await
+                } else {
+                    let srv_b = srv_p.clone();
+                    let no_b = no_p.clone();
+                    let id_fallback = v["id"].clone();
+                    match tokio::task::spawn_blocking(move || pedido_do_no(&srv_b, &no_b, &v)).await
+                    {
+                        Ok(r) => r,
+                        Err(_) => json!({
+                            "v": 1,
+                            "tipo": "retorno",
+                            "id": id_fallback,
+                            "ok": false,
+                            "erro": erro_json(
+                                contrato::INTERNO.codigo,
+                                "Falha interna ao atender pedido do nó.",
+                                true,
+                            ),
+                        }),
+                    }
+                };
+                if saida_p.send(Saida::Texto(r.to_string())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     loop {
         let fecha_em =
             prazo.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
@@ -898,13 +936,19 @@ async fn laco(
                                         if ws.send(texto(&r)).await.is_err() { return }
                                     }
                                 }
-                            } else {
-                                // F12: `chave.resolver` lê o banco; o resto responde na hora.
-                                let r = if v["nome"] == "chave.resolver" {
-                                    crate::cofre_processo::resolver(srv, &a.no, &v).await
-                                } else {
-                                    pedido_do_no(srv, &a.no, &v)
-                                };
+                            } else if let Err(err) = tx_pedidos.try_send(v) {
+                                let v_orig = err.into_inner();
+                                let r = json!({
+                                    "v": 1,
+                                    "tipo": "retorno",
+                                    "id": v_orig["id"].clone(),
+                                    "ok": false,
+                                    "erro": erro_json(
+                                        contrato::INTERNO.codigo,
+                                        "Muitos pedidos pendentes neste nó; tente novamente.",
+                                        true,
+                                    ),
+                                });
                                 if ws.send(texto(&r)).await.is_err() { return }
                             }
                         }
