@@ -1284,11 +1284,13 @@ impl Motor {
             },
             Err(e) => erro(e),
         };
-        let erro_transitorio = !r.ok && r.erro.as_ref().is_some_and(|e| e.pode_repetir);
+        let erro_transitorio = !r.ok
+            && (nome == "sessao.abrir" || r.erro.as_ref().is_some_and(|e| e.pode_repetir));
         if erro_transitorio {
-            // Erros transitórios repetíveis (`pode_repetir: true`) não devem ficar presos no
-            // cache de idempotência: removemos a chave para que a próxima tentativa com a mesma
-            // `Idempotency-Key` reexecute em vez de repetir o erro antigo indefinidamente.
+            // Erros transitórios repetíveis (`pode_repetir: true`) e falhas de `sessao.abrir`
+            // (onde nenhuma sessão foi criada) não devem ficar presos no cache de idempotência:
+            // removemos a chave para que a próxima tentativa com a mesma `Idempotency-Key`
+            // reexecute em vez de repetir o erro antigo ou disparar 409 ao rotacionar perfil.
             if let Err(e) = self.arm.escrever(|t| t.remover_comando(&chave)) {
                 eprintln!("motor: falha ao limpar chave após erro transitório: {e}");
             }

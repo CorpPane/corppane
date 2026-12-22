@@ -262,12 +262,31 @@ pub fn aplicar(
     Ok(consumiu_em_voo)
 }
 
+pub(crate) fn eh_titulo_generico_sessao(t: &str) -> bool {
+    let low = t.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.starts_with("continuação")
+        || low.starts_with("continuacao")
+        || low.starts_with("automatic model")
+        || low.starts_with("model limit auto-switch")
+        || low.starts_with("session continuation")
+}
+
 fn aplicar_campo_sessao_info(s: &mut Value, k: &str, v: &Value) {
-    if k == "titulo"
-        && s["titulo_fixo"].as_bool() == Some(true)
-        && s["titulo"].as_str().is_some_and(|t| !t.trim().is_empty())
-    {
-        return;
+    if k == "titulo" {
+        let atual = s["titulo"].as_str().map(str::trim).unwrap_or("");
+        if s["titulo_fixo"].as_bool() == Some(true) && !atual.is_empty() {
+            return;
+        }
+        if let Some(novo) = v.as_str()
+            && eh_titulo_generico_sessao(novo)
+            && ((!atual.is_empty() && !eh_titulo_generico_sessao(atual))
+                || s.get("continuacao_de")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| !x.trim().is_empty()))
+        {
+            return;
+        }
     }
     s[k] = v.clone();
 }
@@ -337,5 +356,31 @@ mod tests {
         let mut s_livre = json!({ "titulo": "Antigo" });
         super::aplicar_campo_sessao_info(&mut s_livre, "titulo", &json!("Novo título"));
         assert_eq!(s_livre["titulo"], "Novo título");
+
+        // Título genérico de troca automática nunca sobrescreve título real (mesmo sem titulo_fixo).
+        super::aplicar_campo_sessao_info(
+            &mut s_livre,
+            "titulo",
+            &json!("Automatic Model Switch Continuation"),
+        );
+        assert_eq!(s_livre["titulo"], "Novo título");
+
+        // Sessão de continuação sem título ainda também ignora título genérico do adaptador.
+        let mut s_cont = json!({ "continuacao_de": "sess-anterior" });
+        super::aplicar_campo_sessao_info(
+            &mut s_cont,
+            "titulo",
+            &json!("Automatic Model Switch Continuation"),
+        );
+        assert!(s_cont.get("titulo").is_none());
+
+        // Mas um título real posterior substitui um título genérico legado.
+        let mut s_legado = json!({ "titulo": "Automatic Model Switch Continuation" });
+        super::aplicar_campo_sessao_info(
+            &mut s_legado,
+            "titulo",
+            &json!("Auditoria quedas HP"),
+        );
+        assert_eq!(s_legado["titulo"], "Auditoria quedas HP");
     }
 }

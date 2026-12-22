@@ -1959,6 +1959,45 @@ pub(crate) async fn abrir_sessao_failover_servidor(
     abrir_sessao_com_impl(srv, a, c, no, d, Some(conta_id)).await
 }
 
+/// Calcula o resumo de conteúdo usado na idempotência de `sessao.abrir`.
+/// Quando o chamador não fixou `conta_id` nem `perfil`, o `perfil` resolvido
+/// automaticamente pelo servidor não entra no hash, evitando falso `409` caso
+/// uma conta rotacione entre retentativas com a mesma `Idempotency-Key`.
+#[allow(clippy::too_many_arguments)]
+fn resumo_conteudo_abertura(
+    no: &str,
+    dados: &Value,
+    conta_id_efetiva: Option<&str>,
+    perfil_req: Option<&str>,
+    area: Option<&str>,
+    sessao_mae: Option<&str>,
+    delegacao: Option<&Value>,
+    tarefa_id: Option<&str>,
+    item_id: Option<i64>,
+) -> String {
+    let mut dados_resumo = dados.clone();
+    if conta_id_efetiva.is_none()
+        && perfil_req.is_none()
+        && let Some(o) = dados_resumo.as_object_mut()
+    {
+        o.remove("perfil");
+    }
+    util::sha256_hex(
+        serde_json::to_string(&json!([
+            no,
+            &dados_resumo,
+            conta_id_efetiva,
+            area,
+            sessao_mae,
+            delegacao,
+            tarefa_id,
+            item_id
+        ]))
+        .unwrap_or_default()
+        .as_bytes(),
+    )
+}
+
 async fn abrir_sessao_com_impl(
     srv: Arc<Srv>,
     a: Ator,
@@ -2331,18 +2370,16 @@ async fn abrir_sessao_com_impl(
         )?),
         None => None,
     };
-    let resumo_conteudo = util::sha256_hex(
-        serde_json::to_string(&json!([
-            &no,
-            &dados,
-            &area,
-            &sessao_mae,
-            &delegacao,
-            &tarefa_id,
-            &item_id
-        ]))
-        .unwrap_or_default()
-        .as_bytes(),
+    let resumo_conteudo = resumo_conteudo_abertura(
+        &no,
+        &dados,
+        conta_id_efetiva.as_deref(),
+        perfil_req.as_deref(),
+        area.as_deref(),
+        sessao_mae.as_deref(),
+        delegacao.as_ref(),
+        tarefa_id.as_deref(),
+        item_id,
     );
     if let Some(ref k) = chave_cliente
         && let Some((_, resp_json)) = comandos::verificar_idempotencia_http(
@@ -2401,6 +2438,18 @@ async fn abrir_sessao_com_impl(
                     {
                         if ab.resumo_conteudo == resumo_conteudo {
                             if let Some(antiga) = mapa.remove(&no) {
+                                // Se o perfil foi escolhido automaticamente pelo servidor, preserva
+                                // o perfil já enviado na abertura em voo para não disparar 409
+                                // `contrato.conflito_idempotencia` no motor durante a retentativa.
+                                if conta_id_efetiva.is_none()
+                                    && perfil_req.is_none()
+                                    && let Some(p_ant) = antiga
+                                        .dados
+                                        .get("perfil")
+                                        .filter(|v| !v.is_null())
+                                {
+                                    dados["perfil"] = p_ant.clone();
+                                }
                                 abertura_anterior = Some(antiga.clone());
                                 cmd_ids_herdados = antiga.cmd_ids;
                                 if cmd_ids_herdados.len() > 32 {
@@ -5141,5 +5190,39 @@ mod testes {
         assert!(travar(&srv.sondas_em_voo).is_empty());
 
         responder.abort();
+    }
+
+    #[test]
+    fn resumo_conteudo_abertura_ignora_rotacao_automatica_de_perfil() {
+        let base = json!({
+            "agente": "claude",
+            "pasta": "/srv/ratoeira/areas/trabalho/produtos/historico-precos",
+            "modo": {"classe": "sem_permissao"},
+            "perfil": "c10-ct_conta_a",
+        });
+        let rotacionado = json!({
+            "agente": "claude",
+            "pasta": "/srv/ratoeira/areas/trabalho/produtos/historico-precos",
+            "modo": {"classe": "sem_permissao"},
+            "perfil": "c10-ct_conta_b",
+        });
+        // Sem perfil/conta explícitos: rotação automática mantém o mesmo resumo.
+        let r_a = resumo_conteudo_abertura("no-1", &base, None, None, Some("trabalho"), None, None, None, None);
+        let r_b = resumo_conteudo_abertura("no-1", &rotacionado, None, None, Some("trabalho"), None, None, None, None);
+        assert_eq!(r_a, r_b);
+
+        // Com perfil explícito divergente: continua gerando resumo diferente (409).
+        let r_exp_a = resumo_conteudo_abertura("no-1", &base, None, Some("c10-ct_conta_a"), Some("trabalho"), None, None, None, None);
+        let r_exp_b = resumo_conteudo_abertura("no-1", &rotacionado, None, Some("c10-ct_conta_b"), Some("trabalho"), None, None, None, None);
+        assert_ne!(r_exp_a, r_exp_b);
+
+        // Com conta_id explícita divergente: continua gerando resumo diferente (409).
+        let r_cid_a = resumo_conteudo_abertura("no-1", &base, Some("ct_a"), None, Some("trabalho"), None, None, None, None);
+        let r_cid_b = resumo_conteudo_abertura("no-1", &rotacionado, Some("ct_b"), None, Some("trabalho"), None, None, None, None);
+        assert_ne!(r_cid_a, r_cid_b);
+
+        // Com nó divergente: continua gerando resumo diferente (409).
+        let r_no2 = resumo_conteudo_abertura("no-2", &base, None, None, Some("trabalho"), None, None, None, None);
+        assert_ne!(r_a, r_no2);
     }
 }

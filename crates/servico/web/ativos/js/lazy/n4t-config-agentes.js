@@ -245,6 +245,8 @@ export class PainelAgentes {
     const restritos = lista(obj(lim).modelos_restritos);
     const est = ESTADOS_CONTA.includes(c.estado_conta) ? c.estado_conta : txt(c.estado_conta, 'ativa');
     const perfis = lista(c.perfis);
+    const perfilComFalha = perfis.some((p) => p.estado_local && p.estado_local !== 'pronto');
+    const precisaReautenticar = est === 'login_vencido' || est === 'indisponivel' || perfilComFalha;
     // #104674: Renomear é o lápis que aparece com o mouse no nome (no toque fica sempre à vista) e
     // Conferir é só o símbolo, na linha do consumo; sem consumo, fica no fim do cabeçalho.
     const conferir = this.botaoConferir(id);
@@ -277,7 +279,9 @@ export class PainelAgentes {
       restritos.length ? h('p.apoio', 'Modelos restritos: ', restritos.map((m) => `${txt(m.modelo)} (${txt(m.motivo).replace(/_/g, ' ')})`).join(', ')) : null,
       h('div.acoes',
         est === 'verificacao_pendente' && pode.manter !== false ? botao('Já verifiquei', { classe: 'primario pequeno', 'data-acao': 'verificacao-concluida' }, () => this.acaoSimples(id, 'verificacao-concluida', 'Conferindo a conta.')) : null,
-        (est === 'login_vencido' || est === 'indisponivel') && pode.reautenticar ? botao('Reautenticar', { classe: 'primario pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d)) : null,
+        pode.reautenticar && (precisaReautenticar || perfis.length > 0)
+          ? botao('Reautenticar', { classe: precisaReautenticar ? 'primario pequeno' : 'pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d))
+          : null,
         pode.pausar ? botao(c.pausada ? 'Ativar' : 'Pausar', { classe: 'pequeno', 'data-acao': c.pausada ? 'ativar-conta' : 'pausar-conta' }, () => this.patch(c, { pausada: !c.pausada })) : null,
         pode.tornar_padrao && c.tipo !== 'chave_api' ? botao(c.padrao ? 'Deixar de ser padrão' : 'Tornar padrão', { classe: 'pequeno', 'data-acao': 'tornar-padrao' }, () => this.patch(c, { padrao: !c.padrao })) : null,
         c.tipo === 'chave_api' && pode.manter ? botao('Trocar chave', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'trocar-chave-conta' }, () => this.trocarChave(c, d)) : null,
@@ -404,7 +408,13 @@ export class PainelAgentes {
   }
 
   async fluxoNo(c, finalidade, d) {
-    const nos = nosDaPessoa(c, d);
+    const perfis = lista(c && c.perfis);
+    const nos = finalidade === 'reautenticar' && perfis.length
+      ? [...new Set([
+          ...perfis.filter((p) => p.estado_local && p.estado_local !== 'pronto').map((p) => txt(p.no_id)),
+          ...perfis.map((p) => txt(p.no_id)),
+        ])].filter(Boolean)
+      : nosDaPessoa(c, d);
     const no = await escolherNo(nos, finalidade === 'materializar' ? 'Materializar em qual máquina?' : 'Reautenticar em qual máquina?');
     if (!no) return;
     // Reautenticar e materializar: administrador em conta do time prova Nível 3; o resto, titular.

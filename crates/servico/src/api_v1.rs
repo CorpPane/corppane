@@ -1302,6 +1302,8 @@ fn item_de_sessao(
         "esforco": s.get("esforco").cloned().unwrap_or(Value::Null),
         "contexto": s.get("contexto").cloned().unwrap_or(Value::Null),
         "itens_na_fila": fila, "permissoes_pendentes": pendentes,
+        "substituida_por": s.get("substituida_por").cloned().unwrap_or(Value::Null),
+        "continuacao_de": s.get("continuacao_de").cloned().unwrap_or(Value::Null),
         "equipe": equipe,
         "gasto": gasto,
         "criada_em": s["criada_em"], "ultima_atividade": s["ultima_atividade"]})
@@ -1380,7 +1382,20 @@ async fn sessoes(
         r => return adaptar(r, igual).await,
     };
     let (_, v) = json_de(r).await;
-    let lista_bruta: Vec<Value> = v["sessoes"].as_array().cloned().unwrap_or_default();
+    // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) continuam acessíveis
+    // por ID direto (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
+    let lista_bruta: Vec<Value> = v["sessoes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            !(s["estado"].as_str() == Some("fechada")
+                && s["substituida_por"]
+                    .as_str()
+                    .is_some_and(|x| !x.trim().is_empty()))
+        })
+        .collect();
     let todos_ids: Vec<String> = lista_bruta
         .iter()
         .filter_map(|s| s["sessao"].as_str().map(str::to_owned))

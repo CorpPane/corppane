@@ -73,6 +73,12 @@ RUN set -eux; \
 
 # Adaptador ACP do Claude + CLI oficial Claude Code em prefixo dedicado (M-63)
 RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "${arch}" in \
+      amd64) claude_arch="x64" ;; \
+      arm64) claude_arch="arm64" ;; \
+      *) echo "Arquitetura não suportada: ${arch}" >&2; exit 1 ;; \
+    esac; \
     mkdir -p /usr/local/lib/motor-clis/bin; \
     cd /usr/local/lib/motor-clis; \
     printf 'ignore-scripts=true\nsave-exact=true\nfund=false\naudit=false\n' > .npmrc; \
@@ -80,7 +86,13 @@ RUN set -eux; \
     npm install --ignore-scripts --save-exact "@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSAO}"; \
     npm install --ignore-scripts "@anthropic-ai/claude-code"; \
     ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude-agent-acp /usr/local/lib/motor-clis/bin/claude-agent-acp; \
-    ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude /usr/local/lib/motor-clis/bin/claude; \
+    claude_bin="/usr/local/lib/motor-clis/node_modules/@anthropic-ai/claude-code-linux-${claude_arch}/claude"; \
+    if [ -x "${claude_bin}" ]; then \
+      ln -sf "${claude_bin}" /usr/local/lib/motor-clis/bin/claude; \
+    else \
+      ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude /usr/local/lib/motor-clis/bin/claude; \
+    fi; \
+    /usr/local/lib/motor-clis/bin/claude --version; \
     npm cache clean --force
 
 # OpenCode opcional (best-effort quando disponível sem quebrar o build)

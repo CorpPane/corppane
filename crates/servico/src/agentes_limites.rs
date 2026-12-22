@@ -3098,14 +3098,7 @@ async fn executar_troca_outro_agente_failover(
     let de_conta = ler_apelido_conta_failover(pool, de_conta_id).await;
     let para_conta = ler_apelido_conta_failover(pool, &cand.conta_id).await;
 
-    let eh_titulo_generico = |t: &str| {
-        let low = t.trim().to_ascii_lowercase();
-        low.is_empty()
-            || low.starts_with("continuação")
-            || low.starts_with("continuacao")
-            || low.starts_with("automatic model")
-            || low.starts_with("model limit auto-switch")
-    };
+    let eh_titulo_generico = crate::projecao::eh_titulo_generico_sessao;
     let mut titulo_herdado: Option<String> = sess_old["titulo"]
         .as_str()
         .map(str::trim)
