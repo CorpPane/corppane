@@ -831,6 +831,7 @@ enum ClassificacaoErroRpcAcp {
     LimitePlano {
         tipo: &'static str,
         motivo_parada: &'static str,
+        volta_em: Option<String>,
     },
 }
 
@@ -838,6 +839,13 @@ enum ClassificacaoErroRpcAcp {
 /// com piloto Google AI Ultra: reauth de 7 dias `invalid_grant`, `invalid_dpop_proof`
 /// e esgotamento da franquia mensal devolvido em HTTP 402).
 fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp> {
+    classificar_erro_rpc_acp_em(e, time::OffsetDateTime::now_utc())
+}
+
+fn classificar_erro_rpc_acp_em(
+    e: &ErroTurnoRpc,
+    agora: time::OffsetDateTime,
+) -> Option<ClassificacaoErroRpcAcp> {
     if e.codigo == acp::ErroRpc::CONEXAO_ENCERRADA {
         return None;
     }
@@ -903,6 +911,7 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
             tipo: "limitado_modelo",
             motivo_parada: "limite_modelo",
+            volta_em: parsear_volta_reset_texto(&texto, agora),
         });
     }
     if status_402
@@ -920,6 +929,7 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
             tipo: "limitado",
             motivo_parada: "limite_grupo",
+            volta_em: parsear_volta_reset_texto(&texto, agora),
         });
     }
 
@@ -9271,6 +9281,7 @@ impl Sessao {
             ClassificacaoErroRpcAcp::LimitePlano {
                 tipo,
                 motivo_parada,
+                volta_em,
             } => {
                 let modelo_ef = self
                     .modelo_efetivo_turno
@@ -9293,6 +9304,9 @@ impl Sessao {
                     "uso_pct": 100.0,
                     "fonte": "erro_turno",
                 });
+                if let Some(ve) = volta_em {
+                    d_lim["volta_em"] = json!(ve);
+                }
                 if let Some(m_id) = modelo_ef {
                     d_lim["modelo"] = json!(m_id);
                 }
@@ -10302,6 +10316,7 @@ mod testes {
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: None,
             })
         );
         assert_eq!(
@@ -10313,6 +10328,7 @@ mod testes {
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: None,
             })
         );
 
@@ -10337,28 +10353,41 @@ mod testes {
         );
 
         // Erro real de limite de modelo específico (ex.: "You've hit your Fable limit... Switch to another model...").
+        let base_dez = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::December, 22).unwrap(),
+            time::Time::from_hms(14, 0, 0).unwrap(),
+        )
+        .assume_utc();
         assert_eq!(
-            classificar_erro_rpc_acp(&ErroTurnoRpc {
-                codigo: -32603,
-                mensagem: "Internal error: You've hit your Fable limit · resets Dec 19, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage, to continue.".into(),
-                dados: None,
-            }),
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "Internal error: You've hit your Fable limit · resets Dec 26, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage, to continue.".into(),
+                    dados: None,
+                },
+                base_dez,
+            ),
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado_modelo",
                 motivo_parada: "limite_modelo",
+                volta_em: Some("2026-12-26T23:00:00.000Z".into()),
             })
         );
 
-        // Limite geral de conta/plano sem modelo específico permanece "limitado" / "limite_grupo".
+        // Limite geral de conta/plano sem modelo específico permanece "limitado" / "limite_grupo" com volta_em extraído.
         assert_eq!(
-            classificar_erro_rpc_acp(&ErroTurnoRpc {
-                codigo: -32603,
-                mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
-                dados: None,
-            }),
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
+                    dados: None,
+                },
+                base_dez,
+            ),
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: Some("2026-12-22T17:00:00.000Z".into()),
             })
         );
     }

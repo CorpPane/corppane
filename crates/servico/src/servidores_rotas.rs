@@ -4947,7 +4947,7 @@ async fn reter_s24(
         Auditoria::nova(
             &a.s.id,
             &a.conta.pessoa,
-            &format!("s24_{}", operacao.as_str()),
+            operacao_s24_para_auditoria(operacao),
         )
         .agente(ctx)
         .s24(true)
@@ -4963,6 +4963,18 @@ async fn reter_s24(
                       "nivel_acao": nivel.como_i64(), "motivos": motivos, "vence_em": p.vence_em}),
         fonte: None,
     })
+}
+
+const fn operacao_s24_para_auditoria(operacao: OperacaoS24) -> &'static str {
+    match operacao {
+        OperacaoS24::Executar => "exec",
+        OperacaoS24::TarefaIniciar => "tarefa_iniciar",
+        OperacaoS24::TarefaParar => "tarefa_parar",
+        OperacaoS24::SftpEscrever => "sftp_escrever",
+        OperacaoS24::SftpEnviar => "sftp_enviar",
+        OperacaoS24::TunelAbrir => "tunel_abrir",
+        OperacaoS24::TunelFechar => "tunel_fechar",
+    }
 }
 
 fn cortar_chars(texto: &str, teto: usize) -> (String, bool) {
@@ -4989,7 +5001,7 @@ pub async fn chamar_ferramenta(
                 sondar_comum(srv, &est, &a.s, args["forcar"].as_bool().unwrap_or(false)).await?;
             auditar(
                 &est,
-                Auditoria::nova(&a.s.id, &a.conta.pessoa, "sondar").agente(ctx),
+                Auditoria::nova(&a.s.id, &a.conta.pessoa, "sonda").agente(ctx),
             )
             .await;
             Ok(RespostaAgente {
@@ -5316,7 +5328,7 @@ async fn ferramenta_executar(
         somente_leitura,
     )
     .await;
-    let aud = Auditoria::nova(&a.s.id, &a.conta.pessoa, "executar")
+    let aud = Auditoria::nova(&a.s.id, &a.conta.pessoa, "exec")
         .agente(ctx)
         .alvo(comando);
     match v {
@@ -8453,5 +8465,58 @@ pub(crate) async fn operar_servidor(
             "operador.acao_desconhecida",
             &format!("Ação de servidor desconhecida: {outro}."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod testes_auditoria_operacoes {
+    use super::*;
+
+    #[test]
+    fn operacoes_s24_mapeiam_para_check_de_servidores_ssh_auditoria() {
+        const PERMITIDAS: &[&str] = &[
+            "cadastro",
+            "alteracao",
+            "remocao",
+            "testar_chave",
+            "chave_confirmada",
+            "chave_alterada",
+            "permissoes",
+            "importar_config",
+            "sonda",
+            "exec",
+            "tarefa_iniciar",
+            "tarefa_ver",
+            "tarefa_parar",
+            "sftp_listar",
+            "sftp_ler",
+            "sftp_stat",
+            "sftp_escrever",
+            "sftp_enviar",
+            "sftp_baixar",
+            "terminal_abrir",
+            "terminal_fechar",
+            "tunel_abrir",
+            "tunel_fechar",
+            "tunel_expirar",
+            "pedido_s24_decidido",
+            "recusa_seguranca",
+        ];
+        for op in [
+            OperacaoS24::Executar,
+            OperacaoS24::TarefaIniciar,
+            OperacaoS24::TarefaParar,
+            OperacaoS24::SftpEscrever,
+            OperacaoS24::SftpEnviar,
+            OperacaoS24::TunelAbrir,
+            OperacaoS24::TunelFechar,
+        ] {
+            let nome = operacao_s24_para_auditoria(op);
+            assert!(
+                PERMITIDAS.contains(&nome),
+                "operacao de auditoria fora do CHECK: {nome}"
+            );
+        }
+        assert_eq!(operacao_s24_para_auditoria(OperacaoS24::Executar), "exec");
     }
 }

@@ -994,7 +994,8 @@ flag_pasta_adicional = "--add-dir"
 flag_sem_permissao = "--dangerously-skip-permissions"
 # flag_log_sessao omitida em sessões contínuas (M12-07: CLI não abre com O_APPEND e grava e-mail no log; C12-05.2)
 config_perfil_json = { caminho = ".gemini/antigravity-cli/settings.json", valores = { useG1Credits = false } }
-comando_uso = { executavel = "antigravity", argumentos = ["--print", "/usage", "--output-format", "json", "--disable-telemetry"] }
+# CLI 1.5.25 removeu `--disable-telemetry` do comando raiz (mantido só em `acp`).
+comando_uso = { executavel = "antigravity", argumentos = ["--print", "/usage", "--output-format", "json"] }
 # T3 da virada (ping de conta): log por processo da CLI, $HOME/.gemini/antigravity-cli/log/<data>-<pid>.log
 # (medido em 25/11/2026 e 04/12/2026 com o script de ping que rodava no cron)
 log_cli_pasta = ".gemini/antigravity-cli/log"

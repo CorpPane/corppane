@@ -2088,7 +2088,11 @@ impl Banco {
         let lista = sessoes.to_vec();
         self.ponte.executar(move |rt| {
             rt.block_on(async move {
-                let mut tx_e = pool_e.begin().await.map_err(erro)?;
+                // `BEGIN IMMEDIATE` evita SQLITE_BUSY_SNAPSHOT (517) ao fazer SELECT -> DELETE em WAL.
+                let mut tx_e = pool_e
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(erro)?;
                 let (mut n, mut bytes) = (0u64, 0u64);
                 let mut ev_ids_apagados: Vec<i64> = Vec::new();
                 for s in &lista {
@@ -2129,7 +2133,10 @@ impl Banco {
                 tx_e.commit().await.map_err(erro)?;
 
                 if !ev_ids_apagados.is_empty() {
-                    let mut tx_n = pool_n.begin().await.map_err(erro)?;
+                    let mut tx_n = pool_n
+                        .begin_with("BEGIN IMMEDIATE")
+                        .await
+                        .map_err(erro)?;
                     for id in ev_ids_apagados {
                         sqlx::query("DELETE FROM servico_eventos_dedup WHERE evento_id = ?1")
                             .bind(id)
