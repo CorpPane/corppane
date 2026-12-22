@@ -61,7 +61,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.rotinas.pausar(slug: string) | orq.rotinas.ligar(slug: string) | orq.rotinas.disparar(slug: string) | orq.rotinas.gatilho(args) | orq.rotinas.modelo(args) | orq.rotinas.agenda(args) | orq.rotinas.propor(args)\n",
     "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
-    "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string>\n",
+    "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string> (usar: { site, operacao: \"ler\"|\"clicar\"|\"digitar\"|\"tecla\"|\"navegar\"|…, ref?, seletor?, texto?, tecla? })\n",
     "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
     "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tela(opOuArgs: \"estado\"|\"capturar\"|\"janelas\"|\"focar\"|\"abrir_app\"|\"mover\"|\"clicar\"|\"arrastar\"|\"rolar\"|\"digitar\"|\"tecla\"|\"area_transferencia\" | object) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
     "orq.atualizar(args: { resumo: string; situacao: \"trabalhando\"|\"esperando\"|\"concluida\"; area?: string; espera?: string; item?: number }): Promise<unknown>\n",
@@ -1222,9 +1222,11 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "computador" => {
-                let acao = args.get("acao").and_then(Value::as_str).unwrap_or("estado");
-                if acao != "estado" && acao != "listar_sites" {
-                    self.exigir_sem_contaminacao(&format!("orq.computador({acao})"))?;
+                if !eh_acao_leitura_computador(args) {
+                    self.exigir_sem_contaminacao(&rotulo_acao_computador(args))?;
+                }
+                if computador_traz_dado_da_pagina(args) {
+                    self.registrar_fonte("computador".to_owned());
                 }
             }
             "chrome" => {
@@ -1916,13 +1918,10 @@ impl PonteCodeMode {
 
     async fn tratar_computador(&self, args: Map<String, Value>) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo de computadores indisponível.")?;
-        let acao = args
-            .get("acao")
-            .and_then(Value::as_str)
-            .unwrap_or("estado")
-            .to_owned();
-        if acao != "estado" && acao != "listar_sites" {
-            self.exigir_sem_contaminacao(&format!("orq.computador({acao})"))?;
+        // `preparar_chamada` já aplicou `exigir_sem_contaminacao` sincronamente antes de
+        // registrar `"computador"`, evitando que um `clicar` em script limpo bloqueie a si mesmo.
+        if computador_traz_dado_da_pagina(&args) {
+            self.registrar_fonte("computador".to_owned());
         }
         desp.chamar_modulo_com_opcoes(
             &self.pessoa,
@@ -2063,6 +2062,46 @@ impl PonteCodeMode {
             )
             .await?;
         Ok(decodificar_json_ou_mensagem(val))
+    }
+}
+
+/// `orq.computador`: `estado`, `listar_sites` e, no `usar`, `listar_abas`, `ler` e `capturar`
+/// (e o `usar` sem operação nem `url`, que lista as abas) só leem. O resto do `usar` (clicar,
+/// digitar, tecla, navegar, abrir/fechar aba…) e `criar_site`, `importar_cookies`, `ajuda` e
+/// `desligar` agem e exigem execução sem dado externo lido antes.
+fn eh_acao_leitura_computador(args: &Map<String, Value>) -> bool {
+    // Sem `acao` é `estado`; `acao` que não é texto conta como ação (fail-closed).
+    let acao = match args.get("acao") {
+        None => "estado",
+        Some(v) => match v.as_str() {
+            Some(a) => a,
+            None => return false,
+        },
+    };
+    match acao {
+        "estado" | "listar_sites" => true,
+        "usar" => match args.get("operacao").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => !args
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.trim().is_empty()),
+            Some(op) => matches!(op, "listar_abas" | "ler" | "capturar"),
+        },
+        _ => false,
+    }
+}
+
+/// Todo `usar` pode devolver dado da página (texto, títulos, endereço, captura, elemento
+/// clicado): conta como fonte externa no resto da execução, como o `orq.chrome`.
+fn computador_traz_dado_da_pagina(args: &Map<String, Value>) -> bool {
+    args.get("acao").and_then(Value::as_str) == Some("usar")
+}
+
+fn rotulo_acao_computador(args: &Map<String, Value>) -> String {
+    let acao = args.get("acao").and_then(Value::as_str).unwrap_or("estado");
+    match args.get("operacao").and_then(Value::as_str).map(str::trim) {
+        Some(op) if acao == "usar" && !op.is_empty() => format!("orq.computador(usar:{op})"),
+        _ => format!("orq.computador({acao})"),
     }
 }
 
@@ -2329,6 +2368,140 @@ mod tests_muse {
                 .err()
                 .map(|e| e.status),
             Some(501)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_computador {
+    use super::*;
+
+    fn ponte_limpa() -> PonteCodeMode {
+        PonteCodeMode {
+            pessoa: PessoaConector {
+                email: "ana@exemplo.invalid".to_owned(),
+                nome: "Ana".to_owned(),
+                via: "chat".to_owned(),
+            },
+            conversa: ConversaConector {
+                id: 1,
+                email: "ana@exemplo.invalid".to_owned(),
+                funcionario_id: None,
+                agente: "claude".to_owned(),
+                sessao: Some("s1".to_owned()),
+                cwd: "/tmp".to_owned(),
+            },
+            agora_ms: 1_000,
+            conectores: None,
+            despachante: None,
+            servidores: None,
+            colab: None,
+            fontes_externas: Arc::new(Mutex::new(Vec::new())),
+            semente_a4: true,
+            opcoes: OpcoesChamadaCodeMode {
+                externo: None,
+                ferramentas_permitidas: None,
+            },
+        }
+    }
+
+    fn args(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn computador_separa_leitura_de_acao_na_trava_de_contaminacao() {
+        for leitura in [
+            json!({}),
+            json!({ "acao": "estado" }),
+            json!({ "acao": "listar_sites" }),
+            json!({ "acao": "usar", "site": "kiwify" }),
+            json!({ "acao": "usar", "site": "kiwify", "url": "  " }),
+            json!({ "acao": "usar", "site": "kiwify", "operacao": "listar_abas" }),
+            json!({ "acao": "usar", "site": "kiwify", "operacao": "ler" }),
+            json!({ "acao": "usar", "site": "kiwify", "operacao": "capturar" }),
+        ] {
+            assert!(
+                eh_acao_leitura_computador(&args(leitura.clone())),
+                "esperava leitura para {leitura}"
+            );
+        }
+        for acao in [
+            json!({ "acao": "usar", "site": "kiwify", "url": "https://exemplo.invalid/" }),
+            json!({ "acao": "usar", "operacao": "clicar", "ref": "e3" }),
+            json!({ "acao": "usar", "operacao": "digitar", "texto": "oi" }),
+            json!({ "acao": "usar", "operacao": "tecla", "tecla": "Enter" }),
+            json!({ "acao": "usar", "operacao": "navegar", "url": "https://exemplo.invalid/" }),
+            json!({ "acao": "usar", "operacao": "abrir_aba" }),
+            json!({ "acao": "usar", "operacao": "fechar_aba" }),
+            json!({ "acao": "usar", "operacao": "LER" }),
+            json!({ "acao": "usar", "operacao": "desconhecida" }),
+            json!({ "acao": "ajuda" }),
+            json!({ "acao": "criar_site" }),
+            json!({ "acao": "importar_cookies" }),
+            json!({ "acao": "desligar" }),
+            json!({ "acao": 7 }),
+        ] {
+            assert!(
+                !eh_acao_leitura_computador(&args(acao.clone())),
+                "esperava ação (fail-closed) para {acao}"
+            );
+        }
+    }
+
+    #[test]
+    fn computador_ler_contamina_e_barra_clique_na_mesma_execucao() {
+        let ponte = ponte_limpa();
+        let preparar = |v: Value| ponte.preparar_chamada("computador", "acao", &args(v));
+        // Script limpo: o clique passa e já marca a fonte (o elemento clicado volta da página).
+        assert!(
+            preparar(json!({ "acao": "usar", "operacao": "clicar", "ref": "e1" })).is_ok(),
+            "clique em script limpo"
+        );
+        // Ler, capturar e listar abas continuam livres depois de dado da página.
+        for leitura in ["ler", "capturar", "listar_abas"] {
+            assert!(
+                preparar(json!({ "acao": "usar", "operacao": leitura })).is_ok(),
+                "{leitura} depois de contaminar"
+            );
+        }
+        assert!(preparar(json!({ "acao": "estado" })).is_ok());
+        for acao in [
+            json!({ "acao": "usar", "operacao": "digitar", "texto": "segredo" }),
+            json!({ "acao": "usar", "operacao": "clicar", "texto": "Enviar" }),
+            json!({ "acao": "usar", "operacao": "tecla", "tecla": "Enter" }),
+            json!({ "acao": "usar", "url": "https://exemplo.invalid/" }),
+            json!({ "acao": "ajuda", "site": "kiwify" }),
+        ] {
+            let erro = preparar(acao.clone()).err();
+            assert_eq!(erro.as_ref().map(|e| e.status), Some(403), "{acao}");
+            assert!(
+                erro.as_ref()
+                    .is_some_and(|e| e.mensagem.contains("computador")),
+                "mensagem deve citar a fonte e a ação: {erro:?}"
+            );
+        }
+        let erro = preparar(json!({ "acao": "usar", "operacao": "digitar", "texto": "x" })).err();
+        assert!(
+            erro.as_ref()
+                .is_some_and(|e| e.mensagem.contains("orq.computador(usar:digitar)")),
+            "{erro:?}"
+        );
+    }
+
+    #[test]
+    fn computador_estado_nao_contamina() {
+        let ponte = ponte_limpa();
+        let preparar = |v: Value| ponte.preparar_chamada("computador", "acao", &args(v));
+        for leitura in [
+            json!({ "acao": "estado" }),
+            json!({ "acao": "listar_sites" }),
+        ] {
+            assert!(preparar(leitura).is_ok());
+        }
+        assert!(
+            preparar(json!({ "acao": "usar", "operacao": "digitar", "texto": "oi" })).is_ok(),
+            "estado e listar_sites não trazem dado da página"
         );
     }
 }

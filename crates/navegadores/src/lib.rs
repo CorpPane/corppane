@@ -20,7 +20,7 @@
 //!   `PS-N1`/`PS-N4`/`PS-N5`) com guarda `Fetch.enable`, mundo isolado, screencast adaptativo e
 //!   tetos de abas/perfis/ociosidade;
 //! - [`daemon`]: servidor UDS `0660` + cliente tipado `ClienteDaemonNavegador` expondo
-//!   exclusivamente os 18 comandos fechados de `ComandoUdsNavegador` (`PS-N1`);
+//!   exclusivamente os 20 comandos fechados de `ComandoUdsNavegador` (`PS-N1`);
 //! - [`cliente_unico`]: aperto de mão opcional que prende o daemon a um único cliente registrado
 //!   com segredo de sessão (R1 do navegador em contêiner).
 

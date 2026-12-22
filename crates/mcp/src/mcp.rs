@@ -1847,7 +1847,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "computador",
-            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar). Em acao=\"usar\", use opcionalmente operacao (listar_abas, abrir_aba, fechar_aba, ativar_aba, navegar, voltar, avancar, recarregar, redimensionar, capturar) com url, aba_id, largura, altura e pagina_inteira.",
+            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar). Em acao=\"usar\", use opcionalmente operacao (listar_abas, abrir_aba, fechar_aba, ativar_aba, navegar, voltar, avancar, recarregar, redimensionar, capturar, ler, clicar, digitar, tecla) com url, aba_id, largura, altura e pagina_inteira. ler devolve texto visível, links, campos e botões com ref (seletor limita a uma parte da página; max_caracteres, max_itens); clicar acha o elemento por ref, seletor ou texto visível (indice, exato; forcar se coberto) ou usa x/y, com clique real (duplo, botao); digitar escreve texto no campo focado ou no de ref/seletor (limpar antes, enviar com Enter); tecla manda Enter, Tab, Escape, Backspace, setas ou atalhos como Ctrl+A. Conteúdo da página volta cercado como dado.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1857,11 +1857,26 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     "url": { "type": "string", "maxLength": 2000 },
                     "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
                     "motivo": { "type": "string", "maxLength": 500 },
-                    "operacao": { "type": "string", "enum": ["listar_abas", "abrir_aba", "fechar_aba", "ativar_aba", "navegar", "voltar", "avancar", "recarregar", "redimensionar", "capturar"] },
+                    "operacao": { "type": "string", "enum": ["listar_abas", "abrir_aba", "fechar_aba", "ativar_aba", "navegar", "voltar", "avancar", "recarregar", "redimensionar", "capturar", "ler", "clicar", "digitar", "tecla"] },
                     "aba_id": { "type": "string", "maxLength": 120 },
                     "largura": { "type": "integer", "minimum": 320, "maximum": 2560 },
                     "altura": { "type": "integer", "minimum": 320, "maximum": 1600 },
-                    "pagina_inteira": { "type": "boolean" }
+                    "pagina_inteira": { "type": "boolean" },
+                    "seletor": { "type": "string", "maxLength": 512 },
+                    "texto": { "type": "string", "maxLength": 65536 },
+                    "ref": { "type": "string", "maxLength": 12 },
+                    "indice": { "type": "integer", "minimum": 0, "maximum": 999 },
+                    "exato": { "type": "boolean" },
+                    "x": { "type": "number", "minimum": 0 },
+                    "y": { "type": "number", "minimum": 0 },
+                    "duplo": { "type": "boolean" },
+                    "botao": { "type": "string", "enum": ["esquerdo", "direito", "meio"] },
+                    "forcar": { "type": "boolean" },
+                    "limpar": { "type": "boolean" },
+                    "enviar": { "type": "boolean" },
+                    "tecla": { "type": "string", "maxLength": 40 },
+                    "max_caracteres": { "type": "integer", "minimum": 1, "maximum": 100000 },
+                    "max_itens": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "required": ["acao"],
                 "additionalProperties": false

@@ -24,9 +24,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use nucleo_navegadores::c7::politica_cdp::{
-    ConfigPerfilNavegador, EventoEntradaCdp, ExcecaoDevLocal, FormatoScreencast,
-    IP_PROXY_SAIDA_PADRAO, MAX_QUADRO_BYTES, ModoControle, MotorNavegador, ParametrosScreencast,
-    PoliticaSsrfNavegador, SuperficieSessao, TipoEventoMouse, TipoEventoTecla, TipoPerfil,
+    AlvoElementoPagina, ConfigPerfilNavegador, EventoEntradaCdp, ExcecaoDevLocal,
+    FormatoScreencast, IP_PROXY_SAIDA_PADRAO, MAX_QUADRO_BYTES, ModoControle, MotorNavegador,
+    OpcoesLerPagina, ParametrosScreencast, PoliticaSsrfNavegador, SuperficieSessao,
+    TipoEventoMouse, TipoEventoTecla, TipoPerfil,
 };
 use nucleo_navegadores::c7::{
     ERRO_CDP_CRU_PROIBIDO, ERRO_COMANDO_UDS_INVALIDO, ERRO_EFEMERO_SEM_COOKIES, ERRO_LIMITE_ABAS,
@@ -34,10 +35,11 @@ use nucleo_navegadores::c7::{
     ERRO_SSRF_ESQUEMA_PROIBIDO, ErroC7,
 };
 use nucleo_navegadores::cdp_pipe::{
-    BINARIO_CHROME_PADRAO, ConfigMotorCdp, ControleProcessoChrome, ERRO_LIMITE_PERFIS,
-    EventoAbaCdp, GerenciadorCdpPipe, LancadorChromePipe, LancadorChromeReal,
-    NOME_MUNDO_ISOLADO_COPIAR, PERMISSOES_WEB_NEGADAS, ParPipeCdp, PedidoLancamentoChrome,
-    ProcessoChromePipe, RelogioCdp, SCRIPT_COPIAR_SELECAO_FIXO,
+    BINARIO_CHROME_PADRAO, ConfigMotorCdp, ControleProcessoChrome, ERRO_ELEMENTO_NAO_ENCONTRADO,
+    ERRO_LIMITE_PERFIS, EventoAbaCdp, GerenciadorCdpPipe, LancadorChromePipe, LancadorChromeReal,
+    NOME_MUNDO_ISOLADO_COPIAR, NOME_MUNDO_ISOLADO_LEITURA, PERMISSOES_WEB_NEGADAS, ParPipeCdp,
+    PedidoLancamentoChrome, ProcessoChromePipe, RelogioCdp, SCRIPT_COPIAR_SELECAO_FIXO,
+    SCRIPT_LER_PAGINA_FIXO, SCRIPT_LOCALIZAR_ELEMENTO_FIXO,
 };
 use nucleo_navegadores::cookies_util::CookieSanitizado;
 use nucleo_navegadores::daemon::{
@@ -233,6 +235,8 @@ struct InstanciaChromeFalsa {
     comandos: Arc<Mutex<Vec<ComandoCdpRegistrado>>>,
     escrita_eventos: EscritorPipeTeste,
     texto_selecao: Arc<Mutex<String>>,
+    /// `result.value` devolvido a `Runtime.callFunctionOn` (leitura/localização da página).
+    resposta_funcao: Arc<Mutex<Value>>,
 }
 
 impl InstanciaChromeFalsa {
@@ -304,10 +308,12 @@ impl LancadorChromePipe for LancadorChromeFalso {
             let encerrado = Arc::new(AtomicBool::new(false));
             let escrita_chrome: EscritorPipeTeste = Arc::new(Mutex::new(lado_chrome.escrita));
             let texto_sel = Arc::new(Mutex::new(self.texto_selecao_padrao.lock().await.clone()));
+            let resposta_fn = Arc::new(Mutex::new(json!({})));
 
             let comandos_loop = Arc::clone(&comandos);
             let escrita_loop = Arc::clone(&escrita_chrome);
             let texto_loop = Arc::clone(&texto_sel);
+            let resposta_fn_loop = Arc::clone(&resposta_fn);
             let sem_contexto = self.sem_contexto.load(Ordering::SeqCst);
             let mut leitura_chrome = lado_chrome.leitura;
 
@@ -421,6 +427,12 @@ impl LancadorChromePipe for LancadorChromeFalso {
                                                         "result": { "type": "string", "value": txt }
                                                     })
                                                 }
+                                                "Runtime.callFunctionOn" => {
+                                                    let v = resposta_fn_loop.lock().await.clone();
+                                                    json!({
+                                                        "result": { "type": "object", "value": v }
+                                                    })
+                                                }
                                                 "Page.captureScreenshot" => json!({
                                                     "data": base64::engine::general_purpose::STANDARD.encode(b"PNG_FAKE_BYTES")
                                                 }),
@@ -470,6 +482,7 @@ impl LancadorChromePipe for LancadorChromeFalso {
                 comandos,
                 escrita_eventos: escrita_chrome,
                 texto_selecao: texto_sel,
+                resposta_funcao: resposta_fn,
             });
             self.instancias.lock().await.push(inst);
 
@@ -911,6 +924,8 @@ async fn ps_g7_uds_0660_perfil_0700_flags_e_rejeicao_cdp_cru_403() {
         "Target.getTargets",
         "Browser.setDownloadBehavior",
         "Runtime.evaluate",
+        "Runtime.callFunctionOn",
+        "Page.createIsolatedWorld",
         "Page.navigate",
         "Fetch.enable",
     ] {
@@ -1155,6 +1170,234 @@ async fn ps_g7_copiar_selecao_exclusivamente_em_mundo_isolado() {
     // Texto copiado nunca aparece na auditoria
     let aud_str = serde_json::to_string(&gerenciador.auditoria().await).unwrap();
     assert!(!aud_str.contains("texto selecionado no mundo isolado"));
+
+    daemon.encerrar().await;
+}
+
+#[tokio::test]
+async fn ps_g7_ler_pagina_e_localizar_so_em_mundo_isolado_com_funcao_fixa() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("daemon.sock");
+    let lancador = LancadorChromeFalso::novo();
+    let gerenciador = GerenciadorCdpPipe::novo(
+        ConfigMotorCdp::padrao(tmp.path().join("perfis")),
+        Arc::clone(&lancador) as Arc<dyn LancadorChromePipe>,
+    );
+    let daemon = ServidorDaemonNavegador::iniciar(
+        ConfigDaemonNavegador::novo(sock_path.clone()),
+        Arc::clone(&gerenciador),
+    )
+    .await
+    .unwrap();
+    let cliente = ClienteDaemonNavegador::novo(sock_path);
+
+    cliente
+        .abrir_perfil("p-ler", &cfg_perfil_persistente())
+        .await
+        .unwrap();
+    let aba = cliente
+        .abrir_aba("p-ler", Some("https://exemplo.com/"), None, None, None)
+        .await
+        .unwrap();
+    let chrome = lancador.instancia("p-ler").await;
+
+    // ler_pagina: opções tipadas vão como argumento da função fixa, nunca no código.
+    let leitura_falsa = json!({
+        "url": "https://exemplo.com/",
+        "titulo": "Vitrine",
+        "texto": "Curso X\nAfilie-se",
+        "truncado": false,
+        "links": [{ "ref": "e1", "texto": "Ver curso", "url": "https://exemplo.com/c/1" }],
+        "campos": [{ "ref": "e2", "tipo": "search", "nome": "q", "rotulo": "Buscar", "valor": "" }],
+        "botoes": [{ "ref": "e3", "texto": "Buscar" }],
+        "total": { "links": 1, "campos": 1, "botoes": 1 },
+    });
+    *chrome.resposta_funcao.lock().await = leitura_falsa.clone();
+    let opcoes = OpcoesLerPagina {
+        seletor: Some("#marcador-unico-7f3".to_owned()),
+        max_caracteres: Some(500),
+        max_itens: None,
+    };
+    let leitura = cliente
+        .ler_pagina("p-ler", &aba.aba_id, &opcoes)
+        .await
+        .unwrap();
+    assert_eq!(leitura, leitura_falsa);
+
+    let cmds = chrome.comandos().await;
+    let idx_iso = cmds
+        .iter()
+        .position(|c| {
+            c.session_id.is_some()
+                && c.method == "Page.createIsolatedWorld"
+                && c.params.get("worldName").and_then(Value::as_str)
+                    == Some(NOME_MUNDO_ISOLADO_LEITURA)
+                && c.params.get("grantUniveralAccess").and_then(Value::as_bool) == Some(false)
+        })
+        .expect("Page.createIsolatedWorld antes da leitura");
+    let idx_fn = cmds
+        .iter()
+        .position(|c| {
+            c.session_id.is_some()
+                && c.method == "Runtime.callFunctionOn"
+                && c.params.get("executionContextId").and_then(Value::as_i64) == Some(777)
+                && c.params.get("functionDeclaration").and_then(Value::as_str)
+                    == Some(SCRIPT_LER_PAGINA_FIXO)
+                && c.params.get("returnByValue").and_then(Value::as_bool) == Some(true)
+        })
+        .expect("Runtime.callFunctionOn com a função fixa no contexto isolado");
+    assert!(idx_iso < idx_fn);
+    assert_eq!(
+        cmds[idx_fn].params.pointer("/arguments/0/value"),
+        Some(&json!({ "seletor": "#marcador-unico-7f3", "max_caracteres": 500, "max_itens": 150 }))
+    );
+    assert!(
+        cmds.iter().all(|c| c.method != "Runtime.evaluate"),
+        "leitura não usa Runtime.evaluate"
+    );
+    assert!(
+        cmds.iter().all(|c| !c
+            .params
+            .get("functionDeclaration")
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.contains("marcador-unico-7f3"))),
+        "opção do cliente nunca entra no texto da função"
+    );
+
+    // Erros que o script fixo devolve viram códigos tipados.
+    for (erro, status) in [
+        (json!({ "erro": "seletor_invalido" }), 400),
+        (json!({ "erro": "seletor_sem_resultado" }), 422),
+    ] {
+        *chrome.resposta_funcao.lock().await = erro.clone();
+        let e = cliente
+            .ler_pagina("p-ler", &aba.aba_id, &OpcoesLerPagina::default())
+            .await
+            .expect_err("erro do script");
+        assert_eq!(e.status, status, "{erro}");
+    }
+    // Leitura acima de 256 KiB -> 413.
+    *chrome.resposta_funcao.lock().await = json!({ "texto": "A".repeat(256 * 1024 + 1) });
+    let grande = cliente
+        .ler_pagina("p-ler", &aba.aba_id, &OpcoesLerPagina::default())
+        .await
+        .expect_err("leitura > 256 KiB");
+    assert_eq!(grande.status, 413);
+    assert_eq!(grande.codigo, ERRO_PAYLOAD_EXCEDIDO);
+    // Opção inválida para antes do Chrome.
+    let antes = chrome.comandos().await.len();
+    let ruim = cliente
+        .ler_pagina(
+            "p-ler",
+            &aba.aba_id,
+            &OpcoesLerPagina {
+                seletor: Some("x".repeat(600)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("seletor longo");
+    assert_eq!(ruim.status, 413);
+    assert_eq!(chrome.comandos().await.len(), antes);
+
+    // localizar_elemento
+    let achado = json!({
+        "x": 120.5, "y": 48.25, "largura": 90, "altura": 32, "tag": "button",
+        "texto": "Entrar", "ref": "e3", "total": 1, "encoberto": false, "encoberto_por": null,
+    });
+    *chrome.resposta_funcao.lock().await = achado.clone();
+    let alvo = AlvoElementoPagina {
+        texto: Some("Entrar".to_owned()),
+        ..Default::default()
+    };
+    let loc = cliente
+        .localizar_elemento("p-ler", &aba.aba_id, &alvo)
+        .await
+        .unwrap();
+    assert_eq!(loc, achado);
+    let cmds = chrome.comandos().await;
+    let chamada = cmds
+        .iter()
+        .rev()
+        .find(|c| c.method == "Runtime.callFunctionOn")
+        .expect("callFunctionOn do localizar");
+    assert_eq!(
+        chamada
+            .params
+            .get("functionDeclaration")
+            .and_then(Value::as_str),
+        Some(SCRIPT_LOCALIZAR_ELEMENTO_FIXO)
+    );
+    assert_eq!(
+        chamada.params.pointer("/arguments/0/value"),
+        Some(&json!({ "texto": "Entrar", "indice": 0, "exato": false }))
+    );
+    assert_eq!(
+        chamada
+            .params
+            .get("executionContextId")
+            .and_then(Value::as_i64),
+        Some(777)
+    );
+
+    for (resposta, status) in [
+        (json!({ "erro": "nao_encontrado", "total": 0 }), 422),
+        (json!({ "erro": "nao_encontrado", "total": 2 }), 422),
+        (json!({ "erro": "fora_da_tela", "total": 1 }), 409),
+        (json!({ "erro": "seletor_invalido" }), 400),
+        (json!({ "x": -3.0, "y": 10.0 }), 502),
+        (json!({ "y": 10.0 }), 502),
+        (json!("texto solto"), 502),
+    ] {
+        *chrome.resposta_funcao.lock().await = resposta.clone();
+        let e = cliente
+            .localizar_elemento("p-ler", &aba.aba_id, &alvo)
+            .await
+            .expect_err("erro do localizar");
+        assert_eq!(e.status, status, "{resposta}");
+        if status == 422 {
+            assert_eq!(e.codigo, ERRO_ELEMENTO_NAO_ENCONTRADO);
+        }
+    }
+    let antes = chrome.comandos().await.len();
+    for alvo_ruim in [
+        AlvoElementoPagina::default(),
+        AlvoElementoPagina {
+            referencia: Some("e1; alert(1)".to_owned()),
+            ..Default::default()
+        },
+    ] {
+        let e = cliente
+            .localizar_elemento("p-ler", &aba.aba_id, &alvo_ruim)
+            .await
+            .expect_err("alvo inválido");
+        assert_eq!(e.status, 400);
+    }
+    assert_eq!(
+        chrome.comandos().await.len(),
+        antes,
+        "alvo inválido não chega ao Chrome"
+    );
+
+    // Opções com campo fora da lista são recusadas no próprio socket.
+    let resp = cliente
+        .enviar_comando_bruto(
+            "ler_pagina",
+            json!({
+                "perfil_id": "p-ler",
+                "aba_id": aba.aba_id,
+                "opcoes": { "script": "document.cookie" },
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.erro.unwrap().status, 400);
+
+    // O texto da página nunca vai para a auditoria.
+    let aud_str = serde_json::to_string(&gerenciador.auditoria().await).unwrap();
+    assert!(!aud_str.contains("Afilie-se"));
+    assert!(!aud_str.contains("marcador-unico-7f3"));
 
     daemon.encerrar().await;
 }
@@ -2084,6 +2327,343 @@ async fn ps_g7_chrome_real_cmdline_sem_porta_tcp_e_copiar_selecao_mundo_isolado(
     assert!(
         aguardar_arvore_encerrada(pid, Duration::from_secs(6)).await,
         "Teardown deve encerrar 100% da árvore Chrome (pid {pid}, 0 órfãos)"
+    );
+    proxy.encerrar().await;
+    tarefa_mock.abort();
+}
+
+fn clique_real_teste(x: f64, y: f64) -> Vec<EventoEntradaCdp> {
+    let mouse = |tipo, botao: &str, cliques| EventoEntradaCdp::Mouse {
+        tipo,
+        x,
+        y,
+        botao: Some(botao.to_owned()),
+        cliques: Some(cliques),
+        modificadores: 0,
+    };
+    vec![
+        mouse(TipoEventoMouse::Move, "none", 0),
+        mouse(TipoEventoMouse::Down, "left", 1),
+        mouse(TipoEventoMouse::Up, "left", 1),
+    ]
+}
+
+fn tecla_real_teste(
+    key: &str,
+    code: &str,
+    text: Option<&str>,
+    modificadores: u8,
+) -> Vec<EventoEntradaCdp> {
+    vec![
+        EventoEntradaCdp::Tecla {
+            tipo: TipoEventoTecla::Down,
+            key: key.to_owned(),
+            code: Some(code.to_owned()),
+            text: text.map(str::to_owned),
+            modificadores,
+        },
+        EventoEntradaCdp::Tecla {
+            tipo: TipoEventoTecla::Up,
+            key: key.to_owned(),
+            code: Some(code.to_owned()),
+            text: None,
+            modificadores,
+        },
+    ]
+}
+
+/// Relê `#saida` até casar (o envio do formulário roda depois do evento de tecla/clique).
+async fn ler_saida_ate(
+    cliente: &ClienteDaemonNavegador,
+    perfil: &str,
+    aba_id: &str,
+    esperado: &str,
+) -> String {
+    let opcoes = OpcoesLerPagina {
+        seletor: Some("#saida".to_owned()),
+        ..Default::default()
+    };
+    let mut ultimo = String::new();
+    for _ in 0..40 {
+        let v = cliente
+            .ler_pagina(perfil, aba_id, &opcoes)
+            .await
+            .expect("ler #saida no Chrome real");
+        ultimo = v
+            .get("texto")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if ultimo == esperado {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ultimo
+}
+
+#[tokio::test]
+async fn ps_g9_chrome_real_ler_localizar_clicar_digitar_e_teclas() {
+    let _guard_chrome = trava_chrome_real().lock().await;
+    assert!(
+        Path::new(BINARIO_CHROME_PADRAO).is_file(),
+        "Binário real do Chrome ausente em {BINARIO_CHROME_PADRAO}"
+    );
+
+    let html_form = concat!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>G9 Interacao</title></head><body>",
+        "<h1>Bem-vindo ao teste</h1><p>Catalogo de cursos</p>",
+        "<a href=\"/detalhes\">Ver detalhes</a>",
+        "<form id=\"f\">",
+        "<label for=\"nome\">Nome</label><input id=\"nome\" name=\"nome\" type=\"text\">",
+        "<label for=\"senha\">Senha</label>",
+        "<input id=\"senha\" name=\"senha\" type=\"password\" value=\"SEGREDO_NAO_LER\">",
+        "<button type=\"submit\" id=\"enviar\">Enviar</button>",
+        "</form>",
+        "<div id=\"saida\">vazio</div>",
+        "<div style=\"display:none\">TEXTO_ESCONDIDO</div>",
+        "<script>",
+        "let n = 0;",
+        "document.getElementById('f').addEventListener('submit', (e) => {",
+        "  e.preventDefault(); n += 1;",
+        "  document.getElementById('saida').textContent =",
+        "    'ENVIADO#' + n + ':' + document.getElementById('nome').value;",
+        "});",
+        // Envenena o mundo principal: o script fixo roda isolado e não pode ser afetado.
+        "Document.prototype.querySelectorAll = function () { return []; };",
+        "Element.prototype.querySelectorAll = function () { return []; };",
+        "window.getComputedStyle = function () { return { visibility: 'hidden', display: 'none' }; };",
+        "</script></body></html>"
+    );
+
+    let mock_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind mock G9");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let html_owned = html_form.to_owned();
+    let tarefa_mock = tokio::spawn(async move {
+        while let Ok((mut s, _)) = mock_listener.accept().await {
+            let corpo = html_owned.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                    corpo.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let ip_publico = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10));
+    let resolvedor = Arc::new(ResolvedorDnsTeste::novo(vec![(
+        "teste-g9.example",
+        vec![vec![ip_publico]],
+    )]));
+    let conector = Arc::new(ConectorTesteControlado {
+        ip_publico_permitido: ip_publico,
+        alvo_real_mock: mock_addr,
+        destinos_discados: Arc::new(Mutex::new(Vec::new())),
+    });
+    let proxy = ServidorProxySaida::iniciar_com_adaptadores(
+        ConfigProxySaida::para_teste(
+            IpAddr::V4(IP_PROXY_SAIDA_PADRAO),
+            PoliticaSsrfNavegador::default(),
+        ),
+        resolvedor,
+        conector,
+    )
+    .await
+    .expect("iniciar proxy real para Chrome G9");
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("daemon-g9.sock");
+    let mut cfg_motor = ConfigMotorCdp::padrao(tmp.path().join("perfis"));
+    cfg_motor.endereco_proxy = proxy.endereco_local();
+    let gerenciador = GerenciadorCdpPipe::novo(cfg_motor, Arc::new(LancadorChromeReal::padrao()));
+    let daemon = ServidorDaemonNavegador::iniciar(
+        ConfigDaemonNavegador::novo(sock_path.clone()),
+        Arc::clone(&gerenciador),
+    )
+    .await
+    .expect("iniciar daemon UDS com LancadorChromeReal (G9)");
+    let cliente = ClienteDaemonNavegador::novo(sock_path);
+
+    let resumo = cliente
+        .abrir_perfil("chrome-g9", &cfg_perfil_persistente())
+        .await
+        .expect("subir Chrome real G9");
+    let pid = resumo.pid.expect("Chrome real deve expor PID");
+    let aba = cliente
+        .abrir_aba(
+            "chrome-g9",
+            Some("http://teste-g9.example/form"),
+            Some(1280),
+            Some(800),
+            Some(1.0),
+        )
+        .await
+        .expect("abrir aba real G9");
+
+    // 1. ler: texto visível, links, campos e botões com ref, apesar do mundo principal envenenado.
+    let mut leitura = Value::Null;
+    for _ in 0..40 {
+        let v = cliente
+            .ler_pagina("chrome-g9", &aba.aba_id, &OpcoesLerPagina::default())
+            .await
+            .expect("ler_pagina no Chrome real");
+        if v.get("titulo").and_then(Value::as_str) == Some("G9 Interacao")
+            && v.get("botoes")
+                .and_then(Value::as_array)
+                .is_some_and(|b| !b.is_empty())
+        {
+            leitura = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let texto = leitura.get("texto").and_then(Value::as_str).unwrap_or("");
+    assert!(texto.contains("Bem-vindo ao teste"), "texto: {texto:?}");
+    assert!(texto.contains("Catalogo de cursos"), "texto: {texto:?}");
+    assert!(!texto.contains("TEXTO_ESCONDIDO"), "texto oculto não entra");
+    assert_eq!(leitura.get("truncado"), Some(&Value::Bool(false)));
+    let serial = leitura.to_string();
+    assert!(
+        !serial.contains("SEGREDO_NAO_LER"),
+        "valor de campo de senha nunca é lido: {serial}"
+    );
+    let link = &leitura["links"][0];
+    assert_eq!(link["texto"], "Ver detalhes");
+    assert_eq!(link["url"], "http://teste-g9.example/detalhes");
+    let campos = leitura["campos"].as_array().expect("campos");
+    let nome = campos
+        .iter()
+        .find(|c| c["rotulo"] == "Nome")
+        .expect("campo Nome com rótulo do <label>");
+    assert_eq!(nome["tipo"], "text");
+    assert_eq!(nome["valor"], "");
+    let senha = campos
+        .iter()
+        .find(|c| c["rotulo"] == "Senha")
+        .expect("campo Senha");
+    assert_eq!(senha["valor_oculto"], true);
+    assert!(senha.get("valor").is_none());
+    assert_eq!(leitura["botoes"][0]["texto"], "Enviar");
+    let ref_nome = nome["ref"].as_str().expect("ref do campo").to_owned();
+    assert!(ref_nome.starts_with('e'), "ref: {ref_nome}");
+
+    // Releitura mantém as mesmas refs (gravadas no DOM).
+    let de_novo = cliente
+        .ler_pagina("chrome-g9", &aba.aba_id, &OpcoesLerPagina::default())
+        .await
+        .unwrap();
+    assert_eq!(de_novo["campos"], leitura["campos"]);
+
+    // 2. localizar pela ref + clique real + digitação (insertText) + Backspace + Enter.
+    let loc = cliente
+        .localizar_elemento(
+            "chrome-g9",
+            &aba.aba_id,
+            &AlvoElementoPagina {
+                referencia: Some(ref_nome.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("localizar campo pela ref");
+    assert_eq!(loc["tag"], "input");
+    assert_eq!(loc["encoberto"], false);
+    let (x, y) = (loc["x"].as_f64().unwrap(), loc["y"].as_f64().unwrap());
+    cliente
+        .enviar_entrada("chrome-g9", &aba.aba_id, &clique_real_teste(x, y), None)
+        .await
+        .expect("clique real no campo");
+    let mut eventos = vec![EventoEntradaCdp::Colar {
+        texto: "Ana Lúcia".to_owned(),
+    }];
+    eventos.extend(tecla_real_teste("Backspace", "Backspace", None, 0));
+    eventos.extend(tecla_real_teste("Enter", "Enter", Some("\r"), 0));
+    cliente
+        .enviar_entrada("chrome-g9", &aba.aba_id, &eventos, None)
+        .await
+        .expect("digitar, apagar e enviar");
+    assert_eq!(
+        ler_saida_ate(&cliente, "chrome-g9", &aba.aba_id, "ENVIADO#1:Ana Lúci").await,
+        "ENVIADO#1:Ana Lúci",
+        "Backspace apaga um caractere e Enter envia o formulário"
+    );
+
+    // 3. Ctrl+A + Backspace limpa o campo; clique no botão achado pelo texto visível envia.
+    let mut limpar = tecla_real_teste("a", "KeyA", None, 2);
+    limpar.extend(tecla_real_teste("Backspace", "Backspace", None, 0));
+    limpar.push(EventoEntradaCdp::Colar {
+        texto: "Bruno".to_owned(),
+    });
+    cliente
+        .enviar_entrada("chrome-g9", &aba.aba_id, &limpar, None)
+        .await
+        .expect("Ctrl+A, apagar e digitar de novo");
+    let botao = cliente
+        .localizar_elemento(
+            "chrome-g9",
+            &aba.aba_id,
+            &AlvoElementoPagina {
+                texto: Some("enviar".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("localizar botão pelo texto (sem diferenciar maiúsculas)");
+    assert_eq!(botao["tag"], "button");
+    cliente
+        .enviar_entrada(
+            "chrome-g9",
+            &aba.aba_id,
+            &clique_real_teste(botao["x"].as_f64().unwrap(), botao["y"].as_f64().unwrap()),
+            None,
+        )
+        .await
+        .expect("clique real no botão");
+    assert_eq!(
+        ler_saida_ate(&cliente, "chrome-g9", &aba.aba_id, "ENVIADO#2:Bruno").await,
+        "ENVIADO#2:Bruno",
+        "Ctrl+A seleciona tudo e o clique no botão envia"
+    );
+
+    // 4. Erros tipados no Chrome real.
+    let nada = cliente
+        .localizar_elemento(
+            "chrome-g9",
+            &aba.aba_id,
+            &AlvoElementoPagina {
+                texto: Some("Inexistente 9z".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("texto que não existe");
+    assert_eq!(nada.status, 422);
+    for (seletor, status) in [("#nao-existe", 422), ("##", 400)] {
+        let e = cliente
+            .ler_pagina(
+                "chrome-g9",
+                &aba.aba_id,
+                &OpcoesLerPagina {
+                    seletor: Some(seletor.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("seletor ruim");
+        assert_eq!(e.status, status, "seletor {seletor}");
+    }
+
+    daemon.encerrar().await;
+    assert!(
+        aguardar_arvore_encerrada(pid, Duration::from_secs(6)).await,
+        "Teardown G9 deve encerrar 100% da árvore Chrome (pid {pid})"
     );
     proxy.encerrar().await;
     tarefa_mock.abort();
