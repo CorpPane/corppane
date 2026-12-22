@@ -19,7 +19,7 @@ Pergunte à pessoa antes de rodar qualquer instalação:
 1. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
    - **A. Local na própria máquina** (`localhost`, Linux / WSL2 / Docker).
    - **B. VPS Linux dedicada** (ex.: Ubuntu/Debian com `systemd`, IP público ou privado).
-   - **C. VPS + vários nós conectados** (servidor principal na VPS e outras VPS Linux ou PCs Windows/WSL2 extras como nós pareados com distribuição de carga em `[distribuicao] ligada = true`).
+   - **C. VPS leve 24/7 + PC desktop como núcleo pesado de processamento (recomendado para economizar na VPS):** servidor principal + rotinas 24/7 numa VPS enxuta, e um ou mais PCs Windows/Linux potentes conectados como nós pareados para compilações, testes, mídia e sessões pesadas com `[distribuicao] ligada = true`.
 2. **Como você quer acessar o portal web externamente?**
    - **A. Só local** (`http://127.0.0.1:PORTA` ou rede interna).
    - **B. Cloudflare Tunnel (`cloudflared`) + Cloudflare Access (Zero Trust / Service Token)** — recomendado para VPS sem abrir portas públicas diretamente.
@@ -70,12 +70,13 @@ scripts/pilha-local.sh
 3. Instale e ative o serviço de usuário do `motor` (`scripts/instalar-servico.sh` e `loginctl enable-linger`).
 4. Pareie o nó da VPS na interface **Conexões › Nós** (ou via `motor parear --convite -`).
 
-### Cenário C — Vários nós extras (outras VPS Linux e PCs Windows)
-1. **Para novas VPS/workstations Linux:** repita a instalação do `motor` em cada máquina (`docs/instalar.md`), usando um convite de pareamento novo (`corppane-convite:...`) gerado no portal.
-2. **Para PC Windows como nó processador + ponte desktop (`docs/no-windows-processador.md`):**
-   - Suba o nó processador Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (por exemplo `-NomeNo "pc-principal-win"`), mantendo a lista explícita de pastas autorizadas (`pastas_permitidas`, ex.: `C:\projetos\meu-workspace`, `C:\wt`).
+### Cenário C — VPS leve 24/7 + PC desktop como núcleo pesado (ou outras VPS Linux)
+1. **Para novas VPS/workstations Linux:** repita a instalação do `motor` em cada máquina (`docs/instalar.md`), usando sempre um convite de pareamento novo (`corppane-convite:...`) gerado no portal — o convite embute `raiz_tls` no `pareamento.json` e evita sobrescrever `SSL_CERT_FILE` com uma CA isolada (o que bloquearia HTTPS público nas pontes MCP).
+2. **Para PC Windows como núcleo de processamento para tarefas pesadas + ponte desktop (`docs/no-windows-processador.md`):**
+   - Suba o nó processador Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal-win"`), mantendo a lista explícita de pastas autorizadas (`pastas_permitidas`, ex.: `C:\projetos\meu-workspace`, `C:\wt`). Isso permite manter uma VPS econômica para o servidor 24/7 enquanto builds, testes e tarefas pesadas rodam na CPU/RAM do PC desktop.
    - Se usar o conector desktop (`deploy/no-windows/no-conector.mjs` e `desktop/src/no_ponte.rs`), ele **recusa** tarefas com `cwd` vazio, travessia `..`, diretórios fora de `pastas_permitidas` e tarefas legadas protegidas (`id <= 864`).
    - Se houver **Cloudflare Access** protegendo o servidor, configure Service Token (`CF-Access-Client-Id` e `CF-Access-Client-Secret`) + token do nó (`x-orq-desktop-token`).
+   - **Contas de IA em múltiplos nós:** para provedores com OAuth de refresh token rotativo (como assinatura do Claude), faça o login **independentemente em cada nó** (ou use `chave_api`). Nunca copie `.credentials.json` da VPS para o PC — a renovação em um nó invalida a cópia do outro.
 3. **Ativar distribuição de carga entre os nós (`docs/distribuicao-entre-nos.md`):**
    - Vincule cada nó às áreas desejadas (`PUT /api/v1/nos/{no}/areas/{area}` ou pela tela).
    - Em `servico.toml`, adicione:
