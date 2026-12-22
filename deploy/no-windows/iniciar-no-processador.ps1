@@ -215,6 +215,7 @@ if (-not [string]::IsNullOrWhiteSpace(($existente -join ""))) {
 $ArgsRun = New-Object System.Collections.Generic.List[string]
 $ArgsRun.Add("run")
 $ArgsRun.Add("-d")
+$ArgsRun.Add("--init")
 $ArgsRun.Add("--name")
 $ArgsRun.Add($NomeContainer)
 $ArgsRun.Add("--hostname")
