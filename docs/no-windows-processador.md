@@ -1,6 +1,6 @@
 # Nó Processador Linux no PC Windows (`motor` via Docker Desktop / WSL2)
 
-Este guia descreve como conectar um PC Windows potente (como `PRINCIPAL1`) como **nó processador oficial do motor (`servico_nos`)** rodando em container Linux via Docker Desktop + WSL2, permitindo dividir sessões de IA entre a VPS e o PC quando `[distribuicao] ligada = true`.
+Este guia descreve como conectar um PC Windows potente (ex.: `pc-principal-win`) como **nó processador oficial do motor (`servico_nos`)** rodando em container Linux via Docker Desktop + WSL2, permitindo dividir sessões de IA entre a VPS e o PC quando `[distribuicao] ligada = true`.
 
 ## Visão geral da arquitetura
 
@@ -17,7 +17,7 @@ Já as sessões completas de agentes (`claude`, `opencode`, `codex`, `gemini`) r
 ## Pré-requisitos no Windows
 
 1. **Docker Desktop** instalado com backend **WSL2** ativo e em execução (`docker info` funcionando).
-2. **Workspaces locais** existentes (ex.: `E:\Nerd-ofertas-SO` e `C:\wt`).
+2. **Workspaces locais** existentes (ex.: `E:\MeuWorkspace` e `C:\wt`).
 3. **Código ou convite de pareamento** gerado na tela do portal (nós do motor).
 
 ## Passo 1 — Subir e parear o nó processador no PC
@@ -44,7 +44,7 @@ Ou usando a string de convite (`corppane-convite:...`):
 | `-UrlServidor` | `""` | Endereço `wss://` (ou `https://`, convertido para `wss://`) do servidor de nós |
 | `-CodigoPareamento` | `""` | Código de pareamento ou `corppane-convite:...` (omitir para apenas atualizar política/subir container já pareado) |
 | `-NomeNo` | `"pc-principal-win"` | Hostname/nome lógico do nó registrado no servidor |
-| `-PastasPermitidas` | `@("E:\Nerd-ofertas-SO", "C:\wt")` | Pastas Windows montadas em `/workspaces/<nome>` e liberadas na `politica.toml` |
+| `-PastasPermitidas` | `@("E:\MeuWorkspace", "C:\wt")` | Pastas Windows montadas em `/workspaces/<nome>` e liberadas na `politica.toml` |
 | `-MaxSessoesAcordadas` | `24` | Teto gravado na `politica.toml` (`0` = sem teto fixo) |
 | `-MemoriaNoMb` | `32768` | Limite de memória do container (`--memory`) e `teto_memoria_no_mb` |
 | `-MemoriaSessaoMb` | `4096` | `teto_memoria_sessao_mb` na política |
@@ -62,7 +62,7 @@ Ou usando a string de convite (`corppane-convite:...`):
 
 2. No portal (ou API `PUT /api/v1/nos/{no}/areas/{area}`), vincule o nó `pc-principal-win` às áreas desejadas informando a raiz **dentro do container**, por exemplo:
 
-   - Área principal: `/workspaces/Nerd-ofertas-SO`
+   - Área principal: `/workspaces/MeuWorkspace`
    - Worktrees: `/workspaces/wt`
 
 3. No `servico.toml` do servidor (VPS), habilite a distribuição multi-nó:

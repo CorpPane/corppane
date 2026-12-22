@@ -1,6 +1,6 @@
 # Instalar o motor
 
-> **Quer configurar tudo guiado por uma IA?** Envie a URL deste repositório e siga o roteiro de [ONBOARDING-IA.md](../ONBOARDING-IA.md): ele conduz a escolha entre máquina local, VPS, nós extras (inclusive ponte segura no Windows), Cloudflare Tunnel/Access, Worker opcional, cofres externos (`Proton Pass`, `1Password`, `LastPass`, `Bitwarden`), MCP externo (`orq_muse`) e Biblioteca de Apps/Plugins ([biblioteca-apps-plugins.md](biblioteca-apps-plugins.md)).
+> **Quer configurar tudo guiado por uma IA?** Envie a URL deste repositório e siga o roteiro de [ONBOARDING-IA.md](../ONBOARDING-IA.md): ele conduz a escolha entre máquina local, VPS, vários nós conectados (inclusive nó processador no Windows via Docker/WSL2, [no-windows-processador.md](no-windows-processador.md)), servidores SSH remotos e pools de proxies ([servidores-nos-e-proxies.md](servidores-nos-e-proxies.md)), Cloudflare Tunnel/Access, cofres externos (`Proton Pass`, `1Password`, `LastPass`, `Bitwarden`), MCP externo (`orq_muse`) e Biblioteca de Apps/Plugins ([biblioteca-apps-plugins.md](biblioteca-apps-plugins.md)). Para distribuir sessões entre vários nós, veja [distribuicao-entre-nos.md](distribuicao-entre-nos.md).
 
 Guia curto para o primeiro uso real. Tudo roda como o usuário dono do nó, nunca como administrador. O único passo que normalmente pede administrador é o `loginctl enable-linger` do fim, e ele é opcional.
 

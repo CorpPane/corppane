@@ -290,3 +290,20 @@ O servidor de conteúdo (`c4_estatico.rs`) responde no host isolado do publicado
 - **Alcance do ao vivo (`arquivos_permitidos`):** guarda regras, não a lista de arquivos. `["*"]` é a pasta inteira; qualquer outra lista vale por segmento: a entrada `e` libera `e` e tudo abaixo de `e/` (arquivo ou pasta), como o `junto` da Ratoeira, em que cada nome vale pelo primeiro segmento. O `index.html` sai sempre. `"*"` só vale sozinho (`400` misturado). Por cima de qualquer regra, oculto, `.git`, trancados (`C5-07.3`), `nucleo-play.json` e `ratoeira-play.json` dão `404`. Porquê: listar arquivo por arquivo congelaria a página no dia da criação (arquivo novo daria `404`), incharia o JSON que entra no `config_hash_sha256` e faria toda mudança de conteúdo pedir nova liberação `PUB-15`; com regras, o hash muda só quando muda o alcance, que é o que quem administra aprova.
 - **Ligar/desligar (`POST /api/v1/publicados/{slug}/ligar`):** página (`foto` e `aovivo`) com CAS por `etag`; desligar revoga sessões e bilhetes e tira do ar na hora (a pasta e a cópia ficam). Religar o que é `publico` ou tem domínio próprio pede Nível 3 `publicados.ligar`. `docker`/`porta`: `501 publicado.modo_exige_ajudante`.
 - **Operador local:** `servico operar publicado criar --area <id> --slug <s> --titulo <t> --modo aovivo --origem-rel <pasta> [--junto a,b,pasta]` (sem `--junto`, a pasta inteira). Com `--de-ratoeira playground/<nome>/ratoeira-play.json`: página sem `modo` vira `aovivo` da pasta inteira (o que a Ratoeira serve hoje), `modo: "aovivo"` leva o `junto`, `modo: "foto"` copia. No ao vivo a entrada tem de ser o `index.html`. `--ensaiar` diz modo, origem, alcance e o que sairia hoje, sem gravar.
+
+## Operador local (`servico operar`) e infraestrutura conectada
+
+Com o `servico` rodando, administradores locais operam recursos sem abrir a tela pelo soquete `<pasta_dados>/operador.sock` (`0600`, validado por `SO_PEERCRED` para o mesmo `uid` do serviço), sempre passando pelas mesmas regras e auditoria da API:
+
+```bash
+servico operar <grupo> <acao> --config servico.toml --pessoa <admin> [--ensaiar] [--json]
+```
+
+Grupos principais: `servidor` (`listar`, `criar`, `atualizar`, `remover`, `sondar-host-key`, `confirmar-chave`, `sondar`, `permissoes`), `proxy` (`listar`, `criar`, `atualizar`, `remover`, `testar`, `testar-todos`), `no` (`renomear`), `cofre` (`gravar`), `mcp-token` (`criar`, `listar`, `revogar`), `rotina`, `scripts`, `conta`, `hospedagem`, `app` e `publicado`. Segredos nunca entram em `argv` (usam `stdin`, Cofre ou arquivo `.env` autorizado).
+
+Documentação complementar:
+
+- [`docs/servidores-nos-e-proxies.md`](servidores-nos-e-proxies.md) — servidores SSH multi-transporte, múltiplos nós, pools de proxies e túneis;
+- [`docs/distribuicao-entre-nos.md`](distribuicao-entre-nos.md) — distribuição automática de sessões entre nós (`[distribuicao]`);
+- [`docs/rede-e-borda.md`](rede-e-borda.md) — firewall, Cloudflare Tunnel/Access/WAF/Turnstile e WARP;
+- [`docs/controle-admin-chat-roadmap.md`](controle-admin-chat-roadmap.md) — aprovação S-24 pelo chat (`admin_chat`) e `operador_local`.
