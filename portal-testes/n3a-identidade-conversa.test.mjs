@@ -186,7 +186,9 @@ describe('n3a-identidade-conversa', () => {
     E.estado.permissoes.set('ped-1', { p: { pedido: 'ped-1', sessao: 's-pt-1' } });
     const permId = h('div.perm-id');
     const permCab = h('div.perm-cab', permId);
-    const art = h('article.permissao', { 'data-pedido': 'ped-1' }, permCab);
+    const btRodape = h('button', { type: 'button', 'data-abrir-sessao': 's-pt-1' }, 'Abrir conversa');
+    const acoesRodape = h('div.acoes', btRodape);
+    const art = h('article.permissao', { 'data-pedido': 'ped-1' }, permCab, acoesRodape);
     const corpo = h('div', art);
 
     porti.enriquecerIdentidadeEColaboradoresPorTi({ corpo });
@@ -195,5 +197,7 @@ describe('n3a-identidade-conversa', () => {
     assert.equal(art.querySelector('button[data-acao="copiar-id-conversa"]').getAttribute('data-conversa-id'), '103891');
     assert.ok(art.querySelector('.n3a-porti-colabs'));
     assert.ok(art.querySelector('[data-abrir-sessao="s-mae-pt"]'));
+    assert.ok(permCab.querySelector('button[data-abrir-sessao="s-pt-1"]'), 'botão Abrir chat promovido ao cabeçalho da permissão');
+    assert.equal(art.querySelector('div.acoes'), null, 'rodapé duplicado de Abrir conversa removido');
   });
 });

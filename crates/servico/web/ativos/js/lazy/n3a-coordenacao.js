@@ -176,6 +176,21 @@ export function faixaCoordenacao(item, aoMudar) {
   return h('div.n3a-coord', { role: 'status', 'data-tom': tom, 'data-coord-item': String(item.id) }, partes);
 }
 
+function resolverSessaoCoordenacao(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (typeof item.sessao === 'string' && item.sessao.trim()) return item.sessao.trim();
+  const cid = item.conversa_id !== undefined && item.conversa_id !== null ? String(item.conversa_id).trim() : '';
+  if (!cid || cid === '0') return '';
+  for (const s of estado.sessoes.values()) {
+    if (s && s.orq && String(s.orq.conversa_id ?? '') === cid && typeof s.sessao === 'string' && s.sessao.trim()) {
+      return s.sessao.trim();
+    }
+  }
+  const convs = estado.orqEstado && Array.isArray(estado.orqEstado.conversas) ? estado.orqEstado.conversas : [];
+  const conv = convs.find((c) => c && String(c.id) === cid && typeof c.sessao === 'string' && c.sessao.trim());
+  return conv ? conv.sessao.trim() : '';
+}
+
 /** Cartão do Por ti: o pedido e a faixa. */
 export function cartaoCoordenacao(item, aoMudar) {
   const faixa = faixaCoordenacao(item, aoMudar);
@@ -183,8 +198,12 @@ export function cartaoCoordenacao(item, aoMudar) {
   const pedido = h('p.n3a-coord-pedido');
   revelarEm(pedido, txt(item.texto, `Pedido #${item.id}`));
   const conv = item.conversa_id ? `Conversa #${item.conversa_id}${item.conversa_titulo ? ` · ${txt(item.conversa_titulo)}` : ''}` : '';
+  const sessaoId = resolverSessaoCoordenacao(item);
   return h('li.porti-item', h('article.cartao.n3a-coord-cartao', { 'data-item-coord': String(item.id) },
-    h('div.n3a-coord-topo', h('span.selo', `Pedido #${item.id}`), conv ? h('span.apoio', conv) : null),
+    h('div.n3a-coord-topo',
+      h('span.selo', `Pedido #${item.id}`),
+      conv ? h('span.apoio', conv) : null,
+      sessaoId ? h('div.perm-cab-acoes', botao('Abrir chat', { classe: 'fantasma pequeno', icone: 'conversas', 'data-abrir-sessao': sessaoId }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }))) : null),
     pedido,
     faixa));
 }

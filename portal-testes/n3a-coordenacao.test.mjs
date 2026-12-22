@@ -117,11 +117,23 @@ describe('fluxo.coordenacao · faixa no DOM', () => {
     assert.equal(textoDe(f.querySelector('.n3a-coord-nota')), 'Continuou da conversa #5 · delegados preservados');
   });
 
-  test('cartão do Por ti traz o pedido e a conversa', () => {
-    const li = C.cartaoCoordenacao(item(coord({ delegadosAtivos: 1 })), () => {});
-    assert.match(textoDe(li), /Pedido #7/);
-    assert.match(textoDe(li), /Conversa #41 · Coordenação/);
-    assert.match(textoDe(li), /Migrar a tela/);
+  test('cartão do Por ti traz o pedido, a conversa e botão Abrir chat quando a sessão existe', () => {
+    const abertas = [];
+    const des = E.ouvir('abrir-sessao', (p) => abertas.push(p));
+    try {
+      E.estado.sessoes.set('sess-coord-41', { sessao: 'sess-coord-41', orq: { conversa_id: 41 } });
+      const li = C.cartaoCoordenacao(item(coord({ delegadosAtivos: 1 })), () => {});
+      assert.match(textoDe(li), /Pedido #7/);
+      assert.match(textoDe(li), /Conversa #41 · Coordenação/);
+      assert.match(textoDe(li), /Migrar a tela/);
+      const bt = li.querySelector('.n3a-coord-topo')?.querySelector('button[data-abrir-sessao="sess-coord-41"]');
+      assert.ok(bt, 'botão Abrir chat no cabeçalho do cartão de coordenação');
+      bt.dispatch('click');
+      assert.equal(abertas.length, 1);
+      assert.equal(abertas[0].sessao, 'sess-coord-41');
+    } finally {
+      des();
+    }
   });
 });
 
