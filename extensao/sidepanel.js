@@ -11,6 +11,7 @@ import { parsearEVerificarConvite } from './lib/convite.js';
 import { PRODUTO } from './lib/produto.js';
 
 const DESCRICOES_MODO = {
+  acesso_total: 'Libera todas as abas sem pedir aprovação (domínios novos, mensageiros e Muse AI), mantendo sua lista de domínios bloqueados.',
   todas: 'Opera qualquer aba aberta fora da sua lista de domínios bloqueados.',
   grupo: `Isola os agentes exclusivamente nas abas dentro do grupo roxo ${PRODUTO}.`,
   aprovar: 'Pede sua confirmação aqui antes de executar qualquer ação que altera páginas.',
@@ -43,7 +44,7 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.5.0',
+          versao: '0.5.1',
           cfg: {
             url_base: '',
             conectado: false,
@@ -502,6 +503,7 @@ function renderizarCitacao(runtime) {
 }
 
 function rotuloPoliticaMuse(politica) {
+  if (politica === 'tudo') return 'Acesso total (tudo)';
   if (politica === 'somente_leitura') return 'Somente leitura';
   if (politica === 'tudo_exceto_pagamento') return 'Tudo exceto pagamento';
   return 'Perguntar (manual)';
@@ -547,8 +549,10 @@ function renderizarMusePainel(cfg, muse) {
     elEstado.textContent = aberta ? 'Aba Muse ativa' : 'Aba Muse fechada';
   }
   if (elPol) {
-    const modo = rotuloPoliticaMuse(cfg.muse_aprovacao);
-    elPol.textContent = cfg.muse_auto_aprovar ? `Modo: ${modo} · Auto-aprovação ativa` : `Modo: ${modo}`;
+    const acessoTotal = cfg.modo === 'acesso_total';
+    const modo = rotuloPoliticaMuse(acessoTotal ? 'tudo' : cfg.muse_aprovacao);
+    const autoAtiva = acessoTotal || cfg.muse_auto_aprovar;
+    elPol.textContent = autoAtiva ? `Modo: ${modo} · Auto-aprovação ativa` : `Modo: ${modo}`;
   }
   if (elCota) {
     const cotaTxt = formatarCotaMuse(muse?.cota);
@@ -917,9 +921,10 @@ function renderizar(estado) {
 
   const selMuse = document.getElementById('sel-muse-aprovacao');
   if (selMuse) {
+    const polEfetiva = cfg.modo === 'acesso_total' ? 'tudo' : cfg.muse_aprovacao;
     selMuse.value =
-      cfg.muse_aprovacao === 'somente_leitura' || cfg.muse_aprovacao === 'tudo_exceto_pagamento'
-        ? cfg.muse_aprovacao
+      polEfetiva === 'somente_leitura' || polEfetiva === 'tudo_exceto_pagamento' || polEfetiva === 'tudo'
+        ? polEfetiva
         : 'perguntar';
   }
   const selPaleta = document.getElementById('sel-paleta');
@@ -1340,7 +1345,9 @@ function vincularEventos() {
   document.getElementById('sel-muse-aprovacao')?.addEventListener('change', async (ev) => {
     const bruto = ev.target?.value;
     const valor =
-      bruto === 'somente_leitura' || bruto === 'tudo_exceto_pagamento' ? bruto : 'perguntar';
+      bruto === 'somente_leitura' || bruto === 'tudo_exceto_pagamento' || bruto === 'tudo'
+        ? bruto
+        : 'perguntar';
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { muse_aprovacao: valor } });
     await carregarEstado();
   });

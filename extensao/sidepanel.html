@@ -124,6 +124,10 @@
           <h2 class="sec-titulo">Modo de atuação</h2>
           <div id="seletor-modo" class="segmentado" role="radiogroup" aria-label="Modo de atuação dos agentes">
             <label class="seg-opcao">
+              <input type="radio" name="modo-op" value="acesso_total">
+              <span>Acesso total</span>
+            </label>
+            <label class="seg-opcao">
               <input type="radio" name="modo-op" value="todas">
               <span>Todas</span>
             </label>
@@ -194,13 +198,14 @@
 
         <div class="bloco-secao">
           <h2 class="sec-titulo">Auto-aprovar e sons</h2>
-          <p class="apoio">Pagamentos, compras, PIX e exclusão de conta seguem sempre bloqueados.</p>
+          <p class="apoio">No modo Acesso total ou na política "Auto-aprovar tudo", nenhum cartão fica pendente de liberação. Nas demais políticas, pagamentos e exclusão de conta seguem bloqueados.</p>
           <label class="campo-rotulo">
             <span>Aprovação de cartões na Muse AI</span>
             <select id="sel-muse-aprovacao" class="campo">
               <option value="perguntar">Perguntar aqui sempre (padrão)</option>
               <option value="somente_leitura">Auto-aprovar somente leitura</option>
               <option value="tudo_exceto_pagamento">Auto-aprovar tudo exceto pagamentos (inclui Análise pendente)</option>
+              <option value="tudo">Auto-aprovar tudo (acesso total)</option>
             </select>
           </label>
           <label class="check-linha">

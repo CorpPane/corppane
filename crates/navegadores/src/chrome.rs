@@ -1488,6 +1488,7 @@ impl ComandoNaFila {
 
 enum SinalPoll {
     Comando(ComandoNaFila),
+    ConfigAtualizada,
     Substituido,
     Encerrando,
 }
@@ -1509,6 +1510,7 @@ struct EstadoRamChrome {
     fila_comandos: HashMap<i64, VecDeque<ComandoNaFila>>,
     em_curso: HashMap<i64, EsperaComando>,
     muse_detectado_por_sessao: HashMap<i64, bool>,
+    config_em_por_sessao: HashMap<i64, i64>,
     rate_limit: RateLimitParear,
     cache_zip: Option<PacoteExtensao>,
 }
@@ -2329,11 +2331,38 @@ impl ServicoChrome {
         self.ler_sessao_dono(&pessoa.email, sessao_id).await
     }
 
-    /// Muda o `modo` de operação da sessão (`todas`, `grupo` ou `aprovar`, os mesmos de
+    /// Registra atualização de configuração da sessão e acorda eventual long-poll em espera
+    /// para a extensão aplicar a mudança imediatamente sem aguardar o fim do timeout.
+    pub fn notificar_config_sessao(&self, sessao_id: i64) -> i64 {
+        let agora = agora_ms();
+        let Ok(mut g) = self.ram.lock() else {
+            return agora;
+        };
+        let anterior = g.config_em_por_sessao.get(&sessao_id).copied().unwrap_or(0);
+        let proximo = agora.max(anterior.saturating_add(1));
+        g.config_em_por_sessao.insert(sessao_id, proximo);
+        if let Some(mut espera) = g.esperando_poll.remove(&sessao_id)
+            && let Some(tx) = espera.tx.take()
+        {
+            let _ = tx.send(SinalPoll::ConfigAtualizada);
+        }
+        proximo
+    }
+
+    /// Último carimbo monotônico de configuração alterada no servidor para esta sessão (0 se ainda
+    /// não houve alteração desde o boot).
+    pub fn config_atualizada_em_sessao(&self, sessao_id: i64) -> i64 {
+        self.ram
+            .lock()
+            .ok()
+            .and_then(|g| g.config_em_por_sessao.get(&sessao_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Muda o `modo` de operação da sessão (`acesso_total`, `todas`, `grupo` ou `aprovar`, os mesmos de
     /// `extensao/lib/armazenamento.js#MODOS_OPERACAO`) — exige `tela_com_login` e dono. Sessão
     /// revogada devolve `409 extensao.sessao_revogada` (o `UPDATE` também filtra `estado`, para a
-    /// corrida com a revogação). Não mexe no estado nem no long-poll: a extensão lê o modo novo
-    /// na próxima resposta que traz a sessão.
+    /// corrida com a revogação). Acorda eventual long-poll ativo para a extensão sincronizar na hora.
     pub async fn mudar_modo_sessao(
         &self,
         dono: &PessoaAgenda,
@@ -2346,9 +2375,9 @@ impl ServicoChrome {
             ));
         }
         let modo = modo.trim();
-        if !matches!(modo, "todas" | "grupo" | "aprovar") {
+        if !matches!(modo, "acesso_total" | "todas" | "grupo" | "aprovar") {
             return Err(Recusa::entrada_invalida(
-                "Modo inválido (use todas, grupo ou aprovar).",
+                "Modo inválido (use acesso_total, todas, grupo ou aprovar).",
             ));
         }
         let sessao = self.ler_sessao_dono(&dono.email, id).await?;
@@ -2356,6 +2385,7 @@ impl ServicoChrome {
             return Err(recusa_sessao_revogada());
         }
         if sessao.modo == modo {
+            self.notificar_config_sessao(id);
             return Ok(sessao);
         }
         let agora = agora_ms();
@@ -2373,6 +2403,8 @@ impl ServicoChrome {
         if res.rows_affected() != 1 {
             return Err(recusa_sessao_revogada());
         }
+
+        self.notificar_config_sessao(id);
 
         self.auditar(
             &dono.email,
@@ -2949,12 +2981,14 @@ impl ServicoChrome {
                     versao_disponivel: versao_disp,
                     atualizar,
                 }),
-                Ok(Ok(SinalPoll::Encerrando)) => Ok(RespostaLongPoll {
-                    comandos: Vec::new(),
-                    substituido: false,
-                    versao_disponivel: versao_disp,
-                    atualizar,
-                }),
+                Ok(Ok(SinalPoll::ConfigAtualizada)) | Ok(Ok(SinalPoll::Encerrando)) => {
+                    Ok(RespostaLongPoll {
+                        comandos: Vec::new(),
+                        substituido: false,
+                        versao_disponivel: versao_disp,
+                        atualizar,
+                    })
+                }
                 _ => Ok(RespostaLongPoll {
                     comandos: Vec::new(),
                     substituido: false,
@@ -5081,7 +5115,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.5.0"));
+        assert_eq!(manifest["version"], json!("0.5.1"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -5096,8 +5130,8 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.5.0");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.0.zip");
+        assert_eq!(pacote.versao, "0.5.1");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.1.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 

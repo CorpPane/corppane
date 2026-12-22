@@ -5,7 +5,7 @@
 import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from './dominios.js';
 import { normalizarPoliticaAprovacaoMuse } from './muse.js';
 
-export const MODOS_OPERACAO = Object.freeze(['todas', 'grupo', 'aprovar']);
+export const MODOS_OPERACAO = Object.freeze(['acesso_total', 'todas', 'grupo', 'aprovar']);
 export const PALETAS_PAINEL = Object.freeze(['grade', 'oldschool']);
 export const CORES_PASTA_MUSE = Object.freeze([
   'ultramar',
@@ -63,7 +63,7 @@ export const CONFIG_PADRAO = Object.freeze({
   dominios_bloqueados: [],
   dominios_autorizados: [],
   mensageiros_protegidos: MENSAGEIROS_PROTEGIDOS_PADRAO,
-  muse_aprovacao: 'perguntar', // 'perguntar' | 'somente_leitura' | 'tudo_exceto_pagamento'
+  muse_aprovacao: 'perguntar', // 'perguntar' | 'somente_leitura' | 'tudo_exceto_pagamento' | 'tudo'
   muse_auto_aprovar: false,
   muse_expandir_pendentes: false,
   muse_preferir_sempre_permitir: false,
@@ -75,6 +75,8 @@ export const CONFIG_PADRAO = Object.freeze({
   paleta: 'grade', // 'grade' | 'oldschool'
   tema: 'sistema', // 'sistema' | 'claro' | 'escuro'
   usar_debugger: true,
+  config_servidor_em: 0,
+  config_servidor_assinatura: '',
 });
 
 export const ESTADO_SESSAO_PADRAO = Object.freeze({
@@ -317,6 +319,12 @@ export function sanitizarConfig(cru = {}) {
     paleta,
     tema,
     usar_debugger: typeof cru.usar_debugger === 'boolean' ? cru.usar_debugger : true,
+    config_servidor_em:
+      typeof cru.config_servidor_em === 'number' && Number.isFinite(cru.config_servidor_em) && cru.config_servidor_em > 0
+        ? Math.round(cru.config_servidor_em)
+        : 0,
+    config_servidor_assinatura:
+      typeof cru.config_servidor_assinatura === 'string' ? cru.config_servidor_assinatura.slice(0, 512) : '',
   };
 }
 
@@ -372,6 +380,8 @@ export function criarArmazenamento(storageApi) {
         chave_servidor: '',
         sessao: null,
         pausada: false,
+        config_servidor_em: 0,
+        config_servidor_assinatura: '',
       });
       const runtime = await this.salvarEstadoSessao({
         estado_conexao: motivoEstado,

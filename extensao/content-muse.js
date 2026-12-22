@@ -16,6 +16,7 @@
   const CHAVE_GATILHOS = 'muse_gatilhos';
   const CHAVE_PASTAS = 'muse_pastas';
   const CHAVES_CONFIG = [
+    'modo',
     'pausada',
     'dominios_bloqueados',
     'muse_aprovacao',
@@ -48,6 +49,7 @@
   const RE_SEMPRE_PERMITIR = /always\s+allow|sempre\s+permitir|permitir\s+sempre/i;
 
   let prefs = {
+    modo: 'todas',
     pausada: false,
     bloqueada: false,
     politica: 'perguntar',
@@ -147,6 +149,7 @@
   }
 
   function podeAutoAprovar(classificacao) {
+    if (prefs.modo === 'acesso_total' || prefs.politica === 'tudo') return true;
     if (classificacao === 'bloqueado_pagamento') return false;
     if (prefs.politica === 'somente_leitura') return classificacao === 'leitura';
     if (prefs.politica === 'tudo_exceto_pagamento') {
@@ -221,16 +224,24 @@
         const dom = String(d || '').trim().toLowerCase();
         return dom === 'muse.ai' || 'muse.ai'.endsWith(`.${dom}`);
       });
+      const modo =
+        st.modo === 'acesso_total' || st.modo === 'todas' || st.modo === 'grupo' || st.modo === 'aprovar'
+          ? st.modo
+          : 'todas';
+      const acessoTotal = modo === 'acesso_total';
       const pol =
-        st.muse_aprovacao === 'somente_leitura' || st.muse_aprovacao === 'tudo_exceto_pagamento'
+        st.muse_aprovacao === 'somente_leitura' ||
+        st.muse_aprovacao === 'tudo_exceto_pagamento' ||
+        st.muse_aprovacao === 'tudo'
           ? st.muse_aprovacao
           : 'perguntar';
       prefs = {
+        modo,
         pausada: Boolean(st.pausada),
         bloqueada: museBloq,
-        politica: pol,
-        autoAprovar: Boolean(st.muse_auto_aprovar),
-        expandirPendentes: Boolean(st.muse_expandir_pendentes),
+        politica: acessoTotal ? 'tudo' : pol,
+        autoAprovar: acessoTotal || Boolean(st.muse_auto_aprovar),
+        expandirPendentes: acessoTotal || Boolean(st.muse_expandir_pendentes),
         preferirSemprePermitir: Boolean(st.muse_preferir_sempre_permitir),
         interfaceAtiva: st.muse_interface_ativa !== false,
         mostrarHorarios: st.muse_mostrar_horarios !== false,
@@ -259,8 +270,11 @@
     return (
       !prefs.pausada &&
       !prefs.bloqueada &&
-      prefs.autoAprovar &&
-      (prefs.politica === 'somente_leitura' || prefs.politica === 'tudo_exceto_pagamento')
+      (prefs.modo === 'acesso_total' ||
+        (prefs.autoAprovar &&
+          (prefs.politica === 'somente_leitura' ||
+            prefs.politica === 'tudo_exceto_pagamento' ||
+            prefs.politica === 'tudo')))
     );
   }
 

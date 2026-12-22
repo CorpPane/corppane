@@ -46439,6 +46439,7 @@
                   },
                   "modo": {
                     "enum": [
+                      "acesso_total",
                       "todas",
                       "grupo",
                       "aprovar"

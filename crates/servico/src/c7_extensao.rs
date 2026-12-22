@@ -1109,10 +1109,16 @@ async fn alterar_sessao(
     };
     let modo = match c.modo.as_ref() {
         None => None,
-        Some(Value::String(m)) if matches!(m.trim(), "todas" | "grupo" | "aprovar") => {
+        Some(Value::String(m))
+            if matches!(m.trim(), "acesso_total" | "todas" | "grupo" | "aprovar") =>
+        {
             Some(m.trim().to_owned())
         }
-        Some(_) => return Err(campo_invalido("modo inválido (todas, grupo ou aprovar).")),
+        Some(_) => {
+            return Err(campo_invalido(
+                "modo inválido (acesso_total, todas, grupo ou aprovar).",
+            ));
+        }
     };
     if let Some(l) = c.allowlist_transfer.as_ref()
         && (l.len() > MAX_ALLOWLIST || l.iter().any(|d| d.is_empty() || d.len() > 253))
@@ -1161,6 +1167,7 @@ async fn alterar_sessao(
             .vincular_ou_atualizar_chrome_ext_v3(&entrada, &q.a7, agora_s())
             .await
             .map_err(e7)?;
+        q.nucleo.chrome.notificar_config_sessao(id);
     }
     let sessoes = q.nucleo.chrome.listar_sessoes(&pa).await.map_err(er)?;
     let s = sessoes
@@ -1810,6 +1817,30 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
             })
         })
         .collect();
+    let modo_atual: String = sqlx::query_scalar("SELECT modo FROM chrome_sessoes WHERE id = ?1")
+        .bind(x.sessao.id)
+        .fetch_optional(srv.banco.pool_nucleo())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| x.sessao.modo.clone());
+    let ext_cfg: Option<(String, i64)> = sqlx::query_as(
+        "SELECT allowlist_transfer_json, perguntar_dominio_novo \
+         FROM chrome_sessoes_ext_v3 WHERE sessao_id = ?1",
+    )
+    .bind(x.sessao.id)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .ok()
+    .flatten();
+    let (allowlist_transfer, perguntar_dominio_novo) = match ext_cfg {
+        Some((json_txt, perg)) => {
+            let lista: Vec<String> = serde_json::from_str(&json_txt).unwrap_or_default();
+            (lista, perg != 0)
+        }
+        None => (Vec::new(), true),
+    };
+    let config_atualizado_em = x.nucleo.chrome.config_atualizada_em_sessao(x.sessao.id);
     Ok(resposta(
         StatusCode::OK,
         json!({
@@ -1817,6 +1848,12 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
             "substituido": r.substituido,
             "versao_disponivel": r.versao_disponivel,
             "atualizar": r.atualizar,
+            "config_servidor": {
+                "modo": modo_atual,
+                "perguntar_dominio_novo": perguntar_dominio_novo,
+                "allowlist_transfer": allowlist_transfer,
+                "atualizado_em": config_atualizado_em,
+            },
         }),
     ))
 }

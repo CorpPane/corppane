@@ -2742,6 +2742,8 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       await assentar();
       assert.deepEqual(envios, [], 'nenhum botão desligado chama');
 
+      ext().querySelector('[data-seg="modo-extensao-41"]').querySelector('button[data-valor="acesso_total"]').dispatch('click');
+      await assentar();
       ext().querySelector('[data-seg="modo-extensao-41"]').querySelector('button[data-valor="grupo"]').dispatch('click');
       await assentar();
       ext().querySelector('button[data-switch="perguntar-dominio-41"]').dispatch('click');
@@ -2749,7 +2751,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       ext().querySelector('button[data-acao="pausar-extensao"]').dispatch('click');
       await assentar();
       const P = '/api/v1/conexoes/navegadores/extensao/sessoes/41';
-      assert.deepEqual(envios.map((x) => [x.metodo, x.caminho, x.corpo]), [['PATCH', P, { modo: 'grupo' }], ['PATCH', P, { perguntar_dominio_novo: false }], ['PATCH', P, { estado: 'pausado' }]]);
+      assert.deepEqual(envios.map((x) => [x.metodo, x.caminho, x.corpo]), [['PATCH', P, { modo: 'acesso_total' }], ['PATCH', P, { modo: 'grupo' }], ['PATCH', P, { perguntar_dominio_novo: false }], ['PATCH', P, { estado: 'pausado' }]]);
       const s41 = m.sessoesExtensao.find((x) => x.id === 41);
       assert.deepEqual([s41.modo, s41.perguntar_dominio_novo, s41.estado], ['grupo', false, 'pausado']);
       assert.ok(ext().querySelector('button[data-acao="retomar-extensao"]'), 'relida: agora Retomar');

@@ -528,6 +528,90 @@ export function criarControladorExtensao({
     await atualizarListaAprovacoes({ aviso_aprovacao: '' });
   }
 
+  /**
+   * Libera imediatamente aprovações pendentes quando a pessoa eleva o modo (ex.: `acesso_total`)
+   * ou desativa a trava que gerou aquela pendência (`perguntar_dominio_novo: false`, `muse_aprovacao: 'tudo'`).
+   */
+  async function liberarAprovacoesCompativeis(cfgAtual) {
+    if (!cfgAtual || cfgAtual.pausada || aprovacoesEmEspera.size === 0) return;
+    const acessoTotal = cfgAtual.modo === 'acesso_total';
+    for (const [id, entrada] of [...aprovacoesEmEspera.entries()]) {
+      const tipo = entrada.item?.tipo;
+      const deveLiberar =
+        acessoTotal ||
+        (tipo === 'dominio_novo' && !cfgAtual.perguntar_dominio_novo) ||
+        (tipo === 'acao_mutavel' && cfgAtual.modo !== 'aprovar') ||
+        (tipo === 'muse_aprovacao' && cfgAtual.muse_aprovacao === 'tudo');
+      if (deveLiberar) {
+        await resolverAprovacao(id, 'desta_vez');
+      }
+    }
+  }
+
+  function calcularAssinaturaConfigServidor(cfgSrv) {
+    if (!cfgSrv || typeof cfgSrv !== 'object') return '';
+    const modo = typeof cfgSrv.modo === 'string' ? cfgSrv.modo.trim() : 'todas';
+    const perguntar = cfgSrv.perguntar_dominio_novo === false ? '0' : '1';
+    const allow = Array.isArray(cfgSrv.allowlist_transfer)
+      ? cfgSrv.allowlist_transfer
+          .map((d) => String(d || '').trim().toLowerCase())
+          .filter(Boolean)
+          .sort()
+          .join(',')
+      : '';
+    return `${modo}|${perguntar}|${allow}`;
+  }
+
+  /**
+   * Aplica configuração vinda do servidor (alterada pela pessoa na tela Conexões) sem sobrescrever
+   * escolhas feitas localmente no Side Panel quando o servidor não teve mudança nova.
+   */
+  async function sincronizarConfigServidorSeMudou(cfgSrv) {
+    if (!cfgSrv || typeof cfgSrv !== 'object') return;
+    const cfgLocal = await armazenamento.lerConfig();
+    const assinatura = calcularAssinaturaConfigServidor(cfgSrv);
+    if (!assinatura) return;
+    const atualizadoEm =
+      typeof cfgSrv.atualizado_em === 'number' && Number.isFinite(cfgSrv.atualizado_em) && cfgSrv.atualizado_em > 0
+        ? Math.round(cfgSrv.atualizado_em)
+        : 0;
+    const mudouPorPatch = atualizadoEm > 0 && atualizadoEm > cfgLocal.config_servidor_em;
+    const mudouEntreRestarts =
+      Boolean(cfgLocal.config_servidor_assinatura) && assinatura !== cfgLocal.config_servidor_assinatura;
+    const primeiraSincroniaCustomizada =
+      !cfgLocal.config_servidor_assinatura &&
+      (cfgSrv.modo !== 'todas' ||
+        cfgSrv.perguntar_dominio_novo === false ||
+        (Array.isArray(cfgSrv.allowlist_transfer) && cfgSrv.allowlist_transfer.length > 0));
+
+    if (!mudouPorPatch && !mudouEntreRestarts && !primeiraSincroniaCustomizada) {
+      if (!cfgLocal.config_servidor_assinatura) {
+        await armazenamento.salvarConfig({
+          config_servidor_assinatura: assinatura,
+          config_servidor_em: Math.max(cfgLocal.config_servidor_em, atualizadoEm),
+        });
+      }
+      return;
+    }
+
+    const parcial = {
+      config_servidor_assinatura: assinatura,
+      config_servidor_em: Math.max(cfgLocal.config_servidor_em, atualizadoEm),
+    };
+    if (typeof cfgSrv.modo === 'string' && cfgSrv.modo.trim()) {
+      parcial.modo = cfgSrv.modo.trim();
+    }
+    if (typeof cfgSrv.perguntar_dominio_novo === 'boolean') {
+      parcial.perguntar_dominio_novo = cfgSrv.perguntar_dominio_novo;
+    }
+    if (Array.isArray(cfgSrv.allowlist_transfer)) {
+      parcial.allowlist_transfer = cfgSrv.allowlist_transfer;
+    }
+    const proximo = await armazenamento.salvarConfig(parcial);
+    await liberarAprovacoesCompativeis(proximo);
+    notificarPainel();
+  }
+
   const executor = criarExecutorAcoes({
     chromeApi,
     armazenamento,
@@ -790,6 +874,9 @@ export function criarControladorExtensao({
       versao_disponivel: res.versao_disponivel,
       atualizar: res.atualizar,
     });
+    if (res.config_servidor) {
+      await sincronizarConfigServidorSeMudou(res.config_servidor);
+    }
     notificarPainel();
 
     for (const cmd of res.comandos) {
@@ -1296,6 +1383,7 @@ export function criarControladorExtensao({
   async function atualizarConfig(parcial) {
     const filtrado = filtrarPreferenciasPainel(parcial);
     const proximo = await armazenamento.salvarConfig(filtrado);
+    await liberarAprovacoesCompativeis(proximo);
     notificarPainel();
     return configParaPainel(proximo);
   }

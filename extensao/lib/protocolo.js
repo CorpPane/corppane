@@ -6,7 +6,7 @@
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
 import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.5.0';
+export const VERSAO_EXTENSAO = '0.5.1';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;
@@ -365,12 +365,17 @@ export function criarClienteProtocolo(fetchImpl = globalThis.fetch) {
       if (!res.ok) return res;
 
       const payload = res.dados?.dados && typeof res.dados.dados === 'object' ? res.dados.dados : res.dados;
+      const cfgSrv =
+        payload?.config_servidor && typeof payload.config_servidor === 'object' && !Array.isArray(payload.config_servidor)
+          ? payload.config_servidor
+          : null;
       return {
         ok: true,
         comandos: Array.isArray(payload?.comandos) ? payload.comandos : [],
         substituido: Boolean(payload?.substituido),
         versao_disponivel: payload?.versao_disponivel ?? payload?.versaoDisponivel ?? null,
         atualizar: Boolean(payload?.atualizar),
+        config_servidor: cfgSrv,
       };
     },
 

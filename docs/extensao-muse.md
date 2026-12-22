@@ -30,6 +30,7 @@ A própria extensão **CorpPane Chrome (`v0.4.5`)** reúne o controle para agent
 
 ### Segurança e contaminação
 
-- Políticas: `perguntar` (padrão), `somente_leitura` e `tudo_exceto_pagamento`.
-- Ações financeiras (`pagamento`, `checkout`, `PIX`, `cartão`, exclusão de conta ou remoção de cobrança) são **sempre bloqueadas** (`bloqueado_pagamento`).
+- Políticas: `perguntar` (padrão), `somente_leitura`, `tudo_exceto_pagamento` e `tudo` (acesso total opt-in).
+- No modo `acesso_total` da extensão (ou política `tudo`), chats operam sem pendências de liberação (domínios novos, mensageiros protegidos e cartões/fila *Análise pendente* do Muse AI), mantendo `dominios_bloqueados` explícitos da pessoa e a proteção SSRF.
+- Nas demais políticas (`perguntar`, `somente_leitura` e `tudo_exceto_pagamento`), ações financeiras (`pagamento`, `checkout`, `PIX`, `cartão`, exclusão de conta ou remoção de cobrança) seguem bloqueadas (`bloqueado_pagamento`).
 - Presets `@muse` (`nucleo-equipe`) e a trava de contaminação do `codemode` separam leitura e escrita.

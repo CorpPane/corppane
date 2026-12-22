@@ -1667,7 +1667,7 @@ export class MundoN4 {
     if (!Object.keys(b).length) return erro(400, 'contrato.campo_invalido', 'Nada a alterar.');
     if (b.estado === 'revogado') return erro(400, 'contrato.campo_invalido', 'Para revogar, use POST …/sessoes/{id}/revogar.');
     if (b.estado !== undefined && !['ativo', 'pausado'].includes(b.estado)) return erro(400, 'contrato.campo_invalido', 'estado inválido (ativo ou pausado).');
-    if (b.modo !== undefined && !['todas', 'grupo', 'aprovar'].includes(b.modo)) return erro(400, 'contrato.campo_invalido', 'modo inválido (todas, grupo ou aprovar).');
+    if (b.modo !== undefined && !['acesso_total', 'todas', 'grupo', 'aprovar'].includes(b.modo)) return erro(400, 'contrato.campo_invalido', 'modo inválido (acesso_total, todas, grupo ou aprovar).');
     if (!s) return erro(404, 'recurso.nao_encontrado', 'Sessão da extensão não encontrada.');
     if (s.estado === 'revogado') return erro(409, 'extensao.sessao_revogada', 'Sessão da extensão revogada.');
     for (const k of campos) if (b[k] !== undefined) s[k] = b[k];

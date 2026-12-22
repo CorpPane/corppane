@@ -48,7 +48,12 @@ export const MOTIVO_PONTE = 'Depende da ponte do navegador, que não está ligad
 /** c7_extensao.rs `abrir_sessao_nuvem` (POST …/nuvem/sessoes) confere e para em 501 (`erro_nao_ligado`). */
 const MOTIVO_NUVEM_ABRIR = 'Abrir navegador na nuvem depende da ponte do navegador, que não está ligada neste servidor.';
 /** `modo` da sessão da extensão (`CorpoAlterarSessao`, `ServicoChrome::mudar_modo_sessao`). */
-const MODOS_EXTENSAO = [['todas', 'Todas as abas'], ['grupo', 'Só o grupo'], ['aprovar', 'Pedir aprovação']];
+const MODOS_EXTENSAO = [
+  ['acesso_total', 'Acesso total'],
+  ['todas', 'Todas as abas'],
+  ['grupo', 'Só o grupo'],
+  ['aprovar', 'Pedir aprovação'],
+];
 const BASE_EXTENSAO = '/api/v1/conexoes/navegadores/extensao';
 const BASE_NUVEM = '/api/v1/conexoes/navegadores/nuvem';
 /** GET de apoio: erro (403, 5xx) vira `{ erro }` e não derruba a tela; abortar continua abortando. */
@@ -586,6 +591,9 @@ export class PainelNavegadores {
       souPessoa() ? [
         h('div.n4t-linha', h('span', 'O que os agentes comandam'),
           segmentos('O que os agentes comandam', MODOS_EXTENSAO, txt(s.modo, 'todas'), (v) => this.alterarExtensao(s, { modo: v }), `modo-extensao-${id}`)),
+        s.modo === 'acesso_total'
+          ? h('p.apoio', 'Acesso total ativo: chats operam sem pedidos de liberação (domínios novos, mensageiros e Muse AI), mantendo domínios bloqueados.')
+          : null,
         h('div.n4t-linha', h('span', 'Perguntar antes de abrir domínio novo (cai em Por ti)'),
           interruptor('Perguntar antes de abrir domínio novo', s.perguntar_dominio_novo !== false, (v) => this.alterarExtensao(s, { perguntar_dominio_novo: v }), { id: `perguntar-dominio-${id}` })),
         h('div.acoes',

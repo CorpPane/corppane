@@ -1003,6 +1003,10 @@ export function criarExecutorAcoes({
     return chromeApi.tabs.get(tabId).catch(() => null);
   }
 
+  function ehAcessoTotal(cfg) {
+    return cfg?.modo === 'acesso_total';
+  }
+
   async function verificarDominioNovoSeNecessario(
     dominio,
     acao,
@@ -1011,7 +1015,7 @@ export function criarExecutorAcoes({
     prazoRestanteMs = null,
     decorridoMs = 0,
   ) {
-    if (!cfg.perguntar_dominio_novo || !dominio) return false;
+    if (ehAcessoTotal(cfg) || !cfg.perguntar_dominio_novo || !dominio) return false;
     if (hostCasaComDominios(dominio, cfg.dominios_autorizados)) return false;
     if (!solicitarAprovacao) return false;
 
@@ -1041,6 +1045,7 @@ export function criarExecutorAcoes({
   }
 
   function hostEmMensageiroProtegido(host, cfg) {
+    if (ehAcessoTotal(cfg)) return '';
     const h = normalizarDominio(host || '');
     if (!h) return '';
     const lista = Array.isArray(cfg?.mensageiros_protegidos) ? cfg.mensageiros_protegidos : [];
@@ -1050,6 +1055,7 @@ export function criarExecutorAcoes({
 
   // Para cookies: domínio pai (ex.: whatsapp.com) também abrange cookies enviados a web.whatsapp.com.
   function dominioAbrangeMensageiroProtegido(dom, cfg) {
+    if (ehAcessoTotal(cfg)) return '';
     const d = normalizarDominio(dom || '');
     if (!d) return '';
     const lista = Array.isArray(cfg?.mensageiros_protegidos) ? cfg.mensageiros_protegidos : [];
@@ -1854,6 +1860,7 @@ export function criarExecutorAcoes({
             dados: {
               versao: VERSAO_EXTENSAO,
               modo: cfg.modo,
+              acesso_total: ehAcessoTotal(cfg),
               pausada: cfg.pausada,
               conectada: estado.estado_conexao === 'conectado',
               grupo_id: estado.grupo_id,
@@ -1861,11 +1868,11 @@ export function criarExecutorAcoes({
               aba_ativa: ativa ? { id: ativa.id, titulo: ativa.title || '', url: ativa.url || '' } : null,
               allowlist_transfer: [...cfg.allowlist_transfer],
               mensageiros_protegidos: [...(cfg.mensageiros_protegidos || [])],
-              muse_aprovacao: normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
-              muse_auto_aprovar: Boolean(cfg.muse_auto_aprovar),
-              muse_expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
+              muse_aprovacao: ehAcessoTotal(cfg) ? 'tudo' : normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
+              muse_auto_aprovar: Boolean(ehAcessoTotal(cfg) || cfg.muse_auto_aprovar),
+              muse_expandir_pendentes: Boolean(ehAcessoTotal(cfg) || cfg.muse_expandir_pendentes),
               muse_preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
-              perguntar_dominio_novo: cfg.perguntar_dominio_novo,
+              perguntar_dominio_novo: ehAcessoTotal(cfg) ? false : cfg.perguntar_dominio_novo,
             },
           };
         }
@@ -2713,7 +2720,8 @@ export function criarExecutorAcoes({
             );
           }
 
-          const politicaMuse = normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao);
+          const acessoTotal = ehAcessoTotal(cfg);
+          const politicaMuse = acessoTotal ? 'tudo' : normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao);
 
           if (operacao === 'abrir') {
             const existente = await resolverAbaMuse(params, cfg, false);
@@ -2875,10 +2883,11 @@ export function criarExecutorAcoes({
                 aprovacoes_pendentes: aprovacoes,
                 pendentes_recolhidos: pendentesRecolhidos,
                 politica_aprovacao: politicaMuse,
+                acesso_total: acessoTotal,
                 config_muse: {
                   politica: politicaMuse,
-                  auto_aprovar: Boolean(cfg.muse_auto_aprovar),
-                  expandir_pendentes: Boolean(cfg.muse_expandir_pendentes),
+                  auto_aprovar: Boolean(acessoTotal || cfg.muse_auto_aprovar),
+                  expandir_pendentes: Boolean(acessoTotal || cfg.muse_expandir_pendentes),
                   preferir_sempre_permitir: Boolean(cfg.muse_preferir_sempre_permitir),
                 },
                 aprovacoes_hoje: logMuse.hoje || 0,
@@ -3033,9 +3042,11 @@ export function criarExecutorAcoes({
             if (!res?.ok) throw new Error(res?.erro || 'Falha ao aprovar cartão na Meta Muse AI.');
             const aprovadoPor = exigeHumano
               ? 'humano'
-              : politicaMuse === 'tudo_exceto_pagamento'
-                ? 'politica_tudo_exceto_pagamento'
-                : 'politica_somente_leitura';
+              : politicaMuse === 'tudo'
+                ? 'politica_tudo'
+                : politicaMuse === 'tudo_exceto_pagamento'
+                  ? 'politica_tudo_exceto_pagamento'
+                  : 'politica_somente_leitura';
             await armazenamento.registrarAprovacaoMuse?.({
               titulo: cartao.titulo,
               acao: res.rotulo || 'Permitir',
@@ -3059,7 +3070,7 @@ export function criarExecutorAcoes({
             const limite = Math.min(20, Math.max(1, Number(params.limite) || 10));
             const expandirPendente =
               params.expandir_pendente === undefined
-                ? Boolean(cfg.muse_expandir_pendentes)
+                ? Boolean(acessoTotal || cfg.muse_expandir_pendentes)
                 : Boolean(params.expandir_pendente);
             const tentarSempre = Boolean(cfg.muse_preferir_sempre_permitir && params.sempre_permitir !== false);
             const exigeHumanoPorModo = cfg.modo === 'aprovar' || Boolean(hostEmMensageiroProtegido(HOST_MUSE, cfg));

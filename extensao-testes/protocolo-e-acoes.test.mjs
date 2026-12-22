@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.5.0');
+  assert.equal(rEstado.dados.versao, '0.5.1');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2713,4 +2713,129 @@ test('v0.5.0: pilha de citações (elemento + seleção + link + print), envio d
   st = await ctrl.armazenamento.lerEstadoSessao();
   assert.ok(st.citacao_selecionando && st.citacao_selecionando.tab_id === 1, JSON.stringify(st.citacao_selecionando));
   assert.equal(st.aba_painel_preferida, 'caixa');
+});
+
+test('v0.5.1: modo acesso_total libera domínios novos, mensageiros, pendências abertas e sincroniza config_servidor via poll', async (t) => {
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const chromeApi = criarMockChrome({
+    abasIniciais: [
+      { id: 10, url: 'https://web.whatsapp.com/', title: 'WhatsApp', active: true, windowId: 1, groupId: -1 },
+      { id: 11, url: 'https://banco.exemplo.com/conta', title: 'Banco', active: false, windowId: 1, groupId: -1 },
+    ],
+  });
+
+  let configServidorAtual = {
+    modo: 'acesso_total',
+    perguntar_dominio_novo: false,
+    allowlist_transfer: ['arquivos.exemplo.org'],
+    atualizado_em: 1_800_000_000_001,
+  };
+  const fetchComSync = (url, init = {}) => {
+    if (String(url).endsWith('/poll')) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            comandos: [],
+            substituido: false,
+            versao_disponivel: '0.5.1',
+            atualizar: false,
+            config_servidor: configServidorAtual,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    }
+    return fetch(url, init);
+  };
+
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    fetchImpl: fetchComSync,
+    resolverDns: async () => ['93.184.216.34'],
+    autoPoll: false,
+    timeoutAprovacaoMs: 3_000,
+  });
+  t.after(() => ctrl.interromperPoll());
+
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Acesso Total' });
+
+  // 1) Primeiro poll recebe config_servidor do portal e aplica acesso_total automaticamente
+  await ctrl.passoPoll(200);
+  let cfg = await ctrl.armazenamento.lerConfig();
+  assert.equal(cfg.modo, 'acesso_total');
+  assert.equal(cfg.perguntar_dominio_novo, false);
+  assert.deepEqual(cfg.allowlist_transfer, ['arquivos.exemplo.org']);
+
+  // 2) Mesmo que perguntar_dominio_novo volte a true e mensageiros_protegidos esteja populado,
+  //    modo acesso_total não pausa domínio novo nem mensageiro protegido (inclusive avaliar)
+  await ctrl.atualizarConfig({
+    modo: 'acesso_total',
+    perguntar_dominio_novo: true,
+    mensageiros_protegidos: ['web.whatsapp.com'],
+    dominios_bloqueados: ['banco.exemplo.com'],
+  });
+  const rAbrir = await ctrl.executor.executarComando({
+    id: 501,
+    acao: 'abrir',
+    parametros: { url: 'https://supabase.com/dashboard' },
+  });
+  assert.equal(rAbrir.ok, true, JSON.stringify(rAbrir));
+
+  const rAvaliarZap = await ctrl.executor.executarComando({
+    id: 502,
+    acao: 'avaliar',
+    parametros: { tabId: 10, codigo: 'document.title' },
+  });
+  assert.equal(rAvaliarZap.ok, true, JSON.stringify(rAvaliarZap));
+
+  const rEstado = await ctrl.executor.executarComando({ id: 503, acao: 'estado', parametros: {} });
+  assert.equal(rEstado.ok, true);
+  assert.equal(rEstado.dados.acesso_total, true);
+  assert.equal(rEstado.dados.perguntar_dominio_novo, false);
+  assert.equal(rEstado.dados.muse_aprovacao, 'tudo');
+
+  // 3) Domínios bloqueados explícitos seguem protegidos mesmo em acesso_total
+  const rBloq = await ctrl.executor.executarComando({
+    id: 504,
+    acao: 'ler',
+    parametros: { tabId: 11 },
+  });
+  assert.equal(rBloq.ok, false);
+  assert.match(rBloq.erro, /bloqueado/i);
+
+  // 4) Escolha local no Side Panel NÃO é sobrescrita quando o servidor repete a mesma config_servidor
+  await ctrl.atualizarConfig({ modo: 'todas', perguntar_dominio_novo: true });
+  await ctrl.passoPoll(200);
+  cfg = await ctrl.armazenamento.lerConfig();
+  assert.equal(cfg.modo, 'todas');
+  assert.equal(cfg.perguntar_dominio_novo, true);
+
+  // 5) Pendência aberta de domínio novo é liberada imediatamente quando a pessoa ativa acesso_total
+  const promAbrirPendente = ctrl.executor.executarComando({
+    id: 505,
+    acao: 'abrir',
+    parametros: { url: 'https://natura.com.br/cupons' },
+  });
+  for (let i = 0; i < 40; i++) {
+    const stSess = await ctrl.armazenamento.lerEstadoSessao();
+    if (stSess.aprovacoes_pendentes.length > 0) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const stAntes = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(stAntes.aprovacoes_pendentes.length, 1);
+
+  // Novo PATCH no servidor muda atualizado_em e libera a pendência imediatamente no poll
+  configServidorAtual = {
+    modo: 'acesso_total',
+    perguntar_dominio_novo: false,
+    allowlist_transfer: ['arquivos.exemplo.org'],
+    atualizado_em: 1_800_000_000_002,
+  };
+  await ctrl.passoPoll(200);
+  const rLiberado = await promAbrirPendente;
+  assert.equal(rLiberado.ok, true, JSON.stringify(rLiberado));
+  const stDepois = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(stDepois.aprovacoes_pendentes.length, 0);
 });

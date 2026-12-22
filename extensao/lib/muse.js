@@ -15,6 +15,7 @@ export const POLITICAS_APROVACAO_MUSE = Object.freeze([
   'perguntar',
   'somente_leitura',
   'tudo_exceto_pagamento',
+  'tudo',
 ]);
 
 export const OPERACOES_MUSE = Object.freeze([
@@ -135,6 +136,13 @@ export function classificarCartaoAprovacaoMuse(textoCru, opts = {}) {
 /** Decide se um cartão classificado pode prosseguir direto, pede aprovação humana ou é bloqueado. */
 export function decidirAprovacaoMuse(classificacao, politicaCru) {
   const politica = normalizarPoliticaAprovacaoMuse(politicaCru);
+  if (politica === 'tudo') {
+    return {
+      permitido: true,
+      requerHumano: false,
+      motivo: 'Cartão liberado pela política de acesso total na Meta Muse AI.',
+    };
+  }
   if (classificacao === 'bloqueado_pagamento') {
     return {
       permitido: false,

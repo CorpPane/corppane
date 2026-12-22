@@ -597,10 +597,10 @@ button, input, select, textarea {
   box-shadow: var(--sombra-cartao);
 }
 
-/* Controle segmentado para os 3 modos (Todas / Grupo / Aprovar) */
+/* Controle segmentado para os 4 modos (Acesso total / Todas / Grupo / Aprovar) */
 .segmentado {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   border-radius: var(--raio-1);

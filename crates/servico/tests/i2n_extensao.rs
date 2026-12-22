@@ -733,7 +733,7 @@ async fn i2n_patch_sessao_estado_allowlist_e_alheia_404() {
         Some(r#"{"modo":"so_leitura"}"#),
     )
     .await;
-    // Z10: modo fora de `todas|grupo|aprovar` é `400` (o válido vai por `mudar_modo_sessao`).
+    // Z10: modo fora de `acesso_total|todas|grupo|aprovar` é `400` (o válido vai por `mudar_modo_sessao`).
     assert_eq!(r.status, 400);
     let r = pedir(
         amb.porta,
@@ -744,6 +744,33 @@ async fn i2n_patch_sessao_estado_allowlist_e_alheia_404() {
     )
     .await;
     assert_eq!(r.status, 400);
+}
+
+#[tokio::test]
+async fn i2n_modo_acesso_total_sincroniza_no_poll() {
+    let amb = subir().await;
+    let (sid, token) = parear_extensao(&amb, TOK_BOB, "k-at-parear", "Bob").await;
+    let r = pedir(
+        amb.porta,
+        "PATCH",
+        &format!("{EXT}/sessoes/{sid}"),
+        &mutacao(TOK_BOB, "k-at-modo"),
+        Some(r#"{"modo":"acesso_total","perguntar_dominio_novo":false}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    assert_eq!(r.json()["sessao"]["modo"], "acesso_total");
+    assert_eq!(r.json()["sessao"]["perguntar_dominio_novo"], false);
+
+    let r_poll = poll_curto(&amb, &token).await;
+    assert_eq!(r_poll.status, 200, "{}", corpo_txt(&r_poll));
+    let cfg = &r_poll.json()["config_servidor"];
+    assert_eq!(cfg["modo"], "acesso_total");
+    assert_eq!(cfg["perguntar_dominio_novo"], false);
+    assert!(
+        cfg["atualizado_em"].as_i64().unwrap_or(0) > 0,
+        "atualizado_em deve refletir o PATCH: {cfg}"
+    );
 }
 
 #[tokio::test]

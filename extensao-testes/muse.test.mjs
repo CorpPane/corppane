@@ -94,6 +94,13 @@ test('funções puras muse.js: origem estrita, classificação de cartões, pol�
   assert.equal(decidirAprovacaoMuse('escrita', 'tudo_exceto_pagamento').permitido, true);
   assert.equal(decidirAprovacaoMuse('escrita', 'tudo_exceto_pagamento').requerHumano, false);
   assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'tudo_exceto_pagamento').permitido, false);
+  // Política opt-in "tudo" (acesso total): libera tudo sem pausar chats
+  assert.equal(decidirAprovacaoMuse('leitura', 'tudo').permitido, true);
+  assert.equal(decidirAprovacaoMuse('leitura', 'tudo').requerHumano, false);
+  assert.equal(decidirAprovacaoMuse('escrita', 'tudo').permitido, true);
+  assert.equal(decidirAprovacaoMuse('escrita', 'tudo').requerHumano, false);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'tudo').permitido, true);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pagamento', 'tudo').requerHumano, false);
 
   // Parser de cota (JSON e Next.js RSC)
   const rsc = [
@@ -398,6 +405,29 @@ test('controlador + executor muse: segurança, políticas de aprovação, pagame
   });
   assert.equal(rPagOptIn.ok, false);
   assert.match(rPagOptIn.erro, /bloqueado/i);
+
+  // 5c) Modo "acesso_total": libera inclusive cartões classificados como bloqueado_pagamento sem pedir humano
+  await ctrl.atualizarConfig({ modo: 'acesso_total', muse_aprovacao: 'somente_leitura' });
+  const rEstadoTotal = await ctrl.executor.executarComando({
+    id: 63,
+    acao: 'muse',
+    parametros: { operacao: 'estado' },
+  });
+  assert.equal(rEstadoTotal.ok, true);
+  assert.equal(rEstadoTotal.dados.acesso_total, true);
+  assert.equal(rEstadoTotal.dados.politica_aprovacao, 'tudo');
+  assert.equal(rEstadoTotal.dados.config_muse.auto_aprovar, true);
+  assert.equal(rEstadoTotal.dados.config_muse.expandir_pendentes, true);
+
+  const rPagAcessoTotal = await ctrl.executor.executarComando({
+    id: 64,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar', indice: 0 },
+  });
+  assert.equal(rPagAcessoTotal.ok, true);
+  assert.equal(rPagAcessoTotal.dados.aprovado_por, 'politica_tudo');
+  // Restaura modo padrão para os testes seguintes
+  await ctrl.atualizarConfig({ modo: 'todas', muse_aprovacao: 'tudo_exceto_pagamento' });
 
   // 6) Domínio bloqueado impede qualquer operação muse
   await ctrl.atualizarConfig({ dominios_bloqueados: ['muse.ai'] });
