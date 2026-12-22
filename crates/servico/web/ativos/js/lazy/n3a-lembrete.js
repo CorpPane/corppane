@@ -24,6 +24,7 @@ import { inserirAntes } from './n3a-compositor.js';
 import { atualizarTopoConversa } from './n3a-topo-conversa.js';
 import { atualizarBadgeEquipeEsperando, folhaFilhaAberta } from './n3a-conversa-folha.js';
 import { marcarLeitura } from './n3a-leituras.js';
+import { listaNoLugar, ligarLugarNaTela } from './lugar-na-tela.js';
 
 export const PRESSAO_LONGA_MS = 500;
 export const PRESSAO_MOVIMENTO_MAX_PX = 10;
@@ -929,6 +930,7 @@ function envolverVistaConversas() {
 
   VistaConversas.prototype.render = function renderEnriquecido() {
     instanciasConversas.add(this);
+    listaNoLugar(this.lista); // #105383: cartão que fica não sai da página (o foco nele fica)
     renderOrig.call(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
     const ehAtiva = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
@@ -1005,6 +1007,7 @@ function envolverVistaCaixa() {
 
   VistaCaixa.prototype.renderLista = function renderListaEnriquecida() {
     instanciasCaixa.add(this);
+    listaNoLugar(this.lista); // #105383: idem na Caixa (e a rolagem não pula um cartão)
     renderListaOrig.call(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
     const ehAberto = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
@@ -1243,6 +1246,7 @@ export function ligarCasca() {
   envolverSidebar();
   envolverConversaESse();
   ligarGestoMobile();
+  ligarLugarNaTela();
 
   const limparNaoLidaServidor = (sid) => {
     if (!sid) return;

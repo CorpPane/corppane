@@ -3318,6 +3318,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "5568bd1970976688df52fe7a289d23042a5cef4e9a307697395e5466273d8d2a",
     ),
     (
+        "ativos/js/lazy/lugar-na-tela.js",
+        "8c73d1f9e6830e9c0b8d0ddf12497f6b51a4a6347cb7dfe1242aebacb3e8ad41",
+    ),
+    (
         "ativos/js/lazy/markdown-doc.js",
         "f80cc4d70676dd5d65290d3cc2de15f7daf203661cff6a3f0b095cd3a88fc025",
     ),
@@ -3335,7 +3339,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-caixa.js",
-        "e87eec2e625e3479797ff61dcd6f7ab643185b26c61f14633f53a4b0e0214f2d",
+        "d1fefe83860df7b30a67bf5e9c8930844b9846dbd3f00bf8490f16e2f890d84c",
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
@@ -3383,7 +3387,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "d6e393a7f2371aa633395b9130910ceaced294501084505b9bb04d3db7767bd9",
+        "8350dd36d903cab7b6c2cb173c7e91f1839bed566fe6bd036fab7479b2be62a2",
     ),
     (
         "ativos/js/lazy/n3a-mascara-segredo.js",
@@ -3399,7 +3403,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "dd77a9f3a8cae60ccd9efd246d8f804e032b82edf0bca36751ca1435f3b48e89",
+        "367fe3b8311c6070b397f0be3c2e05143d888128d68589e32e66cec409b71186",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",

@@ -26,6 +26,7 @@ import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
 import { garantirCssTopo } from './n3a-topo-conversa.js';
+import { listaNoLugar, desenharNoLugar, lugarNaTela, voltarAoLugar } from './lugar-na-tela.js';
 import {
   resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
   criarSeloAgenteIdent, criarFaixaColaboradores,
@@ -711,8 +712,11 @@ export function ligar(v) {
     return definirOrig(id);
   };
   pararLista(v);
+  // #105383: a lista troca no lugar, e o corpo também (a base o esvazia e refaz a cada desenho)
+  listaNoLugar(v.lista);
   const renderOrig = v.render.bind(v);
   v.render = () => {
+    const lugar = lugarNaTela(v.raiz, v.corpo);
     const doc = typeof document !== 'undefined' ? document : null;
     const focoAntes = doc && doc.activeElement && v.corpo && typeof v.corpo.contains === 'function' && v.corpo.contains(doc.activeElement)
       ? doc.activeElement
@@ -726,7 +730,7 @@ export function ligar(v) {
       renderOrig();
       v.subvista = sub;
       limpar(v.corpo);
-    } else renderOrig();
+    } else desenharNoLugar(v.corpo, renderOrig);
     depoisDoRender(v);
     if (focoAntes && focoAntes.isConnected && doc && doc.activeElement !== focoAntes && typeof focoAntes.focus === 'function') {
       focoAntes.focus({ preventScroll: true });
@@ -735,6 +739,7 @@ export function ligar(v) {
       }
     }
     guardarTela(v);
+    voltarAoLugar(lugar);
   };
   ouvir('n3a-porti', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
