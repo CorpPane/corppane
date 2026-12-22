@@ -2435,22 +2435,28 @@ async fn rotear_um_pendente(
         funcs_prompt,
         startups_jev,
     } = diretorio;
-    // Carrega candidatas respeitando `eu.considerar_abertas` e a área do item.
+    // Carrega candidatas respeitando `eu.considerar_abertas` e a área do item,
+    // ignorando conversas cuja sessão no motor já está `fechada` ou `erro`
+    // (evita rotear novo pedido/rotina para sessão encerrada e falhar na entrega).
     let sql_cand = if pes.considerar_abertas {
-        "SELECT id, titulo, area, funcionario_id, contexto_tokens, inicio, resumo, \
-                        ultima_resposta, situacao, orquestrada, estado, ultima_atividade, criado_em \
-                   FROM conversas \
-                  WHERE email = ?1 AND estado != 'arquivada' \
-                    AND (area_trabalho = ?2 OR (area_trabalho = '' AND ?2 = ?3)) \
-                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC \
+        "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
+                        c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
+                   FROM conversas c \
+                   LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' \
+                    AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
+                    AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
+                  ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
                   LIMIT 40"
     } else {
-        "SELECT id, titulo, area, funcionario_id, contexto_tokens, inicio, resumo, \
-                        ultima_resposta, situacao, orquestrada, estado, ultima_atividade, criado_em \
-                   FROM conversas \
-                  WHERE email = ?1 AND estado != 'arquivada' AND orquestrada = 1 \
-                    AND (area_trabalho = ?2 OR (area_trabalho = '' AND ?2 = ?3)) \
-                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC \
+        "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
+                        c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
+                   FROM conversas c \
+                   LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.orquestrada = 1 \
+                    AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
+                    AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
+                  ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
                   LIMIT 40"
     };
     let cand_rows = match sqlx::query(sql_cand)

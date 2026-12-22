@@ -360,16 +360,22 @@ async fn p1_mcp_acoes_nao_ligadas_recusam_e_agendar_executa() {
         );
     }
 
-    // 3. `orq_fiscal_subidas`: diagnosticar ligado; cobrar/propor_acao recusam explícito.
-    let r_fisc_diag = chamar_mcp(
-        &amb,
-        TOK_MCP_ANA,
-        "orq_fiscal_subidas",
-        json!({"acao": "diagnosticar"}),
-    )
-    .await;
-    assert_eq!(r_fisc_diag.status, 200);
-    assert!(!r_fisc_diag.erro_mcp(), "{}", r_fisc_diag.texto());
+    // 3. `orq_fiscal_subidas`: diagnosticar, provar_git, cobrar e propor_acao chegam ao domínio.
+    for acao in ["diagnosticar", "provar_git"] {
+        let r_fisc = chamar_mcp(
+            &amb,
+            TOK_MCP_ANA,
+            "orq_fiscal_subidas",
+            json!({"acao": acao}),
+        )
+        .await;
+        assert_eq!(r_fisc.status, 200);
+        assert!(
+            !r_fisc.erro_mcp(),
+            "fiscal_subidas/{acao} falhou: {}",
+            r_fisc.texto()
+        );
+    }
 
     for acao in ["cobrar", "propor_acao"] {
         let r = chamar_mcp(
@@ -382,12 +388,13 @@ async fn p1_mcp_acoes_nao_ligadas_recusam_e_agendar_executa() {
         assert_eq!(r.status, 200);
         assert!(
             r.erro_mcp(),
-            "fiscal_subidas/{acao} deveria falhar: {}",
+            "fiscal_subidas/{acao} sem args completos/permissão deveria recusar no domínio: {}",
             r.texto()
         );
         assert!(
-            r.saida_mcp().contains("nada foi feito"),
-            "fiscal_subidas/{acao}: {}",
+            !r.saida_mcp().contains("ferramenta.nao_implementada")
+                && !r.saida_mcp().contains("nada foi feito"),
+            "fiscal_subidas/{acao} não deve mais recusar como não-implementada: {}",
             r.saida_mcp()
         );
     }

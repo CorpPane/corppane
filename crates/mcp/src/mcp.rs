@@ -1439,17 +1439,40 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "fiscal_subidas",
-            "Fiscaliza entregas abertas: diagnosticar raio-X, cobrar paradas ou propor ação estruturada.",
+            "Fiscaliza entregas abertas: diagnosticar raio-X, provar_git (git read-only), cobrar paradas ou propor_acao estruturada.",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["diagnosticar", "cobrar", "propor_acao"] },
+                    "acao": { "type": "string", "enum": ["diagnosticar", "provar_git", "cobrar", "propor_acao"] },
                     "produto": { "type": "string", "maxLength": 60 },
                     "entrega": { "type": "integer" },
                     "lote": { "type": "integer" },
                     "conversa": { "type": "integer" },
                     "motivo": { "type": "string", "maxLength": 300 },
-                    "mensagem": { "type": "string", "maxLength": 1000 }
+                    "mensagem": { "type": "string", "maxLength": 4000 },
+                    "pergunta": { "type": "string", "maxLength": 1500 },
+                    "titulo": { "type": "string", "maxLength": 160 },
+                    "contexto": { "type": "string", "maxLength": 4000 },
+                    "acoes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "acao": { "type": "string", "enum": ["voltar", "voltar_e_subir_lote", "retirar", "no_ar"] },
+                                "entregas": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 8,
+                                    "items": { "type": "integer" }
+                                },
+                                "parar_conversa": { "type": "boolean" }
+                            },
+                            "required": ["acao", "entregas"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["acao"],
                 "additionalProperties": false
@@ -3933,7 +3956,7 @@ impl ServidorMcp {
                 validar_acao_enum(
                     args_obj,
                     "fiscal_subidas",
-                    &["diagnosticar", "cobrar", "propor_acao"],
+                    &["diagnosticar", "provar_git", "cobrar", "propor_acao"],
                 )?;
             }
             "memoria" => {
@@ -4101,7 +4124,7 @@ pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<Escop
             _ => Some(EscopoMcpExterno::Agenda),
         },
         "fiscal_subidas" => match acao {
-            "" | "diagnosticar" => Some(EscopoMcpExterno::Leitura),
+            "" | "diagnosticar" | "provar_git" => Some(EscopoMcpExterno::Leitura),
             _ => Some(EscopoMcpExterno::Entregas),
         },
         "ideias" => match acao {
@@ -4130,7 +4153,7 @@ pub fn ferramenta_requer_conversa_externo(nome_canonico: &str, args: &Value) -> 
         .unwrap_or("");
     match nome_canonico {
         "regras" | "equipe" | "servidores_listar" | "servidor_sondar" => false,
-        "fiscal_subidas" => !matches!(acao, "" | "diagnosticar"),
+        "fiscal_subidas" => !matches!(acao, "" | "diagnosticar" | "provar_git"),
         _ => true,
     }
 }

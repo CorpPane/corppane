@@ -59,7 +59,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.rotinas.listar(filtro?: string): Promise<string>\n",
     "orq.rotinas.historico(slug: string): Promise<string>\n",
     "orq.rotinas.pausar(slug: string) | orq.rotinas.ligar(slug: string) | orq.rotinas.disparar(slug: string) | orq.rotinas.gatilho(args) | orq.rotinas.modelo(args) | orq.rotinas.agenda(args) | orq.rotinas.propor(args)\n",
-    "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string })\n",
+    "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.provarGit(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string }) | orq.fiscal.proporAcao(args: { pergunta: string; titulo?: string; contexto?: string; acoes: Array<{ acao: \"voltar\"|\"voltar_e_subir_lote\"|\"retirar\"|\"no_ar\"; entregas: number[]; parar_conversa?: boolean }> })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
     "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string>\n",
     "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
@@ -240,7 +240,11 @@ globalThis.orq = Object.freeze({{
   }}),
   fiscal: Object.freeze({{
     diagnosticar: (p) => __pedir('fiscal', 'diagnosticar', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
+    provarGit: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
+    provar_git: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
     cobrar: (args) => __pedir('fiscal', 'cobrar', args ?? {{}}),
+    proporAcao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
+    propor_acao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
   }}),
   computador: (args = {{ acao: 'estado' }}) => __pedir('computador', 'acao', typeof args === 'string' ? {{ acao: args }} : (args ?? {{}})),
   chrome: Object.freeze(Object.assign(
@@ -1217,8 +1221,8 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "fiscal" => {
-                if metodo == "cobrar" {
-                    self.exigir_sem_contaminacao("orq.fiscal.cobrar")?;
+                if matches!(metodo, "cobrar" | "propor_acao") {
+                    self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
                 }
             }
             "computador" => {
@@ -1895,8 +1899,8 @@ impl PonteCodeMode {
         mut args: Map<String, Value>,
     ) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo de fiscalização de subidas indisponível.")?;
-        if metodo == "cobrar" {
-            self.exigir_sem_contaminacao("orq.fiscal.cobrar")?;
+        if matches!(metodo, "cobrar" | "propor_acao") {
+            self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
         }
         args.insert("acao".to_owned(), Value::String(metodo.to_owned()));
         let val = desp

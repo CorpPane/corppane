@@ -47,7 +47,7 @@ use nucleo_equipe::benchmarks::OpcoesAgentes;
 use nucleo_equipe::c3::repositorio::RepositorioC3;
 use nucleo_equipe::empresa::ServicoEquipe;
 use nucleo_equipe::memorias::{EntradaSalvarMemoria, FiltroBuscaMemoria, ServicoMemorias};
-use nucleo_equipe::trocas::DespachanteConversas;
+use nucleo_equipe::trocas::{DespachanteConversas, PedidoEnviarConversa};
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::cofre::Cofre;
 use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
@@ -102,9 +102,17 @@ use nucleo_regras::regras::{
 };
 use nucleo_subir::c4::ciclo_vida_e_ponte::{ContextoTelaApp, contexto_tela_ativo};
 use nucleo_subir::c4::repositorio::RepositorioC4;
-use nucleo_subir::fiscal_subidas::{HostFiscalSubidas, ServicoFiscalSubidas};
+use nucleo_subir::fiscal_git::{
+    CandidataGit, MAX_CANDIDATAS_GIT, ORCAMENTO_GIT_MS, OpcoesInspecaoGit, RunnerGit, SaidaGit,
+    inspecionar_git_repo, resolver_pasta_repo, resumir_relatorio_git,
+};
+use nucleo_subir::fiscal_subidas::{
+    EntradaCobrarFiscal, EntradaProporAcao, ErroRuntimeConversa, EstadoConversaRuntime,
+    HostFiscalSubidas, PedidoCobrancaFiscal, ServicoFiscalSubidas, UltimoTurnoRuntime,
+};
 use nucleo_subir::release::{
-    EntradaDeclararEntrega, EntradaSubidaChat, HostReleaseNulo, ServicoSubida,
+    EntradaDeclararEntrega, EntradaSubidaChat, FutSubir, HostReleaseNulo, ServicoSubida,
+    ViaSubida, validar_produto,
 };
 use nucleo_subir::risco::{
     EntradaRevisarChat, HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao,
@@ -1566,7 +1574,17 @@ impl NucleoDominio {
         ));
         let fiscal = Arc::new(ServicoFiscalSubidas::novo(
             Arc::clone(&subida),
-            Arc::new(HostFiscalReal),
+            Arc::new(HostFiscalReal {
+                desp: cfg.despachante_equipe.clone(),
+                motor: cfg.motor_subchat.clone(),
+                nucleo: pool_nucleo.clone(),
+                c6: Arc::clone(&c6),
+                areas: Arc::clone(&areas_srv),
+                fonte: fonte_regras.clone(),
+                roteador_vivo: Arc::clone(&roteador_loop_vivo),
+                cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
+                cutucar_entrega: Arc::clone(&cutucar_entrega_tx),
+            }),
         ));
 
         let uploads_chrome = cfg.pasta_dados.join("chrome-uploads");
@@ -1636,6 +1654,8 @@ impl NucleoDominio {
             situacao: Arc::clone(&situacao),
             conversa: ferramentas_conversa,
             vinculo_srv: Arc::clone(&vinculo_servidores),
+            areas: cfg.areas.clone(),
+            area_casa: cfg.area_casa.clone(),
         });
         let porta_generica_mcp: Arc<dyn PortaFerramentaMcp> = porta_real_mcp.clone();
         // Modo direto (migração 086): o `tools/list` da conversa ganha `c_<slug>_<ferramenta>`.
@@ -3225,6 +3245,8 @@ struct PortaFerramentaMcpReal {
     conversa: Arc<crate::nucleo::conversa_agentes::FerramentasConversa>,
     ///  item 5: a casca (sessões) para conferir a dona da sessão no `orq_wiki escrever`.
     vinculo_srv: crate::servidores_rotas::VinculoSrv,
+    areas: Vec<AreaDefinicao>,
+    area_casa: String,
 }
 
 impl PortaFerramentaMcp for PortaFerramentaMcpReal {
@@ -3708,36 +3730,31 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("diagnosticar");
+                    let area_filtro: Option<String> = if let Some(ref ext) = ctx.externo {
+                        if ext.area_id.trim().is_empty() {
+                            return Err(Recusa::proibido(
+                                "Token externo sem área autorizada para operar o fiscal de subidas.",
+                            ));
+                        }
+                        Some(ext.area_id.clone())
+                    } else if ctx.conversa_id > 0 {
+                        match chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?
+                        {
+                            ChamadorArea::Conversa { area_id, .. }
+                                if !area_id.trim().is_empty() =>
+                            {
+                                Some(area_id)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        return Err(Recusa::proibido(
+                            "Conversa ou área obrigatória para operar o fiscal de subidas.",
+                        ));
+                    };
                     match acao {
                         "diagnosticar" => {
                             let produto = args.get("produto").and_then(Value::as_str);
-                            let area_filtro: Option<String> = if let Some(ref ext) = ctx.externo {
-                                if ext.area_id.trim().is_empty() {
-                                    return Err(Recusa::proibido(
-                                        "Token externo sem área autorizada para diagnosticar subidas.",
-                                    ));
-                                }
-                                Some(ext.area_id.clone())
-                            } else if ctx.conversa_id > 0 {
-                                match chamador_da_conversa(
-                                    &self.nucleo,
-                                    ctx.conversa_id,
-                                    email_norm,
-                                )
-                                .await?
-                                {
-                                    ChamadorArea::Conversa { area_id, .. }
-                                        if !area_id.trim().is_empty() =>
-                                    {
-                                        Some(area_id)
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                return Err(Recusa::proibido(
-                                    "Conversa ou área obrigatória para diagnosticar subidas.",
-                                ));
-                            };
                             let diag = self
                                 .fiscal
                                 .diagnosticar_subidas_na_area(
@@ -3749,7 +3766,59 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .await?;
                             Ok(serde_json::to_string(&diag).unwrap_or_else(|_| "{}".to_owned()))
                         }
-                        outra => Err(ferramenta_nao_ligada(&format!("fiscal_subidas/{outra}"))),
+                        "provar_git" => {
+                            let produto = args.get("produto").and_then(Value::as_str);
+                            let entrega_filtro = args.get("entrega").and_then(Value::as_i64);
+                            let area_id_alvo = area_filtro
+                                .as_deref()
+                                .filter(|a| !a.trim().is_empty())
+                                .unwrap_or(self.area_casa.as_str());
+                            let area_raiz = self
+                                .areas
+                                .iter()
+                                .find(|a| a.id == area_id_alvo)
+                                .or_else(|| self.areas.first())
+                                .map(|a| PathBuf::from(&a.caminho))
+                                .unwrap_or_else(|| PathBuf::from("/srv/ratoeira/areas/trabalho"));
+                            let res = provar_git_fiscal(
+                                &self.nucleo,
+                                email_norm,
+                                produto,
+                                entrega_filtro,
+                                area_filtro.as_deref(),
+                                &self.area_casa,
+                                area_raiz,
+                            )
+                            .await?;
+                            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        "cobrar" => {
+                            let ent: EntradaCobrarFiscal = serde_json::from_value(args)
+                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                            let res = self.fiscal.cobrar(&pessoa, &ent, t).await?;
+                            if let Some(cid) = res.conversa_id {
+                                self.situacao.emitir_da_conversa(cid).await;
+                            }
+                            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        "propor_acao" => {
+                            if ctx.externo.is_some() || ctx.conversa_id <= 0 {
+                                return Err(Recusa::proibido(
+                                    "A ação \"propor_acao\" exige a conversa do funcionário @fiscal-subidas.",
+                                ));
+                            }
+                            let ent: EntradaProporAcao = serde_json::from_value(args)
+                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                            let res = self
+                                .fiscal
+                                .propor_acao(&pessoa, ctx.conversa_id, &ent, t)
+                                .await?;
+                            self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                        }
+                        outra => Err(Recusa::entrada_invalida(format!(
+                            "Ação desconhecida em fiscal_subidas: \"{outra}\" (use diagnosticar, provar_git, cobrar ou propor_acao)."
+                        ))),
                     }
                 }
                 "entregar" => {
@@ -4534,8 +4603,519 @@ impl HostRevisaoRisco for HostRiscoReal {
     }
 }
 
-struct HostFiscalReal;
-impl HostFiscalSubidas for HostFiscalReal {}
+struct HostFiscalReal {
+    desp: Option<Arc<dyn DespachanteConversas>>,
+    motor: Option<Arc<dyn PortaMotorSubchat>>,
+    nucleo: SqlitePool,
+    c6: Arc<RepositorioC6>,
+    areas: Arc<crate::areas::ServicoAreas>,
+    fonte: FonteRegras,
+    roteador_vivo: Arc<AtomicBool>,
+    cutucar_caixa: Arc<tokio::sync::Notify>,
+    cutucar_entrega: Arc<tokio::sync::Notify>,
+}
+
+impl HostFiscalSubidas for HostFiscalReal {
+    fn api_disponivel(&self) -> bool {
+        self.desp.as_ref().is_some_and(|d| d.disponivel())
+    }
+
+    fn enviar_cobranca<'a>(&'a self, req: PedidoCobrancaFiscal) -> FutSubir<'a, ()> {
+        Box::pin(async move {
+            let Some(ref desp) = self.desp else {
+                return Err(Recusa::nova(503, "API de conversas indisponível."));
+            };
+            let conversa_id: i64 = sqlx::query_scalar(
+                "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&req.para)
+            .bind(&req.sessao)
+            .fetch_optional(&self.nucleo)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+            desp.enviar_conversa(PedidoEnviarConversa {
+                email: req.para,
+                conversa_id,
+                agente: req.agente,
+                sessao: req.sessao,
+                texto: req.texto,
+                cwd: req.cwd.unwrap_or_default(),
+                de: None,
+            })
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn estado_conversas<'a>(&'a self, email: &'a str) -> FutSubir<'a, Vec<EstadoConversaRuntime>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT c.agente, c.sessao, ss.estado \
+                   FROM conversas c \
+                   JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.sessao IS NOT NULL AND c.sessao != ''",
+            )
+            .bind(email)
+            .fetch_all(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("erro ao ler estado das sessões: {e}")))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let agente: String = r.try_get("agente").unwrap_or_default();
+                let sessao: String = r.try_get("sessao").unwrap_or_default();
+                let estado: String = r.try_get("estado").unwrap_or_default();
+                if !sessao.is_empty() {
+                    out.push(EstadoConversaRuntime {
+                        agente,
+                        sessao,
+                        estado,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn ultimo_turno<'a>(
+        &'a self,
+        _email: &'a str,
+        _agente: &'a str,
+        sessao: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<UltimoTurnoRuntime>, ErroRuntimeConversa>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let row = sqlx::query_scalar::<_, String>(
+                "SELECT estado FROM servico_sessoes WHERE sessao_id = ?1 LIMIT 1",
+            )
+            .bind(sessao)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| ErroRuntimeConversa::Indisponivel(e.to_string()))?;
+            match row {
+                None => Err(ErroRuntimeConversa::SessaoSumida),
+                Some(est) if est == "fechada" => Err(ErroRuntimeConversa::SessaoSumida),
+                Some(estado) => Ok(Some(UltimoTurnoRuntime { estado })),
+            }
+        })
+    }
+
+    fn parar_conversa<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        _conversa_id: i64,
+        _agente: &'a str,
+        sessao: &'a str,
+        motivo: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ErroRuntimeConversa>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let Some(ref motor) = self.motor else {
+                return Err(ErroRuntimeConversa::Indisponivel(
+                    "parada de conversa indisponível".to_owned(),
+                ));
+            };
+            motor
+                .parar_subchat(&pessoa.email, sessao, motivo)
+                .await
+                .map_err(|e| {
+                    if e.status == 404 {
+                        ErroRuntimeConversa::SessaoSumida
+                    } else {
+                        ErroRuntimeConversa::Indisponivel(e.mensagem)
+                    }
+                })
+        })
+    }
+
+    fn criar_item_caixa<'a>(
+        &'a self,
+        pessoa: &'a PessoaAgenda,
+        texto: &'a str,
+        area: Option<&'a str>,
+    ) -> FutSubir<'a, i64> {
+        Box::pin(async move {
+            let ent = EntradaCriarItem {
+                texto: texto.to_owned(),
+                area: area.map(str::to_owned),
+                ..EntradaCriarItem::default()
+            };
+            self.fonte
+                .conferir_disparo(&pessoa.email, None, ent.area.as_deref())
+                .await?;
+            let vivo = self.roteador_vivo.load(Ordering::Acquire);
+            let item = self
+                .fonte
+                .regras_vivas()
+                .await?
+                .criar_item(pessoa, &ent, vivo, agora_ms())
+                .await?;
+            self.cutucar_caixa.notify_one();
+            self.cutucar_entrega.notify_one();
+            Ok(item.id)
+        })
+    }
+
+    fn avisar_sino(&self, aviso: AvisoSinoAgenda) {
+        let c6 = Arc::clone(&self.c6);
+        let areas = Arc::clone(&self.areas);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move { gravar_sino_agenda(&c6, &areas, aviso).await });
+            }
+            Err(_) => crate::util::registrar("sino fiscal: sem runtime, aviso não gravado"),
+        }
+    }
+
+    fn comando_git(&self, filtro_produto: Option<&str>) -> String {
+        match filtro_produto
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| validar_produto(p).ok())
+        {
+            Some(prod) => {
+                format!("orq_fiscal_subidas({{ acao: \"provar_git\", produto: \"{prod}\" }})")
+            }
+            None => "orq_fiscal_subidas({ acao: \"provar_git\" })".to_owned(),
+        }
+    }
+}
+
+/// Runner git somente-leitura para `orq_fiscal_subidas({ acao: "provar_git" })`.
+/// Nunca abre shell, desliga prompt/fsmonitor e aplica timeout estrito + limite de saída.
+struct RunnerGitProcesso;
+
+impl RunnerGit for RunnerGitProcesso {
+    fn rodar(&self, repo_dir: &Path, args: &[&str], timeout_ms: u64) -> SaidaGit {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+
+        if args.iter().any(|a| a.contains('\0')) {
+            return SaidaGit {
+                status: None,
+                stdout: String::new(),
+                stderr: "argumento git inválido".to_owned(),
+                timeout: false,
+            };
+        }
+        let mut child = match Command::new("git")
+            .arg("-c")
+            .arg("safe.directory=*")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return SaidaGit {
+                    status: None,
+                    stdout: String::new(),
+                    stderr: format!("falha ao iniciar git: {e}"),
+                    timeout: false,
+                };
+            }
+        };
+        const MAX_OUT: u64 = 512 * 1024;
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let t_out = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = out_pipe {
+                let _ = p.take(MAX_OUT).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let t_err = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = err_pipe {
+                let _ = p.take(MAX_OUT).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let prazo = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(500));
+        let mut timeout = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.code(),
+                Ok(None) => {
+                    if std::time::Instant::now() >= prazo {
+                        timeout = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break None,
+            }
+        };
+        let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default())
+            .trim_end()
+            .to_owned();
+        let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default())
+            .trim_end()
+            .to_owned();
+        SaidaGit {
+            status,
+            stdout,
+            stderr,
+            timeout,
+        }
+    }
+}
+
+async fn provar_git_fiscal(
+    nucleo: &SqlitePool,
+    email: &str,
+    produto: Option<&str>,
+    entrega_filtro: Option<i64>,
+    area_filtro: Option<&str>,
+    area_casa: &str,
+    area_raiz: PathBuf,
+) -> Result<Value, Recusa> {
+    let prod_norm = match produto.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(validar_produto(p)?),
+        None => None,
+    };
+    let rows = sqlx::query(
+        "SELECT e.id, e.produto, e.repo, e.branch, e.sha, e.migracao, e.sobe, e.estado, \
+                COALESCE(c.cwd, '') AS conv_cwd, COALESCE(c.area_trabalho, '') AS conv_area, \
+                COALESCE(p.subida_release, 1) AS subida_release \
+           FROM entregas e \
+           LEFT JOIN conversas c ON c.id = e.conversa_id \
+           LEFT JOIN pessoas p ON p.email = e.email \
+          WHERE e.email = ?1 \
+            AND (e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou') OR (?2 IS NOT NULL AND e.id = ?2)) \
+          ORDER BY e.id ASC",
+    )
+    .bind(email)
+    .bind(entrega_filtro)
+    .fetch_all(nucleo)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("erro ao listar entregas para prova em git: {e}")))?;
+
+    struct EntregaParaGit {
+        id: i64,
+        produto: String,
+        repo: String,
+        branch: String,
+        sha: String,
+        migracao: String,
+        sobe: String,
+        estado: String,
+        cwd: String,
+        subida_release: bool,
+    }
+
+    let mut abertas = Vec::new();
+    for r in rows {
+        let id: i64 = r.try_get("id").unwrap_or(0);
+        let prod: String = r.try_get("produto").unwrap_or_default();
+        let conv_area: String = r.try_get("conv_area").unwrap_or_default();
+        if let Some(af) = area_filtro.filter(|a| !a.trim().is_empty()) {
+            let combina = conv_area == af || (conv_area.is_empty() && af == area_casa);
+            if !combina {
+                continue;
+            }
+        }
+        if let Some(ref pf) = prod_norm
+            && prod != *pf
+        {
+            continue;
+        }
+        if let Some(eid) = entrega_filtro
+            && id != eid
+        {
+            continue;
+        }
+        abertas.push(EntregaParaGit {
+            id,
+            produto: prod,
+            repo: r.try_get("repo").unwrap_or_default(),
+            branch: r.try_get("branch").unwrap_or_default(),
+            sha: r.try_get("sha").unwrap_or_default(),
+            migracao: r.try_get("migracao").unwrap_or_default(),
+            sobe: r.try_get("sobe").unwrap_or_default(),
+            estado: r.try_get("estado").unwrap_or_default(),
+            cwd: r.try_get("conv_cwd").unwrap_or_default(),
+            subida_release: r.try_get::<i64, _>("subida_release").unwrap_or(1) != 0,
+        });
+    }
+
+    if abertas.is_empty() {
+        let msg = if let Some(eid) = entrega_filtro {
+            format!("fiscal-subidas-git: entrega #{eid} não encontrada nesta área.")
+        } else {
+            let sufixo = prod_norm
+                .as_deref()
+                .map(|p| format!(" do produto {p}"))
+                .unwrap_or_default();
+            format!("fiscal-subidas-git: nenhuma entrega aberta{sufixo}.")
+        };
+        return Ok(json!({
+            "relatorios": [],
+            "texto": msg,
+            "pulados": 0
+        }));
+    }
+
+    let res = tokio::task::spawn_blocking(move || {
+        const MAX_GRUPOS: usize = 12;
+        let runner = RunnerGitProcesso;
+        let mut raizes_extras: Vec<PathBuf> = Vec::new();
+        for cand in [
+            PathBuf::from("/var/lib/corppane-no/prod/wt"),
+            PathBuf::from("/home/leo/wt"),
+            std::env::temp_dir(),
+        ] {
+            if cand.is_dir() {
+                raizes_extras.push(cand);
+            }
+        }
+
+        struct GrupoGit {
+            produto: String,
+            repo: String,
+            dir: Option<PathBuf>,
+            itens: Vec<CandidataGit>,
+        }
+        let mut grupos: Vec<(String, GrupoGit)> = Vec::new();
+        let mut idx_por_chave: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        for e in &abertas {
+            let repo_busca = if e.repo.trim().is_empty() {
+                e.produto.as_str()
+            } else {
+                e.repo.as_str()
+            };
+            let cwds: Vec<String> = if e.cwd.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![e.cwd.clone()]
+            };
+            let dir = resolver_pasta_repo(repo_busca, &cwds, &area_raiz, &raizes_extras, &runner);
+            let identidade = if let Some(ref d) = dir {
+                let comum = runner.rodar(
+                    d,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    4_000,
+                );
+                if comum.status == Some(0) && !comum.stdout.is_empty() {
+                    comum.stdout
+                } else {
+                    d.to_string_lossy().to_string()
+                }
+            } else {
+                format!("sem-pasta:{repo_busca}")
+            };
+            let chave = format!("{}\0{identidade}", e.produto);
+            let via = if e.subida_release && e.sobe == "release" && e.migracao.trim().is_empty() {
+                ViaSubida::Release
+            } else {
+                ViaSubida::Dona
+            };
+            let cand = CandidataGit {
+                id: e.id,
+                branch: e.branch.clone(),
+                sha: e.sha.clone(),
+                estado: e.estado.clone(),
+                via,
+                migracao: e.migracao.clone(),
+            };
+            if let Some(&idx) = idx_por_chave.get(&chave) {
+                grupos[idx].1.itens.push(cand);
+            } else {
+                let idx = grupos.len();
+                idx_por_chave.insert(chave.clone(), idx);
+                grupos.push((
+                    chave,
+                    GrupoGit {
+                        produto: e.produto.clone(),
+                        repo: repo_busca.to_owned(),
+                        dir,
+                        itens: vec![cand],
+                    },
+                ));
+            }
+        }
+
+        let fim = agora_ms() + 60_000;
+        let mut relatorios = Vec::new();
+        let mut pulados = 0usize;
+        let total_grupos = grupos.len();
+        for (_, g) in grupos.into_iter().take(MAX_GRUPOS) {
+            let restante = fim - agora_ms();
+            if restante < 2_000 {
+                pulados += 1;
+                continue;
+            }
+            let rel = inspecionar_git_repo(&OpcoesInspecaoGit {
+                produto: &g.produto,
+                repo: &g.repo,
+                repo_dir: g.dir.as_deref(),
+                candidatas: &g.itens,
+                runner: &runner,
+                relogio: &agora_ms,
+                orcamento_ms: ORCAMENTO_GIT_MS.min(restante),
+                max_candidatas: MAX_CANDIDATAS_GIT,
+            });
+            relatorios.push(rel);
+        }
+        pulados += total_grupos.saturating_sub(MAX_GRUPOS);
+
+        let mut com_achado = Vec::new();
+        let mut sem_achado = Vec::new();
+        for r in &relatorios {
+            let resumo = resumir_relatorio_git(r);
+            if resumo.contains('\n') || r.erro_repo.is_some() {
+                com_achado.push(resumo);
+            } else {
+                sem_achado.push(r.produto.clone());
+            }
+        }
+        let mut blocos = vec![format!(
+            "Prova em git (somente leitura): {} entrega(s) aberta(s) em {} grupo(s) de produto/repositório.",
+            abertas.len(),
+            total_grupos
+        )];
+        blocos.extend(com_achado);
+        if !sem_achado.is_empty() {
+            blocos.push(format!("Sem achado em git: {}.", sem_achado.join(", ")));
+        }
+        if pulados > 0 {
+            blocos.push(format!(
+                "({pulados} grupo(s) ficaram de fora: teto de {MAX_GRUPOS} grupos ou de tempo. Chame de novo com produto.)"
+            ));
+        }
+        json!({
+            "relatorios": relatorios,
+            "texto": blocos.join("\n\n"),
+            "pulados": pulados
+        })
+    })
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("erro na prova em git do fiscal: {e}")))?;
+
+    Ok(res)
+}
 
 struct MotorDitadoPadrao;
 impl MotorDitado for MotorDitadoPadrao {

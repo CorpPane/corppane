@@ -1588,7 +1588,7 @@ impl ServicoSubida {
         };
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
         let upd = sqlx::query(
@@ -1731,7 +1731,7 @@ impl ServicoSubida {
 
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
 
@@ -1857,7 +1857,7 @@ impl ServicoSubida {
 
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
         let upd = sqlx::query(
@@ -2125,9 +2125,13 @@ impl ServicoSubida {
             )));
         }
 
-        let mut tx = self.db.begin().await.map_err(|err| {
-            Recusa::erro_interno(format!("erro ao iniciar transação de lote: {err}"))
-        })?;
+        let mut tx = self
+            .db
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| {
+                Recusa::erro_interno(format!("erro ao iniciar transação de lote: {err}"))
+            })?;
 
         let aprovado_via = if entrada.auto {
             "auto"
@@ -2282,7 +2286,7 @@ impl ServicoSubida {
 
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
 
@@ -2531,7 +2535,7 @@ impl ServicoSubida {
         }
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
         let upd = sqlx::query(
@@ -2591,7 +2595,7 @@ impl ServicoSubida {
         );
         let mut tx = self
             .db
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| Recusa::erro_interno(format!("erro ao iniciar transação: {err}")))?;
         let rows = sqlx::query(

@@ -267,7 +267,7 @@ pub async fn medir_perfil(srv: &Arc<Srv>, alvo: &AlvoMedicao, prazo_s: u64) -> D
                     (DesfechoMedicao::Ok, versao)
                 } else {
                     let motivo = res["motivo"].as_str().unwrap_or("uso_sem_resposta");
-                    if motivo == "uso_sem_suporte" {
+                    if matches!(motivo, "uso_sem_suporte" | "uso_sem_executavel") {
                         (DesfechoMedicao::SemSuporte, versao)
                     } else {
                         (DesfechoMedicao::Falha(motivo.to_owned()), versao)
