@@ -13,6 +13,8 @@ import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
+import { garantirCss } from './n3a-compositor.js';
+import { sincronizarPermissoesNaDuvida } from './n3a-duvida-permissoes.js';
 
 /** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
 export function ecoRespostaDuvida(d) {
@@ -182,6 +184,16 @@ function cartaoDuvidaConversa(d, aoMudar) {
       ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
       : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
   );
+  if (!eco) {
+    garantirCss();
+    sincronizarPermissoesNaDuvida(cartao, d, {
+      sessaoId: txt(d.sessao || ''),
+      preferirV1: false,
+      lerTextoLivre: () => campo.value,
+      aoDuvidaRespondida: aoMudar,
+      aoMudar,
+    });
+  }
   return cartao;
 }
 
@@ -192,7 +204,12 @@ function cartaoDuvidaConversa(d, aoMudar) {
 export function atualizarDuvidaConversa(alvo, conversaId) {
   if (!alvo) return 0;
   const lista = duvidasAbertasDaConversa(conversaId);
-  const assin = `${conversaId ?? ''}|${lista.map((d) => d.id).join(',')}`;
+  const permsAssin = lista
+    .map((d) => (Array.isArray(d.permissoes_vinculadas)
+      ? d.permissoes_vinculadas.map((p) => `${p.id}:${p.estado}:${p.expirado ? 1 : 0}`).join(';')
+      : ''))
+    .join('|');
+  const assin = `${conversaId ?? ''}|${lista.map((d) => d.id).join(',')}|${permsAssin}`;
   if (alvo.__assinDuvida === assin) return lista.length;
   alvo.__assinDuvida = assin;
   alvo.hidden = lista.length === 0;

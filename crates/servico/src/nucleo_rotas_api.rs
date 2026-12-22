@@ -548,6 +548,8 @@ async fn get_estado(
 
     let srv = std::sync::Arc::clone(&st.srv);
     let nucleo = std::sync::Arc::clone(&st.nucleo);
+    let ator_orq = ch.como_ator();
+    let eh_admin_orq = ch.eh_admin;
     let pessoa_agenda = ch.como_pessoa_agenda();
     let pessoa_casca = ch.pessoa_casca;
     let email = ch.email;
@@ -579,6 +581,14 @@ async fn get_estado(
                 &pessoa_casca,
                 &email,
                 &area_id,
+                &mut val,
+            )
+            .await;
+            crate::n3a_por_ti::enriquecer_estado_orq_duvidas(
+                &nucleo,
+                &ator_orq,
+                &email,
+                eh_admin_orq,
                 &mut val,
             )
             .await;
@@ -737,8 +747,31 @@ async fn get_por_ti_resumo(
         }
     }
 
-    let total =
-        duvidas_total + permissoes_acp + memorias_disputa + pedidos_conector + pedidos_admin_chat;
+    // 6) Pedidos S-24 de Servidores SSH pendentes (`servidores_ssh_pedidos_s24`).
+    let mut pedidos_servidor_s24 = 0usize;
+    if let Ok(rows_s24) = crate::servidores_rotas::contar_pendentes_s24_por_area(
+        &st.nucleo,
+        &ch.pessoa_casca,
+        &ch.email,
+    )
+    .await
+    {
+        for (aid, qtd) in rows_s24 {
+            if visivel(&aid) {
+                *por_area.entry(aid.clone()).or_insert(0) += qtd;
+                if area_filtro.as_deref().is_none_or(|f| f == aid) {
+                    pedidos_servidor_s24 += qtd;
+                }
+            }
+        }
+    }
+
+    let total = duvidas_total
+        + permissoes_acp
+        + memorias_disputa
+        + pedidos_conector
+        + pedidos_admin_chat
+        + pedidos_servidor_s24;
     ok_json(json!({
         "ok": true,
         "area": area_filtro,
@@ -746,8 +779,9 @@ async fn get_por_ti_resumo(
         "duvidas": duvidas_total,
         "permissoes_acp": permissoes_acp,
         "memorias_disputa": memorias_disputa,
-        "pedidos_conector": pedidos_conector + pedidos_admin_chat,
+        "pedidos_conector": pedidos_conector + pedidos_admin_chat + pedidos_servidor_s24,
         "pedidos_admin_chat": pedidos_admin_chat,
+        "pedidos_servidor_s24": pedidos_servidor_s24,
         "por_area": por_area,
     }))
 }

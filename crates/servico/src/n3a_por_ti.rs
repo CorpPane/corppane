@@ -460,10 +460,444 @@ async fn listar_duvidas(
             "pode_descartar": escreve && !q.aparelho_leitura,
         }));
     }
+    enriquecer_duvidas_com_permissoes(
+        q.nucleo,
+        &q.ator.pessoa,
+        &q.email,
+        q.ator.papel == crate::config::Papel::Administrador,
+        q.aparelho_leitura,
+        &areas,
+        &mut duvidas,
+    )
+    .await;
     Ok(resposta_privada(
         StatusCode::OK,
         json!({ "ok": true, "duvidas": duvidas }),
     ))
+}
+
+/// Extrai IDs prefixados (ex.: `sp24_...`, `ac_...`) citados num texto livre, sem duplicatas.
+fn extrair_ids_prefixo(texto: &str, prefixo: &str, min_len: usize, out: &mut Vec<String>) {
+    let bytes = texto.as_bytes();
+    let pbytes = prefixo.as_bytes();
+    if bytes.len() < min_len || pbytes.is_empty() {
+        return;
+    }
+    let mut i = 0usize;
+    while i + pbytes.len() <= bytes.len() {
+        if &bytes[i..i + pbytes.len()] == pbytes {
+            let antes_ok = i == 0
+                || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            if antes_ok {
+                let mut j = i + pbytes.len();
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                let len = j - i;
+                if len >= min_len && len <= 64 {
+                    let cand = &texto[i..j];
+                    if !out.iter().any(|x| x == cand) {
+                        out.push(cand.to_owned());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn id_duvida_de_valor(v: &Value) -> Option<i64> {
+    match v.get("id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|id| *id > 0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
+}
+
+fn conversa_id_de_valor(v: &Value) -> i64 {
+    match v.get("conversa_id") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0).max(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
+        _ => 0,
+    }
+}
+
+fn textos_da_duvida(v: &Value, sp24: &mut Vec<String>, ac: &mut Vec<String>) {
+    for campo in ["titulo", "pergunta", "texto", "contexto"] {
+        if let Some(s) = v.get(campo).and_then(Value::as_str) {
+            extrair_ids_prefixo(s, "sp24_", 10, sp24);
+            extrair_ids_prefixo(s, "ac_", 6, ac);
+        }
+    }
+    match v.get("opcoes") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    extrair_ids_prefixo(s, "sp24_", 10, sp24);
+                    extrair_ids_prefixo(s, "ac_", 6, ac);
+                } else if let Some(s) = item.get("rotulo").and_then(Value::as_str) {
+                    extrair_ids_prefixo(s, "sp24_", 10, sp24);
+                    extrair_ids_prefixo(s, "ac_", 6, ac);
+                }
+            }
+        }
+        Some(Value::String(raw)) => {
+            extrair_ids_prefixo(raw, "sp24_", 10, sp24);
+            extrair_ids_prefixo(raw, "ac_", 6, ac);
+        }
+        _ => {}
+    }
+}
+
+fn prioridade_permissao_vinculada(v: &Value) -> (u8, u8, i64) {
+    let estado = v.get("estado").and_then(Value::as_str).unwrap_or("");
+    let reexec = v
+        .get("pode_reexecutar_expirado")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let faixa = match estado {
+        "pendente" => 0,
+        "expirado" if reexec => 1,
+        "aprovado" => 2,
+        _ => 3,
+    };
+    let mencionado = u8::from(
+        !v.get("mencionado_na_duvida")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    let criado = v.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
+    (faixa, mencionado, -criado)
+}
+
+/// Anexa `permissoes_vinculadas` (`servidor_s24`, `admin_chat`, `conector`) a cada dúvida do slice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enriquecer_duvidas_com_permissoes(
+    nucleo: &Arc<NucleoDominio>,
+    pessoa_casca: &str,
+    email: &str,
+    eh_admin: bool,
+    aparelho_leitura: bool,
+    areas: &HashMap<String, bool>,
+    duvidas: &mut [Value],
+) {
+    if duvidas.is_empty() {
+        return;
+    }
+    let mut refs_s24: Vec<crate::servidores_rotas::RefDuvidaS24> = Vec::with_capacity(duvidas.len());
+    let mut meta_duvidas: Vec<(i64, bool, i64, Vec<String>)> = Vec::with_capacity(duvidas.len());
+
+    for d in duvidas.iter() {
+        let Some(did) = id_duvida_de_valor(d) else {
+            continue;
+        };
+        let area_raw = d
+            .get("area")
+            .or_else(|| d.get("area_trabalho"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let area = area_efetiva(nucleo, area_raw);
+        let escreve = areas.get(&area).copied().unwrap_or(false);
+        let cid = conversa_id_de_valor(d);
+        let sessao = d
+            .get("sessao")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut sp24 = Vec::new();
+        let mut ac = Vec::new();
+        textos_da_duvida(d, &mut sp24, &mut ac);
+        refs_s24.push(crate::servidores_rotas::RefDuvidaS24 {
+            duvida_id: did,
+            escreve,
+            conversa_id: cid,
+            sessao,
+            sp24_mencionados: sp24,
+        });
+        meta_duvidas.push((did, escreve, cid, ac));
+    }
+    if refs_s24.is_empty() {
+        return;
+    }
+
+    let mut por_duvida = crate::servidores_rotas::listar_pedidos_s24_para_duvidas(
+        nucleo,
+        pessoa_casca,
+        email,
+        aparelho_leitura,
+        &refs_s24,
+    )
+    .await
+    .unwrap_or_default();
+
+    let pool = nucleo.pool_nucleo();
+    let agora_s = util::agora_unix();
+
+    // Pedidos administrativos (`admin_chat_pedidos`) pendentes ou citados na dúvida.
+    if eh_admin
+        && let Ok(rows_ac) = sqlx::query(
+            "SELECT id, dominio, acao, titulo, previa, resumo_hmac, conversa_id, estado, \
+                    criado_em, vence_em, resultado_json \
+               FROM admin_chat_pedidos \
+              WHERE solicitante_email = ?1 \
+              ORDER BY criado_em DESC LIMIT 200",
+        )
+        .bind(email)
+        .fetch_all(pool)
+        .await
+    {
+        for (did, escreve, cid, ac_mencionados) in &meta_duvidas {
+            for r in &rows_ac {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let r_cid: Option<i64> = r.try_get("conversa_id").ok().flatten();
+                let estado_raw: String = r.try_get("estado").unwrap_or_default();
+                let vence_em: i64 = r.try_get("vence_em").unwrap_or(0);
+                let mencionado = ac_mencionados.iter().any(|m| m == &id);
+                let mesma_conv = *cid > 0 && r_cid == Some(*cid);
+                let pendente_valido = estado_raw == "pendente" && vence_em >= agora_s;
+                if !mencionado && !(mesma_conv && pendente_valido) {
+                    continue;
+                }
+                let estado_efetivo = if estado_raw == "pendente" && vence_em < agora_s {
+                    "expirado"
+                } else if estado_raw == "aprovado" {
+                    "executado"
+                } else {
+                    estado_raw.as_str()
+                };
+                let titulo: String = r.try_get("titulo").unwrap_or_default();
+                let dominio: String = r.try_get("dominio").unwrap_or_default();
+                let acao: String = r.try_get("acao").unwrap_or_default();
+                let previa: String = r.try_get("previa").unwrap_or_default();
+                let resumo: String = r.try_get("resumo_hmac").unwrap_or_default();
+                let criado_em: i64 = r.try_get("criado_em").unwrap_or(0);
+                let res_json: Option<String> = r.try_get("resultado_json").ok().flatten();
+                por_duvida.entry(*did).or_default().push(json!({
+                    "tipo": "admin_chat",
+                    "id": id,
+                    "titulo": titulo,
+                    "destino": dominio,
+                    "acao": acao,
+                    "conteudo_cru": previa,
+                    "nivel_acao": 2,
+                    "estado": estado_efetivo,
+                    "expirado": estado_efetivo == "expirado",
+                    "criado_em": criado_em,
+                    "vence_em": vence_em,
+                    "resumo": resumo,
+                    "pode_aprovar": pendente_valido && *escreve && !aparelho_leitura,
+                    "pode_reexecutar_expirado": false,
+                    "mencionado_na_duvida": mencionado,
+                    "resultado_resumo": res_json,
+                }));
+            }
+        }
+    }
+
+    // Pedidos de conector pendentes (`conector_chamadas`) da mesma conversa.
+    let tem_conversa = meta_duvidas.iter().any(|(_, _, cid, _)| *cid > 0);
+    if tem_conversa {
+        let sql_con = format!(
+            "{SQL_COLUNAS} WHERE p.email = ?1 AND p.estado = 'pendente' ORDER BY p.id DESC LIMIT 200"
+        );
+        if let Ok(rows_con) = sqlx::query(&sql_con).bind(email).fetch_all(pool).await {
+            for (did, escreve, cid, _) in &meta_duvidas {
+                if *cid <= 0 {
+                    continue;
+                }
+                for r in &rows_con {
+                    let r_cid: Option<i64> = r.try_get("conversa_id").ok().flatten();
+                    if r_cid != Some(*cid) {
+                        continue;
+                    }
+                    let p = pedido_da_linha(r);
+                    let nome: String = r.try_get("conector_nome").unwrap_or_default();
+                    let conector = if nome.is_empty() {
+                        if p.slug.is_empty() {
+                            "conector".to_owned()
+                        } else {
+                            p.slug.clone()
+                        }
+                    } else {
+                        nome
+                    };
+                    let criado_em: i64 = r.try_get("criado_em").unwrap_or(0);
+                    por_duvida.entry(*did).or_default().push(json!({
+                        "tipo": "conector",
+                        "id": p.id.to_string(),
+                        "titulo": format!("{} em {conector}", p.ferramenta),
+                        "destino": conector,
+                        "acao": p.ferramenta,
+                        "conteudo_cru": previa_envio(&p.argumentos),
+                        "nivel_acao": 2,
+                        "estado": "pendente",
+                        "expirado": false,
+                        "criado_em": criado_em,
+                        "resumo": p.resumo(),
+                        "pode_aprovar": *escreve && !aparelho_leitura,
+                        "pode_reexecutar_expirado": false,
+                        "mencionado_na_duvida": false,
+                        "resultado_resumo": Value::Null,
+                    }));
+                }
+            }
+        }
+    }
+
+    for d in duvidas.iter_mut() {
+        let Some(did) = id_duvida_de_valor(d) else {
+            continue;
+        };
+        if let Some(mut lista) = por_duvida.remove(&did) {
+            lista.sort_by_key(prioridade_permissao_vinculada);
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("permissoes_vinculadas".to_owned(), Value::Array(lista));
+            }
+        }
+    }
+}
+
+/// Enriquece `val["duvidas"]` de `GET /api/orq/estado` com `permissoes_vinculadas`.
+pub(crate) async fn enriquecer_estado_orq_duvidas(
+    nucleo: &Arc<NucleoDominio>,
+    ator: &Ator,
+    email: &str,
+    eh_admin: bool,
+    val: &mut Value,
+) {
+    let Some(arr) = val.get_mut("duvidas").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if arr.is_empty() {
+        return;
+    }
+    let Ok(lista_areas) = nucleo.areas_srv.listar_para_ator(ator, false).await else {
+        return;
+    };
+    let areas: HashMap<String, bool> = lista_areas
+        .into_iter()
+        .filter(|(a, papel, _)| !a.arquivada && papel.is_some())
+        .map(|(a, papel, _)| {
+            let escreve = papel.as_deref().is_some_and(|p| p != "somente_leitura");
+            (a.id, escreve)
+        })
+        .collect();
+    enriquecer_duvidas_com_permissoes(
+        nucleo,
+        &ator.pessoa,
+        email,
+        eh_admin,
+        false,
+        &areas,
+        arr,
+    )
+    .await;
+}
+
+/// Responde uma dúvida aberta como consequência direta de uma aprovação/negação `S-24` feita
+/// pelo humano no cartão da dúvida, reutilizando as mesmas verificações de posse e escrita.
+pub(crate) async fn responder_duvida_de_permissao(
+    srv: &Srv,
+    ator: &Ator,
+    aparelho_leitura: bool,
+    duvida_id: i64,
+    texto: &str,
+) -> Result<(), ErroApi> {
+    if !ator.humano() {
+        return Err(ErroApi::proibido(
+            "Só uma pessoa responde dúvidas a partir de permissão.",
+        ));
+    }
+    if aparelho_leitura {
+        return Err(ErroApi::novo(
+            403,
+            "auth.aparelho_somente_leitura",
+            "Aparelho com escopo leitura não responde dúvida.",
+            false,
+        ));
+    }
+    let Some(nucleo) = srv.nucleo() else {
+        return Err(ErroApi::novo(
+            503,
+            "nucleo.indisponivel",
+            "Domínio do núcleo indisponível.",
+            false,
+        ));
+    };
+    let ident_res = nucleo
+        .areas_srv
+        .resolver_identidade_sync(&ator.pessoa)
+        .map_err(recusa_para_erro)?;
+    let sql = format!("{SQL_DUVIDAS} WHERE d.id = ?1 AND d.email = ?2");
+    let linha = sqlx::query(&sql)
+        .bind(duvida_id)
+        .bind(&ident_res.email)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("n3a_por_ti: ler duvida s24: {e}")))?
+        .ok_or_else(duvida_nao_encontrada)?;
+    let d = duvida_da_linha(&linha);
+    let lista_areas = nucleo.areas_srv.listar_para_ator(ator, false).await?;
+    let areas: HashMap<String, bool> = lista_areas
+        .into_iter()
+        .filter(|(a, papel, _)| !a.arquivada && papel.is_some())
+        .map(|(a, papel, _)| {
+            let escreve = papel.as_deref().is_some_and(|p| p != "somente_leitura");
+            (a.id, escreve)
+        })
+        .collect();
+    conferir_escrita(
+        &areas,
+        &area_efetiva(nucleo, &d.area),
+        duvida_nao_encontrada,
+    )?;
+    if d.estado != "aberta" {
+        return Err(ErroApi::novo(
+            409,
+            "duvida.ja_respondida",
+            "Essa dúvida já foi respondida ou encerrada.",
+            false,
+        ));
+    }
+    let resposta = if texto.chars().count() > MAX_RESPOSTA {
+        texto.chars().take(MAX_RESPOSTA).collect()
+    } else {
+        texto.to_owned()
+    };
+    let p = PessoaAgenda {
+        email: ident_res.email,
+        nome: ator.nome.clone(),
+        via: "tela".to_owned(),
+        usuario: ident_res.usuario,
+        eh_ponte: false,
+    };
+    let ent = EntradaResponderDuvida {
+        resposta,
+        opcao: None,
+        jeito: None,
+    };
+    let res = nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?
+        .responder_duvida(&p, d.id, &ent, agora_ms())
+        .await
+        .map_err(erro_duvida)?;
+    if res.executor {
+        crate::c6_despacho_duvidas::acordar(srv);
+    } else {
+        nucleo.cutucar_caixa();
+    }
+    srv.avisar(
+        "por_ti.duvida",
+        json!({ "tipo": "respondida", "id": d.id.to_string() }),
+        Publico::Pessoa(ator.pessoa.clone()),
+    );
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,6 +1116,8 @@ async fn responder_duvida(
             if res.executor {
                 // C6-26.1: a resposta é para o executor da rotina; o despacho acorda na hora.
                 crate::c6_despacho_duvidas::acordar(srv_r);
+            } else {
+                q.nucleo.cutucar_caixa();
             }
             srv_r.avisar(
                 "por_ti.duvida",
@@ -868,6 +1304,16 @@ async fn listar_envios(
     )
     .await?;
     envios.extend(extras);
+    let extras_s24 = crate::servidores_rotas::listar_envios_s24(
+        q.nucleo,
+        &q.ator.pessoa,
+        &q.email,
+        q.aparelho_leitura,
+        &areas,
+        filtro_area.as_deref(),
+    )
+    .await?;
+    envios.extend(extras_s24);
     envios.sort_by(|a, b| {
         let tb = b.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
         let ta = a.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
