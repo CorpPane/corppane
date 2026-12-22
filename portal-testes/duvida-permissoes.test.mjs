@@ -225,4 +225,115 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
       raiz.remove();
     }
   });
+
+  test('servidor_acesso renderiza seletor de nível, selo Nível 3 dinâmico e salva + responde dúvida (recuperando conflito de etag)', async () => {
+    const chamadasSrv = [];
+    let tentativas = 0;
+    const apiSrvMock = {
+      obterPermissoes: async (id) => ({ status: 200, dados: { ok: true, etag: `etag_novo_${id}` } }),
+      salvarPermissoes: async (id, corpo, opc) => {
+        chamadasSrv.push({ id, corpo, opc });
+        tentativas++;
+        if (tentativas === 1) {
+          const err = new Error('etag antigo');
+          err.status = 409;
+          err.codigo = 'servidor.conflito_etag';
+          throw err;
+        }
+        return { status: 200, dados: { ok: true, etag: 'etag_final' } };
+      },
+    };
+    const chamadasHttp = [];
+    const chamarMock = async (url, opc = {}) => {
+      chamadasHttp.push({ url, opc });
+      return { status: 200, dados: { ok: true } };
+    };
+
+    const duv = {
+      id: 102631,
+      conversa_id: 104522,
+      pergunta: 'Mude @dev-bot para operar_com_aprovacao na kvm4 e salve.',
+      estado: 'aberta',
+      permissoes_vinculadas: [{
+        tipo: 'servidor_acesso',
+        id: 'srv_acesso:srv_kvm4:42',
+        servidor_id: 'srv_kvm4',
+        servidor_slug: 'kvm4',
+        servidor_nome: 'KVM4 Coolify',
+        destino: 'kvm4',
+        ambiente: 'producao',
+        etag: 'etag_velho',
+        funcionario_id: 42,
+        funcionario_slug: 'dev-bot',
+        funcionario_nome: 'Dev Bot do Afiliado',
+        nivel_atual: 'nenhum',
+        nivel_sugerido: 'operar_com_aprovacao',
+        pastas_permitidas: [],
+        comandos_negados_extra: [],
+        nivel_acao: 3,
+        estado: 'pendente',
+        pode_aprovar: true,
+      }],
+    };
+
+    const art = domMod.h('article.cartao.permissao.duvida', domMod.h('div.duv-pergunta', duv.pergunta));
+    let respondida = false;
+    duvPermMod.sincronizarPermissoesNaDuvida(art, duv, {
+      preferirV1: false,
+      apiServidoresImpl: apiSrvMock,
+      chamarImpl: chamarMock,
+      lerTextoLivre: () => 'Pode rodar a mescla agora',
+      aoDuvidaRespondida: () => { respondida = true; },
+    });
+
+    assert.ok(art.textContent.includes('Acesso SSH · kvm4'));
+    assert.ok(art.textContent.includes('@dev-bot'));
+    assert.ok(art.textContent.includes('Atual: Sem acesso'));
+    const sel = art.querySelector('select[data-perm-nivel="srv_acesso:srv_kvm4:42"]');
+    assert.ok(sel, 'seletor de nível deve existir');
+    assert.equal(sel.value, 'operar_com_aprovacao');
+
+    const btSalvarResp = art.querySelector('[data-acao="duvida-perm-salvar-responder"]');
+    assert.ok(btSalvarResp, 'botão Salvar permissão e responder deve existir');
+    assert.ok(art.querySelector('[data-acao="duvida-perm-salvar"]'));
+
+    btSalvarResp.dispatch('click');
+    await esperar(30);
+
+    assert.equal(chamadasSrv.length, 2, 'deve tentar 1x, recuperar 409 etag e salvar');
+    assert.equal(chamadasSrv[0].corpo.etag, 'etag_velho');
+    assert.equal(chamadasSrv[1].corpo.etag, 'etag_novo_srv_kvm4');
+    assert.equal(chamadasSrv[1].opc.nivel3, true);
+    assert.deepEqual(chamadasSrv[1].corpo.permissoes, [{
+      funcionario_id: 42,
+      nivel_permissao: 'operar_com_aprovacao',
+      pastas_permitidas: [],
+      comandos_negados_extra: [],
+    }]);
+    assert.equal(respondida, true, 'deve responder a dúvida automaticamente após salvar');
+    const respOrq = chamadasHttp.find((c) => c.url === '/api/orq/duvidas/102631/responder');
+    assert.ok(respOrq, 'deve chamar POST /api/orq/duvidas/102631/responder');
+    assert.ok(respOrq.opc.corpo.resposta.includes('kvm4'));
+    assert.ok(respOrq.opc.corpo.resposta.includes('@dev-bot'));
+    assert.ok(respOrq.opc.corpo.resposta.includes('operar_com_aprovacao'));
+    assert.ok(respOrq.opc.corpo.resposta.includes('Pode rodar a mescla agora'));
+  });
+
+  test('salvarAcessoConector envia PUT /api/v1/conexoes/conectores/{id}/permissoes', async () => {
+    const reqs = [];
+    await duvPermMod.salvarAcessoConector(
+      { conector_id: 7, funcionario_slug: 'dev-bot', nivel_sugerido: 'pede_aprovacao' },
+      {
+        nivelPermissao: 'leitura_escrita',
+        chamarImpl: async (url, opc) => {
+          reqs.push({ url, opc });
+          return { status: 200, dados: { ok: true } };
+        },
+      },
+    );
+    assert.equal(reqs.length, 1);
+    assert.equal(reqs[0].url, '/api/v1/conexoes/conectores/7/permissoes');
+    assert.equal(reqs[0].opc.metodo, 'PUT');
+    assert.deepEqual(reqs[0].opc.corpo, { permissoes: { 'dev-bot': 'leitura_escrita' } });
+  });
 });

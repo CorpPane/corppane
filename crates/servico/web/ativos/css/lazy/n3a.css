@@ -672,8 +672,25 @@ button.ma-cab-badge.vez {
 .n3a-duv-perm-acoes .botao {
   min-height: 40px;
 }
+.n3a-duv-perm-ctrl {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.n3a-duv-perm-desc {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  overflow-wrap: anywhere;
+}
+.n3a-duv-perm-sel {
+  min-height: 40px;
+  width: 100%;
+  max-width: 420px;
+}
 @media (max-width: 480px) {
   .n3a-duv-perms { padding: 8px 10px; }
   .n3a-duv-perm { padding: 8px 10px; }
   .n3a-duv-perm-acoes .botao { flex: 1 1 auto; }
+  .n3a-duv-perm-sel { max-width: none; }
 }

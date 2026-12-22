@@ -263,7 +263,107 @@ export function coletarPermissoesDaDuvida(d, {
   return out;
 }
 
+const NIVEIS_SSH = Object.freeze([
+  ['somente_leitura', 'Somente leitura (somente_leitura)'],
+  ['operar_com_aprovacao', 'Operar com aprovação (operar_com_aprovacao)'],
+  ['operar', 'Operar direto (operar)'],
+  ['nenhum', 'Sem acesso (nenhum)'],
+]);
+
+const NIVEIS_CONECTOR = Object.freeze([
+  ['leitura', 'Somente leitura (leitura)'],
+  ['pede_aprovacao', 'Pede aprovação (pede_aprovacao)'],
+  ['leitura_escrita', 'Leitura e escrita (leitura_escrita)'],
+  ['nao', 'Sem acesso (nao)'],
+]);
+
+function rotuloNivelSsh(n) {
+  switch (txt(n)) {
+    case 'somente_leitura': return 'Somente leitura';
+    case 'operar_com_aprovacao': return 'Operar com aprovação';
+    case 'operar': return 'Operar direto';
+    default: return 'Sem acesso';
+  }
+}
+
+function rotuloNivelConector(n) {
+  switch (txt(n)) {
+    case 'leitura': return 'Somente leitura';
+    case 'pede_aprovacao': return 'Pede aprovação';
+    case 'leitura_escrita': return 'Leitura e escrita';
+    default: return 'Sem acesso';
+  }
+}
+
+function acessoSshExigeNivel3(p, nivel) {
+  if (nivel === 'operar') return true;
+  const critico = p && (p.ambiente === 'producao' || p.ambiente === 'banco');
+  return Boolean(critico && nivel === 'operar_com_aprovacao');
+}
+
+/**
+ * Salva permissão de acesso de um funcionário em um servidor SSH (`PUT /api/v1/servidores/{id}/permissoes`),
+ * executando Nível 3 (`corpo_sha256`) quando exigido e recuperando conflito de `etag` automaticamente.
+ */
+export async function salvarAcessoServidor(p, {
+  nivelPermissao,
+  apiServidoresImpl = null,
+} = {}) {
+  const srvApi = apiServidoresImpl || (await import('./servidores-api.js')).criarApiServidores();
+  const servidorId = txt(p && p.servidor_id).trim();
+  const fid = Number(p && p.funcionario_id);
+  const nivel = txt(nivelPermissao || (p && p.nivel_sugerido) || 'operar_com_aprovacao').trim();
+  if (!servidorId || !Number.isFinite(fid) || fid <= 0) {
+    throw new Error('Servidor ou funcionário inválido para salvar permissão.');
+  }
+  const nivel3 = acessoSshExigeNivel3(p, nivel);
+  const montarCorpo = (etag) => ({
+    permissoes: [{
+      funcionario_id: fid,
+      nivel_permissao: nivel,
+      pastas_permitidas: Array.isArray(p.pastas_permitidas) ? p.pastas_permitidas : [],
+      comandos_negados_extra: Array.isArray(p.comandos_negados_extra) ? p.comandos_negados_extra : [],
+    }],
+    ...(etag ? { etag } : {}),
+  });
+  let etagAtual = txt(p && p.etag).trim();
+  try {
+    return await srvApi.salvarPermissoes(servidorId, montarCorpo(etagAtual), { nivel3 });
+  } catch (e) {
+    if (e && e.status === 409 && txt(e.codigo) === 'servidor.conflito_etag') {
+      const { dados } = await srvApi.obterPermissoes(servidorId);
+      etagAtual = txt(dados && dados.etag).trim();
+      return srvApi.salvarPermissoes(servidorId, montarCorpo(etagAtual), { nivel3 });
+    }
+    throw e;
+  }
+}
+
+/** Salva permissão de acesso de um funcionário em um conector (`PUT /api/v1/conexoes/conectores/{id}/permissoes`). */
+export async function salvarAcessoConector(p, {
+  nivelPermissao,
+  chamarImpl = chamar,
+} = {}) {
+  const conId = txt(p && p.conector_id).trim();
+  const slug = txt(p && p.funcionario_slug).trim();
+  const nivel = txt(nivelPermissao || (p && p.nivel_sugerido) || 'pede_aprovacao').trim();
+  if (!conId || !slug) throw new Error('Conector ou funcionário inválido para salvar permissão.');
+  return chamarImpl(`/api/v1/conexoes/conectores/${enc(conId)}/permissoes`, {
+    metodo: 'PUT',
+    corpo: { permissoes: { [slug]: nivel } },
+    chave: novaChave(),
+  });
+}
+
 function rotuloTipoPerm(p) {
+  if (p.tipo === 'servidor_acesso') {
+    const alvo = txt(p.servidor_slug || p.servidor_nome || p.destino);
+    return alvo ? `Acesso SSH · ${alvo}` : 'Acesso SSH';
+  }
+  if (p.tipo === 'conector_acesso') {
+    const alvo = txt(p.conector_slug || p.conector_nome || p.destino);
+    return alvo ? `Acesso Conector · ${alvo}` : 'Acesso Conector';
+  }
   if (p.tipo === 'servidor_s24') {
     const alvo = txt(p.servidor_slug || p.servidor_nome || p.destino);
     return alvo ? `Servidor SSH · ${alvo}` : 'Servidor SSH';
@@ -279,6 +379,12 @@ function rotuloTipoPerm(p) {
 
 function seloEstadoPerm(p) {
   const st = txt(p.estado);
+  if (p.tipo === 'servidor_acesso' && st === 'pendente') {
+    return { tom: 'vez', texto: `Atual: ${rotuloNivelSsh(p.nivel_atual)}` };
+  }
+  if (p.tipo === 'conector_acesso' && st === 'pendente') {
+    return { tom: 'vez', texto: `Atual: ${rotuloNivelConector(p.nivel_atual)}` };
+  }
   if (st === 'pendente') return { tom: 'vez', texto: 'Pendente' };
   if (st === 'expirado') {
     return {
@@ -286,7 +392,12 @@ function seloEstadoPerm(p) {
       texto: p.pode_reexecutar_expirado ? 'Expirado · reautorizável' : 'Expirado',
     };
   }
-  if (st === 'executado') return { tom: 'ok', texto: 'Executado' };
+  if (st === 'executado') {
+    if (p.tipo === 'servidor_acesso' || p.tipo === 'conector_acesso') {
+      return { tom: 'ok', texto: 'Permissão salva' };
+    }
+    return { tom: 'ok', texto: 'Executado' };
+  }
   if (st === 'aprovado') return { tom: 'marca', texto: 'Aprovado' };
   if (st === 'negado') return { tom: 'neutro', texto: 'Negado' };
   if (st === 'erro') return { tom: 'erro', texto: 'Erro na execução' };
@@ -296,7 +407,8 @@ function seloEstadoPerm(p) {
 function assinarPermissoes(lista) {
   return JSON.stringify(lista.map((p) => [
     p.tipo, p.id, p.estado, p.expirado, p.pode_aprovar, p.pode_reexecutar_expirado,
-    p.nivel_acao, p.reemitido_para, p.resultado_resumo, p._abrirResultado,
+    p.nivel_acao, p.nivel_atual, p.nivel_sugerido, p.etag,
+    p.reemitido_para, p.resultado_resumo, p._abrirResultado,
   ]));
 }
 
@@ -308,6 +420,7 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     aoMudar = () => {},
     chamarImpl = chamar,
     obterDesafioN3 = obterDesafioS24Padrao,
+    apiServidoresImpl = null,
   } = ctx || {};
 
   const k = chavePerm(p);
@@ -480,9 +593,113 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     }
   };
 
+  const ehAcesso = p.tipo === 'servidor_acesso' || p.tipo === 'conector_acesso';
+  const seloN3El = Number(p.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : (p.tipo === 'servidor_acesso' ? h('span.selo.erro', { hidden: true }, 'Nível 3') : null);
+  let selectNivel = null;
+  let blocoAcessoEl = null;
+
+  const acionarSalvarAcesso = async (responderDuvida) => {
+    if (!souPessoa()) return mostrarErro('Só uma pessoa salva permissões (S-24).');
+    mostrarErro('');
+    travar(true);
+    if (selectNivel) selectNivel.disabled = true;
+    try {
+      const nivelEscolhido = selectNivel ? selectNivel.value : txt(p.nivel_sugerido);
+      if (p.tipo === 'servidor_acesso') {
+        await salvarAcessoServidor(p, { nivelPermissao: nivelEscolhido, apiServidoresImpl });
+      } else {
+        await salvarAcessoConector(p, { nivelPermissao: nivelEscolhido, chamarImpl });
+      }
+      const rotNivel = p.tipo === 'servidor_acesso'
+        ? rotuloNivelSsh(nivelEscolhido)
+        : rotuloNivelConector(nivelEscolhido);
+      const alvoRot = txt(p.servidor_slug || p.conector_slug || p.destino);
+      const funcSlug = txt(p.funcionario_slug);
+      estadoLocalPerm.set(k, {
+        estado: 'executado',
+        resultado_resumo: `Salvo: @${funcSlug} → ${rotNivel} (${nivelEscolhido}) em ${alvoRot}`,
+        abrirResultado: false,
+      });
+      if (responderDuvida && d) {
+        const obs = txt(lerTextoLivre()).trim();
+        const tag = p.tipo === 'servidor_acesso' ? `servidor ${alvoRot}` : `conector ${alvoRot}`;
+        const base = `[${tag}] Permissão salva na tela: @${funcSlug} agora tem ${nivelEscolhido}. Pode prosseguir.`;
+        try {
+          await responderDuvidaAposEnvio(d, obs ? `${base}\n\nObservação da pessoa: ${obs}` : base, { preferirV1, chamarImpl });
+          d.respondida = true;
+          d.estado = 'respondida';
+          rascunhosDuvida.delete(String(d.id));
+          avisar(`Permissão salva (${rotNivel}) e dúvida respondida.`);
+          emitir('orq-estado');
+          emitir('n3a-porti');
+          emitir('contador');
+          aoDuvidaRespondida();
+          return;
+        } catch (errDuv) {
+          mostrarErro(`Permissão salva, mas a dúvida falhou ao responder: ${mensagemAmigavel(errDuv)}`);
+        }
+      } else {
+        avisar(`Permissão salva: @${funcSlug} → ${rotNivel} em ${alvoRot}.`);
+      }
+      emitir('orq-estado');
+      emitir('n3a-porti');
+      emitir('contador');
+      aoMudar();
+    } catch (e) {
+      if (!(e instanceof ErroApi && e.status === 401)) {
+        mostrarErro(`${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`);
+      }
+    } finally {
+      travar(false);
+      if (selectNivel) selectNivel.disabled = false;
+    }
+  };
+
   const podeAgir = souPessoa() && !d.respondida && (p.pode_aprovar || p.pode_reexecutar_expirado);
   const acoes = [];
-  if (podeAgir) {
+  if (ehAcesso) {
+    const alvoNome = p.tipo === 'servidor_acesso'
+      ? (p.servidor_nome && p.servidor_nome !== p.servidor_slug ? `${p.servidor_nome} (${p.servidor_slug})` : txt(p.servidor_slug))
+      : (p.conector_nome && p.conector_nome !== p.conector_slug ? `${p.conector_nome} (${p.conector_slug})` : txt(p.conector_slug));
+    const desc = h('p.n3a-duv-perm-desc',
+      'Agente ',
+      h('strong', `@${txt(p.funcionario_slug)}`),
+      p.funcionario_nome ? ` (${txt(p.funcionario_nome)})` : '',
+      ' em ',
+      h('strong', alvoNome),
+    );
+    if (podeAgir) {
+      const listaNiveis = p.tipo === 'servidor_acesso' ? NIVEIS_SSH : NIVEIS_CONECTOR;
+      const inicial = txt(p.nivel_sugerido || (p.tipo === 'servidor_acesso' ? 'operar_com_aprovacao' : 'pede_aprovacao'));
+      selectNivel = h('select.campo.n3a-duv-perm-sel', {
+        'aria-label': `Nível de permissão de @${txt(p.funcionario_slug)} em ${txt(p.destino)}`,
+        'data-perm-nivel': p.id,
+      }, listaNiveis.map(([val, rot]) => h('option', { value: val }, rot)));
+      selectNivel.value = inicial;
+      if (p.tipo === 'servidor_acesso' && seloN3El) {
+        const atualizarSeloN3 = () => {
+          seloN3El.hidden = !acessoSshExigeNivel3(p, selectNivel.value);
+        };
+        atualizarSeloN3();
+        selectNivel.addEventListener('change', atualizarSeloN3);
+      }
+      blocoAcessoEl = h('div.n3a-duv-perm-ctrl', desc, selectNivel);
+      const btSalvarResp = botao(
+        'Salvar permissão e responder',
+        { classe: 'primario pequeno', 'data-acao': 'duvida-perm-salvar-responder', 'data-perm-id': p.id },
+        () => acionarSalvarAcesso(true),
+      );
+      const btSoSalvar = botao(
+        'Só salvar permissão',
+        { classe: 'pequeno', 'data-acao': 'duvida-perm-salvar', 'data-perm-id': p.id },
+        () => acionarSalvarAcesso(false),
+      );
+      bts.push(btSalvarResp, btSoSalvar);
+      acoes.push(btSalvarResp, btSoSalvar);
+    } else {
+      blocoAcessoEl = h('div.n3a-duv-perm-ctrl', desc);
+    }
+  } else if (podeAgir) {
     if (p.tipo === 'servidor_s24') {
       const exp = Boolean(p.expirado);
       const btAmbos = botao(
@@ -540,7 +757,7 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     }
   }
 
-  const codEl = p.conteudo_cru
+  const codEl = !ehAcesso && p.conteudo_cru
     ? (() => {
       const pre = h('pre.n3a-duv-perm-cod.mono');
       revelarEm(pre, txt(p.conteudo_cru).slice(0, 12000));
@@ -553,12 +770,12 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
       const pre = h('pre.n3a-duv-perm-res-cod.mono');
       revelarEm(pre, txt(p.resultado_resumo).slice(0, 4000));
       return h('details.n3a-duv-perm-res', { open: Boolean(p._abrirResultado) },
-        h('summary', p.estado === 'erro' ? 'Detalhe do erro' : 'Saída da execução'),
+        h('summary', p.estado === 'erro' ? 'Detalhe do erro' : (ehAcesso ? 'Permissão aplicada' : 'Saída da execução')),
         pre);
     })()
     : null;
 
-  const hora = p.criado_em ? horaIsoSeg(p.criado_em) : '';
+  const hora = !ehAcesso && p.criado_em ? horaIsoSeg(p.criado_em) : '';
   return h('div.n3a-duv-perm', {
     'data-duvida-perm': p.id,
     'data-duvida-perm-tipo': p.tipo,
@@ -567,10 +784,13 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     h('div.n3a-duv-perm-cab',
       h('span.selo.marca', rotuloTipoPerm(p)),
       h(`span.selo.${selo.tom}`, selo.texto),
-      Number(p.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
-      h('code.n3a-duv-perm-id.mono', { title: p.id }, idCurto(p.id)),
+      seloN3El,
+      ehAcesso
+        ? h('span.agente-nome', `@${txt(p.funcionario_slug)}`)
+        : h('code.n3a-duv-perm-id.mono', { title: p.id }, idCurto(p.id)),
       p.reemitido_para ? h('span.apoio.mono', { title: p.reemitido_para }, `→ ${idCurto(p.reemitido_para)}`) : null,
       hora ? h('span.apoio.n3a-duv-perm-hora', tempoRelativo(hora)) : null),
+    blocoAcessoEl,
     codEl,
     resEl,
     acoes.length ? h('div.acoes.n3a-duv-perm-acoes', acoes) : null,

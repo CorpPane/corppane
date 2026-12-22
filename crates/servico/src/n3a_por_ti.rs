@@ -574,6 +574,303 @@ fn prioridade_permissao_vinculada(v: &Value) -> (u8, u8, i64) {
     (faixa, mencionado, -criado)
 }
 
+/// Dobra acentos PT-BR para ASCII minúsculo (outros chars não-ASCII viram espaço) para busca
+/// segura de palavras e janelas sem risco de quebrar fronteiras UTF-8.
+fn normalizar_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let c = match ch {
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' | '@' | '_' | '-' | '/' | '.' | ' ' | '\n' | '\t' => ch,
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            _ => ' ',
+        };
+        out.push(c);
+    }
+    out
+}
+
+fn texto_completo_duvida(v: &Value) -> String {
+    let mut partes = Vec::new();
+    for campo in ["titulo", "pergunta", "texto", "contexto"] {
+        if let Some(s) = v.get(campo).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            partes.push(s.to_owned());
+        }
+    }
+    match v.get("opcoes") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    partes.push(s.to_owned());
+                } else if let Some(s) = item.get("rotulo").and_then(Value::as_str) {
+                    partes.push(s.to_owned());
+                }
+            }
+        }
+        Some(Value::String(raw)) => partes.push(raw.to_owned()),
+        _ => {}
+    }
+    partes.join("\n")
+}
+
+fn eh_char_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contem_palavra(texto_norm: &str, termo_norm: &str) -> bool {
+    let tb = texto_norm.as_bytes();
+    let nb = termo_norm.as_bytes();
+    if nb.len() < 2 || tb.len() < nb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(rel) = texto_norm[i..].find(termo_norm) {
+        let pos = i + rel;
+        let antes_ok = pos == 0 || !eh_char_ident(tb[pos - 1]);
+        let fim = pos + nb.len();
+        let depois_ok = fim == tb.len() || !eh_char_ident(tb[fim]);
+        if antes_ok && depois_ok {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Extrai menções `@slug` ignorando endereços de e-mail (`user@dominio.com`).
+fn extrair_mencoes_arroba(texto_norm: &str) -> Vec<(String, usize)> {
+    let tb = texto_norm.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tb.len() {
+        if tb[i] == b'@' {
+            let antes_ok = i == 0
+                || (!tb[i - 1].is_ascii_alphanumeric()
+                    && !matches!(tb[i - 1], b'.' | b'_' | b'-' | b'+'));
+            if antes_ok {
+                let ini = i + 1;
+                let mut j = ini;
+                while j < tb.len() && eh_char_ident(tb[j]) {
+                    j += 1;
+                }
+                if j > ini + 1 && j - ini <= 64 {
+                    out.push((texto_norm[ini..j].to_owned(), i));
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn tem_intencao_acesso_servidor(texto_norm: &str) -> bool {
+    const PISTAS: &[&str] = &[
+        "operar_com_aprovacao",
+        "operar com aprovacao",
+        "somente_leitura",
+        "somente leitura",
+        "servidores_ssh_permissoes",
+        "orq.servidor",
+        "conexoes/servidores",
+        "permiss",
+        "liberar",
+        "liberado",
+        "liberei",
+        "conceder",
+        "nao aparece",
+        "sem acesso",
+        "habilitar",
+        "autorizar",
+    ];
+    PISTAS.iter().any(|p| texto_norm.contains(p))
+}
+
+fn tem_intencao_acesso_conector(texto_norm: &str) -> bool {
+    const PISTAS_CON: &[&str] = &[
+        "conector",
+        "pede_aprovacao",
+        "leitura_escrita",
+        "orq.conector",
+    ];
+    const PISTAS_ACAO: &[&str] = &[
+        "permiss",
+        "liberar",
+        "liberado",
+        "liberei",
+        "conceder",
+        "sem acesso",
+        "habilitar",
+        "nao aparece",
+        "autorizar",
+        "pede_aprovacao",
+        "leitura_escrita",
+    ];
+    PISTAS_CON.iter().any(|p| texto_norm.contains(p))
+        && PISTAS_ACAO.iter().any(|p| texto_norm.contains(p))
+}
+
+fn nivel_ssh_sugerido(texto_norm: &str) -> &'static str {
+    if texto_norm.contains("operar_com_aprovacao") || texto_norm.contains("operar com aprovacao") {
+        "operar_com_aprovacao"
+    } else if texto_norm.contains("somente_leitura")
+        || texto_norm.contains("somente leitura")
+        || texto_norm.contains("read only")
+        || texto_norm.contains("read-only")
+    {
+        "somente_leitura"
+    } else if texto_norm.contains("operar direto") {
+        "operar"
+    } else {
+        "operar_com_aprovacao"
+    }
+}
+
+fn ordem_nivel_ssh(nivel: &str) -> u8 {
+    match nivel {
+        "somente_leitura" => 1,
+        "operar_com_aprovacao" => 2,
+        "operar" => 3,
+        _ => 0,
+    }
+}
+
+fn nivel_conector_tela(nivel_db: &str) -> &'static str {
+    match nivel_db {
+        "leitura" => "leitura",
+        "aprovar" => "pede_aprovacao",
+        "livre" => "leitura_escrita",
+        _ => "nao",
+    }
+}
+
+fn nivel_conector_sugerido(texto_norm: &str) -> &'static str {
+    if texto_norm.contains("leitura_escrita") || texto_norm.contains("leitura e escrita") {
+        "leitura_escrita"
+    } else if (texto_norm.contains("somente leitura") || texto_norm.contains("read only"))
+        && !texto_norm.contains("escrita")
+    {
+        "leitura"
+    } else {
+        "pede_aprovacao"
+    }
+}
+
+fn ordem_nivel_conector(nivel_tela: &str) -> u8 {
+    match nivel_tela {
+        "leitura" => 1,
+        "pede_aprovacao" => 2,
+        "leitura_escrita" => 3,
+        _ => 0,
+    }
+}
+
+#[derive(Clone)]
+struct FuncLinha {
+    id: i64,
+    slug: String,
+    slug_norm: String,
+    nome: String,
+}
+
+fn escolher_funcionario_alvo<'a>(
+    texto_norm: &str,
+    alvos_mencionados: &[&str],
+    funcs: &'a [FuncLinha],
+    func_conversa: Option<i64>,
+    agente_str: &str,
+) -> Option<&'a FuncLinha> {
+    let por_slug: HashMap<&str, &FuncLinha> =
+        funcs.iter().map(|f| (f.slug_norm.as_str(), f)).collect();
+    let da_conversa = func_conversa
+        .and_then(|fid| funcs.iter().find(|f| f.id == fid))
+        .or_else(|| {
+            let norm = normalizar_ascii(agente_str).trim().to_owned();
+            if norm.is_empty() {
+                None
+            } else {
+                por_slug
+                    .get(norm.as_str())
+                    .copied()
+                    .or_else(|| funcs.iter().find(|f| normalizar_ascii(&f.nome).trim() == norm))
+            }
+        });
+
+    let mencoes = extrair_mencoes_arroba(texto_norm);
+    let mut melhor: Option<(&FuncLinha, i32, usize)> = None;
+    const PALAVRAS_PERTO: &[&str] = &[
+        "operar_com_aprovacao",
+        "operar com aprovacao",
+        "somente_leitura",
+        "somente leitura",
+        "orq.servidor",
+        "servidores_ssh",
+        "permiss",
+        "liberar",
+        "liberado",
+        "liberei",
+        "salvei",
+        "salvar",
+        "mude",
+        "conceder",
+        "habilitar",
+        "pede_aprovacao",
+        "leitura_escrita",
+        "conector",
+    ];
+
+    for (slug_m, pos) in mencoes {
+        let Some(&func) = por_slug.get(slug_m.as_str()) else {
+            continue;
+        };
+        let ini = pos.saturating_sub(140);
+        let fim = (pos + slug_m.len() + 140).min(texto_norm.len());
+        let janela = &texto_norm[ini..fim];
+        let mut pontos = 0i32;
+        if alvos_mencionados
+            .iter()
+            .any(|alvo| contem_palavra(janela, alvo))
+        {
+            pontos += 4;
+        }
+        if PALAVRAS_PERTO.iter().any(|p| janela.contains(p)) {
+            pontos += 3;
+        }
+        let antes = &texto_norm[pos.saturating_sub(12)..pos];
+        if antes.ends_with("para o ")
+            || antes.ends_with("para ")
+            || antes.ends_with("pro ")
+            || antes.ends_with("mude ")
+            || antes.ends_with("salvei ")
+        {
+            pontos += 2;
+        }
+        if da_conversa.is_some_and(|c| c.id == func.id) {
+            pontos += 1;
+        }
+        if pontos >= 2 {
+            let substituir = match melhor {
+                None => true,
+                Some((_, p_atual, pos_atual)) => {
+                    pontos > p_atual || (pontos == p_atual && pos < pos_atual)
+                }
+            };
+            if substituir {
+                melhor = Some((func, pontos, pos));
+            }
+        }
+    }
+    melhor.map(|(f, _, _)| f).or(da_conversa)
+}
+
 /// Anexa `permissoes_vinculadas` (`servidor_s24`, `admin_chat`, `conector`) a cada dúvida do slice.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enriquecer_duvidas_com_permissoes(
@@ -589,7 +886,8 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
         return;
     }
     let mut refs_s24: Vec<crate::servidores_rotas::RefDuvidaS24> = Vec::with_capacity(duvidas.len());
-    let mut meta_duvidas: Vec<(i64, bool, i64, Vec<String>)> = Vec::with_capacity(duvidas.len());
+    let mut meta_duvidas: Vec<(i64, bool, i64, Vec<String>, String, String)> =
+        Vec::with_capacity(duvidas.len());
 
     for d in duvidas.iter() {
         let Some(did) = id_duvida_de_valor(d) else {
@@ -608,6 +906,13 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let agente_txt = d
+            .get("funcionario")
+            .or_else(|| d.get("agente"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let texto_norm = normalizar_ascii(&texto_completo_duvida(d));
         let mut sp24 = Vec::new();
         let mut ac = Vec::new();
         textos_da_duvida(d, &mut sp24, &mut ac);
@@ -618,7 +923,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
             sessao,
             sp24_mencionados: sp24,
         });
-        meta_duvidas.push((did, escreve, cid, ac));
+        meta_duvidas.push((did, escreve, cid, ac, texto_norm, agente_txt));
     }
     if refs_s24.is_empty() {
         return;
@@ -650,7 +955,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
         .fetch_all(pool)
         .await
     {
-        for (did, escreve, cid, ac_mencionados) in &meta_duvidas {
+        for (did, escreve, cid, ac_mencionados, _, _) in &meta_duvidas {
             for r in &rows_ac {
                 let id: String = r.try_get("id").unwrap_or_default();
                 let r_cid: Option<i64> = r.try_get("conversa_id").ok().flatten();
@@ -699,13 +1004,13 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
     }
 
     // Pedidos de conector pendentes (`conector_chamadas`) da mesma conversa.
-    let tem_conversa = meta_duvidas.iter().any(|(_, _, cid, _)| *cid > 0);
+    let tem_conversa = meta_duvidas.iter().any(|(_, _, cid, _, _, _)| *cid > 0);
     if tem_conversa {
         let sql_con = format!(
             "{SQL_COLUNAS} WHERE p.email = ?1 AND p.estado = 'pendente' ORDER BY p.id DESC LIMIT 200"
         );
         if let Ok(rows_con) = sqlx::query(&sql_con).bind(email).fetch_all(pool).await {
-            for (did, escreve, cid, _) in &meta_duvidas {
+            for (did, escreve, cid, _, _, _) in &meta_duvidas {
                 if *cid <= 0 {
                     continue;
                 }
@@ -743,6 +1048,307 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         "mencionado_na_duvida": false,
                         "resultado_resumo": Value::Null,
                     }));
+                }
+            }
+        }
+    }
+
+    // Concessões de acesso a Servidor SSH (`servidor_acesso`) e Conector (`conector_acesso`)
+    // citadas na dúvida (somente administrador humano pode salvar em PUT /permissoes).
+    let quer_srv = eh_admin
+        && meta_duvidas
+            .iter()
+            .any(|(_, _, _, _, t, _)| tem_intencao_acesso_servidor(t));
+    let quer_con = eh_admin
+        && meta_duvidas
+            .iter()
+            .any(|(_, _, _, _, t, _)| tem_intencao_acesso_conector(t));
+    if quer_srv || quer_con {
+        let funcs: Vec<FuncLinha> = sqlx::query(
+            "SELECT id, slug, nome FROM funcionarios WHERE ativo = 1 ORDER BY id ASC LIMIT 500",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let id: i64 = r.try_get("id").ok()?;
+            let slug: String = r.try_get("slug").ok()?;
+            let nome: String = r.try_get("nome").unwrap_or_default();
+            let slug_norm = normalizar_ascii(&slug).trim().to_owned();
+            if slug_norm.is_empty() {
+                None
+            } else {
+                Some(FuncLinha {
+                    id,
+                    slug,
+                    slug_norm,
+                    nome,
+                })
+            }
+        })
+        .collect();
+
+        if !funcs.is_empty() {
+            let mut conv_func: HashMap<i64, i64> = HashMap::new();
+            for (_, _, cid, _, _, _) in &meta_duvidas {
+                if *cid > 0
+                    && !conv_func.contains_key(cid)
+                    && let Ok(Some(Some(fid))) = sqlx::query_scalar::<_, Option<i64>>(
+                        "SELECT funcionario_id FROM conversas WHERE id = ?1 AND email = ?2 LIMIT 1",
+                    )
+                    .bind(*cid)
+                    .bind(email)
+                    .fetch_optional(pool)
+                    .await
+                    && fid > 0
+                {
+                    conv_func.insert(*cid, fid);
+                }
+            }
+
+            if quer_srv {
+                struct SrvLinha {
+                    id: String,
+                    slug: String,
+                    slug_norm: String,
+                    nome: String,
+                    ambiente: String,
+                    etag: String,
+                }
+                let srvs: Vec<SrvLinha> = sqlx::query(
+                    "SELECT id, slug, nome, ambiente, etag FROM servidores_ssh ORDER BY nome ASC LIMIT 256",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| {
+                    let id: String = r.try_get("id").ok()?;
+                    let slug: String = r.try_get("slug").ok()?;
+                    let slug_norm = normalizar_ascii(&slug).trim().to_owned();
+                    if slug_norm.len() < 2 {
+                        return None;
+                    }
+                    Some(SrvLinha {
+                        id,
+                        slug,
+                        slug_norm,
+                        nome: r.try_get("nome").unwrap_or_default(),
+                        ambiente: r.try_get("ambiente").unwrap_or_default(),
+                        etag: r.try_get("etag").unwrap_or_default(),
+                    })
+                })
+                .collect();
+
+                if !srvs.is_empty() {
+                    struct PermSrvAtual {
+                        nivel: String,
+                        pastas: Vec<String>,
+                        negados: Vec<String>,
+                    }
+                    let mut perm_srv: HashMap<(String, i64), PermSrvAtual> = HashMap::new();
+                    if let Ok(rows_ps) = sqlx::query(
+                        "SELECT servidor_id, funcionario_id, nivel_permissao, \
+                                pastas_permitidas_json, comandos_negados_extra_json \
+                           FROM servidores_ssh_permissoes",
+                    )
+                    .fetch_all(pool)
+                    .await
+                    {
+                        for r in rows_ps {
+                            if let (Ok(sid), Ok(fid), Ok(niv)) = (
+                                r.try_get::<String, _>("servidor_id"),
+                                r.try_get::<i64, _>("funcionario_id"),
+                                r.try_get::<String, _>("nivel_permissao"),
+                            ) {
+                                let pastas_raw: String =
+                                    r.try_get("pastas_permitidas_json").unwrap_or_default();
+                                let neg_raw: String =
+                                    r.try_get("comandos_negados_extra_json").unwrap_or_default();
+                                let pastas: Vec<String> =
+                                    serde_json::from_str(&pastas_raw).unwrap_or_default();
+                                let neg: Vec<String> =
+                                    serde_json::from_str(&neg_raw).unwrap_or_default();
+                                perm_srv.insert(
+                                    (sid, fid),
+                                    PermSrvAtual {
+                                        nivel: niv,
+                                        pastas,
+                                        negados: neg,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    for (did, escreve, cid, _, texto_norm, agente_txt) in &meta_duvidas {
+                        if !tem_intencao_acesso_servidor(texto_norm) {
+                            continue;
+                        }
+                        let citados: Vec<&SrvLinha> = srvs
+                            .iter()
+                            .filter(|s| contem_palavra(texto_norm, &s.slug_norm))
+                            .collect();
+                        if citados.is_empty() {
+                            continue;
+                        }
+                        let nomes_citados: Vec<&str> =
+                            citados.iter().map(|s| s.slug_norm.as_str()).collect();
+                        let Some(alvo_func) = escolher_funcionario_alvo(
+                            texto_norm,
+                            &nomes_citados,
+                            &funcs,
+                            conv_func.get(cid).copied(),
+                            agente_txt,
+                        ) else {
+                            continue;
+                        };
+                        let sugerido = nivel_ssh_sugerido(texto_norm);
+                        for s in citados {
+                            let (atual, pastas, negados) = perm_srv
+                                .get(&(s.id.clone(), alvo_func.id))
+                                .map(|p| (p.nivel.clone(), p.pastas.clone(), p.negados.clone()))
+                                .unwrap_or_else(|| ("nenhum".to_owned(), Vec::new(), Vec::new()));
+                            if ordem_nivel_ssh(&atual) >= ordem_nivel_ssh(sugerido) {
+                                continue;
+                            }
+                            let critico = matches!(s.ambiente.as_str(), "producao" | "banco");
+                            let nivel_n3 = sugerido == "operar"
+                                || (critico && ordem_nivel_ssh(sugerido) >= 2);
+                            por_duvida.entry(*did).or_default().push(json!({
+                                "tipo": "servidor_acesso",
+                                "id": format!("srv_acesso:{}:{}", s.id, alvo_func.id),
+                                "titulo": format!("Liberar acesso em {} para @{}", s.slug, alvo_func.slug),
+                                "servidor_id": s.id,
+                                "servidor_slug": s.slug,
+                                "servidor_nome": s.nome,
+                                "destino": s.slug,
+                                "ambiente": s.ambiente,
+                                "etag": s.etag,
+                                "funcionario_id": alvo_func.id,
+                                "funcionario_slug": alvo_func.slug,
+                                "funcionario_nome": alvo_func.nome,
+                                "nivel_atual": atual,
+                                "nivel_sugerido": sugerido,
+                                "pastas_permitidas": pastas,
+                                "comandos_negados_extra": negados,
+                                "nivel_acao": if nivel_n3 { 3 } else { 2 },
+                                "estado": "pendente",
+                                "expirado": false,
+                                "criado_em": agora_s,
+                                "pode_aprovar": *escreve && !aparelho_leitura,
+                                "pode_reexecutar_expirado": false,
+                                "mencionado_na_duvida": true,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            if quer_con {
+                struct ConLinha {
+                    id: i64,
+                    slug: String,
+                    slug_norm: String,
+                    nome: String,
+                }
+                let cons: Vec<ConLinha> = sqlx::query(
+                    "SELECT id, slug, nome FROM conectores ORDER BY nome ASC LIMIT 200",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| {
+                    let id: i64 = r.try_get("id").ok()?;
+                    let slug: String = r.try_get("slug").ok()?;
+                    let slug_norm = normalizar_ascii(&slug).trim().to_owned();
+                    if slug_norm.len() < 2 {
+                        return None;
+                    }
+                    Some(ConLinha {
+                        id,
+                        slug,
+                        slug_norm,
+                        nome: r.try_get("nome").unwrap_or_default(),
+                    })
+                })
+                .collect();
+
+                if !cons.is_empty() {
+                    let mut perm_con: HashMap<(i64, i64), String> = HashMap::new();
+                    if let Ok(rows_cf) = sqlx::query(
+                        "SELECT conector_id, funcionario_id, nivel FROM conectores_funcionario",
+                    )
+                    .fetch_all(pool)
+                    .await
+                    {
+                        for r in rows_cf {
+                            if let (Ok(cid_c), Ok(fid), Ok(niv)) = (
+                                r.try_get::<i64, _>("conector_id"),
+                                r.try_get::<i64, _>("funcionario_id"),
+                                r.try_get::<String, _>("nivel"),
+                            ) {
+                                perm_con.insert((cid_c, fid), nivel_conector_tela(&niv).to_owned());
+                            }
+                        }
+                    }
+
+                    for (did, escreve, cid, _, texto_norm, agente_txt) in &meta_duvidas {
+                        if !tem_intencao_acesso_conector(texto_norm) {
+                            continue;
+                        }
+                        let citados: Vec<&ConLinha> = cons
+                            .iter()
+                            .filter(|c| contem_palavra(texto_norm, &c.slug_norm))
+                            .collect();
+                        if citados.is_empty() {
+                            continue;
+                        }
+                        let nomes_citados: Vec<&str> =
+                            citados.iter().map(|c| c.slug_norm.as_str()).collect();
+                        let Some(alvo_func) = escolher_funcionario_alvo(
+                            texto_norm,
+                            &nomes_citados,
+                            &funcs,
+                            conv_func.get(cid).copied(),
+                            agente_txt,
+                        ) else {
+                            continue;
+                        };
+                        let sugerido = nivel_conector_sugerido(texto_norm);
+                        for c in citados {
+                            let atual = perm_con
+                                .get(&(c.id, alvo_func.id))
+                                .cloned()
+                                .unwrap_or_else(|| "nao".to_owned());
+                            if ordem_nivel_conector(&atual) >= ordem_nivel_conector(sugerido) {
+                                continue;
+                            }
+                            por_duvida.entry(*did).or_default().push(json!({
+                                "tipo": "conector_acesso",
+                                "id": format!("con_acesso:{}:{}", c.id, alvo_func.id),
+                                "titulo": format!("Liberar conector {} para @{}", c.slug, alvo_func.slug),
+                                "conector_id": c.id,
+                                "conector_slug": c.slug,
+                                "conector_nome": c.nome,
+                                "destino": c.slug,
+                                "funcionario_id": alvo_func.id,
+                                "funcionario_slug": alvo_func.slug,
+                                "funcionario_nome": alvo_func.nome,
+                                "nivel_atual": atual,
+                                "nivel_sugerido": sugerido,
+                                "nivel_acao": 2,
+                                "estado": "pendente",
+                                "expirado": false,
+                                "criado_em": agora_s,
+                                "pode_aprovar": *escreve && !aparelho_leitura,
+                                "pode_reexecutar_expirado": false,
+                                "mencionado_na_duvida": true,
+                            }));
+                        }
+                    }
                 }
             }
         }

@@ -1393,3 +1393,239 @@ async fn s24_vinculado_na_duvida_envios_reemissao_e_resposta_automatica() {
     .unwrap();
     assert!(qtd_aud >= 2, "esperava >= 2 linhas em servidores_ssh_auditoria, veio {qtd_aud}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duvida_detecta_acesso_servidor_ssh_e_conector_sem_falsos_positivos() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    // Semeia dois servidores: `kvm4` (producao, sem permissão) e `bot-pg-sp` (já liberado).
+    use nucleo_servidores::dominio::modelo::{
+        Ambiente as AmbSrv, CadastroServidorInput, ModoTransporte, OrigemChave, VisibilidadePessoas,
+    };
+    use nucleo_servidores::dominio::repositorio::RepositorioServidoresSsh;
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let pub_teste = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly00000000000000000000 teste@host";
+    for (id, slug, nome) in [
+        ("srv_kvm400000000000000000001", "kvm4", "KVM4 Coolify"),
+        ("srv_botpg0000000000000000002", "bot-pg-sp", "Bot PG SP"),
+    ] {
+        repo.criar_servidor(
+            &CadastroServidorInput {
+                id: id.to_owned(),
+                slug: slug.to_owned(),
+                nome: nome.to_owned(),
+                descricao: String::new(),
+                ambiente: AmbSrv::Producao,
+                transporte: ModoTransporte::Direto,
+                host: "93.184.216.34".to_owned(),
+                porta: 22,
+                usuario_remoto: "deploy".to_owned(),
+                usuario_restrito_ro: true,
+                bastion_id: None,
+                no_ponte_id: None,
+                hostname_access: None,
+                permitir_destino_privado: false,
+                permitir_loopback: false,
+                origem_chave: OrigemChave::GeradaCofre,
+                chave_cofre_id: "ck_t1".to_owned(),
+                chave_publica_openssh: pub_teste.to_owned(),
+                pasta_padrao: "/srv/app".to_owned(),
+                pastas_permitidas: vec!["/srv/app".to_owned()],
+                tuneis_destinos_permitidos: Vec::new(),
+                tags: Vec::new(),
+                visibilidade_pessoas: VisibilidadePessoas::Autorizados,
+                intervalo_sonda_s: 0,
+                impressao_digital_sha256: None,
+                host_key_algoritmo: None,
+            },
+            "ana@exemplo.com",
+            agora,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Semeia funcionários reais: @dev-bot, @suporte-nota, @dev-piloto-pixel, @chefe.
+    let mut fids = HashMap::new();
+    for (slug, nome) in [
+        ("dev-bot", "Dev Bot do Afiliado"),
+        ("suporte-nota", "Suporte Nota"),
+        ("dev-piloto-pixel", "Dev Piloto Pixel"),
+        ("chefe", "Chefe"),
+    ] {
+        let fid: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 1, ?3, ?3) RETURNING id",
+        )
+        .bind(slug)
+        .bind(nome)
+        .bind(agora * 1000)
+        .fetch_one(nucleo)
+        .await
+        .unwrap();
+        fids.insert(slug, fid);
+    }
+
+    // @dev-bot já tem operar_com_aprovacao em bot-pg-sp, mas NÃO tem em kvm4.
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_botpg0000000000000000002', ?1, 'operar_com_aprovacao', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fids["dev-bot"])
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Conversas de @dev-bot e @chefe.
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, funcionario_id, titulo, estado, sessao, \
+            area_trabalho, aberta, criado_em, atualizado_em) \
+         VALUES (8801, ?1, 'dev-bot', ?2, 'Mescla', 'ativa', 'ses-8801', 'trabalho', 1, ?3, ?3), \
+                (8802, ?1, 'chefe', ?4, 'Pixel', 'ativa', 'ses-8802', 'trabalho', 1, ?3, ?3)",
+    )
+    .bind(&ana_email)
+    .bind(fids["dev-bot"])
+    .bind(agora * 1000)
+    .bind(fids["chefe"])
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 1 (molde #102631): cita kvm4 + bot-pg-sp + @dev-bot + @suporte-nota + e-mail.
+    let d1: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8801, ?2, '[\"Já salvei @dev-bot na kvm4\"]', 'Permissão kvm4', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(
+        "Conferi agora (orq.servidor.listar() e servidores_ssh_permissoes) e a permissão da kvm4 \
+         ainda não apareceu salva para o @dev-bot — só bot-pg-sp está liberado. \
+         Em Funcionários, mude @dev-bot para operar_com_aprovacao e salve. \
+         Depois aviso o @suporte-nota sobre romariosousaadm@gmail.com.",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 2 (molde #102586): @chefe pedindo acesso READ ONLY na kvm4 para @dev-piloto-pixel.
+    let d2: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8802, ?2, '[\"Liberar\"]', 'Acesso kvm4', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(
+        "A kvm4 ainda não aparece em orq.servidor para o @dev-piloto-pixel. \
+         Você pode liberar a kvm4 no Orquestrador para o @dev-piloto-pixel rodar o comando READ ONLY.",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida 3 (sem intenção de permissão): cita kvm4 mas não pede acesso -> zero sugestões.
+    let d3: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8801, 'O backup da kvm4 terminou hoje cedo. Posso encerrar o chamado?', \
+                 '[\"Sim\"]', 'Backup', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let auth_ana = bearer(TOKEN_ANA);
+    let r = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let lista = r.json()["duvidas"].as_array().unwrap().clone();
+
+    let j1 = lista.iter().find(|x| x["id"] == d1.to_string()).unwrap();
+    let p1 = j1["permissoes_vinculadas"].as_array().expect("d1 deve ter servidor_acesso");
+    assert_eq!(p1.len(), 1, "só kvm4 deve aparecer (bot-pg-sp já está liberado): {p1:?}");
+    assert_eq!(p1[0]["tipo"], "servidor_acesso");
+    assert_eq!(p1[0]["servidor_slug"], "kvm4");
+    assert_eq!(p1[0]["funcionario_slug"], "dev-bot");
+    assert_eq!(p1[0]["nivel_atual"], "nenhum");
+    assert_eq!(p1[0]["nivel_sugerido"], "operar_com_aprovacao");
+    assert_eq!(p1[0]["nivel_acao"], 3);
+    assert_eq!(p1[0]["pode_aprovar"], true);
+
+    let j2 = lista.iter().find(|x| x["id"] == d2.to_string()).unwrap();
+    let p2 = j2["permissoes_vinculadas"].as_array().expect("d2 deve ter servidor_acesso");
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0]["servidor_slug"], "kvm4");
+    assert_eq!(p2[0]["funcionario_slug"], "dev-piloto-pixel");
+    assert_eq!(p2[0]["nivel_sugerido"], "somente_leitura");
+    assert_eq!(p2[0]["nivel_acao"], 2);
+
+    let j3 = lista.iter().find(|x| x["id"] == d3.to_string()).unwrap();
+    assert!(
+        j3.get("permissoes_vinculadas").is_none(),
+        "dúvida comum sem intenção de permissão não deve sugerir acesso: {j3:?}"
+    );
+
+    // Depois de salvar a permissão da kvm4 para @dev-bot, d1 não sugere mais kvm4.
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_kvm400000000000000000001', ?1, 'operar_com_aprovacao', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fids["dev-bot"])
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    let r_depois = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    let j1_depois = r_depois.json()["duvidas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == d1.to_string())
+        .cloned()
+        .unwrap();
+    assert!(
+        j1_depois.get("permissoes_vinculadas").is_none(),
+        "após salvar kvm4 para @dev-bot, sugestão deve sumir: {j1_depois:?}"
+    );
+}
