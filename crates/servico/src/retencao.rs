@@ -22,9 +22,8 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::banco::{self, CODIGOS, CREDENCIAIS, PERMISSOES, SESSOES};
+use crate::banco::{self, CODIGOS, PERMISSOES, SESSOES};
 use crate::canal::Codigo;
-use crate::ferramentas::Credencial;
 use crate::{Srv, util};
 
 const DIA: u64 = 86_400;
@@ -80,17 +79,8 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
                 codigos += 1;
             }
         }
-        let mut credenciais = 0u64;
-        for (k, c) in banco::listar_tx::<Credencial>(tx, CREDENCIAIS)? {
-            let fim = match c.revogada_unix {
-                Some(rv) => rv.min(c.expira_unix),
-                None => c.expira_unix,
-            };
-            if fim.saturating_add(segredos_s) < agora {
-                banco::remover(tx, CREDENCIAIS, &k)?;
-                credenciais += 1;
-            }
-        }
+        let credenciais =
+            banco::limpar_credenciais_tx(tx, agora.saturating_sub(segredos_s))?;
         let chaves = banco::limpar_idempotencia_tx(tx, idem_corte)?;
         Ok((codigos, credenciais, chaves))
     })?;

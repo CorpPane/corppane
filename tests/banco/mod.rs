@@ -315,6 +315,8 @@ pub struct EstadoSrv {
     pub chaves_agente: HashMap<String, String>,
     /// EP10-05: se `true`, recusa todos os pedidos `credencial_agente.obter`.
     pub recusar_credencial_agente: bool,
+    /// Se `Some(msg)`, recusa `credencial.emitir` com essa mensagem (para testar erros transitórios).
+    pub recusar_credencial_ferramentas: Option<String>,
     /// F12: itens do cofre com `uso = processo`, por nome, entregues por `chave.resolver`
     /// (`orq-chave NOME -- comando`). Nome fora daqui sai com `chave.recusada`.
     pub chaves_processo: HashMap<String, String>,
@@ -362,6 +364,7 @@ impl ServidorFalso {
             codigos_login: HashMap::new(),
             chaves_agente: HashMap::new(),
             recusar_credencial_agente: false,
+            recusar_credencial_ferramentas: None,
             chaves_processo: HashMap::new(),
         }));
         let outro_cert = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -638,6 +641,19 @@ impl ServidorFalso {
         let id = v["id"].clone();
         match v["nome"].as_str() {
             Some("credencial.emitir") => {
+                if let Some(msg) = e.recusar_credencial_ferramentas.clone() {
+                    return json!({
+                        "v": 1,
+                        "tipo": "retorno",
+                        "id": id,
+                        "ok": false,
+                        "erro": {
+                            "codigo": "ferramentas.credencial_indisponivel",
+                            "mensagem": msg,
+                            "pode_repetir": true
+                        }
+                    });
+                }
                 let valor = format!("cred-{}", b64(&identidade::aleatorio::<24>().unwrap()));
                 let cid = format!("c{}", e.creds.len() + 1);
                 let validade = e.validade_cred;

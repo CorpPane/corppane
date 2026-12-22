@@ -7322,3 +7322,189 @@ async fn ps_g10_orcamento_duas_faixas_trava_lazy_e_migrar_legado() {
     // Origem permanece intacta.
     assert_eq!(std::fs::read(&orig_db).unwrap(), orig_bytes_antes);
 }
+
+/// Regressão do incidente de 21/12/2026 (`#105285` → `#105288`):
+/// 1. Cancelar a requisição HTTP/Caixa no meio de `sessao.abrir` arquiva `em_voo` via Drop guard
+///    sem deixar abertura zumbi bloqueando o nó para a abertura seguinte;
+/// 2. Repetição C-25 sobre abertura anterior após queda/reconexão que recebe `ok: false` do nó
+///    (ex.: `ferramentas.credencial_indisponivel`) libera `em_voo` imediatamente sem restaurar a
+///    original com `geracao_conexao` morta e `reconectou_em = None`;
+/// 3. Mesmo quando a repetição C-25 falha localmente (`503`) após reconexão e restaura a original,
+///    `reconectou_em` é carimbado e a janela de graça de 150 ms vence normalmente (nunca trava o nó).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equipe_r7_cancelamento_reconexao_e_recusa_c25_nao_travam_em_voo() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let m = Mesa::nova("equiper7", "prazo_abrir_s = 2\n").await;
+    let pasta_p = pasta_na_area(&m, "p");
+    let p = m.srv.porta_api;
+    let n_ana = m.parear_no_de_teste("ana").await;
+    let mut c1 = n_ana.conectar(&m.aut.ca, m.srv.porta_nos).await;
+    let no = n_ana.no.clone();
+    let mut seq = 0u64;
+    let corpo = json!({
+        "no": no, "agente": "falso", "perfil": "teste", "pasta": pasta_p,
+        "modo": {"classe": "pergunta_sempre"}
+    })
+    .to_string();
+
+    // Caso 1: abertura 1 entra, chega no nó, e o chamador cancela/desconecta antes da resposta
+    // (simula timeout de 15 s da entrega da Caixa).
+    let (tok, b) = (bearer(&m, "ana"), corpo.clone());
+    let t_cancel = tokio::spawn(async move {
+        pedir(
+            p,
+            "POST",
+            "/api/v1/sessoes",
+            &[tok, ("Idempotency-Key", "r7-cancel-1".into())],
+            Some(&b),
+        )
+        .await
+    });
+    let _cmd_cancel = loop {
+        let mm = ws_receber(&mut c1.ws, 10 * S).await.expect("cmd cancel");
+        if mm["tipo"] == "comando" {
+            break mm;
+        }
+    };
+    t_cancel.abort();
+    let _ = t_cancel.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Nova abertura com outra chave passa sem ficar presa por `r7-cancel-1`.
+    let (tok, b) = (bearer(&m, "ana"), corpo.clone());
+    let t_ok1 = tokio::spawn(async move {
+        pedir(
+            p,
+            "POST",
+            "/api/v1/sessoes",
+            &[tok, ("Idempotency-Key", "r7-apos-cancel".into())],
+            Some(&b),
+        )
+        .await
+    });
+    let ev1 = r4_ev_aberta(&mut seq, "s-r7-1", "2026-12-21T20:00:01.000Z");
+    atender_no(
+        &mut c1,
+        "sessao.abrir",
+        vec![ev1],
+        Some(r4_res_aberta("s-r7-1")),
+    )
+    .await;
+    concluiu_sem_409(
+        &m,
+        t_ok1.await.unwrap().status,
+        "ana",
+        "s-r7-1",
+        "nova abertura após cancelamento deve concluir sem 409",
+    )
+    .await;
+
+    // Caso 2: abertura C-25 volta `202` em G1 -> repetição com a MESMA chave começa em G1 ->
+    // nó cai e reconecta em G2 durante a repetição -> motor devolve `ok: false`
+    // (`ferramentas.credencial_indisponivel`) em G2 -> próxima abertura com OUTRA chave em G2
+    // deve passar imediatamente (reproduz exatamente o incidente `#105285` → `#105288`).
+    let (tok, b) = (bearer(&m, "ana"), corpo.clone());
+    let t_202 = tokio::spawn(async move {
+        pedir(
+            p,
+            "POST",
+            "/api/v1/sessoes",
+            &[tok, ("Idempotency-Key", "r7-c25-incidente".into())],
+            Some(&b),
+        )
+        .await
+    });
+    let _cmd_g1 = atender_no(&mut c1, "sessao.abrir", vec![], None).await;
+    assert_eq!(t_202.await.unwrap().status, 202);
+
+    // Repetição C-25 entra em G1 e fica aguardando resposta; enquanto espera, G1 cai e G2 sobe.
+    let (tok, b) = (bearer(&m, "ana"), corpo.clone());
+    let t_rep = tokio::spawn(async move {
+        pedir(
+            p,
+            "POST",
+            "/api/v1/sessoes",
+            &[tok, ("Idempotency-Key", "r7-c25-incidente".into())],
+            Some(&b),
+        )
+        .await
+    });
+    let _cmd_rep_g1 = loop {
+        let mm = ws_receber(&mut c1.ws, 10 * S).await.expect("cmd rep g1");
+        if mm["tipo"] == "comando" {
+            break mm;
+        }
+    };
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut c2 = n_ana.conectar(&m.aut.ca, m.srv.porta_nos).await;
+    assert_eq!(c2.aceito["tipo"], "aceito");
+
+    // `comandos::encaminhar_com_abertura` reenvia na conexão G2; o motor responde recusa definitiva.
+    let cmd_rep_g2 = loop {
+        let mm = ws_receber(&mut c2.ws, 10 * S).await.expect("cmd rep g2");
+        if mm["tipo"] == "comando" {
+            break mm;
+        }
+    };
+    c2.ws
+        .send(Message::text(
+            json!({"v": 1, "tipo": "recebido", "id": cmd_rep_g2["id"]}).to_string(),
+        ))
+        .await
+        .unwrap();
+    c2.ws
+        .send(Message::text(
+            json!({
+                "v": 1,
+                "tipo": "resposta",
+                "id": cmd_rep_g2["id"],
+                "ok": false,
+                "erro": {
+                    "codigo": "ferramentas.credencial_indisponivel",
+                    "mensagem": "O servidor não emitiu a credencial do servidor de ferramentas.",
+                    "pode_repetir": true
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let r_rep = t_rep.await.unwrap();
+    assert_eq!(r_rep.status, 409, "recusa do nó: {}", r_rep.texto());
+    assert_eq!(
+        r_rep.json()["erro"]["codigo"],
+        "ferramentas.credencial_indisponivel"
+    );
+
+    // Próxima abertura com OUTRA chave em G2 NÃO pode ficar presa no loop de 150 ms nem dar 409!
+    let (tok, b) = (bearer(&m, "ana"), corpo.clone());
+    let t_nova_g2 = tokio::spawn(async move {
+        pedir(
+            p,
+            "POST",
+            "/api/v1/sessoes",
+            &[tok, ("Idempotency-Key", "r7-nova-em-g2".into())],
+            Some(&b),
+        )
+        .await
+    });
+    let ev2 = r4_ev_aberta(&mut seq, "s-r7-2", "2026-12-21T20:00:05.000Z");
+    atender_no(
+        &mut c2,
+        "sessao.abrir",
+        vec![ev2],
+        Some(r4_res_aberta("s-r7-2")),
+    )
+    .await;
+    concluiu_sem_409(
+        &m,
+        t_nova_g2.await.unwrap().status,
+        "ana",
+        "s-r7-2",
+        "nova abertura após recusa C-25 pós-reconexão nunca pode travar em 409",
+    )
+    .await;
+}

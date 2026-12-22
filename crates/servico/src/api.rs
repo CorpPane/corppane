@@ -810,6 +810,121 @@ async fn traduzir_erro_sem_perfil(resp: Response, agente: &str, sem_perfil: bool
     Response::from_parts(partes, axum::body::Body::from(bytes))
 }
 
+enum ErroAberturaNo {
+    /// O próprio motor respondeu `ok: false` para esta chave de idempotência.
+    RecusaDoNo { codigo: String, resp: Box<Response> },
+    /// O motor confirmou `recebido`, mas o prazo estourou (`202 Accepted`).
+    EmAndamento(Box<Response>),
+    /// Falha local/transporte antes de resposta do motor (`503`, `504`, `429`, etc.).
+    Local(Box<Response>),
+}
+
+async fn executar_abertura_com_chave(
+    srv: &Arc<Srv>,
+    no: &str,
+    dados: Value,
+    chave: Option<String>,
+    abertura_id: Option<u64>,
+) -> Result<Value, ErroAberturaNo> {
+    match comandos::encaminhar_com_abertura(
+        srv,
+        no,
+        "sessao.abrir",
+        dados,
+        chave,
+        prazo(srv, "sessao.abrir"),
+        abertura_id,
+    )
+    .await
+    {
+        Ok(Resultado::Resposta(v)) => {
+            if v["ok"] == true {
+                Ok(v)
+            } else {
+                let err = ErroApi::do_no(&v["erro"]);
+                let codigo = err.codigo.clone();
+                Err(ErroAberturaNo::RecusaDoNo {
+                    codigo,
+                    resp: Box::new(err.into_response()),
+                })
+            }
+        }
+        Ok(Resultado::EmAndamento { chave }) => Err(ErroAberturaNo::EmAndamento(Box::new(
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(json!({"ok": true, "situacao": "em_andamento", "chave": chave})),
+            )
+                .into_response(),
+        ))),
+        Err(e) => Err(ErroAberturaNo::Local(Box::new(e.into_response()))),
+    }
+}
+
+/// Guarda RAII que limpa ou arquiva `srv.em_voo[no]` se `abrir_sessao_com_impl` for cancelada
+/// no meio de um `.await` (ex.: timeout de 15 s da entrega da Caixa ou queda do cliente HTTP),
+/// preservando S-23 / Sonda H sem deixar abertura zumbi bloqueando o nó.
+struct GuardaAberturaEmVoo {
+    srv: Arc<Srv>,
+    no: String,
+    abertura_id: u64,
+    abertura_anterior: Option<crate::AberturaEmVoo>,
+    ativa: bool,
+}
+
+impl GuardaAberturaEmVoo {
+    fn desarmar(&mut self) -> Option<crate::AberturaEmVoo> {
+        self.ativa = false;
+        self.abertura_anterior.take()
+    }
+}
+
+impl Drop for GuardaAberturaEmVoo {
+    fn drop(&mut self) {
+        if !self.ativa {
+            return;
+        }
+        let mut notificar = false;
+        {
+            let mut mapa = travar(&self.srv.em_voo);
+            if mapa
+                .get(&self.no)
+                .is_some_and(|cur| cur.id == self.abertura_id)
+            {
+                if let Some(mut orig) = self.abertura_anterior.take() {
+                    if let Some(atual) = mapa.get(&self.no) {
+                        for cid in &atual.cmd_ids {
+                            if !orig.cmd_ids.contains(cid) {
+                                orig.cmd_ids.push(cid.clone());
+                            }
+                        }
+                    }
+                    if self
+                        .srv
+                        .conexao(&self.no)
+                        .is_some_and(|c| c.geracao != orig.geracao_conexao)
+                    {
+                        orig.reconectou_em
+                            .get_or_insert_with(std::time::Instant::now);
+                    }
+                    mapa.insert(self.no.clone(), orig);
+                } else if let Some(removida) = mapa.remove(&self.no) {
+                    self.srv.arquivar_abertura_tardia(&self.no, removida);
+                    notificar = true;
+                }
+            }
+        }
+        {
+            let mut fvoo = travar(&self.srv.ferramentas_em_voo);
+            if fvoo.get(&self.no).is_some_and(|f| f.sessao.is_none()) {
+                fvoo.remove(&self.no);
+            }
+        }
+        if notificar {
+            self.srv.notificar_abertura(&self.no);
+        }
+    }
+}
+
 async fn executar_com_chave(
     srv: &Arc<Srv>,
     no: &str,
@@ -2279,7 +2394,7 @@ async fn abrir_sessao_com_impl(
         let esperar_ate: Option<tokio::time::Instant> = {
             let mut arquivar: Option<crate::AberturaEmVoo> = None;
             let mut mapa = travar(&srv.em_voo);
-            let esperar = match mapa.get(&no) {
+            let esperar = match mapa.get_mut(&no) {
                 None => None,
                 Some(ab) => {
                     if ab.pessoa == a.pessoa && chave_cliente.is_some() && ab.chave == chave_cliente
@@ -2299,8 +2414,14 @@ async fn abrir_sessao_com_impl(
                             conflito_c25 = true;
                         }
                         None
+                    } else if ab.criada_em.elapsed() >= ttl_ativo {
+                        // TTL ativo sempre prevalece (nunca pode ser sombreado por troca de geração).
+                        arquivar = mapa.remove(&no);
+                        None
                     } else if ab.geracao_conexao != con_atual.geracao {
-                        let inicio = ab.reconectou_em.unwrap_or_else(std::time::Instant::now);
+                        // Persiste `reconectou_em` se ainda estiver `None`, garantindo que a
+                        // janela de graça sempre expire em vez de reiniciar a cada iteração.
+                        let inicio = *ab.reconectou_em.get_or_insert_with(std::time::Instant::now);
                         let fim_graca = inicio + GRACA_RECONEXAO;
                         let agora = std::time::Instant::now();
                         if agora >= fim_graca {
@@ -2313,9 +2434,6 @@ async fn abrir_sessao_com_impl(
                                 tokio::time::Instant::now() + restante,
                             ))
                         }
-                    } else if ab.criada_em.elapsed() >= ttl_ativo {
-                        arquivar = mapa.remove(&no);
-                        None
                     } else {
                         Some(limite_espera)
                     }
@@ -2343,10 +2461,11 @@ async fn abrir_sessao_com_impl(
             let liberou_geracao = if let Some(con_now) = con_now {
                 let mut mapa = travar(&srv.em_voo);
                 if mapa.get(&no).is_some_and(|ab| {
-                    ab.geracao_conexao != con_now.geracao
-                        && ab
-                            .reconectou_em
-                            .is_some_and(|i| i.elapsed() >= GRACA_RECONEXAO)
+                    ab.criada_em.elapsed() >= ttl_ativo
+                        || (ab.geracao_conexao != con_now.geracao
+                            && ab
+                                .reconectou_em
+                                .is_some_and(|i| i.elapsed() >= GRACA_RECONEXAO))
                 }) {
                     // : arquiva com a trava de `em_voo` tomada (ver `liberar_abertura`).
                     if let Some(antiga) = mapa.remove(&no) {
@@ -2418,6 +2537,13 @@ async fn abrir_sessao_com_impl(
             cmd_ids: cmd_ids_herdados,
         },
     );
+    let mut guarda_em_voo = GuardaAberturaEmVoo {
+        srv: srv.clone(),
+        no: no.clone(),
+        abertura_id,
+        abertura_anterior,
+        ativa: true,
+    };
     travar(&srv.ferramentas_em_voo).remove(&no);
     if let Some(l) = &servidores {
         // S-25, item 2: registrada antes de o comando ir ao nó.
@@ -2444,16 +2570,10 @@ async fn abrir_sessao_com_impl(
                 &a.pessoa,
             )
         });
-    let r = executar_com_chave(
-        &srv,
-        &no,
-        "sessao.abrir",
-        dados.clone(),
-        Some(chave),
-        Some(abertura_id),
-    )
-    .await;
+    let r = executar_abertura_com_chave(&srv, &no, dados.clone(), Some(chave), Some(abertura_id))
+        .await;
     drop(_guarda_chave);
+    let abertura_anterior = guarda_em_voo.desarmar();
     let resposta = match r {
         Ok(mut v) => {
             if let Some(m) = v["resultado"].get_mut("modo") {
@@ -2544,11 +2664,24 @@ async fn abrir_sessao_com_impl(
                 });
                 if let Err(e) = res {
                     srv.liberar_abertura(&no, abertura_id);
+                    if let Some(ref orig) = abertura_anterior {
+                        srv.liberar_abertura(&no, orig.id);
+                    }
                     srv.notificar_abertura(&no);
                     crate::ferramentas::fim_da_abertura(&srv, &no, None);
                     *guarda = None;
                     return Err(ErroApi::interno(&e));
                 }
+            }
+            // : concluída e já persistida em `SESSOES`; solta `em_voo` antes do `.await`
+            // secundário de `registrar_conta_da_conversa` para não prender a vaga se cancelar.
+            srv.liberar_abertura(&no, abertura_id);
+            if let Some(ref orig) = abertura_anterior {
+                srv.liberar_abertura(&no, orig.id);
+            }
+            srv.notificar_abertura(&no);
+            crate::ferramentas::fim_da_abertura(&srv, &no, Some(sessao.as_str()));
+            if util::id_valido(&sessao) {
                 if sessao_mae.is_some() || delegacao.is_some() {
                     crate::equipe::notificar_atualizacao(&srv, &a.pessoa, &sessao);
                 }
@@ -2565,11 +2698,6 @@ async fn abrir_sessao_com_impl(
                     .await;
                 }
             }
-            // : concluída; se alguém a arquivou enquanto esperava a resposta (TTL ativo),
-            // a entrada arquivada sai junto.
-            srv.liberar_abertura(&no, abertura_id);
-            srv.notificar_abertura(&no);
-            crate::ferramentas::fim_da_abertura(&srv, &no, Some(sessao.as_str()));
             if cliente_chave.is_some() {
                 comandos::salvar_idempotencia_http(
                     &srv,
@@ -2584,28 +2712,49 @@ async fn abrir_sessao_com_impl(
             }
             resposta_ok(&v)
         }
-        Err(resp) => {
+        Err(erro_ab) => {
+            let (resp, recusa_definitiva_do_no) = match erro_ab {
+                ErroAberturaNo::RecusaDoNo { codigo, resp } => {
+                    let definitiva = codigo != "contrato.conflito_idempotencia";
+                    (resp, definitiva)
+                }
+                ErroAberturaNo::EmAndamento(resp) | ErroAberturaNo::Local(resp) => (resp, false),
+            };
             if resp.status() != StatusCode::ACCEPTED {
                 let transitorio = matches!(
                     resp.status(),
                     StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
                 );
-                // A original herdada em repetição C-25 só sai de `em_voo` pela própria
-                // conclusão (`reconciliar_abertura_tardia`/`sessao.aberta`) ou pela
-                // graça/TTL: nenhuma falha da repetição (429, 409, 502, 503...) prova
-                // que a abertura original terminou.
-                let restaurar = abertura_anterior;
                 let mut liberou = false;
-                {
+                if recusa_definitiva_do_no {
+                    // O próprio nó respondeu `ok: false` para esta chave de idempotência:
+                    // nenhuma sessão nasceu (inclusive se era repetição C-25 de uma original),
+                    // então liberamos `em_voo` e eventuais entradas arquivadas sem restaurar
+                    // a original morta.
+                    liberou |= srv.liberar_abertura(&no, abertura_id);
+                    if let Some(ref orig) = abertura_anterior {
+                        liberou |= srv.liberar_abertura(&no, orig.id);
+                    }
+                } else {
+                    // Falha local/transporte (429, 503, 504...): a original herdada em repetição
+                    // C-25 pode ainda estar rodando no nó, então é restaurada — carimbando
+                    // `reconectou_em` se a geração da conexão já mudou para nunca travar a graça.
                     let mut mapa = travar(&srv.em_voo);
                     if mapa.get(&no).is_some_and(|cur| cur.id == abertura_id) {
-                        if let Some(mut orig) = restaurar {
+                        if let Some(mut orig) = abertura_anterior {
                             if transitorio && let Some(atual) = mapa.get(&no) {
                                 for cid in &atual.cmd_ids {
                                     if !orig.cmd_ids.contains(cid) {
                                         orig.cmd_ids.push(cid.clone());
                                     }
                                 }
+                            }
+                            if srv
+                                .conexao(&no)
+                                .is_some_and(|c| c.geracao != orig.geracao_conexao)
+                            {
+                                orig.reconectou_em
+                                    .get_or_insert_with(std::time::Instant::now);
                             }
                             mapa.insert(no.clone(), orig);
                         } else if let Some(removida) = mapa.remove(&no) {
@@ -2621,9 +2770,7 @@ async fn abrir_sessao_com_impl(
                         }
                     }
                 }
-                // : recusa definitiva do nó (nem 503/504 nem 202): a abertura acabou. Se
-                // outra abertura a arquivou enquanto esta esperava, a entrada não pode ficar.
-                if !transitorio {
+                if !transitorio && !recusa_definitiva_do_no {
                     liberou |= srv.liberar_abertura(&no, abertura_id);
                 }
                 if liberou {
@@ -2844,11 +2991,7 @@ pub(crate) async fn comando_sessao(
             if nome == "sessao.fechar" {
                 let _ = crate::agentes_limites::cancelar_esperas_da_sessao(&srv, &s).await;
                 // S-28: sessão fechada pela interface de consumo.
-                let no_rev = no.clone();
-                let s_rev = s.clone();
-                crate::ferramentas::revogar(&srv, "sessao.fechar", move |c| {
-                    c.no == no_rev && c.sessao == s_rev
-                });
+                crate::ferramentas::revogar_sessao(&srv, &no, &s, "sessao.fechar", |_| true);
             }
             Ok(resposta_ok(&v))
         }

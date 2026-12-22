@@ -2273,3 +2273,62 @@ async fn t_pasta_espaco_acento_anexo_hibernar_acordar_resume_e_load() {
         );
     }
 }
+
+/// Regressão do incidente de 21/12/2026 (`#105285`):
+/// 1. Erro em `credencial.emitir` preserva a mensagem real devolvida pelo servidor/timeout;
+/// 2. Erro transitório (`pode_repetir: true`) NÃO fica preso no cache de idempotência do motor:
+///    repetir `sessao.abrir` com a mesma `Idempotency-Key` depois que o servidor volta reexecuta
+///    e abre a sessão com sucesso.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_erro_transitorio_nao_trava_idempotencia_e_preserva_detalhe() {
+    let mut a = Ambiente::novo("t-erro-transitorio-idem").await;
+    let ferr = FerramentasFalso::novo(&a.aut.localhost, a.srv.clone()).await;
+    a.subir().await;
+    let k = a.chave();
+    let dados = json!({
+        "agente": "falso",
+        "perfil": "teste",
+        "pasta": a.projeto,
+        "modo": {"classe": "pergunta_sempre"},
+        "servidores_ferramentas": [{
+            "nome": "ferr",
+            "url": ferr.url(),
+            "ferramentas": ["eco"]
+        }]
+    });
+
+    // 1. Servidor falha `credencial.emitir` -> erro transitório preservando detalhe.
+    a.srv.estado().recusar_credencial_ferramentas =
+        Some("Servidor ocupado revogando credenciais antigas.".into());
+    let r1 = a.srv.comando("sessao.abrir", Some(&k), dados.clone()).await;
+    assert_eq!(r1["ok"], false, "primeira tentativa deve falhar: {r1}");
+    assert_eq!(
+        r1["erro"]["codigo"],
+        "ferramentas.credencial_indisponivel",
+        "{r1}"
+    );
+    assert_eq!(r1["erro"]["pode_repetir"], true, "{r1}");
+    let msg = r1["erro"]["mensagem"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("O servidor não emitiu a credencial do servidor de ferramentas")
+            && msg.contains("Servidor ocupado revogando credenciais antigas."),
+        "mensagem deve preservar causa real: {msg}"
+    );
+
+    // 2. Servidor se recupera -> retentativa com a MESMA chave reexecuta e abre a sessão!
+    a.srv.estado().recusar_credencial_ferramentas = None;
+    let r2 = a.srv.comando("sessao.abrir", Some(&k), dados.clone()).await;
+    assert_eq!(
+        r2["ok"], true,
+        "retentativa com a mesma chave após erro transitório deve abrir: {r2}"
+    );
+    assert!(r2.get("repetida").is_none(), "não veio de cache de erro: {r2}");
+    let s = r2["resultado"]["sessao"].as_str().unwrap().to_owned();
+    assert!(!s.is_empty());
+
+    // 3. Repetição posterior de sucesso (ok: true) continua idempotente (`repetida: true`).
+    let r3 = a.srv.comando("sessao.abrir", Some(&k), dados).await;
+    assert_eq!(r3["ok"], true, "{r3}");
+    assert_eq!(r3["repetida"], true, "{r3}");
+    assert_eq!(r3["resultado"]["sessao"], s);
+}

@@ -720,10 +720,7 @@ async fn encerrar_sessao_no_no(srv: &Arc<Srv>, sessao_id: &str, no_id: &str) -> 
         }
     }
     // Credenciais de ferramenta da sessão caem mesmo com o nó desconectado (S-28).
-    let (no_rev, s_rev) = (no_id.to_owned(), sessao_id.to_owned());
-    crate::ferramentas::revogar(srv, "concessao.revogada", move |c| {
-        c.no == no_rev && c.sessao == s_rev
-    });
+    crate::ferramentas::revogar_sessao(srv, no_id, sessao_id, "concessao.revogada", |_| true);
     fechou
 }
 
