@@ -1382,7 +1382,20 @@ async fn sessoes(
         r => return adaptar(r, igual).await,
     };
     let (_, v) = json_de(r).await;
-    let lista_bruta: Vec<Value> = v["sessoes"].as_array().cloned().unwrap_or_default();
+    // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) continuam acessíveis
+    // por ID direto (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
+    let lista_bruta: Vec<Value> = v["sessoes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            !(s["estado"].as_str() == Some("fechada")
+                && s["substituida_por"]
+                    .as_str()
+                    .is_some_and(|x| !x.trim().is_empty()))
+        })
+        .collect();
     let todos_ids: Vec<String> = lista_bruta
         .iter()
         .filter_map(|s| s["sessao"].as_str().map(str::to_owned))
