@@ -4,9 +4,13 @@
 
 import test, { describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { instalarDomFalso } from './dom-falso.mjs';
 
 const desfazerDom = instalarDomFalso();
+const apiMod = await import(new URL('../crates/servico/web/ativos/js/api.js', import.meta.url));
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
 const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
@@ -110,7 +114,7 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
     const desafios = [];
     const chamarMock = async (url, opc = {}) => {
       chamadas.push({ url, opc });
-      if (url === '/api/v1/eu') return { status: 200, dados: { seq_atual: 'g1:99' } };
+      if (url === '/api/v1/sessao-web/atual') return { status: 200, dados: { seq_atual: 'g1:99' } };
       return {
         status: 200,
         dados: {
@@ -146,6 +150,15 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
     );
 
     assert.deepEqual(desafios, ['sp24_31b31d1ea2e7d4957262d2ef']);
+    assert.ok(
+      chamadas.some((c) => c.url === '/api/v1/sessao-web/atual'),
+      'deve renovar cursor em GET /api/v1/sessao-web/atual',
+    );
+    assert.equal(
+      chamadas.some((c) => c.url === '/api/v1/eu'),
+      false,
+      'nunca deve chamar a rota inexistente /api/v1/eu',
+    );
     const post = chamadas.find((c) => c.opc && c.opc.metodo === 'POST');
     assert.ok(post, 'deve fazer POST em /api/v1/permissoes/{id}/responder');
     assert.equal(post.url, '/api/v1/permissoes/sp24_31b31d1ea2e7d4957262d2ef/responder');
@@ -335,5 +348,103 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
     assert.equal(reqs[0].url, '/api/v1/conexoes/conectores/7/permissoes');
     assert.equal(reqs[0].opc.metodo, 'PUT');
     assert.deepEqual(reqs[0].opc.corpo, { permissoes: { 'dev-bot': 'leitura_escrita' } });
+  });
+
+  test('garantirCursorGlobal usa GET /api/v1/sessao-web/atual (nunca /api/v1/eu), atualiza estado e cai para fallback em erro', async () => {
+    const urls = [];
+    const chamarOk = async (url) => {
+      urls.push(url);
+      if (url === '/api/v1/sessao-web/atual') return { status: 200, dados: { ok: true, seq_atual: 'g1:120' } };
+      throw new apiMod.ErroApi(404, { codigo: 'recurso.nao_encontrado', mensagem: 'Rota desconhecida.' });
+    };
+
+    // Com atualizar=false e cursor válido já carregado, reaproveita sem bater na rede.
+    assert.equal(await duvPermMod.garantirCursorGlobal(chamarOk, { atualizar: false }), 'g1:42');
+    assert.deepEqual(urls, []);
+
+    // Com atualizar=true, busca em /api/v1/sessao-web/atual e atualiza estado.cursorGlobal.
+    assert.equal(await duvPermMod.garantirCursorGlobal(chamarOk, { atualizar: true }), 'g1:120');
+    assert.deepEqual(urls, ['/api/v1/sessao-web/atual']);
+    assert.equal(estado.cursorGlobal, 'g1:120');
+
+    // Sem cursor carregado, também busca em /api/v1/sessao-web/atual mesmo com atualizar=false.
+    estado.cursorGlobal = '';
+    estado.maiorEventoGlobal = 0;
+    assert.equal(await duvPermMod.garantirCursorGlobal(chamarOk), 'g1:120');
+    assert.deepEqual(urls, ['/api/v1/sessao-web/atual', '/api/v1/sessao-web/atual']);
+
+    // Em falha transitória da rede, mantém fallback seguro sem lançar.
+    estado.cursorGlobal = '';
+    estado.maiorEventoGlobal = 77;
+    const chamarFalha = async () => {
+      throw new apiMod.ErroApi(503, { codigo: 'servico.indisponivel', mensagem: 'Indisponível' });
+    };
+    assert.equal(await duvPermMod.garantirCursorGlobal(chamarFalha, { atualizar: true }), 'g1:77');
+  });
+
+  test('decidirPedidoS24 via chamar real não dispara 404 nem aciona auto-erro', async () => {
+    const errosApi = [];
+    const chamadas = [];
+    apiMod.aoErroApi((info) => errosApi.push(info));
+    globalThis.fetch = async (url, init = {}) => {
+      const u = new URL(String(url), 'http://x');
+      chamadas.push({ metodo: init.method || 'GET', caminho: u.pathname, corpo: init.body ? JSON.parse(init.body) : null });
+      if (u.pathname === '/api/v1/sessao-web/atual' && (init.method || 'GET') === 'GET') {
+        return json({ ok: true, autenticado: true, seq_atual: 'g1:105' });
+      }
+      if (u.pathname === '/api/v1/permissoes/sp24_real00000000000000001/responder' && init.method === 'POST') {
+        return json({ ok: true, situacao: 'aplicada', estado: 'executado' });
+      }
+      return json({ ok: false, erro: { codigo: 'recurso.nao_encontrado', mensagem: 'Rota desconhecida.', pode_repetir: false } }, 404);
+    };
+
+    try {
+      const res = await duvPermMod.decidirPedidoS24(
+        { id: 'sp24_real00000000000000001', nivel_acao: 2, resumo: 'e'.repeat(64) },
+        { aprovar: true },
+      );
+      assert.equal(res.dados.situacao, 'aplicada');
+      assert.deepEqual(errosApi, [], 'não deve gerar nenhum erro de API (404 em /api/v1/eu disparava auto-erro)');
+      assert.deepEqual(
+        chamadas.map((c) => `${c.metodo} ${c.caminho}`),
+        ['GET /api/v1/sessao-web/atual', 'POST /api/v1/permissoes/sp24_real00000000000000001/responder'],
+      );
+      assert.equal(chamadas[1].corpo.visto_ate_evento_id, 'g1:105');
+      assert.equal(estado.cursorGlobal, 'g1:105');
+    } finally {
+      apiMod.aoErroApi(null);
+    }
+  });
+
+  test('contrato de rotas: n3a-duvida-permissoes.js só chama rotas declaradas em api_v1.rs e web/ não referencia /api/v1/eu', () => {
+    const raiz = join(fileURLToPath(new URL('.', import.meta.url)), '..');
+    const apiV1 = readFileSync(join(raiz, 'crates/servico/src/api_v1.rs'), 'utf8');
+    const rotasV1 = new Set();
+    for (const m of apiV1.matchAll(/"(\/api\/v1\/[^"]+)"/g)) {
+      rotasV1.add(m[1].replace(/\{[^}]+\}/g, '{}'));
+    }
+
+    const src = readFileSync(join(raiz, 'crates/servico/web/ativos/js/lazy/n3a-duvida-permissoes.js'), 'utf8');
+    const chamadasV1 = [...src.matchAll(/[`'"](\/api\/v1\/[^`'"?\s]+)[`'"?]/g)].map((m) => m[1]);
+    assert.ok(chamadasV1.length > 0, 'esperava rotas /api/v1/* em n3a-duvida-permissoes.js');
+    for (const rota of chamadasV1) {
+      const norm = rota.replace(/\$\{[^}]+\}/g, '{}');
+      assert.ok(rotasV1.has(norm), `rota ${rota} (normalizada ${norm}) não existe em ROTAS_V1 de api_v1.rs`);
+    }
+
+    // Garante que nenhum ativo de crates/servico/web/ volta a chamar /api/v1/eu.
+    const webDir = join(raiz, 'crates/servico/web');
+    const encontrar = (dir) => {
+      const hits = [];
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, ent.name);
+        if (ent.isDirectory()) hits.push(...encontrar(p));
+        else if (/\.(js|mjs|html|css)$/.test(ent.name) && readFileSync(p, 'utf8').includes('/api/v1/eu')) {
+          hits.push(p);
+        }
+      }
+      return hits;
+    };
+    assert.deepEqual(encontrar(webDir), [], 'nenhum ativo web deve referenciar /api/v1/eu');
   });
 });

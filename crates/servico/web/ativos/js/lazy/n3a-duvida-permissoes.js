@@ -68,7 +68,7 @@ export async function garantirCursorGlobal(chamarImpl = chamar, { atualizar = fa
     : (Number(estado.maiorEventoGlobal) > 0 ? `g1:${Number(estado.maiorEventoGlobal)}` : '');
   if (!atualizar && fallback) return fallback;
   try {
-    const { dados } = await chamarImpl('/api/v1/eu');
+    const { dados } = await chamarImpl('/api/v1/sessao-web/atual');
     if (dados && typeof dados.seq_atual === 'string' && /^g1:\d+$/.test(dados.seq_atual)) {
       estado.cursorGlobal = dados.seq_atual;
       return dados.seq_atual;
