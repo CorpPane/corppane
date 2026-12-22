@@ -77,6 +77,6 @@ node scripts/gate-p10.mjs && node scripts/validar-esquema-api-v1.mjs && node scr
 
 ## 6. O que ainda não fecha num clone limpo
 
-- `desktop/` não tem `Cargo.lock` nem código de entrada: ainda não compila.
-- `mobile/` traz só os arquivos próprios; os projetos nativos completos são gerados pelo Capacitor e não estão no repositório.
+- `desktop/` já possui `Cargo.toml`, `Cargo.lock`, `src/main.rs`, `janela.rs` e `ipc_comandos.rs` (com os 34 comandos declarados; 5 ligados e 29 em `501`), mas ainda não gera instalador empacotado/assinado de release; as validações de isolamento e contrato rodam em Node 22 (`desktop-testes/`).
+- `mobile/` traz os arquivos próprios, pontes e manifestos; os projetos nativos completos são gerados pelo Capacitor fora do repositório (o uso diário em celular roda hoje pelo portal web/PWA).
 - Os testes de ponta a ponta com navegador dependem de ferramentas instaladas por fora (linha "opcional" da tabela).

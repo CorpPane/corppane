@@ -1,6 +1,8 @@
-# Orquestrador Desktop — Casca Estatica Tauri 2 (`D2-C`)
+# CorpPane Desktop — Casca Tauri 2 (`desktop/`)
 
-Casca estatica, contratos de seguranca, Isolation Pattern, ponte JS `window.orquestradorNativo`, manifesto Cargo isolado e pipeline de release Windows 11 MSVC do App Desktop do novo nucleo (`CADERNO-TELA-N5` v1.3.4 `D-1..D-26` + `CADERNO-9` v1.2.6 `CM-36..CM-46`).
+Casca nativa Tauri 2 para Windows 11 MSVC (contratos de segurança, Isolation Pattern, ponte JS `window.orquestradorNativo`, manifesto Cargo isolado e pipeline de release). Para uso imediato no desktop hoje, utilize o **Portal Web / PWA** do CorpPane; para conectar o PC Windows como **nó processador de tarefas pesadas**, veja [`docs/no-windows-processador.md`](../docs/no-windows-processador.md).
+
+Referências normativas internas: `CADERNO-TELA-N5` v1.3.4 (`D-1..D-26`) + `CADERNO-9` v1.2.6 (`CM-36..CM-46`).
 
 ## Estrutura
 

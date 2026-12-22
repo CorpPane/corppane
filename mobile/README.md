@@ -1,6 +1,6 @@
-# App Mobile do Orquestrador — Casca Capacitor 8 (`mobile/`)
+# CorpPane Mobile — Casca Capacitor 8 (`mobile/`)
 
-Casca móvel iOS e Android do Novo Núcleo Orquestrador construída sobre **Capacitor 8 (`8.6.x`)** com ativos web empacotados localmente (`webDir: "www"`, zero `server.url`), ponte cliente canônica `window.orquestradorNativo` (`<= 3 KiB` gzip), endurecimento `Sec-W1..Sec-W10` e testes 100% em Node 22 padrão (`mobile-testes/`).
+Casca nativa iOS e Android do **CorpPane** construída sobre **Capacitor 8 (`8.6.x`)** com ativos web empacotados localmente (`webDir: "www"`, zero `server.url`), ponte cliente canônica `window.orquestradorNativo` (`<= 3 KiB` gzip), endurecimento `Sec-W1..Sec-W10` e testes 100% em Node 22 padrão (`mobile-testes/`). Para uso diário no celular hoje, o **Portal Web / PWA** do CorpPane já entrega a interface completa no navegador.
 
 ## Estrutura
 
