@@ -350,6 +350,16 @@
   border-top: 1px solid var(--linha);
   margin: 2px 0;
 }
+/* Tabela na resposta do chat (n3a-tabela-chat.js, #105381): caixa e barra iguais às do bloco de código */
+.md-tabela-chat { width: fit-content; max-width: 100%; min-width: 0; margin: 0 0 0.6em; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--painel); overflow: hidden; }
+.md-tabela-cab { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 4px 2px 12px; border-bottom: 1px solid var(--linha); font-size: var(--t-apoio); color: var(--apagado); }
+.md-tabela-chat .md-tabela-wrap { max-width: 100%; overflow-x: auto; }
+.md-tabela-chat .md-tabela { display: table; width: 100%; border-collapse: collapse; line-height: 1.5; }
+.md-tabela-chat .md-tabela :is(th, td) { padding: 6px 10px; border-bottom: 1px solid var(--linha); text-align: left; vertical-align: top; }
+.md-tabela-chat .md-tabela tbody tr:last-child td { border-bottom: 0; }
+.md-tabela-chat .md-tabela th { background: var(--campo); font-weight: 650; color: var(--texto); }
+.md-tabela-chat .md-tabela [data-alin="centro"] { text-align: center; }
+.md-tabela-chat .md-tabela [data-alin="dir"] { text-align: right; }
 :is(.duv-pergunta, .duv-contexto) .md-img-bloqueada {
   display: inline-flex;
   flex-wrap: wrap;
