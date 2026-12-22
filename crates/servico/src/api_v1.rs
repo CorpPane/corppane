@@ -1302,6 +1302,8 @@ fn item_de_sessao(
         "esforco": s.get("esforco").cloned().unwrap_or(Value::Null),
         "contexto": s.get("contexto").cloned().unwrap_or(Value::Null),
         "itens_na_fila": fila, "permissoes_pendentes": pendentes,
+        "substituida_por": s.get("substituida_por").cloned().unwrap_or(Value::Null),
+        "continuacao_de": s.get("continuacao_de").cloned().unwrap_or(Value::Null),
         "equipe": equipe,
         "gasto": gasto,
         "criada_em": s["criada_em"], "ultima_atividade": s["ultima_atividade"]})

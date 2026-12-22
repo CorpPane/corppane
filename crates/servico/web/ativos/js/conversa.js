@@ -854,7 +854,7 @@ export class Conversa {
   /** `{ renderizar: false }`: só atualiza o estado; quem chama desenha depois. */
   aplicarDetalhe(det, opcoes = {}) {
     if (!det || typeof det !== 'object') return;
-    const campos = ['titulo', 'agente', 'perfil', 'pasta', 'estado', 'modo', 'modelo', 'esforco', 'contexto', 'no', 'anuncio', 'config_imposta', 'interrompida', 'equipe', 'gasto', 'dono'];
+    const campos = ['titulo', 'agente', 'perfil', 'pasta', 'estado', 'modo', 'modelo', 'esforco', 'contexto', 'no', 'anuncio', 'config_imposta', 'interrompida', 'equipe', 'gasto', 'dono', 'substituida_por'];
     for (const c of campos) if (det[c] !== undefined && det[c] !== null) this.info[c] = det[c];
     if (det.fila && Array.isArray(det.fila.itens)) this.fila = det.fila;
     if (det.uso && Number.isFinite(det.uso.contexto_usado)) this.uso = det.uso;
@@ -862,7 +862,7 @@ export class Conversa {
     if (Array.isArray(det.comandos)) this.comandos = det.comandos;
     const pendentes = Array.isArray(det.permissoes_pendentes) ? det.permissoes_pendentes : Array.isArray(det.permissoes) ? det.permissoes : [];
     for (const p of pendentes) registrarPermissao({ sessao: this.sessao, no: det.no, ...p });
-    atualizarSessao(this.sessao, pick(this.info, ['titulo', 'estado', 'agente', 'pasta', 'no', 'modelo', 'equipe', 'gasto']));
+    atualizarSessao(this.sessao, pick(this.info, ['titulo', 'estado', 'agente', 'pasta', 'no', 'modelo', 'equipe', 'gasto', 'substituida_por']));
     if (opcoes.renderizar === false) return;
     this.atualizarCabecalho();
     this.renderFila();

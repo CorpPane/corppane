@@ -948,6 +948,110 @@ fn mensagem_aviso_erro_turno_isolada(texto: &str) -> bool {
     prefixo_erro && marca_limite
 }
 
+/// Extrai a data/hora UTC de reset anunciada pelo provedor em mensagens de limite
+/// (ex.: `"resets Dec 26, 11pm (UTC)"`, `"resets Jan 2, 3:30pm (UTC)"`, `"resets 5pm (UTC)"`),
+/// devolvendo RFC 3339 quando o instante fica no futuro próximo (até 31 dias).
+fn parsear_volta_reset_texto(texto: &str, agora: time::OffsetDateTime) -> Option<String> {
+    let low = texto.to_ascii_lowercase();
+    let pos = low.find("resets ")?;
+    let cauda = low[pos + "resets ".len()..].trim_start();
+    // Só converte quando o fuso está explicitamente em UTC (evita chutar fuso local desconhecido).
+    let fim_utc = cauda.find("(utc)").or_else(|| cauda.find(" utc"))?;
+    let trecho = cauda[..fim_utc]
+        .trim()
+        .trim_end_matches(['.', ',', ';', '·', '-'])
+        .trim();
+    if trecho.is_empty() || trecho.len() > 48 {
+        return None;
+    }
+
+    let parsear_hora_ampm = |tok: &str| -> Option<(u8, u8)> {
+        let limpo = tok.trim_end_matches(['.', ',', ';']);
+        let (num, eh_pm) = if let Some(n) = limpo.strip_suffix("am") {
+            (n, false)
+        } else {
+            (limpo.strip_suffix("pm")?, true)
+        };
+        let (h_str, m_str) = match num.split_once(':') {
+            Some((h, m)) => (h, m),
+            None => (num, "0"),
+        };
+        let h12: u8 = h_str.parse().ok()?;
+        let min: u8 = m_str.parse().ok()?;
+        if !(1..=12).contains(&h12) || min >= 60 {
+            return None;
+        }
+        let h24 = match (h12, eh_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        Some((h24, min))
+    };
+
+    let parsear_mes = |m: &str| -> Option<time::Month> {
+        match m.trim_end_matches('.') {
+            "jan" | "january" => Some(time::Month::January),
+            "feb" | "february" => Some(time::Month::February),
+            "mar" | "march" => Some(time::Month::March),
+            "apr" | "april" => Some(time::Month::April),
+            "may" => Some(time::Month::May),
+            "jun" | "june" => Some(time::Month::June),
+            "jul" | "july" => Some(time::Month::July),
+            "aug" | "august" => Some(time::Month::August),
+            "sep" | "sept" | "september" => Some(time::Month::September),
+            "oct" | "october" => Some(time::Month::October),
+            "nov" | "november" => Some(time::Month::November),
+            "dec" | "december" => Some(time::Month::December),
+            _ => None,
+        }
+    };
+
+    let toks: Vec<&str> = trecho
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty() && *t != "at")
+        .collect();
+
+    let dt_opt = match toks.as_slice() {
+        // Ex.: "5pm" ou "5:30am"
+        [hora_tok] => {
+            let (h, m) = parsear_hora_ampm(hora_tok)?;
+            let t = time::Time::from_hms(h, m, 0).ok()?;
+            let mut dt = time::PrimitiveDateTime::new(agora.date(), t).assume_utc();
+            if dt <= agora {
+                dt += time::Duration::days(1);
+            }
+            Some(dt)
+        }
+        // Ex.: "dec", "26", "11pm"
+        [mes_tok, dia_tok, hora_tok] => {
+            let mes = parsear_mes(mes_tok)?;
+            let dia: u8 = dia_tok.parse().ok()?;
+            let (h, m) = parsear_hora_ampm(hora_tok)?;
+            let t = time::Time::from_hms(h, m, 0).ok()?;
+            let ano_atual = agora.year();
+            let mut dt = time::Date::from_calendar_date(ano_atual, mes, dia)
+                .ok()
+                .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc());
+            // Virada de ano (ex.: hoje é 28 dez e o reset é 2 jan).
+            if dt.is_none_or(|d| d <= agora - time::Duration::days(1)) {
+                dt = time::Date::from_calendar_date(ano_atual + 1, mes, dia)
+                    .ok()
+                    .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc());
+            }
+            dt
+        }
+        _ => None,
+    };
+
+    let dt = dt_opt?;
+    if dt <= agora || dt > agora + time::Duration::days(31) {
+        return None;
+    }
+    Some(hora_de(dt))
+}
+
 struct TurnoVivo {
     id: String,
     resposta: Option<oneshot::Receiver<Result<Value, ErroTurnoRpc>>>,
@@ -7912,6 +8016,11 @@ impl Sessao {
                 None
             };
             if let Some(c_acp) = rpc_fallback {
+                let texto_erro_volta = erro_rpc
+                    .map(|e| e.mensagem.as_str())
+                    .unwrap_or(self.texto_turno_buf.trim());
+                let volta_em =
+                    parsear_volta_reset_texto(texto_erro_volta, time::OffsetDateTime::now_utc());
                 classif = match c_acp {
                     ClassificacaoErroRpcAcp::FaltaLogin => ClassificacaoTurno::FaltaLogin,
                     ClassificacaoErroRpcAcp::LimitePlano {
@@ -7919,14 +8028,14 @@ impl Sessao {
                         ..
                     } => ClassificacaoTurno::LimiteModelo {
                         modelo: None,
-                        volta_em: None,
+                        volta_em,
                         grupo_nativo: None,
                     },
                     ClassificacaoErroRpcAcp::LimitePlano { tipo, .. } => {
                         ClassificacaoTurno::LimiteGrupo {
                             tipo,
                             janela: None,
-                            volta_em: None,
+                            volta_em,
                             modelo_do_erro: None,
                             grupo_nativo: None,
                         }
@@ -10251,6 +10360,46 @@ mod testes {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
             })
+        );
+    }
+
+    #[test]
+    fn parsear_volta_reset_texto_extrai_data_e_hora_utc() {
+        let base = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::December, 22).unwrap(),
+            time::Time::from_hms(14, 0, 0).unwrap(),
+        )
+        .assume_utc();
+
+        assert_eq!(
+            parsear_volta_reset_texto(
+                "Internal error: You've hit your Fable limit · resets Dec 26, 11pm (UTC). Switch to another model.",
+                base,
+            ),
+            Some("2026-12-26T23:00:00.000Z".into())
+        );
+        assert_eq!(
+            parsear_volta_reset_texto("resets Dec 26, 9am (UTC)", base),
+            Some("2026-12-26T09:00:00.000Z".into())
+        );
+        // Virada de ano (22 dez -> 2 jan do ano seguinte)
+        assert_eq!(
+            parsear_volta_reset_texto("resets Jan 2, 3:30pm (UTC)", base),
+            Some("2027-01-02T15:30:00.000Z".into())
+        );
+        // Só horário no mesmo dia vs dia seguinte
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets 5pm (UTC).", base),
+            Some("2026-12-22T17:00:00.000Z".into())
+        );
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets 9am (UTC).", base),
+            Some("2026-12-23T09:00:00.000Z".into())
+        );
+        // Sem fuso UTC explícito não chuta
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets Dec 26, 11pm.", base),
+            None
         );
     }
 
