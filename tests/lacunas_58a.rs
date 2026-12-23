@@ -125,20 +125,16 @@ acoes = [ { tipo = "texto", texto = "resp-entrar-fallback" } ]
     a.sequencia_sem_buraco();
 }
 
-/// CONV-16: `entrar_ja` injeta no turno ativo sem cancelar quando o agente suporta.
+/// CONV-16: `entrar_ja` injeta no turno ativo sem cancelar quando o agente anuncia
+/// suporte a `_session/steering` (`_meta.steering.supported = true`, como Claude ACP >= 0.112).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conv16_entrar_ja_injeta_mid_turn_sem_cancelar() {
     let mut a = Ambiente::novo("conv16-mid").await;
-    // Habilita suporte a pedido mid-turn na tabela local do agente falso.
-    let tab_path = a.config.join("motor/agentes.toml");
-    let mut tab = std::fs::read_to_string(&tab_path).expect("agentes.toml");
-    tab.push_str("\n[agente.fatos_medidos]\naceita_pedido_com_turno_rodando = true\n");
-    std::fs::write(&tab_path, tab).expect("gravar agentes.toml");
-    std::fs::set_permissions(&tab_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
 
     a.roteiro(
         r#"
 modo_inicial = "ask"
+suporta_steering = true
 [[passo]]
 quando = "turno-ativo"
 acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-turno" }, { tipo = "texto", texto = "concluiu-turno-ativo" } ]
@@ -161,11 +157,13 @@ acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-turno" }, { tipo = "text
     assert_eq!(rinj["resultado"]["turno"], turno_ativo);
     assert_eq!(rinj["resultado"]["prioridade"], "entrar_ja");
     assert_eq!(rinj["resultado"]["injetado"], true);
-    // A injeção chegou ao agente: o turno pode terminar.
-    a.esperar(15 * S, "injeção no agente", || {
-        a.registro_agente()
-            .iter()
-            .any(|r| r["tipo"] == "entrar_ja_recebido")
+    // A injeção chegou via `_session/steering` com `idleBehavior = "promptRequired"`.
+    a.esperar(15 * S, "injeção via steering no agente", || {
+        a.registro_agente().iter().any(|r| {
+            r["tipo"] == "steering_recebido"
+                && r["dados"]["texto"] == "ajuste-urgente"
+                && r["dados"]["idleBehavior"] == "promptRequired"
+        })
     })
     .await;
     std::fs::write(a.projeto.join("soltar-turno"), "").expect("soltar o turno ativo");
@@ -198,6 +196,236 @@ acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-turno" }, { tipo = "text
             .any(|r| r["tipo"] == "entrar_ja_recebido"),
         "agente deve registrar injeção mid-turn"
     );
+    a.sequencia_sem_buraco();
+}
+
+/// Regressão #105315: `fila.promover` em agente com `_meta.steering.supported = true`
+/// injeta via `_session/steering` (resposta imediata, sem esperar fim do turno, sem 502,
+/// sem duplicar o envio quando o turno ativo termina).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fila_promover_usa_steering_sem_travar_nem_duplicar() {
+    let mut a = Ambiente::novo("promover-steering").await;
+    a.roteiro(
+        r#"
+modo_inicial = "ask"
+suporta_steering = true
+prompt_enfileira_no_agente = true
+[[passo]]
+quando = "turno-ativo"
+acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-turno" }, { tipo = "texto", texto = "fim-turno-1" } ]
+[[passo]]
+quando = "resolver-github"
+acoes = [ { tipo = "texto", texto = "turno-duplicado-indevido" } ]
+"#,
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+
+    let r0 = a.enviar(&s, "turno-ativo").await;
+    let turno_ativo = r0["turno"].as_str().expect("turno").to_owned();
+
+    let rf = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "resolver-github", "origem": "pessoa"}),
+        )
+        .await;
+    assert_eq!(rf["ok"], true, "{rf}");
+    assert_eq!(rf["resultado"]["situacao"], "na_fila");
+    let item = rf["resultado"]["item"].as_str().expect("item").to_owned();
+
+    let rp = a
+        .cmd("fila.promover", json!({"sessao": s, "item": item}))
+        .await;
+    assert_eq!(rp["ok"], true, "{rp}");
+    assert_eq!(rp["resultado"]["situacao"], "entregue_agora");
+    assert_eq!(rp["resultado"]["turno"], turno_ativo);
+    assert_eq!(rp["resultado"]["prioridade"], "entrar_ja");
+    assert_eq!(rp["resultado"]["injetado"], true);
+
+    std::fs::write(a.projeto.join("soltar-turno"), "").expect("soltar turno ativo");
+    let fim = a.fim_de_turno(&s, &turno_ativo).await;
+    assert_eq!(fim["dados"]["motivo"], "fim");
+
+    let fila = a.cmd("fila.listar", json!({"sessao": s})).await;
+    assert_eq!(
+        fila["resultado"]["fila"]["itens"].as_array().unwrap().len(),
+        0
+    );
+    assert!(
+        !a.registro_agente()
+            .iter()
+            .any(|r| r["tipo"] == "violacao_motor"),
+        "não pode enviar session/prompt concorrente: {:?}",
+        a.registro_agente()
+    );
+    let textos: Vec<String> = a
+        .eventos_de(&s)
+        .into_iter()
+        .filter(|e| e["nome"] == "mensagem.pedaco")
+        .filter_map(|e| e["dados"]["texto"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        textos
+            .iter()
+            .any(|t| t.contains("[entrar_ja:resolver-github]"))
+    );
+    assert!(
+        !textos
+            .iter()
+            .any(|t| t.contains("turno-duplicado-indevido")),
+        "item promovido por steering não pode ser reenviado como novo turno: {textos:?}"
+    );
+    a.sequencia_sem_buraco();
+}
+
+/// Regressão #105315: agente ACP v1 com `fatos_medidos.aceita_pedido_com_turno_rodando = true`
+/// (M-21: fila própria em memória) mas SEM `_meta.steering.supported` NÃO pode receber segundo
+/// `session/prompt` concorrente — `fila.promover` cai imediatamente em `furar_fila`, sem
+/// estourar prazo de 10 s (`no.interno`/HTTP 502) e sem duplicar a entrega.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fila_promover_fato_m21_sem_steering_recai_para_furar_fila_sem_502() {
+    let mut a = Ambiente::novo("promover-m21-sem-steering").await;
+    let tab_path = a.config.join("motor/agentes.toml");
+    let mut tab = std::fs::read_to_string(&tab_path).expect("agentes.toml");
+    tab.push_str("\n[agente.fatos_medidos]\naceita_pedido_com_turno_rodando = true\n");
+    std::fs::write(&tab_path, tab).expect("gravar agentes.toml");
+    std::fs::set_permissions(&tab_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    a.roteiro(
+        r#"
+modo_inicial = "ask"
+prompt_enfileira_no_agente = true
+[[passo]]
+quando = "turno-1"
+acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-1" }, { tipo = "texto", texto = "ok-1" } ]
+[[passo]]
+quando = "item-normal"
+acoes = [ { tipo = "texto", texto = "ok-normal" } ]
+[[passo]]
+quando = "item-promovido"
+acoes = [ { tipo = "texto", texto = "ok-promovido" } ]
+"#,
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+
+    let r0 = a.enviar(&s, "turno-1").await;
+    let t1 = r0["turno"].as_str().expect("t1").to_owned();
+
+    let _ = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "item-normal", "origem": "pessoa"}),
+        )
+        .await;
+    let r2 = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "item-promovido", "origem": "pessoa"}),
+        )
+        .await;
+    let item_prom = r2["resultado"]["item"].as_str().expect("item").to_owned();
+
+    let rp = a
+        .cmd("fila.promover", json!({"sessao": s, "item": item_prom}))
+        .await;
+    assert_eq!(rp["ok"], true, "{rp}");
+    assert_eq!(rp["resultado"]["situacao"], "na_fila");
+    assert_eq!(rp["resultado"]["posicao"], 1);
+    assert_eq!(rp["resultado"]["prioridade"], "furar_fila");
+    assert_eq!(rp["resultado"]["fallback_de"], "entrar_ja");
+
+    std::fs::write(a.projeto.join("soltar-1"), "").expect("soltar turno 1");
+    let _ = a.fim_de_turno(&s, &t1).await;
+
+    a.esperar(15 * S, "dois turnos da fila concluídos", || {
+        a.eventos_de(&s)
+            .iter()
+            .filter(|e| e["nome"] == "turno.fim")
+            .count()
+            >= 3
+    })
+    .await;
+
+    let inicios: Vec<String> = a
+        .eventos_de(&s)
+        .into_iter()
+        .filter(|e| e["nome"] == "turno.inicio")
+        .filter_map(|e| e["dados"]["pedido"]["texto"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(inicios, vec!["turno-1", "item-promovido", "item-normal"]);
+    assert!(
+        !a.registro_agente()
+            .iter()
+            .any(|r| r["tipo"] == "violacao_motor"),
+        "não pode enviar session/prompt concorrente em agente só M-21: {:?}",
+        a.registro_agente()
+    );
+    a.sequencia_sem_buraco();
+}
+
+/// Regressão #105315: quando `_session/steering` responde `outcome: "promptRequired"`
+/// (corrida com o fim do turno no agente), `fila.promover` cai limpo em `furar_fila`
+/// sem erro e executa o item exatamente uma vez no próximo turno.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fila_promover_steering_prompt_required_recai_para_furar_fila() {
+    let mut a = Ambiente::novo("promover-steering-pr").await;
+    a.roteiro(
+        r#"
+modo_inicial = "ask"
+suporta_steering = true
+steering_prompt_required = true
+[[passo]]
+quando = "turno-1"
+acoes = [ { tipo = "esperar_arquivo", caminho = "soltar-1" }, { tipo = "texto", texto = "ok-1" } ]
+[[passo]]
+quando = "item-corrida"
+acoes = [ { tipo = "texto", texto = "ok-corrida" } ]
+"#,
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+
+    let r0 = a.enviar(&s, "turno-1").await;
+    let t1 = r0["turno"].as_str().expect("t1").to_owned();
+
+    let r1 = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "item-corrida", "origem": "pessoa"}),
+        )
+        .await;
+    let item_id = r1["resultado"]["item"].as_str().expect("item").to_owned();
+
+    let rp = a
+        .cmd("fila.promover", json!({"sessao": s, "item": item_id}))
+        .await;
+    assert_eq!(rp["ok"], true, "{rp}");
+    assert_eq!(rp["resultado"]["situacao"], "na_fila");
+    assert_eq!(rp["resultado"]["posicao"], 1);
+    assert_eq!(rp["resultado"]["prioridade"], "furar_fila");
+    assert_eq!(rp["resultado"]["fallback_de"], "entrar_ja");
+
+    std::fs::write(a.projeto.join("soltar-1"), "").expect("soltar turno 1");
+    let _ = a.fim_de_turno(&s, &t1).await;
+
+    a.esperar(15 * S, "item-corrida concluído após fallback", || {
+        a.eventos_de(&s)
+            .iter()
+            .filter(|e| e["nome"] == "turno.fim")
+            .count()
+            >= 2
+    })
+    .await;
+
+    let inicios: Vec<String> = a
+        .eventos_de(&s)
+        .into_iter()
+        .filter(|e| e["nome"] == "turno.inicio")
+        .filter_map(|e| e["dados"]["pedido"]["texto"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(inicios, vec!["turno-1", "item-corrida"]);
     a.sequencia_sem_buraco();
 }
 

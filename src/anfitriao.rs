@@ -1968,6 +1968,22 @@ impl ClienteAnfitriao {
         }))
     }
 
+    /// Envia `_session/steering` via RPC comum do anfitrião, sem alterar `turno_ativo`
+    /// e compatível com anfitriões já vivos adotados após reinício do motor.
+    pub fn enviar_steering(
+        &self,
+        sessao_acp: &str,
+        blocos: &[BlocoPedido],
+        meta: &Value,
+    ) -> oneshot::Receiver<Result<Value, ErroRpc>> {
+        let params = acp::params_steering(sessao_acp, blocos, meta);
+        self.pedir_bruto(json!({
+            "tipo": "rpc",
+            "metodo": acp::METODO_STEERING,
+            "params": params,
+        }))
+    }
+
     pub fn cancelar(&self, sessao_acp: &str) {
         let _ = self
             .escrita
@@ -2728,6 +2744,122 @@ mod testes {
         assert_eq!(resp["req_id"], 77);
         assert_eq!(resp["ok"], false);
         assert_eq!(resp["erro"]["codigo"], -32002);
+
+        let _ = filho.wait().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn steering_rpc_responde_imediato_sem_alterar_turno_ativo() {
+        let raiz = std::env::temp_dir().join(format!("motor-host-steering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        let diario_arq = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(raiz.join("diario.jsonl"))
+            .unwrap();
+        let (tx_ctrl, mut rx_ctrl) = mpsc::unbounded_channel::<String>();
+        let (tx_ag_in, mut rx_ag_in) = mpsc::unbounded_channel::<String>();
+        let (_term_tx, term_rx) = oneshot::channel();
+        let mut est = EstadoHost {
+            pastas: p,
+            sessao: "s-steer".into(),
+            host_ns: "0123456789abcdef0123456789abcdef".into(),
+            segredo: "seg".into(),
+            pid_anfitriao: 100,
+            pid_agente: 101,
+            agente_vivo: true,
+            agente_saiu: false,
+            agente_morto_desde: None,
+            prazo_orfao: Duration::from_secs(60),
+            ocioso_sem_controlador_desde: None,
+            teto_diario: 1 << 20,
+            bytes_nao_confirmados: 0,
+            bytes_arquivo_diario: 0,
+            diario_estourou_ev: None,
+            diario_arq,
+            diario_mem: VecDeque::new(),
+            ultimo_ev_id: 0,
+            ev_ack: 0,
+            proximo_id_fio: 20,
+            proxima_interacao: 0,
+            geracao_ctrl: 1,
+            controlador: Some(ControladorAtivo {
+                geracao: 1,
+                tx: tx_ctrl,
+                terminou: term_rx,
+            }),
+            pendentes_rpc: HashMap::new(),
+            turno_ativo: Some(TurnoAtivoHost {
+                turno_id: "t-1".into(),
+                id_fio: 1,
+                resultado_ev_id: None,
+            }),
+            trabalho_ativo: None,
+            interacoes: Vec::new(),
+            anuncio: Some(
+                json!({"protocolVersion": 1, "_meta": {"steering": {"supported": true}}}),
+            ),
+            sessao_acp: Some("acp-1".into()),
+            sessao_resultado: None,
+            modo_atual: None,
+            opcoes_config: Value::Null,
+            stderr_retido: VecDeque::new(),
+            encerrar: false,
+        };
+        let mut filho = tokio::process::Command::new("true")
+            .spawn()
+            .expect("spawn dummy");
+
+        tratar_cmd_ctrl(
+            &mut est,
+            &tx_ag_in,
+            CmdCtrl::Linha {
+                geracao: 1,
+                msg: json!({
+                    "tipo": "rpc",
+                    "req_id": 88,
+                    "metodo": acp::METODO_STEERING,
+                    "params": acp::params_steering(
+                        "acp-1",
+                        &[BlocoPedido::Texto("foca no github".into())],
+                        &json!({"origem": "pessoa", "prioridade": "entrar_ja"}),
+                    )
+                }),
+            },
+            &mut filho,
+        )
+        .await;
+
+        let linha_ag = rx_ag_in.try_recv().expect("enviou steering ao agente");
+        let v_ag: Value = serde_json::from_str(&linha_ag).unwrap();
+        assert_eq!(v_ag["method"], acp::METODO_STEERING);
+        assert_eq!(
+            v_ag["params"]["_meta"]["steering"]["idleBehavior"],
+            "promptRequired"
+        );
+        let id_fio = v_ag["id"].as_u64().unwrap();
+        assert_eq!(est.turno_ativo.as_ref().unwrap().id_fio, 1);
+
+        tratar_linha_agente_no_host(
+            &mut est,
+            &tx_ag_in,
+            json!({"jsonrpc": "2.0", "id": id_fio, "result": {"outcome": "injected"}}).to_string(),
+        );
+        let resp_txt = rx_ctrl.try_recv().expect("recebeu rpc_resp");
+        let resp: Value = serde_json::from_str(&resp_txt).unwrap();
+        assert_eq!(resp["req_id"], 88);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["resultado"]["outcome"], "injected");
+        assert_eq!(est.turno_ativo.as_ref().unwrap().turno_id, "t-1");
+        assert!(est.turno_ativo.as_ref().unwrap().resultado_ev_id.is_none());
 
         let _ = filho.wait().await;
         let _ = std::fs::remove_dir_all(&raiz);
