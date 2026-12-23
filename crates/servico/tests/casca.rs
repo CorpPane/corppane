@@ -3039,7 +3039,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
-        "b2bcbbeaef9af2ad244289ca7ee717df42954d231ed7120bf7f2725267d91d4f",
+        "99c2cecc4d778154e71ab814a0ce1e33d7c34e5c8304433b550543d9ba1fbe71",
     ),
     (
         "ativos/css/lazy/n3a-mascara-segredo.css",
@@ -3391,7 +3391,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "8350dd36d903cab7b6c2cb173c7e91f1839bed566fe6bd036fab7479b2be62a2",
+        "3bf2aabb7cb4018580a65886cdfbb6682e6caab98d82376b3ca394f35f13459c",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",
@@ -3411,7 +3411,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "eef4c249e208ded0be18d797d133d6d116e50eea95d19ffe32c6440d6e33a81a",
+        "e9ff8596cf842a0a2081ad7b4cdfb45c19e9bc8f17e13b78930963f14a6322c8",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",

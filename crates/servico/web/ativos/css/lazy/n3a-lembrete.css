@@ -187,6 +187,75 @@
   min-height: 40px;
 }
 
+/* ---------- Entregáveis sem subida (Por ti › Entregáveis / Tudo) ---------- */
+.n3a-ent-topo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.n3a-ent-topo > h2 {
+  margin: 0;
+  font-family: var(--f-titulo);
+  font-size: var(--t-h2);
+  color: var(--texto);
+}
+
+.n3a-ent-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-color: var(--ok-linha);
+  border-left-width: 3px;
+  background: var(--ok-suave);
+  min-width: 0;
+}
+
+.n3a-ent-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.n3a-ent-area {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+}
+
+.n3a-ent-tit {
+  font-weight: 650;
+  color: var(--texto);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.n3a-ent-corpo {
+  font-size: var(--t-corpo);
+  color: var(--texto-2);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.n3a-ent-corpo > :first-child { margin-top: 0; }
+.n3a-ent-corpo > :last-child { margin-bottom: 0; }
+
+.n3a-ent-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.n3a-ent-acoes .botao {
+  min-height: 40px;
+}
+
 /* ---------- Diálogo / Sheet "Lembrar…" ---------- */
 .n3a-lemb-dlg {
   width: min(460px, calc(100vw - 24px));
@@ -297,11 +366,13 @@
     font-size: 16px;
   }
 
-  .n3a-ok-card {
+  .n3a-ok-card,
+  .n3a-ent-card {
     padding: 10px 12px;
   }
 
-  .n3a-ok-acoes .botao {
+  .n3a-ok-acoes .botao,
+  .n3a-ent-acoes .botao {
     flex: 1 1 auto;
   }
 }

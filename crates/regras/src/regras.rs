@@ -655,9 +655,13 @@ pub enum ResultadoEntregaItem {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntradaMudarConversa {
+    #[serde(default)]
     pub area: Option<String>,
+    #[serde(default)]
     pub fora: Option<bool>,
+    #[serde(default)]
     pub concluir: bool,
+    #[serde(default)]
     pub visto: bool,
 }
 
@@ -6334,7 +6338,7 @@ impl ServicoRegras {
 
         // S03: Avisos de conclusão em eventos.db (janela 7 dias)
         let aviso_rows = sqlx::query(
-            "SELECT alvo, em FROM registro \
+            "SELECT alvo, em, detalhe FROM registro \
              WHERE email = ? AND acao = ? AND em >= ? \
              ORDER BY em DESC, id DESC LIMIT 300",
         )
@@ -6345,13 +6349,20 @@ impl ServicoRegras {
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao ler aviso-concluida: {e}")))?;
         let mut aviso_concluida_em: HashMap<i64, i64> = HashMap::new();
+        let mut aviso_concluida_detalhe: HashMap<i64, String> = HashMap::new();
         for r in aviso_rows {
             let alvo: String = col_req(&r, "alvo")?;
             let em: i64 = col_req(&r, "em")?;
+            let detalhe: String = col_req::<Option<String>>(&r, "detalhe")?.unwrap_or_default();
             if let Ok(cid) = alvo.parse::<i64>()
                 && cid > 0
             {
-                aviso_concluida_em.entry(cid).or_insert(em);
+                if let std::collections::hash_map::Entry::Vacant(e) = aviso_concluida_em.entry(cid) {
+                    e.insert(em);
+                    if !detalhe.trim().is_empty() {
+                        aviso_concluida_detalhe.insert(cid, detalhe);
+                    }
+                }
             }
         }
 
@@ -6890,7 +6901,14 @@ impl ServicoRegras {
                     sessao: c.sessao.clone(),
                     titulo: c.titulo.clone(),
                     area: c.area.clone(),
-                    resumo: c.resumo.clone(),
+                    resumo: if c.resumo.trim().is_empty() && conf_em.is_some() {
+                        aviso_concluida_detalhe
+                            .get(&c.id)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        c.resumo.clone()
+                    },
                     situacao: if sub {
                         "concluida".to_owned()
                     } else {
