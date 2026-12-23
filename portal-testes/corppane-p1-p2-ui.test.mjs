@@ -479,6 +479,157 @@ describe('4. P2 · "Desfazer" de 3 s em dúvidas/perguntas de clique único (NUN
     }
   });
 
+  test('Por ti › Dúvidas: dúvida de rotina (sem conversa) tem Abrir chat, que leva o caso a uma conversa e abre o chat do pedido (#105498)', async () => {
+    const des = instalarDomFalso();
+    const aberturas = [];
+    const desligar = ouvir('abrir-sessao', (p) => aberturas.push(p));
+    const posts = [];
+    const itemPorDuvida = { 950: 7001, 951: 7002 };
+    const restFetch = mockFetch(async (url, init) => {
+      const m = /\/api\/orq\/duvidas\/(\d+)\/responder$/.exec(url);
+      if ((init.method || 'GET') === 'POST' && m) {
+        posts.push({ url, corpo: JSON.parse(init.body) });
+        return { body: { ok: true, executor: false, item: itemPorDuvida[m[1]], respondida_em: 1 } };
+      }
+      return { body: { ok: true, duvidas: [], avisos: [], envios: [] } };
+    });
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa' };
+      estado.permissoesSituacao = 'ok';
+      estado.sessoes.set('sess-uuid-42', { sessao: 'sess-uuid-42', orq: { conversa_id: 42 } });
+      const suporte = { origem: 'suporte-nota-plantao', modo: 'executar', livre: '', titulo: 'Suporte · caso de exemplo', pergunta: 'Clique em «Mandar o rascunho como está» para enviar agora, ou escreva/dite abaixo o ajuste para o @suporte-nota.' };
+      estado.orqDuvidas = [
+        { id: 950, conversa_id: 0, estado: 'aberta', opcoes: '["Mandar o rascunho como está"]', ...suporte },
+        { id: 901, conversa_id: 42, pergunta: 'Subir agora?', estado: 'aberta', opcoes: [] },
+      ];
+
+      const rp = document.createElement('div');
+      document.body.append(rp);
+      const v = new vistasMod.VistaPorTi(rp, { aoRecarregar() {} });
+      portiN3a.ligar(v);
+      await new Promise((r) => setTimeout(r, 20));
+      v.n3a.em = Date.now();
+      v.n3a.dados.duvidas = [
+        { id: '951', conversa_id: null, sessao: null, opcoes: ['Mandar o rascunho como está'], pode_responder: true, ...suporte },
+        { id: '952', conversa_id: null, sessao: null, opcoes: [], pode_responder: false, ...suporte },
+      ];
+      v.n3a.situacao.duvidas = 'ok';
+      v.definirSubvista('duvidas');
+
+      // as duas listas: a de /api/orq (vistas.js) e a do núcleo (/api/v1), cada uma com o botão no cabeçalho
+      const cardOrq = rp.querySelector('[data-duvida="950"]');
+      assert.ok(cardOrq, 'cartão de dúvida de rotina /api/orq renderizado');
+      const btOrq = cardOrq.querySelector('.perm-cab')?.querySelector('button[data-abrir-chat-rotina="950"]');
+      assert.ok(btOrq, 'dúvida de rotina /api/orq exibe Abrir chat no cabeçalho');
+      assert.equal(btOrq.textContent.trim(), 'Abrir chat');
+      assert.equal(cardOrq.querySelector('button[data-abrir-sessao]'), null, 'sem conversa, não aponta para sessão nenhuma');
+      const btN3a = rp.querySelector('[data-duvida-n3a="951"]')?.querySelector('.perm-cab')?.querySelector('button[data-abrir-chat-rotina="951"]');
+      assert.ok(btN3a, 'dúvida de rotina /api/v1 exibe Abrir chat no cabeçalho');
+      assert.equal(rp.querySelector('[data-duvida-n3a="952"]')?.querySelector('button[data-abrir-chat-rotina]'), null, 'quem não pode responder não leva o caso a uma conversa');
+      // a de conversa continua abrindo a conversa dela
+      assert.ok(rp.querySelector('[data-duvida="901"]')?.querySelector('.perm-cab')?.querySelector('button[data-abrir-sessao="sess-uuid-42"]'));
+      assert.equal(rp.querySelector('[data-duvida="901"]')?.querySelector('button[data-abrir-chat-rotina]'), null);
+
+      // o que a pessoa escreveu no campo vai como instrução, pelo caminho do pedido (nunca o executor da rotina)
+      const campoOrq = cardOrq.querySelector('.duv-acoes')?.querySelector('input.campo');
+      assert.ok(campoOrq);
+      campoOrq.value = 'Confere a conta dele antes de responder';
+      btOrq.dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(posts.length, 1);
+      assert.match(posts[0].url, /\/api\/orq\/duvidas\/950\/responder$/);
+      assert.deepEqual(posts[0].corpo, { resposta: 'Confere a conta dele antes de responder', jeito: 'pedido' });
+      assert.equal(rp.querySelector('[data-duvida="950"]'), null, 'a dúvida virou pedido e sai da lista');
+      assert.equal(aberturas.length, 0, 'o chat só abre quando o pedido chega a uma conversa');
+
+      // o roteador entregou o pedido: o estado novo traz a conversa, e o chat abre
+      estado.orqEstado = { itens: [{ id: 7001, conversa_id: 55, estado: 'entregue' }], conversas: [{ id: 55, sessao: 'sess-55' }] };
+      emitir('orq-estado', estado.orqEstado);
+      assert.deepEqual(aberturas.map((a) => a.sessao), ['sess-55']);
+      emitir('orq-estado', estado.orqEstado);
+      assert.equal(aberturas.length, 1, 'abre uma vez só');
+
+      // sem nada escrito vai o pedido de resumo, que não autoriza mandar nada para fora
+      rp.querySelector('[data-duvida-n3a="951"]').querySelector('button[data-abrir-chat-rotina="951"]').dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(posts.length, 2);
+      assert.deepEqual(posts[1].corpo, { resposta: portiN3a.TEXTO_CHAT_ROTINA, jeito: 'pedido' });
+      assert.match(portiN3a.TEXTO_CHAT_ROTINA, /Não mande nada para fora/);
+      assert.equal(rp.querySelector('[data-duvida-n3a="951"]'), null);
+      // a sessão chega pela lista de sessões (orq.conversa_id) antes da conversa no estado
+      estado.orqEstado.itens.push({ id: 7002, conversa_id: 56, estado: 'entregue' });
+      estado.sessoes.set('sess-56', { sessao: 'sess-56', orq: { conversa_id: 56 } });
+      emitir('sessao', estado.sessoes.get('sess-56'));
+      assert.deepEqual(aberturas.map((a) => a.sessao), ['sess-55', 'sess-56']);
+      rp.remove();
+    } finally {
+      desligar();
+      restFetch();
+      limparEstado();
+      des();
+    }
+  });
+
+  test('seguirPedidoAteOChat: só abre com o Por ti na tela, para no prazo e na troca de área; sessaoDoPedido não inventa sessão', async () => {
+    const des = instalarDomFalso();
+    const aberturas = [];
+    const desligar = ouvir('abrir-sessao', (p) => aberturas.push(p));
+    try {
+      limparEstado();
+      const estadoOrq = { itens: [{ id: 1, conversa_id: 10 }, { id: 2, conversa_id: null }, { id: 3, conversa_id: 30 }], conversas: [{ id: 10, sessao: 's-10' }, { id: 30, sessao: null }] };
+      assert.equal(portiN3a.sessaoDoPedido(1, estadoOrq, []), 's-10');
+      assert.equal(portiN3a.sessaoDoPedido('1', estadoOrq, []), 's-10');
+      assert.equal(portiN3a.sessaoDoPedido(2, estadoOrq, []), '', 'pedido ainda sem conversa');
+      assert.equal(portiN3a.sessaoDoPedido(3, estadoOrq, []), '', 'conversa ainda sem sessão: nada de abrir o número da conversa');
+      assert.equal(portiN3a.sessaoDoPedido(3, estadoOrq, [{ sessao: 's-30', orq: { conversa_id: 30 } }]), 's-30');
+      assert.equal(portiN3a.sessaoDoPedido(9, estadoOrq, []), '');
+      assert.equal(portiN3a.sessaoDoPedido(1, null, []), '');
+
+      const rp = document.createElement('div');
+      document.body.append(rp);
+      const v = { raiz: rp };
+
+      // fora do Por ti: não tira a pessoa de onde ela está
+      rp.hidden = true;
+      portiN3a.seguirPedidoAteOChat(v, 1, 5000);
+      estado.orqEstado = estadoOrq;
+      emitir('orq-estado', estadoOrq);
+      assert.equal(aberturas.length, 0);
+      rp.hidden = false;
+      emitir('orq-estado', estadoOrq);
+      assert.equal(aberturas.length, 0, 'o seguimento terminou com o aviso; não abre depois');
+
+      // passado o prazo, para de seguir
+      estado.orqEstado = { itens: [], conversas: [] };
+      portiN3a.seguirPedidoAteOChat(v, 4, 20);
+      await new Promise((r) => setTimeout(r, 40));
+      estado.orqEstado = { itens: [{ id: 4, conversa_id: 40 }], conversas: [{ id: 40, sessao: 's-40' }] };
+      emitir('orq-estado', estado.orqEstado);
+      assert.equal(aberturas.length, 0, 'depois do prazo não abre');
+
+      // troca de área: para de seguir
+      estado.orqEstado = { itens: [], conversas: [] };
+      portiN3a.seguirPedidoAteOChat(v, 5, 5000);
+      emitir('area-trocada');
+      estado.orqEstado = { itens: [{ id: 5, conversa_id: 50 }], conversas: [{ id: 50, sessao: 's-50' }] };
+      emitir('orq-estado', estado.orqEstado);
+      assert.equal(aberturas.length, 0, 'depois da troca de área não abre');
+
+      // na tela e dentro do prazo: abre
+      const parar = portiN3a.seguirPedidoAteOChat(v, 6, 5000);
+      estado.orqEstado = { itens: [{ id: 6, conversa_id: 60 }], conversas: [{ id: 60, sessao: 's-60' }] };
+      emitir('orq-estado', estado.orqEstado);
+      assert.deepEqual(aberturas.map((a) => a.sessao), ['s-60']);
+      parar();
+      rp.remove();
+    } finally {
+      desligar();
+      limparEstado();
+      des();
+    }
+  });
+
   test('SEGURANÇA: cartão de permissão (permissao.js) NUNCA usa Desfazer otimista e envia POST imediatamente', async () => {
     const des = instalarDomFalso();
     const posts = [];

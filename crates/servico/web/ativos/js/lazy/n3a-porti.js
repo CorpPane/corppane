@@ -10,7 +10,7 @@ import { chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../
 import { rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista } from '../vistas.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
-import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta } from '../estado.js';
+import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta, podeEscrever, respostaDuvida } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, tempoRelativo, PRODUTO, bytesUtf8 } from '../util.js';
 import { garantirCss, inserirAntes } from './n3a-compositor.js';
@@ -783,7 +783,9 @@ export function ligar(v) {
       const li = cartaoOrqOrig(d);
       const art = li && li.querySelector ? li.querySelector('article[data-duvida]') : null;
       if (!art) return li;
-      sincronizarBotaoAbrirChatNoCab(art, resolverSessaoDaDuvida(d));
+      const sidOrq = resolverSessaoDaDuvida(d);
+      sincronizarBotaoAbrirChatNoCab(art, sidOrq,
+        !sidOrq && duvidaDeRotina(d) && duvidaAberta(d) && souPessoa() && podeEscrever() ? { v, d, card: () => art } : null);
       if (art.getAttribute('data-n3a-duvida-wrap') === '1') return li;
       art.setAttribute('data-n3a-duvida-wrap', '1');
       const acoesEl = art.querySelector('.duv-acoes');
@@ -1741,8 +1743,11 @@ function criarBotaoAbrirChat(sessaoId) {
   }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }));
 }
 
-/** Mantém o botão "Abrir chat" sempre visível no cabeçalho `.perm-cab` (inclusive em cartões em cache). */
-function sincronizarBotaoAbrirChatNoCab(art, sessaoId) {
+/**
+ * Mantém o botão "Abrir chat" sempre visível no cabeçalho `.perm-cab` (inclusive em cartões em cache).
+ * Sem conversa (`sessaoId` vazio), `rotina` (`{ v, d, card }`) põe o "Abrir chat" da dúvida de rotina.
+ */
+function sincronizarBotaoAbrirChatNoCab(art, sessaoId, rotina = null) {
   if (!art || typeof art.querySelector !== 'function') return;
   const cab = art.querySelector('.perm-cab');
   if (!cab) return;
@@ -1757,15 +1762,142 @@ function sincronizarBotaoAbrirChatNoCab(art, sessaoId) {
       cab.append(acoes);
     }
   }
-  const existente = acoes.querySelector('button[data-abrir-sessao]');
-  if (!sessaoId) {
+  // o DOM dos testes só entende seletor simples: duas buscas
+  const existente = acoes.querySelector('button[data-abrir-sessao]') || acoes.querySelector('button[data-abrir-chat-rotina]');
+  let novo = null;
+  if (sessaoId) {
+    if (existente && existente.getAttribute('data-abrir-sessao') === sessaoId) return;
+    novo = criarBotaoAbrirChat(sessaoId);
+  } else if (rotina) {
+    if (existente && existente.getAttribute('data-abrir-chat-rotina') === String(rotina.d.id)) return;
+    novo = criarBotaoAbrirChatRotina(rotina.v, rotina.d, rotina.card);
+  }
+  if (!novo) {
     if (existente) existente.remove();
     return;
   }
-  if (existente && existente.getAttribute('data-abrir-sessao') === sessaoId) return;
-  const novo = criarBotaoAbrirChat(sessaoId);
   if (existente) existente.replaceWith(novo);
   else inserirAntes(acoes, novo, acoes.firstChild);
+}
+
+/**
+ * Dúvida de rotina (`origem`: o plantão do suporte, o e-mail, a conferência do Nota) nasce sem conversa:
+ * quem a publica é um script, não um agente. Na tela, o chat dela começa no clique em "Abrir chat".
+ */
+export function duvidaDeRotina(d) {
+  return !!(d && typeof d === 'object' && typeof d.origem === 'string' && d.origem.trim());
+}
+
+/** O que vai à conversa quando a pessoa abre o chat sem escrever nada no campo da dúvida. */
+export const TEXTO_CHAT_ROTINA = 'Quero conversar sobre este caso antes de decidir: resuma o que viu e o que propõe. '
+  + 'Não mande nada para fora (cliente, e-mail, publicação) sem o meu ok aqui no chat.';
+
+/** Espera do chat do pedido (os pedidos de dúvida chegam na conversa em 0,3 a 11 s). */
+export const ESPERA_CHAT_ROTINA_MS = 120000;
+
+/** Sessão da conversa a que o roteador entregou o pedido `itemId`; '' enquanto ela não existe. */
+export function sessaoDoPedido(itemId, orqEstado = estado.orqEstado, sessoes = [...estado.sessoes.values()]) {
+  const its = orqEstado && Array.isArray(orqEstado.itens) ? orqEstado.itens : [];
+  const it = its.find((x) => x && String(x.id) === String(itemId));
+  const cid = it && it.conversa_id !== undefined && it.conversa_id !== null ? String(it.conversa_id).trim() : '';
+  if (!cid || cid === '0') return '';
+  const ses = (Array.isArray(sessoes) ? sessoes : []).find((s) => s && s.orq && String(s.orq.conversa_id ?? '') === cid && typeof s.sessao === 'string' && s.sessao.trim());
+  if (ses) return ses.sessao.trim();
+  const convs = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas : [];
+  const conv = convs.find((c) => c && String(c.id) === cid && typeof c.sessao === 'string' && c.sessao.trim());
+  return conv ? conv.sessao.trim() : '';
+}
+
+/**
+ * Segue o pedido até a conversa dele ter sessão e abre o chat. Só abre sozinho com o Por ti ainda na tela
+ * (não tira a pessoa de onde ela foi); fora dele, ou passado o prazo, fica o aviso. Devolve o desligar.
+ */
+export function seguirPedidoAteOChat(v, itemId, esperaMs = ESPERA_CHAT_ROTINA_MS) {
+  let feito = false;
+  let relogio = null;
+  const desligar = [];
+  const fim = () => {
+    feito = true;
+    clearTimeout(relogio);
+    for (const f of desligar.splice(0)) f();
+  };
+  const conferir = () => {
+    if (feito) return;
+    const sid = sessaoDoPedido(itemId);
+    if (!sid) return;
+    fim();
+    if (vistaVisivel(v.raiz)) emitir('abrir-sessao', { sessao: sid, origem: null });
+    else avisar(`O chat do pedido #${itemId} começou: abra pela Caixa.`);
+  };
+  desligar.push(ouvir('orq-estado', conferir), ouvir('sessao', conferir), ouvir('estado-limpo', fim), ouvir('area-trocada', fim));
+  relogio = setTimeout(() => {
+    if (feito) return;
+    fim();
+    avisar(`O pedido #${itemId} ainda não chegou a uma conversa; ele segue na Caixa.`);
+  }, esperaMs);
+  conferir();
+  return fim;
+}
+
+/**
+ * "Abrir chat" da dúvida de rotina: leva o caso para uma conversa (`jeito: 'pedido'`, o mesmo caminho
+ * da resposta por texto livre, com o caso junto) e abre o chat quando ela começar. O que a pessoa
+ * escreveu no campo vai como instrução; sem nada escrito, vai o TEXTO_CHAT_ROTINA.
+ */
+function criarBotaoAbrirChatRotina(v, d, card) {
+  const bt = botao('Abrir chat', {
+    classe: 'fantasma pequeno',
+    icone: 'conversas',
+    'data-abrir-chat-rotina': String(d.id),
+    title: 'Leva este caso para uma conversa e abre o chat (o que estiver escrito no campo vai junto)',
+  }, () => abrirChatDaRotina(v, d, typeof card === 'function' ? card() : null, bt));
+  return bt;
+}
+
+async function abrirChatDaRotina(v, d, art, bt) {
+  if (!souPessoa() || bt.disabled) return;
+  const acoesEl = art && typeof art.querySelector === 'function' ? art.querySelector('.duv-acoes') : null;
+  const campo = acoesEl ? acoesEl.querySelector('input.campo') : null;
+  const escrito = campo ? String(campo.value || '').trim() : '';
+  const resposta = escrito || TEXTO_CHAT_ROTINA;
+  const id = String(d.id);
+  bt.disabled = true;
+  bt.setAttribute('aria-busy', 'true');
+  let dados = null;
+  try {
+    ({ dados } = await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo: { resposta, jeito: 'pedido' }, chave: novaChave() }));
+  } catch (e) {
+    bt.disabled = false;
+    bt.removeAttribute('aria-busy');
+    if (e && e.status === 409) {
+      avisar('Essa dúvida já foi respondida.');
+      emitir('orq-estado');
+      return;
+    }
+    if (!(e instanceof ErroApi && e.status === 401)) avisar(mensagemAmigavel(e), true);
+    return;
+  }
+  // a dúvida virou pedido: sai das duas listas (a de /api/orq e a de /api/v1) e do rascunho
+  respostaDuvida.set(id, { resp: resposta, ok: true, em: Date.now() });
+  const duvN3a = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
+  for (const x of [d, ...(Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : []), ...duvN3a]) {
+    if (x && String(x.id) === id) {
+      x.respondida = true;
+      x.estado = 'entregue';
+    }
+  }
+  rascunhosDuvida.delete(id);
+  if (v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${id}`);
+  if (v.duvEls) v.duvEls.delete(id);
+  emitir('contador');
+  v.render();
+  const item = dados && dados.item !== undefined && dados.item !== null ? dados.item : (dados && dados.duvida ? dados.duvida.item : null);
+  if (item === undefined || item === null || item === '') {
+    avisar('O caso foi para uma conversa: ele aparece na Caixa.');
+    return;
+  }
+  avisar(`O caso foi para uma conversa (pedido #${item}): o chat abre assim que ela começar.`);
+  seguirPedidoAteOChat(v, item);
 }
 
 /** Resolve o id de sessão/conversa para abrir o chat de uma dúvida (`d.sessao` ou `d.conversa_id`). */
@@ -1792,10 +1924,13 @@ function cartaoDuvida(v, d) {
   const antigaOuRespondida = Boolean(d.respondida || (d.estado && d.estado !== 'aberta'));
   const assinatura = `${assin(d)}|${sessaoId}`;
   const antigo = v.n3a.cartoes.get(chave);
+  // sem conversa (dúvida de rotina), o chat começa no clique
+  const chatRotina = (card) => (!sessaoId && duvidaDeRotina(d) && !antigaOuRespondida && souPessoa() && d.pode_responder !== false
+    ? { v, d, card } : null);
   const temFoco = typeof document !== 'undefined' && document.activeElement && antigo && antigo.el && typeof antigo.el.contains === 'function' && antigo.el.contains(document.activeElement);
   // anti-clobbering: o cartão (com o que já foi digitado e o foco) é reaproveitado entre recargas
   if (antigo && (temFoco || antigo.assin === assinatura)) {
-    sincronizarBotaoAbrirChatNoCab(antigo.el, sessaoId);
+    sincronizarBotaoAbrirChatNoCab(antigo.el, sessaoId, chatRotina(() => antigo.el));
     if (!temFoco && rascunhosDuvida.has(rascunhoChave) && antigo.campo.value !== rascunhosDuvida.get(rascunhoChave)) {
       antigo.campo.value = rascunhosDuvida.get(rascunhoChave);
     }
@@ -1920,6 +2055,7 @@ function cartaoDuvida(v, d) {
     : null;
   const acoesRodape = [];
   if (antigaOuRespondida && btDescartar) acoesRodape.push(btDescartar);
+  const rotina = chatRotina(() => el);
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
       criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
@@ -1930,7 +2066,7 @@ function cartaoDuvida(v, d) {
           d.origem ? h('span.selo', txt(d.origem)) : null,
           d.criado_em ? h('span.apoio', formatarHoraAviso(d.criado_em)) : null)),
       h('div.perm-cab-acoes',
-        sessaoId ? criarBotaoAbrirChat(sessaoId) : null,
+        sessaoId ? criarBotaoAbrirChat(sessaoId) : (rotina ? criarBotaoAbrirChatRotina(v, d, rotina.card) : null),
         botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida', title: 'Ouvir dúvida em voz alta' }, () => ouvirTexto(textoPerg)))),
     pergEl,
     ctxEl,
